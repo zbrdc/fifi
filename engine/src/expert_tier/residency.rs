@@ -103,13 +103,300 @@ impl BlockBacking {
 pub enum BlockSlotState {
     Free,
     Staging,
+    Ready,
     Resident,
     Draining,
     Poisoned,
 }
 
+/// Class of active reader pinning a resident or draining block slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlockReaderKind {
+    /// Compute kernel or CPU expert job executing against the slot's bytes.
+    Compute,
+    /// Device or host copy engine reading the slot as a transfer source.
+    CopySource,
+}
+
+/// Decoupled sizing dimensions for a block-managed layer so logical block identity, physical
+/// backing alignment, DMA transfer chunking, and compute tiling can be tuned independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockGranularity {
+    /// Payload size of one independently addressable logical block.
+    pub logical_block_bytes: u64,
+    /// Physical backing allocation stride or alignment granule.
+    pub backing_granule_bytes: u64,
+    /// Preferred maximum contiguous DMA transfer chunk size when coalescing adjacent spans.
+    pub transfer_chunk_bytes: u64,
+    /// Compute kernel tile or row-block granularity.
+    pub compute_tile_bytes: u64,
+}
+
+impl BlockGranularity {
+    pub fn new(
+        logical_block_bytes: u64,
+        backing_granule_bytes: u64,
+        transfer_chunk_bytes: u64,
+        compute_tile_bytes: u64,
+    ) -> Result<Self, EngError> {
+        if logical_block_bytes == 0
+            || backing_granule_bytes == 0
+            || transfer_chunk_bytes == 0
+            || compute_tile_bytes == 0
+        {
+            return Err(EngError::BadRequest(
+                "BlockGranularity dimensions must all be non-zero".into(),
+            ));
+        }
+        Ok(Self {
+            logical_block_bytes,
+            backing_granule_bytes,
+            transfer_chunk_bytes,
+            compute_tile_bytes,
+        })
+    }
+
+    pub fn uniform(logical_block_bytes: u64) -> Result<Self, EngError> {
+        Self::new(
+            logical_block_bytes,
+            logical_block_bytes,
+            logical_block_bytes,
+            logical_block_bytes,
+        )
+    }
+
+    /// Standard GPU block granularity with 256-byte backing/compute alignment and bounded transfer
+    /// coalescing chunks. Returns `None` if `logical_block_bytes == 0`.
+    pub fn for_transfer_chunk(logical_block_bytes: u64, max_chunk_bytes: u64) -> Option<Self> {
+        if logical_block_bytes == 0 {
+            return None;
+        }
+        Self::new(
+            logical_block_bytes,
+            256,
+            max_chunk_bytes.max(logical_block_bytes),
+            256,
+        )
+        .ok()
+    }
+
+    /// Rounds `raw_bytes` up to a whole multiple of `backing_granule_bytes`.
+    pub const fn aligned_backing_bytes(&self, raw_bytes: u64) -> u64 {
+        if raw_bytes == 0 || self.backing_granule_bytes <= 1 {
+            return raw_bytes;
+        }
+        let g = self.backing_granule_bytes;
+        let rem = raw_bytes % g;
+        if rem == 0 {
+            raw_bytes
+        } else {
+            raw_bytes.saturating_add(g - rem)
+        }
+    }
+
+    /// Number of transfer chunks needed to move `span_bytes` at `transfer_chunk_bytes`.
+    pub const fn transfer_chunks_for(&self, span_bytes: u64) -> u64 {
+        if span_bytes == 0 || self.transfer_chunk_bytes == 0 {
+            return 0;
+        }
+        span_bytes.div_ceil(self.transfer_chunk_bytes)
+    }
+}
+
+/// One logical block transfer between disjoint source and destination byte address spaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferSpan {
+    pub id: LogicalBlockId,
+    pub src_offset: u64,
+    pub dst_offset: u64,
+    pub byte_len: u64,
+}
+
+/// One or more adjacent [`TransferSpan`]s merged into a single contiguous physical copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoalescedTransfer {
+    pub src_offset: u64,
+    pub dst_offset: u64,
+    pub byte_len: u64,
+    pub block_count: usize,
+}
+
+/// Summary comparing logical block copy requests against emitted coalesced physical transfers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoalesceSummary {
+    pub logical_spans: usize,
+    pub physical_transfers: usize,
+    pub total_bytes: u64,
+    pub largest_transfer_bytes: u64,
+}
+
+/// Coalesces strictly contiguous `(src_offset, dst_offset)` logical block transfers into bounded
+/// physical copies up to `max_chunk_bytes` (`0` = unbounded). Callers must ensure source and
+/// destination regions do not overlap.
+pub fn plan_coalesced_transfers(
+    spans: &[TransferSpan],
+    max_chunk_bytes: u64,
+) -> (Vec<CoalescedTransfer>, CoalesceSummary) {
+    let mut ordered: Vec<TransferSpan> = spans
+        .iter()
+        .copied()
+        .filter(|span| span.byte_len > 0)
+        .collect();
+    if ordered.is_empty() {
+        return (Vec::new(), CoalesceSummary::default());
+    }
+    ordered.sort_by_key(|span| (span.src_offset, span.dst_offset, span.id));
+    let mut out: Vec<CoalescedTransfer> = Vec::with_capacity(ordered.len());
+    for span in &ordered {
+        let can_merge = out.last().is_some_and(|prev| {
+            prev.src_offset.checked_add(prev.byte_len) == Some(span.src_offset)
+                && prev.dst_offset.checked_add(prev.byte_len) == Some(span.dst_offset)
+                && prev
+                    .byte_len
+                    .checked_add(span.byte_len)
+                    .is_some_and(|merged| max_chunk_bytes == 0 || merged <= max_chunk_bytes)
+        });
+        if can_merge {
+            let prev = out.last_mut().expect("checked above");
+            prev.byte_len += span.byte_len;
+            prev.block_count += 1;
+        } else {
+            out.push(CoalescedTransfer {
+                src_offset: span.src_offset,
+                dst_offset: span.dst_offset,
+                byte_len: span.byte_len,
+                block_count: 1,
+            });
+        }
+    }
+    let total_bytes = out
+        .iter()
+        .fold(0u64, |acc, t| acc.saturating_add(t.byte_len));
+    let largest_transfer_bytes = out.iter().map(|t| t.byte_len).max().unwrap_or(0);
+    let summary = CoalesceSummary {
+        logical_spans: ordered.len(),
+        physical_transfers: out.len(),
+        total_bytes,
+        largest_transfer_bytes,
+    };
+    (out, summary)
+}
+
+/// Coalesces uniform-stride `(src_slot, dst_slot)` block copies between disjoint buffers into
+/// contiguous byte runs bounded by `max_chunk_bytes` (`0` = unbounded).
+pub fn plan_coalesced_slot_copies(
+    pairs: &[(usize, usize)],
+    stride_bytes: usize,
+    max_chunk_bytes: u64,
+) -> Result<(Vec<CoalescedTransfer>, CoalesceSummary), EngError> {
+    if pairs.is_empty() || stride_bytes == 0 {
+        return Ok((Vec::new(), CoalesceSummary::default()));
+    }
+    let stride = stride_bytes as u64;
+    let mut spans = Vec::with_capacity(pairs.len());
+    for &(src_slot, dst_slot) in pairs {
+        let src_offset = (src_slot as u64).checked_mul(stride).ok_or_else(|| {
+            EngError::BadRequest("coalesced src slot byte offset overflow".into())
+        })?;
+        let dst_offset = (dst_slot as u64).checked_mul(stride).ok_or_else(|| {
+            EngError::BadRequest("coalesced dst slot byte offset overflow".into())
+        })?;
+        src_offset
+            .checked_add(stride)
+            .ok_or_else(|| EngError::BadRequest("coalesced src slot end offset overflow".into()))?;
+        dst_offset
+            .checked_add(stride)
+            .ok_or_else(|| EngError::BadRequest("coalesced dst slot end offset overflow".into()))?;
+        spans.push(TransferSpan {
+            id: LogicalBlockId::new([0; 8], LogicalBlockKind::RoutedExpert, 0, src_slot as u32),
+            src_offset,
+            dst_offset,
+            byte_len: stride,
+        });
+    }
+    Ok(plan_coalesced_transfers(&spans, max_chunk_bytes))
+}
+
+/// Enqueues coalesced pinned-to-device DMA copies for uniform-stride `(src_slot, dst_slot)` pairs
+/// bounded by `max_chunk_bytes`, returning the coalescing summary. Validates every run's source and
+/// destination bounds before enqueuing the first transfer so validation errors never partially
+/// overwrite `dst` or strand `src`'s pending stream state.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn copy_coalesced_pinned_slots(
+    ctx: &crate::kernels::cuda::CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    src: &mut crate::kernels::cuda::PinnedBuf,
+    dst: &crate::kernels::cuda::DeviceBuffer,
+    pairs: &[(usize, usize)],
+    stride_bytes: usize,
+    max_chunk_bytes: u64,
+) -> Result<CoalesceSummary, EngError> {
+    let (runs, summary) = plan_coalesced_slot_copies(pairs, stride_bytes, max_chunk_bytes)?;
+    let src_len = src.len();
+    let mut validated = Vec::with_capacity(runs.len());
+    for run in &runs {
+        let src_off = usize::try_from(run.src_offset).map_err(|_| {
+            EngError::BadRequest("coalesced pinned src offset overflows usize".into())
+        })?;
+        let dst_off = usize::try_from(run.dst_offset).map_err(|_| {
+            EngError::BadRequest("coalesced pinned dst offset overflows usize".into())
+        })?;
+        let len = usize::try_from(run.byte_len).map_err(|_| {
+            EngError::BadRequest("coalesced pinned transfer length overflows usize".into())
+        })?;
+        if src_off.checked_add(len).is_none_or(|end| end > src_len) {
+            return Err(EngError::BadRequest(format!(
+                "coalesced pinned src range {src_off}..+{len} exceeds buffer len {src_len}"
+            )));
+        }
+        let dst_range = dst.range(dst_off, len)?;
+        validated.push((src_off, dst_range));
+    }
+    for (src_off, dst_range) in validated {
+        ctx.copy_from_pinned(stream, src, src_off, dst_range)?;
+    }
+    Ok(summary)
+}
+
+/// Pure read-only occupancy projection of one [`LayerBlockTable`] for authoritative resource
+/// accounting (`ResourceLedger` binding) without duplicating allocation control.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LayerOccupancySnapshot {
+    pub resident_bytes: u64,
+    pub staging_bytes: u64,
+    pub draining_bytes: u64,
+    pub poisoned_bytes: u64,
+    pub pinned_live_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub temporary_peak_bytes: u64,
+    pub resident_blocks: usize,
+    pub staging_blocks: usize,
+    pub draining_blocks: usize,
+    pub poisoned_blocks: usize,
+}
+
+impl LayerOccupancySnapshot {
+    pub const fn saturating_add(self, rhs: Self) -> Self {
+        Self {
+            resident_bytes: self.resident_bytes.saturating_add(rhs.resident_bytes),
+            staging_bytes: self.staging_bytes.saturating_add(rhs.staging_bytes),
+            draining_bytes: self.draining_bytes.saturating_add(rhs.draining_bytes),
+            poisoned_bytes: self.poisoned_bytes.saturating_add(rhs.poisoned_bytes),
+            pinned_live_bytes: self.pinned_live_bytes.saturating_add(rhs.pinned_live_bytes),
+            reclaimable_bytes: self.reclaimable_bytes.saturating_add(rhs.reclaimable_bytes),
+            temporary_peak_bytes: self
+                .temporary_peak_bytes
+                .saturating_add(rhs.temporary_peak_bytes),
+            resident_blocks: self.resident_blocks.saturating_add(rhs.resident_blocks),
+            staging_blocks: self.staging_blocks.saturating_add(rhs.staging_blocks),
+            draining_blocks: self.draining_blocks.saturating_add(rhs.draining_blocks),
+            poisoned_blocks: self.poisoned_blocks.saturating_add(rhs.poisoned_blocks),
+        }
+    }
+}
+
 /// Pure-data descriptor binding one [`LogicalBlockId`] to its current physical backing,
-/// authoritative byte size, active reader pin count, and residency epoch.
+/// authoritative byte size, typed reader pin counts, async staging metadata, and residency epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockDescriptor {
     pub id: LogicalBlockId,
@@ -117,12 +404,23 @@ pub struct BlockDescriptor {
     pub backing: BlockBacking,
     pub state: BlockSlotState,
     pub readers: u32,
+    pub compute_readers: u32,
+    pub copy_readers: u32,
+    pub stage_event: Option<u64>,
+    pub stage_deadline_ns: Option<u64>,
     pub last_access_epoch: u64,
 }
 
 impl BlockDescriptor {
     pub const fn is_evictable(&self) -> bool {
         matches!(self.state, BlockSlotState::Resident) && self.readers == 0
+    }
+
+    pub const fn is_owned(&self) -> bool {
+        matches!(
+            self.state,
+            BlockSlotState::Staging | BlockSlotState::Ready | BlockSlotState::Resident
+        )
     }
 }
 
@@ -136,6 +434,8 @@ pub enum LayerBlockMode {
     Indexed {
         block_to_slot: Vec<i32>,
         slots: Vec<Option<BlockDescriptor>>,
+        /// Monotonic per-slot publication counter surviving Free/Draining/Poisoned transitions.
+        slot_generations: Vec<u64>,
     },
 }
 
@@ -148,6 +448,7 @@ pub struct LayerBlockTable {
     kind: LogicalBlockKind,
     layer: u32,
     mode: LayerBlockMode,
+    granularity: Option<BlockGranularity>,
     next_generation: u64,
 }
 
@@ -167,6 +468,7 @@ impl LayerBlockTable {
                 block_count,
                 device_id,
             },
+            granularity: None,
             next_generation: 1,
         }
     }
@@ -185,8 +487,146 @@ impl LayerBlockTable {
             mode: LayerBlockMode::Indexed {
                 block_to_slot: vec![-1; total_blocks],
                 slots: vec![None; slot_capacity],
+                slot_generations: vec![0; slot_capacity],
             },
+            granularity: None,
             next_generation: 1,
+        }
+    }
+
+    /// Constructs an `Indexed` layer table pre-populated with `resident_blocks[slot]` published at
+    /// `slot` (`0..resident_blocks.len()`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_indexed_from_slots(
+        model_digest: [u8; 8],
+        kind: LogicalBlockKind,
+        layer: u32,
+        total_blocks: usize,
+        resident_blocks: &[u32],
+        block_byte_len: u64,
+        device_id: u32,
+        granularity: Option<BlockGranularity>,
+    ) -> Result<Self, EngError> {
+        let mut table = Self::new_indexed(
+            model_digest,
+            kind,
+            layer,
+            total_blocks,
+            resident_blocks.len(),
+        );
+        table.granularity = granularity;
+        for (slot, &block) in resident_blocks.iter().enumerate() {
+            table.stage_block(slot, block, block_byte_len, device_id, 0)?;
+            table.publish_block(slot)?;
+        }
+        Ok(table)
+    }
+
+    /// Constructs an `Indexed` table initialized with identity residency (`block i` in `slot i`
+    /// for `0..slot_capacity`) and optional [`BlockGranularity`].
+    pub fn new_identity_indexed(
+        layer: u32,
+        total_blocks: usize,
+        slot_capacity: usize,
+        block_byte_len: u64,
+        device_id: u32,
+        granularity: Option<BlockGranularity>,
+    ) -> Result<Self, EngError> {
+        let blocks: Vec<u32> = (0..slot_capacity as u32).collect();
+        Self::new_indexed_from_slots(
+            [0; 8],
+            LogicalBlockKind::RoutedExpert,
+            layer,
+            total_blocks,
+            &blocks,
+            block_byte_len,
+            device_id,
+            granularity,
+        )
+    }
+
+    /// Convenience constructor for GPU-indexed layers initialized with identity residency and
+    /// standard 256-byte backing/compute alignment plus `transfer_chunk_bytes` coalescing.
+    pub fn new_identity_gpu(
+        layer: u32,
+        total_blocks: usize,
+        slot_capacity: usize,
+        block_byte_len: u64,
+        transfer_chunk_bytes: u64,
+    ) -> Result<Self, EngError> {
+        let gran = BlockGranularity::for_transfer_chunk(block_byte_len, transfer_chunk_bytes);
+        Self::new_identity_indexed(layer, total_blocks, slot_capacity, block_byte_len, 0, gran)
+    }
+
+    pub const fn with_granularity(mut self, granularity: BlockGranularity) -> Self {
+        self.granularity = Some(granularity);
+        self
+    }
+
+    pub fn set_granularity(&mut self, granularity: BlockGranularity) {
+        self.granularity = Some(granularity);
+    }
+
+    pub const fn granularity(&self) -> Option<BlockGranularity> {
+        self.granularity
+    }
+
+    /// Logical byte span of all blocks in this layer when [`BlockGranularity`] is configured.
+    pub fn total_logical_bytes(&self) -> u64 {
+        self.granularity.map_or(0, |g| {
+            (self.total_blocks() as u64).saturating_mul(g.logical_block_bytes)
+        })
+    }
+
+    /// Returns the slot currently owning `block` (`Staging`, `Ready`, or `Resident`), if any.
+    pub fn find_owned_slot(&self, block: u32) -> Option<usize> {
+        let LayerBlockMode::Indexed {
+            block_to_slot,
+            slots,
+            ..
+        } = &self.mode
+        else {
+            return None;
+        };
+        if let Some(slot) = block_to_slot
+            .get(block as usize)
+            .and_then(|&s| usize::try_from(s).ok())
+        {
+            return Some(slot);
+        }
+        slots
+            .iter()
+            .position(|entry| entry.is_some_and(|d| d.id.block == block && d.is_owned()))
+    }
+
+    /// Returns the lowest `Free` slot index of an indexed layer, or `None` when full or direct.
+    pub fn first_free_slot(&self) -> Option<usize> {
+        let LayerBlockMode::Indexed { slots, .. } = &self.mode else {
+            return None;
+        };
+        slots.iter().position(Option::is_none)
+    }
+
+    pub fn total_blocks(&self) -> usize {
+        match &self.mode {
+            LayerBlockMode::FullDirect { block_count, .. } => *block_count as usize,
+            LayerBlockMode::Indexed { block_to_slot, .. } => block_to_slot.len(),
+        }
+    }
+
+    pub fn slot_capacity(&self) -> usize {
+        match &self.mode {
+            LayerBlockMode::FullDirect { block_count, .. } => *block_count as usize,
+            LayerBlockMode::Indexed { slots, .. } => slots.len(),
+        }
+    }
+
+    /// O(1) read-only slice of the indexed `block_to_slot` map (`slot` or `-1`), suitable for
+    /// zero-copy GPU `slot_row_dev` encoding. Returns `None` for `FullDirect` layers.
+    pub fn block_to_slot(&self) -> Option<&[i32]> {
+        match &self.mode {
+            LayerBlockMode::FullDirect { .. } => None,
+            LayerBlockMode::Indexed { block_to_slot, .. } => Some(block_to_slot.as_slice()),
         }
     }
 
@@ -219,16 +659,76 @@ impl LayerBlockTable {
         }
     }
 
+    /// Returns `(slot, slot_publish_generation)` for a currently `Resident` block, or `None`.
+    pub fn lookup_published(&self, block: u32) -> Option<(usize, u64)> {
+        let slot = self.slot_of(block)?;
+        match &self.mode {
+            LayerBlockMode::FullDirect { .. } => None,
+            LayerBlockMode::Indexed {
+                slots,
+                slot_generations,
+                ..
+            } => {
+                let desc = slots.get(slot)?.as_ref()?;
+                (desc.state == BlockSlotState::Resident).then_some((slot, slot_generations[slot]))
+            }
+        }
+    }
+
     pub fn descriptor(&self, block: u32) -> Option<&BlockDescriptor> {
         let slot = self.slot_of(block)?;
+        self.slot_descriptor(slot)
+    }
+
+    pub fn slot_descriptor(&self, slot: usize) -> Option<&BlockDescriptor> {
         match &self.mode {
             LayerBlockMode::FullDirect { .. } => None,
             LayerBlockMode::Indexed { slots, .. } => slots.get(slot)?.as_ref(),
         }
     }
 
+    pub fn slot_state(&self, slot: usize) -> Result<BlockSlotState, EngError> {
+        match &self.mode {
+            LayerBlockMode::FullDirect { block_count, .. } => {
+                if slot < *block_count as usize {
+                    Ok(BlockSlotState::Resident)
+                } else {
+                    Err(EngError::BadRequest(format!(
+                        "slot {slot} out of range for FullDirect count {block_count}"
+                    )))
+                }
+            }
+            LayerBlockMode::Indexed { slots, .. } => {
+                let entry = slots
+                    .get(slot)
+                    .ok_or_else(|| EngError::BadRequest(format!("slot {slot} out of range")))?;
+                Ok(entry.as_ref().map_or(BlockSlotState::Free, |d| d.state))
+            }
+        }
+    }
+
+    pub fn slot_publish_generation(&self, slot: usize) -> Result<u64, EngError> {
+        match &self.mode {
+            LayerBlockMode::FullDirect { block_count, .. } => {
+                if slot < *block_count as usize {
+                    Ok(1)
+                } else {
+                    Err(EngError::BadRequest(format!(
+                        "slot {slot} out of range for FullDirect count {block_count}"
+                    )))
+                }
+            }
+            LayerBlockMode::Indexed {
+                slot_generations, ..
+            } => slot_generations
+                .get(slot)
+                .copied()
+                .ok_or_else(|| EngError::BadRequest(format!("slot {slot} out of range"))),
+        }
+    }
+
     /// Reserves an empty indexed slot for asynchronous predictive staging of `block`, returning
-    /// its monotonic generation tag.
+    /// its monotonic backing generation tag.
     pub fn stage_block(
         &mut self,
         slot: usize,
@@ -237,11 +737,84 @@ impl LayerBlockTable {
         device_id: u32,
         epoch: u64,
     ) -> Result<u64, EngError> {
+        self.stage_block_inner(slot, block, byte_len, device_id, None, None, epoch)
+    }
+
+    /// Finds the lowest `Free` slot in an indexed layer and stages `block` under async `event` and
+    /// `deadline_ns`, returning `(slot, backing_generation)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_block_auto(
+        &mut self,
+        block: u32,
+        byte_len: u64,
+        device_id: u32,
+        event: u64,
+        deadline_ns: u64,
+        epoch: u64,
+    ) -> Result<(usize, u64), EngError> {
+        let LayerBlockMode::Indexed {
+            block_to_slot,
+            slots,
+            ..
+        } = &self.mode
+        else {
+            return Err(EngError::BadRequest(
+                "cannot stage into a FullDirect layer".into(),
+            ));
+        };
+        let Some(&existing) = block_to_slot.get(block as usize) else {
+            return Err(EngError::BadRequest(format!(
+                "block {block} out of range for layer {} (len {})",
+                self.layer,
+                block_to_slot.len()
+            )));
+        };
+        if existing >= 0
+            || slots
+                .iter()
+                .flatten()
+                .any(|desc| desc.id.block == block && desc.is_owned())
+        {
+            return Err(EngError::BadRequest(format!(
+                "block {block} is already resident or staging in layer {}",
+                self.layer
+            )));
+        }
+        let Some(slot) = slots.iter().position(Option::is_none) else {
+            return Err(EngError::BadRequest(format!(
+                "no free slot in layer {}",
+                self.layer
+            )));
+        };
+        let generation = self.stage_block_inner(
+            slot,
+            block,
+            byte_len,
+            device_id,
+            Some(event),
+            Some(deadline_ns),
+            epoch,
+        )?;
+        Ok((slot, generation))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_block_inner(
+        &mut self,
+        slot: usize,
+        block: u32,
+        byte_len: u64,
+        device_id: u32,
+        stage_event: Option<u64>,
+        stage_deadline_ns: Option<u64>,
+        epoch: u64,
+    ) -> Result<u64, EngError> {
         let (model_digest, kind, layer) = (self.model_digest, self.kind, self.layer);
         let generation = self.next_generation;
         let LayerBlockMode::Indexed {
             block_to_slot,
             slots,
+            ..
         } = &mut self.mode
         else {
             return Err(EngError::BadRequest(
@@ -259,13 +832,18 @@ impl LayerBlockTable {
                 "block {block} is already resident at slot {existing}"
             )));
         }
-        if slots.iter().flatten().any(|desc| desc.id.block == block) {
+        if slots
+            .iter()
+            .flatten()
+            .any(|desc| desc.id.block == block && desc.is_owned())
+        {
             return Err(EngError::BadRequest(format!(
                 "block {block} is already occupied or staging in layer {layer}"
             )));
         }
-        let slot_u32 = u32::try_from(slot)
-            .map_err(|_| EngError::BadRequest(format!("slot {slot} exceeds u32")))?;
+        let slot_i32 = i32::try_from(slot)
+            .map_err(|_| EngError::BadRequest(format!("slot {slot} exceeds i32")))?;
+        let slot_u32 = slot_i32 as u32;
         let Some(entry) = slots.get_mut(slot) else {
             return Err(EngError::BadRequest(format!(
                 "slot {slot} out of range for layer {layer} (capacity {})",
@@ -288,13 +866,59 @@ impl LayerBlockTable {
             },
             state: BlockSlotState::Staging,
             readers: 0,
+            compute_readers: 0,
+            copy_readers: 0,
+            stage_event,
+            stage_deadline_ns,
             last_access_epoch: epoch,
         });
         Ok(generation)
     }
 
-    /// Cancels a `Staging` slot (e.g. failed or aborted async DMA transfer), releasing the slot
-    /// and returning its reserved byte size for authoritative accounting cleanup.
+    /// Completes the lowest `Staging` slot awaiting `event` (`Staging -> Ready`), returning its
+    /// slot index if matched.
+    pub fn complete_stage_event(&mut self, event: u64) -> Option<usize> {
+        let LayerBlockMode::Indexed { slots, .. } = &mut self.mode else {
+            return None;
+        };
+        for (slot, entry) in slots.iter_mut().enumerate() {
+            if let Some(desc) = entry.as_mut()
+                && desc.state == BlockSlotState::Staging
+                && desc.stage_event == Some(event)
+            {
+                desc.state = BlockSlotState::Ready;
+                desc.stage_event = None;
+                desc.stage_deadline_ns = None;
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    /// Transitions a specific `Staging` slot to `Ready` ahead of boundary publication.
+    pub fn mark_staged_ready(&mut self, slot: usize) -> Result<(), EngError> {
+        let LayerBlockMode::Indexed { slots, .. } = &mut self.mode else {
+            return Err(EngError::BadRequest(
+                "cannot mark ready in a FullDirect layer".into(),
+            ));
+        };
+        let Some(Some(desc)) = slots.get_mut(slot) else {
+            return Err(EngError::BadRequest(format!("slot {slot} is empty")));
+        };
+        if desc.state != BlockSlotState::Staging {
+            return Err(EngError::BadRequest(format!(
+                "slot {slot} is in state {:?}, expected Staging",
+                desc.state
+            )));
+        }
+        desc.state = BlockSlotState::Ready;
+        desc.stage_event = None;
+        desc.stage_deadline_ns = None;
+        Ok(())
+    }
+
+    /// Cancels a `Staging` or `Ready` slot before publication (e.g. failed or aborted async DMA
+    /// transfer), releasing the slot and returning its reserved byte size for accounting cleanup.
     pub fn abort_stage(&mut self, slot: usize) -> Result<u64, EngError> {
         let LayerBlockMode::Indexed { slots, .. } = &mut self.mode else {
             return Err(EngError::BadRequest(
@@ -307,9 +931,9 @@ impl LayerBlockTable {
         let Some(desc) = entry.as_ref() else {
             return Err(EngError::BadRequest(format!("slot {slot} is empty")));
         };
-        if desc.state != BlockSlotState::Staging {
+        if !matches!(desc.state, BlockSlotState::Staging | BlockSlotState::Ready) {
             return Err(EngError::BadRequest(format!(
-                "slot {slot} is in state {:?}, expected Staging",
+                "slot {slot} is in state {:?}, expected Staging or Ready",
                 desc.state
             )));
         }
@@ -318,11 +942,13 @@ impl LayerBlockTable {
         Ok(bytes)
     }
 
-    /// Publishes a previously staged slot as resident and exposes it in `block_to_slot`.
+    /// Publishes a previously `Staging` or `Ready` slot as `Resident` and exposes it in
+    /// `block_to_slot`, incrementing its per-slot publication generation.
     pub fn publish_block(&mut self, slot: usize) -> Result<LogicalBlockId, EngError> {
         let LayerBlockMode::Indexed {
             block_to_slot,
             slots,
+            slot_generations,
         } = &mut self.mode
         else {
             return Err(EngError::BadRequest(
@@ -332,9 +958,9 @@ impl LayerBlockTable {
         let Some(Some(desc)) = slots.get_mut(slot) else {
             return Err(EngError::BadRequest(format!("slot {slot} is empty")));
         };
-        if desc.state != BlockSlotState::Staging {
+        if !matches!(desc.state, BlockSlotState::Staging | BlockSlotState::Ready) {
             return Err(EngError::BadRequest(format!(
-                "slot {slot} is in state {:?}, expected Staging",
+                "slot {slot} is in state {:?}, expected Staging or Ready",
                 desc.state
             )));
         }
@@ -348,12 +974,145 @@ impl LayerBlockTable {
         let slot_i32 = i32::try_from(slot)
             .map_err(|_| EngError::BadRequest(format!("slot {slot} exceeds i32")))?;
         desc.state = BlockSlotState::Resident;
+        desc.stage_event = None;
+        desc.stage_deadline_ns = None;
+        slot_generations[slot] = slot_generations[slot].saturating_add(1);
         block_to_slot[block_idx] = slot_i32;
         Ok(desc.id)
     }
 
+    /// Publishes every `Ready` slot in deterministic slot order (token-boundary publication),
+    /// returning `(LogicalBlockId, slot, slot_publish_generation)` rows.
+    pub fn publish_ready_blocks(&mut self) -> Vec<(LogicalBlockId, usize, u64)> {
+        let LayerBlockMode::Indexed {
+            block_to_slot,
+            slots,
+            slot_generations,
+        } = &mut self.mode
+        else {
+            return Vec::new();
+        };
+        let mut published = Vec::new();
+        for (slot, entry) in slots.iter_mut().enumerate() {
+            let Some(desc) = entry.as_mut() else {
+                continue;
+            };
+            if desc.state != BlockSlotState::Ready {
+                continue;
+            }
+            let block_idx = desc.id.block as usize;
+            if block_idx >= block_to_slot.len() || block_to_slot[block_idx] >= 0 {
+                continue;
+            }
+            let Ok(slot_i32) = i32::try_from(slot) else {
+                continue;
+            };
+            desc.state = BlockSlotState::Resident;
+            desc.stage_event = None;
+            desc.stage_deadline_ns = None;
+            slot_generations[slot] = slot_generations[slot].saturating_add(1);
+            block_to_slot[block_idx] = slot_i32;
+            published.push((desc.id, slot, slot_generations[slot]));
+        }
+        published
+    }
+
+    /// Poisons every `Staging` slot whose deadline lies strictly before `now_ns`, returning the
+    /// poisoned slot indices in deterministic slot order.
+    pub fn expire_staging(&mut self, now_ns: u64) -> Vec<usize> {
+        let LayerBlockMode::Indexed { slots, .. } = &mut self.mode else {
+            return Vec::new();
+        };
+        let mut poisoned = Vec::new();
+        for (slot, entry) in slots.iter_mut().enumerate() {
+            if let Some(desc) = entry.as_mut()
+                && desc.state == BlockSlotState::Staging
+                && desc.stage_deadline_ns.is_some_and(|d| d < now_ns)
+            {
+                desc.state = BlockSlotState::Poisoned;
+                desc.stage_event = None;
+                desc.stage_deadline_ns = None;
+                poisoned.push(slot);
+            }
+        }
+        poisoned
+    }
+
+    /// Fail-closed poisons an occupied slot (e.g. after a torn partial-upload or DMA failure),
+    /// unmapping it from `block_to_slot` if it was `Resident` so readers never observe torn data.
+    pub fn poison_slot(&mut self, slot: usize) -> Result<u64, EngError> {
+        let LayerBlockMode::Indexed {
+            block_to_slot,
+            slots,
+            ..
+        } = &mut self.mode
+        else {
+            return Err(EngError::BadRequest(
+                "cannot poison a slot in a FullDirect layer".into(),
+            ));
+        };
+        let Some(Some(desc)) = slots.get_mut(slot) else {
+            return Err(EngError::BadRequest(format!("slot {slot} is empty")));
+        };
+        if desc.state == BlockSlotState::Poisoned {
+            return Err(EngError::BadRequest(format!(
+                "slot {slot} is already Poisoned"
+            )));
+        }
+        if desc.readers > 0 {
+            return Err(EngError::BadRequest(format!(
+                "cannot poison slot {slot} while {} active readers remain",
+                desc.readers
+            )));
+        }
+        if desc.state == BlockSlotState::Resident
+            && let Some(mapped) = block_to_slot.get_mut(desc.id.block as usize)
+            && *mapped == slot as i32
+        {
+            *mapped = -1;
+        }
+        desc.state = BlockSlotState::Poisoned;
+        desc.stage_event = None;
+        desc.stage_deadline_ns = None;
+        Ok(desc.byte_len)
+    }
+
+    /// Poisons a sequence of indexed slots (best-effort fail-closed error path).
+    pub fn poison_slots(&mut self, slots: impl IntoIterator<Item = usize>) {
+        for slot in slots {
+            let _ = self.poison_slot(slot);
+        }
+    }
+
+    /// Explicitly frees a `Poisoned` slot and returns its reclaimed byte size.
+    pub fn reclaim_poisoned(&mut self, slot: usize) -> Result<u64, EngError> {
+        let LayerBlockMode::Indexed { slots, .. } = &mut self.mode else {
+            return Err(EngError::BadRequest(
+                "cannot reclaim a poisoned slot in a FullDirect layer".into(),
+            ));
+        };
+        let Some(entry) = slots.get_mut(slot) else {
+            return Err(EngError::BadRequest(format!("slot {slot} out of range")));
+        };
+        let Some(desc) = entry.as_ref() else {
+            return Err(EngError::BadRequest(format!("slot {slot} is empty")));
+        };
+        if desc.state != BlockSlotState::Poisoned {
+            return Err(EngError::BadRequest(format!(
+                "slot {slot} is in state {:?}, expected Poisoned",
+                desc.state
+            )));
+        }
+        let bytes = desc.byte_len;
+        *entry = None;
+        Ok(bytes)
+    }
+
+    /// Convenience `Compute` reader acquisition by block id for callers that do not concurrently
+    /// call [`Self::unpublish_block`]. Callers that retire published slots into `Draining` must
+    /// use slot-addressed [`Self::acquire_slot_reader`] / [`Self::release_slot_reader`].
     pub fn acquire_reader(&mut self, block: u32, epoch: u64) -> Result<u32, EngError> {
-        match &mut self.mode {
+        match &self.mode {
             LayerBlockMode::FullDirect { block_count, .. } => {
                 if block >= *block_count {
                     return Err(EngError::BadRequest(format!(
@@ -362,36 +1121,19 @@ impl LayerBlockTable {
                 }
                 Ok(0)
             }
-            LayerBlockMode::Indexed {
-                block_to_slot,
-                slots,
-            } => {
-                let slot = block_to_slot
-                    .get(block as usize)
-                    .and_then(|&s| usize::try_from(s).ok())
-                    .ok_or_else(|| {
-                        EngError::BadRequest(format!("block {block} is not resident"))
-                    })?;
-                let desc = slots[slot].as_mut().ok_or_else(|| {
-                    EngError::BadRequest(format!("slot {slot} missing descriptor"))
+            LayerBlockMode::Indexed { .. } => {
+                let slot = self.slot_of(block).ok_or_else(|| {
+                    EngError::BadRequest(format!("block {block} is not resident"))
                 })?;
-                if desc.state != BlockSlotState::Resident {
-                    return Err(EngError::BadRequest(format!(
-                        "block {block} is not Resident ({:?})",
-                        desc.state
-                    )));
-                }
-                desc.readers = desc.readers.checked_add(1).ok_or_else(|| {
-                    EngError::BadRequest(format!("block {block} reader count overflow"))
-                })?;
-                desc.last_access_epoch = desc.last_access_epoch.max(epoch);
-                Ok(desc.readers)
+                self.acquire_slot_reader(slot, BlockReaderKind::Compute, epoch)
             }
         }
     }
 
+    /// Convenience `Compute` reader release matching [`Self::acquire_reader`]. Callers that retire
+    /// published slots into `Draining` must use slot-addressed [`Self::release_slot_reader`].
     pub fn release_reader(&mut self, block: u32) -> Result<u32, EngError> {
-        match &mut self.mode {
+        match &self.mode {
             LayerBlockMode::FullDirect { block_count, .. } => {
                 if block >= *block_count {
                     return Err(EngError::BadRequest(format!(
@@ -400,27 +1142,138 @@ impl LayerBlockTable {
                 }
                 Ok(0)
             }
-            LayerBlockMode::Indexed {
-                block_to_slot,
-                slots,
-            } => {
-                let slot = block_to_slot
-                    .get(block as usize)
-                    .and_then(|&s| usize::try_from(s).ok())
-                    .ok_or_else(|| {
-                        EngError::BadRequest(format!("block {block} is not resident"))
-                    })?;
-                let desc = slots[slot].as_mut().ok_or_else(|| {
-                    EngError::BadRequest(format!("slot {slot} missing descriptor"))
+            LayerBlockMode::Indexed { .. } => {
+                let slot = self.slot_of(block).ok_or_else(|| {
+                    EngError::BadRequest(format!("block {block} is not resident"))
                 })?;
-                if desc.readers == 0 {
-                    return Err(EngError::BadRequest(format!(
-                        "block {block} reader release underflow"
-                    )));
-                }
-                desc.readers -= 1;
-                Ok(desc.readers)
+                let (remaining, _) = self.release_slot_reader(slot, BlockReaderKind::Compute)?;
+                Ok(remaining)
             }
+        }
+    }
+
+    /// Acquires a typed reader (`Compute` or `CopySource`) on a `Resident` slot.
+    pub fn acquire_slot_reader(
+        &mut self,
+        slot: usize,
+        kind: BlockReaderKind,
+        epoch: u64,
+    ) -> Result<u32, EngError> {
+        let LayerBlockMode::Indexed { slots, .. } = &mut self.mode else {
+            return Err(EngError::BadRequest(
+                "cannot acquire indexed slot reader on FullDirect layer".into(),
+            ));
+        };
+        let entry = slots
+            .get_mut(slot)
+            .ok_or_else(|| EngError::BadRequest(format!("slot {slot} out of range")))?;
+        let Some(desc) = entry.as_mut() else {
+            return Err(EngError::BadRequest(format!("slot {slot} is Free")));
+        };
+        if desc.state != BlockSlotState::Resident {
+            return Err(EngError::BadRequest(format!(
+                "slot {slot} is not Resident ({:?})",
+                desc.state
+            )));
+        }
+        let next_total = desc
+            .readers
+            .checked_add(1)
+            .ok_or_else(|| EngError::BadRequest(format!("slot {slot} reader count overflow")))?;
+        match kind {
+            BlockReaderKind::Compute => desc.compute_readers += 1,
+            BlockReaderKind::CopySource => desc.copy_readers += 1,
+        }
+        desc.readers = next_total;
+        desc.last_access_epoch = desc.last_access_epoch.max(epoch);
+        Ok(desc.readers)
+    }
+
+    /// Releases a typed reader on a `Resident` or `Draining` slot. When the last reader leaves a
+    /// `Draining` slot, the slot transitions to `Free` immediately and returns its reclaimed bytes.
+    pub fn release_slot_reader(
+        &mut self,
+        slot: usize,
+        kind: BlockReaderKind,
+    ) -> Result<(u32, Option<u64>), EngError> {
+        let LayerBlockMode::Indexed { slots, .. } = &mut self.mode else {
+            return Err(EngError::BadRequest(
+                "cannot release indexed slot reader on FullDirect layer".into(),
+            ));
+        };
+        let entry = slots
+            .get_mut(slot)
+            .ok_or_else(|| EngError::BadRequest(format!("slot {slot} out of range")))?;
+        let Some(desc) = entry.as_mut() else {
+            return Err(EngError::BadRequest(format!("slot {slot} is Free")));
+        };
+        if !matches!(
+            desc.state,
+            BlockSlotState::Resident | BlockSlotState::Draining
+        ) {
+            return Err(EngError::BadRequest(format!(
+                "slot {slot} is not Resident or Draining ({:?})",
+                desc.state
+            )));
+        }
+        let counter = match kind {
+            BlockReaderKind::Compute => &mut desc.compute_readers,
+            BlockReaderKind::CopySource => &mut desc.copy_readers,
+        };
+        if *counter == 0 {
+            return Err(EngError::BadRequest(format!(
+                "slot {slot} {kind:?} reader release underflow"
+            )));
+        }
+        *counter -= 1;
+        desc.readers = desc.compute_readers + desc.copy_readers;
+        if desc.state == BlockSlotState::Draining && desc.readers == 0 {
+            let reclaimed = desc.byte_len;
+            *entry = None;
+            return Ok((0, Some(reclaimed)));
+        }
+        Ok((desc.readers, None))
+    }
+
+    /// Unpublishes a `Resident` block immediately (so stale lookups miss at once). If active
+    /// readers remain, the slot enters `Draining` and stays accounted until the last reader calls
+    /// [`Self::release_slot_reader`]; if zero readers remain, the slot frees immediately and
+    /// returns `Some(reclaimed_bytes)`.
+    pub fn unpublish_block(&mut self, block: u32) -> Result<(usize, Option<u64>), EngError> {
+        let LayerBlockMode::Indexed {
+            block_to_slot,
+            slots,
+            ..
+        } = &mut self.mode
+        else {
+            return Err(EngError::BadRequest(
+                "cannot unpublish a single block from a FullDirect layer".into(),
+            ));
+        };
+        let slot = block_to_slot
+            .get(block as usize)
+            .and_then(|&s| usize::try_from(s).ok())
+            .ok_or_else(|| EngError::BadRequest(format!("block {block} is not published")))?;
+        let entry = &mut slots[slot];
+        let Some(desc) = entry.as_mut() else {
+            return Err(EngError::BadRequest(format!(
+                "slot {slot} missing descriptor"
+            )));
+        };
+        if desc.state != BlockSlotState::Resident {
+            return Err(EngError::BadRequest(format!(
+                "block {block} is not published ({:?})",
+                desc.state
+            )));
+        }
+        block_to_slot[block as usize] = -1;
+        if desc.readers == 0 {
+            let reclaimed = desc.byte_len;
+            *entry = None;
+            Ok((slot, Some(reclaimed)))
+        } else {
+            desc.state = BlockSlotState::Draining;
+            Ok((slot, None))
         }
     }
 
@@ -439,6 +1292,7 @@ impl LayerBlockTable {
         let LayerBlockMode::Indexed {
             block_to_slot,
             slots,
+            slot_generations,
         } = &mut self.mode
         else {
             return Err(EngError::BadRequest(
@@ -469,7 +1323,7 @@ impl LayerBlockTable {
         if slots
             .iter()
             .flatten()
-            .any(|desc| desc.id.block == promote_block)
+            .any(|desc| desc.id.block == promote_block && desc.is_owned())
         {
             return Err(EngError::BadRequest(format!(
                 "promote_block {promote_block} is already occupied or staging"
@@ -477,8 +1331,9 @@ impl LayerBlockTable {
         }
         let slot_i32 = i32::try_from(slot)
             .map_err(|_| EngError::BadRequest(format!("slot {slot} exceeds i32")))?;
-        let slot_u32 = u32::try_from(slot)
-            .map_err(|_| EngError::BadRequest(format!("slot {slot} exceeds u32")))?;
+        let slot_i32 = i32::try_from(slot)
+            .map_err(|_| EngError::BadRequest(format!("slot {slot} exceeds i32")))?;
+        let slot_u32 = slot_i32 as u32;
         let old = slots[slot]
             .as_ref()
             .ok_or_else(|| EngError::BadRequest(format!("slot {slot} missing descriptor")))?;
@@ -491,6 +1346,7 @@ impl LayerBlockTable {
         let delta_bytes = (promote_byte_len as i128 - old.byte_len as i128)
             .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
         self.next_generation = self.next_generation.saturating_add(1);
+        slot_generations[slot] = slot_generations[slot].saturating_add(1);
         block_to_slot[evict_block as usize] = -1;
         block_to_slot[promote_block as usize] = slot_i32;
         slots[slot] = Some(BlockDescriptor {
@@ -503,9 +1359,58 @@ impl LayerBlockTable {
             },
             state: BlockSlotState::Resident,
             readers: 0,
+            compute_readers: 0,
+            copy_readers: 0,
+            stage_event: None,
+            stage_deadline_ns: None,
             last_access_epoch: epoch,
         });
         Ok((slot, generation, delta_bytes))
+    }
+
+    /// Atomically applies a batch of `(slot, outgoing_block, incoming_block)` slot replacements
+    /// (e.g. a cache miss pass). On any validation error, `self` stays completely unchanged.
+    pub fn apply_slot_moves(
+        &mut self,
+        moves: &[(usize, u32, u32)],
+        block_byte_len: u64,
+        device_id: u32,
+        epoch: u64,
+    ) -> Result<i64, EngError> {
+        self.apply_slot_moves_iter(moves.iter().copied(), block_byte_len, device_id, epoch)
+    }
+
+    /// Iterator variant of [`Self::apply_slot_moves`] avoiding intermediate `Vec` allocation.
+    pub fn apply_slot_moves_iter(
+        &mut self,
+        moves: impl IntoIterator<Item = (usize, u32, u32)>,
+        block_byte_len: u64,
+        device_id: u32,
+        epoch: u64,
+    ) -> Result<i64, EngError> {
+        let mut iter = moves.into_iter().peekable();
+        if iter.peek().is_none() {
+            return Ok(0);
+        }
+        let mut candidate = self.clone();
+        let mut total_delta: i128 = 0;
+        for (expected_slot, outgoing, incoming) in iter {
+            let (actual_slot, _, delta) = candidate.migrate_block_in_place(
+                outgoing,
+                incoming,
+                block_byte_len,
+                device_id,
+                epoch,
+            )?;
+            if actual_slot != expected_slot {
+                return Err(EngError::BadRequest(format!(
+                    "slot mismatch for outgoing block {outgoing}: expected slot {expected_slot}, found {actual_slot}"
+                )));
+            }
+            total_delta += i128::from(delta);
+        }
+        *self = candidate;
+        Ok(total_delta.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
     }
 
     /// Evicts a single unpinned resident block, freeing its slot and returning reclaimed bytes.
@@ -513,6 +1418,7 @@ impl LayerBlockTable {
         let LayerBlockMode::Indexed {
             block_to_slot,
             slots,
+            ..
         } = &mut self.mode
         else {
             return Err(EngError::BadRequest(
@@ -565,23 +1471,144 @@ impl LayerBlockTable {
             .collect()
     }
 
-    /// Authoritative physical bytes currently occupied by Resident, Staging, or Draining slots.
+    /// Authoritative physical bytes currently occupied by all non-`Free` slots (`Resident`,
+    /// `Staging`, `Ready`, `Draining`, and `Poisoned`) until explicitly evicted or reclaimed.
     pub fn occupied_slot_bytes(&self) -> u64 {
-        match &self.mode {
-            LayerBlockMode::FullDirect { .. } => 0,
-            LayerBlockMode::Indexed { slots, .. } => slots
-                .iter()
-                .flatten()
-                .filter(|d| {
-                    matches!(
-                        d.state,
-                        BlockSlotState::Resident
-                            | BlockSlotState::Staging
-                            | BlockSlotState::Draining
-                    )
-                })
-                .fold(0u64, |acc, d| acc.saturating_add(d.byte_len)),
+        let snap = self.occupancy_snapshot();
+        snap.resident_bytes
+            .saturating_add(snap.staging_bytes)
+            .saturating_add(snap.draining_bytes)
+            .saturating_add(snap.poisoned_bytes)
+    }
+
+    /// Pure read-only occupancy summary breaking out resident, staging/ready, draining, poisoned,
+    /// pinned-live, reclaimable, and transient peak bytes for authoritative accounting.
+    pub fn occupancy_snapshot(&self) -> LayerOccupancySnapshot {
+        let LayerBlockMode::Indexed { slots, .. } = &self.mode else {
+            return LayerOccupancySnapshot::default();
+        };
+        let mut snap = LayerOccupancySnapshot::default();
+        for desc in slots.iter().flatten() {
+            match desc.state {
+                BlockSlotState::Free => {}
+                BlockSlotState::Staging | BlockSlotState::Ready => {
+                    snap.staging_bytes = snap.staging_bytes.saturating_add(desc.byte_len);
+                    snap.staging_blocks += 1;
+                }
+                BlockSlotState::Resident => {
+                    snap.resident_bytes = snap.resident_bytes.saturating_add(desc.byte_len);
+                    snap.resident_blocks += 1;
+                    if desc.readers > 0 {
+                        snap.pinned_live_bytes =
+                            snap.pinned_live_bytes.saturating_add(desc.byte_len);
+                    } else {
+                        snap.reclaimable_bytes =
+                            snap.reclaimable_bytes.saturating_add(desc.byte_len);
+                    }
+                }
+                BlockSlotState::Draining => {
+                    snap.draining_bytes = snap.draining_bytes.saturating_add(desc.byte_len);
+                    snap.draining_blocks += 1;
+                    if desc.readers > 0 {
+                        snap.pinned_live_bytes =
+                            snap.pinned_live_bytes.saturating_add(desc.byte_len);
+                    }
+                }
+                BlockSlotState::Poisoned => {
+                    snap.poisoned_bytes = snap.poisoned_bytes.saturating_add(desc.byte_len);
+                    snap.poisoned_blocks += 1;
+                }
+            }
         }
+        snap.temporary_peak_bytes = snap.staging_bytes.saturating_add(snap.draining_bytes);
+        snap
+    }
+
+    /// Verifies structural and partition invariants of this layer's block table.
+    pub fn check_invariants(&self) -> Result<(), String> {
+        let LayerBlockMode::Indexed {
+            block_to_slot,
+            slots,
+            slot_generations,
+        } = &self.mode
+        else {
+            return Ok(());
+        };
+        if slots.len() != slot_generations.len() {
+            return Err(format!(
+                "layer {} slot_generations len {} != slots len {}",
+                self.layer,
+                slot_generations.len(),
+                slots.len()
+            ));
+        }
+        let mut owned_seen = vec![false; block_to_slot.len()];
+        for (slot, entry) in slots.iter().enumerate() {
+            let Some(desc) = entry else {
+                continue;
+            };
+            let place = format!("layer {} slot {slot} ({:?})", self.layer, desc.state);
+            if desc.state == BlockSlotState::Free {
+                return Err(format!("{place} has a Free descriptor"));
+            }
+            if desc.readers != desc.compute_readers.saturating_add(desc.copy_readers) {
+                return Err(format!("{place} reader total disagrees with typed counts"));
+            }
+            if desc.readers > 0
+                && !matches!(
+                    desc.state,
+                    BlockSlotState::Resident | BlockSlotState::Draining
+                )
+            {
+                return Err(format!("{place} holds readers in non-readable state"));
+            }
+            if desc.state == BlockSlotState::Draining && desc.readers == 0 {
+                return Err(format!("{place} is Draining with zero readers"));
+            }
+            if desc.state != BlockSlotState::Staging
+                && (desc.stage_event.is_some() || desc.stage_deadline_ns.is_some())
+            {
+                return Err(format!("{place} keeps a staging event/deadline"));
+            }
+            let block_idx = desc.id.block as usize;
+            if block_idx >= block_to_slot.len() {
+                return Err(format!("{place} block {} out of range", desc.id.block));
+            }
+            if desc.is_owned() {
+                if std::mem::replace(&mut owned_seen[block_idx], true) {
+                    return Err(format!("{place} duplicates owned block {}", desc.id.block));
+                }
+                if desc.state == BlockSlotState::Resident && block_to_slot[block_idx] != slot as i32
+                {
+                    return Err(format!("{place} missing from block_to_slot"));
+                }
+                if desc.state != BlockSlotState::Resident && block_to_slot[block_idx] == slot as i32
+                {
+                    return Err(format!("{place} exposed in block_to_slot before Resident"));
+                }
+            } else if block_to_slot[block_idx] == slot as i32 {
+                return Err(format!("{place} leaked into block_to_slot"));
+            }
+        }
+        for (block, &mapped) in block_to_slot.iter().enumerate() {
+            if mapped < 0 {
+                continue;
+            }
+            let slot = mapped as usize;
+            let Some(Some(desc)) = slots.get(slot) else {
+                return Err(format!(
+                    "layer {} block {block} maps to empty/invalid slot {slot}",
+                    self.layer
+                ));
+            };
+            if desc.state != BlockSlotState::Resident || desc.id.block as usize != block {
+                return Err(format!(
+                    "layer {} block {block} is a stale block_to_slot entry",
+                    self.layer
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -915,5 +1942,193 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res.placement(eid), Placement::Gpu);
+    }
+
+    #[test]
+    fn block_granularity_and_transfer_coalescing_prevent_small_copy_amplification() {
+        assert!(BlockGranularity::new(0, 256, 4096, 256).is_err());
+        assert!(BlockGranularity::new(1024, 0, 4096, 256).is_err());
+        let gran = BlockGranularity::new(512 * 1024, 4096, 2 * 1024 * 1024, 16 * 1024).unwrap();
+        assert_eq!(gran.aligned_backing_bytes(5000), 8192);
+        assert_eq!(gran.aligned_backing_bytes(4096), 4096);
+        assert_eq!(gran.transfer_chunks_for(5 * 1024 * 1024), 3);
+        assert_eq!(gran.transfer_chunks_for(0), 0);
+
+        // Out-of-order slot pairs with two contiguous runs: [0..6) -> [0..6) and [10..13) -> [6..9),
+        // plus one isolated block (20 -> 9). With 2 MiB max_chunk and 512 KiB blocks (4 blocks/chunk),
+        // the 6-block run splits cleanly into 4 + 2 (zero byte amplification), 3-block run merges to 1,
+        // and isolated block stays 1 -> 10 logical blocks become 4 physical transfers.
+        let pairs = vec![
+            (11, 7),
+            (2, 2),
+            (0, 0),
+            (20, 9),
+            (1, 1),
+            (10, 6),
+            (4, 4),
+            (3, 3),
+            (12, 8),
+            (5, 5),
+        ];
+        let stride = 512 * 1024;
+        let (runs, summary) =
+            plan_coalesced_slot_copies(&pairs, stride, gran.transfer_chunk_bytes).unwrap();
+        assert_eq!(summary.logical_spans, 10);
+        assert_eq!(summary.physical_transfers, 4);
+        assert_eq!(summary.total_bytes, 10 * stride as u64);
+        assert_eq!(summary.largest_transfer_bytes, 4 * stride as u64);
+        assert_eq!(runs[0].block_count, 4);
+        assert_eq!(runs[0].src_offset, 0);
+        assert_eq!(runs[0].dst_offset, 0);
+        assert_eq!(runs[1].block_count, 2);
+        assert_eq!(runs[1].src_offset, 4 * stride as u64);
+        assert_eq!(runs[1].dst_offset, 4 * stride as u64);
+        assert_eq!(runs[2].block_count, 3);
+        assert_eq!(runs[2].src_offset, 10 * stride as u64);
+        assert_eq!(runs[2].dst_offset, 6 * stride as u64);
+        assert_eq!(runs[3].block_count, 1);
+        assert_eq!(runs[3].src_offset, 20 * stride as u64);
+        assert_eq!(runs[3].dst_offset, 9 * stride as u64);
+    }
+
+    #[test]
+    fn dual_reader_fencing_draining_expiry_poisoning_and_atomic_rollback() {
+        let digest = [0xaa; 8];
+        let block_bytes = 2 << 20;
+        let gran = BlockGranularity::new(block_bytes, 4096, 16 << 20, 4096).unwrap();
+        let mut table =
+            LayerBlockTable::new_indexed(digest, LogicalBlockKind::RoutedExpert, 1, 8, 2)
+                .with_granularity(gran);
+        assert_eq!(table.total_logical_bytes(), 8 * block_bytes);
+
+        // Stage two blocks under async events with deadlines; full slot capacity rejects a 3rd.
+        let (s0, _) = table
+            .stage_block_auto(1, block_bytes, 0, 101, 500, 1)
+            .unwrap();
+        let (s1, _) = table
+            .stage_block_auto(4, block_bytes, 0, 102, 100, 1)
+            .unwrap();
+        assert_eq!((s0, s1), (0, 1));
+        assert!(
+            table
+                .stage_block_auto(6, block_bytes, 0, 103, 500, 1)
+                .is_err()
+        );
+
+        // Temporary peak accounts both Staging slots before publication.
+        let snap = table.occupancy_snapshot();
+        assert_eq!(snap.staging_bytes, 2 * block_bytes);
+        assert_eq!(snap.temporary_peak_bytes, 2 * block_bytes);
+        assert_eq!(snap.resident_bytes, 0);
+
+        // Complete slot 0, expire slot 1 (deadline 100 < now 200 -> Poisoned).
+        assert_eq!(table.complete_stage_event(101), Some(0));
+        assert_eq!(table.expire_staging(200), vec![1]);
+        assert_eq!(table.slot_state(1).unwrap(), BlockSlotState::Poisoned);
+        assert_eq!(table.complete_stage_event(102), None);
+        assert_eq!(table.occupancy_snapshot().poisoned_bytes, block_bytes);
+
+        // Publish Ready blocks at token boundary -> only slot 0 publishes, gen becomes 1.
+        let published = table.publish_ready_blocks();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].1, 0);
+        assert_eq!(published[0].2, 1);
+        assert_eq!(table.lookup_published(1), Some((0, 1)));
+
+        // Reclaim poisoned slot 1 explicitly, stage & abort slot 1 (cancellation path).
+        assert_eq!(table.reclaim_poisoned(1).unwrap(), block_bytes);
+        let (s1_again, _) = table
+            .stage_block_auto(5, block_bytes, 0, 104, 900, 2)
+            .unwrap();
+        assert_eq!(s1_again, 1);
+        table.mark_staged_ready(1).unwrap();
+        assert_eq!(table.abort_stage(1).unwrap(), block_bytes);
+        assert_eq!(table.slot_state(1).unwrap(), BlockSlotState::Free);
+
+        // Dual-reader fencing: acquire both Compute and CopySource readers on slot 0, then unpublish.
+        table
+            .acquire_slot_reader(0, BlockReaderKind::Compute, 3)
+            .unwrap();
+        table
+            .acquire_slot_reader(0, BlockReaderKind::CopySource, 3)
+            .unwrap();
+        let (retired_slot, freed_now) = table.unpublish_block(1).unwrap();
+        assert_eq!((retired_slot, freed_now), (0, None));
+        assert_eq!(table.lookup_published(1), None);
+        assert_eq!(table.slot_state(0).unwrap(), BlockSlotState::Draining);
+        // Draining slot stays accounted in draining_bytes & pinned_live_bytes and blocks reuse.
+        let drain_snap = table.occupancy_snapshot();
+        assert_eq!(drain_snap.draining_bytes, block_bytes);
+        assert_eq!(drain_snap.pinned_live_bytes, block_bytes);
+        assert_eq!(drain_snap.temporary_peak_bytes, block_bytes);
+        assert!(
+            table
+                .acquire_slot_reader(0, BlockReaderKind::Compute, 4)
+                .is_err()
+        );
+
+        // Releasing first reader keeps Draining; releasing final reader frees slot immediately.
+        assert_eq!(
+            table
+                .release_slot_reader(0, BlockReaderKind::Compute)
+                .unwrap(),
+            (1, None)
+        );
+        assert_eq!(table.slot_state(0).unwrap(), BlockSlotState::Draining);
+        assert_eq!(
+            table
+                .release_slot_reader(0, BlockReaderKind::CopySource)
+                .unwrap(),
+            (0, Some(block_bytes))
+        );
+        assert_eq!(table.slot_state(0).unwrap(), BlockSlotState::Free);
+        assert_eq!(table.occupied_slot_bytes(), 0);
+
+        // Atomic batch move rollback: populate slots 0 and 1, then feed a batch with a bad 2nd move.
+        table.stage_block(0, 2, block_bytes, 0, 5).unwrap();
+        table.publish_block(0).unwrap();
+        table.stage_block(1, 3, block_bytes, 0, 5).unwrap();
+        table.publish_block(1).unwrap();
+        let before = table.clone();
+        // Move 1 valid (slot 0: 2 -> 6), Move 2 invalid (slot 0 mismatch for outgoing 3 in slot 1).
+        assert!(
+            table
+                .apply_slot_moves(&[(0, 2, 6), (0, 3, 7)], block_bytes, 0, 6)
+                .is_err()
+        );
+        assert_eq!(table, before, "failed batch move must roll back atomically");
+        // Valid batch move commits both atomically.
+        assert_eq!(
+            table
+                .apply_slot_moves(&[(0, 2, 6), (1, 3, 7)], block_bytes, 0, 6)
+                .unwrap(),
+            0
+        );
+        assert_eq!(table.slot_of(6), Some(0));
+        assert_eq!(table.slot_of(7), Some(1));
+        assert_eq!(table.slot_of(2), None);
+        assert_eq!(table.slot_of(3), None);
+
+        // Active reader pin blocks fail-closed poison until readers release; once released,
+        // poisoning a Resident slot unmaps it immediately.
+        table
+            .acquire_slot_reader(0, BlockReaderKind::Compute, 7)
+            .unwrap();
+        assert!(table.poison_slot(0).is_err());
+        assert_eq!(table.slot_of(6), Some(0));
+        table
+            .release_slot_reader(0, BlockReaderKind::Compute)
+            .unwrap();
+        let occupied_before_poison = table.occupied_slot_bytes();
+        assert_eq!(table.poison_slot(0).unwrap(), block_bytes);
+        assert_eq!(table.slot_of(6), None);
+        assert_eq!(table.slot_state(0).unwrap(), BlockSlotState::Poisoned);
+        assert_eq!(table.occupied_slot_bytes(), occupied_before_poison);
+        assert_eq!(table.reclaim_poisoned(0).unwrap(), block_bytes);
+        assert_eq!(
+            table.occupied_slot_bytes(),
+            occupied_before_poison - block_bytes
+        );
+        table.check_invariants().unwrap();
     }
 }

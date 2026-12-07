@@ -24,6 +24,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::EngError;
+use crate::expert_tier::{
+    BlockGranularity, LayerBlockTable, LayerOccupancySnapshot, LogicalBlockKind,
+    plan_coalesced_slot_copies,
+};
 use crate::family::mapped_file::MappedFile;
 use crate::family::mem::moe_evict::{
     D2D_COMPACT_HEADROOM_BYTES, EvictPlan, MemoryPressureDemand, MoeEvictConfig,
@@ -515,6 +519,36 @@ impl ColdStageBank {
     }
 }
 
+/// Maximum coalesced D2D/H2D transfer chunk size when migrating compacted expert banks.
+const COALESCED_TRANSFER_CHUNK_BYTES: u64 = 16 << 20;
+
+fn copy_coalesced_d2d_stacks(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    pairs: &[(usize, usize)],
+    slice_bytes: [usize; 3],
+    src_bufs: [&DeviceBuffer; 3],
+    dst_bufs: [&DeviceBuffer; 3],
+) -> Result<bool, EngError> {
+    if pairs.is_empty() {
+        return Ok(false);
+    }
+    let mut queued = false;
+    for which in 0..3 {
+        let (runs, _) =
+            plan_coalesced_slot_copies(pairs, slice_bytes[which], COALESCED_TRANSFER_CHUNK_BYTES)?;
+        for run in runs {
+            ctx.copy_device(
+                stream,
+                src_bufs[which].range(run.src_offset as usize, run.byte_len as usize)?,
+                dst_bufs[which].range(run.dst_offset as usize, run.byte_len as usize)?,
+            )?;
+            queued = true;
+        }
+    }
+    Ok(queued)
+}
+
 enum LayerResidency {
     /// All `n_experts` resident in original contiguous stacks (zero eviction overhead).
     Full([NativeWeight; 3]),
@@ -523,8 +557,9 @@ enum LayerResidency {
         bank: ExpertBank,
         /// Device `i32[n_experts]`: bank slot index for resident experts, `-1` for evicted.
         slot_row_dev: DeviceBuffer,
-        /// Host mirror of `slot_row_dev` (interior-mutable for zero-net-VRAM in-place swaps).
-        expert_to_slot: RefCell<Vec<i32>>,
+        /// Shared per-layer block residency table (boxed so `LayerResidency::Full` stays compact
+        /// on the resident hot path) whose `block_to_slot()` slice mirrors `slot_row_dev`.
+        block_table: Box<RefCell<LayerBlockTable>>,
     },
     /// Transient placeholder used ONLY while swapping/dropping in low-VRAM drop-then-reload mode.
     Empty,
@@ -1592,6 +1627,23 @@ impl CompactedExpertStore {
             .count()
     }
 
+    /// Pure read-only occupancy summary across all compacted (`Indexed`) routed layers for
+    /// authoritative resource accounting without duplicating allocation control.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn indexed_occupancy_summary(&self) -> LayerOccupancySnapshot {
+        self.layers
+            .iter()
+            .fold(
+                LayerOccupancySnapshot::default(),
+                |acc, layer| match &layer.residency {
+                    LayerResidency::Compacted { block_table, .. } => {
+                        acc.saturating_add(block_table.borrow().occupancy_snapshot())
+                    }
+                    LayerResidency::Full(_) | LayerResidency::Empty => acc,
+                },
+            )
+    }
+
     /// Evicts lowest-benefit routed experts until at least `deficit_bytes` of headroom is reclaimed,
     /// invalidating caller graphs and synchronizing `stream` before mutating residency.
     pub(crate) fn evict_whole_layers_for_headroom(
@@ -1913,10 +1965,11 @@ impl CompactedExpertStore {
             }
             'prestage: for (layer_idx, layer_plan) in seen_layer_pairs {
                 let layer = &self.layers[layer_idx];
-                let LayerResidency::Compacted { expert_to_slot, .. } = &layer.residency else {
+                let LayerResidency::Compacted { block_table, .. } = &layer.residency else {
                     continue;
                 };
-                let slot_map = expert_to_slot.borrow();
+                let table = block_table.borrow();
+                let slot_map = table.block_to_slot().unwrap_or(&[]);
                 let mut claimed_evict = Vec::new();
                 let mut claimed_promote = Vec::new();
                 let [s0, s1, s2] = layer.slice_bytes;
@@ -2050,7 +2103,7 @@ impl CompactedExpertStore {
                 let LayerResidency::Compacted {
                     bank,
                     slot_row_dev,
-                    expert_to_slot,
+                    block_table,
                 } = &layer.residency
                 else {
                     continue;
@@ -2063,10 +2116,11 @@ impl CompactedExpertStore {
                     });
                     break 'async_layers;
                 };
-                let mut slot_map = expert_to_slot.borrow_mut();
+                let mut table = block_table.borrow_mut();
                 let mut layer_swaps = Vec::new();
                 let mut row_flushed = false;
                 let [s0, s1, s2] = layer.slice_bytes;
+                let expert_bytes = (s0 + s1 + s2) as u64;
                 let max_slice = s0.max(s1).max(s2);
                 let layer_count = staged_list.len();
                 for (item_idx, item) in staged_list.into_iter().enumerate() {
@@ -2108,7 +2162,7 @@ impl CompactedExpertStore {
                     // On the final swap of this layer, opportunistically pack `slot_row_dev` into
                     // the SAME `RingSlot` so a 4-swap layer uses only 4 ring slots total (zero wrap!).
                     let next_row_bytes: Option<Vec<u8>> = if item_idx + 1 == layer_count {
-                        let mut preview = slot_map.clone();
+                        let mut preview = table.block_to_slot().unwrap_or(&[]).to_vec();
                         preview[item.swap.evict_expert] = -1;
                         preview[item.swap.promote_expert] = item.slot;
                         Some(encode_i32s(&preview))
@@ -2124,9 +2178,19 @@ impl CompactedExpertStore {
                     match stage.enqueue_packed_expert(ctx, copy_stream, dsts, slices, trailing) {
                         Ok(packed_row) => {
                             total_enqueued_bytes =
-                                total_enqueued_bytes.saturating_add((s0 + s1 + s2) as u64);
-                            slot_map[item.swap.evict_expert] = -1;
-                            slot_map[item.swap.promote_expert] = item.slot;
+                                total_enqueued_bytes.saturating_add(expert_bytes);
+                            if let Err(err) = table.migrate_block_in_place(
+                                item.swap.evict_expert as u32,
+                                item.swap.promote_expert as u32,
+                                expert_bytes,
+                                0,
+                                plan.epoch,
+                            ) {
+                                let _ = table.poison_slot(dst_slot);
+                                self.slot_row_sync_failed.set(true);
+                                gpu_err = Some(err);
+                                break;
+                            }
                             layer_swaps.push(item.swap);
                             if packed_row {
                                 row_flushed = true;
@@ -2134,9 +2198,9 @@ impl CompactedExpertStore {
                         }
                         Err((started_slices, err)) => {
                             if started_slices > 0 {
-                                // Fail closed: unmap torn victim slot so neither staged nor
+                                // Fail closed: poison torn victim slot so neither staged nor
                                 // Mailbox execution can read partial weights.
-                                slot_map[item.swap.evict_expert] = -1;
+                                let _ = table.poison_slot(dst_slot);
                                 self.slot_row_sync_failed.set(true);
                             }
                             gpu_err = Some(err);
@@ -2147,7 +2211,7 @@ impl CompactedExpertStore {
                 if !layer_swaps.is_empty() {
                     committed.extend(layer_swaps);
                     if !row_flushed {
-                        let row_bytes = encode_i32s(&slot_map);
+                        let row_bytes = encode_i32s(table.block_to_slot().unwrap_or(&[]));
                         let row_res = if row_bytes.len() <= stage.ring_slot_bytes() {
                             slot_row_dev.range(0, row_bytes.len()).and_then(|dst| {
                                 stage.enqueue_from_host_slice(ctx, copy_stream, dst, &row_bytes)
@@ -2219,13 +2283,14 @@ impl CompactedExpertStore {
                 let LayerResidency::Compacted {
                     bank,
                     slot_row_dev,
-                    expert_to_slot,
+                    block_table,
                 } = &layer.residency
                 else {
                     continue;
                 };
                 let [s0, s1, s2] = layer.slice_bytes;
-                let mut slot_map = expert_to_slot.borrow_mut();
+                let expert_bytes = (s0 + s1 + s2) as u64;
+                let mut table = block_table.borrow_mut();
                 let mut layer_swaps = Vec::new();
                 for item in staged_list {
                     let dst_slot = item.slot as usize;
@@ -2259,8 +2324,8 @@ impl CompactedExpertStore {
                         });
                         if let Err(err) = copy_res {
                             if started_slices > 0 {
-                                // Fail closed: unmap torn victim slot.
-                                slot_map[item.swap.evict_expert] = -1;
+                                // Fail closed: poison torn victim slot.
+                                let _ = table.poison_slot(dst_slot);
                                 self.slot_row_sync_failed.set(true);
                             }
                             gpu_err = Some(err);
@@ -2273,15 +2338,25 @@ impl CompactedExpertStore {
                         break;
                     }
                     let us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-                    slot_map[item.swap.evict_expert] = -1;
-                    slot_map[item.swap.promote_expert] = item.slot;
+                    if let Err(err) = table.migrate_block_in_place(
+                        item.swap.evict_expert as u32,
+                        item.swap.promote_expert as u32,
+                        expert_bytes,
+                        0,
+                        plan.epoch,
+                    ) {
+                        let _ = table.poison_slot(dst_slot);
+                        self.slot_row_sync_failed.set(true);
+                        gpu_err = Some(err);
+                        break;
+                    }
                     total_h2d_bytes = total_h2d_bytes.saturating_add(copied);
                     total_h2d_us = total_h2d_us.saturating_add(us.max(1));
                     layer_swaps.push(item.swap);
                 }
                 if !layer_swaps.is_empty() {
                     committed.extend(layer_swaps);
-                    let row_bytes = encode_i32s(&slot_map);
+                    let row_bytes = encode_i32s(table.block_to_slot().unwrap_or(&[]));
                     if let Err(err) = slot_row_dev.write_at(stream, 0, &row_bytes) {
                         self.slot_row_sync_failed.set(true);
                         gpu_err = Some(err);
@@ -2519,26 +2594,25 @@ impl CompactedExpertStore {
         self.read_expert_slice_range(layer, which, expert, 0, out)
     }
 
-    fn read_expert_slice_range(
+    fn read_stack_bytes_at(
         &self,
         layer: &LayerEntry,
         which: usize,
-        expert: usize,
-        chunk_offset: usize,
+        offset: u64,
         out: &mut [u8],
     ) -> Result<(), EngError> {
-        let slice_bytes = layer.slice_bytes[which];
-        let chunk_end = chunk_offset
-            .checked_add(out.len())
-            .filter(|&end| end <= slice_bytes)
+        let stack_total = (layer.n_experts as u64)
+            .checked_mul(layer.slice_bytes[which] as u64)
             .ok_or_else(|| {
-                EngError::BadRequest("expert_store: chunk range exceeds slice bytes".into())
+                EngError::BadRequest("expert_store: stack byte span overflows".into())
             })?;
-        let _ = chunk_end;
-        let offset = (expert as u64)
-            .checked_mul(slice_bytes as u64)
-            .and_then(|base| base.checked_add(chunk_offset as u64))
-            .ok_or_else(|| EngError::BadRequest("expert_store: slice offset overflows".into()))?;
+        let end_off = offset
+            .checked_add(out.len() as u64)
+            .filter(|&end| end <= stack_total)
+            .ok_or_else(|| {
+                EngError::BadRequest("expert_store: coalesced range exceeds stack bytes".into())
+            })?;
+        let _ = end_off;
         if let Some(mapped) = self.region.as_ref()
             && let Some(abs_base) = layer.file_abs_offsets[which]
         {
@@ -2559,6 +2633,29 @@ impl CompactedExpertStore {
         }
     }
 
+    fn read_expert_slice_range(
+        &self,
+        layer: &LayerEntry,
+        which: usize,
+        expert: usize,
+        chunk_offset: usize,
+        out: &mut [u8],
+    ) -> Result<(), EngError> {
+        let slice_bytes = layer.slice_bytes[which];
+        let chunk_end = chunk_offset
+            .checked_add(out.len())
+            .filter(|&end| end <= slice_bytes)
+            .ok_or_else(|| {
+                EngError::BadRequest("expert_store: chunk range exceeds slice bytes".into())
+            })?;
+        let _ = chunk_end;
+        let offset = (expert as u64)
+            .checked_mul(slice_bytes as u64)
+            .and_then(|base| base.checked_add(chunk_offset as u64))
+            .ok_or_else(|| EngError::BadRequest("expert_store: slice offset overflows".into()))?;
+        self.read_stack_bytes_at(layer, which, offset, out)
+    }
+
     fn ensure_transfer_uploader<'a>(
         uploader_cell: &'a RefCell<Option<PinnedUploader>>,
         ctx: &CudaContext,
@@ -2575,8 +2672,9 @@ impl CompactedExpertStore {
     }
 
     /// Streams `(dst_slot, expert)` uploads for all 3 stacks (`gate`, `up`, `down`) using shared
-    /// double-buffered [`PinnedUploader`] when `self.async_cold_staging` is active (avoiding per-slice
-    /// synchronous stalls and intermediate host copies), or the same-binary synchronous control when
+    /// double-buffered [`PinnedUploader`] when `self.async_cold_staging` is active (coalescing
+    /// contiguous `(expert, dst_slot)` runs up to `COALESCED_TRANSFER_CHUNK_BYTES` on file/mmap
+    /// reads to avoid small-copy amplification), or the same-binary synchronous control when
     /// `FIFI_MOE_EVICT_ASYNC_STAGE=0`.
     fn upload_bank_slots(
         &self,
@@ -2600,30 +2698,62 @@ impl CompactedExpertStore {
                 let [s0, s1, s2] = layer.slice_bytes;
                 let expert_bytes = s0 + s1 + s2;
                 let offsets = [0usize, s0, s0 + s1];
-                for (slot_idx, &(dst_slot, expert)) in uploads.iter().enumerate() {
+                if let Some(staged) = staged_bytes {
+                    for (slot_idx, &(dst_slot, _expert)) in uploads.iter().enumerate() {
+                        for (which, dst_buf) in [
+                            (0usize, bank.gate().buffer()),
+                            (1usize, bank.up().buffer()),
+                            (2usize, bank.down().buffer()),
+                        ] {
+                            let n = layer.slice_bytes[which];
+                            let base = slot_idx * expert_bytes + offsets[which];
+                            uploader.upload(ctx, dst_buf, dst_slot * n, &staged[base..base + n])?;
+                            copied = copied.saturating_add(n as u64);
+                        }
+                    }
+                } else {
+                    let pairs: Vec<(usize, usize)> = uploads
+                        .iter()
+                        .map(|&(dst_slot, expert)| (expert, dst_slot))
+                        .collect();
                     for (which, dst_buf) in [
                         (0usize, bank.gate().buffer()),
                         (1usize, bank.up().buffer()),
                         (2usize, bank.down().buffer()),
                     ] {
-                        let n = layer.slice_bytes[which];
-                        if let Some(staged) = staged_bytes {
-                            let base = slot_idx * expert_bytes + offsets[which];
-                            uploader.upload(ctx, dst_buf, dst_slot * n, &staged[base..base + n])?;
-                        } else {
+                        let (runs, _) = plan_coalesced_slot_copies(
+                            &pairs,
+                            layer.slice_bytes[which],
+                            COALESCED_TRANSFER_CHUNK_BYTES,
+                        )?;
+                        for run in runs {
+                            let byte_len = usize::try_from(run.byte_len).map_err(|_| {
+                                EngError::BadRequest(
+                                    "expert_store: coalesced upload length overflows usize".into(),
+                                )
+                            })?;
+                            let dst_off = usize::try_from(run.dst_offset).map_err(|_| {
+                                EngError::BadRequest(
+                                    "expert_store: coalesced dst offset overflows usize".into(),
+                                )
+                            })?;
+                            let src_off = run.src_offset;
                             uploader.upload_with(
                                 ctx,
                                 dst_buf,
-                                dst_slot * n,
-                                n,
+                                dst_off,
+                                byte_len,
                                 |chunk_off, buf| {
-                                    self.read_expert_slice_range(
-                                        layer, which, expert, chunk_off, buf,
+                                    self.read_stack_bytes_at(
+                                        layer,
+                                        which,
+                                        src_off.saturating_add(chunk_off as u64),
+                                        buf,
                                     )
                                 },
                             )?;
+                            copied = copied.saturating_add(run.byte_len);
                         }
-                        copied = copied.saturating_add(n as u64);
                     }
                 }
                 uploader.finish()
@@ -2975,8 +3105,10 @@ impl CompactedExpertStore {
             }
             let e_bytes = self.layers[layer_idx].expert_bytes();
             let evicted_in_layer: Vec<usize> = match &self.layers[layer_idx].residency {
-                LayerResidency::Compacted { expert_to_slot, .. } => expert_to_slot
+                LayerResidency::Compacted { block_table, .. } => block_table
                     .borrow()
+                    .block_to_slot()
+                    .unwrap_or(&[])
                     .iter()
                     .enumerate()
                     .filter_map(|(e, &slot)| (slot < 0).then_some(e))
@@ -3098,59 +3230,57 @@ impl CompactedExpertStore {
                 )));
             }
             let bank = ExpertBank::new(ctx, geometry, n_experts)?;
+            let mut d2d_pairs = Vec::new();
             let mut missing_uploads = Vec::new();
-            let mut d2d_queued = false;
             for e in 0..n_experts {
                 let old_slot = match &self.layers[layer_idx].residency {
-                    LayerResidency::Compacted { expert_to_slot, .. } => expert_to_slot.borrow()[e],
+                    LayerResidency::Compacted { block_table, .. } => {
+                        block_table.borrow().block_to_slot().unwrap_or(&[])[e]
+                    }
                     LayerResidency::Full(_) => e as i32,
                     LayerResidency::Empty => -1,
                 };
                 if old_slot >= 0 {
-                    let s = old_slot as usize;
-                    match &self.layers[layer_idx].residency {
-                        LayerResidency::Compacted { bank: old_bank, .. } => {
-                            for (which, (src_buf, dst_buf)) in [
-                                (old_bank.gate().buffer(), bank.gate().buffer()),
-                                (old_bank.up().buffer(), bank.up().buffer()),
-                                (old_bank.down().buffer(), bank.down().buffer()),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            {
-                                let n = slice_bytes[which];
-                                ctx.copy_device(
-                                    stream,
-                                    src_buf.range(s * n, n)?,
-                                    dst_buf.range(e * n, n)?,
-                                )?;
-                            }
-                            d2d_queued = true;
-                        }
-                        LayerResidency::Full(old_stacks) => {
-                            for (which, (src_w, dst_buf)) in [
-                                (&old_stacks[0], bank.gate().buffer()),
-                                (&old_stacks[1], bank.up().buffer()),
-                                (&old_stacks[2], bank.down().buffer()),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            {
-                                let n = slice_bytes[which];
-                                ctx.copy_device(
-                                    stream,
-                                    src_w.buffer().range(s * n, n)?,
-                                    dst_buf.range(e * n, n)?,
-                                )?;
-                            }
-                            d2d_queued = true;
-                        }
-                        LayerResidency::Empty => {}
-                    }
+                    d2d_pairs.push((old_slot as usize, e));
                 } else {
                     missing_uploads.push((e, e));
                 }
             }
+            let d2d_queued = match &self.layers[layer_idx].residency {
+                LayerResidency::Compacted { bank: old_bank, .. } => copy_coalesced_d2d_stacks(
+                    ctx,
+                    stream,
+                    &d2d_pairs,
+                    slice_bytes,
+                    [
+                        old_bank.gate().buffer(),
+                        old_bank.up().buffer(),
+                        old_bank.down().buffer(),
+                    ],
+                    [
+                        bank.gate().buffer(),
+                        bank.up().buffer(),
+                        bank.down().buffer(),
+                    ],
+                )?,
+                LayerResidency::Full(old_stacks) => copy_coalesced_d2d_stacks(
+                    ctx,
+                    stream,
+                    &d2d_pairs,
+                    slice_bytes,
+                    [
+                        old_stacks[0].buffer(),
+                        old_stacks[1].buffer(),
+                        old_stacks[2].buffer(),
+                    ],
+                    [
+                        bank.gate().buffer(),
+                        bank.up().buffer(),
+                        bank.down().buffer(),
+                    ],
+                )?,
+                LayerResidency::Empty => false,
+            };
             if d2d_queued {
                 stream.synchronize()?;
             }
@@ -3177,70 +3307,82 @@ impl CompactedExpertStore {
         // Case 2: Compact or resize `LayerResidency::Compacted` to `target_kept.len()` slots.
         let new_slots = target_kept.len();
         let new_bytes = expert_bytes * new_slots as u64;
-        let mut expert_to_slot = vec![-1i32; n_experts];
-        for (slot, &expert) in target_kept.iter().enumerate() {
-            expert_to_slot[usize::from(expert)] = slot as i32;
-        }
-        let slot_row_bytes = encode_i32s(&expert_to_slot);
+        let kept_u32: Vec<u32> = target_kept.iter().map(|&e| u32::from(e)).collect();
+        let granularity = BlockGranularity::new(
+            expert_bytes,
+            256,
+            COALESCED_TRANSFER_CHUNK_BYTES.max(expert_bytes),
+            256,
+        )
+        .ok();
+        let new_table = LayerBlockTable::new_indexed_from_slots(
+            [0; 8],
+            LogicalBlockKind::RoutedExpert,
+            layer_idx as u32,
+            n_experts,
+            &kept_u32,
+            expert_bytes,
+            0,
+            granularity,
+        )?;
+        let slot_row_bytes = encode_i32s(new_table.block_to_slot().unwrap_or(&[]));
 
         let fast_d2d = free_now >= new_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
         if fast_d2d {
             let slot_row_dev = ctx.upload(&slot_row_bytes)?;
             let new_bank = ExpertBank::new(ctx, geometry, new_slots)?;
+            let mut d2d_pairs = Vec::new();
             let mut missing_uploads = Vec::new();
-            let mut d2d_queued = false;
             for (new_slot, &expert_u16) in target_kept.iter().enumerate() {
                 let e = usize::from(expert_u16);
                 let old_slot = match &self.layers[layer_idx].residency {
                     LayerResidency::Full(_) => e as i32,
-                    LayerResidency::Compacted { expert_to_slot, .. } => expert_to_slot.borrow()[e],
+                    LayerResidency::Compacted { block_table, .. } => {
+                        block_table.borrow().block_to_slot().unwrap_or(&[])[e]
+                    }
                     LayerResidency::Empty => -1,
                 };
                 if old_slot >= 0 {
-                    let s = old_slot as usize;
-                    match &self.layers[layer_idx].residency {
-                        LayerResidency::Full(old_stacks) => {
-                            for (which, (src_w, dst_buf)) in [
-                                (&old_stacks[0], new_bank.gate().buffer()),
-                                (&old_stacks[1], new_bank.up().buffer()),
-                                (&old_stacks[2], new_bank.down().buffer()),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            {
-                                let n = slice_bytes[which];
-                                ctx.copy_device(
-                                    stream,
-                                    src_w.buffer().range(s * n, n)?,
-                                    dst_buf.range(new_slot * n, n)?,
-                                )?;
-                            }
-                            d2d_queued = true;
-                        }
-                        LayerResidency::Compacted { bank: old_bank, .. } => {
-                            for (which, (src_buf, dst_buf)) in [
-                                (old_bank.gate().buffer(), new_bank.gate().buffer()),
-                                (old_bank.up().buffer(), new_bank.up().buffer()),
-                                (old_bank.down().buffer(), new_bank.down().buffer()),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            {
-                                let n = slice_bytes[which];
-                                ctx.copy_device(
-                                    stream,
-                                    src_buf.range(s * n, n)?,
-                                    dst_buf.range(new_slot * n, n)?,
-                                )?;
-                            }
-                            d2d_queued = true;
-                        }
-                        LayerResidency::Empty => {}
-                    }
+                    d2d_pairs.push((old_slot as usize, new_slot));
                 } else {
                     missing_uploads.push((new_slot, e));
                 }
             }
+            let d2d_queued = match &self.layers[layer_idx].residency {
+                LayerResidency::Full(old_stacks) => copy_coalesced_d2d_stacks(
+                    ctx,
+                    stream,
+                    &d2d_pairs,
+                    slice_bytes,
+                    [
+                        old_stacks[0].buffer(),
+                        old_stacks[1].buffer(),
+                        old_stacks[2].buffer(),
+                    ],
+                    [
+                        new_bank.gate().buffer(),
+                        new_bank.up().buffer(),
+                        new_bank.down().buffer(),
+                    ],
+                )?,
+                LayerResidency::Compacted { bank: old_bank, .. } => copy_coalesced_d2d_stacks(
+                    ctx,
+                    stream,
+                    &d2d_pairs,
+                    slice_bytes,
+                    [
+                        old_bank.gate().buffer(),
+                        old_bank.up().buffer(),
+                        old_bank.down().buffer(),
+                    ],
+                    [
+                        new_bank.gate().buffer(),
+                        new_bank.up().buffer(),
+                        new_bank.down().buffer(),
+                    ],
+                )?,
+                LayerResidency::Empty => false,
+            };
             if d2d_queued {
                 stream.synchronize()?;
             }
@@ -3261,7 +3403,7 @@ impl CompactedExpertStore {
             self.layers[layer_idx].residency = LayerResidency::Compacted {
                 bank: new_bank,
                 slot_row_dev,
-                expert_to_slot: RefCell::new(expert_to_slot),
+                block_table: Box::new(RefCell::new(new_table)),
             };
         } else {
             // Preserve existing backing until replacement is ready unless the explicit low-VRAM
@@ -3351,7 +3493,7 @@ impl CompactedExpertStore {
                     self.layers[layer_idx].residency = LayerResidency::Compacted {
                         bank: new_bank,
                         slot_row_dev,
-                        expert_to_slot: RefCell::new(expert_to_slot),
+                        block_table: Box::new(RefCell::new(new_table)),
                     };
                 }
                 Err(err) => {
@@ -3421,7 +3563,7 @@ impl CompactedExpertStore {
             LayerResidency::Compacted {
                 bank,
                 slot_row_dev,
-                expert_to_slot,
+                block_table,
             } => {
                 // Fast captured-CUDA-Graph path for single-token decode (`n == 1`) via Mailbox!
                 // Gated on `self.mailbox_armed.get()` so non-armed single-token calls (e.g., 1-token
@@ -3483,12 +3625,13 @@ impl CompactedExpertStore {
                         },
                     )
                 } else {
-                    let slot_map = expert_to_slot.borrow();
+                    let table = block_table.borrow();
+                    let slot_map = table.block_to_slot().unwrap_or(&[]);
                     self.forward_compacted_staged(
                         io,
                         layer,
                         bank,
-                        &slot_map,
+                        slot_map,
                         names,
                         (d, join),
                         sc,
@@ -6960,7 +7103,7 @@ mod tests {
             LayerResidency::Compacted {
                 bank,
                 slot_row_dev,
-                expert_to_slot,
+                block_table,
             } => {
                 assert_eq!(
                     bank.gate().buffer() as *const DeviceBuffer as usize,
@@ -6980,10 +7123,12 @@ mod tests {
                     .iter()
                     .map(|c| i32::from_le_bytes(*c))
                     .collect();
+                let table = block_table.borrow();
+                assert!(table.check_invariants().is_ok());
                 assert_eq!(
                     dev_slots,
-                    *expert_to_slot.borrow(),
-                    "device slot_row_dev must match host expert_to_slot after in-place swap"
+                    table.block_to_slot().unwrap(),
+                    "device slot_row_dev must match shared LayerBlockTable after in-place swap"
                 );
             }
             _ => panic!("expected compacted layer 0"),
@@ -7430,6 +7575,17 @@ mod tests {
         assert!(store.any_compacted());
         assert!(store.full_layer_count() < full_before);
         assert!(store.compacted_vram_bytes() > 0);
+        let occ = store.indexed_occupancy_summary();
+        assert_eq!(
+            occ.resident_bytes,
+            store
+                .compacted_vram_bytes()
+                .saturating_sub(store.staging_vram_bytes()),
+            "shared LayerBlockTable occupancy must match physical compacted bank bytes"
+        );
+        assert_eq!(occ.staging_bytes, 0);
+        assert_eq!(occ.draining_bytes, 0);
+        assert_eq!(occ.poisoned_bytes, 0);
 
         // Unsatisfiable headroom floor must refuse promotion without mutating residency or fencing.
         let full_compacted = store.full_layer_count();
@@ -7471,5 +7627,342 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    #[ignore = "requires admitted CUDA GPU; run via fifi-gpu-run with --ignored --test-threads=1"]
+    fn coalesced_block_transfers_match_parity_and_measure_hardware_efficiency() {
+        use crate::expert_tier::{
+            BlockGranularity, LayerBlockTable, LogicalBlockKind, copy_coalesced_pinned_slots,
+            plan_coalesced_slot_copies,
+        };
+        use crate::family::mem::resource_cost::resolve_cuda_context_link;
+        use crate::kernels::cuda::{device_present, record_device_test_passed};
+
+        let test_name = "coalesced_block_transfers_match_parity_and_measure_hardware_efficiency";
+        if !device_present(test_name) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("open CUDA context");
+        let compute_stream = ctx.stream().expect("compute stream");
+        let copy_stream = ctx.stream().expect("copy stream");
+        let (hw_class, bus_id, pcie_link) = resolve_cuda_context_link(&ctx);
+        let pcie_ceiling_gb_s = pcie_link.map(|l| l.estimated_effective_gb_s());
+
+        // 1. Measure FullDirect vs Indexed lookup overhead (2M lookups, zero allocation).
+        let n_blocks = 160usize;
+        let kept_blocks: Vec<u32> = (0..32)
+            .chain(40..72)
+            .chain(80..112)
+            .chain(120..152)
+            .collect();
+        let kept_len = kept_blocks.len(); // 128 blocks in 4 contiguous runs of 32
+        let block_bytes = 512usize * 1024; // 512 KiB/block -> 64 MiB transfer payload
+        let total_bytes = (kept_len * block_bytes) as u64;
+        let direct_table = LayerBlockTable::new_full_direct(
+            [0x55; 8],
+            LogicalBlockKind::RoutedExpert,
+            0,
+            n_blocks as u32,
+            0,
+        );
+        let indexed_table = LayerBlockTable::new_indexed_from_slots(
+            [0x55; 8],
+            LogicalBlockKind::RoutedExpert,
+            0,
+            n_blocks,
+            &kept_blocks,
+            block_bytes as u64,
+            0,
+            BlockGranularity::for_transfer_chunk(
+                block_bytes as u64,
+                COALESCED_TRANSFER_CHUNK_BYTES,
+            ),
+        )
+        .expect("indexed table");
+        assert!(indexed_table.check_invariants().is_ok());
+
+        let lookup_iters = 2_000_000usize;
+        let t_direct = Instant::now();
+        let mut direct_acc = 0usize;
+        for i in 0..lookup_iters {
+            if std::hint::black_box(direct_table.is_full_direct()) {
+                direct_acc = direct_acc.wrapping_add(i % n_blocks);
+            }
+        }
+        let direct_ns_per_lookup = t_direct.elapsed().as_nanos() as f64 / lookup_iters as f64;
+        let t_indexed = Instant::now();
+        let mut indexed_acc = 0usize;
+        for i in 0..lookup_iters {
+            let b = (i % n_blocks) as u32;
+            if let Some(slot) = std::hint::black_box(indexed_table.slot_of(b)) {
+                indexed_acc = indexed_acc.wrapping_add(slot);
+            }
+        }
+        let indexed_ns_per_lookup = t_indexed.elapsed().as_nanos() as f64 / lookup_iters as f64;
+        std::hint::black_box((direct_acc, indexed_acc));
+
+        // 2. Measure VRAM and pinned host buffer allocation overhead.
+        let t_alloc_vram = Instant::now();
+        let src_dev = ctx.allocate(n_blocks * block_bytes).expect("alloc src_dev");
+        let dst_d2d_uncoal = ctx
+            .allocate(kept_len * block_bytes)
+            .expect("alloc dst_d2d_uncoal");
+        let dst_d2d_coal = ctx
+            .allocate(kept_len * block_bytes)
+            .expect("alloc dst_d2d_coal");
+        let dst_h2d_uncoal = ctx
+            .allocate(kept_len * block_bytes)
+            .expect("alloc dst_h2d_uncoal");
+        let dst_h2d_coal = ctx
+            .allocate(kept_len * block_bytes)
+            .expect("alloc dst_h2d_coal");
+        let alloc_vram_us = t_alloc_vram.elapsed().as_micros() as u64;
+
+        let t_alloc_pinned = Instant::now();
+        let mut src_pinned = ctx
+            .pinned_buf(n_blocks * block_bytes)
+            .expect("alloc pinned");
+        let alloc_pinned_us = t_alloc_pinned.elapsed().as_micros() as u64;
+
+        // Seed deterministic per-block byte pattern across all 160 source blocks.
+        let mut host_seed = vec![0u8; n_blocks * block_bytes];
+        for b in 0..n_blocks {
+            let base = b * block_bytes;
+            let tag = (b as u8).wrapping_mul(31).wrapping_add(7);
+            host_seed[base] = tag;
+            host_seed[base + 1] = (b >> 8) as u8;
+            host_seed[base + block_bytes / 2] = tag ^ 0x5a;
+            host_seed[base + block_bytes - 1] = tag.wrapping_add(0x33);
+        }
+        src_pinned.write(0, &host_seed).expect("write pinned seed");
+        ctx.upload_at(&src_dev, 0, &host_seed)
+            .expect("upload src_dev");
+        compute_stream.synchronize().expect("sync seed");
+
+        let pairs: Vec<(usize, usize)> = kept_blocks
+            .iter()
+            .enumerate()
+            .map(|(dst, &src)| (src as usize, dst))
+            .collect();
+        let (coal_runs, coal_summary) =
+            plan_coalesced_slot_copies(&pairs, block_bytes, COALESCED_TRANSFER_CHUNK_BYTES)
+                .expect("coalesce plan");
+        assert_eq!(coal_summary.logical_spans, 128);
+        assert_eq!(coal_summary.physical_transfers, 4);
+        assert_eq!(coal_summary.total_bytes, total_bytes);
+
+        let t0 = ctx.event_timing().expect("t0");
+        let t1 = ctx.event_timing().expect("t1");
+        let sync_ev = ctx.host_sync_event().expect("sync_ev");
+        let iters = 5usize;
+
+        // 3. GPU D2D: Uncoalesced (128 copies) vs Coalesced (4 copies).
+        let mut d2d_uncoal_ms = 0.0f64;
+        let mut d2d_coal_ms = 0.0f64;
+        for iter in 0..=iters {
+            compute_stream.record_timing(&t0).expect("rec t0");
+            for &(src_slot, dst_slot) in &pairs {
+                ctx.copy_device(
+                    &compute_stream,
+                    src_dev
+                        .range(src_slot * block_bytes, block_bytes)
+                        .expect("src range"),
+                    dst_d2d_uncoal
+                        .range(dst_slot * block_bytes, block_bytes)
+                        .expect("dst range"),
+                )
+                .expect("uncoal d2d");
+            }
+            compute_stream.record_timing(&t1).expect("rec t1");
+            compute_stream.synchronize().expect("sync uncoal d2d");
+            if iter > 0 {
+                d2d_uncoal_ms += f64::from(t0.elapsed_ms_since(&t1).expect("elapsed"));
+            }
+
+            compute_stream.record_timing(&t0).expect("rec t0");
+            for run in &coal_runs {
+                ctx.copy_device(
+                    &compute_stream,
+                    src_dev
+                        .range(run.src_offset as usize, run.byte_len as usize)
+                        .expect("coal src"),
+                    dst_d2d_coal
+                        .range(run.dst_offset as usize, run.byte_len as usize)
+                        .expect("coal dst"),
+                )
+                .expect("coal d2d");
+            }
+            compute_stream.record_timing(&t1).expect("rec t1");
+            compute_stream.synchronize().expect("sync coal d2d");
+            if iter > 0 {
+                d2d_coal_ms += f64::from(t0.elapsed_ms_since(&t1).expect("elapsed"));
+            }
+        }
+        let d2d_uncoal_avg_ms = (d2d_uncoal_ms / iters as f64).max(1e-6);
+        let d2d_coal_avg_ms = (d2d_coal_ms / iters as f64).max(1e-6);
+        let d2d_uncoal_gb_s = (total_bytes as f64 / 1e9) / (d2d_uncoal_avg_ms / 1e3);
+        let d2d_coal_gb_s = (total_bytes as f64 / 1e9) / (d2d_coal_avg_ms / 1e3);
+
+        // 4. Pinned H2D PCIe DMA: Uncoalesced (128 copies) vs Coalesced (4 pre-planned copies,
+        //    measuring pure GPU DMA time without CPU planning bias; also verifying
+        //    `copy_coalesced_pinned_slots` end-to-end below).
+        let mut h2d_uncoal_ms = 0.0f64;
+        let mut h2d_coal_ms = 0.0f64;
+        for iter in 0..=iters {
+            copy_stream.record_timing(&t0).expect("rec t0");
+            for &(src_slot, dst_slot) in &pairs {
+                let dst = dst_h2d_uncoal
+                    .range(dst_slot * block_bytes, block_bytes)
+                    .expect("dst h2d");
+                ctx.copy_from_pinned(&copy_stream, &mut src_pinned, src_slot * block_bytes, dst)
+                    .expect("uncoal h2d");
+            }
+            copy_stream.record_timing(&t1).expect("rec t1");
+            copy_stream.record(&sync_ev).expect("rec sync");
+            sync_ev.synchronize().expect("sync uncoal h2d");
+            src_pinned.wait(&sync_ev).expect("wait pinned");
+            if iter > 0 {
+                h2d_uncoal_ms += f64::from(t0.elapsed_ms_since(&t1).expect("elapsed"));
+            }
+
+            copy_stream.record_timing(&t0).expect("rec t0");
+            for run in &coal_runs {
+                let dst = dst_h2d_coal
+                    .range(run.dst_offset as usize, run.byte_len as usize)
+                    .expect("coal dst h2d");
+                ctx.copy_from_pinned(&copy_stream, &mut src_pinned, run.src_offset as usize, dst)
+                    .expect("coal h2d");
+            }
+            copy_stream.record_timing(&t1).expect("rec t1");
+            copy_stream.record(&sync_ev).expect("rec sync");
+            sync_ev.synchronize().expect("sync coal h2d");
+            src_pinned.wait(&sync_ev).expect("wait pinned");
+            if iter > 0 {
+                h2d_coal_ms += f64::from(t0.elapsed_ms_since(&t1).expect("elapsed"));
+            }
+        }
+        let helper_summary = copy_coalesced_pinned_slots(
+            &ctx,
+            &copy_stream,
+            &mut src_pinned,
+            &dst_h2d_coal,
+            &pairs,
+            block_bytes,
+            COALESCED_TRANSFER_CHUNK_BYTES,
+        )
+        .expect("coal h2d helper");
+        assert_eq!(helper_summary.physical_transfers, 4);
+        copy_stream.record(&sync_ev).expect("rec helper sync");
+        sync_ev.synchronize().expect("sync helper h2d");
+        src_pinned.wait(&sync_ev).expect("wait helper pinned");
+
+        let h2d_uncoal_avg_ms = (h2d_uncoal_ms / iters as f64).max(1e-6);
+        let h2d_coal_avg_ms = (h2d_coal_ms / iters as f64).max(1e-6);
+        let h2d_uncoal_gb_s = (total_bytes as f64 / 1e9) / (h2d_uncoal_avg_ms / 1e3);
+        let h2d_coal_gb_s = (total_bytes as f64 / 1e9) / (h2d_coal_avg_ms / 1e3);
+
+        // 5. Async stream overlap: concurrent coalesced H2D on copy_stream + coalesced D2D on
+        //    compute_stream fenced and timed purely via GPU events (apples-to-apples with
+        //    `serial_sum_ms`).
+        let ov_start = ctx.event().expect("ov_start");
+        let copy_done = ctx.event().expect("copy_done");
+        let mut overlap_ms = 0.0f64;
+        for iter in 0..=iters {
+            compute_stream.record_timing(&t0).expect("ov t0");
+            compute_stream.record(&ov_start).expect("rec ov_start");
+            copy_stream.wait(&ov_start).expect("copy wait ov_start");
+            for run in &coal_runs {
+                let dst = dst_h2d_coal
+                    .range(run.dst_offset as usize, run.byte_len as usize)
+                    .expect("ov h2d dst");
+                ctx.copy_from_pinned(&copy_stream, &mut src_pinned, run.src_offset as usize, dst)
+                    .expect("overlap h2d");
+            }
+            copy_stream.record(&copy_done).expect("rec copy_done");
+            copy_stream.record(&sync_ev).expect("rec sync_ev");
+            for run in &coal_runs {
+                ctx.copy_device(
+                    &compute_stream,
+                    src_dev
+                        .range(run.src_offset as usize, run.byte_len as usize)
+                        .expect("ov src"),
+                    dst_d2d_coal
+                        .range(run.dst_offset as usize, run.byte_len as usize)
+                        .expect("ov dst"),
+                )
+                .expect("overlap d2d");
+            }
+            compute_stream.wait(&copy_done).expect("gpu wait copy_done");
+            compute_stream.record_timing(&t1).expect("ov t1");
+            compute_stream.synchronize().expect("sync overlap");
+            src_pinned.wait(&sync_ev).expect("wait overlap pinned");
+            if iter > 0 {
+                overlap_ms += f64::from(t0.elapsed_ms_since(&t1).expect("ov elapsed"));
+            }
+        }
+        let overlap_avg_ms = (overlap_ms / iters as f64).max(1e-6);
+        let serial_sum_ms = h2d_coal_avg_ms + d2d_coal_avg_ms;
+        let overlap_savings_pct = if serial_sum_ms > 0.0 {
+            ((serial_sum_ms - overlap_avg_ms) / serial_sum_ms) * 100.0
+        } else {
+            0.0
+        };
+
+        // 6. Verify 100% bit-exact parity across all 4 destination buffers against host_seed.
+        let mut buf_d2d_u = vec![0u8; kept_len * block_bytes];
+        let mut buf_d2d_c = vec![0u8; kept_len * block_bytes];
+        let mut buf_h2d_u = vec![0u8; kept_len * block_bytes];
+        let mut buf_h2d_c = vec![0u8; kept_len * block_bytes];
+        ctx.download(&dst_d2d_uncoal, &mut buf_d2d_u)
+            .expect("dl d2d_u");
+        ctx.download(&dst_d2d_coal, &mut buf_d2d_c)
+            .expect("dl d2d_c");
+        ctx.download(&dst_h2d_uncoal, &mut buf_h2d_u)
+            .expect("dl h2d_u");
+        ctx.download(&dst_h2d_coal, &mut buf_h2d_c)
+            .expect("dl h2d_c");
+        assert_eq!(buf_d2d_u, buf_d2d_c, "coalesced D2D must be bit-exact");
+        assert_eq!(buf_h2d_u, buf_h2d_c, "coalesced H2D must be bit-exact");
+        assert_eq!(buf_d2d_c, buf_h2d_c, "D2D and H2D must be bit-exact");
+        for (dst_slot, &src_block) in kept_blocks.iter().enumerate() {
+            let src_slice = &host_seed
+                [src_block as usize * block_bytes..(src_block as usize + 1) * block_bytes];
+            let dst_slice = &buf_h2d_c[dst_slot * block_bytes..(dst_slot + 1) * block_bytes];
+            assert_eq!(
+                dst_slice, src_slice,
+                "block {src_block} -> slot {dst_slot} parity"
+            );
+        }
+
+        let ceiling_util_pct = pcie_ceiling_gb_s.map(|c| (h2d_coal_gb_s / c) * 100.0);
+        let receipt = serde_json::json!({
+            "hardware": format!("{hw_class:?}"),
+            "bus_id": bus_id,
+            "pcie_gen": pcie_link.map(|l| l.generation),
+            "pcie_width": pcie_link.map(|l| l.width),
+            "pcie_prior_gb_s": pcie_ceiling_gb_s,
+            "payload_bytes": total_bytes,
+            "logical_spans": coal_summary.logical_spans,
+            "coalesced_transfers": coal_summary.physical_transfers,
+            "direct_lookup_ns": direct_ns_per_lookup,
+            "indexed_lookup_ns": indexed_ns_per_lookup,
+            "alloc_vram_us": alloc_vram_us,
+            "alloc_pinned_us": alloc_pinned_us,
+            "d2d_uncoal_ms": d2d_uncoal_avg_ms,
+            "d2d_coal_ms": d2d_coal_avg_ms,
+            "d2d_uncoal_gb_s": d2d_uncoal_gb_s,
+            "d2d_coal_gb_s": d2d_coal_gb_s,
+            "h2d_uncoal_ms": h2d_uncoal_avg_ms,
+            "h2d_coal_ms": h2d_coal_avg_ms,
+            "h2d_uncoal_gb_s": h2d_uncoal_gb_s,
+            "h2d_coal_gb_s": h2d_coal_gb_s,
+            "h2d_pct_of_prior": ceiling_util_pct,
+            "overlap_ms": overlap_avg_ms,
+            "serial_sum_ms": serial_sum_ms,
+            "overlap_savings_pct": overlap_savings_pct,
+        });
+        eprintln!("BLOCK_EFFICIENCY_RECEIPT: {receipt}");
+        record_device_test_passed(test_name);
     }
 }

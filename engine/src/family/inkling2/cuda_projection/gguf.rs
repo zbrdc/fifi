@@ -2903,7 +2903,9 @@ impl GgufCuda {
                     .iter()
                     .map(|&b| if b > 0 { b } else { mean_expert_bytes })
                     .collect();
-                let active_cfg = evict_cfg.enabled_for_eviction();
+                let active_cfg = evict_cfg
+                    .enabled_for_eviction()
+                    .resolve_policy_for_cuda_context(&context, true, false)?;
                 let mut ctrl =
                     MoeEvictController::with_cuda_context(&context, geom, active_cfg, per_layer)?;
                 if !evicted_layers.is_empty() {
@@ -2965,7 +2967,9 @@ impl GgufCuda {
                     "conditional-default"
                 };
                 eprintln!(
-                    "inkling2 cuda: moe_evict armed ({mode}, layers={routed_layers}, visits={routed_visits}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%)",
+                    "inkling2 cuda: moe_evict armed ({mode}, policy={} [{}], layers={routed_layers}, visits={routed_visits}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%)",
+                    active_cfg.policy.as_str(),
+                    active_cfg.policy_resolution_source(),
                     active_cfg.decode_reload_budget_us_per_token,
                     active_cfg.prefill_pcie_budget_bytes_per_k_tokens >> 20,
                     active_cfg.max_evict_pct,

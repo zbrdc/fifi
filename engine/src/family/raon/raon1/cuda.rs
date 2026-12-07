@@ -549,6 +549,17 @@ impl Raon1Device {
         let state_and_margin =
             mla_factor_bytes + scratch_bytes + state_bytes(&layers)? + DEVICE.raon_headroom;
         let target_kv = context_limit.unwrap_or(MIN_CONTEXT).max(MIN_CONTEXT) as u64;
+        let free_boot = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
+        let fits_boot = tensors
+            .saturating_add(state_and_margin)
+            .saturating_add(target_kv.saturating_mul(kv_per_position))
+            <= free_boot;
+        let evict_cfg = evict_cfg.resolve_for_cuda_context(
+            &ctx,
+            true,
+            fits_boot,
+            crate::family::mem::moe_evict::host_expert_spill_override_active(),
+        )?;
         let (load_names, fixed, routed_bytes, host_expert_bytes) =
             crate::family::step::expert_store::plan_or_filter_routed_load(
                 "raon1",
@@ -627,7 +638,11 @@ impl Raon1Device {
             )?;
             crate::family::mem::alloc_sampler::sample("raon1_expert_store");
             eprintln!(
-                "raon1 cuda: moe_evict armed (FIFI_MOE_EVICT=1, layers={}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%, max_layers_pct={}%)",
+                "raon1 cuda: moe_evict armed (source={}, policy={} [{}], async_stage={}, layers={}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%, max_layers_pct={}%)",
+                evict_cfg.resolution_source(),
+                evict_cfg.policy.as_str(),
+                evict_cfg.policy_resolution_source(),
+                evict_cfg.async_cold_staging,
                 store.routed_layer_count(),
                 evict_cfg.decode_reload_budget_us_per_token,
                 evict_cfg.prefill_pcie_budget_bytes_per_k_tokens >> 20,

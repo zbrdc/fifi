@@ -112,46 +112,11 @@ fn load_card_step(
     geometry.check_capacity(model.shape.hidden)?;
     let gguf_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
     let t_weights = Instant::now();
-    let (loaded, mut expert_store) = if evict_cfg.enabled
-        && !dflash2
-        && let Some((experts, used)) = model.experts
-    {
-        let (model_layers, _) = layers(&model.visits, model.blocks);
-        let moe_dims = crate::family::step::moe::Dims {
-            hidden: model.shape.hidden,
-            inner: model.shape.feed_forward,
-            experts,
-            used,
-            gated_shared: true,
-        };
-        let kv_per_cell = LoopStep::kv_bytes_per_cell_for(&model)?;
-        let (loaded, store) = crate::family::step::expert_store::open_evict_store_without_routed(
-            &ctx,
-            &gguf,
-            Some(file),
-            &model_layers,
-            model.shape.head_dim,
-            moe_dims,
-            geometry.piece_rows,
-            kv_per_cell,
-            evict_cfg,
-        )?;
-        eprintln!(
-            "{} cuda: moe_evict armed (FIFI_MOE_EVICT=1, layers={}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%, max_layers_pct={}%)",
-            model.family,
-            store.routed_layer_count(),
-            evict_cfg.decode_reload_budget_us_per_token,
-            evict_cfg.prefill_pcie_budget_bytes_per_k_tokens >> 20,
-            evict_cfg.max_evict_pct,
-            evict_cfg.max_evicted_layers_pct,
-        );
-        (loaded, Some(store))
-    } else if model.experts.is_some() {
+    let (loaded, mut expert_store) = if let Some((experts, used)) = model.experts {
         let (model_layers, _) = layers(&model.visits, model.blocks);
         let all_names = tensors(&model_layers);
         let dense =
             crate::family::step::recipe::dense_tensors(&model_layers, Some("output.weight"));
-        let fuses = crate::family::step::recipe::gate_fuses(&model_layers, model.shape.head_dim);
         let dev_mem = crate::family::mem::DEVICE;
         let table = (!dflash2)
             .then(|| gguf.header().tensor("token_embd.weight"))
@@ -172,18 +137,71 @@ fn load_card_step(
             kv_per_cell,
             u64::try_from(target_kv).unwrap_or(u64::MAX),
         )?;
-        let (loaded, _plan) = crate::family::step::expert_store::load_planned_native_dense(
-            "qwen cuda",
-            &ctx,
+        let name_refs: Vec<&str> = all_names.iter().map(String::as_str).collect();
+        let dense_refs: Vec<&str> = dense.iter().map(String::as_str).collect();
+        let total_weight_bytes = crate::family::project::cuda::native_load_bytes_with_dense(
             &gguf,
-            &model_layers,
-            &all_names,
-            &dense,
-            &fuses,
-            reserve,
-            &["FIFI_HOST_EXPERT_BYTES"],
+            &name_refs,
+            &dense_refs,
         )?;
-        (loaded, None)
+        let free_vram = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
+        let fits_boot = total_weight_bytes.saturating_add(reserve) <= free_vram;
+        let evict_cfg = evict_cfg.resolve_for_cuda_context(
+            &ctx,
+            true,
+            fits_boot,
+            dflash2 || crate::family::mem::moe_evict::host_expert_spill_override_active(),
+        )?;
+        if evict_cfg.enabled && !dflash2 {
+            let moe_dims = crate::family::step::moe::Dims {
+                hidden: model.shape.hidden,
+                inner: model.shape.feed_forward,
+                experts,
+                used,
+                gated_shared: true,
+            };
+            let (loaded, store) =
+                crate::family::step::expert_store::open_evict_store_without_routed(
+                    &ctx,
+                    &gguf,
+                    Some(file),
+                    &model_layers,
+                    model.shape.head_dim,
+                    moe_dims,
+                    geometry.piece_rows,
+                    kv_per_cell,
+                    evict_cfg,
+                )?;
+            eprintln!(
+                "{} cuda: moe_evict armed (source={}, policy={} [{}], async_stage={}, layers={}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%, max_layers_pct={}%)",
+                model.family,
+                evict_cfg.resolution_source(),
+                evict_cfg.policy.as_str(),
+                evict_cfg.policy_resolution_source(),
+                evict_cfg.async_cold_staging,
+                store.routed_layer_count(),
+                evict_cfg.decode_reload_budget_us_per_token,
+                evict_cfg.prefill_pcie_budget_bytes_per_k_tokens >> 20,
+                evict_cfg.max_evict_pct,
+                evict_cfg.max_evicted_layers_pct,
+            );
+            (loaded, Some(store))
+        } else {
+            let fuses =
+                crate::family::step::recipe::gate_fuses(&model_layers, model.shape.head_dim);
+            let (loaded, _plan) = crate::family::step::expert_store::load_planned_native_dense(
+                "qwen cuda",
+                &ctx,
+                &gguf,
+                &model_layers,
+                &all_names,
+                &dense,
+                &fuses,
+                reserve,
+                &["FIFI_HOST_EXPERT_BYTES"],
+            )?;
+            (loaded, None)
+        }
     } else {
         (load_model(&ctx, &gguf, &model)?, None)
     };

@@ -21,9 +21,8 @@ use super::super::load::gguf::{
 };
 use crate::{
     EngError,
-    family::expert_bank::{
-        PassPlan, layer_stream::Home, pinned_region::PinnedMissStager, policy::LayerLru,
-    },
+    expert_tier::{LayerBlockTable, copy_coalesced_pinned_slots},
+    family::expert_bank::{layer_stream::Home, pinned_region::PinnedMissStager, policy::LayerLru},
     kernels::cuda::{
         CudaContext, DeviceEvent, DeviceStream, NativeWeight, PinnedBuf,
         resident::matvec_q::QuantType,
@@ -47,10 +46,9 @@ enum Source {
 
 struct CacheLayer {
     lru: LayerLru,
-    /// The slots of gate, up and down: native weights of `slots` experts each.
+    table: LayerBlockTable,
     stacks: [NativeWeight; 3],
     sources: [Source; 3],
-    /// Bytes of one expert in each stack.
     record: [usize; 3],
 }
 
@@ -80,7 +78,6 @@ pub(in crate::family::qwen::flash_next) struct ExpertCache {
     store: Vec<PinnedBuf>,
     /// Reusable pageable staging and shared async pinned pipeline for file-backed misses.
     stager: PinnedMissStager,
-    experts: usize,
     slots: usize,
     totals: StreamTotals,
     /// Why a pass failed after it queued a copy: the slots hold bytes the row does not describe.
@@ -173,8 +170,17 @@ impl ExpertCache {
             let sources3: [Source; 3] = sources
                 .try_into()
                 .map_err(|_| refuse(format!("layer {layer} lost a source")))?;
+            let block_bytes = record.iter().sum::<usize>() as u64;
+            let table = LayerBlockTable::new_identity_gpu(
+                layer as u32,
+                experts,
+                slots,
+                block_bytes,
+                FILL_CHUNK as u64,
+            )?;
             layers.push(CacheLayer {
                 lru: LayerLru::from_identity(experts, slots),
+                table,
                 stacks: stacks3,
                 sources: sources3,
                 record,
@@ -187,7 +193,6 @@ impl ExpertCache {
             layers,
             store,
             stager: PinnedMissStager::empty(),
-            experts,
             slots,
             totals: StreamTotals::default(),
             poisoned: None,
@@ -228,61 +233,65 @@ impl ExpertCache {
             .layers
             .get_mut(layer)
             .ok_or_else(|| refuse(format!("layer {layer} does not exist")))?;
-        let (order, plan, next) = plan_pass(&cache.lru, self.experts, picks)?;
+        let (order, plan, next) = cache.lru.plan_pass(picks).map_err(refuse)?;
         let record_bytes: usize = cache.record.iter().sum();
-        // Every record of a file-backed layer is read into reusable host scratch before the first
-        // copy queues: any file read failure returns cleanly without poisoning device slots.
+        let mut next_table = cache.table.clone();
+        let move_iter = plan.moves.iter().map(|m| {
+            (
+                usize::from(m.slot),
+                u32::from(m.outgoing),
+                u32::from(m.incoming),
+            )
+        });
+        next_table.apply_slot_moves_iter(
+            move_iter,
+            record_bytes as u64,
+            0,
+            self.totals.visits + 1,
+        )?;
         self.stager.reset();
-        let mut from_pinned = false;
-        let mut jobs = Vec::with_capacity(plan.moves.len() * 3);
-        for slot_move in &plan.moves {
-            let (slot, incoming) = (usize::from(slot_move.slot), usize::from(slot_move.incoming));
-            for part in 0..3 {
-                let each = cache.record[part];
-                let staged = match &cache.sources[part] {
-                    Source::Pinned { .. } => {
-                        from_pinned = true;
-                        None
+        let mut file_jobs = Vec::new();
+        let mut pinned_pairs: [Vec<(usize, usize)>; 3] = Default::default();
+        for m in &plan.moves {
+            let (slot, incoming) = (usize::from(m.slot), usize::from(m.incoming));
+            for (part, pairs) in pinned_pairs.iter_mut().enumerate() {
+                match &cache.sources[part] {
+                    Source::Pinned { .. } => pairs.push((incoming, slot)),
+                    Source::File { file, offset } => {
+                        let each = cache.record[part];
+                        let off = *offset + (incoming * each) as u64;
+                        let r = self.stager.stage_file_at(file, off, each, incoming)?;
+                        file_jobs.push((part, slot, r));
                     }
-                    Source::File { file, offset } => Some(self.stager.stage_file_at(
-                        file,
-                        *offset + (incoming * each) as u64,
-                        each,
-                        incoming,
-                    )?),
-                };
-                jobs.push((part, slot, incoming, staged));
+                }
             }
         }
+        let from_pinned = pinned_pairs.iter().any(|p| !p.is_empty());
         let stager = &mut self.stager;
         let copied = (|| -> Result<(), EngError> {
-            for (part, slot, incoming, staged) in jobs {
-                let each = cache.record[part];
-                match (&cache.sources[part], staged) {
-                    (Source::Pinned { buf }, _) => {
-                        let dst = cache.stacks[part].buffer().range(slot * each, each)?;
-                        self.ctx.copy_from_pinned(
-                            &self.copy,
-                            &mut self.store[*buf],
-                            incoming * each,
-                            dst,
-                        )?;
-                    }
-                    (Source::File { .. }, Some(range)) => stager.enqueue(
+            for (part, src) in cache.sources.iter().enumerate() {
+                if let Source::Pinned { buf } = src {
+                    copy_coalesced_pinned_slots(
                         &self.ctx,
+                        &self.copy,
+                        &mut self.store[*buf],
                         cache.stacks[part].buffer(),
-                        slot * each,
-                        range,
-                    )?,
-                    (Source::File { .. }, None) => return Err(refuse("missing staged file slice")),
+                        &pinned_pairs[part],
+                        cache.record[part],
+                        FILL_CHUNK as u64,
+                    )?;
                 }
+            }
+            for (part, slot, range) in file_jobs {
+                let off = slot * cache.record[part];
+                stager.enqueue(&self.ctx, cache.stacks[part].buffer(), off, range)?;
             }
             if from_pinned {
                 self.copy.record(&self.copied)?;
                 self.copied.synchronize()?;
-                for buffer in &mut self.store {
-                    if buffer.pending_stream().is_some() {
-                        buffer.wait(&self.copied)?;
+                for buf in &mut self.store {
+                    if buf.pending_stream().is_some() {
+                        buf.wait(&self.copied)?;
                     }
                 }
             }
@@ -290,9 +299,13 @@ impl ExpertCache {
         })();
         if let Err(error) = copied {
             let _ = stager.finish();
+            cache
+                .table
+                .poison_slots(plan.moves.iter().map(|m| usize::from(m.slot)));
             self.poisoned = Some(format!("{error:?}"));
             return Err(error);
         }
+        cache.table = next_table;
         cache.lru = next;
         self.totals.visits += 1;
         self.totals.hits += plan.hits as u64;
@@ -304,9 +317,9 @@ impl ExpertCache {
             .iter()
             .map(|&pick| {
                 cache
-                    .lru
-                    .slot_of(pick as u16)
-                    .map(i32::from)
+                    .table
+                    .slot_of(pick)
+                    .map(|slot| slot as i32)
                     .ok_or_else(|| refuse(format!("expert {pick} holds no slot after its pass")))
             })
             .collect()
@@ -325,30 +338,6 @@ impl Drop for ExpertCache {
         let _ = self.copy.synchronize();
         let _ = self.stager.finish();
     }
-}
-
-/// The pass of `picks` over the row of a layer with `experts` experts, planned on a copy of the
-/// row: a refused pass leaves the live row as it was, and the caller commits `next` only once
-/// the copies of the misses have landed.
-fn plan_pass(
-    lru: &LayerLru,
-    experts: usize,
-    picks: &[u32],
-) -> Result<(Vec<u16>, PassPlan, LayerLru), EngError> {
-    let mut demanded = vec![false; experts];
-    let mut order: Vec<u16> = Vec::with_capacity(picks.len());
-    for &pick in picks {
-        let expert = u16::try_from(pick)
-            .ok()
-            .filter(|&expert| usize::from(expert) < experts)
-            .ok_or_else(|| refuse(format!("expert {pick} of {experts}")))?;
-        if !std::mem::replace(&mut demanded[usize::from(expert)], true) {
-            order.push(expert);
-        }
-    }
-    let mut next = lru.clone();
-    let plan = next.apply(&order, &demanded).map_err(refuse)?;
-    Ok((order, plan, next))
 }
 
 /// The shard's file, opened once through the local-storage guard.
@@ -382,13 +371,13 @@ mod tests {
     fn a_pass_is_planned_on_a_copy_of_the_row() {
         let lru = LayerLru::from_identity(4, 2);
         let before = lru.state();
-        let refused = plan_pass(&lru, 4, &[0, 1, 2]);
+        let refused = lru.plan_pass(&[0, 1, 2]);
         assert!(
             refused.is_err(),
             "two slots cannot take three demanded picks"
         );
         assert_eq!(lru.state(), before);
-        let (_, plan, next) = plan_pass(&lru, 4, &[2, 0]).expect("two picks fit");
+        let (_, plan, next) = lru.plan_pass(&[2, 0]).expect("two picks fit");
         assert_eq!((plan.hits, plan.moves.len()), (1, 1));
         assert!(next.slot_of(2).is_some());
         assert_eq!(lru.slot_of(2), None, "the live row waits for the copies");

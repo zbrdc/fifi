@@ -149,6 +149,26 @@ impl LayerLru {
         Ok(plan)
     }
 
+    /// Plans `picks` on a scratch copy of this LRU row so a refused pass leaves `self` untouched.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn plan_pass(&self, picks: &[u32]) -> Result<(Vec<u16>, PassPlan, Self), String> {
+        let experts = self.slot_of.len();
+        let mut demanded = vec![false; experts];
+        let mut order: Vec<u16> = Vec::with_capacity(picks.len());
+        for &pick in picks {
+            let expert = u16::try_from(pick)
+                .ok()
+                .filter(|&expert| usize::from(expert) < experts)
+                .ok_or_else(|| format!("expert {pick} of {experts}"))?;
+            if !std::mem::replace(&mut demanded[usize::from(expert)], true) {
+                order.push(expert);
+            }
+        }
+        let mut next = self.clone();
+        let plan = next.apply(&order, &demanded)?;
+        Ok((order, plan, next))
+    }
+
     /// Moves `slot` to the most-recent end of the recency order. The one place a row's
     /// recency is rewritten; a slot missing from the order is the row's own invariant
     /// break, not a caller error.

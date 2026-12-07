@@ -8,6 +8,7 @@
 //! plain ids and time arrives as a parameter. Driven by `TieredHost`.
 
 use super::TieredConfig;
+use crate::expert_tier::{BlockReaderKind, BlockSlotState, LayerBlockTable, LogicalBlockKind};
 
 /// The id of one asynchronous fill event; the caller assigns them (a device
 /// stream id or a plain counter) and completes them in `event_complete`.
@@ -23,6 +24,15 @@ pub enum ReaderKind {
     CpuJob,
 }
 
+impl From<ReaderKind> for BlockReaderKind {
+    fn from(kind: ReaderKind) -> Self {
+        match kind {
+            ReaderKind::CopySource => Self::CopySource,
+            ReaderKind::CpuJob => Self::Compute,
+        }
+    }
+}
+
 /// The lifecycle state of one bank slot. `Free` is the declared default so a
 /// zeroed `Slot` is a valid empty slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -36,23 +46,16 @@ pub enum SlotState {
     Poisoned,
 }
 
-/// One bank slot: state, owner, generation and readers. `generation` survives
-/// `Free`, so every publication of a slot raises it by one, forever; the zero
-/// value of every field is a valid `Free` slot.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Slot {
-    state: SlotState,
-    expert: Option<u16>,
-    generation: u64,
-    copy_readers: u32,
-    cpu_readers: u32,
-    event: Option<EventId>,
-    deadline_ns: Option<u64>,
-}
-
-impl Slot {
-    fn readers(&self) -> u32 {
-        self.copy_readers + self.cpu_readers
+impl From<BlockSlotState> for SlotState {
+    fn from(state: BlockSlotState) -> Self {
+        match state {
+            BlockSlotState::Free => Self::Free,
+            BlockSlotState::Staging => Self::Filling,
+            BlockSlotState::Ready => Self::Ready,
+            BlockSlotState::Resident => Self::Published,
+            BlockSlotState::Draining => Self::Draining,
+            BlockSlotState::Poisoned => Self::Poisoned,
+        }
     }
 }
 
@@ -98,30 +101,32 @@ pub enum ResidencyError {
     Partition(String),
 }
 
-/// The residency ledger: one table of `bank_slots_per_layer` slots per layer plus
-/// the per-layer expert index of the owned slots. All scans run in layer and slot
-/// order, so every decision is deterministic.
+/// The residency ledger: one shared [`LayerBlockTable`] of `bank_slots_per_layer`
+/// slots per layer. All scans run in layer and slot order, so every decision is
+/// deterministic.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResidencyTable {
     cfg: TieredConfig,
-    /// The slots, `[layer][slot]`.
-    slots: Vec<Vec<Slot>>,
-    /// The slot of each expert a layer owns, `[layer][expert]`; set for Filling,
-    /// Ready and Published slots, cleared at unpublish and poison time.
-    index: Vec<Vec<Option<u16>>>,
-    /// The highest generation ever published on a slot, `[layer][slot]`; a
-    /// generation that ever falls below it is a partition bug.
-    max_generation: Vec<Vec<u64>>,
+    tables: Vec<LayerBlockTable>,
 }
 
 impl ResidencyTable {
     /// `cfg` should have passed `check`.
     pub fn new(cfg: &TieredConfig) -> Self {
+        let tables = (0..cfg.layers)
+            .map(|layer| {
+                LayerBlockTable::new_indexed(
+                    [0; 8],
+                    LogicalBlockKind::RoutedExpert,
+                    layer as u32,
+                    cfg.experts,
+                    cfg.bank_slots_per_layer,
+                )
+            })
+            .collect();
         Self {
             cfg: cfg.clone(),
-            slots: vec![vec![Slot::default(); cfg.bank_slots_per_layer]; cfg.layers],
-            index: vec![vec![None; cfg.experts]; cfg.layers],
-            max_generation: vec![vec![0; cfg.bank_slots_per_layer]; cfg.layers],
+            tables,
         }
     }
 
@@ -140,21 +145,16 @@ impl ResidencyTable {
         if usize::from(expert) >= self.cfg.experts {
             return Err(ResidencyError::BadExpert { layer, expert });
         }
-        if self.index[layer][usize::from(expert)].is_some() {
+        let table = &mut self.tables[layer];
+        if table.find_owned_slot(u32::from(expert)).is_some() {
             return Err(ResidencyError::AlreadyResident { layer, expert });
         }
-        let Some(slot) = self.slots[layer]
-            .iter()
-            .position(|s| s.state == SlotState::Free)
-        else {
+        if table.first_free_slot().is_none() {
             return Err(ResidencyError::NoFreeSlot { layer });
-        };
-        let s = &mut self.slots[layer][slot];
-        s.state = SlotState::Filling;
-        s.expert = Some(expert);
-        s.event = Some(event);
-        s.deadline_ns = Some(deadline_ns);
-        self.index[layer][usize::from(expert)] = Some(slot as u16);
+        }
+        let (slot, _) = table
+            .stage_block_auto(u32::from(expert), 0, 0, event, deadline_ns, 0)
+            .map_err(|_| ResidencyError::NoFreeSlot { layer })?;
         Ok(slot)
     }
 
@@ -162,14 +162,9 @@ impl ResidencyTable {
     /// filling slot waits on (unknown, completed, or poisoned) is refused without
     /// touching the table; with duplicate ids the lowest `(layer, slot)` wins.
     pub fn event_complete(&mut self, event: EventId) -> Result<(), ResidencyError> {
-        for slots in &mut self.slots {
-            for s in slots {
-                if s.state == SlotState::Filling && s.event == Some(event) {
-                    s.state = SlotState::Ready;
-                    s.event = None;
-                    s.deadline_ns = None;
-                    return Ok(());
-                }
+        for table in &mut self.tables {
+            if table.complete_stage_event(event).is_some() {
+                return Ok(());
             }
         }
         Err(ResidencyError::UnknownEvent(event))
@@ -181,14 +176,9 @@ impl ResidencyTable {
     /// agreed on.
     pub fn publish_ready(&mut self) -> Vec<(usize, u16, usize, u64)> {
         let mut published = Vec::new();
-        for (layer, slots) in self.slots.iter_mut().enumerate() {
-            for (slot, s) in slots.iter_mut().enumerate() {
-                if s.state == SlotState::Ready {
-                    s.state = SlotState::Published;
-                    s.generation += 1;
-                    self.max_generation[layer][slot] = s.generation;
-                    published.push((layer, s.expert.unwrap_or_default(), slot, s.generation));
-                }
+        for (layer, table) in self.tables.iter_mut().enumerate() {
+            for (id, slot, generation) in table.publish_ready_blocks() {
+                published.push((layer, id.block as u16, slot, generation));
             }
         }
         published
@@ -199,28 +189,17 @@ impl ResidencyTable {
     /// release it, and is Free the moment the last one does.
     pub fn unpublish(&mut self, layer: usize, expert: u16) -> Result<(), ResidencyError> {
         self.check_layer(layer)?;
-        let Some(slot) = self.index[layer]
-            .get(usize::from(expert))
-            .copied()
-            .flatten()
-        else {
-            return Err(ResidencyError::NotPublished { layer, expert });
-        };
-        if self.slots[layer][usize::from(slot)].state != SlotState::Published {
-            return Err(ResidencyError::NotPublished { layer, expert });
-        }
-        self.index[layer][usize::from(expert)] = None;
-        self.retire(layer, usize::from(slot));
-        Ok(())
+        self.tables[layer]
+            .unpublish_block(u32::from(expert))
+            .map(|_| ())
+            .map_err(|_| ResidencyError::NotPublished { layer, expert })
     }
 
     /// The `(slot, generation)` of a published `expert` of `layer`; `None` for an
     /// unknown, unpinned or unpublished expert. A generation older than the
     /// returned one can never be a valid read again.
     pub fn lookup(&self, layer: usize, expert: u16) -> Option<(usize, u64)> {
-        let slot = usize::from((*self.index.get(layer)?.get(usize::from(expert))?)?);
-        let s = &self.slots[layer][slot];
-        (s.state == SlotState::Published).then_some((slot, s.generation))
+        self.tables.get(layer)?.lookup_published(u32::from(expert))
     }
 
     /// Registers a reader of `kind` on a Published slot. Only a published slot
@@ -232,19 +211,14 @@ impl ResidencyTable {
         slot: usize,
         kind: ReaderKind,
     ) -> Result<(), ResidencyError> {
-        let s = self.slot_mut(layer, slot)?;
-        if s.state != SlotState::Published {
-            return Err(ResidencyError::BadState {
-                layer,
-                slot,
-                state: s.state,
-            });
+        let state = self.slot_state(layer, slot)?;
+        if state != SlotState::Published {
+            return Err(ResidencyError::BadState { layer, slot, state });
         }
-        match kind {
-            ReaderKind::CopySource => s.copy_readers += 1,
-            ReaderKind::CpuJob => s.cpu_readers += 1,
-        }
-        Ok(())
+        self.tables[layer]
+            .acquire_slot_reader(slot, kind.into(), 0)
+            .map(|_| ())
+            .map_err(|_| ResidencyError::BadState { layer, slot, state })
     }
 
     /// Drops one reader of `kind`; a Draining slot with no readers left is freed
@@ -255,27 +229,14 @@ impl ResidencyTable {
         slot: usize,
         kind: ReaderKind,
     ) -> Result<(), ResidencyError> {
-        let s = self.slot_mut(layer, slot)?;
-        if !matches!(s.state, SlotState::Published | SlotState::Draining) {
-            return Err(ResidencyError::BadState {
-                layer,
-                slot,
-                state: s.state,
-            });
+        let state = self.slot_state(layer, slot)?;
+        if !matches!(state, SlotState::Published | SlotState::Draining) {
+            return Err(ResidencyError::BadState { layer, slot, state });
         }
-        let count = match kind {
-            ReaderKind::CopySource => &mut s.copy_readers,
-            ReaderKind::CpuJob => &mut s.cpu_readers,
-        };
-        if *count == 0 {
-            return Err(ResidencyError::ReaderUnderflow { layer, slot, kind });
-        }
-        *count -= 1;
-        let drained = s.state == SlotState::Draining && s.readers() == 0;
-        if drained {
-            self.free(layer, slot);
-        }
-        Ok(())
+        self.tables[layer]
+            .release_slot_reader(slot, kind.into())
+            .map(|_| ())
+            .map_err(|_| ResidencyError::ReaderUnderflow { layer, slot, kind })
     }
 
     /// Poisons every Filling slot whose deadline lies before `now_ns` and returns
@@ -285,17 +246,9 @@ impl ResidencyTable {
     /// `reclaim_poisoned` frees the slot.
     pub fn expire(&mut self, now_ns: u64) -> Vec<(usize, usize)> {
         let mut poisoned = Vec::new();
-        for (layer, slots) in self.slots.iter_mut().enumerate() {
-            for (slot, s) in slots.iter_mut().enumerate() {
-                if s.state == SlotState::Filling && s.deadline_ns.is_some_and(|d| d < now_ns) {
-                    if let Some(expert) = s.expert {
-                        self.index[layer][usize::from(expert)] = None;
-                    }
-                    s.state = SlotState::Poisoned;
-                    s.event = None;
-                    s.deadline_ns = None;
-                    poisoned.push((layer, slot));
-                }
+        for (layer, table) in self.tables.iter_mut().enumerate() {
+            for slot in table.expire_staging(now_ns) {
+                poisoned.push((layer, slot));
             }
         }
         poisoned
@@ -304,70 +257,30 @@ impl ResidencyTable {
     /// Frees a Poisoned slot. WHY: the reclamation is an explicit caller decision,
     /// never a timeout of its own, so a late fill event cannot race it.
     pub fn reclaim_poisoned(&mut self, layer: usize, slot: usize) -> Result<(), ResidencyError> {
-        let s = self.slot_mut(layer, slot)?;
-        if s.state != SlotState::Poisoned {
-            return Err(ResidencyError::BadState {
-                layer,
-                slot,
-                state: s.state,
-            });
+        let state = self.slot_state(layer, slot)?;
+        if state != SlotState::Poisoned {
+            return Err(ResidencyError::BadState { layer, slot, state });
         }
-        self.free(layer, slot);
-        Ok(())
+        self.tables[layer]
+            .reclaim_poisoned(slot)
+            .map(|_| ())
+            .map_err(|_| ResidencyError::BadState { layer, slot, state })
     }
 
-    /// Verifies the partition invariants: every Filling/Ready/Published slot owns
-    /// its expert and the index agrees both ways (one slot per expert per layer,
-    /// no slot with two owners); Free holds no expert while Draining and Poisoned
-    /// keep theirs but stay unindexed; only a Filling slot keeps a fill event;
-    /// readers sit only on Published or Draining slots; and no generation sits
-    /// below the slot's published maximum. `Err(Partition(..))` names the row.
+    /// Verifies the shared [`LayerBlockTable`] partition invariants across all layers.
     pub fn check_partition(&self) -> Result<(), ResidencyError> {
-        let broken =
-            |what: String| -> Result<(), ResidencyError> { Err(ResidencyError::Partition(what)) };
-        for (layer, slots) in self.slots.iter().enumerate() {
-            for (slot, s) in slots.iter().enumerate() {
-                let owned = matches!(
-                    s.state,
-                    SlotState::Filling | SlotState::Ready | SlotState::Published
-                );
-                let place = format!("layer {layer} slot {slot} ({:?})", s.state);
-                if s.expert.is_some() != (s.state != SlotState::Free) {
-                    return broken(format!("{place} does not match its expert {:?}", s.expert));
-                }
-                if s.state == SlotState::Filling {
-                    if s.event.is_none() || s.deadline_ns.is_none() {
-                        return broken(format!("{place} lost its fill event"));
-                    }
-                } else if s.event.is_some() || s.deadline_ns.is_some() {
-                    return broken(format!("{place} keeps a fill event"));
-                }
-                if s.readers() > 0 && !matches!(s.state, SlotState::Published | SlotState::Draining)
+        for (layer, table) in self.tables.iter().enumerate() {
+            table
+                .check_invariants()
+                .map_err(ResidencyError::Partition)?;
+            for slot in 0..self.cfg.bank_slots_per_layer {
+                if let Some(desc) = table.slot_descriptor(slot)
+                    && desc.state == BlockSlotState::Staging
+                    && (desc.stage_event.is_none() || desc.stage_deadline_ns.is_none())
                 {
-                    return broken(format!("{place} holds readers"));
-                }
-                if s.generation != self.max_generation[layer][slot] {
-                    return broken(format!("{place} generation left its maximum"));
-                }
-                if owned
-                    && self.index[layer][usize::from(s.expert.unwrap_or_default())]
-                        != Some(slot as u16)
-                {
-                    return broken(format!("{place} is missing from the index"));
-                }
-            }
-            for (expert, entry) in self.index[layer].iter().enumerate() {
-                if let Some(slot) = entry {
-                    let s = &self.slots[layer][usize::from(*slot)];
-                    let owned = matches!(
-                        s.state,
-                        SlotState::Filling | SlotState::Ready | SlotState::Published
-                    );
-                    if !owned || s.expert != Some(expert as u16) {
-                        return broken(format!(
-                            "layer {layer} expert {expert} is a stale index entry"
-                        ));
-                    }
+                    return Err(ResidencyError::Partition(format!(
+                        "layer {layer} slot {slot} (Filling) lost its fill event"
+                    )));
                 }
             }
         }
@@ -376,21 +289,19 @@ impl ResidencyTable {
 
     /// The state of one slot, for the integration wiring and the tests.
     pub fn slot_state(&self, layer: usize, slot: usize) -> Result<SlotState, ResidencyError> {
-        self.slot(layer, slot).map(|s| s.state)
+        self.check_layer(layer)?;
+        if slot >= self.cfg.bank_slots_per_layer {
+            return Err(ResidencyError::BadSlot { layer, slot });
+        }
+        self.tables[layer]
+            .slot_state(slot)
+            .map(SlotState::from)
+            .map_err(|_| ResidencyError::BadSlot { layer, slot })
     }
 
-    fn slot(&self, layer: usize, slot: usize) -> Result<&Slot, ResidencyError> {
-        self.check_layer(layer)?;
-        self.slots[layer]
-            .get(slot)
-            .ok_or(ResidencyError::BadSlot { layer, slot })
-    }
-
-    fn slot_mut(&mut self, layer: usize, slot: usize) -> Result<&mut Slot, ResidencyError> {
-        self.check_layer(layer)?;
-        self.slots[layer]
-            .get_mut(slot)
-            .ok_or(ResidencyError::BadSlot { layer, slot })
+    /// Direct read-only view of layer's shared [`LayerBlockTable`].
+    pub fn layer_table(&self, layer: usize) -> Option<&LayerBlockTable> {
+        self.tables.get(layer)
     }
 
     fn check_layer(&self, layer: usize) -> Result<(), ResidencyError> {
@@ -399,24 +310,6 @@ impl ResidencyTable {
         } else {
             Err(ResidencyError::BadLayer { layer })
         }
-    }
-
-    fn retire(&mut self, layer: usize, slot: usize) {
-        if self.slots[layer][slot].readers() == 0 {
-            self.free(layer, slot);
-        } else {
-            self.slots[layer][slot].state = SlotState::Draining;
-        }
-    }
-
-    fn free(&mut self, layer: usize, slot: usize) {
-        let s = &mut self.slots[layer][slot];
-        s.state = SlotState::Free;
-        s.expert = None;
-        s.event = None;
-        s.deadline_ns = None;
-        s.copy_readers = 0;
-        s.cpu_readers = 0;
     }
 }
 
@@ -586,10 +479,23 @@ mod tests {
                     .map(|_| ()),
                 2 => {
                     for &(layer, expert, slot, generation) in &table.publish_ready() {
-                        let was = &before.slots[layer][slot];
-                        assert_eq!(was.state, SlotState::Ready, "publishes a Ready slot");
-                        assert_eq!(was.expert, Some(expert));
-                        assert_eq!(generation, was.generation + 1);
+                        assert_eq!(
+                            before.slot_state(layer, slot).unwrap(),
+                            SlotState::Ready,
+                            "publishes a Ready slot"
+                        );
+                        let desc = before
+                            .layer_table(layer)
+                            .unwrap()
+                            .slot_descriptor(slot)
+                            .unwrap();
+                        assert_eq!(desc.id.block as u16, expert);
+                        let prev_gen = before
+                            .layer_table(layer)
+                            .unwrap()
+                            .slot_publish_generation(slot)
+                            .unwrap();
+                        assert_eq!(generation, prev_gen + 1);
                     }
                     Ok(())
                 }

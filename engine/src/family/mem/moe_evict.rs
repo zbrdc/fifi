@@ -323,15 +323,76 @@ fn bad_request(msg: impl Into<String>) -> EngError {
     EngError::BadRequest(format!("moe_evict: {}", msg.into()))
 }
 
-/// Configuration for [`MoeEvictController`]. Default-off except narrowly qualified conditional
-/// fallbacks (e.g., Inkling-2 `ResidentAttention` admission fallback, rolled back via `FIFI_MOE_EVICT=0`).
+/// Hardware and workload capability inputs governing automatic adaptive expert residency
+/// enablement when `FIFI_MOE_EVICT` / `FIFI_MOE_EVICT_POLICY` are unset or `auto`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MoeEvictCapability {
+    /// True on discrete NVIDIA CUDA GPUs (`!ctx.is_integrated()`).
+    pub(crate) discrete_cuda: bool,
+    /// CUDA compute capability `(major, minor)`; automatic promotion requires Ampere+ (`sm_80+`).
+    pub(crate) compute_capability: (u32, u32),
+    /// True when the loaded checkpoint carries routed MoE experts supported by adaptive residency.
+    pub(crate) routed_moe_supported: bool,
+    /// True when the startup VRAM envelope fits full-residency boot without forcing eviction or
+    /// host spillover (so `CompactedExpertStore` boots in zero-overhead `FullDirect` mode and
+    /// compacts only under live memory pressure).
+    pub(crate) fits_full_residency_boot: bool,
+    /// True when an incompatible execution path or explicit host-spillover override is active
+    /// (e.g. `dflash2` or explicit `FIFI_HOST_EXPERT_BYTES > 0`).
+    pub(crate) incompatible_path: bool,
+}
+
+impl MoeEvictCapability {
+    /// True when capability and startup physical memory qualify for automatic `FIFI_MOE_EVICT`
+    /// enablement (`FullDirect` boot + demand-driven compaction under live memory pressure).
+    pub(crate) const fn qualifies_automatic_evict(self) -> bool {
+        self.discrete_cuda
+            && self.compute_capability.0 >= 8
+            && self.routed_moe_supported
+            && self.fits_full_residency_boot
+            && !self.incompatible_path
+    }
+
+    /// True when capability qualifies for automatic `MoeEvictPolicy::Auto` (calibrated `CostAware`
+    /// vs `PhaseAware`, never auto-enabling `unified_cost_gate`) whenever eviction is active.
+    pub(crate) const fn qualifies_automatic_policy(self) -> bool {
+        self.discrete_cuda
+            && self.compute_capability.0 >= 8
+            && self.routed_moe_supported
+            && !self.incompatible_path
+    }
+}
+
+/// Returns `true` when `FIFI_HOST_EXPERT_BYTES` is explicitly set to a non-empty, non-zero value
+/// requesting manual host-mapped expert spillover instead of full-residency `CompactedExpertStore`.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) fn host_expert_spill_override_active() -> bool {
+    std::env::var_os("FIFI_HOST_EXPERT_BYTES")
+        .and_then(|v| v.into_string().ok())
+        .is_some_and(|raw| {
+            let trimmed = raw.trim();
+            !trimmed.is_empty() && trimmed != "0"
+        })
+}
+
+/// Configuration for [`MoeEvictController`].
+///
+/// Unresolved defaults stay conservative (`enabled = false`, `policy = Static`) until resolved
+/// against hardware and physical-memory capability via [`Self::resolve_with_capability`] (or
+/// [`Self::resolve_for_cuda_context`]), following `env_override.unwrap_or(qualified_default)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MoeEvictConfig {
-    /// Master opt-in switch (`FIFI_MOE_EVICT=1` enables; `0` or unset disables).
+    /// Effective enabled state (explicit override or capability-resolved default).
     pub(crate) enabled: bool,
+    /// Tri-state `FIFI_MOE_EVICT` override (`Some(true)` = explicit on, `Some(false)` = explicit
+    /// rollback, `None` = unset/`auto` deferring to capability resolution).
+    pub(crate) enable_override: Option<bool>,
     /// True only when the operator explicitly disabled eviction (`FIFI_MOE_EVICT=0|false|off|no`),
-    /// unconditionally suppressing even qualified conditional defaults.
+    /// unconditionally suppressing automatic and conditional defaults.
     pub(crate) explicitly_disabled: bool,
+    /// Tri-state `FIFI_MOE_EVICT_POLICY` override (`Some(p)` = explicit policy, `None` = unset
+    /// deferring to capability resolution).
+    pub(crate) policy_override: Option<MoeEvictPolicy>,
     /// Maximum cumulative projected decode reload latency (`us/token`) allowed for the evicted set.
     pub(crate) decode_reload_budget_us_per_token: f64,
     /// Maximum cumulative projected prefill PCIe reload bytes per 1,000 prefill tokens.
@@ -392,7 +453,9 @@ impl Default for MoeEvictConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            enable_override: None,
             explicitly_disabled: false,
+            policy_override: None,
             decode_reload_budget_us_per_token: DEFAULT_DECODE_RELOAD_BUDGET_US_PER_TOKEN,
             prefill_pcie_budget_bytes_per_k_tokens: DEFAULT_PREFILL_PCIE_BUDGET_BYTES_PER_K_TOKENS,
             max_evict_pct: DEFAULT_MAX_EVICT_PCT,
@@ -424,6 +487,94 @@ impl MoeEvictConfig {
     pub(crate) const fn enabled_for_eviction(mut self) -> Self {
         self.enabled = true;
         self
+    }
+
+    /// Resolves unset `FIFI_MOE_EVICT` and `FIFI_MOE_EVICT_POLICY` through
+    /// `env_override.unwrap_or(qualified_default)` against hardware and physical-memory capability.
+    /// Explicit overrides (`=0`, `=1`, `=static`, etc.) always take precedence.
+    pub(crate) fn resolve_with_capability(mut self, cap: MoeEvictCapability) -> Self {
+        let qualified_enable = cap.qualifies_automatic_evict();
+        self.enabled = self.enable_override.unwrap_or(qualified_enable);
+        self.explicitly_disabled = self.enable_override == Some(false);
+        let qualified_policy = if self.enabled && cap.qualifies_automatic_policy() {
+            MoeEvictPolicy::Auto
+        } else {
+            MoeEvictPolicy::Static
+        };
+        self.policy = self.policy_override.unwrap_or(qualified_policy);
+        self
+    }
+
+    /// Resolves unset `FIFI_MOE_EVICT_POLICY` while keeping `self.enabled` unchanged (used by
+    /// conditional fallback paths that already decided whether eviction is active).
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) fn resolve_policy_with_capability(mut self, cap: MoeEvictCapability) -> Self {
+        let qualified_policy = if self.enabled && cap.qualifies_automatic_policy() {
+            MoeEvictPolicy::Auto
+        } else {
+            MoeEvictPolicy::Static
+        };
+        self.policy = self.policy_override.unwrap_or(qualified_policy);
+        self
+    }
+
+    /// Resolves capability-driven automatic enablement and policy from a live CUDA context.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn resolve_for_cuda_context(
+        self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        routed_moe_supported: bool,
+        fits_full_residency_boot: bool,
+        incompatible_path: bool,
+    ) -> Result<Self, EngError> {
+        let discrete_cuda = !ctx.is_integrated()?;
+        let compute_capability = ctx.device_attributes()?.compute_capability;
+        Ok(self.resolve_with_capability(MoeEvictCapability {
+            discrete_cuda,
+            compute_capability,
+            routed_moe_supported,
+            fits_full_residency_boot,
+            incompatible_path,
+        }))
+    }
+
+    /// Resolves unset `FIFI_MOE_EVICT_POLICY` from a live CUDA context while preserving `enabled`.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn resolve_policy_for_cuda_context(
+        self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        routed_moe_supported: bool,
+        incompatible_path: bool,
+    ) -> Result<Self, EngError> {
+        let discrete_cuda = !ctx.is_integrated()?;
+        let compute_capability = ctx.device_attributes()?.compute_capability;
+        Ok(self.resolve_policy_with_capability(MoeEvictCapability {
+            discrete_cuda,
+            compute_capability,
+            routed_moe_supported,
+            fits_full_residency_boot: true,
+            incompatible_path,
+        }))
+    }
+
+    /// Returns `"explicit-env"` when `FIFI_MOE_EVICT` was explicitly set, else `"qualified-default"`.
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) const fn resolution_source(&self) -> &'static str {
+        if self.enable_override.is_some() {
+            "explicit-env"
+        } else {
+            "qualified-default"
+        }
+    }
+
+    /// Returns `"explicit-env"` when `FIFI_MOE_EVICT_POLICY` was explicitly set, else `"qualified-default"`.
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) const fn policy_resolution_source(&self) -> &'static str {
+        if self.policy_override.is_some() {
+            "explicit-env"
+        } else {
+            "qualified-default"
+        }
     }
 
     /// Parses configuration from environment variables (`FIFI_MOE_EVICT` defaults to off).
@@ -551,21 +702,24 @@ impl MoeEvictConfig {
         if let Some(raw) = enable {
             let trimmed = raw.trim().to_ascii_lowercase();
             match trimmed.as_str() {
-                "" => {
+                "" | "auto" => {
                     cfg.enabled = false;
+                    cfg.enable_override = None;
                     cfg.explicitly_disabled = false;
                 }
                 "0" | "false" | "off" | "no" => {
                     cfg.enabled = false;
+                    cfg.enable_override = Some(false);
                     cfg.explicitly_disabled = true;
                 }
                 "1" | "true" | "on" | "yes" => {
                     cfg.enabled = true;
+                    cfg.enable_override = Some(true);
                     cfg.explicitly_disabled = false;
                 }
                 other => {
                     return Err(bad_request(format!(
-                        "{ENV_EVICT_ENABLE}={other:?} is invalid (use 0 or 1)"
+                        "{ENV_EVICT_ENABLE}={other:?} is invalid (use 0, 1, or auto)"
                     )));
                 }
             }
@@ -616,7 +770,15 @@ impl MoeEvictConfig {
             }
         }
         if let Some(raw) = policy {
-            cfg.policy = MoeEvictPolicy::parse(raw)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                cfg.policy = MoeEvictPolicy::Static;
+                cfg.policy_override = None;
+            } else {
+                let parsed = MoeEvictPolicy::parse(trimmed)?;
+                cfg.policy = parsed;
+                cfg.policy_override = Some(parsed);
+            }
         }
         if let Some(raw) = swap_min_dwell {
             let v: u64 = raw
@@ -4967,5 +5129,138 @@ mod tests {
         assert_eq!(rep.gross_evicted_bytes, 8 << 20);
         assert_eq!(rep.evicted_experts, 8);
         assert_eq!(rep.evictions_committed_total, 8);
+    }
+
+    #[test]
+    fn capability_resolution_promotes_qualified_discrete_ampere_and_preserves_rollbacks() {
+        let sm86_fit = MoeEvictCapability {
+            discrete_cuda: true,
+            compute_capability: (8, 6),
+            routed_moe_supported: true,
+            fits_full_residency_boot: true,
+            incompatible_path: false,
+        };
+        let sm89_small_vram = MoeEvictCapability {
+            discrete_cuda: true,
+            compute_capability: (8, 9),
+            routed_moe_supported: true,
+            fits_full_residency_boot: false,
+            incompatible_path: false,
+        };
+        let xavier_sm72 = MoeEvictCapability {
+            discrete_cuda: false,
+            compute_capability: (7, 2),
+            routed_moe_supported: true,
+            fits_full_residency_boot: true,
+            incompatible_path: false,
+        };
+        let dflash2 = MoeEvictCapability {
+            incompatible_path: true,
+            ..sm86_fit
+        };
+
+        // 1. Unset env (and explicit `auto`) auto-enable eviction + `Auto` policy on qualified SM86+,
+        //    leaving opt-in/experimental controls (`mailbox`, `unified_cost`, `low_vram_shrink`) off.
+        for enable_raw in [None, Some(""), Some("auto")] {
+            let resolved = MoeEvictConfig::parse_env_full(
+                enable_raw, None, None, None, None, None, None, None, None, None,
+            )
+            .unwrap()
+            .resolve_with_capability(sm86_fit);
+            assert!(resolved.enabled);
+            assert!(!resolved.explicitly_disabled);
+            assert_eq!(resolved.policy, MoeEvictPolicy::Auto);
+            assert!(resolved.async_cold_staging);
+            assert!(!resolved.use_mailbox);
+            assert!(!resolved.unified_cost_gate);
+            assert!(!resolved.low_vram_shrink);
+            assert_eq!(resolved.resolution_source(), "qualified-default");
+            assert_eq!(resolved.policy_resolution_source(), "qualified-default");
+        }
+
+        // 2. Small-VRAM partial-fit cards yield cleanly to host spillover (`enabled = false`);
+        //    unqualified integrated Xavier and incompatible `dflash2` stay disabled.
+        for cap in [sm89_small_vram, xavier_sm72, dflash2] {
+            let resolved = MoeEvictConfig::parse_env_full(
+                None, None, None, None, None, None, None, None, None, None,
+            )
+            .unwrap()
+            .resolve_with_capability(cap);
+            assert!(!resolved.enabled);
+            assert_eq!(resolved.policy, MoeEvictPolicy::Static);
+        }
+
+        // 3. Explicit rollback (`FIFI_MOE_EVICT=0`) overrides qualified discrete SM86+.
+        let rolled_back = MoeEvictConfig::parse_env_full(
+            Some("0"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .resolve_with_capability(sm86_fit);
+        assert!(!rolled_back.enabled);
+        assert!(rolled_back.explicitly_disabled);
+        assert!(!rolled_back.allows_conditional_default());
+        assert_eq!(rolled_back.policy, MoeEvictPolicy::Static);
+        assert_eq!(rolled_back.resolution_source(), "explicit-env");
+
+        // 4. Explicit policy rollback (`FIFI_MOE_EVICT_POLICY=static`) keeps eviction auto-enabled
+        //    while pinning replacement policy to `Static`.
+        let static_policy = MoeEvictConfig::parse_env_full(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("static"),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .resolve_with_capability(sm86_fit);
+        assert!(static_policy.enabled);
+        assert_eq!(static_policy.policy, MoeEvictPolicy::Static);
+        assert_eq!(static_policy.resolution_source(), "qualified-default");
+        assert_eq!(static_policy.policy_resolution_source(), "explicit-env");
+
+        // 5. Explicit `FIFI_MOE_EVICT=1` on unqualified hardware enables eviction with conservative
+        //    `Static` policy unless policy is also explicitly overridden.
+        let explicit_unqual = MoeEvictConfig::parse_env_full(
+            Some("1"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .resolve_with_capability(xavier_sm72);
+        assert!(explicit_unqual.enabled);
+        assert_eq!(explicit_unqual.policy, MoeEvictPolicy::Static);
+        assert_eq!(explicit_unqual.resolution_source(), "explicit-env");
+
+        // 6. Conditional-default policy resolver upgrades Inkling-2 active eviction to `Auto` on
+        //    discrete SM86+ while honoring explicit `static` rollback.
+        let inkling_auto = MoeEvictConfig::parse_env_full(
+            None, None, None, None, None, None, None, None, None, None,
+        )
+        .unwrap()
+        .enabled_for_eviction()
+        .resolve_policy_with_capability(sm86_fit);
+        assert!(inkling_auto.enabled);
+        assert_eq!(inkling_auto.policy, MoeEvictPolicy::Auto);
     }
 }
