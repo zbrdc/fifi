@@ -1046,8 +1046,10 @@ impl VisitState {
         hidden: usize,
         out: &mut Vec<u8>,
     ) -> Result<(), EngError> {
+        // Convolution histories stay materialized on host even when K/V planes live only in
+        // device rings (`ring_only`), whereas `append_kv_planes_le` also requires host K/V rows.
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        if self.resident || self.ring_only {
+        if self.resident {
             return Err(super::bad(
                 "Inkling snapshot pack requires materialized host visit state",
             ));
@@ -1091,8 +1093,10 @@ impl VisitState {
         kv_width: usize,
         out: &mut Vec<u8>,
     ) -> Result<(), EngError> {
+        // Convolution histories stay materialized on host even when K/V planes live only in
+        // device rings (`ring_only`), whereas `append_kv_planes_le` also requires host K/V rows.
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        if self.resident || self.ring_only {
+        if self.resident {
             return Err(super::bad(
                 "Inkling snapshot pack requires materialized host visit state",
             ));
@@ -2232,4 +2236,80 @@ fn rewind_restores_both_evicted_kv_planes_and_every_convolution() {
         }
     }
     assert_eq!(visits, committed);
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn conv_pack_allows_ring_only_host_histories_and_rejects_resident_visits() {
+    let past = 3usize;
+    let kv_width = 2usize;
+    let hidden = 4usize;
+    let conv_len = past * (kv_width * 2 + hidden * 2) * 4;
+    let conv_bytes: Vec<u8> = (0..(conv_len / 4))
+        .flat_map(|i| ((i as f32) * 0.25 - 1.5).to_le_bytes())
+        .collect();
+
+    let mut visit =
+        VisitState::from_snapshot_convs_only(5, past, kv_width, hidden, &conv_bytes, true)
+            .expect("restore convs with ring_only=true");
+    assert!(visit.is_ring_only());
+    assert!(!visit.is_resident());
+
+    let mut packed_convs = Vec::new();
+    visit
+        .append_convs_le(past, kv_width, hidden, &mut packed_convs)
+        .expect("ring_only state must pack materialized host conv histories");
+    assert_eq!(packed_convs, conv_bytes);
+
+    let mut kv_only = Vec::new();
+    assert!(
+        visit
+            .append_kv_planes_le(5, kv_width, &mut kv_only)
+            .is_err(),
+        "ring_only state without host KV rows must reject append_kv_planes_le"
+    );
+
+    visit.advance_resident();
+    assert!(visit.is_resident());
+    let mut resident_convs = Vec::new();
+    assert!(
+        visit
+            .append_convs_le(past, kv_width, hidden, &mut resident_convs)
+            .is_err(),
+        "resident visit must fail closed before conv histories materialize"
+    );
+
+    let mk_plane = |width: usize, base: f32| -> Vec<Vec<f32>> {
+        (0..past)
+            .map(|r| {
+                (0..width)
+                    .map(|c| base + (r * 10 + c) as f32 * 0.1)
+                    .collect()
+            })
+            .collect()
+    };
+    let k = mk_plane(kv_width, 1.0);
+    let v = mk_plane(kv_width, 2.0);
+    let attn = mk_plane(hidden, 3.0);
+    let mlp = mk_plane(hidden, 4.0);
+    visit.adopt_resident(
+        None,
+        [k.clone(), v.clone(), attn.clone(), mlp.clone()],
+        (past, 8),
+    );
+    assert!(!visit.is_resident());
+    assert!(visit.is_ring_only());
+
+    let mut adopted_convs = Vec::new();
+    visit
+        .append_convs_le(past, kv_width, hidden, &mut adopted_convs)
+        .expect("adopt_resident(None, ..) must pack materialized conv histories");
+    let expected: Vec<u8> = k
+        .iter()
+        .chain(v.iter())
+        .chain(attn.iter())
+        .chain(mlp.iter())
+        .flat_map(|row| row.iter().flat_map(|val| val.to_le_bytes()))
+        .collect();
+    assert_eq!(adopted_convs, expected);
 }
