@@ -1174,6 +1174,14 @@ mod tests {
         assert_eq!(completed.bytes_touched, region.len);
         assert_eq!(backing.regions_staged(), 1);
 
+        // Shared headroom bridge projects active reclaimable file-backed bytes cleanly into
+        // `MemoryHeadroomInput` without introducing a second memory authority.
+        let sample_host = sample_facts(64, 48, None);
+        let active_headroom = backing.headroom_input(&sample_host, 64 << 20, 2);
+        assert_eq!(active_headroom.reclaimable_bytes, backing.total_bytes());
+        assert_eq!(active_headroom.transient_peak_bytes, 64 << 20);
+        assert_eq!(active_headroom.active_sessions, 2);
+
         // Pressure reclamation waits for active readers to finish before unmapping/evicting.
         let (tx, rx) = std::sync::mpsc::channel();
         let active_guard = backing.acquire_reader().expect("active reader");
@@ -1192,6 +1200,10 @@ mod tests {
         let freed = reclaim_thread.join().expect("reclaim join");
         assert_eq!(freed, (payload_a.len() + payload_b.len()) as u64);
         assert!(backing.is_reclaimed());
+        assert_eq!(
+            backing.headroom_input(&sample_host, 0, 1).reclaimable_bytes,
+            0
+        );
         assert_eq!(backing.reclaim_under_pressure(), 0);
         assert!(backing.acquire_reader().is_none());
         let mut fallback_buf = vec![0u8; 4096];
