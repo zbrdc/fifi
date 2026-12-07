@@ -190,22 +190,15 @@ impl ResidentExperts {
     }
 
     fn record_whole_table(&mut self, layer: u32, experts: u32, layer_total_bytes: u64) {
-        let mut table = LayerBlockTable::new_full_direct(
+        let table = LayerBlockTable::new_full_direct_chunked(
             [0; 8],
             LogicalBlockKind::RoutedExpert,
             layer,
             experts,
             0,
-        )
-        .with_full_direct_bytes(layer_total_bytes);
-        if experts > 0
-            && let Some(gran) = BlockGranularity::for_transfer_chunk(
-                layer_total_bytes / u64::from(experts),
-                INKLING_TRANSFER_CHUNK_BYTES,
-            )
-        {
-            table.set_granularity(gran);
-        }
+            layer_total_bytes,
+            INKLING_TRANSFER_CHUNK_BYTES,
+        );
         self.layer_tables.insert(layer, table);
     }
 
@@ -627,31 +620,9 @@ impl ResidentExperts {
             lid,
             [Some(Bank::Original(new_g)), Some(Bank::Original(new_d))],
         );
+        self.placement.sync_layer_from_table(&table)?;
         self.layer_tables.insert(lid, table);
         self.part_meta.insert(lid, meta);
-        self.placement.evict_layer(lid);
-        for (slot, &exp) in keep_u32.iter().enumerate() {
-            let backing = self
-                .layer_tables
-                .get(&lid)
-                .and_then(|t| t.descriptor(exp))
-                .map_or(
-                    BlockBacking::DeviceSlot {
-                        device_id: 0,
-                        slot: slot as u32,
-                        generation: 1,
-                    },
-                    |d| d.backing,
-                );
-            self.placement.apply_block_backing(
-                ExpertId {
-                    layer: lid,
-                    expert: exp,
-                },
-                experts,
-                backing,
-            )?;
-        }
         let new_bytes = self.layer_vram_bytes(lid);
         Ok(new_bytes as i64 - old_bytes as i64)
     }
@@ -817,25 +788,14 @@ impl ResidentExperts {
         let (swapped, generation, _delta) =
             table.migrate_block_in_place(evict_expert, promote_expert, block_bytes, 0, 0)?;
         debug_assert_eq!(swapped, slot);
-        self.placement.apply_block_backing(
-            ExpertId {
-                layer,
-                expert: evict_expert,
-            },
+        self.placement.apply_swap_backings(
+            layer,
             experts,
-            BlockBacking::LocalNvme,
-        )?;
-        self.placement.apply_block_backing(
-            ExpertId {
-                layer,
-                expert: promote_expert,
-            },
-            experts,
-            BlockBacking::DeviceSlot {
-                device_id: 0,
-                slot: slot as u32,
-                generation,
-            },
+            evict_expert,
+            promote_expert,
+            slot as u32,
+            generation,
+            0,
         )?;
         Ok(block_bytes)
     }

@@ -475,6 +475,30 @@ impl LayerBlockTable {
         }
     }
 
+    /// Constructs a `FullDirect` layer table with exact physical device byte footprint and
+    /// coalescing granularity derived from per-block size and `transfer_chunk_bytes`.
+    pub fn new_full_direct_chunked(
+        model_digest: [u8; 8],
+        kind: LogicalBlockKind,
+        layer: u32,
+        block_count: u32,
+        device_id: u32,
+        layer_total_bytes: u64,
+        transfer_chunk_bytes: u64,
+    ) -> Self {
+        let mut table = Self::new_full_direct(model_digest, kind, layer, block_count, device_id)
+            .with_full_direct_bytes(layer_total_bytes);
+        if block_count > 0
+            && let Some(gran) = BlockGranularity::for_transfer_chunk(
+                layer_total_bytes / u64::from(block_count),
+                transfer_chunk_bytes,
+            )
+        {
+            table.set_granularity(gran);
+        }
+        table
+    }
+
     pub fn new_indexed(
         model_digest: [u8; 8],
         kind: LogicalBlockKind,
@@ -1777,6 +1801,84 @@ impl Residency {
         backing: BlockBacking,
     ) -> Result<(), EngError> {
         self.set_placement(id, experts, backing.to_placement())
+    }
+
+    /// Synchronizes one layer's persistent expert placement map directly from a [`LayerBlockTable`].
+    pub fn sync_layer_from_table(&mut self, table: &LayerBlockTable) -> Result<(), EngError> {
+        let layer = table.layer;
+        self.evict_layer(layer);
+        match &table.mode {
+            LayerBlockMode::FullDirect {
+                block_count,
+                device_id,
+            } => {
+                let backing = BlockBacking::DeviceDirect {
+                    device_id: *device_id,
+                };
+                for expert in 0..*block_count {
+                    self.apply_block_backing(ExpertId { layer, expert }, *block_count, backing)?;
+                }
+            }
+            LayerBlockMode::Indexed {
+                block_to_slot,
+                slots,
+                ..
+            } => {
+                let experts = u32::try_from(block_to_slot.len()).map_err(|_| {
+                    EngError::BadRequest(format!(
+                        "layer {layer} block count {} overflows u32",
+                        block_to_slot.len()
+                    ))
+                })?;
+                for desc in slots.iter().flatten() {
+                    if desc.state == BlockSlotState::Resident {
+                        self.apply_block_backing(
+                            ExpertId {
+                                layer,
+                                expert: desc.id.block,
+                            },
+                            experts,
+                            desc.backing,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records an in-place slot swap (evicted expert -> `LocalNvme`, promoted expert -> `DeviceSlot`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_swap_backings(
+        &mut self,
+        layer: u32,
+        experts: u32,
+        evict_expert: u32,
+        promote_expert: u32,
+        slot: u32,
+        generation: u64,
+        device_id: u32,
+    ) -> Result<(), EngError> {
+        self.apply_block_backing(
+            ExpertId {
+                layer,
+                expert: evict_expert,
+            },
+            experts,
+            BlockBacking::LocalNvme,
+        )?;
+        self.apply_block_backing(
+            ExpertId {
+                layer,
+                expert: promote_expert,
+            },
+            experts,
+            BlockBacking::DeviceSlot {
+                device_id,
+                slot,
+                generation,
+            },
+        )
     }
 }
 
