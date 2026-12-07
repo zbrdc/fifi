@@ -674,7 +674,10 @@ fn preflight_report(
 }
 
 /// The refusal for a report this build cannot serve, in the `serve --model` voice.
-fn refuse_unsupported(path: &Path, report: &preflight::PreflightReport) -> Result<(), StartupError> {
+fn refuse_unsupported(
+    path: &Path,
+    report: &preflight::PreflightReport,
+) -> Result<(), StartupError> {
     if report.verdict == preflight::Verdict::Unsupported {
         return Err(StartupError(format!(
             "serve --model: this build cannot serve {}:\n{}next: {}",
@@ -1438,7 +1441,11 @@ mod tests {
         )
         .expect("the preflight runs");
         if cfg!(all(feature = "native-cuda", target_os = "linux"))
-            || cfg!(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))
+            || cfg!(all(
+                feature = "native-mlx",
+                target_os = "macos",
+                target_arch = "aarch64"
+            ))
         {
             // A build with a backend serves the fixture, so there is nothing to refuse here.
             return;

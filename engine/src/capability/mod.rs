@@ -163,7 +163,10 @@ mod tests {
         // one of `value` and `reason` follows it.
         let measured =
             serde_json::to_value(Probe::<u64>::Measured(7)).expect("measured serializes");
-        assert_eq!(measured, serde_json::json!({"evidence": "measured", "value": 7}));
+        assert_eq!(
+            measured,
+            serde_json::json!({"evidence": "measured", "value": 7})
+        );
         let missing = serde_json::to_value(Probe::<u64>::Unavailable("no device".to_string()))
             .expect("unavailable serializes");
         assert_eq!(
@@ -171,17 +174,20 @@ mod tests {
             serde_json::json!({"evidence": "unavailable", "reason": "no device"})
         );
         // A payload that is itself a map keeps its own fields beside `evidence`.
-        let nested =
-            serde_json::to_value(Probe::<serde_json::Value>::Measured(serde_json::json!({"rows": 2})))
-                .expect("a map payload serializes");
+        let nested = serde_json::to_value(Probe::<serde_json::Value>::Measured(
+            serde_json::json!({"rows": 2}),
+        ))
+        .expect("a map payload serializes");
         assert_eq!(
             nested,
             serde_json::json!({"evidence": "measured", "value": {"rows": 2}})
         );
         // A bool payload: the scalar case a tagged enum also refused.
-        let flag =
-            serde_json::to_value(Probe::<bool>::Measured(false)).expect("a bool serializes");
-        assert_eq!(flag, serde_json::json!({"evidence": "measured", "value": false}));
+        let flag = serde_json::to_value(Probe::<bool>::Measured(false)).expect("a bool serializes");
+        assert_eq!(
+            flag,
+            serde_json::json!({"evidence": "measured", "value": false})
+        );
     }
 
     #[test]

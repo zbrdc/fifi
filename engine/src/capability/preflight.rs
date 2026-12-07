@@ -1851,8 +1851,8 @@ fn estimate_q36(
     let per_sequence = per_position.saturating_mul(u64::from(settings.context_limit));
     let largest_fitting_sequences = match limit_bytes {
         Some(limit) if per_sequence > 0 => {
-            let left = limit
-                .saturating_sub(weights.saturating_add(state_bytes).saturating_add(charges));
+            let left =
+                limit.saturating_sub(weights.saturating_add(state_bytes).saturating_add(charges));
             let sequences = left / per_sequence;
             (sequences >= 1).then_some(u32::try_from(sequences).unwrap_or(u32::MAX))
         }

@@ -183,9 +183,7 @@ mod tests {
             eos: 2,
             delay: std::time::Duration::ZERO,
         };
-        assert!(!crate::family::executor::ExecutorOps::enforces_output_constraints(
-            &executor
-        ));
+        assert!(!crate::family::executor::ExecutorOps::enforces_output_constraints(&executor));
     }
 
     use super::{DEFAULT_REPLY, FakeEngine, ReplyExecutor, ReplySession, load_bundle, start};

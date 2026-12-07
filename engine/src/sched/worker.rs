@@ -407,7 +407,6 @@ fn publish_job(queue: &SyncSender<Message>, message: Message) -> Result<(), Subm
     })
 }
 
-
 /// The refusal for a request whose output constraint this engine's executor does not enforce.
 /// One text for both workers, so a client sees the same sentence wherever the job was admitted.
 pub(crate) const UNENFORCED_CONSTRAINT: &str = "this engine does not enforce output constraints: response_format, text.format, and a forced tool_choice are refused here rather than answered without the constraint";
@@ -1146,9 +1145,7 @@ fn work_loaded<E: ExecutorOps>(
     shared
         .enforces_constraints
         .store(executor.enforces_output_constraints(), Ordering::SeqCst);
-    shared
-        .constraints_published
-        .store(true, Ordering::SeqCst);
+    shared.constraints_published.store(true, Ordering::SeqCst);
     *lock(&shared.degradation) = executor.residency_degradation();
     if let Some(plan) = executor.mlx_execution_plan() {
         let _ = shared.mlx_execution.set(LoadedMlxExecution {

@@ -1608,7 +1608,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(
-            body.to_string().contains("does not enforce output constraints"),
+            body.to_string()
+                .contains("does not enforce output constraints"),
             "{body}"
         );
         assert_eq!(

@@ -1049,12 +1049,10 @@ pub(crate) fn config_path(args: &[String]) -> Result<PathBuf, StartupError> {
             "unknown argument {extra:?} beside --config (the configuration file carries the settings; \
              `enginesrv serve --help` lists the flags of a simplified start)\n{HELP}"
         ))),
-        [flag, ..] if flag.starts_with('-') => Err(StartupError(format!(
-            "unknown argument {flag:?}\n{HELP}"
-        ))),
-        [word, ..] => Err(StartupError(format!(
-            "unknown command {word:?}\n{HELP}"
-        ))),
+        [flag, ..] if flag.starts_with('-') => {
+            Err(StartupError(format!("unknown argument {flag:?}\n{HELP}")))
+        }
+        [word, ..] => Err(StartupError(format!("unknown command {word:?}\n{HELP}"))),
         _ => Err(StartupError(format!(
             "no command given: enginesrv --config <path> serves a configuration file, \
              enginesrv serve --model <path> serves one model\n{HELP}"
@@ -1076,9 +1074,17 @@ mod tests {
         let extra = config_path(&args(&["--config", "f.json", "--verbose"])).expect_err("unknown");
         assert!(extra.0.contains("\"--verbose\""), "{}", extra.0);
         let flag = config_path(&args(&["--verbose"])).expect_err("unknown");
-        assert!(flag.0.contains("unknown argument \"--verbose\""), "{}", flag.0);
+        assert!(
+            flag.0.contains("unknown argument \"--verbose\""),
+            "{}",
+            flag.0
+        );
         let word = config_path(&args(&["frobnicate"])).expect_err("unknown");
-        assert!(word.0.contains("unknown command \"frobnicate\""), "{}", word.0);
+        assert!(
+            word.0.contains("unknown command \"frobnicate\""),
+            "{}",
+            word.0
+        );
         let none = config_path(&[]).expect_err("no command");
         assert!(none.0.contains("no command given"), "{}", none.0);
         assert_eq!(

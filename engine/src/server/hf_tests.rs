@@ -876,7 +876,10 @@ fn print_config_refuses_an_uncached_repo_without_downloading() {
     )
     .expect_err("refused");
     let text = error.to_string();
-    assert!(text.contains("--print-config never downloads a model"), "{text}");
+    assert!(
+        text.contains("--print-config never downloads a model"),
+        "{text}"
+    );
     assert!(text.contains("org/m"), "{text}");
     assert!(
         !repo_cache_dir(dir.path(), "org/m").join("blobs").exists(),

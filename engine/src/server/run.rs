@@ -645,9 +645,8 @@ pub(crate) fn start_one(
         let (_, mut reason) =
             default_prefix_reuse_reason(config, std::env::var_os("Q36_P2P_PREFIX").as_deref());
         if config.family == flint::FAMILY && !flint_opt_in {
-            reason =
-                "Flint keeps prefix reuse opt-in: set FIFI_FLINT_PREFIX_REUSE=1 to enable it"
-                    .to_string();
+            reason = "Flint keeps prefix reuse opt-in: set FIFI_FLINT_PREFIX_REUSE=1 to enable it"
+                .to_string();
         } else if config.family == inkling2_mini::FAMILY && !inkling_metal_prefix_allowed {
             reason =
                 "the Inkling Metal prefix envelope is not qualified for this model".to_string();
@@ -1499,7 +1498,10 @@ pub(crate) fn default_prefix_reuse_reason(
         }
         return (
             false,
-            format!("{} is not qualified for prefix reuse on this build", engine.family),
+            format!(
+                "{} is not qualified for prefix reuse on this build",
+                engine.family
+            ),
         );
     }
     if !cfg!(all(feature = "native-cuda", target_os = "linux")) {
@@ -1544,7 +1546,10 @@ pub(crate) fn default_prefix_reuse_reason(
         q36_factory::FAMILY => {
             let tiered = engine.qwen36.as_ref().is_some_and(|o| o.tiered.is_some());
             if tiered {
-                (false, "the tiered expert mode resolves reuse off".to_string())
+                (
+                    false,
+                    "the tiered expert mode resolves reuse off".to_string(),
+                )
             } else if p2p_env == Some(std::ffi::OsStr::new("1")) {
                 (false, "Q36_P2P_PREFIX=1 resolves reuse off".to_string())
             } else {
@@ -1802,7 +1807,10 @@ mod tests {
         for value in ["0", "false", "off", "yes", "", "2"] {
             assert!(!record_requested(Some(value)), "{value:?}");
         }
-        assert!(!record_requested(None), "an absent variable keeps ordinary output");
+        assert!(
+            !record_requested(None),
+            "an absent variable keeps ordinary output"
+        );
     }
 
     #[test]
@@ -1817,7 +1825,6 @@ mod tests {
         ])
         .expect("help exits cleanly");
     }
-
 
     use super::{
         apply_replay_overrides, block_match_line, block_match_note, defaults_line,

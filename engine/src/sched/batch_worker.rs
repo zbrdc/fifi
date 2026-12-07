@@ -1593,9 +1593,7 @@ fn work_loop<E: ExecutorOps>(
             }
             // A constraint this executor does not enforce is refused before the job takes a slot:
             // the alternative is a reply that silently ignores the client's `response_format`.
-            if job.generation.sampler.is_constrained()
-                && !executor.enforces_output_constraints()
-            {
+            if job.generation.sampler.is_constrained() && !executor.enforces_output_constraints() {
                 if !fresh {
                     unregister(shared, &job);
                 }

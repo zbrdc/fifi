@@ -263,9 +263,9 @@ pub fn run(action: &Action) -> Result<(), String> {
                 if let (Some(path), Some(result)) = (config, &validation) {
                     println!("config {}:", path.display());
                     match result {
-                        Ok(summary) => {
-                            summary_lines(summary).iter().for_each(|line| println!("  {line}"))
-                        }
+                        Ok(summary) => summary_lines(summary)
+                            .iter()
+                            .for_each(|line| println!("  {line}")),
                         Err(error) => println!("  INVALID: {error}"),
                     }
                 }
@@ -351,8 +351,7 @@ pub fn validate_config_with(
     path: &std::path::Path,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<PreflightSummary, String> {
-    crate::server::config::preflight_config_errors(path, lookup)
-        .map_err(|errors| errors.join("; "))
+    crate::server::config::preflight_config_errors(path, lookup).map_err(|errors| errors.join("; "))
 }
 
 /// The human-readable lines of a preflight summary.
@@ -876,7 +875,8 @@ mod tests {
         )
         .expect("write");
         let lookup = |name: &str| (name == "FIFI_TEST_VALIDATE_KEY").then(|| "k".to_string());
-        let error = validate_config_with(&path, lookup).expect_err("the missing directory is invalid");
+        let error =
+            validate_config_with(&path, lookup).expect_err("the missing directory is invalid");
         assert!(error.contains("does not exist"), "{error}");
         // The same file with the directories present is valid.
         let good = dir.path().join("good.json");
@@ -929,8 +929,14 @@ mod tests {
     #[test]
     fn doctor_text_renders_unavailable_facts() {
         let text = render_doctor(&no_backend_facts());
-        assert!(text.contains("backends compiled in: none (fake family only)"), "{text}");
-        assert!(text.contains("unavailable (the CUDA backend is not compiled into this build)"), "{text}");
+        assert!(
+            text.contains("backends compiled in: none (fake family only)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("unavailable (the CUDA backend is not compiled into this build)"),
+            "{text}"
+        );
         assert!(text.contains("host RAM total: 64.00 GiB"), "{text}");
     }
 

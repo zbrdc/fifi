@@ -855,7 +855,10 @@ mod tests {
         // The engine under test is the `fake` family, which scripts its tokens and therefore
         // refuses a constrained request: the capability is reported as absent, not as present.
         assert_eq!(body["capabilities"]["grammar_constrained"], false);
-        assert_eq!(body["engines"][0]["capabilities"]["grammar_constrained"], false);
+        assert_eq!(
+            body["engines"][0]["capabilities"]["grammar_constrained"],
+            false
+        );
         assert_eq!(
             body["capabilities"]["launch_families"]["qwen3_6_35b_a3b"]["kv_dtypes"],
             serde_json::json!(["f32", "bf16", "q8"])
