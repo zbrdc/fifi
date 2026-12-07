@@ -4281,6 +4281,15 @@ pub(crate) fn plan_step_rows_for_free_with_recurrent_policy_and_default(
     try_plan(1)
 }
 
+/// Planned startup capacity and policy outcome returned by [`plan_step_rows`].
+pub(crate) struct PlannedStepRows {
+    pub(crate) rows: usize,
+    pub(crate) funded_sessions: usize,
+    pub(crate) backed_recurrent_sessions: Option<usize>,
+    pub(crate) q8_kv: bool,
+    pub(crate) dormant: Option<DormantExecConfig>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_step_rows<P>(
     ctx: &CudaContext,
@@ -4292,7 +4301,7 @@ pub(crate) fn plan_step_rows<P>(
     sessions: usize,
     exact_sessions: bool,
     probe_open: impl FnOnce(bool) -> Result<(P, bool), EngError>,
-) -> Result<(usize, usize, Option<usize>, bool, Option<DormantExecConfig>), EngError> {
+) -> Result<PlannedStepRows, EngError> {
     let per_position = step_bytes_per_position(spec)?;
     let q8 = spec.q8_kv();
     let dormant = DormantExecConfig::from_env()?;
@@ -4372,13 +4381,13 @@ pub(crate) fn plan_step_rows<P>(
             sessions.max(1),
         );
     }
-    Ok((
-        plan.rows,
-        plan.funded_sessions,
+    Ok(PlannedStepRows {
+        rows: plan.rows,
+        funded_sessions: plan.funded_sessions,
         backed_recurrent_sessions,
-        q8,
+        q8_kv: q8,
         dormant,
-    ))
+    })
 }
 
 pub(crate) fn open_step_state_and_dormant(

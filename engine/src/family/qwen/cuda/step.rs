@@ -623,7 +623,7 @@ impl<'a> LoopStep<'a> {
         let (_prog_active, plan_trained, plan_requested) =
             prog_kv::initial_budget_for_progressive_kv(requested, trained)?;
         let floor = plan_requested.unwrap_or(plan_trained).min(prefill_rows);
-        let (rows, funded_sessions, backed_recurrent_sessions, q8, dormant) = plan_step_rows(
+        let planned = plan_step_rows(
             &ctx,
             &plan_spec,
             plan_trained,
@@ -656,18 +656,26 @@ impl<'a> LoopStep<'a> {
         let mut step = Self::open_spec_with(
             ctx,
             weights,
+<<<<<<< HEAD
             desc,
             rows,
             q8,
             dormant,
+=======
+            model,
+            routing,
+            planned.rows,
+            planned.q8_kv,
+            planned.dormant,
+>>>>>>> c3c1abe9f8 (fix(step): replace plan_step_rows tuple return with PlannedStepRows struct for clippy)
             expert_store,
             has_external_routed,
             max_ceiling,
             prefill_rows,
             None,
         )?;
-        step.funded_sessions = Some(funded_sessions);
-        step.backed_recurrent_sessions = backed_recurrent_sessions;
+        step.funded_sessions = Some(planned.funded_sessions);
+        step.backed_recurrent_sessions = planned.backed_recurrent_sessions;
         Ok(step)
     }
 
