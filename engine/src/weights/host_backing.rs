@@ -37,7 +37,7 @@ const PARALLEL_COPY_ALIGN: usize = 4096;
 /// Upper bound on concurrent userspace copy threads per range.
 const MAX_COPY_THREADS: usize = 8;
 
-/// Minimum total checkpoint bytes before the worker loader probes `/proc/self/io` to bypass
+/// Minimum total checkpoint bytes before the worker loader probes `/proc/thread-self/io` to bypass
 /// `MAP_SHARED` fault-around on cold storage in favor of sequential `pread` readahead.
 const COLD_PROBE_MIN_BYTES: u64 = 64 << 20;
 
@@ -46,8 +46,8 @@ const COLD_PROBE_MIN_BYTES: u64 = 64 << 20;
 #[cfg(target_os = "linux")]
 const COLD_PROBE_SAMPLES: usize = 8;
 
-/// Number of probes incurring physical block I/O (`>= 4 KiB` delta in `/proc/self/io` `read_bytes`)
-/// before a checkpoint is classified as cold and routed to sequential `pread` readahead.
+/// Number of probes incurring physical block I/O (`>= 4 KiB` delta in `/proc/thread-self/io`
+/// `read_bytes`) before a checkpoint is classified as cold and routed to sequential `pread`.
 #[cfg(target_os = "linux")]
 const COLD_PROBE_MAX_DISK_HITS: usize = 3;
 
@@ -446,8 +446,8 @@ impl<'a> BackingReaderGuard<'a> {
 }
 
 #[cfg(target_os = "linux")]
-fn proc_self_io_read_bytes() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/self/io").ok()?;
+fn proc_thread_io_read_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/thread-self/io").ok()?;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("read_bytes:") {
             return rest.trim().parse::<u64>().ok();
@@ -457,11 +457,11 @@ fn proc_self_io_read_bytes() -> Option<u64> {
 }
 
 /// Probes up to [`COLD_PROBE_SAMPLES`] evenly spaced offsets across open checkpoint `files` with
-/// 1-byte `pread`s and observes `/proc/self/io` `read_bytes` to detect cold storage without
-/// mapping gigabytes or introducing `unsafe`.
+/// 1-byte `pread`s and observes thread-local `/proc/thread-self/io` `read_bytes` to detect cold
+/// storage without mapping gigabytes, polluting from sibling threads, or introducing `unsafe`.
 ///
 /// Returns `true` when the checkpoint appears warm in the OS page cache (or below
-/// `min_total_bytes`, or when `/proc/self/io` is unavailable), and `false` when at least
+/// `min_total_bytes`, or when `/proc/thread-self/io` is unavailable), and `false` when at least
 /// [`COLD_PROBE_MAX_DISK_HITS`] probes triggered physical block-device reads.
 #[cfg(target_os = "linux")]
 pub(crate) fn probe_files_warm_in_page_cache(
@@ -477,7 +477,7 @@ pub(crate) fn probe_files_warm_in_page_cache(
     if total_bytes < min_total_bytes || total_bytes < 4096 {
         return true;
     }
-    if proc_self_io_read_bytes().is_none() {
+    if proc_thread_io_read_bytes().is_none() {
         return true;
     }
     let step = (total_bytes / (COLD_PROBE_SAMPLES as u64 + 1)).max(4096);
@@ -499,13 +499,13 @@ pub(crate) fn probe_files_warm_in_page_cache(
         let Some((file, offset)) = picked else {
             break;
         };
-        let Some(before) = proc_self_io_read_bytes() else {
+        let Some(before) = proc_thread_io_read_bytes() else {
             return true;
         };
         if file.read_exact_at(&mut byte, offset).is_err() {
             return true;
         }
-        let Some(after) = proc_self_io_read_bytes() else {
+        let Some(after) = proc_thread_io_read_bytes() else {
             return true;
         };
         if after.saturating_sub(before) >= 4096 {
@@ -882,8 +882,8 @@ impl SharedHostWeightBacking {
     }
 
     fn finish_streaming_pte_release(&self) {
-        self.reap_active.store(false, Ordering::Release);
         let mut guard = self.reap_sink.lock().unwrap_or_else(|e| e.into_inner());
+        self.reap_active.store(false, Ordering::Release);
         if let Some(mut sink) = guard.take() {
             sink.flush_into_channel();
             // Dropping `sink` drops `sink.tx`, waking and terminating the reaper thread.
@@ -1661,10 +1661,10 @@ mod tests {
         let _ = crate::weights::page_cache::drop_file_range(&f, 0, len as u64);
         // On tmpfs, POSIX_FADV_DONTNEED is a no-op and read_bytes stays 0; on block storage
         // the evicted file must probe cold.
-        let before = proc_self_io_read_bytes();
+        let before = proc_thread_io_read_bytes();
         let warm_after_evict =
             probe_files_warm_in_page_cache(std::slice::from_ref(&f), &[len as u64], 0);
-        let after = proc_self_io_read_bytes();
+        let after = proc_thread_io_read_bytes();
         if let (Some(b), Some(a)) = (before, after)
             && a.saturating_sub(b) >= 4096 * COLD_PROBE_MAX_DISK_HITS as u64
         {
