@@ -279,11 +279,8 @@ impl GgufWeights {
     /// weight backing so transient worker uploads keep `VmRSS` bounded and drop final `munmap`
     /// latency to <1 ms without evicting OS page cache.
     #[cfg_attr(
-        not(any(test, feature = "native-cuda")),
-        allow(
-            dead_code,
-            reason = "called by the CUDA borrowed loader RAII guard and unit tests"
-        )
+        not(feature = "native-cuda"),
+        allow(dead_code, reason = "called by the CUDA borrowed loader RAII guard")
     )]
     pub(crate) fn begin_streaming_pte_release(&self) -> Option<StreamingPteReaperGuard> {
         self.current_host_backing()

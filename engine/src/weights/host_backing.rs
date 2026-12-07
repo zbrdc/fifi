@@ -43,10 +43,12 @@ const COLD_PROBE_MIN_BYTES: u64 = 64 << 20;
 
 /// Number of evenly spaced single-byte probes used to distinguish warm page-cache checkpoints
 /// from cold NVMe checkpoints before mapping in a worker loader.
+#[cfg(target_os = "linux")]
 const COLD_PROBE_SAMPLES: usize = 8;
 
 /// Number of probes incurring physical block I/O (`>= 4 KiB` delta in `/proc/self/io` `read_bytes`)
 /// before a checkpoint is classified as cold and routed to sequential `pread` readahead.
+#[cfg(target_os = "linux")]
 const COLD_PROBE_MAX_DISK_HITS: usize = 3;
 
 /// Accumulated copied bytes per streaming reaper flush (`1 GiB` keeps worker `VmRSS` bounded and
@@ -808,7 +810,7 @@ impl SharedHostWeightBacking {
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         {
             let _ = window_bytes;
-            return None;
+            None
         }
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         {
