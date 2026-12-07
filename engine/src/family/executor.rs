@@ -2025,6 +2025,13 @@ where
             Self::Spec(b) => b.set_tenant_scope(scope),
         }
     }
+
+    fn coalesce_qualified_default(&self) -> bool {
+        match self {
+            Self::Plain(a) => a.coalesce_qualified_default(),
+            Self::Spec(b) => b.coalesce_qualified_default(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4212,5 +4219,39 @@ mod tests {
             Some(key.len())
         );
         assert_eq!(exec.restore_prefix(&mut st, &prompt).unwrap(), key.len());
+    }
+
+    #[test]
+    fn either_executor_forwards_coalesce_qualified_default() {
+        struct FlagExec(bool);
+        impl ExecutorOps for FlagExec {
+            type Session = DecodeSession;
+            fn history<'s>(&self, st: &'s DecodeSession) -> &'s [u32] {
+                st.history()
+            }
+            fn reset(&mut self, _st: &mut DecodeSession) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn prefill(&mut self, _st: &mut DecodeSession, _toks: &[u32]) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn decode(
+                &mut self,
+                _st: &mut DecodeSession,
+                _generation: &mut GenerationState,
+            ) -> Result<DecodeBatch, EngError> {
+                Err(EngError::BadRequest("unused".to_string()))
+            }
+            fn boundary(&mut self, _st: &mut DecodeSession) {}
+            fn coalesce_qualified_default(&self) -> bool {
+                self.0
+            }
+        }
+        let plain: super::EitherExecutor<FlagExec, FlagExec> =
+            super::EitherExecutor::Plain(FlagExec(true));
+        let spec: super::EitherExecutor<FlagExec, FlagExec> =
+            super::EitherExecutor::Spec(FlagExec(false));
+        assert!(plain.coalesce_qualified_default());
+        assert!(!spec.coalesce_qualified_default());
     }
 }

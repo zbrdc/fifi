@@ -47,7 +47,7 @@ use crate::family::gemma::gemma4::gguf::ple_rows_from_merged;
 use crate::family::kv_ring::KvRing;
 use crate::family::spec::{AttentionKind, NEMOTRON_BOLT_E4B};
 use crate::family::step::chunk_identity::{
-    BoltCowLayoutTerms, ScopedCausalNamespace, bolt_cow_scoped_namespace,
+    GpuCowLayoutTerms, ScopedCausalNamespace, gpu_cow_scoped_namespace,
 };
 use crate::kernels::cuda::DeviceRange;
 use crate::kernels::cuda::prefill::attn_prefill::{
@@ -247,53 +247,12 @@ pub(crate) fn attn_split_wanted() -> Result<bool, EngError> {
     split_armed_from(std::env::var(ATTN_SPLIT_VAR).ok().as_deref())
 }
 
-/// Environment variable that controls Honeycomb GPU Copy-on-Write physical KV8 block sharing on
-/// Bolt's four physical global attention layers (keeping the 20 local sliding-window rings private
-/// per session).
-///
-/// Uses tri-state activation (`env_override.unwrap_or(qualified_default)`): enabled automatically
-/// on qualified compute capabilities with paged `WideAttention` active (`is_honeycomb_qualified_cc`),
-/// while retaining `0`/`off`/`false` as an unconditional rollback override and `1`/`on`/`true` as
-/// explicit opt-in on unqualified devices (such as SM72 Xavier fallback).
-pub(crate) const GPU_COW_VAR: &str = "FIFI_HONEYCOMB_GPU_COW";
-
-/// Compute capabilities where Bolt E4B Honeycomb (in-flight cold-prefix coalescing + GPU CoW KV8
-/// with compile-time paged `WideAttention`) has passed full live qualification AND live
-/// automatic-dispatch + rollback verification:
-/// - Ampere SM86 (`(8, 6)`, RTX 3090): 3.5K/12.8K four-arm, 32K (`c=4,8`), 64K (`c=2,4`),
-///   partial-block CoW, mid-flight cancellation, mixed prefill/decode stress, and live
-///   zero-env-var auto-activation + `=0` rollback verification.
-/// - Ada SM89 (`(8, 9)`, RTX 4050): 3.5K & 12.8K four-arm recovery, 0-ULP live Bolt E2E, Compute
-///   Sanitizer memcheck/synccheck/racecheck 0 errors/0 hazards, 40/40 baseline parity checks, and live
-///   zero-env-var auto-activation + `=0` rollback verification (8/8 exact parity).
-///
-/// Unqualified devices (including Volta SM72 Jetson AGX Xavier, where paged `WideAttention` is
-/// unsupported and fallback performance is not yet independently qualified) remain opt-in
-/// (`FIFI_HONEYCOMB_GPU_COW=1` / `FIFI_HONEYCOMB_COALESCE=1`).
-pub(crate) fn is_honeycomb_qualified_cc(cc: (u32, u32)) -> bool {
-    matches!(cc, (8, 6) | (8, 9))
-}
-
-pub(crate) fn gpu_cow_armed_from_with_default(
-    raw: Option<&str>,
-    qualified_default: bool,
-) -> Result<bool, EngError> {
-    match raw {
-        None => Ok(qualified_default),
-        Some(v) => crate::env_switch::parse_bool_word(v, false).ok_or_else(|| {
-            EngError::BadRequest(format!(
-                "honeycomb gpu cow kv: {GPU_COW_VAR} accepts 1, true, on, 0, false or off; got {v:?}"
-            ))
-        }),
-    }
-}
-
-pub(crate) fn gpu_cow_wanted_with_default(qualified_default: bool) -> Result<bool, EngError> {
-    gpu_cow_armed_from_with_default(
-        std::env::var("FIFI_HONEYCOMB_GPU_COW").ok().as_deref(),
-        qualified_default,
-    )
-}
+#[cfg(test)]
+use crate::family::session_park::gpu_cow_armed_from_with_default;
+pub(crate) use crate::family::session_park::{
+    GPU_COW_VAR, gpu_cow_wanted_with_default,
+    is_honeycomb_gpu_cow_qualified_cc as is_honeycomb_qualified_cc,
+};
 
 /// Shared GPU CoW block pool state owned by [`Bolt`] when `FIFI_HONEYCOMB_GPU_COW=1`.
 struct BoltCow {
@@ -1085,10 +1044,11 @@ fn load_choosing_inner(
         let capped_pool_cells = cow_pool_cells.min(max_useful_cells);
         let total_blocks = (capped_pool_cells / KV8_BT_BLOCK_TOKENS).max(2);
         let usable_blocks = total_blocks - 1;
-        let ns = bolt_cow_scoped_namespace(
+        let ns = gpu_cow_scoped_namespace(
+            "gemma4.bolt",
             &weights_identity,
             None,
-            BoltCowLayoutTerms {
+            GpuCowLayoutTerms {
                 global_layers: global_physical_count,
                 kv_heads: KV_HEADS,
                 head_dim: GLOBAL_HEAD,

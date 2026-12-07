@@ -54,7 +54,9 @@ use crate::family::step::chunk_identity::{
     RopeAndLayoutSpec, opaque_model_digest, park_template_digest, step_text_digests,
 };
 use crate::family::step::dormant_stage::{BlockPlaneLayout, ChunkId};
+use crate::family::step::layout::RecurrentKind as StepRecurrentKind;
 use crate::family::step::peer_tier::PeerTierConfig;
+use crate::family::step::snapshot::SnapshotShape;
 
 #[cfg(feature = "native-cuda")]
 use crate::family::decode_step::state_layout::{KvPool, StateLayout};
@@ -786,22 +788,223 @@ pub(crate) fn auto_park_qualified_geometry(
         && head_dim == 256
 }
 
-/// Default `FIFI_HONEYCOMB_SESSION_PARK` mode when unset.
+/// Environment variable that controls Honeycomb GPU Copy-on-Write physical KV8 block sharing on
+/// supported paged attention pools.
 ///
-/// Auto session parking is qualified on Ampere+ (`sm_80`+) discrete CUDA devices
-/// (e.g. RTX 3090 `sm_86`). Pre-Ampere / unified-memory Jetson Xavier (`sm_72`)
-/// stays default-off so `CardHost::save_prefix`'s live host-budget reclamation
-/// protects the OS memory floor; explicit `FIFI_HONEYCOMB_SESSION_PARK=auto|1`
-/// remains available on all devices.
-pub(crate) fn auto_park_default_mode(
-    geometry_qualified: bool,
-    is_ampere_or_newer: bool,
-) -> SessionParkMode {
-    if geometry_qualified && is_ampere_or_newer {
+/// Uses tri-state activation (`env_override.unwrap_or(qualified_default)`): enabled automatically
+/// on qualified compute capabilities with paged `WideAttention` active
+/// (`is_honeycomb_gpu_cow_qualified_cc`), while retaining `0`/`off`/`false` as an unconditional
+/// rollback override and `1`/`on`/`true` as explicit opt-in on unqualified devices.
+pub(crate) const GPU_COW_VAR: &str = "FIFI_HONEYCOMB_GPU_COW";
+
+/// Compute capabilities where Honeycomb GPU CoW KV8 with compile-time paged `WideAttention` has
+/// passed live qualification plus zero-env-var auto-activation and `=0` rollback verification:
+/// - Ampere SM86 (`(8, 6)`): full multi-context four-arm, partial-block CoW, mid-flight cancel,
+///   mixed prefill/decode stress, and live unset/`=0` rollback verification.
+/// - Ada SM89 (`(8, 9)`): four-arm recovery, 0-ULP E2E, Compute Sanitizer memcheck/synccheck/
+///   racecheck clean, baseline parity, and live unset/`=0` rollback verification.
+///
+/// Unqualified devices (such as Volta SM72 integrated fallback) remain opt-in.
+pub(crate) fn is_honeycomb_gpu_cow_qualified_cc(cc: (u32, u32)) -> bool {
+    matches!(cc, (8, 6) | (8, 9))
+}
+
+pub(crate) fn gpu_cow_armed_from_with_default(
+    raw: Option<&str>,
+    qualified_default: bool,
+) -> Result<bool, EngError> {
+    match raw {
+        None => Ok(qualified_default),
+        Some(v) => crate::env_switch::parse_bool_word(v, false).ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "honeycomb gpu cow kv: {GPU_COW_VAR} accepts 1, true, on, 0, false or off; got {v:?}"
+            ))
+        }),
+    }
+}
+
+pub(crate) fn gpu_cow_wanted_with_default(qualified_default: bool) -> Result<bool, EngError> {
+    gpu_cow_armed_from_with_default(
+        std::env::var("FIFI_HONEYCOMB_GPU_COW").ok().as_deref(),
+        qualified_default,
+    )
+}
+
+/// Minimum host store budget above the OS memory floor required to arm automatic Honeycomb
+/// session parking without encroaching on OS headroom (`DEFAULT_GDN_ANCHOR_BUDGET_MIB` + 256 MiB).
+pub(crate) const MIN_AUTO_PARK_HOST_BYTES: u64 =
+    (DEFAULT_GDN_ANCHOR_BUDGET_MIB + 256) * 1024 * 1024;
+
+/// Minimum host park budget retained when elastic host-memory clamping shrinks an unset default
+/// park store on smaller-RAM discrete hosts.
+const MIN_CLAMPED_PARK_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Hardware and physical-memory admission inputs for automatic Honeycomb session parking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AutoParkAdmissionInput {
+    pub(crate) geometry_qualified: bool,
+    pub(crate) is_ampere: bool,
+    pub(crate) is_integrated: bool,
+    pub(crate) pooled_funded: bool,
+    /// Available host store budget above the OS floor (`None` when host memory is unreadable).
+    pub(crate) host_budget_bytes: Option<u64>,
+}
+
+/// Resolves the default `FIFI_HONEYCOMB_SESSION_PARK` mode from structural geometry, discrete
+/// Ampere+ hardware, authoritative VRAM-funded multi-session concurrency, and physical host-RAM
+/// headroom (without imposing another family's total-VRAM threshold).
+pub(crate) fn auto_park_admitted_mode(input: AutoParkAdmissionInput) -> SessionParkMode {
+    let host_ok = input
+        .host_budget_bytes
+        .is_none_or(|budget| budget >= MIN_AUTO_PARK_HOST_BYTES);
+    if input.geometry_qualified
+        && input.is_ampere
+        && !input.is_integrated
+        && input.pooled_funded
+        && host_ok
+    {
         SessionParkMode::Auto
     } else {
         DEFAULT_ENV_PARK_MODE
     }
+}
+
+/// Elastically clamps an unset default host park budget so automatic parking stays inside the
+/// host's physical-memory budget above the OS floor while preserving the full default on roomy
+/// hosts.
+pub(crate) fn clamp_default_park_budget_to_host(
+    default_park_bytes: u64,
+    gdn_budget_bytes: u64,
+    host_budget_bytes: Option<u64>,
+) -> u64 {
+    let Some(host_budget) = host_budget_bytes else {
+        return default_park_bytes;
+    };
+    let available = host_budget
+        .saturating_sub(gdn_budget_bytes)
+        .max(MIN_CLAMPED_PARK_BUDGET_BYTES);
+    default_park_bytes.min(available)
+}
+
+/// Default `FIFI_HONEYCOMB_SESSION_PARK` mode when unset.
+///
+/// Auto session parking is qualified on Ampere+ (`sm_80`+) discrete CUDA devices. Pre-Ampere or
+/// unified-memory devices stay default-off so live host-budget reclamation protects the OS memory
+/// floor; explicit `FIFI_HONEYCOMB_SESSION_PARK=auto|1` remains available on all devices.
+#[cfg(test)]
+pub(crate) fn auto_park_default_mode(
+    geometry_qualified: bool,
+    is_ampere_or_newer: bool,
+) -> SessionParkMode {
+    auto_park_admitted_mode(AutoParkAdmissionInput {
+        geometry_qualified,
+        is_ampere: is_ampere_or_newer,
+        is_integrated: false,
+        pooled_funded: true,
+        host_budget_bytes: None,
+    })
+}
+
+/// Structural capability and resource-admission inputs for independent Honeycomb P1 in-flight
+/// cold-prefix coalescing on shared [`crate::family::step::pooled_host::PooledStepHost`] paths.
+///
+/// Kept strictly independent of session parking, GPU CoW, and disk persistence eligibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CoalesceCapabilityInput {
+    pub(crate) is_ampere: bool,
+    pub(crate) is_integrated: bool,
+    pub(crate) pooled_multi_session: bool,
+    pub(crate) resident_state_hot: bool,
+    pub(crate) shape_qualified: bool,
+}
+
+/// Returns `true` iff hardware capability, authoritative pooled multi-session admission,
+/// resident state availability, and qualified snapshot structure independently authorize automatic
+/// P1 cold-prefix coalescing.
+pub(crate) const fn scoped_auto_coalesce_admitted(input: CoalesceCapabilityInput) -> bool {
+    input.is_ampere
+        && !input.is_integrated
+        && input.pooled_multi_session
+        && input.resident_state_hot
+        && input.shape_qualified
+}
+
+/// Returns `true` iff `shape` matches a structurally qualified, single-pass, non-sliding, dense
+/// hybrid DeltaNet snapshot geometry verified for automatic P1 cold-prefix coalescing:
+/// - Two-plane symmetric GQA `(heads_kv=2, head_dim=256)` in `F16` or `Int8G32` (30/10-style
+///   hybrid DeltaNet + full attention).
+/// - Single-plane latent MLA `(heads_kv=1, head_dim=576)` in `F16` (18/7-style hybrid DeltaNet
+///   + MLA).
+///
+/// Unqualified layouts (including looped recurrence, QSA/PLE auxiliary rings, sliding windows,
+/// pure-attention layouts, and wider unverified GQA shapes such as `heads_kv=4`) stay `false`.
+pub(crate) fn auto_coalesce_qualified_step_shape(shape: &SnapshotShape) -> bool {
+    if !shape.recurrence.is_stock()
+        || shape.extra_fixed.is_some()
+        || shape.recurrent_kind != Some(StepRecurrentKind::DeltaNet)
+        || shape.ring.is_none()
+        || shape.record.is_none()
+        || shape.visits.is_empty()
+        || !shape.visit_transforms.iter().all(|t| {
+            matches!(
+                *t,
+                crate::family::kv_format::KvTransformMeta::NONE
+                    | crate::family::kv_format::KvTransformMeta::FWHT_Q8_D256
+            )
+        })
+    {
+        return false;
+    }
+    let first = shape.visits[0];
+    if !shape.visits.iter().all(|v| {
+        v.window.is_none()
+            && v.indexer.is_none()
+            && v.row_shape == first.row_shape
+            && v.k_format == first.k_format
+            && v.v_format == first.v_format
+    }) {
+        return false;
+    }
+    let two_plane_gqa2_d256 = first.row_shape
+        == KvRowShape {
+            heads_kv: 2,
+            head_dim: 256,
+        }
+        && first.v_format == Some(first.k_format)
+        && matches!(
+            first.k_format,
+            KvFormat::F16
+                | KvFormat::Int8 {
+                    group: 32,
+                    scale_bytes: 2
+                }
+        );
+    let single_plane_mla576 = first.row_shape
+        == KvRowShape {
+            heads_kv: 1,
+            head_dim: 576,
+        }
+        && first.v_format.is_none()
+        && first.k_format == KvFormat::F16;
+    two_plane_gqa2_d256 || single_plane_mla576
+}
+
+/// Evaluates [`scoped_auto_coalesce_admitted`] directly from a CUDA context, step snapshot shape,
+/// authoritative pooled multi-session admission, and resident hot-state availability.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn eval_cuda_scoped_auto_coalesce(
+    ctx: &CudaContext,
+    shape: &SnapshotShape,
+    pooled_multi_session: bool,
+    resident_state_hot: bool,
+) -> bool {
+    scoped_auto_coalesce_admitted(CoalesceCapabilityInput {
+        is_ampere: ctx.is_ampere().unwrap_or(false),
+        is_integrated: crate::kernels::cuda::device_is_integrated().unwrap_or(true),
+        pooled_multi_session,
+        resident_state_hot,
+        shape_qualified: auto_coalesce_qualified_step_shape(shape),
+    })
 }
 
 /// Minimum CUDA-allocatable total device VRAM required for scoped automatic pooled + Honeycomb
@@ -6183,20 +6386,32 @@ impl SessionParkStore {
     pub(crate) fn from_loop_step_env_with_kv_cache(
         ctx: &CudaContext,
         spec: &StepPlanSpec,
-        q8_kv: bool,
+        (q8_kv, funded_sessions): (bool, Option<usize>),
         kv_cache: Option<&crate::family::kv_disk::Resolved>,
     ) -> Result<OpenedSessionPark, EngError> {
-        let default_mode = auto_park_default_mode(
-            auto_park_qualified_geometry(
+        let host_budget =
+            crate::family::mem::host_store_budget(crate::family::mem::process_resident_bytes());
+        let default_mode = auto_park_admitted_mode(AutoParkAdmissionInput {
+            geometry_qualified: auto_park_qualified_geometry(
                 spec.family,
                 (spec.delta_slots, spec.attend_slots),
                 (spec.heads_q, spec.heads_kv, spec.head_dim),
             ),
-            ctx.is_ampere().unwrap_or(false),
-        );
+            is_ampere: ctx.is_ampere().unwrap_or(false),
+            is_integrated: crate::kernels::cuda::device_is_integrated().unwrap_or(true),
+            pooled_funded: funded_sessions.is_none_or(|f| f > 1),
+            host_budget_bytes: host_budget,
+        });
         let mut cfg = SessionParkConfig::from_env_with_default(default_mode)?;
         if !cfg.any_armed() {
             return Ok((None, None));
+        }
+        if parse_env_opt("FIFI_HONEYCOMB_PARK_BUDGET_MIB")?.is_none() {
+            cfg.park_budget_bytes = clamp_default_park_budget_to_host(
+                cfg.park_budget_bytes,
+                cfg.gdn_budget_bytes,
+                host_budget,
+            );
         }
         let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
         let shared = cfg.apply_kv_cache_nvme_default(nvme_raw.as_deref(), kv_cache, true)?;
@@ -6390,10 +6605,25 @@ impl SessionParkStore {
         theta: f32,
         identity: &PrefixIdentity,
     ) -> Result<Option<Self>, EngError> {
-        let default_mode = auto_park_default_mode(true, ctx.is_ampere().unwrap_or(false));
-        let cfg = SessionParkConfig::from_env_with_default(default_mode)?;
+        let host_budget =
+            crate::family::mem::host_store_budget(crate::family::mem::process_resident_bytes());
+        let default_mode = auto_park_admitted_mode(AutoParkAdmissionInput {
+            geometry_qualified: true,
+            is_ampere: ctx.is_ampere().unwrap_or(false),
+            is_integrated: crate::kernels::cuda::device_is_integrated().unwrap_or(true),
+            pooled_funded: true,
+            host_budget_bytes: host_budget,
+        });
+        let mut cfg = SessionParkConfig::from_env_with_default(default_mode)?;
         if !cfg.any_armed() {
             return Ok(None);
+        }
+        if parse_env_opt("FIFI_HONEYCOMB_PARK_BUDGET_MIB")?.is_none() {
+            cfg.park_budget_bytes = clamp_default_park_budget_to_host(
+                cfg.park_budget_bytes,
+                cfg.gdn_budget_bytes,
+                host_budget,
+            );
         }
         Self::from_qwen36_config(ctx, layout, rotary_dim, theta, identity, cfg).map(Some)
     }
@@ -15720,5 +15950,216 @@ mod tests {
                 "legacy q8={q8_kv} single_plane={single_plane} must not double-count two-plane blocks"
             );
         }
+    }
+
+    #[test]
+    fn gpu_cow_policy_tri_state_and_cc_scope() {
+        assert!(is_honeycomb_gpu_cow_qualified_cc((8, 6)));
+        assert!(is_honeycomb_gpu_cow_qualified_cc((8, 9)));
+        assert!(!is_honeycomb_gpu_cow_qualified_cc((7, 2)));
+        assert!(!is_honeycomb_gpu_cow_qualified_cc((8, 0)));
+        assert!(gpu_cow_armed_from_with_default(None, true).unwrap());
+        assert!(!gpu_cow_armed_from_with_default(None, false).unwrap());
+        assert!(!gpu_cow_armed_from_with_default(Some("0"), true).unwrap());
+        assert!(!gpu_cow_armed_from_with_default(Some("off"), true).unwrap());
+        assert!(gpu_cow_armed_from_with_default(Some("1"), false).unwrap());
+        assert!(gpu_cow_armed_from_with_default(Some("on"), false).unwrap());
+        assert!(gpu_cow_armed_from_with_default(Some("maybe"), true).is_err());
+    }
+
+    #[test]
+    fn independent_coalesce_structural_capability_and_parking_isolation() {
+        use crate::family::kv_disk::RecurrenceDescriptor;
+        use crate::family::step::snapshot::{VisitSnapshotShape, WindowSnapshotSpec};
+
+        let q36_shape = SnapshotShape {
+            recurrent_kind: Some(StepRecurrentKind::DeltaNet),
+            ring: Some(4096),
+            record: Some(65536),
+            extra_fixed: None,
+            visits: vec![
+                VisitSnapshotShape {
+                    row_shape: KvRowShape {
+                        heads_kv: 2,
+                        head_dim: 256,
+                    },
+                    k_format: KvFormat::Int8 {
+                        group: 32,
+                        scale_bytes: 2,
+                    },
+                    v_format: Some(KvFormat::Int8 {
+                        group: 32,
+                        scale_bytes: 2,
+                    }),
+                    window: None,
+                    indexer: None,
+                };
+                10
+            ],
+            visit_transforms: Vec::new(),
+            position_encoding: None,
+            recurrence: RecurrenceDescriptor::stock(),
+        };
+        assert!(auto_coalesce_qualified_step_shape(&q36_shape));
+
+        // Qualified native Hadamard Int8G32 (default on Qwen3.6) qualifies together with unrotated
+        // KV, while research Q4 carriers stay independently opt-in.
+        let mut hadamard_q36 = q36_shape.clone();
+        hadamard_q36.visit_transforms =
+            vec![crate::family::kv_format::KvTransformMeta::FWHT_Q8_D256; 10];
+        assert!(auto_coalesce_qualified_step_shape(&hadamard_q36));
+
+        let mut research_q4 = q36_shape.clone();
+        research_q4.visit_transforms =
+            vec![crate::family::kv_format::KvTransformMeta::RESEARCH_Q4_SYM_DH256; 10];
+        assert!(!auto_coalesce_qualified_step_shape(&research_q4));
+
+        // F16 two-plane variant also qualifies.
+        let mut q36_f16 = q36_shape.clone();
+        for v in &mut q36_f16.visits {
+            v.k_format = KvFormat::F16;
+            v.v_format = Some(KvFormat::F16);
+        }
+        assert!(auto_coalesce_qualified_step_shape(&q36_f16));
+
+        // Single-plane F16 MLA hybrid DeltaNet (Raon-1 stock single-pass) qualifies.
+        let raon_shape = SnapshotShape {
+            recurrent_kind: Some(StepRecurrentKind::DeltaNet),
+            ring: Some(4096),
+            record: Some(65536),
+            extra_fixed: None,
+            visits: vec![
+                VisitSnapshotShape {
+                    row_shape: KvRowShape {
+                        heads_kv: 1,
+                        head_dim: 576,
+                    },
+                    k_format: KvFormat::F16,
+                    v_format: None,
+                    window: None,
+                    indexer: None,
+                };
+                7
+            ],
+            visit_transforms: Vec::new(),
+            position_encoding: None,
+            recurrence: RecurrenceDescriptor {
+                passes: 1,
+                core: (4, 20),
+                adapter: String::new(),
+            },
+        };
+        assert!(auto_coalesce_qualified_step_shape(&raon_shape));
+
+        // Looped recurrence stays opt-in.
+        let mut looped_raon = raon_shape.clone();
+        looped_raon.recurrence.passes = 2;
+        assert!(!auto_coalesce_qualified_step_shape(&looped_raon));
+
+        // Unqualified wider GQA (heads_kv=4, e.g. SenseNova) stays opt-in.
+        let mut gqa4 = q36_shape.clone();
+        for v in &mut gqa4.visits {
+            v.row_shape.heads_kv = 4;
+        }
+        assert!(!auto_coalesce_qualified_step_shape(&gqa4));
+
+        // Pure-attention, sliding-window, and extra-fixed-ring shapes stay opt-in.
+        let mut pure_attn = q36_shape.clone();
+        pure_attn.recurrent_kind = None;
+        pure_attn.ring = None;
+        pure_attn.record = None;
+        assert!(!auto_coalesce_qualified_step_shape(&pure_attn));
+
+        let mut sliding = q36_shape.clone();
+        sliding.visits[0].window = Some(WindowSnapshotSpec {
+            window: 512,
+            rollback_slack: 0,
+        });
+        assert!(!auto_coalesce_qualified_step_shape(&sliding));
+
+        let mut extra = q36_shape.clone();
+        extra.extra_fixed = Some(1024);
+        assert!(!auto_coalesce_qualified_step_shape(&extra));
+
+        // Admission gates: discrete Ampere+, pooled multi-session, hot resident state.
+        let base = CoalesceCapabilityInput {
+            is_ampere: true,
+            is_integrated: false,
+            pooled_multi_session: true,
+            resident_state_hot: true,
+            shape_qualified: true,
+        };
+        assert!(scoped_auto_coalesce_admitted(base));
+        assert!(!scoped_auto_coalesce_admitted(CoalesceCapabilityInput {
+            is_ampere: false,
+            ..base
+        }));
+        assert!(!scoped_auto_coalesce_admitted(CoalesceCapabilityInput {
+            is_integrated: true,
+            ..base
+        }));
+        assert!(!scoped_auto_coalesce_admitted(CoalesceCapabilityInput {
+            pooled_multi_session: false,
+            ..base
+        }));
+        assert!(!scoped_auto_coalesce_admitted(CoalesceCapabilityInput {
+            resident_state_hot: false,
+            ..base
+        }));
+        assert!(!scoped_auto_coalesce_admitted(CoalesceCapabilityInput {
+            shape_qualified: false,
+            ..base
+        }));
+    }
+
+    #[test]
+    fn qwen36_auto_park_reconciles_discrete_and_host_memory_admission() {
+        let base = AutoParkAdmissionInput {
+            geometry_qualified: true,
+            is_ampere: true,
+            is_integrated: false,
+            pooled_funded: true,
+            host_budget_bytes: Some(8 * 1024 * 1024 * 1024),
+        };
+        assert_eq!(auto_park_admitted_mode(base), SessionParkMode::Auto);
+        // Integrated / unified-memory Ampere+ SoC stays Off by default.
+        assert_eq!(
+            auto_park_admitted_mode(AutoParkAdmissionInput {
+                is_integrated: true,
+                ..base
+            }),
+            SessionParkMode::Off
+        );
+        // Single-session funded discrete GPU stays Off without needing Raon's 20 GiB VRAM floor.
+        assert_eq!(
+            auto_park_admitted_mode(AutoParkAdmissionInput {
+                pooled_funded: false,
+                ..base
+            }),
+            SessionParkMode::Off
+        );
+        // Host physical memory below minimum park headroom stays Off to protect the OS floor.
+        assert_eq!(
+            auto_park_admitted_mode(AutoParkAdmissionInput {
+                host_budget_bytes: Some(MIN_AUTO_PARK_HOST_BYTES - 1),
+                ..base
+            }),
+            SessionParkMode::Off
+        );
+        // Roomy host keeps full default park budget; tighter host elastically clamps it.
+        let default_park = DEFAULT_PARK_BUDGET_MIB * 1024 * 1024;
+        let gdn = DEFAULT_GDN_ANCHOR_BUDGET_MIB * 1024 * 1024;
+        assert_eq!(
+            clamp_default_park_budget_to_host(default_park, gdn, Some(16 * 1024 * 1024 * 1024)),
+            default_park
+        );
+        assert_eq!(
+            clamp_default_park_budget_to_host(default_park, gdn, Some(1024 * 1024 * 1024)),
+            512 * 1024 * 1024
+        );
+        assert_eq!(
+            clamp_default_park_budget_to_host(default_park, gdn, Some(128 * 1024 * 1024)),
+            MIN_CLAMPED_PARK_BUDGET_BYTES
+        );
     }
 }

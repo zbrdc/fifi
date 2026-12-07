@@ -1826,9 +1826,11 @@ pub(super) fn run_save_point<E: ExecutorOps>(
     kind: SaveKind,
     retried: bool,
     cancel: &AtomicBool,
+    coalesce_save: bool,
 ) -> Result<bool, EngError> {
     let mut saved = false;
-    if (!executor.semantic_anchors_armed() || executor.has_disk_tier())
+    if ((!executor.semantic_anchors_armed() || executor.has_disk_tier())
+        || (coalesce_save && executor.prefix_limits().entries > 0))
         && (kind != SaveKind::Root || executor.prefix_limits().roots > 0)
     {
         saved = executor.save_prefix(session, span_toks, kind)?;
@@ -1964,11 +1966,12 @@ fn start<E: ExecutorOps>(
         next = point;
         let _ = run_save_point(
             executor,
-            session,
+            &*session,
             span(plan.tokens, 0, point)?,
             kind,
             retrying,
             cancel,
+            false,
         )?;
         sync_prefix_catalog(shared, executor);
     }

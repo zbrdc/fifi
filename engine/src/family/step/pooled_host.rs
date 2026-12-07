@@ -95,6 +95,11 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn default_session_park_mode(&self) -> crate::family::session_park::SessionParkMode {
         crate::family::session_park::SessionParkMode::Off
     }
+    /// Whether in-flight cold-prefix coalescing (`FIFI_HONEYCOMB_COALESCE`) is qualified for
+    /// automatic activation on this device when the environment override is unset.
+    fn coalesce_qualified_default(&self) -> bool {
+        false
+    }
     /// Drops any recorded single-token CUDA graphs owned by an inactive `part`.
     fn invalidate_part_graphs(_part: &mut Self::Part) {}
     /// Optional shared [`CompactedExpertStore`] backing MoE residency, runtime context, and
@@ -312,6 +317,7 @@ pub(crate) struct PooledStepHost<D: PooledDeviceStep> {
     prefix_tier: PrefixTier,
     active_h2d: Option<AsyncSnapshotImport>,
     progressive_kv: Option<StepProgressiveKvCoordinator>,
+    coalesce_qualified: bool,
 }
 
 impl<D: PooledDeviceStep> PooledStepHost<D> {
@@ -867,6 +873,10 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         self.stepper.device().kv_transform()
     }
+
+    fn coalesce_qualified_default(&self) -> bool {
+        self.coalesce_qualified
+    }
 }
 
 impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
@@ -1394,6 +1404,20 @@ pub(crate) fn finish_pooled_step_host<D: PooledDeviceStep>(
             coord.current_expert_budget_bytes(),
         );
     }
+    let effective_seqs = device
+        .funded_sessions()
+        .map_or(max_seqs, |funded| max_seqs.min(funded.max(1)));
+    let coalesce_qualified = progressive_kv.is_none()
+        && (device.coalesce_qualified_default()
+            || match (device.shortlist_io(), device.step_state()) {
+                (Some(io), Some(_)) => crate::family::session_park::eval_cuda_scoped_auto_coalesce(
+                    io.ctx,
+                    &shape,
+                    effective_seqs > 1,
+                    true,
+                ),
+                _ => false,
+            });
     let mut host = PooledStepHost {
         stepper: DeviceStepper::over(device),
         eos: Arc::from(eos),
@@ -1407,6 +1431,7 @@ pub(crate) fn finish_pooled_step_host<D: PooledDeviceStep>(
         prefix_tier: PrefixTier::default(),
         active_h2d: None,
         progressive_kv,
+        coalesce_qualified,
     };
     if host.disk.is_some() {
         host.log_host_budget();
@@ -5685,6 +5710,7 @@ mod tests {
             prefix_tier: PrefixTier::default(),
             active_h2d: None,
             progressive_kv: Some(coord),
+            coalesce_qualified: false,
         };
 
         // 1. Transactional prefill promotion via ResidencyTransitionTarget.

@@ -2979,7 +2979,8 @@ impl<E: PartHost> PooledSessions<E> {
             }
             if semantic_n > 0
                 || (PartHost::session_parking_armed(&self.step)
-                    && !ExecutorOps::has_disk_tier(&self.step))
+                    && !ExecutorOps::has_disk_tier(&self.step)
+                    && legacy_len == 0)
             {
                 self.last_restore_semantic = true;
                 return Ok(semantic_n);
@@ -3952,6 +3953,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             max_session_cells: self.max_single_session_cells(),
         })
     }
+
+    fn coalesce_qualified_default(&self) -> bool {
+        !self.single && self.max_seqs > 1 && ExecutorOps::coalesce_qualified_default(&self.step)
+    }
 }
 
 impl<E: PartHost> Drop for PooledSessions<E> {
@@ -4208,6 +4213,7 @@ mod tests {
         per_session_fixed_bytes: u64,
         per_cell_bytes: u64,
         dynamic_recurrent_backed: Option<usize>,
+        coalesce_qualified: bool,
     }
 
     impl Fake {
@@ -4247,6 +4253,7 @@ mod tests {
                 per_session_fixed_bytes: 0,
                 per_cell_bytes: 1,
                 dynamic_recurrent_backed: None,
+                coalesce_qualified: false,
             }
         }
 
@@ -4320,6 +4327,10 @@ mod tests {
 
         fn has_disk_tier(&self) -> bool {
             self.disk_tier
+        }
+
+        fn coalesce_qualified_default(&self) -> bool {
+            self.coalesce_qualified
         }
 
         fn save_prefix(
@@ -8118,5 +8129,31 @@ mod tests {
                 .outstanding_credits,
             0
         );
+    }
+
+    #[test]
+    fn pooled_sessions_coalesce_default_tracks_multi_session_admission_independently_of_parking() {
+        // Qualified multi-session host propagates `true` even with parking disabled.
+        let mut host = Fake::new(false);
+        host.coalesce_qualified = true;
+        host.parking_armed = false;
+        let (engine, _) = PooledSessions::new(host, DecodeSession::default(), 4, false).unwrap();
+        assert!(ExecutorOps::coalesce_qualified_default(&engine));
+
+        // Stepping down to a single session (`max_seqs == 1` or `single == true`) suppresses
+        // automatic coalescing even if the underlying host reported structural qualification.
+        let mut single_host = Fake::new(false);
+        single_host.coalesce_qualified = true;
+        let (single_engine, _) =
+            PooledSessions::new(single_host, DecodeSession::default(), 1, true).unwrap();
+        assert!(!ExecutorOps::coalesce_qualified_default(&single_engine));
+
+        // Unqualified host stays `false` even when multi-session pooling and parking are active.
+        let mut unqual_host = Fake::new(false);
+        unqual_host.coalesce_qualified = false;
+        unqual_host.parking_armed = true;
+        let (unqual_engine, _) =
+            PooledSessions::new(unqual_host, DecodeSession::default(), 4, false).unwrap();
+        assert!(!ExecutorOps::coalesce_qualified_default(&unqual_engine));
     }
 }

@@ -849,6 +849,7 @@ fn prefill<E: ExecutorOps>(
     prefill_chunk: usize,
     shared: &Shared,
     defer_save: bool,
+    coalesce_min_waiter: Option<usize>,
 ) -> Result<(Duration, Option<(usize, bool)>), EngError> {
     let rows = piece_rows(executor, slot, prefill_chunk)?;
     let end = slot.cursor + rows;
@@ -895,6 +896,7 @@ fn prefill<E: ExecutorOps>(
         }
         let span_toks = span(&slot.job.prompt, 0, at)?;
         executor.set_tenant_scope(slot.job.tenant_scope.as_deref());
+        let coalesce_save = coalesce_min_waiter.is_some_and(|min_at| at >= min_at);
         let saved = super::run_save_point(
             executor,
             &slot.session,
@@ -902,6 +904,7 @@ fn prefill<E: ExecutorOps>(
             kind,
             slot.retried,
             &slot.job.generation.cancel,
+            coalesce_save,
         )?;
         sync_prefix_catalog(shared, executor);
         completed_save = Some((at, saved));
@@ -937,13 +940,21 @@ fn prefill_pieces<E: ExecutorOps>(
     pieces: usize,
     shared: &Shared,
     defer_save: bool,
-    has_coalesce_waiters: bool,
+    coalesce_min_waiter: Option<usize>,
 ) -> Result<(Duration, Vec<(usize, bool)>), EngError> {
+    let has_coalesce_waiters = coalesce_min_waiter.is_some();
     let mut pure_pf = Duration::ZERO;
     let mut saves = Vec::new();
     for _ in 0..pieces {
         let before = slot.cursor;
-        let (elapsed, saved) = prefill(executor, slot, prefill_chunk, shared, defer_save)?;
+        let (elapsed, saved) = prefill(
+            executor,
+            slot,
+            prefill_chunk,
+            shared,
+            defer_save,
+            coalesce_min_waiter,
+        )?;
         pure_pf += elapsed;
         let woke = saved.is_some();
         if let Some(save) = saved {
@@ -1622,7 +1633,6 @@ fn work_loop<E: ExecutorOps>(
             if coalesce_cfg.enabled
                 && !already_promoted
                 && !(from_coalesce && !coalesce_fallback)
-                && (!executor.semantic_anchors_armed() || executor.has_disk_tier())
                 && let Some(tip) = job.prefix_boundary
             {
                 let leaders: Vec<crate::sched::coalesce::LeaderView<'_>> = slots
@@ -2011,6 +2021,9 @@ fn work_loop<E: ExecutorOps>(
                     continue;
                 }
                 let (at, kind) = slots[save_idx].pending_save.take().expect("pending_save");
+                let coalesce_save = coalesce_waiting
+                    .iter()
+                    .any(|w| w.leader_id == slots[save_idx].slot_id && w.shared_len <= at);
                 let called = Instant::now();
                 executor.set_tenant_scope(slots[save_idx].job.tenant_scope.as_deref());
                 let save_res = span(&slots[save_idx].job.prompt, 0, at).and_then(|span_toks| {
@@ -2021,6 +2034,7 @@ fn work_loop<E: ExecutorOps>(
                         kind,
                         slots[save_idx].retried,
                         &slots[save_idx].job.generation.cancel,
+                        coalesce_save,
                     )
                 });
                 tick.executor_call(called);
@@ -2139,7 +2153,11 @@ fn work_loop<E: ExecutorOps>(
                 }
                 let cursor = slots[index].cursor;
                 let leader_id = slots[index].slot_id;
-                let has_waiters = coalesce_waiting.iter().any(|w| w.leader_id == leader_id);
+                let coalesce_min_waiter = coalesce_waiting
+                    .iter()
+                    .filter(|w| w.leader_id == leader_id)
+                    .map(|w| w.shared_len)
+                    .min();
                 let called = Instant::now();
                 let result = prefill_pieces(
                     executor,
@@ -2148,7 +2166,7 @@ fn work_loop<E: ExecutorOps>(
                     pieces,
                     shared,
                     defer_save,
-                    has_waiters,
+                    coalesce_min_waiter,
                 );
                 tick.executor_call(called);
                 if let Ok((pf_elapsed, saves)) = &result {

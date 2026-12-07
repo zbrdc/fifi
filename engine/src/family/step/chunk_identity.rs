@@ -87,9 +87,9 @@ pub(crate) fn opaque_model_digest(family_tag: &str, identity: &str) -> [u8; 32] 
     h.finalize().into()
 }
 
-/// Structural and active-arithmetic inputs defining a Bolt GPU CoW [`CausalNamespaceSpec`].
+/// Structural and active-arithmetic inputs defining a GPU CoW [`CausalNamespaceSpec`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BoltCowLayoutTerms {
+pub(crate) struct GpuCowLayoutTerms {
     pub(crate) global_layers: usize,
     pub(crate) kv_heads: usize,
     pub(crate) head_dim: usize,
@@ -102,7 +102,10 @@ pub(crate) struct BoltCowLayoutTerms {
     pub(crate) sub256_prefill: bool,
 }
 
-impl BoltCowLayoutTerms {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) type BoltCowLayoutTerms = GpuCowLayoutTerms;
+
+impl GpuCowLayoutTerms {
     pub(crate) fn digest(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(BOLT_COW_LAYOUT_DOMAIN);
@@ -122,19 +125,33 @@ impl BoltCowLayoutTerms {
     }
 }
 
-/// Builds a cryptographically domain-separated [`ScopedCausalNamespace`] for Bolt's GPU CoW pool.
-pub(crate) fn bolt_cow_scoped_namespace(
+/// Builds a cryptographically domain-separated [`ScopedCausalNamespace`] for any shared GPU CoW
+/// physical KV block pool under `family_domain` (e.g. `"gemma4.bolt"`).
+pub(crate) fn gpu_cow_scoped_namespace(
+    family_domain: &str,
     weights_identity: &str,
     text: Option<&crate::tokenizer::TokenizerIdentity>,
-    terms: BoltCowLayoutTerms,
+    terms: GpuCowLayoutTerms,
     tenant_scope: Option<&str>,
 ) -> ScopedCausalNamespace {
-    ScopedCausalNamespace::new(bolt_cow_namespace_spec(
+    ScopedCausalNamespace::new(gpu_cow_namespace_spec(
+        family_domain,
         weights_identity,
         text,
         terms,
         tenant_scope,
     ))
+}
+
+/// Builds a cryptographically domain-separated [`ScopedCausalNamespace`] for Bolt's GPU CoW pool.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn bolt_cow_scoped_namespace(
+    weights_identity: &str,
+    text: Option<&crate::tokenizer::TokenizerIdentity>,
+    terms: GpuCowLayoutTerms,
+    tenant_scope: Option<&str>,
+) -> ScopedCausalNamespace {
+    gpu_cow_scoped_namespace("gemma4.bolt", weights_identity, text, terms, tenant_scope)
 }
 
 /// Dynamic [`CausalNamespaceSpec`] pairing cached digest with text/tenant rebinding helpers.
@@ -167,23 +184,35 @@ impl ScopedCausalNamespace {
     }
 }
 
-/// Builds a cryptographically domain-separated [`CausalNamespaceSpec`] for Bolt's GPU CoW pool.
-pub(crate) fn bolt_cow_namespace_spec(
+/// Builds a cryptographically domain-separated [`CausalNamespaceSpec`] for a shared GPU CoW pool.
+pub(crate) fn gpu_cow_namespace_spec(
+    family_domain: &str,
     weights_identity: &str,
     text: Option<&crate::tokenizer::TokenizerIdentity>,
-    terms: BoltCowLayoutTerms,
+    terms: GpuCowLayoutTerms,
     tenant_scope: Option<&str>,
 ) -> CausalNamespaceSpec {
     let (tokenizer_digest, adapter_digest) = text
         .map(|t| step_text_digests([0u8; 32], t))
         .unwrap_or(([0u8; 32], [0u8; 32]));
     CausalNamespaceSpec {
-        model_digest: opaque_model_digest("gemma4.bolt", weights_identity),
+        model_digest: opaque_model_digest(family_domain, weights_identity),
         tokenizer_digest,
         adapter_digest,
         rope_and_layout_digest: terms.digest(),
         tenant_scope: optional_tenant_scope_digest(tenant_scope),
     }
+}
+
+/// Builds a cryptographically domain-separated [`CausalNamespaceSpec`] for Bolt's GPU CoW pool.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn bolt_cow_namespace_spec(
+    weights_identity: &str,
+    text: Option<&crate::tokenizer::TokenizerIdentity>,
+    terms: GpuCowLayoutTerms,
+    tenant_scope: Option<&str>,
+) -> CausalNamespaceSpec {
+    gpu_cow_namespace_spec("gemma4.bolt", weights_identity, text, terms, tenant_scope)
 }
 
 /// One sequence element in [`RollingPrefixChain`]. Real token IDs and raw-embedding digests live
@@ -1144,5 +1173,15 @@ mod tests {
             ns_alpha,
             ns("weights-a", Some(&tok_a), alt_terms, Some("tenant:alpha"))
         );
+
+        // Generalized GPU CoW namespace keeps Bolt's exact `"gemma4.bolt"` digest and isolates
+        // distinct family domains even when weights and layout terms match.
+        let bolt_compat =
+            gpu_cow_scoped_namespace("gemma4.bolt", "weights-a", Some(&tok_a), base_terms, None);
+        let bolt_legacy = bolt_cow_scoped_namespace("weights-a", Some(&tok_a), base_terms, None);
+        assert_eq!(bolt_compat.digest(), bolt_legacy.digest());
+        let other_family =
+            gpu_cow_scoped_namespace("step.qwen36", "weights-a", Some(&tok_a), base_terms, None);
+        assert_ne!(bolt_compat.digest(), other_family.digest());
     }
 }

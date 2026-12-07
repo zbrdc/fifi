@@ -5109,3 +5109,57 @@ fn a_row_reports_its_own_session_and_a_reused_slot_reports_the_new_job() {
     assert_ne!(third_positions, second_positions);
     engine.shutdown();
 }
+
+#[test]
+fn inflight_coalescing_saves_block_checkpoint_when_semantic_anchors_armed_without_disk() {
+    use crate::sched::coalesce::CoalesceConfig;
+
+    let shared: Vec<u32> = (0..48).map(|i| i % 5).collect();
+    let mut p1 = shared.clone();
+    p1.extend((0..32).map(|i| (i + 1) % 5));
+    let mut p2 = shared.clone();
+    p2.extend((0..32).map(|i| (i + 3) % 5));
+
+    let log = Log::default();
+    let mut fake = WindowFake::new(&log);
+    fake.max = 4;
+    fake.saved_keys = Some(Vec::new());
+    fake.spacing = Some(16);
+    fake.session_park_armed = true;
+    fake.semantic_anchors_armed = true;
+    fake.has_disk_tier = false;
+    let (engine, release) = start_with_budget(fake, 16);
+    engine.handle().shared.set_coalesce_config(CoalesceConfig {
+        enabled: true,
+        min_tokens: 32,
+    });
+
+    let (j1, h1) = job(&p1, 2);
+    let (j2, h2) = job(&p2, 2);
+    engine
+        .handle()
+        .try_submit(j1.with_prefix_boundary(72).expect("b1"))
+        .expect("submit 1");
+    engine
+        .handle()
+        .try_submit(j2.with_prefix_boundary(72).expect("b2"))
+        .expect("submit 2");
+    release.send(()).expect("release");
+
+    let u1 = usage(&collect(h1));
+    let u2 = usage(&collect(h2));
+    let snap = snapshot(&engine);
+    assert_eq!(u1.reused_tokens, 0);
+    assert_eq!(
+        u2.reused_tokens, 48,
+        "restored coalesced block without disk tier"
+    );
+    assert_eq!(snap.coalesced_followers, 1, "{snap:?}");
+    assert_eq!(snap.coalesced_tokens_saved, 48, "{snap:?}");
+    assert_eq!(
+        lock(&log).saves,
+        vec![(48, SaveKind::Block)],
+        "only coalesced waiter checkpoint saved"
+    );
+    engine.shutdown();
+}
