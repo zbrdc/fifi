@@ -25,7 +25,7 @@ use super::config::{Config, EngineConfig, ResidencyOptions, StartupError};
 use super::residency_staging::reclaim_model_file_page_cache;
 use super::residency_staging::{
     ActiveStageJob, PageCacheResidency, PredictiveStageReceipt, VictimPageCacheReceipt,
-    WorkerIoReceipt, apply_victim_page_cache_policy, predictive_stage_enabled,
+    WorkerIoReceipt, apply_victim_page_cache_policy, predictive_stage_selection,
     probe_model_page_cache, probe_worker_io_and_rss, round2,
 };
 use super::supervisor::WorkerView;
@@ -185,6 +185,7 @@ pub(crate) struct ResidencySummary {
     pub(crate) total_switches: u64,
     pub(crate) resident_engine: Option<String>,
     pub(crate) predictive_staging_enabled: bool,
+    pub(crate) predictive_staging_selection_reason: &'static str,
     pub(crate) wasted_stage_jobs: u64,
     pub(crate) wasted_stage_bytes: u64,
     pub(crate) wasted_stage_physical_read_bytes: u64,
@@ -394,6 +395,7 @@ pub(crate) struct ResidencyManager {
     vram_probe: VramProbeFn,
     vram_baseline_mib: Option<u64>,
     predictive_staging_enabled: bool,
+    predictive_staging_selection_reason: &'static str,
     inner: Mutex<ResidencyInner>,
     active_stage: Mutex<Option<ActiveStageJob>>,
     switch_lock: Arc<tokio::sync::Mutex<()>>,
@@ -438,13 +440,16 @@ impl ResidencyManager {
             });
         }
         let vram_baseline_mib = vram_probe().map(|reading| reading.used_mib);
+        let stage_selection = predictive_stage_selection();
         if let Some(baseline) = vram_baseline_mib {
             eprintln!(
-                "residency: enabled (max_resident={}, drain_timeout={}s, vram_baseline={} MiB, tolerance={} MiB, engines={})",
+                "residency: enabled (max_resident={}, drain_timeout={}s, vram_baseline={} MiB, tolerance={} MiB, predictive_staging={} [{}], engines={})",
                 policy.max_resident,
                 policy.drain_timeout_secs,
                 baseline,
                 policy.vram_tolerance_mib,
+                stage_selection.enabled,
+                stage_selection.selection_reason,
                 slots
                     .iter()
                     .map(|s| s.spec.id.as_str())
@@ -453,9 +458,11 @@ impl ResidencyManager {
             );
         } else {
             eprintln!(
-                "residency: enabled (max_resident={}, drain_timeout={}s, vram_probe=unavailable, engines={})",
+                "residency: enabled (max_resident={}, drain_timeout={}s, vram_probe=unavailable, predictive_staging={} [{}], engines={})",
                 policy.max_resident,
                 policy.drain_timeout_secs,
+                stage_selection.enabled,
+                stage_selection.selection_reason,
                 slots
                     .iter()
                     .map(|s| s.spec.id.as_str())
@@ -463,13 +470,13 @@ impl ResidencyManager {
                     .join(",")
             );
         }
-        let predictive_staging_enabled = predictive_stage_enabled();
         Ok(Self {
             policy,
             binary,
             vram_probe,
             vram_baseline_mib,
-            predictive_staging_enabled,
+            predictive_staging_enabled: stage_selection.enabled,
+            predictive_staging_selection_reason: stage_selection.selection_reason,
             inner: Mutex::new(ResidencyInner {
                 slots,
                 use_seq: 0,
@@ -490,6 +497,11 @@ impl ResidencyManager {
     #[cfg(test)]
     fn with_predictive_staging(mut self, enabled: bool) -> Self {
         self.predictive_staging_enabled = enabled;
+        self.predictive_staging_selection_reason = if enabled {
+            "test_override_on"
+        } else {
+            "test_override_off"
+        };
         self
     }
 
@@ -724,6 +736,7 @@ impl ResidencyManager {
             total_switches: inner.switch_seq,
             resident_engine,
             predictive_staging_enabled: self.predictive_staging_enabled,
+            predictive_staging_selection_reason: self.predictive_staging_selection_reason,
             wasted_stage_jobs: inner.wasted_stage_jobs,
             wasted_stage_bytes: inner.wasted_stage_bytes,
             wasted_stage_physical_read_bytes: inner.wasted_stage_physical_read_bytes,
@@ -940,9 +953,14 @@ impl ResidencyManager {
         };
         let predictive_stage = match stage_job {
             Some(job) => {
-                tokio::task::spawn_blocking(move || job.finish_for_load(overlapped_with_drain_ms))
-                    .await
-                    .ok()
+                let selection_reason = self.predictive_staging_selection_reason;
+                tokio::task::spawn_blocking(move || {
+                    let mut receipt = job.finish_for_load(overlapped_with_drain_ms);
+                    receipt.selection_reason = Some(selection_reason);
+                    receipt
+                })
+                .await
+                .ok()
             }
             None => None,
         };
@@ -2478,6 +2496,10 @@ httpd.serve_forever()
         drop(lease_b);
         let (_, disabled_summary) = disabled_mgr.snapshot();
         assert!(!disabled_summary.predictive_staging_enabled);
+        assert_eq!(
+            disabled_summary.predictive_staging_selection_reason,
+            "test_override_off"
+        );
         let sw_disabled = disabled_summary.switches.last().expect("switch");
         assert!(sw_disabled.predictive_stage.is_none());
         let pc_disabled = sw_disabled
@@ -2507,12 +2529,17 @@ httpd.serve_forever()
         drop(lease_b);
         let (_, summary) = enabled_mgr.snapshot();
         assert!(summary.predictive_staging_enabled);
+        assert_eq!(
+            summary.predictive_staging_selection_reason,
+            "test_override_on"
+        );
         let sw = summary.switches.last().expect("beta switch");
         let stage = sw
             .predictive_stage
             .as_ref()
             .expect("predictive stage receipt");
         assert!(stage.enabled);
+        assert_eq!(stage.selection_reason, Some("test_override_on"));
         assert!(stage.advisory_only);
         if stage.skip_reason.is_some() {
             assert_eq!(stage.overlapped_with_drain_ms, 0.0, "{stage:?}");
@@ -2578,6 +2605,7 @@ httpd.serve_forever()
             "beta",
             &PredictiveStageReceipt {
                 enabled: true,
+                selection_reason: Some("test_override_on"),
                 advisory_only: true,
                 mode: "skipped_already_warm",
                 target_weight_bytes: 4096,
@@ -2596,6 +2624,7 @@ httpd.serve_forever()
             "beta",
             &PredictiveStageReceipt {
                 enabled: true,
+                selection_reason: Some("test_override_on"),
                 advisory_only: true,
                 mode: "in_process_prewarmed",
                 target_weight_bytes: 4096,

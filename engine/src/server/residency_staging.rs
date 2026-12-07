@@ -47,8 +47,51 @@ pub(crate) fn parse_switch_word(raw: &str) -> Option<bool> {
     }
 }
 
+/// Returns `true` when this host uses unified/integrated GPU memory where advisory page-cache
+/// warming shares physical DRAM with device weight allocations.
+///
+/// Uses zero-context platform probes (Apple Silicon on macOS; Tegra device-tree or L4T release
+/// markers on Linux) so the residency coordinator never initializes a GPU context.
+pub(crate) fn is_integrated_uma_host() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new("/etc/nv_tegra_release").exists() {
+            return true;
+        }
+        for dt_path in [
+            "/proc/device-tree/compatible",
+            "/sys/firmware/devicetree/base/compatible",
+        ] {
+            if let Ok(bytes) = std::fs::read(dt_path) {
+                let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                if text.contains("tegra") || text.contains("jetson") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// Capability-scoped runtime policy resolution for `FIFI_RESIDENCY_PREDICTIVE_STAGE`, carrying
+/// both the effective boolean state and a structured telemetry reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PredictiveStageSelection {
+    pub(crate) enabled: bool,
+    pub(crate) selection_reason: &'static str,
+}
+
 /// Evaluates an optional raw env value for `FIFI_RESIDENCY_PREDICTIVE_STAGE` against
 /// `qualified_default`, failing closed on malformed or non-UTF-8 rollback values.
+#[cfg(test)]
 pub(crate) fn resolve_predictive_stage_os(
     env_value: Option<&std::ffi::OsStr>,
     qualified_default: bool,
@@ -69,28 +112,96 @@ pub(crate) fn resolve_predictive_stage_os(
     enabled
 }
 
-/// Operator override from `FIFI_RESIDENCY_PREDICTIVE_STAGE`, or `None` when unset.
+/// Evaluates `FIFI_RESIDENCY_PREDICTIVE_STAGE` against host capabilities (`is_linux`,
+/// `is_integrated_uma`) and returns both the effective state and telemetry selection reason.
 ///
-/// Any explicitly set malformed or non-UTF-8 value resolves to `Some(false)` (fail-closed)
-/// so future default-on promotion can never remain stuck enabled on a mistyped rollback.
-pub(crate) fn predictive_stage_env_override() -> Option<bool> {
-    let raw = std::env::var_os("FIFI_RESIDENCY_PREDICTIVE_STAGE")?;
-    Some(resolve_predictive_stage_os(Some(&raw), false))
+/// Qualified automatic scope: discrete Linux hosts (`is_linux && !is_integrated_uma`) where
+/// per-switch local-storage (`storage_guard`) and verified `HostFacts` headroom admission still
+/// gate every warming job. Explicit `0`/`false`/`off`/`no` (and malformed/non-UTF-8 set values)
+/// fail closed to disabled for rollback.
+pub(crate) fn resolve_predictive_stage_policy_os(
+    env_value: Option<&std::ffi::OsStr>,
+    is_linux: bool,
+    is_integrated_uma: bool,
+) -> PredictiveStageSelection {
+    if let Some(raw) = env_value {
+        if let Some(text) = raw.to_str()
+            && let Some(parsed) = parse_switch_word(text)
+        {
+            return PredictiveStageSelection {
+                enabled: parsed,
+                selection_reason: if parsed {
+                    "explicit_env_on"
+                } else {
+                    "explicit_env_off_rollback"
+                },
+            };
+        }
+        let (enabled, warning) = crate::env_switch::eval_rollback_default_on(
+            "FIFI_RESIDENCY_PREDICTIVE_STAGE",
+            Some(raw),
+        );
+        if let Some(msg) = warning {
+            eprintln!("residency: {msg}");
+        }
+        return PredictiveStageSelection {
+            enabled,
+            selection_reason: "invalid_env_fail_closed",
+        };
+    }
+    predictive_stage_qualified_default_for_host(is_linux, is_integrated_uma)
 }
 
-/// Qualified default for predictive staging: off until qualified on real checkpoint switches.
-pub(crate) const fn predictive_stage_qualified_default() -> bool {
-    false
+/// Qualified capability-scoped default for predictive staging.
+pub(crate) const fn predictive_stage_qualified_default_for_host(
+    is_linux: bool,
+    is_integrated_uma: bool,
+) -> PredictiveStageSelection {
+    if !is_linux {
+        PredictiveStageSelection {
+            enabled: false,
+            selection_reason: "default_off_non_linux",
+        }
+    } else if is_integrated_uma {
+        PredictiveStageSelection {
+            enabled: false,
+            selection_reason: "default_off_integrated_uma",
+        }
+    } else {
+        PredictiveStageSelection {
+            enabled: true,
+            selection_reason: "qualified_auto_discrete_linux",
+        }
+    }
+}
+
+/// Qualified default for predictive staging on the current host.
+#[cfg(test)]
+pub(crate) fn predictive_stage_qualified_default() -> bool {
+    predictive_stage_qualified_default_for_host(cfg!(target_os = "linux"), is_integrated_uma_host())
+        .enabled
 }
 
 /// Tri-state resolution for predictive staging (`env_override.unwrap_or(qualified_default)`).
+#[cfg(test)]
 pub(crate) fn resolve_predictive_stage(env_override: Option<bool>) -> bool {
-    env_override.unwrap_or(predictive_stage_qualified_default())
+    env_override.unwrap_or_else(predictive_stage_qualified_default)
+}
+
+/// Effective runtime state and telemetry reason for `FIFI_RESIDENCY_PREDICTIVE_STAGE`.
+pub(crate) fn predictive_stage_selection() -> PredictiveStageSelection {
+    let raw = std::env::var_os("FIFI_RESIDENCY_PREDICTIVE_STAGE");
+    resolve_predictive_stage_policy_os(
+        raw.as_deref(),
+        cfg!(target_os = "linux"),
+        is_integrated_uma_host(),
+    )
 }
 
 /// Effective runtime state of `FIFI_RESIDENCY_PREDICTIVE_STAGE`.
+#[cfg(test)]
 pub(crate) fn predictive_stage_enabled() -> bool {
-    resolve_predictive_stage(predictive_stage_env_override())
+    predictive_stage_selection().enabled
 }
 
 /// Advisory OS page-cache residency snapshot for a model's immutable local weight files.
@@ -153,10 +264,12 @@ pub(crate) struct VictimPageCacheReceipt {
     pub(crate) cgroup_payload_room_bytes: Option<u64>,
 }
 
-/// Telemetry receipt for opt-in advisory predictive staging during or ahead of a model switch.
+/// Telemetry receipt for advisory predictive staging during or ahead of a model switch.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct PredictiveStageReceipt {
     pub(crate) enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) selection_reason: Option<&'static str>,
     pub(crate) advisory_only: bool,
     pub(crate) mode: &'static str,
     pub(crate) target_weight_bytes: u64,
@@ -649,6 +762,7 @@ impl ActiveStageJob {
             handle: None,
             immediate_receipt: Some(PredictiveStageReceipt {
                 enabled: true,
+                selection_reason: None,
                 advisory_only: true,
                 mode,
                 target_weight_bytes,
@@ -702,6 +816,7 @@ impl ActiveStageJob {
             });
         PredictiveStageReceipt {
             enabled: true,
+            selection_reason: None,
             advisory_only: true,
             mode: self.mode,
             target_weight_bytes: self.target_weight_bytes,
@@ -900,9 +1015,33 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     #[test]
-    fn predictive_stage_switch_resolves_tri_state_with_default_off_and_rollback() {
-        assert!(!predictive_stage_qualified_default());
-        assert!(!resolve_predictive_stage(None));
+    fn predictive_stage_switch_resolves_tri_state_with_capability_auto_and_rollback() {
+        let discrete_linux = predictive_stage_qualified_default_for_host(true, false);
+        assert_eq!(
+            discrete_linux,
+            PredictiveStageSelection {
+                enabled: true,
+                selection_reason: "qualified_auto_discrete_linux",
+            }
+        );
+        let uma_linux = predictive_stage_qualified_default_for_host(true, true);
+        assert_eq!(
+            uma_linux,
+            PredictiveStageSelection {
+                enabled: false,
+                selection_reason: "default_off_integrated_uma",
+            }
+        );
+        let non_linux = predictive_stage_qualified_default_for_host(false, true);
+        assert_eq!(
+            non_linux,
+            PredictiveStageSelection {
+                enabled: false,
+                selection_reason: "default_off_non_linux",
+            }
+        );
+        let host_default = predictive_stage_qualified_default();
+        assert_eq!(resolve_predictive_stage(None), host_default);
         assert!(resolve_predictive_stage(Some(true)));
         assert!(!resolve_predictive_stage(Some(false)));
         assert_eq!(parse_switch_word("1"), Some(true));
@@ -915,7 +1054,32 @@ mod tests {
         assert_eq!(parse_switch_word(""), None);
         assert_eq!(parse_switch_word("maybe"), None);
 
-        // Future default-on rollback safety: non-UTF-8 and malformed set values fail closed.
+        // Policy selection reasons cover unset, explicit on/off, and fail-closed invalid/non-UTF-8.
+        assert_eq!(
+            resolve_predictive_stage_policy_os(None, true, false),
+            discrete_linux
+        );
+        assert_eq!(
+            resolve_predictive_stage_policy_os(Some(std::ffi::OsStr::new("1")), false, true),
+            PredictiveStageSelection {
+                enabled: true,
+                selection_reason: "explicit_env_on",
+            }
+        );
+        assert_eq!(
+            resolve_predictive_stage_policy_os(Some(std::ffi::OsStr::new("0")), true, false),
+            PredictiveStageSelection {
+                enabled: false,
+                selection_reason: "explicit_env_off_rollback",
+            }
+        );
+        assert_eq!(
+            resolve_predictive_stage_policy_os(Some(std::ffi::OsStr::new("maybe")), true, false),
+            PredictiveStageSelection {
+                enabled: false,
+                selection_reason: "invalid_env_fail_closed",
+            }
+        );
         assert!(resolve_predictive_stage_os(None, true));
         assert!(!resolve_predictive_stage_os(None, false));
         assert!(resolve_predictive_stage_os(
@@ -929,19 +1093,29 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
+            assert_eq!(
+                resolve_predictive_stage_policy_os(
+                    Some(std::ffi::OsStr::from_bytes(b"\xff")),
+                    true,
+                    false
+                ),
+                PredictiveStageSelection {
+                    enabled: false,
+                    selection_reason: "invalid_env_fail_closed",
+                }
+            );
             assert!(!resolve_predictive_stage_os(
                 Some(std::ffi::OsStr::from_bytes(b"\xff")),
                 true
             ));
         }
 
-        // Exercise real process environment resolution (unset, "1", "0", "invalid") via child;
-        // non-UTF-8 default-on rollback is verified above via resolve_predictive_stage_os.
+        // Exercise real process environment resolution (unset, "1", "0", "invalid") via child.
         if std::env::var_os("FIFI_TEST_PREDICTIVE_STAGE_CHILD").is_some() {
             return;
         }
         let exe = std::env::current_exe().expect("current_exe");
-        let run_child = |val: Option<&str>, expect_enabled: bool| {
+        let run_child = |val: Option<&str>, expect_enabled: bool, expect_reason: &str| {
             let mut cmd = std::process::Command::new(&exe);
             cmd.arg("--exact")
                 .arg("server::residency_staging::tests::predictive_stage_switch_child_probe")
@@ -949,7 +1123,8 @@ mod tests {
                 .env(
                     "FIFI_TEST_PREDICTIVE_STAGE_EXPECT",
                     if expect_enabled { "1" } else { "0" },
-                );
+                )
+                .env("FIFI_TEST_PREDICTIVE_STAGE_REASON", expect_reason);
             match val {
                 Some(v) => cmd.env("FIFI_RESIDENCY_PREDICTIVE_STAGE", v),
                 None => cmd.env_remove("FIFI_RESIDENCY_PREDICTIVE_STAGE"),
@@ -962,10 +1137,14 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         };
-        run_child(None, false);
-        run_child(Some("1"), true);
-        run_child(Some("0"), false);
-        run_child(Some("invalid"), false);
+        let host_sel = predictive_stage_qualified_default_for_host(
+            cfg!(target_os = "linux"),
+            is_integrated_uma_host(),
+        );
+        run_child(None, host_sel.enabled, host_sel.selection_reason);
+        run_child(Some("1"), true, "explicit_env_on");
+        run_child(Some("0"), false, "explicit_env_off_rollback");
+        run_child(Some("invalid"), false, "invalid_env_fail_closed");
     }
 
     #[test]
@@ -973,7 +1152,12 @@ mod tests {
         let Some(expect) = std::env::var_os("FIFI_TEST_PREDICTIVE_STAGE_EXPECT") else {
             return;
         };
+        let sel = predictive_stage_selection();
+        assert_eq!(sel.enabled, expect == "1");
         assert_eq!(predictive_stage_enabled(), expect == "1");
+        if let Some(reason) = std::env::var_os("FIFI_TEST_PREDICTIVE_STAGE_REASON") {
+            assert_eq!(sel.selection_reason, reason.to_string_lossy());
+        }
     }
 
     #[test]
