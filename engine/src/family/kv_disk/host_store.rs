@@ -3026,75 +3026,106 @@ mod async_promote_tests {
         );
     }
 
+    const MULTI_OBJECTS: usize = 8;
+    const MULTI_OBJ_BYTES: usize = 2 << 20; // 8 * 2 MiB = 16 MiB (>= PARALLEL_READ_MIN_BYTES)
+
+    struct MultiObjFamily {
+        avail_override: Option<u64>,
+    }
+
+    impl HostFamily for MultiObjFamily {
+        type Snapshot = TestSnap;
+        type Path = u8;
+        type Landing = Vec<u8>;
+
+        fn host_available(&self) -> Option<u64> {
+            self.avail_override
+        }
+
+        fn view(&self, snapshot: &TestSnap) -> Option<SnapshotView> {
+            Some(SnapshotView {
+                positions: snapshot.positions,
+                bytes: snapshot.data.len() as u64,
+                slot: Rc::clone(&snapshot.data) as Rc<dyn SlotBytes>,
+            })
+        }
+
+        fn layout(&self, _positions: usize) -> Result<SlabLayout, EngError> {
+            let mut objects = Vec::with_capacity(MULTI_OBJECTS);
+            let mut roles = Vec::with_capacity(MULTI_OBJECTS);
+            for idx in 0..MULTI_OBJECTS {
+                objects.push(vec![Run {
+                    slab: idx * MULTI_OBJ_BYTES,
+                    bytes: MULTI_OBJ_BYTES,
+                }]);
+                roles.push(ObjectRole::Pages);
+            }
+            Ok(SlabLayout { objects, roles })
+        }
+
+        fn begin_landing(
+            &mut self,
+            _tier: &mut DiskTier,
+            _positions: usize,
+            layout: &SlabLayout,
+        ) -> Result<Vec<u8>, EngError> {
+            vec_landing("multi-ring-test", layout, None)
+        }
+
+        fn place(&self, landing: &mut Vec<u8>, slab: usize, part: &[u8]) -> Result<(), EngError> {
+            place_in_vec(landing, slab, part)
+        }
+
+        fn finish_landing(
+            &mut self,
+            landing: Vec<u8>,
+            positions: usize,
+        ) -> Result<TestSnap, EngError> {
+            Ok(TestSnap {
+                positions,
+                data: Rc::new(landing),
+            })
+        }
+    }
+
+    fn seed_multi_obj_entry(
+        disk: &mut HostStoreDisk,
+        family: &MultiObjFamily,
+        k: &[u32],
+        seed: u8,
+    ) {
+        let total_bytes = MULTI_OBJECTS * MULTI_OBJ_BYTES;
+        let payload: Vec<u8> = (0..total_bytes)
+            .map(|i| {
+                let obj = (i / MULTI_OBJ_BYTES) as u8;
+                ((i.wrapping_mul(31)) as u8)
+                    .wrapping_add(seed)
+                    .wrapping_add(obj.wrapping_mul(17))
+            })
+            .collect();
+        let mut st = PrefixStore::<TestSnap, u8>::with_limits(StoreLimits {
+            entries: 4,
+            roots: 0,
+        });
+        assert!(
+            st.save_loaded(
+                k,
+                *k.last().unwrap(),
+                0u8,
+                SaveKind::Tip,
+                TestSnap {
+                    positions: k.len() - 1,
+                    data: Rc::new(payload),
+                },
+            )
+            .unwrap()
+        );
+        disk.drain_within(family, &st, &|_, _| Duration::from_secs(60));
+        assert!(disk.tier.cache.has_exact(k), "seeded entry must be on disk");
+    }
+
     #[test]
     fn multi_ring_async_promote_competing_readers_cancel_fallback_and_pump_phase() {
-        const MULTI_OBJECTS: usize = 8;
-        const OBJ_BYTES: usize = 2 << 20; // 8 * 2 MiB = 16 MiB (>= PARALLEL_READ_MIN_BYTES)
-
-        struct MultiObjFamily {
-            avail_override: Option<u64>,
-        }
-
-        impl HostFamily for MultiObjFamily {
-            type Snapshot = TestSnap;
-            type Path = u8;
-            type Landing = Vec<u8>;
-
-            fn host_available(&self) -> Option<u64> {
-                self.avail_override
-            }
-
-            fn view(&self, snapshot: &TestSnap) -> Option<SnapshotView> {
-                Some(SnapshotView {
-                    positions: snapshot.positions,
-                    bytes: snapshot.data.len() as u64,
-                    slot: Rc::clone(&snapshot.data) as Rc<dyn SlotBytes>,
-                })
-            }
-
-            fn layout(&self, _positions: usize) -> Result<SlabLayout, EngError> {
-                let mut objects = Vec::with_capacity(MULTI_OBJECTS);
-                let mut roles = Vec::with_capacity(MULTI_OBJECTS);
-                for idx in 0..MULTI_OBJECTS {
-                    objects.push(vec![Run {
-                        slab: idx * OBJ_BYTES,
-                        bytes: OBJ_BYTES,
-                    }]);
-                    roles.push(ObjectRole::Pages);
-                }
-                Ok(SlabLayout { objects, roles })
-            }
-
-            fn begin_landing(
-                &mut self,
-                _tier: &mut DiskTier,
-                _positions: usize,
-                layout: &SlabLayout,
-            ) -> Result<Vec<u8>, EngError> {
-                vec_landing("multi-ring-test", layout, None)
-            }
-
-            fn place(
-                &self,
-                landing: &mut Vec<u8>,
-                slab: usize,
-                part: &[u8],
-            ) -> Result<(), EngError> {
-                place_in_vec(landing, slab, part)
-            }
-
-            fn finish_landing(
-                &mut self,
-                landing: Vec<u8>,
-                positions: usize,
-            ) -> Result<TestSnap, EngError> {
-                Ok(TestSnap {
-                    positions,
-                    data: Rc::new(landing),
-                })
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let resolved = Resolved {
             dir: dir.path().join("kv-multi-ring"),
@@ -3130,44 +3161,12 @@ mod async_promote_tests {
         // Seed three distinct 16 MiB multi-object entries on disk (distinct bytes per object so
         // intra-entry deduplication does not collapse objects, and Tip drain so loaded CI hosts
         // never anti-thrash skip periodic seeding).
-        let total_bytes = MULTI_OBJECTS * OBJ_BYTES;
-        let make_payload = |seed: u8| -> Vec<u8> {
-            (0..total_bytes)
-                .map(|i| {
-                    let obj = (i / OBJ_BYTES) as u8;
-                    ((i.wrapping_mul(31)) as u8)
-                        .wrapping_add(seed)
-                        .wrapping_add(obj.wrapping_mul(17))
-                })
-                .collect()
-        };
         let k1 = key(MIN_POSITIONS + 16, 101);
         let k2 = key(MIN_POSITIONS + 16, 202);
         let k3 = key(MIN_POSITIONS + 16, 303);
-        let p1 = make_payload(11);
-        let p2 = make_payload(22);
-        let p3 = make_payload(33);
-        for (k, p) in [(&k1, &p1), (&k2, &p2), (&k3, &p3)] {
-            let mut st = PrefixStore::<TestSnap, u8>::with_limits(StoreLimits {
-                entries: 4,
-                roots: 0,
-            });
-            assert!(
-                st.save_loaded(
-                    k,
-                    *k.last().unwrap(),
-                    0u8,
-                    SaveKind::Tip,
-                    TestSnap {
-                        positions: k.len() - 1,
-                        data: Rc::new(p.clone()),
-                    },
-                )
-                .unwrap()
-            );
-            disk.drain_within(&family, &st, &|_, _| Duration::from_secs(60));
-            assert!(disk.tier.cache.has_exact(k), "seeded entry must be on disk");
-        }
+        seed_multi_obj_entry(&mut disk, &family, &k1, 11);
+        seed_multi_obj_entry(&mut disk, &family, &k2, 22);
+        seed_multi_obj_entry(&mut disk, &family, &k3, 33);
         assert_eq!(disk.tier.cache.available_rings(), 4);
 
         // 1. Pooled mode: competing Reader 1 (3 rings) + Reader 2 (1 ring) = 4 global cap, Reader 3 -> Busy.
@@ -3293,6 +3292,211 @@ mod async_promote_tests {
         assert_eq!(
             store_sync.longest_candidate_len(&prompt3, &0u8),
             Some(k3.len())
+        );
+    }
+
+    #[test]
+    fn attach_shared_budget_preserves_ring_headroom_and_budget_accounting() {
+        use crate::family::kv_disk::{
+            Capture, DiskReservationErr, DiskWriteReservation, ObjectRole, SharedDiskBudget,
+            SharedDiskTier, WriteSpec,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = Resolved {
+            dir: dir.path().join("kv-shared-budget"),
+            quota_bytes: 256 * 1024 * 1024,
+            host_bytes: None,
+        };
+        let mut disk =
+            crate::family::kv_disk::with_test_probe_rate(1_500.0 * 1024.0 * 1024.0, || {
+                HostStoreDisk::open("shared-budget", &resolved, "test", &load_id(), 4)
+            })
+            .expect("open disk");
+        let mut family = MultiObjFamily {
+            avail_override: Some(512 * 1024 * 1024),
+        };
+
+        // Start in single-session mode with two 16 MiB entries on disk.
+        disk.set_single_session_mode(true);
+        assert!(disk.is_single_session_mode());
+        let k1 = key(MIN_POSITIONS + 16, 401);
+        let k2 = key(MIN_POSITIONS + 16, 402);
+        seed_multi_obj_entry(&mut disk, &family, &k1, 41);
+        let one_used = disk.tier.cache.used_bytes();
+        seed_multi_obj_entry(&mut disk, &family, &k2, 42);
+        let two_used = disk.tier.cache.used_bytes();
+        assert!(two_used > one_used);
+
+        // Attach partitioned SharedDiskBudget with non-zero KV and Honeycomb quotas: switches off
+        // single-session mode to preserve concurrent peer-ring headroom while reconciling usage.
+        let hc_quota = 4 * 1024 * 1024u64;
+        let budget = SharedDiskBudget::partition(
+            two_used + hc_quota + 4 * 1024 * 1024,
+            Some(hc_quota),
+            true,
+        );
+        disk.attach_shared_budget(Arc::clone(&budget));
+        assert!(!disk.is_single_session_mode());
+        assert!(disk.has_shared_budget());
+        assert_eq!(budget.snapshot().kv_disk_used_bytes, two_used);
+
+        // Duplicate attachment of the same budget preserves ring headroom and avoids double-counting.
+        disk.attach_shared_budget(Arc::clone(&budget));
+        assert!(!disk.is_single_session_mode());
+        let dup_snap = budget.snapshot();
+        assert_eq!(dup_snap.kv_disk_used_bytes, two_used);
+        assert_eq!(dup_snap.contention_events, 0);
+        assert_eq!(disk.tier.cache.evicted(), 0);
+
+        // Solo async read leaves 1 peer ring available so a competing reader starts immediately,
+        // and cancelling the first reader reclaims its rings and reader fences cleanly.
+        let mut prompt1 = k1.clone();
+        prompt1.extend([911, 912]);
+        let mut prompt2 = k2.clone();
+        prompt2.extend([913, 914]);
+        let mut store = PrefixStore::<TestSnap, u8>::with_limits(StoreLimits {
+            entries: 4,
+            roots: 0,
+        });
+        let AsyncPromoteStart::Started(id1) = disk.begin_async_promote(
+            &family,
+            &store,
+            &0u8,
+            &prompt1,
+            Arc::new(AtomicBool::new(false)),
+        ) else {
+            panic!("expected Reader 1 Started");
+        };
+        assert_eq!(disk.tier.cache.active_checked_out_rings(), 3);
+        assert_eq!(disk.tier.cache.available_rings(), 1);
+        let AsyncPromoteStart::Started(id2) = disk.begin_async_promote(
+            &family,
+            &store,
+            &0u8,
+            &prompt2,
+            Arc::new(AtomicBool::new(false)),
+        ) else {
+            panic!("expected competing Reader 2 Started with reserved peer ring");
+        };
+        disk.cancel_async_promote_id(id1);
+        assert_eq!(disk.tier.cache.available_rings(), 3);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if disk
+                .poll_async_promotes(&mut family, &mut store, &0u8)
+                .into_iter()
+                .any(|(id, ok)| {
+                    assert!(ok);
+                    id == id2
+                })
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Reader 2 timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(disk.tier.cache.available_rings(), 4);
+        assert_eq!(budget.snapshot().kv_disk_active_readers, 0);
+
+        // Temporary allocation peak & cancellation on in-flight KV write + simultaneous
+        // multi-thread Honeycomb reservation competition.
+        assert!(matches!(
+            budget.try_reserve_write(SharedDiskTier::Honeycomb, hc_quota + 1),
+            Err(DiskReservationErr::ExceedsQuota { .. })
+        ));
+        let barrier = std::sync::Barrier::new(4);
+        let results: Vec<Result<DiskWriteReservation, DiskReservationErr>> =
+            std::thread::scope(|s| {
+                (0..4)
+                    .map(|_| {
+                        let b = Arc::clone(&budget);
+                        let bar = &barrier;
+                        s.spawn(move || {
+                            bar.wait();
+                            b.try_reserve_write(SharedDiskTier::Honeycomb, 2 * 1024 * 1024)
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .collect()
+            });
+        let mut granted: Vec<DiskWriteReservation> = Vec::new();
+        let mut denied = 0usize;
+        for res in results {
+            match res {
+                Ok(g) => granted.push(g),
+                Err(DiskReservationErr::InsufficientHeadroom { .. }) => denied += 1,
+                Err(other) => panic!("unexpected reservation error: {other:?}"),
+            }
+        }
+        assert_eq!(granted.len(), 2);
+        assert_eq!(denied, 2);
+        assert_eq!(budget.snapshot().honeycomb_in_flight_bytes, hc_quota);
+
+        // Abort an active KV write while Honeycomb reservations are held; both tiers reconcile
+        // cleanly on cancellation and RAII drop.
+        let abort_job = disk
+            .tier
+            .cache
+            .begin_write(WriteSpec {
+                tokens: key(MIN_POSITIONS + 4, 499),
+                capture: Capture::Tip,
+                object_bytes: vec![64 * 1024],
+                object_roles: vec![ObjectRole::Pages],
+                reused_objects: Vec::new(),
+            })
+            .expect("in-flight KV write under remaining headroom");
+        assert!(budget.snapshot().kv_disk_in_flight_bytes > 0);
+        disk.tier.cache.abort(&abort_job);
+        assert!(disk.tier.cache.wait_idle(Duration::from_secs(15)));
+        disk.sync_shared_budget();
+        assert_eq!(budget.snapshot().kv_disk_in_flight_bytes, 0);
+        assert_eq!(budget.snapshot().kv_disk_used_bytes, two_used);
+
+        let transient = granted.pop().unwrap();
+        let kept = granted.pop().unwrap();
+        kept.commit(2 * 1024 * 1024);
+        transient.cancel();
+        let raii_drop = budget
+            .try_reserve_write(SharedDiskTier::Honeycomb, 2 * 1024 * 1024)
+            .unwrap();
+        drop(raii_drop);
+        let post_cancel = budget.snapshot();
+        assert_eq!(post_cancel.honeycomb_in_flight_bytes, 0);
+        assert_eq!(post_cancel.honeycomb_used_bytes, 2 * 1024 * 1024);
+        budget.release_committed(SharedDiskTier::Honeycomb, 2 * 1024 * 1024);
+
+        // Storage pressure on attach_shared_budget: attaching a tighter shared budget clamps KV
+        // quota below two_used, evicts LRU k1 while retaining k2, reconciles eviction counters,
+        // and preserves idempotent accounting on duplicate attachment.
+        let tight_hc = 2 * 1024 * 1024u64;
+        let tight_total = one_used + tight_hc + 2 * 1024 * 1024;
+        assert!(tight_total - tight_hc < two_used);
+        let tight_budget = SharedDiskBudget::partition(tight_total, Some(tight_hc), true);
+        disk.attach_shared_budget(Arc::clone(&tight_budget));
+        let tight_snap = tight_budget.snapshot();
+        assert!(tight_snap.contention_events >= 1);
+        assert_eq!(disk.tier.cache.evicted(), tight_snap.contention_events);
+        assert_eq!(tight_snap.kv_disk_used_bytes, disk.tier.cache.used_bytes());
+        assert!(tight_snap.kv_disk_used_bytes <= tight_budget.kv_disk_quota_bytes());
+        assert!(!disk.tier.cache.has_exact(&k1));
+        assert!(disk.tier.cache.has_exact(&k2));
+
+        disk.attach_shared_budget(Arc::clone(&tight_budget));
+        assert_eq!(
+            tight_budget.snapshot().kv_disk_used_bytes,
+            tight_snap.kv_disk_used_bytes
+        );
+        assert_eq!(
+            tight_budget.snapshot().contention_events,
+            tight_snap.contention_events
+        );
+        assert!(
+            tight_budget
+                .try_reserve_write(SharedDiskTier::Honeycomb, tight_hc)
+                .is_ok()
         );
     }
 }
