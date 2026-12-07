@@ -139,11 +139,7 @@ impl MappedFile {
         })
     }
 
-    #[cfg(all(
-        feature = "native-cuda",
-        target_os = "linux",
-        target_pointer_width = "64"
-    ))]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     pub(crate) fn drop_cache(&self, bytes: std::ops::Range<usize>) -> Result<(), crate::EngError> {
         crate::weights::page_cache::drop_file_range(
             &self.file,
@@ -159,11 +155,7 @@ impl MappedFile {
     /// page-granular: the start is rounded down to a page and the end up, so a page shared with
     /// a neighbouring range is released too and re-faults on its next read. The load drops a
     /// range after the synchronous upload that read it has returned.
-    #[cfg(all(
-        feature = "native-cuda",
-        target_os = "linux",
-        target_pointer_width = "64"
-    ))]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     pub(crate) fn unmap(&self, bytes: std::ops::Range<usize>) -> Result<(), crate::EngError> {
         let in_range = bytes.start <= bytes.end && bytes.end <= self.map.len();
         if !in_range {
@@ -226,7 +218,7 @@ impl MappedFile {
     }
 
     /// Queue page-cache reads against the same inode that demand will access.
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn prefetch(&self, bytes: std::ops::Range<usize>) -> std::io::Result<()> {
         self.map
             .advise_range(memmap2::Advice::WillNeed, bytes.start, bytes.len())

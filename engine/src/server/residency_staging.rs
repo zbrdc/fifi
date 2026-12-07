@@ -322,7 +322,9 @@ pub(crate) fn model_weight_files(model_path: &Path) -> Vec<(PathBuf, u64)> {
 
 /// Lists immutable model weight files only after verifying both `model_path` and every resolved
 /// weight file reside on local storage (`storage_guard::LocalGuard`).
-fn local_model_weight_files(model_path: &Path) -> Result<Vec<(PathBuf, u64)>, &'static str> {
+pub(crate) fn local_model_weight_files(
+    model_path: &Path,
+) -> Result<Vec<(PathBuf, u64)>, &'static str> {
     if !model_path.exists() {
         return Ok(Vec::new());
     }
@@ -337,6 +339,31 @@ fn local_model_weight_files(model_path: &Path) -> Result<Vec<(PathBuf, u64)>, &'
             .map_err(|_| "non_local_storage")?;
     }
     Ok(files)
+}
+
+/// Returns `true` when this host uses unified/integrated GPU memory where retaining a duplicate
+/// coordinator-side file mapping competes directly with device weight allocations.
+///
+/// Uses zero-context platform probes (Apple Silicon on macOS; Tegra device-tree compatibility on
+/// Linux) so the residency coordinator never initializes a GPU context.
+pub(crate) fn is_integrated_uma_host() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read("/proc/device-tree/compatible")
+            .ok()
+            .is_some_and(|bytes| {
+                let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                text.contains("tegra") || text.contains("jetson")
+            })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
 }
 
 /// Total size in bytes of immutable local weight files under `model_path`.

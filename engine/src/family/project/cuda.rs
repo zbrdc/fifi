@@ -479,6 +479,8 @@ struct LoadPlan<'a> {
     /// The query/gate pairs this load merges per head, as `(query position, gate position,
     /// head_dim)`. The gate positions hold their admission bytes but never upload.
     gated: Vec<(usize, usize, usize)>,
+    host_backing_class: &'static str,
+    host_backing_fallback: Option<&'static str>,
 }
 
 /// Tokens of the largest call the default workspace holds without growing: the
@@ -1743,6 +1745,11 @@ fn load_inner(
     }
     admit(knobs, total, options.reserve)?;
     let drop_file = policy.drop_file(weights.file(), options.drop_page_cache);
+    let (host_backing_class, host_backing_fallback) = if drop_file.is_some() {
+        ("cold_storage_fallback", Some("drop_page_cache_active"))
+    } else {
+        weights.maybe_attach_host_backing(knobs.integrated)
+    };
     transfer(
         knobs,
         weights,
@@ -1755,6 +1762,8 @@ fn load_inner(
             tiled_overrides,
             fused,
             gated,
+            host_backing_class,
+            host_backing_fallback,
         },
     )
 }
@@ -1818,6 +1827,8 @@ fn transfer(
         tiled_overrides,
         fused,
         gated,
+        host_backing_class,
+        host_backing_fallback,
     } = plan;
     let scan_began = Instant::now();
     // The fp16 scale scans guard the tile dequantisation (fp16(d * scale)); a native load
@@ -1989,6 +2000,8 @@ fn transfer(
                 "drain_ms": ms(p.drain_ns),
                 "raw_and_other_ms": other_ms,
                 "total_ms": total_ms,
+                "host_backing": host_backing_class,
+                "host_backing_fallback": host_backing_fallback,
             })
         );
     }

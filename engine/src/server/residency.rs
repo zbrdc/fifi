@@ -8,11 +8,11 @@
 //! process, verifies GPU VRAM returned to baseline, and then loads the target worker
 //! with its exact original configuration (`LoadIdentity` preserved).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -25,10 +25,15 @@ use super::config::{Config, EngineConfig, ResidencyOptions, StartupError};
 use super::residency_staging::reclaim_model_file_page_cache;
 use super::residency_staging::{
     ActiveStageJob, PageCacheResidency, PredictiveStageReceipt, VictimPageCacheReceipt,
-    WorkerIoReceipt, apply_victim_page_cache_policy, predictive_stage_selection,
-    probe_model_page_cache, probe_worker_io_and_rss, round2,
+    WorkerIoReceipt, apply_victim_page_cache_policy, is_integrated_uma_host,
+    local_model_weight_files, predictive_stage_selection, probe_model_page_cache,
+    probe_worker_io_and_rss, round2,
 };
 use super::supervisor::WorkerView;
+use crate::weights::host_backing::{
+    HostBackingClass, HostWeightBackingReceipt, LogicalRegionKind, SharedHostWeightBacking,
+    WeightRegionExtent, host_weight_backing_enabled,
+};
 
 const WORKER_KEY_ENV: &str = "ENGINESRV_API_KEY";
 const LISTEN_PREFIX: &str = "enginesrv listening on ";
@@ -110,6 +115,10 @@ pub(crate) struct LoadProfileRecord {
     pub(crate) drain_ms: f64,
     #[serde(default)]
     pub(crate) total_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) host_backing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) host_backing_fallback: Option<String>,
 }
 
 /// Timing, VRAM, and durability telemetry for one residency transition.
@@ -145,6 +154,8 @@ pub(crate) struct SwitchReceipt {
     pub(crate) load_profile: Option<LoadProfileRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) predictive_stage: Option<PredictiveStageReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) host_weight_backing: Option<HostWeightBackingReceipt>,
 }
 
 /// Why a request could not reach its managed engine. A failed load leaves the engine not
@@ -186,6 +197,9 @@ pub(crate) struct ResidencySummary {
     pub(crate) resident_engine: Option<String>,
     pub(crate) predictive_staging_enabled: bool,
     pub(crate) predictive_staging_selection_reason: &'static str,
+    pub(crate) host_weight_backing_enabled: bool,
+    pub(crate) retained_backing_models: usize,
+    pub(crate) retained_backing_bytes: u64,
     pub(crate) wasted_stage_jobs: u64,
     pub(crate) wasted_stage_bytes: u64,
     pub(crate) wasted_stage_physical_read_bytes: u64,
@@ -396,6 +410,9 @@ pub(crate) struct ResidencyManager {
     vram_baseline_mib: Option<u64>,
     predictive_staging_enabled: bool,
     predictive_staging_selection_reason: &'static str,
+    host_weight_backing_enabled: bool,
+    retained_backings: Arc<Mutex<HashMap<String, Arc<SharedHostWeightBacking>>>>,
+    backing_promote: Mutex<Option<BackingPromoteJob>>,
     inner: Mutex<ResidencyInner>,
     active_stage: Mutex<Option<ActiveStageJob>>,
     switch_lock: Arc<tokio::sync::Mutex<()>>,
@@ -470,6 +487,7 @@ impl ResidencyManager {
                     .join(",")
             );
         }
+        let host_weight_backing_enabled = host_weight_backing_enabled();
         Ok(Self {
             policy,
             binary,
@@ -477,6 +495,9 @@ impl ResidencyManager {
             vram_baseline_mib,
             predictive_staging_enabled: stage_selection.enabled,
             predictive_staging_selection_reason: stage_selection.selection_reason,
+            host_weight_backing_enabled,
+            retained_backings: Arc::new(Mutex::new(HashMap::new())),
+            backing_promote: Mutex::new(None),
             inner: Mutex::new(ResidencyInner {
                 slots,
                 use_seq: 0,
@@ -727,6 +748,11 @@ impl ResidencyManager {
                 }
             })
             .collect();
+        let (retained_backing_models, retained_backing_bytes) = {
+            let map = self.retained_backings.lock().unwrap_or_else(poison);
+            let bytes = map.values().map(|b| b.total_bytes()).sum();
+            (map.len(), bytes)
+        };
         let summary = ResidencySummary {
             max_resident: self.policy.max_resident,
             drain_timeout_secs: self.policy.drain_timeout_secs,
@@ -737,6 +763,9 @@ impl ResidencyManager {
             resident_engine,
             predictive_staging_enabled: self.predictive_staging_enabled,
             predictive_staging_selection_reason: self.predictive_staging_selection_reason,
+            host_weight_backing_enabled: self.host_weight_backing_enabled,
+            retained_backing_models,
+            retained_backing_bytes,
             wasted_stage_jobs: inner.wasted_stage_jobs,
             wasted_stage_bytes: inner.wasted_stage_bytes,
             wasted_stage_physical_read_bytes: inner.wasted_stage_physical_read_bytes,
@@ -916,6 +945,9 @@ impl ResidencyManager {
         }
         let overlap_began = Instant::now();
 
+        let victim_meta = victim
+            .as_ref()
+            .map(|(id, dir, _)| (id.clone(), dir.clone()));
         let VictimDrainOutcome {
             from_engine,
             wait_inflight_ms,
@@ -963,6 +995,22 @@ impl ResidencyManager {
                 .ok()
             }
             None => None,
+        };
+
+        let host_weight_backing = if self.host_weight_backing_enabled {
+            self.cancel_backing_promote();
+            let backings = Arc::clone(&self.retained_backings);
+            let t_id = target_id.to_string();
+            let t_dir = target_model_dir.clone();
+            let v_meta = victim_meta;
+            let victim_action = victim_page_cache.as_ref().map(|v| v.action);
+            tokio::task::spawn_blocking(move || {
+                reconcile_retained_host_backing(&backings, &t_id, &t_dir, v_meta, victim_action)
+            })
+            .await
+            .ok()
+        } else {
+            None
         };
 
         // 2. Mark target as Loading and spawn its worker process.
@@ -1020,6 +1068,16 @@ impl ResidencyManager {
                 .flatten();
         let total_switch_ms = total_began.elapsed().as_secs_f64() * 1000.0;
 
+        let promote_allowed = self.host_weight_backing_enabled
+            && !is_integrated_uma_host()
+            && victim_page_cache
+                .as_ref()
+                .is_none_or(|v| !v.cgroup_bounded && v.action != "reclaimed")
+            && target_page_cache_after
+                .as_ref()
+                .and_then(|pc| pc.resident_pct)
+                .is_some_and(|pct| pct >= 90.0);
+
         // 3. Install Resident worker, record receipt, and immediately acquire caller's lease.
         let (receipt, lease) = {
             let mut inner = self.inner.lock().unwrap_or_else(poison);
@@ -1059,6 +1117,7 @@ impl ResidencyManager {
                 worker_io,
                 load_profile,
                 predictive_stage,
+                host_weight_backing,
             };
             if inner.switches.len() >= SWITCH_HISTORY_CAP {
                 inner.switches.pop_front();
@@ -1071,6 +1130,9 @@ impl ResidencyManager {
             };
             (receipt, lease)
         };
+        if promote_allowed {
+            self.start_backing_promote();
+        }
         eprintln!("fifi: residency_switch {}", json!(receipt));
         Ok(lease)
     }
@@ -1265,6 +1327,8 @@ impl ResidencyManager {
     /// Gracefully drains and stops every resident worker synchronously on coordinator shutdown.
     pub(crate) fn stop_all(&self) {
         self.cancel_predictive_stage();
+        self.cancel_backing_promote();
+        let _ = reclaim_all_retained_backings(&self.retained_backings);
         let residents: Vec<(String, Arc<LiveWorker>)> = {
             let mut inner = self.inner.lock().unwrap_or_else(poison);
             let mut list = Vec::new();
@@ -1291,11 +1355,222 @@ impl ResidencyManager {
             );
         }
     }
+    fn cancel_backing_promote(&self) {
+        let job = self.backing_promote.lock().unwrap_or_else(poison).take();
+        if let Some(job) = job {
+            job.cancel_and_join();
+        }
+    }
+
+    fn start_backing_promote(&self) {
+        self.cancel_backing_promote();
+        let pending: Vec<Arc<SharedHostWeightBacking>> = {
+            let map = self.retained_backings.lock().unwrap_or_else(poison);
+            map.values()
+                .filter(|b| !b.is_reclaimed() && b.regions_staged() == 0)
+                .cloned()
+                .collect()
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread_cancel = Arc::clone(&cancel);
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("residency-backing-promote".to_string())
+            .spawn(move || {
+                promote_retained_backings(&pending, &thread_cancel);
+            })
+        {
+            *self.backing_promote.lock().unwrap_or_else(poison) =
+                Some(BackingPromoteJob { cancel, handle });
+        }
+    }
+}
+
+struct BackingPromoteJob {
+    cancel: Arc<AtomicBool>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl BackingPromoteJob {
+    fn cancel_and_join(self) {
+        self.cancel.store(true, Ordering::Release);
+        let _ = self.handle.join();
+    }
+}
+
+fn promote_retained_backings(backings: &[Arc<SharedHostWeightBacking>], cancel: &AtomicBool) {
+    for backing in backings {
+        if cancel.load(Ordering::Acquire) || backing.is_reclaimed() {
+            break;
+        }
+        for shard_index in 0..backing.shard_count() {
+            if cancel.load(Ordering::Acquire) || backing.is_reclaimed() {
+                break;
+            }
+            let Some(len) = backing.shard_len(shard_index) else {
+                continue;
+            };
+            let extent =
+                WeightRegionExtent::new(shard_index, 0, len, LogicalRegionKind::WholeCheckpoint);
+            match backing.stage_region(extent, cancel) {
+                Ok(outcome) if outcome.aborted_pressure || outcome.canceled => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
 }
 
 impl Drop for ResidencyManager {
     fn drop(&mut self) {
         self.cancel_predictive_stage();
+        self.cancel_backing_promote();
+        let _ = reclaim_all_retained_backings(&self.retained_backings);
+    }
+}
+
+fn reclaim_all_retained_backings(
+    backings: &Mutex<HashMap<String, Arc<SharedHostWeightBacking>>>,
+) -> u64 {
+    let drained: Vec<Arc<SharedHostWeightBacking>> = {
+        let mut map = backings.lock().unwrap_or_else(poison);
+        map.drain().map(|(_, backing)| backing).collect()
+    };
+    let mut reclaimed = 0u64;
+    for backing in drained {
+        reclaimed = reclaimed.saturating_add(backing.reclaim_under_pressure());
+    }
+    reclaimed
+}
+
+fn ensure_retained_backing(
+    backings: &Mutex<HashMap<String, Arc<SharedHostWeightBacking>>>,
+    engine_id: &str,
+    model_dir: &Path,
+    integrated_host: bool,
+) -> Result<Arc<SharedHostWeightBacking>, &'static str> {
+    {
+        let map = backings.lock().unwrap_or_else(poison);
+        if let Some(existing) = map.get(engine_id)
+            && !existing.is_reclaimed()
+            && existing.verify_unchanged().is_ok()
+        {
+            return Ok(Arc::clone(existing));
+        }
+    }
+    let files = local_model_weight_files(model_dir)?;
+    if files.is_empty() {
+        return Err("no_weight_files");
+    }
+    let (paths, lens): (Vec<PathBuf>, Vec<u64>) = files.into_iter().unzip();
+    let opened = SharedHostWeightBacking::open_admitted(&paths, &lens, integrated_host)
+        .map_err(|_| "map_open_failed")?;
+    let backing = opened?;
+    let mut map = backings.lock().unwrap_or_else(poison);
+    map.insert(engine_id.to_string(), Arc::clone(&backing));
+    Ok(backing)
+}
+
+fn reconcile_retained_host_backing(
+    backings: &Mutex<HashMap<String, Arc<SharedHostWeightBacking>>>,
+    target_id: &str,
+    target_dir: &Path,
+    victim_meta: Option<(String, PathBuf)>,
+    victim_action: Option<&'static str>,
+) -> HostWeightBackingReceipt {
+    reconcile_retained_host_backing_with_host(
+        backings,
+        target_id,
+        target_dir,
+        victim_meta,
+        victim_action,
+        is_integrated_uma_host(),
+    )
+}
+
+fn reconcile_retained_host_backing_with_host(
+    backings: &Mutex<HashMap<String, Arc<SharedHostWeightBacking>>>,
+    target_id: &str,
+    target_dir: &Path,
+    victim_meta: Option<(String, PathBuf)>,
+    victim_action: Option<&'static str>,
+    integrated_host: bool,
+) -> HostWeightBackingReceipt {
+    if integrated_host {
+        let reclaimed_bytes = reclaim_all_retained_backings(backings);
+        return HostWeightBackingReceipt {
+            enabled: true,
+            backing_class: HostBackingClass::ColdStorageFallback,
+            reclaimable: true,
+            logical_id_short: None,
+            mapped_bytes: 0,
+            retained_models: 0,
+            retained_bytes: 0,
+            reclaimed_bytes,
+            regions_staged: 0,
+            fallback_reason: Some("integrated_unified_memory_uses_cold_stream"),
+        };
+    }
+    if victim_action == Some("reclaimed") {
+        let reclaimed_bytes = reclaim_all_retained_backings(backings);
+        if reclaimed_bytes > 0 {
+            eprintln!(
+                "residency: reclaimed retained shared host-weight backing ({reclaimed_bytes} bytes, reason=pressure_reclaimed)"
+            );
+        }
+        return HostWeightBackingReceipt {
+            enabled: true,
+            backing_class: HostBackingClass::ColdStorageFallback,
+            reclaimable: true,
+            logical_id_short: None,
+            mapped_bytes: 0,
+            retained_models: 0,
+            retained_bytes: 0,
+            reclaimed_bytes,
+            regions_staged: 0,
+            fallback_reason: Some("pressure_reclaimed"),
+        };
+    }
+
+    if let Some((victim_id, victim_dir)) = victim_meta
+        && victim_action == Some("retained")
+    {
+        let _ = ensure_retained_backing(backings, &victim_id, &victim_dir, integrated_host);
+    }
+
+    let target_res = ensure_retained_backing(backings, target_id, target_dir, integrated_host);
+    let (retained_models, retained_bytes) = {
+        let map = backings.lock().unwrap_or_else(poison);
+        let bytes = map.values().map(|b| b.total_bytes()).sum();
+        (map.len(), bytes)
+    };
+    match target_res {
+        Ok(backing) => HostWeightBackingReceipt {
+            enabled: true,
+            backing_class: backing.class(),
+            reclaimable: true,
+            logical_id_short: Some(backing.logical_id().short_hex()),
+            mapped_bytes: backing.total_bytes(),
+            retained_models,
+            retained_bytes,
+            reclaimed_bytes: 0,
+            regions_staged: backing.regions_staged(),
+            fallback_reason: None,
+        },
+        Err(reason) => HostWeightBackingReceipt {
+            enabled: true,
+            backing_class: HostBackingClass::ColdStorageFallback,
+            reclaimable: true,
+            logical_id_short: None,
+            mapped_bytes: 0,
+            retained_models,
+            retained_bytes,
+            reclaimed_bytes: 0,
+            regions_staged: 0,
+            fallback_reason: Some(reason),
+        },
     }
 }
 
@@ -2699,5 +2974,120 @@ httpd.serve_forever()
         assert_eq!(rec.read_ms, 650.2);
         assert_eq!(rec.h2d_ms, 300.1);
         assert_eq!(rec.total_ms, 1026.8);
+    }
+
+    #[test]
+    fn retained_host_backing_persists_across_workers_promotes_and_reclaims_under_pressure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let alpha_dir = dir.path().join("alpha");
+        let beta_dir = dir.path().join("beta");
+        std::fs::create_dir_all(&alpha_dir).expect("alpha dir");
+        std::fs::create_dir_all(&beta_dir).expect("beta dir");
+        let alpha_bytes = vec![0x3au8; 64 * 1024];
+        let beta_bytes = vec![0x5bu8; 96 * 1024];
+        std::fs::write(alpha_dir.join("model.gguf"), &alpha_bytes).expect("alpha weights");
+        std::fs::write(beta_dir.join("model.gguf"), &beta_bytes).expect("beta weights");
+
+        let backings: Mutex<HashMap<String, Arc<SharedHostWeightBacking>>> =
+            Mutex::new(HashMap::new());
+
+        // Integrated unified-memory hosts always fall back to cold streaming and never retain.
+        let uma_receipt = reconcile_retained_host_backing_with_host(
+            &backings, "alpha", &alpha_dir, None, None, true,
+        );
+        assert_eq!(
+            uma_receipt.backing_class,
+            HostBackingClass::ColdStorageFallback
+        );
+        assert_eq!(
+            uma_receipt.fallback_reason,
+            Some("integrated_unified_memory_uses_cold_stream")
+        );
+        assert_eq!(uma_receipt.retained_models, 0);
+
+        // First discrete load retains alpha under a stable logical identity (or fails closed
+        // cleanly if host cgroup provenance is unverified / non-Linux).
+        let first = reconcile_retained_host_backing_with_host(
+            &backings, "alpha", &alpha_dir, None, None, false,
+        );
+        if first.backing_class == HostBackingClass::ColdStorageFallback {
+            assert!(first.fallback_reason.is_some());
+            return;
+        }
+        assert_eq!(first.backing_class, HostBackingClass::ReclaimableFileBacked);
+        assert!(first.reclaimable);
+        assert_eq!(first.mapped_bytes, alpha_bytes.len() as u64);
+        assert_eq!(first.retained_models, 1);
+        let alpha_id_first = first.logical_id_short.clone().expect("alpha logical id");
+
+        // Promote retained alpha pages via the tracked promotion helper.
+        let alpha_handle = Arc::clone(
+            backings
+                .lock()
+                .unwrap_or_else(poison)
+                .get("alpha")
+                .expect("alpha retained"),
+        );
+        let cancel = AtomicBool::new(false);
+        promote_retained_backings(&[Arc::clone(&alpha_handle)], &cancel);
+        assert!(alpha_handle.regions_staged() >= 1);
+
+        // Switching alpha -> beta with victim cache retained keeps both models backed.
+        let second = reconcile_retained_host_backing_with_host(
+            &backings,
+            "beta",
+            &beta_dir,
+            Some(("alpha".to_string(), alpha_dir.clone())),
+            Some("retained"),
+            false,
+        );
+        assert_eq!(
+            second.backing_class,
+            HostBackingClass::ReclaimableFileBacked
+        );
+        assert_eq!(second.retained_models, 2);
+        assert_eq!(
+            second.retained_bytes,
+            (alpha_bytes.len() + beta_bytes.len()) as u64
+        );
+
+        // Reloading alpha reuses the exact same retained SharedHostWeightBacking handle & ID.
+        let third = reconcile_retained_host_backing_with_host(
+            &backings,
+            "alpha",
+            &alpha_dir,
+            Some(("beta".to_string(), beta_dir.clone())),
+            Some("retained"),
+            false,
+        );
+        assert_eq!(
+            third.logical_id_short.as_deref(),
+            Some(alpha_id_first.as_str())
+        );
+        assert!(third.regions_staged >= 1);
+
+        // Under memory pressure (`victim_action == "reclaimed"`), all retained backings are
+        // unmapped/dropped immediately and prior handles report `is_reclaimed() == true`.
+        let reclaimed = reconcile_retained_host_backing_with_host(
+            &backings,
+            "beta",
+            &beta_dir,
+            Some(("alpha".to_string(), alpha_dir)),
+            Some("reclaimed"),
+            false,
+        );
+        assert_eq!(
+            reclaimed.backing_class,
+            HostBackingClass::ColdStorageFallback
+        );
+        assert_eq!(reclaimed.fallback_reason, Some("pressure_reclaimed"));
+        assert_eq!(reclaimed.retained_models, 0);
+        assert_eq!(reclaimed.retained_bytes, 0);
+        assert_eq!(
+            reclaimed.reclaimed_bytes,
+            (alpha_bytes.len() + beta_bytes.len()) as u64
+        );
+        assert!(alpha_handle.is_reclaimed());
+        assert!(backings.lock().unwrap_or_else(poison).is_empty());
     }
 }

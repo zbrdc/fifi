@@ -21,10 +21,15 @@ use std::{
     io::{BufReader, ErrorKind},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
 use super::gguf::{GgufHeader, GgufTensor, GgufType};
 use super::gguf_split::shard_name_of;
+use super::host_backing::{
+    HostBackingClass, LogicalBackingId, LogicalRegionKind, RegionStageOutcome,
+    SharedHostWeightBacking, WeightRegionExtent, host_weight_backing_enabled,
+};
 use crate::EngError;
 
 /// Tensor types the CUDA path loads: F32 and F16 hold norms and small tables, every quantized
@@ -56,6 +61,8 @@ pub(crate) struct GgufWeights {
     /// The tensors a family's inventory names as dense projections (see [`Self::mark_dense`]).
     #[cfg(feature = "native-cuda")]
     dense: std::collections::HashSet<String>,
+    /// Optional admitted read-only shared host-weight backing over the open shard files.
+    host_backing: Mutex<Option<Arc<SharedHostWeightBacking>>>,
 }
 
 /// A logical tensor over one stored tensor: the whole of it, or a contiguous range of its
@@ -152,6 +159,7 @@ impl GgufWeights {
                 header: first,
                 #[cfg(feature = "native-cuda")]
                 dense: Default::default(),
+                host_backing: Mutex::new(None),
             });
         };
         let name = shard_name_of(path).ok_or_else(|| {
@@ -237,7 +245,151 @@ impl GgufWeights {
             header,
             #[cfg(feature = "native-cuda")]
             dense: Default::default(),
+            host_backing: Mutex::new(None),
         })
+    }
+
+    /// Attaches an admitted [`SharedHostWeightBacking`] handle directly to this checkpoint reader.
+    #[cfg(test)]
+    pub(crate) fn attach_host_backing(&self, backing: Arc<SharedHostWeightBacking>) {
+        *self.host_backing.lock().unwrap_or_else(|e| e.into_inner()) = Some(backing);
+    }
+
+    /// Reclaims any attached shared host-weight backing and reverts subsequent reads to positioned
+    /// file I/O (`pread`).
+    #[cfg(test)]
+    pub(crate) fn reclaim_host_backing(&self) -> u64 {
+        let taken = self
+            .host_backing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        taken.map_or(0, |backing| backing.reclaim_under_pressure())
+    }
+
+    /// Transactionally admits and attaches read-only shared host-weight backing when
+    /// `FIFI_HOST_WEIGHT_BACKING` is enabled and the host/device topology admits it.
+    ///
+    /// Returns `(backing_class, fallback_reason)` for loader telemetry; never fails loading on
+    /// refusal, falling back cleanly to positioned file reads (`pread`).
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(
+            dead_code,
+            reason = "called by the CUDA borrowed loader and unit tests"
+        )
+    )]
+    pub(crate) fn maybe_attach_host_backing(
+        &self,
+        integrated_device: bool,
+    ) -> (&'static str, Option<&'static str>) {
+        if !host_weight_backing_enabled() {
+            return (
+                HostBackingClass::ColdStorageFallback.as_str(),
+                Some("switch_disabled"),
+            );
+        }
+        {
+            let guard = self.host_backing.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.as_ref()
+                && !existing.is_reclaimed()
+            {
+                return (existing.class().as_str(), None);
+            }
+        }
+        match SharedHostWeightBacking::from_open_shards(
+            &self.files,
+            &self.paths,
+            &self.file_lens,
+            integrated_device,
+        ) {
+            Ok(Ok(backing)) => {
+                let class = backing.class().as_str();
+                *self.host_backing.lock().unwrap_or_else(|e| e.into_inner()) = Some(backing);
+                (class, None)
+            }
+            Ok(Err(reason)) => (HostBackingClass::ColdStorageFallback.as_str(), Some(reason)),
+            Err(_) => (
+                HostBackingClass::ColdStorageFallback.as_str(),
+                Some("map_open_failed"),
+            ),
+        }
+    }
+
+    fn current_host_backing(&self) -> Option<Arc<SharedHostWeightBacking>> {
+        self.host_backing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Stable logical identity of the attached shared host-weight backing, if any.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "queried by region-level telemetry and tests")
+    )]
+    pub(crate) fn host_backing_logical_id(&self) -> Option<LogicalBackingId> {
+        self.current_host_backing()
+            .filter(|b| !b.is_reclaimed())
+            .map(|b| b.logical_id())
+    }
+
+    /// Translates a logical tensor byte range `(name, offset, len)` into an independently
+    /// stageable [`WeightRegionExtent`] on its owning shard.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "independent tensor/layer/expert-block region extent builder for shared loaders"
+        )
+    )]
+    pub(crate) fn tensor_region_extent(
+        &self,
+        name: &str,
+        offset: u64,
+        len: u64,
+        kind: LogicalRegionKind,
+    ) -> Result<WeightRegionExtent, EngError> {
+        let tensor = self.tensor(name)?;
+        let end = offset.checked_add(len);
+        if end.is_none_or(|end| end > tensor.byte_len()) {
+            return Err(EngError::BadRequest(format!(
+                "gguf: region of {len} bytes at offset {offset} lies outside tensor {name} of {} bytes",
+                tensor.byte_len()
+            )));
+        }
+        let abs = tensor.abs_offset().checked_add(offset).ok_or_else(|| {
+            checkpoint(format!("tensor {name} offset {offset} overflows the file"))
+        })?;
+        Ok(WeightRegionExtent::new(tensor.shard(), abs, len, kind))
+    }
+
+    /// Independently stages one tensor, layer-group, or expert-block byte range through the
+    /// attached shared host-weight backing without requiring whole-checkpoint staging.
+    /// Returns `Ok(None)` when no active shared backing is attached (cold fallback).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "independent tensor/layer/expert-block region staging entry point"
+        )
+    )]
+    pub(crate) fn stage_tensor_region(
+        &self,
+        name: &str,
+        offset: u64,
+        len: u64,
+        kind: LogicalRegionKind,
+        cancel: &AtomicBool,
+    ) -> Result<Option<RegionStageOutcome>, EngError> {
+        let extent = self.tensor_region_extent(name, offset, len, kind)?;
+        let Some(backing) = self.current_host_backing() else {
+            return Ok(None);
+        };
+        if backing.is_reclaimed() {
+            return Ok(None);
+        }
+        backing.stage_region(extent, cancel).map(Some)
     }
 
     /// Records the tensors the family's inventory names as dense projections. A native load
@@ -364,6 +516,11 @@ impl GgufWeights {
             checkpoint(format!("tensor {name} offset {offset} overflows the file"))
         })?;
         self.check_len(tensor.shard())?;
+        if let Some(backing) = self.current_host_backing()
+            && backing.copy_range(tensor.shard(), at, buf, 1)?
+        {
+            return self.check_len(tensor.shard());
+        }
         // A positioned read shares no file cursor, so concurrent callers on
         // one `GgufWeights` cannot receive each other's bytes.
         self.files[tensor.shard()]
@@ -518,6 +675,11 @@ impl GgufWeights {
             checkpoint(format!("tensor {name} offset {offset} overflows the file"))
         })?;
         self.check_len(tensor.shard())?;
+        if let Some(backing) = self.current_host_backing()
+            && backing.copy_range(tensor.shard(), at, buf, workers)?
+        {
+            return self.check_len(tensor.shard());
+        }
         let raw_chunk = buf.len().div_ceil(workers);
         let chunk_size = raw_chunk
             .div_ceil(Self::PARALLEL_READ_ALIGN)
@@ -582,7 +744,13 @@ impl GgufWeights {
                 )));
             }
         }
+        let backing = self.current_host_backing();
         for (shard, offset, buf) in reads.iter_mut() {
+            if let Some(ref shared) = backing
+                && shared.copy_range(*shard, *offset, buf, 1)?
+            {
+                continue;
+            }
             self.files[*shard]
                 .read_exact_at(buf, *offset)
                 .map_err(|e| read_error(&format!("shard {shard}"), &e))?;
@@ -1621,5 +1789,168 @@ mod tests {
             println!("{ty:8} {count:4} tensors {bytes:14} bytes  e.g. {example}");
         }
         assert!(!rows.is_empty());
+    }
+
+    #[test]
+    fn shared_host_backing_matches_cold_read_and_falls_back_after_reclaim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("backing.gguf");
+        let payload: Vec<u8> = (0..(128 * 1024usize))
+            .map(|i| ((i * 29 + 11) % 251) as u8)
+            .collect();
+        let bytes = gguf(&[], &[entry("blk.0.weight", GgufType::F32, &payload)]);
+        std::fs::write(&path, &bytes).expect("write gguf");
+        let weights = GgufWeights::open(&path, LIMITS, None).expect("open");
+
+        let mut cold = vec![0u8; payload.len()];
+        weights
+            .read_range_parallel_with_min("blk.0.weight", 0, &mut cold, 4, 16 * 1024)
+            .expect("cold read");
+        assert_eq!(cold, payload);
+
+        let opened = SharedHostWeightBacking::from_open_shards(
+            &weights.files,
+            &weights.paths,
+            &weights.file_lens,
+            false,
+        )
+        .expect("from_open_shards");
+        let backing = match opened {
+            Ok(b) => b,
+            Err(_) => {
+                // Provenance::Bare / non-Linux fallback check: switch-disabled path still works.
+                assert_eq!(
+                    weights.maybe_attach_host_backing(true),
+                    ("cold_storage_fallback", Some("switch_disabled"))
+                );
+                return;
+            }
+        };
+        weights.attach_host_backing(Arc::clone(&backing));
+
+        let mut warm = vec![0u8; payload.len()];
+        weights
+            .read_range_parallel_with_min("blk.0.weight", 0, &mut warm, 4, 16 * 1024)
+            .expect("backed parallel read");
+        assert_eq!(warm, payload);
+        assert!(backing.bytes_served() >= payload.len() as u64);
+
+        let mut sub = vec![0u8; 4096];
+        weights
+            .read_range("blk.0.weight", 8192, &mut sub)
+            .expect("backed range read");
+        assert_eq!(sub, payload[8192..8192 + 4096]);
+
+        assert!(weights.reclaim_host_backing() > 0);
+        let mut after_reclaim = vec![0u8; payload.len()];
+        weights
+            .read_range("blk.0.weight", 0, &mut after_reclaim)
+            .expect("cold fallback read after reclaim");
+        assert_eq!(after_reclaim, payload);
+    }
+
+    #[test]
+    fn tensor_region_extent_and_stage_cover_independent_logical_regions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("regions.gguf");
+        let payload: Vec<u8> = (0..(64 * 1024usize))
+            .map(|i| ((i * 17 + 3) % 251) as u8)
+            .collect();
+        let bytes = gguf(
+            &[],
+            &[entry("blk.0.ffn_gate_exps.weight", GgufType::F32, &payload)],
+        );
+        std::fs::write(&path, &bytes).expect("write gguf");
+        let weights = GgufWeights::open(&path, LIMITS, None).expect("open");
+
+        let kinds = [
+            LogicalRegionKind::TensorRange,
+            LogicalRegionKind::LayerGroup {
+                first_layer: 0,
+                last_layer: 3,
+            },
+            LogicalRegionKind::ExpertBlock {
+                layer: 0,
+                expert: 7,
+            },
+            LogicalRegionKind::AuxiliarySlice,
+        ];
+        for (idx, kind) in kinds.iter().copied().enumerate() {
+            let off = (idx as u64) * 8192;
+            let extent = weights
+                .tensor_region_extent("blk.0.ffn_gate_exps.weight", off, 8192, kind)
+                .expect("extent");
+            assert_eq!(extent.shard_index, 0);
+            assert_eq!(extent.len, 8192);
+            assert_eq!(extent.kind, kind);
+        }
+
+        // Out-of-bounds region fails cleanly before touching storage or mappings.
+        assert!(
+            weights
+                .tensor_region_extent(
+                    "blk.0.ffn_gate_exps.weight",
+                    payload.len() as u64 - 4096,
+                    8192,
+                    LogicalRegionKind::TensorRange,
+                )
+                .is_err()
+        );
+
+        // Cold path (no backing attached) returns Ok(None) cleanly.
+        let cancel = AtomicBool::new(false);
+        assert!(
+            weights
+                .stage_tensor_region(
+                    "blk.0.ffn_gate_exps.weight",
+                    0,
+                    8192,
+                    LogicalRegionKind::ExpertBlock {
+                        layer: 0,
+                        expert: 0,
+                    },
+                    &cancel,
+                )
+                .expect("cold stage")
+                .is_none()
+        );
+        assert!(weights.host_backing_logical_id().is_none());
+
+        // When admitted backing is attached, independent region staging succeeds and exposes a
+        // stable LogicalBackingId + sub_region taxonomy across worker lifetimes.
+        if let Ok(Ok(backing)) = SharedHostWeightBacking::from_open_shards(
+            &weights.files,
+            &weights.paths,
+            &weights.file_lens,
+            false,
+        ) {
+            weights.attach_host_backing(Arc::clone(&backing));
+            let id = weights.host_backing_logical_id().expect("logical id");
+            let expert_id = id.sub_region(
+                0,
+                LogicalRegionKind::ExpertBlock {
+                    layer: 0,
+                    expert: 7,
+                },
+            );
+            assert_eq!(expert_id.short_hex(), id.short_hex());
+            let outcome = weights
+                .stage_tensor_region(
+                    "blk.0.ffn_gate_exps.weight",
+                    16 * 1024,
+                    16 * 1024,
+                    LogicalRegionKind::ExpertBlock {
+                        layer: 0,
+                        expert: 7,
+                    },
+                    &cancel,
+                )
+                .expect("region stage")
+                .expect("backing present");
+            assert_eq!(outcome.len, 16 * 1024);
+            assert!(!outcome.canceled);
+            assert!(weights.reclaim_host_backing() > 0);
+            assert!(weights.host_backing_logical_id().is_none());
+        }
     }
 }

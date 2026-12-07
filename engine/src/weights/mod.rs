@@ -40,6 +40,7 @@ pub(crate) use gguf_tables::{KSIGNS_IQ2XS, KVALUES_FP4};
 mod gguf_identity;
 mod gguf_weights;
 mod header;
+pub(crate) mod host_backing;
 mod indexed;
 pub mod nemotron_index;
 pub mod nemotron_shards;
