@@ -555,8 +555,14 @@ impl Raon1Device {
             .saturating_add(target_kv.saturating_mul(kv_per_position))
             <= free_boot;
         let env_incompatible = crate::family::mem::moe_evict::auto_evict_env_incompatible()?;
-        let evict_cfg =
-            evict_cfg.resolve_for_cuda_context(&ctx, true, false, fits_boot, env_incompatible)?;
+        let evict_cfg = evict_cfg.resolve_for_cuda_context(
+            &ctx,
+            true,
+            false,
+            false,
+            fits_boot,
+            env_incompatible,
+        )?;
         let (load_names, fixed, routed_bytes, host_expert_bytes) =
             crate::family::step::expert_store::plan_or_filter_routed_load(
                 "raon1",

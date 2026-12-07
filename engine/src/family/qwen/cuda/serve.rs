@@ -152,9 +152,15 @@ fn load_card_step(
         let free_vram = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
         let fits_boot = total_weight_bytes.saturating_add(reserve) <= free_vram;
         let env_incompatible = crate::family::mem::moe_evict::auto_evict_env_incompatible()?;
+        // Default-on `FIFI_MOE_EVICT` stays held (`evict_default_qualified = false`) until
+        // Slice 2B closes post-burst KV/prefix contraction -> expert restoration and shared
+        // `ResourceLedger` Honeycomb-vs-eviction cost arbitration. When explicitly armed (`=1`),
+        // discrete Ampere+ Qwen3.6 auto-selects calibrated `Auto` replacement policy (`=static`
+        // rolls back).
         let evict_cfg = evict_cfg.resolve_for_cuda_context(
             &ctx,
             true,
+            false,
             true,
             fits_boot,
             dflash2 || env_incompatible,
