@@ -343,10 +343,12 @@ pub(crate) fn evaluate_host_backing_admission(
     if matches!(host.provenance(), Provenance::Bare(_)) {
         return HostBackingAdmission::FallbackCold("unverified_cgroup_provenance");
     }
-    let cgroup_room = host.cgroup_payload_room();
+    let cgroup_room = host
+        .cgroup_payload_room()
+        .map(|room| room.saturating_sub(host.others_promised()));
     let host_spare = host.payload_spare();
     if let Some(room) = cgroup_room {
-        if room < total_bytes {
+        if room < total_bytes || host_spare < total_bytes {
             return HostBackingAdmission::FallbackCold("cgroup_room_insufficient");
         }
     } else if host_spare <= HOST_MARGIN_BYTES {
@@ -614,6 +616,41 @@ impl SharedHostWeightBacking {
     #[cfg(test)]
     pub(crate) fn bytes_served(&self) -> u64 {
         self.bytes_served.load(Ordering::Relaxed)
+    }
+
+    /// Projects this backing's reclaimable vs non-reclaimable footprint onto the shared
+    /// [`crate::family::mem::resource_cost::MemoryHeadroomInput`] bridge (aligned with
+    /// `HostFacts`, `HostLedger`, `TierPlan`, and `ResourceLedger` without introducing a second
+    /// resource authority).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "shared headroom accounting bridge for ResourceLedger and TierPlan callers"
+        )
+    )]
+    pub(crate) fn headroom_input(
+        &self,
+        host: &HostFacts,
+        transient_pinned_bytes: u64,
+        active_sessions: usize,
+    ) -> crate::family::mem::resource_cost::MemoryHeadroomInput {
+        let capacity_bytes = host.unreserved_budget();
+        let spare_bytes = host.payload_spare();
+        let committed_physical_bytes = capacity_bytes.saturating_sub(spare_bytes);
+        let reclaimable_bytes =
+            if !self.is_reclaimed() && self.class == HostBackingClass::ReclaimableFileBacked {
+                self.total_bytes.min(committed_physical_bytes)
+            } else {
+                0
+            };
+        crate::family::mem::resource_cost::MemoryHeadroomInput {
+            capacity_bytes,
+            committed_physical_bytes,
+            reclaimable_bytes,
+            transient_peak_bytes: transient_pinned_bytes,
+            active_sessions,
+        }
     }
 
     /// Re-verifies every mapped shard's inode length and modification time.

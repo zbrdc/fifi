@@ -3164,7 +3164,9 @@ httpd.serve_forever()
         assert_eq!(first.retained_models, 1);
         let alpha_id_first = first.logical_id_short.clone().expect("alpha logical id");
 
-        // Promote retained alpha pages via the tracked promotion helper.
+        // Promote retained alpha pages via the tracked promotion helper. Inside a bounded
+        // cgroup (such as `fifi-build --caps standard`), active promotion must decline cleanly
+        // so `inactive_file -> active_file` never shrinks `cgroup_payload_room`.
         let alpha_handle = Arc::clone(
             backings
                 .lock()
@@ -3174,8 +3176,24 @@ httpd.serve_forever()
         );
         let cancel = AtomicBool::new(false);
         promote_retained_backings(&[Arc::clone(&alpha_handle)], &cancel);
-        assert!(alpha_handle.regions_staged() >= 1);
-        assert!(alpha_handle.is_fully_promoted());
+        if uncapped_verified_host_allows_promotion() {
+            assert!(alpha_handle.regions_staged() >= 1);
+            assert!(alpha_handle.is_fully_promoted());
+        } else {
+            assert!(!alpha_handle.is_fully_promoted());
+            let extent = crate::weights::host_backing::WeightRegionExtent::new(
+                0,
+                0,
+                alpha_bytes.len() as u64,
+                crate::weights::host_backing::LogicalRegionKind::WholeCheckpoint,
+            );
+            let outcome = alpha_handle
+                .stage_region_with_pressure_check(extent, &cancel, 4096, 4096, |_| true)
+                .expect("direct region stage");
+            assert!(!outcome.aborted_pressure);
+            assert_eq!(outcome.bytes_touched, alpha_bytes.len() as u64);
+            assert!(alpha_handle.regions_staged() >= 1);
+        }
 
         // Switching alpha -> beta with victim cache retained keeps both models backed.
         let second = reconcile_retained_host_backing_with_host(
