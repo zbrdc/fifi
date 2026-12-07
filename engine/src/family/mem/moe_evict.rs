@@ -5466,7 +5466,7 @@ mod tests {
         assert_eq!(explicit_unqual.resolution_source(), "explicit-env");
 
         // 6. Conditional-default policy resolver upgrades qualified discrete SM86+ active
-        //    eviction to `Auto` while keeping unqualified families (`family_qualified = false`)
+        //    eviction to `Auto` while keeping unqualified families (`policy_auto_qualified = false`)
         //    and explicit `static` rollbacks conservative.
         let qualified_auto = MoeEvictConfig::parse_env_full(
             None, None, None, None, None, None, None, None, None, None,
