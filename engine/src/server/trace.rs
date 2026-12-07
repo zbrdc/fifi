@@ -16,6 +16,9 @@
 //!
 //! A destination that refuses a line gets that line's reservation back and ends the trace, so
 //! the count is the bytes on the destination and a failing sink is not retried once per event.
+//! The subscriber formats an event into a buffer of its own and writes that buffer to the
+//! destination afterwards, so the destination's writer is what accounts a refusal and the
+//! next event carries the stop line.
 //! A value that panics while it is formatted ends the trace instead of the thread that emitted
 //! the event: a diagnostic never takes its caller down. The one stop line is the only line
 //! past the bound, and it names why the trace stopped: `bound`, `write_refused` or
@@ -222,16 +225,16 @@ fn target_selected(targets: &[String], target: &str) -> bool {
 /// The destination: standard error when unset, and a file opened for append otherwise. A path
 /// that cannot be opened is an error, so tracing stays off instead of writing somewhere the
 /// operator did not name.
-fn sink_from(value: Option<&OsStr>) -> Result<Sink, String> {
+fn sink_from(value: Option<&OsStr>, budget: Arc<Budget>) -> Result<Sink, String> {
     let Some(raw) = value else {
-        return Ok(Sink::Stderr(Mutex::new(io::stderr())));
+        return Ok(Sink::Stderr(Mutex::new(io::stderr()), budget));
     };
     let path = std::path::Path::new(raw);
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-        .map(|file| Sink::File(Mutex::new(file)))
+        .map(|file| Sink::File(Mutex::new(file), budget))
         .map_err(|error| {
             format!(
                 "{TRACE_FILE}: cannot open {}: {error}; tracing stays off",
@@ -257,12 +260,13 @@ where
         eprintln!("{text}");
     }
     let targets = targets_from(env(TRACE_TARGET).as_deref())?;
-    let sink = sink_from(env(TRACE_FILE).as_deref())?;
+    let budget = Arc::new(Budget::default());
+    let sink = sink_from(env(TRACE_FILE).as_deref(), budget.clone())?;
     // One filter decides level and target together, once per callsite: the `tracing` core
     // caches the verdict, so a call site that is filtered out costs one atomic load.
     let layer = tracing_subscriber::fmt::layer()
         .fmt_fields(JsonSpanFields)
-        .event_format(JsonLine::default())
+        .event_format(JsonLine { budget })
         .with_writer(sink)
         .with_filter(filter_fn(move |meta| {
             *meta.level() <= level
@@ -398,6 +402,12 @@ impl Budget {
             });
     }
 
+    /// A destination refused a line: its reservation goes back and the trace stops.
+    fn refused(&self, bytes: usize) {
+        self.release(bytes);
+        self.stop_because(StopReason::WriteRefused);
+    }
+
     /// Stops the trace at the byte bound.
     fn stop(&self) {
         self.stop_because(StopReason::Bound);
@@ -438,21 +448,23 @@ impl Budget {
 /// events never interleave inside a line: a line of one session is never cut by a line of
 /// another.
 enum Sink {
-    Stderr(Mutex<io::Stderr>),
-    File(Mutex<std::fs::File>),
+    Stderr(Mutex<io::Stderr>, Arc<Budget>),
+    File(Mutex<std::fs::File>, Arc<Budget>),
 }
 
 impl<'a> MakeWriter<'a> for Sink {
-    type Writer = SinkWriter<'a>;
+    type Writer = Accounted<SinkWriter<'a>>;
 
     fn make_writer(&'a self) -> Self::Writer {
         match self {
-            Sink::Stderr(stream) => {
-                SinkWriter::Stderr(stream.lock().unwrap_or_else(PoisonError::into_inner))
-            }
-            Sink::File(file) => {
-                SinkWriter::File(file.lock().unwrap_or_else(PoisonError::into_inner))
-            }
+            Sink::Stderr(stream, budget) => Accounted {
+                inner: SinkWriter::Stderr(stream.lock().unwrap_or_else(PoisonError::into_inner)),
+                budget: budget.clone(),
+            },
+            Sink::File(file, budget) => Accounted {
+                inner: SinkWriter::File(file.lock().unwrap_or_else(PoisonError::into_inner)),
+                budget: budget.clone(),
+            },
         }
     }
 }
@@ -475,6 +487,31 @@ impl io::Write for SinkWriter<'_> {
             SinkWriter::Stderr(stream) => stream.flush(),
             SinkWriter::File(file) => file.flush(),
         }
+    }
+}
+
+/// A destination that accounts what it could not take. The subscriber formats an event into a
+/// buffer and writes that buffer here afterwards, so a refused write is seen by the writer and
+/// never by the formatter: the reservation of the refused line goes back and the trace stops
+/// here, and the next event carries the one stop line.
+struct Accounted<W> {
+    inner: W,
+    budget: Arc<Budget>,
+}
+
+impl<W: io::Write> io::Write for Accounted<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.inner.write(buf) {
+            Ok(written) => Ok(written),
+            Err(error) => {
+                self.budget.refused(buf.len());
+                Err(error)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -556,7 +593,7 @@ impl JsonLine {
         let text = self.stop_line();
         self.budget.add(text.len());
         if out.write_str(&text).is_err() {
-            self.budget.release(text.len());
+            self.budget.refused(text.len());
         }
         Ok(())
     }
@@ -626,13 +663,10 @@ where
             }
             return self.write_stop_line(&mut out);
         }
-        // One write per event, newline included: a line is never split across two writes.
+        // One line per event into the subscriber's buffer, newline included: the subscriber
+        // then writes it with one call, so a line is never split across two writes.
         if out.write_str(&text).is_err() {
-            self.budget.release(text.len());
-            self.budget.stop_because(StopReason::WriteRefused);
-            if self.budget.announce() {
-                let _ = self.write_stop_line(&mut out);
-            }
+            self.budget.refused(text.len());
         }
         Ok(())
     }
@@ -1456,7 +1490,7 @@ mod tests {
             .event_format(JsonLine {
                 budget: budget.clone(),
             })
-            .with_writer(Sink::File(Mutex::new(file)))
+            .with_writer(Sink::File(Mutex::new(file), budget.clone()))
             .finish();
         let dispatch = tracing::dispatcher::Dispatch::new(subscriber);
         std::thread::scope(|scope| {
@@ -1518,14 +1552,20 @@ mod tests {
     }
 
     /// A destination that refuses every write and counts the attempts.
-    #[derive(Clone, Default)]
-    struct Refusing(Arc<Mutex<usize>>);
+    #[derive(Clone)]
+    struct Refusing {
+        attempts: Arc<Mutex<usize>>,
+        budget: Arc<Budget>,
+    }
 
     impl<'a> MakeWriter<'a> for Refusing {
-        type Writer = RefusingWriter;
+        type Writer = Accounted<RefusingWriter>;
 
         fn make_writer(&'a self) -> Self::Writer {
-            RefusingWriter(self.0.clone())
+            Accounted {
+                inner: RefusingWriter(self.attempts.clone()),
+                budget: self.budget.clone(),
+            }
         }
     }
 
@@ -1546,8 +1586,11 @@ mod tests {
     /// attempted once, and the events after it cost no write at all.
     #[test]
     fn a_failed_write_releases_its_reservation_and_stops_the_trace() {
-        let attempts = Refusing::default();
         let budget = Arc::new(Budget::with_limit(1_000_000));
+        let attempts = Refusing {
+            attempts: Arc::new(Mutex::new(0)),
+            budget: budget.clone(),
+        };
         let subscriber = tracing_subscriber::fmt::Subscriber::builder()
             .with_max_level(LevelFilter::INFO)
             .fmt_fields(JsonSpanFields)
@@ -1569,7 +1612,10 @@ mod tests {
         assert!(budget.stopped(), "a failing destination ends the trace");
         assert_eq!(budget.reason(), StopReason::WriteRefused);
         assert_eq!(
-            *attempts.0.lock().unwrap_or_else(PoisonError::into_inner),
+            *attempts
+                .attempts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
             2,
             "one refused event and one refused stop line; the rest cost nothing"
         );
@@ -1579,13 +1625,19 @@ mod tests {
     /// including when the line it refuses is the stop line.
     #[test]
     fn a_refused_stop_line_is_not_counted() {
-        struct Accepts(Arc<Mutex<(Vec<u8>, usize)>>);
+        struct Accepts {
+            state: Arc<Mutex<(Vec<u8>, usize)>>,
+            budget: Arc<Budget>,
+        }
 
         impl<'a> MakeWriter<'a> for Accepts {
-            type Writer = AcceptsWriter;
+            type Writer = Accounted<AcceptsWriter>;
 
             fn make_writer(&'a self) -> Self::Writer {
-                AcceptsWriter(self.0.clone())
+                Accounted {
+                    inner: AcceptsWriter(self.state.clone()),
+                    budget: self.budget.clone(),
+                }
             }
         }
 
@@ -1608,14 +1660,17 @@ mod tests {
         }
 
         let state = Arc::new(Mutex::new((Vec::new(), 0usize)));
-        let budget = Arc::new(Budget::with_limit(600));
+        let budget = Arc::new(Budget::with_limit(1_000_000));
         let subscriber = tracing_subscriber::fmt::Subscriber::builder()
             .with_max_level(LevelFilter::INFO)
             .fmt_fields(JsonSpanFields)
             .event_format(JsonLine {
                 budget: budget.clone(),
             })
-            .with_writer(Accepts(state.clone()))
+            .with_writer(Accepts {
+                state: state.clone(),
+                budget: budget.clone(),
+            })
             .finish();
         tracing::subscriber::with_default(subscriber, || {
             for index in 0..50_u64 {
