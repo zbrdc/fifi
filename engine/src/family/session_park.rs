@@ -9728,19 +9728,19 @@ impl SessionParkStore {
     /// Saves a GPU-resident mixed-visit anchor with convolution histories across any `Global` +
     /// `LocalWindow` + `ConvOnly` model family using shared encoding and boundary classification.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn save_mixed_conv_step(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_mixed_conv_anchor(
         &mut self,
         ctx: &CudaContext,
         stream: &DeviceStream,
         visits: &[DeviceRingVisit<'_>],
         key: &[u32],
-        kind: crate::family::session::SaveKind,
+        kind: AnchorKind,
         conv_histories: &[[&VecDeque<Vec<f32>>; 4]],
+        cancel: &AtomicBool,
     ) -> Result<bool, EngError> {
         let conv_bytes = encode_conv_histories(conv_histories)?;
-        let anchor_kind = AnchorKind::for_save_kind(kind, self.semantic_anchors_armed());
-        let cancel = AtomicBool::new(false);
-        self.save_mixed_device_anchor(ctx, stream, visits, key, anchor_kind, conv_bytes, &cancel)
+        self.save_mixed_device_anchor(ctx, stream, visits, key, kind, conv_bytes, cancel)
     }
 
     /// Queries the longest matching mixed anchor length before reallocation (recording misses on

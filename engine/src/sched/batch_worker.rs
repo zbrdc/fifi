@@ -1657,13 +1657,16 @@ fn work_loop<E: ExecutorOps>(
                         &job.prompt,
                         tip,
                     );
+                    let coalesce_entries = super::effective_prefix_limits(executor)
+                        .entries
+                        .max(usize::from(executor.semantic_anchors_armed()));
                     if let Some(matched) = crate::sched::coalesce::pick_leader(
                         &leaders,
                         &job.prompt,
                         Some(tip),
                         job.tenant_scope.as_deref(),
                         warm,
-                        executor.prefix_limits().entries,
+                        coalesce_entries,
                         coalesce_cfg,
                     ) && let Some(leader) = slots
                         .iter_mut()

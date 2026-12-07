@@ -231,6 +231,7 @@ fn attention(context: &CudaContext, g: Geometry) -> ResidentAttention {
         logical_context: shape.capacity,
         kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         progressive: None,
+        pooled_initial_cells: None,
         tables: vec![0; table_bytes],
         scratch_bytes,
         split_bytes: 0,

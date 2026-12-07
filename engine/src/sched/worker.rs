@@ -1097,7 +1097,7 @@ fn work_loaded<E: ExecutorOps>(
         drain(jobs, reject);
         return;
     }
-    let limits = executor.prefix_limits();
+    let limits = effective_prefix_limits(&executor);
     shared
         .no_prefix_store
         .store(limits.roots == 0 && limits.entries == 0, Ordering::SeqCst);
@@ -1876,20 +1876,16 @@ pub(super) fn run_save_point<E: ExecutorOps>(
         saved = executor.save_prefix(session, span_toks, kind)?;
     }
     if executor.semantic_anchors_armed() && !retried {
-        match kind {
-            SaveKind::Root => {
-                let _ =
-                    executor.save_semantic_anchor(session, span_toks, AnchorKind::Root, cancel)?;
-            }
-            SaveKind::Tip => {
-                let _ = executor.save_semantic_anchor(
-                    session,
-                    span_toks,
-                    AnchorKind::TurnPreThink,
-                    cancel,
-                )?;
-            }
-            SaveKind::Periodic | SaveKind::Block => {}
+        let anchor_kind = match kind {
+            SaveKind::Root => Some(AnchorKind::Root),
+            SaveKind::Tip => Some(AnchorKind::TurnPreThink),
+            SaveKind::Periodic | SaveKind::Block if coalesce_save => Some(AnchorKind::Fork),
+            SaveKind::Periodic | SaveKind::Block => None,
+        };
+        if let Some(anchor_kind) = anchor_kind
+            && executor.save_semantic_anchor(session, span_toks, anchor_kind, cancel)?
+        {
+            saved = true;
         }
     }
     Ok(saved)

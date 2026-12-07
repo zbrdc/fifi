@@ -282,6 +282,15 @@ pub(crate) trait DeviceStep {
         }
     }
 
+    /// Mutable variant of [`Self::export_snapshot`] for devices that must materialize small
+    /// resident conv/recurrent tails into host state before packing a snapshot.
+    fn export_snapshot_mut(
+        &mut self,
+        rows: usize,
+    ) -> Result<Option<crate::family::step::snapshot::StateSnapshot>, EngError> {
+        self.export_snapshot(rows)
+    }
+
     /// Imports a full device [`StateSnapshot`] (including recurrent and attention planes).
     fn import_snapshot(
         &mut self,

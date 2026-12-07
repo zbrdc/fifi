@@ -280,7 +280,8 @@ impl ResidentAttention {
         if !self.can_chain_local(slot, position) {
             return Ok(None);
         }
-        let visit = self.visits[slot];
+        let prog = self.progressive.borrow();
+        let (visit, kv_buf) = self.visit_and_kv_buf(&prog, slot)?;
         let controlled = matches!(input.inputs, LocalInputs::Controlled(..));
         let layout = Layout::new(visit.shape, projection.as_ref().map(|p| p.rows), controlled);
         let mut store = self.local_aux.borrow_mut();
@@ -304,6 +305,7 @@ impl ResidentAttention {
         let queued = self.enqueue_local(
             context,
             visit,
+            kv_buf,
             &layout,
             (&store.buffer, store.scratch_at, transfer),
             (count, prep.math, aux, state.encoded.len()),
@@ -341,6 +343,7 @@ impl ResidentAttention {
         &self,
         context: &CudaContext,
         visit: Visit,
+        kv_buf: &DeviceBuffer,
         layout: &Layout,
         (scratch, base, transfer): (&DeviceBuffer, usize, &mut PinnedBuf),
         (count, math, aux, aux_uploaded): (usize, PrepMath, DeviceRange<'_>, usize),
@@ -390,10 +393,8 @@ impl ResidentAttention {
                 table: self.arena.range(visit.table_at, visit.table_bytes)?,
                 pos: position,
                 status: scratch.range(base, size_of::<u32>())?,
-                k_cache: self.arena.range(visit.cache_at, visit.cache_bytes)?,
-                v_cache: self
-                    .arena
-                    .range(visit.cache_at + visit.cache_bytes, visit.cache_bytes)?,
+                k_cache: kv_buf.range(visit.cache_at, visit.cache_bytes)?,
+                v_cache: kv_buf.range(visit.cache_at + visit.cache_bytes, visit.cache_bytes)?,
             },
         )?;
         if let Some(projection) = projection {
@@ -569,11 +570,7 @@ impl ResidentAttention {
     }
 
     /// Sets or clears a slot's ring cursor around captured graph replay or refusal retry.
-    pub(in crate::family::inkling2) fn set_resident_cursor(
-        &self,
-        slot: usize,
-        position: Option<usize>,
-    ) {
+    pub(crate) fn set_resident_cursor(&self, slot: usize, position: Option<usize>) {
         if position.is_none() {
             self.invalidate_local_aux(slot);
         }

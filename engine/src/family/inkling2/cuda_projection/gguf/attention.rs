@@ -46,6 +46,7 @@ pub(in crate::family::inkling2) struct Config {
     pub context: usize,
     pub relative_dims: usize,
     pub relative_extent: usize,
+    pub pooled_initial_cells: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -107,6 +108,7 @@ pub(in crate::family::inkling2) struct Plan {
     visits: Vec<Visit>,
     global_slots: Vec<bool>,
     logical_context: usize,
+    pooled_initial_cells: Option<usize>,
     kv_transform: KvTransformMeta,
     progressive: Option<ProgressiveKvRuntimePolicy>,
     tables: Vec<u8>,
@@ -116,20 +118,39 @@ pub(in crate::family::inkling2) struct Plan {
     projected_rows: Option<usize>,
 }
 
-/// Dedicated per-visit device K/V ring storage for `Attention::Global` visits when opt-in
-/// progressive physical KV allocation (`FIFI_PROGRESSIVE_KV=1`) is active.
-///
-/// Local sliding-window visits remain fixed inside `ResidentAttention.arena`. Global visits
-/// start at `initial_context` (e.g. 16K) and grow visit-by-visit via bit-exact D2D copies
-/// so temporary peak VRAM is bounded to one global visit's ring.
+pub(crate) use crate::family::step::attend::relative::RelativeKvPart as AttentionKvPart;
+use crate::family::step::attend::relative::RelativeRingSlot;
+
+/// Dedicated per-visit device K/V ring storage for progressive (`FIFI_PROGRESSIVE_KV=1`) or
+/// pooled multi-session (`FIFI_STEP_POOLED_SESSIONS=1`) CUDA execution.
 pub(super) struct ProgressiveGlobalKv {
     logical_context: usize,
     initial_context: usize,
-    physical_context: usize,
     policy: ProgressiveKvRuntimePolicy,
     kv_format: RelativeKvFormat,
-    buffers: Vec<Option<DeviceBuffer>>,
-    visits: Vec<Visit>,
+    part: AttentionKvPart,
+    pooled: bool,
+}
+
+fn base_ring_slots(visits: &[Visit], is_global: impl Fn(usize) -> bool) -> Vec<RelativeRingSlot> {
+    visits
+        .iter()
+        .enumerate()
+        .map(|(i, v)| RelativeRingSlot {
+            shape: v.shape,
+            cache_at: v.cache_at,
+            cache_bytes: v.cache_bytes,
+            is_global: is_global(i),
+        })
+        .collect()
+}
+
+fn apply_slot(mut visit: Visit, slot: RelativeRingSlot, kv_format: RelativeKvFormat) -> Visit {
+    visit.shape = slot.shape;
+    visit.kv_format = kv_format;
+    visit.cache_at = slot.cache_at;
+    visit.cache_bytes = slot.cache_bytes;
+    visit
 }
 
 /// Telemetry receipt from a progressive global KV resize or contraction.
@@ -164,7 +185,7 @@ pub(in crate::family::inkling2) struct History<'a> {
     pub values: &'a VecDeque<Arc<Vec<f32>>>,
 }
 
-pub(in crate::family::inkling2) struct ResidentAttention {
+pub(crate) struct ResidentAttention {
     visits: Vec<Visit>,
     kv_transform: KvTransformMeta,
     arena: DeviceBuffer,
@@ -292,6 +313,7 @@ impl Plan {
             visits,
             global_slots,
             logical_context: config.context,
+            pooled_initial_cells: config.pooled_initial_cells,
             kv_transform,
             progressive,
             tables,
@@ -306,19 +328,11 @@ impl Plan {
         &self,
         kv_format: RelativeKvFormat,
         align_projected_input: bool,
-    ) -> Result<usize, EngError> {
-        self.arena_bytes_for_layout(kv_format, align_projected_input, true)
-    }
-
-    fn arena_bytes_for_layout(
-        &self,
-        kv_format: RelativeKvFormat,
-        align_projected_input: bool,
-        include_global_rings: bool,
+        (include_local_rings, include_global_rings): (bool, bool),
     ) -> Result<usize, EngError> {
         let mut cache_at = self.tables.len();
         for (visit, &is_global) in self.visits.iter().zip(&self.global_slots) {
-            if is_global && !include_global_rings {
+            if (is_global && !include_global_rings) || (!is_global && !include_local_rings) {
                 continue;
             }
             let [_, cache_bytes, ..] = visit
@@ -343,42 +357,15 @@ impl Plan {
         }
     }
 
-    fn global_rings_bytes_for(
-        &self,
-        kv_format: RelativeKvFormat,
-        capacity: usize,
-    ) -> Result<usize, EngError> {
-        let mut total = 0usize;
-        for (visit, &is_global) in self.visits.iter().zip(&self.global_slots) {
-            if !is_global {
-                continue;
-            }
-            let mut shape = visit.shape;
-            shape.capacity = capacity;
-            let [_, cache_bytes, ..] = shape
-                .region_bytes_for(kv_format)
-                .ok_or_else(|| bad("CUDA progressive KV cache overflows"))?;
-            total = total
-                .checked_add(cache_bytes)
-                .and_then(|t| t.checked_add(cache_bytes))
-                .ok_or_else(|| bad("CUDA progressive KV total overflows"))?;
-        }
-        Ok(total)
-    }
-
-    fn apply_kv_format(&mut self, kv_format: RelativeKvFormat) -> Result<usize, EngError> {
-        self.apply_kv_format_layout(kv_format, true)
-    }
-
-    fn apply_kv_format_layout(
+    fn apply_kv_format(
         &mut self,
         kv_format: RelativeKvFormat,
-        include_global_rings: bool,
+        (include_local_rings, include_global_rings): (bool, bool),
     ) -> Result<usize, EngError> {
         let mut cache_at = self.tables.len();
         for (visit, &is_global) in self.visits.iter_mut().zip(&self.global_slots) {
             visit.kv_format = kv_format;
-            if is_global && !include_global_rings {
+            if (is_global && !include_global_rings) || (!is_global && !include_local_rings) {
                 visit.cache_at = 0;
                 visit.cache_bytes = 0;
                 continue;
@@ -404,7 +391,7 @@ impl Plan {
         let candidates = inkling_kv_candidates(self.kv_transform)?;
         let mut smallest = u64::MAX;
         for &fmt in &candidates {
-            let b = self.arena_bytes_for(fmt, align_projected_input)? as u64;
+            let b = self.arena_bytes_for(fmt, align_projected_input, (true, true))? as u64;
             smallest = smallest.min(b);
         }
         if smallest == u64::MAX {
@@ -455,11 +442,25 @@ impl Plan {
         if self.visits.is_empty() {
             return Err(bad("CUDA attention requires at least one visit"));
         }
-        let active_progressive = self.progressive.and_then(|policy| {
-            policy
-                .initial_physical_for(self.logical_context, qualified_progressive_default)
-                .map(|init| (init, policy))
-        });
+        let part_mode = self
+            .pooled_initial_cells
+            .map(|c| {
+                (
+                    c.clamp(1, self.logical_context),
+                    ProgressiveKvRuntimePolicy {
+                        env_override: Some(false),
+                        ..ProgressiveKvRuntimePolicy::default()
+                    },
+                    true,
+                )
+            })
+            .or_else(|| {
+                self.progressive.and_then(|policy| {
+                    policy
+                        .initial_physical_for(self.logical_context, qualified_progressive_default)
+                        .map(|init| (init, policy, false))
+                })
+            });
         let before = context.memory_info()?.free as u64;
         // Keep status and the returned projection contiguous. Only the internal
         // attention row, consumed by the single-row weight kernel, needs padding.
@@ -467,19 +468,40 @@ impl Plan {
         let candidates = inkling_kv_candidates(self.kv_transform)?;
         let sizes: Vec<(RelativeKvFormat, usize)> = candidates
             .iter()
-            .map(|&fmt| Ok((fmt, self.arena_bytes_for(fmt, align_projected_input)?)))
+            .map(|&fmt| {
+                Ok((
+                    fmt,
+                    self.arena_bytes_for(fmt, align_projected_input, (true, true))?,
+                ))
+            })
             .collect::<Result<_, EngError>>()?;
         let selected = match select_kv_format(before, charge_reserve, &sizes) {
             Some(sel) => Some(sel),
             None => {
-                if let Some((init_ctx, _)) = active_progressive {
-                    // When progressive KV is armed and the full logical ceiling would not fit
-                    // before partial expert placement, admit using the smallest eligible format
-                    // at the initial physical rung so short/medium sessions still get GPU KV.
+                if let Some((init_ctx, _, pooled)) = part_mode {
                     let fmt = *candidates.last().unwrap_or(&RelativeKvFormat::Int8);
-                    let base = self.arena_bytes_for_layout(fmt, align_projected_input, false)?;
-                    let glob = self.global_rings_bytes_for(fmt, init_ctx)?;
-                    select_kv_format(before, charge_reserve, &[(fmt, base.saturating_add(glob))])
+                    let base =
+                        self.arena_bytes_for(fmt, align_projected_input, (!pooled, false))?;
+                    let extra: usize = self
+                        .visits
+                        .iter()
+                        .zip(&self.global_slots)
+                        .filter(|&(_, &g)| g || pooled)
+                        .try_fold(0usize, |acc, (v, &g)| {
+                            let mut sh = v.shape;
+                            if g {
+                                sh.capacity = init_ctx;
+                            }
+                            let [_, cb, ..] = sh
+                                .region_bytes_for(fmt)
+                                .ok_or_else(|| bad("CUDA progressive KV cache overflows"))?;
+                            let ring = cb
+                                .checked_mul(2)
+                                .ok_or_else(|| bad("CUDA progressive KV ring overflows"))?;
+                            acc.checked_add(ring)
+                                .ok_or_else(|| bad("CUDA progressive KV total overflows"))
+                        })?;
+                    select_kv_format(before, charge_reserve, &[(fmt, base.saturating_add(extra))])
                 } else {
                     None
                 }
@@ -501,46 +523,28 @@ impl Plan {
         };
         admit_relative_kv_hadamard(self.kv_transform, chosen_format)?;
         let (scratch_at, arena_bytes, progressive_state, global_bytes) =
-            if let Some((init_ctx, policy)) = active_progressive {
-                let scratch_at = self.apply_kv_format_layout(chosen_format, false)?;
+            if let Some((init_ctx, policy, pooled)) = part_mode {
+                let scratch_at = self.apply_kv_format(chosen_format, (!pooled, false))?;
                 let arena_bytes =
-                    self.arena_bytes_for_layout(chosen_format, align_projected_input, false)?;
-                let mut buffers = Vec::with_capacity(self.visits.len());
-                let mut prog_visits = self.visits.clone();
-                let mut global_bytes = 0usize;
-                for (slot, &is_global) in self.global_slots.iter().enumerate() {
-                    if !is_global {
-                        buffers.push(None);
-                        continue;
-                    }
-                    let mut v = prog_visits[slot];
-                    v.shape.capacity = init_ctx;
-                    v.kv_format = chosen_format;
-                    let [_, cache_bytes, ..] = v
-                        .shape
-                        .region_bytes_for(chosen_format)
-                        .ok_or_else(|| bad("CUDA progressive KV cache overflows"))?;
-                    v.cache_at = 0;
-                    v.cache_bytes = cache_bytes;
-                    let ring_bytes = cache_bytes
-                        .checked_mul(2)
-                        .ok_or_else(|| bad("CUDA progressive KV ring overflows"))?;
-                    buffers.push(Some(context.allocate(ring_bytes)?));
-                    prog_visits[slot] = v;
-                    global_bytes = global_bytes.saturating_add(ring_bytes);
-                }
+                    self.arena_bytes_for(chosen_format, align_projected_input, (!pooled, false))?;
+                let (part, part_bytes) = AttentionKvPart::allocate(
+                    context,
+                    base_ring_slots(&self.visits, |s| self.global_slots[s]),
+                    chosen_format,
+                    init_ctx,
+                    pooled,
+                )?;
                 let state = ProgressiveGlobalKv {
                     logical_context: self.logical_context,
                     initial_context: init_ctx,
-                    physical_context: init_ctx,
                     policy,
                     kv_format: chosen_format,
-                    buffers,
-                    visits: prog_visits,
+                    part,
+                    pooled,
                 };
-                (scratch_at, arena_bytes, Some(state), global_bytes)
+                (scratch_at, arena_bytes, Some(state), part_bytes)
             } else {
-                let scratch_at = self.apply_kv_format(chosen_format)?;
+                let scratch_at = self.apply_kv_format(chosen_format, (true, true))?;
                 (scratch_at, logical_or_selected_bytes, None, 0usize)
             };
         let bytes = arena_bytes.saturating_add(global_bytes);
@@ -579,10 +583,13 @@ impl Plan {
             chosen_format.name(),
             self.kv_transform.tag(),
         );
-        if let Some(ref prog) = progressive_state {
-            let fixed_bytes = self.arena_bytes_for(chosen_format, align_projected_input)?;
+        if let Some(ref prog) = progressive_state
+            && !prog.pooled
+        {
+            let fixed_bytes =
+                self.arena_bytes_for(chosen_format, align_projected_input, (true, true))?;
             let saved_bytes = fixed_bytes.saturating_sub(bytes);
-            let global_visits = prog.buffers.iter().filter(|b| b.is_some()).count();
+            let global_visits = prog.part.global_count();
             let activation = if prog.policy.env_override.is_some() {
                 "explicit-env"
             } else {
@@ -593,7 +600,7 @@ impl Plan {
                 serde_json::json!({
                     "activation": activation,
                     "logical_context": prog.logical_context,
-                    "physical_context": prog.physical_context,
+                    "physical_context": prog.part.cells(),
                     "kv_format": chosen_format.name(),
                     "global_visits": global_visits,
                     "arena_bytes": arena_bytes,
@@ -678,15 +685,17 @@ impl ResidentAttention {
     pub(super) fn kv_bytes_per_global_position(&self, spec: &TextSpec) -> u64 {
         let visit_spec = spec.visits();
         let prog = self.progressive.borrow();
-        let visits: &[Visit] = prog.as_ref().map_or(&self.visits, |p| &p.visits);
         let sum = |global_only: bool| -> u64 {
-            visits
+            visit_spec
                 .iter()
-                .zip(visit_spec.iter())
+                .enumerate()
                 .filter(|(_, meta)| !global_only || meta.attention == Attention::Global)
-                .map(|(v, _)| {
-                    let cap = (v.shape.capacity as u64).max(1);
-                    (v.cache_bytes as u64).saturating_mul(2) / cap
+                .map(|(i, _)| {
+                    let (cap, bytes) = prog.as_ref().map_or(
+                        (self.visits[i].shape.capacity, self.visits[i].cache_bytes),
+                        |p| (p.part.slots[i].shape.capacity, p.part.slots[i].cache_bytes),
+                    );
+                    (bytes as u64).saturating_mul(2) / (cap as u64).max(1)
                 })
                 .sum()
         };
@@ -694,14 +703,12 @@ impl ResidentAttention {
         if global > 0 { global } else { sum(false) }
     }
 
-    /// Returns the active [`Visit`] metadata for `slot`, reflecting the live physical capacity
-    /// for global visits when progressive KV is armed.
     fn visit_at(&self, slot: usize) -> Visit {
         let prog = self.progressive.borrow();
         if let Some(ref p) = *prog
-            && p.buffers.get(slot).is_some_and(Option::is_some)
+            && (p.part.buffers.get(slot).is_some_and(Option::is_some) || p.part.local_kv.is_some())
         {
-            return p.visits[slot];
+            return apply_slot(self.visits[slot], p.part.slots[slot], p.kv_format);
         }
         self.visits[slot]
     }
@@ -711,16 +718,109 @@ impl ResidentAttention {
         prog: &'a Option<ProgressiveGlobalKv>,
         slot: usize,
     ) -> Result<(Visit, &'a DeviceBuffer), EngError> {
-        if let Some(p) = prog
-            && let Some(Some(buf)) = p.buffers.get(slot)
-        {
-            return Ok((p.visits[slot], buf));
-        }
-        let visit = *self
+        let base = *self
             .visits
             .get(slot)
             .ok_or_else(|| bad("unknown visit slot"))?;
-        Ok((visit, &self.arena))
+        if let Some(p) = prog {
+            if let Some(Some(buf)) = p.part.buffers.get(slot) {
+                return Ok((apply_slot(base, p.part.slots[slot], p.kv_format), buf));
+            }
+            if let Some(ref local) = p.part.local_kv {
+                return Ok((apply_slot(base, p.part.slots[slot], p.kv_format), local));
+            }
+        }
+        Ok((base, &self.arena))
+    }
+
+    pub(crate) fn is_pooled_kv(&self) -> bool {
+        self.progressive.borrow().as_ref().is_some_and(|p| p.pooled)
+    }
+
+    pub(crate) fn pooled_context_cells(&self) -> usize {
+        self.progressive
+            .borrow()
+            .as_ref()
+            .map_or(0, |p| p.part.cells)
+    }
+
+    pub(crate) fn pooled_ceiling_cells(&self) -> usize {
+        self.progressive
+            .borrow()
+            .as_ref()
+            .map_or(0, |p| p.logical_context)
+    }
+
+    pub(crate) fn kv_part_bytes_at(&self, cells: usize) -> u64 {
+        self.progressive
+            .borrow()
+            .as_ref()
+            .map_or(0, |p| p.part.bytes_at(p.kv_format, cells))
+    }
+
+    pub(crate) fn new_kv_part(
+        &self,
+        context: &CudaContext,
+        cells: usize,
+    ) -> Result<AttentionKvPart, EngError> {
+        let prog = self.progressive.borrow();
+        let Some(ref p) = *prog else {
+            return Err(bad(
+                "pooled KV part requested without pooled ResidentAttention",
+            ));
+        };
+        let cap = cells.clamp(1, p.logical_context);
+        let (part, _) = AttentionKvPart::allocate(
+            context,
+            base_ring_slots(&self.visits, |s| p.part.slots[s].is_global),
+            p.kv_format,
+            cap,
+            true,
+        )?;
+        Ok(part)
+    }
+
+    pub(crate) fn swap_kv_part(&self, part: &mut AttentionKvPart) {
+        if let Some(ref mut p) = *self.progressive.borrow_mut()
+            && p.pooled
+        {
+            p.part
+                .swap_with(part, &mut self.state.borrow_mut().next_position);
+            if let Some(aux) = self.local_aux.borrow_mut().as_mut() {
+                aux.invalidate();
+            }
+        }
+    }
+
+    pub(crate) fn grow_kv_part(
+        &self,
+        context: &CudaContext,
+        part: &mut AttentionKvPart,
+        target_cells: usize,
+        populated_tokens: usize,
+    ) -> Result<(), EngError> {
+        let (kv_format, logical_context) = {
+            let prog = self.progressive.borrow();
+            let Some(ref p) = *prog else {
+                return Err(bad(
+                    "pooled KV grow requested without pooled ResidentAttention",
+                ));
+            };
+            (p.kv_format, p.logical_context)
+        };
+        let target = target_cells.min(logical_context);
+        if target > part.cells {
+            let _ = part.grow_d2d(
+                context,
+                &self.stream,
+                kv_format,
+                None,
+                target,
+                populated_tokens,
+                None,
+            )?;
+        }
+        Ok(())
     }
 
     /// Returns `(target_context, delta_bytes, max_single_visit_bytes)` if progressive global KV
@@ -734,41 +834,24 @@ impl ResidentAttention {
         let Some(ref p) = *prog else {
             return Ok(None);
         };
+        if p.pooled {
+            return Ok(None);
+        }
         let Some(target) =
             p.policy
-                .next_rung_for(p.physical_context, needed_tokens, p.logical_context)?
+                .next_rung_for(p.part.cells, needed_tokens, p.logical_context)?
         else {
             return Ok(None);
         };
-        let mut old_total = 0u64;
-        let mut new_total = 0u64;
-        let mut max_visit = 0u64;
-        for (slot, buf) in p.buffers.iter().enumerate() {
-            if buf.is_none() {
-                continue;
-            }
-            old_total = old_total.saturating_add((p.visits[slot].cache_bytes as u64) * 2);
-            let mut next_shape = p.visits[slot].shape;
-            next_shape.capacity = target;
-            let [_, new_cache_bytes, ..] = next_shape
-                .region_bytes_for(p.kv_format)
-                .ok_or_else(|| bad("CUDA progressive KV growth overflows"))?;
-            let ring_bytes = (new_cache_bytes as u64).saturating_mul(2);
-            new_total = new_total.saturating_add(ring_bytes);
-            max_visit = max_visit.max(ring_bytes);
-        }
-        Ok(Some((
-            target,
-            new_total.saturating_sub(old_total),
-            max_visit,
-        )))
+        let (delta, max_visit) = p.part.growth_delta_bytes(p.kv_format, target)?;
+        Ok(Some((target, delta, max_visit)))
     }
 
     /// Whether progressive KV should contract back to its initial physical rung on empty reset.
     pub(super) fn should_contract_on_reset(&self) -> bool {
-        let prog = self.progressive.borrow();
-        prog.as_ref()
-            .is_some_and(|p| p.policy.contract_on_reset && p.physical_context > p.initial_context)
+        self.progressive.borrow().as_ref().is_some_and(|p| {
+            !p.pooled && p.policy.contract_on_reset && p.part.cells > p.initial_context
+        })
     }
 
     /// Grows global KV rings visit-by-visit to `target_context` using bit-exact D2D copies of
@@ -785,22 +868,16 @@ impl ResidentAttention {
         let Some(ref mut p) = *prog_guard else {
             return Err(bad("progressive KV resize requested while disabled"));
         };
-        let old_context = p.physical_context;
+        let old_context = p.part.cells;
         if target_context == old_context {
-            let cur_bytes: u64 = p
-                .buffers
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| b.is_some())
-                .map(|(s, _)| (p.visits[s].cache_bytes as u64) * 2)
-                .sum();
+            let cur_bytes = p.part.global_bytes();
             let free = context.memory_info()?.free as u64;
             return Ok(ProgressiveResizeReceipt {
                 old_context,
                 new_context: target_context,
                 old_bytes: cur_bytes,
                 new_bytes: cur_bytes,
-                global_visits: p.buffers.iter().filter(|b| b.is_some()).count(),
+                global_visits: p.part.global_count(),
                 min_free_bytes: free,
             });
         }
@@ -809,156 +886,23 @@ impl ResidentAttention {
                 "progressive KV resize populated_tokens {populated_tokens} exceeds target {target_context}"
             )));
         }
-        self.stream.synchronize()?;
         let cursors: Vec<Option<usize>> = self.state.borrow().next_position.clone();
-        let old_bytes: u64 = p
-            .buffers
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.is_some())
-            .map(|(s, _)| (p.visits[s].cache_bytes as u64) * 2)
-            .sum();
-        let global_slots: Vec<usize> = p
-            .buffers
-            .iter()
-            .enumerate()
-            .filter_map(|(s, b)| b.is_some().then_some(s))
-            .collect();
-        let mut min_free_bytes = context.memory_info()?.free as u64;
-        let mut upgraded: Vec<(usize, usize)> = Vec::with_capacity(global_slots.len());
-        let mut failure: Option<EngError> = None;
-
-        for &slot in &global_slots {
-            let live_rows = cursors
-                .get(slot)
-                .copied()
-                .flatten()
-                .map_or(0, |c| c.min(populated_tokens).min(old_context));
-            let old_visit = p.visits[slot];
-            let mut new_shape = old_visit.shape;
-            new_shape.capacity = target_context;
-            let [_, new_cache_bytes, ..] = new_shape
-                .region_bytes_for(p.kv_format)
-                .ok_or_else(|| bad("CUDA progressive KV target overflows"))?;
-            let ring_bytes = new_cache_bytes
-                .checked_mul(2)
-                .ok_or_else(|| bad("CUDA progressive KV ring overflows"))?;
-            let free_now = context.memory_info()?.free as u64;
-            if free_now < (ring_bytes as u64).saturating_add(min_free_floor) {
-                failure = Some(bad(format!(
-                    "progressive KV grow {old_context}->{target_context} insufficient headroom at visit {slot}: need {:.1} MiB + floor {:.1} MiB, free {:.1} MiB",
-                    ring_bytes as f64 / (1024.0 * 1024.0),
-                    min_free_floor as f64 / (1024.0 * 1024.0),
-                    free_now as f64 / (1024.0 * 1024.0),
-                )));
-                break;
-            }
-            let new_buf = match context.allocate(ring_bytes) {
-                Ok(buf) => buf,
-                Err(err) => {
-                    failure = Some(err);
-                    break;
-                }
-            };
-            min_free_bytes = min_free_bytes.min(context.memory_info()?.free as u64);
-            let old_buf = p.buffers[slot]
-                .as_ref()
-                .ok_or_else(|| bad("progressive KV missing global buffer"))?;
-            let copy_res = (|| -> Result<(), EngError> {
-                p.kv_format.copy_ring_plane_d2d(
-                    context,
-                    &self.stream,
-                    old_buf,
-                    0,
-                    old_context,
-                    &new_buf,
-                    0,
-                    target_context,
-                    old_visit.shape.kv_heads,
-                    live_rows,
-                )?;
-                p.kv_format.copy_ring_plane_d2d(
-                    context,
-                    &self.stream,
-                    old_buf,
-                    old_visit.cache_bytes,
-                    old_context,
-                    &new_buf,
-                    new_cache_bytes,
-                    target_context,
-                    old_visit.shape.kv_heads,
-                    live_rows,
-                )?;
-                self.stream.synchronize()
-            })();
-            if let Err(err) = copy_res {
-                drop(new_buf);
-                failure = Some(err);
-                break;
-            }
-            // Swap in the new buffer and immediately drop the old ring so peak temporary VRAM
-            // never exceeds one global visit's ring.
-            p.buffers[slot] = Some(new_buf);
-            p.visits[slot].shape = new_shape;
-            p.visits[slot].cache_bytes = new_cache_bytes;
-            upgraded.push((slot, live_rows));
-        }
-
-        if let Some(err) = failure {
-            // Atomic rollback: restore already-upgraded visits back to `old_context`.
-            for (slot, live_rows) in upgraded {
-                let cur_visit = p.visits[slot];
-                let mut old_shape = cur_visit.shape;
-                old_shape.capacity = old_context;
-                if let Some([_, old_cache_bytes, ..]) = old_shape.region_bytes_for(p.kv_format)
-                    && let Ok(restored) = context.allocate(old_cache_bytes * 2)
-                {
-                    if let Some(cur_buf) = p.buffers[slot].as_ref() {
-                        let _ = p.kv_format.copy_ring_plane_d2d(
-                            context,
-                            &self.stream,
-                            cur_buf,
-                            0,
-                            target_context,
-                            &restored,
-                            0,
-                            old_context,
-                            old_shape.kv_heads,
-                            live_rows,
-                        );
-                        let _ = p.kv_format.copy_ring_plane_d2d(
-                            context,
-                            &self.stream,
-                            cur_buf,
-                            cur_visit.cache_bytes,
-                            target_context,
-                            &restored,
-                            old_cache_bytes,
-                            old_context,
-                            old_shape.kv_heads,
-                            live_rows,
-                        );
-                        let _ = self.stream.synchronize();
-                    }
-                    p.buffers[slot] = Some(restored);
-                    p.visits[slot].shape = old_shape;
-                    p.visits[slot].cache_bytes = old_cache_bytes;
-                }
-            }
-            return Err(err);
-        }
-
-        p.physical_context = target_context;
-        let new_bytes: u64 = global_slots
-            .iter()
-            .map(|&s| (p.visits[s].cache_bytes as u64) * 2)
-            .sum();
+        let kv_format = p.kv_format;
+        let (old_bytes, new_bytes, global_visits, min_free_bytes) = p.part.grow_d2d(
+            context,
+            &self.stream,
+            kv_format,
+            Some(&cursors),
+            target_context,
+            populated_tokens,
+            Some(min_free_floor),
+        )?;
         Ok(ProgressiveResizeReceipt {
             old_context,
             new_context: target_context,
             old_bytes,
             new_bytes,
-            global_visits: global_slots.len(),
+            global_visits,
             min_free_bytes,
         })
     }
@@ -973,49 +917,23 @@ impl ResidentAttention {
         let Some(ref mut p) = *prog_guard else {
             return Ok(None);
         };
-        if !p.policy.contract_on_reset || p.physical_context <= p.initial_context {
+        if !p.policy.contract_on_reset || p.part.cells <= p.initial_context {
             return Ok(None);
         }
-        self.stream.synchronize()?;
-        let old_context = p.physical_context;
+        let old_context = p.part.cells;
         let target_context = p.initial_context;
-        let global_slots: Vec<usize> = p
-            .buffers
-            .iter()
-            .enumerate()
-            .filter_map(|(s, b)| b.is_some().then_some(s))
-            .collect();
-        let old_bytes: u64 = global_slots
-            .iter()
-            .map(|&s| (p.visits[s].cache_bytes as u64) * 2)
-            .sum();
-        // Drop every large ring first so freed VRAM is immediately available.
-        for &slot in &global_slots {
-            p.buffers[slot] = None;
-        }
-        let mut new_bytes = 0u64;
-        for &slot in &global_slots {
-            let mut init_shape = p.visits[slot].shape;
-            init_shape.capacity = target_context;
-            let [_, init_cache_bytes, ..] = init_shape
-                .region_bytes_for(p.kv_format)
-                .ok_or_else(|| bad("CUDA progressive KV contraction overflows"))?;
-            let ring_bytes = init_cache_bytes * 2;
-            p.buffers[slot] = Some(context.allocate(ring_bytes)?);
-            p.visits[slot].shape = init_shape;
-            p.visits[slot].cache_bytes = init_cache_bytes;
-            new_bytes = new_bytes.saturating_add(ring_bytes as u64);
-        }
-        p.physical_context = target_context;
+        let kv_format = p.kv_format;
+        let (old_bytes, new_bytes, global_visits, min_free_bytes) =
+            p.part
+                .contract_global_to(context, &self.stream, kv_format, target_context)?;
         self.state.borrow_mut().next_position.fill(None);
-        let free = context.memory_info()?.free as u64;
         Ok(Some(ProgressiveResizeReceipt {
             old_context,
             new_context: target_context,
             old_bytes,
             new_bytes,
-            global_visits: global_slots.len(),
-            min_free_bytes: free,
+            global_visits,
+            min_free_bytes,
         }))
     }
 
@@ -1038,7 +956,7 @@ impl ResidentAttention {
         self.projected_rows
     }
 
-    pub(in crate::family::inkling2) fn stream(&self) -> &DeviceStream {
+    pub(crate) fn stream(&self) -> &DeviceStream {
         &self.stream
     }
 
@@ -1049,7 +967,7 @@ impl ResidentAttention {
         }
     }
 
-    pub(in crate::family::inkling2) fn snapshot_kv_format(
+    pub(crate) fn snapshot_kv_format(
         &self,
     ) -> (crate::family::kv_format::KvFormat, KvTransformMeta) {
         let fmt = self
@@ -1133,12 +1051,12 @@ impl ResidentAttention {
             .fill((position > 0).then_some(position));
     }
 
-    pub(in crate::family::inkling2) fn all_cursors_at(&self, pos: usize) -> bool {
+    pub(crate) fn all_cursors_at(&self, pos: usize) -> bool {
         let st = self.state.borrow();
         !st.next_position.is_empty() && st.next_position.iter().all(|c| *c == Some(pos))
     }
 
-    pub(in crate::family::inkling2) fn with_device_ring_visits<T>(
+    pub(crate) fn with_device_ring_visits<T>(
         &self,
         visit_specs: &[LayerVisit],
         f: impl FnOnce(
@@ -1560,7 +1478,7 @@ impl ResidentAttention {
         self.progressive
             .borrow()
             .as_ref()
-            .map(|p| (p.initial_context, p.physical_context, p.logical_context))
+            .map(|p| (p.initial_context, p.part.cells, p.logical_context))
     }
 }
 
@@ -1662,6 +1580,7 @@ mod tests {
             logical_context: shape.capacity,
             kv_transform: KvTransformMeta::NONE,
             progressive: None,
+            pooled_initial_cells: None,
             tables: vec![0; table_bytes],
             split_bytes: 0,
             scratch_bytes: q
@@ -2208,13 +2127,16 @@ mod tests {
             logical_context: shape.capacity,
             kv_transform: KvTransformMeta::NONE,
             progressive: None,
+            pooled_initial_cells: None,
             tables: vec![0; table_bytes],
             split_bytes: 0,
             scratch_bytes: q + k + v + relative + sinks + gates + pos + status + out,
             local_workspace: None,
             projected_rows: None,
         };
-        let scratch_at = plan.apply_kv_format(RelativeKvFormat::Int8).unwrap();
+        let scratch_at = plan
+            .apply_kv_format(RelativeKvFormat::Int8, (true, true))
+            .unwrap();
         let bytes = scratch_at + plan.scratch_bytes;
         let arena = ctx.allocate(bytes).unwrap();
         let stream = ctx.stream().unwrap();
@@ -2436,11 +2358,16 @@ mod tests {
             progressive: RefCell::new(Some(ProgressiveGlobalKv {
                 logical_context: logical_cap,
                 initial_context: init_cap,
-                physical_context: init_cap,
                 policy,
                 kv_format: RelativeKvFormat::Int8,
-                buffers: vec![Some(global_buf)],
-                visits: vec![init_visit],
+                part: AttentionKvPart {
+                    local_kv: None,
+                    buffers: vec![Some(global_buf)],
+                    slots: base_ring_slots(&[init_visit], |_| true),
+                    next_position: vec![None],
+                    cells: init_cap,
+                },
+                pooled: false,
             })),
             scratch_at: table_bytes,
             split: None,
@@ -2643,7 +2570,6 @@ mod tests {
             progressive: RefCell::new(Some(ProgressiveGlobalKv {
                 logical_context: logical_cap,
                 initial_context: init_cap,
-                physical_context: init_cap,
                 policy: ProgressiveKvRuntimePolicy {
                     env_override: Some(true),
                     initial_tokens: init_cap,
@@ -2652,8 +2578,14 @@ mod tests {
                     contract_on_reset: true,
                 },
                 kv_format: RelativeKvFormat::Int8,
-                buffers,
-                visits: prog_visits,
+                part: AttentionKvPart {
+                    local_kv: None,
+                    buffers,
+                    slots: base_ring_slots(&prog_visits, |_| true),
+                    next_position: vec![None; prog_visits.len()],
+                    cells: init_cap,
+                },
+                pooled: false,
             })),
             scratch_at: table_bytes,
             split: None,
@@ -2787,7 +2719,6 @@ mod tests {
             let prog = global_buf.map(|buf| ProgressiveGlobalKv {
                 logical_context: logical_cap,
                 initial_context: init_cap,
-                physical_context: init_cap,
                 policy: ProgressiveKvRuntimePolicy {
                     env_override: Some(true),
                     initial_tokens: init_cap,
@@ -2796,8 +2727,14 @@ mod tests {
                     contract_on_reset: true,
                 },
                 kv_format: RelativeKvFormat::Int8,
-                buffers: vec![Some(buf)],
-                visits: vec![visit],
+                part: AttentionKvPart {
+                    local_kv: None,
+                    buffers: vec![Some(buf)],
+                    slots: base_ring_slots(&[visit], |_| true),
+                    next_position: vec![None],
+                    cells: init_cap,
+                },
+                pooled: false,
             });
             ResidentAttention {
                 visits: vec![Visit {
@@ -2917,17 +2854,11 @@ mod tests {
             (&k_raw0, &v_raw0),
             "rollback changed raw Hadamard Int8 state"
         );
-        assert_eq!(
-            prog_attn.progressive.borrow().as_ref().unwrap().visits[0].hadamard_sign_seed,
-            Some(seed)
-        );
+        assert_eq!(prog_attn.visit_at(0).hadamard_sign_seed, Some(seed));
 
         let grew = prog_attn.resize_global_kv(&ctx, 16, 8, 64 << 20).unwrap();
         assert_eq!((grew.old_context, grew.new_context), (8, 16));
-        assert_eq!(
-            prog_attn.progressive.borrow().as_ref().unwrap().visits[0].hadamard_sign_seed,
-            Some(seed)
-        );
+        assert_eq!(prog_attn.visit_at(0).hadamard_sign_seed, Some(seed));
         let (mut k_gr, mut v_gr) = (vec![0u8; 8 * row_bytes], vec![0u8; 8 * row_bytes]);
         prog_attn
             .read_ring_raw_range(0, 8, 0, 8, &mut k_gr, &mut v_gr)
@@ -2970,10 +2901,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((con.old_context, con.new_context), (16, 8));
-        assert_eq!(
-            prog_attn.progressive.borrow().as_ref().unwrap().visits[0].hadamard_sign_seed,
-            Some(seed)
-        );
+        assert_eq!(prog_attn.visit_at(0).hadamard_sign_seed, Some(seed));
         prog_attn.invalidate();
         for t in 0..2usize {
             verify_step(t, "post-contract");

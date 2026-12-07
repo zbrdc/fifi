@@ -206,6 +206,26 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn apply_phase_residency_mode(&mut self, _decision: &PhaseDecision) -> Result<(), EngError> {
         Ok(())
     }
+    /// Optional mixed-state Honeycomb anchor save hook for devices without a uniform `step::State`
+    /// (e.g., mixed `Global` + `LocalWindow` + `ConvOnly` relative attention).
+    fn save_mixed_semantic_anchor(
+        &mut self,
+        _park: &mut SessionParkStore,
+        _key: &[u32],
+        _kind: AnchorKind,
+        _cancel: &AtomicBool,
+    ) -> Result<bool, EngError> {
+        Ok(false)
+    }
+    /// Optional mixed-state Honeycomb anchor restore hook matching [`Self::save_mixed_semantic_anchor`].
+    fn restore_mixed_semantic_anchor(
+        &mut self,
+        _park: &mut SessionParkStore,
+        _prompt: &[u32],
+        _limit: usize,
+    ) -> Result<usize, EngError> {
+        Ok(0)
+    }
     /// Embedding vocabulary size for prompt token bounds checks.
     fn vocab_rows(&self) -> usize;
     /// Allocates a freshly zeroed sequence part holding `cells` positions.
@@ -752,12 +772,15 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
                 );
                 return Err(err);
             }
-            self.stepper.device().export_snapshot(fed)?.ok_or_else(|| {
-                EngError::BadRequest(format!(
-                    "{}: device returned no snapshot for prefix save",
-                    D::OPERATION
-                ))
-            })
+            self.stepper
+                .device_mut()
+                .export_snapshot_mut(fed)?
+                .ok_or_else(|| {
+                    EngError::BadRequest(format!(
+                        "{}: device returned no snapshot for prefix save",
+                        D::OPERATION
+                    ))
+                })
         });
         if matches!(saved, Ok(false))
             && !logged_refusal
@@ -1176,12 +1199,27 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
             let _ = park.telemetry_arc().take_save_hint();
             return Ok(false);
         }
-        let dev = self.stepper.device();
-        let (Some((state, stream)), Some(io)) = (dev.step_state(), dev.shortlist_io()) else {
-            let _ = park.telemetry_arc().take_save_hint();
-            return Ok(false);
+        let (has_step_state, saved) = {
+            let dev = self.stepper.device();
+            match (dev.step_state(), dev.shortlist_io()) {
+                (Some((state, stream)), Some(io)) => (
+                    true,
+                    park.save_loop_step_anchor(io.ctx, stream, state, key, kind, cancel)?,
+                ),
+                _ => (false, false),
+            }
         };
-        park.save_loop_step_anchor(io.ctx, stream, state, key, kind, cancel)
+        if has_step_state {
+            return Ok(saved);
+        }
+        let saved = self
+            .stepper
+            .device_mut()
+            .save_mixed_semantic_anchor(park, key, kind, cancel)?;
+        if !saved {
+            let _ = park.telemetry_arc().take_save_hint();
+        }
+        Ok(saved)
     }
 
     fn restore_semantic_anchor(
@@ -1194,15 +1232,21 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
             return Ok(0);
         };
         let restore_res = {
-            let dev = self.stepper.device();
-            match (dev.step_state(), dev.shortlist_io()) {
-                (Some((state, stream)), Some(io)) => {
-                    park.restore_loop_step_anchor(io.ctx, stream, state, prompt, limit)
-                }
-                _ => {
-                    let _ = park.telemetry_arc().take_restore_skip_blocks();
-                    Ok(0)
-                }
+            let has_step_state = {
+                let dev = self.stepper.device();
+                dev.step_state().is_some() && dev.shortlist_io().is_some()
+            };
+            if has_step_state {
+                let dev = self.stepper.device();
+                let ((state, stream), io) = (
+                    dev.step_state().expect("checked"),
+                    dev.shortlist_io().expect("checked"),
+                );
+                park.restore_loop_step_anchor(io.ctx, stream, state, prompt, limit)
+            } else {
+                self.stepper
+                    .device_mut()
+                    .restore_mixed_semantic_anchor(park, prompt, limit)
             }
         };
         let n = restore_res.inspect_err(|_| {

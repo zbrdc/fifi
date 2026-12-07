@@ -73,7 +73,7 @@ struct VisitConvs {
 
 #[derive(Clone, Default)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
-pub(super) struct VisitState {
+pub(crate) struct VisitState {
     // KV rows are immutable after append, so prefix snapshots share their storage.
     keys: VecDeque<Arc<Vec<f32>>>,
     values: VecDeque<Arc<Vec<f32>>>,
@@ -1244,7 +1244,7 @@ impl VisitState {
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    pub(super) fn conv_histories_raw(&self) -> [&VecDeque<Vec<f32>>; 4] {
+    pub(crate) fn conv_histories_raw(&self) -> [&VecDeque<Vec<f32>>; 4] {
         [
             &self.conv.k.0,
             &self.conv.v.0,
@@ -1271,7 +1271,7 @@ impl VisitState {
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    pub(super) fn is_resident(&self) -> bool {
+    pub(crate) fn is_resident(&self) -> bool {
         self.resident
     }
 
@@ -1371,7 +1371,7 @@ impl VisitState {
 
     /// Restores a visit directly into ring-only GPU state at `position` with host conv histories.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    pub(super) fn restore_ring_only(
+    pub(crate) fn restore_ring_only(
         &mut self,
         position: usize,
         convs: [VecDeque<Vec<f32>>; 4],

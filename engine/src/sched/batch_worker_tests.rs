@@ -156,6 +156,7 @@ struct WindowFake {
     /// saved key that is a proper prefix of the prompt into the row and reports its length, as an
     /// executor that copies saved state back would leave the row. `None` restores nothing.
     saved_keys: Option<Vec<Vec<u32>>>,
+    prefix_limits_override: Option<StoreLimits>,
     session_park_armed: bool,
     semantic_anchors_armed: bool,
     has_disk_tier: bool,
@@ -216,6 +217,7 @@ impl WindowFake {
             background_steps: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             background_drained: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             saved_keys: None,
+            prefix_limits_override: None,
             session_park_armed: false,
             semantic_anchors_armed: false,
             has_disk_tier: false,
@@ -597,10 +599,10 @@ impl ExecutorOps for WindowFake {
     }
 
     fn prefix_limits(&self) -> StoreLimits {
-        StoreLimits {
+        self.prefix_limits_override.unwrap_or(StoreLimits {
             roots: 1,
             entries: 3,
-        }
+        })
     }
 
     fn prefix_block_spacing(&self) -> Option<usize> {
@@ -621,6 +623,19 @@ impl ExecutorOps for WindowFake {
                 row.fake.prefill(&mut row.state, &key)?;
                 self.note(&format!("restore:{}", key.len()));
                 self.report.hit = PrefixHit::Tip;
+                return Ok(key.len());
+            }
+        } else if self.semantic_anchors_armed {
+            let best = self
+                .semantic_keys
+                .iter()
+                .map(|(k, _)| k)
+                .filter(|key| key.len() < prompt.len() && prompt.starts_with(key))
+                .max_by_key(|key| key.len())
+                .cloned();
+            if let Some(key) = best {
+                row.fake.prefill(&mut row.state, &key)?;
+                self.note(&format!("restore_semantic:{}", key.len()));
                 return Ok(key.len());
             }
         }
@@ -5160,6 +5175,72 @@ fn inflight_coalescing_saves_block_checkpoint_when_semantic_anchors_armed_withou
         lock(&log).saves,
         vec![(48, SaveKind::Block)],
         "only coalesced waiter checkpoint saved"
+    );
+    engine.shutdown();
+}
+
+#[test]
+fn inflight_coalescing_uses_semantic_fork_anchor_when_legacy_prefix_store_replaced() {
+    use crate::family::session_park::AnchorKind;
+    use crate::sched::coalesce::CoalesceConfig;
+
+    let shared: Vec<u32> = (0..48).map(|i| i % 5).collect();
+    let mut p1 = shared.clone();
+    p1.extend((0..32).map(|i| (i + 1) % 5));
+    let mut p2 = shared.clone();
+    p2.extend((0..32).map(|i| (i + 3) % 5));
+
+    let log = Log::default();
+    let mut fake = WindowFake::new(&log);
+    fake.max = 4;
+    fake.prefix_limits_override = Some(StoreLimits {
+        roots: 0,
+        entries: 0,
+    });
+    fake.session_park_armed = true;
+    fake.semantic_anchors_armed = true;
+    fake.has_disk_tier = false;
+    let (engine, release) = start_with_budget(fake, 16);
+    engine.handle().shared.set_coalesce_config(CoalesceConfig {
+        enabled: true,
+        min_tokens: 32,
+    });
+
+    let (j1, h1) = job(&p1, 2);
+    let (j2, h2) = job(&p2, 2);
+    engine
+        .handle()
+        .try_submit(j1.with_prefix_boundary(72).expect("b1"))
+        .expect("submit 1");
+    engine
+        .handle()
+        .try_submit(j2.with_prefix_boundary(72).expect("b2"))
+        .expect("submit 2");
+    release.send(()).expect("release");
+
+    let u1 = usage(&collect(h1));
+    let u2 = usage(&collect(h2));
+    let snap = snapshot(&engine);
+    assert!(
+        engine.handle().keeps_prefix_store(),
+        "semantic-anchor executor must advertise prefix storage to server boundary detection"
+    );
+    assert_eq!(u1.reused_tokens, 0);
+    assert_eq!(
+        u2.reused_tokens, 48,
+        "follower restored coalesced prefix from semantic Fork anchor without legacy PrefixStore"
+    );
+    assert_eq!(snap.coalesced_followers, 1, "{snap:?}");
+    assert_eq!(snap.coalesced_tokens_saved, 48, "{snap:?}");
+    assert_eq!(snap.coalesced_leader_fallbacks, 0, "{snap:?}");
+    assert!(
+        lock(&log).saves.is_empty(),
+        "legacy save_prefix must stay bypassed when prefix_limits is zero"
+    );
+    assert!(
+        lock(&log).semantic_saves.contains(&(48, AnchorKind::Fork)),
+        "expected Fork semantic anchor at coalesced boundary: {:?}",
+        lock(&log).semantic_saves
     );
     engine.shutdown();
 }

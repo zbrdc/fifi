@@ -37,7 +37,8 @@ mod pair;
 mod token;
 #[cfg(test)]
 pub(super) use pair::Pair;
-pub(super) use token::{PREFILL_WORKSPACE_HEADROOM_BYTES, TokenWorkspace};
+pub(super) use token::PREFILL_WORKSPACE_HEADROOM_BYTES;
+pub(crate) use token::{TokenGraphState, TokenWorkspace};
 
 const WORD: usize = size_of::<f32>();
 

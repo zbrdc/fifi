@@ -857,6 +857,11 @@ impl StepDiskTier {
         )
     }
 
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn into_disk(self) -> HostStoreDisk {
+        self.disk
+    }
+
     fn family(&self) -> StateFamily<'_, ()> {
         StateFamily::new(&self.shape, self.longest)
             .with_row_major_frames(self.row_major_frame_rows)

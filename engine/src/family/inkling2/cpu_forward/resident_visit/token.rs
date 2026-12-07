@@ -272,7 +272,23 @@ impl Model for ChainStep<'_> {
     }
 }
 
-pub(in super::super) struct TokenWorkspace {
+/// Per-session captured CUDA graph state swapped atomically with [`AttentionKvPart`].
+#[derive(Default)]
+pub(crate) struct TokenGraphState {
+    replay: Replay<()>,
+    tail_replay: Replay<()>,
+    tail_vocab: usize,
+}
+
+impl TokenGraphState {
+    pub(crate) fn invalidate(&mut self) {
+        self.replay = Replay::default();
+        self.tail_replay = Replay::default();
+        self.tail_vocab = 0;
+    }
+}
+
+pub(crate) struct TokenWorkspace {
     // Captured CUDA graphs drop first, before any device buffers they reference.
     replay: Replay<()>,
     tail_replay: Replay<()>,
@@ -810,7 +826,7 @@ impl TokenWorkspace {
 
     /// Reads only the four tiny causal convolution histories of every resident visit back to the
     /// host, transitioning each visit to `ring_only` while keeping all K/V rows on the GPU.
-    pub(in super::super) fn materialize_convs_only(
+    pub(crate) fn materialize_convs_only(
         &mut self,
         states: &mut [VisitState],
         position: usize,
@@ -856,15 +872,22 @@ impl TokenWorkspace {
         Ok(<[Vec<Vec<f32>>; 4]>::try_from(histories).unwrap())
     }
 
-    pub(in crate::family::inkling2::cpu_forward) fn clear_warm(&mut self) {
+    pub(crate) fn clear_warm(&mut self) {
         self.warm.fill(false);
     }
 
     /// Drops any captured CUDA graphs and clears warm flags when device buffers relocate
     /// (e.g. progressive global KV growth or contraction).
-    pub(in crate::family::inkling2::cpu_forward) fn invalidate_graphs(&mut self) {
+    pub(crate) fn invalidate_graphs(&mut self) {
         self.replay = Replay::default();
         self.tail_replay = Replay::default();
+        self.warm.fill(false);
+    }
+
+    pub(crate) fn swap_graph_state(&mut self, other: &mut TokenGraphState) {
+        std::mem::swap(&mut self.replay, &mut other.replay);
+        std::mem::swap(&mut self.tail_replay, &mut other.tail_replay);
+        std::mem::swap(&mut self.tail_vocab, &mut other.tail_vocab);
         self.warm.fill(false);
     }
 }

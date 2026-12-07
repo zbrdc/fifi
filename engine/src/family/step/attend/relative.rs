@@ -433,5 +433,393 @@ fn attention_call<'a>(rings: Rings<'a>, row: ScoreRow<'a>) -> RelativeAttentionC
     }
 }
 
+#[cfg(feature = "native-cuda")]
+#[derive(Clone, Copy)]
+pub(crate) struct RelativeRingSlot {
+    pub(crate) shape: crate::kernels::cuda::resident::relative_attention::RelativeAttentionShape,
+    pub(crate) cache_at: usize,
+    pub(crate) cache_bytes: usize,
+    pub(crate) is_global: bool,
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) struct RelativeKvPart {
+    pub(crate) local_kv: Option<crate::kernels::cuda::DeviceBuffer>,
+    pub(crate) buffers: Vec<Option<crate::kernels::cuda::DeviceBuffer>>,
+    pub(crate) slots: Vec<RelativeRingSlot>,
+    pub(crate) next_position: Vec<Option<usize>>,
+    pub(crate) cells: usize,
+}
+
+#[cfg(feature = "native-cuda")]
+impl RelativeKvPart {
+    pub(crate) const fn cells(&self) -> usize {
+        self.cells
+    }
+
+    pub(crate) fn global_count(&self) -> usize {
+        self.buffers.iter().filter(|b| b.is_some()).count()
+    }
+
+    pub(crate) fn global_bytes(&self) -> u64 {
+        self.buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.is_some())
+            .map(|(s, _)| (self.slots[s].cache_bytes as u64).saturating_mul(2))
+            .sum()
+    }
+
+    pub(crate) fn growth_delta_bytes(
+        &self,
+        kv_format: crate::kernels::cuda::resident::relative_attention::RelativeKvFormat,
+        target: usize,
+    ) -> Result<(u64, u64), EngError> {
+        let old_total = self.global_bytes();
+        let (mut new_total, mut max_visit) = (0u64, 0u64);
+        for (slot, buf) in self.buffers.iter().enumerate() {
+            if buf.is_none() {
+                continue;
+            }
+            let mut sh = self.slots[slot].shape;
+            sh.capacity = target;
+            let [_, cb, ..] = sh.region_bytes_for(kv_format).ok_or_else(|| {
+                EngError::BadRequest("CUDA progressive KV growth overflows".into())
+            })?;
+            let ring_bytes = (cb as u64).saturating_mul(2);
+            new_total = new_total.saturating_add(ring_bytes);
+            max_visit = max_visit.max(ring_bytes);
+        }
+        Ok((new_total.saturating_sub(old_total), max_visit))
+    }
+
+    pub(crate) fn bytes_at(
+        &self,
+        kv_format: crate::kernels::cuda::resident::relative_attention::RelativeKvFormat,
+        cells: usize,
+    ) -> u64 {
+        let mut total = 0u64;
+        for s in &self.slots {
+            let mut sh = s.shape;
+            if s.is_global {
+                if cells == 0 {
+                    continue;
+                }
+                sh.capacity = cells;
+            }
+            if let Some([_, cache_bytes, ..]) = sh.region_bytes_for(kv_format) {
+                total = total.saturating_add((cache_bytes as u64).saturating_mul(2));
+            }
+        }
+        total
+    }
+
+    pub(crate) fn allocate(
+        context: &CudaContext,
+        mut slots: Vec<RelativeRingSlot>,
+        kv_format: crate::kernels::cuda::resident::relative_attention::RelativeKvFormat,
+        cells: usize,
+        allocate_local: bool,
+    ) -> Result<(Self, usize), EngError> {
+        let (local_kv, buffers, total) =
+            allocate_relative_kv_part(context, &mut slots, kv_format, cells, allocate_local)?;
+        let next_position = vec![None; slots.len()];
+        Ok((
+            Self {
+                local_kv,
+                buffers,
+                slots,
+                next_position,
+                cells,
+            },
+            total,
+        ))
+    }
+
+    pub(crate) fn swap_with(&mut self, other: &mut Self, active_cursors: &mut Vec<Option<usize>>) {
+        std::mem::swap(&mut self.local_kv, &mut other.local_kv);
+        std::mem::swap(&mut self.buffers, &mut other.buffers);
+        std::mem::swap(&mut self.slots, &mut other.slots);
+        std::mem::swap(&mut self.cells, &mut other.cells);
+        std::mem::swap(active_cursors, &mut other.next_position);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn grow_d2d(
+        &mut self,
+        context: &CudaContext,
+        stream: &DeviceStream,
+        kv_format: crate::kernels::cuda::resident::relative_attention::RelativeKvFormat,
+        cursors: Option<&[Option<usize>]>,
+        target_context: usize,
+        populated_tokens: usize,
+        min_free_floor: Option<u64>,
+    ) -> Result<(u64, u64, usize, u64), EngError> {
+        let old_context = self.cells;
+        let active_cursors = cursors.unwrap_or(&self.next_position);
+        let res = resize_relative_global_rings_d2d(
+            context,
+            stream,
+            kv_format,
+            &mut self.slots,
+            &mut self.buffers,
+            active_cursors,
+            (old_context, target_context, populated_tokens),
+            min_free_floor,
+        )?;
+        self.cells = target_context;
+        Ok(res)
+    }
+
+    pub(crate) fn contract_global_to(
+        &mut self,
+        context: &CudaContext,
+        stream: &DeviceStream,
+        kv_format: crate::kernels::cuda::resident::relative_attention::RelativeKvFormat,
+        target_context: usize,
+    ) -> Result<(u64, u64, usize, u64), EngError> {
+        stream.synchronize()?;
+        let global_slots: Vec<usize> = self
+            .buffers
+            .iter()
+            .enumerate()
+            .filter_map(|(s, b)| b.is_some().then_some(s))
+            .collect();
+        let old_bytes = self.global_bytes();
+        for &slot in &global_slots {
+            self.buffers[slot] = None;
+        }
+        let mut new_bytes = 0u64;
+        for &slot in &global_slots {
+            let mut init_shape = self.slots[slot].shape;
+            init_shape.capacity = target_context;
+            let [_, init_cache_bytes, ..] =
+                init_shape.region_bytes_for(kv_format).ok_or_else(|| {
+                    EngError::BadRequest("CUDA progressive KV contraction overflows".into())
+                })?;
+            let ring_bytes = init_cache_bytes * 2;
+            self.buffers[slot] = Some(context.allocate(ring_bytes)?);
+            self.slots[slot].shape = init_shape;
+            self.slots[slot].cache_bytes = init_cache_bytes;
+            new_bytes = new_bytes.saturating_add(ring_bytes as u64);
+        }
+        self.cells = target_context;
+        let free = context.memory_info()?.free as u64;
+        Ok((old_bytes, new_bytes, global_slots.len(), free))
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::type_complexity)]
+pub(crate) fn allocate_relative_kv_part(
+    context: &CudaContext,
+    slots: &mut [RelativeRingSlot],
+    kv_format: crate::kernels::cuda::resident::relative_attention::RelativeKvFormat,
+    cells: usize,
+    allocate_local: bool,
+) -> Result<
+    (
+        Option<crate::kernels::cuda::DeviceBuffer>,
+        Vec<Option<crate::kernels::cuda::DeviceBuffer>>,
+        usize,
+    ),
+    EngError,
+> {
+    let bad = |msg: &str| EngError::BadRequest(msg.to_owned());
+    let (mut local_total, mut global_total) = (0usize, 0usize);
+    for s in slots.iter_mut() {
+        if s.is_global {
+            s.shape.capacity = cells;
+            let [_, cache_bytes, ..] = s
+                .shape
+                .region_bytes_for(kv_format)
+                .ok_or_else(|| bad("CUDA global KV cache overflows"))?;
+            (s.cache_at, s.cache_bytes) = (0, cache_bytes);
+            global_total = global_total
+                .checked_add(
+                    cache_bytes
+                        .checked_mul(2)
+                        .ok_or_else(|| bad("CUDA global KV ring overflows"))?,
+                )
+                .ok_or_else(|| bad("CUDA global KV total overflows"))?;
+        } else if allocate_local {
+            let [_, cache_bytes, ..] = s
+                .shape
+                .region_bytes_for(kv_format)
+                .ok_or_else(|| bad("CUDA local KV cache overflows"))?;
+            (s.cache_at, s.cache_bytes) = (local_total, cache_bytes);
+            local_total = local_total
+                .checked_add(cache_bytes)
+                .and_then(|t| t.checked_add(cache_bytes))
+                .ok_or_else(|| bad("CUDA local KV total overflows"))?;
+        }
+    }
+    let local_kv = (allocate_local && local_total > 0)
+        .then(|| context.allocate(local_total))
+        .transpose()?;
+    let mut buffers = Vec::with_capacity(slots.len());
+    for s in slots.iter() {
+        buffers.push(
+            s.is_global
+                .then(|| context.allocate(s.cache_bytes * 2))
+                .transpose()?,
+        );
+    }
+    Ok((local_kv, buffers, local_total.saturating_add(global_total)))
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resize_relative_global_rings_d2d(
+    context: &CudaContext,
+    stream: &DeviceStream,
+    kv_format: crate::kernels::cuda::resident::relative_attention::RelativeKvFormat,
+    slots: &mut [RelativeRingSlot],
+    buffers: &mut [Option<crate::kernels::cuda::DeviceBuffer>],
+    cursors: &[Option<usize>],
+    (old_context, target_context, populated_tokens): (usize, usize, usize),
+    min_free_floor: Option<u64>,
+) -> Result<(u64, u64, usize, u64), EngError> {
+    let bad = |msg: String| EngError::BadRequest(msg);
+    stream.synchronize()?;
+    let old_bytes: u64 = buffers
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.is_some())
+        .map(|(s, _)| (slots[s].cache_bytes as u64) * 2)
+        .sum();
+    let global_slots: Vec<usize> = buffers
+        .iter()
+        .enumerate()
+        .filter_map(|(s, b)| b.is_some().then_some(s))
+        .collect();
+    let mut min_free_bytes = context.memory_info()?.free as u64;
+    let mut upgraded: Vec<(usize, usize)> = Vec::with_capacity(global_slots.len());
+    let mut failure: Option<EngError> = None;
+    for &slot in &global_slots {
+        let live_rows = cursors
+            .get(slot)
+            .copied()
+            .flatten()
+            .map_or(0, |c| c.min(populated_tokens).min(old_context));
+        let old_shape = slots[slot].shape;
+        let old_cache_bytes = slots[slot].cache_bytes;
+        let mut new_shape = old_shape;
+        new_shape.capacity = target_context;
+        let [_, new_cache_bytes, ..] = new_shape
+            .region_bytes_for(kv_format)
+            .ok_or_else(|| bad("CUDA KV target overflows".into()))?;
+        let ring_bytes = new_cache_bytes
+            .checked_mul(2)
+            .ok_or_else(|| bad("CUDA KV ring overflows".into()))?;
+        if let Some(floor) = min_free_floor {
+            let free_now = context.memory_info()?.free as u64;
+            if free_now < (ring_bytes as u64).saturating_add(floor) {
+                failure = Some(bad(format!(
+                    "progressive KV grow {old_context}->{target_context} insufficient headroom at visit {slot}: need {:.1} MiB + floor {:.1} MiB, free {:.1} MiB",
+                    ring_bytes as f64 / (1024.0 * 1024.0),
+                    floor as f64 / (1024.0 * 1024.0),
+                    free_now as f64 / (1024.0 * 1024.0),
+                )));
+                break;
+            }
+        }
+        let new_buf = match context.allocate(ring_bytes) {
+            Ok(buf) => buf,
+            Err(err) => {
+                failure = Some(err);
+                break;
+            }
+        };
+        min_free_bytes = min_free_bytes.min(context.memory_info()?.free as u64);
+        let old_buf = buffers[slot]
+            .as_ref()
+            .ok_or_else(|| bad("KV resize missing global buffer".into()))?;
+        let copy_res = (|| -> Result<(), EngError> {
+            kv_format.copy_ring_plane_d2d(
+                context,
+                stream,
+                old_buf,
+                0,
+                old_context,
+                &new_buf,
+                0,
+                target_context,
+                old_shape.kv_heads,
+                live_rows,
+            )?;
+            kv_format.copy_ring_plane_d2d(
+                context,
+                stream,
+                old_buf,
+                old_cache_bytes,
+                old_context,
+                &new_buf,
+                new_cache_bytes,
+                target_context,
+                old_shape.kv_heads,
+                live_rows,
+            )?;
+            stream.synchronize()
+        })();
+        if let Err(err) = copy_res {
+            drop(new_buf);
+            failure = Some(err);
+            break;
+        }
+        buffers[slot] = Some(new_buf);
+        slots[slot].shape = new_shape;
+        slots[slot].cache_bytes = new_cache_bytes;
+        upgraded.push((slot, live_rows));
+    }
+    if let Some(err) = failure {
+        for (slot, live_rows) in upgraded {
+            let cur_cache = slots[slot].cache_bytes;
+            let mut old_shape = slots[slot].shape;
+            old_shape.capacity = old_context;
+            if let Some([_, old_cache_bytes, ..]) = old_shape.region_bytes_for(kv_format)
+                && let Ok(restored) = context.allocate(old_cache_bytes * 2)
+            {
+                if let Some(cur_buf) = buffers[slot].as_ref() {
+                    let _ = kv_format.copy_ring_plane_d2d(
+                        context,
+                        stream,
+                        cur_buf,
+                        0,
+                        target_context,
+                        &restored,
+                        0,
+                        old_context,
+                        old_shape.kv_heads,
+                        live_rows,
+                    );
+                    let _ = kv_format.copy_ring_plane_d2d(
+                        context,
+                        stream,
+                        cur_buf,
+                        cur_cache,
+                        target_context,
+                        &restored,
+                        old_cache_bytes,
+                        old_context,
+                        old_shape.kv_heads,
+                        live_rows,
+                    );
+                    let _ = stream.synchronize();
+                }
+                buffers[slot] = Some(restored);
+                slots[slot].shape = old_shape;
+                slots[slot].cache_bytes = old_cache_bytes;
+            }
+        }
+        return Err(err);
+    }
+    let new_bytes: u64 = global_slots
+        .iter()
+        .map(|&s| (slots[s].cache_bytes as u64) * 2)
+        .sum();
+    Ok((old_bytes, new_bytes, global_slots.len(), min_free_bytes))
+}
+
 #[cfg(all(test, feature = "native-cuda"))]
 mod tests;

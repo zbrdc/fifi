@@ -28,6 +28,11 @@ mod quality_run;
 mod resident_visit;
 mod window;
 
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) use super::cuda_projection::gguf::attention::AttentionKvPart;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) use resident_visit::TokenGraphState;
+
 use depth_mix::Stream;
 
 pub(super) const MIX_EPS: f32 = 1e-6;
@@ -281,24 +286,24 @@ pub(crate) struct CpuForward {
     pub(super) math: TextMath,
     // Drop resident_token (and its captured CUDA graphs), park staging, prefill_pool, and shared_embed before weights frees device buffers.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    resident_token: Option<resident_visit::TokenWorkspace>,
+    pub(crate) resident_token: Option<resident_visit::TokenWorkspace>,
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    pub(super) park: Option<crate::family::session_park::SessionParkStore>,
+    pub(crate) park: Option<crate::family::session_park::SessionParkStore>,
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     prefill_pool: std::cell::RefCell<prefill::PrefillPool>,
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     shared_embed:
         std::cell::RefCell<Option<std::rc::Rc<crate::kernels::cuda::resident::embed::EmbedTable>>>,
     pub(super) weights: Weights,
-    pub(super) context: usize,
+    pub(crate) context: usize,
     pub(super) phase_profile: Option<Box<PhaseProfile>>,
     pub(super) serve: Option<ServeState>,
     request_prompt_tokens: Option<usize>,
     request_decode_limit: Option<u32>,
-    visits: Vec<LayerVisit>,
-    state: Vec<VisitState>,
-    position: usize,
-    failed: bool,
+    pub(crate) visits: Vec<LayerVisit>,
+    pub(crate) state: Vec<VisitState>,
+    pub(crate) position: usize,
+    pub(crate) failed: bool,
     eos_token_id: u32,
     taps: Vec<usize>,
     features: Vec<Arc<[f32]>>,
@@ -891,12 +896,22 @@ impl CpuForward {
         Ok(Some(shared))
     }
 
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
     pub(super) fn enable_cuda(&mut self, host_reserve: u64) -> Result<(), EngError> {
+        self.enable_cuda_with_pooled(host_reserve, None)
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn enable_cuda_with_pooled(
+        &mut self,
+        host_reserve: u64,
+        pooled_initial_cells: Option<usize>,
+    ) -> Result<(), EngError> {
         let attention = super::cuda_projection::gguf::attention::Config {
             context: self.context,
             relative_dims: self.math.d_rel,
             relative_extent: self.math.rel_extent,
+            pooled_initial_cells,
         };
         let config = super::gguf_weights::CudaConfig {
             attention,
@@ -916,7 +931,7 @@ impl CpuForward {
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(super) fn draft_target_reserve_credit(&self) -> u64 {
-        Self::cuda_resident(&self.weights)
+        self.cuda_resident_ref()
             .and_then(|c| c.resident_attention())
             .map_or(0, |(_, attention)| attention.reserve_credit())
     }
@@ -1811,7 +1826,7 @@ impl CpuForward {
         all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
         all(feature = "native-cuda", target_os = "linux")
     ))]
-    pub(super) fn pack_device_native(
+    pub(crate) fn pack_device_native(
         &mut self,
         shape: &crate::family::step::snapshot::SnapshotShape,
     ) -> Result<crate::family::step::snapshot::StateSnapshot, EngError> {
@@ -1835,7 +1850,7 @@ impl CpuForward {
         all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
         all(feature = "native-cuda", target_os = "linux")
     ))]
-    pub(super) fn restore_device_native(
+    pub(crate) fn restore_device_native(
         &mut self,
         shape: &crate::family::step::snapshot::SnapshotShape,
         fed: usize,
@@ -2102,11 +2117,33 @@ impl CpuForward {
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    fn cuda_resident(weights: &Weights) -> Option<&super::cuda_projection::gguf::GgufCuda> {
-        match weights {
+    pub(super) fn cuda_resident_ref(&self) -> Option<&super::cuda_projection::gguf::GgufCuda> {
+        match &self.weights {
             Weights::Gguf(w) => w.cuda(),
             Weights::Native(_) => None,
         }
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn ensure_cuda_progressive_kv(
+        &self,
+        slot: usize,
+        target: usize,
+    ) -> Result<Option<bool>, EngError> {
+        self.cuda_resident_ref()
+            .map(|cuda| cuda.ensure_progressive_kv(slot, target))
+            .transpose()
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn conv_past_len(&self) -> usize {
+        self.math.sconv_kernel_size.saturating_sub(1)
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn clear_transient_decode(&mut self) {
+        self.window = None;
+        self.features.clear();
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -2119,36 +2156,15 @@ impl CpuForward {
         kv_cache_opts: Option<&crate::family::kv_disk::KvCacheSettings>,
         override_cfg: Option<crate::family::session_park::SessionParkConfig>,
     ) -> Result<bool, EngError> {
-        use crate::family::session_park::{RecurrentKind, SessionParkStore};
-        let Some((ctx, attention)) =
-            Self::cuda_resident(&self.weights).and_then(|c| c.resident_attention())
-        else {
-            return Ok(false);
-        };
-        let (_, kv_tx) = attention.snapshot_kv_format();
-        let effective_numeric_path = if kv_tx.uses_hadamard() {
-            format!("{numeric_path}:{}", kv_tx.tag())
-        } else {
-            numeric_path.to_owned()
-        };
-        self.park = attention.with_device_ring_visits(&self.visits, |rings, fmt_tag| {
-            SessionParkStore::open_mixed_for_rings(
-                ctx,
-                "inkling2",
-                "inkling2 cuda",
-                weights_hex,
-                text_identity,
-                &effective_numeric_path,
-                rings,
-                RecurrentKind::ConvOnly,
-                fmt_tag,
-                default_mode,
-                kv_cache_opts,
-                false,
-                override_cfg,
-            )
-        })?;
-        Ok(self.park.is_some())
+        crate::family::step::inkling_pooled::arm_honeycomb_park(
+            self,
+            weights_hex,
+            text_identity,
+            numeric_path,
+            default_mode,
+            kv_cache_opts,
+            override_cfg,
+        )
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -2157,34 +2173,23 @@ impl CpuForward {
         key: &[u32],
         kind: crate::family::session::SaveKind,
     ) -> Result<bool, EngError> {
-        if self.park.is_none() || self.position == 0 || key.len() != self.position + 1 {
-            return Ok(false);
-        }
-        if self.state.iter().any(VisitState::is_resident) {
-            let past = self.math.sconv_kernel_size.saturating_sub(1);
-            let ws = self
-                .resident_token
-                .as_mut()
-                .ok_or_else(|| bad("resident rows without token arenas"))?;
-            ws.materialize_convs_only(&mut self.state, self.position, past)?;
-        }
-        let Some((ctx, attention)) =
-            Self::cuda_resident(&self.weights).and_then(|c| c.resident_attention())
-        else {
+        let Some(mut park) = self.park.take() else {
             return Ok(false);
         };
-        if !attention.all_cursors_at(self.position) {
-            return Ok(false);
-        }
-        let conv_refs: Vec<_> = self
-            .state
-            .iter()
-            .map(VisitState::conv_histories_raw)
-            .collect();
-        let park = self.park.as_mut().expect("checked above");
-        attention.with_device_ring_visits(&self.visits, |rings, _| {
-            park.save_mixed_conv_step(ctx, attention.stream(), rings, key, kind, &conv_refs)
-        })
+        let anchor_kind = crate::family::session_park::AnchorKind::for_save_kind(
+            kind,
+            park.semantic_anchors_armed(),
+        );
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let res = crate::family::step::inkling_pooled::save_mixed_anchor(
+            self,
+            &mut park,
+            key,
+            anchor_kind,
+            &cancel,
+        );
+        self.park = Some(park);
+        res
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -2193,54 +2198,45 @@ impl CpuForward {
         prompt: &[u32],
         tip: usize,
     ) -> Result<Option<usize>, EngError> {
-        let Some(cand_len) = self
-            .park
-            .as_mut()
-            .and_then(|p| p.mixed_restore_preflight(prompt, tip))
-        else {
+        let Some(mut park) = self.park.take() else {
             return Ok(None);
         };
-        let Some(cuda) = Self::cuda_resident(&self.weights) else {
-            return Ok(None);
-        };
-        if cuda.ensure_progressive_kv(0, cand_len - 1)?
-            && let Some(token) = self.resident_token.as_mut()
-        {
-            token.invalidate_graphs();
-        }
-        let Some((ctx, attention)) = cuda.resident_attention() else {
-            return Ok(None);
-        };
-        let park = self.park.as_mut().expect("checked above");
-        let Some((restored_len, fed, convs)) =
-            attention.with_device_ring_visits(&self.visits, |rings, _| {
-                park.restore_mixed_conv_step(
-                    ctx,
-                    attention.stream(),
-                    rings,
-                    prompt,
-                    tip,
-                    self.state.len(),
-                )
-            })?
-        else {
-            return Ok(None);
-        };
-        let past = self.math.sconv_kernel_size.saturating_sub(1);
-        for (slot, (st, slot_convs)) in self.state.iter_mut().zip(convs).enumerate() {
-            st.restore_ring_only(fed, slot_convs, past);
-            // Invalidate any stale per-slot local_aux before publishing the restored cursor.
-            attention.set_resident_cursor(slot, None);
-            attention.set_resident_cursor(slot, Some(fed));
-        }
-        if let Some(token) = self.resident_token.as_mut() {
-            token.clear_warm();
-        }
-        self.window = None;
-        self.features.clear();
-        self.position = fed;
-        self.failed = false;
-        Ok(Some(restored_len))
+        let res =
+            crate::family::step::inkling_pooled::restore_mixed_anchor(self, &mut park, prompt, tip);
+        self.park = Some(park);
+        res
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn cuda_attention(
+        &self,
+    ) -> Option<(
+        &crate::kernels::cuda::CudaContext,
+        &super::cuda_projection::gguf::attention::ResidentAttention,
+    )> {
+        self.cuda_resident_ref()?.resident_attention()
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn is_pooled_kv(&self) -> bool {
+        self.cuda_attention().is_some_and(|(_, a)| a.is_pooled_kv())
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn pooled_snapshot_shape(
+        &self,
+    ) -> Result<crate::family::step::snapshot::SnapshotShape, EngError> {
+        self.snapshot_spec().shape()
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn pooled_greedy_token(
+        &mut self,
+        token: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<u32>, EngError> {
+        self.maybe_probe_decode_vram_pressure()?;
+        self.greedy_resident_token(token, sampler_vocab)
     }
 
     #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
@@ -2448,7 +2444,12 @@ impl CpuForward {
         self.request_prompt_tokens = None;
         self.request_decode_limit = None;
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        {
+        if self.is_pooled_kv() {
+            self.invalidate_device_attention();
+            if let Some(token) = self.resident_token.as_mut() {
+                token.clear_warm();
+            }
+        } else {
             self.invalidate_device_attention();
             // Experiment of the decode-slowdown-65 lane: the transients the reset returns after
             // the refill (the decode graphs and the retained prefill workspaces) precede it here.

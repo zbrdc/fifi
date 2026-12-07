@@ -7,6 +7,8 @@ mod checkpoint;
 mod cpu_attention;
 #[cfg(target_pointer_width = "64")]
 mod cpu_forward;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) use cpu_attention::VisitState;
 #[cfg(all(
     test,
     feature = "native-metal",
@@ -14,6 +16,8 @@ mod cpu_forward;
     target_arch = "aarch64"
 ))]
 pub(crate) use cpu_forward::metal_prefill_stage_profile;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) use cpu_forward::{AttentionKvPart, CpuForward, TokenGraphState};
 #[cfg(target_pointer_width = "64")]
 mod cpu_weights;
 #[cfg(all(

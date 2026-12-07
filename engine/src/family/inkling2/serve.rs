@@ -52,253 +52,284 @@ pub(crate) fn start_engine(
     } else {
         1
     });
+    let pooled_pref = if backend == TextBackend::Cuda {
+        crate::family::step::inkling_pooled::inkling_pooled_preference()?
+    } else {
+        None
+    };
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    type PooledExec = crate::family::pooled_sessions::PooledSessions<
+        crate::family::step::pooled_host::PooledStepHost<
+            crate::family::step::inkling_pooled::InklingPooledStep,
+        >,
+    >;
+    #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+    type PooledExec = SerialDecode<CpuForward>;
     // Leave cancellation and prefix boundaries with the shared worker.
-    let (engine, context_limit) = planned::spawn_planned_engine(
-        1,
-        ready_note,
-        "Inkling",
-        move |stages, announce| {
-            let profile_on = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
-            let t_all = std::time::Instant::now();
-            stages.begin("weights");
-            let draft_env = std::env::var_os("FIFI_INKLING_DSPARK_GGUF").is_some();
-            let initial_park_demand = settings.resolve_honeycomb_host_demand(backend, draft_env)?;
-            let context = settings.resolve_context(&model_dir, backend, &initial_park_demand)?;
-            announce(context);
-            let mut draft = super::configured_draft(context as usize)?;
-            let t_open = std::time::Instant::now();
-            let mut forward = CpuForward::open(&model_dir, context as usize)?;
-            let gguf_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
-            let draft_workspace = draft.as_ref().map_or(0, |draft| draft.workspace_bytes);
-            if let Some(draft) = &mut draft {
-                if draft.width != forward.hidden() || draft.vocab != vocab_size as usize {
-                    return Err(super::bad(
-                        "draft hidden width or vocabulary differs from the target",
-                    ));
-                }
-                if draft.cuda && backend != TextBackend::Cuda {
-                    return Err(super::bad("CUDA DSpark requires a CUDA Inkling target"));
-                }
-                forward.prepare_draft(std::mem::take(&mut draft.taps), draft.max_drafts)?;
-            }
-            let grouped_draft_prefill_requested = backend == TextBackend::Cuda
-                && forward.draft_window_enabled()
-                && std::env::var("FIFI_INKLING_DSPARK_GROUPED_PREFILL").as_deref() == Ok("1");
-            let planning_rows =
-                if forward.draft_window_enabled() && !grouped_draft_prefill_requested {
-                    1
-                } else {
-                    requested_rows
-                };
-            let grouped_verify_requested = backend == TextBackend::Cuda
-                && forward.draft_window_enabled()
-                && Switch::GroupedVerify.on();
-            let device_only_kv =
-                settings.device_only_kv_requested(backend, forward.draft_window_enabled());
-            let requested_park_demand = if forward.draft_window_enabled() {
-                crate::family::session_park::SessionParkHostDemand::disabled()
-            } else {
-                initial_park_demand
-            };
-            let (plan, effective_park_demand) = settings.host_prefill_plan(
-                &forward,
-                context,
-                planning_rows,
-                draft_workspace,
-                grouped_verify_requested,
-                device_only_kv,
-                &requested_park_demand,
-            )?;
-            let limits = settings.prefix_limits();
-            forward.validate_tokenizer(vocab_size, &eos)?;
-            let t_cuda = std::time::Instant::now();
-            let mut forward = match backend {
-                TextBackend::Cpu => forward,
-                TextBackend::Cuda => {
-                    stages.begin("CUDA projections");
-                    cuda_forward(forward, plan.host_reserve)?
-                }
-            };
-            let cuda_forward_ms = t_cuda.elapsed().as_secs_f64() * 1e3;
-            if device_only_kv && !forward.has_resident_attention() {
-                return Err(EngError::MemoryPlan(
-                    "Inkling device-only KV requires CUDA resident attention".into(),
+    let (engine, context_limit) = planned::spawn_planned_either::<
+        EitherExecutor<SerialDecode<CpuForward>, SpeculativeDecode<CpuForward, DsparkDrafter>>,
+        PooledExec,
+        _,
+    >(1, ready_note, "Inkling", move |stages, announce| {
+        let profile_on = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
+        let t_all = std::time::Instant::now();
+        stages.begin("weights");
+        let draft_env = std::env::var_os("FIFI_INKLING_DSPARK_GGUF").is_some();
+        let initial_park_demand = settings.resolve_honeycomb_host_demand(backend, draft_env)?;
+        let context = settings.resolve_context(&model_dir, backend, &initial_park_demand)?;
+        announce(context);
+        let mut draft = super::configured_draft(context as usize)?;
+        let t_open = std::time::Instant::now();
+        let mut forward = CpuForward::open(&model_dir, context as usize)?;
+        let gguf_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
+        let draft_workspace = draft.as_ref().map_or(0, |draft| draft.workspace_bytes);
+        if let Some(draft) = &mut draft {
+            if draft.width != forward.hidden() || draft.vocab != vocab_size as usize {
+                return Err(super::bad(
+                    "draft hidden width or vocabulary differs from the target",
                 ));
             }
-            let draft_digest = draft.as_ref().map(|d| d.draft_digest.clone());
-            let speculator = draft
-                .take()
-                .map(|draft| start_draft(draft, &mut forward))
-                .transpose()?;
-            if grouped_verify_requested {
-                let enabled = plan.grouped_verify && enable_grouped_verify(&mut forward);
-                eprintln!(
-                    "Inkling CUDA grouped verify {}",
-                    serde_json::json!({"enabled": enabled, "host_workspace_admitted": plan.grouped_verify})
-                );
+            if draft.cuda && backend != TextBackend::Cuda {
+                return Err(super::bad("CUDA DSpark requires a CUDA Inkling target"));
             }
+            forward.prepare_draft(std::mem::take(&mut draft.taps), draft.max_drafts)?;
+        }
+        let grouped_draft_prefill_requested = backend == TextBackend::Cuda
+            && forward.draft_window_enabled()
+            && std::env::var("FIFI_INKLING_DSPARK_GROUPED_PREFILL").as_deref() == Ok("1");
+        let planning_rows = if forward.draft_window_enabled() && !grouped_draft_prefill_requested {
+            1
+        } else {
+            requested_rows
+        };
+        let grouped_verify_requested = backend == TextBackend::Cuda
+            && forward.draft_window_enabled()
+            && Switch::GroupedVerify.on();
+        let device_only_kv =
+            settings.device_only_kv_requested(backend, forward.draft_window_enabled());
+        let requested_park_demand = if forward.draft_window_enabled() {
+            crate::family::session_park::SessionParkHostDemand::disabled()
+        } else {
+            initial_park_demand
+        };
+        let (plan, effective_park_demand) = settings.host_prefill_plan(
+            &forward,
+            context,
+            planning_rows,
+            draft_workspace,
+            grouped_verify_requested,
+            device_only_kv,
+            &requested_park_demand,
+        )?;
+        let limits = settings.prefix_limits();
+        forward.validate_tokenizer(vocab_size, &eos)?;
+        let t_cuda = std::time::Instant::now();
+        let pooled_init =
+            (backend == TextBackend::Cuda && draft.is_none() && pooled_pref == Some(true))
+                .then(|| crate::family::cell_pool::INITIAL_CELLS.min(context as usize));
+        let mut forward = match backend {
+            TextBackend::Cpu => forward,
+            TextBackend::Cuda => {
+                stages.begin("CUDA projections");
+                cuda_forward(forward, plan.host_reserve, pooled_init)?
+            }
+        };
+        let cuda_forward_ms = t_cuda.elapsed().as_secs_f64() * 1e3;
+        if device_only_kv && !forward.has_resident_attention() {
+            return Err(EngError::MemoryPlan(
+                "Inkling device-only KV requires CUDA resident attention".into(),
+            ));
+        }
+        let draft_digest = draft.as_ref().map(|d| d.draft_digest.clone());
+        let speculator = draft
+            .take()
+            .map(|draft| start_draft(draft, &mut forward))
+            .transpose()?;
+        if grouped_verify_requested {
+            let enabled = plan.grouped_verify && enable_grouped_verify(&mut forward);
+            eprintln!(
+                "Inkling CUDA grouped verify {}",
+                serde_json::json!({"enabled": enabled, "host_workspace_admitted": plan.grouped_verify})
+            );
+        }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if grouped_draft_prefill_requested && plan.prefill_rows > 1 {
+            forward.enable_grouped_draft_prefill();
+        }
+        let grouped = supports_grouped_prefill(&forward);
+        let auto_eligible = grouped
+            && explicit_rows.is_none()
+            && !forward.draft_window_enabled()
+            && plan.prefill_rows >= CUDA_PREFILL_ROWS;
+        let prefill_rows = if grouped {
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-            if grouped_draft_prefill_requested && plan.prefill_rows > 1 {
-                forward.enable_grouped_draft_prefill();
-            }
-            let grouped = supports_grouped_prefill(&forward);
-            let auto_eligible = grouped
-                && explicit_rows.is_none()
-                && !forward.draft_window_enabled()
-                && plan.prefill_rows >= CUDA_PREFILL_ROWS;
-            let prefill_rows = if grouped {
-                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-                {
-                    let auto = auto_eligible.then_some(planned::AutoPrefillRequest {
-                        floor_rows: plan.prefill_rows,
-                        max_rows: CUDA_PREFILL_ROWS_MAX,
-                        plan: &plan,
-                    });
-                    forward.plan_prompt_chunk(plan.prefill_rows, auto)?
-                }
-                #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-                {
-                    plan.prefill_rows
-                }
-            } else {
-                1
-            };
-            if requested_rows > 1 {
-                eprintln!(
-                    "Inkling CUDA prefill rows {}",
-                    serde_json::json!({
-                        "requested": requested_rows,
-                        "admitted": prefill_rows,
-                        "auto": auto_eligible,
-                        "context": context,
-                        "host_reserve_bytes": plan.host_reserve_for(prefill_rows),
-                    })
-                );
-            }
-            let snapshot_shape = forward.snapshot_spec().shape()?;
-            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-            if backend == TextBackend::Cuda
-                && speculator.is_none()
-                && settings.prefix_reuse
-                && forward.has_resident_attention()
             {
-                let weights_hex = CpuForward::weights_identity_digest(&model_dir)?;
-                let numeric_path = forward.disk_numeric_path(backend, prefill_rows, None);
-                let armed = forward.arm_honeycomb_park(
-                    &weights_hex,
-                    &text_identity,
-                    &numeric_path,
-                    effective_park_demand.mode,
-                    settings.kv_cache.as_ref(),
-                    None,
-                )?;
-                effective_park_demand.emit_admission_log("inkling2", armed);
+                let auto = auto_eligible.then_some(planned::AutoPrefillRequest {
+                    floor_rows: plan.prefill_rows,
+                    max_rows: CUDA_PREFILL_ROWS_MAX,
+                    plan: &plan,
+                });
+                forward.plan_prompt_chunk(plan.prefill_rows, auto)?
             }
             #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-            let _ = effective_park_demand;
-            let direct_park_on = forward.has_direct_park_store();
-            let kv_disk_cfg = crate::family::step::state_disk::resolve_kv_disk_policy(
-                "inkling2",
-                "FIFI_INKLING_KV_DISK",
-                direct_park_on,
-                std::env::var("FIFI_INKLING_KV_DISK").as_deref() == Ok("1"),
-                device_only_kv,
+            {
+                plan.prefill_rows
+            }
+        } else {
+            1
+        };
+        if requested_rows > 1 {
+            eprintln!(
+                "Inkling CUDA prefill rows {}",
+                serde_json::json!({
+                    "requested": requested_rows,
+                    "admitted": prefill_rows,
+                    "auto": auto_eligible,
+                    "context": context,
+                    "host_reserve_bytes": plan.host_reserve_for(prefill_rows),
+                })
+            );
+        }
+        let snapshot_shape = forward.snapshot_spec().shape()?;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if backend == TextBackend::Cuda
+            && speculator.is_none()
+            && settings.prefix_reuse
+            && forward.has_resident_attention()
+        {
+            let weights_hex = CpuForward::weights_identity_digest(&model_dir)?;
+            let numeric_path = forward.disk_numeric_path(backend, prefill_rows, None);
+            let armed = forward.arm_honeycomb_park(
+                &weights_hex,
+                &text_identity,
+                &numeric_path,
+                effective_park_demand.mode,
                 settings.kv_cache.as_ref(),
+                None,
             )?;
-            let disk_tier = if let Some(ref kv_cfg) = kv_disk_cfg {
-                if speculator.is_some()
-                    && std::env::var("FIFI_INKLING_DSPARK_DISK").as_deref() != Ok("1")
-                {
-                    eprintln!(
-                        "inkling2: kv disk tier off: DSpark-conditioned disk persistence requires qualification (set FIFI_INKLING_DSPARK_DISK=1 to test)"
-                    );
-                    None
-                } else {
-                    let t_digest = std::time::Instant::now();
-                    let weights_hex = CpuForward::weights_identity_digest(&model_dir)?;
-                    let weights_digest_ms = t_digest.elapsed().as_secs_f64() * 1e3;
-                    let numeric_path =
-                        forward.disk_numeric_path(backend, prefill_rows, draft_digest.as_deref());
-                    let backend_tag = match backend {
-                        TextBackend::Cpu => "cpu.reference",
-                        TextBackend::Cuda => "cuda.single-card",
-                    };
-                    let t_disk = std::time::Instant::now();
-                    let tier = open_serial_disk_tier(
-                        "inkling2",
-                        "inkling2",
-                        "inkling2.text",
-                        backend_tag,
-                        Some(kv_cfg),
-                        settings.prefix_reuse,
-                        weights_hex,
-                        &text_identity,
-                        &snapshot_shape,
-                        context as usize,
-                        &PositionEncoding::Relative,
-                        1,
-                        numeric_path,
-                        false,
-                    )?;
-                    if profile_on {
-                        let r = |v: f64| (v * 10.0).round() / 10.0;
-                        eprintln!(
-                            "fifi: load_profile {}",
-                            serde_json::json!({
-                                "family": "inkling2",
-                                "phase": "serve_ready",
-                                "gguf_open_ms": r(gguf_open_ms),
-                                "cuda_forward_ms": r(cuda_forward_ms),
-                                "weights_digest_ms": r(weights_digest_ms),
-                                "kv_disk_open_ms": r(t_disk.elapsed().as_secs_f64() * 1e3),
-                                "total_ms": r(t_all.elapsed().as_secs_f64() * 1e3),
-                            })
-                        );
-                    }
-                    tier
-                }
-            } else {
+            effective_park_demand.emit_admission_log("inkling2", armed);
+        }
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        let _ = effective_park_demand;
+        let direct_park_on = forward.has_direct_park_store();
+        let kv_disk_cfg = crate::family::step::state_disk::resolve_kv_disk_policy(
+            "inkling2",
+            "FIFI_INKLING_KV_DISK",
+            direct_park_on,
+            std::env::var("FIFI_INKLING_KV_DISK").as_deref() == Ok("1"),
+            device_only_kv,
+            settings.kv_cache.as_ref(),
+        )?;
+        let disk_tier = if let Some(ref kv_cfg) = kv_disk_cfg {
+            if speculator.is_some()
+                && std::env::var("FIFI_INKLING_DSPARK_DISK").as_deref() != Ok("1")
+            {
+                eprintln!(
+                    "inkling2: kv disk tier off: DSpark-conditioned disk persistence requires qualification (set FIFI_INKLING_DSPARK_DISK=1 to test)"
+                );
                 None
-            };
-            forward.serve = Some(ServeState {
-                snapshot_shape,
-                prefill_rows,
-                generation: 0,
-            });
-            let reuse_on = settings.prefix_reuse && !device_only_kv && !direct_park_on;
-            let admit = |b| admit_host_entry_for("an Inkling prefix state", "Inkling", b);
-            let executor = match speculator {
-                Some(spec) => {
-                    let mut ex = SpeculativeDecode::new(
-                        forward,
-                        spec,
-                        eos,
-                        vocab_size as usize,
-                        context as usize,
+            } else {
+                let t_digest = std::time::Instant::now();
+                let weights_hex = CpuForward::weights_identity_digest(&model_dir)?;
+                let weights_digest_ms = t_digest.elapsed().as_secs_f64() * 1e3;
+                let numeric_path =
+                    forward.disk_numeric_path(backend, prefill_rows, draft_digest.as_deref());
+                let backend_tag = match backend {
+                    TextBackend::Cpu => "cpu.reference",
+                    TextBackend::Cuda => "cuda.single-card",
+                };
+                let t_disk = std::time::Instant::now();
+                let tier = open_serial_disk_tier(
+                    "inkling2",
+                    "inkling2",
+                    "inkling2.text",
+                    backend_tag,
+                    Some(kv_cfg),
+                    settings.prefix_reuse,
+                    weights_hex,
+                    &text_identity,
+                    &snapshot_shape,
+                    context as usize,
+                    &PositionEncoding::Relative,
+                    1,
+                    numeric_path,
+                    false,
+                )?;
+                if profile_on {
+                    let r = |v: f64| (v * 10.0).round() / 10.0;
+                    eprintln!(
+                        "fifi: load_profile {}",
+                        serde_json::json!({
+                            "family": "inkling2",
+                            "phase": "serve_ready",
+                            "gguf_open_ms": r(gguf_open_ms),
+                            "cuda_forward_ms": r(cuda_forward_ms),
+                            "weights_digest_ms": r(weights_digest_ms),
+                            "kv_disk_open_ms": r(t_disk.elapsed().as_secs_f64() * 1e3),
+                            "total_ms": r(t_all.elapsed().as_secs_f64() * 1e3),
+                        })
                     );
-                    if reuse_on {
-                        ex = ex.with_reuse_limits(1, None, admit, limits);
-                        if let Some(tier) = disk_tier {
-                            ex = ex.with_disk_tier(tier);
-                        }
-                    }
-                    EitherExecutor::Spec(ex)
                 }
-                None => {
-                    let mut ex =
-                        SerialDecode::new(forward, eos, vocab_size as usize, context as usize);
-                    if reuse_on {
-                        ex = ex.with_reuse_limits(1, None, admit, limits);
-                        if let Some(tier) = disk_tier {
-                            ex = ex.with_disk_tier(tier);
-                        }
+                tier
+            }
+        } else {
+            None
+        };
+        forward.serve = Some(ServeState {
+            snapshot_shape,
+            prefill_rows,
+            generation: 0,
+        });
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if speculator.is_none() && forward.is_pooled_kv() {
+            let prefix_path = forward.disk_numeric_path(backend, prefill_rows, None);
+            let (pooled, session) =
+                crate::family::step::inkling_pooled::open_inkling_pooled_executor(
+                    forward,
+                    eos,
+                    vocab_size as usize,
+                    prefill_rows,
+                    settings.prefix_reuse && !device_only_kv,
+                    prefix_path,
+                    disk_tier.map(crate::family::step::state_disk::StepDiskTier::into_disk),
+                )?;
+            return Ok(crate::sched::worker::BuiltExecutor::Second(pooled, session));
+        }
+        let reuse_on = settings.prefix_reuse && !device_only_kv && !direct_park_on;
+        let admit = |b| admit_host_entry_for("an Inkling prefix state", "Inkling", b);
+        let executor = match speculator {
+            Some(spec) => {
+                let mut ex = SpeculativeDecode::new(
+                    forward,
+                    spec,
+                    eos,
+                    vocab_size as usize,
+                    context as usize,
+                );
+                if reuse_on {
+                    ex = ex.with_reuse_limits(1, None, admit, limits);
+                    if let Some(tier) = disk_tier {
+                        ex = ex.with_disk_tier(tier);
                     }
-                    EitherExecutor::Plain(ex)
                 }
-            };
-            Ok((executor, DecodeSession::default()))
-        },
-    )?;
+                EitherExecutor::Spec(ex)
+            }
+            None => {
+                let mut ex = SerialDecode::new(forward, eos, vocab_size as usize, context as usize);
+                if reuse_on {
+                    ex = ex.with_reuse_limits(1, None, admit, limits);
+                    if let Some(tier) = disk_tier {
+                        ex = ex.with_disk_tier(tier);
+                    }
+                }
+                EitherExecutor::Plain(ex)
+            }
+        };
+        Ok(crate::sched::worker::BuiltExecutor::First(
+            executor,
+            DecodeSession::default(),
+        ))
+    })?;
     Ok((engine, bundle, context_limit))
 }
 
@@ -349,12 +380,22 @@ fn cuda_draft(_: DsparkDrafter, _: &CpuForward) -> Result<DsparkDrafter, EngErro
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-fn cuda_forward(mut forward: CpuForward, host_reserve: u64) -> Result<CpuForward, EngError> {
-    forward.enable_cuda(host_reserve).map(|()| forward)
+fn cuda_forward(
+    mut forward: CpuForward,
+    host_reserve: u64,
+    pooled_initial_cells: Option<usize>,
+) -> Result<CpuForward, EngError> {
+    forward
+        .enable_cuda_with_pooled(host_reserve, pooled_initial_cells)
+        .map(|()| forward)
 }
 
 #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-fn cuda_forward(_forward: CpuForward, _host_reserve: u64) -> Result<CpuForward, EngError> {
+fn cuda_forward(
+    _forward: CpuForward,
+    _host_reserve: u64,
+    _pooled_initial_cells: Option<usize>,
+) -> Result<CpuForward, EngError> {
     Err(EngError::BadRequest(
         "Inkling CUDA serving requires a 64-bit Linux build with native-cuda".into(),
     ))

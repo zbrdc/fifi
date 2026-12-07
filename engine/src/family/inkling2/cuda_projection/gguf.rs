@@ -2048,7 +2048,7 @@ impl GgufCuda {
         Ok(committed_count)
     }
 
-    pub(in crate::family::inkling2) fn resident_attention(
+    pub(crate) fn resident_attention(
         &self,
     ) -> Option<(&CudaContext, &attention::ResidentAttention)> {
         self.resident_attention
@@ -2060,7 +2060,7 @@ impl GgufCuda {
     /// expert cache slots (and lowest-visit whole layers if necessary) before growing visit-by-visit
     /// via bit-exact D2D copy of `[0..populated_tokens]`.
     /// Returns `Ok(true)` if global KV rings were resized (caller must invalidate CUDA graphs).
-    pub(in crate::family::inkling2) fn ensure_progressive_kv(
+    pub(crate) fn ensure_progressive_kv(
         &self,
         populated_tokens: usize,
         needed_tokens: usize,
