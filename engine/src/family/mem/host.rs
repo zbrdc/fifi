@@ -316,7 +316,10 @@ impl HostFacts {
     /// so neither the resident set nor the cache is charged a second time.
     pub(crate) fn payload_spare(&self) -> u64 {
         self.payload_spare_unreserved()
-            .saturating_sub(self.others_promised)
+            .saturating_sub(
+                self.others_promised
+                    .max(super::host_ledger::HostLedger::others_promised_bytes()),
+            )
             .saturating_sub(super::HostLedger::persistent_reserved_bytes())
     }
 

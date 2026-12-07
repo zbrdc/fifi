@@ -45,7 +45,6 @@
 //! host load of processes that are not enginesrv; the OS floor stays the guard against them.
 
 use std::path::{Path, PathBuf};
-#[cfg(test)]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -79,9 +78,12 @@ static WINDOW_DEVICE: AtomicU64 = AtomicU64::new(0);
 /// Persistent process-wide host reservations that outlive a synchronous load window (such as
 /// long-lived peer host-staging buffers and their peak transfer scratch).
 static PERSISTENT_RESERVED: AtomicU64 = AtomicU64::new(0);
-/// Guards concurrent unit tests that inspect persistent host reservations or mock host facts.
+/// Serializes in-process mutations and file publications between load windows and persistent
+/// reservations (strictly nested inside `HostLedger::with_ledger_lock` when both are taken).
+static PUBLISH_LOCK: Mutex<()> = Mutex::new(());
+/// Guards concurrent unit tests that inspect persistent host reservations, open load windows, or mock host facts.
 #[cfg(test)]
-pub(crate) static RESERVATION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static RESERVATION_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Lifetime reservation of host memory registered with [`HostLedger`] / [`HostFacts::payload_spare`].
 /// Dropping the guard releases the reserved bytes atomically.
@@ -90,38 +92,109 @@ pub(crate) struct HostReservation {
     total_bytes: u64,
     pending_bytes: u64,
     what: &'static str,
+    #[cfg(test)]
+    ledger: Option<HostLedger>,
 }
 
 impl HostReservation {
     pub(crate) fn acquire(bytes: u64, what: &'static str) -> Result<Self, crate::EngError> {
+        Self::acquire_with(
+            bytes,
+            what,
+            HostLedger::here().map(|ledger| (*ledger).clone()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn acquire_on(
+        bytes: u64,
+        what: &'static str,
+        ledger: &HostLedger,
+    ) -> Result<Self, crate::EngError> {
+        Self::acquire_with(bytes, what, Some(ledger.clone()))
+    }
+
+    fn acquire_with(
+        bytes: u64,
+        what: &'static str,
+        ledger: Option<HostLedger>,
+    ) -> Result<Self, crate::EngError> {
         if bytes == 0 {
             return Ok(Self {
                 total_bytes: 0,
                 pending_bytes: 0,
                 what,
+                #[cfg(test)]
+                ledger,
             });
         }
-        HostLedger::admission(|| {
+        let lock_target = ledger.clone();
+        HostLedger::with_ledger_lock(lock_target.as_ref(), || {
             let spare = if let Some(room) = crate::family::mem::entry_room_bytes(what) {
                 room
             } else {
                 crate::family::mem::HostFacts::read(what, what)?.payload_spare()
+            };
+            #[cfg(test)]
+            let spare = if HostLedger::here().is_none() {
+                spare.saturating_sub(ledger.as_ref().map_or(0, HostLedger::others_promised))
+            } else {
+                spare
             };
             if bytes > spare {
                 return Err(crate::EngError::MemoryPlan(format!(
                     "{what} needs {bytes} bytes, only {spare} spare host bytes remain"
                 )));
             }
+            let _published = PUBLISH_LOCK
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             PERSISTENT_RESERVED.fetch_add(bytes, Ordering::SeqCst);
-            if let Some(ledger) = HostLedger::here() {
-                ledger.publish(what);
+            if let Some(ref active) = ledger {
+                active.publish_locked(what);
             }
             Ok(Self {
                 total_bytes: bytes,
                 pending_bytes: bytes,
                 what,
+                #[cfg(test)]
+                ledger,
             })
         })
+    }
+
+    fn active_ledger(&self) -> Option<HostLedger> {
+        #[cfg(test)]
+        if let Some(ref ledger) = self.ledger {
+            return Some(ledger.clone());
+        }
+        HostLedger::here().map(|ledger| (*ledger).clone())
+    }
+
+    /// Releases `bytes` of pending reservation back to the host ledger, publishing the remaining
+    /// commitment or removing the pid file once both window and persistent commitments are zero.
+    fn release_pending(&mut self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let what = self.what;
+        let ledger = self.active_ledger();
+        let lock_target = ledger.clone();
+        HostLedger::with_ledger_lock(lock_target.as_ref(), || {
+            let _published = PUBLISH_LOCK
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let previous = PERSISTENT_RESERVED.fetch_sub(bytes, Ordering::SeqCst);
+            debug_assert!(previous >= bytes, "host reservation underflow");
+            self.pending_bytes -= bytes;
+            if let Some(ref active) = ledger {
+                if !HostLedger::window_open() && PERSISTENT_RESERVED.load(Ordering::SeqCst) == 0 {
+                    let _ = std::fs::remove_file(active.file_of(active.pid));
+                } else {
+                    active.publish_locked(what);
+                }
+            }
+        });
     }
 
     /// Settles `committed_bytes` that are now backed by committed pinned allocations (such as
@@ -130,22 +203,7 @@ impl HostReservation {
     /// cross-process ledger promises never double-count physical RAM.
     pub(crate) fn settle_materialized(&mut self, committed_bytes: u64) {
         let settled = committed_bytes.min(self.pending_bytes);
-        if settled == 0 {
-            return;
-        }
-        let what = self.what;
-        HostLedger::admission(|| {
-            let previous = PERSISTENT_RESERVED.fetch_sub(settled, Ordering::SeqCst);
-            debug_assert!(previous >= settled, "host reservation settle underflow");
-            self.pending_bytes -= settled;
-            if let Some(ledger) = HostLedger::here() {
-                if !HostLedger::window_open() && PERSISTENT_RESERVED.load(Ordering::SeqCst) == 0 {
-                    let _ = std::fs::remove_file(ledger.file_of(ledger.pid));
-                } else {
-                    ledger.publish(what);
-                }
-            }
-        });
+        self.release_pending(settled);
     }
 
     pub(crate) fn total_bytes(&self) -> u64 {
@@ -160,23 +218,7 @@ impl HostReservation {
 
 impl Drop for HostReservation {
     fn drop(&mut self) {
-        if self.pending_bytes == 0 {
-            return;
-        }
-        let what = self.what;
-        let bytes = self.pending_bytes;
-        self.pending_bytes = 0;
-        HostLedger::admission(|| {
-            let previous = PERSISTENT_RESERVED.fetch_sub(bytes, Ordering::SeqCst);
-            debug_assert!(previous >= bytes, "host reservation underflow");
-            if let Some(ledger) = HostLedger::here() {
-                if !HostLedger::window_open() && PERSISTENT_RESERVED.load(Ordering::SeqCst) == 0 {
-                    let _ = std::fs::remove_file(ledger.file_of(ledger.pid));
-                } else {
-                    ledger.publish(what);
-                }
-            }
-        });
+        self.release_pending(self.pending_bytes);
     }
 }
 /// The bytes the owner has reported materialized of the window's need by the allocation that
@@ -188,8 +230,6 @@ static WINDOW_MATERIALIZED: AtomicU64 = AtomicU64::new(0);
 /// The ledger of the open window, which its allocations' reports publish through.
 static WINDOW_LEDGER: std::sync::Mutex<Option<HostLedger>> = std::sync::Mutex::new(None);
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
-#[cfg(test)]
-static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// The switch word of the operator: `Some(on)` for an enable or disable word, `None` for
 /// anything else.
@@ -304,61 +344,87 @@ impl HostLedger {
     /// ([`HostLedger::others_promised`]) names itself differently, so a run shows which
     /// mechanism released a commitment.
     fn close_process_window(reason: &str) {
-        WINDOW_OPEN.store(false, Ordering::SeqCst);
-        *WINDOW_LEDGER
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = None;
-        let file = WINDOW_FILE
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take();
-        let Some(file) = file else {
-            return;
-        };
-        let need = WINDOW_NEED.load(Ordering::SeqCst);
-        let device = WINDOW_DEVICE.load(Ordering::SeqCst);
-        let persistent = PERSISTENT_RESERVED.load(Ordering::SeqCst);
-        let released = if need == 0 && device == 0 {
-            "closed its load window with no promise".to_string()
-        } else {
+        let target = Self::here().or_else(|| {
+            WINDOW_LEDGER
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+                .map(Arc::new)
+        });
+        let log_line = Self::with_ledger_lock(target.as_deref(), || {
+            let _published = PUBLISH_LOCK
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            WINDOW_OPEN.store(false, Ordering::SeqCst);
+            let window_ledger = WINDOW_LEDGER
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take();
+            let file = WINDOW_FILE
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take()?;
+            let need = WINDOW_NEED.swap(0, Ordering::SeqCst);
+            let device = WINDOW_DEVICE.swap(0, Ordering::SeqCst);
             #[cfg(test)]
-            let materialized = Self::materialized_of_window();
+            let materialized = WINDOW_MATERIALIZED.swap(0, Ordering::SeqCst).min(need);
             #[cfg(not(test))]
             let materialized = 0;
-            format!(
-                "withdrew its promise of {need} bytes ({materialized} materialized, {device} on the device)"
-            )
-        };
-        if persistent > 0 {
-            if let Some(ledger) = Self::here() {
-                ledger.publish("persistent host reservation");
+            let persistent = PERSISTENT_RESERVED.load(Ordering::SeqCst);
+            let released = if need == 0 && device == 0 {
+                "closed its load window with no promise".to_string()
+            } else {
+                format!(
+                    "withdrew its promise of {need} bytes ({materialized} materialized, {device} on the device)"
+                )
+            };
+            let here = Self::here();
+            let publisher = here.as_deref().or(window_ledger.as_ref());
+            if persistent > 0 {
+                if let Some(ledger) = publisher {
+                    ledger.publish_locked("persistent host reservation");
+                }
+                Some(format!(
+                    "host ledger: pid {} {released} ({reason}); {persistent} persistent bytes remain",
+                    std::process::id()
+                ))
+            } else if std::fs::remove_file(&file).is_ok() {
+                Some(format!(
+                    "host ledger: pid {} {released} ({reason})",
+                    std::process::id()
+                ))
+            } else {
+                None
             }
-            eprintln!(
-                "host ledger: pid {} {released} ({reason}); {persistent} persistent bytes remain",
-                std::process::id()
-            );
-        } else if std::fs::remove_file(&file).is_ok() {
-            eprintln!(
-                "host ledger: pid {} {released} ({reason})",
-                std::process::id()
-            );
+        });
+        if let Some(line) = log_line {
+            eprintln!("{line}");
         }
     }
 
     /// Records an admission that passed: only inside the window, and the window's largest
     /// figure stands as its need.
     fn promise(&self, required: u64, what: &str) {
+        let _published = PUBLISH_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         if !Self::window_open() {
             return;
         }
         WINDOW_NEED.fetch_max(required, Ordering::SeqCst);
-        self.publish(what);
+        self.publish_locked(what);
     }
 
     /// Joins a device plan admitted on a unified-memory device to this process's promise.
     fn device(&self, required: u64, what: &str) {
+        let _published = PUBLISH_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !Self::window_open() {
+            return;
+        }
         WINDOW_DEVICE.fetch_max(required, Ordering::SeqCst);
-        self.publish(what);
+        self.publish_locked(what);
     }
 
     /// The bytes the owner has materialized of the window's need: what its allocations
@@ -391,35 +457,38 @@ impl HostLedger {
     /// state's admission and admitted two loads where one fits).
     #[cfg(test)]
     pub(crate) fn materialized(bytes: u64, what: &'static str) {
-        if !Self::window_open() {
-            return;
-        }
-        WINDOW_MATERIALIZED.fetch_max(bytes, Ordering::SeqCst);
         let ledger = WINDOW_LEDGER
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
-        if let Some(ledger) = ledger {
-            Self::admission(|| ledger.publish(what));
-        }
+        Self::with_ledger_lock(ledger.as_ref(), || {
+            let _published = PUBLISH_LOCK
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if !Self::window_open() {
+                return;
+            }
+            WINDOW_MATERIALIZED.fetch_max(bytes, Ordering::SeqCst);
+            if let Some(ref ledger) = ledger {
+                ledger.publish_locked(what);
+            }
+        });
     }
 
     /// Joins a device plan's bytes to the open window's promise: on a unified-memory device the
     /// pool is one, so the next host admission of another process subtracts them. Nothing
     /// changes outside a window.
     pub(crate) fn record_device(required: u64, what: &str) {
-        if let Some(ledger) = Self::here()
-            && Self::window_open()
-        {
-            ledger.device(required, what);
+        if let Some(ledger) = Self::here() {
+            Self::with_ledger_lock(Some(&ledger), || ledger.device(required, what));
         }
     }
 
-    /// Writes the window's outstanding reservation: its need and device figure less what the
-    /// owner has materialized of the need. Readers count each byte once, since the materialized
-    /// bytes have already left `MemAvailable` (test builds; a production promise is the need
-    /// in full).
-    fn publish(&self, what: &str) {
+    /// Writes the window's outstanding reservation while `PUBLISH_LOCK` is held: its need,
+    /// device figure, and active persistent reservations less what the owner has materialized
+    /// of the window's need. Readers count each byte once, since materialized bytes have already
+    /// left `MemAvailable`.
+    fn publish_locked(&self, what: &str) {
         let outstanding = WINDOW_NEED
             .load(Ordering::SeqCst)
             .saturating_add(WINDOW_DEVICE.load(Ordering::SeqCst))
@@ -459,13 +528,17 @@ impl HostLedger {
     /// be taken, the admission runs as it would without a ledger: the ledger holds no authority,
     /// and the OS floor stays the guard.
     pub(crate) fn admission<T>(admit: impl FnOnce() -> T) -> T {
-        let Some(ledger) = Self::here() else {
-            return admit();
+        Self::with_ledger_lock(Self::here().as_deref(), admit)
+    }
+
+    fn with_ledger_lock<T>(ledger: Option<&HostLedger>, f: impl FnOnce() -> T) -> T {
+        let Some(ledger) = ledger else {
+            return f();
         };
         let Some(_lock) = ledger.lock() else {
-            return admit();
+            return f();
         };
-        admit()
+        f()
     }
 
     /// The exclusive ledger lock, blocking until it is free; `None` when it cannot be taken.
@@ -487,18 +560,27 @@ impl HostLedger {
     }
 
     fn open_window(&self) {
-        let _ = std::fs::remove_file(self.file_of(self.pid));
-        *WINDOW_FILE
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(self.file_of(self.pid));
-        WINDOW_NEED.store(0, Ordering::SeqCst);
-        WINDOW_DEVICE.store(0, Ordering::SeqCst);
-        #[cfg(test)]
-        WINDOW_MATERIALIZED.store(0, Ordering::SeqCst);
-        *WINDOW_LEDGER
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(self.clone());
-        WINDOW_OPEN.store(true, Ordering::SeqCst);
+        Self::with_ledger_lock(Some(self), || {
+            let _published = PUBLISH_LOCK
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            *WINDOW_FILE
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(self.file_of(self.pid));
+            WINDOW_NEED.store(0, Ordering::SeqCst);
+            WINDOW_DEVICE.store(0, Ordering::SeqCst);
+            #[cfg(test)]
+            WINDOW_MATERIALIZED.store(0, Ordering::SeqCst);
+            *WINDOW_LEDGER
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(self.clone());
+            WINDOW_OPEN.store(true, Ordering::SeqCst);
+            if PERSISTENT_RESERVED.load(Ordering::SeqCst) > 0 {
+                self.publish_locked("persistent host reservation");
+            } else {
+                let _ = std::fs::remove_file(self.file_of(self.pid));
+            }
+        });
     }
 
     fn close_window(&self) {
@@ -593,7 +675,7 @@ mod tests {
 
     #[test]
     fn other_promises_are_summed_and_a_dead_process_leaves_none() {
-        let _serialized = TEST_LOCK
+        let _serialized = RESERVATION_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let directory = scratch("others");
@@ -617,7 +699,7 @@ mod tests {
 
     #[test]
     fn the_window_keeps_its_largest_figure_and_withdraws_it_when_it_closes() {
-        let _serialized = TEST_LOCK
+        let _serialized = RESERVATION_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let directory = scratch("window");
@@ -646,7 +728,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn a_promise_carries_the_outstanding_reservation() {
-        let _serialized = TEST_LOCK
+        let _serialized = RESERVATION_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let directory = scratch("outstanding");
@@ -673,7 +755,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn the_materialized_credit_is_capped_by_the_need() {
-        let _serialized = TEST_LOCK
+        let _serialized = RESERVATION_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let directory = scratch("capped");
@@ -692,7 +774,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_or_half_written_file_promises_nothing() {
-        let _serialized = TEST_LOCK
+        let _serialized = RESERVATION_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let directory = scratch("unreadable");
@@ -717,7 +799,7 @@ mod tests {
 
     #[test]
     fn the_engine_thread_keeps_the_window_open_until_its_load_ends() {
-        let _serialized = TEST_LOCK
+        let _serialized = RESERVATION_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let directory = scratch("engine-thread-window");
@@ -783,7 +865,7 @@ mod tests {
 
     #[test]
     fn a_spawned_load_keeps_its_promise_until_the_engine_thread_ends_the_load() {
-        let _serialized = TEST_LOCK
+        let _serialized = RESERVATION_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let directory = scratch("engine-thread-load");
@@ -869,5 +951,241 @@ mod tests {
             spare0
         );
         crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn persistent_reservation_survives_window_close_reopen_and_cross_ledger_settlement() {
+        let _serialized = RESERVATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let directory = scratch("persistent-window-cross");
+        let ledger_a = HostLedger::new(directory.clone(), std::process::id());
+        let ledger_b = HostLedger::new(directory.clone(), OTHER_ALIVE);
+        let host = crate::family::mem::HostFacts::from_meminfo(
+            "test",
+            "MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n",
+            None,
+        )
+        .expect("host meminfo");
+        crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = Some(host));
+
+        // 1. Open load window with a 256 MiB promise and acquire a 64 MiB persistent lease reservation.
+        ledger_a.open_window();
+        ledger_a.promise(256 << 20, "model weights load");
+        assert_eq!(ledger_b.others_promised(), 256 << 20);
+        let mut lease_res =
+            HostReservation::acquire_on(64 << 20, "cuda adapter staging", &ledger_a)
+                .expect("64 MiB reservation");
+        assert_eq!(ledger_b.others_promised(), (256 + 64) << 20);
+
+        // 2. Materializing 128 MiB of the load window + settling 24 MiB of pinned staging must
+        //    decrement published commitments without double-counting either bucket.
+        HostLedger::materialized(128 << 20, "weights resident");
+        assert_eq!(ledger_b.others_promised(), (128 + 64) << 20);
+        lease_res.settle_materialized(24 << 20);
+        assert_eq!(HostLedger::persistent_reserved_bytes(), 40 << 20);
+        assert_eq!(ledger_b.others_promised(), (128 + 40) << 20);
+
+        // 3. Closing the load window must clear WINDOW_NEED/WINDOW_DEVICE/WINDOW_MATERIALIZED so
+        //    ONLY the unsettled 40 MiB persistent commitment stays published to ledger_b.
+        ledger_a.close_window();
+        assert_eq!(ledger_b.others_promised(), 40 << 20);
+
+        // 4. Opening a subsequent load window while lease_res is still active must NOT drop the
+        //    existing 40 MiB persistent reservation before the next promise arrives.
+        ledger_a.open_window();
+        assert_eq!(ledger_b.others_promised(), 40 << 20);
+        ledger_a.close_window();
+        assert_eq!(ledger_b.others_promised(), 40 << 20);
+
+        // 5. Over-budget contention from another process (simulated on ledger_a while ledger_b
+        //    holds an external promise) is refused against the unsettled commitment.
+        let tight = crate::family::mem::HostFacts::from_meminfo(
+            "tight",
+            "MemTotal: 16777216 kB\nMemAvailable: 4292608 kB\n",
+            None,
+        )
+        .expect("tight meminfo");
+        crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = Some(tight));
+        std::fs::write(
+            ledger_a.file_of(OTHER_ALIVE),
+            format!("{} peer process\n", 80 << 20),
+        )
+        .expect("peer promise");
+        assert!(
+            matches!(
+                HostReservation::acquire_on(64 << 20, "contending staging", &ledger_a),
+                Err(crate::EngError::MemoryPlan(_))
+            ),
+            "peer promise + existing persistent reservation must block over-budget contention"
+        );
+        let _ = std::fs::remove_file(ledger_a.file_of(OTHER_ALIVE));
+
+        // 6. Settling the remaining 40 MiB while window is closed removes the process ledger file.
+        lease_res.settle_materialized(40 << 20);
+        assert_eq!(HostLedger::persistent_reserved_bytes(), 0);
+        assert!(!ledger_a.file_of(ledger_a.pid).exists());
+        assert_eq!(ledger_b.others_promised(), 0);
+
+        // 7. Re-acquire a fresh reservation and drop without settling: rollback removes the file.
+        let roomy = crate::family::mem::HostFacts::from_meminfo(
+            "roomy",
+            "MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n",
+            None,
+        )
+        .expect("roomy meminfo");
+        crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = Some(roomy));
+        let drop_res = HostReservation::acquire_on(32 << 20, "ephemeral staging", &ledger_a)
+            .expect("32 MiB reservation");
+        assert_eq!(ledger_b.others_promised(), 32 << 20);
+        drop(drop_res);
+        assert!(!ledger_a.file_of(ledger_a.pid).exists());
+        assert_eq!(ledger_b.others_promised(), 0);
+
+        crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn two_process_ledger_child_entry() {
+        let Ok(role) = std::env::var("FIFI_TEST_LEDGER_ROLE") else {
+            return;
+        };
+        let sync_dir = PathBuf::from(
+            std::env::var("FIFI_TEST_LEDGER_SYNC").expect("FIFI_TEST_LEDGER_SYNC set"),
+        );
+        assert!(
+            HostLedger::enabled(),
+            "FIFI_HOST_LEDGER=1 required in child"
+        );
+        let wait_flag = |name: &str| {
+            let path = sync_dir.join(name);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !path.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {name}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        match role.as_str() {
+            "holder" => {
+                HostLedger::begin_load();
+                let facts = crate::family::mem::HostFacts::from_meminfo(
+                    "holder",
+                    "MemTotal: 33554432 kB\nMemAvailable: 16777216 kB\n",
+                    None,
+                )
+                .expect("holder meminfo");
+                facts
+                    .admit_process_bytes(256 << 20, "holder load")
+                    .expect("holder load admitted");
+                let mut res =
+                    HostReservation::acquire(64 << 20, "holder staging").expect("holder res");
+                std::fs::write(sync_dir.join("phase1.ready"), b"ok").expect("phase1 ready");
+                wait_flag("phase2.go");
+                res.settle_materialized(24 << 20);
+                HostLedger::end_load();
+                std::fs::write(sync_dir.join("phase2.ready"), b"ok").expect("phase2 ready");
+                wait_flag("phase3.go");
+                drop(res);
+                std::fs::write(sync_dir.join("phase3.ready"), b"ok").expect("phase3 ready");
+            }
+            "contender" => {
+                wait_flag("phase1.ready");
+                assert_eq!(
+                    HostLedger::others_promised_bytes(),
+                    (256 + 64) << 20,
+                    "holder load window + unsettled staging must both be visible"
+                );
+                let host = crate::family::mem::HostFacts::from_meminfo(
+                    "contender",
+                    "MemTotal: 16777216 kB\nMemAvailable: 4554752 kB\n",
+                    None,
+                )
+                .expect("contender meminfo");
+                crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = Some(host));
+                assert!(
+                    matches!(
+                        HostReservation::acquire(64 << 20, "contender staging"),
+                        Err(crate::EngError::MemoryPlan(_))
+                    ),
+                    "holder's 320 MiB promise must reject contender's 64 MiB acquisition"
+                );
+                std::fs::write(sync_dir.join("phase2.go"), b"go").expect("phase2 go");
+                wait_flag("phase2.ready");
+                assert_eq!(
+                    HostLedger::others_promised_bytes(),
+                    40 << 20,
+                    "closing holder load window leaves ONLY unsettled 40 MiB persistent reservation"
+                );
+                let contender_res = HostReservation::acquire(64 << 20, "contender staging")
+                    .expect("contender fits once holder load window closes and 24 MiB settles");
+                std::fs::write(sync_dir.join("phase3.go"), b"go").expect("phase3 go");
+                wait_flag("phase3.ready");
+                assert_eq!(
+                    HostLedger::others_promised_bytes(),
+                    0,
+                    "holder drop clears holder's ledger file completely"
+                );
+                drop(contender_res);
+                crate::family::mem::FAKE_HOST.with(|slot| *slot.borrow_mut() = None);
+            }
+            other => panic!("unknown FIFI_TEST_LEDGER_ROLE: {other}"),
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn two_processes_coordinate_persistent_staging_reservations_via_host_ledger() {
+        let _serialized = RESERVATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let directory = scratch("two-proc-ledger");
+        let sync_dir = directory.join("sync");
+        std::fs::create_dir_all(&sync_dir).expect("sync dir");
+        let exe = std::env::current_exe().expect("test binary path");
+        let cmd = |role: &str| {
+            let mut c = std::process::Command::new(&exe);
+            c.arg("--exact")
+                .arg("family::mem::host_ledger::tests::two_process_ledger_child_entry")
+                .env("FIFI_HOST_LEDGER", "1")
+                .env("XDG_RUNTIME_DIR", &directory)
+                .env("FIFI_TEST_LEDGER_ROLE", role)
+                .env("FIFI_TEST_LEDGER_SYNC", &sync_dir)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            c
+        };
+        let holder = cmd("holder").spawn().expect("spawn holder");
+        let contender = cmd("contender").output().expect("run contender");
+        let holder_out = holder.wait_with_output().expect("wait holder");
+        assert!(
+            holder_out.status.success(),
+            "holder failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&holder_out.stdout),
+            String::from_utf8_lossy(&holder_out.stderr)
+        );
+        assert!(
+            contender.status.success(),
+            "contender failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&contender.stdout),
+            String::from_utf8_lossy(&contender.stderr)
+        );
+        // Dead pid reclamation: leftover ledger entry for a non-existent pid is cleaned up.
+        let shared = directory.join("enginesrv-host-ledger");
+        let dead = i32::MAX as u32;
+        std::fs::write(
+            shared.join(dead.to_string()),
+            format!("{} persistent host reservation\n", 128 << 20),
+        )
+        .expect("dead pid entry");
+        let observer = HostLedger::new(shared.clone(), OTHER_ALIVE);
+        assert_eq!(observer.others_promised(), 0);
+        assert!(!shared.join(dead.to_string()).exists());
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

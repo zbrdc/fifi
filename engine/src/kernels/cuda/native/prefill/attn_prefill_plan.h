@@ -51,16 +51,22 @@ constexpr size_t dsplit_bytes(int tile, int head_dim, int threads) {
     return size_t(4 * tile) * size_t(head_dim) * 2 + size_t(threads / 32) * 2048;
 }
 
-/* Turing capability dispatch scope: geometry (256, 8) is the default-qualified
- * pilot; additional compiled geometries require explicit opt-in beyond the pilot
- * so geometry-specific qualification never degrades silently. */
+/* Turing capability dispatch scope: when FIFI_CUDA_ATTN_PREFILL_TURING=1 is
+ * enabled, all compiled geometries that pass hardware opt-in capability bounds
+ * ((128, 1/8), (256, 1/4/8)) are eligible without hardcoded model-family
+ * restriction; FIFI_CUDA_ATTN_PREFILL_TURING_EXTENDED=0 rolls back to (256, 8)
+ * only for diagnostics or A/B comparison. */
 enum class TuringPilotScope { none, qualified_only, extended };
+
+constexpr bool explicit_zero(const char *value) {
+    return value && value[0] == '0' && value[1] == '\0';
+}
 
 constexpr TuringPilotScope parse_turing_scope(const char *pilot,
                                               const char *extended) {
     if (!adaptive_enabled(pilot)) return TuringPilotScope::none;
-    return adaptive_enabled(extended) ? TuringPilotScope::extended
-                                      : TuringPilotScope::qualified_only;
+    return explicit_zero(extended) ? TuringPilotScope::qualified_only
+                                   : TuringPilotScope::extended;
 }
 
 constexpr bool turing_geometry_compiled(int head_dim, int group) {
@@ -76,23 +82,24 @@ constexpr bool turing_pilot_allows(TuringPilotScope scope, int head_dim,
            turing_geometry_compiled(head_dim, group);
 }
 
-static_assert(parse_turing_scope(nullptr, "1") == TuringPilotScope::none,
+static_assert(parse_turing_scope(nullptr, "1") == TuringPilotScope::none &&
+                  parse_turing_scope(nullptr, nullptr) == TuringPilotScope::none,
               "extended flag alone never activates Turing pilot");
-static_assert(parse_turing_scope("1", nullptr) ==
-                  TuringPilotScope::qualified_only,
-              "pilot flag preserves qualified-only scope");
-static_assert(parse_turing_scope("1", "1") == TuringPilotScope::extended,
-              "pilot plus extended unlocks compiled geometries");
+static_assert(parse_turing_scope("1", nullptr) == TuringPilotScope::extended &&
+                  parse_turing_scope("1", "1") == TuringPilotScope::extended,
+              "pilot enables all qualified compiled geometries by default");
+static_assert(parse_turing_scope("1", "0") == TuringPilotScope::qualified_only,
+              "explicit extended=0 rolls back to (256, 8) only");
 static_assert(turing_pilot_allows(TuringPilotScope::qualified_only, 256, 8) &&
                   !turing_pilot_allows(TuringPilotScope::qualified_only, 128, 8) &&
                   !turing_pilot_allows(TuringPilotScope::qualified_only, 256, 4),
-              "qualified_only restricts Turing single-stage to measured geometry");
+              "qualified_only restricts Turing single-stage to (256, 8)");
 static_assert(turing_pilot_allows(TuringPilotScope::extended, 128, 1) &&
                   turing_pilot_allows(TuringPilotScope::extended, 128, 8) &&
                   turing_pilot_allows(TuringPilotScope::extended, 256, 1) &&
                   turing_pilot_allows(TuringPilotScope::extended, 256, 4) &&
                   !turing_pilot_allows(TuringPilotScope::extended, 64, 1),
-              "extended permits only compiled prefill geometries");
+              "extended permits all qualified compiled prefill geometries");
 
 /* Compile these model/capacity boundaries with the actual CUDA translation
  * unit. They cover loaded PTX, the reported opt-in cap and static bytes. */

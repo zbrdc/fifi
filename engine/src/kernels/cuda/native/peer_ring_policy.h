@@ -30,7 +30,7 @@ constexpr bool str_eq(const char *a, const char *b) {
 }
 
 constexpr bool vec_enabled(const char *value) {
-    return str_eq(value, "1");
+    return !(str_eq(value, "0") || str_eq(value, "false") || str_eq(value, "off"));
 }
 
 constexpr PollMode parse_poll_mode(const char *value) {
@@ -91,8 +91,9 @@ static_assert(pair_payload_values(16384, 2048) == 18432,
 static_assert(!pair_payload_fits((1 << 20), 1, (1 << 20)),
               "pair payload rejects boundary overflow cleanly");
 
-static_assert(!vec_enabled(nullptr) && !vec_enabled("0") && vec_enabled("1"),
-              "vectorization remains opt-in for controlled baseline A/B");
+static_assert(vec_enabled(nullptr) && vec_enabled("1") && !vec_enabled("0") &&
+                  !vec_enabled("false") && !vec_enabled("off"),
+              "vectorization is default-on with explicit rollback");
 static_assert(parse_poll_mode(nullptr) == PollMode::Spin &&
                   parse_poll_mode("spin") == PollMode::Spin &&
                   parse_poll_mode("0") == PollMode::Spin &&

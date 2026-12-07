@@ -114,7 +114,8 @@ pub(crate) struct CardStack {
     sync_broadcasts: bool,
     /// Experimental device-side consumer barrier for broadcast slot reuse.
     async_broadcasts: Cell<bool>,
-    /// Opt-in combined `expert_down + shared_out` exchange under one ring sequence.
+    /// Combined `expert_down + shared_out` exchange under one ring sequence
+    /// (`INFERENCE_CUDA_P2P_COMBINE_MOE_SUM=0` rolls back to separate exchanges).
     combine_moe_sum: bool,
     /// Per-card authoritative topology + negotiated PCIe link from `resource_cost`.
     link_profiles: Vec<(
@@ -123,8 +124,17 @@ pub(crate) struct CardStack {
     )>,
 }
 
+pub(crate) fn combine_moe_sum_for(raw: Option<&std::ffi::OsStr>) -> bool {
+    !raw.and_then(|v| v.to_str()).is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
+}
+
 pub(crate) fn combine_moe_sum_from_env() -> bool {
-    std::env::var_os("INFERENCE_CUDA_P2P_COMBINE_MOE_SUM").is_some_and(|v| v == "1")
+    combine_moe_sum_for(std::env::var_os("INFERENCE_CUDA_P2P_COMBINE_MOE_SUM").as_deref())
 }
 
 fn eager_ring_payload(dims: &StepDims, combine_moe_sum: bool) -> usize {
@@ -223,7 +233,9 @@ impl CardStack {
         routes: Vec<Vec<LinkTransport>>,
     ) -> Result<(Self, Vec<ResidentState>), EngError> {
         let combine_moe_sum = combine_moe_sum_from_env();
-        let ring_payload = payload.unwrap_or_else(|| eager_ring_payload(dims, combine_moe_sum));
+        let ring_payload = payload
+            .unwrap_or(0)
+            .max(eager_ring_payload(dims, combine_moe_sum));
         Self::with_table_payload_routes_and_combine(
             dims,
             options,
@@ -604,6 +616,16 @@ mod device_tests {
     }
 
     #[test]
+    fn combine_moe_sum_defaults_on_and_honors_rollback() {
+        assert!(combine_moe_sum_for(None));
+        assert!(combine_moe_sum_for(Some(std::ffi::OsStr::new("1"))));
+        assert!(!combine_moe_sum_for(Some(std::ffi::OsStr::new("0"))));
+        assert!(!combine_moe_sum_for(Some(std::ffi::OsStr::new("off"))));
+        assert!(!combine_moe_sum_for(Some(std::ffi::OsStr::new("FALSE"))));
+        assert!(!combine_moe_sum_for(Some(std::ffi::OsStr::new("no"))));
+    }
+
+    #[test]
     fn eager_ring_payload_only_adds_moe_headroom_when_enabled() {
         let d = dims();
         let baseline_values = eager_ring_payload(&d, false);
@@ -969,6 +991,168 @@ mod device_tests {
             for (i, (&g, (&x, &y))) in got.iter().zip(a.iter().zip(&b)).enumerate() {
                 assert_eq!(g, x + y, "card {card} value {i}");
             }
+        }
+    }
+
+    #[test]
+    fn card_stack_combined_moe_sum_matches_split_and_honors_chunk_payload_floor() {
+        const NAME: &str =
+            "card_stack_combined_moe_sum_matches_split_and_honors_chunk_payload_floor";
+        if !device_present(NAME) {
+            return;
+        }
+        let d = dims();
+        let admission = served_admission();
+        let small_chunk = d.shape.hidden * d.shape.moe.top_k;
+        let table = ShardTable::new(&d.shape, 2, 32).expect("table");
+        let routes = uniform_routes(2, RingTransport::DirectP2P);
+        let env_combine = combine_moe_sum_from_env();
+        let (stack_env, _states_env) = CardStack::with_payload_and_routes(
+            &d,
+            &options(),
+            &[0, 0],
+            &admission,
+            &table,
+            Some(small_chunk),
+            routes.clone(),
+        )
+        .expect("production stack constructor");
+        assert_eq!(stack_env.combine_moe_sum(), env_combine);
+        let (stack_pair, _states_pair) = if env_combine {
+            (stack_env, _states_env)
+        } else {
+            drop((stack_env, _states_env));
+            CardStack::with_table_payload_routes_and_combine(
+                &d,
+                &options(),
+                &[0, 0],
+                &admission,
+                &table,
+                eager_ring_payload(&d, true),
+                routes,
+                true,
+            )
+            .expect("explicit pair stack")
+        };
+
+        let rows = d.shape.hidden * d.shape.moe.top_k;
+        let hidden = d.shape.hidden;
+        let a0: Vec<f32> = (0..rows).map(|i| ((i % 23) as f32) * 0.25 + 0.5).collect();
+        let a1: Vec<f32> = (0..rows).map(|i| 6.0 - ((i % 19) as f32) * 0.125).collect();
+        let b0: Vec<f32> = (0..hidden).map(|i| ((i % 17) as f32) * 0.5 - 2.0).collect();
+        let b1: Vec<f32> = (0..hidden)
+            .map(|i| 3.0 + ((i % 13) as f32) * 0.25)
+            .collect();
+        let seed = |ctx: &CudaContext, stream: &DeviceStream, vals: &[f32]| {
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let buf = ctx.allocate(bytes.len()).expect("alloc");
+            buf.write_at(stream, 0, &bytes).expect("write");
+            buf
+        };
+        let pa = [
+            seed(&stack_pair.contexts()[0], &stack_pair.streams()[0], &a0),
+            seed(&stack_pair.contexts()[1], &stack_pair.streams()[1], &a1),
+        ];
+        let pb = [
+            seed(&stack_pair.contexts()[0], &stack_pair.streams()[0], &b0),
+            seed(&stack_pair.contexts()[1], &stack_pair.streams()[1], &b1),
+        ];
+        let oa_pair = [
+            stack_pair.contexts()[0].allocate(rows * 4).expect("oa0"),
+            stack_pair.contexts()[1].allocate(rows * 4).expect("oa1"),
+        ];
+        let ob_pair = [
+            stack_pair.contexts()[0].allocate(hidden * 4).expect("ob0"),
+            stack_pair.contexts()[1].allocate(hidden * 4).expect("ob1"),
+        ];
+        let oa_split = [
+            stack_pair.contexts()[0].allocate(rows * 4).expect("sa0"),
+            stack_pair.contexts()[1].allocate(rows * 4).expect("sa1"),
+        ];
+        let ob_split = [
+            stack_pair.contexts()[0].allocate(hidden * 4).expect("sb0"),
+            stack_pair.contexts()[1].allocate(hidden * 4).expect("sb1"),
+        ];
+        let statuses = [
+            stack_pair.shards()[0].ring_status().expect("st0"),
+            stack_pair.shards()[1].ring_status().expect("st1"),
+        ];
+        stack_pair
+            .exchange_sum_pair(
+                &[
+                    pa[0].range(0, rows * 4).unwrap(),
+                    pa[1].range(0, rows * 4).unwrap(),
+                ],
+                &[
+                    pb[0].range(0, hidden * 4).unwrap(),
+                    pb[1].range(0, hidden * 4).unwrap(),
+                ],
+                &[
+                    oa_pair[0].range(0, rows * 4).unwrap(),
+                    oa_pair[1].range(0, rows * 4).unwrap(),
+                ],
+                &[
+                    ob_pair[0].range(0, hidden * 4).unwrap(),
+                    ob_pair[1].range(0, hidden * 4).unwrap(),
+                ],
+                &statuses,
+                rows,
+                hidden,
+                RingMode::F32,
+            )
+            .expect("pair exchange");
+        stack_pair
+            .exchange_sum(
+                &[
+                    pa[0].range(0, rows * 4).unwrap(),
+                    pa[1].range(0, rows * 4).unwrap(),
+                ],
+                &[
+                    oa_split[0].range(0, rows * 4).unwrap(),
+                    oa_split[1].range(0, rows * 4).unwrap(),
+                ],
+                &statuses,
+                rows,
+                RingMode::F32,
+            )
+            .expect("split expert_down");
+        stack_pair
+            .exchange_sum(
+                &[
+                    pb[0].range(0, hidden * 4).unwrap(),
+                    pb[1].range(0, hidden * 4).unwrap(),
+                ],
+                &[
+                    ob_split[0].range(0, hidden * 4).unwrap(),
+                    ob_split[1].range(0, hidden * 4).unwrap(),
+                ],
+                &statuses,
+                hidden,
+                RingMode::F32,
+            )
+            .expect("split shared_out");
+        let read_f32 =
+            |stream: &DeviceStream, buf: &crate::kernels::cuda::DeviceBuffer, count: usize| {
+                let mut raw = vec![0u8; count * 4];
+                buf.read_at(stream, 0, &mut raw).expect("read");
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect::<Vec<_>>()
+            };
+        for card in 0..2 {
+            stack_pair.streams()[card].synchronize().expect("sync");
+            assert_eq!(
+                read_f32(&stack_pair.streams()[card], &oa_pair[card], rows),
+                read_f32(&stack_pair.streams()[card], &oa_split[card], rows),
+                "expert_down mismatch on card {card}"
+            );
+            assert_eq!(
+                read_f32(&stack_pair.streams()[card], &ob_pair[card], hidden),
+                read_f32(&stack_pair.streams()[card], &ob_split[card], hidden),
+                "shared_out mismatch on card {card}"
+            );
         }
     }
 }

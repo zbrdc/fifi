@@ -2623,35 +2623,48 @@ mod device_tests {
         routes: Vec<Vec<LinkTransport>>,
         iterations: usize,
     ) {
+        let cards = contexts.len();
+        assert!(cards >= 2);
+        assert_eq!(streams.len(), cards);
         let ca = 259usize;
         let cb = 131usize;
         let cap = PeerRing::pair_payload_values(ca, cb).expect("pair cap");
         let ring = PeerRing::new_with_routes(contexts, cap, routes).expect("ring");
 
-        let a0: Vec<f32> = (0..ca).map(|i| ((i % 17) as f32) * 0.25 + 0.5).collect();
-        let a1: Vec<f32> = (0..ca).map(|i| 8.0 - ((i % 13) as f32) * 0.5).collect();
-        let b0: Vec<f32> = (0..cb).map(|i| ((i % 11) as f32) * 0.125 - 1.0).collect();
-        let b1: Vec<f32> = (0..cb).map(|i| 2.0 + ((i % 7) as f32) * 0.25).collect();
-        let pa = [
-            upload_f32(&contexts[0], &streams[0], &a0).expect("pa0"),
-            upload_f32(&contexts[1], &streams[1], &a1).expect("pa1"),
-        ];
-        let pb = [
-            upload_f32(&contexts[0], &streams[0], &b0).expect("pb0"),
-            upload_f32(&contexts[1], &streams[1], &b1).expect("pb1"),
-        ];
-        let oa = [
-            contexts[0].allocate(ca * 4).expect("oa0"),
-            contexts[1].allocate(ca * 4).expect("oa1"),
-        ];
-        let ob = [
-            contexts[0].allocate(cb * 4).expect("ob0"),
-            contexts[1].allocate(cb * 4).expect("ob1"),
-        ];
-        let statuses = [
-            upload_f32(&contexts[0], &streams[0], &[0.0]).expect("st0"),
-            upload_f32(&contexts[1], &streams[1], &[0.0]).expect("st1"),
-        ];
+        let a_host: Vec<Vec<f32>> = (0..cards)
+            .map(|k| {
+                (0..ca)
+                    .map(|i| (((i + 3 * k) % 17) as f32) * 0.25 + 0.5)
+                    .collect()
+            })
+            .collect();
+        let b_host: Vec<Vec<f32>> = (0..cards)
+            .map(|k| {
+                (0..cb)
+                    .map(|i| (((i + 5 * k) % 11) as f32) * 0.125 - 1.0)
+                    .collect()
+            })
+            .collect();
+        let pa: Vec<_> = (0..cards)
+            .map(|k| upload_f32(&contexts[k], &streams[k], &a_host[k]).expect("pa"))
+            .collect();
+        let pb: Vec<_> = (0..cards)
+            .map(|k| upload_f32(&contexts[k], &streams[k], &b_host[k]).expect("pb"))
+            .collect();
+        let oa: Vec<_> = (0..cards)
+            .map(|k| contexts[k].allocate(ca * 4).expect("oa"))
+            .collect();
+        let ob: Vec<_> = (0..cards)
+            .map(|k| contexts[k].allocate(cb * 4).expect("ob"))
+            .collect();
+        let statuses: Vec<_> = (0..cards)
+            .map(|k| upload_f32(&contexts[k], &streams[k], &[0.0]).expect("st"))
+            .collect();
+        let pa_r: Vec<_> = pa.iter().map(whole).collect();
+        let pb_r: Vec<_> = pb.iter().map(whole).collect();
+        let oa_r: Vec<_> = oa.iter().map(whole).collect();
+        let ob_r: Vec<_> = ob.iter().map(whole).collect();
+        let st_r: Vec<_> = statuses.iter().map(whole).collect();
 
         // Queue consecutive exchanges across both parity slots without intermediate stream syncs
         // to exercise double-buffered async H2D/D2H overlap and fence reuse.
@@ -2662,16 +2675,7 @@ mod device_tests {
                 RingMode::F16
             };
             ring.exchange_sum_pair(
-                contexts,
-                streams,
-                &[whole(&pa[0]), whole(&pa[1])],
-                &[whole(&pb[0]), whole(&pb[1])],
-                &[whole(&oa[0]), whole(&oa[1])],
-                &[whole(&ob[0]), whole(&ob[1])],
-                &[whole(&statuses[0]), whole(&statuses[1])],
-                ca,
-                cb,
-                mode,
+                contexts, streams, &pa_r, &pb_r, &oa_r, &ob_r, &st_r, ca, cb, mode,
             )
             .expect("pipelined pair exchange");
         }
@@ -2681,11 +2685,11 @@ mod device_tests {
             ring.exchange_sum(
                 contexts,
                 streams,
-                &[whole(&pa[0]), whole(&pa[1])],
-                &[whole(&oa[0]), whole(&oa[1])],
-                &[whole(&statuses[0]), whole(&statuses[1])],
+                &pa_r,
+                &oa_r,
+                &st_r,
                 cap + 1,
-                RingMode::F32,
+                RingMode::F32
             )
             .is_err()
         );
@@ -2697,37 +2701,46 @@ mod device_tests {
             let got_a = download_f32(&oa[card], stream, ca).expect("got_a");
             let got_b = download_f32(&ob[card], stream, cb).expect("got_b");
             for i in 0..ca {
-                assert_eq!(got_a[i], a0[i] + a1[i]);
+                let expected: f32 = (0..cards).map(|k| a_host[k][i]).sum();
+                assert_eq!(got_a[i], expected);
             }
             for i in 0..cb {
-                assert_eq!(got_b[i], b0[i] + b1[i]);
+                let expected: f32 = (0..cards).map(|k| b_host[k][i]).sum();
+                assert_eq!(got_b[i], expected);
             }
         }
 
         // Reset settles pending staging buffers cleanly and restarts sequence at 1.
         ring.reset(contexts, streams).expect("reset");
         assert_eq!(ring.next_seq.get(), 1);
-        let gather_total = 128usize;
-        let g0: Vec<f32> = (0..64).map(|i| i as f32).collect();
-        let g1: Vec<f32> = (64..128).map(|i| i as f32).collect();
-        let gp = [
-            upload_f32(&contexts[0], &streams[0], &g0).expect("gp0"),
-            upload_f32(&contexts[1], &streams[1], &g1).expect("gp1"),
-        ];
+        let chunk = 64usize;
+        let gather_total = chunk * cards;
+        let gp_host: Vec<Vec<f32>> = (0..cards)
+            .map(|k| ((k * chunk)..((k + 1) * chunk)).map(|i| i as f32).collect())
+            .collect();
+        let gp: Vec<_> = (0..cards)
+            .map(|k| upload_f32(&contexts[k], &streams[k], &gp_host[k]).expect("gp"))
+            .collect();
+        let gp_r: Vec<_> = gp.iter().map(whole).collect();
+        let gather_out: Vec<_> = (0..cards)
+            .map(|k| contexts[k].allocate(gather_total * 4).expect("gather out"))
+            .collect();
+        let gather_out_r: Vec<_> = gather_out.iter().map(whole).collect();
+        let ranges: Vec<_> = (0..cards).map(|k| (k * chunk)..((k + 1) * chunk)).collect();
         ring.all_gather_row(
             contexts,
             streams,
-            &[whole(&gp[0]), whole(&gp[1])],
-            &[whole(&oa[0]), whole(&oa[1])],
-            &[whole(&statuses[0]), whole(&statuses[1])],
-            &[0..64, 64..128],
+            &gp_r,
+            &gather_out_r,
+            &st_r,
+            &ranges,
             gather_total,
         )
         .expect("post-reset mixed gather");
         for (card, stream) in streams.iter().enumerate() {
             stream.synchronize().expect("sync gather");
             assert_eq!(status_of(&statuses[card], stream).expect("status"), 0);
-            let got = download_f32(&oa[card], stream, gather_total).expect("gather");
+            let got = download_f32(&gather_out[card], stream, gather_total).expect("gather");
             let expected: Vec<f32> = (0..gather_total).map(|i| i as f32).collect();
             assert_eq!(got, expected);
         }
@@ -2738,6 +2751,9 @@ mod device_tests {
         if !device_present("mixed_asymmetric_routes_ring_exchanges_and_pipelined_reuse") {
             return;
         }
+        let _serialized = crate::family::mem::host_ledger::RESERVATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let contexts = [
             CudaContext::with_admission_on(0, &served_admission()).expect("c0"),
             CudaContext::with_admission_on(0, &served_admission()).expect("c1"),
@@ -2825,13 +2841,10 @@ mod device_tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires two physical CUDA devices; run under the GPU lease"]
-    fn physical_multi_gpu_direct_staged_and_mixed_routes_qualify() {
-        const NAME: &str = "physical_multi_gpu_direct_staged_and_mixed_routes_qualify";
-        assert!(device_present(NAME), "{NAME}: CUDA devices required");
-        let devices = vec![0usize, 1usize];
-        let facts = crate::kernels::cuda::peer::probe_device_set(&devices).expect("probe 0,1");
+    fn measure_multi_gpu_routes_and_bulk_migration(devices: &[usize]) {
+        let cards = devices.len();
+        assert!(cards >= 2);
+        let facts = crate::kernels::cuda::peer::probe_device_set(devices).expect("probe devices");
         let policy = crate::kernels::cuda::peer::PeerTopologyPolicy {
             allow_mixed_compute_capability: true,
             allow_host_staged_fallback: true,
@@ -2843,41 +2856,199 @@ mod device_tests {
             crate::kernels::cuda::peer::enable_qualified_peer_links(&facts, &plan)
                 .expect("enable qualified links");
         }
-        let contexts = [
-            CudaContext::with_admission_on(devices[0], &served_admission()).expect("c0"),
-            CudaContext::with_admission_on(devices[1], &served_admission()).expect("c1"),
-        ];
-        let streams = [
-            contexts[0].stream().expect("s0"),
-            contexts[1].stream().expect("s1"),
-        ];
+        let admission = served_admission();
+        let contexts: Vec<_> = devices
+            .iter()
+            .map(|&dev| CudaContext::with_admission_on(dev, &admission).expect("ctx"))
+            .collect();
+        let streams: Vec<_> = contexts
+            .iter()
+            .map(|ctx| ctx.stream().expect("stream"))
+            .collect();
+
+        // 1. Collective parity + pipelined double-buffered overlap across Staged, Direct, and Mixed.
         verify_ring_routes_roundtrip(
             &contexts,
             &streams,
-            uniform_routes(2, RingTransport::HostStaged),
+            uniform_routes(cards, RingTransport::HostStaged),
             6,
         );
-        if plan.route(0, 1) == Some(LinkTransport::DirectP2P)
-            && plan.route(1, 0) == Some(LinkTransport::DirectP2P)
-        {
+        let all_direct = (0..cards).all(|src| {
+            (0..cards)
+                .all(|dst| src == dst || plan.route(src, dst) == Some(LinkTransport::DirectP2P))
+        });
+        let mixed_routes = if all_direct {
             verify_ring_routes_roundtrip(
                 &contexts,
                 &streams,
-                uniform_routes(2, RingTransport::DirectP2P),
+                uniform_routes(cards, RingTransport::DirectP2P),
                 6,
             );
-            verify_ring_routes_roundtrip(
-                &contexts,
-                &streams,
-                vec![
-                    vec![LinkTransport::LocalSelf, LinkTransport::HostStaged],
-                    vec![LinkTransport::DirectP2P, LinkTransport::LocalSelf],
-                ],
-                6,
-            );
+            let mut forced = uniform_routes(cards, RingTransport::DirectP2P);
+            forced[0][1] = LinkTransport::HostStaged;
+            forced
         } else {
-            verify_ring_routes_roundtrip(&contexts, &streams, plan.ring_routes(), 6);
+            plan.ring_routes()
+        };
+        verify_ring_routes_roundtrip(&contexts, &streams, mixed_routes.clone(), 6);
+
+        // 2. Collective latency measurement (MoE 64 KiB and chunk 512 KiB) per route matrix.
+        let mut candidates: Vec<(&str, Vec<Vec<LinkTransport>>)> = vec![
+            (
+                "host_staged",
+                uniform_routes(cards, RingTransport::HostStaged),
+            ),
+            ("mixed", mixed_routes),
+        ];
+        if all_direct {
+            candidates.push((
+                "direct_p2p",
+                uniform_routes(cards, RingTransport::DirectP2P),
+            ));
         }
+        for (route_name, routes) in candidates {
+            for (size_label, values) in [
+                ("64KiB_moe", 16usize << 10),
+                ("512KiB_chunk", 128usize << 10),
+            ] {
+                let ring = PeerRing::new_with_routes(&contexts, values, routes.clone())
+                    .expect("bench ring");
+                let inputs: Vec<_> = (0..cards)
+                    .map(|k| {
+                        let vals: Vec<f32> = (0..values)
+                            .map(|i| (((i + k) % 16) as f32) * 0.25)
+                            .collect();
+                        upload_f32(&contexts[k], &streams[k], &vals).expect("in")
+                    })
+                    .collect();
+                let outputs: Vec<_> = (0..cards)
+                    .map(|k| contexts[k].allocate(values * 4).expect("out"))
+                    .collect();
+                let statuses: Vec<_> = (0..cards)
+                    .map(|k| upload_f32(&contexts[k], &streams[k], &[0.0]).expect("st"))
+                    .collect();
+                let in_r: Vec<_> = inputs.iter().map(whole).collect();
+                let out_r: Vec<_> = outputs.iter().map(whole).collect();
+                let st_r: Vec<_> = statuses.iter().map(whole).collect();
+                ring.exchange_sum(
+                    &contexts,
+                    &streams,
+                    &in_r,
+                    &out_r,
+                    &st_r,
+                    values,
+                    RingMode::F32,
+                )
+                .expect("warmup");
+                for stream in &streams {
+                    stream.synchronize().expect("warmup sync");
+                }
+                let iters = 20usize;
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    ring.exchange_sum(
+                        &contexts,
+                        &streams,
+                        &in_r,
+                        &out_r,
+                        &st_r,
+                        values,
+                        RingMode::F32,
+                    )
+                    .expect("bench iter");
+                }
+                for stream in &streams {
+                    stream.synchronize().expect("bench sync");
+                }
+                let avg_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+                eprintln!(
+                    "MULTI_GPU_RING_BENCH cards={cards} route={route_name} payload={size_label} avg={avg_us:.2}us"
+                );
+            }
+        }
+
+        // 3. Representative P0 bulk hierarchical resource migration workloads (2 MiB & 8 MiB)
+        //    across physical devices[0] -> devices[last].
+        let dst_idx = cards - 1;
+        let max_bytes = 8usize << 20;
+        let host_payload: Vec<f32> = (0..(max_bytes / 4))
+            .map(|i| ((i % 251) as f32) * 0.25 - 16.0)
+            .collect();
+        let src_dev = upload_f32(&contexts[0], &streams[0], &host_payload).expect("bulk src");
+        let dst_dev = contexts[dst_idx].allocate(max_bytes).expect("bulk dst");
+        let mut p_src = contexts[0].pinned_buf(max_bytes).expect("p_src");
+        let mut p_dst = contexts[dst_idx].pinned_buf(max_bytes).expect("p_dst");
+        let ev_d2h = contexts[0].host_sync_event().expect("ev_d2h");
+        let ev_h2d = contexts[dst_idx].host_sync_event().expect("ev_h2d");
+        let ev_p2p = contexts[0].event().expect("ev_p2p");
+        for (label, bytes) in [
+            ("2MiB_tier_page", 2usize << 20),
+            ("8MiB_tier_page", 8usize << 20),
+        ] {
+            let values = bytes / 4;
+            let r_src = src_dev.range(0, bytes).expect("r_src");
+            let r_dst = dst_dev.range(0, bytes).expect("r_dst");
+            let t_staged = std::time::Instant::now();
+            let iters = 10usize;
+            for _ in 0..iters {
+                contexts[0]
+                    .copy_to_pinned(&streams[0], r_src, &mut p_src, 0)
+                    .expect("d2h");
+                streams[0].record(&ev_d2h).expect("rec d2h");
+                p_src.wait(&ev_d2h).expect("wait d2h");
+                p_src.copy_to(0, &mut p_dst, 0, bytes).expect("pinned copy");
+                contexts[dst_idx]
+                    .copy_from_pinned(&streams[dst_idx], &mut p_dst, 0, r_dst)
+                    .expect("h2d");
+                streams[dst_idx].record(&ev_h2d).expect("rec h2d");
+                p_dst.wait(&ev_h2d).expect("wait h2d");
+            }
+            let staged_us = t_staged.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+            let staged_gb_s = (bytes as f64) / (staged_us * 1e3);
+            let got = download_f32(&dst_dev, &streams[dst_idx], values).expect("dl staged");
+            assert_eq!(got, host_payload[..values]);
+            eprintln!(
+                "BULK_MIGRATE_BENCH cards={cards} link=0->{dst_idx} mode=host_staged size={label} avg={staged_us:.2}us ({staged_gb_s:.2} GB/s)"
+            );
+            if plan.route(0, dst_idx) == Some(LinkTransport::DirectP2P) {
+                let t_p2p = std::time::Instant::now();
+                for _ in 0..iters {
+                    contexts[0]
+                        .copy_to_peer(&contexts[dst_idx], &streams[0], r_src, r_dst)
+                        .expect("direct p2p");
+                    streams[0].record(&ev_p2p).expect("rec p2p");
+                    streams[dst_idx].wait_peer_event(&ev_p2p).expect("wait p2p");
+                }
+                streams[dst_idx].synchronize().expect("sync p2p");
+                let p2p_us = t_p2p.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+                let p2p_gb_s = (bytes as f64) / (p2p_us * 1e3);
+                let got_p2p = download_f32(&dst_dev, &streams[dst_idx], values).expect("dl p2p");
+                assert_eq!(got_p2p, host_payload[..values]);
+                eprintln!(
+                    "BULK_MIGRATE_BENCH cards={cards} link=0->{dst_idx} mode=direct_p2p size={label} avg={p2p_us:.2}us ({p2p_gb_s:.2} GB/s)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires two physical CUDA devices; run under the GPU lease"]
+    fn physical_multi_gpu_direct_staged_and_mixed_routes_qualify() {
+        const NAME: &str = "physical_multi_gpu_direct_staged_and_mixed_routes_qualify";
+        assert!(device_present(NAME), "{NAME}: CUDA devices required");
+        measure_multi_gpu_routes_and_bulk_migration(&[0usize, 1usize]);
+    }
+
+    #[test]
+    #[ignore = "requires three physical CUDA devices; run under the GPU lease"]
+    fn physical_three_gpu_mixed_routes_and_bulk_migration_qualify() {
+        const NAME: &str = "physical_three_gpu_mixed_routes_and_bulk_migration_qualify";
+        assert!(device_present(NAME), "{NAME}: CUDA devices required");
+        assert!(
+            crate::kernels::cuda::device_count().expect("device count") >= 3,
+            "{NAME}: at least three physical CUDA devices required"
+        );
+        measure_multi_gpu_routes_and_bulk_migration(&[0usize, 1usize, 2usize]);
     }
 
     #[test]
@@ -2961,5 +3132,151 @@ mod device_tests {
             download_f32(&dst_staged, &streams[1], 128).expect("dl1"),
             payload
         );
+    }
+
+    #[test]
+    fn ring_collective_latency_benchmark() {
+        if !device_present("ring_collective_latency_benchmark") {
+            return;
+        }
+        let max_values = 131_072usize;
+        let (contexts, streams, ring) = two_context_ring(max_values);
+        let st = [
+            upload_f32(&contexts[0], &streams[0], &[0.0]).expect("st0"),
+            upload_f32(&contexts[1], &streams[1], &[0.0]).expect("st1"),
+        ];
+        let st_r = [whole(&st[0]), whole(&st[1])];
+        for (label, count) in [
+            ("8KiB_decode_2048", 2048usize),
+            ("64KiB_moe_16384", 16384usize),
+            ("512KiB_chunk_131072", 131_072usize),
+        ] {
+            let v0: Vec<f32> = (0..count).map(|i| ((i % 32) as f32) * 0.25).collect();
+            let v1: Vec<f32> = (0..count)
+                .map(|i| 1.0 - ((i % 16) as f32) * 0.125)
+                .collect();
+            let p0 = upload_f32(&contexts[0], &streams[0], &v0).expect("p0");
+            let p1 = upload_f32(&contexts[1], &streams[1], &v1).expect("p1");
+            let o0 = contexts[0].allocate(count * 4).expect("o0");
+            let o1 = contexts[1].allocate(count * 4).expect("o1");
+            let in_r = [whole(&p0), whole(&p1)];
+            let out_r = [whole(&o0), whole(&o1)];
+            for _ in 0..10 {
+                ring.exchange_sum(
+                    &contexts,
+                    &streams,
+                    &in_r,
+                    &out_r,
+                    &st_r,
+                    count,
+                    RingMode::F32,
+                )
+                .expect("warmup");
+            }
+            streams[0].synchronize().expect("s0");
+            streams[1].synchronize().expect("s1");
+            let iters = 100usize;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                ring.exchange_sum(
+                    &contexts,
+                    &streams,
+                    &in_r,
+                    &out_r,
+                    &st_r,
+                    count,
+                    RingMode::F32,
+                )
+                .expect("bench");
+            }
+            streams[0].synchronize().expect("s0");
+            streams[1].synchronize().expect("s1");
+            let avg_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+            eprintln!("RING_AB_BENCH {label}: avg={avg_us:.2}us");
+        }
+        // Combined MoE (16384 + 2048) vs Split (exchange_sum(16384) + exchange_sum(2048)).
+        let ca = 16384usize;
+        let cb = 2048usize;
+        let a0: Vec<f32> = (0..ca).map(|i| (i % 17) as f32 * 0.25).collect();
+        let a1: Vec<f32> = (0..ca).map(|i| (i % 13) as f32 * 0.5).collect();
+        let b0: Vec<f32> = (0..cb).map(|i| (i % 11) as f32 * 0.125).collect();
+        let b1: Vec<f32> = (0..cb).map(|i| (i % 7) as f32 * 0.25).collect();
+        let pa = [
+            upload_f32(&contexts[0], &streams[0], &a0).expect("pa0"),
+            upload_f32(&contexts[1], &streams[1], &a1).expect("pa1"),
+        ];
+        let pb = [
+            upload_f32(&contexts[0], &streams[0], &b0).expect("pb0"),
+            upload_f32(&contexts[1], &streams[1], &b1).expect("pb1"),
+        ];
+        let oa = [
+            contexts[0].allocate(ca * 4).expect("oa0"),
+            contexts[1].allocate(ca * 4).expect("oa1"),
+        ];
+        let ob = [
+            contexts[0].allocate(cb * 4).expect("ob0"),
+            contexts[1].allocate(cb * 4).expect("ob1"),
+        ];
+        let pa_r = [whole(&pa[0]), whole(&pa[1])];
+        let pb_r = [whole(&pb[0]), whole(&pb[1])];
+        let oa_r = [whole(&oa[0]), whole(&oa[1])];
+        let ob_r = [whole(&ob[0]), whole(&ob[1])];
+        let iters = 100usize;
+        for _ in 0..10 {
+            ring.exchange_sum(&contexts, &streams, &pa_r, &oa_r, &st_r, ca, RingMode::F32)
+                .expect("w_split_a");
+            ring.exchange_sum(&contexts, &streams, &pb_r, &ob_r, &st_r, cb, RingMode::F32)
+                .expect("w_split_b");
+        }
+        streams[0].synchronize().expect("s0");
+        streams[1].synchronize().expect("s1");
+        let t_split = std::time::Instant::now();
+        for _ in 0..iters {
+            ring.exchange_sum(&contexts, &streams, &pa_r, &oa_r, &st_r, ca, RingMode::F32)
+                .expect("split_a");
+            ring.exchange_sum(&contexts, &streams, &pb_r, &ob_r, &st_r, cb, RingMode::F32)
+                .expect("split_b");
+        }
+        streams[0].synchronize().expect("s0");
+        streams[1].synchronize().expect("s1");
+        let split_us = t_split.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+
+        for _ in 0..10 {
+            ring.exchange_sum_pair(
+                &contexts,
+                &streams,
+                &pa_r,
+                &pb_r,
+                &oa_r,
+                &ob_r,
+                &st_r,
+                ca,
+                cb,
+                RingMode::F32,
+            )
+            .expect("w_pair");
+        }
+        streams[0].synchronize().expect("s0");
+        streams[1].synchronize().expect("s1");
+        let t_pair = std::time::Instant::now();
+        for _ in 0..iters {
+            ring.exchange_sum_pair(
+                &contexts,
+                &streams,
+                &pa_r,
+                &pb_r,
+                &oa_r,
+                &ob_r,
+                &st_r,
+                ca,
+                cb,
+                RingMode::F32,
+            )
+            .expect("pair");
+        }
+        streams[0].synchronize().expect("s0");
+        streams[1].synchronize().expect("s1");
+        let pair_us = t_pair.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+        eprintln!("RING_MOE_COMBINE_BENCH split={split_us:.2}us pair={pair_us:.2}us");
     }
 }
