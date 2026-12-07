@@ -1131,24 +1131,6 @@ impl<'a> LoopStep<'a> {
         Ok(())
     }
 
-    pub(crate) fn moe_evict_reclaimable(&self) -> (usize, u64) {
-        self.expert_store
-            .as_ref()
-            .map_or((0, 0), CompactedExpertStore::potential_reclaimable)
-    }
-
-    pub(crate) fn has_evicted_experts(&self) -> bool {
-        self.expert_store
-            .as_ref()
-            .is_some_and(CompactedExpertStore::has_evicted)
-    }
-
-    pub(crate) fn moe_evict_staging_bytes(&self) -> u64 {
-        self.expert_store
-            .as_ref()
-            .map_or(0, CompactedExpertStore::staging_vram_bytes)
-    }
-
     pub(crate) fn would_reclaim_for_demand(
         &self,
         deficit_bytes: u64,
