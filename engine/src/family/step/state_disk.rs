@@ -5125,4 +5125,67 @@ mod tests {
             "corrupted transformed disk object must increment corrupt_rejects"
         );
     }
+
+    #[test]
+    fn promote_snapshot_for_prompt_respects_active_tenant_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StepStateLayout::builder(2_048)
+            .push_attention(AttentionSpec::uniform(
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 64,
+                },
+                None,
+            ))
+            .position_encoding(test_position())
+            .finalize()
+            .unwrap();
+        let shape = SnapshotShape::from_layout(&layout, 0).unwrap();
+        let load = load_identity(
+            &identity(),
+            &shape,
+            test_contract(&shape),
+            NUMERIC.to_owned(),
+        );
+        let plan = CheckpointPlan::for_layout(&layout, 256, 2, None).unwrap();
+        let fed = 1_279usize;
+        let k = key(fed + 1, 77);
+        let snap = snapshot(&shape, fed, 91);
+        let expected = snap.buffer().to_vec();
+
+        // Process 1: save under tenant A and drain to disk.
+        {
+            let disk = open_with_load(dir.path(), &load).expect("open disk p1");
+            let mut tier = StepDiskTier::new(disk, &layout, plan, Vec::new()).unwrap();
+            tier.set_tenant_scope(Some("tenant-a"));
+            assert!(tier.spill_snapshot(&k, SaveKind::Tip, snap));
+            let outcome = tier.drain_pending_with_bound(&PATIENT);
+            assert!(outcome.persisted && !outcome.pending && !outcome.failed_or_timed_out);
+        }
+
+        // Process 2: reopen fresh tier; unscoped and tenant B miss, tenant A restores verbatim.
+        {
+            let disk = open_with_load(dir.path(), &load).expect("open disk p2");
+            let mut tier = StepDiskTier::new(disk, &layout, plan, Vec::new()).unwrap();
+            assert!(
+                tier.promote_snapshot_for_prompt(&longer(&k), k.len() + 4, 0, 1)
+                    .is_none(),
+                "unscoped lookup must not restore tenant-a entry"
+            );
+            tier.set_tenant_scope(Some("tenant-b"));
+            assert!(
+                tier.promote_snapshot_for_prompt(&longer(&k), k.len() + 4, 0, 1)
+                    .is_none(),
+                "tenant-b lookup must not restore tenant-a entry"
+            );
+            tier.set_tenant_scope(Some("tenant-a"));
+            let (restored_len, restored) = tier
+                .promote_snapshot_for_prompt(&longer(&k), k.len() + 4, 0, 1)
+                .expect("tenant-a lookup must restore persisted checkpoint");
+            assert_eq!(restored_len, k.len());
+            assert_eq!(restored.fed(), fed);
+            assert_eq!(restored.buffer(), expected.as_slice());
+        }
+    }
 }

@@ -45,10 +45,10 @@ pub(crate) const METAL_MELLUM_MAX_CONTEXT_LIMIT: u32 = 131_072;
 /// Default context limit when serving Flint GGUF via native Metal without an explicit config value.
 pub(crate) const METAL_FLINT_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 
-/// Maximum context limit currently qualified for default-on Flint GGUF native Metal serving on M4
-/// Max (`0` while initial M4 Max qualification is pending; explicit `FIFI_FLINT_METAL=1` unlocks
-/// tested contexts up to [`METAL_FLINT_MAX_CONTEXT_LIMIT`]).
-pub(crate) const METAL_FLINT_QUALIFIED_DEFAULT_CONTEXT_LIMIT: u32 = 0;
+/// Maximum context limit qualified for default-on Flint GGUF native Metal serving on M4 Max
+/// (`>= 28 GiB` working set). Contexts above `131_072` up to [`METAL_FLINT_MAX_CONTEXT_LIMIT`]
+/// remain explicit opt-in via `FIFI_FLINT_METAL=1`; `FIFI_FLINT_METAL=0` always disables.
+pub(crate) const METAL_FLINT_QUALIFIED_DEFAULT_CONTEXT_LIMIT: u32 = 131_072;
 
 /// Maximum native context limit admitted by the Flint GGUF native Metal serving launcher.
 pub(crate) const METAL_FLINT_MAX_CONTEXT_LIMIT: u32 = 262_144;
@@ -1315,8 +1315,9 @@ impl FlintMetalSelection {
 /// - Non-Metal builds are refused unless `--features native-mlx` serves MLX safetensors instead.
 /// - `FIFI_FLINT_METAL=1`: explicit opt-in on any Apple Silicon `native-metal` build/context.
 /// - `FIFI_FLINT_METAL=0`: explicit rollback/disable on all hardware and contexts.
-/// - Unset/empty: stays opt-in until `METAL_FLINT_QUALIFIED_DEFAULT_CONTEXT_LIMIT` is promoted
-///   after M4 Max qualification, then enables automatically on M4 Max (`>= 28 GiB`).
+/// - Unset/empty: enables automatically on qualified M4 Max (`>= 28 GiB` working set) through
+///   [`METAL_FLINT_QUALIFIED_DEFAULT_CONTEXT_LIMIT`] (`131_072`); higher contexts and other
+///   Apple Silicon SKUs stay explicit opt-in via `FIFI_FLINT_METAL=1`.
 pub(crate) fn resolve_flint_metal_selection(
     native_metal: bool,
     env_flag: Option<&str>,
@@ -1781,17 +1782,42 @@ mod tests {
         assert!(check_inkling2_mini_metal_backend_with(false).is_err());
         assert!(check_inkling2_mini_metal_backend_with(true).is_ok());
 
-        // Flint GGUF Metal selection: opt-in on Metal builds, explicit =0 rollback, non-Metal refused.
+        // Flint GGUF Metal selection: qualified automatic default-on on M4 Max >= 28 GiB through
+        // 128K, explicit =0 rollback, explicit =1 opt-in above 128K or on other Apple Silicon
+        // SKUs, and non-Metal refused.
         assert!(
             check_flint_selection(
                 resolve_flint_metal_selection(false, Some("1"), 32_768, m4_max).expect("non-metal")
             )
             .is_err()
         );
+        for (label, flag, ctx) in [
+            ("unset 32K M4 Max", None, 32_768),
+            ("empty 64K M4 Max", Some(""), 65_536),
+            ("unset 128K M4 Max", None, 131_072),
+        ] {
+            let sel = resolve_flint_metal_selection(true, flag, ctx, m4_max).expect(label);
+            assert_eq!(sel, FlintMetalSelection::QualifiedM4MaxDefault, "{label}");
+            assert!(check_flint_selection(sel).is_ok(), "{label}");
+        }
         assert_eq!(
-            resolve_flint_metal_selection(true, Some("1"), 32_768, m4_max).expect("opt-in"),
+            resolve_flint_metal_selection(true, Some("1"), 262_144, m4_mini).expect("opt-in"),
             FlintMetalSelection::ExplicitOptIn
         );
+        for (label, ctx, dev) in [
+            ("256K on M4 Max", 262_144, m4_max),
+            ("M4 mini 32K", 32_768, m4_mini),
+            ("M3 Max 32K", 32_768, m3_max),
+            ("M4 Max low working set", 32_768, m4_max_low_mem),
+            ("no Metal device", 32_768, None),
+        ] {
+            let sel = resolve_flint_metal_selection(true, None, ctx, dev).expect(label);
+            assert!(
+                matches!(sel, FlintMetalSelection::RequiresOptIn(_)),
+                "expected RequiresOptIn for {label}, got {sel:?}"
+            );
+            assert!(check_flint_selection(sel).is_err(), "{label}");
+        }
         let flint_rollback =
             resolve_flint_metal_selection(true, Some("0"), 32_768, m4_max).expect("rollback");
         assert_eq!(flint_rollback, FlintMetalSelection::ExplicitRollback);
