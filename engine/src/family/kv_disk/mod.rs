@@ -57,9 +57,9 @@ pub(crate) use slab::SparseCanonicalSlot;
 pub(crate) use slab::{DEFAULT_FRAME_ROWS, ObjectRole, Put, Run, SlabLayout, effective_frame_rows};
 pub(crate) use tier::{
     AdaptivePumpInputs, DRAIN_OUTCOME_PREFIX, DiskTier, DrainOutcome, Held, Hit, PUMP_EMIT_BYTES,
-    PUMP_IDLE_BYTES, PUMP_PREFILL_BYTES, PumpPhase, Reason, SlotBytes, Stored,
-    adaptive_pump_budget, adaptive_pump_enabled, host_memory_is_short, restore_report,
-    retry_while_removed, spill_picks, start_line, stop_picks,
+    PUMP_IDLE_BYTES, PumpPhase, Reason, SlotBytes, Stored, adaptive_pump_budget,
+    adaptive_pump_enabled, host_memory_is_short, restore_report, retry_while_removed, spill_picks,
+    start_line, stop_picks,
 };
 
 use crate::family::expert_bank::{

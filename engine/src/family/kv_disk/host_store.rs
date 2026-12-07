@@ -2799,10 +2799,9 @@ mod async_promote_tests {
 
     #[test]
     fn adaptive_pump_budget_scales_by_phase_throughput_contention_memory_and_rollback() {
-        use crate::family::kv_disk::tier::PUMP_EMIT_MIN_BYTES;
+        use crate::family::kv_disk::tier::{PUMP_EMIT_MIN_BYTES, PUMP_PREFILL_BYTES};
         use crate::family::kv_disk::{
-            AdaptivePumpInputs, PUMP_EMIT_BYTES, PUMP_IDLE_BYTES, PUMP_PREFILL_BYTES, PumpPhase,
-            adaptive_pump_budget,
+            AdaptivePumpInputs, PUMP_EMIT_BYTES, PUMP_IDLE_BYTES, PumpPhase, adaptive_pump_budget,
         };
         use crate::family::mem::resource_cost::ContentionState;
 
