@@ -5546,12 +5546,12 @@ mod tests {
             1024 << 20,
             256 << 20,
             512 << 20,
-            0,
+            512 << 20,
             64 << 20,
             false,
             512,
         );
-        assert!(tight_demand.deficit_bytes > 0);
+        assert_eq!(tight_demand.deficit_bytes, 512 << 20);
         assert!(tight_demand.has_tight_host_capacity(64 << 20));
 
         let expert_bytes = 32 << 20;
