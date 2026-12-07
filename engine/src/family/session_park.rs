@@ -1019,15 +1019,24 @@ pub(crate) fn eval_cuda_scoped_auto_coalesce(
 /// Capability-driven default [`SessionParkMode`] for direct mixed-state CUDA Honeycomb parking
 /// (e.g., Inkling-2 resident attention) when `prefix_reuse` is active.
 ///
-/// Discrete Ampere+ (`sm_80+`, `!integrated`) CUDA devices enable `SessionParkMode::Auto`
-/// automatically unless the operator explicitly forced legacy `FIFI_INKLING_KV_DISK=1` without
-/// overriding `FIFI_HONEYCOMB_SESSION_PARK`. Pre-Ampere and integrated/unified-memory devices
-/// remain `Off`.
+/// Discrete Ampere+ (`sm_80+`, `!integrated`) CUDA devices above the temporary conservative
+/// `>= 20 GiB` qualification boundary (`SCOPED_AUTO_POOLED_MIN_TOTAL_VRAM_BYTES`) enable
+/// `SessionParkMode::Auto` automatically unless the operator explicitly forced legacy
+/// `FIFI_INKLING_KV_DISK=1` without overriding `FIFI_HONEYCOMB_SESSION_PARK`.
+///
+/// The `>= 20 GiB` check is a temporary qualification boundary, not a permanent architectural
+/// VRAM requirement: once constrained-VRAM RAM/NVMe streaming is qualified, eligibility should
+/// derive from structural capabilities, `TierPlan`, and live resource admission. Pre-Ampere and
+/// integrated/unified-memory devices remain `Off`.
 pub(crate) const fn direct_mixed_park_default_mode(
     is_discrete_ampere_or_newer: bool,
+    total_vram_bytes: u64,
     kv_disk_forced: bool,
 ) -> SessionParkMode {
-    if is_discrete_ampere_or_newer && !kv_disk_forced {
+    if is_discrete_ampere_or_newer
+        && total_vram_bytes >= SCOPED_AUTO_POOLED_MIN_TOTAL_VRAM_BYTES
+        && !kv_disk_forced
+    {
         SessionParkMode::Auto
     } else {
         DEFAULT_ENV_PARK_MODE
@@ -1094,7 +1103,8 @@ impl SessionParkHostDemand {
     }
 
     /// Resolves host RAM demand for direct mixed-state CUDA Honeycomb parking (e.g., Inkling-2
-    /// resident attention) using capability-driven discrete Ampere+ automatic enablement.
+    /// resident attention) using capability-driven `>= 20 GiB` discrete Ampere+ automatic enablement
+    /// (excluding constrained 6 GiB cards and integrated/pre-Ampere devices until independently qualified).
     pub(crate) fn resolve_direct_mixed_cuda(
         eligible: bool,
         kv_disk_env_var: &str,
@@ -1103,12 +1113,25 @@ impl SessionParkHostDemand {
             return Ok(Self::disabled());
         }
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        let discrete_ampere =
-            crate::kernels::cuda::device_is_discrete_ampere_or_newer().unwrap_or(false);
+        let (discrete_ampere, total_vram_bytes) = {
+            let da = crate::kernels::cuda::device_is_discrete_ampere_or_newer().unwrap_or(false);
+            let total = if da {
+                crate::kernels::cuda::CudaContext::with_admission(
+                    &crate::family::project::cuda::served_admission(),
+                )
+                .ok()
+                .and_then(|ctx| ctx.memory_info().ok())
+                .map_or(0, |info| info.total as u64)
+            } else {
+                0
+            };
+            (da, total)
+        };
         #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-        let discrete_ampere = false;
+        let (discrete_ampere, total_vram_bytes) = (false, 0u64);
         let kv_disk_forced = std::env::var(kv_disk_env_var).as_deref() == Ok("1");
-        let default_mode = direct_mixed_park_default_mode(discrete_ampere, kv_disk_forced);
+        let default_mode =
+            direct_mixed_park_default_mode(discrete_ampere, total_vram_bytes, kv_disk_forced);
         let demand = Self::from_env_with_default(default_mode, false)?;
         if demand.mode == SessionParkMode::Off {
             return Ok(Self {
@@ -10913,18 +10936,25 @@ mod tests {
         assert_eq!(auto_default.effective_mode(), SessionParkMode::Auto);
         assert!(auto_default.session_park);
 
-        // Verify SessionParkHostDemand accounting, discrete Ampere+ direct mixed default,
-        // FIFI_INKLING_KV_DISK=1 coexistence, and =0 rollback.
+        // Verify SessionParkHostDemand accounting, >= 20 GiB discrete Ampere+ direct mixed default
+        // (keeping 6 GiB RTX 4050 and pre-Ampere/integrated devices Off), FIFI_INKLING_KV_DISK=1
+        // coexistence, and =0 rollback.
+        let vram_24g = 24 * 1024 * 1024 * 1024u64;
+        let vram_6g = 6 * 1024 * 1024 * 1024u64;
         assert_eq!(
-            direct_mixed_park_default_mode(true, false),
+            direct_mixed_park_default_mode(true, vram_24g, false),
             SessionParkMode::Auto
         );
         assert_eq!(
-            direct_mixed_park_default_mode(true, true),
+            direct_mixed_park_default_mode(true, vram_6g, false),
             SessionParkMode::Off
         );
         assert_eq!(
-            direct_mixed_park_default_mode(false, false),
+            direct_mixed_park_default_mode(true, vram_24g, true),
+            SessionParkMode::Off
+        );
+        assert_eq!(
+            direct_mixed_park_default_mode(false, vram_24g, false),
             SessionParkMode::Off
         );
         let demand_auto = auto_default.host_demand(false, false);
