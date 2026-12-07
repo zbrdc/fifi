@@ -597,10 +597,41 @@ impl<'a, D: Device> Attend<'a, D> {
     }
 }
 
-/// Environment variable arming opt-in Walsh-Hadamard KV rotation on shared [`LoopStep`]
-/// (default-off until numerical quality and performance gates pass; set to `none`/`0`/`off`
-/// for explicit rollback).
+/// Environment variable controlling Walsh-Hadamard KV rotation (`KvTransformMeta`) on shared
+/// [`LoopStep`]: automatically enables `FWHT_Q8_D256` on qualified discrete Ampere+ rotary
+/// `Int8G32` configurations (`GQA = 8`, `head_dim = 256`, no sparse indexer, dormant KV recall off),
+/// stays opt-in elsewhere (`group = 4`, non-Ampere/integrated GPUs), and supports `0`/`none`/`off`/
+/// `false` for explicit rollback.
 pub(crate) const KV_HADAMARD_VAR: &str = "FIFI_KV_HADAMARD";
+
+/// Capability predicate governing automatic `FWHT_Q8_D256` enablement on shared [`LoopStep`]
+/// when [`KV_HADAMARD_VAR`] is unset or `auto`. Requires discrete Ampere+ CUDA hardware, active
+/// `Int8G32` KV storage, rotary (non-sparse-indexer) attention, disabled dormant KV recall, and
+/// `GQA = 8`, `head_dim = 256` geometry.
+pub(crate) fn step_kv_transform_qualified_default(
+    discrete_ampere_or_newer: bool,
+    q8_kv: bool,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    has_indexer: bool,
+    dormant_on: bool,
+) -> crate::family::kv_format::KvTransformMeta {
+    use crate::family::kv_format::KvTransformMeta;
+
+    if discrete_ampere_or_newer
+        && q8_kv
+        && !has_indexer
+        && !dormant_on
+        && kv_heads > 0
+        && heads == 8 * kv_heads
+        && head_dim == 256
+    {
+        KvTransformMeta::FWHT_Q8_D256
+    } else {
+        KvTransformMeta::NONE
+    }
+}
 
 /// Admits an already-parsed [`KvTransformMeta`] against the resolved step geometry and modes,
 /// failing closed whenever unsupported.
@@ -664,11 +695,17 @@ pub(crate) fn admit_step_kv_transform(
     Ok(tx)
 }
 
-/// Resolves and admits an explicit or default KV transform string on a step executor.
-/// Fails closed if an explicitly requested transform is invalid or unsupported on the resolved
-/// `(q8_kv, heads, kv_heads, head_dim, has_indexer, dormant_on)` execution path.
+/// Resolves and admits an explicit or capability-default KV transform string on a step executor.
+/// Uses `env_override.unwrap_or(qualified_default)` when unset or `auto`, preserves explicit
+/// `0`/`off`/`false`/`none` rollback, and fails closed if an explicit request is invalid or
+/// unsupported on the resolved `(q8_kv, heads, kv_heads, head_dim, has_indexer, dormant_on)` path.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit capability, geometry, and feature-interaction resolution"
+)]
 pub(crate) fn resolve_step_kv_transform(
     raw: Option<&str>,
+    discrete_ampere_or_newer: bool,
     q8_kv: bool,
     heads: usize,
     kv_heads: usize,
@@ -678,9 +715,34 @@ pub(crate) fn resolve_step_kv_transform(
 ) -> Result<crate::family::kv_format::KvTransformMeta, EngError> {
     use crate::family::kv_format::KvTransformMeta;
 
+    let default_tx = || {
+        step_kv_transform_qualified_default(
+            discrete_ampere_or_newer,
+            q8_kv,
+            heads,
+            kv_heads,
+            head_dim,
+            has_indexer,
+            dormant_on,
+        )
+    };
     let tx = match raw {
-        None => KvTransformMeta::NONE,
-        Some(text) => KvTransformMeta::parse(text)?,
+        None => return Ok(default_tx()),
+        Some(text) => {
+            let norm = text.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "" | "0" | "off" | "false" | "none" => return Ok(KvTransformMeta::NONE),
+                "auto" => return Ok(default_tx()),
+                "1" | "on" | "true" => {
+                    KvTransformMeta::for_head_dim(head_dim as u64).ok_or_else(|| {
+                        EngError::BadRequest(format!(
+                            "{KV_HADAMARD_VAR}={text:?} requires head_dim 256 on shared LoopStep (got {head_dim})"
+                        ))
+                    })?
+                }
+                _ => KvTransformMeta::parse(text)?,
+            }
+        }
     };
     admit_step_kv_transform(
         tx,
@@ -693,13 +755,18 @@ pub(crate) fn resolve_step_kv_transform(
     )
 }
 
-/// Reads [`KV_HADAMARD_VAR`] and applies [`resolve_step_kv_transform`] against the resolved step
-/// geometry and feature modes.
+/// Reads [`KV_HADAMARD_VAR`] and applies [`resolve_step_kv_transform`] against the resolved
+/// hardware capability, step geometry, and feature modes.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit capability, geometry, and feature-interaction resolution"
+)]
 #[cfg_attr(
     not(feature = "native-cuda"),
     allow(dead_code, reason = "called by CUDA LoopStep::open_model_with_config")
 )]
 pub(crate) fn step_kv_transform_from_env(
+    discrete_ampere_or_newer: bool,
     q8_kv: bool,
     heads: usize,
     kv_heads: usize,
@@ -718,6 +785,7 @@ pub(crate) fn step_kv_transform_from_env(
     };
     resolve_step_kv_transform(
         raw.as_deref(),
+        discrete_ampere_or_newer,
         q8_kv,
         heads,
         kv_heads,
@@ -727,12 +795,17 @@ pub(crate) fn step_kv_transform_from_env(
     )
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit capability, geometry, and feature-interaction resolution"
+)]
 #[cfg_attr(
     not(feature = "native-cuda"),
     allow(dead_code, reason = "called by CUDA LoopStep::open_model_with_config")
 )]
 pub(crate) fn resolve_step_kv_transform_for_open(
     explicit: Option<crate::family::kv_format::KvTransformMeta>,
+    discrete_ampere_or_newer: bool,
     q8_kv: bool,
     heads: usize,
     kv_heads: usize,
@@ -750,9 +823,15 @@ pub(crate) fn resolve_step_kv_transform_for_open(
             has_indexer,
             dormant_on,
         ),
-        None => {
-            step_kv_transform_from_env(q8_kv, heads, kv_heads, head_dim, has_indexer, dormant_on)
-        }
+        None => step_kv_transform_from_env(
+            discrete_ampere_or_newer,
+            q8_kv,
+            heads,
+            kv_heads,
+            head_dim,
+            has_indexer,
+            dormant_on,
+        ),
     }
 }
 
@@ -2352,55 +2431,101 @@ mod tests {
     }
 
     #[test]
-    fn shared_step_kv_transform_resolution_fails_closed_when_unsupported() {
+    fn shared_step_kv_transform_resolution_promotes_qualified_capabilities_and_fails_closed() {
         use crate::family::kv_format::KvTransformMeta;
 
-        // Default off when unset or explicitly disabled.
-        assert_eq!(
-            resolve_step_kv_transform(None, true, 16, 2, 256, false, false).unwrap(),
-            KvTransformMeta::NONE
-        );
-        assert_eq!(
-            resolve_step_kv_transform(Some("0"), false, 16, 2, 256, true, true).unwrap(),
-            KvTransformMeta::NONE
-        );
+        // Capability-driven automatic enablement on qualified discrete Ampere+ rotary Int8G32
+        // (group=8, head_dim=256, non-sparse, dormant off) when unset or `auto`.
+        for raw in [None, Some("auto")] {
+            assert_eq!(
+                resolve_step_kv_transform(raw, true, true, 16, 2, 256, false, false).unwrap(),
+                KvTransformMeta::FWHT_Q8_D256
+            );
+            // Unqualified hardware, format, geometry, or incompatible features stay NONE safely.
+            assert_eq!(
+                resolve_step_kv_transform(raw, false, true, 16, 2, 256, false, false).unwrap(),
+                KvTransformMeta::NONE
+            );
+            assert_eq!(
+                resolve_step_kv_transform(raw, true, false, 16, 2, 256, false, false).unwrap(),
+                KvTransformMeta::NONE
+            );
+            assert_eq!(
+                resolve_step_kv_transform(raw, true, true, 16, 4, 256, false, false).unwrap(),
+                KvTransformMeta::NONE
+            );
+            assert_eq!(
+                resolve_step_kv_transform(raw, true, true, 16, 2, 256, true, false).unwrap(),
+                KvTransformMeta::NONE
+            );
+            assert_eq!(
+                resolve_step_kv_transform(raw, true, true, 16, 2, 256, false, true).unwrap(),
+                KvTransformMeta::NONE
+            );
+        }
 
-        // Positive admission for fused Int8G32 D*H_256.
-        assert_eq!(
-            resolve_step_kv_transform(Some("q8_dh256"), true, 16, 2, 256, false, false).unwrap(),
-            KvTransformMeta::FWHT_Q8_D256
-        );
-        assert_eq!(
-            resolve_step_kv_transform(Some("q8_dh256"), true, 8, 2, 256, false, false).unwrap(),
-            KvTransformMeta::FWHT_Q8_D256
-        );
+        // Explicit rollback disables everywhere, even on qualified configs.
+        for rollback in ["0", "none", "off", "false", ""] {
+            assert_eq!(
+                resolve_step_kv_transform(Some(rollback), true, true, 16, 2, 256, false, false)
+                    .unwrap(),
+                KvTransformMeta::NONE
+            );
+        }
+
+        // Explicit opt-in enables on compatible paths (including group=4 and non-Ampere) while
+        // enforcing mandatory admission checks.
+        for opt_in in ["1", "on", "true", "q8_dh256"] {
+            assert_eq!(
+                resolve_step_kv_transform(Some(opt_in), true, true, 16, 2, 256, false, false)
+                    .unwrap(),
+                KvTransformMeta::FWHT_Q8_D256
+            );
+            assert_eq!(
+                resolve_step_kv_transform(Some(opt_in), false, true, 8, 2, 256, false, false)
+                    .unwrap(),
+                KvTransformMeta::FWHT_Q8_D256
+            );
+        }
 
         // Reject F16, unsupported sub-byte research carriers, dormant recall, sparse indexers,
         // mismatched geometry, and unknown values fail-closed.
         assert!(
-            resolve_step_kv_transform(Some("q8_dh256"), false, 16, 2, 256, false, false).is_err()
-        );
-        assert!(
-            resolve_step_kv_transform(Some("q4_sym_dh256"), true, 16, 2, 256, false, false)
+            resolve_step_kv_transform(Some("q8_dh256"), true, false, 16, 2, 256, false, false)
                 .is_err()
         );
         assert!(
-            resolve_step_kv_transform(Some("q8_dh128"), true, 16, 2, 256, false, false).is_err()
+            resolve_step_kv_transform(Some("1"), true, false, 16, 2, 256, false, false).is_err()
         );
         assert!(
-            resolve_step_kv_transform(Some("q8_dh256"), true, 16, 2, 128, false, false).is_err()
+            resolve_step_kv_transform(Some("q4_sym_dh256"), true, true, 16, 2, 256, false, false)
+                .is_err()
         );
         assert!(
-            resolve_step_kv_transform(Some("q8_dh256"), true, 12, 2, 256, false, false).is_err()
+            resolve_step_kv_transform(Some("q8_dh128"), true, true, 16, 2, 256, false, false)
+                .is_err()
         );
         assert!(
-            resolve_step_kv_transform(Some("q8_dh256"), true, 16, 2, 256, true, false).is_err()
+            resolve_step_kv_transform(Some("q8_dh256"), true, true, 16, 2, 128, false, false)
+                .is_err()
         );
         assert!(
-            resolve_step_kv_transform(Some("q8_dh256"), true, 16, 2, 256, false, true).is_err()
+            resolve_step_kv_transform(Some("1"), true, true, 16, 2, 128, false, false).is_err()
         );
         assert!(
-            resolve_step_kv_transform(Some("invalid_mode"), true, 16, 2, 256, false, false)
+            resolve_step_kv_transform(Some("q8_dh256"), true, true, 12, 2, 256, false, false)
+                .is_err()
+        );
+        assert!(
+            resolve_step_kv_transform(Some("q8_dh256"), true, true, 16, 2, 256, true, false)
+                .is_err()
+        );
+        assert!(
+            resolve_step_kv_transform(Some("q8_dh256"), true, true, 16, 2, 256, false, true)
+                .is_err()
+        );
+        assert!(
+            resolve_step_kv_transform(Some("invalid_mode"), true, true, 16, 2, 256, false, false)
                 .is_err()
         );
     }

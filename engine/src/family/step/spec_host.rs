@@ -891,6 +891,11 @@ pub(crate) trait TappedStep {
         VerifyStepKind::Replay
     }
 
+    /// Active native KV transform on the target model step ([`KvTransformMeta::NONE`] when plain).
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        crate::family::kv_format::KvTransformMeta::NONE
+    }
+
     /// Enables or disables CUDA Graph capture/replay for verify windows (default enabled).
     fn set_verify_graphs_enabled(&mut self, _enabled: bool) {}
 
@@ -1081,6 +1086,10 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
 
     fn last_verify_step_kind(&self) -> VerifyStepKind {
         self.step.last_verify_step_kind()
+    }
+
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        self.step.kv_transform()
     }
 
     fn draft_conditioning(&self) -> Option<TargetConditioning<'_>> {

@@ -282,10 +282,6 @@ pub(crate) fn digest_of(tag: &str, value: &impl Serialize) -> String {
 
 /// Canonical R2b prepared term for a non-identity [`crate::family::kv_format::KvTransformMeta`].
 /// Returns `None` when [`KvTransformMeta::is_none`] so stock loads emit no extra term.
-#[allow(
-    dead_code,
-    reason = "used by CUDA and Inkling execution receipts when KV transform is active"
-)]
 pub(crate) fn kv_transform_term(tx: crate::family::kv_format::KvTransformMeta) -> Option<Value> {
     if tx.is_none() {
         return None;

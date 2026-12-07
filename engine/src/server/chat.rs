@@ -424,6 +424,7 @@ pub(super) fn admit_many_for_tenant(
         );
     }
     log.set_engine(&entry.id);
+    log.set_kv_transform(entry.handle.kv_transform());
     log.set_cap_source(cap_source);
     if let Some(id) = &session {
         log.set_session(id);

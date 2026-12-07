@@ -722,6 +722,9 @@ impl TappedStep for LoopStep<'static> {
     fn last_verify_step_kind(&self) -> crate::family::speculate::planner::VerifyStepKind {
         self.host_last_step_kind()
     }
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        LoopStep::kv_transform(self)
+    }
     fn set_verify_graphs_enabled(&mut self, enabled: bool) {
         self.host_set_verify_graphs_enabled(enabled);
     }

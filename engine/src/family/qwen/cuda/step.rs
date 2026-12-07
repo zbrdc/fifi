@@ -268,6 +268,14 @@ impl<'a> LoopStep<'a> {
         if self.q8_kv { "int8-g32" } else { "f16" }
     }
 
+    pub(crate) fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        self.kv_transform
+    }
+
+    pub(crate) fn kv_transform_label(&self) -> String {
+        self.kv_transform.tag()
+    }
+
     pub(crate) fn default_q8_kv(model: &Model) -> bool {
         let s = &model.shape;
         // This step's layers come from `qwen::recipe::layers`, which builds rotary reads only: a
@@ -516,7 +524,7 @@ impl<'a> LoopStep<'a> {
             false,
             cache_rows,
             Self::test_prefill_rows(model.shape.hidden),
-            None,
+            Some(crate::family::kv_format::KvTransformMeta::NONE),
         )
     }
 
@@ -625,8 +633,11 @@ impl<'a> LoopStep<'a> {
             layer.check_with_external_routed(&map, dims, Some(attn_dims), external_routed)
         })?;
         let mut spec = Self::plan_spec(model)?;
+        let discrete_ampere_or_newer = ctx.is_ampere().unwrap_or(false)
+            && !crate::kernels::cuda::device_is_integrated().unwrap_or(true);
         let kv_transform = attend::resolve_step_kv_transform_for_open(
             explicit_kv_transform,
+            discrete_ampere_or_newer,
             q8_kv,
             shape.heads_q,
             shape.heads_kv,

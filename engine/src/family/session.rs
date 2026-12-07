@@ -212,6 +212,10 @@ pub(crate) trait TokenStepper {
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         None
     }
+    /// Active native KV transform on this stepper ([`KvTransformMeta::NONE`] when untransformed).
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        crate::family::kv_format::KvTransformMeta::NONE
+    }
     /// Called once when a decode turn finishes (`aborted = false`) or ends by cancellation/error
     /// (`aborted = true`) so steppers with per-turn diagnostics can emit or discard open counters.
     fn on_turn_end(&mut self, _aborted: bool) {}

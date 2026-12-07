@@ -402,6 +402,10 @@ pub(crate) trait ExecutorOps {
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         None
     }
+    /// Active native KV transform on this executor ([`KvTransformMeta::NONE`] when untransformed).
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        crate::family::kv_format::KvTransformMeta::NONE
+    }
     /// Evicts ONE of the engine's evictable prefix entries per the incremental denial order: dead
     /// tips first, then redundant single-chain interior anchors, then anchor leaves, then branch
     /// points (a shared header), oldest first within each tier; `protect` (the denied job's
@@ -1220,6 +1224,10 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         self.step.moe_evict_report()
     }
+
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        self.step.kv_transform()
+    }
 }
 
 /// Kept running state plus an optional trailing target-feature tap window for speculative prefix
@@ -1692,6 +1700,10 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         self.model.moe_evict_report()
     }
+
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        self.model.kv_transform()
+    }
 }
 
 /// Dispatches between a default plain executor and an opt-in speculative executor without dynamic
@@ -1907,6 +1919,13 @@ where
         match self {
             Self::Plain(a) => a.moe_evict_report(),
             Self::Spec(b) => b.moe_evict_report(),
+        }
+    }
+
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        match self {
+            Self::Plain(a) => a.kv_transform(),
+            Self::Spec(b) => b.kv_transform(),
         }
     }
 

@@ -156,6 +156,7 @@ struct Shared {
     degradation: Mutex<Option<String>>,
     mlx_execution: OnceLock<LoadedMlxExecution>,
     expert_placement: OnceLock<ExpertPlacement>,
+    kv_transform: OnceLock<crate::family::kv_format::KvTransformMeta>,
     /// The identity of this started engine, named once by the server when it builds the entry
     /// (`EngineHandle::name_instance`). `None` for an engine no server named.
     instance: OnceLock<EngineInstance>,
@@ -211,6 +212,7 @@ impl Shared {
             degradation: Mutex::new(None),
             mlx_execution: OnceLock::new(),
             expert_placement: OnceLock::new(),
+            kv_transform: OnceLock::new(),
             instance: OnceLock::new(),
             effective: OnceLock::new(),
             stop: AtomicBool::new(false),
@@ -445,6 +447,14 @@ impl EngineHandle {
 
     pub(crate) fn expert_placement(&self) -> Option<&ExpertPlacement> {
         self.shared.expert_placement.get()
+    }
+
+    pub(crate) fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        self.shared
+            .kv_transform
+            .get()
+            .copied()
+            .unwrap_or(crate::family::kv_format::KvTransformMeta::NONE)
     }
 
     /// Name this engine's instance: the configured id and a runtime identity unique to this
@@ -1101,6 +1111,7 @@ fn work_loaded<E: ExecutorOps>(
     if let Some(placement) = executor.expert_placement() {
         let _ = shared.expert_placement.set(*placement);
     }
+    let _ = shared.kv_transform.set(executor.kv_transform());
     if let Some(rows) = stages.pending_effective.into_inner() {
         let _ = shared.effective.set(rows);
     }
@@ -2706,6 +2717,28 @@ mod tests {
             handle.expert_placement().unwrap(),
             clone.expert_placement().unwrap()
         ));
+    }
+
+    #[test]
+    fn kv_transform_is_published_at_startup() {
+        use crate::family::kv_format::KvTransformMeta;
+
+        let (release, hold) = mpsc::channel::<()>();
+        let engine = spawn_engine(8, move |_| {
+            hold.recv().unwrap();
+            let mut executor = FakeExecutor::new(vec![], &[EOS], 100_000);
+            executor.kv_transform = KvTransformMeta::FWHT_Q8_D256;
+            Ok((executor, <FakeExecutor as ExecutorOps>::Session::default()))
+        })
+        .expect("spawn engine");
+        let handle = engine.handle();
+        let loading_tx = handle.kv_transform();
+        release.send(()).unwrap();
+        assert_eq!(loading_tx, KvTransformMeta::NONE);
+        wait_until("the engine to become ready", || {
+            handle.state() == super::EngineState::Ready
+        });
+        assert_eq!(handle.kv_transform(), KvTransformMeta::FWHT_Q8_D256);
     }
 
     /// An executor that reports a prefix store of no roots and no entries leaves the handle

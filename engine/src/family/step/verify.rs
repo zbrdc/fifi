@@ -108,6 +108,11 @@ pub(crate) trait StepVerifyBackend {
         VerifyStepKind::Replay
     }
 
+    /// Active native KV transform on this backend ([`KvTransformMeta::NONE`] when untransformed).
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        crate::family::kv_format::KvTransformMeta::NONE
+    }
+
     /// Optional committed-feature conditioning exposed to model-conditioned drafters.
     fn draft_conditioning(&self) -> Option<TargetConditioning<'_>> {
         None
@@ -400,6 +405,10 @@ impl<B: StepVerifyBackend> TokenStepper for StepWindowModel<B> {
 
     fn kept_generation(&self) -> u64 {
         self.generation
+    }
+
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        self.backend.kv_transform()
     }
 }
 

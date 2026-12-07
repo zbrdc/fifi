@@ -6890,6 +6890,74 @@ fn loop_step_q8_hadamard_end_to_end() {
         "continued generation after rotated disk restore must match bit-identically"
     );
 
+    let discrete_ampere_or_newer = f.ctx.is_ampere().unwrap_or(false)
+        && !crate::kernels::cuda::device_is_integrated().unwrap_or(true);
+    let expected_default = if discrete_ampere_or_newer {
+        KvTransformMeta::FWHT_Q8_D256
+    } else {
+        KvTransformMeta::NONE
+    };
+    assert_eq!(
+        crate::family::step::attend::resolve_step_kv_transform_for_open(
+            None,
+            discrete_ampere_or_newer,
+            true,
+            16,
+            2,
+            256,
+            false,
+            false,
+        )
+        .expect("qualified GQA=8 d=256 capability resolution"),
+        expected_default,
+        "unset FIFI_KV_HADAMARD must follow qualified discrete Ampere+ LoopStep capability default"
+    );
+    assert_eq!(
+        crate::family::step::attend::resolve_step_kv_transform_for_open(
+            None,
+            discrete_ampere_or_newer,
+            true,
+            16,
+            4,
+            256,
+            false,
+            false,
+        )
+        .expect("unqualified GQA=4 capability resolution"),
+        KvTransformMeta::NONE,
+        "GQA=4 shared LoopStep stays untransformed until SenseNova live qualification finishes"
+    );
+    assert_eq!(
+        crate::family::step::attend::resolve_step_kv_transform_for_open(
+            None,
+            discrete_ampere_or_newer,
+            true,
+            16,
+            2,
+            256,
+            false,
+            true,
+        )
+        .expect("dormant capability resolution"),
+        KvTransformMeta::NONE,
+        "dormant-active shared LoopStep stays untransformed by default"
+    );
+    assert_eq!(
+        crate::family::step::attend::resolve_step_kv_transform(
+            Some("0"),
+            discrete_ampere_or_newer,
+            true,
+            16,
+            2,
+            256,
+            false,
+            false,
+        )
+        .expect("explicit rollback resolution"),
+        KvTransformMeta::NONE,
+        "explicit FIFI_KV_HADAMARD=0 must roll back to untransformed Int8G32"
+    );
+
     eprintln!(
         "LOOP_STEP_Q8_HADAMARD_E2E_OK verify_m4_parity=true batched_window_parity=true disk_restart_parity=true golden_tokens={golden_tokens:?}"
     );

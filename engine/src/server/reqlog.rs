@@ -737,6 +737,7 @@ pub(crate) struct RequestLog {
     prefill_pieces: PrefillPieces,
     first_token_margin: Option<f32>,
     session_park: Option<SessionParkReport>,
+    kv_transform: crate::family::kv_format::KvTransformMeta,
     /// The state kinds the worker reported for this request, absent when it reported none. It
     /// rides on the receipt's existing `state` slot, so a request log and a continuation
     /// receipt name the same kinds.
@@ -800,6 +801,7 @@ impl RequestLog {
             prefill_pieces: PrefillPieces::default(),
             first_token_margin: None,
             session_park: None,
+            kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
             job_state: None,
             method: Some(method),
             endpoint: Some(endpoint),
@@ -842,6 +844,10 @@ impl RequestLog {
     pub(crate) fn set_engine(&mut self, id: &str) {
         self.engine = Some(id.to_string());
         self.push_active();
+    }
+
+    pub(crate) fn set_kv_transform(&mut self, tx: crate::family::kv_format::KvTransformMeta) {
+        self.kv_transform = tx;
     }
 
     pub(crate) fn set_session(&mut self, id: &str) {
@@ -1076,6 +1082,7 @@ impl RequestLog {
                 let mut receipt = identity.receipt(
                     json!({"request_id": self.request_id}),
                     PreparedTerms {
+                        kv_transform: execution_identity::kv_transform_term(self.kv_transform),
                         restoration: execution_identity::restoration(prefix.as_ref()),
                         ..Default::default()
                     },
@@ -2674,9 +2681,36 @@ mod tests {
                     line["fifi_execution"]["state"]["identity"]["carried"]["digest"],
                     line["fifi_execution"]["identity"]
                 );
+                assert!(line["fifi_execution"]["prepared"]["kv_transform"].is_null());
             }
             None => assert!(line.get("fifi_execution").is_none()),
         }
+    }
+
+    #[test]
+    fn kv_transform_prepared_term_serializes_when_enabled() {
+        use crate::family::execution_identity::{
+            BuildIdentity, ExecutionIdentity, ExecutionProfile, PreparedTerms, kv_transform_term,
+        };
+        let tx_term = kv_transform_term(crate::family::kv_format::KvTransformMeta::FWHT_Q8_D256)
+            .expect("active kv transform term");
+        let profile = ExecutionProfile::new(
+            BuildIdentity::of_this_build(),
+            vec![],
+            crate::family::hardware_capability::record().statics.clone(),
+        );
+        let identity = ExecutionIdentity::new(&profile, &[], PreparedTerms::default());
+        let receipt = identity.receipt(
+            json!({"request_id": "req-tx"}),
+            PreparedTerms {
+                kv_transform: Some(tx_term),
+                ..Default::default()
+            },
+            None,
+        );
+        let wire = json!(receipt);
+        assert_eq!(wire["prepared"]["kv_transform"]["basis"], "fwht256");
+        assert!(kv_transform_term(crate::family::kv_format::KvTransformMeta::NONE).is_none());
     }
 
     #[tokio::test]

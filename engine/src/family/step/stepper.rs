@@ -156,6 +156,11 @@ pub(crate) trait DeviceStep {
         None
     }
 
+    /// Active native KV transform on this step ([`KvTransformMeta::NONE`] when untransformed).
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        crate::family::kv_format::KvTransformMeta::NONE
+    }
+
     /// Post-sync hook called after a single-token decode step has completed on the device (or
     /// failed before sampling), allowing opt-in physical expert eviction to disarm its mailbox
     /// server and check device-side tiered faults.
@@ -537,6 +542,10 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
 
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         self.device.moe_evict_report()
+    }
+
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        self.device.kv_transform()
     }
 }
 

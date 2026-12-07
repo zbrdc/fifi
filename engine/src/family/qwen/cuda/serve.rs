@@ -354,7 +354,7 @@ pub(crate) fn start_with_sessions(
             let _sampler_binding = crate::family::mem::alloc_sampler::bind_context(&ctx);
             let rows = step.cache_rows();
             let funded = step.funded_sessions().unwrap_or(seqs);
-            let kv_fmt = step.kv_format_label();
+            let (kv_fmt, kv_tx) = (step.kv_format_label(), step.kv_transform_label());
             let gqa_group = model.shape.heads_q / model.shape.heads_kv.max(1);
             let head_dim = model.shape.head_dim;
             let t_card = Instant::now();
@@ -410,7 +410,7 @@ pub(crate) fn start_with_sessions(
             let admitted_seqs = crate::family::executor::ExecutorOps::max_seqs(&pooled);
             announce(u32::try_from(rows).unwrap_or(u32::MAX));
             eprintln!(
-                "{} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim}; pooled card step (up to {admitted_seqs} sessions, batched_window={batched}, prefix_store={}/{}) serves {rows} positions in prefill pieces of {} rows",
+                "{} cuda: ready in {:.1} s; kv={kv_fmt} tx={kv_tx} gqa_group={gqa_group} head_dim={head_dim}; pooled card step (up to {admitted_seqs} sessions, batched_window={batched}, prefix_store={}/{}) serves {rows} positions in prefill pieces of {} rows",
                 model.family,
                 began.elapsed().as_secs_f64(),
                 prefix_limits.roots,
@@ -435,7 +435,7 @@ pub(crate) fn start_with_sessions(
             geometry,
         )?;
         let rows = step.cache_rows();
-        let kv_fmt = step.kv_format_label();
+        let (kv_fmt, kv_tx) = (step.kv_format_label(), step.kv_transform_label());
         let gqa_group = model.shape.heads_q / model.shape.heads_kv.max(1);
         let head_dim = model.shape.head_dim;
         if disk.is_some() {
@@ -481,7 +481,7 @@ pub(crate) fn start_with_sessions(
             };
             announce(u32::try_from(rows).unwrap_or(u32::MAX));
             eprintln!(
-                "{} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim}; DFlash2 opt-in (k={active_k}, adaptive={}, tap={:?}{prefix_line}) serves {rows} positions",
+                "{} cuda: ready in {:.1} s; kv={kv_fmt} tx={kv_tx} gqa_group={gqa_group} head_dim={head_dim}; DFlash2 opt-in (k={active_k}, adaptive={}, tap={:?}{prefix_line}) serves {rows} positions",
                 model.family,
                 began.elapsed().as_secs_f64(),
                 opts.adaptive,
@@ -511,7 +511,7 @@ pub(crate) fn start_with_sessions(
             ),
         };
         eprintln!(
-            "{} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim}; the card step ({prefix_line}) serves {rows} positions",
+            "{} cuda: ready in {:.1} s; kv={kv_fmt} tx={kv_tx} gqa_group={gqa_group} head_dim={head_dim}; the card step ({prefix_line}) serves {rows} positions",
             model.family,
             began.elapsed().as_secs_f64()
         );
@@ -874,6 +874,9 @@ impl DeviceStep for CardDevice {
     }
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         self.step.moe_evict_report()
+    }
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        self.step.kv_transform()
     }
     fn after_decode_sync(&self) -> Result<(), EngError> {
         self.step.finish_moe_evict_mailbox_if_armed()

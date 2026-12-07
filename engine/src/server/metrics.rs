@@ -24,6 +24,7 @@ struct EngineRow {
     id: String,
     model: String,
     snapshot: EngineMetricsSnapshot,
+    kv_transform: crate::family::kv_format::KvTransformMeta,
 }
 
 /// Escapes a Prometheus label value according to the text exposition specification.
@@ -77,6 +78,7 @@ pub(crate) fn render_metrics(state: &AppState) -> String {
             id: entry.id.clone(),
             model: entry.model.clone(),
             snapshot: entry.handle.metrics_snapshot(),
+            kv_transform: entry.handle.kv_transform(),
         })
         .collect();
 
@@ -388,6 +390,7 @@ pub(crate) fn render_metrics(state: &AppState) -> String {
     }) {
         render_session_park_metrics(&mut out, &rows);
     }
+    render_kv_transform_metrics(&mut out, &rows);
 
     if let Some(nvml) = state.nvml_telemetry() {
         render_nvml_metrics(&mut out, &nvml.snapshot());
@@ -1578,6 +1581,43 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
     );
 }
 
+fn render_kv_transform_metrics(out: &mut String, rows: &[EngineRow]) {
+    let active: Vec<&EngineRow> = rows.iter().filter(|r| !r.kv_transform.is_none()).collect();
+    if active.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "# HELP fifi_engine_kv_transform_info Active non-identity KV transformation contract reported by this engine (1)."
+    );
+    let _ = writeln!(out, "# TYPE fifi_engine_kv_transform_info gauge");
+    for row in active {
+        let tx = row.kv_transform;
+        let sign = match tx.sign {
+            crate::family::kv_format::KvSignPolicy::None => "none",
+            crate::family::kv_format::KvSignPolicy::SplitMix64LayerV1 { .. } => "sm64v1",
+        };
+        let sink = match tx.sink {
+            crate::family::kv_format::KvSinkPolicy::None => "none".to_owned(),
+            crate::family::kv_format::KvSinkPolicy::PreserveInt8 { tokens } => {
+                format!("int8:{tokens}")
+            }
+            crate::family::kv_format::KvSinkPolicy::PreserveF16 { tokens } => {
+                format!("f16:{tokens}")
+            }
+        };
+        let _ = writeln!(
+            out,
+            "fifi_engine_kv_transform_info{{{},basis=\"{}\",sign=\"{}\",sink=\"{}\",repr=\"{}\"}} 1",
+            labels(&row.id, &row.model),
+            escape_label(tx.basis.label()),
+            escape_label(sign),
+            escape_label(&sink),
+            escape_label(tx.repr.tag()),
+        );
+    }
+}
+
 fn gpu_labels(id: &GpuIdentity) -> String {
     format!(
         "gpu_uuid=\"{}\",gpu_index=\"{}\",gpu_name=\"{}\",pci_bus_id=\"{}\"",
@@ -2091,6 +2131,7 @@ mod tests {
                 id: "e1".to_string(),
                 model: "model-a".to_string(),
                 snapshot: base_snap,
+                kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
             }],
         );
         assert!(out.is_empty(), "unarmed engine emits no dormant metrics");
@@ -2122,6 +2163,7 @@ mod tests {
                 id: "e1".to_string(),
                 model: "model-a".to_string(),
                 snapshot: snap_exact,
+                kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
             }],
         );
         for expected in [
@@ -2159,6 +2201,7 @@ mod tests {
                 id: "e1".to_string(),
                 model: "model-a".to_string(),
                 snapshot: snap_peer,
+                kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
             }],
         );
         for expected in [
@@ -2364,6 +2407,7 @@ mod tests {
                 moe_evict: None,
                 session_park: None,
             },
+            kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         };
         let mut out = String::new();
         render_session_park_metrics(&mut out, std::slice::from_ref(&row));
@@ -2429,6 +2473,7 @@ mod tests {
                 moe_evict: None,
                 session_park: None,
             },
+            kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         };
         let mut out = String::new();
         render_moe_heat_metrics(&mut out, std::slice::from_ref(&row));
@@ -2505,6 +2550,7 @@ mod tests {
                 moe_evict: None,
                 session_park: None,
             },
+            kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         };
         let mut out_gpu = String::new();
         render_moe_heat_metrics(&mut out_gpu, &[gpu_row]);
@@ -2545,6 +2591,7 @@ mod tests {
                 moe_evict: None,
                 session_park: None,
             },
+            kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         };
         let mut out_cmp = String::new();
         render_moe_heat_metrics(&mut out_cmp, &[cmp_row]);
@@ -2579,6 +2626,7 @@ mod tests {
                 moe_evict: None,
                 session_park: None,
             },
+            kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         };
         let mut out = String::new();
         render_moe_evict_metrics(&mut out, std::slice::from_ref(&row));
@@ -2630,5 +2678,38 @@ mod tests {
         ] {
             assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
         }
+    }
+
+    #[test]
+    fn kv_transform_metrics_render_only_when_active() {
+        let mut row = EngineRow {
+            id: "e1".into(),
+            model: "qwen36".into(),
+            snapshot: EngineMetricsSnapshot {
+                state: EngineState::Ready,
+                live: 0,
+                queued: 0,
+                ticks: Default::default(),
+                admission: Default::default(),
+                slo: Default::default(),
+                dormant: None,
+                moe_heat: None,
+                moe_evict: None,
+                session_park: None,
+            },
+            kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
+        };
+        let mut out = String::new();
+        render_kv_transform_metrics(&mut out, std::slice::from_ref(&row));
+        assert!(out.is_empty(), "identity KV transform emits no metric");
+
+        row.kv_transform = crate::family::kv_format::KvTransformMeta::FWHT_Q8_D256;
+        render_kv_transform_metrics(&mut out, &[row]);
+        assert!(
+            out.contains(
+                "fifi_engine_kv_transform_info{engine=\"e1\",model=\"qwen36\",basis=\"fwht256\",sign=\"sm64v1\",sink=\"none\",repr=\"native\"} 1"
+            ),
+            "expected KV transform gauge in:\n{out}"
+        );
     }
 }

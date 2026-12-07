@@ -161,6 +161,10 @@ impl ExecutorOps for QwenResidentStep<'_> {
         check_prompt(prompt_tokens, self.context_limit())
     }
 
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        self.state.kv_transform()
+    }
+
     fn prefix_limits(&self) -> StoreLimits {
         effective_prefix_limits(
             self.is_tiered(),

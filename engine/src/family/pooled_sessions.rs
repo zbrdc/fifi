@@ -2614,6 +2614,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         ExecutorOps::moe_evict_report(&self.step)
     }
 
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        ExecutorOps::kv_transform(&self.step)
+    }
+
     fn save_prefix(
         &mut self,
         st: &PooledSession<E::Part>,
