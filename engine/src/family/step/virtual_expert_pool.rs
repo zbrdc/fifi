@@ -162,7 +162,7 @@ impl RawStagePool {
         plan: RawStagePoolPlan,
     ) -> Result<Self, EngError> {
         if let Ok(facts) = HostFacts::read("raw stage pool", "RawStagePool") {
-            let _ = facts.admit_payload(plan.pinned_ring_total_bytes, "raw stage pinned ring")?;
+            facts.admit_payload(plan.pinned_ring_total_bytes, "raw stage pinned ring")?;
         }
         let bank0 = RawStageBank::new(ctx, copy_stream, plan.bank_bytes)?;
         let bank1 = RawStageBank::new(ctx, copy_stream, plan.bank_bytes)?;

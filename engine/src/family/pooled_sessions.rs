@@ -9865,9 +9865,11 @@ mod tests {
             "outcome",
         ];
 
+        type CapturedEvents = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+
         #[derive(Clone, Default)]
         struct CaptureLayer {
-            events: Arc<Mutex<Vec<(String, Vec<String>)>>>,
+            events: CapturedEvents,
         }
 
         struct FieldCollector {
@@ -9912,19 +9914,36 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(layer);
 
         tracing::subscriber::with_default(subscriber, || {
-            let mut fake = Fake::new(4096, 1024);
-            fake.evict_max_cells = 2048;
-            let mut engine = PooledSessions::new(fake, 4096, 4096, 2);
-            let mut s1 = engine.new_session().unwrap();
-            let mut s2 = engine.new_session().unwrap();
+            // 1. Fixed-pool demand eviction + calm restore.
+            let mut fake = Fake::new(false);
+            fake.running.cells = 4096;
+            fake.evict_max_cells = 4096;
+            let (mut engine, mut s0) =
+                PooledSessions::new(fake, DecodeSession::default(), 2, false).expect("engine");
+            let mut s1 = ExecutorOps::new_session(&mut engine).unwrap();
+            ExecutorOps::reset_for_request(&mut engine, &mut s0, 2048, Some(1024), false).unwrap();
             ExecutorOps::reset_for_request(&mut engine, &mut s1, 2048, Some(1024), false).unwrap();
-            ExecutorOps::reset_for_request(&mut engine, &mut s2, 2048, Some(1024), false).unwrap();
+            assert!(
+                engine.step.evicted_cells > 0,
+                "fixed-pool overflow must trigger demand-driven expert eviction"
+            );
+            drop(s0);
             drop(s1);
-            drop(s2);
             engine.reclaim();
-            engine.moe_restore_cooldown = Duration::ZERO;
+            engine.set_moe_restore_cooldown(Duration::ZERO);
             engine.moe_calm_since.set(Some(Instant::now()));
             engine.maybe_restore_experts_on_slack();
+            assert_eq!(engine.step.evicted_cells, 0);
+
+            // 2. Progressive KV expansion + bidirectional physical contraction.
+            let mut pfake = fake_with_progressive_kv(131_072, false);
+            pfake.evict_max_cells = 32_768;
+            let (mut peng, mut ps0) =
+                PooledSessions::new(pfake, DecodeSession::default(), 4, false).expect("pengine");
+            ExecutorOps::reset_for_request(&mut peng, &mut ps0, 50_000, Some(64), false).unwrap();
+            drop(ps0);
+            peng.reclaim();
+            ExecutorOps::background_step(&mut peng);
         });
 
         let events = captured.lock().unwrap();
@@ -9935,6 +9954,10 @@ mod tests {
         assert!(
             events.iter().any(|(op, _)| op == "moe_expert_restore"),
             "expected moe_expert_restore trace event, saw {events:?}"
+        );
+        assert!(
+            events.iter().any(|(op, _)| op == "progressive_kv_contract"),
+            "expected progressive_kv_contract trace event, saw {events:?}"
         );
         for (op, keys) in events.iter() {
             for key in keys {

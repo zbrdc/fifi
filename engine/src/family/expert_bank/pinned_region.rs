@@ -85,7 +85,7 @@ impl PinnedMissStager {
             crate::kernels::cuda::PinnedUploader::DEFAULT_CHUNK_BYTES,
         );
         if let Ok(facts) = HostFacts::read("pinned miss stager", "PinnedMissStager") {
-            let _ = facts.admit_payload(
+            facts.admit_payload(
                 (clamped as u64).saturating_mul(2),
                 "pinned miss stager uploader",
             )?;
@@ -239,7 +239,7 @@ impl PinnedMissStager {
             // Double-buffered PinnedUploader holds 2 * chunk bytes of CUDA page-locked host RAM;
             // admit against HostFacts (which subtracts HostLedger::others_promised) before pinning.
             if let Ok(facts) = HostFacts::read("pinned miss stager", "PinnedMissStager") {
-                let _ = facts.admit_payload(
+                facts.admit_payload(
                     (chunk as u64).saturating_mul(2),
                     "pinned miss stager uploader",
                 )?;
@@ -365,7 +365,7 @@ pub(crate) fn read_pinned_buf(
     mut read_range: impl FnMut(u64, &mut [u8]) -> Result<(), EngError>,
 ) -> Result<crate::kernels::cuda::PinnedBuf, EngError> {
     if let Ok(facts) = HostFacts::read(label, label) {
-        let _ = facts.admit_payload(bytes as u64, label)?;
+        facts.admit_payload(bytes as u64, label)?;
     }
     let mut buffer = ctx.pinned_buf(bytes)?;
     let mut chunk = vec![0u8; chunk_bytes.max(1).min(bytes.max(1))];

@@ -313,7 +313,7 @@ impl ColdStageBank {
             .checked_mul(RING_DEPTH as u64)
             .ok_or_else(|| EngError::BadRequest("cold stage pinned ring total overflows".into()))?;
         if let Ok(facts) = HostFacts::read("cold stage bank", "ColdStageBank") {
-            let _ = facts.admit_payload(ring_total, "cold stage pinned ring")?;
+            facts.admit_payload(ring_total, "cold stage pinned ring")?;
         }
         let mut ring = Vec::with_capacity(RING_DEPTH);
         for _ in 0..RING_DEPTH {
@@ -1834,10 +1834,6 @@ impl CompactedExpertStore {
         self.sync_resource_ledger(adopt_preallocated);
     }
 
-    pub(crate) fn has_resource_ledger(&self) -> bool {
-        self.ledger.borrow().is_some()
-    }
-
     pub(crate) fn resource_ledger(&self) -> Option<Arc<ResourceLedger>> {
         self.ledger.borrow().clone()
     }
@@ -2923,7 +2919,7 @@ impl CompactedExpertStore {
         let mut slot = uploader_cell.borrow_mut();
         if slot.as_ref().is_none_or(|u| u.chunk_bytes() < desired) {
             if let Ok(facts) = HostFacts::read("expert transfer uploader", "CompactedExpertStore") {
-                let _ = facts.admit_payload(
+                facts.admit_payload(
                     (desired as u64).saturating_mul(2),
                     "expert transfer pinned uploader",
                 )?;
@@ -3528,7 +3524,7 @@ impl CompactedExpertStore {
                     )));
                 }
                 if let Ok(facts) = HostFacts::read("expert full restore", "CompactedExpertStore") {
-                    let _ = facts.admit_payload(full_bytes, "expert full restore host buffer")?;
+                    facts.admit_payload(full_bytes, "expert full restore host buffer")?;
                 }
                 let full_usize = usize::try_from(full_bytes).map_err(|_| {
                     EngError::BadRequest(
