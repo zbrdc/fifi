@@ -64,6 +64,7 @@ pub(crate) struct GpuMoeHeatObserver {
     host_decode_total: Vec<u32>,
     host_prefill_total: Vec<u32>,
     pending_decode_steps: usize,
+    pending_prefill_chunks: usize,
     epochs_enqueued: u64,
     epochs_completed: u64,
     epochs_skipped_busy: u64,
@@ -127,6 +128,7 @@ impl GpuMoeHeatObserver {
             host_decode_total: vec![0u32; total_experts],
             host_prefill_total: vec![0u32; total_experts],
             pending_decode_steps: 0,
+            pending_prefill_chunks: 0,
             epochs_enqueued: 0,
             epochs_completed: 0,
             epochs_skipped_busy: 0,
@@ -278,8 +280,13 @@ impl GpuMoeHeatObserver {
         is_prefill: bool,
     ) -> Result<(), EngError> {
         let _ = self.harvest_ready()?;
+        // Amortize prefill heat epoch D2H snapshots and rebalance evaluations over 8 prefill
+        // chunks (~4,096 tokens at chunk=512) instead of firing every 512-token chunk, while still
+        // emitting immediately on the very first prefill chunk (`epochs_enqueued == 0`).
+        const PREFILL_EPOCH_CHUNKS: usize = 8;
         let trigger = if is_prefill {
-            true
+            self.pending_prefill_chunks += 1;
+            self.epochs_enqueued == 0 || self.pending_prefill_chunks >= PREFILL_EPOCH_CHUNKS
         } else {
             self.pending_decode_steps += 1;
             self.pending_decode_steps >= self.cfg.epoch_steps
@@ -307,7 +314,9 @@ impl GpuMoeHeatObserver {
         self.next_seq = self.next_seq.saturating_add(1);
         self.next_slot ^= 1;
         self.epochs_enqueued += 1;
-        if !is_prefill {
+        if is_prefill {
+            self.pending_prefill_chunks = 0;
+        } else {
             self.pending_decode_steps = 0;
         }
         Ok(())

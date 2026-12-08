@@ -704,10 +704,7 @@ pub(super) fn fused_swiglu_serves_staged(
     gate: StagedProjection<'_>,
     up: StagedProjection<'_>,
 ) -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled =
-        *ENABLED.get_or_init(|| std::env::var("FIFI_CUDA_FUSED_MOE_SWIGLU").as_deref() != Ok("0"));
-    enabled
+    crate::family::step::moe::fused_moe_swiglu_enabled()
         && gate.quant == up.quant
         && gate.k == up.k
         && gate.rows_per_expert == up.rows_per_expert

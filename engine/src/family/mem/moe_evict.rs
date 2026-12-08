@@ -2835,9 +2835,34 @@ impl MoeEvictController {
                             hot_s > 0.0
                         };
                         let payback_ok = (hot_s - cold_s) * self.cfg.swap_payback_epochs > 1.0;
-                        ratio_ok && payback_ok
+                        // During high-entropy uniform prefill where even the coldest resident
+                        // victim is hit in >=75% of chunks, swapping burns 1x H2D upload + WAR/RAW
+                        // sync for minimal net reload reduction unless payback is strictly positive.
+                        let prefill_entropy_ok = if is_prefill {
+                            let cold_p = heat.empirical_prefill_chunk_prob(layer * e + cold_e);
+                            let hot_p = heat.empirical_prefill_chunk_prob(layer * e + hot_e);
+                            cold_p < 0.75 || (hot_p - cold_p) * self.cfg.swap_payback_epochs > 1.0
+                        } else {
+                            true
+                        };
+                        ratio_ok && payback_ok && prefill_entropy_ok
                     }
-                    MoeEvictPolicy::DecayedLfu | MoeEvictPolicy::PhaseAware => {
+                    MoeEvictPolicy::PhaseAware => {
+                        let ratio_ok = if cold_s > 0.0 {
+                            hot_s >= cold_s * self.cfg.swap_hysteresis_ratio
+                        } else {
+                            hot_s > 0.0
+                        };
+                        let prefill_entropy_ok = if is_prefill {
+                            let cold_p = heat.empirical_prefill_chunk_prob(layer * e + cold_e);
+                            let hot_p = heat.empirical_prefill_chunk_prob(layer * e + hot_e);
+                            cold_p < 0.75 || (hot_p - cold_p) * self.cfg.swap_payback_epochs > 1.0
+                        } else {
+                            true
+                        };
+                        ratio_ok && prefill_entropy_ok
+                    }
+                    MoeEvictPolicy::DecayedLfu => {
                         if cold_s > 0.0 {
                             hot_s >= cold_s * self.cfg.swap_hysteresis_ratio
                         } else {
@@ -5702,5 +5727,58 @@ mod tests {
         }
         let p_restore = ctrl.plan(&heat, osc_slack);
         assert!(!p_restore.to_restore.is_empty());
+    }
+
+    #[test]
+    fn high_entropy_uniform_prefill_suppresses_negative_roi_phase_aware_swap_churn() {
+        let geom = MoeHeatGeometry::with_default_granule(1, 8, 2, 2 << 20, 10_880);
+        let mut heat = MoeHeatEpochTracker::new(
+            geom,
+            MoeHeatConfig {
+                mode: MoeHeatMode::Gpu,
+                staging_reserve_bytes: 0,
+                ..MoeHeatConfig::default()
+            },
+        )
+        .expect("heat");
+        // Seed initial cold experts [6, 7] so eviction compacts them.
+        heat.ingest_epoch_deltas(&[100, 100, 100, 100, 100, 100, 0, 0], &[0; 8]);
+        let mut ctrl = MoeEvictController::new(
+            geom,
+            MoeEvictConfig {
+                enabled: true,
+                policy: MoeEvictPolicy::PhaseAware,
+                staging_reserve_bytes: 0,
+                max_evict_pct: 25,
+                max_evicted_layers_pct: 100,
+                min_epochs_before_evict: 1,
+                min_swap_dwell_epochs: 0,
+                swap_payback_epochs: 4.0,
+                ..MoeEvictConfig::default()
+            },
+        )
+        .expect("ctrl");
+        let ev = ctrl.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 4 << 20,
+                ..Default::default()
+            },
+        );
+        assert_eq!(ev.to_evict.len(), 2);
+        ctrl.commit_plan_with_heat(&ev, &heat, 512);
+
+        // High-entropy uniform prefill hits ALL 8 experts on every chunk (`pre_chunk == 1.0`),
+        // even if evicted experts have higher raw prefill counts (e.g. 20 vs 1): victim is hit in
+        // 100% of chunks so swapping saves 0 reloads while paying 1x H2D upload!
+        for _ in 0..4 {
+            heat.ingest_epoch_deltas(&[0; 8], &[1, 1, 1, 1, 1, 1, 40, 40]);
+        }
+        let churn_plan = ctrl.plan_rebalance(&heat, true);
+        assert!(
+            churn_plan.swaps.is_empty(),
+            "uniform high-entropy prefill (victim pre_chunk >= 0.75) must suppress negative-ROI swaps: {:?}",
+            churn_plan.swaps
+        );
     }
 }

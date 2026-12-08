@@ -2794,7 +2794,7 @@ impl<E: PartHost> PooledSessions<E> {
         Ok(false)
     }
 
-    fn reclaim_idle_for_demand(&mut self, needed_cells: usize, needed_bytes: u64) -> Result<()> {
+    fn reclaim_idle_kv_only(&mut self, needed_cells: usize, needed_bytes: u64) -> Result<()> {
         if self.single {
             return Ok(());
         }
@@ -2849,44 +2849,94 @@ impl<E: PartHost> PooledSessions<E> {
                 let _ = self.refresh_pressure_gate(0, 0);
             }
         }
+        Ok(())
+    }
 
-        // Demand-driven physical MoE eviction: fires ONLY when idle reclamation leaves a genuine
-        // cell or VRAM deficit (`deficit_bytes > 0`).
+    fn reclaim_idle_for_demand(&mut self, needed_cells: usize, needed_bytes: u64) -> Result<()> {
+        if self.single {
+            return Ok(());
+        }
+        self.reclaim_idle_kv_only(needed_cells, needed_bytes)?;
+
+        // Demand-driven physical MoE eviction: fires ONLY after cheaper Honeycomb idle KV parking
+        // and ONLY when a genuine physical VRAM (or fixed-pool cell) deficit remains. When
+        // progressive KV is active and free VRAM above the runtime floor + ledger commitments
+        // already satisfies `needed_bytes`, avoid unnecessary expert eviction completely.
         let free_cells_short = self.pool.free() < needed_cells;
         let free_vram_now = self.free_device_bytes();
-        let free_vram_short = free_vram_now.is_some_and(|free| free < needed_bytes);
-        if (free_cells_short || free_vram_short) && self.step.moe_evict_reclaimable().1 > 0 {
-            // Round cell deficit up to `CELL_GRANULE` because both `CellPool` leases and
-            // `MoeEvictController::net_extra_kv_cells` quantize to `CELL_GRANULE` (1024 cells).
-            let raw_cell_deficit = needed_cells.saturating_sub(self.pool.free());
-            let cell_deficit = raw_cell_deficit
-                .div_ceil(crate::family::cell_pool::CELL_GRANULE)
-                .saturating_mul(crate::family::cell_pool::CELL_GRANULE);
-            let cell_deficit_bytes = self
-                .step
-                .part_bytes_at(cell_deficit)
-                .saturating_sub(self.step.part_bytes_at(0));
-            let vram_deficit_bytes =
-                free_vram_now.map_or(0, |free| needed_bytes.saturating_sub(free));
-            let deficit_bytes = cell_deficit_bytes.max(vram_deficit_bytes);
-            if deficit_bytes > 0 && self.step.would_reclaim_for_demand(deficit_bytes, false) {
-                self.invalidate_all_graphs();
-                let ((unlocked_cells, net_bytes), partial_err) = self
+        let floor = crate::family::mem::DEVICE.runtime_overhead_floor;
+        let ledger_outstanding = self.ledger.as_ref().map_or(0, |l| {
+            l.pressure_headroom(free_vram_now, 0, 1)
+                .outstanding_commitment_bytes
+        });
+        let prog_kv_active = self.step.progressive_kv().is_some();
+        let (should_evict, deficit_bytes) = if prog_kv_active {
+            if let Some(free) = free_vram_now {
+                let avail = free
+                    .saturating_sub(floor)
+                    .saturating_sub(ledger_outstanding);
+                let vram_deficit = needed_bytes.saturating_sub(avail);
+                (vram_deficit > 0, vram_deficit)
+            } else {
+                // Host mock without live GPU free_bytes: let progressive KV expand up to its
+                // logical ceiling without premature expert eviction.
+                let logical_room = self
                     .step
+                    .progressive_kv()
+                    .map_or(0, StepProgressiveKvCoordinator::logical_max_tokens)
+                    .saturating_sub(self.pool.total().saturating_sub(self.pool.free()));
+                let short = needed_cells > logical_room;
+                let cell_deficit = needed_cells
+                    .saturating_sub(logical_room)
+                    .div_ceil(crate::family::cell_pool::CELL_GRANULE)
+                    .saturating_mul(crate::family::cell_pool::CELL_GRANULE);
+                let bytes = self
+                    .step
+                    .part_bytes_at(cell_deficit)
+                    .saturating_sub(self.step.part_bytes_at(0));
+                (short && bytes > 0, bytes)
+            }
+        } else {
+            let free_vram_short = free_vram_now.is_some_and(|free| free < needed_bytes);
+            if free_cells_short || free_vram_short {
+                // Round cell deficit up to `CELL_GRANULE` because both `CellPool` leases and
+                // `MoeEvictController::net_extra_kv_cells` quantize to `CELL_GRANULE` (1024 cells).
+                let raw_cell_deficit = needed_cells.saturating_sub(self.pool.free());
+                let cell_deficit = raw_cell_deficit
+                    .div_ceil(crate::family::cell_pool::CELL_GRANULE)
+                    .saturating_mul(crate::family::cell_pool::CELL_GRANULE);
+                let cell_deficit_bytes = self
+                    .step
+                    .part_bytes_at(cell_deficit)
+                    .saturating_sub(self.step.part_bytes_at(0));
+                let vram_deficit_bytes =
+                    free_vram_now.map_or(0, |free| needed_bytes.saturating_sub(free));
+                (true, cell_deficit_bytes.max(vram_deficit_bytes))
+            } else {
+                (false, 0)
+            }
+        };
+        if should_evict
+            && deficit_bytes > 0
+            && self.step.moe_evict_reclaimable().1 > 0
+            && self.step.would_reclaim_for_demand(deficit_bytes, false)
+        {
+            self.invalidate_all_graphs();
+            let ((unlocked_cells, net_bytes), partial_err) =
+                self.step
                     .reclaim_experts_for_demand(deficit_bytes, self.pool.free(), false)?;
-                if unlocked_cells > 0 || net_bytes > 0 {
-                    self.moe_calm_since.set(None);
-                }
-                if unlocked_cells > 0 {
-                    self.pool.grow_total(unlocked_cells);
-                    self.ceiling = self.pool.total().min(self.max_pool_ceiling);
-                    self.sync_allocated_cells();
-                }
-                if let Some(err) = partial_err
-                    && (matches!(err, EngError::Backend { .. }) || unlocked_cells == 0)
-                {
-                    return Err(err);
-                }
+            if unlocked_cells > 0 || net_bytes > 0 {
+                self.moe_calm_since.set(None);
+            }
+            if unlocked_cells > 0 {
+                self.pool.grow_total(unlocked_cells);
+                self.ceiling = self.pool.total().min(self.max_pool_ceiling);
+                self.sync_allocated_cells();
+            }
+            if let Some(err) = partial_err
+                && (matches!(err, EngError::Backend { .. }) || unlocked_cells == 0)
+            {
+                return Err(err);
             }
         }
         Ok(())
@@ -3875,9 +3925,30 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             prompt: prompt_tokens,
             completion: Some(admission_room(completion_limit)),
         };
-        // If current reachable cells (or current ceiling) cannot fit the request and physical MoE
-        // eviction can unlock additional KV cells, run demand-driven eviction BEFORE
-        // `session_cells_or_queue` refuses the request.
+        let credit_id = st.slot.inner.borrow().credit_id;
+        // Expand `room` against `StepProgressiveKvCoordinator` FIRST so bursts that fit in free
+        // VRAM + progressive KV (and Honeycomb warm_idle parking) do not prematurely trigger MoE
+        // expert eviction merely because `self.ceiling == base_pool_total`.
+        if let Some(coord) = self.step.progressive_kv() {
+            let logical = coord.logical_max_tokens().min(self.max_pool_ceiling);
+            let (cur_pop, cur_cred) = coord.session_state(credit_id);
+            let reclaimable_other = self.reclaimable_progressive_credits(credit_id);
+            let other_outstanding = coord
+                .outstanding_credits()
+                .saturating_sub(cur_pop.saturating_add(cur_cred))
+                .saturating_sub(reclaimable_other);
+            let prog_avail = logical.saturating_sub(other_outstanding);
+            let pool_expandable = logical.saturating_sub(self.pool.total());
+            room.reachable = room
+                .reachable
+                .saturating_add(pool_expandable)
+                .min(prog_avail);
+            room.ceiling = logical;
+        }
+        // If current reachable cells (or current ceiling) still cannot fit the request (e.g.
+        // fixed-ceiling non-progressive mode or saturated progressive logical ceiling) and
+        // physical MoE eviction can unlock additional KV cells, run demand-driven reclamation
+        // BEFORE `session_cells_or_queue` refuses the request.
         let min_needed = request.prompt.saturating_add(1);
         if !self.single
             && (room.reachable < min_needed || room.ceiling < min_needed)
@@ -3913,26 +3984,39 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 .saturating_add(idle_cells_now)
                 .saturating_sub(rec_overhead_now);
             room.ceiling = self.ceiling;
-        }
-        let credit_id = st.slot.inner.borrow().credit_id;
-        if let Some(coord) = self.step.progressive_kv() {
-            let logical = coord.logical_max_tokens().min(self.max_pool_ceiling);
-            let (cur_pop, cur_cred) = coord.session_state(credit_id);
-            let reclaimable_other = self.reclaimable_progressive_credits(credit_id);
-            let other_outstanding = coord
-                .outstanding_credits()
-                .saturating_sub(cur_pop.saturating_add(cur_cred))
-                .saturating_sub(reclaimable_other);
-            let prog_avail = logical.saturating_sub(other_outstanding);
-            let pool_expandable = logical.saturating_sub(self.pool.total());
-            room.reachable = room
-                .reachable
-                .saturating_add(pool_expandable)
-                .min(prog_avail);
-            room.ceiling = logical;
+            if let Some(coord) = self.step.progressive_kv() {
+                let logical = coord.logical_max_tokens().min(self.max_pool_ceiling);
+                let (cur_pop, cur_cred) = coord.session_state(credit_id);
+                let reclaimable_other = self.reclaimable_progressive_credits(credit_id);
+                let other_outstanding = coord
+                    .outstanding_credits()
+                    .saturating_sub(cur_pop.saturating_add(cur_cred))
+                    .saturating_sub(reclaimable_other);
+                let prog_avail = logical.saturating_sub(other_outstanding);
+                let pool_expandable = logical.saturating_sub(self.pool.total());
+                room.reachable = room
+                    .reachable
+                    .saturating_add(pool_expandable)
+                    .min(prog_avail);
+                room.ceiling = logical;
+            }
         }
         let cells = self.map_alloc_err(session_cells_or_queue(request, room))?;
         if self.step.progressive_kv().is_some() {
+            // Reclaim cheaper Honeycomb `warm_idle` / idle GPU parts BEFORE progressive KV growth
+            // checks physical VRAM, avoiding unnecessary expert eviction when idle KV reclamation
+            // already covers the request's physical KV planes + overhead floor.
+            let held = st.slot.inner.borrow().lease.cells();
+            let need_bytes = self
+                .step
+                .part_bytes_at(cells)
+                .saturating_add(crate::family::mem::DEVICE.runtime_overhead_floor);
+            if self
+                .free_device_bytes()
+                .is_some_and(|free| free < need_bytes)
+            {
+                let _ = self.reclaim_idle_kv_only(cells.saturating_sub(held), need_bytes);
+            }
             // Reserve physical KV capacity and run expert cache contraction BEFORE committing
             // cells from `CellPool`.
             let res = self.reserve_progressive_turn(credit_id, 0, cells);
@@ -8592,6 +8676,45 @@ mod tests {
                 .unwrap()
                 .outstanding_credits,
             0
+        );
+    }
+
+    #[test]
+    fn pooled_sessions_cost_aware_arbitration_avoids_expert_eviction_when_free_vram_and_honeycomb_suffice()
+     {
+        let mut fake = fake_with_progressive_kv(131_072, false);
+        fake.parking_armed = true;
+        fake.reclaimable_cells = 32_768;
+        fake.free_bytes = Some(2 << 30);
+        let (mut engine, mut s1) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        assert_eq!(engine.pool.total(), 16_384);
+
+        // 1. 50K prompt exceeds `base_pool_total` (16,384) but fits inside free VRAM + progressive KV:
+        //    must expand progressive KV cleanly with ZERO unnecessary MoE expert eviction!
+        engine
+            .reset_for_request(&mut s1, 50_000, Some(64), false)
+            .expect("admit 50K with progressive KV");
+        assert_eq!(
+            engine.step.evicted_cells, 0,
+            "burst absorbed by progressive KV + free VRAM must avoid unnecessary expert eviction"
+        );
+        assert_eq!(engine.pool.total(), 65_536);
+
+        // 2. Park s1 in warm_idle; Request #2 reclaims cheaper warm_idle GPU part to Honeycomb
+        //    BEFORE checking expert eviction, keeping 0 experts evicted!
+        let cancel = AtomicBool::new(false);
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park s1");
+        assert_eq!(engine.warm_idle_len(), 1);
+        let mut s2 = engine.new_session().expect("s2");
+        engine
+            .reset_for_request(&mut s2, 50_000, Some(64), false)
+            .expect("admit s2");
+        assert_eq!(
+            engine.step.evicted_cells, 0,
+            "sequential burst absorbed by Honeycomb + progressive KV must keep 0 experts evicted"
         );
     }
 

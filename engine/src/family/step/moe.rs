@@ -716,7 +716,7 @@ pub(super) fn run_shared_cuda(
 
 /// Whether `gate` and `up` native stacks support the fused in-house SwiGLU expert matvec.
 #[cfg(feature = "native-cuda")]
-pub(super) fn fused_moe_swiglu_enabled() -> bool {
+pub(crate) fn fused_moe_swiglu_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| crate::env_switch::rollback_default_on("FIFI_CUDA_FUSED_MOE_SWIGLU"))
 }
