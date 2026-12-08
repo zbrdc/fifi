@@ -3250,6 +3250,14 @@ impl<E: PartHost> PooledSessions<E> {
         lo
     }
 
+    fn slot_holds_physical_backing(&self, slot: &Rc<SeqSlot<E::Part>>) -> bool {
+        self.resident
+            .as_ref()
+            .is_some_and(|resident| Rc::ptr_eq(resident, slot))
+            || slot.inner.borrow().part.is_some()
+            || slot.inner.borrow().lease.cells() > 0
+    }
+
     #[cfg(test)]
     fn session_has_part(&self, session: &PooledSession<E::Part>) -> bool {
         self.resident
@@ -3537,7 +3545,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         };
         let least = min_session_cells(prompt_tokens, completion_limit, least_cap).unwrap_or(cells);
         if let Err(err) = self.resize_for_request(st, cells, least) {
-            if st.slot.inner.borrow().part.is_none() {
+            if !self.slot_holds_physical_backing(&st.slot) {
                 self.release_progressive_credit(credit_id);
             } else {
                 let held = st.slot.inner.borrow().lease.cells();
@@ -3550,8 +3558,11 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             let _ = self.reserve_progressive_turn(credit_id, 0, actual_leased);
         }
         if let Err(err) = self.reset(st) {
-            if st.slot.inner.borrow().part.is_none() {
+            if !self.slot_holds_physical_backing(&st.slot) {
                 self.release_progressive_credit(credit_id);
+            } else {
+                let held = st.slot.inner.borrow().lease.cells();
+                let _ = self.reserve_progressive_turn(credit_id, 0, held);
             }
             return Err(err);
         }
