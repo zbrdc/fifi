@@ -97,10 +97,86 @@ unsafe extern "C" {
         timeout_cycles: c_ulonglong,
         status: *mut c_uint,
     ) -> c_int;
+    #[link_name = "inference_cuda_ring_publish_pair_f16"]
+    fn publish_pair_f16_raw(
+        stream: *mut c_void,
+        src_a: *const f32,
+        count_a: c_int,
+        src_b: *const f32,
+        count_b: c_int,
+        dst_slot: *mut c_void,
+        seq: c_uint,
+    ) -> c_int;
+    #[link_name = "inference_cuda_ring_publish_pair_f32"]
+    fn publish_pair_f32_raw(
+        stream: *mut c_void,
+        src_a: *const f32,
+        count_a: c_int,
+        src_b: *const f32,
+        count_b: c_int,
+        dst_slot: *mut c_void,
+        seq: c_uint,
+    ) -> c_int;
+    #[link_name = "inference_cuda_ring_wait_sum_pair_f16"]
+    fn wait_sum_pair_f16_raw(
+        stream: *mut c_void,
+        out_a: *mut f32,
+        own_a: *const f32,
+        count_a: c_int,
+        out_b: *mut f32,
+        own_b: *const f32,
+        count_b: c_int,
+        peer_slot0: *const c_void,
+        peer_slot1: *const c_void,
+        peer_slot2: *const c_void,
+        peer_count: c_int,
+        seq: c_uint,
+        timeout_cycles: c_ulonglong,
+        status: *mut c_uint,
+    ) -> c_int;
+    #[link_name = "inference_cuda_ring_wait_sum_pair_f32"]
+    fn wait_sum_pair_f32_raw(
+        stream: *mut c_void,
+        out_a: *mut f32,
+        own_a: *const f32,
+        count_a: c_int,
+        out_b: *mut f32,
+        own_b: *const f32,
+        count_b: c_int,
+        peer_slot0: *const c_void,
+        peer_slot1: *const c_void,
+        peer_slot2: *const c_void,
+        peer_count: c_int,
+        seq: c_uint,
+        timeout_cycles: c_ulonglong,
+        status: *mut c_uint,
+    ) -> c_int;
 }
 
 fn slot_ptr(address: u64) -> *mut c_void {
     address as usize as *mut c_void
+}
+
+/// Element offset of the second region inside a paired slot, aligned to 8 values
+/// (16 B in f16, 32 B in f32) so both regions maintain 16-byte alignment.
+pub(in crate::kernels::cuda) const fn pair_b_offset(count_a: usize) -> Option<usize> {
+    match count_a.checked_add(7) {
+        Some(v) => Some(v & !7usize),
+        None => None,
+    }
+}
+
+pub(in crate::kernels::cuda) const fn pair_payload_values(
+    count_a: usize,
+    count_b: usize,
+) -> Option<usize> {
+    if count_a == 0 || count_b == 0 {
+        return None;
+    }
+    match pair_b_offset(count_a) {
+        Some(off) => off.checked_add(count_b),
+        None => None,
+    }
 }
 
 fn checked_count(count: usize, ranges: &[RawRange<'_>]) -> Result<c_int, DeviceFailure> {
@@ -109,6 +185,156 @@ fn checked_count(count: usize, ranges: &[RawRange<'_>]) -> Result<c_int, DeviceF
         return Err(invalid_argument());
     }
     c_int::try_from(count).map_err(|_| invalid_argument())
+}
+
+fn checked_pair_counts(
+    count_a: usize,
+    ranges_a: &[RawRange<'_>],
+    count_b: usize,
+    ranges_b: &[RawRange<'_>],
+    f32_payload: bool,
+) -> Result<(c_int, c_int), DeviceFailure> {
+    let limit = if f32_payload {
+        MAX_VALUES
+    } else {
+        MAX_F16_VALUES
+    };
+    let total = pair_payload_values(count_a, count_b).ok_or_else(invalid_argument)?;
+    if total > limit {
+        return Err(invalid_argument());
+    }
+    let ca = checked_count(count_a, ranges_a)?;
+    let cb = checked_count(count_b, ranges_b)?;
+    Ok((ca, cb))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::kernels::cuda) fn publish_pair(
+    stream: &RawStream,
+    src_a: RawRange<'_>,
+    count_a: usize,
+    src_b: RawRange<'_>,
+    count_b: usize,
+    dst_slot: u64,
+    seq: u32,
+    f32_payload: bool,
+) -> Result<(), DeviceFailure> {
+    let (ca, cb) = checked_pair_counts(count_a, &[src_a], count_b, &[src_b], f32_payload)?;
+    if seq == 0 || !dst_slot.is_multiple_of(16) {
+        return Err(invalid_argument());
+    }
+    let a_ptr = src_a.address().cast::<f32>();
+    let b_ptr = src_b.address().cast::<f32>();
+    // SAFETY: `src_a` and `src_b` cover `count_a`/`count_b` f32 values of live
+    // allocations and `dst_slot` holds at least `pair_payload_values` slots as
+    // validated by `PeerRing::exchange_sum_pair`.
+    let status = unsafe {
+        if f32_payload {
+            publish_pair_f32_raw(
+                stream.as_ptr(),
+                a_ptr,
+                ca,
+                b_ptr,
+                cb,
+                slot_ptr(dst_slot),
+                seq,
+            )
+        } else {
+            publish_pair_f16_raw(
+                stream.as_ptr(),
+                a_ptr,
+                ca,
+                b_ptr,
+                cb,
+                slot_ptr(dst_slot),
+                seq,
+            )
+        }
+    };
+    checked(status, super::STAGE_NONE)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::kernels::cuda) fn wait_sum_pair(
+    stream: &RawStream,
+    out_a: RawRange<'_>,
+    own_a: RawRange<'_>,
+    count_a: usize,
+    out_b: RawRange<'_>,
+    own_b: RawRange<'_>,
+    count_b: usize,
+    peer_slots: &[u64],
+    seq: u32,
+    f32_payload: bool,
+    timeout_cycles: u64,
+    status_word: RawRange<'_>,
+) -> Result<(), DeviceFailure> {
+    let (ca, cb) = checked_pair_counts(
+        count_a,
+        &[out_a, own_a],
+        count_b,
+        &[out_b, own_b],
+        f32_payload,
+    )?;
+    if seq == 0
+        || peer_slots.len() > MAX_PEERS
+        || peer_slots.iter().any(|&slot| !slot.is_multiple_of(16))
+        || status_word.bytes() < 4
+    {
+        return Err(invalid_argument());
+    }
+    let mut slots = [std::ptr::null::<c_void>(); MAX_PEERS];
+    for (index, &slot) in peer_slots.iter().enumerate() {
+        slots[index] = slot_ptr(slot).cast_const();
+    }
+    let peer_count = c_int::try_from(peer_slots.len()).map_err(|_| invalid_argument())?;
+    // SAFETY: `out_a/own_a/out_b/own_b` and `status_word` cover live ranges and
+    // peer slot addresses belong to this device mailbox with checked capacity.
+    let status = unsafe {
+        let (oa, na, ob, nb, word_ptr) = (
+            out_a.address().cast::<f32>(),
+            own_a.address().cast::<f32>(),
+            out_b.address().cast::<f32>(),
+            own_b.address().cast::<f32>(),
+            status_word.address().cast::<c_uint>(),
+        );
+        if f32_payload {
+            wait_sum_pair_f32_raw(
+                stream.as_ptr(),
+                oa,
+                na,
+                ca,
+                ob,
+                nb,
+                cb,
+                slots[0],
+                slots[1],
+                slots[2],
+                peer_count,
+                seq,
+                timeout_cycles,
+                word_ptr,
+            )
+        } else {
+            wait_sum_pair_f16_raw(
+                stream.as_ptr(),
+                oa,
+                na,
+                ca,
+                ob,
+                nb,
+                cb,
+                slots[0],
+                slots[1],
+                slots[2],
+                peer_count,
+                seq,
+                timeout_cycles,
+                word_ptr,
+            )
+        }
+    };
+    checked(status, super::STAGE_NONE)
 }
 
 /// Queues the publish of `count` f32 values of `src` into the peer slot at
@@ -347,5 +573,42 @@ mod tests {
             )
         };
         assert_eq!(status, super::super::STATUS_INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn pair_publish_and_wait_reject_overflow_and_zero_before_launch() {
+        // SAFETY: invalid counts reject before any CUDA dereference.
+        let st_pub = unsafe {
+            publish_pair_f16_raw(
+                std::ptr::null_mut(),
+                16usize as *const f32,
+                MAX_F16_VALUES as c_int,
+                16usize as *const f32,
+                1,
+                16usize as *mut c_void,
+                1,
+            )
+        };
+        assert_eq!(st_pub, super::super::STATUS_INVALID_ARGUMENT);
+        // SAFETY: zero count rejects before any CUDA dereference.
+        let st_wait = unsafe {
+            wait_sum_pair_f32_raw(
+                std::ptr::null_mut(),
+                16usize as *mut f32,
+                16usize as *const f32,
+                0,
+                16usize as *mut f32,
+                16usize as *const f32,
+                4,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                1,
+                0,
+                16usize as *mut c_uint,
+            )
+        };
+        assert_eq!(st_wait, super::super::STATUS_INVALID_ARGUMENT);
     }
 }

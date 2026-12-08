@@ -107,6 +107,32 @@ int inference_cuda_ring_wait_sum_f32(void *stream, float *out,
                                      unsigned long long timeout_cycles,
                                      unsigned *status);
 
+/* Combined two-region publish (fp16) under one mailbox sequence. */
+int inference_cuda_ring_publish_pair_f16(void *stream, const float *src_a,
+                                         int count_a, const float *src_b,
+                                         int count_b, void *dst_slot,
+                                         unsigned seq);
+
+/* Combined two-region publish (f32) under one mailbox sequence. */
+int inference_cuda_ring_publish_pair_f32(void *stream, const float *src_a,
+                                         int count_a, const float *src_b,
+                                         int count_b, void *dst_slot,
+                                         unsigned seq);
+
+/* Combined two-region wait-sum (fp16) under one mailbox sequence. */
+int inference_cuda_ring_wait_sum_pair_f16(
+    void *stream, float *out_a, const float *own_a, int count_a, float *out_b,
+    const float *own_b, int count_b, const void *peer_slot0,
+    const void *peer_slot1, const void *peer_slot2, int peer_count,
+    unsigned seq, unsigned long long timeout_cycles, unsigned *status);
+
+/* Combined two-region wait-sum (f32) under one mailbox sequence. */
+int inference_cuda_ring_wait_sum_pair_f32(
+    void *stream, float *out_a, const float *own_a, int count_a, float *out_b,
+    const float *own_b, int count_b, const void *peer_slot0,
+    const void *peer_slot1, const void *peer_slot2, int peer_count,
+    unsigned seq, unsigned long long timeout_cycles, unsigned *status);
+
 #ifdef __cplusplus
 }
 #endif
