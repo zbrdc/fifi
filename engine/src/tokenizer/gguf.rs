@@ -63,6 +63,7 @@ fn stop_ids(
     eos: u32,
     eot: Option<u32>,
     eom: Option<u32>,
+    eog_ids: &[u32],
     turn_end: Option<u32>,
     tool_response: Option<u32>,
 ) -> Vec<u32> {
@@ -70,6 +71,7 @@ fn stop_ids(
     for id in eot
         .into_iter()
         .chain(eom)
+        .chain(eog_ids.iter().copied())
         .chain(turn_end)
         .chain(tool_response)
     {
@@ -317,6 +319,8 @@ pub(crate) struct GgufTokenizer {
     unk_id: Option<u32>,
     eot_id: Option<u32>,
     eom_id: Option<u32>,
+    /// Additional end-of-generation ids declared in `tokenizer.ggml.eog_token_ids`.
+    eog_ids: Vec<u32>,
     /// The token the chat template ends an assistant message with, see [`template_turn_end`].
     turn_end: Option<u32>,
     /// The token the chat template opens a tool response with, see [`template_tool_response_opener`].
@@ -436,6 +440,10 @@ impl GgufTokenizer {
             optional_id("tokenizer.ggml.eot_token_id"),
             optional_id("tokenizer.ggml.eom_token_id"),
         );
+        let eog_ids = match header.meta("tokenizer.ggml.eog_token_ids") {
+            Some(MetaValue::Array(array)) => eog_id_array(&file, array, tokens.len())?,
+            _ => Vec::new(),
+        };
         Ok(Self {
             kind,
             tokens,
@@ -449,6 +457,7 @@ impl GgufTokenizer {
             unk_id,
             eot_id,
             eom_id,
+            eog_ids,
             turn_end,
             tool_response,
             template_note,
@@ -472,6 +481,7 @@ impl GgufTokenizer {
             self.eos_id,
             self.eot_id,
             self.eom_id,
+            &self.eog_ids,
             self.turn_end,
             self.tool_response,
         )
@@ -813,6 +823,30 @@ fn int_array(file: &File, array: &ArrayMeta, expect: usize) -> Result<Vec<i32>, 
         .iter()
         .map(|raw| i32::from_le_bytes(*raw))
         .collect())
+}
+
+/// Optional `tokenizer.ggml.eog_token_ids` array (GGUF `u32` type 4 or `i32` type 5).
+/// Negative or out-of-range entries are skipped rather than indexing past the vocabulary.
+fn eog_id_array(file: &File, array: &ArrayMeta, vocab_len: usize) -> Result<Vec<u32>, EngError> {
+    let name = "tokenizer.ggml.eog_token_ids";
+    if array.elem_type != 4 && array.elem_type != 5 {
+        return Ok(Vec::new());
+    }
+    let bytes = array_bytes(file, name, array)?;
+    let mut out = Vec::with_capacity(array.len as usize);
+    for raw in bytes.as_chunks::<4>().0 {
+        let id = if array.elem_type == 4 {
+            Some(u32::from_le_bytes(*raw))
+        } else {
+            u32::try_from(i32::from_le_bytes(*raw)).ok()
+        };
+        if let Some(id) = id
+            && (id as usize) < vocab_len
+        {
+            out.push(id);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1757,15 +1791,15 @@ pub(crate) mod tests {
         // </s> is a control token; the user-defined and normal tokens never count.
         let types = [1, 3, 3, 4, 3, 3];
         assert_eq!(
-            super::stop_ids(&tokens, &types, 2, None, None, None, None),
+            super::stop_ids(&tokens, &types, 2, None, None, &[], None, None),
             [2, 1]
         );
         assert_eq!(
-            super::stop_ids(&tokens, &types, 2, Some(5), Some(5), None, None),
+            super::stop_ids(&tokens, &types, 2, Some(5), Some(5), &[], None, None),
             [2, 5, 1]
         );
         assert_eq!(
-            super::stop_ids(&tokens, &[1; 6], 2, None, None, None, None),
+            super::stop_ids(&tokens, &[1; 6], 2, None, None, &[], None, None),
             [2]
         );
     }
@@ -2001,5 +2035,13 @@ pub(crate) mod tests {
             }
         }
         assert!(differing.is_empty(), "ids differ on {differing:?}");
+    }
+
+    #[test]
+    fn eog_token_ids_array_is_included_in_stop_ids_deduplicated() {
+        let tokens: Vec<String> = (0..8).map(|i| format!("tok{i}")).collect();
+        let types = vec![1; 8];
+        let ids = super::stop_ids(&tokens, &types, 1, None, None, &[1, 3, 5, 7], None, None);
+        assert_eq!(ids, vec![1, 3, 5, 7]);
     }
 }
