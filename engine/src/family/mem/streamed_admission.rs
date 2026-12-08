@@ -288,7 +288,7 @@ pub(crate) fn host_available_bytes_for(
     #[cfg(target_os = "linux")]
     {
         crate::family::mem::HostFacts::read(label, root_label)
-            .map(|host| host.unreserved_budget())
+            .and_then(|host| host.try_unreserved_budget())
             .ok()
     }
     #[cfg(not(target_os = "linux"))]

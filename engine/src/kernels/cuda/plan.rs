@@ -366,21 +366,37 @@ fn check_tile_shape(name: &str, ty: GgufType, rows: u64, cols: u64) -> Result<()
     Ok(())
 }
 
-/// Admits `demand` against `free` device bytes and returns the bytes required.
-///
-/// Fails with `EngError::MemoryPlan` when the sum exceeds `free` or overflows.
-pub(crate) fn admit(demand: &Demand, free: u64) -> Result<u64, EngError> {
+fn resolve_integrated_for_admission_with(
+    ledger_active: bool,
+    query_integrated: impl FnOnce() -> Result<bool, EngError>,
+    is_missing_device: impl FnOnce(&EngError) -> bool,
+) -> Result<bool, EngError> {
+    match query_integrated() {
+        Ok(flag) => Ok(flag),
+        Err(err) if !ledger_active && is_missing_device(&err) => Ok(false),
+        Err(err) => Err(EngError::MemoryPlan(format!(
+            "cuda admission: failed to query unified-memory topology{}: {err:?}",
+            if ledger_active {
+                " with HostLedger active"
+            } else {
+                ""
+            }
+        ))),
+    }
+}
+
+fn admit_with_topology(
+    demand: &Demand,
+    free: u64,
+    integrated: bool,
+    others_promised: u64,
+) -> Result<u64, EngError> {
     let required = [demand.kv_cache, demand.work, demand.headroom]
         .into_iter()
         .try_fold(demand.tensors, u64::checked_add)
         .ok_or_else(|| EngError::MemoryPlan("cuda admission: demand overflows u64".to_owned()))?;
-    // On a unified-memory device the pool is one: the other loading engines' outstanding
-    // promises come out of the device's free bytes here, and this plan's bytes join this
-    // process's promise for the next host admission of another engine. A discrete card keeps
-    // its own accounting.
-    let integrated = super::device_is_integrated().unwrap_or(false);
     let free = if integrated {
-        free.saturating_sub(crate::family::mem::HostLedger::others_promised_bytes())
+        free.saturating_sub(others_promised)
     } else {
         free
     };
@@ -396,13 +412,36 @@ pub(crate) fn admit(demand: &Demand, free: u64) -> Result<u64, EngError> {
             demand.tensors, demand.kv_cache, demand.work, demand.headroom
         )));
     }
-    if integrated {
-        crate::family::mem::HostLedger::record_device(
-            required,
-            "the device plan on unified memory",
-        );
-    }
     Ok(required)
+}
+
+/// Admits `demand` against `free` device bytes and returns the bytes required.
+///
+/// Fails with `EngError::MemoryPlan` when the sum exceeds `free` or overflows, or when
+/// unified-memory topology or host-ledger coordination cannot be determined on an active GPU
+/// or with `HostLedger` enabled.
+pub(crate) fn admit(demand: &Demand, free: u64) -> Result<u64, EngError> {
+    // On a unified-memory device the pool is one: inspecting the other loading engines'
+    // promises, deciding, and publishing this plan's device figure run under the host ledger
+    // lock and fail closed when enabled accounting is unavailable. A discrete card keeps its own
+    // accounting.
+    let ledger_active = crate::family::mem::HostLedger::is_active();
+    let integrated =
+        resolve_integrated_for_admission_with(ledger_active, super::device_is_integrated, |err| {
+            super::device_gate::missing_device_status(err, super::latched_status())
+        })?;
+    if integrated {
+        return crate::family::mem::HostLedger::try_admission(|| {
+            let others_promised = crate::family::mem::HostLedger::try_others_promised_bytes()?;
+            let required = admit_with_topology(demand, free, true, others_promised)?;
+            crate::family::mem::HostLedger::try_record_device(
+                required,
+                "the device plan on unified memory",
+            )?;
+            Ok(required)
+        });
+    }
+    admit_with_topology(demand, free, false, 0)
 }
 
 #[cfg(test)]
@@ -471,6 +510,39 @@ mod tests {
             admit(&demand, u64::MAX),
             Err(EngError::MemoryPlan(_))
         ));
+    }
+
+    #[test]
+    fn unified_topology_query_fails_closed_when_ledger_active_or_device_present() {
+        let query_err = || {
+            Err(EngError::Backend {
+                operation: "cuda query",
+                message: "driver error (status -1)".to_owned(),
+            })
+        };
+        assert!(matches!(
+            resolve_integrated_for_admission_with(true, query_err, |_| true),
+            Err(EngError::MemoryPlan(_))
+        ));
+        assert!(matches!(
+            resolve_integrated_for_admission_with(false, query_err, |_| false),
+            Err(EngError::MemoryPlan(_))
+        ));
+        assert_eq!(
+            resolve_integrated_for_admission_with(false, query_err, |_| true),
+            Ok(false)
+        );
+        assert_eq!(
+            resolve_integrated_for_admission_with(true, || Ok(true), |_| false),
+            Ok(true)
+        );
+        assert_eq!(admit_with_topology(&DEMAND, 1200, true, 200), Ok(1000));
+        let err = admit_with_topology(&DEMAND, 1200, true, 201)
+            .expect_err("promised bytes must reduce unified headroom");
+        assert!(
+            matches!(err, EngError::MemoryPlan(ref msg) if msg.contains("less the other loading engines' promises")),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[test]

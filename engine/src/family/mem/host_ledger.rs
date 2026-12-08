@@ -27,7 +27,7 @@
 //! environment and resolves the same directory by the same rule. Creating and removing a file
 //! are atomic, so no reader parses a half-written promise. The admission itself (inspect the
 //! other promises, decide, publish this one) runs under one advisory lock per shared directory
-//! ([`HostLedger::admission`]), so two processes that admit against room for one pass one of
+//! ([`HostLedger::try_admission`]), so two processes that admit against room for one pass one of
 //! them however close together they admit. A dead pid's file is ignored and removed by the
 //! next reader, so a crashed or exited process leaves no stale promise. The window's largest
 //! admitted figure stands for the plan because the plan's parts are admitted again inside it.
@@ -44,6 +44,7 @@
 //! facts are read; the Mac reader keeps the unified-memory pool. The ledger does not see the
 //! host load of processes that are not enginesrv; the OS floor stays the guard against them.
 
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::Mutex;
@@ -52,6 +53,10 @@ use std::sync::{Arc, OnceLock};
 
 /// The environment name of the switch.
 pub(crate) const HOST_LEDGER_VAR: &str = "FIFI_HOST_LEDGER";
+
+/// Optional environment variable naming the predictive/residency stage key transferred
+/// atomically into this worker's load promise under the ledger lock.
+pub(crate) const HOST_LEDGER_STAGE_KEY_ENV: &str = "FIFI_HOST_LEDGER_STAGE_KEY";
 
 /// The lock file of the shared directory: not a pid, so no reader counts it as a promise.
 const LOCK_FILE: &str = ".lock";
@@ -118,7 +123,7 @@ impl HostLedger {
     }
 
     /// This process's ledger when the switch is on, resolved once per process.
-    fn here() -> Option<Arc<HostLedger>> {
+    pub(crate) fn here() -> Option<Arc<HostLedger>> {
         LEDGER
             .get_or_init(|| {
                 Self::enabled().then(|| {
@@ -131,19 +136,56 @@ impl HostLedger {
             .clone()
     }
 
+    /// Whether the process-wide host ledger is enabled.
+    pub(crate) fn is_active() -> bool {
+        Self::here().is_some()
+    }
+
     /// Whether the load window is open in this process.
     pub(crate) fn window_open() -> bool {
         WINDOW_OPEN.load(Ordering::SeqCst)
     }
 
     /// The bytes the other live processes have promised: the figures of every file but this
-    /// process's whose pid is alive. A dead pid's file is removed.
+    /// process's whose pid is alive, plus live staged reservations not yet transferred into a load
+    /// promise. A dead pid's file is removed. Fails closed on ledger I/O errors (other than a
+    /// missing ledger directory before first publication).
     #[cfg_attr(
         not(any(test, target_os = "linux")),
         allow(dead_code, reason = "the Linux host facts read the ledger")
     )]
+    pub(crate) fn try_others_promised_bytes() -> Result<u64, crate::EngError> {
+        let current_stage = std::env::var(HOST_LEDGER_STAGE_KEY_ENV).ok();
+        match Self::here() {
+            Some(ledger) => ledger.try_others_promised_excluding(current_stage.as_deref()),
+            None => Ok(0),
+        }
+    }
+
+    /// Best-effort wrapper around [`Self::try_others_promised_bytes`] for infallible diagnostics.
     pub(crate) fn others_promised_bytes() -> u64 {
-        Self::here().map_or(0, |ledger| ledger.others_promised())
+        Self::try_others_promised_bytes().unwrap_or(0)
+    }
+
+    /// Publishes a staged memory promise for `key` owned by this process until withdrawn via
+    /// [`HostLedger::unstage`] or atomically superseded by a matching load promise.
+    ///
+    /// Returns `true` only when the lock and atomic file write succeed.
+    pub(crate) fn try_stage(key: &str, bytes: u64) -> bool {
+        if bytes == 0 {
+            return false;
+        }
+        match Self::here() {
+            Some(ledger) => ledger.try_record_stage(key, bytes),
+            None => false,
+        }
+    }
+
+    /// Withdraws a previously published staged reservation for `key` held by this process.
+    pub(crate) fn unstage(key: &str) {
+        if let Some(ledger) = Self::here() {
+            ledger.clear_stage(key);
+        }
     }
 
     /// Opens the load window of this process: from here to [`HostLedger::end_load`], an
@@ -220,18 +262,65 @@ impl HostLedger {
 
     /// Records an admission that passed: only inside the window, and the window's largest
     /// figure stands as its need.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "production callers hand stage keys via promise_for"
+        )
+    )]
     fn promise(&self, required: u64, what: &str) {
+        self.promise_for(None, required, what);
+    }
+
+    /// Records a load promise under the caller's admission lock and atomically removes any matching
+    /// staged reservation for `stage_key` so staged-to-load transfers count each byte once.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "tests exercise promise transfer directly on HostLedger instances"
+        )
+    )]
+    fn promise_for(&self, stage_key: Option<&str>, required: u64, what: &str) {
+        let _ = self.try_promise_for(stage_key, required, what);
+    }
+
+    /// Fail-closed variant of [`Self::promise_for`]: publishes the updated window figure to disk
+    /// before advancing `WINDOW_NEED`, returning `EngError::MemoryPlan` on write or rename failure.
+    fn try_promise_for(
+        &self,
+        stage_key: Option<&str>,
+        required: u64,
+        what: &str,
+    ) -> Result<(), crate::EngError> {
         if !Self::window_open() {
-            return;
+            return Ok(());
         }
+        let next_need = WINDOW_NEED.load(Ordering::SeqCst).max(required);
+        let device = WINDOW_DEVICE.load(Ordering::SeqCst);
+        self.try_publish_values(next_need, device, what)?;
         WINDOW_NEED.fetch_max(required, Ordering::SeqCst);
-        self.publish(what);
+        if let Some(key) = stage_key {
+            self.clear_stage_digest_in_dir(&stage_key_digest(key));
+        }
+        Ok(())
     }
 
     /// Joins a device plan admitted on a unified-memory device to this process's promise.
+    #[cfg(test)]
     fn device(&self, required: u64, what: &str) {
+        let _ = self.try_device(required, what);
+    }
+
+    /// Fail-closed variant of [`Self::device`]: publishes the updated window figure to disk before
+    /// advancing `WINDOW_DEVICE`.
+    fn try_device(&self, required: u64, what: &str) -> Result<(), crate::EngError> {
+        let need = WINDOW_NEED.load(Ordering::SeqCst);
+        let next_device = WINDOW_DEVICE.load(Ordering::SeqCst).max(required);
+        self.try_publish_values(need, next_device, what)?;
         WINDOW_DEVICE.fetch_max(required, Ordering::SeqCst);
-        self.publish(what);
+        Ok(())
     }
 
     /// The bytes the owner has materialized of the window's need: what its allocations
@@ -273,32 +362,53 @@ impl HostLedger {
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
         if let Some(ledger) = ledger {
-            Self::admission(|| ledger.publish(what));
+            let _ = ledger.try_admission_with(|| {
+                ledger.publish(what);
+                Ok(())
+            });
         }
     }
 
     /// Joins a device plan's bytes to the open window's promise: on a unified-memory device the
-    /// pool is one, so the next host admission of another process subtracts them. Nothing
-    /// changes outside a window.
-    pub(crate) fn record_device(required: u64, what: &str) {
+    /// pool is one, so the next host admission of another process subtracts them. Fails closed
+    /// when the promise file cannot be published while a ledger and open window are active.
+    pub(crate) fn try_record_device(required: u64, what: &str) -> Result<(), crate::EngError> {
         if let Some(ledger) = Self::here()
             && Self::window_open()
         {
-            ledger.device(required, what);
+            ledger.try_device(required, what)?;
         }
+        Ok(())
     }
 
     /// Writes the window's outstanding reservation: its need and device figure less what the
     /// owner has materialized of the need. Readers count each byte once, since the materialized
     /// bytes have already left `MemAvailable` (test builds; a production promise is the need
     /// in full).
+    #[cfg(test)]
     fn publish(&self, what: &str) {
-        let outstanding = WINDOW_NEED
-            .load(Ordering::SeqCst)
-            .saturating_add(WINDOW_DEVICE.load(Ordering::SeqCst));
+        let _ = self.try_publish_values(
+            WINDOW_NEED.load(Ordering::SeqCst),
+            WINDOW_DEVICE.load(Ordering::SeqCst),
+            what,
+        );
+    }
+
+    fn try_publish_values(
+        &self,
+        need: u64,
+        device: u64,
+        what: &str,
+    ) -> Result<(), crate::EngError> {
+        let outstanding = need.saturating_add(device);
         #[cfg(test)]
-        let outstanding = outstanding.saturating_sub(Self::materialized_of_window());
-        let _ = std::fs::create_dir_all(&self.directory);
+        let outstanding = outstanding.saturating_sub(Self::materialized_of_window().min(need));
+        std::fs::create_dir_all(&self.directory).map_err(|err| {
+            crate::EngError::MemoryPlan(format!(
+                "host ledger: failed to create promise directory {}: {err}",
+                self.directory.display()
+            ))
+        })?;
         let temporary = self.directory.join(format!(
             "{}.{}.tmp",
             self.pid,
@@ -306,56 +416,147 @@ impl HostLedger {
         ));
         let written = std::fs::write(&temporary, format!("{outstanding} {what}\n"))
             .and_then(|()| std::fs::rename(&temporary, self.file_of(self.pid)));
-        if written.is_err() {
+        if let Err(err) = written {
             let _ = std::fs::remove_file(&temporary);
+            return Err(crate::EngError::MemoryPlan(format!(
+                "host ledger: failed to publish promise in {}: {err}",
+                self.directory.display()
+            )));
         }
+        Ok(())
     }
 
     /// Records an admission that passed: only inside the window, and the window's largest
-    /// figure stands as its need.
-    pub(crate) fn record(required: u64, what: &str) {
+    /// figure stands as its need. Removes any staged entry for `FIFI_HOST_LEDGER_STAGE_KEY`
+    /// under the enclosing admission lock. Fails closed if promise publication fails.
+    pub(crate) fn try_record(required: u64, what: &str) -> Result<(), crate::EngError> {
+        let stage_key = std::env::var(HOST_LEDGER_STAGE_KEY_ENV).ok();
         if let Some(ledger) = Self::here() {
-            ledger.promise(required, what);
+            ledger.try_promise_for(stage_key.as_deref(), required, what)?;
         }
+        Ok(())
     }
 
     fn file_of(&self, pid: u32) -> PathBuf {
         self.directory.join(pid.to_string())
     }
 
+    fn stage_file_of(&self, pid: u32, digest: &str) -> PathBuf {
+        self.directory.join(format!("{pid}.stage.{digest}"))
+    }
+
+    fn try_record_stage(&self, key: &str, bytes: u64) -> bool {
+        let Some(_lock) = self.lock() else {
+            return false;
+        };
+        let digest = stage_key_digest(key);
+        if std::fs::create_dir_all(&self.directory).is_err() {
+            return false;
+        }
+        let temporary = self.directory.join(format!(
+            "{}.{}.tmp",
+            self.pid,
+            TEMPORARY.fetch_add(1, Ordering::Relaxed)
+        ));
+        let written = std::fs::write(&temporary, format!("{bytes} staged\n"))
+            .and_then(|()| std::fs::rename(&temporary, self.stage_file_of(self.pid, &digest)));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return false;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn record_stage(&self, key: &str, bytes: u64) {
+        let _ = self.try_record_stage(key, bytes);
+    }
+
+    fn clear_stage(&self, key: &str) {
+        let Some(_lock) = self.lock() else {
+            return;
+        };
+        let _ = std::fs::remove_file(self.stage_file_of(self.pid, &stage_key_digest(key)));
+    }
+
+    fn clear_stage_digest_in_dir(&self, digest: &str) {
+        let suffix = format!(".stage.{digest}");
+        let Ok(entries) = std::fs::read_dir(&self.directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.ends_with(&suffix))
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
     /// Runs one admission with the ledger lock held: the inspection of the other processes'
     /// promises, the decision and the publication of this process's promise are one step
     /// across every enginesrv process of the host. The lock is an advisory `flock` on the
     /// shared directory's lock file; the kernel releases it when the process exits, so a killed
-    /// process leaves no lock behind. Without a ledger (the switch off), or when the lock cannot
-    /// be taken, the admission runs as it would without a ledger: the ledger holds no authority,
-    /// and the OS floor stays the guard.
-    pub(crate) fn admission<T>(admit: impl FnOnce() -> T) -> T {
+    /// process leaves no lock behind. When the ledger switch is off, runs without a lock; when
+    /// active and lock acquisition fails, fails closed with `EngError::MemoryPlan`.
+    pub(crate) fn try_admission<T>(
+        admit: impl FnOnce() -> Result<T, crate::EngError>,
+    ) -> Result<T, crate::EngError> {
         let Some(ledger) = Self::here() else {
             return admit();
         };
-        let Some(_lock) = ledger.lock() else {
-            return admit();
-        };
+        ledger.try_admission_with(admit)
+    }
+
+    fn try_admission_with<T>(
+        &self,
+        admit: impl FnOnce() -> Result<T, crate::EngError>,
+    ) -> Result<T, crate::EngError> {
+        let _lock = self.try_lock()?;
         admit()
     }
 
-    /// The exclusive ledger lock, blocking until it is free; `None` when it cannot be taken.
-    fn lock(&self) -> Option<std::fs::File> {
-        std::fs::create_dir_all(&self.directory).ok()?;
+    /// The exclusive ledger lock, blocking until it is free; fails closed on filesystem or lock
+    /// errors.
+    fn try_lock(&self) -> Result<std::fs::File, crate::EngError> {
+        std::fs::create_dir_all(&self.directory).map_err(|err| {
+            crate::EngError::MemoryPlan(format!(
+                "host ledger: failed to create lock directory {}: {err}",
+                self.directory.display()
+            ))
+        })?;
+        let lock_path = self.directory.join(LOCK_FILE);
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.directory.join(LOCK_FILE))
-            .ok()?;
+            .open(&lock_path)
+            .map_err(|err| {
+                crate::EngError::MemoryPlan(format!(
+                    "host ledger: failed to open lock file {}: {err}",
+                    lock_path.display()
+                ))
+            })?;
         loop {
             match rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive) {
-                Ok(()) => return Some(file),
+                Ok(()) => return Ok(file),
                 Err(rustix::io::Errno::INTR) => continue,
-                Err(_) => return None,
+                Err(err) => {
+                    return Err(crate::EngError::MemoryPlan(format!(
+                        "host ledger: failed to acquire lock {}: {err}",
+                        lock_path.display()
+                    )));
+                }
             }
         }
+    }
+
+    /// Best-effort lock helper for advisory pre-staging markers.
+    fn lock(&self) -> Option<std::fs::File> {
+        self.try_lock().ok()
     }
 
     fn open_window(&self) {
@@ -377,33 +578,117 @@ impl HostLedger {
         Self::close_process_window("the ledger's window was closed by its holder");
     }
 
+    #[cfg(test)]
     fn others_promised(&self) -> u64 {
-        let Ok(entries) = std::fs::read_dir(&self.directory) else {
-            return 0;
+        self.others_promised_excluding(None)
+    }
+
+    #[cfg(test)]
+    fn others_promised_excluding(&self, excluding_stage_key: Option<&str>) -> u64 {
+        self.try_others_promised_excluding(excluding_stage_key)
+            .unwrap_or(0)
+    }
+
+    fn try_others_promised_excluding(
+        &self,
+        excluding_stage_key: Option<&str>,
+    ) -> Result<u64, crate::EngError> {
+        let entries = match std::fs::read_dir(&self.directory) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => {
+                return Err(crate::EngError::MemoryPlan(format!(
+                    "host ledger: failed to read promise directory {}: {err}",
+                    self.directory.display()
+                )));
+            }
         };
-        entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter_map(|path| {
-                let pid = path.file_name()?.to_str()?.parse::<u32>().ok()?;
-                if pid == self.pid {
-                    return None;
-                }
+        let exclude_digest = excluding_stage_key.map(stage_key_digest);
+        let mut sum = 0u64;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| {
+                crate::EngError::MemoryPlan(format!(
+                    "host ledger: failed to iterate promise directory {}: {err}",
+                    self.directory.display()
+                ))
+            })?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".tmp") {
+                continue;
+            }
+            if let Some((pid_str, digest)) = name.split_once(".stage.") {
+                let Ok(pid) = pid_str.parse::<u32>() else {
+                    continue;
+                };
                 if !process_alive(pid) {
                     let stale = promised_bytes(&path).unwrap_or(0);
                     if std::fs::remove_file(&path).is_ok() {
                         eprintln!(
-                            "host ledger: pid {} reclaimed the stale promise of pid {pid} \
-                             ({stale} bytes): the pid is gone",
+                            "host ledger: pid {} reclaimed the stale staged reservation of \
+                             pid {pid} ({stale} bytes): the pid is gone",
                             self.pid
                         );
                     }
-                    return None;
+                    continue;
                 }
-                promised_bytes(&path)
-            })
-            .sum()
+                if exclude_digest.as_deref() == Some(digest) {
+                    continue;
+                }
+                sum = sum.saturating_add(read_promised_bytes_checked(&path)?);
+                continue;
+            }
+            let Ok(pid) = name.parse::<u32>() else {
+                continue;
+            };
+            if pid == self.pid {
+                continue;
+            }
+            if !process_alive(pid) {
+                let stale = promised_bytes(&path).unwrap_or(0);
+                if std::fs::remove_file(&path).is_ok() {
+                    eprintln!(
+                        "host ledger: pid {} reclaimed the stale promise of pid {pid} \
+                         ({stale} bytes): the pid is gone",
+                        self.pid
+                    );
+                }
+                continue;
+            }
+            sum = sum.saturating_add(read_promised_bytes_checked(&path)?);
+        }
+        Ok(sum)
     }
+}
+
+fn read_promised_bytes_checked(path: &Path) -> Result<u64, crate::EngError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text
+            .split_whitespace()
+            .next()
+            .and_then(|tok| tok.parse::<u64>().ok())
+            .unwrap_or(0)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(crate::EngError::MemoryPlan(format!(
+            "host ledger: failed to read promise file {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn stage_key_digest(key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"fifi-host-ledger-stage-key:");
+    hasher.update(key.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// The promised bytes of one ledger file: its first field.
@@ -701,5 +986,116 @@ mod tests {
         );
         drop(engine);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn staged_promise_transfers_atomically_to_load_promise_under_lock() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let directory = scratch("stage-transfer");
+        let staker_pid = 900_001u32;
+        let loader_pid = std::process::id();
+        let observer_pid = 900_002u32;
+        let staker = HostLedger::new(directory.clone(), staker_pid);
+        let loader = HostLedger::new(directory.clone(), loader_pid);
+        let observer = HostLedger::new(directory.clone(), observer_pid);
+
+        // Wait: `staker_pid` won't be `process_alive`, so use live `loader_pid` as staker and a
+        // separate key vs `loader_pid` promise, then also test dead-staker cleanup!
+        let _ = std::fs::remove_file(staker.file_of(staker_pid));
+        staker.record_stage("model-a", 4 << 30);
+        // Unrelated dead staker file must be reclaimed when observed.
+        assert_eq!(observer.others_promised_excluding(None), 0);
+        assert!(
+            !staker
+                .stage_file_of(staker_pid, &stage_key_digest("model-a"))
+                .exists()
+        );
+
+        // Use own live pid as the staker so liveness holds during transfer into observer window.
+        loader.record_stage("model-a", 4 << 30);
+        loader.record_stage("model-b", 1 << 30);
+        assert_eq!(observer.others_promised_excluding(None), 5 << 30);
+        // Matching-key exclusion hides `model-a` staged bytes during `model-a`'s own check while
+        // preserving unrelated `model-b`.
+        assert_eq!(observer.others_promised_excluding(Some("model-a")), 1 << 30);
+
+        // Inside `loader`'s window, committing `promise_for("model-a", ...)` replaces the staged
+        // file with the window promise so external viewers never double-count 4 GiB.
+        loader.open_window();
+        loader.promise_for(Some("model-a"), 4 << 30, "model-a-load");
+        assert!(
+            !loader
+                .stage_file_of(loader_pid, &stage_key_digest("model-a"))
+                .exists()
+        );
+        assert_eq!(observer.others_promised_excluding(None), 5 << 30);
+
+        loader.clear_stage("model-b");
+        assert_eq!(observer.others_promised_excluding(None), 4 << 30);
+        loader.close_window();
+        assert_eq!(observer.others_promised_excluding(None), 0);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn host_ledger_fails_closed_when_directory_is_unusable() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = scratch("fail-closed");
+        let file_as_dir = root.join("not-a-dir");
+        std::fs::write(&file_as_dir, "occupied\n").unwrap();
+        let ledger = HostLedger::new(file_as_dir.clone(), std::process::id());
+
+        let mut ran = false;
+        let lock_err = ledger
+            .try_admission_with(|| {
+                ran = true;
+                Ok(())
+            })
+            .expect_err("unusable ledger lock directory must fail closed");
+        assert!(
+            matches!(lock_err, crate::EngError::MemoryPlan(_)),
+            "expected MemoryPlan, got {lock_err:?}"
+        );
+        assert!(!ran, "admission closure must not run when lock fails");
+        assert!(
+            !ledger.try_record_stage("fail-stage", 2 << 30),
+            "unusable ledger directory must fail try_record_stage closed"
+        );
+
+        let read_err = ledger
+            .try_others_promised_excluding(None)
+            .expect_err("unusable ledger read_dir must fail closed");
+        assert!(
+            matches!(read_err, crate::EngError::MemoryPlan(_)),
+            "expected MemoryPlan, got {read_err:?}"
+        );
+
+        ledger.open_window();
+        let pub_err = ledger
+            .try_promise_for(None, 2 << 30, "fail-closed")
+            .expect_err("unusable ledger directory must fail closed on promise publish");
+        assert!(
+            matches!(pub_err, crate::EngError::MemoryPlan(_)),
+            "expected MemoryPlan, got {pub_err:?}"
+        );
+        assert_eq!(
+            WINDOW_NEED.load(Ordering::SeqCst),
+            0,
+            "failed publish must not advance WINDOW_NEED"
+        );
+        ledger.close_window();
+
+        let missing = root.join("not-created-yet");
+        let fresh = HostLedger::new(missing, std::process::id());
+        assert_eq!(
+            fresh.try_others_promised_excluding(None).unwrap(),
+            0,
+            "missing ledger directory before first publication cleanly promises zero"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

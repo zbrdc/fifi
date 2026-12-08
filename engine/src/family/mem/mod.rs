@@ -43,6 +43,7 @@ pub(crate) mod phase_residency;
 pub(crate) mod quota;
 pub(crate) mod residency_transition;
 pub(crate) mod resource_cost;
+pub(crate) mod resource_ledger;
 pub(crate) mod streamed_admission;
 pub(crate) mod tp_placement;
 pub(crate) mod unified;
@@ -56,6 +57,24 @@ pub(crate) mod unified;
 pub(crate) use unified::*;
 
 pub(crate) use device::{DEVICE, expert_tier_headroom_for_total};
+#[cfg(any(test, target_os = "macos"))]
+#[allow(
+    unused_imports,
+    reason = "unified-memory builder input exercised on macOS and host unit tests"
+)]
+pub(crate) use resource_ledger::MacUnifiedLedgerInput;
+#[allow(
+    unused_imports,
+    reason = "re-exported shared physical-resource accounting types read by metrics, worker, and slices"
+)]
+pub(crate) use resource_ledger::{
+    CellPoolLedgerInput, LocalNvmeBudgetInput, MemoryTopology, PagedPoolLedgerInput,
+    PhysicalMemoryDomain, ProgressiveKvLedgerInput, RESOURCE_AUDIT_ENV, RESOURCE_AUDIT_SCHEMA,
+    ResourceCategory, ResourceLedger, ResourceLedgerSnapshot, ResourceMetrics,
+    ResourceSavingsAttribution, StepLayoutLedgerInput, parse_resource_audit_override,
+    parse_tristate_switch, resolve_qualified_switch, resource_audit_enabled,
+    resource_audit_enabled_for_path,
+};
 
 /// The host memory one more stored prefix entry may take now, by the rule a save of one is
 /// admitted by ([`HostFacts::admit_payload`], which admits against [`HostFacts::payload_spare`]):
@@ -129,7 +148,7 @@ pub(crate) fn process_resident_bytes() -> u64 {
 
 #[allow(unused_imports, reason = "the name a caller matches a provenance on")]
 pub(crate) use host::{HostFacts, Provenance};
-pub(crate) use host_ledger::HostLedger;
+pub(crate) use host_ledger::{HOST_LEDGER_STAGE_KEY_ENV, HostLedger};
 
 use std::path::{Path, PathBuf};
 

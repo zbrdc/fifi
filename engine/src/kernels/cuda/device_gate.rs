@@ -75,13 +75,22 @@ enum Presence {
 /// a count of zero, or an error whose status means "no usable CUDA driver or device"
 /// (35 and 100), skips unless a device is required; every other error fails, required or
 /// not, keeping its text.
+/// Whether a failed CUDA device query reflects an absent driver or GPU (`35` or `100`)
+/// rather than a runtime or topology failure.
+pub(in crate::kernels::cuda) fn missing_device_status(
+    error: &EngError,
+    latched: Option<i32>,
+) -> bool {
+    matches!(
+        status_of(error).or(latched),
+        Some(CUDA_ERROR_INSUFFICIENT_DRIVER | CUDA_ERROR_NO_DEVICE)
+    )
+}
+
 fn presence(count: Result<i32, EngError>, required: bool) -> Presence {
     let missing = match &count {
         Ok(visible) => *visible == 0,
-        Err(error) => matches!(
-            status_of(error),
-            Some(CUDA_ERROR_INSUFFICIENT_DRIVER | CUDA_ERROR_NO_DEVICE)
-        ),
+        Err(error) => missing_device_status(error, None),
     };
     if missing {
         return if required {

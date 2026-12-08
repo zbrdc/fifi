@@ -79,7 +79,7 @@ impl HostFacts {
             }
         };
         facts.process_rss = resident_set_bytes(proc);
-        facts.others_promised = super::host_ledger::HostLedger::others_promised_bytes();
+        facts.others_promised = super::host_ledger::HostLedger::try_others_promised_bytes()?;
         Ok(facts)
     }
 
@@ -240,13 +240,19 @@ impl HostFacts {
     }
 
     /// [`HostFacts::budget`] less the bytes the other live enginesrv processes promised inside
-    /// their load window (the snapshot's figure and the live one, the larger): what a host check
-    /// outside `admit_*` takes, so it subtracts the promises the one admission check subtracts.
+    /// their load window (the snapshot's figure and the live one, the larger): fails closed when
+    /// the host ledger directory is unreadable.
+    pub(crate) fn try_unreserved_budget(&self) -> Result<u64, EngError> {
+        let live_promised = super::host_ledger::HostLedger::try_others_promised_bytes()?;
+        Ok(self
+            .budget()
+            .saturating_sub(self.others_promised.max(live_promised)))
+    }
+
+    /// Best-effort wrapper around [`Self::try_unreserved_budget`] failing closed to `0` on
+    /// ledger read errors.
     pub(crate) fn unreserved_budget(&self) -> u64 {
-        self.budget().saturating_sub(
-            self.others_promised
-                .max(super::host_ledger::HostLedger::others_promised_bytes()),
-        )
+        self.try_unreserved_budget().unwrap_or(0)
     }
 
     /// `MemTotal`, bytes.
@@ -393,10 +399,10 @@ impl HostFacts {
         what: &str,
         spare_unreserved: u64,
     ) -> Result<(), EngError> {
-        super::host_ledger::HostLedger::admission(|| {
+        super::host_ledger::HostLedger::try_admission(|| {
             let promised_others = self
                 .others_promised
-                .max(super::host_ledger::HostLedger::others_promised_bytes());
+                .max(super::host_ledger::HostLedger::try_others_promised_bytes()?);
             #[cfg(test)]
             let materialized = super::host_ledger::HostLedger::own_materialized_bytes();
             #[cfg(not(test))]
@@ -417,7 +423,7 @@ impl HostFacts {
                     available.saturating_sub(spare) - promised
                 )));
             }
-            super::host_ledger::HostLedger::record(required, what);
+            super::host_ledger::HostLedger::try_record(required, what)?;
             Ok(())
         })
     }
