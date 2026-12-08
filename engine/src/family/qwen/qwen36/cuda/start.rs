@@ -1418,7 +1418,7 @@ fn make_multi(
             &options,
             &settings.cuda_devices,
             &served_admission(),
-            &ShardTable::new(&dims.shape, settings.cuda_devices.len(), 32)?,
+            table,
             Some(payload),
         )?,
     };
