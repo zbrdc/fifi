@@ -304,4 +304,156 @@ mod tests {
             assert!(!message.contains(other), "{candidate:?}: {message}");
         }
     }
+
+    fn balanced_paren_slice(text: &str, open_paren: usize) -> &str {
+        let mut depth = 0usize;
+        for (offset, ch) in text[open_paren..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &text[open_paren + 1..open_paren + offset];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unterminated parenthesized slice");
+    }
+
+    fn split_top_level_commas(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        let (mut paren, mut bracket, mut brace) = (0usize, 0usize, 0usize);
+        for (idx, ch) in text.char_indices() {
+            match ch {
+                '(' => paren += 1,
+                ')' => paren = paren.saturating_sub(1),
+                '[' => bracket += 1,
+                ']' => bracket = bracket.saturating_sub(1),
+                '{' => brace += 1,
+                '}' => brace = brace.saturating_sub(1),
+                ',' if paren == 0 && bracket == 0 && brace == 0 => {
+                    let piece = text[start..idx]
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !piece.is_empty() {
+                        out.push(piece);
+                    }
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        let tail = text[start..]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !tail.is_empty() {
+            out.push(tail);
+        }
+        out
+    }
+
+    #[test]
+    fn page_touch_metal_bindings_match_context_read_pages() {
+        let msl = include_str!("metal/native/page_touch.metal")
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let sig_start = msl
+            .find("kernel void page_touch(")
+            .expect("page_touch kernel declaration");
+        let open_sig = sig_start + "kernel void page_touch".len();
+        let params = split_top_level_commas(balanced_paren_slice(&msl, open_sig));
+        let mut buffer_params: Vec<(usize, String)> = Vec::new();
+        for param in &params {
+            if let Some((_, rest)) = param.split_once("[[buffer(") {
+                let idx_text = rest
+                    .split(")]]")
+                    .next()
+                    .expect("closing ]] in buffer attribute");
+                let idx: usize = idx_text.trim().parse().expect("numeric buffer index");
+                buffer_params.push((idx, param.clone()));
+            }
+        }
+        assert_eq!(
+            buffer_params.len(),
+            3,
+            "expected 3 buffer bindings: {params:?}"
+        );
+        assert_eq!(buffer_params[0].0, 0);
+        assert!(
+            buffer_params[0].1.contains("device const uchar *bytes"),
+            "buffer(0) must be read-only mapped bytes: {:?}",
+            buffer_params[0]
+        );
+        assert_eq!(buffer_params[1].0, 1);
+        assert!(
+            buffer_params[1].1.contains("device uint *touched"),
+            "buffer(1) must be writable touched output: {:?}",
+            buffer_params[1]
+        );
+        assert_eq!(buffer_params[2].0, 2);
+        assert!(
+            buffer_params[2].1.contains("constant ulong &len"),
+            "buffer(2) must be eight-byte len scalar: {:?}",
+            buffer_params[2]
+        );
+
+        let ctx_src = include_str!("metal/context.rs");
+        let fn_start = ctx_src
+            .find("pub(crate) fn read_pages(")
+            .expect("MetalContext::read_pages");
+        let launch_rel = ctx_src[fn_start..]
+            .find("self.launch_repeated(")
+            .expect("launch_repeated in read_pages");
+        let open_launch = fn_start + launch_rel + "self.launch_repeated".len();
+        let launch_args = split_top_level_commas(balanced_paren_slice(ctx_src, open_launch));
+        assert!(
+            launch_args.len() >= 3,
+            "launch_repeated args: {launch_args:?}"
+        );
+        let slice_arg = launch_args[1]
+            .strip_prefix("&[")
+            .and_then(|s| s.strip_suffix(']'))
+            .expect("bindings slice in launch_repeated");
+        let bindings = split_top_level_commas(slice_arg);
+        assert_eq!(
+            bindings.len(),
+            2,
+            "read_pages buffer bindings: {bindings:?}"
+        );
+        assert!(
+            bindings[0].starts_with("buffer.range(") && bindings[0].ends_with(".binding()"),
+            "binding index 0 must be mapped buffer: {:?}",
+            bindings[0]
+        );
+        assert!(
+            bindings[1].starts_with("touched.range(") && bindings[1].ends_with(".binding()"),
+            "binding index 1 must be writable touched buffer: {:?}",
+            bindings[1]
+        );
+        assert_eq!(
+            launch_args[2], "&(bytes as u64).to_le_bytes()",
+            "setBytes parameter bound at index count (2) must be byte length"
+        );
+
+        let bridge = include_str!("metal/bridge.mm");
+        let dispatch_start = bridge
+            .find("int inference_metal_command_dispatch(")
+            .expect("inference_metal_command_dispatch in bridge.mm");
+        let dispatch_body = &bridge[dispatch_start..];
+        assert!(
+            dispatch_body.contains("[encoder setBuffer:(__bridge id<MTLBuffer>)buffers[i] offset:offsets[i] atIndex:i];"),
+            "bridge.mm must bind buffers at indices 0..count"
+        );
+        assert!(
+            dispatch_body.contains("[encoder setBytes:bytes length:bytes_len atIndex:count];"),
+            "bridge.mm must bind scalar bytes at index count"
+        );
+    }
 }

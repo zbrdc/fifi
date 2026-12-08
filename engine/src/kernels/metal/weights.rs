@@ -968,4 +968,55 @@ mod tests {
             assert_eq!(range.read().expect("read"), want, "tensor {i} ({name})");
         }
     }
+
+    #[test]
+    fn read_pages_touches_mapped_pages_and_passes_metal_debug_layer() {
+        // Three 16 KiB Apple Silicon pages (49,152 bytes = 12 * 4 KiB strides).
+        const PAGE_BYTES: usize = 3 * 16_384;
+        let payload: Vec<u8> = (0..PAGE_BYTES)
+            .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0xff) as u8)
+            .collect();
+        let file = written(&payload);
+        {
+            let rig = Rig::new();
+            let mapped =
+                MappedFile::open(file.path(), payload.len() as u64).expect("open mapped file");
+            let buffer = rig
+                .ctx
+                .wrap_mapped(mapped.as_ref())
+                .expect("wrap mapped pages");
+            assert_eq!(rig.ctx.live_buffers(), 1);
+            let _gpu_ns = rig.ctx.read_pages(&buffer).expect("read mapped pages");
+            assert_eq!(rig.ctx.live_buffers(), 1);
+            assert_eq!(
+                buffer.read(0, PAGE_BYTES).expect("read back mapped bytes"),
+                payload
+            );
+        }
+
+        if std::env::var_os("FIFI_METAL_READ_PAGES_DEBUG_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("test binary path");
+            let output = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "kernels::metal::weights::tests::read_pages_touches_mapped_pages_and_passes_metal_debug_layer",
+                    "--nocapture",
+                ])
+                .env("MTL_DEBUG_LAYER", "1")
+                .env("FIFI_METAL_READ_PAGES_DEBUG_CHILD", "1")
+                .output()
+                .expect("spawn MTL_DEBUG_LAYER=1 read_pages child");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "MTL_DEBUG_LAYER=1 read_pages child exited with {}: stdout={stdout} stderr={stderr}",
+                output.status
+            );
+            assert!(
+                !stderr.contains("failed assertion") && !stderr.contains("Read-only bytes"),
+                "MTL_DEBUG_LAYER=1 reported validation diagnostics: {stderr}"
+            );
+        }
+    }
 }
