@@ -208,16 +208,15 @@ pub(crate) fn visit_kv_bytes_per_position(
     let idx_bytes = match indexer {
         Some(idx) => {
             idx.validate()?;
-            let key_bytes = (idx.idx_dim as u64)
-                .checked_mul(F32_BYTES as u64)
-                .ok_or_else(|| mem_overflow("qsa index key bytes"))?;
-            if !key_bytes.is_multiple_of(idx.ratio as u64) {
+            let block_bytes = idx.block_bytes()? as u64;
+            let ratio = u64::from(idx.ratio);
+            if idx.format == QsaIndexFormat::F32 && !block_bytes.is_multiple_of(ratio) {
                 return Err(EngError::BadRequest(format!(
-                    "step state layout: QSA key bytes {key_bytes} do not divide by ratio {}",
+                    "step state layout: QSA key bytes {block_bytes} do not divide by ratio {}",
                     idx.ratio
                 )));
             }
-            key_bytes / (idx.ratio as u64)
+            block_bytes.div_ceil(ratio)
         }
         None => 0,
     };
@@ -633,11 +632,6 @@ impl QsaIndexerSpec {
         };
         spec.validate()?;
         Ok(spec)
-    }
-
-    /// Constructs and validates sparse-attention indexer geometry using [`QsaIndexFormat::from_env`].
-    pub(crate) fn from_env(ratio: u32, idx_dim: u32) -> Result<Self, EngError> {
-        Self::with_format(ratio, idx_dim, QsaIndexFormat::from_env()?)
     }
 
     /// Validates that `ratio >= 1`, `idx_dim >= 1`, and `idx_dim` satisfies `format`'s group rule.
@@ -3576,11 +3570,19 @@ mod tests {
             QsaIndexFormat::F32
         );
         assert_eq!(
+            QsaIndexFormat::parse_env(Some("off")).unwrap(),
+            QsaIndexFormat::F32
+        );
+        assert_eq!(
             QsaIndexFormat::parse_env(Some("1")).unwrap(),
             QsaIndexFormat::Int8G32
         );
         assert_eq!(
             QsaIndexFormat::parse_env(Some("true")).unwrap(),
+            QsaIndexFormat::Int8G32
+        );
+        assert_eq!(
+            QsaIndexFormat::parse_env(Some("on")).unwrap(),
             QsaIndexFormat::Int8G32
         );
         assert!(QsaIndexFormat::parse_env(Some("bogus")).is_err());
@@ -3628,6 +3630,9 @@ mod tests {
             )
             .finalize()
             .unwrap();
+        assert_eq!(f32_layout.kv_bytes_per_position().unwrap(), 2_176);
+        assert_eq!(q8_layout.kv_bytes_per_position().unwrap(), 2_082);
+        assert_eq!(q8_layout.kv_exact_bytes(), 4_096 * 2_082);
         let f32_snap = SnapshotShape::from_layout(&f32_layout, 0).unwrap();
         let q8_snap = SnapshotShape::from_layout(&q8_layout, 0).unwrap();
         assert_ne!(f32_snap, q8_snap);

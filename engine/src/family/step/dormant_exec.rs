@@ -3593,6 +3593,7 @@ impl StepPlanSpec {
     /// geometries a slot runs.
     pub(crate) fn indexer_of_layers(layers: &[Layer]) -> Result<Option<QsaIndexerSpec>, EngError> {
         let mut found: Option<(QsaIndexerSpec, u32)> = None;
+        let mut index_format: Option<crate::family::step::layout::QsaIndexFormat> = None;
         let (mut dense, mut sparse) = (0usize, 0usize);
         for layer in layers {
             let Mixer::Attend { scoring, .. } = &layer.mixer else {
@@ -3610,7 +3611,15 @@ impl StepPlanSpec {
                     g.key_heads
                 )));
             }
-            let spec = QsaIndexerSpec::from_env(g.ratio, g.head_dim)?;
+            let format = match index_format {
+                Some(fmt) => fmt,
+                None => {
+                    let fmt = crate::family::step::layout::QsaIndexFormat::from_env()?;
+                    index_format = Some(fmt);
+                    fmt
+                }
+            };
+            let spec = QsaIndexerSpec::with_format(g.ratio, g.head_dim, format)?;
             match found {
                 None => found = Some((spec, g.heads)),
                 Some((prev, heads)) if prev != spec || heads != g.heads => {

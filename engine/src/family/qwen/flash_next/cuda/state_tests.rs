@@ -463,6 +463,8 @@ fn int8g32_index_keys_shrink_state_arena_and_separate_snapshot_shape() {
     let q8_b = q8_plan.bytes().unwrap();
     assert_eq!(f32_b.index_key_bytes, 12 * 65_536 * 512);
     assert_eq!(q8_b.index_key_bytes, 12 * 65_536 * 136);
+    assert_eq!(f32_b.bytes_per_position, 26_112);
+    assert_eq!(q8_b.bytes_per_position, 24_984);
     assert_eq!(f32_b.kv_bytes, q8_b.kv_bytes);
     assert_eq!(f32_b.delta_state_bytes, q8_b.delta_state_bytes);
     assert_eq!(f32_b.other_fixed_bytes, q8_b.other_fixed_bytes);
