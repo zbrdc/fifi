@@ -5285,3 +5285,100 @@ fn inflight_coalescing_uses_semantic_fork_anchor_when_legacy_prefix_store_replac
     );
     engine.shutdown();
 }
+
+/// Two jobs in one window: each job's lines carry only its own request id, and neither id
+/// occurs in a line of the other job or of anything else in the file.
+#[test]
+fn two_batch_jobs_report_only_their_own_transitions() {
+    let path = std::env::temp_dir().join(format!("fifi-worker-trace-{}.jsonl", std::process::id()));
+    let first_id = format!("req-adoption-batch-tenant-a-{}", std::process::id());
+    let second_id = format!("req-adoption-batch-tenant-b-{}", std::process::id());
+    assert!(crate::server::trace::install_for_test(
+        &path,
+        "inference_engine::sched::worker"
+    ));
+    let log = Log::default();
+    let (engine, release) = start(WindowFake::new(&log));
+    let (mut first, first_events) = job(&[0, 0], 1);
+    first.set_request_id(&first_id);
+    let (mut second, second_events) = job(&[1, 1], 1);
+    second.set_request_id(&second_id);
+    engine.handle().try_submit(first).expect("first");
+    engine.handle().try_submit(second).expect("second");
+    release.send(()).expect("load");
+    let first_seen = collect(first_events);
+    let second_seen = collect(second_events);
+    assert!(
+        matches!(first_seen.last(), Some(JobEvent::Finished(_))),
+        "{first_seen:?}"
+    );
+    assert!(
+        matches!(second_seen.last(), Some(JobEvent::Finished(_))),
+        "{second_seen:?}"
+    );
+    assert_eq!(engine.shutdown().state, EngineState::Stopped);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let all: Vec<serde_json::Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect();
+    for (id, other) in [(&first_id, &second_id), (&second_id, &first_id)] {
+        let lines: Vec<&serde_json::Value> = all
+            .iter()
+            .filter(|line| line["spans"][0]["fields"]["request_id"] == id.as_str())
+            .collect();
+        assert!(!lines.is_empty(), "{id} has no line");
+        for line in &lines {
+            assert!(!line.to_string().contains(other.as_str()), "{line}");
+        }
+        // The id occurs once in each of its own lines and in no other line of the file.
+        assert_eq!(text.matches(id.as_str()).count(), lines.len(), "{id}");
+    }
+}
+
+/// A batch job cancelled before the worker starts it reports one cancellation under its
+/// request id, and no start, finish or failure.
+#[test]
+fn a_batch_job_cancelled_before_it_starts_reports_one_cancellation() {
+    let path = std::env::temp_dir().join(format!("fifi-worker-trace-{}.jsonl", std::process::id()));
+    let id = format!("req-adoption-batch-cancelled-{}", std::process::id());
+    assert!(crate::server::trace::install_for_test(
+        &path,
+        "inference_engine::sched::worker"
+    ));
+    let log = Log::default();
+    let (engine, release) = start(WindowFake::new(&log));
+    let (mut first, first_events) = job(&[0, 0], 1);
+    first.set_request_id(&id);
+    first.generation.cancel.store(true, Ordering::SeqCst);
+    engine.handle().try_submit(first).expect("first");
+    // The worker takes no queued job before the engine has loaded, so the load is
+    // released with the job already cancelled: it is cancelled before it starts.
+    release.send(()).expect("load");
+    let seen = collect(first_events);
+    assert!(
+        matches!(seen.last(), Some(JobEvent::Finished(usage)) if usage.completion_tokens == 0),
+        "a job cancelled before it starts generates nothing: {seen:?}"
+    );
+    assert_eq!(engine.shutdown().state, EngineState::Stopped);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|line| line["spans"][0]["fields"]["request_id"] == id.as_str())
+        .collect();
+    let cancelled: Vec<_> = lines
+        .iter()
+        .filter(|line| line["fields"]["message"] == "job cancelled")
+        .collect();
+    assert_eq!(cancelled.len(), 1, "{lines:?}");
+    assert_eq!(cancelled[0]["fields"]["stage"], "before_start", "{lines:?}");
+    for message in ["job started", "job finished", "job failed"] {
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line["fields"]["message"] == message),
+            "{message} is reported for a job that never started: {lines:?}"
+        );
+    }
+}

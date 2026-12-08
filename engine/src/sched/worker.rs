@@ -8025,4 +8025,127 @@ mod tests {
             "{lines:?}"
         );
     }
+
+    /// Two jobs in one process: each job's lines carry only its own request id, and neither id
+    /// occurs in a line of the other job or of anything else in the file.
+    #[test]
+    fn two_jobs_report_only_their_own_transitions() {
+        let path = worker_trace_file();
+        assert!(
+            crate::server::trace::install_for_test(&path, "inference_engine::sched::worker"),
+            "the worker tracing tests need the process subscriber"
+        );
+        let first_id = format!("req-adoption-tenant-a-{}", std::process::id());
+        let second_id = format!("req-adoption-tenant-b-{}", std::process::id());
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let first_engine = start_spy(2, Spy::new(vec![vec![0], vec![EOS]], &log));
+        let second_engine = start_spy(2, Spy::new(vec![vec![0], vec![EOS]], &log));
+        let (mut first, first_events) = job(&[7]);
+        first.set_request_id(&first_id);
+        let (mut second, second_events) = job(&[9]);
+        second.set_request_id(&second_id);
+        let first_seen = run_one(&first_engine.handle(), first, first_events);
+        let second_seen = run_one(&second_engine.handle(), second, second_events);
+        assert!(
+            matches!(first_seen.last(), Some(JobEvent::Finished(_))),
+            "{first_seen:?}"
+        );
+        assert!(
+            matches!(second_seen.last(), Some(JobEvent::Finished(_))),
+            "{second_seen:?}"
+        );
+        drop(first_engine);
+        drop(second_engine);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        for (id, other) in [(&first_id, &second_id), (&second_id, &first_id)] {
+            let lines = lines_of(id);
+            assert!(!lines.is_empty(), "{id} has no line");
+            for line in &lines {
+                assert_eq!(
+                    line["spans"][0]["fields"]["request_id"],
+                    id.as_str(),
+                    "{line}"
+                );
+                assert!(!line.to_string().contains(other.as_str()), "{line}");
+            }
+            // The id occurs once in each of its own lines and in no other line of the file.
+            assert_eq!(text.matches(id.as_str()).count(), lines.len(), "{id}");
+        }
+    }
+
+    /// A transition event names the stage and the outcome and nothing else: no prompt, no
+    /// reply, no token id and no counter a metric already owns. The fields are checked against
+    /// a closed vocabulary: every name is one the worker documents, every message is one the
+    /// worker emits, and every other value is a bare lower-case word or a queue depth of at
+    /// most one. A prompt, a reply, a token id or a count in a field would break that. The
+    /// test tokenizer has three tokens, so no distinctive token id can bait the check.
+    #[test]
+    fn a_transition_event_carries_no_prompt_reply_token_or_counter() {
+        let path = worker_trace_file();
+        assert!(crate::server::trace::install_for_test(
+            &path,
+            "inference_engine::sched::worker"
+        ));
+        let id = format!("req-adoption-redaction-{}", std::process::id());
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let engine = start_spy(2, Spy::new(vec![vec![0], vec![EOS]], &log));
+        let (mut job, events) = job(&[1, 2]);
+        job.set_request_id(&id);
+        let seen = run_one(&engine.handle(), job, events);
+        assert!(
+            matches!(seen.last(), Some(JobEvent::Finished(_))),
+            "{seen:?}"
+        );
+        drop(engine);
+        let lines = lines_of(&id);
+        assert!(!lines.is_empty(), "{id} has no line");
+        for line in &lines {
+            let fields = line["fields"].as_object().expect("fields");
+            for name in fields.keys() {
+                assert!(
+                    [
+                        "message",
+                        "stage",
+                        "outcome",
+                        "reason",
+                        "queued",
+                        "retry_after_secs"
+                    ]
+                    .contains(&name.as_str()),
+                    "an unlisted field {name} in {line}"
+                );
+            }
+            let span_fields = line["spans"][0]["fields"].as_object().expect("span fields");
+            assert_eq!(span_fields.len(), 1, "{line}");
+            assert!(span_fields.contains_key("request_id"), "{line}");
+            let message = fields["message"].as_str().expect("message");
+            assert!(
+                [
+                    "job cancelled",
+                    "job failed",
+                    "job finished",
+                    "job queued",
+                    "job rejected",
+                    "job shed",
+                    "job started",
+                ]
+                .contains(&message),
+                "an unknown message {message} in {line}"
+            );
+            for (name, value) in fields {
+                match value {
+                    serde_json::Value::String(text) if name == "message" => {}
+                    serde_json::Value::String(text) => assert!(
+                        text.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                        "the value of {name} is not a bare word: {text} in {line}"
+                    ),
+                    serde_json::Value::Number(number) => assert!(
+                        name == "queued" && number.as_u64() <= Some(1),
+                        "the value of {name} is not a queue depth of at most one: {number} in {line}"
+                    ),
+                    other => panic!("an unexpected value {other} for {name} in {line}"),
+                }
+            }
+        }
+    }
 }
