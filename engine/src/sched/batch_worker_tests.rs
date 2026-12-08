@@ -5177,6 +5177,7 @@ fn inflight_coalescing_saves_block_checkpoint_when_semantic_anchors_armed_withou
         "only coalesced waiter checkpoint saved"
     );
     engine.shutdown();
+}
 
 #[test]
 fn a_batch_job_reports_its_transitions_under_its_request_id() {
