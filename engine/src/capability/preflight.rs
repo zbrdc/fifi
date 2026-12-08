@@ -1714,6 +1714,17 @@ fn q36_verdict(
     )
 }
 
+/// How many sequences a limit holds once `fixed_bytes` (the weights and the admission terms that do
+/// not repeat per sequence) is paid. `sequence_bytes` is what one sequence costs beyond those
+/// terms, so the answer is 1 exactly when one sequence's own fit holds.
+fn sequences_within(limit: u64, fixed_bytes: u64, sequence_bytes: u64) -> Option<u32> {
+    if sequence_bytes == 0 {
+        return None;
+    }
+    let sequences = limit.saturating_sub(fixed_bytes) / sequence_bytes;
+    (sequences >= 1).then_some(u32::try_from(sequences).unwrap_or(u32::MAX))
+}
+
 fn estimate_q36(
     spec: &crate::family::spec::FamilySpec,
     settings: &crate::family::qwen::qwen36::settings::Q36Settings,
@@ -1846,15 +1857,20 @@ fn estimate_q36(
         let positions = for_kv / per_position;
         (positions >= 2).then_some(u32::try_from(positions).unwrap_or(u32::MAX))
     };
-    // The same budget asked the other way: how many full-context sequences it could hold once
-    // the weights, the fixed state and the admission charges are paid.
+    // The same budget asked the other way: how many full-context sequences it could hold. One
+    // sequence costs exactly what that backend's own fit charges for it, so the answer is 1 when
+    // the verdict says it fits. The CUDA demand's `state_bytes` already carries the sequence's KV
+    // and its state, and `charges` already includes it: subtracting the fixed state again would
+    // double-count it and lose a sequence.
     let per_sequence = per_position.saturating_mul(u64::from(settings.context_limit));
-    let largest_fitting_sequences = match limit_bytes {
-        Some(limit) if per_sequence > 0 => {
-            let left =
-                limit.saturating_sub(weights.saturating_add(state_bytes).saturating_add(charges));
-            let sequences = left / per_sequence;
-            (sequences >= 1).then_some(u32::try_from(sequences).unwrap_or(u32::MAX))
+    let largest_fitting_sequences = match (limit_bytes, backend) {
+        (Some(limit), Backend::Cuda) if per_sequence > 0 => {
+            let sequence_bytes = cuda_demand_at(settings.context_limit)?.state_bytes;
+            let fixed_bytes = weights.saturating_add(charges.saturating_sub(sequence_bytes));
+            sequences_within(limit, fixed_bytes, sequence_bytes)
+        }
+        (Some(limit), _) if per_sequence > 0 => {
+            sequences_within(limit, weights, per_sequence.saturating_add(state_bytes))
         }
         _ => None,
     };
@@ -1883,6 +1899,48 @@ fn estimate_q36(
 
 #[cfg(test)]
 mod tests {
+    use super::sequences_within;
+
+    #[test]
+    fn one_sequence_is_reported_exactly_when_it_fits() {
+        assert_eq!(sequences_within(140, 100, 40), Some(1));
+        assert_eq!(sequences_within(139, 100, 40), None);
+    }
+
+    #[test]
+    fn several_sequences_divide_the_remaining_budget() {
+        assert_eq!(sequences_within(100 + 3 * 40, 100, 40), Some(3));
+        assert_eq!(sequences_within(100 + 3 * 40 - 1, 100, 40), Some(2));
+    }
+
+    #[test]
+    fn the_cuda_composition_does_not_subtract_the_state_twice() {
+        // One CUDA sequence: the demand's `state_bytes` is its KV plus its state plus the device-tip
+        // copy, and `charges` already includes it. The fixed part is the weights and the admission
+        // terms that do not repeat per sequence.
+        let weights = 1_000u64;
+        let sequence_bytes = 400 + 50 + 50;
+        let terms = 120u64;
+        let charges = sequence_bytes + terms;
+        let fixed = weights + (charges - sequence_bytes);
+        // The budget the verdict calls a fit for one sequence.
+        let one = weights + charges;
+        assert_eq!(sequences_within(one, fixed, sequence_bytes), Some(1));
+        // A second sequence pays its own state as well as its own KV.
+        assert_eq!(
+            sequences_within(one + sequence_bytes, fixed, sequence_bytes),
+            Some(2)
+        );
+        assert_eq!(
+            sequences_within(one + sequence_bytes - 1, fixed, sequence_bytes),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_zero_sequence_cost_is_not_a_capacity() {
+        assert_eq!(sequences_within(1_000, 100, 0), None);
+    }
     use std::path::Path;
 
     use super::{

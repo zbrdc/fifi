@@ -110,6 +110,11 @@ impl GemmaExecutor {
 impl ExecutorOps for GemmaExecutor {
     type Session = GemmaSession;
 
+    /// This executor ignores `generation.sampler`, so it cannot honour a constrained request.
+    fn enforces_output_constraints(&self) -> bool {
+        false
+    }
+
     fn check_prompt(&self, prompt_tokens: usize) -> Result<(), EngError> {
         check_prompt(prompt_tokens)
     }

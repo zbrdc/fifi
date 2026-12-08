@@ -3596,6 +3596,11 @@ impl<E: PartHost> PooledSessions<E> {
 impl<E: PartHost> ExecutorOps for PooledSessions<E> {
     type Session = PooledSession<E::Part>;
 
+    /// The wrapper adds pooling, not constraint enforcement: report the wrapped host's own answer.
+    fn enforces_output_constraints(&self) -> bool {
+        self.step.enforces_output_constraints()
+    }
+
     fn max_seqs(&self) -> usize {
         self.max_seqs
     }
@@ -4578,6 +4583,26 @@ impl<E: PartHost> WindowRows for PooledSessions<E> {
 mod tests {
     use super::*;
     use crate::family::window::decode_window;
+
+    /// The pooling wrapper adds pooling, not constraint enforcement: it must report the wrapped
+    /// step's own answer rather than the trait default.
+    #[test]
+    fn the_pooled_wrapper_reports_the_wrapped_steps_constraint_capability() {
+        let (pooled, _session) = PooledSessions::new(
+            Fake::new(false).without_output_constraints(),
+            DecodeSession::default(),
+            2,
+            false,
+        )
+        .expect("engine");
+        assert!(!pooled.enforces_output_constraints());
+
+        let (pooled, _session) =
+            PooledSessions::new(Fake::new(false), DecodeSession::default(), 2, false)
+                .expect("engine");
+        assert!(pooled.enforces_output_constraints());
+    }
+
     use crate::tokenizer::{DecodeFinish, IncrementalDecoder, Tokenizer};
 
     const VOCAB: usize = 16;
@@ -4615,6 +4640,8 @@ mod tests {
     struct Fake {
         /// Whether the step refuses to host sessions, as a tiered-experts step does.
         refuses: bool,
+        /// Whether the step reports that it enforces output constraints.
+        enforces: bool,
         running: FakePart,
         /// The cells of the parts of each batched step.
         batches: Vec<Vec<usize>>,
@@ -4665,9 +4692,17 @@ mod tests {
     }
 
     impl Fake {
+        /// A step that does not enforce output constraints, as an executor that does not draw
+        /// through the sampler does.
+        fn without_output_constraints(mut self) -> Self {
+            self.enforces = false;
+            self
+        }
+
         fn new(refuses: bool) -> Self {
             Self {
                 refuses,
+                enforces: true,
                 running: FakePart {
                     cells: POOL,
                     fed: 0,
@@ -4754,6 +4789,10 @@ mod tests {
 
     impl ExecutorOps for Fake {
         type Session = DecodeSession;
+
+        fn enforces_output_constraints(&self) -> bool {
+            self.enforces
+        }
 
         fn history<'s>(&self, st: &'s DecodeSession) -> &'s [u32] {
             st.history()

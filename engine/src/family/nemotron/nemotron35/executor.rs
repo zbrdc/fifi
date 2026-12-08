@@ -32,6 +32,9 @@ pub(crate) struct NemotronExecutor<S> {
     context_limit: usize,
     ledger: std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     source: PhantomData<fn() -> S>,
+    /// Whether a decode step returns host logits, and therefore whether a constrained request can
+    /// be honoured. Recorded at construction from the stack's projector.
+    host_logits: bool,
 }
 
 impl<S: WeightSource> NemotronExecutor<S> {
@@ -40,6 +43,7 @@ impl<S: WeightSource> NemotronExecutor<S> {
         eos: Vec<u32>,
     ) -> Result<(Self, NemotronSession<S>), EngError> {
         let vocab_size = stack.vocab_size();
+        let host_logits = stack.produces_host_logits();
         let context_limit = usize::try_from(stack.context_capacity())
             .map_err(|_| bad("context capacity exceeds host limits"))?;
         if eos.is_empty() || eos.iter().any(|&id| id >= vocab_size) {
@@ -57,6 +61,7 @@ impl<S: WeightSource> NemotronExecutor<S> {
                 context_limit,
                 ledger,
                 source: PhantomData,
+                host_logits,
             },
             NemotronSession {
                 stack,
@@ -178,6 +183,12 @@ impl<S: WeightSource> NemotronExecutor<S> {
 
 impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
     type Session = NemotronSession<S>;
+
+    /// Only the host projector returns logits a constrained sampler can read; the CUDA
+    /// projector decides on the device and refuses constrained requests mid-decode.
+    fn enforces_output_constraints(&self) -> bool {
+        self.host_logits
+    }
 
     fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32] {
         &st.history
@@ -394,6 +405,23 @@ mod tests {
         let (exec, st) =
             NemotronExecutor::new(stack(capacity, control.clone(), uniform), eos.to_vec()).unwrap();
         (exec, st, control)
+    }
+
+    /// A `cpu_reference` stack returns host logits, so its executor can honour a constrained
+    /// request and says so.
+    #[test]
+    fn a_cpu_reference_executor_reports_that_it_enforces_output_constraints() {
+        let (executor, _session, _control) = adapter(8, &[2], false);
+        assert!(executor.enforces_output_constraints());
+    }
+
+    /// The CUDA projector decides the token on the device and returns no host row, so an executor
+    /// built from such a stack must not advertise a constrained request it cannot honour.
+    #[test]
+    fn an_executor_without_host_logits_does_not_claim_to_enforce_constraints() {
+        let (mut executor, _session, _control) = adapter(8, &[2], false);
+        executor.host_logits = false;
+        assert!(!executor.enforces_output_constraints());
     }
 
     fn generation() -> GenerationState {

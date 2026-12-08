@@ -206,8 +206,9 @@ pub(super) async fn submit_many_for_tenant(
     )?;
     // A constraint this engine's executor does not enforce is refused here, before the request is
     // queued and before any stream header is written. The workers repeat the check for a job that
-    // reaches them another way; both answer with the same sentence.
-    if input.constraint.is_some() && !entry.handle.enforces_output_constraints() {
+    // reaches them another way; both answer with the same sentence. An engine that has not reported
+    // yet is not refused here: its request is queued and the load's own outcome answers it.
+    if input.constraint.is_some() && entry.handle.published_output_constraints() == Some(false) {
         return Err(ServerError::Eng(EngError::BadRequest(
             crate::sched::worker::UNENFORCED_CONSTRAINT.to_owned(),
         )));
@@ -2101,6 +2102,43 @@ mod tests {
         .expect("engine")
     }
 
+    /// While the engine loads, its executor has not reported whether it enforces output constraints.
+    /// A constrained request must not be refused with `400` on that unknown: it is queued, and the
+    /// load's own outcome answers it.
+    #[tokio::test]
+    async fn a_constrained_request_is_not_refused_with_400_while_the_engine_loads() {
+        use crate::exec_fake::FakeExecutor;
+        use crate::sched::worker::spawn_engine;
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let engine = spawn_engine(16, move |_| {
+            let _ = release_rx.recv();
+            let fake = FakeExecutor::new(vec![vec![testkit::EOS]], &[testkit::EOS], 32);
+            Ok((fake, Default::default()))
+        })
+        .expect("engine");
+        let handle = engine.handle();
+        assert_eq!(handle.published_output_constraints(), None);
+        let entry = testkit::entry("e1", "model-a", &engine, 4_096);
+        let app = router(Arc::new(AppState::new(testkit::API_KEY, vec![entry])));
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            release_tx.send(()).expect("release the load");
+        });
+        let (status, body) = post(
+            &app,
+            &request(json!({"response_format": {"type": "json_object"}})),
+        )
+        .await;
+        release.await.expect("release task");
+        assert_ne!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            !body
+                .to_string()
+                .contains("does not enforce output constraints"),
+            "{body}"
+        );
+    }
+
     #[tokio::test]
     async fn an_engine_that_does_not_enforce_constraints_refuses_the_request() {
         // Unconstrained: the engine answers.
@@ -2111,7 +2149,13 @@ mod tests {
         // A constrained request is refused before the engine sees it. This executor's script is
         // empty, so an admitted job would fail with `script exhausted` and leave the state moved.
         let refusing = constraint_probe_engine(Vec::new());
-        assert!(!refusing.handle().enforces_output_constraints());
+        let refusing_handle = refusing.handle();
+        testkit::wait_for_state(&refusing_handle, EngineState::Ready);
+        assert_eq!(
+            refusing_handle.published_output_constraints(),
+            Some(false),
+            "a loaded executor that does not enforce constraints publishes false"
+        );
         let router = app(&refusing, 4_096);
         for constrained in [
             json!({"response_format": {"type": "json_object"}}),

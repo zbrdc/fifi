@@ -1104,6 +1104,13 @@ impl TokenStepper for Q36CudaStep {
 impl ExecutorOps for Q36CudaStep {
     type Session = DecodeSession;
 
+    fn enforces_output_constraints(&self) -> bool {
+        match self {
+            Self::Single(step) => step.enforces_output_constraints(),
+            Self::Cards(session) => session.enforces_output_constraints(),
+        }
+    }
+
     fn check_prompt(&self, prompt_tokens: usize) -> Result<(), EngError> {
         match self {
             Self::Single(step) => step.check_prompt(prompt_tokens),

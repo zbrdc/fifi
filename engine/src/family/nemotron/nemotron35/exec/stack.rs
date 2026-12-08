@@ -438,6 +438,13 @@ impl<S: WeightSource> NemotronStack<S> {
         self.logits.as_deref()
     }
 
+    /// Whether a decode step can return host logits for constrained sampling. The CUDA projector
+    /// decides the token on the device and returns no host row, so a constrained request cannot
+    /// be honoured there.
+    pub(crate) fn produces_host_logits(&self) -> bool {
+        matches!(self.projector, StackProjector::Host(_))
+    }
+
     /// The greedy prediction following the tokens consumed so far, without consuming it.
     pub fn last_prediction(&self) -> Option<u32> {
         self.next_id

@@ -438,6 +438,17 @@ impl EngineHandle {
             && self.shared.enforces_constraints.load(Ordering::SeqCst)
     }
 
+    /// What the built executor has reported about output constraints: `None` until it has reported,
+    /// `Some(false)` only when a loaded executor affirmatively says it does not enforce them. A
+    /// constrained request is refused with `400` only for `Some(false)`; while the engine loads the
+    /// request is left to `submit()`, which answers with the loading outcome rather than a refusal.
+    pub(crate) fn published_output_constraints(&self) -> Option<bool> {
+        self.shared
+            .constraints_published
+            .load(Ordering::SeqCst)
+            .then(|| self.shared.enforces_constraints.load(Ordering::SeqCst))
+    }
+
     /// The phase the engine's start code last announced, present only
     /// while the engine is still loading.
     pub(crate) fn load_stage(&self) -> Option<&'static str> {
