@@ -1288,6 +1288,7 @@ impl<E: PartHost> PooledSessions<E> {
         let Some(step) = growth else {
             return Ok(());
         };
+        self.reclaim_idle_kv_only(0, step.added_kv_bytes)?;
         self.invalidate_all_graphs();
         self.step.apply_progressive_kv_growth(&step)?;
         if step.new_physical_tokens > self.pool.total() {
@@ -1611,13 +1612,23 @@ impl<E: PartHost> PooledSessions<E> {
 
     fn active_non_idle_cells(&self) -> usize {
         let live_cells = self.pool.total().saturating_sub(self.pool.free());
-        let warm_cells: usize = self.warm_idle.iter().map(|e| e.lease.cells()).sum();
+        let warm_cells: usize = self
+            .warm_idle
+            .iter()
+            .map(|e| e.lease.cells().saturating_add(e.recurrent_credit_cells()))
+            .sum();
         let idle_cells: usize = self
             .idle_slots
             .iter()
             .filter_map(Weak::upgrade)
             .filter(|slot| slot.inner.borrow().idle)
-            .map(|slot| slot.inner.borrow().lease.cells())
+            .map(|slot| {
+                let inner = slot.inner.borrow();
+                inner
+                    .lease
+                    .cells()
+                    .saturating_add(inner.recurrent_credit_cells())
+            })
             .sum();
         live_cells
             .saturating_sub(warm_cells)
@@ -2889,11 +2900,16 @@ impl<E: PartHost> PooledSessions<E> {
             }
             if self.effective_park_mode() == SessionParkMode::Auto && !self.warm_idle.is_empty() {
                 let under_pressure = self.refresh_pressure_gate(needed_cells, needed_bytes);
+                let floor = if needed_bytes > 0 && self.step.moe_evict_reclaimable().1 > 0 {
+                    crate::family::mem::DEVICE.runtime_overhead_floor
+                } else {
+                    0
+                };
                 while !self.warm_idle.is_empty() {
                     let free_cells_short = self.pool.free() < needed_cells;
                     let free_vram_short = self
                         .free_device_bytes()
-                        .is_some_and(|free| free < needed_bytes);
+                        .is_some_and(|free| free < needed_bytes.saturating_add(floor));
                     let gate_reclaim = under_pressure
                         && self.pressure_gate.should_continue_reclaim(
                             self.pool
@@ -2923,21 +2939,16 @@ impl<E: PartHost> PooledSessions<E> {
 
         // Demand-driven physical MoE eviction: fires ONLY after cheaper Honeycomb idle KV parking
         // and ONLY when a genuine physical VRAM (or fixed-pool cell) deficit remains. When
-        // progressive KV is active and free VRAM above the runtime floor + ledger commitments
-        // already satisfies `needed_bytes`, avoid unnecessary expert eviction completely.
+        // progressive KV is active and free VRAM above the runtime floor already satisfies
+        // `needed_bytes`, avoid unnecessary expert eviction completely without double-subtracting
+        // this request's own pending progressive KV ledger commitments.
         let free_cells_short = self.pool.free() < needed_cells;
         let free_vram_now = self.free_device_bytes();
         let floor = crate::family::mem::DEVICE.runtime_overhead_floor;
-        let ledger_outstanding = self
-            .ledger
-            .pressure_headroom(free_vram_now, 0, 1)
-            .outstanding_commitment_bytes;
         let prog_kv_active = self.step.progressive_kv().is_some();
         let (should_evict, deficit_bytes) = if prog_kv_active {
             if let Some(free) = free_vram_now {
-                let avail = free
-                    .saturating_sub(floor)
-                    .saturating_sub(ledger_outstanding);
+                let avail = free.saturating_sub(floor);
                 let vram_deficit = needed_bytes.saturating_sub(avail);
                 (vram_deficit > 0, vram_deficit)
             } else {
@@ -8710,15 +8721,23 @@ mod tests {
         fake.telemetry = Some(tel);
         fake.evict_max_cells = 32_768;
         fake.evicted_cells = 16_384;
+        fake.dynamic_recurrent_backed = Some(1);
+        fake.per_session_fixed_bytes = 64 << 20;
+        fake.per_cell_bytes = 10_880;
         let (mut engine, mut s1) =
             PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
         let base_total = engine.pool.total();
         assert_eq!(base_total, 16_384);
 
-        // 1. Expand progressive KV to 65,536 via a 50K prompt and park finished turn in `warm_idle`.
+        // 1. Expand progressive KV to 65,536 via two concurrent turns (so `s2` holds dynamic
+        //    recurrent credits as well as KV cells) and park both finished turns in `warm_idle`.
+        let mut s2 = ExecutorOps::new_session(&mut engine).expect("s2");
         engine
             .reset_for_request(&mut s1, 50_000, Some(64), false)
             .expect("admit 50K burst");
+        engine
+            .reset_for_request(&mut s2, 4_096, Some(64), false)
+            .expect("admit second session with recurrent credit");
         assert_eq!(engine.pool.total(), 65_536);
         assert_eq!(
             engine.progressive_kv_snapshot().unwrap().physical_tokens,
@@ -8728,10 +8747,18 @@ mod tests {
         engine
             .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
             .expect("park finished burst turn into warm_idle");
+        engine
+            .park_idle_session(&mut s2, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park second turn with recurrent credit into warm_idle");
         assert_eq!(
             engine.warm_idle_len(),
-            1,
-            "Auto parking keeps finished burst session warm in warm_idle"
+            2,
+            "Auto parking keeps finished burst sessions warm in warm_idle"
+        );
+        assert_eq!(
+            engine.active_non_idle_cells(),
+            0,
+            "active_non_idle_cells must exclude both warm_idle KV leases and recurrent credit cells"
         );
 
         // 2. Even while finished 50K session sits in `warm_idle`, `moe_restore_calm_now` MUST see

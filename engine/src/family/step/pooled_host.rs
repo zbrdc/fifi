@@ -476,7 +476,9 @@ impl<D: PooledDeviceStep> ResidencyTransitionTarget for PooledStepTransitionTarg
             .dev
             .run_expert_residency_op(ExpertResidencyOp::RefillCache { slack_bytes })
             .map_err(|(_, err)| err)?;
-        if let Some(err) = res.partial_err {
+        // Best-effort opportunistic cache refill stops cleanly when VRAM reaches the runtime
+        // floor (`EngError::MemoryPlan`); propagate only fatal device/stranded `EngError::Backend`.
+        if let Some(err @ EngError::Backend { .. }) = res.partial_err {
             return Err(err);
         }
         Ok((res.bytes, res.restored_slots))
@@ -1059,7 +1061,13 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         let kv_context = self.stepper.device().ceiling_cells();
         let growth_plan = KvGrowthPlan {
             target_context: step.new_physical_tokens,
-            delta_bytes: step.added_kv_bytes,
+            // `set_progressive_kv_ceiling` updates the pooled ceiling without eagerly allocating
+            // `added_kv_bytes` up front; actual session KV planes allocate lazily in
+            // `new_part`/`grow_part` behind Honeycomb-first `reclaim_idle_for_demand`. Using
+            // `delta_bytes = 0` ensures `execute_kv_growth` only pre-evicts whole layers when
+            // live free VRAM is already below `runtime_floor`, and `refill_after = false` avoids
+            // immediately re-uploading evicted experts before the upcoming session KV allocation.
+            delta_bytes: 0,
             one_visit_bytes: self.stepper.device().part_bytes_at(1),
         };
         let mut target = PooledStepTransitionTarget {
@@ -1075,7 +1083,7 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
             .progressive_kv
             .as_mut()
             .and_then(StepProgressiveKvCoordinator::phase_runtime_mut);
-        execute_kv_growth(rt, &mut target, populated, step.new_physical_tokens, true)?;
+        execute_kv_growth(rt, &mut target, populated, step.new_physical_tokens, false)?;
         Ok(())
     }
 
@@ -5970,6 +5978,10 @@ mod tests {
             .position(|op| op == "kv_grow:32768")
             .expect("kv_grow must commit 32768");
         assert!(evict_idx < grow_idx);
+        assert!(
+            !ops.iter().any(|op| op.starts_with("refill_cache:")),
+            "lazy pooled ceiling growth must not immediately refill evicted experts before session KV allocation: {ops:?}"
+        );
         assert_eq!(st.borrow().ceiling, 32_768);
     }
 }
