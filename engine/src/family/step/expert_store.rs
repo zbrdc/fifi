@@ -9316,6 +9316,6 @@ mod tests {
             store.total_vram_bytes()
         );
         let _ = std::fs::remove_file(&tmp);
-        record_device_test_passed(test_name);
+        crate::kernels::cuda::record_device_test_passed(test_name);
     }
 }

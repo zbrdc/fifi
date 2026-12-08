@@ -361,7 +361,7 @@ pub(crate) fn read_pinned_buf(
     ctx: &crate::kernels::cuda::CudaContext,
     bytes: usize,
     chunk_bytes: usize,
-    label: &str,
+    label: &'static str,
     mut read_range: impl FnMut(u64, &mut [u8]) -> Result<(), EngError>,
 ) -> Result<crate::kernels::cuda::PinnedBuf, EngError> {
     if let Ok(facts) = HostFacts::read(label, label) {

@@ -301,6 +301,16 @@ impl ExpertCache {
             cache.table = tbl;
         }
         cache.lru = next;
+        let slots: Vec<i32> = picks
+            .iter()
+            .map(|&pick| {
+                cache
+                    .table
+                    .slot_of(pick)
+                    .map(|slot| slot as i32)
+                    .ok_or_else(|| refuse(format!("expert {pick} holds no slot after its pass")))
+            })
+            .collect::<Result<_, _>>()?;
         if !plan.moves.is_empty() {
             self.sync_ledger();
         }
@@ -310,16 +320,7 @@ impl ExpertCache {
         self.totals.moved += (plan.moves.len() * record_bytes) as u64;
         self.totals.needed += (order.len() * record_bytes) as u64;
         self.totals.host_seconds += started.elapsed().as_secs_f64();
-        picks
-            .iter()
-            .map(|&pick| {
-                cache
-                    .table
-                    .slot_of(pick)
-                    .map(|slot| slot as i32)
-                    .ok_or_else(|| refuse(format!("expert {pick} holds no slot after its pass")))
-            })
-            .collect()
+        Ok(slots)
     }
 
     pub(in crate::family::qwen::flash_next) fn totals(&self) -> StreamTotals {
