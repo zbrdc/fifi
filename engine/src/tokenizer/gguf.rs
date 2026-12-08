@@ -53,10 +53,11 @@ const END_MARKERS: [&str; 7] = [
 ];
 
 /// The stop set of a vocabulary with no `generation_config.json`: the eos id first, then the eot
-/// and eom ids when the file carries them, then the token the chat template ends an assistant
-/// turn with, then the token it opens a tool response with (a model that calls a tool stops there
-/// and does not write the response itself), then every control-type token whose text is an end
-/// marker, in id order, without repeats.
+/// and eom ids when the file carries them, then any `tokenizer.ggml.eog_token_ids` array entries,
+/// then the token the chat template ends an assistant turn with, then the token it opens a tool
+/// response with (a model that calls a tool stops there and does not write the response itself),
+/// then every control-type token whose text is an end marker, in id order, without repeats.
+#[allow(clippy::too_many_arguments)]
 fn stop_ids(
     tokens: &[String],
     types: &[i32],
