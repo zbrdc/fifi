@@ -776,7 +776,7 @@ pub(crate) fn priced_ngram(
 pub(crate) fn ngram_speculator(
     config: &SpecConfig,
     price: bool,
-) -> Result<Option<Speculator<RepeatDrafter>>, EngError> {
+) -> Result<Option<Speculator<RepeatDrafter>>> {
     match config.mode {
         DraftMode::Disabled => Ok(None),
         DraftMode::Ngram => Ok(Some(priced_ngram(
