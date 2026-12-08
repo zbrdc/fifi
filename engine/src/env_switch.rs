@@ -208,6 +208,28 @@ pub fn rollback_default_on(name: &'static str) -> bool {
     enabled
 }
 
+/// Evaluates a capability-scoped boolean switch from an optional `OsStr`:
+/// - `default_on = true` delegates to [`eval_rollback_default_on`] (fail-closed rollback).
+/// - `default_on = false` uses pure opt-in polarity (`1`/`true`/`on` -> `true`; absent,
+///   non-UTF-8, or any other value -> `false`).
+pub fn eval_scoped_switch(
+    name: &'static str,
+    value: Option<&std::ffi::OsStr>,
+    default_on: bool,
+) -> bool {
+    if default_on {
+        let (enabled, warning) = eval_rollback_default_on(name, value);
+        if let Some(msg) = warning {
+            warn_once_for_switch(name, &msg);
+        }
+        enabled
+    } else {
+        value
+            .and_then(|v| v.to_str())
+            .is_some_and(|s| env_allows_value(Some(s)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

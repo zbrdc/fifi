@@ -67,12 +67,7 @@ pub(crate) const FAMILY: &str = "flint";
 /// prefix reuse excluded from the config flag until qualification lifts it.
 /// Compiled only where a consumer exists (test binaries, MLX, Metal, and CUDA
 /// store targets) so portable lib builds stay warning-clean under -D warnings.
-#[cfg(any(
-    test,
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
-    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
-    all(feature = "native-cuda", target_os = "linux")
-))]
+#[cfg(test)]
 pub(crate) fn prefix_reuse_env(value: std::result::Result<String, std::env::VarError>) -> bool {
     match value {
         Err(_) => false,
@@ -80,33 +75,37 @@ pub(crate) fn prefix_reuse_env(value: std::result::Result<String, std::env::VarE
     }
 }
 
+/// Resolves `FIFI_FLINT_PREFIX_REUSE` for `default_on` (`true` on Flint GGUF CUDA/Metal;
+/// `false` on MLX safetensors). Always `false` on builds without a Flint prefix store.
+pub(crate) fn prefix_reuse_for_default(default_on: bool) -> bool {
+    if !cfg!(any(
+        all(
+            feature = "native-mlx",
+            target_os = "macos",
+            target_arch = "aarch64"
+        ),
+        all(
+            feature = "native-metal",
+            target_os = "macos",
+            target_arch = "aarch64"
+        ),
+        all(feature = "native-cuda", target_os = "linux"),
+    )) {
+        return false;
+    }
+    let raw = std::env::var_os("FIFI_FLINT_PREFIX_REUSE");
+    crate::env_switch::eval_scoped_switch("FIFI_FLINT_PREFIX_REUSE", raw.as_deref(), default_on)
+}
+
 /// The server's entry flag: the environment opt-in alone arms the store.
 pub(crate) fn prefix_reuse_entry_enabled() -> bool {
     prefix_reuse_opt_in()
 }
 
-/// FIFI_FLINT_PREFIX_REUSE, read once per process. The mirror of the
-/// default-on family switches but inverted: absence stays OFF. True only
-/// on backends whose Flint executor carries a prefix store: MLX, Metal, and
-/// CUDA. Other builds compile to false so env+flag can never arm no-op
-/// save/restore entries that would only split every turn's prefill.
-#[cfg(any(
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
-    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
-    all(feature = "native-cuda", target_os = "linux")
-))]
+/// FIFI_FLINT_PREFIX_REUSE, read once per process (opt-in polarity for MLX safetensors).
 pub(crate) fn prefix_reuse_opt_in() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| prefix_reuse_env(std::env::var("FIFI_FLINT_PREFIX_REUSE")))
-}
-
-#[cfg(not(any(
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
-    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
-    all(feature = "native-cuda", target_os = "linux")
-)))]
-pub(crate) fn prefix_reuse_opt_in() -> bool {
-    false
+    *FLAG.get_or_init(|| prefix_reuse_for_default(false))
 }
 
 pub mod kv_plan;

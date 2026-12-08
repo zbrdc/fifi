@@ -602,7 +602,7 @@ pub(crate) fn start_one(
             ),
         ));
     let flint_opt_in = if flint_gguf_qualified {
-        crate::env_switch::rollback_default_on("FIFI_FLINT_PREFIX_REUSE")
+        flint::prefix_reuse_for_default(true)
     } else {
         config.family == flint::FAMILY && flint::prefix_reuse_entry_enabled()
     };
