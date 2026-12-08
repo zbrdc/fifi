@@ -4643,4 +4643,122 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    fn adopt_tier_plan_qsa_index_keys_charged_once_in_global_kv_without_double_counting() {
+        use super::super::HostMemory;
+        use super::super::moe_context::{
+            HostFrame, KvFormat, KvGeometry, StreamedMoeLoadPlan, TierInputs, TierShape,
+        };
+        use crate::family::device_budget::KvPlan;
+        use crate::family::step::layout::QsaIndexFormat;
+
+        let facts = HostFacts::from_meminfo(
+            "qsa-ledger",
+            &format!(
+                "MemTotal: {} kB\nMemAvailable: {} kB\n",
+                (64 * GIB) >> 10,
+                (52 * GIB) >> 10
+            ),
+            None,
+        )
+        .unwrap()
+        .with_process_resident(2 * GIB);
+
+        // Flash-Next 48-layer / 12-QSA-layer geometry at 256K admitted capacity under a 21 GiB budget.
+        let shape = TierShape::from_pack(48, 512, 10, 512 * 48 * 2_046_400).unwrap();
+        let geometry = KvGeometry {
+            cached_layers: 12,
+            heads_kv: 2,
+            head_dim: 256,
+            idx_dim: 128,
+            ratio: 4,
+        };
+        let trunk_bytes = 3_993_326_080u64;
+        let delta_state_bytes = 117_669_888u64;
+        let lease_free = 21 * GIB;
+        let base_inputs = TierInputs::measured(
+            shape,
+            (trunk_bytes, delta_state_bytes),
+            KvPlan {
+                positions: 1,
+                bytes_per_position: 1,
+            },
+            lease_free,
+            HostFrame::with_default_terms(HostMemory::of(&facts)),
+            256 * MIB,
+        );
+        let plan_base = StreamedMoeLoadPlan::from_geometry(
+            ("qsa-test", "qsa-test-budget"),
+            shape,
+            geometry,
+            (trunk_bytes, 0, delta_state_bytes, 0),
+            base_inputs,
+        )
+        .unwrap();
+
+        let load_f32 = plan_base
+            .with_index_format(QsaIndexFormat::F32)
+            .at_context(262_144, KvFormat::F16, 11)
+            .unwrap();
+        let load_q8 = plan_base
+            .with_index_format(QsaIndexFormat::Int8G32)
+            .at_context(262_144, KvFormat::F16, 11)
+            .unwrap();
+
+        // Exact 256K QSA index savings: 12 layers * 65,536 blocks * (512 - 136) B = 295,698,432 B (282 MiB).
+        assert_eq!(load_f32.kv_bytes - load_q8.kv_bytes, 295_698_432);
+        assert_eq!(
+            load_q8.context.plan.slots_per_layer() - load_f32.context.plan.slots_per_layer(),
+            3
+        );
+
+        // Adopt post-allocation device memory for both formats: QSA IndexKeys are already packed in
+        // load.kv_bytes (ArenaStatePlan) and adopted ONCE under ResourceCategory::GlobalKv.
+        let total_vram = 24 * GIB;
+        let driver_overhead = 512 * MIB;
+        for (load, label) in [(&load_f32, "f32"), (&load_q8, "int8g32")] {
+            let bank_bytes = load.context.plan.bank_bytes();
+            let post_alloc_used = trunk_bytes + load.kv_bytes + bank_bytes + driver_overhead;
+            let free_after = total_vram - post_alloc_used;
+            let ledger = ResourceLedger::from_host_facts(&facts, total_vram, free_after, 0);
+            ledger.adopt_tier_plan(TierPlanAdoption {
+                plan: &load.context.plan,
+                dense_bytes: load.trunk_bytes,
+                kv_bytes: load.kv_bytes,
+                device_staging_bytes: 0,
+                device_expert_bytes: Some(bank_bytes),
+                host_expert_bytes: Some(0),
+                host_staging_bytes: 0,
+            });
+            let snap = ledger.snapshot();
+            let dev = snap.domain(PhysicalMemoryDomain::DiscreteDevice);
+            assert_eq!(
+                dev.committed_physical_bytes(),
+                post_alloc_used,
+                "{label}: adopting QSA arena kv+index bytes must conserve physical VRAM without double-counting"
+            );
+            assert_eq!(
+                dev.external_usage_bytes, driver_overhead,
+                "{label}: only non-adopted driver overhead remains in external_usage_bytes"
+            );
+            assert_eq!(
+                snap.category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv
+                )
+                .backed_bytes,
+                load.kv_bytes,
+                "{label}: GlobalKv adopts combined KV planes + QSA IndexKeys exactly once"
+            );
+            assert_eq!(
+                snap.category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::ExpertWeights
+                )
+                .backed_bytes,
+                bank_bytes
+            );
+        }
+    }
 }
