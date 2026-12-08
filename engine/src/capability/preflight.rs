@@ -440,16 +440,17 @@ fn evaluate(
     shallow_preflight(model_dir, tokenizer_dir, inspection, family, checks)
 }
 
-/// Whether this build can serve Flint on CUDA at all. The estimate's
-/// deep branch needs the same build; tests inject `true`.
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+/// Whether this build can serve Flint GGUF on a native backend (CUDA on Linux,
+/// Metal on Apple Silicon). Tests inject `true`/`false` directly into `flint_preflight`.
 fn flint_cuda_backend() -> bool {
-    crate::family::flint::factory::check_backend().is_ok()
-}
-
-#[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-fn flint_cuda_backend() -> bool {
-    false
+    cfg!(any(
+        all(feature = "native-cuda", target_os = "linux"),
+        all(
+            feature = "native-metal",
+            target_os = "macos",
+            target_arch = "aarch64"
+        ),
+    ))
 }
 
 // Facts in, rows out: one function per family behind the dispatch, so the
@@ -1521,22 +1522,37 @@ fn q36_preflight(
     finish(checks, Some(estimate), Vec::new(), qualification)
 }
 
-/// Flint has no CUDA start: its CUDA path read EXL3 packs, which this build no longer supports,
-/// and the Apple Silicon path is not covered by this check. The report says so.
+/// Flint GGUF serves natively on Linux `native-cuda` and Apple Silicon `native-metal`;
+/// safetensors checkpoints require Apple Silicon `native-mlx` (outside this preflight).
 fn flint_preflight(
     model_dir: &Path,
     tokenizer_dir: &Path,
-    _inspection: &ModelInspection,
+    inspection: &ModelInspection,
     _candidate: &Candidate,
     _facts: &HardwareFacts,
-    _cuda_backend: bool,
+    native_gguf_backend: bool,
     mut checks: Vec<Check>,
 ) -> PreflightReport {
-    checks.push(Check::new(
-        "backend",
-        CheckStatus::Fail,
-        "Flint has no CUDA start in this build; this binary cannot serve Flint on CUDA".to_string(),
-    ));
+    if native_gguf_backend && !inspection.gguf_files.is_empty() {
+        checks.push(Check::new(
+            "backend",
+            CheckStatus::Pass,
+            "Flint GGUF native backend is available in this build; load-time admission checks device and host budgets".to_string(),
+        ));
+        return shallow_preflight(
+            model_dir,
+            tokenizer_dir,
+            inspection,
+            Some(crate::family::flint::FAMILY.to_string()),
+            checks,
+        );
+    }
+    let detail = if !native_gguf_backend {
+        "Flint GGUF native backend is not compiled into this build; rebuild with --features native-cuda (Linux) or --features native-metal (Apple Silicon)"
+    } else {
+        "Flint native CUDA/Metal preflight requires a GGUF checkpoint; safetensors checkpoints require --features native-mlx on Apple Silicon"
+    };
+    checks.push(Check::new("backend", CheckStatus::Fail, detail.to_string()));
     finish_report(
         model_dir,
         tokenizer_dir,
@@ -2634,6 +2650,39 @@ mod tests {
         assert_eq!(report.verdict, Verdict::Unsupported);
         assert_eq!(report.dimensions.qualification, Qualification::Unverified);
         assert!(report.decisions.is_empty());
+    }
+
+    #[test]
+    fn flint_gguf_with_native_backend_passes_preflight_backend_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("flint.gguf");
+        std::fs::write(
+            &gguf,
+            crate::tokenizer::gguf::tests::tiny_gguf("flint", "gpt2", "flint"),
+        )
+        .unwrap();
+        let inspection = crate::capability::inspect::inspect(&gguf, dir.path()).unwrap();
+        assert!(!inspection.gguf_files.is_empty());
+        let report = super::flint_preflight(
+            &gguf,
+            dir.path(),
+            &inspection,
+            &super::Candidate::default(),
+            &cuda_facts(24 << 30),
+            true,
+            Vec::new(),
+        );
+        assert_ne!(
+            report.verdict,
+            Verdict::Unsupported,
+            "Flint GGUF on a native CUDA/Metal build must pass preflight backend check"
+        );
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|c| c.name == "backend" && c.status == CheckStatus::Pass)
+        );
     }
 
     #[test]
