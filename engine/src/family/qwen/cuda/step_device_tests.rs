@@ -8100,3 +8100,243 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
         eprintln!("wrote persistence report to {out_path}");
     }
 }
+
+// ---- D1 on the shared step: the production window model over the production backend ----
+
+use crate::family::sampler::Sampler;
+use crate::family::session::Kept;
+use crate::family::speculate::cuda_output::TargetEmbedding;
+use crate::family::speculate::d1_oracle::{D1Subject, Fault};
+use crate::family::speculate::driver::{TargetConditioning, WindowModel};
+use crate::family::speculate::planner::VerifyStepKind;
+use crate::family::speculate::rollback::ReplayPlan;
+use crate::family::speculate::taps::TapSnapshot;
+use crate::family::speculate::window::Commit;
+use crate::family::step::spec_host::TappedSpecBackend;
+use crate::family::step::verify::StepWindowModel;
+
+/// The embedding rows of the synthetic fixture: its in-memory table stands for the target's own
+/// `token_embd.weight`.
+struct FixtureEmbedding<'a>(&'a SynthG4Fixture);
+
+impl TargetEmbedding for FixtureEmbedding<'_> {
+    fn embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngError> {
+        Ok(self.0.gather(tokens))
+    }
+}
+
+/// [`D1Subject`] over the shared CUDA step behind no draft head: the n-gram arm's smallest form.
+/// Every call is the production `StepWindowModel`'s, so the oracle judges the path a session
+/// runs. S2a is the logit checks A, C and E. The state checks D, F and G wait for the R2c record
+/// and a fault seam; until then a state comparison or an armed fault answers fail-closed instead
+/// of passing unheard.
+struct D1OnStep<E> {
+    model: StepWindowModel<TappedSpecBackend<LoopStep<'static>, E>>,
+    vocab: usize,
+    rows: Vec<Vec<f32>>,
+    fault: Option<Fault>,
+}
+
+type D1Result<T> = std::result::Result<T, EngError>;
+
+impl<E: TargetEmbedding> D1OnStep<E> {
+    fn new(model: StepWindowModel<TappedSpecBackend<LoopStep<'static>, E>>, vocab: usize) -> Self {
+        Self {
+            model,
+            vocab,
+            rows: Vec::new(),
+            fault: None,
+        }
+    }
+    fn armed(&self) -> D1Result<()> {
+        if self.fault.is_some() {
+            return Err(EngError::BadRequest(
+                "d1 real device: an armed fault refuses the call; the shared step has no fault seam (S2b)"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<E: TargetEmbedding> TokenStepper for D1OnStep<E> {
+    const OPERATION: &'static str =
+        <StepWindowModel<TappedSpecBackend<LoopStep<'static>, E>> as TokenStepper>::OPERATION;
+
+    fn feed(&mut self, token: u32) -> D1Result<()> {
+        self.model.feed(token)
+    }
+    fn feed_rows(&mut self, tokens: &[u32]) -> D1Result<()> {
+        self.model.feed_rows(tokens)
+    }
+    fn logits(&mut self, token: u32) -> D1Result<Vec<f32>> {
+        self.armed()?;
+        self.model.logits(token)
+    }
+    fn next_token(
+        &mut self,
+        token: u32,
+        sampler: &mut Sampler,
+        sampler_vocab: usize,
+    ) -> D1Result<u32> {
+        self.model.next_token(token, sampler, sampler_vocab)
+    }
+    fn fed(&self) -> usize {
+        self.model.fed()
+    }
+    fn reset(&mut self) -> D1Result<()> {
+        self.model.reset()
+    }
+    fn kept_bytes(&self) -> Option<u64> {
+        self.model.kept_bytes()
+    }
+    fn keep(&mut self) -> D1Result<Kept> {
+        self.model.keep()
+    }
+    fn put_back(&mut self, kept: &Kept) -> D1Result<()> {
+        self.model.put_back(kept)
+    }
+    fn kept_generation(&self) -> u64 {
+        self.model.kept_generation()
+    }
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        self.model.kv_transform()
+    }
+}
+
+impl<E: TargetEmbedding> WindowModel for D1OnStep<E> {
+    fn draft_conditioning(&self) -> Option<TargetConditioning<'_>> {
+        self.model.draft_conditioning()
+    }
+    fn run_window(&mut self, inputs: &[u32]) -> D1Result<()> {
+        self.armed()?;
+        self.model.run_window(inputs)?;
+        self.rows = (0..inputs.len())
+            .map(|row| {
+                WindowModel::row_logits(&mut self.model, row, self.vocab).and_then(|row| {
+                    row.ok_or_else(|| {
+                        EngError::BadRequest("a window row without logits".to_owned())
+                    })
+                })
+            })
+            .collect::<D1Result<_>>()?;
+        Ok(())
+    }
+    fn run_window_greedy(&mut self, inputs: &[u32], sampler_vocab: usize) -> D1Result<()> {
+        self.armed()?;
+        self.rows.clear();
+        self.model.run_window_greedy(inputs, sampler_vocab)
+    }
+    fn draw(&mut self, row: usize, sampler: &mut Sampler, sampler_vocab: usize) -> D1Result<u32> {
+        self.model.draw(row, sampler, sampler_vocab)
+    }
+    fn row_logits(&mut self, row: usize, sampler_vocab: usize) -> D1Result<Option<Vec<f32>>> {
+        self.model.row_logits(row, sampler_vocab)
+    }
+    fn apply_replay_plan(&mut self, plan: &ReplayPlan) -> D1Result<()> {
+        self.model.apply_replay_plan(plan)
+    }
+    fn last_verify_step_kind(&self) -> VerifyStepKind {
+        self.model.last_verify_step_kind()
+    }
+    fn tap_snapshot_bytes(&self) -> u64 {
+        self.model.tap_snapshot_bytes()
+    }
+    fn snapshot_taps(&self) -> Option<TapSnapshot> {
+        self.model.snapshot_taps()
+    }
+    fn restore_taps(&mut self, snapshot: &TapSnapshot) -> D1Result<()> {
+        self.model.restore_taps(snapshot)
+    }
+    fn commit_window(&mut self, commit: &Commit) -> D1Result<()> {
+        self.model.commit_window(commit)
+    }
+}
+
+impl<E: TargetEmbedding> D1Subject for D1OnStep<E> {
+    type State = Kept;
+    fn snapshot(&mut self) -> D1Result<Kept> {
+        self.model.keep()
+    }
+    fn restore(&mut self, state: &Kept) -> D1Result<()> {
+        self.model.put_back(state)
+    }
+    fn state_difference(&self, _left: &Kept, _right: &Kept) -> Option<String> {
+        Some(
+            "the state checks arrive with the R2c session-state identity (S2b); this device run compared no state"
+                .to_owned(),
+        )
+    }
+    fn window_rows(&self) -> D1Result<Vec<Vec<f32>>> {
+        Ok(self.rows.clone())
+    }
+    fn inject_fault(&mut self, fault: Fault) {
+        self.fault = Some(fault);
+    }
+}
+
+/// The D1 oracle's logit checks on real hardware, through the shared `LoopStep` and the
+/// production window model: a window's rows equal the one-row steps (A), no row depends on a
+/// later one (C) and a tie breaks low on both legs (E). Runs under `fifi-gpu-run`; skips
+/// without a device.
+#[test]
+fn d1_real_device_ngram_arm_passes_the_logit_checks_on_the_shared_step() {
+    use crate::family::speculate::d1_oracle::{full_logits, later_rows_isolated, ties_break_low};
+    use crate::family::speculate::taps::{
+        FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, TargetTapSpec,
+    };
+
+    if !device_present("d1_real_device") {
+        eprintln!("skipped: no CUDA device");
+        return;
+    }
+    let f: &'static SynthG4Fixture = Box::leak(Box::new(SynthG4Fixture::open()));
+    let step = LoopStep::open_model_with_kv(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+        false,
+    )
+    .expect("open LoopStep");
+    let taps = FeatureTapBuffer::new(
+        TargetTapSpec::new(
+            vec![FINAL_NORM_TAP_SENTINEL],
+            SYNTH_HIDDEN,
+            step.visit_count(),
+        )
+        .expect("tap spec"),
+    );
+    let backend = TappedSpecBackend::over(step, taps, FixtureEmbedding(f));
+    let mut subject = D1OnStep::new(StepWindowModel::over(backend), SYNTH_VOCAB);
+    let prompt: Vec<u32> = (0..36u32)
+        .map(|i| (i * 13 + 7) % SYNTH_VOCAB as u32)
+        .collect();
+    subject
+        .feed_rows(&prompt)
+        .expect("prefill through the window model");
+    assert_eq!(subject.fed(), prompt.len());
+    let rows = |n: usize| {
+        [3u32, 1, 4, 1, 5, 2, 6, 0]
+            .into_iter()
+            .take(n)
+            .collect::<Vec<_>>()
+    };
+    let alternatives = [0u32, 7, 3, 5];
+    for n in [2usize, 4, 8] {
+        let tally = full_logits(&mut subject, &rows(n)).expect("A: full logits");
+        assert_eq!(tally.comparisons, n);
+        later_rows_isolated(&mut subject, &rows(n), &alternatives).expect("C: later rows isolated");
+    }
+    ties_break_low(&mut subject, SYNTH_VOCAB, &rows(4)).expect("E: ties break low");
+    assert_eq!(
+        subject.fed(),
+        prompt.len(),
+        "every oracle leg restores its snapshot"
+    );
+    eprintln!(
+        "d1_real_device: A, C and E hold on the shared LoopStep over {} prompt rows, windows of 2, 4 and 8",
+        prompt.len()
+    );
+}

@@ -23,13 +23,62 @@ const MAX_BATCH_ROWS: usize = 16;
 /// Bounded host-RAM embedding row cache capacity (`4,096 * 4096 * 4 B = 64 MiB` max, `0 B` VRAM).
 const HOST_EMBED_CACHE_ROWS: usize = 4096;
 
+/// What a verify window needs from the target model's embedding: host rows of its own
+/// `token_embd.weight` for the rows it feeds or verifies, and — when the provider is also a
+/// draft output — that output, for the conditioning a model-conditioned drafter reads from the
+/// captured taps. The step's own embedding table stays where it is; this is the host-side read.
+pub(crate) trait TargetEmbedding {
+    fn embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngError>;
+    /// The draft output behind this embedding, when a model-conditioned drafter shares it.
+    fn draft_output(&self) -> Option<&dyn DraftOutput> {
+        None
+    }
+}
+
+/// Rows of the target's own `token_embd.weight`, read from the GGUF through the bounded host
+/// cache (`0 B` VRAM). The provider of an arm that drafts from tokens alone, such as n-gram.
+pub(crate) struct GgufEmbedding {
+    embd: GgufMatrix,
+    projector: RefCell<GgufProjector>,
+}
+
+impl GgufEmbedding {
+    pub(crate) fn new(
+        file: &Arc<GgufWeights>,
+        vocab: usize,
+        hidden: usize,
+    ) -> Result<Self, EngError> {
+        let embd = GgufMatrix::new(file.header(), "token_embd.weight", vocab, hidden)?;
+        Ok(Self {
+            embd,
+            projector: RefCell::new(
+                GgufProjector::new(Arc::clone(file)).with_row_cache(HOST_EMBED_CACHE_ROWS),
+            ),
+        })
+    }
+    fn rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngError> {
+        self.projector.borrow_mut().rows(&self.embd, tokens)
+    }
+    fn pin_row(&self, token: u32) -> Result<(), EngError> {
+        self.projector.borrow_mut().pin_row(&self.embd, token)
+    }
+    fn cache_stats(&self) -> (u64, u64) {
+        self.projector.borrow().row_cache_stats()
+    }
+}
+
+impl TargetEmbedding for GgufEmbedding {
+    fn embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngError> {
+        self.rows(tokens)
+    }
+}
+
 /// Target LM-head and embedding adapter for CUDA model-conditioned drafters (DFlash2 / DSpark).
 pub(crate) struct CudaHeadOutput {
     ctx: Rc<CudaContext>,
     stream: DeviceStream,
     head: &'static NativeWeight,
-    embd: GgufMatrix,
-    projector: RefCell<GgufProjector>,
+    embedding: GgufEmbedding,
     vocab: usize,
     hidden: usize,
     max_m: usize,
@@ -63,15 +112,12 @@ impl CudaHeadOutput {
         let x_f32 = ctx.allocate(max_m * hidden * F32)?;
         let x_q8 = ctx.allocate(q8_bytes)?;
         let y_logits = ctx.allocate(max_m * vocab * F32)?;
-        let embd = GgufMatrix::new(file.header(), "token_embd.weight", vocab, hidden)?;
+        let embedding = GgufEmbedding::new(file, vocab, hidden)?;
         Ok(Self {
             ctx,
             stream,
             head,
-            embd,
-            projector: RefCell::new(
-                GgufProjector::new(Arc::clone(file)).with_row_cache(HOST_EMBED_CACHE_ROWS),
-            ),
+            embedding,
             vocab,
             hidden,
             max_m,
@@ -83,12 +129,18 @@ impl CudaHeadOutput {
 
     /// Looks up one or more embedding rows through the shared bounded host cache (`0 B` VRAM).
     pub(crate) fn embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngError> {
-        self.projector.borrow_mut().rows(&self.embd, tokens)
+        self.embedding.rows(tokens)
+    }
+    fn pin_row(&self, token: u32) -> Result<(), EngError> {
+        self.embedding.pin_row(token)
+    }
+    fn cache_stats(&self) -> (u64, u64) {
+        self.embedding.cache_stats()
     }
 
     /// Preloads and permanently pins `token` (e.g. DFlash2's `mask_token_id`) in the host cache.
     pub(crate) fn pin_embedding(&self, token: u32) -> Result<(), EngError> {
-        self.projector.borrow_mut().pin_row(&self.embd, token)
+        self.pin_row(token)
     }
 
     /// Returns `(hits, misses)` recorded by the host embedding row cache.
@@ -97,7 +149,7 @@ impl CudaHeadOutput {
         allow(dead_code, reason = "host embed cache telemetry inspected in tests")
     )]
     pub(crate) fn embed_cache_stats(&self) -> (u64, u64) {
-        self.projector.borrow().row_cache_stats()
+        self.cache_stats()
     }
 
     fn project_chunk(&self, rows: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, EngError> {
@@ -154,9 +206,18 @@ impl CudaHeadOutput {
     }
 }
 
+impl TargetEmbedding for CudaHeadOutput {
+    fn embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngError> {
+        CudaHeadOutput::embed_rows(self, tokens)
+    }
+    fn draft_output(&self) -> Option<&dyn DraftOutput> {
+        Some(self)
+    }
+}
+
 impl DraftOutput for CudaHeadOutput {
     fn embedding(&self, token: u32) -> Result<Vec<f32>, EngError> {
-        self.projector.borrow_mut().rows(&self.embd, &[token])
+        self.embedding.rows(&[token])
     }
 
     fn project(&self, hidden: &[f32]) -> Result<Vec<f32>, EngError> {

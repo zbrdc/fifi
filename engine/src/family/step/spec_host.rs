@@ -12,7 +12,7 @@ use std::sync::Arc;
 use crate::EngError;
 use crate::family::executor::SpeculativeDecode;
 use crate::family::session::Kept;
-use crate::family::speculate::cuda_output::CudaHeadOutput;
+use crate::family::speculate::cuda_output::{CudaHeadOutput, TargetEmbedding};
 use crate::family::speculate::dflash2::Dflash2Drafter;
 use crate::family::speculate::driver::{Speculator, TargetConditioning};
 use crate::family::speculate::planner::{VerifyCostModel, VerifyStepKind};
@@ -921,29 +921,36 @@ pub(crate) trait TappedStep {
 
 /// Shared [`StepVerifyBackend`] adapter pairing any [`TappedStep`] with [`FeatureTapBuffer`] and
 /// [`CudaHeadOutput`].
-pub(crate) struct TappedSpecBackend<S> {
+pub(crate) struct TappedSpecBackend<S, E = CudaHeadOutput> {
     step: S,
     taps: FeatureTapBuffer,
-    output: CudaHeadOutput,
+    output: E,
     pending_window: Option<(usize, usize)>,
 }
 
-impl<S: TappedStep> TappedSpecBackend<S> {
+impl<S: TappedStep, E: TargetEmbedding> TappedSpecBackend<S, E> {
     pub(crate) fn new(
         mut step: S,
         file: &Arc<GgufWeights>,
         taps: FeatureTapBuffer,
-        output: CudaHeadOutput,
+        output: E,
     ) -> Result<Self, EngError> {
         step.configure_dormant_identity(file.header())?;
-        Ok(Self {
+        Ok(Self::over(step, taps, output))
+    }
+
+    /// The backend over a step whose GGUF identity is already bound, or that has none to bind.
+    pub(crate) fn over(step: S, taps: FeatureTapBuffer, output: E) -> Self {
+        Self {
             step,
             taps,
             output,
             pending_window: None,
-        })
+        }
     }
+}
 
+impl<S: TappedStep> TappedSpecBackend<S, CudaHeadOutput> {
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "host embed cache telemetry inspected in tests")
@@ -953,7 +960,7 @@ impl<S: TappedStep> TappedSpecBackend<S> {
     }
 }
 
-impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
+impl<S: TappedStep, E: TargetEmbedding> StepVerifyBackend for TappedSpecBackend<S, E> {
     const OPERATION: &'static str = S::OPERATION;
 
     fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
@@ -1093,7 +1100,9 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
     }
 
     fn draft_conditioning(&self) -> Option<TargetConditioning<'_>> {
-        Some(self.taps.as_conditioning(&self.output))
+        self.output
+            .draft_output()
+            .map(|output| self.taps.as_conditioning(output))
     }
 
     fn tap_snapshot_bytes(&self) -> u64 {
