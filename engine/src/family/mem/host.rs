@@ -221,6 +221,12 @@ impl HostFacts {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_process_resident(mut self, bytes: u64) -> Self {
+        self.process_rss = bytes;
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_reclaimable_cache(mut self, inactive_file: u64) -> Self {
         self.cgroup_room = self
             .cgroup_remaining

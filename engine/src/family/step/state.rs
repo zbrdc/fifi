@@ -6,7 +6,9 @@
 use super::attend::{Cache, IndexerCache};
 use super::delta::{Delta, DeltaState};
 #[cfg(feature = "native-cuda")]
-use super::layout::{CheckpointPlan, ring_cell_runs, standalone_plane_layout};
+use super::layout::{
+    CheckpointPlan, ring_cell_runs, standalone_plane_layout, visit_kv_bytes_per_position,
+};
 use super::layout::{
     PositionEncoding, QsaIndexerSpec, RecurrentKind, SlidingWindow, StepStateLayout,
 };
@@ -582,6 +584,57 @@ impl State<DefaultBuffer> {
             (Some(rings), Some(records)) => Some((rings, records)),
             _ => None,
         }
+    }
+
+    /// Returns actual physical device bytes allocated across `(global_kv, sliding_window_kv, recurrent_state)`.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn category_backed_bytes(&self) -> (u64, u64, u64) {
+        let recurrent: u64 = self
+            .running()
+            .map(|b| b.bytes() as u64)
+            .sum::<u64>()
+            .saturating_add(self.external_kv.as_ref().map_or(0, |b| b.bytes() as u64));
+        let mut global_kv = 0u64;
+        let mut swa_kv = 0u64;
+        for (slot, spec) in self.visit_meta.iter().enumerate() {
+            let k = self.keys.get(slot).map_or(0, |b| b.bytes() as u64);
+            let v = self
+                .values
+                .get(slot)
+                .and_then(Option::as_ref)
+                .map_or(0, |b| b.bytes() as u64);
+            let idx = self
+                .index_keys
+                .get(slot)
+                .and_then(Option::as_ref)
+                .map_or(0, |b| b.bytes() as u64);
+            let total = k.saturating_add(v).saturating_add(idx);
+            if spec.sliding.is_some() {
+                swa_kv = swa_kv.saturating_add(total);
+            } else {
+                global_kv = global_kv.saturating_add(total);
+            }
+        }
+        (global_kv, swa_kv, recurrent)
+    }
+
+    /// Returns exact global-attention KV plus QSA indexer key bytes per logical cell.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn global_kv_bytes_per_position(&self) -> u64 {
+        let mut total = 0u64;
+        for spec in &self.visit_meta {
+            if spec.sliding.is_none()
+                && let Ok(bytes) = visit_kv_bytes_per_position(
+                    spec.row_shape,
+                    spec.k_format,
+                    spec.v_format,
+                    spec.indexer,
+                )
+            {
+                total = total.saturating_add(bytes);
+            }
+        }
+        total
     }
 
     /// Reallocates the carried state to `layout`, preserving recurrent buffers and the first

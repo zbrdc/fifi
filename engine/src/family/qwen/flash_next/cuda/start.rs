@@ -64,7 +64,7 @@ use crate::{
         exl3::source::PackReader,
         exl3_pack::layer_name,
         expert_placement::ExpertPlacement,
-        mem::Facts,
+        mem::{Facts, resource_ledger::ResourceLedger},
         project::cuda::{CudaProjector, CudaWeight, CudaWeights, Reserve, exl3::Exl3Weight},
         qwen::flash_next::{
             artifact::{pack_identity, tokenizer_pin},
@@ -603,14 +603,7 @@ fn build_driver_resolving(
     sampler_vocab: usize,
     prefill_chunk: u32,
     mut guard: Option<BuildGuard>,
-) -> Result<
-    (
-        StepDriver,
-        ExpertPlacement,
-        std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
-    ),
-    EngError,
-> {
+) -> Result<(StepDriver, ExpertPlacement, Arc<ResourceLedger>), EngError> {
     super::driver::chunk::prof::check_switch_spelling()?;
     let refill_timing =
         super::driver::chunk::prof::check_switch_env("INFERENCE_FLASH_NEXT_DISK_PROFILE")?;
@@ -1004,7 +997,7 @@ fn build_driver_resolving(
         Buffered(Box<dyn RecordSource>),
         Rung(Box<bank_source::RungSource>),
     }
-    let source = if ring_reader {
+    let (source, host_ring_bytes) = if ring_reader {
         let bytes = bank_source::RungSource::backing_bytes(checkpoint, artifact, RUNG_RING_SLOTS)?;
         let backing: &'static mut [u8] = Box::leak(vec![0u8; bytes].into_boxed_slice());
         // The serve-state pattern of the exl3 bank: register the plain
@@ -1025,11 +1018,11 @@ fn build_driver_resolving(
             "flash-next cuda: record source: the pooled ring store, {}",
             staged.read_mode().plain()
         );
-        Source::Rung(Box::new(staged))
+        (Source::Rung(Box::new(staged)), bytes as u64)
     } else {
         let staged = bank_source::PackRecordSource::new(checkpoint)?;
         layout = staged.layout().clone();
-        Source::Buffered(Box::new(staged))
+        (Source::Buffered(Box::new(staged)), 0)
     };
     // LEAK: only the disk rung keeps its reader for the process lifetime — its every-miss
     // reads outlive this start, and the `static borrow reaches the step. Every other tier
@@ -1206,6 +1199,7 @@ fn build_driver_resolving(
         matches!(host_plan.mode, HostMode::Disk),
     );
     switches.require_funded_ring(ring_reason)?;
+    let mut dev_ring_bytes = 0u64;
     if ring_reason.is_none() {
         let uploads = switches.ring;
         let slots = block.plan_ring(
@@ -1226,10 +1220,11 @@ fn build_driver_resolving(
                 ring_budget
             );
         } else {
+            dev_ring_bytes = (slots as u64).saturating_mul(record_bytes as u64);
             eprintln!(
                 "flash-next cuda: prefill ring of {slots} slots ({:.2} GiB) behind the bank; \
                  shared prefill whole-chunk at {} rows and above, {} uploads",
-                slots as f64 * record_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                dev_ring_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 wanted.ring_rows,
                 uploads.label()
             );
@@ -1385,8 +1380,12 @@ fn build_driver_resolving(
         );
         StepDriver::Token(TokenDriver::new(CardDevice::new(step, moe), feeds, shape)?)
     };
-    let ledger = crate::family::mem::resource_ledger::ResourceLedger::cuda_arc(ctx);
-    ledger.record_tier_plan(&load.context.plan, load.kv_bytes);
+    let dev = (placement.vram_bytes, dev_ring_bytes);
+    let host = (
+        host_plan.store_bytes,
+        host_ring_bytes + victim_bytes + prefetch_backing as u64,
+    );
+    let ledger = ResourceLedger::adopt_cuda_load(ctx, &load, dev, host);
     Ok((driver, placement, ledger))
 }
 

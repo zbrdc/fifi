@@ -325,6 +325,23 @@ pub(crate) trait DeviceStep {
         let info = io.ctx.memory_info().ok()?;
         Some((info.total as u64, info.free as u64, 0))
     }
+
+    /// Reclassifies initial pre-allocated device KV and recurrent buffers onto `ledger` after the
+    /// startup snapshot so [`DeviceStepper`] and [`PooledSessions`] conserve physical memory.
+    fn adopt_initial_ledger(&self, ledger: &ResourceLedger) {
+        #[cfg(feature = "native-cuda")]
+        if let Some((state, _)) = self.step_state() {
+            let (global_kv, swa_kv, recurrent) = state.category_backed_bytes();
+            ledger.adopt_preallocated_categories(
+                ledger.canonical_device_domain(),
+                global_kv,
+                swa_kv,
+                recurrent,
+            );
+        }
+        #[cfg(not(feature = "native-cuda"))]
+        let _ = ledger;
+    }
 }
 
 /// Shared [`TokenStepper`] over any [`DeviceStep`].
@@ -342,6 +359,7 @@ impl<D: DeviceStep> DeviceStepper<D> {
     pub(crate) fn over(device: D) -> Self {
         let (total, free, reserve) = device.device_memory_bounds().unwrap_or((0, 0, 0));
         let ledger = Arc::new(ResourceLedger::from_current_host(total, free, reserve));
+        device.adopt_initial_ledger(&ledger);
         Self {
             device,
             pos: 0,

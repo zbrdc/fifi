@@ -474,7 +474,6 @@ impl StepProgressiveKvCoordinator {
         self.populated_tokens
     }
 
-    #[cfg(test)]
     pub(crate) fn committed_turn_credits(&self) -> usize {
         self.committed_turn_credits
     }

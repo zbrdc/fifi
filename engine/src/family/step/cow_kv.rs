@@ -568,6 +568,16 @@ mod cuda {
             }
         }
 
+        pub(crate) fn ledger_summary(
+            &self,
+            delta_bytes: u64,
+        ) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
+            let fixed = delta_bytes
+                .saturating_add(self.per_part_overhead_bytes())
+                .saturating_add(STEP_PARAMS_BYTES as u64);
+            self.pool.borrow().ledger_summary(fixed)
+        }
+
         pub(crate) fn accounting(&self, logical_tokens_total: usize) -> CowBlockAccounting {
             let st = self.pool.borrow().stats();
             let bytes_per_block = self.pool.borrow().bytes_per_block();
@@ -1355,6 +1365,46 @@ mod cuda {
         Ok(restored)
     }
 
+    /// Derives authoritative [`PooledKvBackingSummary`] for any `LoopStep` (shared CoW slab vs
+    /// per-part linear/fixed state).
+    pub(crate) fn step_kv_backing_summary(
+        state: &State,
+        cow_pool: Option<&StepCowPool>,
+    ) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
+        let (_, _, recurrent) = state.category_backed_bytes();
+        if let Some(cow) = cow_pool {
+            return cow.ledger_summary(recurrent);
+        }
+        crate::family::mem::resource_ledger::PooledKvBackingSummary::LinearPerPart {
+            fixed_bytes_per_part: recurrent.saturating_add(STEP_PARAMS_BYTES as u64),
+            bytes_per_cell: state.global_kv_bytes_per_position(),
+        }
+    }
+
+    /// Reclassifies startup `LoopStep` physical state/slab backing out of `snapshot_unattributed_external`.
+    pub(crate) fn adopt_step_initial_ledger(
+        state: &State,
+        cow_pool: Option<&StepCowPool>,
+        ledger: &crate::family::mem::resource_ledger::ResourceLedger,
+    ) {
+        let (global_kv, swa_kv, recurrent) = state.category_backed_bytes();
+        let dom = ledger.canonical_device_domain();
+        if let Some(cow) = cow_pool {
+            let slab = cow.pool_rc().borrow().total_vram_bytes() as u64;
+            let fixed = recurrent
+                .saturating_add(cow.per_part_overhead_bytes())
+                .saturating_add(STEP_PARAMS_BYTES as u64);
+            ledger.adopt_preallocated_categories(dom, slab, 0, fixed);
+        } else {
+            ledger.adopt_preallocated_categories(
+                dom,
+                global_kv,
+                swa_kv,
+                recurrent.saturating_add(STEP_PARAMS_BYTES as u64),
+            );
+        }
+    }
+
     /// Device pointer tables built once per batched multi-sequence decode window sub-batch.
     pub(crate) struct StepWindowTables<'b> {
         pub(crate) conv: Vec<StateRows<'b>>,
@@ -1729,12 +1779,12 @@ mod cuda {
 
 #[cfg(feature = "native-cuda")]
 pub(crate) use cuda::{
-    StepCowAttend, StepCowPart, StepCowPool, StepWindowTables, alloc_step_part_state,
-    build_step_window_tables, cow_cap_ceiling, dormant_window_after_step,
+    StepCowAttend, StepCowPart, StepCowPool, StepWindowTables, adopt_step_initial_ledger,
+    alloc_step_part_state, build_step_window_tables, cow_cap_ceiling, dormant_window_after_step,
     dormant_window_before_step, export_step_snapshot, finish_window_draw_and_status,
     import_step_snapshot, multi_row_attend_dispatch, open_step_state_cow_or_dormant,
     prepare_window_cow, prepare_window_step_params, restore_cow_park_anchor_opt,
-    save_cow_park_anchor_opt,
+    save_cow_park_anchor_opt, step_kv_backing_summary,
 };
 
 #[cfg(test)]
@@ -2159,6 +2209,143 @@ mod tests {
             .expect("reclaimed blocks must be re-allocatable after drop");
         assert_eq!(pool.pool_rc().borrow().stats().in_use_blocks, 2);
         drop(cow_reuse);
+        stream.synchronize().expect("sync");
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn cuda_step_cow_pool_resource_ledger_conservation() {
+        use crate::family::cell_pool::CellPool;
+        use crate::family::kv_format::KvRowShape;
+        use crate::family::mem::resource_ledger::{
+            PooledKvLedgerInput, ResourceCategory, ResourceLedger,
+        };
+        use crate::family::step::layout::{KV_INT8_G32, StepStateLayout};
+        use crate::family::step::scratch::{OnDevice, Zeroed};
+        use crate::family::step::snapshot::StateSnapshot;
+        use crate::family::step::state::State;
+        use crate::kernels::cuda::resident::step_params::STEP_PARAMS_BYTES;
+        use crate::kernels::cuda::{CudaContext, device_present};
+
+        if !device_present("cuda_step_cow_pool_resource_ledger_conservation") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("cuda stream");
+        let geom = CowKvGeometry {
+            attend_slots: 4,
+            heads_q: 16,
+            heads_kv: 2,
+            head_dim: 256,
+            q8_kv: true,
+            kv_transform: KvTransformMeta::NONE,
+        };
+        let pool = StepCowPool::open_for_test(&ctx, geom, 9, 4).expect("cow pool");
+        let slab_bytes = pool.pool_rc().borrow().total_vram_bytes() as u64;
+        let bpb = pool.pool_rc().borrow().bytes_per_block() as u64;
+        let layout = StepStateLayout::builder(512)
+            .recurrent(2, 32, 64)
+            .attention_uniform(
+                4,
+                KV_INT8_G32,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 256,
+                },
+                None,
+            )
+            .finalize()
+            .expect("layout");
+        let params_a = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("params a");
+        let params_b = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("params b");
+        let state_a =
+            State::from_layout_external_kv(&Zeroed(OnDevice(&ctx)), &layout).expect("state a");
+        let state_b =
+            State::from_layout_external_kv(&Zeroed(OnDevice(&ctx)), &layout).expect("state b");
+
+        let ledger = ResourceLedger::cuda_arc(&ctx);
+        let dom = ledger.canonical_device_domain();
+        let before_adopted = ledger.snapshot().domain(dom);
+        adopt_step_initial_ledger(&state_a, Some(&pool), &ledger);
+        let after_adopted = ledger.snapshot().domain(dom);
+        assert_eq!(
+            after_adopted.committed_physical_bytes(),
+            before_adopted.committed_physical_bytes(),
+            "adopt_step_initial_ledger must conserve total committed device bytes"
+        );
+
+        let mut cow_a = pool.new_part(&ctx, &stream, &params_a).expect("cow a");
+        let mut cow_b = pool.new_part(&ctx, &stream, &params_b).expect("cow b");
+        let fed = 256usize;
+        let shape = state_a.snapshot_shape();
+        let payload = vec![0x2Au8; shape.bytes(fed).expect("bytes")];
+        let snap = StateSnapshot::from_parts(shape, fed, payload).expect("snap");
+        let tokens: Vec<u32> = (0..=fed as u32).map(|t| 5000 + t).collect();
+        cow_a
+            .import_snapshot(
+                &stream,
+                &state_a,
+                &snap,
+                Some(&tokens),
+                pool.active_namespace(),
+            )
+            .expect("import a");
+        cow_b
+            .import_snapshot(
+                &stream,
+                &state_b,
+                &snap,
+                Some(&tokens),
+                pool.active_namespace(),
+            )
+            .expect("import b");
+
+        let cpool = CellPool::new(512);
+        let summary = step_kv_backing_summary(&state_a, Some(&pool));
+        ledger.record_pooled_kv(PooledKvLedgerInput {
+            domain: dom,
+            pool: &cpool,
+            summary,
+            total_parts: 2,
+            reclaimable_parts: 0,
+            logical_parts_ceiling: 4,
+            backed_linear_kv_bytes: 0,
+            logical_kv_bytes: 0,
+            active_occupied_tokens: 0,
+            warm_idle_kv_bytes: 0,
+            pending_credit_cells: 0,
+            logical_ceiling_cells: 512,
+            transient_resize_bytes: 0,
+        });
+        let kv_m = ledger.snapshot().category(dom, ResourceCategory::GlobalKv);
+        assert_eq!(kv_m.backed_bytes, slab_bytes);
+        assert_eq!(kv_m.occupied_bytes, 2 * bpb);
+        assert_eq!(kv_m.shared_bytes, 2 * bpb);
+        assert!(kv_m.logical_bytes >= slab_bytes);
+
+        cow_b
+            .ensure_writable(&ctx, &stream, 128, 257, pool.active_namespace())
+            .expect("cow fork b");
+        let summary_forked = step_kv_backing_summary(&state_a, Some(&pool));
+        ledger.record_pooled_kv(PooledKvLedgerInput {
+            domain: dom,
+            pool: &cpool,
+            summary: summary_forked,
+            total_parts: 2,
+            reclaimable_parts: 0,
+            logical_parts_ceiling: 4,
+            backed_linear_kv_bytes: 0,
+            logical_kv_bytes: 0,
+            active_occupied_tokens: 0,
+            warm_idle_kv_bytes: 0,
+            pending_credit_cells: 0,
+            logical_ceiling_cells: 512,
+            transient_resize_bytes: 0,
+        });
+        let kv_forked = ledger.snapshot().category(dom, ResourceCategory::GlobalKv);
+        assert_eq!(kv_forked.occupied_bytes, 4 * bpb);
+        drop(cow_b);
+        drop(cow_a);
         stream.synchronize().expect("sync");
     }
 }

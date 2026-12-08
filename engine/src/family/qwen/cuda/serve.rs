@@ -23,11 +23,12 @@ use super::step::{
     LoopPart, LoopPrefixPath, LoopStep, Routing, looped, step_pooled_sessions_from_env,
 };
 use crate::EngError;
-use crate::family::mem::phase_residency::KvGrowthStep;
 use crate::family::{
     engine_announce::{bounded_context, spawn_planned_engine},
     executor::{EitherExecutor, SerialDecode},
     flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec},
+    mem::phase_residency::KvGrowthStep,
+    mem::resource_ledger::{PooledKvBackingSummary, ResourceLedger},
     project::Projector,
     project::cuda::{BorrowedLoader, CudaWeights, served_admission},
     qwen::recipe::{Model, ROUTED_EXPERTS, layers, routed_experts, tensors},
@@ -924,6 +925,10 @@ impl PooledDeviceStep for CardDevice {
         self.step.total_device_bytes()
     }
 
+    fn kv_backing_summary(&self) -> Option<PooledKvBackingSummary> {
+        Some(self.step.kv_backing_summary())
+    }
+
     fn expert_residency_vram(&self) -> (u64, u64, usize) {
         self.step.expert_residency_vram()
     }
@@ -1101,6 +1106,7 @@ impl DeviceStep for CardDevice {
         fn takes_tokens(&self) -> bool;
         fn kept_bytes(&self) -> u64;
         fn keep(&self, rows: usize) -> Result<Kept, EngError>;
+        fn adopt_initial_ledger(&self, ledger: &ResourceLedger) -> ();
     );
 }
 

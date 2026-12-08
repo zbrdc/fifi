@@ -193,6 +193,40 @@ fn checked_add(a: usize, b: usize, what: &str) -> Result<usize, EngError> {
     a.checked_add(b).ok_or_else(|| mem_overflow(what))
 }
 
+/// Computes exact per-position KV plus QSA indexer key bytes for one attention visit.
+pub(crate) fn visit_kv_bytes_per_position(
+    row_shape: KvRowShape,
+    k_format: KvFormat,
+    v_format: Option<KvFormat>,
+    indexer: Option<QsaIndexerSpec>,
+) -> Result<u64, EngError> {
+    let k_bytes = k_format.plane_position_bytes(row_shape)?;
+    let v_bytes = match v_format {
+        Some(vf) => vf.plane_position_bytes(row_shape)?,
+        None => 0,
+    };
+    let idx_bytes = match indexer {
+        Some(idx) => {
+            idx.validate()?;
+            let key_bytes = (idx.idx_dim as u64)
+                .checked_mul(F32_BYTES as u64)
+                .ok_or_else(|| mem_overflow("qsa index key bytes"))?;
+            if !key_bytes.is_multiple_of(idx.ratio as u64) {
+                return Err(EngError::BadRequest(format!(
+                    "step state layout: QSA key bytes {key_bytes} do not divide by ratio {}",
+                    idx.ratio
+                )));
+            }
+            key_bytes / (idx.ratio as u64)
+        }
+        None => 0,
+    };
+    k_bytes
+        .checked_add(v_bytes)
+        .and_then(|v| v.checked_add(idx_bytes))
+        .ok_or_else(|| mem_overflow("kv bytes per position"))
+}
+
 /// Rounds `value` up to the next multiple of `align` (which must be a nonzero power of two).
 pub(crate) fn align_up(value: usize, align: usize) -> Result<usize, EngError> {
     if align == 0 || !align.is_power_of_two() {
@@ -1639,33 +1673,21 @@ impl StepStateLayout {
 
     /// Exact KV (plus pooled QSA indexer key) bytes per logical position across all visits.
     pub(crate) fn kv_bytes_per_position(&self) -> Result<u64, EngError> {
+        self.kv_bytes_per_position_filtered(true)
+    }
+
+    fn kv_bytes_per_position_filtered(&self, include_sliding: bool) -> Result<u64, EngError> {
         let mut total = 0u64;
         for visit in &self.attention {
-            let k_bytes = visit.k_format.plane_position_bytes(visit.row_shape)?;
-            let v_bytes = match visit.v_format {
-                Some(vf) => vf.plane_position_bytes(visit.row_shape)?,
-                None => 0,
-            };
-            let idx_bytes = match visit.indexer {
-                Some(idx) => {
-                    idx.validate()?;
-                    let key_bytes = (idx.idx_dim as u64)
-                        .checked_mul(F32_BYTES as u64)
-                        .ok_or_else(|| mem_overflow("qsa index key bytes"))?;
-                    if !key_bytes.is_multiple_of(idx.ratio as u64) {
-                        return Err(EngError::BadRequest(format!(
-                            "step state layout: QSA key bytes {key_bytes} do not divide by ratio {}",
-                            idx.ratio
-                        )));
-                    }
-                    key_bytes / (idx.ratio as u64)
-                }
-                None => 0,
-            };
-            let per_layer = k_bytes
-                .checked_add(v_bytes)
-                .and_then(|v| v.checked_add(idx_bytes))
-                .ok_or_else(|| mem_overflow("kv bytes per position"))?;
+            if !include_sliding && visit.sliding.is_some() {
+                continue;
+            }
+            let per_layer = visit_kv_bytes_per_position(
+                visit.row_shape,
+                visit.k_format,
+                visit.v_format,
+                visit.indexer,
+            )?;
             total = total
                 .checked_add(per_layer)
                 .ok_or_else(|| mem_overflow("kv bytes per position"))?;

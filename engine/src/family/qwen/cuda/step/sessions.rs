@@ -21,12 +21,14 @@ use crate::family::decode_step::window::{
     WINDOW_MAX_ROWS, WindowScratch, batched_window_enabled, window_chunk_ranges,
 };
 use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
+use crate::family::mem::resource_ledger::{PooledKvBackingSummary, ResourceLedger};
 use crate::family::sampler::Sampler;
 use crate::family::step::cow_kv::{
-    StepWindowTables, alloc_step_part_state, build_step_window_tables, dormant_window_after_step,
-    dormant_window_before_step, export_step_snapshot, finish_window_draw_and_status,
-    import_step_snapshot, multi_row_attend_dispatch, prepare_window_cow,
-    prepare_window_step_params, restore_cow_park_anchor_opt, save_cow_park_anchor_opt,
+    StepWindowTables, adopt_step_initial_ledger, alloc_step_part_state, build_step_window_tables,
+    dormant_window_after_step, dormant_window_before_step, export_step_snapshot,
+    finish_window_draw_and_status, import_step_snapshot, multi_row_attend_dispatch,
+    prepare_window_cow, prepare_window_step_params, restore_cow_park_anchor_opt,
+    save_cow_park_anchor_opt, step_kv_backing_summary,
 };
 use crate::family::step::delta::{DeltaNames, Rule as DeltaRule, RuleNames as DeltaRuleNames};
 use crate::family::step::layout::{AttentionSpec, KV_INT8_G32, RecurrentKind, StepStateLayout};
@@ -556,6 +558,16 @@ impl LoopStep<'_> {
             .map_or(u64::MAX, |bytes| {
                 bytes.saturating_add(STEP_PARAMS_BYTES as u64)
             })
+    }
+
+    /// Authoritative pooled KV backing summary for `ResourceLedger` accounting.
+    pub(crate) fn kv_backing_summary(&self) -> PooledKvBackingSummary {
+        step_kv_backing_summary(&self.state, self.cow_pool.as_ref())
+    }
+
+    /// Reclassifies startup `LoopStep` state/slab allocations onto `ledger`.
+    pub(crate) fn adopt_initial_ledger(&self, ledger: &ResourceLedger) {
+        adopt_step_initial_ledger(&self.state, self.cow_pool.as_ref(), ledger);
     }
 
     /// Free device memory now, or `None` when the card cannot be queried.

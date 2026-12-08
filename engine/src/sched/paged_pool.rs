@@ -477,6 +477,11 @@ impl PagedBlockPool {
         self.pending_unpins.len()
     }
 
+    /// Total physical blocks currently held by uncompleted deferred-unpin fences.
+    pub fn pending_unpin_block_count(&self) -> usize {
+        self.pending_unpins.values().map(Vec::len).sum()
+    }
+
     /// Atomically allocates `n` fresh blocks with reference count `1`.
     /// Never returns [`NULL_BLOCK`]. On insufficient capacity, leaves the pool unchanged.
     pub fn allocate(&mut self, n: usize) -> Result<Vec<u32>, EngError> {

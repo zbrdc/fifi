@@ -45,6 +45,7 @@ use crate::EngError;
 use crate::family::AttentionKind;
 use crate::family::executor::{ExecutorOps, GenerationState};
 use crate::family::gguf_model::{Inventory, Role};
+use crate::family::mem::resource_ledger::ResourceLedger;
 use crate::family::project::cuda::{CudaWeight, CudaWeights, WeightLayout};
 use crate::family::qwen::qwen36::cuda::rules::check_token_id;
 use crate::family::sampler::Sampler;
@@ -105,7 +106,7 @@ pub(crate) struct CardSession {
     pub(super) compact_draws: usize,
     eos: Arc<[u32]>,
     sampler_vocab: usize,
-    ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ledger: Arc<ResourceLedger>,
 }
 
 /// Mutable inference state for one sequence across all peer shards. Weights, streams,
@@ -314,22 +315,7 @@ impl CardSession {
         if chunk.is_some() && effective_limits != prefix_limits {
             eprintln!("q36 cuda: prefix reuse disabled for experimental P2P chunked prefill");
         }
-        let (dev_total, dev_free) = stack.contexts().iter().fold((0u64, 0u64), |acc, ctx| {
-            ctx.memory_info().ok().map_or(acc, |info| {
-                (
-                    acc.0.saturating_add(info.total as u64),
-                    acc.1.saturating_add(info.free as u64),
-                )
-            })
-        });
-        let ledger = Arc::new(
-            crate::family::mem::resource_ledger::ResourceLedger::from_current_host(
-                dev_total, dev_free, 0,
-            ),
-        );
-        for state in &states {
-            state.bind_resource_ledger(&ledger);
-        }
+        let ledger = ResourceLedger::cuda_contexts_for_states(stack.contexts(), &states);
         Ok(Self {
             stack,
             sequence: CardSequence::new(states),

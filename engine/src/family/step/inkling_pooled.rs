@@ -297,6 +297,27 @@ mod cuda {
             self.forward
                 .restore_device_native(&self.shape, snap.fed(), &snap.data)
         }
+
+        fn device_memory_bounds(&self) -> Option<(u64, u64, u64)> {
+            let total = self.total_device_bytes()?;
+            let free = self.free_device_bytes()?;
+            Some((total, free, 0))
+        }
+
+        fn adopt_initial_ledger(
+            &self,
+            ledger: &crate::family::mem::resource_ledger::ResourceLedger,
+        ) {
+            let init = self.context_cells();
+            let fixed = self.part_bytes_at(0);
+            let total = self.part_bytes_at(init);
+            ledger.adopt_preallocated_categories(
+                ledger.canonical_device_domain(),
+                total.saturating_sub(fixed),
+                0,
+                fixed,
+            );
+        }
     }
 
     impl PooledDeviceStep for InklingPooledStep {

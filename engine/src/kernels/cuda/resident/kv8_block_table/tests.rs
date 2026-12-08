@@ -3067,3 +3067,159 @@ fn cow_credit_reservation_conservation_and_overcommit_admission() {
     assert_eq!(pool.in_use_blocks(), 0);
     assert_eq!(pool.available_blocks(), 10);
 }
+
+#[test]
+fn cuda_gpu_kv_pool_ledger_conservation_cow_divergence_fault_rollback_and_fencing() {
+    use crate::family::cell_pool::CellPool;
+    use crate::family::mem::resource_ledger::{
+        PhysicalMemoryDomain, PooledKvLedgerInput, ResourceCategory, ResourceLedger,
+    };
+
+    if !testkit::device_present(
+        "cuda_gpu_kv_pool_ledger_conservation_cow_divergence_fault_rollback_and_fencing",
+    ) {
+        return;
+    }
+    let rig = Rig::new();
+    let n_kv_head = 2usize;
+    let head_dim = 256usize;
+    let max_blocks = 8usize;
+    let ns = [0x4Cu8; 32];
+    let mut pool = GpuKvBlockPool::new(&rig.ctx, 1, n_kv_head, head_dim, 16).unwrap();
+    let bpb = pool.bytes_per_block() as u64;
+    let slab_total = pool.total_vram_bytes() as u64;
+    let (dev_total, dev_free) = rig
+        .ctx
+        .memory_info()
+        .map_or((slab_total * 4, slab_total * 3), |i| {
+            (i.total as u64, i.free as u64)
+        });
+    let ledger = ResourceLedger::from_current_host(dev_total, dev_free, 0);
+    let dom = ledger.canonical_device_domain();
+    ledger.adopt_preallocated_categories(dom, slab_total, 0, 0);
+    let cpool = CellPool::new(2048);
+
+    let sync_ledger = |pool: &GpuKvBlockPool| {
+        let summary = pool.ledger_summary(4 * 1024 * 1024);
+        ledger.record_pooled_kv(PooledKvLedgerInput {
+            domain: dom,
+            pool: &cpool,
+            summary,
+            total_parts: 2,
+            reclaimable_parts: 0,
+            logical_parts_ceiling: 4,
+            backed_linear_kv_bytes: 0,
+            logical_kv_bytes: 0,
+            active_occupied_tokens: 0,
+            warm_idle_kv_bytes: 0,
+            pending_credit_cells: 0,
+            logical_ceiling_cells: 2048,
+            transient_resize_bytes: 0,
+        });
+        ledger.snapshot().category(dom, ResourceCategory::GlobalKv)
+    };
+
+    // Case 3 & 4: fork 300 tokens (2 full shared blocks + 44-token partial tail), verify shared
+    // blocks are counted once, partial tail copy holds DeferredUnpin fence (Case 6), then diverge
+    // via CoW write and inject rollback fault (Case 5).
+    let mut parent = pool
+        .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+        .unwrap();
+    pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut parent, 0, 300)
+        .unwrap();
+    parent.set_token_len(300).unwrap();
+    let mut fork = pool
+        .fork_sequence(&rig.ctx, &rig.stream, &parent, max_blocks)
+        .unwrap();
+    assert_eq!(fork.shared_full_blocks, 2);
+    let fenced_tok = fork.deferred_unpin.take().expect("partial tail fence");
+    let forked_m = sync_ledger(&pool);
+    // 2 shared blocks (ref=2) + parent tail (ref=2 w/ deferred unpin) + child tail (ref=1) = 4 in-use.
+    assert_eq!(forked_m.backed_bytes, slab_total);
+    assert_eq!(forked_m.occupied_bytes, 4 * bpb);
+    assert_eq!(forked_m.shared_bytes, 3 * bpb);
+    assert!(forked_m.logical_bytes >= 6 * bpb);
+    assert!(ledger.snapshot().domain(dom).committed_physical_bytes() <= dev_total);
+
+    // Case 6: release parent BEFORE completing CUDA event/DeferredUnpin fence: parent's old tail
+    // block remains pinned/accounted in occupied_bytes until complete_fork_unpin completes.
+    pool.release_handle_blocks(&mut parent).unwrap();
+    let fenced_sum = pool.ledger_summary(0);
+    assert!(matches!(
+        fenced_sum,
+        crate::family::mem::resource_ledger::PooledKvBackingSummary::PagedCowPool {
+            pending_unpin_blocks: 1,
+            ..
+        }
+    ));
+    let while_fenced = sync_ledger(&pool);
+    assert_eq!(
+        while_fenced.occupied_bytes,
+        4 * bpb,
+        "fenced parent tail block must remain accounted before fence release"
+    );
+    assert_eq!(while_fenced.shared_bytes, 0);
+    pool.complete_fork_unpin(fork.copy_done.as_ref(), fenced_tok)
+        .unwrap();
+    assert!(matches!(
+        pool.ledger_summary(0),
+        crate::family::mem::resource_ledger::PooledKvBackingSummary::PagedCowPool {
+            pending_unpin_blocks: 0,
+            ..
+        }
+    ));
+    let after_fence = sync_ledger(&pool);
+    assert_eq!(
+        after_fence.occupied_bytes,
+        3 * bpb,
+        "physical block occupancy drops only after reader/transfer fence finishes"
+    );
+
+    // Case 3 + Case 4 + Case 5: Two concurrent handles fork off 256 tokens cleanly (`shared_bytes == 2*bpb`).
+    let mut parent2 = fork.child;
+    let mut sibling = pool
+        .fork_sequence(&rig.ctx, &rig.stream, &parent2, max_blocks)
+        .unwrap();
+    if let Some(tok) = sibling.deferred_unpin.take() {
+        pool.complete_fork_unpin(sibling.copy_done.as_ref(), tok)
+            .unwrap();
+    }
+    let shared_m = sync_ledger(&pool);
+    // 2 shared full blocks (ref=2) + 2 private tails = 4 physical blocks, 2 shared blocks.
+    assert_eq!(shared_m.occupied_bytes, 4 * bpb);
+    assert_eq!(shared_m.shared_bytes, 2 * bpb);
+
+    // Case 5: Fault rollback during CoW write leaves GlobalKv metrics & headroom unchanged.
+    let headroom_before_fault = ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice);
+    for stage in [
+        CowFaultStage::AfterAllocBeforeCopy,
+        CowFaultStage::AfterCopyBeforeTablePublish,
+    ] {
+        pool.inject_next_cow_fault(Some(stage));
+        assert!(
+            pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut sibling.child, 10, 11)
+                .is_err()
+        );
+        let rolled = sync_ledger(&pool);
+        assert_eq!(rolled.occupied_bytes, 4 * bpb);
+        assert_eq!(rolled.shared_bytes, 2 * bpb);
+        assert_eq!(
+            ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            headroom_before_fault
+        );
+    }
+
+    // Case 4: Partial-block CoW divergence on shared block 0 allocates 1 private block (+bpb
+    // occupied) and drops shared_bytes from 2*bpb to 1*bpb once refcount drops 2->1.
+    pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut sibling.child, 10, 11)
+        .unwrap();
+    let diverged_m = sync_ledger(&pool);
+    assert_eq!(diverged_m.occupied_bytes, 5 * bpb);
+    assert_eq!(diverged_m.shared_bytes, bpb);
+
+    pool.release_handle_blocks(&mut parent2).unwrap();
+    pool.release_handle_blocks(&mut sibling.child).unwrap();
+    let end_m = sync_ledger(&pool);
+    assert_eq!(end_m.occupied_bytes, 0);
+    assert_eq!(end_m.shared_bytes, 0);
+}

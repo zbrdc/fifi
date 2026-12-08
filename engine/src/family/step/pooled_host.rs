@@ -265,6 +265,13 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn total_device_bytes(&self) -> Option<u64> {
         None
     }
+    /// Authoritative KV backing summary (`Some(...)` for CoW or non-linear pooled steps; `None`
+    /// derives linear per-part sizing from `part_bytes_at`).
+    fn kv_backing_summary(
+        &self,
+    ) -> Option<crate::family::mem::resource_ledger::PooledKvBackingSummary> {
+        None
+    }
     /// Routed expert VRAM snapshot: `(total_vram_bytes, compacted_vram_bytes, full_layer_count)`.
     fn expert_residency_vram(&self) -> (u64, u64, usize) {
         (0, 0, 0)
@@ -1141,6 +1148,34 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
 
     fn free_device_bytes(&self) -> Option<u64> {
         self.stepper.device().free_device_bytes()
+    }
+
+    fn total_device_bytes(&self) -> Option<u64> {
+        self.stepper.device().total_device_bytes().or_else(|| {
+            self.stepper
+                .device()
+                .device_memory_bounds()
+                .map(|(t, _, _)| t)
+        })
+    }
+
+    fn kv_backing_summary(&self) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
+        self.stepper
+            .device()
+            .kv_backing_summary()
+            .unwrap_or_else(|| {
+                crate::family::pooled_sessions::linear_kv_backing_summary(|c| {
+                    self.stepper.device().part_bytes_at(c)
+                })
+            })
+    }
+
+    fn resident_fed(&self) -> Option<usize> {
+        Some(self.stepper.fed())
+    }
+
+    fn adopt_initial_ledger(&self, ledger: &crate::family::mem::resource_ledger::ResourceLedger) {
+        self.stepper.device().adopt_initial_ledger(ledger);
     }
 
     fn sync_for_reclaim(&mut self) -> Result<(), EngError> {

@@ -48,13 +48,13 @@ struct StageGuard {
 }
 
 impl StageGuard {
-    fn acquire(model_dir: &Path) -> Self {
+    fn acquire(model_dir: &Path) -> Result<Self, String> {
         if !HostLedger::enabled() {
-            return Self { key: None };
+            return Ok(Self { key: None });
         }
         let staged_bytes = path_regular_file_bytes(model_dir);
         if staged_bytes == 0 {
-            return Self { key: None };
+            return Ok(Self { key: None });
         }
         let seq = STAGE_KEY_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         let key = format!(
@@ -63,9 +63,12 @@ impl StageGuard {
             model_dir.display()
         );
         if HostLedger::try_stage(&key, staged_bytes) {
-            Self { key: Some(key) }
+            Ok(Self { key: Some(key) })
         } else {
-            Self { key: None }
+            Err(format!(
+                "host ledger failed to record {staged_bytes} B stage reservation for {}",
+                model_dir.display()
+            ))
         }
     }
 
@@ -954,6 +957,14 @@ impl ResidencyManager {
         })
     }
 
+    async fn probe_used_vram_mib(&self) -> Option<u64> {
+        let probe = Arc::clone(&self.vram_probe);
+        tokio::task::spawn_blocking(move || probe().map(|r| r.used_mib))
+            .await
+            .ok()
+            .flatten()
+    }
+
     async fn switch_and_lease(self: &Arc<Self>, target_id: &str) -> Result<ResidentLease, String> {
         let _switch_guard = self.switch_lock.lock().await;
         // Another queued request may have already switched to `target_id`.
@@ -1138,7 +1149,14 @@ impl ResidencyManager {
                 dev_domain, headroom.capacity_bytes, headroom.committed_physical_bytes
             );
         }
-        let stage_guard = StageGuard::acquire(&spec.model_dir);
+        let stage_guard = match StageGuard::acquire(&spec.model_dir) {
+            Ok(guard) => guard,
+            Err(error) => {
+                let msg = format!("target {target_id}: {error}");
+                self.finish_failed_load(target_id, &msg, predictive_stage.as_ref());
+                return Err(msg);
+            }
+        };
         let stage_key = stage_guard.key().map(str::to_owned);
 
         let load_began = Instant::now();
@@ -1165,11 +1183,7 @@ impl ResidencyManager {
             }
         };
         let load_ms = load_began.elapsed().as_secs_f64() * 1000.0;
-        let probe = Arc::clone(&self.vram_probe);
-        let vram_after_load_mib = tokio::task::spawn_blocking(move || probe().map(|r| r.used_mib))
-            .await
-            .ok()
-            .flatten();
+        let vram_after_load_mib = self.probe_used_vram_mib().await;
         let vram_loaded_delta_mib = match (
             vram_after_load_mib,
             vram_after_unload_mib.or(self.vram_baseline_mib),
@@ -1184,11 +1198,7 @@ impl ResidencyManager {
                 .ok()
                 .flatten();
         let total_switch_ms = total_began.elapsed().as_secs_f64() * 1000.0;
-        let probe = Arc::clone(&self.vram_probe);
-        let post_load_mib = tokio::task::spawn_blocking(move || probe().map(|r| r.used_mib))
-            .await
-            .ok()
-            .flatten();
+        let post_load_mib = self.probe_used_vram_mib().await;
 
         let promote_candidate = self.host_weight_backing_enabled
             && !is_integrated_uma_host()
@@ -3554,7 +3564,7 @@ httpd.serve_forever()
         assert_eq!(path_regular_file_bytes(dir.path()), 4096);
         assert_eq!(path_regular_file_bytes(&dir.path().join("missing")), 0);
         // Without HOST_LEDGER enabled in test env, acquire returns an inactive guard cleanly.
-        let g = StageGuard::acquire(&gguf);
+        let g = StageGuard::acquire(&gguf).expect("inactive guard when host ledger disabled");
         assert!(g.key().is_none());
     }
 }

@@ -348,6 +348,45 @@ impl GpuKvBlockPool {
         }
     }
 
+    /// Captures an authoritative point-in-time [`PooledKvBackingSummary`] directly from physical
+    /// slab allocations, refcounts, leaf-evictable prefix blocks, and pending unpin fences.
+    pub(crate) fn ledger_summary(
+        &self,
+        fixed_bytes_per_part: u64,
+    ) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
+        let mut shared_blocks = 0usize;
+        let mut logical_ref_blocks = 0usize;
+        for b in 1..self.pool.total_blocks() {
+            let rc = self.pool.refcount(b as u32).unwrap_or(0) as usize;
+            if rc > 0 {
+                logical_ref_blocks = logical_ref_blocks.saturating_add(rc);
+                if rc >= 2 {
+                    shared_blocks = shared_blocks.saturating_add(1);
+                }
+            }
+        }
+        let evictable_blocks: usize = self
+            .caches
+            .values()
+            .map(|c| c.evictable_blocks(&self.pool))
+            .sum();
+        let pending_unpin_blocks = self.pool.pending_unpin_block_count();
+        crate::family::mem::resource_ledger::PooledKvBackingSummary::PagedCowPool {
+            fixed_bytes_per_part,
+            bytes_per_block: self.bytes_per_block() as u64,
+            block_tokens: KV8_BT_BLOCK_TOKENS,
+            slab_backed_bytes: self.total_vram_bytes() as u64,
+            usable_blocks: self.pool.usable_blocks(),
+            in_use_blocks: self.pool.in_use_blocks(),
+            shared_blocks,
+            logical_ref_blocks,
+            evictable_blocks,
+            pending_unpin_blocks,
+            reserved_private_blocks: self.reserved_private_blocks,
+            transient_cow_blocks: pending_unpin_blocks,
+        }
+    }
+
     pub(crate) fn shape(&self) -> Kv8BtSlabShape {
         self.shape
     }

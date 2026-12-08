@@ -449,6 +449,21 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn part_bytes_at(&self, cells: usize) -> u64;
     /// Free device memory now, when the card can be read.
     fn free_device_bytes(&self) -> Option<u64>;
+    /// Total physical device memory capacity in bytes, when queryable.
+    fn total_device_bytes(&self) -> Option<u64> {
+        None
+    }
+    /// Authoritative KV backing summary (`PagedCowPool` for shared GPU CoW pools, `LinearPerPart`
+    /// with `bytes_per_cell == 0` for fixed-size/nonlinear hosts, else cell stride).
+    fn kv_backing_summary(&self) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
+        linear_kv_backing_summary(|c| self.part_bytes_at(c))
+    }
+    /// Consumed positions of the part currently active inside the step (`None` if unknown).
+    fn resident_fed(&self) -> Option<usize> {
+        None
+    }
+    /// Reclassifies pre-allocated startup state onto `ledger` before `PooledSessions` accounting.
+    fn adopt_initial_ledger(&self, _ledger: &crate::family::mem::resource_ledger::ResourceLedger) {}
     /// Finishes a save staged for the part that is about to leave.
     fn finish_save(&mut self) -> Result<()> {
         Ok(())
@@ -556,7 +571,7 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     }
     /// True when parts already own their individual physical ledger allocations (e.g. via
     /// [`ResidentState::bind_resource_ledger`]), so [`PooledSessions`] avoids overwriting them with
-    /// [`ResourceLedger::record_cell_pool`].
+    /// [`ResourceLedger::record_pooled_kv`].
     const OWNS_PER_PART_LEDGER: bool = false;
     /// Shared authoritative [`ResourceLedger`] owned by this part host, when available.
     fn resource_ledger_arc(
@@ -572,6 +587,85 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     }
     /// Cancels an active copy-stream H2D restore on an inactive `part`, resetting device state.
     fn abort_part_h2d_restore(&mut self, _part: &mut Self::Part, _st: &mut DecodeSession) {}
+}
+
+/// Derives linear `(fixed_bytes_per_part, bytes_per_cell)` from `part_bytes_at`, identifying
+/// fixed-size or CoW-constant hosts (`bytes_per_cell == 0`) without multiplying state by ceiling.
+pub(crate) fn linear_kv_backing_summary(
+    part_bytes_at: impl Fn(usize) -> u64,
+) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
+    let at0 = part_bytes_at(0);
+    let at256 = part_bytes_at(256);
+    let at512 = part_bytes_at(512);
+    if at0 == u64::MAX || at256 == u64::MAX || at512 == u64::MAX {
+        let a1 = part_bytes_at(1);
+        let a2 = part_bytes_at(2);
+        let d12 = a2.saturating_sub(a1);
+        if a2 == u64::MAX || a1 == u64::MAX || d12 == 0 {
+            return crate::family::mem::resource_ledger::PooledKvBackingSummary::LinearPerPart {
+                fixed_bytes_per_part: if a1 == u64::MAX { at0 } else { a1.max(at0) },
+                bytes_per_cell: 0,
+            };
+        }
+        return crate::family::mem::resource_ledger::PooledKvBackingSummary::LinearPerPart {
+            fixed_bytes_per_part: a1.saturating_sub(d12).max(at0),
+            bytes_per_cell: d12,
+        };
+    }
+    let delta_block = at512.saturating_sub(at256);
+    if delta_block == 0 {
+        crate::family::mem::resource_ledger::PooledKvBackingSummary::LinearPerPart {
+            fixed_bytes_per_part: at512.max(at0),
+            bytes_per_cell: 0,
+        }
+    } else {
+        let bpc = (delta_block / 256).max(1);
+        crate::family::mem::resource_ledger::PooledKvBackingSummary::LinearPerPart {
+            fixed_bytes_per_part: at256.saturating_sub(bpc.saturating_mul(256)).max(at0),
+            bytes_per_cell: bpc,
+        }
+    }
+}
+
+struct TransientResizeGuard<'a> {
+    ledger: &'a crate::family::mem::resource_ledger::ResourceLedger,
+    domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
+    active: bool,
+}
+
+impl<'a> TransientResizeGuard<'a> {
+    fn begin(
+        ledger: &'a crate::family::mem::resource_ledger::ResourceLedger,
+        summary: crate::family::mem::resource_ledger::PooledKvBackingSummary,
+        new_part_bytes: u64,
+    ) -> Self {
+        use crate::family::mem::resource_ledger::PooledKvBackingSummary;
+        let domain = ledger.canonical_device_domain();
+        let active = match summary {
+            PooledKvBackingSummary::LinearPerPart {
+                fixed_bytes_per_part,
+                bytes_per_cell,
+            } if bytes_per_cell > 0 => {
+                let kv_peak = new_part_bytes.saturating_sub(fixed_bytes_per_part);
+                ledger.set_transient_peak_pair(domain, kv_peak, fixed_bytes_per_part);
+                true
+            }
+            _ => false,
+        };
+        Self {
+            ledger,
+            domain,
+            active,
+        }
+    }
+}
+
+impl Drop for TransientResizeGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.ledger.set_transient_peak_pair(self.domain, 0, 0);
+        }
+    }
 }
 
 /// One session of a [`PooledSessions`] engine.
@@ -681,12 +775,24 @@ impl<E: PartHost> PooledSessions<E> {
             PartHost::session_parking_armed(&step) || PartHost::semantic_anchors_armed(&step),
         );
         let pol = park_telemetry.policy();
-        let ledger = PartHost::resource_ledger_arc(&step).unwrap_or_else(|| {
-            let free = step.free_device_bytes().unwrap_or(0);
-            Arc::new(
-                crate::family::mem::resource_ledger::ResourceLedger::from_current_host(0, free, 0),
-            )
-        });
+        let (ledger, created_fallback_ledger) = match PartHost::resource_ledger_arc(&step) {
+            Some(existing) => (existing, false),
+            None => {
+                let total = step.total_device_bytes().unwrap_or(0);
+                let free = step.free_device_bytes().unwrap_or(0);
+                (
+                    Arc::new(
+                        crate::family::mem::resource_ledger::ResourceLedger::from_current_host(
+                            total, free, 0,
+                        ),
+                    ),
+                    true,
+                )
+            }
+        };
+        if created_fallback_ledger {
+            PartHost::adopt_initial_ledger(&step, &ledger);
+        }
         PartHost::bind_resource_ledger(&mut step, &ledger);
         park_telemetry.attach_resource_ledger(Arc::clone(&ledger));
         let pressure_gate = PressureGate::new(pol.low_watermark_pct, pol.high_watermark_pct);
@@ -766,10 +872,16 @@ impl<E: PartHost> PooledSessions<E> {
                 .filter(|&b| b < max_seqs)
         };
         let recurrent_credit_cells = if recurrent_backed_sessions.is_some() {
-            let at_one = step.part_bytes_at(1);
-            let at_two = step.part_bytes_at(2);
-            let per_cell = at_two.saturating_sub(at_one);
-            let per_session_fixed = at_one.saturating_sub(per_cell);
+            let (per_session_fixed, per_cell) = match step.kv_backing_summary() {
+                crate::family::mem::resource_ledger::PooledKvBackingSummary::LinearPerPart {
+                    fixed_bytes_per_part,
+                    bytes_per_cell,
+                } => (fixed_bytes_per_part, bytes_per_cell),
+                crate::family::mem::resource_ledger::PooledKvBackingSummary::PagedCowPool {
+                    fixed_bytes_per_part,
+                    ..
+                } => (fixed_bytes_per_part, 0),
+            };
             if per_session_fixed == 0 || per_cell == 0 {
                 0
             } else {
@@ -925,6 +1037,9 @@ impl<E: PartHost> PooledSessions<E> {
         }
         self.sweep_dropped_progressive_credits();
         self.rebalance_recurrent_credits();
+        if self.recurrent_backed_sessions.is_none() {
+            self.sync_allocated_cells();
+        }
         // Only update the continuous calm dwell clock here; physical expert restoration runs
         // asynchronously from `background_step()` so incoming request admission never stalls
         // synchronously or restores experts right before another pressure wave allocates KV.
@@ -1799,6 +1914,11 @@ impl<E: PartHost> PooledSessions<E> {
             session.slot.inner.borrow_mut().lease.resize(held);
             return Err(error);
         }
+        let _transient_guard = TransientResizeGuard::begin(
+            &self.ledger,
+            self.step.kv_backing_summary(),
+            self.step.part_bytes_at(cells),
+        );
         let began = std::time::Instant::now();
         let grown = {
             let mut inner = session.slot.inner.borrow_mut();
@@ -1810,6 +1930,7 @@ impl<E: PartHost> PooledSessions<E> {
                 }),
             }
         };
+        drop(_transient_guard);
         match grown {
             Ok(()) => {
                 eprintln!(
@@ -2018,32 +2139,178 @@ impl<E: PartHost> PooledSessions<E> {
             .set_moe_runtime_context(live_sessions, kv_pressure_ratio);
         self.update_moe_calm_clock(Instant::now());
         if !E::OWNS_PER_PART_LEDGER {
-            let warm_idle_cells: usize = self
-                .warm_idle
-                .iter()
-                .map(|entry| E::part_cells(&entry.part))
-                .sum();
-            let stride = self
-                .step
-                .part_bytes_at(2)
-                .saturating_sub(self.step.part_bytes_at(1));
-            let bytes_per_cell = if stride > 0 {
-                stride
-            } else {
-                self.step.part_bytes_at(1)
-            };
-            self.ledger.record_cell_pool(
-                crate::family::mem::resource_ledger::CellPoolLedgerInput {
+            let dom = self.ledger.canonical_device_domain();
+            let summary = self.step.kv_backing_summary();
+            let (
+                total_parts,
+                reclaimable_parts,
+                logical_parts_ceiling,
+                backed_linear_kv_bytes,
+                logical_kv_bytes,
+                active_occupied_tokens,
+                warm_idle_kv_bytes,
+                pending_credit_cells,
+            ) = self.collect_pooled_kv_ledger_stats(dom, summary);
+            self.ledger.record_pooled_kv(
+                crate::family::mem::resource_ledger::PooledKvLedgerInput {
+                    domain: dom,
                     pool: &self.pool,
-                    domain: self.ledger.canonical_device_domain(),
-                    bytes_per_cell,
-                    warm_idle_cells,
+                    summary,
+                    total_parts,
+                    reclaimable_parts,
+                    logical_parts_ceiling,
+                    backed_linear_kv_bytes,
+                    logical_kv_bytes,
+                    active_occupied_tokens,
+                    warm_idle_kv_bytes,
+                    pending_credit_cells,
                     logical_ceiling_cells: self.max_pool_ceiling,
-                    outstanding_credit_cells: 0,
-                    transient_resize_cells: 0,
+                    transient_resize_bytes: 0,
                 },
             );
         }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn collect_pooled_kv_ledger_stats(
+        &self,
+        dom: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
+        summary: crate::family::mem::resource_ledger::PooledKvBackingSummary,
+    ) -> (usize, usize, usize, u64, u64, u64, u64, usize) {
+        use crate::family::mem::resource_ledger::{PooledKvBackingSummary, ResourceCategory};
+        let (fixed, bpc) = match summary {
+            PooledKvBackingSummary::LinearPerPart {
+                fixed_bytes_per_part,
+                bytes_per_cell,
+            } => (fixed_bytes_per_part, bytes_per_cell),
+            PooledKvBackingSummary::PagedCowPool {
+                fixed_bytes_per_part,
+                ..
+            } => (fixed_bytes_per_part, 0),
+        };
+        if self.single {
+            let backed = if bpc == 0 {
+                0
+            } else {
+                let swa = self
+                    .ledger
+                    .snapshot()
+                    .category(dom, ResourceCategory::SlidingWindowKv)
+                    .backed_bytes;
+                self.step
+                    .part_bytes_at(self.step.context_cells())
+                    .saturating_sub(fixed)
+                    .saturating_sub(swa)
+            };
+            let logical = (self.max_pool_ceiling as u64).saturating_mul(bpc);
+            let occ = self.step.resident_fed().map_or_else(
+                || {
+                    self.resident
+                        .as_ref()
+                        .map_or(0, |r| r.inner.borrow().lease.cells()) as u64
+                },
+                |f| f as u64,
+            );
+            return (1, 0, 1, backed, logical, occ, 0, 0);
+        }
+        let kv_for_part = |part_cells: usize| -> u64 {
+            if bpc == 0 {
+                0
+            } else {
+                self.step.part_bytes_at(part_cells).saturating_sub(fixed)
+            }
+        };
+        let idle_cells = if self.resident.is_some() {
+            self.idle.as_ref().map_or(0, E::part_cells)
+        } else {
+            self.step.context_cells()
+        };
+        let has_untracked_step = self.resident.is_none() || self.idle.is_some();
+        let mut total_parts = usize::from(has_untracked_step);
+        let mut reclaimable_parts = 0usize;
+        let mut backed_kv = if has_untracked_step {
+            kv_for_part(idle_cells)
+        } else {
+            0
+        };
+        let mut warm_idle_kv = 0u64;
+        let mut active_occ = 0u64;
+        let mut backed_active_slack = 0usize;
+        let mut pending_credits = 0usize;
+
+        for entry in &self.warm_idle {
+            total_parts += 1;
+            reclaimable_parts += 1;
+            let kv = kv_for_part(E::part_cells(&entry.part));
+            backed_kv = backed_kv.saturating_add(kv);
+            warm_idle_kv = warm_idle_kv.saturating_add(kv);
+        }
+
+        let mut seen_ptrs: Vec<*const SeqSlot<E::Part>> = Vec::new();
+        for weak in self.live_slots.iter().chain(&self.idle_slots) {
+            let Some(slot) = weak.upgrade() else {
+                continue;
+            };
+            let ptr = Rc::as_ptr(&slot);
+            if seen_ptrs.contains(&ptr) {
+                continue;
+            }
+            seen_ptrs.push(ptr);
+            let is_res = self.resident.as_ref().is_some_and(|r| Rc::ptr_eq(r, &slot));
+            let inner = slot.inner.borrow();
+            let (part_cells, part_fed) = if is_res {
+                (
+                    self.step.context_cells(),
+                    self.step
+                        .resident_fed()
+                        .unwrap_or_else(|| inner.lease.cells()),
+                )
+            } else if let Some(part) = inner.part.as_ref() {
+                (E::part_cells(part), E::part_fed(part))
+            } else {
+                (0, 0)
+            };
+            if is_res || inner.part.is_some() {
+                total_parts += 1;
+                let kv = kv_for_part(part_cells);
+                backed_kv = backed_kv.saturating_add(kv);
+                if !is_res && inner.idle {
+                    reclaimable_parts += 1;
+                    warm_idle_kv = warm_idle_kv.saturating_add(kv);
+                } else {
+                    active_occ = active_occ.saturating_add(part_fed as u64);
+                    backed_active_slack =
+                        backed_active_slack.saturating_add(part_cells.saturating_sub(part_fed));
+                }
+                let pending_target = inner
+                    .pending_target_cells
+                    .unwrap_or(inner.lease.cells())
+                    .max(inner.lease.cells());
+                pending_credits =
+                    pending_credits.saturating_add(pending_target.saturating_sub(part_cells));
+            } else {
+                pending_credits = pending_credits
+                    .saturating_add(inner.pending_target_cells.unwrap_or(inner.lease.cells()));
+            }
+        }
+        if let Some(coord) = self.step.progressive_kv() {
+            pending_credits = pending_credits.saturating_add(
+                coord
+                    .committed_turn_credits()
+                    .saturating_sub(backed_active_slack),
+            );
+        }
+        let logical_kv = (self.max_pool_ceiling as u64).saturating_mul(bpc);
+        (
+            total_parts,
+            reclaimable_parts,
+            self.max_seqs.saturating_add(1),
+            backed_kv,
+            logical_kv,
+            active_occ,
+            warm_idle_kv,
+            pending_credits,
+        )
     }
 
     fn map_alloc_err<T>(&self, result: Result<T>) -> Result<T> {
@@ -3590,6 +3857,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         {
             st.core = DecodeSession::default();
             st.slot.inner.borrow_mut().pending_target_cells = Some(cells);
+            self.sync_allocated_cells();
             return Ok(());
         }
         let least_cap = if self.step.progressive_kv().is_some() {
@@ -3639,7 +3907,9 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         self.activate(&st.slot)?;
         ExecutorOps::prefill(&mut self.step, &mut st.core, toks)?;
         let credit_id = st.slot.inner.borrow().credit_id;
-        self.advance_progressive_populated(credit_id, st.core.history().len())
+        let res = self.advance_progressive_populated(credit_id, st.core.history().len());
+        self.sync_allocated_cells();
+        res
     }
 
     fn prefill_piece(&self) -> Option<usize> {
@@ -3673,6 +3943,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             .decode(&mut RowStep(&mut self.step), generation, &limits)?;
         let credit_id = st.slot.inner.borrow().credit_id;
         self.advance_progressive_populated(credit_id, st.core.history().len())?;
+        self.sync_allocated_cells();
         Ok(batch)
     }
 
@@ -3698,7 +3969,9 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             self.ensure_sized_if_pending(s)?;
         }
         if self.step.batched() {
-            return crate::family::window::decode_window(self, sessions, generations);
+            let res = crate::family::window::decode_window(self, sessions, generations);
+            self.sync_allocated_cells();
+            return res;
         }
         Ok(sessions
             .iter_mut()
@@ -3715,6 +3988,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         let credit_id = st.slot.inner.borrow().credit_id;
         let _ = self.finish_progressive_turn(credit_id, st.core.history().len());
         ExecutorOps::boundary(&mut self.step, &mut st.core);
+        self.sync_allocated_cells();
     }
 
     fn background_pending(&self) -> bool {
@@ -4013,6 +4287,8 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         if restored.is_some() {
             self.last_restore_semantic = false;
         }
+        drop(inner);
+        self.sync_allocated_cells();
         Ok(restored)
     }
 
@@ -4040,6 +4316,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 st.slot.inner.borrow_mut().valid_prefix = Arc::from(st.core.history());
                 self.advance_progressive_populated(credit_id, restored)?;
             }
+            self.sync_allocated_cells();
         }
         Ok(done)
     }
@@ -4061,6 +4338,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             // resource can be reused while an outstanding transfer or reader retains ownership.
             let _ = self.reclaim_unparked_idle_slot(&st.slot);
         }
+        self.sync_allocated_cells();
     }
 
     fn session_parking_armed(&self) -> bool {
@@ -4379,6 +4657,11 @@ mod tests {
         sync_reclaim_calls: usize,
         abort_h2d_calls: usize,
         fail_sync_for_reclaim: bool,
+        total_bytes: Option<u64>,
+        bound_ledger: Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
+        adopt_calls: std::cell::Cell<usize>,
+        observed_transient_peaks: Vec<(u64, u64)>,
+        kv_summary_override: Option<crate::family::mem::resource_ledger::PooledKvBackingSummary>,
     }
 
     impl Fake {
@@ -4424,6 +4707,11 @@ mod tests {
                 sync_reclaim_calls: 0,
                 abort_h2d_calls: 0,
                 fail_sync_for_reclaim: false,
+                total_bytes: None,
+                bound_ledger: None,
+                adopt_calls: std::cell::Cell::new(0),
+                observed_transient_peaks: Vec::new(),
+                kv_summary_override: None,
             }
         }
 
@@ -4665,6 +4953,23 @@ mod tests {
         }
 
         fn grow_part(&mut self, part: &mut FakePart, cells: usize) -> Result<()> {
+            if let Some(ledger) = &self.bound_ledger {
+                let snap = ledger.snapshot();
+                let dom = ledger.canonical_device_domain();
+                let kv_t = snap
+                    .category(
+                        dom,
+                        crate::family::mem::resource_ledger::ResourceCategory::GlobalKv,
+                    )
+                    .transient_peak_bytes;
+                let rec_t = snap
+                    .category(
+                        dom,
+                        crate::family::mem::resource_ledger::ResourceCategory::RecurrentState,
+                    )
+                    .transient_peak_bytes;
+                self.observed_transient_peaks.push((kv_t, rec_t));
+            }
             if self.fail_grow {
                 return Err(EngError::MemoryPlan("the card has no room".to_owned()));
             }
@@ -4687,6 +4992,46 @@ mod tests {
 
         fn free_device_bytes(&self) -> Option<u64> {
             self.free_bytes
+        }
+
+        fn total_device_bytes(&self) -> Option<u64> {
+            self.total_bytes
+        }
+
+        fn kv_backing_summary(
+            &self,
+        ) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
+            self.kv_summary_override
+                .unwrap_or_else(|| linear_kv_backing_summary(|c| self.part_bytes_at(c)))
+        }
+
+        fn resident_fed(&self) -> Option<usize> {
+            Some(self.running.fed)
+        }
+
+        fn resource_ledger_arc(
+            &self,
+        ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+            self.bound_ledger.as_ref().map(Arc::clone)
+        }
+
+        fn adopt_initial_ledger(
+            &self,
+            ledger: &crate::family::mem::resource_ledger::ResourceLedger,
+        ) {
+            self.adopt_calls.set(self.adopt_calls.get() + 1);
+            let dom = ledger.canonical_device_domain();
+            let total = self.part_bytes_at(self.running.cells);
+            let fixed = self.per_session_fixed_bytes;
+            let kv = total.saturating_sub(fixed);
+            ledger.adopt_preallocated_categories(dom, kv, 0, fixed);
+        }
+
+        fn bind_resource_ledger(
+            &mut self,
+            ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+        ) {
+            self.bound_ledger = Some(Arc::clone(ledger));
         }
 
         fn finish_save(&mut self) -> Result<()> {
@@ -8776,5 +9121,293 @@ mod tests {
                 .outstanding_credits,
             0
         );
+    }
+
+    #[test]
+    fn pooled_sessions_adopts_initial_device_backing_without_double_counting_or_cow_blowup() {
+        use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let cap = 24 * GIB;
+
+        // 1. Constant CoW-like host (`part_bytes_at(cells) == 64 MiB` independent of `cells`) with
+        //    pre-allocated device snapshot (10 GiB used -> 14 GiB free of 24 GiB) must NEVER compute
+        //    `64 MiB * ceiling` in GlobalKv and must adopt startup step state out of external_usage.
+        let mut fake = Fake::new(false);
+        fake.total_bytes = Some(cap);
+        fake.free_bytes = Some(14 * GIB);
+        fake.per_session_fixed_bytes = 64 * MIB;
+        fake.per_cell_bytes = 0;
+
+        let (mut engine, s0) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("cow pooled");
+        assert_eq!(engine.step.adopt_calls.get(), 1);
+        let dom = engine.ledger.canonical_device_domain();
+        let snap = engine.ledger.snapshot();
+        let kv = snap.category(dom, ResourceCategory::GlobalKv);
+        let rec = snap.category(dom, ResourceCategory::RecurrentState);
+        let dev = snap.domain(dom);
+        assert_eq!(
+            kv.backed_bytes, 0,
+            "CoW-constant part_bytes_at must report 0 linear GlobalKv backed_bytes (no ceiling blow-up): {kv:?}"
+        );
+        assert_eq!(kv.logical_bytes, 0);
+        // 2 parts active on startup (`idle` + `slot0`), each 64 MiB fixed recurrent.
+        assert_eq!(rec.backed_bytes, 2 * 64 * MIB);
+        assert!(
+            dev.committed_physical_bytes() <= cap,
+            "adopted startup backing must conserve domain capacity: {dev:?}"
+        );
+        // Reclassifying 64 MiB from snapshot_unattributed_external left external strictly below initial 10 GiB.
+        assert_eq!(dev.external_usage_bytes, 10 * GIB - 64 * MIB);
+
+        // 2. When `DeviceStepper` shares an existing ledger into `PooledSessions`, initial adoption
+        //    happens once without double-counting across the wrapper boundary.
+        let mut fake_dev = Fake::new(false);
+        fake_dev.total_bytes = Some(cap);
+        fake_dev.free_bytes = Some(12 * GIB);
+        fake_dev.per_session_fixed_bytes = 16 * MIB;
+        fake_dev.per_cell_bytes = 4 * 1024;
+        let existing_ledger = Arc::new(
+            crate::family::mem::resource_ledger::ResourceLedger::discrete_with_device_snapshot(
+                cap,
+                12 * GIB,
+                0,
+                64 * GIB,
+            ),
+        );
+        fake_dev.adopt_initial_ledger(&existing_ledger);
+        PartHost::bind_resource_ledger(&mut fake_dev, &existing_ledger);
+        let adopt_before = fake_dev.adopt_calls.get();
+        let ext_after_adopt = existing_ledger
+            .snapshot()
+            .domain(PhysicalMemoryDomain::DiscreteDevice)
+            .external_usage_bytes;
+        assert_eq!(
+            existing_ledger
+                .snapshot()
+                .domain(PhysicalMemoryDomain::DiscreteDevice)
+                .committed_physical_bytes(),
+            12 * GIB,
+            "adopt_initial_ledger must preserve initial 12 GiB used snapshot"
+        );
+        let (engine2, s_shared) = PooledSessions::new(fake_dev, DecodeSession::default(), 4, false)
+            .expect("shared ledger");
+        assert!(Arc::ptr_eq(&engine2.ledger, &existing_ledger));
+        assert_eq!(
+            engine2.step.adopt_calls.get(),
+            adopt_before,
+            "PooledSessions must not re-run adopt_initial_ledger when host already owns a ledger"
+        );
+        assert_eq!(
+            engine2
+                .ledger
+                .snapshot()
+                .domain(PhysicalMemoryDomain::DiscreteDevice)
+                .external_usage_bytes,
+            ext_after_adopt
+        );
+        drop(s_shared);
+        drop(s0);
+        engine.reclaim();
+    }
+
+    #[test]
+    fn pooled_sessions_progressive_linear_growth_and_failure_fencing_preserve_conservation() {
+        use crate::family::mem::resource_ledger::ResourceCategory;
+
+        // 1. Linear progressive host separates logical ceiling > backed > occupied, tracks
+        //    transient peak strictly during `grow_part`, and resets peak to 0 after return.
+        let mut fake = fake_with_progressive_kv(65_536, false);
+        fake.total_bytes = Some(24 * 1024 * 1024 * 1024);
+        fake.free_bytes = Some(20 * 1024 * 1024 * 1024);
+        fake.per_session_fixed_bytes = 64 * 1024;
+        fake.per_cell_bytes = 256;
+        let (mut engine, mut s0) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("prog");
+        let dom = engine.ledger.canonical_device_domain();
+        let kv_start = engine
+            .ledger
+            .snapshot()
+            .category(dom, ResourceCategory::GlobalKv);
+        assert!(
+            kv_start.backed_bytes < kv_start.logical_bytes,
+            "initial 512-cell backing must stay below 64K logical ceiling: {kv_start:?}"
+        );
+        assert_eq!(kv_start.occupied_bytes, 0);
+        assert_eq!(kv_start.transient_peak_bytes, 0);
+
+        let prompt: Vec<u32> = (0..1_200u32).map(|i| (i % 19) + 3).collect();
+        ExecutorOps::reset_for_request(&mut engine, &mut s0, prompt.len(), Some(8), true)
+            .expect("reset");
+        let kv_reset = engine
+            .ledger
+            .snapshot()
+            .category(dom, ResourceCategory::GlobalKv);
+        assert!(
+            kv_reset.backed_bytes > kv_start.backed_bytes
+                && kv_reset.backed_bytes < kv_reset.logical_bytes,
+            "reset materialized progressive backing below logical ceiling: {kv_reset:?}"
+        );
+        assert_eq!(kv_reset.occupied_bytes, 0);
+        ExecutorOps::prefill(&mut engine, &mut s0, &prompt).expect("prefill");
+        let kv_grown = engine
+            .ledger
+            .snapshot()
+            .category(dom, ResourceCategory::GlobalKv);
+        assert!(kv_grown.occupied_bytes > 0 && kv_grown.occupied_bytes < kv_grown.backed_bytes);
+        assert!(kv_grown.backed_bytes < kv_grown.logical_bytes);
+        assert_eq!(kv_grown.transient_peak_bytes, 0);
+        engine.make_room(&s0, 3_072).expect("grow_part succeeds");
+        assert!(
+            engine
+                .step
+                .observed_transient_peaks
+                .iter()
+                .any(|&(kv_peak, _)| kv_peak > 0),
+            "TransientResizeGuard must report non-zero KV peak while grow_part executes"
+        );
+        assert_eq!(
+            engine
+                .ledger
+                .snapshot()
+                .category(dom, ResourceCategory::GlobalKv)
+                .transient_peak_bytes,
+            0
+        );
+
+        // 2. Failed grow_part + failed sync_for_reclaim fence rollback: transient_peak clears back
+        //    to 0 on failed grow, and warm_idle/part backing stays retained until fence succeeds.
+        let prev_peaks = engine.step.observed_transient_peaks.len();
+        let backed_before_fail_grow = engine
+            .ledger
+            .snapshot()
+            .category(dom, ResourceCategory::GlobalKv)
+            .backed_bytes;
+        engine.step.fail_grow = true;
+        assert!(engine.make_room(&s0, 4_000).is_err());
+        assert!(
+            engine.step.observed_transient_peaks.len() > prev_peaks
+                && engine
+                    .step
+                    .observed_transient_peaks
+                    .last()
+                    .is_some_and(|&(kv_p, _)| kv_p > 0),
+            "failed grow_part must have elevated transient_peak_bytes while attempting allocation"
+        );
+        let after_fail = engine
+            .ledger
+            .snapshot()
+            .category(dom, ResourceCategory::GlobalKv);
+        assert_eq!(
+            after_fail.transient_peak_bytes, 0,
+            "failed grow_part must clear transient_peak_bytes via RAII Drop"
+        );
+        assert_eq!(after_fail.backed_bytes, backed_before_fail_grow);
+        engine.step.fail_grow = false;
+
+        // Fence failure on async H2D abort retains backing in GlobalKv until sync_for_reclaim passes.
+        let mut fake2 = fake_with_progressive_kv(65_536, false);
+        fake2.coalesce_qualified = true;
+        fake2.per_session_fixed_bytes = 64 * 1024;
+        fake2.per_cell_bytes = 256;
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(crate::family::session_park::SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 60_000,
+        });
+        fake2.parking_armed = true;
+        fake2.telemetry = Some(tel);
+        fake2.async_h2d_report = Some(crate::sched::job::PrefixReport {
+            entries: 1,
+            bytes: 16 * 1024 * 1024,
+            hit: crate::sched::job::PrefixHit::Tip,
+            uncached_shared: 0,
+            tier: crate::sched::job::PrefixTier::default(),
+            ..crate::sched::job::PrefixReport::default()
+        });
+        let (mut eng2, mut lead) =
+            PooledSessions::new(fake2, DecodeSession::default(), 4, false).expect("eng2");
+        let dom2 = eng2.ledger.canonical_device_domain();
+        let p2k: Vec<u32> = (0..1_024u32).map(|i| (i % 23) + 5).collect();
+        ExecutorOps::reset_for_request(&mut eng2, &mut lead, p2k.len() + 8, Some(8), true).unwrap();
+        ExecutorOps::prefill(&mut eng2, &mut lead, &p2k).unwrap();
+        assert!(
+            ExecutorOps::save_prefix(
+                &mut eng2,
+                &lead,
+                &p2k,
+                crate::family::session::SaveKind::Tip
+            )
+            .unwrap()
+        );
+        let mut follower = eng2.new_session().unwrap();
+        let mut full = p2k.clone();
+        full.push(999);
+        assert!(
+            ExecutorOps::begin_async_h2d_restore(&mut eng2, &mut follower, &full, Some(p2k.len()))
+                .unwrap()
+                .is_some()
+        );
+        let backed_while_active = eng2
+            .ledger
+            .snapshot()
+            .category(dom2, ResourceCategory::GlobalKv)
+            .backed_bytes;
+        eng2.step.fail_sync_for_reclaim = true;
+        ExecutorOps::abort_async_h2d_restore(&mut eng2, &mut follower);
+        assert_eq!(
+            eng2.ledger
+                .snapshot()
+                .category(dom2, ResourceCategory::GlobalKv)
+                .backed_bytes,
+            backed_while_active,
+            "physical backing in GlobalKv must remain accounted while sync_for_reclaim fence fails"
+        );
+        eng2.step.fail_sync_for_reclaim = false;
+        ExecutorOps::abort_async_h2d_restore(&mut eng2, &mut follower);
+        let backed_after_fence = eng2
+            .ledger
+            .snapshot()
+            .category(dom2, ResourceCategory::GlobalKv)
+            .backed_bytes;
+        assert!(
+            backed_after_fence < backed_while_active,
+            "physical backing must release once transfer/reader fence succeeds"
+        );
+        let mut parked = eng2.new_session().unwrap();
+        let park_prompt: Vec<u32> = (0..640u32).map(|i| (i % 17) + 11).collect();
+        ExecutorOps::reset_for_request(&mut eng2, &mut parked, park_prompt.len(), Some(8), false)
+            .unwrap();
+        ExecutorOps::prefill(&mut eng2, &mut parked, &park_prompt).unwrap();
+        eng2.park_idle_session(
+            &mut parked,
+            crate::family::session_park::ParkReason::IdleTurnEnd,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(eng2.warm_idle_len() > 0);
+        let idle_m = eng2
+            .ledger
+            .snapshot()
+            .category(dom2, ResourceCategory::GlobalKv);
+        assert!(idle_m.reclaimable_bytes > 0);
+        let mut deferred = eng2.new_session().unwrap();
+        ExecutorOps::reset_for_request(&mut eng2, &mut deferred, 1_200, Some(8), true).unwrap();
+        let pending_m = eng2
+            .ledger
+            .snapshot()
+            .category(dom2, ResourceCategory::GlobalKv);
+        assert!(pending_m.outstanding_credits > 0);
+        drop(deferred);
+        drop(parked);
+        drop(follower);
+        drop(lead);
+        drop(s0);
+        eng2.reclaim();
+        engine.reclaim();
     }
 }
