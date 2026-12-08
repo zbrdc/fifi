@@ -652,22 +652,14 @@ impl<'a> LoopStep<'a> {
                 Ok((probe, supports_sessions))
             },
         )?;
-        let desc = build_spec(q8)?;
+        let desc = build_spec(planned.q8_kv)?;
         let mut step = Self::open_spec_with(
             ctx,
             weights,
-<<<<<<< HEAD
             desc,
-            rows,
-            q8,
-            dormant,
-=======
-            model,
-            routing,
             planned.rows,
             planned.q8_kv,
             planned.dormant,
->>>>>>> c3c1abe9f8 (fix(step): replace plan_step_rows tuple return with PlannedStepRows struct for clippy)
             expert_store,
             has_external_routed,
             max_ceiling,
