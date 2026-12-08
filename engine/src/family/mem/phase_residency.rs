@@ -1540,19 +1540,28 @@ impl ProgressiveKvArbitrator {
 
     /// Contracts physical KV commitment back toward `initial_physical_tokens` when active
     /// demand falls below a lower rung with symmetric hysteresis (`active_required_tokens == 0`
-    /// or `<= 75%` of the lower target rung), returning freed VRAM to expert residency.
+    /// or `<= 75%` of the chosen target rung), stepping down to the smallest safe lower rung
+    /// instead of skipping intermediate rungs.
     pub(crate) fn maybe_contract(
         &mut self,
         active_required_tokens: usize,
     ) -> Result<Option<KvContractionStep>, EngError> {
         let floor_rung = self.cfg.target_rung(0);
-        let target = self.cfg.target_rung(active_required_tokens).max(floor_rung);
-        if target >= self.physical_tokens {
+        if self.physical_tokens <= floor_rung {
             return Ok(None);
         }
-        if active_required_tokens > 0
+        let mut target = self.cfg.target_rung(active_required_tokens).max(floor_rung);
+        while target < self.physical_tokens
+            && active_required_tokens > 0
             && active_required_tokens.saturating_mul(100) > target.saturating_mul(75)
         {
+            target = target
+                .saturating_mul(2)
+                .min(self.cfg.logical_max_tokens)
+                .min(self.physical_tokens);
+            target = self.cfg.align_tokens(target).min(self.physical_tokens);
+        }
+        if target >= self.physical_tokens {
             return Ok(None);
         }
         let old_tokens = self.physical_tokens;
@@ -2407,6 +2416,7 @@ mod tests {
             initial_physical_tokens: 16_384,
             logical_max_tokens: 131_072,
             block_tokens: 16,
+            growth_headroom_tokens: 512,
             fixed_kv_base_bytes: 0,
             kv_bytes_per_token: 10_880,
             total_arbitrable_bytes: 4 * (1 << 30),
@@ -2417,13 +2427,21 @@ mod tests {
         let init_budget = arb.current_allocation().total_bytes();
         assert_eq!(init_tokens, 16_384);
 
-        // Expand upward on 50K burst -> 65,536 tokens.
-        let grow = arb.ensure_capacity(50_300).expect("grow").expect("step");
-        assert_eq!(grow.new_physical_tokens, 65_536);
+        // Expand upward on 100K burst -> 131,072 tokens.
+        let grow = arb.ensure_capacity(100_000).expect("grow").expect("step");
+        assert_eq!(grow.new_physical_tokens, 131_072);
         assert!(grow.added_kv_bytes > 0);
         assert!(arb.current_allocation().total_bytes() <= init_budget);
 
-        // Hysteresis holds if active demand is still >75% of lower rung (e.g. 28K > 75% of 32K).
+        // At 28K active tokens, 32K fails 75% hysteresis (28K > 24K), so intermediate rung 65,536
+        // (28K <= 49,152) is selected cleanly instead of refusing contraction!
+        let mid = arb
+            .maybe_contract(28_000)
+            .expect("mid contract")
+            .expect("step to 65,536");
+        assert_eq!(mid.new_physical_tokens, 65_536);
+
+        // Hysteresis holds at 65,536 when active demand stays at 28K (cannot drop to 32K yet).
         assert!(arb.maybe_contract(28_000).expect("hold").is_none());
 
         // Idle calm (`active_required_tokens == 0`) contracts cleanly all the way back to 16,384!
@@ -2433,7 +2451,10 @@ mod tests {
             .expect("contraction step");
         assert_eq!(contract.old_physical_tokens, 65_536);
         assert_eq!(contract.new_physical_tokens, 16_384);
-        assert_eq!(contract.freed_kv_bytes, grow.added_kv_bytes);
+        assert_eq!(
+            mid.freed_kv_bytes + contract.freed_kv_bytes,
+            grow.added_kv_bytes
+        );
         assert_eq!(arb.physical_tokens(), 16_384);
     }
 }

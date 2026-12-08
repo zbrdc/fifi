@@ -3526,7 +3526,9 @@ impl CompactedExpertStore {
                 let [s0, s1, s2] = slice_bytes;
                 let stack_lens = [s0 * n_experts, s1 * n_experts, s2 * n_experts];
                 let stack_offs = [0usize, stack_lens[0], stack_lens[0] + stack_lens[1]];
-                // Pre-read ALL 3 full stacks into host RAM BEFORE dropping the live compacted bank.
+                // Pre-read ALL 3 full stacks into host RAM AND ensure transfer uploader is ready
+                // BEFORE dropping the live compacted bank, so any pre-drop I/O or HostFacts
+                // failure leaves the existing compacted layer completely untouched.
                 let mut host_full = vec![0u8; full_usize];
                 for which in 0..3 {
                     let off = stack_offs[which];
@@ -3536,6 +3538,13 @@ impl CompactedExpertStore {
                         which,
                         0,
                         &mut host_full[off..off + len],
+                    )?;
+                }
+                {
+                    let _pre_uploader = Self::ensure_transfer_uploader(
+                        &self.transfer_uploader,
+                        ctx,
+                        s0.max(s1).max(s2),
                     )?;
                 }
                 let prev_slot_map = match &self.layers[layer_idx].residency {
@@ -3549,9 +3558,43 @@ impl CompactedExpertStore {
                     .as_ref()
                     .map(|l| l.scoped_expert_transient_peak(delta_bytes));
                 self.layers[layer_idx].residency = LayerResidency::Empty;
-                let bank = match ExpertBank::new(ctx, geometry, n_experts) {
-                    Ok(b) => b,
-                    Err(alloc_err) => {
+                let started = Instant::now();
+                let upload_full_res = (|| -> Result<[NativeWeight; 3], EngError> {
+                    let bank = ExpertBank::new(ctx, geometry, n_experts)?;
+                    let mut uploader = Self::ensure_transfer_uploader(
+                        &self.transfer_uploader,
+                        ctx,
+                        s0.max(s1).max(s2),
+                    )?;
+                    let up_res = (|| -> Result<(), EngError> {
+                        for (which, dst_buf) in [
+                            (0usize, bank.gate().buffer()),
+                            (1usize, bank.up().buffer()),
+                            (2usize, bank.down().buffer()),
+                        ] {
+                            let off = stack_offs[which];
+                            let len = stack_lens[which];
+                            uploader.upload(ctx, dst_buf, 0, &host_full[off..off + len])?;
+                        }
+                        uploader.finish()
+                    })();
+                    if let Err(err) = up_res {
+                        let _ = uploader.finish();
+                        return Err(err);
+                    }
+                    stream.synchronize()?;
+                    bank_into_stacks(bank, ctx, stream, &self.layers[layer_idx], &self.gguf)
+                })();
+                match upload_full_res {
+                    Ok(new_full) => {
+                        let h2d_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                        self.controller
+                            .borrow_mut()
+                            .record_physical_reload(full_bytes, h2d_us.max(1));
+                        self.layers[layer_idx].residency = LayerResidency::Full(new_full);
+                        return Ok(());
+                    }
+                    Err(restore_err) => {
                         // Best-effort recovery of the smaller compacted bank directly from `host_full`.
                         if let Some(old_map) = prev_slot_map {
                             let mut kept: Vec<(usize, usize)> = old_map
@@ -3594,26 +3637,19 @@ impl CompactedExpertStore {
                                         break;
                                     }
                                 }
-                                let _ = up.finish();
+                                let finish_ok = up.finish().is_ok();
+                                let kept_u32: Vec<u32> =
+                                    kept.iter().map(|&(_, e)| e as u32).collect();
                                 if ok
+                                    && finish_ok
                                     && let Ok(row_dev) = ctx.upload(&encode_i32s(&old_map))
-                                    && let Ok(table) =
-                                        LayerBlockTable::new_indexed_from_slots(
-                                            [0u8; 8],
-                                            LogicalBlockKind::RoutedExpert,
-                                            layer_idx as u32,
-                                            0,
-                                            &old_map,
-                                            expert_bytes,
-                                            BlockGranularity::for_transfer_chunk(
-                                                expert_bytes,
-                                                COALESCED_TRANSFER_CHUNK_BYTES,
-                                            )
-                                            .unwrap_or_else(|| {
-                                                BlockGranularity::uniform(expert_bytes)
-                                                    .expect("non-zero expert_bytes")
-                                            }),
-                                        )
+                                    && let Ok(table) = LayerBlockTable::new_indexed_gpu_chunked(
+                                        layer_idx as u32,
+                                        n_experts,
+                                        &kept_u32,
+                                        expert_bytes,
+                                        COALESCED_TRANSFER_CHUNK_BYTES,
+                                    )
                                 {
                                     self.layers[layer_idx].residency = LayerResidency::Compacted {
                                         bank: rec_bank,
@@ -3623,42 +3659,17 @@ impl CompactedExpertStore {
                                 }
                             }
                         }
-                        return Err(alloc_err);
-                    }
-                };
-                let started = Instant::now();
-                {
-                    let mut uploader = Self::ensure_transfer_uploader(
-                        &self.transfer_uploader,
-                        ctx,
-                        s0.max(s1).max(s2),
-                    )?;
-                    let up_res = (|| -> Result<(), EngError> {
-                        for (which, dst_buf) in [
-                            (0usize, bank.gate().buffer()),
-                            (1usize, bank.up().buffer()),
-                            (2usize, bank.down().buffer()),
-                        ] {
-                            let off = stack_offs[which];
-                            let len = stack_lens[which];
-                            uploader.upload(ctx, dst_buf, 0, &host_full[off..off + len])?;
+                        if matches!(self.layers[layer_idx].residency, LayerResidency::Empty) {
+                            return Err(EngError::Backend {
+                                operation: "moe_evict_restore",
+                                message: format!(
+                                    "layer {layer_idx} stranded in Empty residency after tight-VRAM full restore failure: {restore_err:?}"
+                                ),
+                            });
                         }
-                        uploader.finish()
-                    })();
-                    if let Err(err) = up_res {
-                        let _ = uploader.finish();
-                        return Err(err);
+                        return Err(restore_err);
                     }
                 }
-                stream.synchronize()?;
-                let h2d_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-                self.controller
-                    .borrow_mut()
-                    .record_physical_reload(full_bytes, h2d_us.max(1));
-                let new_full =
-                    bank_into_stacks(bank, ctx, stream, &self.layers[layer_idx], &self.gguf)?;
-                self.layers[layer_idx].residency = LayerResidency::Full(new_full);
-                return Ok(());
             }
             let ledger_opt = self.ledger.borrow().clone();
             let _transient_guard = ledger_opt
@@ -8920,7 +8931,9 @@ mod tests {
     #[test]
     #[ignore = "requires admitted CUDA GPU; run via fifi-gpu-run with --ignored --test-threads=1"]
     fn raw_stage_pool_mixed_quant_coalesces_fetches_and_matches_full_zero_ulp() {
-        use crate::family::mem::resource_ledger::{MemoryDomain, ResourceLedger};
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
+        };
         use crate::family::project::cuda::BorrowedLoader;
         use crate::family::step::rows::Rows;
         use crate::family::step::scratch::{Alloc, OnDevice};
@@ -9047,8 +9060,8 @@ mod tests {
         let router_names: Vec<String> = (0..layers)
             .map(|l| format!("blk.{l}.ffn_gate_inp.weight"))
             .collect();
-        let weights =
-            BorrowedLoader::load_native_dense(&ctx, &gguf, &router_names, &[]).expect("routers");
+        let weights = BorrowedLoader::load_native_dense(&ctx, &gguf, &router_names, &[], &[])
+            .expect("routers");
         let names_for = |l: usize| Names {
             router: format!("blk.{l}.ffn_gate_inp.weight"),
             rule: moe::Router::SoftmaxOnly,
@@ -9066,6 +9079,9 @@ mod tests {
                 mixer: crate::family::step::recipe::Mixer::Attend {
                     scoring: crate::family::step::attend::Scoring::Rotary {
                         stem: format!("blk.{l}"),
+                        norms: true,
+                        gate: None,
+                        sinks: None,
                     },
                     slot: l,
                 },
@@ -9113,7 +9129,12 @@ mod tests {
         store.bind_resource_ledger(&ledger, true);
         let init_snap = ledger.snapshot();
         assert_eq!(
-            init_snap.device_domain().expert_weights_bytes,
+            init_snap
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::ExpertWeights
+                )
+                .backed_bytes,
             store.total_vram_bytes()
         );
 
@@ -9123,7 +9144,7 @@ mod tests {
             .zeroed(product_q8_bytes(hidden.max(inter), max_rows * top_k).expect("pq8"))
             .expect("product_q8");
         let fixup = alloc
-            .zeroed(ctx.gemm_q_fixup_bytes().expect("fixup bytes"))
+            .zeroed(ctx.gemm_q_fixup_bytes().expect("fixup bytes").max(256))
             .expect("fixup");
         let io = StepIo {
             family: "test_raw_stage_pool",
@@ -9222,14 +9243,20 @@ mod tests {
         assert_eq!(store.staging_vram_bytes(), 8 << 20);
         let evict_snap = ledger.snapshot();
         assert_eq!(
-            evict_snap.device_domain().staging_bytes,
+            evict_snap
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::StagingBuffers
+                )
+                .backed_bytes,
             store.staging_vram_bytes()
         );
         assert_eq!(
-            evict_snap.domain(MemoryDomain::HostRam).pinned_bytes,
+            evict_snap
+                .domain(PhysicalMemoryDomain::HostRam)
+                .pinned_bytes,
             store.pinned_host_bytes()
         );
-        assert!(evict_snap.conservation_violations().is_empty());
 
         for (l, (r1, r4, r12)) in refs.iter().enumerate() {
             let c1 = run_layer(&store, l, 1);
@@ -9270,8 +9297,24 @@ mod tests {
         assert!(err_r.is_none());
         assert_eq!(store.staging_vram_bytes(), 0);
         let restored_snap = ledger.snapshot();
-        assert_eq!(restored_snap.device_domain().staging_bytes, 0);
-        assert!(restored_snap.conservation_violations().is_empty());
+        assert_eq!(
+            restored_snap
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::StagingBuffers
+                )
+                .backed_bytes,
+            0
+        );
+        assert_eq!(
+            restored_snap
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::ExpertWeights
+                )
+                .backed_bytes,
+            store.total_vram_bytes()
+        );
         let _ = std::fs::remove_file(&tmp);
         record_device_test_passed(test_name);
     }

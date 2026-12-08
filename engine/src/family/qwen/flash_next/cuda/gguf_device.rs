@@ -94,8 +94,6 @@ pub(in crate::family::qwen::flash_next) fn gguf_driver_with_index(
         ExpertSetup::Resident => None,
         ExpertSetup::Cached(plan) => Some(ExpertCache::new(&model, &stacks, plan, &ctx)?),
     };
-    let receipt = memory_receipt(&ctx, &model, &stacks, &setup);
-    let ledger = ExpertCache::adopt_receipt(cache.as_mut(), &ctx, receipt.as_ref().ok());
     let config = model.config();
     let layers = config.layers();
     let step = FlashStep::from_shape_with_index(
@@ -109,6 +107,8 @@ pub(in crate::family::qwen::flash_next) fn gguf_driver_with_index(
         index_format,
     )?
     .with_gdn_form(GdnForm::FLASH_NEXT_GGUF);
+    let receipt = memory_receipt(&ctx, &model, &stacks, &setup);
+    let ledger = ExpertCache::adopt_receipt(cache.as_mut(), &ctx, receipt.as_ref().ok());
     let moe = GgufMoe::new(
         &ctx,
         Handle::Shared(Rc::clone(&weights)),

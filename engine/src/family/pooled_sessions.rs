@@ -467,7 +467,11 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
         None
     }
     /// Reclassifies pre-allocated startup state onto `ledger` before `PooledSessions` accounting.
-    fn adopt_initial_ledger(&self, _ledger: &crate::family::mem::resource_ledger::ResourceLedger) {}
+    fn adopt_initial_ledger(
+        &self,
+        _ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) {
+    }
     /// Finishes a save staged for the part that is about to leave.
     fn finish_save(&mut self) -> Result<()> {
         Ok(())
@@ -1302,6 +1306,7 @@ impl<E: PartHost> PooledSessions<E> {
         }
         self.sweep_dropped_progressive_credits();
         let active_cells = self.pool.total().saturating_sub(self.pool.free());
+        let saved_coord = self.step.progressive_kv().cloned();
         let contraction = self
             .step
             .progressive_kv_mut()
@@ -1309,6 +1314,9 @@ impl<E: PartHost> PooledSessions<E> {
         if let Some(step) = contraction {
             self.invalidate_all_graphs();
             if let Err(err) = self.step.apply_progressive_kv_contraction(&step) {
+                if let (Some(prev), Some(coord)) = (saved_coord, self.step.progressive_kv_mut()) {
+                    *coord = prev;
+                }
                 eprintln!("{}: progressive KV contraction failed: {err:?}", E::LABEL);
                 return;
             }
@@ -1323,6 +1331,23 @@ impl<E: PartHost> PooledSessions<E> {
             }
             self.sync_allocated_cells();
         }
+    }
+
+    fn progressive_kv_contraction_ready(&self) -> bool {
+        if self.single || !self.warm_idle.is_empty() {
+            return false;
+        }
+        let Some(coord) = self.step.progressive_kv() else {
+            return false;
+        };
+        let cur = coord.physical_tokens();
+        let init = coord.initial_physical_tokens();
+        if cur <= init {
+            return false;
+        }
+        let active = self.pool.total().saturating_sub(self.pool.free());
+        let effective = active.max(coord.outstanding_credits());
+        effective == 0 || effective.saturating_mul(100) <= (cur / 2).max(init).saturating_mul(75)
     }
 
     fn reclaimable_progressive_credits(&self, exclude_credit_id: u64) -> usize {
@@ -1660,10 +1685,10 @@ impl<E: PartHost> PooledSessions<E> {
             .part_bytes_at(self.pool.free())
             .saturating_sub(self.step.part_bytes_at(0));
         let staging_bytes = self.step.moe_evict_staging_bytes();
-        let ledger_outstanding = self.ledger.as_ref().map_or(0, |l| {
-            l.pressure_headroom(self.free_device_bytes(), 0, 1)
-                .outstanding_commitment_bytes
-        });
+        let ledger_outstanding = self
+            .ledger
+            .pressure_headroom(self.free_device_bytes(), 0, 1)
+            .outstanding_commitment_bytes;
         let usable_slack = match self.free_device_bytes() {
             Some(free) => {
                 let floor = crate::family::mem::DEVICE.runtime_overhead_floor;
@@ -2865,10 +2890,10 @@ impl<E: PartHost> PooledSessions<E> {
         let free_cells_short = self.pool.free() < needed_cells;
         let free_vram_now = self.free_device_bytes();
         let floor = crate::family::mem::DEVICE.runtime_overhead_floor;
-        let ledger_outstanding = self.ledger.as_ref().map_or(0, |l| {
-            l.pressure_headroom(free_vram_now, 0, 1)
-                .outstanding_commitment_bytes
-        });
+        let ledger_outstanding = self
+            .ledger
+            .pressure_headroom(free_vram_now, 0, 1)
+            .outstanding_commitment_bytes;
         let prog_kv_active = self.step.progressive_kv().is_some();
         let (should_evict, deficit_bytes) = if prog_kv_active {
             if let Some(free) = free_vram_now {
@@ -4005,17 +4030,24 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         if self.step.progressive_kv().is_some() {
             // Reclaim cheaper Honeycomb `warm_idle` / idle GPU parts BEFORE progressive KV growth
             // checks physical VRAM, avoiding unnecessary expert eviction when idle KV reclamation
-            // already covers the request's physical KV planes + overhead floor.
-            let held = st.slot.inner.borrow().lease.cells();
-            let need_bytes = self
-                .step
-                .part_bytes_at(cells)
-                .saturating_add(crate::family::mem::DEVICE.runtime_overhead_floor);
-            if self
-                .free_device_bytes()
-                .is_some_and(|free| free < need_bytes)
-            {
-                let _ = self.reclaim_idle_kv_only(cells.saturating_sub(held), need_bytes);
+            // already covers the request's physical KV planes + overhead floor. Preserve `warm_idle`
+            // intact when `has_prefix_boundary` is eligible for zero-copy adoption right below.
+            let preserve_warm_for_prefix = self.effective_park_mode() == SessionParkMode::Auto
+                && !self.single
+                && !self.warm_idle.is_empty()
+                && has_prefix_boundary;
+            if !preserve_warm_for_prefix {
+                let held = st.slot.inner.borrow().lease.cells();
+                let need_bytes = self
+                    .step
+                    .part_bytes_at(cells)
+                    .saturating_add(crate::family::mem::DEVICE.runtime_overhead_floor);
+                if self
+                    .free_device_bytes()
+                    .is_some_and(|free| free < need_bytes)
+                {
+                    self.reclaim_idle_kv_only(cells.saturating_sub(held), need_bytes)?;
+                }
             }
             // Reserve physical KV capacity and run expert cache contraction BEFORE committing
             // cells from `CellPool`.
@@ -4176,6 +4208,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             || self
                 .moe_restore_cooldown_remaining(now)
                 .is_some_and(|rem| rem.is_zero())
+            || self.progressive_kv_contraction_ready()
     }
 
     fn next_background_wait(&self) -> Option<Duration> {
@@ -4193,7 +4226,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             None
         };
         let restore_wait = self.moe_restore_cooldown_remaining(now);
-        [step_wait, warm_wait, restore_wait]
+        let kv_contract_wait = self
+            .progressive_kv_contraction_ready()
+            .then_some(Duration::ZERO);
+        [step_wait, warm_wait, restore_wait, kv_contract_wait]
             .into_iter()
             .flatten()
             .min()
@@ -5232,7 +5268,7 @@ mod tests {
 
         fn adopt_initial_ledger(
             &self,
-            ledger: &crate::family::mem::resource_ledger::ResourceLedger,
+            ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
         ) {
             self.adopt_calls.set(self.adopt_calls.get() + 1);
             let dom = ledger.canonical_device_domain();
@@ -8606,9 +8642,17 @@ mod tests {
 
     #[test]
     fn pooled_sessions_bidirectional_kv_contraction_and_warm_idle_expert_restore() {
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 60_000,
+        });
         let mut fake = fake_with_progressive_kv(131_072, false);
         fake.parking_armed = true;
-        fake.reclaimable_cells = 32_768;
+        fake.telemetry = Some(tel);
+        fake.evict_max_cells = 32_768;
         fake.evicted_cells = 16_384;
         let (mut engine, mut s1) =
             PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
@@ -8682,9 +8726,17 @@ mod tests {
     #[test]
     fn pooled_sessions_cost_aware_arbitration_avoids_expert_eviction_when_free_vram_and_honeycomb_suffice()
      {
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 60_000,
+        });
         let mut fake = fake_with_progressive_kv(131_072, false);
         fake.parking_armed = true;
-        fake.reclaimable_cells = 32_768;
+        fake.telemetry = Some(tel);
+        fake.evict_max_cells = 32_768;
         fake.free_bytes = Some(2 << 30);
         let (mut engine, mut s1) =
             PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");

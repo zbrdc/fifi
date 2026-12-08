@@ -2688,7 +2688,13 @@ impl MoeEvictController {
         EffectiveRebalanceDecision {
             policy,
             use_unified_cost_gate: use_unified_cost_gate && policy == MoeEvictPolicy::CostAware,
-            min_epoch_interval: base_interval,
+            // During prefill, amortize rebalance evaluations over 16 chunks (~8,192 tokens at
+            // chunk=512) without coarsening per-chunk `empirical_prefill_chunk_prob` tracking.
+            min_epoch_interval: if ctx.is_prefill {
+                base_interval.max(16)
+            } else {
+                base_interval
+            },
             max_swaps_per_layer: base_cap,
             backing_is_nvme,
         }
@@ -2835,13 +2841,23 @@ impl MoeEvictController {
                             hot_s > 0.0
                         };
                         let payback_ok = (hot_s - cold_s) * self.cfg.swap_payback_epochs > 1.0;
-                        // During high-entropy uniform prefill where even the coldest resident
-                        // victim is hit in >=75% of chunks, swapping burns 1x H2D upload + WAR/RAW
-                        // sync for minimal net reload reduction unless payback is strictly positive.
+                        // During pure high-entropy uniform prefill where even the coldest resident
+                        // victim is hit in >=75% of chunks (and decode reload savings do not
+                        // dominate), swapping burns 1x H2D upload + WAR/RAW sync for minimal net
+                        // reload reduction unless prefill payback is strictly positive.
                         let prefill_entropy_ok = if is_prefill {
-                            let cold_p = heat.empirical_prefill_chunk_prob(layer * e + cold_e);
-                            let hot_p = heat.empirical_prefill_chunk_prob(layer * e + hot_e);
-                            cold_p < 0.75 || (hot_p - cold_p) * self.cfg.swap_payback_epochs > 1.0
+                            let hot_dec =
+                                f64::from(heat.decode_ema()[layer * e + hot_e]) * decay_norm;
+                            let cold_dec =
+                                f64::from(heat.decode_ema()[layer * e + cold_e]) * decay_norm;
+                            if hot_dec > cold_dec {
+                                true
+                            } else {
+                                let cold_p = heat.empirical_prefill_chunk_prob(layer * e + cold_e);
+                                let hot_p = heat.empirical_prefill_chunk_prob(layer * e + hot_e);
+                                cold_p < 0.75
+                                    || (hot_p - cold_p) * self.cfg.swap_payback_epochs > 1.0
+                            }
                         } else {
                             true
                         };

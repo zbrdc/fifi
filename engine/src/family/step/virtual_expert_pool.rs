@@ -10,7 +10,7 @@
 //! [`DeviceEvent`] synchronization and reporting exact VRAM + pinned host bytes to `ResourceLedger`.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::EngError;
 use crate::expert_tier::{RawStageBankLayout, RawStagePoolPlan};
@@ -18,11 +18,9 @@ use crate::family::mem::HostFacts;
 use crate::family::qwen::qwen36::tiered::cpu_pool::MappedRegion;
 use crate::family::step::moe::{ExpertInput, ExpertStep};
 use crate::family::step::rows::StepIo;
-use crate::kernels::cuda::prefill::gemm_q::{
-    GemmQIds, GemmQMmidCall, GemmQQuantizeGatherCall, GemmQType,
-};
+use crate::kernels::cuda::prefill::gemm_q::{GemmQIds, GemmQType};
 use crate::kernels::cuda::prefill::grouped::{
-    DqMmidCall, GroupedWeight, RoutedX, grouped_dq_serves,
+    GroupedWeight, RoutedGroupedCall, RoutedX, routed_gemm_grouped,
 };
 use crate::kernels::cuda::resident::matvec_expert::{
     ExpertKernel as CudaExpertKernel, ExpertMatvecCall,
@@ -37,8 +35,6 @@ use crate::weights::{GgufType, GgufWeights};
 use super::{
     CalibTiming, ColdStageBank, LayerEntry, RING_BATCH, RING_DEPTH, RingSlot, StagedBatch,
 };
-
-const ZERO_FILL_CHUNK_BYTES: usize = 8 << 20;
 
 /// Options controlling [`super::CompactedExpertStore`] cold-staging behavior.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -96,14 +92,7 @@ pub(super) struct RawStageBank {
 impl RawStageBank {
     fn new(ctx: &CudaContext, stream: &DeviceStream, bytes: usize) -> Result<Self, EngError> {
         let buf = ctx.allocate(bytes)?;
-        let chunk_len = bytes.min(ZERO_FILL_CHUNK_BYTES);
-        let zeros = vec![0u8; chunk_len];
-        let mut offset = 0usize;
-        while offset < bytes {
-            let n = (bytes - offset).min(chunk_len);
-            buf.write_at_enqueue(stream, offset, &zeros[..n])?;
-            offset += n;
-        }
+        buf.zero_at(stream, 0, bytes)?;
         Ok(Self { buf, active: None })
     }
 
@@ -268,7 +257,7 @@ impl RawStagePool {
         let slice_bytes = layer.slice_bytes[which];
         let base_off = layout.offsets[which];
         let mut stack_bytes = 0u64;
-        let mut host_read_us = 0u64;
+        let mut host_read_dur = Duration::ZERO;
         for (batch_idx, batch) in experts.chunks(RING_BATCH).enumerate() {
             let first_channel = batch_idx * RING_BATCH;
             let slot_idx = self.ring_cursor % self.ring.len();
@@ -289,10 +278,7 @@ impl RawStagePool {
                 region,
                 scratch_read,
             )?;
-            host_read_us =
-                host_read_us.saturating_add(
-                    read_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
-                );
+            host_read_dur = host_read_dur.saturating_add(read_started.elapsed());
             let batch_bytes = batch.len() * slice_bytes;
             let dst_off = base_off + first_channel * slice_bytes;
             let dst = self.banks[bank_idx].buf.range(dst_off, batch_bytes)?;
@@ -305,6 +291,7 @@ impl RawStagePool {
             copy_stream.record(&slot.event)?;
             stack_bytes = stack_bytes.saturating_add(batch_bytes as u64);
         }
+        let host_read_us = host_read_dur.as_micros().min(u128::from(u64::MAX)) as u64;
         Ok((stack_bytes, host_read_us))
     }
 
@@ -789,74 +776,9 @@ pub(super) fn matvec_staged(
     }
 }
 
-fn staged_gemm_q_type(ctx: &CudaContext, weight: StagedProjection<'_>) -> Option<GemmQType> {
-    if !ctx.is_ampere().unwrap_or(false)
-        || weight.experts == 0
-        || weight.rows_per_expert == 0
-        || !weight.stride_bytes.is_multiple_of(16)
-    {
-        return None;
-    }
-    let ty = GemmQType::of_prefill(weight.quant)?;
-    if !ty.prefill_k_valid(ctx, weight.k) {
-        return None;
-    }
-    let need = weight.stride_bytes.checked_mul(weight.experts)?;
-    (weight.range.bytes() >= need).then_some(ty)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn launch_staged_gemm_q(
-    ctx: &CudaContext,
-    stream: &DeviceStream,
-    ty: GemmQType,
-    routed: GroupedWeight<'_, QuantType>,
-    ids: &GemmQIds<'_>,
-    x: &RoutedX<'_, '_>,
-    ld: usize,
-    dst: DeviceRange<'_>,
-) -> Result<(), EngError> {
-    let q_shape = x.quant.ids.shape();
-    let x_div = if x.per_slot { 1 } else { q_shape.top_k };
-    let src_rows = if x.per_slot {
-        q_shape.total_cols()
-    } else {
-        q_shape.m
-    };
-    x.quant.cursor.ensure(|| {
-        ctx.gemm_q_quantize_gather(
-            stream,
-            x.quant.ids,
-            GemmQQuantizeGatherCall {
-                k: routed.k,
-                row_stride: x.row_stride,
-                x_div,
-                src_rows,
-                x: x.rows,
-                y: x.q8,
-            },
-        )
-    })?;
-    ctx.gemm_q_mmid(
-        stream,
-        ids,
-        GemmQMmidCall {
-            ty,
-            k: routed.k,
-            n: routed.n,
-            expert_stride: routed.stride_bytes,
-            ld,
-            col_off: 0,
-            w: routed.base,
-            y: x.q8,
-            dst,
-            y_scale: None,
-        },
-    )
-}
-
 /// Launches grouped routed GEMM (`gemm_q_mmid` on Ampere+ when eligible, `gemm_dq_mmid` fallback)
-/// over a dynamically carved `StagedProjection` sub-range.
+/// over a dynamically carved `StagedProjection` sub-range by delegating to shared
+/// [`routed_gemm_grouped`].
 pub(super) fn routed_gemm_staged(
     ctx: &CudaContext,
     stream: &DeviceStream,
@@ -873,29 +795,34 @@ pub(super) fn routed_gemm_staged(
         n: weight.rows_per_expert,
         stride_bytes: weight.stride_bytes,
     };
-    if let Some(ty) = staged_gemm_q_type(ctx, weight) {
-        launch_staged_gemm_q(ctx, stream, ty, routed, ids, x, ld, dst)
-    } else if grouped_dq_serves(routed.ty) {
-        ctx.gemm_dq_mmid(
-            stream,
-            DqMmidCall {
-                shape: ids.shape(),
-                weight: routed,
-                ids,
-                x: x.rows,
-                x_row_stride: x.row_stride,
-                x_per_slot: x.per_slot,
-                y: dst,
-                ld,
-                col_tile: 0,
-            },
-        )
-    } else {
-        Err(EngError::BadRequest(format!(
-            "routed_gemm_staged: {:?} has no supported grouped kernel",
-            routed.ty
-        )))
-    }
+    let tc_weight = (weight.experts > 0
+        && weight.rows_per_expert > 0
+        && weight.stride_bytes.is_multiple_of(16))
+    .then(|| GemmQType::of_prefill(weight.quant))
+    .flatten()
+    .map(|ty| GroupedWeight {
+        base: routed.base,
+        ty,
+        k: routed.k,
+        n: routed.n,
+        stride_bytes: routed.stride_bytes,
+    });
+    routed_gemm_grouped(
+        ctx,
+        stream,
+        RoutedGroupedCall {
+            tc_weight,
+            dq_weight: Some(routed),
+            ids,
+            q8: Some(x.q8),
+            rows: x.rows,
+            row_stride: x.row_stride,
+            per_slot: x.per_slot,
+            quant: &x.quant,
+            ld,
+            dst,
+        },
+    )
 }
 
 #[cfg(test)]

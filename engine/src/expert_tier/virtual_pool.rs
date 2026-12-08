@@ -143,7 +143,7 @@ impl RawStageBankLayout {
             )));
         }
         let upper = (bank_bytes / expert_sum).clamp(top_k, max_slots);
-        for candidate in [upper, upper.saturating_sub(1).max(top_k)] {
+        for candidate in (top_k..=upper).rev() {
             let (offsets, lengths, used_bytes) =
                 Self::required_bytes_for_slots(slice_bytes, candidate)?;
             if used_bytes <= bank_bytes {
@@ -618,18 +618,15 @@ mod tests {
     #[test]
     fn route_coalescer_composes_directly_over_layer_block_table_and_prices_savings() {
         let mut coalescer = RouteCoalescer::default();
-        let mut expert_to_slot = vec![-1i32; 16];
-        for (slot, &e) in [0usize, 2, 5, 7].iter().enumerate() {
-            expert_to_slot[e] = slot as i32;
-        }
         let table = LayerBlockTable::new_indexed_from_slots(
             [1; 8],
             LogicalBlockKind::RoutedExpert,
             0,
-            0,
-            &expert_to_slot,
+            16,
+            &[0, 2, 5, 7],
             2_000_000,
-            BlockGranularity::uniform(2_000_000).expect("granularity"),
+            0,
+            Some(BlockGranularity::uniform(2_000_000).expect("granularity")),
         )
         .expect("indexed table");
 
@@ -662,14 +659,9 @@ mod tests {
         assert_eq!(cost.bytes_per_token, 1_500_000.0);
 
         // FullDirect table resolves every valid pick directly with zero cold misses.
-        let full = LayerBlockTable::new_full_direct(
-            [1; 8],
-            LogicalBlockKind::RoutedExpert,
-            0,
-            0,
-            16,
-            2_000_000,
-        );
+        let mut full =
+            LayerBlockTable::new_full_direct([1; 8], LogicalBlockKind::RoutedExpert, 0, 16, 0);
+        full.set_full_direct_bytes(16 * 2_000_000);
         let full_stats = coalescer
             .coalesce_from_table(4, 3, &full, &host_ids, true)
             .expect("full direct");

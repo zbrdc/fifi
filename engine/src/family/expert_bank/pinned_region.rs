@@ -84,6 +84,12 @@ impl PinnedMissStager {
             4096,
             crate::kernels::cuda::PinnedUploader::DEFAULT_CHUNK_BYTES,
         );
+        if let Ok(facts) = HostFacts::read("pinned miss stager", "PinnedMissStager") {
+            let _ = facts.admit_payload(
+                (clamped as u64).saturating_mul(2),
+                "pinned miss stager uploader",
+            )?;
+        }
         Ok(Self {
             host_scratch: vec![0u8; initial_scratch],
             cursor: 0,
@@ -128,20 +134,27 @@ impl PinnedMissStager {
         ctx: &crate::kernels::cuda::CudaContext,
         receipt: Option<&crate::family::mem::fill::TierReceipt>,
     ) -> std::sync::Arc<crate::family::mem::ResourceLedger> {
-        let (occ, host_pinned) = match stager.as_ref() {
-            Some((s, o, store)) => (Some(*o), s.pinned_host_bytes_with(store)),
-            None => (None, 0),
+        let (occ, store_pinned, stager_pinned) = match stager.as_ref() {
+            Some((s, o, store)) => {
+                let sp: u64 = store
+                    .iter()
+                    .fold(0u64, |acc, buf| acc.saturating_add(buf.len() as u64));
+                (Some(*o), sp, s.pinned_host_bytes())
+            }
+            None => (None, 0, 0),
         };
         let ledger = crate::family::mem::ResourceLedger::adopt_cuda_tier_receipt(
             ctx,
             receipt,
             occ,
-            host_pinned,
-            0,
+            store_pinned,
+            stager_pinned,
         );
         if let Some((s, o, store)) = stager {
             let logical = receipt.map_or(0, |r| r.bytes_on_card.saturating_add(r.bytes_streamed));
-            s.bind_ledger(&ledger, logical, o, store);
+            s.ledger = Some(std::sync::Arc::clone(&ledger));
+            s.logical_expert_bytes = logical;
+            s.sync_ledger(o, store, false);
         }
         ledger
     }
@@ -288,6 +301,16 @@ impl PinnedMissStager {
             self.finish_pass(from_pinned, copy, copied, store)
         })();
         if res.is_err() {
+            if from_pinned
+                && copy
+                    .record(copied)
+                    .and_then(|()| copied.synchronize())
+                    .is_ok()
+            {
+                for buf in store {
+                    let _ = buf.complete(copy);
+                }
+            }
             let _ = self.finish();
         }
         res

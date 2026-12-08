@@ -517,14 +517,11 @@ impl<'w> TieredRuntime<'w> {
             .iter()
             .map(|s| s.bank.total_bytes())
             .sum();
-        self.ledger.bind(
-            ledger,
-            0,
-            cold,
-            self.pinned_bytes(),
-            self.host.occupancy_summary(),
-            true,
-        );
+        let banks_total: u64 = self.banks.iter().map(|b| b.total_bytes()).sum();
+        let mut occ = self.host.occupancy_summary();
+        occ.resident_bytes = occ.resident_bytes.max(banks_total);
+        self.ledger
+            .bind(ledger, banks_total, cold, self.pinned_bytes(), occ, false);
     }
 
     fn sync_ledger(&self) {
@@ -534,12 +531,10 @@ impl<'w> TieredRuntime<'w> {
             .iter()
             .map(|s| s.bank.total_bytes())
             .sum();
-        self.ledger.sync_with(
-            self.host.occupancy_summary(),
-            cold,
-            self.pinned_bytes(),
-            false,
-        );
+        let banks_total: u64 = self.banks.iter().map(|b| b.total_bytes()).sum();
+        let mut occ = self.host.occupancy_summary();
+        occ.resident_bytes = occ.resident_bytes.max(banks_total);
+        self.ledger.sync_with(occ, cold, self.pinned_bytes(), false);
     }
 
     /// The weights of `layer` for any MoE launch — the per-token block today, the chunk

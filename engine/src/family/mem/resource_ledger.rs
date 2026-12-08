@@ -3425,6 +3425,10 @@ impl ExpertLedgerBinding {
         occupancy: crate::expert_tier::LayerOccupancySnapshot,
         adopt_preallocated: bool,
     ) {
+        let same_ledger = self
+            .ledger
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, ledger));
         self.ledger = Some(Arc::clone(ledger));
         self.logical_expert_bytes = logical_expert_bytes.max(occupancy.resident_bytes);
         self.host_pinned_staging_bytes = host_pinned_staging_bytes;
@@ -3432,7 +3436,7 @@ impl ExpertLedgerBinding {
             occupancy,
             device_staging_bytes,
             host_pinned_staging_bytes,
-            adopt_preallocated,
+            adopt_preallocated && !same_ledger,
         );
     }
 
@@ -5211,12 +5215,8 @@ mod tests {
     fn record_expert_residency_conserves_discrete_totals_and_separates_pinned_host_bytes() {
         let total_vram = 24 * GIB;
         let free_vram = 6 * GIB; // 18 GiB already allocated on device at startup
-        let ledger = ResourceLedger::discrete_with_device_snapshot(
-            total_vram,
-            64 * GIB,
-            total_vram - free_vram,
-            0,
-        );
+        let ledger =
+            ResourceLedger::discrete_with_device_snapshot(total_vram, free_vram, 0, 64 * GIB);
         let before = ledger.snapshot();
         assert_eq!(
             before

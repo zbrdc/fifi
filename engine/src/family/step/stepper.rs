@@ -361,7 +361,9 @@ pub(crate) trait DeviceStep {
     fn bind_resource_ledger(&self, ledger: &Arc<ResourceLedger>) {
         #[cfg(feature = "native-cuda")]
         if let Some(store) = self.compacted_expert_store() {
-            let adopt = !store.has_resource_ledger();
+            let adopt = store
+                .resource_ledger()
+                .is_none_or(|cur| !Arc::ptr_eq(&cur, ledger));
             store.bind_resource_ledger(ledger, adopt);
         }
         #[cfg(not(feature = "native-cuda"))]

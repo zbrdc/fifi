@@ -15,6 +15,7 @@
 //!   [`WindowScratch`].
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::*;
 use crate::family::decode_step::window::{

@@ -858,12 +858,6 @@ impl PooledDeviceStep for CardDevice {
         part.invalidate_graphs();
     }
 
-    fn compacted_expert_store(
-        &self,
-    ) -> Option<&crate::family::step::expert_store::CompactedExpertStore> {
-        self.step.compacted_expert_store()
-    }
-
     fn would_reclaim_for_demand(&self, deficit_bytes: u64, prefill_active: bool) -> bool {
         self.step
             .would_reclaim_for_demand(deficit_bytes, prefill_active)

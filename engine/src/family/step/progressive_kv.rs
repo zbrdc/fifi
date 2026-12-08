@@ -1178,7 +1178,7 @@ fn moe_demand_plan(
         (Some(deficit), None) if deficit > 0 => {
             if let Some(ref p) = ph {
                 let host_in = host_avail.map(|avail| {
-                    crate::family::mem::resource_ledger::MemoryHeadroomInput {
+                    crate::family::mem::resource_cost::MemoryHeadroomInput {
                         capacity_bytes: avail.saturating_add(host_pinned),
                         committed_physical_bytes: host_pinned,
                         ..Default::default()
@@ -1190,14 +1190,17 @@ fn moe_demand_plan(
                         host_in,
                         deficit,
                         0,
-                        outstanding,
+                        0,
                         0,
                         host_pinned,
                         prefill_active,
                         prefill_chunk_tokens,
                     );
-                d.deficit_bytes = d.deficit_bytes.max(deficit);
+                // Caller already computed the net physical deficit; preserve it without double-
+                // adding `outstanding` while keeping authoritative host & ledger telemetry attached.
+                d.deficit_bytes = deficit;
                 d.slack_bytes = 0;
+                d.outstanding_commitment_bytes = outstanding;
                 d
             } else {
                 crate::family::mem::moe_evict::MemoryPressureDemand {
@@ -1215,9 +1218,11 @@ fn moe_demand_plan(
             if slack > 0
                 && store.is_some_and(super::expert_store::CompactedExpertStore::has_evicted) =>
         {
+            // Caller (`PooledSessions::maybe_restore_experts_on_slack`) already subtracted
+            // `ledger_outstanding` from `slack`; attach ledger fields without double-subtracting.
             crate::family::mem::moe_evict::MemoryPressureDemand {
                 deficit_bytes: 0,
-                slack_bytes: slack.saturating_sub(outstanding),
+                slack_bytes: slack,
                 prefill_active,
                 prefill_chunk_tokens,
                 allow_cold_boot: false,

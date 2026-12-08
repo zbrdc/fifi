@@ -232,12 +232,6 @@ mod device {
             part.invalidate_graphs();
         }
 
-        fn compacted_expert_store(
-            &self,
-        ) -> Option<&crate::family::step::expert_store::CompactedExpertStore> {
-            Raon1Device::compacted_expert_store(self)
-        }
-
         fn would_reclaim_for_demand(&self, deficit_bytes: u64, prefill_active: bool) -> bool {
             self.would_reclaim_for_demand(deficit_bytes, prefill_active)
         }

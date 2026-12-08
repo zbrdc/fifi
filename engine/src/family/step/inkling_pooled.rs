@@ -129,6 +129,7 @@ pub(crate) fn inkling_pooled_plan_decision(
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 mod cuda {
+    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
     use super::{
@@ -324,7 +325,7 @@ mod cuda {
             &self,
             ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
         ) {
-            self.forward.bind_resource_ledger(ledger, false);
+            self.forward.bind_resource_ledger(ledger, true);
         }
     }
 
