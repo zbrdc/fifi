@@ -42,6 +42,9 @@ pub(crate) struct VisitStateSpec {
 
 pub(crate) struct State<B = DefaultBuffer> {
     rows: usize,
+    /// Contract 4 session-state epoch: advanced by every rewind, restore or rollback
+    /// (`keep::put_back`, `keep::reset_running`) and read at a checkpoint.
+    epoch: std::sync::atomic::AtomicU64,
     #[cfg_attr(
         not(any(test, feature = "native-cuda")),
         expect(
@@ -144,6 +147,7 @@ impl<B> State<B> {
 
         Ok(Self {
             rows: layout.rows(),
+            epoch: std::sync::atomic::AtomicU64::new(0),
             recurrent_slots: rec.slots,
             recurrent_kind,
             position_encoding: layout.position_encoding().cloned(),
@@ -211,6 +215,7 @@ impl<B> State<B> {
         }
         Ok(Self {
             rows: layout.rows(),
+            epoch: std::sync::atomic::AtomicU64::new(0),
             recurrent_slots: rec.slots,
             recurrent_kind,
             position_encoding: layout.position_encoding().cloned(),
@@ -245,6 +250,22 @@ impl<B> State<B> {
     /// The number of sequence positions the carried state supports.
     pub(crate) fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// The session-state epoch (contract 4): how many rewinds, restores and rollbacks the
+    /// step's running state has taken.
+    #[allow(
+        dead_code,
+        reason = "read at a checkpoint by the session-state identity's first production consumer"
+    )]
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Advances the session-state epoch by one rewind, restore or rollback.
+    pub(crate) fn bump_epoch(&self) {
+        self.epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Number of recurrent mixer slots carried by this state.

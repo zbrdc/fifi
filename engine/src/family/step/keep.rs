@@ -7,7 +7,8 @@
 //! the state of the step at that position.
 //!
 //! The copies are of whole buffers, in the order of [`State::running`], and run behind the work
-//! queued on the step's stream.
+//! queued on the step's stream. Every write-back and every reset advances the step's
+//! session-state epoch (contract 4, `family::execution_identity.rs`).
 
 use super::layout::PoisonChecksum;
 use super::state::State;
@@ -111,6 +112,8 @@ pub(crate) fn put_back(state: &State, stream: &DeviceStream, kept: &Kept) -> Res
         .try_for_each(|(buffer, part)| buffer.write_at_enqueue(stream, 0, part));
     if result.is_err() {
         let _ = reset_running(state, stream);
+    } else {
+        state.bump_epoch();
     }
     result
 }
@@ -118,9 +121,13 @@ pub(crate) fn put_back(state: &State, stream: &DeviceStream, kept: &Kept) -> Res
 /// Queues the zeros of a new sequence for the running state alone. The cache planes keep their
 /// rows: a step reads no row at or above its position.
 pub(crate) fn reset_running(state: &State, stream: &DeviceStream) -> Result<(), EngError> {
-    state
+    let result = state
         .running()
-        .try_for_each(|buffer| buffer.zero_at(stream, 0, buffer.bytes()))
+        .try_for_each(|buffer| buffer.zero_at(stream, 0, buffer.bytes()));
+    if result.is_ok() {
+        state.bump_epoch();
+    }
+    result
 }
 
 /// Whether the host has room for one more kept step state of `bytes` now.
@@ -131,4 +138,45 @@ pub(crate) fn admit(bytes: usize) -> Result<(), EngError> {
         bytes,
         crate::family::mem::HostFacts::read(WHAT, WHAT),
     )
+}
+
+#[cfg(all(test, feature = "native-cuda"))]
+mod tests {
+    use super::*;
+    use crate::family::kv_format::KvRowShape;
+    use crate::family::step::layout::{KV_INT8_G32, StepStateLayout};
+    use crate::family::step::scratch::{OnDevice, Zeroed};
+    use crate::kernels::cuda::{CudaContext, device_present};
+
+    fn layout() -> StepStateLayout {
+        StepStateLayout::builder(512)
+            .recurrent(4, 64, 128)
+            .attention_uniform(
+                10,
+                KV_INT8_G32,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 256,
+                },
+                None,
+            )
+            .finalize()
+            .expect("test layout")
+    }
+
+    #[test]
+    fn a_step_starts_at_epoch_zero_and_each_write_back_and_reset_advances_it() {
+        if !device_present("cuda_step_keep_write_back_and_reset_advance_the_session_state_epoch") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("cuda stream");
+        let state = State::from_layout(&Zeroed(OnDevice(&ctx)), &layout()).expect("state");
+        assert_eq!(state.epoch(), 0, "a new step starts at epoch 0");
+        let kept = keep(&state, &stream, 3).expect("kept");
+        put_back(&state, &stream, &kept).expect("put back");
+        assert_eq!(state.epoch(), 1, "a restore advances the epoch");
+        reset_running(&state, &stream).expect("reset");
+        assert_eq!(state.epoch(), 2, "a reset advances the epoch");
+    }
 }

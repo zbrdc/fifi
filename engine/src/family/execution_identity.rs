@@ -10,6 +10,7 @@
 use super::hardware_capability::StaticCapability;
 use super::plan_decision::PlanDecision;
 use super::switch_table::switch_table;
+use crate::EngError;
 use crate::sched::job::{PrefixHit, PrefixReport, PrefixSource};
 use serde::Serialize;
 use serde_json::Value;
@@ -589,10 +590,187 @@ pub(crate) fn kv_transform_term(tx: crate::family::kv_format::KvTransformMeta) -
     }))
 }
 
+/// Contract 4 (`doc/explanation/identity-contracts.md` §6): the identity of a step's mutable
+/// session state at a checkpoint. Computed from existing bytes and written to receipts and logs
+/// only (S6): it gates no reuse and changes no saved state. The sampler term (S4) is not
+/// carried yet; `Sampler::state_identity()` has no production reader before the continuation
+/// lane's S2 slice, so this record has no field for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[allow(dead_code)]
+pub(crate) struct SessionStateIdentity {
+    pub(crate) schema: u32,
+    /// SHA-256 over the structural descriptor's canonical description: recurrent kind, fixed
+    /// buffer sizes, every visit's geometry and formats, the position encoding.
+    pub(crate) shape_digest: String,
+    /// Logical rows fed at the checkpoint.
+    pub(crate) fed: u32,
+    /// The earliest row any attention visit still stores.
+    pub(crate) first_stored_rows: u32,
+    /// Bumped by every rewind, restore or rollback. The hot path carries `(fed, epoch)`; the
+    /// digests are taken at checkpoints only (S1).
+    pub(crate) epoch: u64,
+    /// SHA-256 over the KV rows each visit stores of `[first_stored_rows, fed)`, in shape order
+    /// and logical position order (S2). `None` when the checkpoint stores no KV row.
+    pub(crate) kv_digest: Option<String>,
+    /// `PoisonChecksum` over the running rings and records: the bytes, not their basis (S3). The
+    /// checksum binds the row count beside the bytes. `None` for a pure-attention shape.
+    pub(crate) recurrent_digest: Option<String>,
+}
+
+#[allow(dead_code)]
+const SESSION_STATE_SCHEMA: u32 = 1;
+
+#[allow(dead_code)]
+impl SessionStateIdentity {
+    /// S5: equal only when shape, rows, epoch and both digests are equal. A different epoch
+    /// means "may differ", never "equal".
+    pub(crate) fn same_epoch_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    /// Shape, rows and digests equal whatever the epochs: the state the two checkpoints name
+    /// is the same, and the histories that reached it may differ. A consumer that rolled state
+    /// back compares with this and reports [`Self::epoch_delta`] beside the verdict.
+    pub(crate) fn state_eq(&self, other: &Self) -> bool {
+        self.state_difference(other).is_none()
+    }
+
+    /// The first term other than the epoch on which the two records differ, or `None` when
+    /// they name the same state.
+    pub(crate) fn state_difference(&self, other: &Self) -> Option<String> {
+        if self.shape_digest != other.shape_digest {
+            return Some(format!(
+                "shape_digest {} vs {}",
+                self.shape_digest, other.shape_digest
+            ));
+        }
+        if self.fed != other.fed {
+            return Some(format!("fed {} vs {}", self.fed, other.fed));
+        }
+        if self.first_stored_rows != other.first_stored_rows {
+            return Some(format!(
+                "first_stored_rows {} vs {}",
+                self.first_stored_rows, other.first_stored_rows
+            ));
+        }
+        if self.kv_digest != other.kv_digest {
+            return Some(digest_difference("kv", &self.kv_digest, &other.kv_digest));
+        }
+        if self.recurrent_digest != other.recurrent_digest {
+            return Some(digest_difference(
+                "recurrent",
+                &self.recurrent_digest,
+                &other.recurrent_digest,
+            ));
+        }
+        None
+    }
+
+    /// `(self − other, other − self)`: the two histories' rewind counts, saturating, reported
+    /// side by side rather than as one signed difference.
+    pub(crate) fn epoch_delta(&self, other: &Self) -> (u64, u64) {
+        (
+            self.epoch.saturating_sub(other.epoch),
+            other.epoch.saturating_sub(self.epoch),
+        )
+    }
+}
+
+#[allow(dead_code)]
+fn digest_difference(name: &str, left: &Option<String>, right: &Option<String>) -> String {
+    match (left, right) {
+        (Some(l), Some(r)) => format!("{name}_digest {l} vs {r}"),
+        (Some(l), None) => format!("{name}_digest {l} vs none"),
+        (None, Some(r)) => format!("{name}_digest none vs {r}"),
+        (None, None) => format!("{name}_digest equal"),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(2 * bytes.len());
+    for byte in bytes {
+        write!(text, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    text
+}
+
+/// Contract 4 record of `snapshot` at `epoch`: the shape's canonical description, the position
+/// the snapshot names, and one digest over each of its two byte classes. The recurrent digest
+/// is the existing `PoisonChecksum` over the snapshot's running-state parts (S3); the KV digest
+/// is a domain-separated SHA-256 over the KV parts, each part's length framed in. Both walk the
+/// snapshot's own part table, so no read-back or hashing path is added.
+#[allow(
+    dead_code,
+    reason = "first production reader is R3's verify-window state oracle (S2b); until it exists only tests call this"
+)]
+pub(crate) fn session_state_identity(
+    snapshot: &crate::family::step::snapshot::StateSnapshot,
+    epoch: u64,
+) -> Result<SessionStateIdentity, EngError> {
+    use crate::family::step::layout::PoisonChecksum;
+    use crate::family::step::snapshot::PartKind;
+    use sha2::Digest as _;
+
+    let short = || {
+        EngError::Checkpoint("a session-state snapshot is shorter than its part table".to_owned())
+    };
+    let shape = snapshot.shape();
+    let data = snapshot.buffer();
+    let mut kv = sha2::Sha256::new();
+    kv.update(b"fifi.session-state.kv.v1\n");
+    let mut kv_bytes = 0u64;
+    let mut offset = 0usize;
+    for part in shape.parts(snapshot.fed())? {
+        let end = offset.checked_add(part.bytes).ok_or_else(short)?;
+        let bytes = data.get(offset..end).ok_or_else(short)?;
+        match part.kind {
+            PartKind::Ring | PartKind::Record | PartKind::ExtraFixed => {}
+            PartKind::Keys
+            | PartKind::Values
+            | PartKind::IndexKeys
+            | PartKind::WindowKeys
+            | PartKind::WindowValues => {
+                kv.update(bytes);
+                kv.update((part.bytes as u64).to_le_bytes());
+                kv_bytes += part.bytes as u64;
+            }
+        }
+        offset = end;
+    }
+    if offset != data.len() {
+        return Err(short());
+    }
+    let kept = snapshot.recurrent_kept();
+    let position = |rows: usize, what: &str| {
+        u32::try_from(rows)
+            .map_err(|_| EngError::Checkpoint(format!("{what} {rows} exceeds the u32 position")))
+    };
+    Ok(SessionStateIdentity {
+        schema: SESSION_STATE_SCHEMA,
+        shape_digest: digest_of("fifi.session-state.shape.v1", &shape.describe_canonical()),
+        fed: position(snapshot.fed(), "fed")?,
+        first_stored_rows: position(
+            snapshot
+                .first_stored_rows()
+                .iter()
+                .min()
+                .copied()
+                .unwrap_or(0),
+            "first_stored_rows",
+        )?,
+        epoch,
+        kv_digest: (kv_bytes > 0).then(|| format!("{:x}", kv.finalize())),
+        recurrent_digest: (!kept.parts.is_empty())
+            .then(|| hex(&PoisonChecksum::compute_kept(&kept).digest)),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::family::hardware_capability::{MemoryTopologyClass, StaticCapability};
+    use crate::family::step::snapshot::{PartKind, SnapshotShape, StateSnapshot};
     use crate::sched::job::{BudgetState, BudgetTerms, JobState, KindState, PrefixTier};
     use serde_json::json;
 
@@ -1254,5 +1432,97 @@ mod tests {
         .unwrap();
         assert_eq!(receipt_json["prepared"]["kv_transform"]["basis"], "fwht256");
         assert!(receipt_json["prepared"]["kvq"].is_null());
+    }
+
+    // ---- contract 4: session-state identity -------------------------------------------
+
+    fn snapshot_with(fed: usize, recurrent_fill: u8, kv_fill: u8) -> StateSnapshot {
+        let shape = SnapshotShape::for_test(Some(16), Some(32), vec![true], 2, 8, false);
+        let mut data = vec![0u8; shape.bytes(fed).expect("bytes")];
+        let mut offset = 0usize;
+        for part in shape.parts(fed).expect("parts") {
+            let fill = match part.kind {
+                PartKind::Ring | PartKind::Record | PartKind::ExtraFixed => recurrent_fill,
+                PartKind::Keys
+                | PartKind::Values
+                | PartKind::IndexKeys
+                | PartKind::WindowKeys
+                | PartKind::WindowValues => kv_fill,
+            };
+            data[offset..offset + part.bytes].fill(fill);
+            offset += part.bytes;
+        }
+        StateSnapshot::from_parts(shape, fed, data).expect("snapshot")
+    }
+
+    fn identity(snapshot: &StateSnapshot, epoch: u64) -> SessionStateIdentity {
+        session_state_identity(snapshot, epoch).expect("identity")
+    }
+
+    #[test]
+    fn equal_logical_state_gives_the_same_session_state_identity() {
+        let left = identity(&snapshot_with(12, 0x5A, 0xA5), 0);
+        let right = identity(&snapshot_with(12, 0x5A, 0xA5), 0);
+        assert!(left.same_epoch_eq(&right));
+        assert!(left.state_eq(&right));
+        assert_eq!(left.state_difference(&right), None);
+        assert_eq!((left.fed, left.first_stored_rows), (12, 0));
+        assert!(left.kv_digest.is_some() && left.recurrent_digest.is_some());
+    }
+
+    #[test]
+    fn an_appended_row_changes_fed_and_the_kv_digest_and_keeps_the_shape() {
+        let twelve = identity(&snapshot_with(12, 0x5A, 0xA5), 0);
+        let thirteen = identity(&snapshot_with(13, 0x5A, 0xA5), 0);
+        assert_eq!(
+            twelve.state_difference(&thirteen).as_deref(),
+            Some("fed 12 vs 13")
+        );
+        assert_ne!(twelve.kv_digest, thirteen.kv_digest);
+        // PoisonChecksum binds the row count beside the bytes, so the running-state digest moves
+        // with the position too; the shape stays.
+        assert_ne!(twelve.recurrent_digest, thirteen.recurrent_digest);
+        assert_eq!(twelve.shape_digest, thirteen.shape_digest);
+    }
+
+    #[test]
+    fn changed_kv_bytes_change_the_kv_digest_and_nothing_else() {
+        let left = identity(&snapshot_with(12, 0x5A, 0xA5), 0);
+        let right = identity(&snapshot_with(12, 0x5A, 0x5A), 0);
+        assert_eq!(left.recurrent_digest, right.recurrent_digest);
+        assert_ne!(left.kv_digest, right.kv_digest);
+        let difference = left.state_difference(&right).expect("the KV rows differ");
+        assert!(difference.starts_with("kv_digest "), "{difference}");
+    }
+
+    #[test]
+    fn a_rewind_keeps_the_state_comparison_and_reports_the_epoch_delta() {
+        let rolled_back = identity(&snapshot_with(12, 0x5A, 0xA5), 3);
+        let reference = identity(&snapshot_with(12, 0x5A, 0xA5), 1);
+        assert!(
+            rolled_back.state_eq(&reference),
+            "the same state under another history"
+        );
+        assert!(
+            !rolled_back.same_epoch_eq(&reference),
+            "S5: a different epoch is never equal"
+        );
+        assert_eq!(rolled_back.epoch_delta(&reference), (2, 0));
+        assert_eq!(reference.epoch_delta(&rolled_back), (0, 2));
+    }
+
+    #[test]
+    fn a_pure_attention_snapshot_carries_no_recurrent_digest_and_renders_without_none() {
+        let shape = SnapshotShape::for_test(None, None, vec![], 2, 8, false);
+        let snapshot = StateSnapshot::from_parts(shape, 0, Vec::new()).expect("empty snapshot");
+        let record = identity(&snapshot, 0);
+        assert!(record.kv_digest.is_none() && record.recurrent_digest.is_none());
+        let json = serde_json::to_value(&record).expect("plain data");
+        assert!(
+            json["kv_digest"].is_null() && json["recurrent_digest"].is_null(),
+            "an absent digest renders as an explicit null, as the R2b receipt does"
+        );
+        assert_eq!(json["schema"], SESSION_STATE_SCHEMA);
+        assert_eq!(json["epoch"], 0);
     }
 }

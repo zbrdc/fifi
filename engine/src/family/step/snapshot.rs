@@ -841,13 +841,6 @@ impl StateSnapshot {
     }
 
     /// Absolute position of the first stored row for each attention visit.
-    #[cfg_attr(
-        not(any(
-            all(test, feature = "native-cuda"),
-            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
-        )),
-        expect(dead_code, reason = "window metadata accessor for restore and tests")
-    )]
     pub(crate) fn first_stored_rows(&self) -> &[usize] {
         &self.first_stored_rows
     }
