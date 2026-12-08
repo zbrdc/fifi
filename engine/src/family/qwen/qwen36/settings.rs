@@ -438,7 +438,7 @@ pub(crate) fn speculator_of(
     config: &SpecConfig,
 ) -> Result<Option<Speculator<RepeatDrafter>>, EngError> {
     check_window_rows(config)?;
-    crate::family::speculate::factory::ngram_speculator(
+    crate::family::speculate::driver::ngram_speculator(
         config,
         crate::family::speculate::config::spec_price_from_env()?,
     )

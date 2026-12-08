@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use super::{
     accept::{Accepted, accept_run},
+    config::{DraftMode, SpecConfig, draft_mode_name},
     exact_sample::{DraftProb, probs_from_logits, verify_speculative_chain},
     planner::{LaneOffer, RowPlan, VerifyCostModel, VerifyStepKind},
     repeat::RepeatIndex,
@@ -740,9 +741,87 @@ impl<D: Drafter> Speculator<D> {
     }
 }
 
+/// Per-model prior of the n-gram arm's verification cost curve, in milliseconds: the single-row
+/// step, the marginal cost of each further row and the sampler overhead of a verify step. The
+/// Qwen3.6 window is eager — every row goes through the one-row `run_token` — so the marginal
+/// cost of a row is about one more single-row step and the prior seeds it that way. `Speculator`
+/// measures `T(1)` with one plain step before it prices any depth, and the online medians then
+/// replace both figures, so the prior only shapes the first windows.
+const NGRAM_PRIOR_BASE_MS: f64 = 10.0;
+const NGRAM_PRIOR_SLOPE_MS_PER_ROW: f64 = 10.0;
+const NGRAM_PRIOR_SAMPLER_MS: f64 = 0.0;
+
+/// `speculator` priced against the plain one-row step when `price` is on: the shared
+/// [`VerifyCostModel`] carries the n-gram prior and `k = 0` becomes a candidate like any other,
+/// so an unprofitable window stands down instead of spending the whole room. With `price` off
+/// the speculator is returned as it is, so the explicit rollback keeps the full-room drafter.
+pub(crate) fn priced_ngram(
+    speculator: Speculator<RepeatDrafter>,
+    price: bool,
+) -> Speculator<RepeatDrafter> {
+    if !price {
+        return speculator;
+    }
+    speculator.with_cost_model(VerifyCostModel::new(
+        NGRAM_PRIOR_BASE_MS,
+        NGRAM_PRIOR_SLOPE_MS_PER_ROW,
+        NGRAM_PRIOR_SAMPLER_MS,
+    ))
+}
+
+/// The n-gram arm a config asks for, priced against the plain one-row step when `price` is on.
+/// A disabled entry arms nothing; any other mode is refused, because a `Speculator` over
+/// [`RepeatDrafter`] carries the n-gram arm only. A family keeps its own window cap in front of
+/// this call.
+pub(crate) fn ngram_speculator(
+    config: &SpecConfig,
+    price: bool,
+) -> Result<Option<Speculator<RepeatDrafter>>, EngError> {
+    match config.mode {
+        DraftMode::Disabled => Ok(None),
+        DraftMode::Ngram => Ok(Some(priced_ngram(
+            Speculator::new(
+                RepeatDrafter::new(
+                    (config.ngram_match_min, config.hybrid_tokens),
+                    (config.window_drafts(), config.hybrid_drafts()),
+                ),
+                config.max_rows - 1,
+            ),
+            price,
+        ))),
+        _ => Err(EngError::BadRequest(format!(
+            "draft_mode {} has no draft step yet",
+            draft_mode_name(config.mode)
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spec_price_attaches_the_pricer_only_when_the_decision_is_on() {
+        let arm = || Speculator::new(RepeatDrafter::new((2, 64), (4, 2)), 7);
+        let unpriced = priced_ngram(arm(), false);
+        assert!(
+            unpriced.cost_model().is_none(),
+            "the rollback keeps the full-room drafter"
+        );
+        let priced = priced_ngram(arm(), true);
+        let model = priced.cost_model().expect("a pricer");
+        assert_eq!(model.forward_ms(1), 10.0, "the eager-window prior");
+        assert_eq!(
+            model.slope_ms_per_row(),
+            10.0,
+            "one more single-row step per row"
+        );
+        assert!(
+            !model.has_bucket(1),
+            "the first decode measures T(1) with a plain step before any depth is priced"
+        );
+    }
+
     use crate::{
         family::sampler::SamplingParams,
         tokenizer::{DecodeFinish, IncrementalDecoder, Tokenizer},
