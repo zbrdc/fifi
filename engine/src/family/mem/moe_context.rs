@@ -818,6 +818,7 @@ impl KvGeometry {
 pub(crate) struct ContextPlan {
     pub(crate) positions: u64,
     pub(crate) format: KvFormat,
+    pub(crate) index_format: crate::family::step::layout::QsaIndexFormat,
     pub(crate) plan: TierPlan,
 }
 
@@ -827,6 +828,7 @@ pub(crate) struct ContextBudget {
     label: &'static str,
     base: TierInputs,
     geometry: KvGeometry,
+    index_format: crate::family::step::layout::QsaIndexFormat,
 }
 
 impl ContextBudget {
@@ -839,7 +841,20 @@ impl ContextBudget {
             label,
             base,
             geometry,
+            index_format: crate::family::step::layout::QsaIndexFormat::F32,
         }
+    }
+
+    pub(crate) fn with_index_format(
+        mut self,
+        index_format: crate::family::step::layout::QsaIndexFormat,
+    ) -> Self {
+        self.index_format = index_format;
+        self
+    }
+
+    pub(crate) fn index_format(&self) -> crate::family::step::layout::QsaIndexFormat {
+        self.index_format
     }
 
     pub(crate) fn geometry(&self) -> KvGeometry {
@@ -856,7 +871,11 @@ impl ContextBudget {
         let mut inputs = self.base;
         inputs.kv = KvPlan {
             positions,
-            bytes_per_position: self.geometry.position_bytes_labeled(self.label, format)?,
+            bytes_per_position: self.geometry.position_bytes_with_index_format(
+                self.label,
+                format,
+                self.index_format,
+            )?,
         };
         TierPlan::new(&inputs)
     }
@@ -918,6 +937,7 @@ impl ContextBudget {
         Ok(ContextPlan {
             positions: requested,
             format,
+            index_format: self.index_format,
             plan,
         })
     }
@@ -976,6 +996,14 @@ impl StreamedMoeLoadPlan {
         })
     }
 
+    pub(crate) fn with_index_format(
+        mut self,
+        index_format: crate::family::step::layout::QsaIndexFormat,
+    ) -> Self {
+        self.budget = self.budget.with_index_format(index_format);
+        self
+    }
+
     pub(crate) fn budget(&self) -> &ContextBudget {
         &self.budget
     }
@@ -988,11 +1016,11 @@ impl StreamedMoeLoadPlan {
     ) -> Result<LoadPlan, EngError> {
         let context = self.budget.resolve(requested, format, min_slots)?;
         let kv_bytes = requested
-            .checked_mul(
-                self.budget
-                    .geometry()
-                    .position_bytes_labeled(self.budget.label, format)?,
-            )
+            .checked_mul(self.budget.geometry().position_bytes_with_index_format(
+                self.budget.label,
+                format,
+                self.budget.index_format(),
+            )?)
             .ok_or_else(|| {
                 EngError::MemoryPlan(format!("{} plan: the K/V bytes overflow", self.label))
             })?;
@@ -1036,11 +1064,18 @@ impl PlanRows for LoadPlan {
             ),
             row(
                 "K/V",
-                format!(
-                    "{:?} {:.2} GiB",
-                    self.context.format,
-                    self.kv_bytes as f64 / GIB_F64
-                ),
+                match self.context.index_format {
+                    crate::family::step::layout::QsaIndexFormat::F32 => format!(
+                        "{:?} {:.2} GiB",
+                        self.context.format,
+                        self.kv_bytes as f64 / GIB_F64
+                    ),
+                    crate::family::step::layout::QsaIndexFormat::Int8G32 => format!(
+                        "{:?} (idx Int8G32) {:.2} GiB",
+                        self.context.format,
+                        self.kv_bytes as f64 / GIB_F64
+                    ),
+                },
                 PlanFixity::Start,
             ),
             row(
@@ -1141,6 +1176,73 @@ mod host_tests {
                 .unwrap()
                 .get("disk_bytes")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn context_budget_int8g32_index_format_credits_282_mib_at_256k() {
+        use crate::family::step::layout::QsaIndexFormat;
+        let g = KvGeometry {
+            cached_layers: 12,
+            heads_kv: 2,
+            head_dim: 256,
+            idx_dim: 128,
+            ratio: 4,
+        };
+        let f32_pos = g
+            .position_bytes_with_index_format("test", KvFormat::F16, QsaIndexFormat::F32)
+            .unwrap();
+        let q8_pos = g
+            .position_bytes_with_index_format("test", KvFormat::F16, QsaIndexFormat::Int8G32)
+            .unwrap();
+        assert_eq!(f32_pos, 26_112);
+        assert_eq!(q8_pos, 24_984);
+        assert_eq!((f32_pos - q8_pos) * 262_144, 282 * 1024 * 1024);
+
+        let shape = TierShape {
+            layers: 48,
+            experts: 512,
+            top_k: 10,
+            expert_bytes: 1_000_000,
+        };
+        let host = HostMemory::with_floor(64 << 30, 48 << 30, 0);
+        let inputs = TierInputs::measured(
+            shape,
+            (6 << 30, 0),
+            KvPlan {
+                positions: 1,
+                bytes_per_position: 1,
+            },
+            22 << 30,
+            HostFrame::new(host, HostTerms::DEFAULT),
+            16 << 20,
+        );
+        let plan_f32 = StreamedMoeLoadPlan::from_geometry(
+            ("test", "test"),
+            shape,
+            g,
+            (6 << 30, 0, 0, 0),
+            inputs,
+        )
+        .unwrap()
+        .with_index_format(QsaIndexFormat::F32);
+        let plan_q8 = StreamedMoeLoadPlan::from_geometry(
+            ("test", "test"),
+            shape,
+            g,
+            (6 << 30, 0, 0, 0),
+            inputs,
+        )
+        .unwrap()
+        .with_index_format(QsaIndexFormat::Int8G32);
+        let load_f32 = plan_f32.at_context(262_144, KvFormat::F16, 11).unwrap();
+        let load_q8 = plan_q8.at_context(262_144, KvFormat::F16, 11).unwrap();
+        assert_eq!(load_f32.context.index_format, QsaIndexFormat::F32);
+        assert_eq!(load_q8.context.index_format, QsaIndexFormat::Int8G32);
+        assert_eq!(load_f32.kv_bytes - load_q8.kv_bytes, 282 * 1024 * 1024);
+        assert!(
+            load_q8.context.plan.slots_per_layer() > load_f32.context.plan.slots_per_layer(),
+            "282 MiB saved at 256K must unlock extra expert slots in TierPlan"
         );
     }
 }

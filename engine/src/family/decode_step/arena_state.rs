@@ -18,8 +18,10 @@ use crate::family::{
     },
 };
 use crate::family::{
-    kv_format::KvFormat,
+    kv_format::{KvFormat, KvRowShape},
+    mem::moe_context::KvGeometry,
     state_words::{STATE_ALIGN, Word},
+    step::layout::{AttentionSpec, QsaIndexFormat, QsaIndexerSpec},
 };
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 use crate::kernels::cuda::{
@@ -61,6 +63,125 @@ impl QsaCacheStorage {
             Self::F16 => KvFormat::F16,
             Self::F32 => KvFormat::F32,
         }
+    }
+}
+
+/// Shared QSA resident kernel capability limits (`qsa_index.h`, `qsa_attn.h`).
+#[allow(dead_code, reason = "used by native-cuda QSA model consumers")]
+pub(crate) const QSA_HEAD_DIM: usize = 256;
+#[allow(dead_code, reason = "used by native-cuda QSA model consumers")]
+pub(crate) const QSA_MAX_IDX_DIM: usize = 1024;
+#[allow(dead_code, reason = "used by native-cuda QSA model consumers")]
+pub(crate) const QSA_MAX_QUERY_FLOATS: usize = 8192;
+#[allow(dead_code, reason = "used by native-cuda QSA model consumers")]
+pub(crate) const QSA_MAX_RATIO: usize = 64;
+#[allow(dead_code, reason = "used by native-cuda QSA model consumers")]
+pub(crate) const QSA_MAX_GROUP: usize = 32;
+
+/// Model-agnostic QSA sparse-attention and indexer geometry shared across planning, state layout,
+/// and execution.
+#[allow(dead_code, reason = "used by native-cuda QSA model consumers")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QsaGeometry {
+    pub(crate) cached_layers: usize,
+    pub(crate) heads_kv: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) idx_dim: usize,
+    pub(crate) ratio: usize,
+    pub(crate) heads_q: usize,
+    pub(crate) idx_heads: usize,
+    pub(crate) budget: usize,
+}
+
+#[allow(dead_code, reason = "used by native-cuda QSA model consumers")]
+impl QsaGeometry {
+    /// Validates `self` against the shared QSA resident CUDA kernel capability limits.
+    pub(crate) fn validate_kernel_limits(self, owner: &str) -> Result<Self, EngError> {
+        let bad = |detail: String| EngError::BadRequest(format!("{owner}: {detail}"));
+        if self.head_dim != QSA_HEAD_DIM {
+            return Err(bad(format!(
+                "the QSA attention takes heads of {QSA_HEAD_DIM} values, got {}",
+                self.head_dim
+            )));
+        }
+        if !(32..=QSA_MAX_IDX_DIM).contains(&self.idx_dim)
+            || !self.idx_dim.is_multiple_of(32)
+            || self.idx_heads.saturating_mul(self.idx_dim) > QSA_MAX_QUERY_FLOATS
+            || !(1..=QSA_MAX_RATIO).contains(&self.ratio)
+            || self.heads_kv == 0
+            || self.heads_q / self.heads_kv > QSA_MAX_GROUP
+        {
+            return Err(bad(format!(
+                "the QSA kernels take an indexer head of a multiple of 32 up to {QSA_MAX_IDX_DIM}, \
+                 at most {QSA_MAX_QUERY_FLOATS} query values, a ratio of 1 to {QSA_MAX_RATIO} and \
+                 at most {QSA_MAX_GROUP} query heads per kv head, got idx_dim {}, \
+                 idx_heads {}, ratio {}, heads_q {}, heads_kv {}",
+                self.idx_dim, self.idx_heads, self.ratio, self.heads_q, self.heads_kv
+            )));
+        }
+        if self.ratio == 0 || !(self.idx_dim * size_of::<f32>()).is_multiple_of(self.ratio) {
+            return Err(bad(format!(
+                "the indexer key of {} f32 values does not divide over {} positions",
+                self.idx_dim, self.ratio
+            )));
+        }
+        Ok(self)
+    }
+
+    pub(crate) const fn q_width(&self) -> usize {
+        self.heads_q * self.head_dim
+    }
+
+    pub(crate) const fn kv_width(&self) -> usize {
+        self.heads_kv * self.head_dim
+    }
+
+    pub(crate) const fn idx_proj(&self) -> usize {
+        (self.idx_heads + 1) * self.idx_dim
+    }
+
+    pub(crate) const fn proj_ld(&self) -> usize {
+        2 * self.q_width() + 2 * self.kv_width() + self.idx_proj()
+    }
+
+    pub(crate) const fn budget_blocks(&self) -> usize {
+        self.budget / self.ratio
+    }
+
+    pub(crate) const fn cap_blocks(&self, positions: usize) -> usize {
+        positions.div_ceil(self.ratio)
+    }
+
+    pub(crate) fn kv_geometry(&self) -> Result<KvGeometry, EngError> {
+        let wide = |value: usize| u64::try_from(value).map_err(|_| overflow());
+        Ok(KvGeometry {
+            cached_layers: wide(self.cached_layers)?,
+            heads_kv: wide(self.heads_kv)?,
+            head_dim: wide(self.head_dim)?,
+            idx_dim: wide(self.idx_dim)?,
+            ratio: wide(self.ratio)?,
+        })
+    }
+
+    pub(crate) fn attention_spec(
+        &self,
+        qsa_cache: QsaCacheStorage,
+        index_format: QsaIndexFormat,
+    ) -> Result<AttentionSpec, EngError> {
+        let indexer = QsaIndexerSpec::with_format(
+            u32::try_from(self.ratio).map_err(|_| overflow())?,
+            u32::try_from(self.idx_dim).map_err(|_| overflow())?,
+            index_format,
+        )?;
+        Ok(AttentionSpec::uniform(
+            qsa_cache.kv_format(),
+            KvRowShape {
+                heads_kv: u64::try_from(self.heads_kv).map_err(|_| overflow())?,
+                head_dim: u64::try_from(self.head_dim).map_err(|_| overflow())?,
+            },
+            None,
+        )
+        .with_indexer(indexer))
     }
 }
 

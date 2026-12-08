@@ -42,14 +42,31 @@ pub(super) struct GgufStep<'a> {
 }
 
 impl<'a> GgufStep<'a> {
+    #[cfg(test)]
     pub(super) fn new(
         ctx: &'a CudaContext,
         stream: &'a DeviceStream,
         trunk: &'a GgufTrunk<'a>,
         positions: usize,
     ) -> Result<Self, EngError> {
+        Self::new_with_index(
+            ctx,
+            stream,
+            trunk,
+            positions,
+            crate::family::step::layout::QsaIndexFormat::from_env()?,
+        )
+    }
+
+    pub(super) fn new_with_index(
+        ctx: &'a CudaContext,
+        stream: &'a DeviceStream,
+        trunk: &'a GgufTrunk<'a>,
+        positions: usize,
+        index_format: crate::family::step::layout::QsaIndexFormat,
+    ) -> Result<Self, EngError> {
         let model = trunk.model();
-        let step = FlashStep::new_gguf_decode(
+        let step = FlashStep::new_gguf_decode_with_index(
             ctx,
             stream,
             trunk.weights(),
@@ -58,6 +75,7 @@ impl<'a> GgufStep<'a> {
             positions,
             model.map().max_quantized_input_width()?,
             trunk.layers().clone(),
+            index_format,
         )?;
         Ok(Self { step, trunk })
     }

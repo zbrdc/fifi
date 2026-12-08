@@ -392,6 +392,17 @@ impl FlashStep<'_> {
                 status: Some(self.status_word()?),
             },
         )?;
+        #[cfg(test)]
+        super::step_tests::qsa_int8g32_real_qual::maybe_tap(
+            self,
+            layer,
+            pos,
+            m,
+            (pos + 1) / qsa.ratio,
+            budget_blocks,
+            scores,
+            chosen,
+        )?;
         let core = self.slot(Slot::AttnCore)?;
         let attend = QsaAttnCall {
             shape: QsaAttnShape {

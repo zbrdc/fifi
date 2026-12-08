@@ -23,6 +23,8 @@
 
 #[path = "step_tests/qsa_input_projection_probe.rs"]
 mod qsa_input_projection_probe;
+#[path = "step_tests/qsa_int8g32_real_qual.rs"]
+pub(super) mod qsa_int8g32_real_qual;
 #[path = "step_tests/shared_projection_probe.rs"]
 mod shared_projection_probe;
 

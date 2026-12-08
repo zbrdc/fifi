@@ -39,7 +39,7 @@ use crate::{
             cuda::{
                 BuildGuard,
                 executor::{CudaRules, FlashCudaExecutor},
-                gguf_device::gguf_driver,
+                gguf_device::gguf_driver_with_index,
                 gguf_start,
                 start::ple_threads,
             },
@@ -79,17 +79,20 @@ pub(in crate::family::qwen::flash_next) fn start_staged(
     model: GgufModel,
     input: StartInput<'_>,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
-    let (context, planned_slots) = plan(&model, input.options)?;
+    let (context, planned_slots, index_format) = plan(&model, input.options)?;
     let gaps = model.kernel_gaps();
     if !gaps.is_empty() {
         return Err(model.kernel_refusal(&gaps));
     }
-    serve_gguf(model, context, planned_slots, input)
+    serve_gguf(model, context, planned_slots, index_format, input)
 }
 
 /// Opens the card for its free memory and chooses the context; returns it with the expert slots
 /// per layer the plan sized there (the executor prints what it builds beside it).
-fn plan(model: &GgufModel, options: Option<&FlashOptions>) -> Result<(u32, usize), EngError> {
+fn plan(
+    model: &GgufModel,
+    options: Option<&FlashOptions>,
+) -> Result<(u32, usize, crate::family::step::layout::QsaIndexFormat), EngError> {
     let mut options = options.cloned().unwrap_or_default();
     if options.cuda_decode == Some(false) {
         return Err(EngError::BadRequest(
@@ -116,8 +119,11 @@ fn plan(model: &GgufModel, options: Option<&FlashOptions>) -> Result<(u32, usize
         ring_budget,
     };
     let kv = cuda.kv_format.format();
+    let index_format = crate::family::step::layout::QsaIndexFormat::from_env()?;
     let min_slots = model.config().top_k() + 1;
-    let plan = model.load_plan_staged(card)?;
+    let plan = model
+        .load_plan_staged(card)?
+        .with_index_format(index_format);
     let floor = min_slots.max(cuda.slots.map_or(0, |asked| asked as usize));
     let context = if options.context.is_some() {
         cuda.context
@@ -153,7 +159,11 @@ fn plan(model: &GgufModel, options: Option<&FlashOptions>) -> Result<(u32, usize
         tier_line(&load),
         facts.host.provenance_note()
     );
-    Ok((context, load.context.plan.slots_per_layer()))
+    Ok((
+        context,
+        load.context.plan.slots_per_layer(),
+        load.context.index_format,
+    ))
 }
 
 /// The serving half, the pack's `start` (`cuda/start.rs`) over the GGUF modules: the tokenizer
@@ -164,6 +174,7 @@ fn serve_gguf(
     model: GgufModel,
     context: u32,
     planned_slots: usize,
+    index_format: crate::family::step::layout::QsaIndexFormat,
     input: StartInput<'_>,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     let settings = GgufStartSettings::new(
@@ -192,6 +203,7 @@ fn serve_gguf(
             rules,
             identity,
             planned_slots,
+            index_format,
         },
         prefill_chunk,
         input.ready_note,
@@ -311,8 +323,9 @@ pub(in crate::family::qwen::flash_next) fn start(
         ring_budget,
     };
     let kv = cuda.kv_format.format();
+    let index_format = crate::family::step::layout::QsaIndexFormat::from_env()?;
     let min_slots = model.config().top_k() + 1;
-    let plan = model.load_plan(card)?;
+    let plan = model.load_plan(card)?.with_index_format(index_format);
     let floor = min_slots.max(cuda.slots.map_or(0, |asked| asked as usize));
     let context = if options.context.is_some() {
         cuda.context
@@ -406,13 +419,14 @@ pub(in crate::family::qwen::flash_next) fn start(
         stages.begin("initializing CUDA");
         let projector = CudaProjector::new()?;
         stages.begin("uploading the weights and building the decode step");
-        let driver = gguf_driver(
+        let driver = gguf_driver_with_index(
             owned,
             projector,
             UPLOAD_CHUNK_BYTES,
             context as usize,
             ple_threads(),
             setup,
+            load.context.index_format,
         )?;
         FlashCudaExecutor::open_with_disk(driver, rules, identity, kv_cache.as_ref())
     })?;

@@ -4,12 +4,13 @@
 
 use std::ops::Deref;
 
+#[allow(unused_imports)]
 pub(in super::super) use crate::family::mem::moe_context::LoadPlan;
 use crate::{
     EngError,
     family::{
         exl3_pack::PackReport,
-        mem::moe_context::{KvFormat, KvGeometry, StreamedMoeLoadPlan, TierInputs, TierShape},
+        mem::moe_context::{KvGeometry, StreamedMoeLoadPlan, TierInputs, TierShape},
         qwen::flash_next::{deltanet::DeltaState, load::model_shape, step::ModelShape},
     },
 };
@@ -89,18 +90,16 @@ impl FlashLoadPlan {
         .map(Self)
     }
 
-    pub(in super::super) fn at_context(
-        &self,
-        requested: u64,
-        format: KvFormat,
-        min_slots: usize,
-    ) -> Result<LoadPlan, EngError> {
-        self.0.at_context(requested, format, min_slots)
+    pub(in super::super) fn with_index_format(
+        self,
+        index_format: crate::family::step::layout::QsaIndexFormat,
+    ) -> Self {
+        Self(self.0.with_index_format(index_format))
     }
 }
 
 #[cfg(test)]
-use crate::family::{device_budget::KvPlan, plan_rows::PlanRows};
+use crate::family::{device_budget::KvPlan, mem::moe_context::KvFormat, plan_rows::PlanRows};
 
 #[cfg(test)]
 mod kv_bytes_golden_tests;

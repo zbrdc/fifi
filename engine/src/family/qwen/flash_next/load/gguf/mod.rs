@@ -42,7 +42,7 @@ mod hyper_weights;
 pub(in super::super::super) mod native_f16;
 pub(super) mod ngram;
 pub(in crate::family::qwen::flash_next) mod placement;
-pub(super) mod plan;
+pub(in crate::family::qwen::flash_next) mod plan;
 mod ple_weights;
 pub(super) mod projector;
 mod qwen4_recipe;

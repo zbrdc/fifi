@@ -274,6 +274,7 @@ pub(super) fn parse_qsa_cache_storage(
 impl<'a> FlashStep<'a> {
     /// The step over `layers` of the model in `model_config`, with caches for `positions`
     /// positions. The state is zeroed: a new sequence.
+    #[cfg(test)]
     pub(super) fn new(
         ctx: impl Into<Handle<'a, CudaContext>>,
         stream: impl Into<Handle<'a, DeviceStream>>,
@@ -282,6 +283,29 @@ impl<'a> FlashStep<'a> {
         positions: usize,
         rows: usize,
         layers: std::ops::Range<usize>,
+    ) -> Result<Self, EngError> {
+        Self::new_with_index(
+            ctx,
+            stream,
+            weights,
+            model_config,
+            positions,
+            rows,
+            layers,
+            crate::family::step::layout::QsaIndexFormat::from_env()?,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn new_with_index(
+        ctx: impl Into<Handle<'a, CudaContext>>,
+        stream: impl Into<Handle<'a, DeviceStream>>,
+        weights: impl Into<Handle<'a, CudaWeights>>,
+        model_config: &[u8],
+        positions: usize,
+        rows: usize,
+        layers: std::ops::Range<usize>,
+        index_format: crate::family::step::layout::QsaIndexFormat,
     ) -> Result<Self, EngError> {
         Self::build(
             ctx,
@@ -293,6 +317,7 @@ impl<'a> FlashStep<'a> {
             layers,
             false,
             None,
+            index_format,
         )
     }
 
@@ -304,7 +329,8 @@ impl<'a> FlashStep<'a> {
 
     /// The step over a model whose shape the caller already has (a GGUF, which carries no
     /// `config.json`): `kinds` is true for the QSA layers.
-    pub(in crate::family::qwen::flash_next) fn from_shape(
+    #[expect(clippy::too_many_arguments)]
+    pub(in crate::family::qwen::flash_next) fn from_shape_with_index(
         ctx: impl Into<Handle<'a, CudaContext>>,
         stream: impl Into<Handle<'a, DeviceStream>>,
         weights: impl Into<Handle<'a, CudaWeights>>,
@@ -312,14 +338,25 @@ impl<'a> FlashStep<'a> {
         positions: usize,
         rows: usize,
         layers: std::ops::Range<usize>,
+        index_format: crate::family::step::layout::QsaIndexFormat,
     ) -> Result<Self, EngError> {
         Self::build(
-            ctx, stream, weights, shape, positions, rows, layers, false, None,
+            ctx,
+            stream,
+            weights,
+            shape,
+            positions,
+            rows,
+            layers,
+            false,
+            None,
+            index_format,
         )
     }
 
     /// The shared-prefill owner, with dense and routed scratch from the shared plan.
-    pub(super) fn new_prefill(
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn new_prefill_with_index(
         ctx: impl Into<Handle<'a, CudaContext>>,
         stream: impl Into<Handle<'a, DeviceStream>>,
         weights: impl Into<Handle<'a, CudaWeights>>,
@@ -327,6 +364,7 @@ impl<'a> FlashStep<'a> {
         positions: usize,
         rows: usize,
         layers: std::ops::Range<usize>,
+        index_format: crate::family::step::layout::QsaIndexFormat,
     ) -> Result<Self, EngError> {
         Self::build(
             ctx,
@@ -338,11 +376,35 @@ impl<'a> FlashStep<'a> {
             layers,
             true,
             None,
+            index_format,
         )
     }
 
-    /// Construct a single-token GGUF decode owner with its exact scratch plan. The QSA caches
-    /// are stored as [`gguf_qsa_cache_storage`] says: fp16 unless the setting opts into f32.
+    /// Test convenience wrapper for shared-prefill construction reading `FIFI_QSA_INDEX_INT8`.
+    #[cfg(test)]
+    pub(super) fn new_prefill(
+        ctx: impl Into<Handle<'a, CudaContext>>,
+        stream: impl Into<Handle<'a, DeviceStream>>,
+        weights: impl Into<Handle<'a, CudaWeights>>,
+        model_config: &[u8],
+        positions: usize,
+        rows: usize,
+        layers: std::ops::Range<usize>,
+    ) -> Result<Self, EngError> {
+        Self::new_prefill_with_index(
+            ctx,
+            stream,
+            weights,
+            model_config,
+            positions,
+            rows,
+            layers,
+            crate::family::step::layout::QsaIndexFormat::from_env()?,
+        )
+    }
+
+    /// Test convenience wrapper for single-token GGUF decode reading `FIFI_QSA_INDEX_INT8`.
+    #[cfg(test)]
     #[expect(clippy::too_many_arguments)]
     pub(super) fn new_gguf_decode(
         ctx: impl Into<Handle<'a, CudaContext>>,
@@ -354,7 +416,7 @@ impl<'a> FlashStep<'a> {
         max_k: usize,
         layers: std::ops::Range<usize>,
     ) -> Result<Self, EngError> {
-        Self::new_gguf_decode_in(
+        Self::new_gguf_decode_with_index(
             ctx,
             stream,
             weights,
@@ -362,15 +424,44 @@ impl<'a> FlashStep<'a> {
             kinds,
             positions,
             max_k,
-            gguf_qsa_cache_storage()?,
             layers,
+            crate::family::step::layout::QsaIndexFormat::from_env()?,
         )
     }
 
-    /// [`Self::new_gguf_decode`] with the QSA caches stored in `qsa_cache`, whatever the setting
-    /// says: fp16, or [`QsaCacheStorage::F32`], which rounds nothing at the store and takes twice
-    /// the cache bytes. The f32 rows entry of the attention preparation takes at most
-    /// [`MAX_DECODE_ROWS`] rows a step.
+    /// Construct a single-token GGUF decode owner with its exact scratch plan. The QSA caches
+    /// are stored as [`gguf_qsa_cache_storage`] says: fp16 unless the setting opts into f32.
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn new_gguf_decode_with_index(
+        ctx: impl Into<Handle<'a, CudaContext>>,
+        stream: impl Into<Handle<'a, DeviceStream>>,
+        weights: impl Into<Handle<'a, CudaWeights>>,
+        model: ModelShape,
+        kinds: &[bool],
+        positions: usize,
+        max_k: usize,
+        layers: std::ops::Range<usize>,
+        index_format: crate::family::step::layout::QsaIndexFormat,
+    ) -> Result<Self, EngError> {
+        Self::build(
+            ctx,
+            stream,
+            weights,
+            (model, kinds.to_vec()),
+            positions,
+            1,
+            layers,
+            false,
+            Some(GgufDecode {
+                max_k,
+                qsa_cache: gguf_qsa_cache_storage()?,
+            }),
+            index_format,
+        )
+    }
+
+    /// [`Self::new_gguf_decode_with_index`] with explicit `qsa_cache` (tests).
+    #[cfg(test)]
     #[expect(clippy::too_many_arguments)]
     pub(super) fn new_gguf_decode_in(
         ctx: impl Into<Handle<'a, CudaContext>>,
@@ -393,6 +484,7 @@ impl<'a> FlashStep<'a> {
             layers,
             false,
             Some(GgufDecode { max_k, qsa_cache }),
+            crate::family::step::layout::QsaIndexFormat::from_env()?,
         )
     }
 
@@ -410,6 +502,7 @@ impl<'a> FlashStep<'a> {
         layers: std::ops::Range<usize>,
         shared_prefill: bool,
         gguf: Option<GgufDecode>,
+        index_format: crate::family::step::layout::QsaIndexFormat,
     ) -> Result<Self, EngError> {
         let (ctx, stream, weights) = (ctx.into(), stream.into(), weights.into());
         let geometry = FlashGeometry::new(&model, &kinds)?;
@@ -430,7 +523,7 @@ impl<'a> FlashStep<'a> {
             positions,
             KvFormat::F16,
             qsa_cache,
-            crate::family::step::layout::QsaIndexFormat::from_env()?,
+            index_format,
         )?;
         let options = StepOptions::for_sm_count(ctx.sm_count());
         let step_plan = if let Some(decode) = gguf {

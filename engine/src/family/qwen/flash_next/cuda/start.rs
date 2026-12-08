@@ -734,6 +734,7 @@ fn build_driver_resolving(
     let host_frame = HostFrame::new(memory, terms);
     let geometry_for_arena = FlashGeometry::new(&model, &kinds)?;
     // The attention splits the step will launch with: the charge below sizes the same plan.
+    let index_format = crate::family::step::layout::QsaIndexFormat::from_env()?;
     let step_options = StepOptions::for_sm_count(projector.context().sm_count());
     let plan_for = |context: u32| -> Result<FlashLoadPlan, EngError> {
         let prefill_arena_bytes = if rows > 1 {
@@ -764,7 +765,10 @@ fn build_driver_resolving(
         )
         .with_prefill_arena(prefill_arena_bytes)?
         .with_prefill_arena(ple_workspace)?;
-        FlashLoadPlan::new(&report, &checkpoint.model_config, ngram_bytes, card)
+        Ok(
+            FlashLoadPlan::new(&report, &checkpoint.model_config, ngram_bytes, card)?
+                .with_index_format(index_format),
+        )
     };
     crate::family::yarn_policy::check_hf_config_override_allowed(
         &checkpoint.model_config,
@@ -1152,9 +1156,9 @@ fn build_driver_resolving(
     // width is 256; the supported range reaches `exl3_rows_ceiling()`.
     let stream = Box::leak(Box::new(ctx.stream()?));
     let new_step = if rows > 1 {
-        FlashStep::new_prefill
+        FlashStep::new_prefill_with_index
     } else {
-        FlashStep::new
+        FlashStep::new_with_index
     };
     let step = new_step(
         ctx,
@@ -1164,6 +1168,7 @@ fn build_driver_resolving(
         wanted.context as usize,
         rows,
         0..layers,
+        load.context.index_format,
     )?;
     let bank_geometry = *bank.geometry();
     let placement = host_plan.expert_placement(

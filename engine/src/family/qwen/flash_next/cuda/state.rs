@@ -4,7 +4,7 @@
 pub(super) use super::driver::StateSlot;
 pub(in super::super) use crate::family::decode_step::arena_state::QsaCacheStorage;
 pub(super) use crate::family::decode_step::arena_state::{
-    ArenaStateBytes as StateBytes, WORD_STEP_PARAMS,
+    ArenaStateBytes as StateBytes, QsaGeometry, WORD_STEP_PARAMS,
 };
 #[cfg(test)]
 pub(super) use crate::family::decode_step::arena_state::{
@@ -15,12 +15,8 @@ use crate::{
     family::{
         AttentionKind,
         decode_step::arena_state::ArenaStatePlan,
-        kv_format::KvRowShape,
-        qwen::flash_next::{
-            moe::context_budget::{KvFormat, KvGeometry},
-            step::ModelShape,
-        },
-        step::layout::{AttentionSpec, QsaIndexFormat, QsaIndexerSpec, StepStateLayout},
+        qwen::flash_next::{moe::context_budget::KvFormat, step::ModelShape},
+        step::layout::{QsaIndexFormat, StepStateLayout},
     },
     kernels::cuda::resident::{
         gdn_conv::{ConvShape, conv_bytes},
@@ -30,15 +26,8 @@ use crate::{
 
 const F32: usize = size_of::<f32>();
 
-/// Head size of the QSA attention kernel (`QSA_ATTN_HEAD`).
-const QSA_HEAD_DIM: usize = 256;
 /// Head size of the Gated DeltaNet scan (`GDN_SCAN_HEAD_DIM`).
 const GDN_HEAD_DIM: usize = 128;
-/// Limits of the QSA kernels (`qsa_index.h`, `qsa_attn.h`).
-const QSA_MAX_IDX_DIM: usize = 1024;
-const QSA_MAX_QUERY_FLOATS: usize = 8192;
-const QSA_MAX_RATIO: usize = 64;
-const QSA_MAX_GROUP: usize = 32;
 /// Conv taps of the resident conv kernel; its ring holds `GDN_CONV_KERNEL - 1` input rows.
 const GDN_CONV_KERNEL: usize = 4;
 
@@ -99,56 +88,6 @@ impl DeltaGeometry {
     }
 }
 
-/// QSA dimensions shared with the context budget and step plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct QsaGeometry {
-    pub(super) cached_layers: usize,
-    pub(super) heads_kv: usize,
-    pub(super) head_dim: usize,
-    pub(super) idx_dim: usize,
-    pub(super) ratio: usize,
-    pub(super) heads_q: usize,
-    pub(super) idx_heads: usize,
-    pub(super) budget: usize,
-}
-
-impl QsaGeometry {
-    pub(super) fn q_width(&self) -> usize {
-        self.heads_q * self.head_dim
-    }
-
-    pub(super) fn kv_width(&self) -> usize {
-        self.heads_kv * self.head_dim
-    }
-
-    pub(super) fn idx_proj(&self) -> usize {
-        (self.idx_heads + 1) * self.idx_dim
-    }
-
-    pub(super) fn proj_ld(&self) -> usize {
-        2 * self.q_width() + 2 * self.kv_width() + self.idx_proj()
-    }
-
-    pub(super) fn budget_blocks(&self) -> usize {
-        self.budget / self.ratio
-    }
-
-    pub(super) fn cap_blocks(&self, positions: usize) -> usize {
-        positions.div_ceil(self.ratio)
-    }
-
-    pub(super) fn kv_geometry(&self) -> Result<KvGeometry, EngError> {
-        let wide = |value: usize| u64::try_from(value).map_err(|_| overflow());
-        Ok(KvGeometry {
-            cached_layers: wide(self.cached_layers)?,
-            heads_kv: wide(self.heads_kv)?,
-            head_dim: wide(self.head_dim)?,
-            idx_dim: wide(self.idx_dim)?,
-            ratio: wide(self.ratio)?,
-        })
-    }
-}
-
 /// Validated model facts read from [`ModelShape`] and per-layer mixer kinds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FlashGeometry {
@@ -187,34 +126,6 @@ impl FlashGeometry {
                 delta.conv_kernel()
             )));
         }
-        if to_usize(dims.head_dim)? != QSA_HEAD_DIM {
-            return Err(refuse(format!(
-                "the QSA attention takes heads of {QSA_HEAD_DIM} values, got {}",
-                dims.head_dim
-            )));
-        }
-        let (idx_dim, ratio) = (to_usize(dims.idx_dim)?, to_usize(dims.ratio)?);
-        if !(32..=QSA_MAX_IDX_DIM).contains(&idx_dim)
-            || !idx_dim.is_multiple_of(32)
-            || to_usize(dims.idx_heads)? * idx_dim > QSA_MAX_QUERY_FLOATS
-            || !(1..=QSA_MAX_RATIO).contains(&ratio)
-            || to_usize(dims.heads_q)? / to_usize(dims.heads_kv)? > QSA_MAX_GROUP
-        {
-            return Err(refuse(format!(
-                "the QSA kernels take an indexer head of a multiple of 32 up to {QSA_MAX_IDX_DIM}, \
-                 at most {QSA_MAX_QUERY_FLOATS} query values, a ratio of 1 to {QSA_MAX_RATIO} and \
-                 at most {QSA_MAX_GROUP} query heads per kv head, got idx_dim {idx_dim}, \
-                 idx_heads {}, ratio {ratio}, heads_q {}, heads_kv {}",
-                dims.idx_heads, dims.heads_q, dims.heads_kv
-            )));
-        }
-        if dims.ratio == 0 || !(to_usize(dims.idx_dim)? * F32).is_multiple_of(to_usize(dims.ratio)?)
-        {
-            return Err(refuse(format!(
-                "the indexer key of {} f32 values does not divide over {} positions",
-                dims.idx_dim, dims.ratio
-            )));
-        }
         if shape.ple_layer >= kinds.len() {
             return Err(refuse(format!(
                 "the PLE layer {} is outside the {} layers",
@@ -236,6 +147,17 @@ impl FlashGeometry {
             .iter()
             .filter(|&&kind| kind == AttentionKind::Qsa)
             .count();
+        let qsa = QsaGeometry {
+            cached_layers,
+            heads_kv: to_usize(dims.heads_kv)?,
+            head_dim: to_usize(dims.head_dim)?,
+            idx_dim: to_usize(dims.idx_dim)?,
+            ratio: to_usize(dims.ratio)?,
+            heads_q: to_usize(dims.heads_q)?,
+            idx_heads: to_usize(dims.idx_heads)?,
+            budget: to_usize(dims.budget)?,
+        }
+        .validate_kernel_limits("Flash-Next state plan")?;
         let ple_heads = product(&[to_usize(ple.ngram - 1)?, to_usize(ple.heads_per_ngram)?])?;
         let hyper_width = shape.hyper.width();
         Ok(Self {
@@ -250,16 +172,7 @@ impl FlashGeometry {
                 value_dim: delta.value_dim(),
                 conv_dim: delta.conv_dim(),
             },
-            qsa: QsaGeometry {
-                cached_layers,
-                heads_kv: to_usize(dims.heads_kv)?,
-                head_dim: to_usize(dims.head_dim)?,
-                idx_dim,
-                ratio,
-                heads_q: to_usize(dims.heads_q)?,
-                idx_heads: to_usize(dims.idx_heads)?,
-                budget: to_usize(dims.budget)?,
-            },
+            qsa,
             experts: shape.moe.experts(),
             top_k: shape.moe.top_k(),
             inter: shape.moe.inter(),
@@ -290,20 +203,7 @@ impl FlashGeometry {
         qsa_cache: QsaCacheStorage,
         index_format: QsaIndexFormat,
     ) -> Result<StepStateLayout, EngError> {
-        let indexer = QsaIndexerSpec::with_format(
-            u32::try_from(self.qsa.ratio).map_err(|_| overflow())?,
-            u32::try_from(self.qsa.idx_dim).map_err(|_| overflow())?,
-            index_format,
-        )?;
-        let qsa_spec = AttentionSpec::uniform(
-            qsa_cache.kv_format(),
-            KvRowShape {
-                heads_kv: u64::try_from(self.qsa.heads_kv).map_err(|_| overflow())?,
-                head_dim: u64::try_from(self.qsa.head_dim).map_err(|_| overflow())?,
-            },
-            None,
-        )
-        .with_indexer(indexer);
+        let qsa_spec = self.qsa.attention_spec(qsa_cache, index_format)?;
         let mut builder = StepStateLayout::builder(positions)
             .recurrent(
                 self.delta_layers(),

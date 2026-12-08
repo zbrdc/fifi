@@ -52,6 +52,7 @@ pub(in super::super) struct PlannedStart {
     pub(in super::super) rules: CudaRules,
     pub(in super::super) identity: PrefixIdentity,
     pub(in super::super) planned_slots: usize,
+    pub(in super::super) index_format: crate::family::step::layout::QsaIndexFormat,
 }
 
 /// The sizes the driver checks and splits the layers by, for the GGUF step (the pack's rule:
@@ -107,6 +108,7 @@ fn make(
         rules,
         identity,
         planned_slots,
+        index_format,
     } = planned;
     let began = Instant::now();
     stage("the CUDA context");
@@ -129,7 +131,7 @@ fn make(
         0..layers,
     )?));
     stage("the decode step");
-    let step = GgufStep::new(ctx, stream, trunk, positions)?;
+    let step = GgufStep::new_with_index(ctx, stream, trunk, positions, index_format)?;
     let slots = shape.moe.top_k() + 1;
     let owner = GgufMoeOwner::new(&step, slots)?;
     // The memory plan the calling thread printed sized `planned_slots` experts per layer; this

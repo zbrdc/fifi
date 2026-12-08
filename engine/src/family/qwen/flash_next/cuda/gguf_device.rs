@@ -54,6 +54,7 @@ type Owner = EngineOwner<GgufRun, Box<GgufModel>, CudaWeights, DeviceStream, Cud
 /// the step shares them, so dropping the driver quiesces the stream and frees the card in a fixed
 /// order. `chunk_limit` is the host bytes one tensor upload reads at a time and `threads` the
 /// host PLE projection's thread count.
+#[cfg(test)]
 pub(in crate::family::qwen::flash_next) fn gguf_driver(
     model: GgufModel,
     projector: CudaProjector,
@@ -61,6 +62,26 @@ pub(in crate::family::qwen::flash_next) fn gguf_driver(
     positions: usize,
     threads: usize,
     setup: ExpertSetup,
+) -> Result<TokenDriver<GgufDevice, PackFeeds>, EngError> {
+    gguf_driver_with_index(
+        model,
+        projector,
+        chunk_limit,
+        positions,
+        threads,
+        setup,
+        crate::family::step::layout::QsaIndexFormat::from_env()?,
+    )
+}
+
+pub(in crate::family::qwen::flash_next) fn gguf_driver_with_index(
+    model: GgufModel,
+    projector: CudaProjector,
+    chunk_limit: usize,
+    positions: usize,
+    threads: usize,
+    setup: ExpertSetup,
+    index_format: crate::family::step::layout::QsaIndexFormat,
 ) -> Result<TokenDriver<GgufDevice, PackFeeds>, EngError> {
     let model = Box::new(model);
     let ctx = projector.shared_context();
@@ -75,7 +96,7 @@ pub(in crate::family::qwen::flash_next) fn gguf_driver(
     };
     let config = model.config();
     let layers = config.layers();
-    let step = FlashStep::from_shape(
+    let step = FlashStep::from_shape_with_index(
         Handle::Shared(Rc::clone(&ctx)),
         Handle::Shared(Rc::clone(&stream)),
         Handle::Shared(Rc::clone(&weights)),
@@ -83,6 +104,7 @@ pub(in crate::family::qwen::flash_next) fn gguf_driver(
         positions,
         1,
         0..layers,
+        index_format,
     )?
     .with_gdn_form(GdnForm::FLASH_NEXT_GGUF);
     let moe = GgufMoe::new(
