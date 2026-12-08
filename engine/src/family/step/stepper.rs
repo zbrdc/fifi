@@ -326,9 +326,19 @@ pub(crate) trait DeviceStep {
         Some((info.total as u64, info.free as u64, 0))
     }
 
-    /// Reclassifies initial pre-allocated device KV and recurrent buffers onto `ledger` after the
-    /// startup snapshot so [`DeviceStepper`] and [`PooledSessions`] conserve physical memory.
-    fn adopt_initial_ledger(&self, ledger: &ResourceLedger) {
+    /// Returns the shared [`CompactedExpertStore`] when this device owns one, allowing
+    /// [`DeviceStepper`] to bind and adopt its `LayerBlockTable` occupancy onto `ResourceLedger`.
+    #[cfg(feature = "native-cuda")]
+    fn compacted_expert_store(
+        &self,
+    ) -> Option<&crate::family::step::expert_store::CompactedExpertStore> {
+        None
+    }
+
+    /// Reclassifies initial pre-allocated device KV, recurrent, and expert-store buffers onto
+    /// `ledger` after the startup snapshot so [`DeviceStepper`] and [`PooledSessions`] conserve
+    /// physical memory.
+    fn adopt_initial_ledger(&self, ledger: &Arc<ResourceLedger>) {
         #[cfg(feature = "native-cuda")]
         if let Some((state, _)) = self.step_state() {
             let (global_kv, swa_kv, recurrent) = state.category_backed_bytes();
@@ -338,6 +348,21 @@ pub(crate) trait DeviceStep {
                 swa_kv,
                 recurrent,
             );
+        }
+        #[cfg(feature = "native-cuda")]
+        if let Some(store) = self.compacted_expert_store() {
+            store.bind_resource_ledger(ledger, true);
+        }
+        #[cfg(not(feature = "native-cuda"))]
+        let _ = ledger;
+    }
+
+    /// Rebinds any device-resident resource tables onto a shared [`ResourceLedger`].
+    fn bind_resource_ledger(&self, ledger: &Arc<ResourceLedger>) {
+        #[cfg(feature = "native-cuda")]
+        if let Some(store) = self.compacted_expert_store() {
+            let adopt = !store.has_resource_ledger();
+            store.bind_resource_ledger(ledger, adopt);
         }
         #[cfg(not(feature = "native-cuda"))]
         let _ = ledger;
@@ -360,6 +385,10 @@ impl<D: DeviceStep> DeviceStepper<D> {
         let (total, free, reserve) = device.device_memory_bounds().unwrap_or((0, 0, 0));
         let ledger = Arc::new(ResourceLedger::from_current_host(total, free, reserve));
         device.adopt_initial_ledger(&ledger);
+        #[cfg(feature = "native-cuda")]
+        if let Some(store) = device.compacted_expert_store() {
+            store.bind_resource_ledger(&ledger, true);
+        }
         Self {
             device,
             pos: 0,
@@ -597,6 +626,7 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
 
     fn bind_resource_ledger(&mut self, ledger: &Arc<ResourceLedger>) {
         self.ledger = Arc::clone(ledger);
+        self.device.bind_resource_ledger(ledger);
     }
 }
 

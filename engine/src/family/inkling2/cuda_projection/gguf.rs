@@ -1522,6 +1522,21 @@ impl GgufCuda {
         Ok(())
     }
 
+    pub(in crate::family::inkling2) fn bind_resource_ledger(
+        &self,
+        ledger: &std::sync::Arc<crate::family::mem::ResourceLedger>,
+        adopt: bool,
+    ) {
+        let pinned = self
+            .phase_residency
+            .as_ref()
+            .and_then(|rt| rt.borrow().aux.uploader.as_ref().map(|u| u.pinned_bytes()))
+            .unwrap_or(0);
+        self.resident
+            .borrow_mut()
+            .bind_resource_ledger(ledger, pinned, adopt);
+    }
+
     pub(in crate::family::inkling2) fn on_host_moe_heat_step_end(
         &self,
         is_prefill: bool,

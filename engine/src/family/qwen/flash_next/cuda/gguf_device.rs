@@ -3,7 +3,7 @@
 //! [`CardDevice`](super::device::CardDevice)'s; this device has no expert bank, so it reports no
 //! bank counters.
 
-use std::{ops::Range, rc::Rc};
+use std::{ops::Range, rc::Rc, sync::Arc};
 
 use super::{
     driver::{DriverShape, StateIo, TokenDevice, TokenDriver},
@@ -90,10 +90,12 @@ pub(in crate::family::qwen::flash_next) fn gguf_driver_with_index(
     let stacks = layer_stacks(&model)?;
     let resident = |_layer: usize| matches!(setup, ExpertSetup::Resident);
     let weights = Rc::new(gguf_trunk(&model, &ctx, &resident, chunk_limit)?);
-    let cache = match &setup {
+    let mut cache = match &setup {
         ExpertSetup::Resident => None,
         ExpertSetup::Cached(plan) => Some(ExpertCache::new(&model, &stacks, plan, &ctx)?),
     };
+    let receipt = memory_receipt(&ctx, &model, &stacks, &setup);
+    let ledger = ExpertCache::adopt_receipt(cache.as_mut(), &ctx, receipt.as_ref().ok());
     let config = model.config();
     let layers = config.layers();
     let step = FlashStep::from_shape_with_index(
@@ -132,7 +134,6 @@ pub(in crate::family::qwen::flash_next) fn gguf_driver_with_index(
         moe,
     };
     let ctx_for_receipt = Rc::clone(&ctx);
-    let receipt = memory_receipt(&ctx_for_receipt, &model, &stacks, &setup);
     let owner = EngineOwner::new(run, model, weights, stream, ctx);
     eprintln!("{}", fill::report_line("flash-next gguf", receipt));
     let mut marks = FreeMarks::default();
@@ -147,6 +148,7 @@ pub(in crate::family::qwen::flash_next) fn gguf_driver_with_index(
             ctx: ctx_for_receipt,
             marks,
             reported: StreamTotals::default(),
+            ledger,
         },
         feeds,
         shape,
@@ -198,6 +200,7 @@ pub(in crate::family::qwen::flash_next) struct GgufDevice {
     marks: FreeMarks,
     /// The staging totals at the last receipt line.
     reported: StreamTotals,
+    pub(in crate::family::qwen::flash_next) ledger: Arc<crate::family::mem::ResourceLedger>,
 }
 
 impl StartSink for GgufDevice {

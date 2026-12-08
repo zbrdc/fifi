@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use crate::EngError;
 use crate::expert_tier::{
     BlockGranularity, LayerBlockTable, LayerOccupancySnapshot, LogicalBlockKind,
-    plan_coalesced_slot_copies,
+    copy_coalesced_d2d_buffers, plan_coalesced_slot_copies,
 };
 use crate::family::mapped_file::MappedFile;
 use crate::family::mem::moe_evict::{
@@ -35,6 +35,7 @@ use crate::family::mem::moe_evict::{
 };
 use crate::family::mem::moe_heat::{MoeHeatEpochTracker, MoeHeatGeometry};
 use crate::family::mem::residency_transition::WholeLayerPromotionOutcome;
+use crate::family::mem::resource_ledger::{ExpertResidencyLedgerInput, ResourceLedger};
 use crate::family::qwen::qwen36::tiered::cpu_pool::{CpuPool, ExpertKernel, MappedRegion};
 use crate::family::qwen::qwen36::tiered::locator::ExpertLocator;
 use crate::family::qwen::qwen36::tiered::server::{LayerServer, RequestPort, ServerRequest};
@@ -522,33 +523,6 @@ impl ColdStageBank {
 /// Maximum coalesced D2D/H2D transfer chunk size when migrating compacted expert banks.
 const COALESCED_TRANSFER_CHUNK_BYTES: u64 = 16 << 20;
 
-fn copy_coalesced_d2d_stacks(
-    ctx: &CudaContext,
-    stream: &DeviceStream,
-    pairs: &[(usize, usize)],
-    slice_bytes: [usize; 3],
-    src_bufs: [&DeviceBuffer; 3],
-    dst_bufs: [&DeviceBuffer; 3],
-) -> Result<bool, EngError> {
-    if pairs.is_empty() {
-        return Ok(false);
-    }
-    let mut queued = false;
-    for which in 0..3 {
-        let (runs, _) =
-            plan_coalesced_slot_copies(pairs, slice_bytes[which], COALESCED_TRANSFER_CHUNK_BYTES)?;
-        for run in runs {
-            ctx.copy_device(
-                stream,
-                src_bufs[which].range(run.src_offset as usize, run.byte_len as usize)?,
-                dst_bufs[which].range(run.dst_offset as usize, run.byte_len as usize)?,
-            )?;
-            queued = true;
-        }
-    }
-    Ok(queued)
-}
-
 enum LayerResidency {
     /// All `n_experts` resident in original contiguous stacks (zero eviction overhead).
     Full([NativeWeight; 3]),
@@ -709,6 +683,9 @@ pub(crate) struct CompactedExpertStore {
     /// Temporary pinned and host scratch for synchronous fallback / pre-staged transfers.
     transfer_pinned: RefCell<Option<PinnedBuf>>,
     transfer_host_buf: RefCell<Vec<u8>>,
+    /// Authoritative shared [`ResourceLedger`] receiving block-granular expert & pinned staging
+    /// occupancy updates without introducing a parallel allocator or accounting authority.
+    ledger: RefCell<Option<Arc<ResourceLedger>>>,
 }
 
 impl Drop for CompactedExpertStore {
@@ -1473,6 +1450,7 @@ impl CompactedExpertStore {
             transfer_uploader: RefCell::new(None),
             transfer_pinned: RefCell::new(None),
             transfer_host_buf: RefCell::new(Vec::new()),
+            ledger: RefCell::new(None),
         })
     }
 
@@ -1704,7 +1682,6 @@ impl CompactedExpertStore {
 
     /// Total CUDA page-locked host RAM bytes held by route readback, cold-staging DMA rings,
     /// double-buffered async migration uploader, and fallback pinned bounce scratch.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn pinned_host_bytes(&self) -> u64 {
         let mut total = self.scratch.ids_pinned.borrow().len() as u64;
         for bank in self.cold_stages.borrow().iter() {
@@ -1719,6 +1696,46 @@ impl CompactedExpertStore {
             total = total.saturating_add(buf.len() as u64);
         }
         total
+    }
+
+    /// Binds this store to the authoritative shared [`ResourceLedger`] and publishes current
+    /// block-granular expert and pinned-staging occupancy.
+    pub(crate) fn bind_resource_ledger(
+        &self,
+        ledger: &Arc<ResourceLedger>,
+        adopt_preallocated: bool,
+    ) {
+        *self.ledger.borrow_mut() = Some(Arc::clone(ledger));
+        self.sync_resource_ledger(adopt_preallocated);
+    }
+
+    pub(crate) fn has_resource_ledger(&self) -> bool {
+        self.ledger.borrow().is_some()
+    }
+
+    pub(crate) fn resource_ledger(&self) -> Option<Arc<ResourceLedger>> {
+        self.ledger.borrow().clone()
+    }
+
+    /// Pushes current `LayerBlockTable` occupancy + CUDA-pinned staging bytes to `ResourceLedger`.
+    pub(crate) fn sync_resource_ledger(&self, adopt_preallocated: bool) {
+        let Some(ledger) = self.ledger.borrow().clone() else {
+            return;
+        };
+        let logical_expert_bytes: u64 = self
+            .layers
+            .iter()
+            .map(|l| l.expert_bytes().saturating_mul(l.n_experts as u64))
+            .sum();
+        ledger.record_expert_residency(ExpertResidencyLedgerInput {
+            logical_expert_bytes,
+            occupancy: self.total_occupancy_summary(),
+            device_staging_bytes: 0,
+            host_pinned_expert_bytes: 0,
+            host_pinned_staging_bytes: self.pinned_host_bytes(),
+            transient_migration_bytes: 0,
+            adopt_preallocated,
+        });
     }
 
     /// Evicts lowest-benefit routed experts until at least `deficit_bytes` of headroom is reclaimed,
@@ -2466,6 +2483,9 @@ impl CompactedExpertStore {
                 prefill_chunk_tokens,
             );
         }
+        if swapped > 0 || gpu_err.is_some() {
+            self.sync_resource_ledger(false);
+        }
         if let Some(err) = gpu_err.or(pre_read_err) {
             return Err(err);
         }
@@ -3103,6 +3123,7 @@ impl CompactedExpertStore {
         }
 
         let after = self.controller.borrow().report();
+        self.sync_resource_ledger(false);
         Ok((
             AppliedMigration {
                 layers_changed,
@@ -3248,6 +3269,7 @@ impl CompactedExpertStore {
                 .commit_plan_with_heat(&sub_plan, heat, self.max_rows);
         }
         self.compacted_layers = self.layers.iter().filter(|l| l.is_compacted()).count();
+        self.sync_resource_ledger(false);
         if let Some(err) = first_err {
             return Err(err);
         }
@@ -3306,6 +3328,10 @@ impl CompactedExpertStore {
                     "expert_store: insufficient free VRAM ({free_now} B) for safe full restore of layer {layer_idx} ({full_bytes} B)"
                 )));
             }
+            let ledger_opt = self.ledger.borrow().clone();
+            let _transient_guard = ledger_opt
+                .as_ref()
+                .map(|l| l.scoped_expert_transient_peak(full_bytes));
             let bank = ExpertBank::new(ctx, geometry, n_experts)?;
             let mut d2d_pairs = Vec::new();
             let mut missing_uploads = Vec::new();
@@ -3324,7 +3350,7 @@ impl CompactedExpertStore {
                 }
             }
             let d2d_queued = match &self.layers[layer_idx].residency {
-                LayerResidency::Compacted { bank: old_bank, .. } => copy_coalesced_d2d_stacks(
+                LayerResidency::Compacted { bank: old_bank, .. } => copy_coalesced_d2d_buffers(
                     ctx,
                     stream,
                     &d2d_pairs,
@@ -3339,8 +3365,9 @@ impl CompactedExpertStore {
                         bank.up().buffer(),
                         bank.down().buffer(),
                     ],
+                    COALESCED_TRANSFER_CHUNK_BYTES,
                 )?,
-                LayerResidency::Full(old_stacks) => copy_coalesced_d2d_stacks(
+                LayerResidency::Full(old_stacks) => copy_coalesced_d2d_buffers(
                     ctx,
                     stream,
                     &d2d_pairs,
@@ -3355,6 +3382,7 @@ impl CompactedExpertStore {
                         bank.up().buffer(),
                         bank.down().buffer(),
                     ],
+                    COALESCED_TRANSFER_CHUNK_BYTES,
                 )?,
                 LayerResidency::Empty => false,
             };
@@ -3406,6 +3434,10 @@ impl CompactedExpertStore {
 
         let fast_d2d = free_now >= new_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
         if fast_d2d {
+            let ledger_opt = self.ledger.borrow().clone();
+            let _transient_guard = ledger_opt
+                .as_ref()
+                .map(|l| l.scoped_expert_transient_peak(new_bytes));
             let slot_row_dev = ctx.upload(&slot_row_bytes)?;
             let new_bank = ExpertBank::new(ctx, geometry, new_slots)?;
             let mut d2d_pairs = Vec::new();
@@ -3426,7 +3458,7 @@ impl CompactedExpertStore {
                 }
             }
             let d2d_queued = match &self.layers[layer_idx].residency {
-                LayerResidency::Full(old_stacks) => copy_coalesced_d2d_stacks(
+                LayerResidency::Full(old_stacks) => copy_coalesced_d2d_buffers(
                     ctx,
                     stream,
                     &d2d_pairs,
@@ -3441,8 +3473,9 @@ impl CompactedExpertStore {
                         new_bank.up().buffer(),
                         new_bank.down().buffer(),
                     ],
+                    COALESCED_TRANSFER_CHUNK_BYTES,
                 )?,
-                LayerResidency::Compacted { bank: old_bank, .. } => copy_coalesced_d2d_stacks(
+                LayerResidency::Compacted { bank: old_bank, .. } => copy_coalesced_d2d_buffers(
                     ctx,
                     stream,
                     &d2d_pairs,
@@ -3457,6 +3490,7 @@ impl CompactedExpertStore {
                         new_bank.up().buffer(),
                         new_bank.down().buffer(),
                     ],
+                    COALESCED_TRANSFER_CHUNK_BYTES,
                 )?,
                 LayerResidency::Empty => false,
             };

@@ -1204,9 +1204,9 @@ impl<'a> QwenResidentStep<'a> {
         let moe = &self.moe_dims;
         let scratch = TieredScratch::new(self.context, moe.hidden, moe.top_k)?;
         let fills = super::tiered_step::FillQueue::new(self.context)?;
-        self.tiered = Some(std::cell::RefCell::new(TieredRuntime::new(
-            parts, banks, scratch, host, fills, cold,
-        )?));
+        let mut rt = TieredRuntime::new(parts, banks, scratch, host, fills, cold)?;
+        rt.attach_ledger(&self.ledger);
+        self.tiered = Some(std::cell::RefCell::new(rt));
         Ok(())
     }
 

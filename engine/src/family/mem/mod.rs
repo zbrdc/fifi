@@ -68,8 +68,9 @@ pub(crate) use resource_ledger::MacUnifiedLedgerInput;
     reason = "re-exported shared physical-resource accounting types read by metrics, worker, and slices"
 )]
 pub(crate) use resource_ledger::{
-    CellPoolLedgerInput, LocalNvmeBudgetInput, MemoryTopology, PagedPoolLedgerInput,
-    PhysicalMemoryDomain, ProgressiveKvLedgerInput, RESOURCE_AUDIT_ENV, RESOURCE_AUDIT_SCHEMA,
+    CellPoolLedgerInput, ExpertLedgerBinding, ExpertResidencyLedgerInput, ExpertTransientPeakGuard,
+    LocalNvmeBudgetInput, MemoryTopology, PagedPoolLedgerInput, PhysicalMemoryDomain,
+    PressureHeadroomSnapshot, ProgressiveKvLedgerInput, RESOURCE_AUDIT_ENV, RESOURCE_AUDIT_SCHEMA,
     ResourceCategory, ResourceLedger, ResourceLedgerSnapshot, ResourceMetrics,
     ResourceSavingsAttribution, StepLayoutLedgerInput, parse_resource_audit_override,
     parse_tristate_switch, resolve_qualified_switch, resource_audit_enabled,

@@ -1,19 +1,20 @@
 //! Adapt contiguous GGUF expert stacks to the shared expert tier.
 
-use std::{cell::Cell, collections::BTreeMap, ops::Range};
+use std::{cell::Cell, collections::BTreeMap, ops::Range, sync::Arc};
 
 use super::super::{PackedBuffers, bad};
 use crate::{
     EngError,
     expert_tier::{
-        BlockBacking, BlockDescriptor, BlockGranularity, ExpertId, ExpertPayload,
-        ExpertPayloadSource, GpuExpertStore, GpuLayerPlan, LayerBlockTable, LayerOccupancySnapshot,
-        LogicalBlockKind, Placement, Residency, auto_fit_gpu_layers_with_headroom,
-        expert_cache_reserve, place_gpu_layers, plan_coalesced_slot_copies,
-        sum_indexed_occupancy_snapshots, sum_occupancy_snapshots, vram_headroom_for_total,
+        BlockBacking, BlockDescriptor, ExpertId, ExpertPayload, ExpertPayloadSource,
+        GpuExpertStore, GpuLayerPlan, LayerBlockTable, LayerOccupancySnapshot, LogicalBlockKind,
+        Placement, Residency, auto_fit_gpu_layers_with_headroom, copy_coalesced_d2d_buffers,
+        expert_cache_reserve, place_gpu_layers, sum_indexed_occupancy_snapshots,
+        sum_occupancy_snapshots, upload_coalesced_host_buffers, vram_headroom_for_total,
     },
     family::inkling2::switches::Switch,
     family::mapped_file::MappedFile,
+    family::mem::{ExpertLedgerBinding, ResourceLedger},
     kernels::cuda::{
         CudaContext, DeviceBuffer, DeviceRange, LoadMode, LoadPolicy, LoadRequirement,
         PinnedUploader, decide, device_is_integrated, retry_on_oom,
@@ -95,6 +96,8 @@ pub(super) struct ResidentExperts {
     /// The load policy of the load that built this (`kernels::cuda::load_policy`); its
     /// synchronous reloads drop each layer's pages under it.
     policy: LoadPolicy,
+    /// Shared authoritative [`ResourceLedger`] binding for block-granular expert residency.
+    ledger: ExpertLedgerBinding,
 }
 
 pub(super) fn device_headroom(ctx: &CudaContext) -> Result<u64, EngError> {
@@ -186,7 +189,26 @@ impl ResidentExperts {
             layer_tables: BTreeMap::new(),
             part_meta: BTreeMap::new(),
             policy,
+            ledger: ExpertLedgerBinding::default(),
         }
+    }
+
+    pub(super) fn bind_resource_ledger(
+        &mut self,
+        ledger: &Arc<ResourceLedger>,
+        host_pinned_staging: u64,
+        adopt: bool,
+    ) {
+        self.ledger.bind_tables(
+            ledger,
+            self.layer_tables.values(),
+            host_pinned_staging,
+            adopt,
+        );
+    }
+
+    fn sync_ledger(&self) {
+        self.ledger.sync(self.total_occupancy_summary(), false);
     }
 
     fn record_whole_table(&mut self, layer: u32, experts: u32, layer_total_bytes: u64) {
@@ -361,14 +383,16 @@ impl ResidentExperts {
         let Some(parts) = self.banks.remove(&layer) else {
             return 0;
         };
-        parts
+        let freed = parts
             .into_iter()
             .flatten()
             .map(|bank| match bank {
                 Bank::Original(raw) => raw.bytes() as u64,
                 Bank::Converted(p) => (p.codes.bytes() + p.scales.bytes()) as u64,
             })
-            .sum()
+            .sum();
+        self.sync_ledger();
+        freed
     }
 
     /// Re-uploads both packed expert stacks of `layer` directly from the mapped file (used for
@@ -455,6 +479,7 @@ impl ResidentExperts {
         for expert in 0..experts {
             self.placement.mark_expert(layer.layer, expert, experts);
         }
+        self.sync_ledger();
         Ok(())
     }
 
@@ -536,6 +561,9 @@ impl ResidentExperts {
             && let Ok(new_g) = ctx.allocate(new_sizes[0])
             && let Ok(new_d) = ctx.allocate(new_sizes[1])
         {
+            let _transient_guard = self
+                .ledger
+                .scoped_transient((new_sizes[0] + new_sizes[1]) as u64);
             let stream = ctx.stream()?;
             let old_table = self.layer_tables.get(&lid);
             let pairs: Vec<(usize, usize)> = keep_ids
@@ -549,24 +577,15 @@ impl ResidentExperts {
                     (src_slot, dst_slot)
                 })
                 .collect();
-            let (g_runs, _) =
-                plan_coalesced_slot_copies(&pairs, strides[0], INKLING_TRANSFER_CHUNK_BYTES)?;
-            let (d_runs, _) =
-                plan_coalesced_slot_copies(&pairs, strides[1], INKLING_TRANSFER_CHUNK_BYTES)?;
-            for run in g_runs {
-                ctx.copy_device(
-                    &stream,
-                    old_g.range(run.src_offset as usize, run.byte_len as usize)?,
-                    new_g.range(run.dst_offset as usize, run.byte_len as usize)?,
-                )?;
-            }
-            for run in d_runs {
-                ctx.copy_device(
-                    &stream,
-                    old_d.range(run.src_offset as usize, run.byte_len as usize)?,
-                    new_d.range(run.dst_offset as usize, run.byte_len as usize)?,
-                )?;
-            }
+            copy_coalesced_d2d_buffers(
+                ctx,
+                &stream,
+                &pairs,
+                strides,
+                [old_g, old_d],
+                [&new_g, &new_d],
+                INKLING_TRANSFER_CHUNK_BYTES,
+            )?;
             stream.synchronize()?;
             Some([new_g, new_d])
         } else {
@@ -586,18 +605,14 @@ impl ResidentExperts {
                     .enumerate()
                     .map(|(dst_slot, &exp)| (exp, dst_slot))
                     .collect();
-                let (g_runs, _) =
-                    plan_coalesced_slot_copies(&pairs, strides[0], INKLING_TRANSFER_CHUNK_BYTES)?;
-                let (d_runs, _) =
-                    plan_coalesced_slot_copies(&pairs, strides[1], INKLING_TRANSFER_CHUNK_BYTES)?;
-                for run in g_runs {
-                    let src = &gate.bytes[run.src_offset as usize..][..run.byte_len as usize];
-                    ctx.upload_at(&new_g, run.dst_offset as usize, src)?;
-                }
-                for run in d_runs {
-                    let src = &down.bytes[run.src_offset as usize..][..run.byte_len as usize];
-                    ctx.upload_at(&new_d, run.dst_offset as usize, src)?;
-                }
+                upload_coalesced_host_buffers(
+                    ctx,
+                    &pairs,
+                    strides,
+                    [gate.bytes, down.bytes],
+                    [&new_g, &new_d],
+                    INKLING_TRANSFER_CHUNK_BYTES,
+                )?;
                 drop_parts(&self.policy, file, layer)?;
                 [new_g, new_d]
             }
@@ -605,15 +620,12 @@ impl ResidentExperts {
 
         let block_bytes = (strides[0] + strides[1]) as u64;
         let keep_u32: Vec<u32> = keep_ids.iter().map(|&e| e as u32).collect();
-        let table = LayerBlockTable::new_indexed_from_slots(
-            [0; 8],
-            LogicalBlockKind::RoutedExpert,
+        let table = LayerBlockTable::new_indexed_gpu_chunked(
             lid,
             n_exp,
             &keep_u32,
             block_bytes,
-            0,
-            BlockGranularity::for_transfer_chunk(block_bytes, INKLING_TRANSFER_CHUNK_BYTES),
+            INKLING_TRANSFER_CHUNK_BYTES,
         )?;
         let meta = PackedLayerMeta::from_layer(layer, experts)?;
         self.banks.insert(
@@ -623,6 +635,7 @@ impl ResidentExperts {
         self.placement.sync_layer_from_table(&table)?;
         self.layer_tables.insert(lid, table);
         self.part_meta.insert(lid, meta);
+        self.sync_ledger();
         let new_bytes = self.layer_vram_bytes(lid);
         Ok(new_bytes as i64 - old_bytes as i64)
     }
@@ -777,6 +790,7 @@ impl ResidentExperts {
                 experts,
                 BlockBacking::LocalNvme,
             );
+            self.sync_ledger();
             return Err(err);
         }
 
@@ -797,6 +811,7 @@ impl ResidentExperts {
             generation,
             0,
         )?;
+        self.sync_ledger();
         Ok(block_bytes)
     }
 
@@ -1157,9 +1172,7 @@ mod compaction_tests {
     fn swap_compacted_slot_in_place_preserves_vram_and_payload_parity() {
         use super::{Bank, INKLING_TRANSFER_CHUNK_BYTES, PackedLayerMeta, ResidentExperts};
         use crate::{
-            expert_tier::{
-                BlockGranularity, ExpertId, LayerBlockTable, LogicalBlockKind, Placement, Residency,
-            },
+            expert_tier::{ExpertId, LayerBlockTable, Placement, Residency},
             kernels::cuda::{CudaContext, device_present, record_device_test_passed},
         };
         use std::collections::BTreeMap;
@@ -1209,15 +1222,12 @@ mod compaction_tests {
         let mut layer_tables = BTreeMap::new();
         layer_tables.insert(
             layer,
-            LayerBlockTable::new_indexed_from_slots(
-                [0; 8],
-                LogicalBlockKind::RoutedExpert,
+            LayerBlockTable::new_indexed_gpu_chunked(
                 layer,
                 experts as usize,
                 &[1, 3],
                 block_bytes,
-                0,
-                BlockGranularity::for_transfer_chunk(block_bytes, INKLING_TRANSFER_CHUNK_BYTES),
+                INKLING_TRANSFER_CHUNK_BYTES,
             )
             .unwrap(),
         );
@@ -1237,7 +1247,20 @@ mod compaction_tests {
             layer_tables,
             part_meta,
             policy: super::LoadPolicy::DISCRETE,
+            ledger: crate::family::mem::ExpertLedgerBinding::default(),
         };
+        let ledger = std::sync::Arc::new(crate::family::mem::ResourceLedger::discrete(
+            4 << 30,
+            8 << 30,
+        ));
+        resident.bind_resource_ledger(&ledger, 0, false);
+        assert_eq!(
+            ledger
+                .snapshot()
+                .domain(crate::family::mem::PhysicalMemoryDomain::DiscreteDevice)
+                .committed_physical_bytes(),
+            2 * block_bytes
+        );
         let bytes_before = resident.bytes();
         assert!(resident.is_compacted(layer));
         assert!(resident.has_compacted_layers());

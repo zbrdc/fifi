@@ -353,6 +353,10 @@ impl TieredHost {
         })
     }
 
+    pub fn occupancy_summary(&self) -> crate::expert_tier::LayerOccupancySnapshot {
+        self.table.occupancy_summary()
+    }
+
     /// Classifies the picks of `layer` and starts the CPU jobs of the missed ones.
     ///
     /// `ids` and `weights` are the router's picks in rank order (`ids[i] == -1` is the

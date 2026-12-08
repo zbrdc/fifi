@@ -9,8 +9,8 @@
 
 use super::TieredConfig;
 use crate::expert_tier::{
-    BlockReaderKind, BlockSlotState, LayerBlockTable, LayerOccupancySnapshot, LogicalBlockKind,
-    sum_occupancy_snapshots,
+    BlockReaderKind, BlockSlotState, LayerBlockTable, LayerOccupancySnapshot, check_all_invariants,
+    expire_all_staging, publish_all_ready, sum_occupancy_snapshots,
 };
 
 /// The id of one asynchronous fill event; the caller assigns them (a device
@@ -123,21 +123,14 @@ impl ResidencyTable {
     /// Constructs a residency ledger carrying real `expert_bytes` per staged/published slot for
     /// authoritative [`LayerOccupancySnapshot`] accounting.
     pub fn new_with_expert_bytes(cfg: &TieredConfig, expert_bytes: u64) -> Self {
-        let tables = (0..cfg.layers)
-            .map(|layer| {
-                LayerBlockTable::new_indexed(
-                    [0; 8],
-                    LogicalBlockKind::RoutedExpert,
-                    layer as u32,
-                    cfg.experts,
-                    cfg.bank_slots_per_layer,
-                )
-            })
-            .collect();
         Self {
             cfg: cfg.clone(),
             expert_bytes,
-            tables,
+            tables: LayerBlockTable::new_indexed_layers(
+                cfg.layers,
+                cfg.experts,
+                cfg.bank_slots_per_layer,
+            ),
         }
     }
 
@@ -199,13 +192,7 @@ impl ResidencyTable {
     /// layer and slot order. WHY: readers must only see experts a whole boundary
     /// agreed on.
     pub fn publish_ready(&mut self) -> Vec<(usize, u16, usize, u64)> {
-        let mut published = Vec::new();
-        for (layer, table) in self.tables.iter_mut().enumerate() {
-            for (id, slot, generation) in table.publish_ready_blocks() {
-                published.push((layer, id.block as u16, slot, generation));
-            }
-        }
-        published
+        publish_all_ready(&mut self.tables)
     }
 
     /// Unpublishes the published slot of `expert`: the index entry is gone at
@@ -269,13 +256,7 @@ impl ResidencyTable {
     /// bytes; the poison drops the index entry at once and only
     /// `reclaim_poisoned` frees the slot.
     pub fn expire(&mut self, now_ns: u64) -> Vec<(usize, usize)> {
-        let mut poisoned = Vec::new();
-        for (layer, table) in self.tables.iter_mut().enumerate() {
-            for slot in table.expire_staging(now_ns) {
-                poisoned.push((layer, slot));
-            }
-        }
-        poisoned
+        expire_all_staging(&mut self.tables, now_ns)
     }
 
     /// Frees a Poisoned slot. WHY: the reclamation is an explicit caller decision,
@@ -293,22 +274,8 @@ impl ResidencyTable {
 
     /// Verifies the shared [`LayerBlockTable`] partition invariants across all layers.
     pub fn check_partition(&self) -> Result<(), ResidencyError> {
-        for (layer, table) in self.tables.iter().enumerate() {
-            table
-                .check_invariants()
-                .map_err(ResidencyError::Partition)?;
-            for slot in 0..self.cfg.bank_slots_per_layer {
-                if let Some(desc) = table.slot_descriptor(slot)
-                    && desc.state == BlockSlotState::Staging
-                    && (desc.stage_event.is_none() || desc.stage_deadline_ns.is_none())
-                {
-                    return Err(ResidencyError::Partition(format!(
-                        "layer {layer} slot {slot} (Filling) lost its fill event"
-                    )));
-                }
-            }
-        }
-        Ok(())
+        check_all_invariants(&self.tables, self.cfg.bank_slots_per_layer)
+            .map_err(ResidencyError::Partition)
     }
 
     /// The state of one slot, for the integration wiring and the tests.

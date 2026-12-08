@@ -21,13 +21,10 @@ use super::super::load::gguf::{
 };
 use crate::{
     EngError,
-    expert_tier::{
-        LayerBlockTable, LayerOccupancySnapshot, copy_coalesced_pinned_slots,
-        sum_occupancy_snapshots,
-    },
+    expert_tier::{LayerBlockTable, LayerOccupancySnapshot, sum_occupancy_snapshots},
     family::expert_bank::{
         layer_stream::Home,
-        pinned_region::{PinnedMissStager, open_local_shard},
+        pinned_region::{PinnedMissStager, open_local_shard, read_pinned_buf},
         policy::LayerLru,
     },
     kernels::cuda::{
@@ -139,16 +136,14 @@ impl ExpertCache {
                 record[part] = each;
                 let source = match plan.homes[layer] {
                     Home::Pinned => {
-                        let mut buffer = ctx.pinned_buf(bytes)?;
-                        let mut chunk = vec![0u8; FILL_CHUNK.min(bytes)];
-                        let mut done = 0usize;
-                        while done < bytes {
-                            let take = chunk.len().min(bytes - done);
-                            weights.read_range(&stack.name, done as u64, &mut chunk[..take])?;
-                            buffer.write(done, &chunk[..take])?;
-                            done += take;
-                        }
-                        store.push(buffer);
+                        let buf = read_pinned_buf(
+                            ctx,
+                            bytes,
+                            FILL_CHUNK,
+                            "Flash-Next pinned",
+                            |o, d| weights.read_range(&stack.name, o, d),
+                        )?;
+                        store.push(buf);
                         Source::Pinned {
                             buf: store.len() - 1,
                         }
@@ -247,20 +242,19 @@ impl ExpertCache {
             .ok_or_else(|| refuse(format!("layer {layer} does not exist")))?;
         let (order, plan, next) = cache.lru.plan_pass(picks).map_err(refuse)?;
         let record_bytes: usize = cache.record.iter().sum();
-        let next_table = if plan.moves.is_empty() {
-            None
-        } else {
-            let mut tbl = cache.table.clone();
-            let move_iter = plan.moves.iter().map(|m| {
-                (
-                    usize::from(m.slot),
-                    u32::from(m.outgoing),
-                    u32::from(m.incoming),
-                )
-            });
-            tbl.apply_slot_moves_iter(move_iter, record_bytes as u64, 0, self.totals.visits + 1)?;
-            Some(tbl)
-        };
+        let move_iter = plan.moves.iter().map(|m| {
+            (
+                usize::from(m.slot),
+                u32::from(m.outgoing),
+                u32::from(m.incoming),
+            )
+        });
+        let next_table = cache.table.clone_with_slot_moves(
+            move_iter,
+            record_bytes as u64,
+            0,
+            self.totals.visits + 1,
+        )?;
         self.stager.reset();
         let mut file_jobs = Vec::new();
         let mut pinned_pairs: [Vec<(usize, usize)>; 3] = Default::default();
@@ -278,49 +272,38 @@ impl ExpertCache {
                 }
             }
         }
-        let from_pinned = pinned_pairs.iter().any(|p| !p.is_empty());
-        let stager = &mut self.stager;
-        let copied = (|| -> Result<(), EngError> {
-            for (part, src) in cache.sources.iter().enumerate() {
-                if let Source::Pinned { buf } = src {
-                    copy_coalesced_pinned_slots(
-                        &self.ctx,
-                        &self.copy,
-                        &mut self.store[*buf],
-                        cache.stacks[part].buffer(),
-                        &pinned_pairs[part],
-                        cache.record[part],
-                        FILL_CHUNK as u64,
-                    )?;
-                }
-            }
-            for (part, slot, range) in file_jobs {
-                let off = slot * cache.record[part];
-                stager.enqueue(&self.ctx, cache.stacks[part].buffer(), off, range)?;
-            }
-            if from_pinned {
-                self.copy.record(&self.copied)?;
-                self.copied.synchronize()?;
-                for buf in &mut self.store {
-                    if buf.pending_stream().is_some() {
-                        buf.wait(&self.copied)?;
-                    }
-                }
-            }
-            stager.finish()
-        })();
+        let dsts = std::array::from_fn(|p| cache.stacks[p].buffer());
+        let pinned_src = std::array::from_fn(|p| match cache.sources[p] {
+            Source::Pinned { buf } => Some(buf),
+            Source::File { .. } => None,
+        });
+        let copied = self.stager.run_three_stack_pass(
+            &self.ctx,
+            &self.copy,
+            &self.copied,
+            &mut self.store,
+            dsts,
+            pinned_src,
+            &pinned_pairs,
+            cache.record,
+            FILL_CHUNK as u64,
+            file_jobs,
+        );
         if let Err(error) = copied {
-            let _ = stager.finish();
             cache
                 .table
                 .poison_slots(plan.moves.iter().map(|m| usize::from(m.slot)));
             self.poisoned = Some(format!("{error:?}"));
+            self.sync_ledger();
             return Err(error);
         }
         if let Some(tbl) = next_table {
             cache.table = tbl;
         }
         cache.lru = next;
+        if !plan.moves.is_empty() {
+            self.sync_ledger();
+        }
         self.totals.visits += 1;
         self.totals.hits += plan.hits as u64;
         self.totals.misses += plan.moves.len() as u64;
@@ -342,13 +325,23 @@ impl ExpertCache {
     pub(in crate::family::qwen::flash_next) fn totals(&self) -> StreamTotals {
         self.totals
     }
-    #[allow(dead_code)]
     pub(in crate::family::qwen::flash_next) fn occupancy_summary(&self) -> LayerOccupancySnapshot {
         sum_occupancy_snapshots(self.layers.iter().map(|c| &c.table))
     }
-    #[allow(dead_code)]
-    pub(in crate::family::qwen::flash_next) fn pinned_host_bytes(&self) -> u64 {
-        self.stager.pinned_host_bytes_with(&self.store)
+    fn sync_ledger(&self) {
+        self.stager
+            .sync_ledger(self.occupancy_summary(), &self.store, false);
+    }
+    pub(in crate::family::qwen::flash_next) fn adopt_receipt(
+        cache: Option<&mut Self>,
+        ctx: &CudaContext,
+        receipt: Option<&crate::family::mem::fill::TierReceipt>,
+    ) -> Arc<crate::family::mem::ResourceLedger> {
+        let arg = cache.map(|c| {
+            let occ = c.occupancy_summary();
+            (&mut c.stager, occ, c.store.as_slice())
+        });
+        PinnedMissStager::adopt_cuda_receipt(arg, ctx, receipt)
     }
 }
 

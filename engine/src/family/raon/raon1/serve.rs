@@ -112,6 +112,12 @@ mod device {
             Raon1Device::layer_visit_report(self)
         }
 
+        fn compacted_expert_store(
+            &self,
+        ) -> Option<&crate::family::step::expert_store::CompactedExpertStore> {
+            Raon1Device::compacted_expert_store(self)
+        }
+
         fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
             self.feed(tokens, pos, HeadRows::None)?;
             Ok(())

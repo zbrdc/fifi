@@ -69,6 +69,8 @@ pub(crate) struct PinnedMissStager {
     cursor: usize,
     uploader: Option<crate::kernels::cuda::PinnedUploader>,
     chunk_bytes: usize,
+    ledger: Option<std::sync::Arc<crate::family::mem::ResourceLedger>>,
+    logical_expert_bytes: u64,
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -87,6 +89,8 @@ impl PinnedMissStager {
             cursor: 0,
             uploader: Some(crate::kernels::cuda::PinnedUploader::new(ctx, clamped)?),
             chunk_bytes: clamped,
+            ledger: None,
+            logical_expert_bytes: 0,
         })
     }
 
@@ -96,7 +100,70 @@ impl PinnedMissStager {
             cursor: 0,
             uploader: None,
             chunk_bytes: 0,
+            ledger: None,
+            logical_expert_bytes: 0,
         }
+    }
+
+    pub(crate) fn bind_ledger(
+        &mut self,
+        ledger: &std::sync::Arc<crate::family::mem::ResourceLedger>,
+        logical_expert_bytes: u64,
+        occupancy: crate::expert_tier::LayerOccupancySnapshot,
+        store: &[crate::kernels::cuda::PinnedBuf],
+    ) {
+        self.ledger = Some(std::sync::Arc::clone(ledger));
+        self.logical_expert_bytes = logical_expert_bytes;
+        self.sync_ledger(occupancy, store, true);
+    }
+
+    /// Adopts a startup [`crate::family::mem::fill::TierReceipt`] onto a new CUDA
+    /// [`crate::family::mem::ResourceLedger`] and binds `self` when present.
+    pub(crate) fn adopt_cuda_receipt(
+        stager: Option<(
+            &mut Self,
+            crate::expert_tier::LayerOccupancySnapshot,
+            &[crate::kernels::cuda::PinnedBuf],
+        )>,
+        ctx: &crate::kernels::cuda::CudaContext,
+        receipt: Option<&crate::family::mem::fill::TierReceipt>,
+    ) -> std::sync::Arc<crate::family::mem::ResourceLedger> {
+        let (occ, host_pinned) = match stager.as_ref() {
+            Some((s, o, store)) => (Some(*o), s.pinned_host_bytes_with(store)),
+            None => (None, 0),
+        };
+        let ledger = crate::family::mem::ResourceLedger::adopt_cuda_tier_receipt(
+            ctx,
+            receipt,
+            occ,
+            host_pinned,
+            0,
+        );
+        if let Some((s, o, store)) = stager {
+            let logical = receipt.map_or(0, |r| r.bytes_on_card.saturating_add(r.bytes_streamed));
+            s.bind_ledger(&ledger, logical, o, store);
+        }
+        ledger
+    }
+
+    pub(crate) fn sync_ledger(
+        &self,
+        occupancy: crate::expert_tier::LayerOccupancySnapshot,
+        store: &[crate::kernels::cuda::PinnedBuf],
+        adopt_preallocated: bool,
+    ) {
+        let store_pinned: u64 = store
+            .iter()
+            .fold(0u64, |acc, buf| acc.saturating_add(buf.len() as u64));
+        crate::family::mem::ResourceLedger::sync_expert_residency_opt(
+            self.ledger.as_ref(),
+            occupancy,
+            self.logical_expert_bytes,
+            0,
+            store_pinned,
+            self.pinned_host_bytes(),
+            adopt_preallocated,
+        );
     }
 
     pub(crate) fn reset(&mut self) {
@@ -156,6 +223,14 @@ impl PinnedMissStager {
             crate::kernels::cuda::PinnedUploader::DEFAULT_CHUNK_BYTES,
         );
         if self.uploader.is_none() {
+            // Double-buffered PinnedUploader holds 2 * chunk bytes of CUDA page-locked host RAM;
+            // admit against HostFacts (which subtracts HostLedger::others_promised) before pinning.
+            if let Ok(facts) = HostFacts::read("pinned miss stager", "PinnedMissStager") {
+                let _ = facts.admit_payload(
+                    (chunk as u64).saturating_mul(2),
+                    "pinned miss stager uploader",
+                )?;
+            }
             self.uploader = Some(crate::kernels::cuda::PinnedUploader::new(ctx, chunk)?);
             self.chunk_bytes = chunk;
         }
@@ -165,11 +240,85 @@ impl PinnedMissStager {
             .upload(ctx, dst, dst_offset, &self.host_scratch[range])
     }
 
+    pub(crate) fn enqueue_stack_jobs(
+        &mut self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        stacks: [&crate::kernels::cuda::DeviceBuffer; 3],
+        record: [usize; 3],
+        jobs: Vec<(usize, usize, std::ops::Range<usize>)>,
+    ) -> Result<(), EngError> {
+        for (part, slot, range) in jobs {
+            self.enqueue(ctx, stacks[part], slot * record[part], range)?;
+        }
+        Ok(())
+    }
+
+    /// Executes one complete 3-stack (`[gate, up, down]`) miss pass: coalesced pinned-store DMA
+    /// copies, async file-staged uploads, and stream synchronization, draining cleanly on error.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_three_stack_pass(
+        &mut self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        copy: &crate::kernels::cuda::DeviceStream,
+        copied: &crate::kernels::cuda::DeviceEvent,
+        store: &mut [crate::kernels::cuda::PinnedBuf],
+        dsts: [&crate::kernels::cuda::DeviceBuffer; 3],
+        pinned_src: [Option<usize>; 3],
+        pinned_pairs: &[Vec<(usize, usize)>; 3],
+        record: [usize; 3],
+        max_chunk_bytes: u64,
+        file_jobs: Vec<(usize, usize, std::ops::Range<usize>)>,
+    ) -> Result<(), EngError> {
+        let from_pinned = pinned_pairs.iter().any(|p| !p.is_empty());
+        let res = (|| -> Result<(), EngError> {
+            for (part, src_buf) in pinned_src.into_iter().enumerate() {
+                if let Some(buf) = src_buf {
+                    crate::expert_tier::copy_coalesced_pinned_slots(
+                        ctx,
+                        copy,
+                        &mut store[buf],
+                        dsts[part],
+                        &pinned_pairs[part],
+                        record[part],
+                        max_chunk_bytes,
+                    )?;
+                }
+            }
+            self.enqueue_stack_jobs(ctx, dsts, record, file_jobs)?;
+            self.finish_pass(from_pinned, copy, copied, store)
+        })();
+        if res.is_err() {
+            let _ = self.finish();
+        }
+        res
+    }
+
     pub(crate) fn finish(&mut self) -> Result<(), EngError> {
         match self.uploader.as_mut() {
             Some(uploader) => uploader.finish(),
             None => Ok(()),
         }
+    }
+
+    /// Completes any pinned store copies queued on `copy`, drains `store` pending events, and
+    /// finishes the async file uploader in one shared sequence.
+    pub(crate) fn finish_pass(
+        &mut self,
+        from_pinned: bool,
+        copy: &crate::kernels::cuda::DeviceStream,
+        copied: &crate::kernels::cuda::DeviceEvent,
+        store: &mut [crate::kernels::cuda::PinnedBuf],
+    ) -> Result<(), EngError> {
+        if from_pinned {
+            copy.record(copied)?;
+            copied.synchronize()?;
+            for buf in store {
+                if buf.pending_stream().is_some() {
+                    buf.wait(copied)?;
+                }
+            }
+        }
+        self.finish()
     }
 }
 
@@ -180,6 +329,31 @@ impl Drop for PinnedMissStager {
             let _ = uploader.finish();
         }
     }
+}
+
+/// Admits `bytes` against [`HostFacts`] (including cross-process `HostLedger` promises) and reads
+/// a tensor into a page-locked [`crate::kernels::cuda::PinnedBuf`] in bounded `chunk_bytes` pieces.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn read_pinned_buf(
+    ctx: &crate::kernels::cuda::CudaContext,
+    bytes: usize,
+    chunk_bytes: usize,
+    label: &str,
+    mut read_range: impl FnMut(u64, &mut [u8]) -> Result<(), EngError>,
+) -> Result<crate::kernels::cuda::PinnedBuf, EngError> {
+    if let Ok(facts) = HostFacts::read(label, label) {
+        let _ = facts.admit_payload(bytes as u64, label)?;
+    }
+    let mut buffer = ctx.pinned_buf(bytes)?;
+    let mut chunk = vec![0u8; chunk_bytes.max(1).min(bytes.max(1))];
+    let mut done = 0usize;
+    while done < bytes {
+        let take = chunk.len().min(bytes - done);
+        read_range(done as u64, &mut chunk[..take])?;
+        buffer.write(done, &chunk[..take])?;
+        done += take;
+    }
+    Ok(buffer)
 }
 
 /// Opens shard `shard` once through the local-storage guard and caches its handle in `files`.

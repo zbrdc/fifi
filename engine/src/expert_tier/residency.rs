@@ -358,6 +358,57 @@ pub(crate) fn copy_coalesced_pinned_slots(
     Ok(summary)
 }
 
+/// Enqueues coalesced device-to-device copies across `N` parallel weight stacks (`[gate, up, down]`
+/// or `[w13, w2]`) for uniform-stride `(src_slot, dst_slot)` pairs bounded by `max_chunk_bytes`.
+/// Returns `true` when at least one D2D copy was enqueued on `stream`.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn copy_coalesced_d2d_buffers<const N: usize>(
+    ctx: &crate::kernels::cuda::CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    pairs: &[(usize, usize)],
+    strides: [usize; N],
+    src_bufs: [&crate::kernels::cuda::DeviceBuffer; N],
+    dst_bufs: [&crate::kernels::cuda::DeviceBuffer; N],
+    max_chunk_bytes: u64,
+) -> Result<bool, EngError> {
+    if pairs.is_empty() {
+        return Ok(false);
+    }
+    let mut queued = false;
+    for which in 0..N {
+        let (runs, _) = plan_coalesced_slot_copies(pairs, strides[which], max_chunk_bytes)?;
+        for run in runs {
+            ctx.copy_device(
+                stream,
+                src_bufs[which].range(run.src_offset as usize, run.byte_len as usize)?,
+                dst_bufs[which].range(run.dst_offset as usize, run.byte_len as usize)?,
+            )?;
+            queued = true;
+        }
+    }
+    Ok(queued)
+}
+
+/// Uploads coalesced host byte runs across `N` parallel mapped stacks into `dst_bufs`.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn upload_coalesced_host_buffers<const N: usize>(
+    ctx: &crate::kernels::cuda::CudaContext,
+    pairs: &[(usize, usize)],
+    strides: [usize; N],
+    src_slices: [&[u8]; N],
+    dst_bufs: [&crate::kernels::cuda::DeviceBuffer; N],
+    max_chunk_bytes: u64,
+) -> Result<(), EngError> {
+    for which in 0..N {
+        let (runs, _) = plan_coalesced_slot_copies(pairs, strides[which], max_chunk_bytes)?;
+        for run in runs {
+            let src = &src_slices[which][run.src_offset as usize..][..run.byte_len as usize];
+            ctx.upload_at(dst_bufs[which], run.dst_offset as usize, src)?;
+        }
+    }
+    Ok(())
+}
+
 /// Pure read-only occupancy projection of one [`LayerBlockTable`] for authoritative resource
 /// accounting (`ResourceLedger` binding) without duplicating allocation control.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -521,6 +572,25 @@ impl LayerBlockTable {
         }
     }
 
+    /// Constructs `layers` empty indexed routed-expert block tables (`0..layers`).
+    pub fn new_indexed_layers(
+        layers: usize,
+        total_blocks: usize,
+        slot_capacity: usize,
+    ) -> Vec<Self> {
+        (0..layers)
+            .map(|layer| {
+                Self::new_indexed(
+                    [0; 8],
+                    LogicalBlockKind::RoutedExpert,
+                    layer as u32,
+                    total_blocks,
+                    slot_capacity,
+                )
+            })
+            .collect()
+    }
+
     /// Constructs an `Indexed` layer table pre-populated with `resident_blocks[slot]` published at
     /// `slot` (`0..resident_blocks.len()`).
     #[allow(clippy::too_many_arguments)]
@@ -569,6 +639,28 @@ impl LayerBlockTable {
             block_byte_len,
             device_id,
             granularity,
+        )
+    }
+
+    /// Convenience constructor for GPU-indexed routed-expert layers pre-populated with
+    /// `resident_blocks` and standard transfer-chunk granularity.
+    pub fn new_indexed_gpu_chunked(
+        layer: u32,
+        total_blocks: usize,
+        resident_blocks: &[u32],
+        block_byte_len: u64,
+        transfer_chunk_bytes: u64,
+    ) -> Result<Self, EngError> {
+        let gran = BlockGranularity::for_transfer_chunk(block_byte_len, transfer_chunk_bytes);
+        Self::new_indexed_from_slots(
+            [0; 8],
+            LogicalBlockKind::RoutedExpert,
+            layer,
+            total_blocks,
+            resident_blocks,
+            block_byte_len,
+            0,
+            gran,
         )
     }
 
@@ -1449,6 +1541,24 @@ impl LayerBlockTable {
         Ok(total_delta.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
     }
 
+    /// Clones `self` and applies `moves` atomically only when non-empty; returns `Ok(None)` on
+    /// empty `moves` without allocating a clone.
+    pub fn clone_with_slot_moves(
+        &self,
+        moves: impl IntoIterator<Item = (usize, u32, u32)>,
+        block_byte_len: u64,
+        device_id: u32,
+        epoch: u64,
+    ) -> Result<Option<Self>, EngError> {
+        let mut iter = moves.into_iter().peekable();
+        if iter.peek().is_none() {
+            return Ok(None);
+        }
+        let mut next = self.clone();
+        next.apply_slot_moves_iter(iter, block_byte_len, device_id, epoch)?;
+        Ok(Some(next))
+    }
+
     /// Evicts a single unpinned resident block, freeing its slot and returning reclaimed bytes.
     pub fn evict_block(&mut self, block: u32) -> Result<u64, EngError> {
         let LayerBlockMode::Indexed {
@@ -1903,6 +2013,50 @@ pub fn sum_indexed_occupancy_snapshots<'a>(
         .fold(LayerOccupancySnapshot::default(), |acc, t| {
             acc.saturating_add(t.occupancy_snapshot())
         })
+}
+
+/// Publishes every `Ready` slot across `tables` in layer and slot order, returning
+/// `(layer, block_id, slot, generation)`.
+pub fn publish_all_ready(tables: &mut [LayerBlockTable]) -> Vec<(usize, u16, usize, u64)> {
+    let mut published = Vec::new();
+    for (layer, table) in tables.iter_mut().enumerate() {
+        for (id, slot, generation) in table.publish_ready_blocks() {
+            published.push((layer, id.block as u16, slot, generation));
+        }
+    }
+    published
+}
+
+/// Expires every timed-out `Staging` slot across `tables` in layer and slot order.
+pub fn expire_all_staging(tables: &mut [LayerBlockTable], now_ns: u64) -> Vec<(usize, usize)> {
+    let mut poisoned = Vec::new();
+    for (layer, table) in tables.iter_mut().enumerate() {
+        for slot in table.expire_staging(now_ns) {
+            poisoned.push((layer, slot));
+        }
+    }
+    poisoned
+}
+
+/// Verifies partition and staging-event invariants across every table in `tables`.
+pub fn check_all_invariants(
+    tables: &[LayerBlockTable],
+    slots_per_layer: usize,
+) -> Result<(), String> {
+    for (layer, table) in tables.iter().enumerate() {
+        table.check_invariants()?;
+        for slot in 0..slots_per_layer {
+            if let Some(desc) = table.slot_descriptor(slot)
+                && desc.state == BlockSlotState::Staging
+                && (desc.stage_event.is_none() || desc.stage_deadline_ns.is_none())
+            {
+                return Err(format!(
+                    "layer {layer} slot {slot} (Filling) lost its fill event"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

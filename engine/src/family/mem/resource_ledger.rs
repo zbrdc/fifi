@@ -3050,6 +3050,451 @@ impl ResourceLedger {
             .saturating_add(input.honeycomb_quota_bytes);
         self.set_domain_overhead(dom, input.total_quota_bytes.saturating_sub(partitioned), 0);
     }
+
+    /// Records authoritative block-granular expert residency and staging occupancy (from shared
+    /// [`crate::expert_tier::LayerBlockTable`] / [`crate::expert_tier::LayerOccupancySnapshot`])
+    /// across canonical device and host domains without double-counting unified-memory hosts.
+    ///
+    /// When `input.adopt_preallocated` is `true`, startup allocations are reclassified out of
+    /// `snapshot_unattributed_external` / `snapshot_unattributed_rss` so total committed physical
+    /// bytes are conserved. Explicitly pinned CUDA host buffers (`host_pinned_*`) are recorded in
+    /// `pinned_bytes` independently of OS page-cache mapped weights.
+    pub(crate) fn record_expert_residency(&self, input: ExpertResidencyLedgerInput) {
+        let dev = self.canonical_device_domain();
+        let host = self.canonical_host_domain();
+        let occ = input.occupancy;
+        let dev_backed = occ
+            .resident_bytes
+            .saturating_add(occ.draining_bytes)
+            .saturating_add(occ.poisoned_bytes);
+        let dev_live = if occ.pinned_live_bytes > 0 {
+            occ.pinned_live_bytes
+        } else {
+            occ.resident_bytes
+        };
+        let dev_staging = occ.staging_bytes.saturating_add(input.device_staging_bytes);
+        let dev_transient = occ
+            .temporary_peak_bytes
+            .saturating_add(input.transient_migration_bytes);
+
+        let write_cat = |book: &mut ReservationBook,
+                         domain: PhysicalMemoryDomain,
+                         cat: ResourceCategory,
+                         mut m: ResourceMetrics| {
+            let prev_peak = self.slots[domain.index()][cat.index()]
+                .peak_live_bytes
+                .load(Ordering::Relaxed);
+            m.peak_live_bytes = prev_peak.max(m.peak_live_bytes).max(m.live_bytes);
+            if input.adopt_preallocated {
+                self.set_adopted_category_locked(book, domain, cat, m);
+            } else {
+                self.set_category(domain, cat, m);
+            }
+        };
+
+        let mut book = self.lock_book();
+        if host == dev {
+            // Single shared physical pool (`UnifiedMemory`): sum distinct physical allocations
+            // once without mirroring across discrete device + host slots.
+            let total_backed = dev_backed.saturating_add(input.host_pinned_expert_bytes);
+            let total_occupied = occ
+                .resident_bytes
+                .saturating_add(input.host_pinned_expert_bytes);
+            let total_live = dev_live.saturating_add(input.host_pinned_expert_bytes);
+            write_cat(
+                &mut book,
+                dev,
+                ResourceCategory::ExpertWeights,
+                ResourceMetrics {
+                    logical_bytes: input.logical_expert_bytes.max(total_backed),
+                    backed_bytes: total_backed,
+                    occupied_bytes: total_occupied,
+                    live_bytes: total_live,
+                    peak_live_bytes: total_live,
+                    reclaimable_bytes: occ.reclaimable_bytes,
+                    transient_peak_bytes: dev_transient,
+                    pinned_bytes: input.host_pinned_expert_bytes,
+                    ..ResourceMetrics::default()
+                },
+            );
+            let total_staging = dev_staging.saturating_add(input.host_pinned_staging_bytes);
+            write_cat(
+                &mut book,
+                dev,
+                ResourceCategory::StagingBuffers,
+                ResourceMetrics {
+                    logical_bytes: total_staging,
+                    backed_bytes: total_staging,
+                    occupied_bytes: total_staging,
+                    live_bytes: total_staging,
+                    peak_live_bytes: total_staging,
+                    pinned_bytes: input.host_pinned_staging_bytes,
+                    ..ResourceMetrics::default()
+                },
+            );
+        } else {
+            write_cat(
+                &mut book,
+                dev,
+                ResourceCategory::ExpertWeights,
+                ResourceMetrics {
+                    logical_bytes: input.logical_expert_bytes.max(dev_backed),
+                    backed_bytes: dev_backed,
+                    occupied_bytes: occ.resident_bytes,
+                    live_bytes: dev_live,
+                    peak_live_bytes: dev_live,
+                    reclaimable_bytes: occ.reclaimable_bytes,
+                    transient_peak_bytes: dev_transient,
+                    ..ResourceMetrics::default()
+                },
+            );
+            write_cat(
+                &mut book,
+                dev,
+                ResourceCategory::StagingBuffers,
+                ResourceMetrics {
+                    logical_bytes: dev_staging,
+                    backed_bytes: dev_staging,
+                    occupied_bytes: dev_staging,
+                    live_bytes: dev_staging,
+                    peak_live_bytes: dev_staging,
+                    ..ResourceMetrics::default()
+                },
+            );
+            write_cat(
+                &mut book,
+                host,
+                ResourceCategory::ExpertWeights,
+                ResourceMetrics {
+                    logical_bytes: input.host_pinned_expert_bytes,
+                    backed_bytes: input.host_pinned_expert_bytes,
+                    occupied_bytes: input.host_pinned_expert_bytes,
+                    live_bytes: input.host_pinned_expert_bytes,
+                    peak_live_bytes: input.host_pinned_expert_bytes,
+                    pinned_bytes: input.host_pinned_expert_bytes,
+                    ..ResourceMetrics::default()
+                },
+            );
+            write_cat(
+                &mut book,
+                host,
+                ResourceCategory::StagingBuffers,
+                ResourceMetrics {
+                    logical_bytes: input.host_pinned_staging_bytes,
+                    backed_bytes: input.host_pinned_staging_bytes,
+                    occupied_bytes: input.host_pinned_staging_bytes,
+                    live_bytes: input.host_pinned_staging_bytes,
+                    peak_live_bytes: input.host_pinned_staging_bytes,
+                    pinned_bytes: input.host_pinned_staging_bytes,
+                    ..ResourceMetrics::default()
+                },
+            );
+        }
+    }
+
+    /// Scopes a transient expert-migration peak (`bytes`, e.g. temporary dual-slab D2D compaction
+    /// or restoration overlap) in `(canonical_device_domain(), ExpertWeights)` and restores the
+    /// prior peak on drop.
+    pub(crate) fn scoped_expert_transient_peak(&self, bytes: u64) -> ExpertTransientPeakGuard<'_> {
+        let domain = self.canonical_device_domain();
+        let slot = &self.slots[domain.index()][ResourceCategory::ExpertWeights.index()];
+        let prev = slot.transient_peak_bytes.load(Ordering::Relaxed);
+        let peak = prev.max(bytes);
+        slot.transient_peak_bytes.store(peak, Ordering::Relaxed);
+        ExpertTransientPeakGuard {
+            ledger: self,
+            domain,
+            prev,
+        }
+    }
+
+    /// Synthesizes shared device + host headroom inputs for [`super::moe_evict::MemoryPressureDemand::from_shared_headroom`]
+    /// from the authoritative ledger snapshot, optionally folding in a fresher live driver
+    /// `live_device_free` observation conservatively (taking the higher committed figure).
+    pub(crate) fn pressure_headroom(
+        &self,
+        live_device_free: Option<u64>,
+        transient_migration_bytes: u64,
+        active_sessions: usize,
+    ) -> PressureHeadroomSnapshot {
+        let snap = self.snapshot();
+        let dev = self.canonical_device_domain();
+        let host = self.canonical_host_domain();
+        let mut device_headroom =
+            snap.to_headroom_input(dev, transient_migration_bytes, active_sessions.max(1));
+        if let Some(free_now) = live_device_free
+            && device_headroom.capacity_bytes > 0
+        {
+            let live_committed = device_headroom.capacity_bytes.saturating_sub(free_now);
+            if live_committed > device_headroom.committed_physical_bytes {
+                device_headroom.committed_physical_bytes = live_committed;
+                device_headroom.reclaimable_bytes = device_headroom
+                    .reclaimable_bytes
+                    .min(device_headroom.committed_physical_bytes);
+            }
+        }
+        let dev_metrics = if snap.topology.is_unified() {
+            snap.effective_physical
+        } else {
+            snap.domain(dev)
+        };
+        let host_metrics = if snap.topology.is_unified() {
+            snap.effective_physical
+        } else {
+            snap.domain(host)
+        };
+        let host_headroom = snap.to_headroom_input(host, 0, active_sessions.max(1));
+        let host_available_bytes = if host_headroom.capacity_bytes > 0 {
+            Some(
+                host_headroom
+                    .capacity_bytes
+                    .saturating_sub(host_headroom.committed_physical_bytes),
+            )
+        } else {
+            None
+        };
+        PressureHeadroomSnapshot {
+            device: device_headroom,
+            outstanding_commitment_bytes: dev_metrics.outstanding_credits,
+            transient_migration_overlap_bytes: dev_metrics
+                .transient_peak_bytes
+                .max(transient_migration_bytes),
+            host_available_bytes,
+            host_pinned_bytes: host_metrics.pinned_bytes,
+        }
+    }
+}
+
+/// Pure-value input binding shared [`crate::expert_tier::LayerBlockTable`] /
+/// [`crate::expert_tier::LayerOccupancySnapshot`] expert residency and CUDA-pinned staging into
+/// [`ResourceLedger::record_expert_residency`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExpertResidencyLedgerInput {
+    pub(crate) logical_expert_bytes: u64,
+    pub(crate) occupancy: crate::expert_tier::LayerOccupancySnapshot,
+    pub(crate) device_staging_bytes: u64,
+    pub(crate) host_pinned_expert_bytes: u64,
+    pub(crate) host_pinned_staging_bytes: u64,
+    pub(crate) transient_migration_bytes: u64,
+    pub(crate) adopt_preallocated: bool,
+}
+
+/// RAII guard restoring `(domain, ExpertWeights).transient_peak_bytes` after a temporary
+/// dual-slab compaction or restoration overlap finishes or unwinds.
+pub(crate) struct ExpertTransientPeakGuard<'a> {
+    ledger: &'a ResourceLedger,
+    domain: PhysicalMemoryDomain,
+    prev: u64,
+}
+
+impl Drop for ExpertTransientPeakGuard<'_> {
+    fn drop(&mut self) {
+        self.ledger.set_transient_peak_bytes(
+            self.domain,
+            ResourceCategory::ExpertWeights,
+            self.prev,
+        );
+    }
+}
+
+impl ResourceLedger {
+    /// Convenience helper for optional ledger holders to publish `LayerOccupancySnapshot` +
+    /// CUDA-pinned host bytes in a single line.
+    pub(crate) fn sync_expert_residency_opt(
+        ledger: Option<&Arc<Self>>,
+        occupancy: crate::expert_tier::LayerOccupancySnapshot,
+        logical_expert_bytes: u64,
+        device_staging_bytes: u64,
+        host_pinned_expert_bytes: u64,
+        host_pinned_staging_bytes: u64,
+        adopt_preallocated: bool,
+    ) {
+        if let Some(l) = ledger {
+            l.record_expert_residency(ExpertResidencyLedgerInput {
+                logical_expert_bytes,
+                occupancy,
+                device_staging_bytes,
+                host_pinned_expert_bytes,
+                host_pinned_staging_bytes,
+                transient_migration_bytes: 0,
+                adopt_preallocated,
+            });
+        }
+    }
+
+    /// Initializes a shared CUDA + host [`ResourceLedger`] from a startup [`TierReceipt`] and
+    /// immediately adopts dense, KV, and block-granular expert/pinned allocations without
+    /// double-counting unified-memory hosts.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn adopt_cuda_tier_receipt(
+        context: &crate::kernels::cuda::CudaContext,
+        receipt: Option<&TierReceipt>,
+        occupancy: Option<crate::expert_tier::LayerOccupancySnapshot>,
+        host_pinned_expert_bytes: u64,
+        host_pinned_staging_bytes: u64,
+    ) -> Arc<Self> {
+        let ledger = Self::cuda_arc(context);
+        let dev = ledger.canonical_device_domain();
+        if let Some(r) = receipt {
+            let mut book = ledger.lock_book();
+            if r.dense_bytes > 0 {
+                ledger.set_adopted_category_locked(
+                    &mut book,
+                    dev,
+                    ResourceCategory::DenseWeights,
+                    ResourceMetrics {
+                        logical_bytes: r.dense_bytes,
+                        backed_bytes: r.dense_bytes,
+                        occupied_bytes: r.dense_bytes,
+                        live_bytes: r.dense_bytes,
+                        peak_live_bytes: r.dense_bytes,
+                        ..ResourceMetrics::default()
+                    },
+                );
+            }
+            if let Some(kv) = r.cache
+                && kv.bytes > 0
+            {
+                ledger.set_adopted_category_locked(
+                    &mut book,
+                    dev,
+                    ResourceCategory::GlobalKv,
+                    ResourceMetrics {
+                        logical_bytes: kv.bytes,
+                        backed_bytes: kv.bytes,
+                        occupied_bytes: kv.bytes,
+                        live_bytes: kv.bytes,
+                        peak_live_bytes: kv.bytes,
+                        ..ResourceMetrics::default()
+                    },
+                );
+            }
+        }
+        let logical = receipt
+            .map(|r| r.bytes_on_card.saturating_add(r.bytes_streamed))
+            .unwrap_or(0);
+        let occ = occupancy.unwrap_or_else(|| {
+            let on_card = receipt.map_or(0, |r| r.bytes_on_card);
+            crate::expert_tier::LayerOccupancySnapshot {
+                resident_bytes: on_card,
+                reclaimable_bytes: on_card,
+                ..crate::expert_tier::LayerOccupancySnapshot::default()
+            }
+        });
+        ledger.record_expert_residency(ExpertResidencyLedgerInput {
+            logical_expert_bytes: logical,
+            occupancy: occ,
+            device_staging_bytes: 0,
+            host_pinned_expert_bytes,
+            host_pinned_staging_bytes,
+            transient_migration_bytes: 0,
+            adopt_preallocated: true,
+        });
+        ledger
+    }
+}
+
+/// Authoritative device + host headroom synthesis produced by [`ResourceLedger::pressure_headroom`]
+/// for direct consumption by [`super::moe_evict::MemoryPressureDemand::from_shared_headroom`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PressureHeadroomSnapshot {
+    pub(crate) device: crate::family::mem::resource_cost::MemoryHeadroomInput,
+    pub(crate) outstanding_commitment_bytes: u64,
+    pub(crate) transient_migration_overlap_bytes: u64,
+    pub(crate) host_available_bytes: Option<u64>,
+    pub(crate) host_pinned_bytes: u64,
+}
+
+/// Shared binding adapter connecting any `LayerBlockTable` owner (`CompactedExpertStore`,
+/// Inkling-2 `ResidentExperts`, Qwen3.6 `TieredRuntime`, Flash-Next `ExpertCache`) to an
+/// optional authoritative [`ResourceLedger`] without per-family accounting boilerplate.
+#[derive(Default)]
+pub(crate) struct ExpertLedgerBinding {
+    ledger: Option<Arc<ResourceLedger>>,
+    logical_expert_bytes: u64,
+    host_pinned_staging_bytes: u64,
+}
+
+impl ExpertLedgerBinding {
+    pub(crate) fn bind(
+        &mut self,
+        ledger: &Arc<ResourceLedger>,
+        logical_expert_bytes: u64,
+        device_staging_bytes: u64,
+        host_pinned_staging_bytes: u64,
+        occupancy: crate::expert_tier::LayerOccupancySnapshot,
+        adopt_preallocated: bool,
+    ) {
+        self.ledger = Some(Arc::clone(ledger));
+        self.logical_expert_bytes = logical_expert_bytes.max(occupancy.resident_bytes);
+        self.host_pinned_staging_bytes = host_pinned_staging_bytes;
+        self.sync_with(
+            occupancy,
+            device_staging_bytes,
+            host_pinned_staging_bytes,
+            adopt_preallocated,
+        );
+    }
+
+    pub(crate) fn sync(
+        &self,
+        occupancy: crate::expert_tier::LayerOccupancySnapshot,
+        adopt_preallocated: bool,
+    ) {
+        self.sync_with(
+            occupancy,
+            0,
+            self.host_pinned_staging_bytes,
+            adopt_preallocated,
+        );
+    }
+
+    pub(crate) fn sync_with(
+        &self,
+        occupancy: crate::expert_tier::LayerOccupancySnapshot,
+        device_staging_bytes: u64,
+        host_pinned_staging_bytes: u64,
+        adopt_preallocated: bool,
+    ) {
+        ResourceLedger::sync_expert_residency_opt(
+            self.ledger.as_ref(),
+            occupancy,
+            self.logical_expert_bytes.max(occupancy.resident_bytes),
+            device_staging_bytes,
+            0,
+            host_pinned_staging_bytes,
+            adopt_preallocated,
+        );
+    }
+
+    pub(crate) fn bind_tables<'a>(
+        &mut self,
+        ledger: &Arc<ResourceLedger>,
+        tables: impl IntoIterator<Item = &'a crate::expert_tier::LayerBlockTable>,
+        host_pinned_staging_bytes: u64,
+        adopt_preallocated: bool,
+    ) {
+        let mut logical = 0u64;
+        let mut occ = crate::expert_tier::LayerOccupancySnapshot::default();
+        for t in tables {
+            logical = logical.saturating_add(t.total_logical_bytes());
+            occ = occ.saturating_add(t.occupancy_snapshot());
+        }
+        self.bind(
+            ledger,
+            logical,
+            0,
+            host_pinned_staging_bytes,
+            occ,
+            adopt_preallocated,
+        );
+    }
+
+    pub(crate) fn scoped_transient(&self, bytes: u64) -> Option<ExpertTransientPeakGuard<'_>> {
+        self.ledger
+            .as_ref()
+            .map(|l| l.scoped_expert_transient_peak(bytes))
+    }
 }
 
 /// Pure-value local NVMe tier input matching [`SharedDiskBudgetSnapshot`] across KV disk and
@@ -4760,5 +5205,132 @@ mod tests {
                 bank_bytes
             );
         }
+    }
+
+    #[test]
+    fn record_expert_residency_conserves_discrete_totals_and_separates_pinned_host_bytes() {
+        let total_vram = 24 * GIB;
+        let free_vram = 6 * GIB; // 18 GiB already allocated on device at startup
+        let ledger = ResourceLedger::discrete_with_device_snapshot(
+            total_vram,
+            64 * GIB,
+            total_vram - free_vram,
+            0,
+        );
+        let before = ledger.snapshot();
+        assert_eq!(
+            before
+                .domain(PhysicalMemoryDomain::DiscreteDevice)
+                .committed_physical_bytes(),
+            18 * GIB
+        );
+
+        let occ = crate::expert_tier::LayerOccupancySnapshot {
+            resident_bytes: 12 * GIB,
+            staging_bytes: 64 << 20,
+            draining_bytes: 32 << 20,
+            poisoned_bytes: 16 << 20,
+            pinned_live_bytes: 2 * GIB,
+            reclaimable_bytes: 10 * GIB,
+            temporary_peak_bytes: 96 << 20,
+            resident_blocks: 240,
+            staging_blocks: 2,
+            draining_blocks: 1,
+            poisoned_blocks: 1,
+        };
+        ledger.record_expert_residency(ExpertResidencyLedgerInput {
+            logical_expert_bytes: 16 * GIB,
+            occupancy: occ,
+            device_staging_bytes: 64 << 20,
+            host_pinned_expert_bytes: 4 * GIB,
+            host_pinned_staging_bytes: 128 << 20,
+            transient_migration_bytes: 0,
+            adopt_preallocated: true,
+        });
+
+        let snap = ledger.snapshot();
+        let dev = snap.domain(PhysicalMemoryDomain::DiscreteDevice);
+        let host = snap.domain(PhysicalMemoryDomain::HostRam);
+        // Startup adoption reclassifies device bytes from unattributed external without inflating committed VRAM.
+        assert_eq!(dev.committed_physical_bytes(), 18 * GIB);
+        let dev_exp = snap.category(
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::ExpertWeights,
+        );
+        assert_eq!(dev_exp.logical_bytes, 16 * GIB);
+        assert_eq!(dev_exp.backed_bytes, (12 * GIB) + (32 << 20) + (16 << 20));
+        assert_eq!(dev_exp.occupied_bytes, 12 * GIB);
+        assert_eq!(dev_exp.live_bytes, 2 * GIB);
+        assert_eq!(dev_exp.reclaimable_bytes, 10 * GIB);
+        assert_eq!(dev_exp.transient_peak_bytes, 96 << 20);
+        let dev_stage = snap.category(
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::StagingBuffers,
+        );
+        assert_eq!(dev_stage.backed_bytes, 128 << 20);
+        assert_eq!(host.pinned_bytes, (4 * GIB) + (128 << 20));
+
+        // Scoped transient guard raises ExpertWeights transient peak and restores on drop.
+        {
+            let _guard = ledger.scoped_expert_transient_peak(512 << 20);
+            let during = ledger.pressure_headroom(Some(5 * GIB), 0, 4);
+            assert_eq!(during.transient_migration_overlap_bytes, 512 << 20);
+            // Live driver free (5 GiB -> 19 GiB committed) is more conservative than 18 GiB snapshot.
+            assert_eq!(during.device.committed_physical_bytes, 19 * GIB);
+            assert_eq!(during.host_pinned_bytes, (4 * GIB) + (128 << 20));
+        }
+        let after = ledger.snapshot();
+        assert_eq!(
+            after
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::ExpertWeights,
+                )
+                .transient_peak_bytes,
+            96 << 20
+        );
+    }
+
+    #[test]
+    fn record_expert_residency_on_unified_topology_avoids_double_counting() {
+        let ledger = ResourceLedger::unified(32 * GIB, Some(24 * GIB));
+        let occ = crate::expert_tier::LayerOccupancySnapshot {
+            resident_bytes: 8 * GIB,
+            staging_bytes: 64 << 20,
+            reclaimable_bytes: 4 * GIB,
+            resident_blocks: 128,
+            ..crate::expert_tier::LayerOccupancySnapshot::default()
+        };
+        ledger.record_expert_residency(ExpertResidencyLedgerInput {
+            logical_expert_bytes: 12 * GIB,
+            occupancy: occ,
+            device_staging_bytes: 0,
+            host_pinned_expert_bytes: 2 * GIB,
+            host_pinned_staging_bytes: 64 << 20,
+            transient_migration_bytes: 0,
+            adopt_preallocated: false,
+        });
+        let snap = ledger.snapshot();
+        assert_eq!(
+            snap.domain(PhysicalMemoryDomain::DiscreteDevice)
+                .committed_physical_bytes(),
+            0
+        );
+        assert_eq!(
+            snap.domain(PhysicalMemoryDomain::HostRam)
+                .committed_physical_bytes(),
+            0
+        );
+        let unified = snap.domain(PhysicalMemoryDomain::UnifiedMemory);
+        assert_eq!(
+            unified.committed_physical_bytes(),
+            (10 * GIB) + (128 << 20),
+            "distinct expert + pinned staging allocations charged once in UnifiedMemory"
+        );
+        assert_eq!(unified.pinned_bytes, (2 * GIB) + (64 << 20));
+        assert_eq!(
+            snap.effective_physical.committed_physical_bytes(),
+            unified.committed_physical_bytes()
+        );
     }
 }

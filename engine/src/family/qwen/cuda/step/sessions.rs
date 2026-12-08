@@ -566,7 +566,7 @@ impl LoopStep<'_> {
     }
 
     /// Reclassifies startup `LoopStep` state/slab allocations onto `ledger`.
-    pub(crate) fn adopt_initial_ledger(&self, ledger: &ResourceLedger) {
+    pub(crate) fn adopt_initial_ledger(&self, ledger: &Arc<ResourceLedger>) {
         adopt_step_initial_ledger(&self.state, self.cow_pool.as_ref(), ledger);
     }
 

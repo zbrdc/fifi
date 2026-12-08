@@ -1402,6 +1402,11 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
     ) {
         self.ledger = Arc::clone(ledger);
         self.stepper.bind_resource_ledger(ledger);
+        #[cfg(feature = "native-cuda")]
+        if let Some(store) = self.stepper.device().compacted_expert_store() {
+            let adopt = !store.has_resource_ledger();
+            store.bind_resource_ledger(ledger, adopt);
+        }
         if let Some(park) = self.park.as_ref() {
             park.telemetry_arc()
                 .attach_resource_ledger(Arc::clone(ledger));
@@ -1547,6 +1552,11 @@ pub(crate) fn finish_pooled_step_host<D: PooledDeviceStep>(
         Arc::new(crate::family::mem::resource_ledger::ResourceLedger::from_current_host(0, 0, 0))
     });
     stepper.bind_resource_ledger(&ledger);
+    #[cfg(feature = "native-cuda")]
+    if let Some(store) = stepper.device().compacted_expert_store() {
+        let adopt = !store.has_resource_ledger();
+        store.bind_resource_ledger(&ledger, adopt);
+    }
     if let Some(park_ref) = park.as_ref() {
         park_ref
             .telemetry_arc()

@@ -1381,11 +1381,12 @@ mod cuda {
         }
     }
 
-    /// Reclassifies startup `LoopStep` physical state/slab backing out of `snapshot_unattributed_external`.
+    /// Reclassifies startup `LoopStep` physical state/slab backing out of
+    /// `snapshot_unattributed_external`.
     pub(crate) fn adopt_step_initial_ledger(
         state: &State,
         cow_pool: Option<&StepCowPool>,
-        ledger: &crate::family::mem::resource_ledger::ResourceLedger,
+        ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     ) {
         let (global_kv, swa_kv, recurrent) = state.category_backed_bytes();
         let dom = ledger.canonical_device_domain();

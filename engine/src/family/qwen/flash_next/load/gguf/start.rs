@@ -428,7 +428,10 @@ pub(in crate::family::qwen::flash_next) fn start(
             setup,
             load.context.index_format,
         )?;
-        FlashCudaExecutor::open_with_disk(driver, rules, identity, kv_cache.as_ref())
+        let ledger = Arc::clone(&driver.device().ledger);
+        let (exec, sess) =
+            FlashCudaExecutor::open_with_disk(driver, rules, identity, kv_cache.as_ref())?;
+        Ok((exec.with_resource_ledger(ledger), sess))
     })?;
     Ok((engine, bundle, context))
 }

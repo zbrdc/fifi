@@ -425,6 +425,7 @@ pub(super) struct TieredRuntime<'w> {
     /// device-wide synchronize, per layer, measured 5-27 ms/layer at m up to 2,048
     /// (the round-2 panel); these grow only when the piece's m grows.
     route: RouteScratch,
+    ledger: crate::family::mem::ExpertLedgerBinding,
 }
 
 /// The layout of one layer's route readback inside [`RouteScratch::pinned`].
@@ -505,7 +506,40 @@ impl<'w> TieredRuntime<'w> {
             probe_report: TokenReport::default(),
             probe_report_base: 0,
             route: RouteScratch::default(),
+            ledger: Default::default(),
         })
+    }
+
+    pub(super) fn attach_ledger(&mut self, ledger: &Arc<crate::family::mem::ResourceLedger>) {
+        let cold: u64 = self
+            .cold
+            .stagings
+            .iter()
+            .map(|s| s.bank.total_bytes())
+            .sum();
+        self.ledger.bind(
+            ledger,
+            0,
+            cold,
+            self.pinned_bytes(),
+            self.host.occupancy_summary(),
+            true,
+        );
+    }
+
+    fn sync_ledger(&self) {
+        let cold: u64 = self
+            .cold
+            .stagings
+            .iter()
+            .map(|s| s.bank.total_bytes())
+            .sum();
+        self.ledger.sync_with(
+            self.host.occupancy_summary(),
+            cold,
+            self.pinned_bytes(),
+            false,
+        );
     }
 
     /// The weights of `layer` for any MoE launch — the per-token block today, the chunk
@@ -1073,7 +1107,9 @@ impl<'w> TieredRuntime<'w> {
             banks: &self.banks,
             queue: &mut self.fills,
         };
-        self.host.preload_all(&mut fills).map_err(host_error)
+        let n = self.host.preload_all(&mut fills).map_err(host_error)?;
+        self.sync_ledger();
+        Ok(n)
     }
 
     pub(super) fn abort_token(&mut self) {
@@ -1097,6 +1133,7 @@ impl<'w> TieredRuntime<'w> {
             self.probe_end_ns += end_t0.elapsed().as_nanos();
             self.probe_report.merge(&report);
         }
+        self.sync_ledger();
         Ok(report)
     }
 

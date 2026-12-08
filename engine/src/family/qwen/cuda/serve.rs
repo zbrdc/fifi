@@ -1106,7 +1106,8 @@ impl DeviceStep for CardDevice {
         fn takes_tokens(&self) -> bool;
         fn kept_bytes(&self) -> u64;
         fn keep(&self, rows: usize) -> Result<Kept, EngError>;
-        fn adopt_initial_ledger(&self, ledger: &ResourceLedger) -> ();
+        fn adopt_initial_ledger(&self, ledger: &Arc<ResourceLedger>) -> ();
+        fn compacted_expert_store(&self) -> Option<&crate::family::step::expert_store::CompactedExpertStore>;
     );
 }
 

@@ -416,7 +416,7 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
     }
 
     /// The device, shared with the routing-diagnostics reads; tests also poke it directly.
-    pub(super) fn device(&self) -> &D {
+    pub(in super::super) fn device(&self) -> &D {
         &self.device
     }
 

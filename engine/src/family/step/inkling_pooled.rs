@@ -306,7 +306,7 @@ mod cuda {
 
         fn adopt_initial_ledger(
             &self,
-            ledger: &crate::family::mem::resource_ledger::ResourceLedger,
+            ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
         ) {
             let init = self.context_cells();
             let fixed = self.part_bytes_at(0);
@@ -317,6 +317,14 @@ mod cuda {
                 0,
                 fixed,
             );
+            self.forward.bind_resource_ledger(ledger, true);
+        }
+
+        fn bind_resource_ledger(
+            &self,
+            ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+        ) {
+            self.forward.bind_resource_ledger(ledger, false);
         }
     }
 

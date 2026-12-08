@@ -2125,6 +2125,17 @@ impl CpuForward {
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn bind_resource_ledger(
+        &self,
+        ledger: &std::sync::Arc<crate::family::mem::ResourceLedger>,
+        adopt_preallocated: bool,
+    ) {
+        if let Some(cuda) = self.cuda_resident_ref() {
+            cuda.bind_resource_ledger(ledger, adopt_preallocated);
+        }
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(crate) fn ensure_cuda_progressive_kv(
         &self,
         slot: usize,

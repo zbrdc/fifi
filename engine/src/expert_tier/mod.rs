@@ -49,14 +49,16 @@ pub use plan::{
     vram_headroom_for_total,
 };
 pub use report::{TierReport, TokenSplit};
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
-pub(crate) use residency::copy_coalesced_pinned_slots;
 pub use residency::{
     BlockBacking, BlockDescriptor, BlockGranularity, BlockReaderKind, BlockSlotState,
     CoalesceSummary, CoalescedTransfer, Coverage, LayerBlockMode, LayerBlockTable,
     LayerOccupancySnapshot, LogicalBlockId, LogicalBlockKind, Placement, Residency, TransferSpan,
-    plan_coalesced_slot_copies, plan_coalesced_transfers, sum_indexed_occupancy_snapshots,
-    sum_occupancy_snapshots,
+    check_all_invariants, expire_all_staging, plan_coalesced_slot_copies, plan_coalesced_transfers,
+    publish_all_ready, sum_indexed_occupancy_snapshots, sum_occupancy_snapshots,
+};
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) use residency::{
+    copy_coalesced_d2d_buffers, copy_coalesced_pinned_slots, upload_coalesced_host_buffers,
 };
 pub use stream::StreamBankPlan;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]

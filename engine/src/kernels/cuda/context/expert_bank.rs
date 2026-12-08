@@ -226,6 +226,13 @@ impl ExpertBank {
         self.geometry.slice_bytes()
     }
 
+    /// Total device bytes held by all three stacks (`gate + up + down`) of this bank.
+    pub(crate) fn total_bytes(&self) -> u64 {
+        (self.gate.bytes() as u64)
+            .saturating_add(self.up.bytes() as u64)
+            .saturating_add(self.down.bytes() as u64)
+    }
+
     /// Consumes the bank and returns its three owned `[gate, up, down]` native stacks.
     pub(crate) fn into_stacks(self) -> [NativeWeight; 3] {
         [self.gate, self.up, self.down]
