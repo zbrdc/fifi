@@ -5698,7 +5698,8 @@ impl SessionParkStore {
         if anchor.kind == AnchorKind::PostDecode {
             let mut idx = 0;
             while idx < self.anchors.len() {
-                if self.anchors[idx].kind == AnchorKind::PostDecode
+                if self.anchors[idx].namespace == anchor.namespace
+                    && self.anchors[idx].kind == AnchorKind::PostDecode
                     && anchor.key.starts_with(&self.anchors[idx].key)
                 {
                     self.evict_anchor_at(idx);
@@ -7499,7 +7500,8 @@ impl SessionParkStore {
             let plan_t0 = Instant::now();
             let mut best: Option<(usize, usize)> = None;
             for (idx, anchor) in self.anchors.iter().enumerate() {
-                if anchor.key.len() <= max_len
+                if anchor.namespace == self.namespace
+                    && anchor.key.len() <= max_len
                     && prompt.starts_with(&anchor.key)
                     && best.is_none_or(|(_, best_len)| anchor.key.len() > best_len)
                 {
