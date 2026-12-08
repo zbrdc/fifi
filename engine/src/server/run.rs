@@ -1525,10 +1525,7 @@ pub(crate) fn default_prefix_reuse_reason(
             "the Inkling 2 Loop CUDA serve is qualified".to_string(),
         ),
         // Raon-1 CUDA combines scoped auto-pooled MLA parking with qualified prefix reuse.
-        raon1::serve::FAMILY => (
-            true,
-            "the Raon-1 CUDA serve is qualified".to_string(),
-        ),
+        raon1::serve::FAMILY => (true, "the Raon-1 CUDA serve is qualified".to_string()),
         // Flint GGUF CUDA uses the shared LoopStep / StepDiskTier prefix store with host admission.
         flint::FAMILY => {
             if flint_is_gguf_checkpoint(&engine.model_dir) {
