@@ -2953,7 +2953,7 @@ mod tests {
             observed_active_sessions: 8,
             ..Default::default()
         });
-        render_moe_evict_metrics(&mut out, &[row]);
+        render_moe_evict_metrics(&mut out, std::slice::from_ref(&row));
         for expected in [
             "fifi_moe_evict_enabled{engine=\"e1\",model=\"qwen36\"} 1",
             "fifi_moe_evict_evicted_experts{engine=\"e1\",model=\"qwen36\"} 512",
@@ -2980,7 +2980,7 @@ mod tests {
                 width: 4,
             });
         out.clear();
-        render_moe_evict_metrics(&mut out, &[row]);
+        render_moe_evict_metrics(&mut out, std::slice::from_ref(&row));
         assert!(
             out.contains("fifi_moe_evict_pcie_link_available{engine=\"e1\",model=\"qwen36\"} 1")
         );
