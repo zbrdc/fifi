@@ -223,6 +223,15 @@ impl ArenaStatePlan {
         &self.layout
     }
 
+    /// Storage format of the pooled QSA indexer keys carried by this state plan.
+    pub(crate) fn qsa_index_format(&self) -> crate::family::step::layout::QsaIndexFormat {
+        self.layout
+            .attention()
+            .iter()
+            .find_map(|visit| visit.indexer.map(|spec| spec.format))
+            .unwrap_or(crate::family::step::layout::QsaIndexFormat::F32)
+    }
+
     /// Canonical [`SnapshotShape`] (`step-state-v2`) derived from [`Self::layout`].
     pub(crate) fn snapshot_shape(&self) -> Result<SnapshotShape, EngError> {
         SnapshotShape::from_layout(&self.layout, 0)
@@ -669,5 +678,100 @@ impl ArenaStatePlan {
         debug_assert_eq!(cursor, data.len());
         self.write_slot(arena, stream, ArenaStateSlot::Words, &[0u8; WORDS_BYTES])?;
         Ok((fed, tail))
+    }
+}
+
+#[cfg(all(test, feature = "native-cuda"))]
+mod int8g32_device_tests {
+    use super::*;
+    use crate::{
+        family::{
+            kv_format::{KvFormat as SharedKvFormat, KvRowShape},
+            step::layout::{
+                AttentionSpec, POISON_BYTE, QsaIndexFormat, QsaIndexerSpec, StepStateLayout,
+            },
+        },
+        kernels::cuda::{CudaContext, device_present},
+    };
+
+    #[test]
+    #[ignore = "needs a GPU (< 64 MiB)"]
+    fn arena_state_plan_int8g32_snapshot_round_trip_and_cross_format_refusal() {
+        assert!(
+            device_present("ArenaStatePlan Int8G32 snapshot round-trip"),
+            "a GPU is required"
+        );
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let layers = [
+            AttentionKind::DeltaNet,
+            AttentionKind::Qsa,
+            AttentionKind::DeltaNet,
+            AttentionKind::Qsa,
+        ];
+        let build_plan = |fmt: QsaIndexFormat| {
+            let indexer = QsaIndexerSpec::with_format(4, 128, fmt).expect("indexer");
+            let qsa = AttentionSpec::uniform(
+                SharedKvFormat::F16,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 256,
+                },
+                None,
+            )
+            .with_indexer(indexer);
+            let layout = StepStateLayout::builder(128)
+                .recurrent(2, 3 * 512, 4 * 128 * 128)
+                .extra_fixed_bytes(4_096)
+                .push_attention(qsa)
+                .push_attention(qsa)
+                .finalize()
+                .expect("layout");
+            ArenaStatePlan::from_layout(layout, &layers).expect("arena plan")
+        };
+
+        let q8_plan = build_plan(QsaIndexFormat::Int8G32);
+        let f32_plan = build_plan(QsaIndexFormat::F32);
+        assert!(q8_plan.arena_bytes() < f32_plan.arena_bytes());
+
+        let src = ctx.arena(&q8_plan.arena_tensors()).expect("src q8 arena");
+        let dst = ctx.arena(&q8_plan.arena_tensors()).expect("dst q8 arena");
+        let f32_dst = ctx.arena(&f32_plan.arena_tensors()).expect("dst f32 arena");
+
+        for (idx, &(slot, bytes)) in q8_plan.slots().iter().enumerate() {
+            let pattern: Vec<u8> = (0..bytes)
+                .map(|at| ((at * 19 + idx * 37 + 11) & 0xFF) as u8)
+                .collect();
+            q8_plan
+                .write_slot(&src, &stream, slot, &pattern)
+                .expect("write src slot");
+        }
+        let poison = vec![POISON_BYTE; dst.bytes()];
+        dst.buffer()
+            .write_at(&stream, 0, &poison)
+            .expect("poison dst");
+
+        let snap = q8_plan.export_snapshot(&src, &stream, 97).expect("export");
+        assert_eq!(
+            q8_plan
+                .import_snapshot(&dst, &stream, &snap)
+                .expect("import"),
+            97
+        );
+        let reexported = q8_plan
+            .export_snapshot(&dst, &stream, 97)
+            .expect("re-export");
+        assert_eq!(reexported.buffer(), snap.buffer());
+        assert_eq!(
+            q8_plan
+                .read_slot(&dst, &stream, ArenaStateSlot::Words)
+                .expect("read words"),
+            vec![0u8; WORDS_BYTES]
+        );
+        // Cross-format import (Int8G32 snapshot into F32 arena) must be refused fail-closed.
+        assert!(
+            f32_plan.import_snapshot(&f32_dst, &stream, &snap).is_err(),
+            "Int8G32 snapshot must not import into an F32 arena"
+        );
     }
 }

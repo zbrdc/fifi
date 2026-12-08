@@ -520,32 +520,141 @@ impl ArenaStateSlot {
     }
 }
 
-/// Sparse-attention block indexer key cache geometry (`f32 [cap_blocks][idx_dim]` plus an
+/// Storage representation of pooled QSA indexer keys (`PartKind::IndexKeys`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) enum QsaIndexFormat {
+    /// Uncompressed `f32 [cap_blocks][idx_dim]`.
+    #[default]
+    F32,
+    /// Packed `Int8G32`: `cap_blocks` contiguous records of `i8[idx_dim]` codes followed by
+    /// `u16[idx_dim / 32]` fp16 group scales (`amax / 127`, stored-half policy).
+    Int8G32,
+}
+
+impl QsaIndexFormat {
+    /// Environment switch enabling opt-in `Int8G32` pooled QSA index key storage.
+    pub(crate) const ENV_SWITCH: &str = "FIFI_QSA_INDEX_INT8";
+
+    /// Qualified automatic default for `FIFI_QSA_INDEX_INT8` (opt-in until independently qualified).
+    pub(crate) const fn qualified_default() -> bool {
+        false
+    }
+
+    /// Resolves `FIFI_QSA_INDEX_INT8` via tri-state override (`env_override.unwrap_or(qualified_default)`),
+    /// retaining `=0` / `false` / `off` for explicit rollback.
+    pub(crate) fn from_env() -> Result<Self, EngError> {
+        let raw =
+            crate::env_switch::read_env_opt(Self::ENV_SWITCH, std::env::var(Self::ENV_SWITCH))
+                .map_err(EngError::BadRequest)?;
+        Self::parse_env(raw.as_deref())
+    }
+
+    /// Pure parser for [`Self::ENV_SWITCH`] testable without mutating process-global env.
+    pub(crate) fn parse_env(raw: Option<&str>) -> Result<Self, EngError> {
+        let env_override = crate::env_switch::parse_tri_state_bool(Self::ENV_SWITCH, raw, false)
+            .map_err(EngError::BadRequest)?;
+        let enabled = env_override.unwrap_or(Self::qualified_default());
+        Ok(if enabled { Self::Int8G32 } else { Self::F32 })
+    }
+
+    /// Canonical [`KvFormat`] sharing byte arithmetic with KV caches.
+    pub(crate) const fn kv_format(self) -> KvFormat {
+        match self {
+            Self::F32 => KvFormat::F32,
+            Self::Int8G32 => KV_INT8_G32,
+        }
+    }
+
+    /// Stable canonical format label for snapshot descriptions and `PlanDecision` text.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::Int8G32 => "int8g32",
+        }
+    }
+
+    /// Bytes of one stored pooled key block of width `idx_dim`.
+    pub(crate) fn block_bytes(self, idx_dim: u32) -> Result<usize, EngError> {
+        if idx_dim == 0 {
+            return Err(EngError::BadRequest(
+                "step state layout: QSA indexer idx_dim must be at least 1".to_owned(),
+            ));
+        }
+        let row = KvRowShape {
+            heads_kv: 1,
+            head_dim: u64::from(idx_dim),
+        };
+        let bytes = self.kv_format().plane_position_bytes(row)?;
+        usize::try_from(bytes).map_err(|_| {
+            EngError::MemoryPlan("step state layout: qsa index block bytes overflow".to_owned())
+        })
+    }
+
+    /// Maps onto the CUDA QSA indexer kernel representation.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) const fn kernel_format(
+        self,
+    ) -> crate::kernels::cuda::resident::qsa_index::QsaIndexKeyFormat {
+        match self {
+            Self::F32 => crate::kernels::cuda::resident::qsa_index::QsaIndexKeyFormat::F32,
+            Self::Int8G32 => crate::kernels::cuda::resident::qsa_index::QsaIndexKeyFormat::Int8G32,
+        }
+    }
+}
+
+/// Sparse-attention block indexer key cache geometry (pooled keys in `format` plus an
 /// open-block raw-key ring `f32 [ratio][idx_dim]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct QsaIndexerSpec {
     /// Positions pooled into one indexer key block (must be >= 1).
     pub(crate) ratio: u32,
-    /// f32 width of one pooled indexer key (must be >= 1).
+    /// Element width of one pooled indexer key (must be >= 1; multiple of 32 for `Int8G32`).
     pub(crate) idx_dim: u32,
+    /// Storage representation of the pooled indexer key cache.
+    pub(crate) format: QsaIndexFormat,
 }
 
 impl QsaIndexerSpec {
-    /// Constructs and validates sparse-attention indexer geometry.
+    /// Constructs and validates sparse-attention indexer geometry in default `F32` storage.
     pub(crate) fn new(ratio: u32, idx_dim: u32) -> Result<Self, EngError> {
-        let spec = Self { ratio, idx_dim };
+        Self::with_format(ratio, idx_dim, QsaIndexFormat::F32)
+    }
+
+    /// Constructs and validates sparse-attention indexer geometry with explicit `format`.
+    pub(crate) fn with_format(
+        ratio: u32,
+        idx_dim: u32,
+        format: QsaIndexFormat,
+    ) -> Result<Self, EngError> {
+        let spec = Self {
+            ratio,
+            idx_dim,
+            format,
+        };
         spec.validate()?;
         Ok(spec)
     }
 
-    /// Validates that `ratio >= 1` and `idx_dim >= 1`.
+    /// Constructs and validates sparse-attention indexer geometry using [`QsaIndexFormat::from_env`].
+    pub(crate) fn from_env(ratio: u32, idx_dim: u32) -> Result<Self, EngError> {
+        Self::with_format(ratio, idx_dim, QsaIndexFormat::from_env()?)
+    }
+
+    /// Validates that `ratio >= 1`, `idx_dim >= 1`, and `idx_dim` satisfies `format`'s group rule.
     pub(crate) fn validate(self) -> Result<(), EngError> {
         if self.ratio == 0 || self.idx_dim == 0 {
             return Err(EngError::BadRequest(
                 "step state layout: QSA indexer ratio and idx_dim must be at least 1".to_owned(),
             ));
         }
+        let _ = self.format.block_bytes(self.idx_dim)?;
         Ok(())
+    }
+
+    /// Bytes of one pooled indexer key block under `self.format`.
+    pub(crate) fn block_bytes(self) -> Result<usize, EngError> {
+        self.validate()?;
+        self.format.block_bytes(self.idx_dim)
     }
 
     /// Indexer key blocks covering `positions` positions (`ceil(positions / ratio)`).
@@ -575,11 +684,20 @@ impl QsaIndexerSpec {
         use crate::family::plan_decision::{
             PlanAlternative, PlanDecision, PlanFixity, PlanNumerics, PlanScope, PlanSource,
         };
-        let pooled_per_position = self.idx_dim as u64 * 4 / self.ratio.max(1) as u64;
+        let block_bytes = self
+            .format
+            .block_bytes(self.idx_dim)
+            .unwrap_or(self.idx_dim as usize * F32_BYTES) as u64;
+        let pooled_per_position = block_bytes.div_ceil(self.ratio.max(1) as u64);
+        let fmt_label = self.format.label();
+        let env = match self.format {
+            QsaIndexFormat::F32 => None,
+            QsaIndexFormat::Int8G32 => Some(QsaIndexFormat::ENV_SWITCH.to_owned()),
+        };
         PlanDecision {
             name: "attention scoring".to_owned(),
             chosen: format!(
-                "indexer-scored sparse attention: {slots} visits, one pooled key each {ratio} positions at {dim} f32 ({pooled_per} B per position), f16 K/V",
+                "indexer-scored sparse attention: {slots} visits, one pooled key each {ratio} positions at {dim} {fmt_label} ({pooled_per} B per position), f16 K/V",
                 slots = attend_slots,
                 ratio = self.ratio,
                 dim = self.idx_dim,
@@ -589,7 +707,7 @@ impl QsaIndexerSpec {
                 option: "dense rotary attention over the whole cache".to_owned(),
                 verdict: "does not fit".to_owned(),
                 reason: format!(
-                    "a {dim}-wide f32 pooled key is {pooled_per} B per position per visit; a dense \
+                    "a {dim}-wide {fmt_label} pooled key is {pooled_per} B per position per visit; a dense \
                      read prices no pooled key and the visit's selection has nothing to read",
                     dim = self.idx_dim,
                     pooled_per = pooled_per_position,
@@ -598,7 +716,7 @@ impl QsaIndexerSpec {
             fixed_at: PlanFixity::Load,
             scope: PlanScope::ShapeClass,
             source: PlanSource::Measured,
-            env: None,
+            env,
             numerics: PlanNumerics::Tolerance,
             // Per position, per visit: the amortized pooled key the rate carries.
             vram_bytes: Some(pooled_per_position.saturating_mul(attend_slots as u64)),
@@ -606,15 +724,14 @@ impl QsaIndexerSpec {
         }
     }
 
-    /// Bytes of the pooled indexer key cache `f32 [cap_blocks][idx_dim]` for `positions` rows.
+    /// Bytes of the pooled indexer key cache for `positions` rows under `self.format`.
     pub(crate) fn index_key_bytes(self, positions: usize) -> Result<usize, EngError> {
-        self.validate()?;
-        let floats = checked_mul(
+        let block_bytes = self.block_bytes()?;
+        checked_mul(
             self.cap_blocks(positions),
-            self.idx_dim as usize,
-            "qsa index key floats",
-        )?;
-        checked_mul(floats, F32_BYTES, "qsa index key bytes")
+            block_bytes,
+            "qsa index key bytes",
+        )
     }
 
     /// Bytes of the open-block raw-key ring `f32 [ratio][idx_dim]`.
@@ -3435,5 +3552,91 @@ mod tests {
         let expected_per_pos: u64 = (2 * 256 * 2 + 128) * 4;
         assert_eq!(layout.kv_bytes_per_position().unwrap(), expected_per_pos);
         assert_eq!(layout.kv_exact_bytes(), 32_768 * expected_per_pos as usize);
+    }
+
+    #[test]
+    fn qsa_index_format_env_switch_bytes_and_snapshot_identity() {
+        use crate::family::step::snapshot::SnapshotShape;
+
+        assert!(!QsaIndexFormat::qualified_default());
+        assert_eq!(
+            QsaIndexFormat::parse_env(None).unwrap(),
+            QsaIndexFormat::F32
+        );
+        assert_eq!(
+            QsaIndexFormat::parse_env(Some("")).unwrap(),
+            QsaIndexFormat::F32
+        );
+        assert_eq!(
+            QsaIndexFormat::parse_env(Some("0")).unwrap(),
+            QsaIndexFormat::F32
+        );
+        assert_eq!(
+            QsaIndexFormat::parse_env(Some("false")).unwrap(),
+            QsaIndexFormat::F32
+        );
+        assert_eq!(
+            QsaIndexFormat::parse_env(Some("1")).unwrap(),
+            QsaIndexFormat::Int8G32
+        );
+        assert_eq!(
+            QsaIndexFormat::parse_env(Some("true")).unwrap(),
+            QsaIndexFormat::Int8G32
+        );
+        assert!(QsaIndexFormat::parse_env(Some("bogus")).is_err());
+
+        // Int8G32 rejects non-multiple-of-32 idx_dim.
+        assert!(QsaIndexerSpec::with_format(4, 30, QsaIndexFormat::Int8G32).is_err());
+
+        // Flash-Next 256K geometry: 12 QSA layers, ratio=4, idx_dim=128 -> 65,536 blocks.
+        let f32_spec = QsaIndexerSpec::new(4, 128).unwrap();
+        let q8_spec = QsaIndexerSpec::with_format(4, 128, QsaIndexFormat::Int8G32).unwrap();
+        assert_eq!(f32_spec.block_bytes().unwrap(), 512);
+        assert_eq!(q8_spec.block_bytes().unwrap(), 136);
+        assert_eq!(f32_spec.index_key_bytes(262_144).unwrap(), 33_554_432);
+        assert_eq!(q8_spec.index_key_bytes(262_144).unwrap(), 8_912_896);
+        // 12 layers: 384 MiB (F32) vs 102 MiB (Int8G32) = 282 MiB saved per sequence.
+        assert_eq!(
+            12 * f32_spec.index_key_bytes(262_144).unwrap(),
+            384 * 1024 * 1024
+        );
+        assert_eq!(
+            12 * q8_spec.index_key_bytes(262_144).unwrap(),
+            102 * 1024 * 1024
+        );
+
+        // PlanDecision records the compact format and env switch.
+        let dec = q8_spec.decision(12);
+        assert_eq!(dec.env.as_deref(), Some(QsaIndexFormat::ENV_SWITCH));
+        assert!(dec.chosen.contains("int8g32"));
+        assert_eq!(dec.vram_bytes, Some(34 * 12));
+
+        // SnapshotShape canonical identity separates F32 and Int8G32 while preserving legacy F32 text.
+        let shape = KvRowShape {
+            heads_kv: 2,
+            head_dim: 256,
+        };
+        let f32_layout = StepStateLayout::builder(4_096)
+            .push_attention(
+                AttentionSpec::uniform(KvFormat::F16, shape, None).with_indexer(f32_spec),
+            )
+            .finalize()
+            .unwrap();
+        let q8_layout = StepStateLayout::builder(4_096)
+            .push_attention(
+                AttentionSpec::uniform(KvFormat::F16, shape, None).with_indexer(q8_spec),
+            )
+            .finalize()
+            .unwrap();
+        let f32_snap = SnapshotShape::from_layout(&f32_layout, 0).unwrap();
+        let q8_snap = SnapshotShape::from_layout(&q8_layout, 0).unwrap();
+        assert_ne!(f32_snap, q8_snap);
+        assert!(f32_snap.describe_canonical().contains(",qsa(r=4,d=128)"));
+        assert!(!f32_snap.describe_canonical().contains("fmt=int8g32"));
+        assert!(
+            q8_snap
+                .describe_canonical()
+                .contains(",qsa(r=4,d=128,fmt=int8g32)")
+        );
     }
 }

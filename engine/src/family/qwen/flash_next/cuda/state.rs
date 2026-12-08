@@ -20,7 +20,7 @@ use crate::{
             moe::context_budget::{KvFormat, KvGeometry},
             step::ModelShape,
         },
-        step::layout::{AttentionSpec, QsaIndexerSpec, StepStateLayout},
+        step::layout::{AttentionSpec, QsaIndexFormat, QsaIndexerSpec, StepStateLayout},
     },
     kernels::cuda::resident::{
         gdn_conv::{ConvShape, conv_bytes},
@@ -288,10 +288,12 @@ impl FlashGeometry {
         &self,
         positions: usize,
         qsa_cache: QsaCacheStorage,
+        index_format: QsaIndexFormat,
     ) -> Result<StepStateLayout, EngError> {
-        let indexer = QsaIndexerSpec::new(
+        let indexer = QsaIndexerSpec::with_format(
             u32::try_from(self.qsa.ratio).map_err(|_| overflow())?,
             u32::try_from(self.qsa.idx_dim).map_err(|_| overflow())?,
+            index_format,
         )?;
         let qsa_spec = AttentionSpec::uniform(
             qsa_cache.kv_format(),
@@ -334,7 +336,13 @@ impl StatePlan {
         positions: usize,
         format: KvFormat,
     ) -> Result<Self, EngError> {
-        Self::with_qsa_cache(geometry, positions, format, QsaCacheStorage::F16)
+        Self::with_qsa_cache(
+            geometry,
+            positions,
+            format,
+            QsaCacheStorage::F16,
+            QsaIndexFormat::F32,
+        )
     }
 
     pub(super) fn with_qsa_cache(
@@ -342,6 +350,7 @@ impl StatePlan {
         positions: usize,
         format: KvFormat,
         qsa_cache: QsaCacheStorage,
+        index_format: QsaIndexFormat,
     ) -> Result<Self, EngError> {
         if !format.has_kernels() {
             return Err(refuse(format!(
@@ -358,7 +367,7 @@ impl StatePlan {
                 "a context of {positions} positions is outside 1..={POS_MAX}"
             )));
         }
-        let layout = geometry.canonical_state_layout(positions, qsa_cache)?;
+        let layout = geometry.canonical_state_layout(positions, qsa_cache, index_format)?;
         Ok(Self(ArenaStatePlan::from_layout(layout, &geometry.layers)?))
     }
 

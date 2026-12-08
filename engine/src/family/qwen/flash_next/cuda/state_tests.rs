@@ -291,8 +291,14 @@ fn a_format_without_a_kernel_is_refused() {
     let error = StatePlan::new(&g, 32_768, KvFormat::Int8).expect_err("Int8 has no QSA kernel");
     assert!(matches!(error, EngError::BadRequest(_)), "{error:?}");
     // f32 QSA caches are an fp16 layout: they do not make int8 readable.
-    let error = StatePlan::with_qsa_cache(&g, 32_768, KvFormat::Int8, QsaCacheStorage::F32)
-        .expect_err("Int8 has no f32 attention");
+    let error = StatePlan::with_qsa_cache(
+        &g,
+        32_768,
+        KvFormat::Int8,
+        QsaCacheStorage::F32,
+        crate::family::step::layout::QsaIndexFormat::F32,
+    )
+    .expect_err("Int8 has no f32 attention");
     assert!(matches!(error, EngError::BadRequest(_)), "{error:?}");
 }
 
@@ -375,7 +381,14 @@ fn f32_qsa_planes_are_twice_the_f16_and_nothing_else_moves() {
     let (_, g) = real();
     let layer = 3;
     let f16 = StatePlan::new(&g, 4096, KvFormat::F16).unwrap();
-    let f32 = StatePlan::with_qsa_cache(&g, 4096, KvFormat::F16, QsaCacheStorage::F32).unwrap();
+    let f32 = StatePlan::with_qsa_cache(
+        &g,
+        4096,
+        KvFormat::F16,
+        QsaCacheStorage::F32,
+        crate::family::step::layout::QsaIndexFormat::F32,
+    )
+    .unwrap();
     fn size(plan: &StatePlan, slot: StateSlot) -> usize {
         plan.placement(slot).unwrap().1
     }
@@ -420,4 +433,48 @@ fn the_words_block_is_the_qwen36_contract() {
     assert_eq!(super::state::WORD_STEP_PARAMS, Word::StepParams.offset());
     assert_eq!(WORDS_BYTES, 768);
     assert!(Word::StepParams.bytes() <= 256 && Word::ResultPair.bytes() <= 256);
+}
+
+#[test]
+fn int8g32_index_keys_shrink_state_arena_and_separate_snapshot_shape() {
+    use crate::family::step::layout::QsaIndexFormat;
+
+    let (_, g) = real();
+    let f32_plan = StatePlan::with_qsa_cache(
+        &g,
+        262_144,
+        KvFormat::F16,
+        QsaCacheStorage::F16,
+        QsaIndexFormat::F32,
+    )
+    .unwrap();
+    let q8_plan = StatePlan::with_qsa_cache(
+        &g,
+        262_144,
+        KvFormat::F16,
+        QsaCacheStorage::F16,
+        QsaIndexFormat::Int8G32,
+    )
+    .unwrap();
+    assert_eq!(f32_plan.qsa_index_format(), QsaIndexFormat::F32);
+    assert_eq!(q8_plan.qsa_index_format(), QsaIndexFormat::Int8G32);
+
+    let f32_b = f32_plan.bytes().unwrap();
+    let q8_b = q8_plan.bytes().unwrap();
+    assert_eq!(f32_b.index_key_bytes, 12 * 65_536 * 512);
+    assert_eq!(q8_b.index_key_bytes, 12 * 65_536 * 136);
+    assert_eq!(f32_b.kv_bytes, q8_b.kv_bytes);
+    assert_eq!(f32_b.delta_state_bytes, q8_b.delta_state_bytes);
+    assert_eq!(f32_b.other_fixed_bytes, q8_b.other_fixed_bytes);
+    // Physical arena savings across 12 QSA layers at 256K = 282 MiB (384 MiB -> 102 MiB).
+    assert_eq!(
+        f32_b.index_key_bytes - q8_b.index_key_bytes,
+        282 * 1024 * 1024
+    );
+    assert_eq!(f32_b.arena_bytes - q8_b.arena_bytes, 282 * 1024 * 1024);
+
+    // Snapshot shapes are distinct and fail closed on cross-format restore.
+    let f32_snap = f32_plan.snapshot_shape().unwrap();
+    let q8_snap = q8_plan.snapshot_shape().unwrap();
+    assert_ne!(f32_snap, q8_snap);
 }

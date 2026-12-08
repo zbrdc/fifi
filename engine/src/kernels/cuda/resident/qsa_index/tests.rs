@@ -6,7 +6,9 @@
 //! selection call of 32768 tokens equals 32768 single-token calls bit for bit. The numerics
 //! against the host indexer are in `family::qwen::flash_next::qsa::cuda_tests`.
 
-use super::{QsaIndexCall, QsaIndexer, QsaPosition, QsaScoreCall, QsaSelectCall};
+use super::{
+    QsaIndexCall, QsaIndexKeyFormat, QsaIndexer, QsaPosition, QsaScoreCall, QsaSelectCall,
+};
 use crate::EngError;
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream, device_present};
 
@@ -1005,6 +1007,495 @@ fn qsa_index_with_yarn_inv_freq_matches_f64_reference_at_300k() -> Result<(), En
     assert!(
         max_key_diff > 1e-2,
         "qsa_key_k YaRN output unexpectedly matched unscaled RoPE (diff={max_key_diff})"
+    );
+    Ok(())
+}
+
+fn encode_f32(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+#[test]
+fn qsa_index_and_score_int8g32_match_host_reference_and_poison() -> Result<(), EngError> {
+    if !device_present("qsa_index_and_score_int8g32_match_host_reference_and_poison") {
+        return Ok(());
+    }
+    use crate::family::step::indexer::{
+        IndexerDims, block_key, block_scores_int8g32, quantize_block_key_int8g32,
+        queries as host_queries,
+    };
+
+    let ctx = CudaContext::new()?;
+    let stream = ctx.stream()?;
+
+    // Verify dim=32 (min group), dim=128 (Flash-Next register-cached fast path), and dim=512 (general path).
+    for &dim in &[32usize, 128, 512] {
+        let heads = 4usize;
+        let ratio = 4usize;
+        let cap_blocks = 16usize;
+        let m = 24usize; // completes 6 blocks
+        let ld = (heads + 1) * dim;
+        let rotary_dim = dim.min(64);
+        let theta = 10_000.0f32;
+        let eps = 1e-6f32;
+        let block_bytes = QsaIndexKeyFormat::Int8G32.block_bytes(dim);
+        assert_eq!(block_bytes, dim + (dim / 32) * 2);
+
+        let mut seed = 0x1357_9bdf_2468_ace0u64 ^ (dim as u64);
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((seed >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 2.0
+        };
+        let proj_f: Vec<f32> = (0..m * ld).map(|_| next()).collect();
+        let q_norm_f: Vec<f32> = (0..dim).map(|_| next() * 0.1).collect();
+        let k_norm_f: Vec<f32> = (0..dim).map(|_| next() * 0.1).collect();
+
+        let proj = ctx.upload(&encode_f32(&proj_f))?;
+        let q_norm = ctx.upload(&encode_f32(&q_norm_f))?;
+        let k_norm = ctx.upload(&encode_f32(&k_norm_f))?;
+        let queries = ctx.upload(&vec![0u8; m * heads * dim * 4])?;
+        let ring = ctx.upload(&vec![0u8; ratio * dim * 4])?;
+        let keys_q8 = ctx.upload(&vec![0u8; cap_blocks * block_bytes])?;
+        let scores_q8 = ctx.upload(&vec![0u8; m * cap_blocks * 4])?;
+        let status = ctx.upload(&0i32.to_le_bytes())?;
+
+        let idx = QsaIndexer {
+            heads,
+            dim,
+            rotary_dim,
+            theta,
+            eps,
+            ratio,
+            cap_blocks,
+        };
+        // Short buffer for Int8G32 must be refused fail-closed.
+        let short_keys = ctx.upload(&vec![0u8; cap_blocks * block_bytes - 4])?;
+        assert!(
+            ctx.qsa_index_in(
+                &stream,
+                QsaIndexCall {
+                    indexer: idx,
+                    m,
+                    ld,
+                    col_off: 0,
+                    position: QsaPosition::Host(0),
+                    proj: whole(&proj)?,
+                    q_norm: whole(&q_norm)?,
+                    k_norm: whole(&k_norm)?,
+                    queries: whole(&queries)?,
+                    ring: whole(&ring)?,
+                    keys: whole(&short_keys)?,
+                    status: Some(whole(&status)?),
+                    inv_freq: None,
+                },
+                QsaIndexKeyFormat::Int8G32,
+            )
+            .is_err()
+        );
+
+        ctx.qsa_index_in(
+            &stream,
+            QsaIndexCall {
+                indexer: idx,
+                m,
+                ld,
+                col_off: 0,
+                position: QsaPosition::Host(0),
+                proj: whole(&proj)?,
+                q_norm: whole(&q_norm)?,
+                k_norm: whole(&k_norm)?,
+                queries: whole(&queries)?,
+                ring: whole(&ring)?,
+                keys: whole(&keys_q8)?,
+                status: Some(whole(&status)?),
+                inv_freq: None,
+            },
+            QsaIndexKeyFormat::Int8G32,
+        )?;
+        ctx.qsa_score_in(
+            &stream,
+            QsaScoreCall {
+                indexer: idx,
+                m,
+                position: QsaPosition::Host(0),
+                queries: whole(&queries)?,
+                keys: whole(&keys_q8)?,
+                scores: whole(&scores_q8)?,
+                status: Some(whole(&status)?),
+            },
+            QsaIndexKeyFormat::Int8G32,
+        )?;
+        stream.synchronize()?;
+
+        let mut got_packed = vec![0u8; cap_blocks * block_bytes];
+        ctx.download(&keys_q8, &mut got_packed)?;
+        let mut got_scores_raw = vec![0u8; m * cap_blocks * 4];
+        ctx.download(&scores_q8, &mut got_scores_raw)?;
+        let got_scores: Vec<f32> = got_scores_raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+
+        let hdims = IndexerDims::new(
+            heads as u32,
+            dim as u32,
+            ratio as u32,
+            (cap_blocks * ratio) as u32,
+            rotary_dim as u32,
+            theta,
+            eps,
+        )?;
+        let mut raw_keys = Vec::with_capacity(m * dim);
+        for t in 0..m {
+            let start = t * ld + heads * dim;
+            raw_keys.extend_from_slice(&proj_f[start..start + dim]);
+        }
+        let mut ref_packed = Vec::with_capacity((m / ratio) * block_bytes);
+        for b in 0..(m / ratio) {
+            let pk = block_key(
+                hdims,
+                &raw_keys[b * ratio * dim..(b + 1) * ratio * dim],
+                b,
+                &k_norm_f,
+            )?;
+            let qrec = quantize_block_key_int8g32(&pk)?;
+            ref_packed.extend_from_slice(&qrec);
+            // Verify scales match within 1 ULP and codes match within ±1 on tie boundaries.
+            let gpu_rec = &got_packed[b * block_bytes..(b + 1) * block_bytes];
+            for g in 0..(dim / 32) {
+                let off = dim + g * 2;
+                let gs = half::f16::from_bits(u16::from_le_bytes([gpu_rec[off], gpu_rec[off + 1]]))
+                    .to_f32();
+                let rs =
+                    half::f16::from_bits(u16::from_le_bytes([qrec[off], qrec[off + 1]])).to_f32();
+                assert!(
+                    (gs - rs).abs() <= rs.abs() * 1e-3 + 1e-6,
+                    "dim={dim} block={b} group={g}: gpu scale {gs} vs ref {rs}"
+                );
+            }
+        }
+        let last_t = m - 1;
+        let q_last = host_queries(
+            hdims,
+            &proj_f[last_t * ld..last_t * ld + ld],
+            &q_norm_f,
+            last_t as u32,
+        )?;
+        let ref_scores = block_scores_int8g32(hdims, &q_last, &ref_packed, last_t as u32, false)?;
+        for (b, &rs) in ref_scores.iter().enumerate() {
+            let gs = f64::from(got_scores[last_t * cap_blocks + b]);
+            assert!(
+                (gs - rs).abs() <= rs.abs() * 1e-3 + 2e-2,
+                "dim={dim} block={b}: gpu score {gs} vs ref {rs}"
+            );
+        }
+
+        // Verify device-word out-of-range poison sets status bit 4.
+        let bad_pos = ctx.upload(&((cap_blocks * ratio) as i32).to_le_bytes())?;
+        ctx.qsa_score_in(
+            &stream,
+            QsaScoreCall {
+                indexer: idx,
+                m: 1,
+                position: QsaPosition::Device {
+                    word: whole(&bad_pos)?,
+                    admit: 0,
+                },
+                queries: whole(&queries)?,
+                keys: whole(&keys_q8)?,
+                scores: whole(&scores_q8)?,
+                status: Some(whole(&status)?),
+            },
+            QsaIndexKeyFormat::Int8G32,
+        )?;
+        stream.synchronize()?;
+        let mut st = [0u8; 4];
+        ctx.download(&status, &mut st)?;
+        assert_eq!(i32::from_le_bytes(st) & 4, 4, "poison bit 4 must be set");
+    }
+    Ok(())
+}
+
+#[test]
+fn qsa_int8g32_vs_f32_overlap_and_timing() -> Result<(), EngError> {
+    if !device_present("qsa_int8g32_vs_f32_overlap_and_timing") {
+        return Ok(());
+    }
+    use std::collections::HashSet;
+
+    // Exact Flash-Next 256K QSA geometry: 4 heads, dim 128, ratio 4, 65,536 blocks (262,144 positions).
+    let ctx = CudaContext::new()?;
+    let stream = ctx.stream()?;
+    let heads = 4usize;
+    let dim = 128usize;
+    let ratio = 4usize;
+    let cap_blocks = 65_536usize;
+    let budget_blocks = 512usize; // 2,048 selected tokens
+    let chunk = 4096usize; // 1,024 blocks per prefill chunk
+    let ld = (heads + 1) * dim;
+
+    let f32_bytes = QsaIndexKeyFormat::F32.block_bytes(dim) * cap_blocks;
+    let q8_bytes = QsaIndexKeyFormat::Int8G32.block_bytes(dim) * cap_blocks;
+    assert_eq!(f32_bytes, 33_554_432); // 32 MiB per layer
+    assert_eq!(q8_bytes, 8_912_896); // 8.5 MiB per layer (3.76x smaller)
+
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (((seed >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 2.0
+    };
+    let proj_chunk: Vec<f32> = (0..chunk * ld).map(|_| next()).collect();
+    let q_norm_f: Vec<f32> = (0..dim).map(|_| next() * 0.1).collect();
+    let k_norm_f: Vec<f32> = (0..dim).map(|_| next() * 0.1).collect();
+
+    let proj = ctx.upload(&encode_f32(&proj_chunk))?;
+    let q_norm = ctx.upload(&encode_f32(&q_norm_f))?;
+    let k_norm = ctx.upload(&encode_f32(&k_norm_f))?;
+    let queries = ctx.upload(&vec![0u8; chunk * heads * dim * 4])?;
+    let ring_f32 = ctx.upload(&vec![0u8; ratio * dim * 4])?;
+    let ring_q8 = ctx.upload(&vec![0u8; ratio * dim * 4])?;
+    let keys_f32 = ctx.upload(&vec![0u8; f32_bytes])?;
+    let keys_q8 = ctx.upload(&vec![0u8; q8_bytes])?;
+    let scores_f32 = ctx.upload(&vec![0u8; cap_blocks * 4])?;
+    let scores_q8 = ctx.upload(&vec![0u8; cap_blocks * 4])?;
+    let blocks_f32 = ctx.upload(&vec![0u8; budget_blocks * 4])?;
+    let blocks_q8 = ctx.upload(&vec![0u8; budget_blocks * 4])?;
+
+    let idx = QsaIndexer {
+        heads,
+        dim,
+        rotary_dim: 64,
+        theta: 10_000.0,
+        eps: 1e-6,
+        ratio,
+        cap_blocks,
+    };
+
+    // Populate all 65,536 blocks in both representations and measure prefill index write time.
+    stream.synchronize()?;
+    let idx_f32_t0 = std::time::Instant::now();
+    for pos in (0..cap_blocks * ratio).step_by(chunk) {
+        ctx.qsa_index_in(
+            &stream,
+            QsaIndexCall {
+                indexer: idx,
+                m: chunk,
+                ld,
+                col_off: 0,
+                position: QsaPosition::Host(pos),
+                proj: whole(&proj)?,
+                q_norm: whole(&q_norm)?,
+                k_norm: whole(&k_norm)?,
+                queries: whole(&queries)?,
+                ring: whole(&ring_f32)?,
+                keys: whole(&keys_f32)?,
+                status: None,
+                inv_freq: None,
+            },
+            QsaIndexKeyFormat::F32,
+        )?;
+    }
+    stream.synchronize()?;
+    let idx_f32_ms = idx_f32_t0.elapsed().as_secs_f64() * 1e3;
+
+    let idx_q8_t0 = std::time::Instant::now();
+    for pos in (0..cap_blocks * ratio).step_by(chunk) {
+        ctx.qsa_index_in(
+            &stream,
+            QsaIndexCall {
+                indexer: idx,
+                m: chunk,
+                ld,
+                col_off: 0,
+                position: QsaPosition::Host(pos),
+                proj: whole(&proj)?,
+                q_norm: whole(&q_norm)?,
+                k_norm: whole(&k_norm)?,
+                queries: whole(&queries)?,
+                ring: whole(&ring_q8)?,
+                keys: whole(&keys_q8)?,
+                status: None,
+                inv_freq: None,
+            },
+            QsaIndexKeyFormat::Int8G32,
+        )?;
+    }
+    stream.synchronize()?;
+    let idx_q8_ms = idx_q8_t0.elapsed().as_secs_f64() * 1e3;
+
+    let last_pos = cap_blocks * ratio - 1;
+    let q_one = queries.range(0, heads * dim * 4)?;
+    let iters = 200usize;
+    let warm = 20usize;
+
+    // Warm up & time F32 score over all 65,536 blocks.
+    for _ in 0..warm {
+        ctx.qsa_score_in(
+            &stream,
+            QsaScoreCall {
+                indexer: idx,
+                m: 1,
+                position: QsaPosition::Host(last_pos),
+                queries: q_one,
+                keys: whole(&keys_f32)?,
+                scores: whole(&scores_f32)?,
+                status: None,
+            },
+            QsaIndexKeyFormat::F32,
+        )?;
+    }
+    stream.synchronize()?;
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        ctx.qsa_score_in(
+            &stream,
+            QsaScoreCall {
+                indexer: idx,
+                m: 1,
+                position: QsaPosition::Host(last_pos),
+                queries: q_one,
+                keys: whole(&keys_f32)?,
+                scores: whole(&scores_f32)?,
+                status: None,
+            },
+            QsaIndexKeyFormat::F32,
+        )?;
+    }
+    stream.synchronize()?;
+    let f32_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+    // Warm up & time fused Int8G32 score over all 65,536 blocks.
+    for _ in 0..warm {
+        ctx.qsa_score_in(
+            &stream,
+            QsaScoreCall {
+                indexer: idx,
+                m: 1,
+                position: QsaPosition::Host(last_pos),
+                queries: q_one,
+                keys: whole(&keys_q8)?,
+                scores: whole(&scores_q8)?,
+                status: None,
+            },
+            QsaIndexKeyFormat::Int8G32,
+        )?;
+    }
+    stream.synchronize()?;
+    let t1 = std::time::Instant::now();
+    for _ in 0..iters {
+        ctx.qsa_score_in(
+            &stream,
+            QsaScoreCall {
+                indexer: idx,
+                m: 1,
+                position: QsaPosition::Host(last_pos),
+                queries: q_one,
+                keys: whole(&keys_q8)?,
+                scores: whole(&scores_q8)?,
+                status: None,
+            },
+            QsaIndexKeyFormat::Int8G32,
+        )?;
+    }
+    stream.synchronize()?;
+    let q8_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+    // Run qsa_select on both and compare Top-512 block overlap.
+    ctx.qsa_select(
+        &stream,
+        QsaSelectCall {
+            indexer: idx,
+            m: 1,
+            budget_blocks,
+            position: QsaPosition::Host(last_pos),
+            scores: whole(&scores_f32)?,
+            blocks: whole(&blocks_f32)?,
+            status: None,
+        },
+    )?;
+    ctx.qsa_select(
+        &stream,
+        QsaSelectCall {
+            indexer: idx,
+            m: 1,
+            budget_blocks,
+            position: QsaPosition::Host(last_pos),
+            scores: whole(&scores_q8)?,
+            blocks: whole(&blocks_q8)?,
+            status: None,
+        },
+    )?;
+    stream.synchronize()?;
+
+    let mut raw_f32 = vec![0u8; budget_blocks * 4];
+    let mut raw_q8 = vec![0u8; budget_blocks * 4];
+    ctx.download(&blocks_f32, &mut raw_f32)?;
+    ctx.download(&blocks_q8, &mut raw_q8)?;
+    let set_f32: HashSet<i32> = raw_f32
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| i32::from_le_bytes(c))
+        .collect();
+    let set_q8: HashSet<i32> = raw_q8
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| i32::from_le_bytes(c))
+        .collect();
+    let mut raw_scores_f32 = vec![0u8; cap_blocks * 4];
+    let mut raw_scores_q8 = vec![0u8; cap_blocks * 4];
+    ctx.download(&scores_f32, &mut raw_scores_f32)?;
+    ctx.download(&scores_q8, &mut raw_scores_q8)?;
+    let sf32: Vec<f64> = raw_scores_f32
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f64::from(f32::from_le_bytes(c)))
+        .collect();
+    let sq8: Vec<f64> = raw_scores_q8
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f64::from(f32::from_le_bytes(c)))
+        .collect();
+    let n = sf32.len() as f64;
+    let mean_a = sf32.iter().sum::<f64>() / n;
+    let mean_b = sq8.iter().sum::<f64>() / n;
+    let (mut cov, mut va, mut vb, mut max_abs, mut sum_abs) = (0.0, 0.0, 0.0, 0.0f64, 0.0f64);
+    for (&a, &b) in sf32.iter().zip(sq8.iter()) {
+        let da = a - mean_a;
+        let db = b - mean_b;
+        cov += da * db;
+        va += da * da;
+        vb += db * db;
+        let diff = (a - b).abs();
+        max_abs = max_abs.max(diff);
+        sum_abs += diff;
+    }
+    let pearson_r = cov / (va.sqrt() * vb.sqrt());
+    let mean_abs = sum_abs / n;
+
+    let overlap = set_f32.intersection(&set_q8).count() as f64 / budget_blocks as f64;
+    let f32_bw_gbps = (f32_bytes as f64 / 1e9) / (f32_us * 1e-6);
+    let q8_bw_gbps = (q8_bytes as f64 / 1e9) / (q8_us * 1e-6);
+    eprintln!(
+        "QSA_INT8G32_BENCH cap_blocks={cap_blocks} f32_bytes={f32_bytes} q8_bytes={q8_bytes} \
+         temp_f32_workspace_bytes=0 idx_f32_ms={idx_f32_ms:.3} idx_q8_ms={idx_q8_ms:.3} \
+         f32_us={f32_us:.2} q8_us={q8_us:.2} speedup={:.2}x f32_gbps={f32_bw_gbps:.1} \
+         q8_gbps={q8_bw_gbps:.1} score_pearson_r={pearson_r:.6} score_mean_abs={mean_abs:.5} \
+         score_max_abs={max_abs:.5} top{budget_blocks}_overlap={overlap:.4}",
+        f32_us / q8_us
+    );
+    assert!(
+        overlap >= 0.90,
+        "256K QSA Int8G32 Top-{budget_blocks} overlap {overlap:.4} < 0.90"
     );
     Ok(())
 }

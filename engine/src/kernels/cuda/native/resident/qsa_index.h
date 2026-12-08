@@ -86,6 +86,16 @@ int inference_cuda_qsa_index_launch(const inference_cuda_qsa_index_args *args, v
 int inference_cuda_qsa_score_launch(const inference_cuda_qsa_score_args *args, void *stream,
                                     int *out_stage);
 
+/* Direct Int8G32 packed index storage: each completed block b occupies dim + (dim / 32) * 2 bytes
+ * (int8 codes[dim] followed by uint16 fp16 scales[dim / 32], stored-half amax / 127 rule).
+ * score_int8g32 dequantizes in registers directly into the multi-head dot product without
+ * materializing an f32 key workspace. */
+int inference_cuda_qsa_index_int8g32_launch(const inference_cuda_qsa_index_args *args, void *stream,
+                                            int *out_stage);
+
+int inference_cuda_qsa_score_int8g32_launch(const inference_cuda_qsa_score_args *args, void *stream,
+                                            int *out_stage);
+
 #ifdef __cplusplus
 }
 #endif

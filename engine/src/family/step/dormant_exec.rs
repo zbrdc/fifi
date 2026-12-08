@@ -3610,7 +3610,7 @@ impl StepPlanSpec {
                     g.key_heads
                 )));
             }
-            let spec = QsaIndexerSpec::new(g.ratio, g.head_dim)?;
+            let spec = QsaIndexerSpec::from_env(g.ratio, g.head_dim)?;
             match found {
                 None => found = Some((spec, g.heads)),
                 Some((prev, heads)) if prev != spec || heads != g.heads => {

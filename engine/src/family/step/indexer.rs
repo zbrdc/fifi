@@ -1061,6 +1061,186 @@ mod tests {
     }
 }
 
+/// Quantizes one pooled indexer key (`f32 [dim]`, `dim` multiple of 32) into a packed `Int8G32`
+/// record (`i8 [dim]` codes followed by `u16 [dim / 32]` fp16 scales, stored-half `amax / 127`
+/// rule matching `resident/qsa_index.cu::qsa_key_int8g32_k` and `resident/kv8_append.cu`).
+#[cfg(test)]
+pub(crate) fn quantize_block_key_int8g32(key: &[f32]) -> Result<Vec<u8>, EngError> {
+    const GROUP: usize = 32;
+    if key.is_empty() || !key.len().is_multiple_of(GROUP) {
+        return Err(EngError::BadRequest(format!(
+            "int8g32 indexer key length {} must be a positive multiple of {GROUP}",
+            key.len()
+        )));
+    }
+    let groups = key.len() / GROUP;
+    let mut out = vec![0u8; key.len() + groups * 2];
+    for g in 0..groups {
+        let slice = &key[g * GROUP..(g + 1) * GROUP];
+        let mut amax = 0.0f32;
+        for &v in slice {
+            let a = v.abs();
+            if a.is_nan() || amax.is_nan() {
+                amax = f32::NAN;
+            } else if a > amax {
+                amax = a;
+            }
+        }
+        let s_half = half::f16::from_f32(amax / 127.0);
+        let s_bits = s_half.to_bits();
+        let s_stored = s_half.to_f32();
+        let scale_off = key.len() + g * 2;
+        out[scale_off..scale_off + 2].copy_from_slice(&s_bits.to_le_bytes());
+        for (i, &v) in slice.iter().enumerate() {
+            let code: i8 = if s_stored == 0.0 {
+                0
+            } else {
+                let q = (v / s_stored).round_ties_even();
+                q.clamp(-127.0, 127.0) as i8
+            };
+            out[g * GROUP + i] = code as u8;
+        }
+    }
+    Ok(out)
+}
+
+/// Scores every completed block `b < (pos + 1) / ratio` directly against packed `Int8G32` block
+/// records (`[cap_blocks][dim + (dim / 32) * 2]`) without materializing an f32 key workspace.
+/// Matches `qsa_score_int8g32_k` (omits the `1 / sqrt(dim)` constant when `scaled == false`).
+#[cfg(test)]
+pub(crate) fn block_scores_int8g32(
+    dims: IndexerDims,
+    queries: &[Vec<f32>],
+    packed_keys: &[u8],
+    pos: u32,
+    scaled: bool,
+) -> Result<Vec<f64>, EngError> {
+    const GROUP: usize = 32;
+    let dim = dims.head_dim as usize;
+    if !dim.is_multiple_of(GROUP) {
+        return Err(EngError::BadRequest(format!(
+            "int8g32 indexer dim {dim} must be a multiple of {GROUP}"
+        )));
+    }
+    let groups = dim / GROUP;
+    let rec_bytes = dim + groups * 2;
+    let blocks = (pos as usize + 1) / dims.ratio as usize;
+    if packed_keys.len() < blocks * rec_bytes {
+        return Err(EngError::BadRequest(format!(
+            "int8g32 packed key buffer of {} B holds fewer than {blocks} blocks ({} B each)",
+            packed_keys.len(),
+            rec_bytes
+        )));
+    }
+    let inv_sqrt = if scaled {
+        (dim as f64).sqrt().recip()
+    } else {
+        1.0
+    };
+    let mut scores = Vec::with_capacity(blocks);
+    for b in 0..blocks {
+        let rec = &packed_keys[b * rec_bytes..(b + 1) * rec_bytes];
+        let mut total = 0.0f64;
+        for q in queries {
+            if q.len() != dim {
+                return Err(EngError::BadRequest(format!(
+                    "indexer query width {} != dim {dim}",
+                    q.len()
+                )));
+            }
+            let mut dot = 0.0f32;
+            for g in 0..groups {
+                let off = dim + g * 2;
+                let s = half::f16::from_bits(u16::from_le_bytes([rec[off], rec[off + 1]])).to_f32();
+                for i in 0..GROUP {
+                    let idx = g * GROUP + i;
+                    let kv = f32::from(rec[idx] as i8) * s;
+                    dot += q[idx] * kv;
+                }
+            }
+            let clamped = if dot.is_nan() || dot < 0.0 { 0.0 } else { dot };
+            total += f64::from(clamped);
+        }
+        scores.push(total * inv_sqrt);
+    }
+    Ok(scores)
+}
+
+#[cfg(test)]
+mod int8g32_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn int8g32_quantize_layout_and_nan_poison_match_contract() {
+        let key: Vec<f32> = (0..128).map(|i| ((i as f32) - 64.0) * 0.05).collect();
+        let packed = quantize_block_key_int8g32(&key).expect("pack 128-dim key");
+        assert_eq!(packed.len(), 136);
+        assert!(quantize_block_key_int8g32(&[1.0; 30]).is_err());
+
+        // All-zero key produces zero scales and zero codes.
+        let zeros = quantize_block_key_int8g32(&vec![0.0f32; 64]).expect("pack zeros");
+        assert_eq!(zeros.len(), 68);
+        assert!(zeros.iter().all(|&b| b == 0));
+
+        // NaN in group 1 propagates into group 1's fp16 scale.
+        let mut poisoned = vec![0.25f32; 64];
+        poisoned[40] = f32::NAN;
+        let rec = quantize_block_key_int8g32(&poisoned).expect("pack NaN");
+        let s0 = half::f16::from_bits(u16::from_le_bytes([rec[64], rec[65]])).to_f32();
+        let s1 = half::f16::from_bits(u16::from_le_bytes([rec[66], rec[67]])).to_f32();
+        assert!(s0.is_finite() && s0 > 0.0);
+        assert!(s1.is_nan(), "NaN must survive into stored fp16 scale");
+    }
+
+    #[test]
+    fn int8g32_fused_scoring_preserves_topk_overlap_against_f32() {
+        // Flash-Next QSA geometry: 4 heads, dim 128, ratio 4, budget 256 (64 blocks out of 512).
+        let dims = IndexerDims::new(4, 128, 4, 256, 64, 10_000.0, 1e-6).unwrap();
+        let blocks = 512usize;
+        let positions = blocks * dims.ratio as usize;
+        let mut state: u64 = 0x51a7_c0de_1234_5678;
+        let mut next_f32 = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((state >> 40) as f32) / ((1u32 << 24) as f32);
+            (u - 0.5) * 2.0
+        };
+        let q_norm: Vec<f32> = (0..128).map(|_| next_f32() * 0.1).collect();
+        let k_norm: Vec<f32> = (0..128).map(|_| next_f32() * 0.1).collect();
+        let ik: Vec<f32> = (0..positions * 128).map(|_| next_f32()).collect();
+        let ip: Vec<f32> = (0..(dims.heads as usize + 1) * 128)
+            .map(|_| next_f32())
+            .collect();
+        let pos = (positions - 1) as u32;
+        let q = queries(dims, &ip, &q_norm, pos).unwrap();
+        let f32_scores = block_scores(dims, &q, &ik, &k_norm, pos).unwrap();
+
+        let mut packed = Vec::with_capacity(blocks * 136);
+        for b in 0..blocks {
+            let pk = block_key(dims, &ik[b * 4 * 128..(b + 1) * 4 * 128], b, &k_norm).unwrap();
+            packed.extend_from_slice(&quantize_block_key_int8g32(&pk).unwrap());
+        }
+        let q8_scores = block_scores_int8g32(dims, &q, &packed, pos, true).unwrap();
+        assert_eq!(f32_scores.len(), q8_scores.len());
+
+        let sel_f32: HashSet<usize> = select_positions(dims, &f32_scores, pos)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let sel_q8: HashSet<usize> = select_positions(dims, &q8_scores, pos)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let overlap = sel_f32.intersection(&sel_q8).count() as f64 / sel_f32.len() as f64;
+        assert!(
+            overlap >= 0.95,
+            "Int8G32 Top-k position overlap {overlap:.4} fell below 0.95"
+        );
+    }
+}
+
 #[cfg(test)]
 mod read_tests {
     use super::*;

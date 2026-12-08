@@ -102,6 +102,40 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+
+    #[link_name = "inference_cuda_qsa_index_int8g32_launch"]
+    fn qsa_index_int8g32_raw(
+        args: *const QsaIndexArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+
+    #[link_name = "inference_cuda_qsa_score_int8g32_launch"]
+    fn qsa_score_int8g32_raw(
+        args: *const QsaScoreArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+}
+
+/// Device storage representation of the pooled QSA indexer keys.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum QsaIndexKeyFormat {
+    /// Uncompressed `f32 [cap_blocks][dim]`.
+    #[default]
+    F32,
+    /// Packed `Int8G32`: `cap_blocks` records of `i8[dim]` codes followed by `u16[dim / 32]` fp16 scales.
+    Int8G32,
+}
+
+impl QsaIndexKeyFormat {
+    /// Bytes per stored pooled key block of width `dim` (multiple of 32).
+    pub(in crate::kernels::cuda) const fn block_bytes(self, dim: usize) -> usize {
+        match self {
+            Self::F32 => dim * FLOAT,
+            Self::Int8G32 => dim + (dim / 32) * 2,
+        }
+    }
 }
 
 /// The indexer geometry shared by both entries: `heads` query heads of `dim` values, blocks of
@@ -125,9 +159,9 @@ impl QsaDims {
             && (1..=QSA_MAX_CAP_BLOCKS).contains(&self.cap_blocks)
     }
 
-    /// The key cache `[cap_blocks][dim]` in bytes; cannot overflow inside the limits.
-    pub(in crate::kernels::cuda) fn keys_bytes(self) -> usize {
-        self.cap_blocks * self.dim * FLOAT
+    /// The key cache in bytes for `format`; cannot overflow inside the limits.
+    pub(in crate::kernels::cuda) fn keys_bytes_for(self, format: QsaIndexKeyFormat) -> usize {
+        self.cap_blocks * format.block_bytes(self.dim)
     }
 
     fn ints(self) -> Option<[c_int; 4]> {
@@ -159,9 +193,13 @@ pub(in crate::kernels::cuda) struct QsaIndexBytes {
     pub(in crate::kernels::cuda) keys: usize,
 }
 
-/// The touched bytes of an index call, or `None` when a dimension is outside the limits, the
-/// row is too narrow for the indexer columns, or a size overflows.
-pub(in crate::kernels::cuda) fn index_need(dims: QsaDims, rows: QsaRows) -> Option<QsaIndexBytes> {
+/// The touched bytes of an index call under `format`, or `None` when a dimension is outside the
+/// limits, the row is too narrow for the indexer columns, or a size overflows.
+pub(in crate::kernels::cuda) fn index_need_for(
+    dims: QsaDims,
+    rows: QsaRows,
+    format: QsaIndexKeyFormat,
+) -> Option<QsaIndexBytes> {
     if !dims.inside() || !(1..=QSA_MAX_M).contains(&rows.m) {
         return None;
     }
@@ -177,7 +215,7 @@ pub(in crate::kernels::cuda) fn index_need(dims: QsaDims, rows: QsaRows) -> Opti
         norm: dims.dim * FLOAT,
         queries: rows.m * dims.heads * dims.dim * FLOAT,
         ring: dims.ratio * dims.dim * FLOAT,
-        keys: dims.keys_bytes(),
+        keys: dims.keys_bytes_for(format),
     })
 }
 
@@ -254,8 +292,11 @@ pub(super) fn all_apart(written: &[Span<'_>], read: &[Span<'_>]) -> bool {
     })
 }
 
-fn check_index(call: &QsaIndexRaw<'_>) -> Result<QsaIndexBytes, DeviceFailure> {
-    let need = index_need(call.dims, call.rows).ok_or_else(invalid_argument)?;
+fn check_index(
+    call: &QsaIndexRaw<'_>,
+    format: QsaIndexKeyFormat,
+) -> Result<QsaIndexBytes, DeviceFailure> {
+    let need = index_need_for(call.dims, call.rows, format).ok_or_else(invalid_argument)?;
     let inv_freq_need = (call.rope.rotary_dim / 2) * FLOAT;
     let sized = fits(&call.proj, need.proj)
         && fits(&call.q_norm, need.norm)
@@ -292,13 +333,14 @@ fn check_index(call: &QsaIndexRaw<'_>) -> Result<QsaIndexBytes, DeviceFailure> {
     Ok(need)
 }
 
-/// Queues the three index kernels on `stream`: queries, the keys of the blocks the chunk
-/// completes, then the raw-key ring.
-pub(in crate::kernels::cuda) fn qsa_index_launch(
+/// Queues the three index kernels on `stream` for key storage `format`: queries, the keys of the
+/// blocks the chunk completes, then the raw-key ring.
+pub(in crate::kernels::cuda) fn qsa_index_launch_for(
     stream: &RawStream,
     call: QsaIndexRaw<'_>,
+    format: QsaIndexKeyFormat,
 ) -> Result<(), DeviceFailure> {
-    check_index(&call)?;
+    check_index(&call, format)?;
     let [heads, dim, ratio, cap_blocks] = call.dims.ints().ok_or_else(invalid_argument)?;
     let rows = call.rows;
     let as_int = |v: usize| c_int::try_from(v).map_err(|_| invalid_argument());
@@ -331,14 +373,23 @@ pub(in crate::kernels::cuda) fn qsa_index_launch(
     // the addresses again. The allocations outlive the queued work (`inference_cuda_free`
     // synchronizes first). `args` is a live local that the entry reads only during the call,
     // `stream` is live, and `stage` is a writable c_int.
-    let status = unsafe { qsa_index_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    let status = match format {
+        QsaIndexKeyFormat::F32 => unsafe {
+            qsa_index_raw(&raw const args, stream.0.as_ptr(), &mut stage)
+        },
+        QsaIndexKeyFormat::Int8G32 => unsafe {
+            qsa_index_int8g32_raw(&raw const args, stream.0.as_ptr(), &mut stage)
+        },
+    };
     checked(status, stage)
 }
 
-/// Queues the score kernel on `stream`: per token, one score per block completed at its position.
-pub(in crate::kernels::cuda) fn qsa_score_launch(
+/// Queues the score kernel on `stream` for key storage `format`: per token, one score per block
+/// completed at its position.
+pub(in crate::kernels::cuda) fn qsa_score_launch_for(
     stream: &RawStream,
     call: QsaScoreRaw<'_>,
+    format: QsaIndexKeyFormat,
 ) -> Result<(), DeviceFailure> {
     let dims = call.dims;
     if !dims.inside() || !(1..=QSA_MAX_M).contains(&call.m) {
@@ -347,7 +398,7 @@ pub(in crate::kernels::cuda) fn qsa_score_launch(
     // Inside the limits nothing overflows: the largest product is 2^15 * 2^24 * 4 bytes.
     let (queries, keys, scores) = (
         call.m * dims.heads * dims.dim * FLOAT,
-        dims.keys_bytes(),
+        dims.keys_bytes_for(format),
         call.m * dims.cap_blocks * FLOAT,
     );
     let mut written = vec![Span::of(&call.scores, scores)];
@@ -383,6 +434,13 @@ pub(in crate::kernels::cuda) fn qsa_score_launch(
     // and from every read range; the entry checks the addresses again. The allocations outlive
     // the queued work, `args` is a live local read only during the call, `stream` is live and
     // `stage` is writable.
-    let status = unsafe { qsa_score_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    let status = match format {
+        QsaIndexKeyFormat::F32 => unsafe {
+            qsa_score_raw(&raw const args, stream.0.as_ptr(), &mut stage)
+        },
+        QsaIndexKeyFormat::Int8G32 => unsafe {
+            qsa_score_int8g32_raw(&raw const args, stream.0.as_ptr(), &mut stage)
+        },
+    };
     checked(status, stage)
 }

@@ -131,13 +131,14 @@ impl ProbeBudget {
         let layers = model.config().layers();
         let routed = routed_budget(model, 0..layers, slots)?;
         let geometry = FlashGeometry::new(&shape, model.config().kinds())?;
-        // The QSA caches as the step this budget admits stores them (`GgufStep::new` reads the
-        // setting): with f32 caches the state arena is larger.
+        // The QSA caches and index key storage as the step this budget admits stores them
+        // (`GgufStep::new` reads both settings).
         let state = StatePlan::with_qsa_cache(
             &geometry,
             positions,
             KvFormat::F16,
             super::super::super::step::gguf_qsa_cache_storage()?,
+            crate::family::step::layout::QsaIndexFormat::from_env()?,
         )?;
         let step = StepPlan::gguf_decode(
             &geometry,

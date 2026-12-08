@@ -340,14 +340,41 @@ impl TierShape {
     }
 }
 
-/// Pooled f32 indexer key bytes per position (`0` when `idx_dim == 0` and `ratio > 0`).
-pub(crate) fn indexer_key_bytes(idx_dim: u64, ratio: u64) -> Result<u64, EngError> {
-    if ratio == 0 || !(idx_dim * 4).is_multiple_of(ratio) {
+/// Pooled indexer key bytes per position (`0` when `idx_dim == 0` and `ratio > 0`) under `format`.
+pub(crate) fn indexer_key_bytes_for_format(
+    idx_dim: u64,
+    ratio: u64,
+    format: crate::family::step::layout::QsaIndexFormat,
+) -> Result<u64, EngError> {
+    if ratio == 0 {
+        return Err(refuse_tier(format!(
+            "the indexer key of {idx_dim} {} values does not divide over {ratio} positions",
+            format.label()
+        )));
+    }
+    if idx_dim == 0 {
+        return Ok(0);
+    }
+    let idx_dim_u32 = u32::try_from(idx_dim)
+        .map_err(|_| refuse_tier("the indexer key dimension overflows u32".into()))?;
+    let block_bytes = format.block_bytes(idx_dim_u32)? as u64;
+    if format == crate::family::step::layout::QsaIndexFormat::F32
+        && !block_bytes.is_multiple_of(ratio)
+    {
         return Err(refuse_tier(format!(
             "the indexer key of {idx_dim} f32 values does not divide over {ratio} positions"
         )));
     }
-    Ok(idx_dim * 4 / ratio)
+    Ok(block_bytes.div_ceil(ratio))
+}
+
+/// Pooled f32 indexer key bytes per position (`0` when `idx_dim == 0` and `ratio > 0`).
+pub(crate) fn indexer_key_bytes(idx_dim: u64, ratio: u64) -> Result<u64, EngError> {
+    indexer_key_bytes_for_format(
+        idx_dim,
+        ratio,
+        crate::family::step::layout::QsaIndexFormat::F32,
+    )
 }
 
 /// Raw element-size K/V + pooled indexer bytes per position across `qsa_layers` attention layers.
@@ -740,13 +767,30 @@ fn shared_kv_format(
 
 impl KvGeometry {
     pub(crate) fn position_bytes(&self, format: KvFormat) -> Result<u64, EngError> {
-        self.position_bytes_labeled("Flash-Next context budget", format)
+        self.position_bytes_with_index_format(
+            "Flash-Next context budget",
+            format,
+            crate::family::step::layout::QsaIndexFormat::F32,
+        )
     }
 
     pub(crate) fn position_bytes_labeled(
         &self,
         label: &str,
         format: KvFormat,
+    ) -> Result<u64, EngError> {
+        self.position_bytes_with_index_format(
+            label,
+            format,
+            crate::family::step::layout::QsaIndexFormat::F32,
+        )
+    }
+
+    pub(crate) fn position_bytes_with_index_format(
+        &self,
+        label: &str,
+        format: KvFormat,
+        index_format: crate::family::step::layout::QsaIndexFormat,
     ) -> Result<u64, EngError> {
         let kv = shared_kv_format(label, format, self.head_dim)?.layer_position_bytes(
             crate::family::kv_format::KvRowShape {
@@ -756,10 +800,14 @@ impl KvGeometry {
         )?;
         self.cached_layers
             .checked_mul(
-                kv.checked_add(indexer_key_bytes(self.idx_dim, self.ratio)?)
-                    .ok_or_else(|| {
-                        refuse_context(label, "the bytes of one position overflow".into())
-                    })?,
+                kv.checked_add(indexer_key_bytes_for_format(
+                    self.idx_dim,
+                    self.ratio,
+                    index_format,
+                )?)
+                .ok_or_else(|| {
+                    refuse_context(label, "the bytes of one position overflow".into())
+                })?,
             )
             .ok_or_else(|| refuse_context(label, "the bytes of one position overflow".into()))
     }

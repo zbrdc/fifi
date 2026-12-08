@@ -345,7 +345,8 @@ impl FlashStep<'_> {
         };
         let queries = self.slot(Slot::IndexQueries)?;
         let keys = self.state_slot(StateSlot::QsaIndexKeys(layer))?;
-        self.ctx.qsa_index(
+        let index_format = self.state_plan.qsa_index_format().kernel_format();
+        self.ctx.qsa_index_in(
             &self.stream,
             QsaIndexCall {
                 indexer,
@@ -362,9 +363,10 @@ impl FlashStep<'_> {
                 status: Some(self.status_word()?),
                 inv_freq: crate::family::yarn_policy::inv_freq_range(self.inv_freq.as_ref())?,
             },
+            index_format,
         )?;
         let scores = self.slot(Slot::Scores)?;
-        self.ctx.qsa_score(
+        self.ctx.qsa_score_in(
             &self.stream,
             QsaScoreCall {
                 indexer,
@@ -375,6 +377,7 @@ impl FlashStep<'_> {
                 scores,
                 status: Some(self.status_word()?),
             },
+            index_format,
         )?;
         let chosen = self.slot(Slot::Chosen)?;
         self.ctx.qsa_select(

@@ -33,10 +33,11 @@ use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
 /// The limits the indexer kernels admit, published for the step's capability check.
 pub(crate) use crate::kernels::cuda::native::resident::qsa_index::{
     QSA_MAX_CAP_BLOCKS, QSA_MAX_DIM, QSA_MAX_HEADS, QSA_MAX_M, QSA_MAX_QUERY_FLOATS, QSA_MAX_RATIO,
+    QsaIndexKeyFormat,
 };
 use crate::kernels::cuda::native::resident::qsa_index::{
-    QsaDims, QsaIndexRaw, QsaRope, QsaRows, QsaScoreRaw, index_need, qsa_index_launch,
-    qsa_score_launch,
+    QsaDims, QsaIndexRaw, QsaRope, QsaRows, QsaScoreRaw, index_need_for, qsa_index_launch_for,
+    qsa_score_launch_for,
 };
 use crate::kernels::cuda::native::resident::qsa_select::{
     QsaSelectDims, QsaSelectRaw, qsa_select_launch,
@@ -209,14 +210,27 @@ impl CudaContext {
     /// `2..=dim`, a non-finite or nonpositive `theta`, a negative or non-finite `eps`, a position
     /// whose tokens do not fit the cache, a short or misaligned range, and a written range that
     /// overlaps another range.
+    #[cfg(test)]
     pub(crate) fn qsa_index(
         &self,
         stream: &DeviceStream,
         call: QsaIndexCall<'_>,
     ) -> Result<(), EngError> {
+        self.qsa_index_in(stream, call, QsaIndexKeyFormat::F32)
+    }
+
+    /// Queues the indexer of `call.m` tokens on `stream` using pooled key representation `format`.
+    pub(crate) fn qsa_index_in(
+        &self,
+        stream: &DeviceStream,
+        call: QsaIndexCall<'_>,
+        format: QsaIndexKeyFormat,
+    ) -> Result<(), EngError> {
         self.ensure_usable()?;
-        let raw = self.plan_qsa_index(&call)?;
-        self.launch_on(stream, move |stream_raw| qsa_index_launch(stream_raw, raw))
+        let raw = self.plan_qsa_index(&call, format)?;
+        self.launch_on(stream, move |stream_raw| {
+            qsa_index_launch_for(stream_raw, raw, format)
+        })
     }
 
     /// Queues the block scores of `call.m` tokens on `stream`.
@@ -224,14 +238,27 @@ impl CudaContext {
     /// Returns `BadRequest` for a stream or buffer of another adapter, a geometry or token count
     /// outside the limits, a position whose tokens do not fit the cache, a short or misaligned
     /// range, and a written range that overlaps another range.
+    #[cfg(test)]
     pub(crate) fn qsa_score(
         &self,
         stream: &DeviceStream,
         call: QsaScoreCall<'_>,
     ) -> Result<(), EngError> {
+        self.qsa_score_in(stream, call, QsaIndexKeyFormat::F32)
+    }
+
+    /// Queues the block scores of `call.m` tokens on `stream` reading pooled keys stored in `format`.
+    pub(crate) fn qsa_score_in(
+        &self,
+        stream: &DeviceStream,
+        call: QsaScoreCall<'_>,
+        format: QsaIndexKeyFormat,
+    ) -> Result<(), EngError> {
         self.ensure_usable()?;
-        let raw = self.plan_qsa_score(&call)?;
-        self.launch_on(stream, move |stream_raw| qsa_score_launch(stream_raw, raw))
+        let raw = self.plan_qsa_score(&call, format)?;
+        self.launch_on(stream, move |stream_raw| {
+            qsa_score_launch_for(stream_raw, raw, format)
+        })
     }
 
     /// Queues the block selection of `call.m` tokens on `stream`.
@@ -249,7 +276,11 @@ impl CudaContext {
         self.launch_on(stream, move |stream_raw| qsa_select_launch(stream_raw, raw))
     }
 
-    fn plan_qsa_index<'b>(&self, call: &QsaIndexCall<'b>) -> Result<QsaIndexRaw<'b>, EngError> {
+    fn plan_qsa_index<'b>(
+        &self,
+        call: &QsaIndexCall<'b>,
+        format: QsaIndexKeyFormat,
+    ) -> Result<QsaIndexRaw<'b>, EngError> {
         let indexer = call.indexer;
         check_dims(indexer)?;
         check_tokens(call.m)?;
@@ -265,7 +296,7 @@ impl CudaContext {
             ld: call.ld,
             col_off: call.col_off,
         };
-        let need = index_need(indexer.dims(), rows).ok_or_else(|| {
+        let need = index_need_for(indexer.dims(), rows, format).ok_or_else(|| {
             EngError::BadRequest(format!(
                 "the CUDA QSA indexer row of {} floats from column {} cannot hold {} heads of {} \
                  plus the key, or exceeds i32",
@@ -330,7 +361,11 @@ impl CudaContext {
         })
     }
 
-    fn plan_qsa_score<'b>(&self, call: &QsaScoreCall<'b>) -> Result<QsaScoreRaw<'b>, EngError> {
+    fn plan_qsa_score<'b>(
+        &self,
+        call: &QsaScoreCall<'b>,
+        format: QsaIndexKeyFormat,
+    ) -> Result<QsaScoreRaw<'b>, EngError> {
         let indexer = call.indexer;
         check_dims(indexer)?;
         check_tokens(call.m)?;
@@ -340,7 +375,7 @@ impl CudaContext {
         // Inside the limits nothing overflows: the largest product is 2^15 * 2^24 * 4 bytes.
         let (queries, keys, scores) = (
             call.m * dims.heads * dims.dim * 4,
-            dims.keys_bytes(),
+            dims.keys_bytes_for(format),
             call.m * dims.cap_blocks * 4,
         );
         require_fit("queries", &call.queries, queries, 4)?;

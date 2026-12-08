@@ -1067,3 +1067,41 @@ fn flash_next_measure_nvme_cost_gate_short_medium_long() {
             .expect("write flash cost gate json");
     }
 }
+
+#[test]
+#[ignore = "needs a GPU (about 2 GiB)"]
+fn qsa_index_ab_sparse_drop_receipt() {
+    let fmt = crate::family::step::layout::QsaIndexFormat::from_env().expect("index format");
+    let small = write_small_with(7, 8, 16);
+    let anchor = CudaProjector::new().expect("anchor");
+    let base_bytes = crate::kernels::cuda::live_device_bytes();
+    let mut driver = driver_of(&small, 1024);
+    let driver_bytes = crate::kernels::cuda::live_device_bytes().saturating_sub(base_bytes);
+    let tokens = sequence(256);
+    let t0 = std::time::Instant::now();
+    let mut logits_rows = Vec::with_capacity(tokens.len());
+    for &tok in &tokens {
+        let row = driver.logits(tok).expect("logits");
+        assert!(row.iter().all(|v| v.is_finite()));
+        logits_rows.push(row);
+    }
+    let total_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let ms_per_tok = total_ms / tokens.len() as f64;
+    eprintln!(
+        "QSA_DRIVER_AB format={fmt:?} driver_live_bytes={driver_bytes} tokens={} total_ms={total_ms:.2} ms_per_tok={ms_per_tok:.4}",
+        tokens.len()
+    );
+    if let Ok(out) = std::env::var("QSA_AB_RECEIPT_OUT") {
+        let payload = serde_json::json!({
+            "format": format!("{fmt:?}"),
+            "driver_live_bytes": driver_bytes,
+            "tokens": tokens,
+            "total_ms": total_ms,
+            "ms_per_tok": ms_per_tok,
+            "logits": logits_rows,
+        });
+        std::fs::write(&out, serde_json::to_string(&payload).unwrap()).expect("write receipt");
+    }
+    drop(driver);
+    drop(anchor);
+}

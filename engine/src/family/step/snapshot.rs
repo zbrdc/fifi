@@ -12,7 +12,9 @@ use std::rc::Rc;
 
 #[cfg(test)]
 use super::layout::KV_INT8_G32;
-use super::layout::{PositionEncoding, QsaIndexerSpec, RecurrentKind, StepStateLayout};
+use super::layout::{
+    PositionEncoding, QsaIndexFormat, QsaIndexerSpec, RecurrentKind, StepStateLayout,
+};
 use crate::EngError;
 use crate::family::kv_disk::RecurrenceDescriptor;
 use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
@@ -563,7 +565,15 @@ impl SnapshotShape {
                     None => "full".to_owned(),
                 };
                 let qsa = match v.indexer {
-                    Some(q) => format!(",qsa(r={},d={})", q.ratio, q.idx_dim),
+                    Some(q) if q.format == QsaIndexFormat::F32 => {
+                        format!(",qsa(r={},d={})", q.ratio, q.idx_dim)
+                    }
+                    Some(q) => format!(
+                        ",qsa(r={},d={},fmt={})",
+                        q.ratio,
+                        q.idx_dim,
+                        q.format.label()
+                    ),
                     None => String::new(),
                 };
                 let tx = self
@@ -641,7 +651,15 @@ impl SnapshotShape {
                     None => "full".to_owned(),
                 };
                 let qsa = match v.indexer {
-                    Some(q) => format!(",qsa(r={},d={})", q.ratio, q.idx_dim),
+                    Some(q) if q.format == QsaIndexFormat::F32 => {
+                        format!(",qsa(r={},d={})", q.ratio, q.idx_dim)
+                    }
+                    Some(q) => format!(
+                        ",qsa(r={},d={},fmt={})",
+                        q.ratio,
+                        q.idx_dim,
+                        q.format.label()
+                    ),
                     None => String::new(),
                 };
                 format!(

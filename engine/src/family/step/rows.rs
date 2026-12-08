@@ -2957,7 +2957,8 @@ impl Device for Cuda {
                 io.family
             )));
         }
-        io.ctx.qsa_index(
+        let index_format = spec.format.kernel_format();
+        io.ctx.qsa_index_in(
             io.stream,
             QsaIndexCall {
                 indexer,
@@ -2974,8 +2975,9 @@ impl Device for Cuda {
                 status,
                 inv_freq,
             },
+            index_format,
         )?;
-        io.ctx.qsa_score(
+        io.ctx.qsa_score_in(
             io.stream,
             QsaScoreCall {
                 indexer,
@@ -2986,6 +2988,7 @@ impl Device for Cuda {
                 scores: read.scores,
                 status,
             },
+            index_format,
         )?;
         io.ctx.qsa_select(
             io.stream,

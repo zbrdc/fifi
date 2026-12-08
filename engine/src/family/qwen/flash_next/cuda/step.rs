@@ -425,7 +425,13 @@ impl<'a> FlashStep<'a> {
                 "f32 QSA caches take at most {MAX_DECODE_ROWS} rows a step, got {rows}"
             )));
         }
-        let state_plan = StatePlan::with_qsa_cache(&geometry, positions, KvFormat::F16, qsa_cache)?;
+        let state_plan = StatePlan::with_qsa_cache(
+            &geometry,
+            positions,
+            KvFormat::F16,
+            qsa_cache,
+            crate::family::step::layout::QsaIndexFormat::from_env()?,
+        )?;
         let options = StepOptions::for_sm_count(ctx.sm_count());
         let step_plan = if let Some(decode) = gguf {
             StepPlan::gguf_decode(&geometry, positions, &options, decode.max_k)?
