@@ -1486,7 +1486,10 @@ pub(crate) fn default_prefix_reuse_reason(
     )) && engine.family == flint::FAMILY
         && flint_is_gguf_checkpoint(&engine.model_dir)
     {
-        return true;
+        return (
+            true,
+            "the Flint GGUF serve is qualified for prefix reuse".to_string(),
+        );
     }
     if cfg!(all(
         feature = "native-mlx",
