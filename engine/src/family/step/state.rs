@@ -1881,7 +1881,7 @@ impl AsyncStageOwner {
     /// reclamation, expert compaction, or progressive KV growth mutates resident device buffers.
     pub(crate) fn synchronize_for_reclaim(
         &self,
-        compute_stream: &CudaStream,
+        compute_stream: &crate::kernels::cuda::DeviceStream,
     ) -> Result<(), EngError> {
         compute_stream.synchronize()?;
         self.synchronize_copy_stream()

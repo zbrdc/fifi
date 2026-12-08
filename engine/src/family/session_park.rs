@@ -11639,7 +11639,8 @@ mod tests {
             nvme_max_bytes: Some(16 * 1024 * 1024),
             ..SessionParkConfig::default()
         };
-        let mut store = SessionParkStore::from_loop_step_config(&ctx, &spec, true, cfg).unwrap();
+        let mut store =
+            SessionParkStore::from_loop_step_config(&ctx, &spec, true, cfg.clone()).unwrap();
         let tel = Arc::clone(store.telemetry_arc());
         let cancel = AtomicBool::new(false);
         let mut rw = PingPongStaging::new(&ctx, 64 * 1024).unwrap();
@@ -11922,16 +11923,22 @@ mod tests {
 
         // 6. Cross-tenant isolation across pipelined async and synchronous LoopStep restore and
         //    PostDecode subsumption: Tenant B must never restore or evict Tenant A's anchor.
+        let tenant_spill_dir = tempfile::tempdir().unwrap();
+        let tenant_cfg = SessionParkConfig {
+            nvme_dir: Some(tenant_spill_dir.path().to_path_buf()),
+            ..cfg
+        };
         let tenant_base = CausalNamespaceSpec {
             model_digest: [0x41u8; 32],
             tokenizer_digest: [0x42u8; 32],
             adapter_digest: [0x43u8; 32],
-            rope_and_layout_digest: store.ident.cache_config,
+            rope_and_layout_digest: [0x44u8; 32],
             tenant_scope: [0u8; 32],
         };
-        let mut tenant_store = SessionParkStore::from_loop_step_config(&ctx, &spec, true, cfg)
-            .unwrap()
-            .with_namespace_spec(tenant_base);
+        let mut tenant_store =
+            SessionParkStore::from_loop_step_config(&ctx, &spec, true, tenant_cfg)
+                .unwrap()
+                .with_namespace_spec(tenant_base);
         tenant_store.set_tenant_scope(Some("tenant:alpha"));
         assert!(
             tenant_store
