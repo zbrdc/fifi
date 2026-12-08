@@ -1887,13 +1887,10 @@ impl AsyncStageOwner {
         self.synchronize_copy_stream()
     }
 
-    /// Synchronizes the dedicated async H2D `copy_stream` when an incremental snapshot restore is
-    /// in flight so VRAM reclamation, expert compaction, or progressive KV growth never races
-    /// against an active copy-stream transfer.
+    /// Synchronizes the dedicated async H2D `copy_stream` whenever allocated so VRAM reclamation,
+    /// expert compaction, or progressive KV growth never races against an active or recently
+    /// aborted copy-stream transfer.
     pub(crate) fn synchronize_copy_stream(&self) -> Result<(), EngError> {
-        if !self.busy.get() {
-            return Ok(());
-        }
         if let Some(copy_stream) = self.copy_stream.borrow().as_ref() {
             copy_stream.synchronize()?;
         }

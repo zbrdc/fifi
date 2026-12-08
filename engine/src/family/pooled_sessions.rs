@@ -1640,10 +1640,12 @@ impl<E: PartHost> PooledSessions<E> {
             }
             return Err(err);
         }
-        if let Some(mut old_part) = session.slot.inner.borrow_mut().part.take() {
+        if session.slot.inner.borrow().part.is_some() {
             self.step.sync_for_reclaim()?;
-            E::invalidate_part_graphs(&mut old_part);
-            drop(old_part);
+            if let Some(mut old_part) = session.slot.inner.borrow_mut().part.take() {
+                E::invalidate_part_graphs(&mut old_part);
+                drop(old_part);
+            }
         }
         while self
             .free_device_bytes()
@@ -2219,7 +2221,15 @@ impl<E: PartHost> PooledSessions<E> {
         })();
         self.step.swap_part(&mut entry.part);
         let began = Instant::now();
-        let sync_res = self.step.sync_for_reclaim();
+        if let Err(err) = self.step.sync_for_reclaim() {
+            // Fail closed on fence failure: retain physical ownership and logical credit in
+            // `warm_idle` so neither device memory nor credits are released while GPU work may
+            // still reference `entry.part`.
+            let insert_at = idx.min(self.warm_idle.len());
+            self.warm_idle.insert(insert_at, entry);
+            self.sync_allocated_cells();
+            return Err(err);
+        }
         let cells = entry.lease.cells();
         let vram_freed = self.step.part_bytes_at(cells);
         E::invalidate_part_graphs(&mut entry.part);
@@ -2232,7 +2242,6 @@ impl<E: PartHost> PooledSessions<E> {
         self.park_telemetry.record_park(reason, vram_freed, cells);
         self.park_telemetry.record_reclaim_duration(ns);
         self.sync_allocated_cells();
-        sync_res?;
         if let Err(err @ EngError::Backend { .. }) = save_res {
             return Err(err);
         }
@@ -3528,7 +3537,12 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         };
         let least = min_session_cells(prompt_tokens, completion_limit, least_cap).unwrap_or(cells);
         if let Err(err) = self.resize_for_request(st, cells, least) {
-            self.release_progressive_credit(credit_id);
+            if st.slot.inner.borrow().part.is_none() {
+                self.release_progressive_credit(credit_id);
+            } else {
+                let held = st.slot.inner.borrow().lease.cells();
+                let _ = self.reserve_progressive_turn(credit_id, 0, held);
+            }
             return Err(err);
         }
         let actual_leased = st.slot.inner.borrow().lease.cells();
@@ -3536,7 +3550,9 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             let _ = self.reserve_progressive_turn(credit_id, 0, actual_leased);
         }
         if let Err(err) = self.reset(st) {
-            self.release_progressive_credit(credit_id);
+            if st.slot.inner.borrow().part.is_none() {
+                self.release_progressive_credit(credit_id);
+            }
             return Err(err);
         }
         Ok(())

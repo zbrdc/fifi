@@ -5556,17 +5556,25 @@ impl SessionParkStore {
         recycle_gdn_snapshot(&mut self.gdn_buf_pool, evicted.gdn);
     }
 
-    fn non_root_chain_count(&self, key: &[u32], incoming_key: Option<&[u32]>) -> usize {
+    fn non_root_chain_count(
+        &self,
+        candidate_ns: CausalChunkNamespace,
+        key: &[u32],
+        incoming_key: Option<&[u32]>,
+    ) -> usize {
         let existing = self
             .anchors
             .iter()
             .filter(|a| {
-                a.namespace == self.namespace
+                a.namespace == candidate_ns
                     && matches!(a.kind, AnchorKind::TurnPreThink | AnchorKind::PostDecode)
                     && same_conversation_chain(&a.key, key)
             })
             .count();
-        let extra = usize::from(incoming_key.is_some_and(|inc| same_conversation_chain(inc, key)));
+        let extra = usize::from(
+            candidate_ns == self.namespace
+                && incoming_key.is_some_and(|inc| same_conversation_chain(inc, key)),
+        );
         existing + extra
     }
 
@@ -5624,13 +5632,14 @@ impl SessionParkStore {
         // 1. Drop redundant PostDecode anchors whose chain still retains another non-Root anchor
         //    (e.g., TurnPreThink for <think> stripping) before touching any sole surviving anchor.
         oldest_of(&|a| {
-            a.kind == AnchorKind::PostDecode && self.non_root_chain_count(&a.key, incoming_key) > 1
+            a.kind == AnchorKind::PostDecode
+                && self.non_root_chain_count(a.namespace, &a.key, incoming_key) > 1
         })
         .or_else(|| {
             // 2. Evict leaf TurnPreThink anchors from chains exceeding `max_anchors_per_lineage`.
             oldest_of(&|a| {
                 a.kind == AnchorKind::TurnPreThink
-                    && self.non_root_chain_count(&a.key, incoming_key) > lineage_cap
+                    && self.non_root_chain_count(a.namespace, &a.key, incoming_key) > lineage_cap
             })
         })
         .or_else(|| {
@@ -5638,7 +5647,7 @@ impl SessionParkStore {
             //    one anchor under multi-client contention.
             oldest_of(&|a| {
                 matches!(a.kind, AnchorKind::TurnPreThink | AnchorKind::PostDecode)
-                    && self.non_root_chain_count(&a.key, incoming_key) > 1
+                    && self.non_root_chain_count(a.namespace, &a.key, incoming_key) > 1
             })
         })
         .or_else(|| {
