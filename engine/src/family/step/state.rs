@@ -1877,6 +1877,16 @@ impl AsyncStageOwner {
         self.busy.set(false);
     }
 
+    /// Synchronizes the compute stream and any in-flight async H2D `copy_stream` before VRAM
+    /// reclamation, expert compaction, or progressive KV growth mutates resident device buffers.
+    pub(crate) fn synchronize_for_reclaim(
+        &self,
+        compute_stream: &CudaStream,
+    ) -> Result<(), EngError> {
+        compute_stream.synchronize()?;
+        self.synchronize_copy_stream()
+    }
+
     /// Synchronizes the dedicated async H2D `copy_stream` when an incremental snapshot restore is
     /// in flight so VRAM reclamation, expert compaction, or progressive KV growth never races
     /// against an active copy-stream transfer.

@@ -56,9 +56,8 @@ use crate::family::qwen::sensenova::step::yarn_inv_freq;
 use crate::family::qwen::sensenova::weights::LoopShape;
 use crate::family::qwen::sensenova::{LoopPlan, RopePlan};
 use crate::family::step::dormant_exec::{
-    DormantExecConfig, DormantMode, DormantSessionGuard, StepDormantExecutor, StepPlanSpec,
+    self, DormantExecConfig, DormantMode, DormantSessionGuard, StepDormantExecutor, StepPlanSpec,
     open_step_moe_gated, open_step_state_and_dormant, plan_step_rows,
-    step_pooled_session_reserve_for_cuda,
 };
 #[cfg(test)]
 use crate::family::step::dormant_exec::{DormantStepReport, step_bytes_per_position};
@@ -135,9 +134,6 @@ pub(crate) struct LoopStep<'a> {
     trained_ceiling_cells: usize,
     /// Session count funded by `open_planned_with_experts`, if planned (`None` for direct opens).
     funded_sessions: Option<usize>,
-    /// Startup-backed active recurrent sessions when dynamic recurrent reserve is active
-    /// (`Some(n)` with `n < funded_sessions`, or `None` when static all-session reserve is active).
-    backed_recurrent_sessions: Option<usize>,
     /// Monotonic generation bumped whenever `expert_store` reallocates or compacts any bank,
     /// forcing stale graphs on inactive [`LoopPart`]s to invalidate on swap.
     expert_generation: u64,
@@ -667,7 +663,6 @@ impl<'a> LoopStep<'a> {
             None,
         )?;
         step.funded_sessions = Some(planned.funded_sessions);
-        step.backed_recurrent_sessions = planned.backed_recurrent_sessions;
         Ok(step)
     }
 
@@ -676,15 +671,10 @@ impl<'a> LoopStep<'a> {
         self.funded_sessions
     }
 
-    /// Startup-backed active recurrent sessions resolved by [`Self::open_planned_with_experts`].
-    pub(crate) fn dynamic_recurrent_backed_sessions(&self) -> Option<usize> {
-        self.backed_recurrent_sessions
-    }
-
     /// Canonical additional device bytes that must remain free for `sessions` concurrent pooled
     /// sessions (`0` for single-session serving).
     pub(crate) fn pooled_session_reserve(&self, sessions: usize) -> Result<u64, EngError> {
-        step_pooled_session_reserve_for_cuda(&self.spec, self.q8_kv, sessions)
+        dormant_exec::step_pooled_session_reserve_for_cuda(&self.spec, self.q8_kv, sessions)
     }
 
     /// The positions the step's cache holds.
@@ -1028,7 +1018,6 @@ impl<'a> LoopStep<'a> {
             ceiling_cells: cache_rows,
             trained_ceiling_cells: trained_ceiling_cells.max(cache_rows),
             funded_sessions: None,
-            backed_recurrent_sessions: None,
             expert_generation: 0,
             q8_kv,
             kv_transform,

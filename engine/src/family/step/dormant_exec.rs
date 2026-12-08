@@ -4281,11 +4281,29 @@ pub(crate) fn plan_step_rows_for_free_with_recurrent_policy_and_default(
     try_plan(1)
 }
 
+/// Resolves startup-backed active recurrent sessions for a `LoopStep`-funded multi-session host
+/// using the shared `FIFI_DYNAMIC_RECURRENT_RESERVE` tri-state policy and CUDA capability check.
+pub(crate) fn resolve_dynamic_recurrent_backed_sessions(funded_sessions: usize) -> Option<usize> {
+    if funded_sessions <= 1 {
+        return None;
+    }
+    let cfg = crate::family::pooled_sessions::DynamicRecurrentReserveConfig::from_env().ok()?;
+    #[cfg(feature = "native-cuda")]
+    let default_on = crate::kernels::cuda::device_is_integrated()
+        .ok()
+        .is_some_and(
+            crate::family::pooled_sessions::qualified_default_dynamic_recurrent_reserve_for_cuda,
+        );
+    #[cfg(not(feature = "native-cuda"))]
+    let default_on = crate::family::pooled_sessions::QUALIFIED_DEFAULT_DYNAMIC_RECURRENT_RESERVE;
+    cfg.backed_active_sessions(funded_sessions, default_on)
+        .filter(|&b| b < funded_sessions)
+}
+
 /// Planned startup capacity and policy outcome returned by [`plan_step_rows`].
 pub(crate) struct PlannedStepRows {
     pub(crate) rows: usize,
     pub(crate) funded_sessions: usize,
-    pub(crate) backed_recurrent_sessions: Option<usize>,
     pub(crate) q8_kv: bool,
     pub(crate) dormant: Option<DormantExecConfig>,
 }
@@ -4384,7 +4402,6 @@ pub(crate) fn plan_step_rows<P>(
     Ok(PlannedStepRows {
         rows: plan.rows,
         funded_sessions: plan.funded_sessions,
-        backed_recurrent_sessions,
         q8_kv: q8,
         dormant,
     })

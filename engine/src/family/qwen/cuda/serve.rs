@@ -884,10 +884,6 @@ impl PooledDeviceStep for CardDevice {
         self.step.apply_progressive_kv_growth(step)
     }
 
-    fn dynamic_recurrent_backed_sessions(&self) -> Option<usize> {
-        self.step.dynamic_recurrent_backed_sessions()
-    }
-
     fn vocab_rows(&self) -> usize {
         self.step.vocab()
     }

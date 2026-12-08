@@ -165,6 +165,19 @@ impl Default for StepProgressiveKvEnv {
 }
 
 impl StepProgressiveKvEnv {
+    /// Returns `"explicit-env"` when `FIFI_STEP_PROGRESSIVE_KV` is set in the environment, or
+    /// `"qualified-default"` when unset.
+    pub(crate) fn activation_label_from_env() -> &'static str {
+        if std::env::var(ENV_STEP_PROGRESSIVE_KV)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            "explicit-env"
+        } else {
+            "qualified-default"
+        }
+    }
+
     /// Resolves whether progressive KV is active given `qualified_default` for the execution path.
     pub(crate) const fn is_enabled(&self, qualified_default: bool) -> bool {
         match self.override_enabled {
