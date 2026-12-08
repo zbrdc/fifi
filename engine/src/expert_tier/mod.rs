@@ -38,6 +38,7 @@ mod stream_cuda;
 pub(crate) mod stream_cuda_profile;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 mod stream_nvfp4;
+mod virtual_pool;
 
 pub use cpu::{CpuExpertKernel, CpuTier, ExpertPick, map_read_only};
 pub use overlap::{Overlap, run_overlapped};
@@ -71,6 +72,12 @@ pub(crate) use stream_nvfp4::launch_host_input as project_nvfp4_batch_launch;
 pub(crate) use stream_nvfp4::project as project_nvfp4_batch;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) use stream_nvfp4::read_f32_rows as project_nvfp4_read;
+pub use virtual_pool::{
+    CoalescedBatchStats, CoalescedTransferCost, ENV_EXPERT_RAW_STAGE_POOL,
+    QUALIFIED_DEFAULT_EXPERT_RAW_STAGE_POOL, RAW_STAGE_ALIGNMENT, RawStageBankLayout,
+    RawStagePoolPlan, RouteCoalescer, StagePoolTelemetry, estimate_coalesced_transfer_cost,
+    parse_raw_stage_pool, parse_raw_stage_pool_override, raw_stage_pool_from_env,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExpertId {

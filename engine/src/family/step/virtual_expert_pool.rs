@@ -1,0 +1,951 @@
+//! CUDA shared raw-byte double-buffered cold-staging pool and unified staged-projection dispatch
+//! for [`super::CompactedExpertStore`].
+//!
+//! When `FIFI_EXPERT_RAW_STAGE_POOL` resolves to `true`, [`RawStagePool`] allocates one pair of
+//! raw-byte ping-pong device banks (`[RawStageBank; 2]`, `staging_reserve_bytes / 2` per bank) and
+//! one shared pinned host DMA ring (admitted against [`HostFacts`] / `HostLedger` before pinning)
+//! sized across all layer triples. Each layer dynamically carves 256-byte-aligned `[gate, up, down]`
+//! sub-ranges matching its `[GgufType; 3]` `slice_bytes`, eliminating the `1 / n_triples` capacity
+//! split of per-triple banks while preserving GPU-only `ready` (RAW) and `consumed` (WAR)
+//! [`DeviceEvent`] synchronization and reporting exact VRAM + pinned host bytes to `ResourceLedger`.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::EngError;
+use crate::expert_tier::{RawStageBankLayout, RawStagePoolPlan};
+use crate::family::mem::HostFacts;
+use crate::family::qwen::qwen36::tiered::cpu_pool::MappedRegion;
+use crate::family::step::moe::{ExpertInput, ExpertStep};
+use crate::family::step::rows::StepIo;
+use crate::kernels::cuda::prefill::gemm_q::{
+    GemmQIds, GemmQMmidCall, GemmQQuantizeGatherCall, GemmQType,
+};
+use crate::kernels::cuda::prefill::grouped::{
+    DqMmidCall, GroupedWeight, RoutedX, grouped_dq_serves,
+};
+use crate::kernels::cuda::resident::matvec_expert::{
+    ExpertKernel as CudaExpertKernel, ExpertMatvecCall,
+};
+use crate::kernels::cuda::resident::matvec_gguf_f32::ExpertF32Call;
+use crate::kernels::cuda::resident::matvec_q::QuantType;
+use crate::kernels::cuda::{
+    CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, ExpertBank, PinnedBuf,
+};
+use crate::weights::{GgufType, GgufWeights};
+
+use super::{
+    CalibTiming, ColdStageBank, LayerEntry, RING_BATCH, RING_DEPTH, RingSlot, StagedBatch,
+};
+
+const ZERO_FILL_CHUNK_BYTES: usize = 8 << 20;
+
+/// Options controlling [`super::CompactedExpertStore`] cold-staging behavior.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CompactedStoreOptions {
+    pub(crate) raw_stage_pool: bool,
+}
+
+/// One dynamically carved or bank-owned expert stack projection (`gate`, `up`, or `down`).
+#[derive(Clone, Copy)]
+pub(super) struct StagedProjection<'a> {
+    pub(super) range: DeviceRange<'a>,
+    pub(super) quant: QuantType,
+    pub(super) k: usize,
+    pub(super) rows_per_expert: usize,
+    pub(super) experts: usize,
+    pub(super) stride_bytes: usize,
+}
+
+/// Three `[gate, up, down]` views over one active cold-staging bank.
+#[derive(Clone, Copy)]
+pub(super) struct StagedBank<'a> {
+    pub(super) gate: StagedProjection<'a>,
+    pub(super) up: StagedProjection<'a>,
+    pub(super) down: StagedProjection<'a>,
+}
+
+impl<'a> StagedBank<'a> {
+    pub(super) fn from_expert_bank(bank: &'a ExpertBank) -> Result<Self, EngError> {
+        let slots = bank.slots_of();
+        let [s0, s1, s2] = bank.slice_bytes()?;
+        let proj = |w: &'a crate::kernels::cuda::NativeWeight, stride: usize| {
+            Ok::<StagedProjection<'a>, EngError>(StagedProjection {
+                range: w.buffer().range(0, slots * stride)?,
+                quant: w.quant(),
+                k: w.k(),
+                rows_per_expert: w.n_rows() / slots.max(1),
+                experts: slots,
+                stride_bytes: stride,
+            })
+        };
+        Ok(Self {
+            gate: proj(bank.gate(), s0)?,
+            up: proj(bank.up(), s1)?,
+            down: proj(bank.down(), s2)?,
+        })
+    }
+}
+
+/// One raw-byte ping-pong staging bank holding dynamically carved 256-byte-aligned sub-ranges.
+pub(super) struct RawStageBank {
+    buf: DeviceBuffer,
+    active: Option<RawStageBankLayout>,
+}
+
+impl RawStageBank {
+    fn new(ctx: &CudaContext, stream: &DeviceStream, bytes: usize) -> Result<Self, EngError> {
+        let buf = ctx.allocate(bytes)?;
+        let chunk_len = bytes.min(ZERO_FILL_CHUNK_BYTES);
+        let zeros = vec![0u8; chunk_len];
+        let mut offset = 0usize;
+        while offset < bytes {
+            let n = (bytes - offset).min(chunk_len);
+            buf.write_at_enqueue(stream, offset, &zeros[..n])?;
+            offset += n;
+        }
+        Ok(Self { buf, active: None })
+    }
+
+    fn vram_bytes(&self) -> u64 {
+        self.buf.bytes() as u64
+    }
+
+    fn staged_bank(&self, layer: &LayerEntry) -> Result<StagedBank<'_>, EngError> {
+        let layout = self.active.ok_or_else(|| EngError::Backend {
+            operation: "moe_evict_raw_stage",
+            message: "raw stage bank read before staging layout was armed".into(),
+        })?;
+        let quant_of = |which: usize| -> Result<QuantType, EngError> {
+            let g = layer.geometry.quant[which];
+            QuantType::from_gguf(g).ok_or_else(|| {
+                EngError::BadRequest(format!("raw stage bank: unsupported quant {}", g.name()))
+            })
+        };
+        let (hidden, inter) = (layer.geometry.hidden, layer.geometry.inter);
+        Ok(StagedBank {
+            gate: StagedProjection {
+                range: self.buf.range(layout.offsets[0], layout.lengths[0])?,
+                quant: quant_of(0)?,
+                k: hidden,
+                rows_per_expert: inter,
+                experts: layout.slots,
+                stride_bytes: layout.slice_bytes[0],
+            },
+            up: StagedProjection {
+                range: self.buf.range(layout.offsets[1], layout.lengths[1])?,
+                quant: quant_of(1)?,
+                k: hidden,
+                rows_per_expert: inter,
+                experts: layout.slots,
+                stride_bytes: layout.slice_bytes[1],
+            },
+            down: StagedProjection {
+                range: self.buf.range(layout.offsets[2], layout.lengths[2])?,
+                quant: quant_of(2)?,
+                k: inter,
+                rows_per_expert: hidden,
+                experts: layout.slots,
+                stride_bytes: layout.slice_bytes[2],
+            },
+        })
+    }
+}
+
+/// Shared double-buffered raw-byte cold-staging arena (`[RawStageBank; 2]`) plus one shared pinned
+/// DMA ring serving all `[GgufType; 3]` layer triples.
+pub(super) struct RawStagePool {
+    plan: RawStagePoolPlan,
+    banks: [RawStageBank; 2],
+    ready: [DeviceEvent; 2],
+    consumed: [DeviceEvent; 2],
+    pub(super) bank_live: [bool; 2],
+    bank_cursor: usize,
+    ring: Vec<RingSlot>,
+    ring_cursor: usize,
+    calib: [CalibTiming; 2],
+}
+
+impl RawStagePool {
+    pub(super) fn new(
+        ctx: &CudaContext,
+        copy_stream: &DeviceStream,
+        plan: RawStagePoolPlan,
+    ) -> Result<Self, EngError> {
+        if let Ok(facts) = HostFacts::read("raw stage pool", "RawStagePool") {
+            let _ = facts.admit_payload(plan.pinned_ring_total_bytes, "raw stage pinned ring")?;
+        }
+        let bank0 = RawStageBank::new(ctx, copy_stream, plan.bank_bytes)?;
+        let bank1 = RawStageBank::new(ctx, copy_stream, plan.bank_bytes)?;
+        copy_stream.synchronize()?;
+        let mut ring = Vec::with_capacity(RING_DEPTH);
+        for _ in 0..RING_DEPTH {
+            ring.push(RingSlot {
+                buf: ctx.pinned_buf(plan.pinned_ring_slot_bytes)?,
+                event: ctx.host_sync_event()?,
+                pending: false,
+            });
+        }
+        Ok(Self {
+            plan,
+            banks: [bank0, bank1],
+            ready: [ctx.event()?, ctx.event()?],
+            consumed: [ctx.event()?, ctx.event()?],
+            bank_live: [false, false],
+            bank_cursor: 0,
+            ring,
+            ring_cursor: 0,
+            calib: [CalibTiming::new(ctx)?, CalibTiming::new(ctx)?],
+        })
+    }
+
+    pub(super) fn vram_bytes(&self) -> u64 {
+        self.banks[0].vram_bytes() + self.banks[1].vram_bytes()
+    }
+
+    pub(super) fn pinned_host_bytes(&self) -> u64 {
+        self.ring
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.buf.len() as u64))
+    }
+
+    pub(super) fn layout_for_layer(
+        &self,
+        layer: &LayerEntry,
+    ) -> Result<RawStageBankLayout, EngError> {
+        let max_slots = layer.n_experts.max(layer.geometry.top_k);
+        RawStageBankLayout::plan(
+            self.plan.bank_bytes,
+            layer.geometry.top_k,
+            max_slots,
+            layer.slice_bytes,
+        )
+    }
+
+    pub(super) fn harvest_completed_timings(&mut self) -> Result<Vec<(u64, u64)>, EngError> {
+        let mut out = Vec::new();
+        for c in &mut self.calib {
+            if let Some(sample) = c.try_harvest()? {
+                out.push(sample);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn drain(&mut self, copy_stream: &DeviceStream) -> Vec<(u64, u64)> {
+        let sync_ok = copy_stream.synchronize().is_ok();
+        for slot in &mut self.ring {
+            if slot.pending && slot.buf.complete(copy_stream).is_ok() {
+                slot.pending = false;
+            }
+        }
+        let mut harvested = Vec::new();
+        for c in &mut self.calib {
+            if sync_ok && let Ok(Some(sample)) = c.try_harvest() {
+                harvested.push(sample);
+            }
+            c.active = false;
+        }
+        harvested
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_stack_batches(
+        &mut self,
+        ctx: &CudaContext,
+        copy_stream: &DeviceStream,
+        bank_idx: usize,
+        layout: RawStageBankLayout,
+        layer: &LayerEntry,
+        experts: &[u16],
+        which: usize,
+        gguf: &GgufWeights,
+        region: Option<&Arc<dyn MappedRegion>>,
+        record_calib: bool,
+        started_timing: &mut bool,
+        scratch_read: &mut Vec<u8>,
+    ) -> Result<(u64, u64), EngError> {
+        let slice_bytes = layer.slice_bytes[which];
+        let base_off = layout.offsets[which];
+        let mut stack_bytes = 0u64;
+        let mut host_read_us = 0u64;
+        for (batch_idx, batch) in experts.chunks(RING_BATCH).enumerate() {
+            let first_channel = batch_idx * RING_BATCH;
+            let slot_idx = self.ring_cursor % self.ring.len();
+            self.ring_cursor = self.ring_cursor.wrapping_add(1);
+            let slot = &mut self.ring[slot_idx];
+            if slot.pending {
+                slot.buf.wait(&slot.event)?;
+                slot.pending = false;
+            }
+            let read_started = Instant::now();
+            fill_ring_slot_batch(
+                &mut slot.buf,
+                layer,
+                which,
+                slice_bytes,
+                batch,
+                gguf,
+                region,
+                scratch_read,
+            )?;
+            host_read_us =
+                host_read_us.saturating_add(
+                    read_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+                );
+            let batch_bytes = batch.len() * slice_bytes;
+            let dst_off = base_off + first_channel * slice_bytes;
+            let dst = self.banks[bank_idx].buf.range(dst_off, batch_bytes)?;
+            if record_calib && !*started_timing {
+                copy_stream.record_timing(&self.calib[bank_idx].t_start)?;
+                *started_timing = true;
+            }
+            ctx.copy_from_pinned(copy_stream, &mut slot.buf, 0, dst)?;
+            slot.pending = true;
+            copy_stream.record(&slot.event)?;
+            stack_bytes = stack_bytes.saturating_add(batch_bytes as u64);
+        }
+        Ok((stack_bytes, host_read_us))
+    }
+
+    pub(super) fn ring_slot_bytes(&self) -> usize {
+        self.ring.first().map_or(0, |s| s.buf.len())
+    }
+
+    pub(super) fn enqueue_from_host_slice(
+        &mut self,
+        ctx: &CudaContext,
+        copy_stream: &DeviceStream,
+        dst: DeviceRange<'_>,
+        src_bytes: &[u8],
+    ) -> Result<(), EngError> {
+        super::ring_enqueue_from_host_slice(
+            &mut self.ring,
+            &mut self.ring_cursor,
+            ctx,
+            copy_stream,
+            dst,
+            src_bytes,
+        )
+    }
+
+    pub(super) fn enqueue_packed_expert(
+        &mut self,
+        ctx: &CudaContext,
+        copy_stream: &DeviceStream,
+        dsts: [DeviceRange<'_>; 3],
+        slices: [&[u8]; 3],
+        trailing_slot_row: Option<(DeviceRange<'_>, &[u8])>,
+    ) -> Result<bool, (usize, EngError)> {
+        super::ring_enqueue_packed_expert(
+            &mut self.ring,
+            &mut self.ring_cursor,
+            ctx,
+            copy_stream,
+            dsts,
+            slices,
+            trailing_slot_row,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_stage_stacks(
+        &mut self,
+        ctx: &CudaContext,
+        copy_stream: &DeviceStream,
+        bank_idx: usize,
+        layout: RawStageBankLayout,
+        layer: &LayerEntry,
+        experts: &[u16],
+        stacks: &[usize],
+        gguf: &GgufWeights,
+        region: Option<&Arc<dyn MappedRegion>>,
+        sync_drain: bool,
+    ) -> Result<(u64, u64), EngError> {
+        if self.bank_live[bank_idx] {
+            copy_stream.wait(&self.consumed[bank_idx])?;
+        }
+        self.banks[bank_idx].active = Some(layout);
+        let record_calib = !self.calib[bank_idx].active;
+        let mut total_bytes = 0u64;
+        let mut host_read_us = 0u64;
+        let mut started_timing = false;
+        let mut scratch_read = Vec::new();
+        for &which in stacks {
+            if which >= 3 {
+                return Err(EngError::BadRequest(format!(
+                    "raw stage pool: invalid stack index {which}"
+                )));
+            }
+            let (added, read_us) = self.stage_stack_batches(
+                ctx,
+                copy_stream,
+                bank_idx,
+                layout,
+                layer,
+                experts,
+                which,
+                gguf,
+                region,
+                record_calib,
+                &mut started_timing,
+                &mut scratch_read,
+            )?;
+            total_bytes = total_bytes.saturating_add(added);
+            host_read_us = host_read_us.saturating_add(read_us);
+        }
+        if started_timing {
+            copy_stream.record_timing(&self.calib[bank_idx].t_end)?;
+            copy_stream.record(&self.calib[bank_idx].done)?;
+            self.calib[bank_idx].bytes = total_bytes;
+            self.calib[bank_idx].active = true;
+        }
+        if sync_drain {
+            for slot in &mut self.ring {
+                if slot.pending {
+                    slot.buf.wait(&slot.event)?;
+                    slot.pending = false;
+                }
+            }
+            if started_timing {
+                self.calib[bank_idx].done.synchronize()?;
+            }
+        } else {
+            copy_stream.record(&self.ready[bank_idx])?;
+        }
+        Ok((total_bytes, host_read_us))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stage_into(
+        &mut self,
+        ctx: &CudaContext,
+        copy_stream: &DeviceStream,
+        bank_idx: usize,
+        layer: &LayerEntry,
+        experts: &[u16],
+        stacks: &[usize],
+        gguf: &GgufWeights,
+        region: Option<&Arc<dyn MappedRegion>>,
+        sync_drain: bool,
+    ) -> Result<StagedBatch, EngError> {
+        if experts.is_empty() || stacks.is_empty() || bank_idx >= self.banks.len() {
+            return Err(EngError::BadRequest(
+                "raw stage pool: invalid stage_into arguments".into(),
+            ));
+        }
+        let layout = self.layout_for_layer(layer)?;
+        if experts.len() > layout.slots {
+            return Err(EngError::BadRequest(format!(
+                "raw stage pool: {} cold experts exceed bank capacity {}",
+                experts.len(),
+                layout.slots
+            )));
+        }
+        let harvested = self.harvest_completed_timings()?;
+        match self.enqueue_stage_stacks(
+            ctx,
+            copy_stream,
+            bank_idx,
+            layout,
+            layer,
+            experts,
+            stacks,
+            gguf,
+            region,
+            sync_drain,
+        ) {
+            Ok((bytes, host_read_us)) => {
+                let mut harvested = harvested;
+                if sync_drain {
+                    harvested.extend(self.harvest_completed_timings()?);
+                }
+                Ok(StagedBatch {
+                    bytes,
+                    host_read_us,
+                    harvested,
+                })
+            }
+            Err(err) => {
+                let _ = self.drain(copy_stream);
+                Err(err)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_ring_slot_batch(
+    pinned: &mut PinnedBuf,
+    layer: &LayerEntry,
+    which: usize,
+    slice_bytes: usize,
+    batch: &[u16],
+    gguf: &GgufWeights,
+    region: Option<&Arc<dyn MappedRegion>>,
+    scratch_read: &mut Vec<u8>,
+) -> Result<(), EngError> {
+    for (step, &expert) in batch.iter().enumerate() {
+        let offset = (u64::from(expert))
+            .checked_mul(slice_bytes as u64)
+            .ok_or_else(|| EngError::BadRequest("expert_store: slice offset overflows".into()))?;
+        if let Some(mapped) = region
+            && let Some(abs_base) = layer.file_abs_offsets[which]
+        {
+            let start = usize::try_from(abs_base.saturating_add(offset))
+                .map_err(|_| EngError::Checkpoint("expert_store: offset overflows usize".into()))?;
+            let end = start.checked_add(slice_bytes).ok_or_else(|| {
+                EngError::Checkpoint("expert_store: range overflows usize".into())
+            })?;
+            let slice = mapped.bytes().get(start..end).ok_or_else(|| {
+                EngError::Checkpoint(format!(
+                    "expert_store: mapped range {start}..{end} out of bounds"
+                ))
+            })?;
+            pinned.write(step * slice_bytes, slice)?;
+        } else {
+            if scratch_read.len() != slice_bytes {
+                scratch_read.resize(slice_bytes, 0);
+            }
+            gguf.read_range(&layer.names[which], offset, scratch_read)?;
+            pinned.write(step * slice_bytes, scratch_read)?;
+        }
+    }
+    Ok(())
+}
+
+/// Active cold-staging session abstracting either a per-triple [`ColdStageBank`] or the shared
+/// variable-stride [`RawStagePool`].
+pub(super) enum StageBackend<'a> {
+    Split(&'a mut ColdStageBank),
+    Raw(&'a mut RawStagePool),
+}
+
+impl<'a> StageBackend<'a> {
+    pub(super) fn select(
+        stages: &'a mut [ColdStageBank],
+        raw_pool: Option<&'a mut RawStagePool>,
+        quant: [GgufType; 3],
+    ) -> Result<Self, EngError> {
+        if let Some(pool) = raw_pool {
+            return Ok(Self::Raw(pool));
+        }
+        let stage = stages
+            .iter_mut()
+            .find(|s| s.quant == quant)
+            .ok_or_else(|| EngError::Backend {
+                operation: "moe_evict",
+                message: "expert_store: missing cold stage bank for layer quant".into(),
+            })?;
+        Ok(Self::Split(stage))
+    }
+
+    pub(super) fn is_raw(&self) -> bool {
+        matches!(self, Self::Raw(_))
+    }
+
+    pub(super) fn cap_for_layer(&self, layer: &LayerEntry) -> Result<usize, EngError> {
+        match self {
+            Self::Split(stage) => Ok(stage.cap),
+            Self::Raw(pool) => Ok(pool.layout_for_layer(layer)?.slots),
+        }
+    }
+
+    pub(super) fn base_bank(&self) -> usize {
+        match self {
+            Self::Split(_) => 0,
+            Self::Raw(pool) => pool.bank_cursor & 1,
+        }
+    }
+
+    pub(super) fn advance_cursor(&mut self, batches_used: usize) {
+        if let Self::Raw(pool) = self {
+            pool.bank_cursor = (pool.bank_cursor + batches_used) & 1;
+        }
+    }
+
+    pub(super) fn ring_slot_bytes(&self) -> usize {
+        match self {
+            Self::Split(stage) => stage.ring_slot_bytes(),
+            Self::Raw(pool) => pool.ring_slot_bytes(),
+        }
+    }
+
+    pub(super) fn enqueue_from_host_slice(
+        &mut self,
+        ctx: &CudaContext,
+        copy_stream: &DeviceStream,
+        dst: DeviceRange<'_>,
+        src_bytes: &[u8],
+    ) -> Result<(), EngError> {
+        match self {
+            Self::Split(stage) => stage.enqueue_from_host_slice(ctx, copy_stream, dst, src_bytes),
+            Self::Raw(pool) => pool.enqueue_from_host_slice(ctx, copy_stream, dst, src_bytes),
+        }
+    }
+
+    pub(super) fn enqueue_packed_expert(
+        &mut self,
+        ctx: &CudaContext,
+        copy_stream: &DeviceStream,
+        dsts: [DeviceRange<'_>; 3],
+        slices: [&[u8]; 3],
+        trailing_slot_row: Option<(DeviceRange<'_>, &[u8])>,
+    ) -> Result<bool, (usize, EngError)> {
+        match self {
+            Self::Split(stage) => {
+                stage.enqueue_packed_expert(ctx, copy_stream, dsts, slices, trailing_slot_row)
+            }
+            Self::Raw(pool) => {
+                pool.enqueue_packed_expert(ctx, copy_stream, dsts, slices, trailing_slot_row)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stage_into(
+        &mut self,
+        ctx: &CudaContext,
+        copy_stream: &DeviceStream,
+        bank_idx: usize,
+        layer: &LayerEntry,
+        experts: &[u16],
+        stacks: &[usize],
+        gguf: &GgufWeights,
+        region: Option<&Arc<dyn MappedRegion>>,
+        sync_drain: bool,
+    ) -> Result<StagedBatch, EngError> {
+        match self {
+            Self::Split(stage) => stage.stage_into(
+                ctx,
+                copy_stream,
+                bank_idx,
+                layer,
+                experts,
+                stacks,
+                gguf,
+                region,
+                sync_drain,
+            ),
+            Self::Raw(pool) => pool.stage_into(
+                ctx,
+                copy_stream,
+                bank_idx,
+                layer,
+                experts,
+                stacks,
+                gguf,
+                region,
+                sync_drain,
+            ),
+        }
+    }
+
+    pub(super) fn wait_ready(
+        &self,
+        stream: &DeviceStream,
+        bank_idx: usize,
+    ) -> Result<(), EngError> {
+        match self {
+            Self::Split(stage) => stream.wait(&stage.ready[bank_idx]),
+            Self::Raw(pool) => stream.wait(&pool.ready[bank_idx]),
+        }
+    }
+
+    pub(super) fn mark_consumed(
+        &mut self,
+        stream: &DeviceStream,
+        bank_idx: usize,
+    ) -> Result<(), EngError> {
+        match self {
+            Self::Split(stage) => {
+                stream.record(&stage.consumed[bank_idx])?;
+                stage.bank_live[bank_idx] = true;
+            }
+            Self::Raw(pool) => {
+                stream.record(&pool.consumed[bank_idx])?;
+                pool.bank_live[bank_idx] = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn staged_bank(
+        &self,
+        layer: &LayerEntry,
+        bank_idx: usize,
+    ) -> Result<StagedBank<'_>, EngError> {
+        match self {
+            Self::Split(stage) => StagedBank::from_expert_bank(&stage.banks[bank_idx]),
+            Self::Raw(pool) => pool.banks[bank_idx].staged_bank(layer),
+        }
+    }
+
+    pub(super) fn abort_and_drain(&mut self, copy_stream: &DeviceStream, io_stream: &DeviceStream) {
+        match self {
+            Self::Split(stage) => {
+                let _ = stage.drain(copy_stream);
+                if io_stream.synchronize().is_ok() {
+                    stage.bank_live = [false, false];
+                }
+            }
+            Self::Raw(pool) => {
+                let _ = pool.drain(copy_stream);
+                if io_stream.synchronize().is_ok() {
+                    pool.bank_live = [false, false];
+                }
+            }
+        }
+    }
+}
+
+/// Whether fused gate+up+SwiGLU serves `gate` and `up` staged projections.
+pub(super) fn fused_swiglu_serves_staged(
+    gate: StagedProjection<'_>,
+    up: StagedProjection<'_>,
+) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled =
+        *ENABLED.get_or_init(|| std::env::var("FIFI_CUDA_FUSED_MOE_SWIGLU").as_deref() != Ok("0"));
+    enabled
+        && gate.quant == up.quant
+        && gate.k == up.k
+        && gate.rows_per_expert == up.rows_per_expert
+        && gate.experts == up.experts
+        && gate.range.bytes() == up.range.bytes()
+        && CudaExpertKernel::of(up.quant) == CudaExpertKernel::InHouse
+}
+
+/// Launches fused `gate + up + SwiGLU` over `StagedProjection` sub-ranges.
+pub(super) fn matvec_staged_swiglu(
+    io: &StepIo<'_>,
+    gate: StagedProjection<'_>,
+    up: StagedProjection<'_>,
+    x_q8: DeviceRange<'_>,
+    ids: DeviceRange<'_>,
+    act: DeviceRange<'_>,
+    step: ExpertStep,
+) -> Result<(), EngError> {
+    io.ctx.matvec_expert_chunks(
+        io.stream,
+        ExpertMatvecCall {
+            ty: up.quant,
+            w_stack: up.range,
+            ids,
+            x_q8,
+            x_per_slot: step.x_per_slot,
+            y: act,
+            y_slot_stride: step.y_slot_stride,
+            k: step.k,
+            rows: step.rows,
+            n_expert: step.n_expert,
+            n_used: step.n_used,
+            glu_gate: Some(gate.range),
+        },
+    )
+}
+
+/// Launches single-projection expert matvec (`F32` exact or `Q8_1`) over a `StagedProjection`.
+pub(super) fn matvec_staged(
+    io: &StepIo<'_>,
+    weight: StagedProjection<'_>,
+    x: ExpertInput<'_>,
+    ids: DeviceRange<'_>,
+    y: DeviceRange<'_>,
+    step: ExpertStep,
+) -> Result<(), EngError> {
+    match x {
+        ExpertInput::F32(x_f32) => io.ctx.matvec_gguf_f32_expert(
+            io.stream,
+            ExpertF32Call {
+                ty: weight.quant,
+                w_stack: weight.range,
+                ids,
+                x: x_f32,
+                x_per_slot: step.x_per_slot,
+                y,
+                y_slot_stride: step.y_slot_stride,
+                k: step.k,
+                rows: step.rows,
+                n_expert: step.n_expert,
+                n_used: step.n_used,
+                glu_gate: None,
+            },
+        ),
+        ExpertInput::Q8(x_q8) => io.ctx.matvec_expert(
+            io.stream,
+            ExpertMatvecCall {
+                ty: weight.quant,
+                w_stack: weight.range,
+                ids,
+                x_q8,
+                x_per_slot: step.x_per_slot,
+                y,
+                y_slot_stride: step.y_slot_stride,
+                k: step.k,
+                rows: step.rows,
+                n_expert: step.n_expert,
+                n_used: step.n_used,
+                glu_gate: None,
+            },
+        ),
+    }
+}
+
+fn staged_gemm_q_type(ctx: &CudaContext, weight: StagedProjection<'_>) -> Option<GemmQType> {
+    if !ctx.is_ampere().unwrap_or(false)
+        || weight.experts == 0
+        || weight.rows_per_expert == 0
+        || !weight.stride_bytes.is_multiple_of(16)
+    {
+        return None;
+    }
+    let ty = GemmQType::of_prefill(weight.quant)?;
+    if !ty.prefill_k_valid(ctx, weight.k) {
+        return None;
+    }
+    let need = weight.stride_bytes.checked_mul(weight.experts)?;
+    (weight.range.bytes() >= need).then_some(ty)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_staged_gemm_q(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    ty: GemmQType,
+    routed: GroupedWeight<'_, QuantType>,
+    ids: &GemmQIds<'_>,
+    x: &RoutedX<'_, '_>,
+    ld: usize,
+    dst: DeviceRange<'_>,
+) -> Result<(), EngError> {
+    let q_shape = x.quant.ids.shape();
+    let x_div = if x.per_slot { 1 } else { q_shape.top_k };
+    let src_rows = if x.per_slot {
+        q_shape.total_cols()
+    } else {
+        q_shape.m
+    };
+    x.quant.cursor.ensure(|| {
+        ctx.gemm_q_quantize_gather(
+            stream,
+            x.quant.ids,
+            GemmQQuantizeGatherCall {
+                k: routed.k,
+                row_stride: x.row_stride,
+                x_div,
+                src_rows,
+                x: x.rows,
+                y: x.q8,
+            },
+        )
+    })?;
+    ctx.gemm_q_mmid(
+        stream,
+        ids,
+        GemmQMmidCall {
+            ty,
+            k: routed.k,
+            n: routed.n,
+            expert_stride: routed.stride_bytes,
+            ld,
+            col_off: 0,
+            w: routed.base,
+            y: x.q8,
+            dst,
+            y_scale: None,
+        },
+    )
+}
+
+/// Launches grouped routed GEMM (`gemm_q_mmid` on Ampere+ when eligible, `gemm_dq_mmid` fallback)
+/// over a dynamically carved `StagedProjection` sub-range.
+pub(super) fn routed_gemm_staged(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    weight: StagedProjection<'_>,
+    ids: &GemmQIds<'_>,
+    x: &RoutedX<'_, '_>,
+    ld: usize,
+    dst: DeviceRange<'_>,
+) -> Result<(), EngError> {
+    let routed = GroupedWeight {
+        base: weight.range,
+        ty: weight.quant,
+        k: weight.k,
+        n: weight.rows_per_expert,
+        stride_bytes: weight.stride_bytes,
+    };
+    if let Some(ty) = staged_gemm_q_type(ctx, weight) {
+        launch_staged_gemm_q(ctx, stream, ty, routed, ids, x, ld, dst)
+    } else if grouped_dq_serves(routed.ty) {
+        ctx.gemm_dq_mmid(
+            stream,
+            DqMmidCall {
+                shape: ids.shape(),
+                weight: routed,
+                ids,
+                x: x.rows,
+                x_row_stride: x.row_stride,
+                x_per_slot: x.per_slot,
+                y: dst,
+                ld,
+                col_tile: 0,
+            },
+        )
+    } else {
+        Err(EngError::BadRequest(format!(
+            "routed_gemm_staged: {:?} has no supported grouped kernel",
+            routed.ty
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expert_tier::RAW_STAGE_ALIGNMENT;
+    use crate::kernels::cuda::ExpertBankGeometry;
+
+    #[test]
+    fn real_gguf_mixed_quant_triples_preserve_256b_alignment_and_exact_kernel_strides() {
+        let q4 = GgufType::Q4K;
+        let q5 = GgufType::Q5K;
+        let q6 = GgufType::Q6K;
+        let geom_a = ExpertBankGeometry {
+            hidden: 2048,
+            inter: 512,
+            top_k: 8,
+            quant: [q4, q4, q6],
+        };
+        let geom_b = ExpertBankGeometry {
+            hidden: 2048,
+            inter: 512,
+            top_k: 8,
+            quant: [q4, q5, q6],
+        };
+        let slices_a = geom_a.slice_bytes().expect("slices A");
+        let slices_b = geom_b.slice_bytes().expect("slices B");
+        let reserve = 64u64 << 20;
+
+        let plan = RawStagePoolPlan::new(reserve, 8, RING_BATCH, RING_DEPTH, &[slices_a, slices_b])
+            .expect("pool plan");
+        assert_eq!(plan.bank_bytes, 32 << 20);
+        assert_eq!(plan.total_device_bytes, 64 << 20);
+
+        let layout_a = RawStageBankLayout::plan(plan.bank_bytes, 8, 256, slices_a).expect("A");
+        let layout_b = RawStageBankLayout::plan(plan.bank_bytes, 8, 256, slices_b).expect("B");
+        for (layout, slices) in [(layout_a, slices_a), (layout_b, slices_b)] {
+            for (idx, &stride) in slices.iter().enumerate() {
+                assert_eq!(layout.offsets[idx] % RAW_STAGE_ALIGNMENT, 0);
+                assert_eq!(layout.lengths[idx], layout.slots * stride);
+                assert_eq!(stride % 16, 0, "Ampere gemm_q_mmid 16B stride check");
+            }
+        }
+        let widest_bytes = slices_b.iter().sum::<usize>() as u64;
+        let (split_a, shared_a) =
+            RawStagePoolPlan::split_vs_shared_slots(reserve, 2, 8, 256, slices_a, widest_bytes)
+                .expect("split vs shared");
+        assert_eq!(shared_a, 2 * split_a);
+    }
+}
