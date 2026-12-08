@@ -70,6 +70,65 @@ pub(crate) fn parse_host_expert_bytes_override(
     })
 }
 
+/// Resolves an authoritative host-expert byte override (`override_env_vars[0]`, e.g.
+/// `FIFI_HOST_EXPERT_BYTES`) with bounded backwards-compatibility fallback for deprecated aliases
+/// (`override_env_vars[1..]`, e.g. `FIFI_FLINT_HOST_EXPERT_BYTES`).
+///
+/// Precedence and diagnostics:
+/// - `override_env_vars[0]` always wins when set; if a deprecated alias is also set, returns a
+///   deprecation notice stating the alias was ignored.
+/// - If only a deprecated alias is set, honors its parsed byte count and returns a deprecation
+///   warning naming `override_env_vars[0]` and the retirement condition (removable once zero
+///   callers/scripts reference the alias).
+/// - Invalid values on the selected variable fail closed with `EngError::BadRequest`.
+#[cfg_attr(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    allow(dead_code)
+)]
+pub(crate) fn resolve_host_expert_bytes_override<F>(
+    override_env_vars: &[&str],
+    mut get_var: F,
+) -> Result<(Option<u64>, Option<String>), EngError>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    let Some((&primary, aliases)) = override_env_vars.split_first() else {
+        return Ok((None, None));
+    };
+    let primary_raw = get_var(primary);
+    if let Some(val) = parse_host_expert_bytes_override(primary, primary_raw.as_deref())? {
+        for &alias in aliases {
+            let alias_raw = get_var(alias);
+            if alias_raw
+                .as_deref()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| !s.trim().is_empty())
+                || alias_raw.as_deref().is_some_and(|s| s.to_str().is_none())
+            {
+                return Ok((
+                    Some(val),
+                    Some(format!(
+                        "{alias} is deprecated and ignored because authoritative {primary} is set; unset {alias} (retired once zero callers reference it)"
+                    )),
+                ));
+            }
+        }
+        return Ok((Some(val), None));
+    }
+    for &alias in aliases {
+        let alias_raw = get_var(alias);
+        if let Some(val) = parse_host_expert_bytes_override(alias, alias_raw.as_deref())? {
+            return Ok((
+                Some(val),
+                Some(format!(
+                    "{alias} is deprecated; migrate to authoritative {primary} (retired once zero callers reference {alias})"
+                )),
+            ));
+        }
+    }
+    Ok((None, None))
+}
+
 /// Selects whole eligible stacks from the end of `candidates` until `minimum` is met.
 ///
 /// The only possible overshoot above `minimum` is one complete eligible stack. Returns an
@@ -1118,6 +1177,57 @@ mod tests {
         assert_eq!(
             parse_strict_host_expert_bytes_override("V", OsStr::new("2048")).unwrap(),
             2048
+        );
+    }
+
+    #[test]
+    fn resolve_host_expert_bytes_override_enforces_precedence_and_deprecation() {
+        let vars = ["FIFI_HOST_EXPERT_BYTES", "FIFI_FLINT_HOST_EXPERT_BYTES"];
+        let lookup = |entries: &[(&str, &str)]| {
+            let map: std::collections::HashMap<String, std::ffi::OsString> = entries
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), std::ffi::OsString::from(v)))
+                .collect();
+            move |name: &str| map.get(name).cloned()
+        };
+        assert_eq!(
+            resolve_host_expert_bytes_override(&vars, lookup(&[])).unwrap(),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_host_expert_bytes_override(&vars, lookup(&[("FIFI_HOST_EXPERT_BYTES", "0")]))
+                .unwrap(),
+            (Some(0), None)
+        );
+        let (val, warn) = resolve_host_expert_bytes_override(
+            &vars,
+            lookup(&[
+                ("FIFI_HOST_EXPERT_BYTES", "1024"),
+                ("FIFI_FLINT_HOST_EXPERT_BYTES", "2048"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(val, Some(1024));
+        let warn = warn.expect("deprecation warning when both are set");
+        assert!(warn.contains("FIFI_FLINT_HOST_EXPERT_BYTES") && warn.contains("ignored"));
+        let (val, warn) = resolve_host_expert_bytes_override(
+            &vars,
+            lookup(&[("FIFI_FLINT_HOST_EXPERT_BYTES", "4096")]),
+        )
+        .unwrap();
+        assert_eq!(val, Some(4096));
+        let warn = warn.expect("deprecation warning for alias fallback");
+        assert!(
+            warn.contains("FIFI_FLINT_HOST_EXPERT_BYTES")
+                && warn.contains("FIFI_HOST_EXPERT_BYTES")
+                && warn.contains("deprecated")
+        );
+        assert!(
+            resolve_host_expert_bytes_override(
+                &vars,
+                lookup(&[("FIFI_FLINT_HOST_EXPERT_BYTES", "bad")])
+            )
+            .is_err()
         );
     }
 

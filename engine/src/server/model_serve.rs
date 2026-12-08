@@ -55,7 +55,11 @@ pub(crate) fn supports_runtime_context_limit(family: &str) -> bool {
     uses_qwen36_options(family)
         || matches!(
             family,
-            RAON1_FAMILY | MINICPM5_FAMILY | sensenova::FAMILY | crate::family::inkling2::FAMILY
+            RAON1_FAMILY
+                | MINICPM5_FAMILY
+                | sensenova::FAMILY
+                | crate::family::inkling2::FAMILY
+                | crate::family::flint::FAMILY
         )
 }
 
@@ -736,6 +740,7 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
                     | MINICPM5_FAMILY
                     | sensenova::FAMILY
                     | crate::family::inkling2::FAMILY
+                    | crate::family::flint::FAMILY
             )
             .then_some(args.context_limit)
             .flatten(),
@@ -1464,6 +1469,29 @@ mod tests {
     }
 
     #[test]
+    fn flint_gguf_simplified_serve_omits_prefix_reuse_and_forwards_context() {
+        let dir = directory_of_architecture("flint");
+        let mut args = args_for(dir.path());
+        args.context_limit = Some(131_072);
+        let discovered = discover(&args).expect("flint gguf discovers with --context");
+        assert_eq!(discovered.family, "flint");
+        let config = super::config_from(&discovered, &args);
+        assert_eq!(config.prefix_reuse, None);
+        assert_eq!(config.engines[0].prefix_reuse, None);
+        assert_eq!(config.engines[0].context_limit, Some(131_072));
+        let printed = super::config_json(&config);
+        assert!(
+            !printed.contains("prefix_reuse"),
+            "printed serve config must omit prefix_reuse so family defaults apply: {printed}"
+        );
+        let file = dir.path().join("printed-flint.json");
+        std::fs::write(&file, &printed).expect("write printed config");
+        let reread = Config::from_file(&file).expect("valid printed config");
+        assert_eq!(reread.prefix_reuse, None);
+        assert_eq!(reread.engines[0].context_limit, Some(131_072));
+    }
+
+    #[test]
     fn a_directory_without_weights_is_refused() {
         let dir = model_dir(Some("qwen3_5_moe"), false, false);
         let error = discover(&args_for(dir.path())).unwrap_err();
@@ -1716,6 +1744,7 @@ mod tests {
                 super::RAON1_FAMILY
                     | crate::family::qwen::sensenova::FAMILY
                     | crate::family::inkling2::FAMILY
+                    | crate::family::flint::FAMILY
             ) {
                 assert!(discover(&with_flag).is_ok(), "{architecture}: --context");
             } else {

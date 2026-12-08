@@ -89,6 +89,6 @@ For disk prefix-cache variables (`FIFI_KV_CACHE_*`), see [Prefix cache on disk](
 | `FIFI_SENSENOVA_CUDA` | off | only `1` is on | Serves SenseNova-Loop from one CUDA device instead of the CPU (needs `native-cuda`). |
 | `FIFI_FLINT_MLX_CONTEXT_LIMIT` | `32768` | `513..=262144` (integer) | Flint context limit on Apple Silicon, admitted continuously against physical unified memory capacity and weights. Malformed, out-of-range, or un-admittable values refuse startup cleanly. |
 | `FIFI_FLINT_MLX_BATCH_PREFILL` | `1024` | `1024`, `512`, `0` | Flint prompt chunk size (`0` = one token at a time). Any other value selects 512. |
-| `FIFI_FLINT_PREFIX_REUSE` | off | switch | Experimental: keep Flint prefix snapshots between turns (and disk persistence when `kv_cache` is configured). Also needs `"prefix_reuse": true`. |
+| `FIFI_FLINT_PREFIX_REUSE` | on (GGUF CUDA/Metal); off (MLX) | switch | Automatic on qualified Flint GGUF (CUDA/Metal) when `prefix_reuse` is omitted (`0` rolls back), with optional disk persistence when `kv_cache` is configured. On Flint MLX safetensors, remains opt-in (`1` + `"prefix_reuse": true`). |
 | `FIFI_FLINT_PREFIX_BUDGET_BYTES` | physical memory minus weights and reserve | positive byte count | Memory cap for Flint prefix snapshots. `0` or an unreadable value refuses startup. |
 | `FIFI_NEM35_CPU_NEON` | off | `1` | Uses Arm NEON NVFP4 dot product in the mapped CPU expert pool for Nemotron 3.5 on Apple Silicon. |

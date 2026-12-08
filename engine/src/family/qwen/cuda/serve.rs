@@ -609,7 +609,7 @@ pub(crate) fn start_flint(
                 &dense,
                 &fuses,
                 reserve_bytes,
-                &["FIFI_FLINT_HOST_EXPERT_BYTES", "FIFI_HOST_EXPERT_BYTES"],
+                &["FIFI_HOST_EXPERT_BYTES", "FIFI_FLINT_HOST_EXPERT_BYTES"],
             )?;
             (loaded, None)
         };

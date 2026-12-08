@@ -45,9 +45,10 @@ pub(crate) const METAL_MELLUM_MAX_CONTEXT_LIMIT: u32 = 131_072;
 /// Default context limit when serving Flint GGUF via native Metal without an explicit config value.
 pub(crate) const METAL_FLINT_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 
-/// Maximum context limit qualified for default-on Flint GGUF native Metal serving on M4 Max
-/// (`>= 28 GiB` working set). Contexts above `131_072` up to [`METAL_FLINT_MAX_CONTEXT_LIMIT`]
-/// remain explicit opt-in via `FIFI_FLINT_METAL=1`; `FIFI_FLINT_METAL=0` always disables.
+/// Current qualification boundary for default-on Flint GGUF native Metal serving on Apple M4 Max
+/// (`>= 28 GiB` working set; not a permanent architectural limit). Contexts above `131_072` up to
+/// [`METAL_FLINT_MAX_CONTEXT_LIMIT`] remain explicit opt-in via `FIFI_FLINT_METAL=1` until larger
+/// unified-memory Apple Silicon hosts are qualified; `FIFI_FLINT_METAL=0` always disables.
 pub(crate) const METAL_FLINT_QUALIFIED_DEFAULT_CONTEXT_LIMIT: u32 = 131_072;
 
 /// Maximum native context limit admitted by the Flint GGUF native Metal serving launcher.

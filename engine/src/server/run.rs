@@ -587,11 +587,25 @@ pub(crate) fn start_one(
         })?;
         (loaded, directory.join("generation_config.json"))
     };
-    // Resolve the flag once, before anything consumes it: Flint's env
-    // opt-in is checked first (it only reads the engine's own options),
-    // then the family-aware decision covers the ready note, the starter
-    // (whose Q36 session-cap rule reads the flag) and the entry.
-    let flint_opt_in = config.family == flint::FAMILY && flint::prefix_reuse_entry_enabled();
+    // Resolve the flag once, before anything consumes it: qualified Flint
+    // GGUF paths (native-cuda Linux, native-metal Apple Silicon) promote
+    // prefix reuse to default-on with fail-closed `FIFI_FLINT_PREFIX_REUSE=0`
+    // rollback, while Flint MLX safetensors stays explicit opt-in (`=1`).
+    let flint_gguf_qualified = config.family == flint::FAMILY
+        && flint_is_gguf_checkpoint(&config.model_dir)
+        && cfg!(any(
+            all(feature = "native-cuda", target_os = "linux"),
+            all(
+                feature = "native-metal",
+                target_os = "macos",
+                target_arch = "aarch64"
+            ),
+        ));
+    let flint_opt_in = if flint_gguf_qualified {
+        crate::env_switch::rollback_default_on("FIFI_FLINT_PREFIX_REUSE")
+    } else {
+        config.family == flint::FAMILY && flint::prefix_reuse_entry_enabled()
+    };
     let inkling_metal_prefix_allowed = if config.family == inkling2_mini::FAMILY {
         inkling2_mini::factory::prefix_reuse_metal_enabled(&config.model_dir, config.context_limit)
             .map_err(|error| StartupError(format!("engine {}: {}", config.id, describe(&error))))?
@@ -1425,6 +1439,15 @@ pub(crate) fn default_prefix_reuse_with(
     p2p_env: Option<&std::ffi::OsStr>,
 ) -> bool {
     if cfg!(all(
+        feature = "native-metal",
+        target_os = "macos",
+        target_arch = "aarch64"
+    )) && engine.family == flint::FAMILY
+        && flint_is_gguf_checkpoint(&engine.model_dir)
+    {
+        return true;
+    }
+    if cfg!(all(
         feature = "native-mlx",
         target_os = "macos",
         target_arch = "aarch64"
@@ -1444,6 +1467,8 @@ pub(crate) fn default_prefix_reuse_with(
         crate::family::inkling2::FAMILY => true,
         // Raon-1 CUDA combines scoped auto-pooled MLA parking with qualified prefix reuse.
         raon1::serve::FAMILY => true,
+        // Flint GGUF CUDA uses the shared LoopStep / StepDiskTier prefix store with host admission.
+        flint::FAMILY => flint_is_gguf_checkpoint(&engine.model_dir),
         q36_factory::FAMILY => {
             let tiered = engine.qwen36.as_ref().is_some_and(|o| o.tiered.is_some());
             !(tiered || p2p_env == Some(std::ffi::OsStr::new("1")))
@@ -2037,6 +2062,49 @@ mod tests {
             !entry_prefix_reuse(flint, Some(false), false),
             "both off is off"
         );
+    }
+
+    #[test]
+    fn flint_gguf_prefix_reuse_defaults_on_with_rollback_and_config_opt_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gguf = dir.path().join("flint.gguf");
+        std::fs::write(&gguf, b"GGUF\x03\x00\x00\x00").expect("write tiny gguf");
+        let mut engine = engine_of(crate::family::flint::FAMILY, None);
+        engine.model_dir = gguf;
+        let expected_default = cfg!(any(
+            all(feature = "native-cuda", target_os = "linux"),
+            all(
+                feature = "native-metal",
+                target_os = "macos",
+                target_arch = "aarch64"
+            ),
+        ));
+        assert_eq!(
+            super::default_prefix_reuse_with(&engine, None),
+            expected_default,
+            "Flint GGUF unset-key default must be automatic on CUDA/Metal and off on CPU-only"
+        );
+        // Unset FIFI_FLINT_PREFIX_REUSE + omitted config key -> automatic on CUDA/Metal.
+        let (env_unset_allows, unset_warn) =
+            crate::env_switch::eval_rollback_default_on("FIFI_FLINT_PREFIX_REUSE", None);
+        assert!(env_unset_allows && unset_warn.is_none());
+        assert_eq!(
+            entry_prefix_reuse(&engine, None, env_unset_allows),
+            expected_default
+        );
+        // Explicit FIFI_FLINT_PREFIX_REUSE=0 rolls back even when config omits or sets true.
+        let (env_zero_allows, zero_warn) = crate::env_switch::eval_rollback_default_on(
+            "FIFI_FLINT_PREFIX_REUSE",
+            Some(std::ffi::OsStr::new("0")),
+        );
+        assert!(!env_zero_allows && zero_warn.is_none());
+        assert!(!entry_prefix_reuse(&engine, None, env_zero_allows));
+        assert!(!entry_prefix_reuse(&engine, Some(true), env_zero_allows));
+        // Explicit config opt-out disables even when env is unset.
+        assert!(!entry_prefix_reuse(&engine, Some(false), env_unset_allows));
+        // Non-GGUF (Flint MLX safetensors directory) remains default-off.
+        let non_gguf = engine_of(crate::family::flint::FAMILY, None);
+        assert!(!super::default_prefix_reuse_with(&non_gguf, None));
     }
 
     #[test]

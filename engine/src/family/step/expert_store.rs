@@ -876,13 +876,14 @@ pub(crate) fn summarize_routed_weights(
 }
 
 fn resolve_first_host_override(override_env_vars: &[&str]) -> Result<Option<u64>, EngError> {
-    for &var in override_env_vars {
-        let raw = std::env::var_os(var);
-        if let Some(val) = parse_host_expert_bytes_override(var, raw.as_deref())? {
-            return Ok(Some(val));
-        }
+    let (val, warning) = super::expert_placement::resolve_host_expert_bytes_override(
+        override_env_vars,
+        std::env::var_os,
+    )?;
+    if let Some(msg) = warning {
+        eprintln!("{msg}");
     }
-    Ok(None)
+    Ok(val)
 }
 
 /// Plans host expert spillover for one CUDA context using real device free memory,
