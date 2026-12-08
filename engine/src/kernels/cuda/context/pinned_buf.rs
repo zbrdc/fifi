@@ -368,6 +368,57 @@ impl PinnedBuf {
         })
     }
 
+    /// Copies `bytes` directly from `self` at `src_offset` into `dst` at `dst_offset`
+    /// without routing through an intermediate pageable bounce buffer.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "staged for Stage 2 cross-context pinned staging")
+    )]
+    pub(crate) fn copy_to(
+        &self,
+        src_offset: usize,
+        dst: &mut Self,
+        dst_offset: usize,
+        bytes: usize,
+    ) -> Result<(), EngError> {
+        ensure_usable(&TERMINAL)?;
+        ensure_closed("a pinned copy")?;
+        if self.pending.is_some() || dst.pending.is_some() {
+            return Err(refuse(
+                "the CUDA pinned buffer has a copy outstanding: wait for an event recorded behind it first",
+            ));
+        }
+        if bytes == 0 {
+            return Err(refuse("the CUDA pinned copy of an empty slice"));
+        }
+        let src_end = src_offset
+            .checked_add(bytes)
+            .filter(|&end| end <= self.bytes)
+            .ok_or_else(|| {
+                refuse(format!(
+                    "the CUDA pinned source read of {bytes} bytes at offset {src_offset} lies outside a pinned buffer of {} bytes",
+                    self.bytes
+                ))
+            })?;
+        let dst_end = dst_offset
+            .checked_add(bytes)
+            .filter(|&end| end <= dst.bytes)
+            .ok_or_else(|| {
+                refuse(format!(
+                    "the CUDA pinned destination write of {bytes} bytes at offset {dst_offset} lies outside a pinned buffer of {} bytes",
+                    dst.bytes
+                ))
+            })?;
+        let src_raw = self.raw()?;
+        let dst_raw = dst
+            .raw
+            .as_mut()
+            .ok_or_else(|| refuse("the CUDA pinned buffer was already freed"))?;
+        resident::pinned_view_mut(dst_raw)[dst_offset..dst_end]
+            .copy_from_slice(&resident::pinned_view(src_raw)[src_offset..src_end]);
+        Ok(())
+    }
+
     pub(in crate::kernels::cuda) fn raw(&self) -> Result<&RawPinned, EngError> {
         self.raw
             .as_ref()
@@ -1064,6 +1115,67 @@ mod tests {
         uploader
             .finish()
             .expect("drain prior in-flight slot cleanly after error");
+    }
+
+    #[test]
+    fn pinned_buf_copy_to_enforces_bounds_pending_and_cross_context_parity() {
+        if !testkit::device_present(
+            "pinned_buf_copy_to_enforces_bounds_pending_and_cross_context_parity",
+        ) {
+            return;
+        }
+        let ctx0 = CudaContext::new().expect("ctx0");
+        let ctx1 = CudaContext::new().expect("ctx1");
+        let s0 = ctx0.stream().expect("s0");
+        let s1 = ctx1.stream().expect("s1");
+        let mut src = ctx0.pinned_buf(64).expect("src");
+        let mut dst = ctx1.pinned_buf(64).expect("dst");
+        let payload: Vec<u8> = (0..32u8)
+            .map(|i| i.wrapping_mul(7).wrapping_add(3))
+            .collect();
+        src.write(16, &payload).expect("seed src");
+
+        assert!(
+            src.copy_to(0, &mut dst, 0, 0).is_err(),
+            "empty copy refused"
+        );
+        assert!(src.copy_to(40, &mut dst, 0, 32).is_err(), "src OOB refused");
+        assert!(
+            src.copy_to(16, &mut dst, 40, 32).is_err(),
+            "dst OOB refused"
+        );
+
+        // Cross-context zero-bounce copy at nonzero offsets.
+        src.copy_to(16, &mut dst, 8, 32).expect("copy_to");
+        let mut got = vec![0u8; 32];
+        dst.read(8, &mut got).expect("read dst");
+        assert_eq!(got, payload);
+
+        // Refuse while destination has an outstanding async H2D transfer.
+        let dev1 = ctx1.allocate(64).expect("dev1");
+        let ev1 = ctx1.host_sync_event().expect("ev1");
+        ctx1.copy_from_pinned(&s1, &mut dst, 0, dev1.range(0, 64).unwrap())
+            .expect("h2d");
+        assert!(
+            src.copy_to(16, &mut dst, 8, 32).is_err(),
+            "pending dst transfer refused"
+        );
+        s1.record(&ev1).expect("rec1");
+        dst.wait(&ev1).expect("wait1");
+
+        // Refuse while source has an outstanding async D2H transfer.
+        let dev0 = ctx0.allocate(64).expect("dev0");
+        let ev0 = ctx0.host_sync_event().expect("ev0");
+        ctx0.copy_to_pinned(&s0, dev0.range(0, 64).unwrap(), &mut src, 0)
+            .expect("d2h");
+        assert!(
+            src.copy_to(0, &mut dst, 0, 32).is_err(),
+            "pending src transfer refused"
+        );
+        s0.record(&ev0).expect("rec0");
+        src.wait(&ev0).expect("wait0");
+        src.copy_to(0, &mut dst, 0, 32)
+            .expect("copy succeeds once fenced");
     }
 }
 
