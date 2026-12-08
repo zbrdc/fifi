@@ -618,11 +618,23 @@ fn realize<T>(
     Err("repair loop did not settle in 4096 moves".to_owned())
 }
 
-/// Plans multi-GPU TP placement across `profiles` under `policy` and `backend`.
+/// Plans multi-GPU TP placement across `profiles` under `policy` and `backend`
+/// with strict direct peer access enabled by default.
 pub(crate) fn plan_tp_placement<T>(
     profiles: &[DeviceProfile],
     policy: &PlacementPolicy,
     backend: &impl TpPlacementBackend<T>,
+) -> Result<(TpRuns, T, PlacementReceipt), EngError> {
+    plan_tp_placement_with_options(profiles, policy, backend, false)
+}
+
+/// Plans multi-GPU TP placement across `profiles`, optionally permitting
+/// host-staged exchange fallback when direct peer access is unavailable.
+pub(crate) fn plan_tp_placement_with_options<T>(
+    profiles: &[DeviceProfile],
+    policy: &PlacementPolicy,
+    backend: &impl TpPlacementBackend<T>,
+    allow_host_staged: bool,
 ) -> Result<(TpRuns, T, PlacementReceipt), EngError> {
     let n = profiles.len();
     if n == 0 {
@@ -641,12 +653,14 @@ pub(crate) fn plan_tp_placement<T>(
                 profiles[a].can_access.len()
             )));
         }
-        for b in 0..n {
-            if a != b && !profiles[a].can_access[b] {
-                return Err(refuse(format!(
-                    "devices {} and {} have no direct peer access; the qualified exchange needs it",
-                    profiles[a].device, profiles[b].device
-                )));
+        if !allow_host_staged {
+            for b in 0..n {
+                if a != b && !profiles[a].can_access[b] {
+                    return Err(refuse(format!(
+                        "devices {} and {} have no direct peer access; the qualified exchange needs it",
+                        profiles[a].device, profiles[b].device
+                    )));
+                }
             }
         }
     }
@@ -916,6 +930,107 @@ fn finish<T>(
     Ok((runs, table, receipt))
 }
 
+/// Physical-domain shortfall and host-tier budget assessment for configurations
+/// where full-resident weights and KV exceed pure VRAM, coordinated with
+/// `TierPlan`, `PeerKvTier`, and `ResourceLedger`/`HostFacts` headroom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HierarchicalPlacementNeed {
+    pub(crate) resident_feasible: bool,
+    pub(crate) per_card_vram_deficit: Vec<u64>,
+    pub(crate) total_vram_deficit_bytes: u64,
+    pub(crate) required_host_bytes: u64,
+    pub(crate) host_admissible: bool,
+    pub(crate) recommended_embed_card: usize,
+}
+
+pub(crate) fn assess_hierarchical_headroom<T>(
+    profiles: &[DeviceProfile],
+    policy: &PlacementPolicy,
+    backend: &impl TpPlacementBackend<T>,
+    host_payload_spare: u64,
+    staging_and_ledger_reserve_bytes: u64,
+) -> Result<HierarchicalPlacementNeed, EngError> {
+    let n = profiles.len();
+    if n == 0 || !backend.has_layers() {
+        return Err(refuse(
+            "hierarchical headroom requires at least one device and model layers".to_owned(),
+        ));
+    }
+    let delta = backend.delta_bytes()?;
+    let minimum_kv = backend.minimum_kv_bytes()?;
+    let even_table = backend.even_table(n)?;
+    let mut per_card_vram_deficit = Vec::with_capacity(n);
+    let mut total_needed = 0u128;
+    let mut total_usable = 0u128;
+    let mut best_embed_card = 0usize;
+    let mut best_headroom = 0u64;
+    for (i, profile) in profiles.iter().enumerate() {
+        let (sliced, replicated, embed) = backend.card_weight_bytes(&even_table, i)?;
+        let kv = backend.kv_bytes(&even_table, i)?.max(minimum_kv);
+        let fixed = replicated
+            .saturating_add(delta)
+            .saturating_add(policy.cuda_overhead_bytes)
+            .saturating_add(policy.safety_reserve_bytes);
+        let headroom_no_embed = profile.free_bytes.saturating_sub(fixed);
+        if headroom_no_embed > best_headroom {
+            best_headroom = headroom_no_embed;
+            best_embed_card = i;
+        }
+        let card_need = sliced
+            .saturating_add(replicated)
+            .saturating_add(if i == 0 { embed } else { 0 })
+            .saturating_add(kv)
+            .saturating_add(delta)
+            .saturating_add(policy.cuda_overhead_bytes)
+            .saturating_add(policy.safety_reserve_bytes);
+        per_card_vram_deficit.push(card_need.saturating_sub(profile.free_bytes));
+        total_needed += u128::from(card_need);
+        total_usable += u128::from(profile.free_bytes);
+    }
+    let total_vram_deficit_bytes =
+        u64::try_from(total_needed.saturating_sub(total_usable)).unwrap_or(u64::MAX);
+    let resident_feasible =
+        total_vram_deficit_bytes == 0 && per_card_vram_deficit.iter().all(|&d| d == 0);
+    let required_host_bytes =
+        total_vram_deficit_bytes.saturating_add(staging_and_ledger_reserve_bytes);
+    let host_admissible = host_payload_spare >= required_host_bytes;
+    Ok(HierarchicalPlacementNeed {
+        resident_feasible,
+        per_card_vram_deficit,
+        total_vram_deficit_bytes,
+        required_host_bytes,
+        host_admissible,
+        recommended_embed_card: best_embed_card,
+    })
+}
+
+/// Logs physical-domain VRAM deficits and host-tier admissibility when full-resident
+/// TP placement fails, using authoritative host room (`entry_room_bytes`).
+pub(crate) fn report_hierarchical_headroom_on_refusal<T>(
+    profiles: &[DeviceProfile],
+    policy: &PlacementPolicy,
+    backend: &impl TpPlacementBackend<T>,
+    staging_and_ledger_reserve_bytes: u64,
+) {
+    if let Some(host_spare) = crate::family::mem::entry_room_bytes("multi-gpu headroom")
+        && let Ok(need) = assess_hierarchical_headroom(
+            profiles,
+            policy,
+            backend,
+            host_spare,
+            staging_and_ledger_reserve_bytes,
+        )
+    {
+        eprintln!(
+            "tp placement: resident placement refused (vram_deficit={} bytes, per_card={:?}, host_admissible={}, recommended_embed_card={})",
+            need.total_vram_deficit_bytes,
+            need.per_card_vram_deficit,
+            need.host_admissible,
+            need.recommended_embed_card
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,5 +1070,114 @@ mod tests {
         };
         let json = receipt.to_json();
         assert!(json.contains("\"chosen\":\"single-card\""), "{json}");
+    }
+
+    struct StubBackend {
+        sliced_per_card: u64,
+        replicated: u64,
+        embed: u64,
+        kv_per_card: u64,
+        delta: u64,
+    }
+
+    impl TpPlacementBackend<()> for StubBackend {
+        fn head_dim(&self) -> usize {
+            256
+        }
+        fn has_layers(&self) -> bool {
+            true
+        }
+        fn delta_bytes(&self) -> Result<u64, EngError> {
+            Ok(self.delta)
+        }
+        fn minimum_kv_bytes(&self) -> Result<u64, EngError> {
+            Ok(self.kv_per_card)
+        }
+        fn dims(&self) -> [DealDim; 6] {
+            tp_dims(32, 128, 16, 16, 2, 256, 512, 512, 1024, 32)
+        }
+        fn dim_masses(&self) -> Result<[u64; 6], EngError> {
+            let each = (self.sliced_per_card * 2) / 6;
+            Ok([each; 6])
+        }
+        fn even_table(&self, _n_cards: usize) -> Result<(), EngError> {
+            Ok(())
+        }
+        fn table_from_runs(&self, _runs: &TpRuns) -> Result<(), String> {
+            Ok(())
+        }
+        fn card_weight_bytes(&self, _: &(), card: usize) -> Result<(u64, u64, u64), EngError> {
+            Ok((
+                self.sliced_per_card,
+                self.replicated,
+                if card == 0 { self.embed } else { 0 },
+            ))
+        }
+        fn kv_bytes(&self, _: &(), _card: usize) -> Result<u64, EngError> {
+            Ok(self.kv_per_card)
+        }
+    }
+
+    fn prof(device: usize, free_gib: u64, bw_gbps: u64, can_access: Vec<bool>) -> DeviceProfile {
+        DeviceProfile {
+            device,
+            name: format!("gpu-{device}"),
+            total_bytes: free_gib << 30,
+            free_bytes: free_gib << 30,
+            multiprocessors: 28,
+            memory_bandwidth_bytes: bw_gbps * 1_000_000_000,
+            can_access,
+        }
+    }
+
+    #[test]
+    fn host_staged_option_permits_blocked_peers_while_default_refuses() {
+        let profiles = [
+            prof(0, 16, 760, vec![true, false]),
+            prof(1, 16, 360, vec![true, true]),
+        ];
+        let backend = StubBackend {
+            sliced_per_card: 4 << 30,
+            replicated: 1 << 30,
+            embed: 512 << 20,
+            kv_per_card: 512 << 20,
+            delta: 128 << 20,
+        };
+        assert!(plan_tp_placement(&profiles, &PlacementPolicy::default(), &backend).is_err());
+        let (_runs, _, receipt) =
+            plan_tp_placement_with_options(&profiles, &PlacementPolicy::default(), &backend, true)
+                .expect("host-staged opt-in allows blocked P2P");
+        assert_eq!(receipt.cards.len(), 2);
+    }
+
+    #[test]
+    fn hierarchical_headroom_quantifies_256k_overflow_and_host_admission() {
+        let profiles = [
+            prof(0, 10, 760, vec![true, true]),
+            prof(1, 12, 360, vec![true, true]),
+        ];
+        let backend = StubBackend {
+            sliced_per_card: 9 << 30,
+            replicated: 1 << 30,
+            embed: 600 << 20,
+            kv_per_card: 1360 << 20,
+            delta: 64 << 20,
+        };
+        let policy = PlacementPolicy::default();
+        let tight = assess_hierarchical_headroom(&profiles, &policy, &backend, 1 << 30, 512 << 20)
+            .expect("tight host");
+        assert!(!tight.resident_feasible);
+        assert!(tight.total_vram_deficit_bytes > 0);
+        assert_eq!(tight.recommended_embed_card, 1);
+        assert!(!tight.host_admissible);
+
+        let roomy = assess_hierarchical_headroom(&profiles, &policy, &backend, 16 << 30, 512 << 20)
+            .expect("roomy host");
+        assert!(!roomy.resident_feasible);
+        assert!(roomy.host_admissible);
+        assert_eq!(
+            roomy.required_host_bytes,
+            roomy.total_vram_deficit_bytes + (512 << 20)
+        );
     }
 }

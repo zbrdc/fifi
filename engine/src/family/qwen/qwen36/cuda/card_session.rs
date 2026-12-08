@@ -315,7 +315,10 @@ impl CardSession {
         if chunk.is_some() && effective_limits != prefix_limits {
             eprintln!("q36 cuda: prefix reuse disabled for experimental P2P chunked prefill");
         }
-        let ledger = ResourceLedger::cuda_contexts_for_states(stack.contexts(), &states);
+        let ledger = std::sync::Arc::clone(stack.resource_ledger());
+        for state in &states {
+            state.bind_resource_ledger(&ledger);
+        }
         Ok(Self {
             stack,
             sequence: CardSequence::new(states),

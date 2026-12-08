@@ -35,10 +35,14 @@
 use crate::EngError;
 use crate::family::decode_step::shard::ShardTable;
 use crate::family::decode_step::state::ResidentState;
+use crate::family::mem::resource_ledger::ResourceLedger;
 use crate::family::qwen::qwen36::cuda::dims::{StepDims, StepOptions};
 use crate::family::qwen::qwen36::cuda::step_plan::{KernelScratch, StepPlan};
-use crate::kernels::cuda::peer_ring::{PeerRing, RingMode};
-use std::cell::Cell;
+use crate::kernels::cuda::peer_ring::{
+    LinkTransport, PeerRing, PeerTransportGroup, RingMode, RingTransport, combine_moe_sum_from_env,
+    uniform_routes,
+};
+use std::sync::Arc;
 
 use crate::kernels::cuda::{
     Admission, CudaContext, DeviceArena, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream,
@@ -99,43 +103,28 @@ impl CardShard {
 /// allocation above carries its own lease, the order keeps destruction
 /// easy to reason about.
 pub(crate) struct CardStack {
-    ring: PeerRing,
+    transport: PeerTransportGroup,
     shards: Vec<CardShard>,
     table: ShardTable,
     plans: Vec<StepPlan>,
-    streams: Vec<DeviceStream>,
-    /// Reusable completion events, one owned by each consumer's context.
-    broadcast_events: Vec<DeviceEvent>,
-    contexts: Vec<CudaContext>,
-    /// A broadcast has only one publisher, so its following broadcast cannot
-    /// acknowledge that every peer has consumed a double-buffered slot.
-    sync_broadcasts: bool,
-    /// Experimental device-side consumer barrier for broadcast slot reuse.
-    async_broadcasts: Cell<bool>,
+}
+
+fn eager_ring_payload(dims: &StepDims, combine_moe_sum: bool) -> usize {
+    let expert_down = dims.shape.hidden * dims.shape.moe.top_k.max(1);
+    if combine_moe_sum {
+        PeerRing::pair_payload_values(expert_down, dims.shape.hidden)
+            .unwrap_or(expert_down + dims.shape.hidden)
+    } else {
+        expert_down
+    }
 }
 
 impl CardStack {
     /// The least free VRAM over the cards now, `None` when any card cannot be read.
     pub(crate) fn least_free_vram(&self) -> Option<u64> {
-        self.contexts
-            .iter()
-            .map(|context| {
-                context
-                    .memory_info()
-                    .ok()
-                    .map(|info| u64::try_from(info.free).unwrap_or(0))
-            })
-            .collect::<Option<Vec<_>>>()?
-            .into_iter()
-            .min()
+        self.transport.least_free_vram()
     }
 
-    /// Builds the stack for `devices.len()` cards. Card `i` runs on
-    /// `devices[i]` (one ordinal per physical card; the same ordinal twice
-    /// gives two logical contexts, the rig configuration). The mailbox
-    /// covers `dims.shape.hidden` values: every exchange payload of the
-    /// plan - embed broadcast, mixer sum, MoE sum - is at most the hidden
-    /// row; route picks and gathered K/V rows are narrower.
     pub(crate) fn new(
         dims: &StepDims,
         options: &StepOptions,
@@ -143,12 +132,11 @@ impl CardStack {
         admission: &Admission,
     ) -> Result<(Self, Vec<ResidentState>), EngError> {
         let table = ShardTable::new(&dims.shape, devices.len(), 32)?;
-        Self::with_table(dims, options, devices, admission, &table)
+        Self::with_payload(dims, options, devices, admission, &table, None)
     }
 
-    /// The ring's mailbox payload cap: the default covers the eager step's
-    /// exchanges (hidden*top_k for the fused MoE block); a chunked session
-    /// passes m*hidden so every layer sum of a chunk is one sequence.
+    /// Builds the stack over `table` with an optional chunk-prefill payload floor and
+    /// uniform [`RingTransport::DirectP2P`].
     pub(crate) fn with_payload(
         dims: &StepDims,
         options: &StepOptions,
@@ -157,80 +145,49 @@ impl CardStack {
         table: &ShardTable,
         payload: Option<usize>,
     ) -> Result<(Self, Vec<ResidentState>), EngError> {
-        let ring_payload = payload.unwrap_or(dims.shape.hidden * dims.shape.moe.top_k.max(1));
-        Self::with_table_payload(dims, options, devices, admission, table, ring_payload)
+        let routes = uniform_routes(devices.len(), RingTransport::DirectP2P);
+        Self::with_payload_and_routes(dims, options, devices, admission, table, payload, routes)
     }
 
-    /// The stack over an explicit shard table: the placement planner's
-    /// table, whose runs the loader must have used for the same cards.
-    pub(crate) fn with_table(
+    /// Builds the stack over `table` with directional per-pair `routes` and an optional
+    /// chunk-prefill payload floor, sharing one [`ResourceLedger`] across staging and state.
+    pub(crate) fn with_payload_and_routes(
         dims: &StepDims,
         options: &StepOptions,
         devices: &[usize],
         admission: &Admission,
         table: &ShardTable,
+        payload: Option<usize>,
+        routes: Vec<Vec<LinkTransport>>,
     ) -> Result<(Self, Vec<ResidentState>), EngError> {
-        Self::with_table_payload(
-            dims,
-            options,
-            devices,
-            admission,
-            table,
-            dims.shape.hidden * dims.shape.moe.top_k.max(1),
-        )
-    }
-
-    pub(crate) fn with_table_payload(
-        dims: &StepDims,
-        options: &StepOptions,
-        devices: &[usize],
-        admission: &Admission,
-        table: &ShardTable,
-        ring_payload: usize,
-    ) -> Result<(Self, Vec<ResidentState>), EngError> {
-        if devices.is_empty() {
-            return Err(EngError::BadRequest(
-                "the card stack needs at least one device".to_owned(),
-            ));
-        }
+        let combine_moe_sum = combine_moe_sum_from_env();
+        let ring_payload = payload
+            .unwrap_or(0)
+            .max(eager_ring_payload(dims, combine_moe_sum));
         let scratch = KernelScratch::for_dims(dims, 1, options.kv_mode)?;
-        let mut contexts = Vec::with_capacity(devices.len());
-        let mut streams = Vec::with_capacity(devices.len());
-        for &device in devices {
-            let context = CudaContext::with_admission_on(device, admission)?;
-            streams.push(context.stream()?);
-            contexts.push(context);
-        }
-        // The ring first: it captures each mailbox's base address from the
-        // bare contexts before anything else borrows them. The payload cap
-        // covers the MoE all-reduce, which exchanges every `expert_down`
-        // pick row (`top_k` hidden rows) in one sequence.
-        let ring = PeerRing::new(&contexts, ring_payload)?;
         let async_broadcasts =
             std::env::var_os("Q36_P2P_ASYNC_BROADCAST").is_some_and(|value| value == "1");
-        let broadcast_events = if async_broadcasts {
-            contexts
-                .iter()
-                .map(CudaContext::event)
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            Vec::new()
-        };
         let sync_broadcasts =
             std::env::var_os("Q36_P2P_SYNC_BROADCAST").is_some_and(|value| value == "1");
+        let transport = PeerTransportGroup::open(
+            devices,
+            admission,
+            ring_payload,
+            routes,
+            async_broadcasts,
+            sync_broadcasts,
+            combine_moe_sum,
+        )?;
         let mut plans = Vec::with_capacity(devices.len());
         let mut shards = Vec::with_capacity(devices.len());
         let mut states = Vec::with_capacity(devices.len());
-        for (card, context) in contexts.iter().enumerate() {
+        for (card, context) in transport.contexts.iter().enumerate() {
             let plan = StepPlan::for_card(dims, table, card, options, &scratch)?;
-            shards.push(CardShard::new(context, &streams[card], &plan)?);
-            // The card's cache planes hold only its own K/V head groups
-            // (whole head multiples by the shard table's deal); the
-            // gathered full row stays at the whole shape's width.
+            shards.push(CardShard::new(context, &transport.streams[card], &plan)?);
             let kv_heads = table.kv_rows(card)?.len() / dims.shape.attn.head_dim;
             states.push(ResidentState::allocate_with_kv_heads(
                 context,
-                &streams[card],
+                &transport.streams[card],
                 dims,
                 options,
                 kv_heads,
@@ -240,24 +197,17 @@ impl CardStack {
         }
         Ok((
             Self {
-                ring,
+                transport,
                 shards,
                 table: table.clone(),
                 plans,
-                streams,
-                broadcast_events,
-                contexts,
-                sync_broadcasts,
-                async_broadcasts: Cell::new(async_broadcasts),
             },
             states,
         ))
     }
 
-    /// The ring re-zero for a new turn: mailboxes and ring status words,
-    /// folded into `reset_states_and_ring`.
     pub(crate) fn ring(&self) -> &PeerRing {
-        &self.ring
+        &self.transport.ring
     }
 
     pub(crate) fn shards(&self) -> &[CardShard] {
@@ -274,48 +224,36 @@ impl CardStack {
 
     /// The participating contexts, one per card, in card order.
     pub(crate) fn contexts(&self) -> &[CudaContext] {
-        &self.contexts
+        &self.transport.contexts
     }
 
     /// The turn reset: every card's state cleared and the ring re-zeroed.
-    /// Every stream is joined first - a reset never overtakes a running
-    /// token - and the first token of the next turn writes fresh step
-    /// params over the cleared word block. The states travel mutably by
-    /// parameter: the stack itself stays shared.
     pub(crate) fn reset_states_and_ring(
         &self,
         states: &mut [ResidentState],
     ) -> Result<(), EngError> {
         for ((card, state), shard) in states.iter_mut().enumerate().zip(self.shards.iter()) {
-            self.streams[card].synchronize()?;
-            state.reset(&self.streams[card])?;
+            self.transport.streams[card].synchronize()?;
+            state.reset(&self.transport.streams[card])?;
             shard
                 .ring_word
-                .write_at(&self.streams[card], 0, &0u32.to_le_bytes())?;
+                .write_at(&self.transport.streams[card], 0, &0u32.to_le_bytes())?;
         }
-        self.ring.reset(&self.contexts, &self.streams)
+        self.transport.reset_ring()
     }
 
     pub(crate) fn streams(&self) -> &[DeviceStream] {
-        &self.streams
+        &self.transport.streams
     }
 
     #[cfg(test)]
     pub(super) fn enable_broadcast_sync_for_test(&mut self) {
-        self.sync_broadcasts = true;
+        self.transport.sync_broadcasts = true;
     }
 
     #[cfg(test)]
     pub(super) fn prepare_async_broadcasts_for_test(&mut self) -> Result<(), EngError> {
-        if self.broadcast_events.is_empty() {
-            self.broadcast_events = self
-                .contexts
-                .iter()
-                .map(CudaContext::event)
-                .collect::<Result<Vec<_>, _>>()?;
-        }
-        self.async_broadcasts.set(false);
-        Ok(())
+        self.transport.prepare_async_broadcasts_for_test()
     }
 
     #[cfg(test)]
@@ -332,13 +270,41 @@ impl CardStack {
 
     #[cfg(test)]
     pub(super) fn set_async_broadcasts_for_test(&self, enabled: bool) {
-        assert!(!enabled || self.broadcast_events.len() == self.contexts.len());
-        self.async_broadcasts.set(enabled);
+        assert!(!enabled || self.transport.broadcast_events.len() == self.transport.contexts.len());
+        self.transport.async_broadcasts.set(enabled);
+    }
+
+    pub(crate) fn transport(&self) -> &PeerTransportGroup {
+        &self.transport
+    }
+
+    pub(crate) fn resource_ledger(&self) -> &Arc<ResourceLedger> {
+        &self.transport.ledger
+    }
+
+    pub(crate) fn combine_moe_sum(&self) -> bool {
+        self.transport.combine_moe_sum
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exchange_sum_pair(
+        &self,
+        partials_a: &[DeviceRange<'_>],
+        partials_b: &[DeviceRange<'_>],
+        outs_a: &[DeviceRange<'_>],
+        outs_b: &[DeviceRange<'_>],
+        statuses: &[DeviceRange<'_>],
+        count_a: usize,
+        count_b: usize,
+        mode: RingMode,
+    ) -> Result<(), EngError> {
+        self.transport.exchange_sum_pair(
+            partials_a, partials_b, outs_a, outs_b, statuses, count_a, count_b, mode,
+        )
     }
 
     /// One ring sum over every card: `partials[card]` in, `outs[card]`
-    /// out, `statuses[card]` ORed. The executor's per-op entry point; the
-    /// caller keeps the gather-pair gate and the end-of-token fold.
+    /// out, `statuses[card]` ORed.
     pub(crate) fn exchange_sum(
         &self,
         partials: &[DeviceRange<'_>],
@@ -347,19 +313,11 @@ impl CardStack {
         count: usize,
         mode: RingMode,
     ) -> Result<(), EngError> {
-        self.ring.exchange_sum(
-            &self.contexts,
-            &self.streams,
-            partials,
-            outs,
-            statuses,
-            count,
-            mode,
-        )
+        self.transport
+            .exchange_sum(partials, outs, statuses, count, mode)
     }
 
-    /// One ring broadcast from `source_card`, the same argument shape as
-    /// [`Self::exchange_sum`].
+    /// One ring broadcast from `source_card`.
     pub(crate) fn broadcast(
         &self,
         source_card: usize,
@@ -368,40 +326,11 @@ impl CardStack {
         statuses: &[DeviceRange<'_>],
         count: usize,
     ) -> Result<(), EngError> {
-        self.ring.broadcast(
-            &self.contexts,
-            &self.streams,
-            source_card,
-            src,
-            outs,
-            statuses,
-            count,
-        )?;
-        if self.async_broadcasts.get() {
-            // A publisher waits on each peer's post-copy event before it can
-            // reuse a mailbox parity slot for a later broadcast.
-            for (card, (stream, event)) in
-                self.streams.iter().zip(&self.broadcast_events).enumerate()
-            {
-                if card != source_card {
-                    stream.record(event)?;
-                    self.streams[source_card].wait_peer_event(event)?;
-                }
-            }
-        } else if self.sync_broadcasts {
-            // A producer can otherwise reuse its parity slot while a slower
-            // peer is still waiting for the preceding broadcast. Wait until
-            // every consumer has copied the payload before any later publish.
-            for stream in &self.streams {
-                stream.synchronize()?;
-            }
-        }
-        Ok(())
+        self.transport
+            .broadcast(source_card, src, outs, statuses, count)
     }
 
-    /// A broadcast followed by a consumer barrier, regardless of the eager
-    /// path's optional synchronization setting. Use this when another
-    /// broadcast can reuse the same mailbox parity before a sum or gather.
+    /// A broadcast followed by a consumer barrier.
     pub(crate) fn broadcast_synchronized(
         &self,
         source_card: usize,
@@ -410,19 +339,11 @@ impl CardStack {
         statuses: &[DeviceRange<'_>],
         count: usize,
     ) -> Result<(), EngError> {
-        self.broadcast(source_card, src, outs, statuses, count)?;
-        if !self.sync_broadcasts && !self.async_broadcasts.get() {
-            for stream in &self.streams {
-                stream.synchronize()?;
-            }
-        }
-        Ok(())
+        self.transport
+            .broadcast_synchronized(source_card, src, outs, statuses, count)
     }
 
-    /// One all-gather of a row dealt across the cards: card `i` computed
-    /// `ranges[i]` of the `total` row in `parts[i]`; afterwards every
-    /// `outs[i]` holds the full row. The K/V gathers of the full-attention
-    /// core run through here.
+    /// One all-gather of a row dealt across the cards.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn all_gather_row(
         &self,
@@ -432,15 +353,8 @@ impl CardStack {
         ranges: &[std::ops::Range<usize>],
         total: usize,
     ) -> Result<(), EngError> {
-        self.ring.all_gather_row(
-            &self.contexts,
-            &self.streams,
-            parts,
-            outs,
-            statuses,
-            ranges,
-            total,
-        )
+        self.transport
+            .all_gather_row(parts, outs, statuses, ranges, total)
     }
 }
 
@@ -814,5 +728,14 @@ mod device_tests {
                 assert_eq!(g, x + y, "card {card} value {i}");
             }
         }
+    }
+
+    #[test]
+    fn eager_ring_payload_only_adds_moe_headroom_when_combine_enabled() {
+        let d = dims();
+        assert_eq!(
+            eager_ring_payload(&d, true),
+            eager_ring_payload(&d, false) + d.shape.hidden
+        );
     }
 }

@@ -281,18 +281,31 @@ pub(super) fn run_card_moe_block(
                 }
             }
             CardMoeOp::MoeSum => {
-                // The pick rows are contiguous in `expert_down`, so every
-                // row rides ONE exchange instead of one sequence per pick.
                 let rows = bufs[0].expert.expert_down.bytes() / 4;
                 let partials: Vec<DeviceRange<'_>> = (0..cards)
                     .map(|card| bufs[card].expert.expert_down)
                     .collect();
-                stack.exchange_sum(&partials, &partials, &statuses, rows, RingMode::F32)?;
                 let shared: Vec<DeviceRange<'_>> = (0..cards)
                     .map(|card| bufs[card].expert.shared_out)
                     .collect();
                 let hidden = bufs[0].route.resid_in.bytes() / 4;
-                stack.exchange_sum(&shared, &shared, &statuses, hidden, RingMode::F32)?;
+                if stack.combine_moe_sum() {
+                    // Combine expert_down + shared_out under ONE mailbox sequence
+                    // while preserving exact elementwise addition order.
+                    stack.exchange_sum_pair(
+                        &partials,
+                        &shared,
+                        &partials,
+                        &shared,
+                        &statuses,
+                        rows,
+                        hidden,
+                        RingMode::F32,
+                    )?;
+                } else {
+                    stack.exchange_sum(&partials, &partials, &statuses, rows, RingMode::F32)?;
+                    stack.exchange_sum(&shared, &shared, &statuses, hidden, RingMode::F32)?;
+                }
             }
             CardMoeOp::Local(_) => unreachable!("the local loop advanced every cursor"),
         }

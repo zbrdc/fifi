@@ -37,10 +37,13 @@
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
-use super::context::{CudaContext, DeviceBuffer, DeviceStream, PinnedBuf, PinnedPingPong};
+use super::context::{
+    Admission, CudaContext, DeviceBuffer, DeviceEvent, DeviceStream, PinnedBuf, PinnedPingPong,
+};
 use super::native;
 use crate::EngError;
 use crate::family::mem::HostFacts;
+use crate::family::mem::resource_cost::{HardwareClass, PcieLinkState, resolve_cuda_context_link};
 use crate::family::mem::resource_ledger::{
     CommittedAllocation, ResourceCategory, ResourceLedger, ResourceOwnerId, ResourceOwnerKind,
 };
@@ -501,6 +504,20 @@ pub(crate) struct PeerRing {
     next_seq: Cell<u32>,
     routes: Vec<Vec<LinkTransport>>,
     host_staging: Option<HostStaging>,
+}
+
+/// Resolves whether the paired MoE sum exchange (`INFERENCE_CUDA_P2P_COMBINE_MOE_SUM`)
+/// is enabled. Opt-in (`=1`/`true`/`on`/`yes`) and default-off (`false`) until physical
+/// 2-/3-GPU qualification; `=0` rolls back explicitly.
+pub(crate) fn combine_moe_sum_for(raw: Option<&std::ffi::OsStr>) -> bool {
+    raw.and_then(|v| v.to_str())
+        .and_then(crate::env_switch::parse_bool_word_yes_no)
+        .unwrap_or(false)
+}
+
+/// Reads `INFERENCE_CUDA_P2P_COMBINE_MOE_SUM` from the process environment cleanly.
+pub(crate) fn combine_moe_sum_from_env() -> bool {
+    combine_moe_sum_for(std::env::var_os("INFERENCE_CUDA_P2P_COMBINE_MOE_SUM").as_deref())
 }
 
 impl PeerRing {
@@ -1228,6 +1245,17 @@ impl PeerRing {
     /// anything accumulated from earlier rows already lives in every
     /// replica. Ranges must be in ring order and exactly tile `total`.
     /// Status handling is the exchange's.
+    pub(crate) fn log_startup(&self, label: &str, transport: super::peer::PeerTransportKind) {
+        eprintln!(
+            "{label}: transport={transport:?}, routes={:?}, links={:?}, host_reserved={}B, live_pinned={}B, combine_moe_sum={}",
+            self.ring.routes(),
+            self.link_profiles,
+            self.ring.host_reserved_bytes(),
+            super::CudaContext::live_pinned_bytes(),
+            self.combine_moe_sum,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn all_gather_row(
         &self,
@@ -1309,6 +1337,230 @@ impl PeerRing {
         }
         self.next_seq.set(next);
         Ok(())
+    }
+}
+
+/// Shared multi-GPU execution transport: owns per-card CUDA contexts, single-stream queues,
+/// [`PeerRing`] mailboxes, broadcast barrier events, [`ResourceLedger`] host-staging ownership,
+/// and resolved [`PcieLinkState`] profiles across any tensor-parallel model family.
+pub(crate) struct PeerTransportGroup {
+    pub(crate) ring: PeerRing,
+    pub(crate) streams: Vec<DeviceStream>,
+    pub(crate) broadcast_events: Vec<DeviceEvent>,
+    pub(crate) contexts: Vec<CudaContext>,
+    pub(crate) sync_broadcasts: bool,
+    pub(crate) async_broadcasts: Cell<bool>,
+    pub(crate) combine_moe_sum: bool,
+    pub(crate) ledger: Arc<ResourceLedger>,
+    pub(crate) link_profiles: Vec<(HardwareClass, Option<PcieLinkState>)>,
+}
+
+impl PeerTransportGroup {
+    pub(crate) fn open(
+        devices: &[usize],
+        admission: &Admission,
+        ring_payload: usize,
+        routes: Vec<Vec<LinkTransport>>,
+        async_broadcasts: bool,
+        sync_broadcasts: bool,
+        combine_moe_sum: bool,
+    ) -> Result<Self, EngError> {
+        if devices.is_empty() {
+            return Err(EngError::BadRequest(
+                "the card stack needs at least one device".to_owned(),
+            ));
+        }
+        let mut contexts = Vec::with_capacity(devices.len());
+        let mut streams = Vec::with_capacity(devices.len());
+        let mut link_profiles = Vec::with_capacity(devices.len());
+        for &device in devices {
+            let context = CudaContext::with_admission_on(device, admission)?;
+            let (hw_class, _bus_id, pcie_link) = resolve_cuda_context_link(&context);
+            link_profiles.push((hw_class, pcie_link));
+            streams.push(context.stream()?);
+            contexts.push(context);
+        }
+        let ledger = ResourceLedger::cuda_contexts_arc(&contexts);
+        let ring =
+            PeerRing::new_with_routes_and_ledger(&contexts, ring_payload, routes, Some(&ledger))?;
+        let broadcast_events = if async_broadcasts {
+            contexts
+                .iter()
+                .map(CudaContext::event)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            ring,
+            streams,
+            broadcast_events,
+            contexts,
+            sync_broadcasts,
+            async_broadcasts: Cell::new(async_broadcasts),
+            combine_moe_sum,
+            ledger,
+            link_profiles,
+        })
+    }
+
+    pub(crate) fn least_free_vram(&self) -> Option<u64> {
+        self.contexts
+            .iter()
+            .map(|context| {
+                context
+                    .memory_info()
+                    .ok()
+                    .map(|info| u64::try_from(info.free).unwrap_or(0))
+            })
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .min()
+    }
+
+    pub(crate) fn reset_ring(&self) -> Result<(), EngError> {
+        self.ring.reset(&self.contexts, &self.streams)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare_async_broadcasts_for_test(&mut self) -> Result<(), EngError> {
+        if self.broadcast_events.is_empty() {
+            self.broadcast_events = self
+                .contexts
+                .iter()
+                .map(CudaContext::event)
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+        self.async_broadcasts.set(false);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exchange_sum(
+        &self,
+        partials: &[DeviceRange<'_>],
+        outs: &[DeviceRange<'_>],
+        statuses: &[DeviceRange<'_>],
+        count: usize,
+        mode: RingMode,
+    ) -> Result<(), EngError> {
+        self.ring.exchange_sum(
+            &self.contexts,
+            &self.streams,
+            partials,
+            outs,
+            statuses,
+            count,
+            mode,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exchange_sum_pair(
+        &self,
+        partials_a: &[DeviceRange<'_>],
+        partials_b: &[DeviceRange<'_>],
+        outs_a: &[DeviceRange<'_>],
+        outs_b: &[DeviceRange<'_>],
+        statuses: &[DeviceRange<'_>],
+        count_a: usize,
+        count_b: usize,
+        mode: RingMode,
+    ) -> Result<(), EngError> {
+        self.ring.exchange_sum_pair(
+            &self.contexts,
+            &self.streams,
+            partials_a,
+            partials_b,
+            outs_a,
+            outs_b,
+            statuses,
+            count_a,
+            count_b,
+            mode,
+        )
+    }
+
+    pub(crate) fn broadcast(
+        &self,
+        source_card: usize,
+        src: DeviceRange<'_>,
+        outs: &[DeviceRange<'_>],
+        statuses: &[DeviceRange<'_>],
+        count: usize,
+    ) -> Result<(), EngError> {
+        self.ring.broadcast(
+            &self.contexts,
+            &self.streams,
+            source_card,
+            src,
+            outs,
+            statuses,
+            count,
+        )?;
+        if self.async_broadcasts.get() {
+            for (card, (stream, event)) in
+                self.streams.iter().zip(&self.broadcast_events).enumerate()
+            {
+                if card != source_card {
+                    stream.record(event)?;
+                    self.streams[source_card].wait_peer_event(event)?;
+                }
+            }
+        } else if self.sync_broadcasts {
+            for stream in &self.streams {
+                stream.synchronize()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn broadcast_synchronized(
+        &self,
+        source_card: usize,
+        src: DeviceRange<'_>,
+        outs: &[DeviceRange<'_>],
+        statuses: &[DeviceRange<'_>],
+        count: usize,
+    ) -> Result<(), EngError> {
+        self.broadcast(source_card, src, outs, statuses, count)?;
+        if !self.sync_broadcasts && !self.async_broadcasts.get() {
+            for stream in &self.streams {
+                stream.synchronize()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn log_startup(&self, label: &str, transport: super::peer::PeerTransportKind) {
+        eprintln!(
+            "{label}: transport={transport:?}, routes={:?}, links={:?}, host_reserved={}B, live_pinned={}B, combine_moe_sum={}",
+            self.ring.routes(),
+            self.link_profiles,
+            self.ring.host_reserved_bytes(),
+            super::CudaContext::live_pinned_bytes(),
+            self.combine_moe_sum,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn all_gather_row(
+        &self,
+        parts: &[DeviceRange<'_>],
+        outs: &[DeviceRange<'_>],
+        statuses: &[DeviceRange<'_>],
+        ranges: &[std::ops::Range<usize>],
+        total: usize,
+    ) -> Result<(), EngError> {
+        self.ring.all_gather_row(
+            &self.contexts,
+            &self.streams,
+            parts,
+            outs,
+            statuses,
+            ranges,
+            total,
+        )
     }
 }
 
@@ -1462,6 +1714,16 @@ mod tests {
         let full_budget = compute_host_staging_budget(&full_staged, 4096).expect("full staged");
         assert_eq!(full_budget.active_edges, 6);
         assert!(mixed_budget.total_host_bytes < full_budget.total_host_bytes);
+    }
+
+    #[test]
+    fn combine_moe_sum_is_opt_in_default_off_and_honors_rollback() {
+        assert!(!combine_moe_sum_for(None));
+        assert!(combine_moe_sum_for(Some(std::ffi::OsStr::new("1"))));
+        assert!(combine_moe_sum_for(Some(std::ffi::OsStr::new(" yes "))));
+        assert!(!combine_moe_sum_for(Some(std::ffi::OsStr::new("0"))));
+        assert!(!combine_moe_sum_for(Some(std::ffi::OsStr::new("false"))));
+        assert!(!combine_moe_sum_for(Some(std::ffi::OsStr::new("off"))));
     }
 
     #[test]

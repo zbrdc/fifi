@@ -865,14 +865,22 @@ impl PeerKvTier {
                 [peer_device, primary_device]
             };
             let facts = peer::probe_device_set(&pair)?;
-            let can_p2s = facts[0].can_access.get(1).copied().unwrap_or(false);
-            let can_s2p = facts[1].can_access.first().copied().unwrap_or(false);
-            if !can_p2s || !can_s2p {
-                return Err(bad_request(format!(
-                    "bidirectional CUDA P2P access is unsupported between devices {primary_device} and {peer_device}"
-                )));
+            let policy = peer::PeerTopologyPolicy {
+                allow_host_staged_fallback: false,
+                ..peer::PeerTopologyPolicy::from_env()
+            };
+            let link_profiles = peer::probe_peer_link_profiles(&facts);
+            let exec_plan =
+                peer::plan_peer_execution_with_links(&facts, policy, &link_profiles).map_err(
+                    |refusal| {
+                        bad_request(format!(
+                            "bidirectional CUDA P2P access is unsupported between devices {primary_device} and {peer_device}: {refusal}"
+                        ))
+                    },
+                )?;
+            if exec_plan.has_direct_p2p() {
+                peer::enable_qualified_peer_links(&facts, &exec_plan)?;
             }
-            peer::enable_peer_access(&pair)?;
         }
 
         let slot_stride_bytes = layout.block_payload_bytes(layout.block_tokens())?;
