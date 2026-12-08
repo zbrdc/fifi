@@ -1317,6 +1317,14 @@ impl<E: PartHost> PooledSessions<E> {
                 if let (Some(prev), Some(coord)) = (saved_coord, self.step.progressive_kv_mut()) {
                     *coord = prev;
                 }
+                tracing::warn!(
+                    operation = "progressive_kv_contract",
+                    family = E::LABEL,
+                    resource = "kv_cache",
+                    cells = step.new_physical_tokens,
+                    outcome = "failed",
+                    "progressive KV contraction failed; coordinator rolled back"
+                );
                 eprintln!("{}: progressive KV contraction failed: {err:?}", E::LABEL);
                 return;
             }
@@ -1330,6 +1338,15 @@ impl<E: PartHost> PooledSessions<E> {
                 }
             }
             self.sync_allocated_cells();
+            tracing::info!(
+                operation = "progressive_kv_contract",
+                family = E::LABEL,
+                resource = "kv_cache",
+                cells = step.new_physical_tokens,
+                bytes = step.freed_kv_bytes,
+                outcome = "contracted",
+                "progressive KV physical backing contracted"
+            );
         }
     }
 
@@ -1741,11 +1758,32 @@ impl<E: PartHost> PooledSessions<E> {
                         self.sync_allocated_cells();
                     }
                 }
+                tracing::info!(
+                    operation = "moe_expert_restore",
+                    family = E::LABEL,
+                    resource = "expert_weights",
+                    bytes = usable_slack,
+                    cells = shrink_cells,
+                    outcome = if partial_err.is_some() {
+                        "partial"
+                    } else {
+                        "restored"
+                    },
+                    "post-burst expert residency restored on idle slack"
+                );
                 if let Some(err) = partial_err {
                     eprintln!("{}: expert slack restore partial fault: {err:?}", E::LABEL);
                 }
             }
             Err(err) => {
+                tracing::warn!(
+                    operation = "moe_expert_restore",
+                    family = E::LABEL,
+                    resource = "expert_weights",
+                    bytes = usable_slack,
+                    outcome = "failed",
+                    "post-burst expert residency restore failed"
+                );
                 eprintln!("{}: expert slack restore failed: {err:?}", E::LABEL);
             }
         }
@@ -2958,6 +2996,24 @@ impl<E: PartHost> PooledSessions<E> {
                 self.ceiling = self.pool.total().min(self.max_pool_ceiling);
                 self.sync_allocated_cells();
             }
+            tracing::info!(
+                operation = "moe_expert_evict",
+                family = E::LABEL,
+                resource = "expert_weights",
+                strategy = if prog_kv_active {
+                    "progressive_kv_overflow"
+                } else {
+                    "fixed_pool_overflow"
+                },
+                bytes = net_bytes,
+                cells = unlocked_cells,
+                outcome = if partial_err.is_some() {
+                    "partial"
+                } else {
+                    "evicted"
+                },
+                "demand-driven expert eviction committed after Honeycomb arbitration"
+            );
             if let Some(err) = partial_err
                 && (matches!(err, EngError::Backend { .. }) || unlocked_cells == 0)
             {
@@ -9790,5 +9846,103 @@ mod tests {
         drop(s0);
         eng2.reclaim();
         engine.reclaim();
+    }
+
+    #[test]
+    fn slice2b_lifecycle_trace_events_emit_only_allowlisted_fields() {
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+        const ALLOWLIST: &[&str] = &[
+            "message",
+            "operation",
+            "family",
+            "resource",
+            "strategy",
+            "cells",
+            "bytes",
+            "outcome",
+        ];
+
+        #[derive(Clone, Default)]
+        struct CaptureLayer {
+            events: Arc<Mutex<Vec<(String, Vec<String>)>>>,
+        }
+
+        struct FieldCollector {
+            op: String,
+            keys: Vec<String>,
+        }
+
+        impl Visit for FieldCollector {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "operation" {
+                    self.op = format!("{value:?}").trim_matches('"').to_string();
+                }
+                self.keys.push(field.name().to_string());
+            }
+
+            fn record_str(&mut self, field: &Field, value: &str) {
+                if field.name() == "operation" {
+                    self.op = value.to_string();
+                }
+                self.keys.push(field.name().to_string());
+            }
+        }
+
+        impl<S: tracing::Subscriber> Layer<S> for CaptureLayer {
+            fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+                let mut collector = FieldCollector {
+                    op: String::new(),
+                    keys: Vec::new(),
+                };
+                event.record(&mut collector);
+                if !collector.op.is_empty() {
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push((collector.op, collector.keys));
+                }
+            }
+        }
+
+        let layer = CaptureLayer::default();
+        let captured = Arc::clone(&layer.events);
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            let mut fake = Fake::new(4096, 1024);
+            fake.evict_max_cells = 2048;
+            let mut engine = PooledSessions::new(fake, 4096, 4096, 2);
+            let mut s1 = engine.new_session().unwrap();
+            let mut s2 = engine.new_session().unwrap();
+            ExecutorOps::reset_for_request(&mut engine, &mut s1, 2048, Some(1024), false).unwrap();
+            ExecutorOps::reset_for_request(&mut engine, &mut s2, 2048, Some(1024), false).unwrap();
+            drop(s1);
+            drop(s2);
+            engine.reclaim();
+            engine.moe_restore_cooldown = Duration::ZERO;
+            engine.moe_calm_since.set(Some(Instant::now()));
+            engine.maybe_restore_experts_on_slack();
+        });
+
+        let events = captured.lock().unwrap();
+        assert!(
+            events.iter().any(|(op, _)| op == "moe_expert_evict"),
+            "expected moe_expert_evict trace event, saw {events:?}"
+        );
+        assert!(
+            events.iter().any(|(op, _)| op == "moe_expert_restore"),
+            "expected moe_expert_restore trace event, saw {events:?}"
+        );
+        for (op, keys) in events.iter() {
+            for key in keys {
+                assert!(
+                    ALLOWLIST.contains(&key.as_str()),
+                    "trace event {op} emitted non-allowlisted field {key:?}"
+                );
+            }
+        }
     }
 }

@@ -1504,6 +1504,18 @@ impl CompactedExpertStore {
             None
         };
 
+        if opts.raw_stage_pool {
+            tracing::info!(
+                operation = "raw_stage_pool_config",
+                switch = "FIFI_EXPERT_RAW_STAGE_POOL",
+                mode = "raw_stage_pool",
+                count = layers.len(),
+                slots = cold_cap,
+                outcome = "enabled",
+                "RawStagePool variable-stride cold staging enabled over LayerBlockTable"
+            );
+        }
+
         Ok(Self {
             mailbox_server: None,
             mailbox: None,
