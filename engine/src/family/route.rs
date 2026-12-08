@@ -10,6 +10,31 @@ pub struct Routed {
     pub weights: Vec<f32>,
 }
 
+/// Orders candidate `(index, score)` pairs descending by `score` with `-0.0 == +0.0` and
+/// ascending `index` tie-breaking. Places any `NaN` strictly after non-`NaN` values so
+/// sorting and max-heaps maintain a strict total order without panicking.
+///
+/// Callers performing routing or sampling (`route_experts`, `InklingRoutes`, `Sampler`) must
+/// reject non-finite values with an explicit `Err(...)` before sorting rather than relying on
+/// this comparator to mask invalid distributions; this helper serves as a post-validation
+/// defense-in-depth panic guard and for infallible diagnostic formatters.
+pub(crate) fn compare_desc_with_index(
+    a_idx: usize,
+    a_score: f32,
+    b_idx: usize,
+    b_score: f32,
+) -> std::cmp::Ordering {
+    let canonical = |value: f32| if value == 0.0 { 0.0 } else { value };
+    match (a_score.is_nan(), b_score.is_nan()) {
+        (false, true) => std::cmp::Ordering::Less,
+        (true, false) => std::cmp::Ordering::Greater,
+        (true, true) => a_idx.cmp(&b_idx),
+        (false, false) => canonical(b_score)
+            .total_cmp(&canonical(a_score))
+            .then_with(|| a_idx.cmp(&b_idx)),
+    }
+}
+
 /// Selects the top-k experts from softmax probabilities or ungrouped sigmoid scores.
 /// The caller applies the scoring function; this seam never softmaxes logits. A sigmoid
 /// router's weights are scaled by its `scale`; a biased one is refused, because its choice
@@ -69,11 +94,7 @@ pub fn route_experts(probs: &[f32], router: &Router, top_k: u32) -> Result<Route
         .enumerate()
         .map(|(index, prob)| (index as u32, *prob))
         .collect();
-    ranked.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .expect("non-finite probabilities are rejected before sorting")
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    ranked.sort_by(|a, b| compare_desc_with_index(a.0 as usize, a.1, b.0 as usize, b.1));
     ranked.truncate(top_k as usize);
     let indices = ranked.iter().map(|(index, _)| *index).collect();
     let weights = weights_for(&ranked, renorm)?
@@ -629,5 +650,87 @@ mod tests {
             D1_LAYER_MINIMUM,
             LAYER_REGRESSION
         ));
+    }
+
+    #[test]
+    fn route_experts_rejects_nonfinite_and_preserves_signed_zero_index_tie_break() {
+        for router in [
+            Router::SigmoidTopK {
+                bias: false,
+                scale: 1.0,
+            },
+            Router::SoftmaxTopK { renorm: true },
+        ] {
+            for bad in [
+                &[0.5, f32::NAN, 0.5][..],
+                &[f32::NAN; 3][..],
+                &[0.5, f32::INFINITY, 0.5][..],
+                &[0.5, f32::NEG_INFINITY, 0.5][..],
+                &[0.5, -0.1, 0.5][..],
+            ] {
+                let err = route_experts(bad, &router, 2)
+                    .expect_err("non-finite or negative probabilities must fail explicitly");
+                assert!(
+                    matches!(
+                        err,
+                        EngError::Backend {
+                            operation: "route_experts",
+                            ..
+                        }
+                    ),
+                    "{bad:?}: {err:?}"
+                );
+            }
+        }
+
+        // Signed -0.0 and +0.0 compare equal so lower expert indices win deterministically.
+        let zero_ties = route_experts(
+            &[-0.0, 0.0, -0.0],
+            &Router::SoftmaxTopK { renorm: false },
+            2,
+        )
+        .expect("unrenormalized zeros route deterministically");
+        assert_eq!(zero_ties.indices, vec![0, 1]);
+
+        let weighted_ties =
+            route_experts(&[0.5, -0.0, 0.0], &Router::SoftmaxTopK { renorm: true }, 2)
+                .expect("finite probabilities with signed zeros route deterministically");
+        assert_eq!(weighted_ties.indices, vec![0, 1]);
+
+        let items = [
+            (0usize, 0.5f32),
+            (1, f32::NAN),
+            (2, -0.0),
+            (3, 0.0),
+            (4, f32::INFINITY),
+            (5, f32::NEG_INFINITY),
+            (6, -f32::NAN),
+        ];
+        for &(ia, va) in &items {
+            assert_eq!(
+                compare_desc_with_index(ia, va, ia, va),
+                std::cmp::Ordering::Equal
+            );
+            for &(ib, vb) in &items {
+                let ab = compare_desc_with_index(ia, va, ib, vb);
+                let ba = compare_desc_with_index(ib, vb, ia, va);
+                assert_eq!(ab, ba.reverse());
+                for &(ic, vc) in &items {
+                    let bc = compare_desc_with_index(ib, vb, ic, vc);
+                    let ac = compare_desc_with_index(ia, va, ic, vc);
+                    if ab == std::cmp::Ordering::Less && bc == std::cmp::Ordering::Less {
+                        assert_eq!(ac, std::cmp::Ordering::Less);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            compare_desc_with_index(0, -0.0, 1, 0.0),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_desc_with_index(2, f32::NAN, 1, 0.5),
+            std::cmp::Ordering::Greater
+        );
     }
 }

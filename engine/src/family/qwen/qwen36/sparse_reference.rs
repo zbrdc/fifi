@@ -301,9 +301,8 @@ fn deterministic_top_k(scores: &[Option<f64>], k: usize) -> Vec<u32> {
         .filter_map(|(t, s)| s.map(|v| (t, v)))
         .collect();
     candidates.sort_by(|&(ta, sa), &(tb, sb)| {
-        sb.partial_cmp(&sa)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(ta.cmp(&tb))
+        let canon = |v: f64| if v == 0.0 { 0.0 } else { v };
+        canon(sb).total_cmp(&canon(sa)).then(ta.cmp(&tb))
     });
     let mut picked: Vec<u32> = candidates[..k.min(candidates.len())]
         .iter()

@@ -67,18 +67,53 @@ fn f32s(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+fn json_f32(value: f32) -> String {
+    if value.is_nan() {
+        "\"NaN\"".to_owned()
+    } else if value == f32::INFINITY {
+        "\"inf\"".to_owned()
+    } else if value == f32::NEG_INFINITY {
+        "\"-inf\"".to_owned()
+    } else {
+        format!("{value:.5}")
+    }
+}
+
 /// Softmax stats of one logits row over the sampler vocabulary: (log-sum-exp, top-5 ids).
+/// Infallible diagnostic formatter: validates length/watch/finiteness without panicking and
+/// surfaces non-finite logits visibly as JSON instead of hiding them.
 fn row_stats(logits: &[f32], watch: usize) -> String {
-    let row = &logits[..SAMPLER_VOCAB];
+    let Some(row) = logits.get(..SAMPLER_VOCAB) else {
+        return format!(
+            "{{\"error\":\"short_logits\",\"len\":{},\"expected\":{SAMPLER_VOCAB}}}",
+            logits.len()
+        );
+    };
+    if watch >= SAMPLER_VOCAB {
+        return format!(
+            "{{\"error\":\"watch_out_of_range\",\"watch\":{watch},\"vocab\":{SAMPLER_VOCAB}}}"
+        );
+    }
+    let mut non_finite = row.iter().enumerate().filter(|&(_, v)| !v.is_finite());
+    if let Some((first_id, &first_val)) = non_finite.next() {
+        let non_finite_count = 1 + non_finite.count();
+        return format!(
+            "{{\"error\":\"non_finite_logits\",\"non_finite_count\":{non_finite_count},\"first_non_finite\":{{\"id\":{first_id},\"logit\":{}}},\"watch\":{watch},\"logit_watch\":{}}}",
+            json_f32(first_val),
+            json_f32(row[watch]),
+        );
+    }
     let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let sum: f64 = row.iter().map(|v| f64::from(v - max).exp()).sum();
     let prob = |id: usize| f64::from(row[id] - max).exp() / sum;
     let mut order: Vec<usize> = (0..SAMPLER_VOCAB).collect();
-    order.sort_unstable_by(|a, b| row[*b].partial_cmp(&row[*a]).expect("finite logits"));
+    order.sort_unstable_by(|a, b| {
+        crate::family::route::compare_desc_with_index(*a, row[*a], *b, row[*b])
+    });
     let rank = order
         .iter()
         .position(|id| *id == watch)
-        .expect("watch id in range");
+        .unwrap_or(SAMPLER_VOCAB);
     let top: Vec<String> = order
         .iter()
         .take(5)
@@ -128,6 +163,56 @@ fn the_output_document_carries_the_tiered_member_only_when_given() {
     );
     let parsed: serde_json::Value = serde_json::from_str(&tiered).expect("valid JSON");
     assert_eq!(parsed["tiered"]["slots"], 40);
+}
+
+#[test]
+fn row_stats_surfaces_nonfinite_short_and_oob_watch_as_valid_json_without_panicking() {
+    let mut row = vec![0.0f32; SAMPLER_VOCAB];
+    row[5] = f32::NAN;
+    row[9] = f32::INFINITY;
+    let nan_doc: serde_json::Value =
+        serde_json::from_str(&row_stats(&row, 5)).expect("non-finite stats must be valid JSON");
+    assert_eq!(nan_doc["error"], "non_finite_logits");
+    assert_eq!(nan_doc["non_finite_count"], 2);
+    assert_eq!(nan_doc["first_non_finite"]["id"], 5);
+    assert_eq!(nan_doc["first_non_finite"]["logit"], "NaN");
+    assert_eq!(nan_doc["logit_watch"], "NaN");
+
+    row[5] = 0.0;
+    row[9] = f32::NEG_INFINITY;
+    let neg_inf_doc: serde_json::Value =
+        serde_json::from_str(&row_stats(&row, 0)).expect("-inf stats must be valid JSON");
+    assert_eq!(neg_inf_doc["error"], "non_finite_logits");
+    assert_eq!(neg_inf_doc["first_non_finite"]["logit"], "-inf");
+
+    let short_doc: serde_json::Value =
+        serde_json::from_str(&row_stats(&[0.0f32; 4], 0)).expect("short slice is valid JSON");
+    assert_eq!(short_doc["error"], "short_logits");
+
+    row.fill(0.0);
+    let oob_doc: serde_json::Value =
+        serde_json::from_str(&row_stats(&row, SAMPLER_VOCAB)).expect("oob watch is valid JSON");
+    assert_eq!(oob_doc["error"], "watch_out_of_range");
+}
+
+#[test]
+fn row_stats_breaks_signed_zero_ties_deterministically_on_finite_rows() {
+    let mut row = vec![-10.0f32; SAMPLER_VOCAB];
+    row[0] = -0.0;
+    row[1] = 0.0;
+    row[2] = -0.0;
+    row[3] = 0.0;
+    row[4] = -0.0;
+    let doc: serde_json::Value =
+        serde_json::from_str(&row_stats(&row, 0)).expect("finite stats must be valid JSON");
+    assert_eq!(doc["rank_watch"], 0);
+    let top_ids: Vec<u64> = doc["top5"]
+        .as_array()
+        .expect("top5 array")
+        .iter()
+        .map(|entry| entry["id"].as_u64().expect("id"))
+        .collect();
+    assert_eq!(top_ids, vec![0, 1, 2, 3, 4]);
 }
 
 #[test]

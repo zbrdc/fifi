@@ -48,7 +48,7 @@ impl InklingRoutes {
                 (expert, sigmoid + bias[expert])
             });
             let compare = |a: &(usize, f32), b: &(usize, f32)| {
-                b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0))
+                crate::family::route::compare_desc_with_index(a.0, a.1, b.0, b.1)
             };
             let (selected, _, _) = ranked.select_nth_unstable_by(TOP_K, compare);
             selected.sort_unstable_by(compare);
@@ -180,10 +180,26 @@ mod tests {
         let mut bias = [0.0; EXPERTS];
         bias[0] = f32::NAN;
         assert!(InklingRoutes::from_logits(&[], &bias).is_err());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad_bias = [0.0; EXPERTS];
+            bad_bias[7] = bad;
+            assert!(InklingRoutes::from_logits(&[[0.0; EXPERTS]], &bad_bias).is_err());
+            assert!(InklingRoutes::from_logits(&[[bad; EXPERTS]], &[0.0; EXPERTS]).is_err());
+            let mut partial_row = [0.0; EXPERTS];
+            partial_row[EXPERTS - 1] = bad;
+            assert!(InklingRoutes::from_logits(&[partial_row], &[0.0; EXPERTS]).is_err());
+        }
         let empty = InklingRoutes::from_logits(&[], &[0.0; EXPERTS]).unwrap();
         assert_eq!(empty.rows(), 0);
         assert!(empty.expert_ids().is_empty());
         assert!(empty.weights().is_empty());
-        assert!(InklingRoutes::from_logits(&[[f32::INFINITY; EXPERTS]], &[0.0; EXPERTS]).is_err());
+
+        // Signed -0.0 and +0.0 route scores tie and select the lowest expert indices cleanly.
+        let neg_zero_scores = [[-100.0; EXPERTS]];
+        let mut signed_bias = [-0.0f32; EXPERTS];
+        signed_bias[0] = -0.0;
+        signed_bias[1] = 0.0;
+        let tied = InklingRoutes::from_logits(&neg_zero_scores, &signed_bias).unwrap();
+        assert_eq!(tied.expert_ids(), &[0, 1, 2, 3, 4, 5, 6, 7]);
     }
 }

@@ -1427,6 +1427,12 @@ fn pick_row_masked(
     draw: impl FnOnce() -> f64,
     mut obs: Option<&mut SampleObservation>,
 ) -> Result<(u32, usize), EngError> {
+    if masked_logits
+        .iter()
+        .any(|&logit| logit.is_nan() || logit == f32::INFINITY)
+    {
+        return Err(invalid_logits("masked logits hold a NaN or +inf value"));
+    }
     if params.is_greedy() {
         let mut best: Option<(usize, f32)> = None;
         for (index, &logit) in masked_logits.iter().enumerate() {
@@ -1767,9 +1773,7 @@ fn candidate_pairs(logits: &[f32]) -> Vec<(u32, f32)> {
 }
 
 fn compare_ranked(a: &(u32, f32), b: &(u32, f32)) -> Ordering {
-    b.1.partial_cmp(&a.1)
-        .unwrap_or(Ordering::Equal)
-        .then(a.0.cmp(&b.0))
+    crate::family::route::compare_desc_with_index(a.0 as usize, a.1, b.0 as usize, b.1)
 }
 
 /// A heap entry. Its `Ord` is the ranked order, so the heap's maximum is the ranked worst entry
@@ -1971,11 +1975,24 @@ mod tests {
     use super::{
         CANDIDATES_SHOWN, DEFAULT_TEMPERATURE, LoadedDefaults, PREFIX_ROWS, Sampler,
         SamplingDefaults, SamplingParams, SplitMix64, argmax, check_logits, entropy_seed,
-        invalid_logits, ranked_prefix, ranked_row, ranked_weights, ranked_weights_prefix,
-        sample_path, top_logit,
+        invalid_logits, pick_row_masked, ranked_prefix, ranked_row, ranked_weights,
+        ranked_weights_prefix, sample_path, top_logit, top_ranked,
     };
     use crate::EngError;
+    use crate::tokenizer::{AllowedTokenSet, LazyGrammarConfig, LazyGrammarController};
     use std::cmp::Ordering;
+
+    fn compare_f64_desc_with_index(a_idx: usize, a_val: f64, b_idx: usize, b_val: f64) -> Ordering {
+        let canon = |value: f64| if value == 0.0 { 0.0 } else { value };
+        match (a_val.is_nan(), b_val.is_nan()) {
+            (false, true) => Ordering::Less,
+            (true, false) => Ordering::Greater,
+            (true, true) => a_idx.cmp(&b_idx),
+            (false, false) => canon(b_val)
+                .total_cmp(&canon(a_val))
+                .then_with(|| a_idx.cmp(&b_idx)),
+        }
+    }
 
     #[test]
     fn a_gguf_header_supplies_the_sampling_defaults_and_an_absent_key_keeps_the_contract() {
@@ -2195,11 +2212,7 @@ mod tests {
             .enumerate()
             .map(|(index, &logit)| (index as u32, f64::from(logit)))
             .collect();
-        ranked.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        ranked.sort_by(|a, b| compare_f64_desc_with_index(a.0 as usize, a.1, b.0 as usize, b.1));
         if sampler.params.top_k > 0 {
             ranked.truncate(usize::try_from(sampler.params.top_k).unwrap_or(usize::MAX));
         }
@@ -3168,15 +3181,168 @@ mod tests {
 
     #[test]
     fn invalid_logits_fail_with_a_backend_error() {
-        let mut sampler = Sampler::new(params(1.0, 1.0, 0), 0);
-        for logits in [&[][..], &[0.0, f32::NAN][..], &[f32::INFINITY, 0.0][..]] {
-            match sampler.sample(logits) {
-                Err(EngError::Backend { operation, .. }) => assert_eq!(operation, "sample"),
-                other => panic!("expected Backend for {logits:?}, got {other:?}"),
+        for top_k in [0_u32, 2] {
+            let mut sampler = Sampler::new(params(1.0, 1.0, top_k), 0);
+            for logits in [
+                &[][..],
+                &[0.0, f32::NAN][..],
+                &[2.0, f32::NAN, 1.0][..],
+                &[f32::NAN, f32::NAN][..],
+                &[f32::INFINITY, 0.0][..],
+                &[2.0, f32::NEG_INFINITY, 1.0][..],
+                &[f32::NEG_INFINITY, f32::NEG_INFINITY][..],
+            ] {
+                match sampler.sample(logits) {
+                    Err(EngError::Backend { operation, .. }) => assert_eq!(operation, "sample"),
+                    other => {
+                        panic!("expected Backend (top_k={top_k}) for {logits:?}, got {other:?}")
+                    }
+                }
+                match sampler.sample_observed(logits) {
+                    Err(EngError::Backend { operation, .. }) => assert_eq!(operation, "sample"),
+                    other => panic!(
+                        "expected Backend from sample_observed (top_k={top_k}) for {logits:?}, got {other:?}"
+                    ),
+                }
+                match sampler.pick_with_unit(logits, 0.25) {
+                    Err(EngError::Backend { operation, .. }) => assert_eq!(operation, "sample"),
+                    other => panic!(
+                        "expected Backend from pick_with_unit (top_k={top_k}) for {logits:?}, got {other:?}"
+                    ),
+                }
             }
         }
         let mut greedy = Sampler::greedy();
-        assert!(greedy.sample(&[f32::NAN]).is_err(), "greedy took NaN");
+        for bad in [
+            &[][..],
+            &[f32::NAN][..],
+            &[2.0, f32::NAN, 1.0][..],
+            &[f32::INFINITY, 1.0][..],
+            &[f32::NEG_INFINITY, 1.0][..],
+            &[f32::NEG_INFINITY, f32::NEG_INFINITY][..],
+        ] {
+            assert!(
+                matches!(
+                    greedy.sample(bad),
+                    Err(EngError::Backend {
+                        operation: "sample",
+                        ..
+                    })
+                ),
+                "greedy must reject {bad:?}"
+            );
+        }
+        let mut topk_sampler = Sampler::new(params(1.0, 1.0, 2), 0);
+        for bad in [
+            &[(1_u32, 2.0_f32), (0, f32::NAN)][..],
+            &[(0_u32, f32::NAN), (1, 1.0)][..],
+            &[(1_u32, 2.0_f32), (0, f32::INFINITY)][..],
+            &[(1_u32, 2.0_f32), (0, f32::NEG_INFINITY)][..],
+        ] {
+            let err = topk_sampler
+                .sample_shortlist(bad, 2)
+                .expect_err("shortlist must reject non-finite entry");
+            assert!(
+                matches!(
+                    &err,
+                    EngError::Backend { operation: "sample", message }
+                        if message.contains("invalid or not ranked")
+                ),
+                "wrong error for non-finite shortlist {bad:?}: {err:?}"
+            );
+        }
+        let mut open_sampler = Sampler::new(params(1.0, 1.0, 0), 0);
+        let err = open_sampler
+            .sample_open_shortlist(&[(0_u32, f32::NAN), (1, 1.0)], 2, 2.0, || {
+                Ok(vec![0.0, 1.0])
+            })
+            .expect_err("open shortlist must reject NaN");
+        assert!(matches!(
+            err,
+            EngError::Backend {
+                operation: "sample",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn grammar_masked_neg_inf_logits_succeed_while_invalid_and_all_masked_fail() {
+        // Legitimate -Inf grammar masks keep finite candidates sampleable across greedy/top_k/top_p.
+        for settings in [
+            SamplingParams::greedy(),
+            params(0.8, 0.9, 2),
+            params(1.0, 1.0, 0),
+        ] {
+            let (tok, kept) = pick_row_masked(
+                settings,
+                &[f32::NEG_INFINITY, -0.0, 0.0, f32::NEG_INFINITY],
+                || 0.0,
+                None,
+            )
+            .expect("-Inf masked entries with finite candidates must succeed");
+            assert_eq!(
+                tok, 1,
+                "signed -0.0 and 0.0 ties must select lower allowed token 1"
+            );
+            assert!(kept >= 1);
+
+            let err_all_masked = pick_row_masked(
+                settings,
+                &[f32::NEG_INFINITY, f32::NEG_INFINITY],
+                || 0.0,
+                None,
+            )
+            .expect_err("all -Inf masked logits must fail explicitly");
+            assert!(matches!(err_all_masked, EngError::BadRequest(_)));
+
+            for bad in [
+                &[f32::NEG_INFINITY, f32::NAN, 1.0][..],
+                &[f32::NEG_INFINITY, f32::INFINITY, 1.0][..],
+            ] {
+                let err = pick_row_masked(settings, bad, || 0.0, None)
+                    .expect_err("NaN or +Inf must never be silently masked out");
+                assert!(matches!(
+                    err,
+                    EngError::Backend {
+                        operation: "sample",
+                        ..
+                    }
+                ));
+            }
+        }
+
+        // End-to-end active LazyGrammarController with top_k=2, top_p=0.95, logprobs=2:
+        // disallowed tokens become -Inf while allowed finite tokens sample cleanly, and raw NaN
+        // at a disallowed index still fails explicitly.
+        let ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(5, 4, vec![]),
+            AllowedTokenSet::new(vec![1, 3], vec![]),
+        )
+        .into_boxed();
+        let mut sampler = Sampler::new(params(0.8, 0.95, 2), 11)
+            .with_logprobs(Some(2))
+            .unwrap()
+            .with_lazy_grammar(ctrl);
+        let picked = sampler
+            .sample(&[50.0, -0.0, 40.0, 0.0, 30.0])
+            .expect("active grammar mask must accept finite logits");
+        assert!(matches!(picked, 1 | 3), "picked disallowed token {picked}");
+        let logprobs = sampler.take_logprobs();
+        assert_eq!(logprobs.len(), 1);
+        assert_eq!(logprobs[0].top_logprobs[0].0, 1);
+        assert_eq!(logprobs[0].top_logprobs[1].0, 3);
+
+        let raw_nan_masked_pos = sampler
+            .sample(&[f32::NAN, 1.0, 2.0, 3.0, 4.0])
+            .expect_err("NaN at a masked-out index must still fail explicitly");
+        assert!(matches!(
+            raw_nan_masked_pos,
+            EngError::Backend {
+                operation: "sample",
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -3766,11 +3932,7 @@ mod tests {
             .enumerate()
             .map(|(index, &logit)| (index, f64::from(logit)))
             .collect();
-        ranked.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        ranked.sort_by(|a, b| compare_f64_desc_with_index(a.0, a.1, b.0, b.1));
         if settings.top_k() > 0 {
             ranked.truncate(settings.top_k() as usize);
         }
@@ -4045,12 +4207,7 @@ mod tests {
     /// probability, ties by token id.
     fn reference_top_ids(probs: &[f64], limit: usize) -> Vec<u32> {
         let mut order: Vec<usize> = (0..probs.len()).filter(|&id| probs[id] > 0.0).collect();
-        order.sort_by(|&a, &b| {
-            probs[b]
-                .partial_cmp(&probs[a])
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.cmp(&b))
-        });
+        order.sort_by(|&a, &b| compare_f64_desc_with_index(a, probs[a], b, probs[b]));
         order.truncate(limit);
         order.iter().map(|&id| id as u32).collect()
     }
@@ -4322,6 +4479,63 @@ mod tests {
         unarmed.record_device_greedy(7);
         assert!(unarmed.capture.is_none());
         assert_eq!(unarmed.rng_state(), unarmed_rng);
+    }
+
+    #[test]
+    fn compare_ranked_maintains_strict_total_order_across_nan_and_signed_zero() {
+        use super::compare_ranked;
+        let items = [
+            (0u32, 5.0f32),
+            (1, f32::NAN),
+            (2, 10.0),
+            (3, -0.0),
+            (4, 0.0),
+            (5, f32::INFINITY),
+            (6, f32::NEG_INFINITY),
+            (7, -f32::NAN),
+        ];
+        for &a in &items {
+            assert_eq!(compare_ranked(&a, &a), Ordering::Equal);
+            for &b in &items {
+                let ab = compare_ranked(&a, &b);
+                let ba = compare_ranked(&b, &a);
+                assert_eq!(ab, ba.reverse(), "antisymmetry broken for {a:?} vs {b:?}");
+                for &c in &items {
+                    let bc = compare_ranked(&b, &c);
+                    let ac = compare_ranked(&a, &c);
+                    if ab == Ordering::Less && bc == Ordering::Less {
+                        assert_eq!(ac, Ordering::Less, "transitivity broken: {a:?} {b:?} {c:?}");
+                    }
+                }
+            }
+        }
+        // Signed zeros share score equality and tie-break by lower token index.
+        assert_eq!(compare_ranked(&(3, -0.0), &(4, 0.0)), Ordering::Less);
+        assert_eq!(compare_ranked(&(4, -0.0), &(3, 0.0)), Ordering::Greater);
+        assert_eq!(
+            ranked_row(&[-0.0, 0.0, -0.0])
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            top_ranked(&[-0.0, 0.0, -0.0], 2)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert_eq!(Sampler::greedy().sample(&[-0.0, 0.0]).unwrap(), 0);
+        // NaN ranks below finite and infinite values without panicking.
+        assert_eq!(
+            compare_ranked(&(1, f32::NAN), &(2, 10.0)),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_ranked(&(1, f32::NAN), &(6, f32::NEG_INFINITY)),
+            Ordering::Greater
+        );
     }
 }
 
