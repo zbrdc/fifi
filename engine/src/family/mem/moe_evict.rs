@@ -1194,8 +1194,6 @@ pub(crate) struct MoeEvictController {
     hardware: HardwareClass,
     /// Bound PCI bus id (`0000:01:00.0`) for discrete CUDA sysfs link observation.
     pci_bus_id: Option<String>,
-    /// Last observed PCIe link `(generation, width)` when discrete PCIe telemetry exists.
-    pcie_link: Option<PcieLinkState>,
     /// Uncalibrated bandwidth prior (`GB/s` == `1_000 B/us`) from config, hardware class, or link.
     prior_pcie_gb_s: f64,
     /// Provenance category for `prior_pcie_gb_s`.
@@ -1284,17 +1282,7 @@ impl MoeEvictController {
             ));
         }
         let total = geom.total_experts()?;
-        let class_prior_gb_s = (TransferChannel::HostToDevicePcie.nominal_bps(hardware) / 1e9)
-            .clamp(MIN_OBSERVED_PCIE_GB_S, MAX_OBSERVED_PCIE_GB_S);
-        let custom_cfg_nominal = (cfg.nominal_pcie_gb_s - DEFAULT_NOMINAL_PCIE_GB_S).abs() > 1e-9;
-        let (prior_pcie_gb_s, prior_provenance) = if custom_cfg_nominal {
-            (
-                cfg.nominal_pcie_gb_s,
-                BandwidthProvenance::ConfigNominalPrior,
-            )
-        } else {
-            (class_prior_gb_s, BandwidthProvenance::HardwareClassPrior)
-        };
+        let (prior_pcie_gb_s, prior_provenance) = Self::bandwidth_prior(&cfg, hardware, None);
         let mut ctrl = Self {
             geom,
             cfg,
@@ -1306,7 +1294,6 @@ impl MoeEvictController {
             last_swap_epoch: None,
             hardware,
             pci_bus_id: None,
-            pcie_link: None,
             prior_pcie_gb_s,
             prior_provenance,
             calibrated_pcie_gb_s: None,
@@ -1407,33 +1394,22 @@ impl MoeEvictController {
     /// - Before any live PCIe transfer sample arrives, caps the initial PCIe prior to the
     ///   negotiated link's conservative effective throughput (protecting degraded links such
     ///   as laptop PCIe Gen1/Gen2 negotiation from optimistic class defaults).
-    /// - When the negotiated link changes at runtime, invalidates stale PCIe buckets inside
+    /// - When the negotiated link changes or becomes unavailable, invalidates stale PCIe buckets inside
     ///   `ResourceCostEstimator`, resets `observed_pcie_gb_s` and projected decode latency to
-    ///   the new topology prior, re-seeds E2 overlap priors when async staging is active, and
+    ///   the active prior, re-seeds E2 overlap priors when async staging is active, and
     ///   returns `true`.
-    pub(crate) fn observe_pcie_link(&mut self, link: PcieLinkState) -> bool {
+    pub(crate) fn observe_pcie_link(&mut self, link: Option<PcieLinkState>) -> bool {
         if self.hardware != HardwareClass::DiscreteCuda {
             return false;
         }
         let old_effective = self.effective_transfer_gb_s();
+        let prev_link = self.cost_estimator.observed_pcie_link();
         let changed = self.cost_estimator.observe_pcie_link(link);
-        let first_link = self.pcie_link.is_none();
-        self.pcie_link = Some(link);
-        if !self.policy_params_overridden && (changed || first_link) {
-            self.policy_params = CalibratedPolicyParams::for_hardware(self.hardware, Some(link));
+        if !self.policy_params_overridden && (changed || (prev_link.is_none() && link.is_some())) {
+            self.policy_params = CalibratedPolicyParams::for_hardware(self.hardware, link);
         }
-        let link_gb_s = link
-            .estimated_effective_gb_s()
-            .clamp(MIN_OBSERVED_PCIE_GB_S, MAX_OBSERVED_PCIE_GB_S);
-        let custom_cfg_nominal =
-            (self.cfg.nominal_pcie_gb_s - DEFAULT_NOMINAL_PCIE_GB_S).abs() > 1e-9;
-        if custom_cfg_nominal && self.cfg.nominal_pcie_gb_s < link_gb_s {
-            self.prior_pcie_gb_s = self.cfg.nominal_pcie_gb_s;
-            self.prior_provenance = BandwidthProvenance::ConfigNominalPrior;
-        } else {
-            self.prior_pcie_gb_s = link_gb_s;
-            self.prior_provenance = BandwidthProvenance::PcieTopologyPrior;
-        }
+        (self.prior_pcie_gb_s, self.prior_provenance) =
+            Self::bandwidth_prior(&self.cfg, self.hardware, link);
         if changed {
             self.calibrated_pcie_gb_s = None;
             self.bandwidth_samples = 0;
@@ -1455,11 +1431,11 @@ impl MoeEvictController {
     /// bus id through the authoritative capability contract (no-op on `IntegratedCuda` or
     /// non-Linux hosts) and forwards it to [`Self::observe_pcie_link`].
     pub(crate) fn observe_host_pcie_link(&mut self) -> bool {
-        crate::family::mem::resource_cost::active_pcie_link_for(
+        let link = crate::family::mem::resource_cost::active_pcie_link_for(
             self.hardware,
             self.pci_bus_id.as_deref(),
-        )
-        .is_some_and(|link| self.observe_pcie_link(link))
+        );
+        self.observe_pcie_link(link)
     }
 
     /// Shared engine-wide cadence-gated entry point that also checks for live PCIe link-state
@@ -1746,6 +1722,28 @@ impl MoeEvictController {
     fn max_evicted_layers(&self) -> usize {
         let pct_cap = (self.geom.layers * usize::from(self.cfg.max_evicted_layers_pct)) / 100;
         pct_cap.max(2).min(self.geom.layers)
+    }
+
+    fn bandwidth_prior(
+        cfg: &MoeEvictConfig,
+        hardware: HardwareClass,
+        link: Option<PcieLinkState>,
+    ) -> (f64, BandwidthProvenance) {
+        let topology_rate = link.map(|link| {
+            link.estimated_effective_gb_s()
+                .clamp(MIN_OBSERVED_PCIE_GB_S, MAX_OBSERVED_PCIE_GB_S)
+        });
+        let configured = cfg.nominal_pcie_gb_s;
+        let explicit = (configured - DEFAULT_NOMINAL_PCIE_GB_S).abs() > 1e-9;
+        if explicit && topology_rate.is_none_or(|rate| configured < rate) {
+            (configured, BandwidthProvenance::ConfigNominalPrior)
+        } else if let Some(rate) = topology_rate {
+            (rate, BandwidthProvenance::PcieTopologyPrior)
+        } else {
+            let rate = (TransferChannel::HostToDevicePcie.nominal_bps(hardware) / 1e9)
+                .clamp(MIN_OBSERVED_PCIE_GB_S, MAX_OBSERVED_PCIE_GB_S);
+            (rate, BandwidthProvenance::HardwareClassPrior)
+        }
     }
 
     fn effective_transfer_gb_s(&self) -> f64 {
@@ -3467,7 +3465,7 @@ impl MoeEvictController {
             bandwidth_samples: self.bandwidth_samples,
             bandwidth_provenance: self.effective_bandwidth_provenance(),
             hardware_class: self.hardware,
-            pcie_link: self.pcie_link,
+            pcie_link: self.cost_estimator.observed_pcie_link(),
             evictions_committed_total: self.evictions_committed_total,
             restorations_committed_total: self.restorations_committed_total,
             swaps_committed_total: self.swaps_committed_total,
@@ -4838,6 +4836,32 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_pcie_refresh_retires_old_topology_and_calibration() {
+        let expert_bytes = 2 << 20;
+        let geom = MoeHeatGeometry::with_default_granule(1, 16, 2, expert_bytes, 10_880);
+        let mut ctrl = MoeEvictController::new(geom, MoeEvictConfig::default()).unwrap();
+        ctrl.observe_pcie_link(Some(PcieLinkState {
+            generation: 3,
+            width: 4,
+        }));
+        ctrl.record_pcie_bandwidth_sample(expert_bytes, 1_000);
+        assert!(ctrl.report().bandwidth_is_measured);
+
+        // A bound address whose facts cannot be resolved must not borrow another GPU's link.
+        ctrl.pci_bus_id = Some("unavailable".into());
+        assert!(ctrl.observe_host_pcie_link());
+        let report = ctrl.report();
+        assert_eq!(report.pcie_link, None);
+        assert_eq!(report.calibrated_pcie_gb_s, None);
+        assert_eq!(report.bandwidth_samples, 0);
+        assert_eq!(
+            report.bandwidth_provenance,
+            BandwidthProvenance::HardwareClassPrior,
+        );
+        assert!(!ctrl.observe_host_pcie_link());
+    }
+
+    #[test]
     fn moe_evict_pcie_link_topology_sets_prior_and_invalidates_stale_calibration() {
         let expert_bytes = 2 << 20;
         let geom = MoeHeatGeometry::with_default_granule(1, 16, 2, expert_bytes, 10_880);
@@ -4858,10 +4882,10 @@ mod tests {
 
         // Initial degraded laptop link (PCIe Gen1 x8 -> 1.44 GB/s) caps initial prior below 16 GB/s
         // while staying marked as PcieTopologyPrior (0 measured samples).
-        assert!(!ctrl.observe_pcie_link(PcieLinkState {
+        assert!(!ctrl.observe_pcie_link(Some(PcieLinkState {
             generation: 1,
             width: 8,
-        }));
+        })));
         let prior_rep = ctrl.report();
         assert!((prior_rep.observed_pcie_gb_s - 1.44).abs() < 1e-6);
         assert!((prior_rep.prior_pcie_gb_s - 1.44).abs() < 1e-6);
@@ -4886,20 +4910,20 @@ mod tests {
             cal_rep.bandwidth_provenance,
             BandwidthProvenance::MeasuredCalibrated
         );
-        assert!(!ctrl.observe_pcie_link(PcieLinkState {
+        assert!(!ctrl.observe_pcie_link(Some(PcieLinkState {
             generation: 1,
             width: 8,
-        }));
+        })));
         assert!((ctrl.report().observed_pcie_gb_s - after_sample).abs() < 1e-9);
         assert_eq!(ctrl.report().bandwidth_samples, 1);
 
         // Link upshifts Gen1 x8 -> Gen4 x16 (22.40 GB/s): invalidates stale calibration, clears
         // sample count back to topology prior 22.40 GB/s (unclamped by default nominal 16.0), and
         // re-seeds E2 overlap prior.
-        assert!(ctrl.observe_pcie_link(PcieLinkState {
+        assert!(ctrl.observe_pcie_link(Some(PcieLinkState {
             generation: 4,
             width: 16,
-        }));
+        })));
         let upshift_rep = ctrl.report();
         assert!((upshift_rep.observed_pcie_gb_s - 22.40).abs() < 1e-6);
         assert_eq!(upshift_rep.calibrated_pcie_gb_s, None);
@@ -4924,10 +4948,10 @@ mod tests {
             },
         )
         .expect("capped ctrl");
-        assert!(!capped_ctrl.observe_pcie_link(PcieLinkState {
+        assert!(!capped_ctrl.observe_pcie_link(Some(PcieLinkState {
             generation: 4,
             width: 16,
-        }));
+        })));
         assert!((capped_ctrl.report().prior_pcie_gb_s - 4.0).abs() < 1e-6);
         assert_eq!(
             capped_ctrl.report().bandwidth_provenance,
@@ -4943,10 +4967,10 @@ mod tests {
             HardwareClass::IntegratedCuda,
         )
         .expect("integrated ctrl");
-        assert!(!int_ctrl.observe_pcie_link(PcieLinkState {
+        assert!(!int_ctrl.observe_pcie_link(Some(PcieLinkState {
             generation: 4,
             width: 16,
-        }));
+        })));
         let int_rep = int_ctrl.report();
         assert_eq!(int_rep.hardware_class, HardwareClass::IntegratedCuda);
         assert_eq!(
@@ -5080,10 +5104,10 @@ mod tests {
         )
         .expect("narrow pcie auto ctrl");
         narrow.commit_plan_with_heat(&evict_plan, &heat, 512);
-        narrow.observe_pcie_link(PcieLinkState {
+        narrow.observe_pcie_link(Some(PcieLinkState {
             generation: 3,
             width: 4,
-        });
+        }));
         assert_eq!(narrow.policy_params().backing_hysteresis_streak, 3);
         let narrow_dec = narrow.resolve_effective_rebalance(RebalanceContext::from_runtime(
             false, 2, true, false, false, 0.25,

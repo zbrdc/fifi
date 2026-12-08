@@ -242,24 +242,25 @@ pub(crate) fn cuda_hardware_profile_for_context(
     not(any(test, all(feature = "native-cuda", target_os = "linux"))),
     allow(dead_code)
 )]
-pub(crate) fn is_valid_pci_bus_id(bus_id: &str) -> bool {
-    let bytes = bus_id.as_bytes();
-    bytes.len() == 12
-        && bytes[..4]
-            .iter()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-        && bytes[4] == b':'
-        && bytes[5..7]
-            .iter()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-        && bytes[7] == b':'
-        && bytes[8..10]
-            .iter()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-        && bytes[10] == b'.'
-        && bytes[11..12]
-            .iter()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+fn pci_sysfs_address(bus_id: &str) -> Option<String> {
+    let normalized = bus_id.trim().to_ascii_lowercase();
+    let (domain, address) = normalized.split_once(':')?;
+    if !(4..=8).contains(&domain.len()) || !domain.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [bus_hi, bus_lo, b':', slot_hi, slot_lo, b'.', function] = address.as_bytes() else {
+        return None;
+    };
+    if !bus_hi.is_ascii_hexdigit()
+        || !bus_lo.is_ascii_hexdigit()
+        || !matches!(slot_hi, b'0'..=b'1')
+        || !slot_lo.is_ascii_hexdigit()
+        || !matches!(function, b'0'..=b'7')
+    {
+        return None;
+    }
+    let domain = u32::from_str_radix(domain, 16).ok()?;
+    Some(format!("{domain:04x}:{address}"))
 }
 
 #[cfg_attr(
@@ -291,16 +292,16 @@ fn read_pcie_link_in_dir(device_dir: &std::path::Path, speed_attr: &str) -> (u32
 }
 
 /// Authoritative sysfs PCIe link capability reader (`max_link_speed` + `current_link_width`)
-/// shared with `capability::tuning::HardwareFacts`. Rejects malformed or uppercase bus ids.
+/// shared with `capability::tuning::HardwareFacts`. Accepts Linux and driver PCI addresses.
 #[cfg_attr(
     not(any(test, all(feature = "native-cuda", target_os = "linux"))),
     allow(dead_code)
 )]
 pub(crate) fn pcie_max_link_of(bus_id: &str, sysfs_root: &std::path::Path) -> (u32, u32) {
-    if !is_valid_pci_bus_id(bus_id) {
+    let Some(address) = pci_sysfs_address(bus_id) else {
         return (0, 0);
-    }
-    read_pcie_link_in_dir(&sysfs_root.join(bus_id), "max_link_speed")
+    };
+    read_pcie_link_in_dir(&sysfs_root.join(address), "max_link_speed")
 }
 
 #[cfg(target_os = "linux")]
@@ -312,40 +313,33 @@ pub(crate) fn active_nvidia_pcie_link_in(
     bus_id: Option<&str>,
     sysfs_root: &std::path::Path,
 ) -> Option<(u32, u32)> {
-    if let Some(raw) = bus_id {
-        let normalized = raw.trim().to_ascii_lowercase();
-        if !is_valid_pci_bus_id(&normalized) {
+    let path = if let Some(bus_id) = bus_id {
+        sysfs_root.join(pci_sysfs_address(bus_id)?)
+    } else {
+        let mut gpus = std::fs::read_dir(sysfs_root)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                std::fs::read_to_string(path.join("vendor"))
+                    .is_ok_and(|vendor| vendor.trim() == "0x10de")
+                    && std::fs::read_to_string(path.join("class"))
+                        .is_ok_and(|class| class.trim().starts_with("0x03"))
+            });
+        // Count device identities before reading their rates. An unreadable link on a second
+        // GPU does not establish that the context belongs to the first GPU.
+        let only_gpu = gpus.next()?;
+        if gpus.next().is_some() {
             return None;
         }
-        let (link_gen, width) =
-            read_pcie_link_in_dir(&sysfs_root.join(normalized), "current_link_speed");
-        return (link_gen > 0 && width > 0).then_some((link_gen, width));
-    }
-    let entries = std::fs::read_dir(sysfs_root).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(vendor) = std::fs::read_to_string(path.join("vendor")) else {
-            continue;
-        };
-        if vendor.trim() != "0x10de" {
-            continue;
-        }
-        let class = std::fs::read_to_string(path.join("class"))
-            .ok()
-            .unwrap_or_default();
-        if !class.trim().starts_with("0x03") {
-            continue;
-        }
-        let (link_gen, width) = read_pcie_link_in_dir(&path, "current_link_speed");
-        if link_gen > 0 && width > 0 {
-            return Some((link_gen, width));
-        }
-    }
-    None
+        only_gpu
+    };
+    let (link_gen, width) = read_pcie_link_in_dir(&path, "current_link_speed");
+    (link_gen > 0 && width > 0).then_some((link_gen, width))
 }
 
 /// Returns the live negotiated `(generation, width)` from `/sys/bus/pci/devices` using the
-/// bound `bus_id` when known, or discovering the NVIDIA display device otherwise.
+/// bound `bus_id` when known, or the sole NVIDIA display device when unambiguous.
 #[cfg(target_os = "linux")]
 #[cfg_attr(
     not(any(test, all(feature = "native-cuda", target_os = "linux"))),
@@ -422,35 +416,42 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn active_pcie_link_targets_bound_bus_id_before_fallback_scan() {
-        let base = std::env::temp_dir().join(format!("fifi-probe-pcie-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let d0 = base.join("0000:01:00.0");
-        let d1 = base.join("0000:02:00.0");
-        std::fs::create_dir_all(&d0).unwrap();
-        std::fs::create_dir_all(&d1).unwrap();
-        std::fs::write(d0.join("vendor"), "0x10de\n").unwrap();
-        std::fs::write(d0.join("class"), "0x030000\n").unwrap();
-        std::fs::write(d0.join("current_link_speed"), "16.0 GT/s PCIe\n").unwrap();
-        std::fs::write(d0.join("current_link_width"), "16\n").unwrap();
-        std::fs::write(d1.join("vendor"), "0x10de\n").unwrap();
-        std::fs::write(d1.join("class"), "0x030200\n").unwrap();
-        std::fs::write(d1.join("current_link_speed"), "2.5 GT/s PCIe\n").unwrap();
-        std::fs::write(d1.join("current_link_width"), "8\n").unwrap();
+    fn active_pcie_link_matches_the_device_and_rejects_ambiguous_discovery() {
+        let sysfs = tempfile::tempdir().unwrap();
+        let base = sysfs.path();
+        let first = base.join("0000:05:00.0");
+        let second = base.join("0000:0b:00.0");
+        for device in [&first, &second] {
+            std::fs::create_dir(device).unwrap();
+            std::fs::write(device.join("vendor"), "0x10de\n").unwrap();
+            std::fs::write(device.join("class"), "0x030200\n").unwrap();
+        }
+        std::fs::write(first.join("current_link_speed"), "8.0 GT/s PCIe\n").unwrap();
+        std::fs::write(first.join("current_link_width"), "4\n").unwrap();
 
+        assert_eq!(super::active_nvidia_pcie_link_in(None, base), None);
         assert_eq!(
-            super::active_nvidia_pcie_link_in(Some("0000:02:00.0"), &base),
-            Some((1, 8))
+            super::active_nvidia_pcie_link_in(Some("0000:05:00.0"), base),
+            Some((3, 4))
         );
         assert_eq!(
-            super::active_nvidia_pcie_link_in(Some("0000:01:00.0"), &base),
-            Some((4, 16))
-        );
-        assert_eq!(
-            super::active_nvidia_pcie_link_in(Some("bad-id"), &base),
+            super::active_nvidia_pcie_link_in(Some("0000:0b:00.0"), base),
             None
         );
-        assert!(super::active_nvidia_pcie_link_in(None, &base).is_some());
-        let _ = std::fs::remove_dir_all(&base);
+        std::fs::write(second.join("current_link_speed"), "16.0 GT/s PCIe\n").unwrap();
+        std::fs::write(second.join("current_link_width"), "16\n").unwrap();
+        std::fs::write(second.join("max_link_speed"), "32.0 GT/s PCIe\n").unwrap();
+        assert_eq!(
+            super::active_nvidia_pcie_link_in(Some(" 00000000:0B:00.0 "), base),
+            Some((4, 16))
+        );
+        assert_eq!(super::pcie_max_link_of("00000000:0B:00.0", base), (5, 16));
+        assert_eq!(
+            super::active_nvidia_pcie_link_in(Some("bad-id"), base),
+            None
+        );
+
+        std::fs::write(second.join("vendor"), "0x1002\n").unwrap();
+        assert_eq!(super::active_nvidia_pcie_link_in(None, base), Some((3, 4)));
     }
 }

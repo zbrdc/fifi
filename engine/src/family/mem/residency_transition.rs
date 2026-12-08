@@ -479,9 +479,7 @@ pub(crate) fn execute_prefill_transition<T: ResidencyTransitionTarget>(
     };
     let mut pcie_link_changed = false;
     let eval = if let Some(rt) = runtime.as_deref_mut() {
-        if let Some(link) = pcie_link {
-            pcie_link_changed = rt.controller.observe_pcie_link(link);
-        }
+        pcie_link_changed = rt.controller.observe_pcie_link(pcie_link);
         if rt.current_mode() == ResidencyMode::DecodeAdaptiveCache {
             let now_secs = rt.elapsed_secs();
             let headroom = target
