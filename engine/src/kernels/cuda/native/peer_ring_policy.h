@@ -26,6 +26,20 @@ constexpr bool is_ascii_space(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
 
+constexpr bool str_eq_exact(const char *value, const char *target) {
+    if (value == nullptr || target == nullptr) {
+        return false;
+    }
+    while (*target != '\0') {
+        if (*value != *target) {
+            return false;
+        }
+        ++value;
+        ++target;
+    }
+    return *value == '\0';
+}
+
 constexpr bool str_eq_trimmed_ci(const char *value, const char *target_lower) {
     if (value == nullptr || target_lower == nullptr) {
         return false;
@@ -63,9 +77,9 @@ constexpr PollMode parse_poll_mode(const char *value) {
 }
 
 // Opt-in multiblock execution (`1` uncapped up to kMaxBlocks, `auto` SM-capped); unset/0 is Off.
+// Preserves the historical exact-"1" gate so stray whitespace/booleans never enable multiblock.
 constexpr MultiblockMode parse_multiblock_mode(const char *value) {
-    if (str_eq_trimmed_ci(value, "1") || str_eq_trimmed_ci(value, "true") ||
-        str_eq_trimmed_ci(value, "on") || str_eq_trimmed_ci(value, "yes")) {
+    if (str_eq_exact(value, "1")) {
         return MultiblockMode::On;
     }
     if (str_eq_trimmed_ci(value, "auto")) {
