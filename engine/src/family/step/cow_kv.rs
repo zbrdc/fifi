@@ -18,6 +18,40 @@ use crate::family::kv_format::KvTransformMeta;
 /// Fixed tokens per physical KV8 block (`128`, matching `SessionParkStore::BLOCK_TOKENS`).
 pub(crate) const COW_KV_BLOCK_TOKENS: usize = 128;
 
+/// Opt-in switch for two-stage shared-prefix cascade decode attention on GPU CoW pools
+/// (`FIFI_HONEYCOMB_CASCADE_ATTN=1`, default-off until qualified).
+pub(crate) const CASCADE_ATTN_VAR: &str = "FIFI_HONEYCOMB_CASCADE_ATTN";
+
+/// Parses `FIFI_HONEYCOMB_CASCADE_ATTN` via shared tri-state `env_switch` (default-off).
+pub(crate) fn cascade_attn_wanted_from_raw(raw: Option<&str>) -> Result<bool, crate::EngError> {
+    Ok(crate::env_switch::parse_auto_or_bool(CASCADE_ATTN_VAR, raw)
+        .map_err(crate::EngError::BadRequest)?
+        .unwrap_or(false))
+}
+
+/// Computes the exact number of common leading non-null physical blocks shared by all
+/// `tables.len() >= 2` sequences strictly below each sequence's current append position `pos`
+/// (so every sequence has `kv_len = pos + 1 > shared_blocks * 128`).
+pub(crate) fn common_shared_prefix_blocks_from_tables(tables: &[(&[u32], usize)]) -> usize {
+    if tables.len() < 2 {
+        return 0;
+    }
+    let min_full = tables
+        .iter()
+        .map(|(bt, pos)| (*pos / COW_KV_BLOCK_TOKENS).min(bt.len()))
+        .min()
+        .unwrap_or(0);
+    let mut shared = 0usize;
+    for b in 0..min_full {
+        let p0 = tables[0].0[b];
+        if p0 == 0 || !tables[1..].iter().all(|(bt, _)| bt[b] == p0) {
+            break;
+        }
+        shared += 1;
+    }
+    shared
+}
+
 /// Structural attention geometry checked before arming `StepCowPool` on a `LoopStep`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CowKvGeometry {
@@ -127,14 +161,20 @@ pub(crate) fn plan_cow_pool_blocks(
 
 #[cfg(feature = "native-cuda")]
 mod cuda {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
-    use super::{COW_KV_BLOCK_TOKENS, CowBlockAccounting, CowKvGeometry, plan_cow_pool_blocks};
+    use super::{
+        CASCADE_ATTN_VAR, COW_KV_BLOCK_TOKENS, CowBlockAccounting, CowKvGeometry,
+        cascade_attn_wanted_from_raw, common_shared_prefix_blocks_from_tables,
+        plan_cow_pool_blocks,
+    };
     use crate::EngError;
+    use crate::family::decode_step::draw::route;
     use crate::family::decode_step::hadamard;
     use crate::family::decode_step::window::WindowScratch;
     use crate::family::kv_format::KvTransformMeta;
+    use crate::family::sampler::Sampler;
     use crate::family::session_park::{
         AnchorKind, GPU_COW_VAR, SessionParkStore, gpu_cow_plan_decision,
         gpu_cow_wanted_with_default,
@@ -155,6 +195,7 @@ mod cuda {
     use crate::kernels::cuda::prefill::attn_prep_chunk::{
         AttnPrepChunkCall, AttnPrepChunkShape, PrepChunkMode,
     };
+    use crate::kernels::cuda::resident::add_rmsnorm_q8::AddNormQ8Call;
     use crate::kernels::cuda::resident::attn_decode::AttnSplit;
     use crate::kernels::cuda::resident::attn_decode_q8::attn_q8_part_bytes_for;
     use crate::kernels::cuda::resident::attn_prep::{
@@ -167,10 +208,14 @@ mod cuda {
         Kv8BtDecodeMultiCall, Kv8BtPrefillCall, Kv8BtRow, Kv8BtRows,
     };
     use crate::kernels::cuda::resident::multi_row::{KvRow, KvRows, StateRows};
+    use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
+    use crate::kernels::cuda::resident::shortlist;
     use crate::kernels::cuda::resident::step_params::{
         OFFSET_STATUS, STEP_PARAMS_BYTES, StepParams,
     };
-    use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
+    use crate::kernels::cuda::{
+        CudaContext, DeviceBuffer, DeviceRange, DeviceStream, NativeWeight,
+    };
     use crate::tokenizer::TokenizerIdentity;
     use crate::weights::GgufHeader;
 
@@ -184,6 +229,23 @@ mod cuda {
         family: &'static str,
         max_blocks_per_seq: usize,
         window_rows_buf: RefCell<Option<DeviceBuffer>>,
+        cascade_enabled: bool,
+        cascade_dispatches: Cell<u64>,
+        cascade_shared_tokens_total: Cell<u64>,
+        cascade_hbm_bytes_saved_total: Cell<u64>,
+    }
+
+    impl Drop for StepCowPool {
+        fn drop(&mut self) {
+            let dispatches = self.cascade_dispatches.get();
+            if dispatches > 0 {
+                eprintln!(
+                    "step cow: cascade_attn summary (dispatches={dispatches}, shared_tokens_total={}, hbm_bytes_saved={:.2} MiB)",
+                    self.cascade_shared_tokens_total.get(),
+                    self.cascade_hbm_bytes_saved_total.get() as f64 / (1024.0 * 1024.0),
+                );
+            }
+        }
     }
 
     impl StepCowPool {
@@ -251,7 +313,10 @@ mod cuda {
                 geom.head_dim,
                 total_blocks,
             )?;
-            let cc = ctx.compute_capability().unwrap_or((0, 0));
+            let cc = ctx
+                .device_attributes()
+                .map(|a| a.compute_capability)
+                .unwrap_or((0, 0));
             let vram_bytes = gpu_pool.total_vram_bytes() as u64;
             let decision =
                 gpu_cow_plan_decision(cc, env_set.then_some(true), false, Some(vram_bytes));
@@ -290,6 +355,20 @@ mod cuda {
                 },
                 None,
             );
+            let cascade_raw =
+                crate::env_switch::read_env_opt(CASCADE_ATTN_VAR, std::env::var(CASCADE_ATTN_VAR))
+                    .map_err(EngError::BadRequest)?;
+            let cascade_enabled = cascade_attn_wanted_from_raw(cascade_raw.as_deref())?;
+            if cascade_enabled {
+                eprintln!(
+                    "{family} cuda: step cow cascade_attn = on ({CASCADE_ATTN_VAR}=1, layers={}, hq={}, hkv={}, d={}, tx={})",
+                    geom.attend_slots,
+                    geom.heads_q,
+                    geom.heads_kv,
+                    geom.head_dim,
+                    geom.kv_transform.tag(),
+                );
+            }
             Ok(Some(Self {
                 pool: Rc::new(RefCell::new(gpu_pool)),
                 ns: RefCell::new(ns),
@@ -297,6 +376,10 @@ mod cuda {
                 family,
                 max_blocks_per_seq,
                 window_rows_buf: RefCell::new(None),
+                cascade_enabled,
+                cascade_dispatches: Cell::new(0),
+                cascade_shared_tokens_total: Cell::new(0),
+                cascade_hbm_bytes_saved_total: Cell::new(0),
             }))
         }
 
@@ -441,6 +524,50 @@ mod cuda {
             &self.window_rows_buf
         }
 
+        pub(crate) fn cascade_enabled(&self) -> bool {
+            self.cascade_enabled
+        }
+
+        pub(crate) fn common_shared_prefix_tokens(&self, parts: &[(&StepCowPart, usize)]) -> usize {
+            if !self.cascade_enabled || parts.len() < 2 {
+                return 0;
+            }
+            let tables: Vec<(&[u32], usize)> = parts
+                .iter()
+                .map(|&(p, pos)| (p.handle.host_blocks(), pos))
+                .collect();
+            common_shared_prefix_blocks_from_tables(&tables).saturating_mul(KV8_BT_BLOCK_TOKENS)
+        }
+
+        pub(crate) fn record_cascade_dispatch(&self, n: usize, shared_prefix_tokens: usize) {
+            let prev = self.cascade_dispatches.get();
+            self.cascade_dispatches.set(prev.saturating_add(1));
+            self.cascade_shared_tokens_total.set(
+                self.cascade_shared_tokens_total
+                    .get()
+                    .saturating_add(shared_prefix_tokens as u64),
+            );
+            // Each CTA group of up to 4 sequences reads the shared prefix once instead of `n` times.
+            let per_tok_layer =
+                self.geom.heads_kv * 2 * (self.geom.head_dim + (self.geom.head_dim / 32) * 2);
+            let groups = n.div_ceil(4);
+            let saved_reads = n.saturating_sub(groups);
+            let saved_bytes = (saved_reads as u64)
+                .saturating_mul(shared_prefix_tokens as u64)
+                .saturating_mul(per_tok_layer as u64);
+            self.cascade_hbm_bytes_saved_total.set(
+                self.cascade_hbm_bytes_saved_total
+                    .get()
+                    .saturating_add(saved_bytes),
+            );
+            if prev == 0 {
+                eprintln!(
+                    "step cow: cascade_attn active (n={n}, shared_prefix_tokens={shared_prefix_tokens}, layer_hbm_saved={:.2} MiB)",
+                    saved_bytes as f64 / (1024.0 * 1024.0),
+                );
+            }
+        }
+
         pub(crate) fn accounting(&self, logical_tokens_total: usize) -> CowBlockAccounting {
             let st = self.pool.borrow().stats();
             let bytes_per_block = self.pool.borrow().bytes_per_block();
@@ -494,6 +621,10 @@ mod cuda {
                 family: "qwen36-test",
                 max_blocks_per_seq,
                 window_rows_buf: RefCell::new(None),
+                cascade_enabled: false,
+                cascade_dispatches: Cell::new(0),
+                cascade_shared_tokens_total: Cell::new(0),
+                cascade_hbm_bytes_saved_total: Cell::new(0),
             })
         }
     }
@@ -568,6 +699,7 @@ mod cuda {
         /// Exports DeltaNet recurrent+conv state from `state` plus `0..fed` KV8 planes directly
         /// from `GpuKvBlockPool` into the canonical [`StateSnapshot`] format (bit-identical to
         /// contiguous `LoopStep` snapshots).
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn save_park_anchor(
             &self,
             park: &mut crate::family::session_park::SessionParkStore,
@@ -949,12 +1081,14 @@ mod cuda {
     }
 
     /// Dispatches batched multi-row decode append + attention over a shared [`GpuKvBlockPool`]
-    /// slab for `n` concurrent `LoopPart`s, preserving exact Hadamard KV invariance.
+    /// slab for `n` concurrent `LoopPart`s, preserving exact Hadamard KV invariance and routing
+    /// to two-stage shared-prefix cascade attention when `FIFI_HONEYCOMB_CASCADE_ATTN=1` and a
+    /// common physical block prefix is present.
     #[allow(clippy::too_many_arguments)]
     fn multi_row_attend_cow(
         ctx: &CudaContext,
         stream: &DeviceStream,
-        pool: &RefCell<GpuKvBlockPool>,
+        cow_pool: &StepCowPool,
         tx: KvTransformMeta,
         slot: usize,
         n: usize,
@@ -964,9 +1098,11 @@ mod cuda {
         [query, k_rows, v_rows, proj, attended]: [DeviceRange<'_>; 5],
         part: &DeviceBuffer,
         bt_rows: &Kv8BtRows<'_>,
+        cascade_shared_prefix: usize,
     ) -> Result<(), EngError> {
         hadamard::rotate_qkv_rows(ctx, stream, tx, slot, n, hq, hkv, hd, query, k_rows, v_rows)?;
-        let pool_guard = pool.borrow();
+        let pool_rc = cow_pool.pool_rc();
+        let pool_guard = pool_rc.borrow();
         let slab = pool_guard.layer_slab(slot)?;
         ctx.kv8_bt_append_multi(
             stream,
@@ -979,25 +1115,32 @@ mod cuda {
             },
         )?;
         let gated_proj = (!tx.uses_hadamard()).then_some(proj);
-        ctx.kv8_bt_decode_multi(
-            stream,
-            Kv8BtDecodeMultiCall {
-                slab,
-                n_head: hq,
-                ld: if gated_proj.is_some() { ld } else { 0 },
-                split: AttnSplit {
-                    max_splits: row_splits,
-                    min_keys: AttnSplit::Q8.min_keys,
-                },
-                window: 0,
-                scale,
-                q: query,
-                proj: gated_proj,
-                rows: bt_rows,
-                part: part.range(0, attn_q8_part_bytes_for(n, hq, hd, row_splits)?)?,
-                out: attended,
+        let call = Kv8BtDecodeMultiCall {
+            slab,
+            n_head: hq,
+            ld: if gated_proj.is_some() { ld } else { 0 },
+            split: AttnSplit {
+                max_splits: row_splits,
+                min_keys: AttnSplit::Q8.min_keys,
             },
-        )?;
+            window: 0,
+            scale,
+            q: query,
+            proj: gated_proj,
+            rows: bt_rows,
+            part: part.range(0, attn_q8_part_bytes_for(n, hq, hd, row_splits)?)?,
+            out: attended,
+        };
+        if cow_pool.cascade_enabled()
+            && n >= 2
+            && row_splits >= 2
+            && cascade_shared_prefix >= KV8_BT_BLOCK_TOKENS
+        {
+            ctx.kv8_bt_cascade_decode_multi(stream, call, cascade_shared_prefix)?;
+            cow_pool.record_cascade_dispatch(n, cascade_shared_prefix);
+        } else {
+            ctx.kv8_bt_decode_multi(stream, call)?;
+        }
         hadamard::finish_attn_out(ctx, stream, tx, slot, n, hq, hd, ld, attended, proj)
     }
 
@@ -1010,6 +1153,7 @@ mod cuda {
         q8_kv: bool,
         cow_pool: Option<&StepCowPool>,
         bt_rows: Option<&Kv8BtRows<'_>>,
+        cascade_shared_prefix: usize,
         tx: KvTransformMeta,
         slot: usize,
         n: usize,
@@ -1024,7 +1168,7 @@ mod cuda {
             multi_row_attend_cow(
                 ctx,
                 stream,
-                &pool.pool_rc(),
+                pool,
                 tx,
                 slot,
                 n,
@@ -1034,6 +1178,7 @@ mod cuda {
                 bufs,
                 part,
                 bt,
+                cascade_shared_prefix,
             )
         } else {
             hadamard::multi_row_attend(
@@ -1216,6 +1361,7 @@ mod cuda {
         pub(crate) rec: Vec<StateRows<'b>>,
         pub(crate) kv: Vec<KvRows<'b>>,
         pub(crate) cow_bt: Option<Kv8BtRows<'b>>,
+        pub(crate) cascade_shared_prefix: usize,
         pub(crate) k_rows: DeviceRange<'b>,
         pub(crate) v_rows: DeviceRange<'b>,
     }
@@ -1309,6 +1455,7 @@ mod cuda {
         spec: &StepPlanSpec,
         q8_kv: bool,
         parts: &[(&'b State, &'b DeviceBuffer, Option<&'b StepCowPart>)],
+        positions: &[usize],
         cow_pool: Option<&StepCowPool>,
         cow_buf: Option<&'b DeviceBuffer>,
         k_buf: &'b DeviceBuffer,
@@ -1377,7 +1524,7 @@ mod cuda {
         }
         let kv = ctx.kv_rows_layers(stream, &window.kv_tables, &kv_layers)?;
 
-        let cow_bt = match (cow_pool, cow_buf) {
+        let (cow_bt, cascade_shared_prefix) = match (cow_pool, cow_buf) {
             (Some(pool), Some(buf)) => {
                 let items: Vec<_> = parts
                     .iter()
@@ -1388,9 +1535,18 @@ mod cuda {
                         ))
                     })
                     .collect::<Result<_, EngError>>()?;
-                Some(pool.build_window_bt_rows(ctx, stream, buf, &items)?)
+                let pos_pairs: Vec<_> = items
+                    .iter()
+                    .zip(positions.iter().copied())
+                    .map(|(&(cow, _), pos)| (cow, pos))
+                    .collect();
+                let shared = pool.common_shared_prefix_tokens(&pos_pairs);
+                (
+                    Some(pool.build_window_bt_rows(ctx, stream, buf, &items)?),
+                    shared,
+                )
             }
-            _ => None,
+            _ => (None, 0),
         };
         let kv_row_bytes = m * spec.heads_kv * spec.head_dim * 4;
         Ok(StepWindowTables {
@@ -1398,6 +1554,7 @@ mod cuda {
             rec,
             kv,
             cow_bt,
+            cascade_shared_prefix,
             k_rows: k_buf.range(0, kv_row_bytes)?,
             v_rows: v_buf.range(0, kv_row_bytes)?,
         })
@@ -1441,6 +1598,65 @@ mod cuda {
             positions.push(pos);
         }
         Ok((positions, step_params))
+    }
+
+    /// Runs final RMSNorm + LM head matvec + batched token draw + per-part status fault check for
+    /// a multi-sequence decode window.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_window_draw_and_status<'a>(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        window: &WindowScratch,
+        head: &NativeWeight,
+        output_norm: &DeviceBuffer,
+        final_resid: &DeviceBuffer,
+        normed: &DeviceBuffer,
+        normed_q8: &DeviceBuffer,
+        h: usize,
+        eps: f32,
+        positions: &[usize],
+        samplers: &[&Sampler],
+        sampler_vocab: usize,
+        part_params: impl Iterator<Item = &'a DeviceBuffer>,
+    ) -> Result<Vec<u32>, EngError> {
+        let m = positions.len();
+        let norm_w = output_norm.range(0, h * 4)?;
+        let q8_bytes = q8_1_bytes(h, m)
+            .ok_or_else(|| EngError::BadRequest("window decode: q8 norm bytes overflow".into()))?;
+        ctx.add_rmsnorm_q8(
+            stream,
+            AddNormQ8Call {
+                rows: m,
+                n: h,
+                eps,
+                h: final_resid.range(0, m * h * 4)?,
+                delta: None,
+                weight: norm_w,
+                norm_out: normed.range(0, m * h * 4)?,
+                q8: normed_q8.range(0, q8_bytes)?,
+            },
+        )?;
+        let logits_range = window.logits.range(0, m * window.head_rows * 4)?;
+        ctx.matvec_native_invariant(stream, head, normed_q8.range(0, q8_bytes)?, logits_range, m)?;
+        let routes: Vec<_> = positions
+            .iter()
+            .zip(samplers)
+            .map(|(&pos, sampler)| route(sampler, pos as u64, shortlist::WIDE_K, sampler_vocab))
+            .collect();
+        let drawn = window.draw.draw(ctx, stream, &window.logits, &routes)?;
+        let mut fault = 0i32;
+        for params in part_params {
+            let mut word = [0u8; 4];
+            params.read_at(stream, OFFSET_STATUS, &mut word)?;
+            let status = i32::from_le_bytes(word);
+            if status != 0 && fault == 0 {
+                fault = status;
+            }
+        }
+        if fault != 0 {
+            return Err(crate::family::graph_state::book::status_error(fault));
+        }
+        Ok(drawn)
     }
 
     /// Caps a trained context ceiling against an active GPU CoW slab's usable cells.
@@ -1515,9 +1731,10 @@ mod cuda {
 pub(crate) use cuda::{
     StepCowAttend, StepCowPart, StepCowPool, StepWindowTables, alloc_step_part_state,
     build_step_window_tables, cow_cap_ceiling, dormant_window_after_step,
-    dormant_window_before_step, export_step_snapshot, import_step_snapshot,
-    multi_row_attend_dispatch, open_step_state_cow_or_dormant, prepare_window_cow,
-    prepare_window_step_params, restore_cow_park_anchor_opt, save_cow_park_anchor_opt,
+    dormant_window_before_step, export_step_snapshot, finish_window_draw_and_status,
+    import_step_snapshot, multi_row_attend_dispatch, open_step_state_cow_or_dormant,
+    prepare_window_cow, prepare_window_step_params, restore_cow_park_anchor_opt,
+    save_cow_park_anchor_opt,
 };
 
 #[cfg(test)]
@@ -1635,6 +1852,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cascade_attn_env_switch_is_default_off_and_common_prefix_detects_divergence() {
+        assert!(!cascade_attn_wanted_from_raw(None).unwrap());
+        assert!(!cascade_attn_wanted_from_raw(Some("")).unwrap());
+        assert!(!cascade_attn_wanted_from_raw(Some("0")).unwrap());
+        assert!(cascade_attn_wanted_from_raw(Some("1")).unwrap());
+        assert!(!cascade_attn_wanted_from_raw(Some("auto")).unwrap());
+        assert!(cascade_attn_wanted_from_raw(Some("invalid-val")).is_err());
+
+        // Single sequence: never cascades.
+        assert_eq!(
+            common_shared_prefix_blocks_from_tables(&[(&[1, 2, 3], 300)]),
+            0
+        );
+        // 3 sequences share blocks 1, 2, 3, diverge at block 3 (ids 4, 5, 6), all pos >= 384.
+        assert_eq!(
+            common_shared_prefix_blocks_from_tables(&[
+                (&[1, 2, 3, 4], 400),
+                (&[1, 2, 3, 5], 450),
+                (&[1, 2, 3, 6], 384),
+            ]),
+            3
+        );
+        // If one sequence is at pos 255 (still inside block 1), shared full prefix caps at 1 block
+        // so every sequence has strictly >= 1 suffix token beyond shared_prefix_tokens.
+        assert_eq!(
+            common_shared_prefix_blocks_from_tables(&[(&[1, 2, 3, 4], 400), (&[1, 2, 3, 5], 255),]),
+            1
+        );
+        // NULL block (0) immediately stops prefix match.
+        assert_eq!(
+            common_shared_prefix_blocks_from_tables(&[(&[1, 0, 3], 400), (&[1, 0, 3], 400)]),
+            1
+        );
+    }
+
     #[cfg(feature = "native-cuda")]
     #[test]
     fn cuda_step_cow_pool_qwen36_geometry_dedup_snapshot_parity_and_tenant_isolation() {
@@ -1651,7 +1904,7 @@ mod tests {
         ) {
             return;
         }
-        let ctx = CudaContext::new(0).expect("cuda ctx");
+        let ctx = CudaContext::new().expect("cuda ctx");
         let stream = ctx.stream().expect("cuda stream");
 
         // Qwen3.6 global attention geometry: 10 global attention layers, G=8 (hq=16, hkv=2, D=256),
@@ -1698,11 +1951,18 @@ mod tests {
         let shape = state_a.snapshot_shape();
         let fed = 256usize;
         let total_bytes = shape.bytes(fed).expect("snapshot bytes");
+        assert_eq!(
+            state_a
+                .snapshot_bytes(fed)
+                .expect("external-KV snapshot_bytes must succeed"),
+            total_bytes
+        );
         let payload: Vec<u8> = (0..total_bytes)
             .map(|i| ((i.wrapping_mul(37) ^ (i >> 5)) & 0xff) as u8)
             .collect();
         let snap = StateSnapshot::from_parts(shape, fed, payload.clone()).expect("snap");
-        let tokens: Vec<u32> = (0..fed as u32).map(|t| 1000 + t).collect();
+        // Production snapshot keys always have `fed + 1` tokens (1 pending token after `fed`).
+        let tokens: Vec<u32> = (0..=fed as u32).map(|t| 1000 + t).collect();
 
         // Session A imports cold (0 GPU matches), populates 2 physical blocks, and publishes them.
         let matched_a = cow_a
@@ -1806,7 +2066,7 @@ mod tests {
         if !device_present("cuda_step_cow_pool_pre_mutation_exhaustion_rollback_and_reclaim") {
             return;
         }
-        let ctx = CudaContext::new(0).expect("cuda ctx");
+        let ctx = CudaContext::new().expect("cuda ctx");
         let stream = ctx.stream().expect("cuda stream");
 
         // Tight 3-block slab (block 0 NULL + 2 usable blocks): two sessions share both blocks,
@@ -1848,7 +2108,8 @@ mod tests {
             .map(|i| ((i.wrapping_mul(53) ^ (i >> 3)) & 0xff) as u8)
             .collect();
         let snap = StateSnapshot::from_parts(shape, fed, payload.clone()).expect("snap");
-        let tokens: Vec<u32> = (0..fed as u32).map(|t| 2000 + t).collect();
+        // Production snapshot keys always have `fed + 1` tokens (1 pending token after `fed`).
+        let tokens: Vec<u32> = (0..=fed as u32).map(|t| 2000 + t).collect();
 
         assert_eq!(
             cow_a

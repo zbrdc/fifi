@@ -1642,7 +1642,7 @@ fn kv8_bt_prefill_matches_decode_and_scrambled_blocks() {
         );
         // Also verify gated sigmoid prefill (`proj: Some(...)`) matches gated `kv8_bt_decode_multi`.
         let ld = n_head * 2 * head_dim + 2 * n_kv_head * head_dim;
-        let proj_host = rng.f32s(chunk_m * ld, 1.5);
+        let proj_host = rand_f32(&mut rng, chunk_m * ld, 1.5);
         let proj_dev = rig.up_f32(&proj_host);
         let out_g = rig.ctx.allocate(chunk_m * n_head * head_dim * 4).unwrap();
         rig.ctx
@@ -1707,6 +1707,293 @@ fn kv8_bt_prefill_matches_decode_and_scrambled_blocks() {
         assert!(
             max_g_abs < 1e-4,
             "gated kv8_bt_prefill vs decode_multi max_abs={max_g_abs} (H={n_head}, D={head_dim})"
+        );
+    }
+}
+
+#[test]
+fn kv8_bt_cascade_matches_decode_multi_and_measures_hbm_bandwidth() {
+    if !testkit::device_present("kv8_bt_cascade_matches_decode_multi_and_measures_hbm_bandwidth") {
+        return;
+    }
+    let rig = Rig::new();
+    let mut rng = Rng::new(0xCACC_A5E1_3090_0001);
+
+    // 1. Exact numerical parity across Qwen3.6 (G=8, D=256, ungated + sigmoid-gated) and
+    //    SenseNova (G=4, D=256) with 4 concurrent sequences sharing 16 physical blocks (2048 tok)
+    //    plus distinct per-sequence suffixes (64..224 tokens).
+    for (n_head, n_kv_head, head_dim, gated) in [
+        (16usize, 2usize, 256usize, false),
+        (16usize, 2usize, 256usize, true),
+        (8usize, 2usize, 256usize, false),
+    ] {
+        let n_seq = 4usize;
+        let shared_blocks = 16usize;
+        let shared_prefix_tokens = shared_blocks * KV8_BT_BLOCK_TOKENS;
+        let suffixes = [64usize, 128, 192, 224];
+        let max_blocks = shared_blocks + 4;
+        // Scrambled physical block IDs: 16 shared + 4*3 private + block 0 NULL.
+        let total_blocks = 1 + shared_blocks + n_seq * 4;
+        let shape = Kv8BtSlabShape {
+            n_kv_head,
+            head_dim,
+            total_blocks,
+        };
+        let slab = GpuKvLayerSlab::allocate(&rig.ctx, shape).expect("cascade parity slab");
+        let status = rig.ctx.upload(&0i32.to_le_bytes()).expect("status");
+
+        let shared_phys: Vec<u32> = (0..shared_blocks)
+            .map(|b| (shared_blocks - b) as u32)
+            .collect();
+        let bt_shared = rig.up_u32(&shared_phys);
+        let k_pre = rand_f32(&mut rng, shared_prefix_tokens * n_kv_head * head_dim, 1.0);
+        let v_pre = rand_f32(&mut rng, shared_prefix_tokens * n_kv_head * head_dim, 1.0);
+        let k_pre_dev = rig.up_f32(&k_pre);
+        let v_pre_dev = rig.up_f32(&v_pre);
+        rig.ctx
+            .kv8_bt_chunk(
+                &rig.stream,
+                Kv8BtChunkCall {
+                    slab: slab.as_slab().unwrap(),
+                    k: k_pre_dev
+                        .range(0, shared_prefix_tokens * n_kv_head * head_dim * 4)
+                        .unwrap(),
+                    v: v_pre_dev
+                        .range(0, shared_prefix_tokens * n_kv_head * head_dim * 4)
+                        .unwrap(),
+                    block_table: bt_shared.range(0, shared_blocks * 4).unwrap(),
+                    status: status.range(0, 4).unwrap(),
+                    pos0: 0,
+                    rows: shared_prefix_tokens,
+                    max_blocks: shared_blocks,
+                    code_scale: Kv8CodeScale::StoredHalf,
+                },
+            )
+            .unwrap();
+
+        let mut next_phys = (shared_blocks + 1) as u32;
+        let mut bt_bufs = Vec::with_capacity(n_seq);
+        let mut step_bufs = Vec::with_capacity(n_seq);
+        for &suf in &suffixes {
+            let suf_blocks = suf.div_ceil(KV8_BT_BLOCK_TOKENS);
+            let mut host_bt = shared_phys.clone();
+            for _ in 0..suf_blocks {
+                host_bt.push(next_phys);
+                next_phys += 1;
+            }
+            host_bt.resize(max_blocks, NULL_BLOCK);
+            let bt_dev = rig.up_u32(&host_bt);
+            let k_suf = rand_f32(&mut rng, suf * n_kv_head * head_dim, 1.0);
+            let v_suf = rand_f32(&mut rng, suf * n_kv_head * head_dim, 1.0);
+            let k_suf_dev = rig.up_f32(&k_suf);
+            let v_suf_dev = rig.up_f32(&v_suf);
+            rig.ctx
+                .kv8_bt_chunk(
+                    &rig.stream,
+                    Kv8BtChunkCall {
+                        slab: slab.as_slab().unwrap(),
+                        k: k_suf_dev.range(0, suf * n_kv_head * head_dim * 4).unwrap(),
+                        v: v_suf_dev.range(0, suf * n_kv_head * head_dim * 4).unwrap(),
+                        block_table: bt_dev.range(0, max_blocks * 4).unwrap(),
+                        status: status.range(0, 4).unwrap(),
+                        pos0: shared_prefix_tokens,
+                        rows: suf,
+                        max_blocks,
+                        code_scale: Kv8CodeScale::StoredHalf,
+                    },
+                )
+                .unwrap();
+            let kv_len = shared_prefix_tokens + suf;
+            let step = rig.up_step((kv_len - 1) as i32, kv_len as i32);
+            bt_bufs.push(bt_dev);
+            step_bufs.push(step);
+        }
+
+        let row_specs: Vec<Kv8BtRow<'_>> = bt_bufs
+            .iter()
+            .zip(step_bufs.iter())
+            .map(|(bt, st)| Kv8BtRow {
+                block_table: bt.range(0, max_blocks * 4).unwrap(),
+                step: st.range(0, 32).unwrap(),
+                max_blocks,
+            })
+            .collect();
+        let rows = rig.ctx.kv8_bt_rows(&row_specs).unwrap();
+
+        let q_host = rand_f32(&mut rng, n_seq * n_head * head_dim, 1.0);
+        let q_dev = rig.up_f32(&q_host);
+        let ld = n_head * 2 * head_dim + 2 * n_kv_head * head_dim;
+        let proj_dev = gated.then(|| rig.up_f32(&rand_f32(&mut rng, n_seq * ld, 1.5)));
+        let split = AttnSplit {
+            max_splits: 16,
+            min_keys: 256,
+        };
+        let part_bytes = attn_q8_part_bytes_for(n_seq, n_head, head_dim, split.max_splits).unwrap();
+        let part_buf = rig.ctx.allocate(part_bytes).unwrap();
+        let out_naive = rig.ctx.allocate(n_seq * n_head * head_dim * 4).unwrap();
+        let out_cascade = rig.ctx.allocate(n_seq * n_head * head_dim * 4).unwrap();
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        rig.ctx
+            .kv8_bt_decode_multi(
+                &rig.stream,
+                Kv8BtDecodeMultiCall {
+                    slab: slab.as_slab().unwrap(),
+                    n_head,
+                    ld: if gated { ld } else { 0 },
+                    split,
+                    window: 0,
+                    scale,
+                    q: q_dev.range(0, n_seq * n_head * head_dim * 4).unwrap(),
+                    proj: proj_dev
+                        .as_ref()
+                        .map(|p| p.range(0, n_seq * ld * 4).unwrap()),
+                    rows: &rows,
+                    part: part_buf.range(0, part_bytes).unwrap(),
+                    out: out_naive.range(0, n_seq * n_head * head_dim * 4).unwrap(),
+                },
+            )
+            .unwrap();
+        rig.ctx
+            .kv8_bt_cascade_decode_multi(
+                &rig.stream,
+                Kv8BtDecodeMultiCall {
+                    slab: slab.as_slab().unwrap(),
+                    n_head,
+                    ld: if gated { ld } else { 0 },
+                    split,
+                    window: 0,
+                    scale,
+                    q: q_dev.range(0, n_seq * n_head * head_dim * 4).unwrap(),
+                    proj: proj_dev
+                        .as_ref()
+                        .map(|p| p.range(0, n_seq * ld * 4).unwrap()),
+                    rows: &rows,
+                    part: part_buf.range(0, part_bytes).unwrap(),
+                    out: out_cascade.range(0, n_seq * n_head * head_dim * 4).unwrap(),
+                },
+                shared_prefix_tokens,
+            )
+            .unwrap();
+        let ref_vals = rig.read_f32(&out_naive, n_seq * n_head * head_dim);
+        let got_vals = rig.read_f32(&out_cascade, n_seq * n_head * head_dim);
+        let mut max_abs = 0.0f32;
+        for (&a, &b) in ref_vals.iter().zip(got_vals.iter()) {
+            assert!(a.is_finite() && b.is_finite());
+            max_abs = max_abs.max((a - b).abs());
+        }
+        assert!(
+            max_abs < 1e-4,
+            "cascade vs decode_multi max_abs={max_abs} (H={n_head}, D={head_dim}, gated={gated})"
+        );
+    }
+
+    // 2. Microbenchmark on Qwen3.6 global-layer geometry (H=16, Hkv=2, D=256, Int8G32 = 1088 B/tok/layer)
+    //    measuring naive vs cascade kernel wall time and effective HBM bandwidth at B=4.
+    let (n_head, n_kv_head, head_dim) = (16usize, 2usize, 256usize);
+    let n_seq = 4usize;
+    let bytes_per_tok_layer = n_kv_head * 2 * (head_dim + (head_dim / 32) * 2); // 1088 B
+    for (shared_blocks, suf_len) in [(64usize, 128usize), (128usize, 256usize)] {
+        let shared_prefix_tokens = shared_blocks * KV8_BT_BLOCK_TOKENS;
+        let suf_blocks = suf_len.div_ceil(KV8_BT_BLOCK_TOKENS);
+        let max_blocks = shared_blocks + suf_blocks;
+        let total_blocks = 1 + shared_blocks + n_seq * suf_blocks;
+        let shape = Kv8BtSlabShape {
+            n_kv_head,
+            head_dim,
+            total_blocks,
+        };
+        let slab = GpuKvLayerSlab::allocate(&rig.ctx, shape).expect("bench slab");
+        let shared_phys: Vec<u32> = (1..=shared_blocks as u32).collect();
+        let mut next_phys = (shared_blocks + 1) as u32;
+        let mut bt_bufs = Vec::with_capacity(n_seq);
+        let mut step_bufs = Vec::with_capacity(n_seq);
+        for _ in 0..n_seq {
+            let mut host_bt = shared_phys.clone();
+            for _ in 0..suf_blocks {
+                host_bt.push(next_phys);
+                next_phys += 1;
+            }
+            let kv_len = shared_prefix_tokens + suf_len;
+            bt_bufs.push(rig.up_u32(&host_bt));
+            step_bufs.push(rig.up_step((kv_len - 1) as i32, kv_len as i32));
+        }
+        let row_specs: Vec<Kv8BtRow<'_>> = bt_bufs
+            .iter()
+            .zip(step_bufs.iter())
+            .map(|(bt, st)| Kv8BtRow {
+                block_table: bt.range(0, max_blocks * 4).unwrap(),
+                step: st.range(0, 32).unwrap(),
+                max_blocks,
+            })
+            .collect();
+        let rows = rig.ctx.kv8_bt_rows(&row_specs).unwrap();
+        let q_dev = rig.up_f32(&rand_f32(&mut rng, n_seq * n_head * head_dim, 0.5));
+        let split = AttnSplit {
+            max_splits: 16,
+            min_keys: 256,
+        };
+        let part_bytes = attn_q8_part_bytes_for(n_seq, n_head, head_dim, split.max_splits).unwrap();
+        let part_buf = rig.ctx.allocate(part_bytes).unwrap();
+        let out_buf = rig.ctx.allocate(n_seq * n_head * head_dim * 4).unwrap();
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let make_call = || Kv8BtDecodeMultiCall {
+            slab: slab.as_slab().unwrap(),
+            n_head,
+            ld: 0,
+            split,
+            window: 0,
+            scale,
+            q: q_dev.range(0, n_seq * n_head * head_dim * 4).unwrap(),
+            proj: None,
+            rows: &rows,
+            part: part_buf.range(0, part_bytes).unwrap(),
+            out: out_buf.range(0, n_seq * n_head * head_dim * 4).unwrap(),
+        };
+
+        let warm = 20usize;
+        let iters = 200usize;
+        for _ in 0..warm {
+            rig.ctx
+                .kv8_bt_decode_multi(&rig.stream, make_call())
+                .unwrap();
+        }
+        rig.stream.synchronize().unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            rig.ctx
+                .kv8_bt_decode_multi(&rig.stream, make_call())
+                .unwrap();
+        }
+        rig.stream.synchronize().unwrap();
+        let naive_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        for _ in 0..warm {
+            rig.ctx
+                .kv8_bt_cascade_decode_multi(&rig.stream, make_call(), shared_prefix_tokens)
+                .unwrap();
+        }
+        rig.stream.synchronize().unwrap();
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            rig.ctx
+                .kv8_bt_cascade_decode_multi(&rig.stream, make_call(), shared_prefix_tokens)
+                .unwrap();
+        }
+        rig.stream.synchronize().unwrap();
+        let cascade_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        let naive_bytes = n_seq * (shared_prefix_tokens + suf_len) * bytes_per_tok_layer;
+        let cascade_bytes = (shared_prefix_tokens + n_seq * suf_len) * bytes_per_tok_layer;
+        let speedup = naive_us / cascade_us.max(1e-6);
+        let naive_gbps = (naive_bytes as f64 / 1e9) / (naive_us * 1e-6);
+        let cascade_actual_gbps = (cascade_bytes as f64 / 1e9) / (cascade_us * 1e-6);
+        println!(
+            "CASCADE_BENCH B={n_seq} P={shared_prefix_tokens} S={suf_len} \
+             naive_us={naive_us:.2} cascade_us={cascade_us:.2} speedup={speedup:.2}x \
+             naive_kv_mib={:.2} cascade_kv_mib={:.2} naive_gbps={naive_gbps:.1} cascade_actual_gbps={cascade_actual_gbps:.1}",
+            naive_bytes as f64 / (1024.0 * 1024.0),
+            cascade_bytes as f64 / (1024.0 * 1024.0),
         );
     }
 }

@@ -75,10 +75,10 @@ __device__ inline int quant_code(float x, float s) {
 
 __device__ inline float nan_f32() { return __int_as_float(0x7fc00000); }
 
-__device__ inline void split_plan(int n_keys, int max_splits, int min_keys, int &chunk,
-                                  int &n_active) {
+__host__ __device__ inline void split_plan(int n_keys, int max_splits, int min_keys, int &chunk,
+                                           int &n_active) {
     const int want = (n_keys + min_keys - 1) / min_keys;
-    const int n_split = min(max(want, 1), max_splits);
+    const int n_split = want < 1 ? 1 : (want > max_splits ? max_splits : want);
     chunk = (((n_keys + n_split - 1) / n_split) + kTile - 1) / kTile * kTile;
     n_active = (n_keys + chunk - 1) / chunk;
 }
@@ -530,6 +530,539 @@ Failure launch_decode_spec(const DecodeMultiArgs &a, cudaStream_t s) {
     return failure;
 }
 
+// ---- Two-stage shared-prefix cascade decode attention ---------------------------------------
+
+constexpr int kCascadeM = 4;
+
+struct CascadeDecodeArgs {
+    DecodeMultiArgs base;
+    int shared_prefix_tokens;
+    int n_prefix_splits;
+    int p_chunk;
+};
+
+template <int D, int G>
+__global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs a) {
+    constexpr int NCH = D / 128;
+    constexpr int VDIMS = (D + 255) / 256;
+    constexpr int kGroups = D / kQuant;
+    constexpr int kWordsPerKey = D / 4;
+    static_assert((G == 8 && (D == 128 || D == 256)) ||
+                      (G == 4 && (D == 128 || D == 256 || D == 512)),
+                  "unsupported (D, G) specialization");
+    __shared__ __align__(16) signed char s_kv_codes[kTile][D];
+    __shared__ unsigned short s_kv_scales[kTile][kGroups];
+    __shared__ float s_sc[G][kTile + 1];
+    __shared__ __align__(16) float s_p[kCascadeM][kTile][G];
+    __shared__ float s_corr[kCascadeM][G];
+
+    const int s = blockIdx.x, kvh = blockIdx.y, g0 = blockIdx.z * kCascadeM;
+    const int m_seq = min(kCascadeM, a.base.n - g0);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (s >= a.n_prefix_splits || m_seq <= 0) {
+        return;
+    }
+    const int k_begin = s * a.p_chunk;
+    const int k_end = min(a.shared_prefix_tokens, k_begin + a.p_chunk);
+    const inference_cuda_kv8_bt_row &rw0 = a.base.rows[g0];
+    const uint32_t *bt0 = (const uint32_t *)rw0.block_table;
+    const int shared_blocks = a.shared_prefix_tokens >> kBlockShift;
+
+    const size_t cells = (size_t)a.base.total_blocks * kBlockTokens;
+    const size_t code_stride = cells * D;
+    const size_t scale_stride = cells * kGroups;
+
+    float acc[kCascadeM][VDIMS][G];
+    float m_run[kCascadeM];
+    float l_run[kCascadeM];
+#pragma unroll
+    for (int mi = 0; mi < kCascadeM; ++mi) {
+        m_run[mi] = -INFINITY;
+        l_run[mi] = 0.f;
+#pragma unroll
+        for (int vd = 0; vd < VDIMS; ++vd) {
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                acc[mi][vd][g] = 0.f;
+            }
+        }
+    }
+
+    bool poisoned = (bt0 == nullptr || rw0.max_blocks < shared_blocks);
+    for (int base = k_begin; !poisoned && base < k_end; base += kTile) {
+        const int nvalid = min(kTile, k_end - base);
+        const int lb0 = base >> kBlockShift;
+        const int off0 = base & kBlockMask;
+        const bool single_block = (off0 + nvalid) <= kBlockTokens;
+        const uint32_t pb0 = (lb0 < rw0.max_blocks) ? bt0[lb0] : kNullBlock;
+        const uint32_t pb1 =
+            single_block ? pb0 : ((lb0 + 1 < rw0.max_blocks) ? bt0[lb0 + 1] : kNullBlock);
+        if (pb0 == kNullBlock || pb0 >= (uint32_t)a.base.total_blocks || pb1 == kNullBlock ||
+            pb1 >= (uint32_t)a.base.total_blocks) {
+            poisoned = true;
+            break;
+        }
+        const size_t phys0 = ((size_t)pb0 << kBlockShift) + off0;
+        const size_t phys1 = ((size_t)pb1 << kBlockShift);
+        const int split_j = kBlockTokens - off0;
+
+        // Cooperative HBM load of K tile ONCE for all m_seq sequences in this CTA group.
+        {
+            const signed char *kc_base = a.base.k_codes + (size_t)kvh * code_stride;
+            const unsigned short *ks_base = a.base.k_scales + (size_t)kvh * scale_stride;
+            for (int idx = tid; idx < nvalid * kWordsPerKey; idx += 256) {
+                const int j = idx / kWordsPerKey;
+                const int w_off = (idx % kWordsPerKey) * 4;
+                const size_t phys_cell =
+                    (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                *reinterpret_cast<int *>(&s_kv_codes[j][w_off]) =
+                    *reinterpret_cast<const int *>(kc_base + phys_cell * D + w_off);
+            }
+            for (int idx = tid; idx < nvalid * kGroups; idx += 256) {
+                const int j = idx / kGroups;
+                const int gr = idx % kGroups;
+                const size_t phys_cell =
+                    (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                s_kv_scales[j][gr] = ks_base[phys_cell * kGroups + gr];
+            }
+        }
+        __syncthreads();
+
+        // Phase 1 & 2: score all m_seq sequences from SMEM K tile and update online softmax.
+#pragma unroll
+        for (int mi = 0; mi < kCascadeM; ++mi) {
+            if (mi < m_seq) {
+                const int t = g0 + mi;
+                float4 qv[G][NCH];
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    const float *qh =
+                        a.base.q + ((size_t)t * a.base.n_head + (size_t)kvh * G + g) * D;
+#pragma unroll
+                    for (int c = 0; c < NCH; ++c) {
+                        qv[g][c] = *reinterpret_cast<const float4 *>(qh + 128 * c + 4 * lane);
+                        qv[g][c].x *= a.base.scale;
+                        qv[g][c].y *= a.base.scale;
+                        qv[g][c].z *= a.base.scale;
+                        qv[g][c].w *= a.base.scale;
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < kTile / 8; ++i) {
+                    const int j = warp + 8 * i;
+                    if (j < nvalid) {
+                        const signed char *kc = &s_kv_codes[j][0];
+                        const unsigned short *ks = &s_kv_scales[j][0];
+                        float dots[G];
+#pragma unroll
+                        for (int c = 0; c < NCH; ++c) {
+                            const float sv = h2f(ks[4 * c + (lane >> 3)]);
+                            const int word =
+                                *reinterpret_cast<const int *>(kc + 128 * c + 4 * lane);
+                            const float k0 = sv * (float)(signed char)(word & 0xff);
+                            const float k1 = sv * (float)(signed char)((word >> 8) & 0xff);
+                            const float k2 = sv * (float)(signed char)((word >> 16) & 0xff);
+                            const float k3 = sv * (float)(signed char)((word >> 24) & 0xff);
+#pragma unroll
+                            for (int g = 0; g < G; ++g) {
+                                float p =
+                                    (c == 0) ? (qv[g][0].x * k0) : fmaf(qv[g][c].x, k0, dots[g]);
+                                p = fmaf(qv[g][c].y, k1, p);
+                                p = fmaf(qv[g][c].z, k2, p);
+                                p = fmaf(qv[g][c].w, k3, p);
+                                dots[g] = p;
+                            }
+                        }
+                        int head;
+                        if constexpr (G == 8) {
+                            const float sum = reduce8(dots, lane, head);
+                            if ((lane & 3) == 0) {
+                                s_sc[head][j] = sum;
+                            }
+                        } else {
+                            const float sum = reduce4(dots, lane, head);
+                            if ((lane & 7) == 0) {
+                                s_sc[head][j] = sum;
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+
+                if (warp < G) {
+                    float m_new = m_run[mi];
+                    for (int half = 0; half < kTile / 32; ++half) {
+                        const int j = half * 32 + lane;
+                        const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
+                        m_new = fmaxf(m_new, warp_max_a(sc));
+                    }
+                    const float corr = expf(m_run[mi] - m_new);
+                    float psum = 0.f;
+                    for (int half = 0; half < kTile / 32; ++half) {
+                        const int j = half * 32 + lane;
+                        const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
+                        const float p = j < nvalid ? expf(sc - m_new) : 0.f;
+                        psum += p;
+                        s_p[mi][j][warp] = p;
+                    }
+                    l_run[mi] = l_run[mi] * corr + warp_sum_a(psum);
+                    m_run[mi] = m_new;
+                    if (lane == 0) {
+                        s_corr[mi][warp] = corr;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        // Cooperative HBM load of V tile ONCE into reused s_kv_codes / s_kv_scales.
+        {
+            const signed char *vc_base = a.base.v_codes + (size_t)kvh * code_stride;
+            const unsigned short *vs_base = a.base.v_scales + (size_t)kvh * scale_stride;
+            for (int idx = tid; idx < nvalid * kWordsPerKey; idx += 256) {
+                const int j = idx / kWordsPerKey;
+                const int w_off = (idx % kWordsPerKey) * 4;
+                const size_t phys_cell =
+                    (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                *reinterpret_cast<int *>(&s_kv_codes[j][w_off]) =
+                    *reinterpret_cast<const int *>(vc_base + phys_cell * D + w_off);
+            }
+            for (int idx = tid; idx < nvalid * kGroups; idx += 256) {
+                const int j = idx / kGroups;
+                const int gr = idx % kGroups;
+                const size_t phys_cell =
+                    (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                s_kv_scales[j][gr] = vs_base[phys_cell * kGroups + gr];
+            }
+        }
+        __syncthreads();
+
+        // Phase 3: accumulate p[mi][j][g] * V[j][d] for all m_seq sequences from SMEM.
+#pragma unroll
+        for (int vd = 0; vd < VDIMS; ++vd) {
+            const int d = tid + 256 * vd;
+#pragma unroll
+            for (int mi = 0; mi < kCascadeM; ++mi) {
+                if (mi < m_seq) {
+#pragma unroll
+                    for (int g = 0; g < G; ++g) {
+                        acc[mi][vd][g] *= s_corr[mi][g];
+                    }
+                }
+            }
+            if (d < D) {
+                const int gr = d / kQuant;
+#pragma unroll 4
+                for (int j = 0; j < nvalid; ++j) {
+                    const float v = h2f(s_kv_scales[j][gr]) * (float)s_kv_codes[j][d];
+#pragma unroll
+                    for (int mi = 0; mi < kCascadeM; ++mi) {
+                        if (mi < m_seq) {
+                            const float4 pa = *reinterpret_cast<const float4 *>(&s_p[mi][j][0]);
+                            acc[mi][vd][0] = fmaf(pa.x, v, acc[mi][vd][0]);
+                            acc[mi][vd][1] = fmaf(pa.y, v, acc[mi][vd][1]);
+                            acc[mi][vd][2] = fmaf(pa.z, v, acc[mi][vd][2]);
+                            acc[mi][vd][3] = fmaf(pa.w, v, acc[mi][vd][3]);
+                            if constexpr (G == 8) {
+                                const float4 pb =
+                                    *reinterpret_cast<const float4 *>(&s_p[mi][j][4]);
+                                acc[mi][vd][4] = fmaf(pb.x, v, acc[mi][vd][4]);
+                                acc[mi][vd][5] = fmaf(pb.y, v, acc[mi][vd][5]);
+                                acc[mi][vd][6] = fmaf(pb.z, v, acc[mi][vd][6]);
+                                acc[mi][vd][7] = fmaf(pb.w, v, acc[mi][vd][7]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const size_t n_cells = (size_t)a.base.n * a.base.n_kv_head * a.base.max_splits;
+#pragma unroll
+    for (int mi = 0; mi < kCascadeM; ++mi) {
+        if (mi < m_seq) {
+            const int t = g0 + mi;
+            const size_t cell = ((size_t)t * a.base.n_kv_head + kvh) * a.base.max_splits + s;
+            float *ml = a.base.part + cell * G * 2;
+            float *ac = a.base.part + n_cells * G * 2 + cell * G * D;
+            if (warp < G && lane == 0) {
+                ml[warp * 2] = poisoned ? nan_f32() : m_run[mi];
+                ml[warp * 2 + 1] = poisoned ? nan_f32() : l_run[mi];
+            }
+#pragma unroll
+            for (int vd = 0; vd < VDIMS; ++vd) {
+                const int d = tid + 256 * vd;
+                if (d < D) {
+#pragma unroll
+                    for (int g = 0; g < G; ++g) {
+                        ac[(size_t)g * D + d] = poisoned ? nan_f32() : acc[mi][vd][g];
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int D, int G>
+__global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs a) {
+    constexpr int NCH = D / 128;
+    constexpr int VDIMS = (D + 255) / 256;
+    static_assert((G == 8 && (D == 128 || D == 256)) ||
+                      (G == 4 && (D == 128 || D == 256 || D == 512)),
+                  "unsupported (D, G) specialization");
+    __shared__ float s_sc[G][kTile + 1];
+    __shared__ __align__(16) float s_p[kTile][G];
+    __shared__ float s_corr[G];
+
+    const int s = blockIdx.x, kvh = blockIdx.y, t = blockIdx.z;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const inference_cuda_kv8_bt_row &rw = a.base.rows[t];
+    const int kv_len = *(const int *)((const char *)rw.step + INFERENCE_CUDA_STEP_KV_LEN_OFFSET);
+    const uint32_t *bt = (const uint32_t *)rw.block_table;
+    const long long max_tokens = (long long)rw.max_blocks * kBlockTokens;
+    if (kv_len <= a.shared_prefix_tokens || rw.max_blocks <= 0 || bt == nullptr ||
+        (long long)kv_len > max_tokens) {
+        return;
+    }
+    const int first = a.shared_prefix_tokens;
+    const int count = kv_len - first;
+    const int rem_splits = a.base.max_splits - a.n_prefix_splits;
+    int chunk, n_suf_active;
+    split_plan(count, rem_splits, a.base.min_keys, chunk, n_suf_active);
+    if (s >= n_suf_active) {
+        return;
+    }
+    const int k_begin = s * chunk, k_end = min(count, k_begin + chunk);
+    const int groups = D / kQuant;
+    const size_t cells = (size_t)a.base.total_blocks * kBlockTokens;
+    const size_t code_stride = cells * D;
+    const size_t scale_stride = cells * groups;
+
+    float4 qv[G][NCH];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const float *qh = a.base.q + ((size_t)t * a.base.n_head + (size_t)kvh * G + g) * D;
+#pragma unroll
+        for (int c = 0; c < NCH; ++c) {
+            qv[g][c] = *reinterpret_cast<const float4 *>(qh + 128 * c + 4 * lane);
+            qv[g][c].x *= a.base.scale;
+            qv[g][c].y *= a.base.scale;
+            qv[g][c].z *= a.base.scale;
+            qv[g][c].w *= a.base.scale;
+        }
+    }
+
+    float acc[VDIMS][G];
+#pragma unroll
+    for (int vd = 0; vd < VDIMS; ++vd) {
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            acc[vd][g] = 0.f;
+        }
+    }
+    float m_run = -INFINITY, l_run = 0.f;
+    bool poisoned = false;
+
+    for (int base = k_begin; base < k_end; base += kTile) {
+        const int nvalid = min(kTile, k_end - base);
+        const int pos0 = first + base;
+        const int lb0 = pos0 >> kBlockShift;
+        const int off0 = pos0 & kBlockMask;
+        const bool single_block = (off0 + nvalid) <= kBlockTokens;
+        const uint32_t pb0 = (lb0 < rw.max_blocks) ? bt[lb0] : kNullBlock;
+        const uint32_t pb1 =
+            single_block ? pb0 : ((lb0 + 1 < rw.max_blocks) ? bt[lb0 + 1] : kNullBlock);
+        if (pb0 == kNullBlock || pb0 >= (uint32_t)a.base.total_blocks || pb1 == kNullBlock ||
+            pb1 >= (uint32_t)a.base.total_blocks) {
+            poisoned = true;
+            break;
+        }
+        const size_t phys0 = ((size_t)pb0 << kBlockShift) + off0;
+        const size_t phys1 = ((size_t)pb1 << kBlockShift);
+        const int split_j = kBlockTokens - off0;
+
+#pragma unroll
+        for (int i = 0; i < kTile / 8; ++i) {
+            const int j = warp + 8 * i;
+            if (j < nvalid) {
+                const size_t phys_cell =
+                    (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                const signed char *kc = a.base.k_codes + (size_t)kvh * code_stride + phys_cell * D;
+                const unsigned short *ks =
+                    a.base.k_scales + (size_t)kvh * scale_stride + phys_cell * groups;
+                float dots[G];
+#pragma unroll
+                for (int c = 0; c < NCH; ++c) {
+                    const float sv = h2f(ks[4 * c + (lane >> 3)]);
+                    const int word = *reinterpret_cast<const int *>(kc + 128 * c + 4 * lane);
+                    const float k0 = sv * (float)(signed char)(word & 0xff);
+                    const float k1 = sv * (float)(signed char)((word >> 8) & 0xff);
+                    const float k2 = sv * (float)(signed char)((word >> 16) & 0xff);
+                    const float k3 = sv * (float)(signed char)((word >> 24) & 0xff);
+#pragma unroll
+                    for (int g = 0; g < G; ++g) {
+                        float p = (c == 0) ? (qv[g][0].x * k0) : fmaf(qv[g][c].x, k0, dots[g]);
+                        p = fmaf(qv[g][c].y, k1, p);
+                        p = fmaf(qv[g][c].z, k2, p);
+                        p = fmaf(qv[g][c].w, k3, p);
+                        dots[g] = p;
+                    }
+                }
+                int head;
+                if constexpr (G == 8) {
+                    const float sum = reduce8(dots, lane, head);
+                    if ((lane & 3) == 0) {
+                        s_sc[head][j] = sum;
+                    }
+                } else {
+                    const float sum = reduce4(dots, lane, head);
+                    if ((lane & 7) == 0) {
+                        s_sc[head][j] = sum;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        if (warp < G) {
+            float m_new = m_run;
+            for (int half = 0; half < kTile / 32; ++half) {
+                const int j = half * 32 + lane;
+                const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
+                m_new = fmaxf(m_new, warp_max_a(sc));
+            }
+            const float corr = expf(m_run - m_new);
+            float psum = 0.f;
+            for (int half = 0; half < kTile / 32; ++half) {
+                const int j = half * 32 + lane;
+                const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
+                const float p = j < nvalid ? expf(sc - m_new) : 0.f;
+                psum += p;
+                s_p[j][warp] = p;
+            }
+            l_run = l_run * corr + warp_sum_a(psum);
+            m_run = m_new;
+            if (lane == 0) {
+                s_corr[warp] = corr;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int vd = 0; vd < VDIMS; ++vd) {
+            const int d = tid + 256 * vd;
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                acc[vd][g] *= s_corr[g];
+            }
+            if (d < D) {
+                const signed char *vcol = a.base.v_codes + (size_t)kvh * code_stride + d;
+                const unsigned short *vrow =
+                    a.base.v_scales + (size_t)kvh * scale_stride + (d / kQuant);
+#pragma unroll 4
+                for (int j = 0; j < nvalid; ++j) {
+                    const size_t phys_cell =
+                        (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                    const float v = h2f(vrow[phys_cell * groups]) * (float)vcol[phys_cell * D];
+                    const float4 pa = *reinterpret_cast<const float4 *>(&s_p[j][0]);
+                    acc[vd][0] = fmaf(pa.x, v, acc[vd][0]);
+                    acc[vd][1] = fmaf(pa.y, v, acc[vd][1]);
+                    acc[vd][2] = fmaf(pa.z, v, acc[vd][2]);
+                    acc[vd][3] = fmaf(pa.w, v, acc[vd][3]);
+                    if constexpr (G == 8) {
+                        const float4 pb = *reinterpret_cast<const float4 *>(&s_p[j][4]);
+                        acc[vd][4] = fmaf(pb.x, v, acc[vd][4]);
+                        acc[vd][5] = fmaf(pb.y, v, acc[vd][5]);
+                        acc[vd][6] = fmaf(pb.z, v, acc[vd][6]);
+                        acc[vd][7] = fmaf(pb.w, v, acc[vd][7]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const int out_s = a.n_prefix_splits + s;
+    const size_t cell = ((size_t)t * a.base.n_kv_head + kvh) * a.base.max_splits + out_s;
+    const size_t n_cells = (size_t)a.base.n * a.base.n_kv_head * a.base.max_splits;
+    float *ml = a.base.part + cell * G * 2;
+    float *ac = a.base.part + n_cells * G * 2 + cell * G * D;
+    if (warp < G && lane == 0) {
+        ml[warp * 2] = poisoned ? nan_f32() : m_run;
+        ml[warp * 2 + 1] = poisoned ? nan_f32() : l_run;
+    }
+#pragma unroll
+    for (int vd = 0; vd < VDIMS; ++vd) {
+        const int d = tid + 256 * vd;
+        if (d < D) {
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                ac[(size_t)g * D + d] = poisoned ? nan_f32() : acc[vd][g];
+            }
+        }
+    }
+}
+
+template <int D, int G>
+__global__ void __launch_bounds__(D) kv8_bt_cascade_combine_k(CascadeDecodeArgs a) {
+    __shared__ float s_w[kMaxSplits], s_l[kMaxSplits], s_red[D / 32];
+    const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
+    const int kvh = h / G, g = h % G;
+    float *o = a.base.out + ((size_t)t * a.base.n_head + h) * D + d;
+    const inference_cuda_kv8_bt_row &rw = a.base.rows[t];
+    const int kv_len = *(const int *)((const char *)rw.step + INFERENCE_CUDA_STEP_KV_LEN_OFFSET);
+    const long long max_tokens = (long long)rw.max_blocks * kBlockTokens;
+    if (kv_len <= a.shared_prefix_tokens || rw.max_blocks <= 0 || rw.block_table == nullptr ||
+        (long long)kv_len > max_tokens) {
+        *o = nan_f32();
+        return;
+    }
+    const int count = kv_len - a.shared_prefix_tokens;
+    const int rem_splits = a.base.max_splits - a.n_prefix_splits;
+    int s_chunk, n_suf_active;
+    split_plan(count, rem_splits, a.base.min_keys, s_chunk, n_suf_active);
+    const int n_active = a.n_prefix_splits + n_suf_active;
+    const size_t n_cells = (size_t)a.base.n * a.base.n_kv_head * a.base.max_splits;
+    const size_t cell0 = ((size_t)t * a.base.n_kv_head + kvh) * a.base.max_splits;
+    const float *ml = a.base.part + (cell0 * G + g) * 2;
+    const float *ac = a.base.part + n_cells * G * 2 + (cell0 * G + g) * D + d;
+    const size_t ml_step = (size_t)G * 2, ac_step = (size_t)G * D;
+    const float M = inference::attn_split_max<D>(d, n_active, ml, ml_step, s_l, s_red);
+    if (d < n_active) {
+        s_w[d] = expf(ml[d * ml_step] - M);
+    }
+    __syncthreads();
+    float L, A;
+    inference::attn_split_sum(n_active, 0.f, s_w, s_l, ac, ac_step, L, A);
+    const float sig =
+        a.base.proj == nullptr
+            ? 1.f
+            : 1.f / (1.f + expf(-a.base.proj[(size_t)t * a.base.ld + (size_t)h * 2 * D + D + d]));
+    *o = (A / L) * sig;
+}
+
+template <int D, int G>
+Failure launch_cascade_decode_spec(const CascadeDecodeArgs &a, cudaStream_t s) {
+    Failure failure;
+    const int n_groups = (a.base.n + kCascadeM - 1) / kCascadeM;
+    const int rem_splits = a.base.max_splits - a.n_prefix_splits;
+    kv8_bt_cascade_prefix_k<D, G>
+        <<<dim3(a.n_prefix_splits, a.base.n_kv_head, n_groups), 256, 0, s>>>(a);
+    failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    if (failure.ok()) {
+        kv8_bt_cascade_suffix_k<D, G><<<dim3(rem_splits, a.base.n_kv_head, a.base.n), 256, 0, s>>>(
+            a);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    }
+    if (failure.ok()) {
+        kv8_bt_cascade_combine_k<D, G><<<dim3(a.base.n_head, a.base.n), D, 0, s>>>(a);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    }
+    return failure;
+}
+
 // ---- Causal multi-row prefill attention over shared block-table pool ------------------------
 
 struct PrefillArgs {
@@ -890,6 +1423,79 @@ extern "C" int inference_cuda_kv8_bt_decode_multi_launch(
             failure = launch_decode_spec<256, 4>(a, s);
         } else {
             failure = launch_decode_spec<512, 4>(a, s);
+        }
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_kv8_bt_cascade_decode_multi_launch(
+    const inference_cuda_kv8_bt_cascade_decode_multi_args *cin, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (cin == nullptr || stream == nullptr || cin->reserved != 0) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        const inference_cuda_kv8_bt_decode_multi_args *in = &cin->base;
+        if (in->q == nullptr || in->rows == nullptr || in->part == nullptr || in->out == nullptr ||
+            !aligned_to(in->q, 16) || !aligned_to(in->rows, 8) || !aligned_to(in->part, 16) ||
+            !aligned_to(in->out, 4) || (in->proj != nullptr && !aligned_to(in->proj, 4)) ||
+            !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        const bool g8 = in->n_head == 8 * in->n_kv_head;
+        const bool g4 = in->n_head == 4 * in->n_kv_head;
+        const bool dim_ok =
+            (g8 && (in->head_dim == 128 || in->head_dim == 256)) ||
+            (g4 && (in->head_dim == 128 || in->head_dim == 256 || in->head_dim == 512));
+        const bool gate_ok = in->proj == nullptr || in->ld >= in->n_head * 2 * in->head_dim;
+        const bool scale_ok = in->scale > 0.f && in->scale < 1e30f;
+        const bool prefix_ok = cin->shared_prefix_tokens >= kBlockTokens &&
+                               (cin->shared_prefix_tokens % kBlockTokens) == 0 &&
+                               (cin->shared_prefix_tokens / kBlockTokens) < in->total_blocks;
+        if (!dim_ok || !gate_ok || !scale_ok || !prefix_ok || in->n < 2 ||
+            in->n > INFERENCE_CUDA_KV8_BT_MAX_ROWS || in->n_kv_head < 1 ||
+            in->n_kv_head > kMaxKvHeads || in->total_blocks < 2 || in->total_blocks > kMaxBlocks ||
+            in->max_splits < 2 || in->max_splits > kMaxSplits || in->min_keys < kTile ||
+            in->min_keys % kTile != 0 || in->min_keys > (1 << 20) || in->window != 0) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        CascadeDecodeArgs ca = {};
+        ca.base.q = (const float *)in->q;
+        ca.base.proj = (const float *)in->proj;
+        ca.base.k_codes = (const signed char *)in->k_codes;
+        ca.base.k_scales = (const unsigned short *)in->k_scales;
+        ca.base.v_codes = (const signed char *)in->v_codes;
+        ca.base.v_scales = (const unsigned short *)in->v_scales;
+        ca.base.rows = in->rows;
+        ca.base.part = (float *)in->part;
+        ca.base.out = (float *)in->out;
+        ca.base.n = in->n;
+        ca.base.ld = in->ld;
+        ca.base.n_head = in->n_head;
+        ca.base.n_kv_head = in->n_kv_head;
+        ca.base.total_blocks = in->total_blocks;
+        ca.base.max_splits = in->max_splits;
+        ca.base.min_keys = in->min_keys;
+        ca.base.window = 0;
+        ca.base.scale = in->scale;
+        ca.shared_prefix_tokens = cin->shared_prefix_tokens;
+        split_plan(ca.shared_prefix_tokens, ca.base.max_splits - 1, ca.base.min_keys, ca.p_chunk,
+                   ca.n_prefix_splits);
+
+        const cudaStream_t s = (cudaStream_t)stream;
+        Failure failure;
+        if (g8) {
+            failure = in->head_dim == 128 ? launch_cascade_decode_spec<128, 8>(ca, s)
+                                          : launch_cascade_decode_spec<256, 8>(ca, s);
+        } else if (in->head_dim == 128) {
+            failure = launch_cascade_decode_spec<128, 4>(ca, s);
+        } else if (in->head_dim == 256) {
+            failure = launch_cascade_decode_spec<256, 4>(ca, s);
+        } else {
+            failure = launch_cascade_decode_spec<512, 4>(ca, s);
         }
         report_stage(out_stage, failure.stage);
         return (int)failure.err;

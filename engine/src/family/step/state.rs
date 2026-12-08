@@ -1031,6 +1031,21 @@ impl State<DefaultBuffer> {
     /// positions of every attention key/value plane).
     #[cfg(feature = "native-cuda")]
     pub(crate) fn snapshot_bytes(&self, fed: usize) -> Result<usize, EngError> {
+        if self.external_kv.is_some() {
+            if fed > self.rows {
+                return Err(EngError::BadRequest(format!(
+                    "step state snapshot: fed {fed} exceeds capacity {} rows",
+                    self.rows
+                )));
+            }
+            for spec in &self.visit_meta {
+                check_snapshot_plane_format(spec.k_format, spec.row_shape)?;
+                if let Some(vf) = spec.v_format {
+                    check_snapshot_plane_format(vf, spec.row_shape)?;
+                }
+            }
+            return self.snapshot_shape().bytes(fed);
+        }
         self.check_snapshot(fed, 0)?;
         self.snapshot_shape().bytes(fed)
     }

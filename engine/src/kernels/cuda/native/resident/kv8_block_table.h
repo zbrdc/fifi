@@ -102,6 +102,16 @@ typedef struct inference_cuda_kv8_bt_decode_multi_args {
     float scale;             /* finite, (0, 1e30) */
 } inference_cuda_kv8_bt_decode_multi_args;
 
+/* Two-stage shared-prefix cascade decode attention over a shared physical layer slab.
+ * Reads the shared prefix [0, shared_prefix_tokens) once per CTA group of up to 4 sequences
+ * via reused SMEM KV8 tiles, then scores private suffixes [shared_prefix_tokens, kv_len)
+ * and combines all splits using the exact same attn_split_reduce path. */
+typedef struct inference_cuda_kv8_bt_cascade_decode_multi_args {
+    inference_cuda_kv8_bt_decode_multi_args base;
+    int shared_prefix_tokens; /* >= 128, exact multiple of 128; all n sequences share blocks 0..P/128 */
+    int reserved;             /* must be 0 */
+} inference_cuda_kv8_bt_cascade_decode_multi_args;
+
 /* Device-to-device copy of a partial or full physical block across all heads and 4 planes. */
 typedef struct inference_cuda_kv8_bt_copy_block_args {
     void *k_codes;
@@ -156,6 +166,10 @@ static_assert(sizeof(inference_cuda_kv8_bt_decode_multi_args) == 112 &&
                   offsetof(inference_cuda_kv8_bt_decode_multi_args, n) == 72 &&
                   offsetof(inference_cuda_kv8_bt_decode_multi_args, scale) == 108,
               "inference_cuda_kv8_bt_decode_multi_args layout");
+static_assert(sizeof(inference_cuda_kv8_bt_cascade_decode_multi_args) == 120 &&
+                  offsetof(inference_cuda_kv8_bt_cascade_decode_multi_args, shared_prefix_tokens) ==
+                      112,
+              "inference_cuda_kv8_bt_cascade_decode_multi_args layout");
 static_assert(sizeof(inference_cuda_kv8_bt_copy_block_args) == 56 &&
                   offsetof(inference_cuda_kv8_bt_copy_block_args, n_kv_head) == 32 &&
                   offsetof(inference_cuda_kv8_bt_copy_block_args, valid_tokens) == 52,
@@ -183,6 +197,10 @@ _Static_assert(sizeof(inference_cuda_kv8_bt_decode_multi_args) == 112 &&
                    offsetof(inference_cuda_kv8_bt_decode_multi_args, n) == 72 &&
                    offsetof(inference_cuda_kv8_bt_decode_multi_args, scale) == 108,
                "inference_cuda_kv8_bt_decode_multi_args layout");
+_Static_assert(
+    sizeof(inference_cuda_kv8_bt_cascade_decode_multi_args) == 120 &&
+        offsetof(inference_cuda_kv8_bt_cascade_decode_multi_args, shared_prefix_tokens) == 112,
+    "inference_cuda_kv8_bt_cascade_decode_multi_args layout");
 _Static_assert(sizeof(inference_cuda_kv8_bt_copy_block_args) == 56 &&
                    offsetof(inference_cuda_kv8_bt_copy_block_args, n_kv_head) == 32 &&
                    offsetof(inference_cuda_kv8_bt_copy_block_args, valid_tokens) == 52,
@@ -200,6 +218,8 @@ int inference_cuda_kv8_bt_append_multi_launch(
     const inference_cuda_kv8_bt_append_multi_args *args, void *stream, int *out_stage);
 int inference_cuda_kv8_bt_decode_multi_launch(
     const inference_cuda_kv8_bt_decode_multi_args *args, void *stream, int *out_stage);
+int inference_cuda_kv8_bt_cascade_decode_multi_launch(
+    const inference_cuda_kv8_bt_cascade_decode_multi_args *args, void *stream, int *out_stage);
 int inference_cuda_kv8_bt_copy_block_launch(
     const inference_cuda_kv8_bt_copy_block_args *args, void *stream, int *out_stage);
 int inference_cuda_kv8_bt_prefill_launch(

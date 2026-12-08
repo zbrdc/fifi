@@ -694,7 +694,7 @@ impl<'a> LoopStep<'a> {
             max_ceiling,
             prefill_rows,
             None,
-            (funded_sessions, keep_free),
+            (planned.funded_sessions, keep_free),
         )?;
         step.funded_sessions = Some(planned.funded_sessions);
         Ok(step)

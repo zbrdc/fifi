@@ -17,7 +17,6 @@
 use std::ops::Range;
 
 use super::*;
-use crate::family::decode_step::draw::route;
 use crate::family::decode_step::window::{
     WINDOW_MAX_ROWS, WindowScratch, batched_window_enabled, window_chunk_ranges,
 };
@@ -25,9 +24,9 @@ use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
 use crate::family::sampler::Sampler;
 use crate::family::step::cow_kv::{
     StepWindowTables, alloc_step_part_state, build_step_window_tables, dormant_window_after_step,
-    dormant_window_before_step, export_step_snapshot, import_step_snapshot,
-    multi_row_attend_dispatch, prepare_window_cow, prepare_window_step_params,
-    restore_cow_park_anchor_opt, save_cow_park_anchor_opt,
+    dormant_window_before_step, export_step_snapshot, finish_window_draw_and_status,
+    import_step_snapshot, multi_row_attend_dispatch, prepare_window_cow,
+    prepare_window_step_params, restore_cow_park_anchor_opt, save_cow_park_anchor_opt,
 };
 use crate::family::step::delta::{DeltaNames, Rule as DeltaRule, RuleNames as DeltaRuleNames};
 use crate::family::step::layout::{AttentionSpec, KV_INT8_G32, RecurrentKind, StepStateLayout};
@@ -36,13 +35,11 @@ use crate::family::step::rows::{Cuda as CudaDev, Device, Out as StepOut, Rows as
 use crate::family::step::scratch::{Alloc, OnDevice};
 use crate::family::step::state::{SnapshotShape, StateSnapshot};
 use crate::family::step::walk::{self, Half, Visits};
-use crate::kernels::cuda::resident::add_rmsnorm_q8::AddNormQ8Call;
 use crate::kernels::cuda::resident::attn_decode_q8::GROUP;
 use crate::kernels::cuda::resident::attn_prep::{HEAD_DIM, RopeParams};
 use crate::kernels::cuda::resident::gdn_conv::ConvShape;
 use crate::kernels::cuda::resident::gdn_delta::{DeltaShape, DeltaWeights};
 use crate::kernels::cuda::resident::multi_row::{ConvMultiCall, DeltaMultiCall, PrepMultiCall};
-use crate::kernels::cuda::resident::shortlist;
 
 /// Opt-out switch for batched multi-sequence decode windows in shared [`LoopStep`]
 /// (enabled by default; set `FIFI_STEP_BATCHED_WINDOW=0`/`false`/`off`/`no` to time-slice).
@@ -304,6 +301,7 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
             step.q8_kv,
             step.cow_pool.as_ref(),
             self.1.cow_bt.as_ref(),
+            self.1.cascade_shared_prefix,
             step.kv_transform,
             slot,
             n,
@@ -930,6 +928,7 @@ impl LoopStep<'_> {
             &self.spec,
             self.q8_kv,
             &part_refs,
+            positions,
             self.cow_pool.as_ref(),
             cow_buf_guard.as_ref().and_then(|g| g.as_ref()),
             k_buf,
@@ -948,52 +947,22 @@ impl LoopStep<'_> {
         self.finish_moe_heat_step(false)?;
 
         let final_resid = &self.rows.core.resid[self.rows.core.cur.get()];
-        let norm_w = self.output_norm.range(0, h * F32)?;
-        let q8_bytes = q8_1_bytes(h, m)
-            .ok_or_else(|| EngError::BadRequest("window decode: q8 norm bytes overflow".into()))?;
-        self.ctx.add_rmsnorm_q8(
+        let drawn = finish_window_draw_and_status(
+            &self.ctx,
             &self.stream,
-            AddNormQ8Call {
-                rows: m,
-                n: h,
-                eps: self.shape.eps,
-                h: final_resid.range(0, m * h * F32)?,
-                delta: None,
-                weight: norm_w,
-                norm_out: self.rows.core.normed.range(0, m * h * F32)?,
-                q8: self.rows.core.normed_q8.range(0, q8_bytes)?,
-            },
-        )?;
-        let logits_range = window.logits.range(0, m * window.head_rows * F32)?;
-        self.ctx.matvec_native_invariant(
-            &self.stream,
+            window,
             self.head,
-            self.rows.core.normed_q8.range(0, q8_bytes)?,
-            logits_range,
-            m,
+            self.output_norm,
+            final_resid,
+            &self.rows.core.normed,
+            &self.rows.core.normed_q8,
+            h,
+            self.shape.eps,
+            positions,
+            samplers,
+            sampler_vocab,
+            parts.iter().map(|p| &p.params),
         )?;
-        let routes: Vec<_> = positions
-            .iter()
-            .zip(samplers)
-            .map(|(&pos, sampler)| route(sampler, pos as u64, shortlist::WIDE_K, sampler_vocab))
-            .collect();
-        let drawn = window
-            .draw
-            .draw(&self.ctx, &self.stream, &window.logits, &routes)?;
-
-        let mut fault = 0i32;
-        for part in parts.iter() {
-            let mut word = [0u8; 4];
-            part.params
-                .read_at(&self.stream, OFFSET_STATUS, &mut word)?;
-            let status = i32::from_le_bytes(word);
-            if status != 0 && fault == 0 {
-                fault = status;
-            }
-        }
-        if fault != 0 {
-            return Err(crate::family::graph_state::book::status_error(fault));
-        }
         for part in parts.iter_mut() {
             part.fed += 1;
         }

@@ -99,6 +99,13 @@ struct DecodeMultiArgsRaw {
 }
 
 #[repr(C)]
+struct CascadeDecodeMultiArgsRaw {
+    base: DecodeMultiArgsRaw,
+    shared_prefix_tokens: c_int,
+    reserved: c_int,
+}
+
+#[repr(C)]
 struct CopyBlockArgsRaw {
     k_codes: *mut c_void,
     k_scales: *mut c_void,
@@ -148,6 +155,8 @@ const _: () = assert!(
         && offset_of!(DecodeMultiArgsRaw, rows) == 48
         && offset_of!(DecodeMultiArgsRaw, n) == 72
         && offset_of!(DecodeMultiArgsRaw, scale) == 108
+        && size_of::<CascadeDecodeMultiArgsRaw>() == 120
+        && offset_of!(CascadeDecodeMultiArgsRaw, shared_prefix_tokens) == 112
         && size_of::<CopyBlockArgsRaw>() == 56
         && offset_of!(CopyBlockArgsRaw, n_kv_head) == 32
         && offset_of!(CopyBlockArgsRaw, valid_tokens) == 52
@@ -169,6 +178,12 @@ unsafe extern "C" {
     #[link_name = "inference_cuda_kv8_bt_decode_multi_launch"]
     fn decode_multi_raw(
         args: *const DecodeMultiArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_kv8_bt_cascade_decode_multi_launch"]
+    fn cascade_decode_multi_raw(
+        args: *const CascadeDecodeMultiArgsRaw,
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
@@ -505,6 +520,97 @@ pub(in crate::kernels::cuda) fn kv8_bt_decode_multi_launch(
     // SAFETY: all input/output/scratch/table ranges proved live, sized, aligned, and `out`/`part`
     // disjoint from each other and every read; row descriptor pointers proved by safe wrapper.
     let status = unsafe { decode_multi_raw(&args, stream.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) fn kv8_bt_cascade_decode_multi_launch(
+    stream: &RawStream,
+    call: Kv8BtDecodeMultiRaw<'_>,
+    shared_prefix_tokens: usize,
+) -> Result<(), DeviceFailure> {
+    if !(2..=MAX_ROWS).contains(&call.n)
+        || call.window != 0
+        || call.max_splits < 2
+        || shared_prefix_tokens < BLOCK_TOKENS
+        || !shared_prefix_tokens.is_multiple_of(BLOCK_TOKENS)
+    {
+        return Err(invalid_argument());
+    }
+    let q_need = product(&[call.n, call.n_head, call.head_dim, 4])?;
+    let part_need = product(&[call.n, call.n_head, call.max_splits, 2 + call.head_dim, 4])?;
+    let (codes, scales) = slab_bytes(call.n_kv_head, call.head_dim, call.total_blocks)?;
+    let table_need = product(&[call.n, BT_ROW_BYTES])?;
+    let proj_need = if call.proj.is_some() {
+        let last = product(&[call.n - 1, call.ld, 4])?;
+        last.checked_add(product(&[call.n_head, 2, call.head_dim, 4])?)
+            .ok_or_else(invalid_argument)?
+    } else {
+        0
+    };
+    if !(fits(&call.q, q_need, 16)
+        && fits(&call.part, part_need, 16)
+        && fits(&call.out, q_need, 4)
+        && fits(&call.k_codes, codes, 4)
+        && fits(&call.k_scales, scales, 4)
+        && fits(&call.v_codes, codes, 4)
+        && fits(&call.v_scales, scales, 4)
+        && fits(&call.rows, table_need, 8)
+        && call.proj.as_ref().is_none_or(|p| fits(p, proj_need, 4)))
+    {
+        return Err(invalid_argument());
+    }
+    let out = Span::of(&call.out, q_need);
+    let part = Span::of(&call.part, part_need);
+    let mut reads = vec![
+        Span::of(&call.q, q_need),
+        Span::of(&call.k_codes, codes),
+        Span::of(&call.k_scales, scales),
+        Span::of(&call.v_codes, codes),
+        Span::of(&call.v_scales, scales),
+        Span::of(&call.rows, table_need),
+    ];
+    if let Some(proj) = &call.proj {
+        reads.push(Span::of(proj, proj_need));
+    }
+    if !out.apart(&part) || !reads.iter().all(|r| out.apart(r) && part.apart(r)) {
+        return Err(invalid_argument());
+    }
+    let args = CascadeDecodeMultiArgsRaw {
+        base: DecodeMultiArgsRaw {
+            q: call.q.address().cast_const(),
+            proj: call
+                .proj
+                .as_ref()
+                .map_or(std::ptr::null(), |p| p.address().cast_const()),
+            k_codes: call.k_codes.address().cast_const(),
+            k_scales: call.k_scales.address().cast_const(),
+            v_codes: call.v_codes.address().cast_const(),
+            v_scales: call.v_scales.address().cast_const(),
+            rows: call.rows.address().cast_const(),
+            part: call.part.address(),
+            out: call.out.address(),
+            n: int(call.n)?,
+            ld: if call.proj.is_some() {
+                int(call.ld)?
+            } else {
+                0
+            },
+            n_head: int(call.n_head)?,
+            n_kv_head: int(call.n_kv_head)?,
+            head_dim: int(call.head_dim)?,
+            total_blocks: int(call.total_blocks)?,
+            max_splits: int(call.max_splits)?,
+            min_keys: int(call.min_keys)?,
+            window: 0,
+            scale: call.scale,
+        },
+        shared_prefix_tokens: int(shared_prefix_tokens)?,
+        reserved: 0,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: all input/output/scratch/table ranges proved live, sized, aligned, and `out`/`part`
+    // disjoint from each other and every read; row descriptor pointers proved by safe wrapper.
+    let status = unsafe { cascade_decode_multi_raw(&args, stream.as_ptr(), &mut stage) };
     checked(status, stage)
 }
 

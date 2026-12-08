@@ -21,8 +21,8 @@ use crate::kernels::cuda::context::{
 use crate::kernels::cuda::native::resident::kv8_block_table::{
     BLOCK_TOKENS, BT_ROW_BYTES, Kv8BtAppendMultiRaw, Kv8BtChunkRaw, Kv8BtCopyBlockRaw,
     Kv8BtDecodeMultiRaw, Kv8BtPrefillRaw, Kv8BtRowRaw, MAX_ROWS, STEP_BYTES,
-    kv8_bt_append_multi_launch, kv8_bt_chunk_launch, kv8_bt_copy_block_launch,
-    kv8_bt_decode_multi_launch, kv8_bt_prefill_launch,
+    kv8_bt_append_multi_launch, kv8_bt_cascade_decode_multi_launch, kv8_bt_chunk_launch,
+    kv8_bt_copy_block_launch, kv8_bt_decode_multi_launch, kv8_bt_prefill_launch,
 };
 use crate::kernels::cuda::resident::attn_decode::AttnSplit;
 use crate::kernels::cuda::resident::attn_decode_q8::attn_q8_part_bytes_for;
@@ -517,6 +517,114 @@ impl CudaContext {
         };
         self.launch_on(stream, move |raw_stream| {
             kv8_bt_decode_multi_launch(raw_stream, raw)
+        })
+    }
+
+    /// Queues two-stage shared-prefix cascade decode attention over a shared physical block pool.
+    /// Caller proves that all `call.rows.len() >= 2` sequences share physical blocks
+    /// `0..(shared_prefix_tokens / 128)` and each has `kv_len > shared_prefix_tokens`.
+    pub(crate) fn kv8_bt_cascade_decode_multi(
+        &self,
+        stream: &DeviceStream,
+        call: Kv8BtDecodeMultiCall<'_>,
+        shared_prefix_tokens: usize,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        call.slab.shape.validate("cascade_decode_multi")?;
+        call.slab.check_fit()?;
+        let shape = call.slab.shape;
+        let n = call.rows.len();
+        if n < 2
+            || call.window != 0
+            || shared_prefix_tokens < BLOCK_TOKENS
+            || !shared_prefix_tokens.is_multiple_of(BLOCK_TOKENS)
+            || (shared_prefix_tokens / BLOCK_TOKENS) >= shape.total_blocks
+        {
+            return Err(rule(
+                "cascade_decode_multi",
+                "requires n>=2, window=0, and valid shared_prefix_tokens multiple of 128",
+            ));
+        }
+        let g8 = call.n_head == 8 * shape.n_kv_head;
+        let g4 = call.n_head == 4 * shape.n_kv_head;
+        let dim_ok = (g8 && matches!(shape.head_dim, 128 | 256))
+            || (g4 && matches!(shape.head_dim, 128 | 256 | 512));
+        if !dim_ok {
+            return Err(rule(
+                "cascade_decode_multi",
+                "requires (G=8, D in {128, 256}) or (G=4, D in {128, 256, 512})",
+            ));
+        }
+        if !(2..=128).contains(&call.split.max_splits)
+            || call.split.min_keys < 64
+            || !call.split.min_keys.is_multiple_of(64)
+            || call.split.min_keys > (1 << 20)
+            || !(call.scale.is_finite() && call.scale > 0.0 && call.scale < 1e30)
+        {
+            return Err(rule(
+                "cascade_decode_multi",
+                "invalid split plan (max_splits>=2) or scale",
+            ));
+        }
+        if call.proj.is_some() && call.ld < call.n_head * 2 * shape.head_dim {
+            return Err(rule(
+                "cascade_decode_multi",
+                "ld below n_head * 2 * head_dim",
+            ));
+        }
+        let q_bytes = n * call.n_head * shape.head_dim * 4;
+        let part_bytes =
+            attn_q8_part_bytes_for(n, call.n_head, shape.head_dim, call.split.max_splits)?;
+        require_fit("q", &call.q, q_bytes, 16)?;
+        require_fit("part", &call.part, part_bytes, 16)?;
+        require_fit("out", &call.out, q_bytes, 4)?;
+        let proj_bytes = if let Some(proj) = &call.proj {
+            let need = ((n - 1) * call.ld + call.n_head * 2 * shape.head_dim) * 4;
+            require_fit("proj", proj, need, 4)?;
+            need
+        } else {
+            0
+        };
+        let table = call.rows.range()?;
+        let out_claim = Claim::of("out", &call.out, q_bytes);
+        let part_claim = Claim::of("part", &call.part, part_bytes);
+        require_apart(&out_claim, &part_claim)?;
+        let mut reads = vec![
+            Claim::of("q", &call.q, q_bytes),
+            Claim::of("rows", &table, n * BT_ROW_BYTES),
+        ];
+        reads.extend(call.slab.claims());
+        if let Some(proj) = &call.proj {
+            reads.push(Claim::of("proj", proj, proj_bytes));
+        }
+        for r in &reads {
+            require_apart(&out_claim, r)?;
+            require_apart(&part_claim, r)?;
+        }
+        call.rows.check_apart_from(&[out_claim, part_claim])?;
+        let raw = Kv8BtDecodeMultiRaw {
+            q: self.raw_range(&call.q)?,
+            proj: call.proj.as_ref().map(|p| self.raw_range(p)).transpose()?,
+            k_codes: self.raw_range(&call.slab.k_codes)?,
+            k_scales: self.raw_range(&call.slab.k_scales)?,
+            v_codes: self.raw_range(&call.slab.v_codes)?,
+            v_scales: self.raw_range(&call.slab.v_scales)?,
+            rows: self.raw_range(&table)?,
+            part: self.raw_range(&call.part)?,
+            out: self.raw_range(&call.out)?,
+            n,
+            ld: if call.proj.is_some() { call.ld } else { 0 },
+            n_head: call.n_head,
+            n_kv_head: shape.n_kv_head,
+            head_dim: shape.head_dim,
+            total_blocks: shape.total_blocks,
+            max_splits: call.split.max_splits,
+            min_keys: call.split.min_keys,
+            window: 0,
+            scale: call.scale,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            kv8_bt_cascade_decode_multi_launch(raw_stream, raw, shared_prefix_tokens)
         })
     }
 
