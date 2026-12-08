@@ -6070,6 +6070,20 @@ impl SessionParkStore {
         Ok(out)
     }
 
+    fn find_best_matching_anchor_idx(&self, prompt: &[u32], max_len: usize) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, anchor) in self.anchors.iter().enumerate() {
+            if anchor.namespace == self.namespace
+                && anchor.key.len() <= max_len
+                && prompt.starts_with(&anchor.key)
+                && best.is_none_or(|(_, best_len)| anchor.key.len() > best_len)
+            {
+                best = Some((idx, anchor.key.len()));
+            }
+        }
+        best.map(|(idx, _)| idx)
+    }
+
     pub(crate) fn find_and_load_longest(
         &mut self,
         prompt: &[u32],
@@ -6083,17 +6097,7 @@ impl SessionParkStore {
         let max_len = limit.min(prompt.len() - 1);
         let mut allow_skip = skip_blocks;
         loop {
-            let mut best: Option<(usize, usize)> = None;
-            for (idx, anchor) in self.anchors.iter().enumerate() {
-                if anchor.namespace == self.namespace
-                    && anchor.key.len() <= max_len
-                    && prompt.starts_with(&anchor.key)
-                    && best.is_none_or(|(_, best_len)| anchor.key.len() > best_len)
-                {
-                    best = Some((idx, anchor.key.len()));
-                }
-            }
-            let Some((idx, _)) = best else {
+            let Some(idx) = self.find_best_matching_anchor_idx(prompt, max_len) else {
                 self.record_restore_miss();
                 return Ok(None);
             };
@@ -7498,17 +7502,7 @@ impl SessionParkStore {
 
         let res: Result<usize, EngError> = loop {
             let plan_t0 = Instant::now();
-            let mut best: Option<(usize, usize)> = None;
-            for (idx, anchor) in self.anchors.iter().enumerate() {
-                if anchor.namespace == self.namespace
-                    && anchor.key.len() <= max_len
-                    && prompt.starts_with(&anchor.key)
-                    && best.is_none_or(|(_, best_len)| anchor.key.len() > best_len)
-                {
-                    best = Some((idx, anchor.key.len()));
-                }
-            }
-            let Some((idx, _)) = best else {
+            let Some(idx) = self.find_best_matching_anchor_idx(prompt, max_len) else {
                 self.record_restore_miss();
                 break Ok(0);
             };
@@ -11916,6 +11910,102 @@ mod tests {
             expected_rec
         );
         store.staging = saved_staging;
+
+        // 6. Cross-tenant isolation across pipelined async and synchronous LoopStep restore and
+        //    PostDecode subsumption: Tenant B must never restore or evict Tenant A's anchor.
+        let tenant_base = CausalNamespaceSpec {
+            model_digest: [0x41u8; 32],
+            tokenizer_digest: [0x42u8; 32],
+            adapter_digest: [0x43u8; 32],
+            rope_and_layout_digest: store.ident.cache_config,
+            tenant_scope: [0u8; 32],
+        };
+        let mut tenant_store = SessionParkStore::from_loop_step_config(&ctx, &spec, true, cfg)
+            .unwrap()
+            .with_namespace_spec(tenant_base);
+        tenant_store.set_tenant_scope(Some("tenant:alpha"));
+        assert!(
+            tenant_store
+                .save_loop_step_anchor(&ctx, &stream, &state, &key, AnchorKind::PostDecode, &cancel)
+                .unwrap()
+        );
+        // Pipelined async restore under Tenant B must miss (return 0) and leave state untouched.
+        tenant_store.set_tenant_scope(Some("tenant:beta"));
+        let tenant_b_state = State::from_layout(&OnDevice(&ctx), &state_layout).unwrap();
+        let sentinel_k = vec![0x5Au8; plane];
+        rw.write_device_chunked(
+            &ctx,
+            &stream,
+            tenant_b_state.key_buffer(0).unwrap(),
+            0,
+            &sentinel_k,
+        )
+        .unwrap();
+        assert!(
+            tenant_store.staging.is_some(),
+            "pipelined async staging must be active for Tenant B isolation check"
+        );
+        let beta_async = tenant_store
+            .restore_loop_step_anchor(&ctx, &stream, &tenant_b_state, &probe, probe.len() - 1)
+            .unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(
+            beta_async, 0,
+            "Tenant B must not restore Tenant A's anchor through pipelined restore_loop_step_anchor"
+        );
+        assert_eq!(
+            rw.read_device_chunked(
+                &ctx,
+                &stream,
+                tenant_b_state.key_buffer(0).unwrap(),
+                0,
+                plane,
+                &cancel
+            )
+            .unwrap()
+            .unwrap(),
+            sentinel_k,
+            "Tenant B device KV buffer must remain untouched after cross-tenant restore miss"
+        );
+        // Synchronous fallback restore under Tenant B must also miss (return 0).
+        let saved_t_staging = tenant_store.staging.take();
+        let beta_sync = tenant_store
+            .restore_loop_step_anchor(&ctx, &stream, &tenant_b_state, &probe, probe.len() - 1)
+            .unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(
+            beta_sync, 0,
+            "Tenant B must not restore Tenant A's anchor through sync fallback restore"
+        );
+        tenant_store.staging = saved_t_staging;
+        // Tenant B saving a longer PostDecode sharing Tenant A's prefix must NOT subsume Tenant A.
+        let mut beta_longer_key = key.clone();
+        beta_longer_key.extend(5000..5004);
+        assert!(
+            tenant_store
+                .save_loop_step_anchor(
+                    &ctx,
+                    &stream,
+                    &state,
+                    &beta_longer_key,
+                    AnchorKind::PostDecode,
+                    &cancel,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            tenant_store.anchors().len(),
+            2,
+            "Tenant B PostDecode subsumption must not evict Tenant A's shorter anchor"
+        );
+        // Tenant A must still restore its own anchor cleanly.
+        tenant_store.set_tenant_scope(Some("tenant:alpha"));
+        let alpha_state = State::from_layout(&OnDevice(&ctx), &state_layout).unwrap();
+        let alpha_restored = tenant_store
+            .restore_loop_step_anchor(&ctx, &stream, &alpha_state, &probe, probe.len() - 1)
+            .unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(alpha_restored, key.len());
     }
 
     #[cfg(feature = "native-cuda")]
@@ -14335,6 +14425,149 @@ mod tests {
         assert_eq!(anchor.gdn.buffers, vec![vec![0x34u8; 256]]);
         let payloads: Vec<Vec<u8>> = blocks.into_iter().map(|(_, data, _)| data).collect();
         assert_eq!(payloads, vec![vec![0x33u8; blk_bytes]]);
+    }
+
+    #[test]
+    fn post_decode_subsumption_and_loop_step_anchor_selection_isolate_namespaces() {
+        let (_base_ns, ident) = test_ns_and_ident();
+        let base_spec = CausalNamespaceSpec {
+            model_digest: [0x21u8; 32],
+            tokenizer_digest: [0x22u8; 32],
+            adapter_digest: [0x23u8; 32],
+            rope_and_layout_digest: ident.cache_config,
+            tenant_scope: [0u8; 32],
+        };
+        let ns_alpha =
+            CausalChunkNamespace::from_spec(&base_spec.with_tenant_scope("tenant:alpha"));
+        let blk_bytes = 256usize;
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 8,
+            gdn_budget_bytes: 16 * 1024,
+            park_budget_bytes: 16 * (blk_bytes as u64 + 64),
+            block_tokens: 128,
+            ..SessionParkConfig::default()
+        };
+        let mut store = SessionParkStore::new_host(cfg, ns_alpha, ident, 1, 1, 2, 32, true)
+            .expect("store")
+            .with_namespace_spec(base_spec);
+        let cancel = AtomicBool::new(false);
+        let short_key: Vec<u32> = (1..=129).collect();
+        let medium_key: Vec<u32> = (1..=257).collect();
+        let long_key: Vec<u32> = (1..=320).collect();
+        let probe: Vec<u32> = (1..=350).collect();
+
+        // 1. Tenant Alpha saves a shorter PostDecode anchor.
+        store.set_tenant_scope(Some("tenant:alpha"));
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &short_key,
+                    AnchorKind::PostDecode,
+                    &cancel,
+                    |_, _| Ok(Some(vec![0x11u8; blk_bytes])),
+                    || Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![0x12u8; 256]],
+                        },
+                    ))),
+                )
+                .unwrap()
+        );
+        assert_eq!(store.anchors().len(), 1);
+
+        // 2. Tenant Beta saves a longer PostDecode anchor sharing Alpha's prefix.
+        //    PostDecode subsumption must be scoped to Beta's namespace and keep Alpha's anchor.
+        store.set_tenant_scope(Some("tenant:beta"));
+        assert_eq!(
+            store.find_best_matching_anchor_idx(&probe, probe.len() - 1),
+            None,
+            "shared anchor selector used by restore_loop_step_anchor must miss across tenants"
+        );
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &medium_key,
+                    AnchorKind::PostDecode,
+                    &cancel,
+                    |_, _| Ok(Some(vec![0x22u8; blk_bytes])),
+                    || Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![0x23u8; 256]],
+                        },
+                    ))),
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            store.anchors().len(),
+            2,
+            "Tenant B PostDecode subsumption must not evict Tenant A's anchor"
+        );
+        let beta_idx = store
+            .find_best_matching_anchor_idx(&probe, probe.len() - 1)
+            .expect("Tenant B anchor hit");
+        assert_eq!(
+            store.anchors()[beta_idx].key.as_ref(),
+            medium_key.as_slice()
+        );
+
+        // 3. Tenant Gamma sees neither Alpha's nor Beta's anchor.
+        store.set_tenant_scope(Some("tenant:gamma"));
+        assert_eq!(
+            store.find_best_matching_anchor_idx(&probe, probe.len() - 1),
+            None
+        );
+
+        // 4. Tenant Alpha still hits its original anchor, and saving a longer Alpha PostDecode
+        //    subsumes ONLY Alpha's shorter anchor while leaving Beta's intact.
+        store.set_tenant_scope(Some("tenant:alpha"));
+        let alpha_idx = store
+            .find_best_matching_anchor_idx(&probe, probe.len() - 1)
+            .expect("Tenant A anchor must survive Tenant B subsumption");
+        assert_eq!(
+            store.anchors()[alpha_idx].key.as_ref(),
+            short_key.as_slice()
+        );
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &long_key,
+                    AnchorKind::PostDecode,
+                    &cancel,
+                    |_, _| Ok(Some(vec![0x33u8; blk_bytes])),
+                    || Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![0x34u8; 256]],
+                        },
+                    ))),
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            store.anchors().len(),
+            2,
+            "same-tenant PostDecode subsumption must replace only Alpha's own shorter anchor"
+        );
+        let alpha_idx2 = store
+            .find_best_matching_anchor_idx(&probe, probe.len() - 1)
+            .expect("Tenant A updated anchor hit");
+        assert_eq!(
+            store.anchors()[alpha_idx2].key.as_ref(),
+            long_key.as_slice()
+        );
+        store.set_tenant_scope(Some("tenant:beta"));
+        let beta_idx2 = store
+            .find_best_matching_anchor_idx(&probe, probe.len() - 1)
+            .expect("Tenant B anchor must survive Tenant A subsumption");
+        assert_eq!(
+            store.anchors()[beta_idx2].key.as_ref(),
+            medium_key.as_slice()
+        );
     }
 
     #[cfg(unix)]
