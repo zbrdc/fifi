@@ -1331,6 +1331,55 @@ mod tests {
     }
 
     #[test]
+    fn a_priced_ngram_drafter_stands_down_to_the_plain_step_when_a_row_costs_more_than_it_wins() {
+        // `k = 0` is a first-class candidate: with a curve whose every extra row costs far more
+        // than the token it can win, the priced n-gram drafter must emit exactly the plain step's
+        // tokens and spend its steps on plain decode.
+        let mut lm = Lm::new(Shape::Sharp);
+        let mut session = DecodeSession::default();
+        session.prefill(&mut lm, &PROMPT, CONTEXT).expect("prefill");
+        let mut state = generation(Sampler::greedy(), 24);
+        let limits = Limits {
+            eos: &[],
+            sampler_vocab: VOCAB,
+            context_limit: CONTEXT,
+        };
+        let curve = VerifyCostModel::with_buckets(
+            [(1, 16.0), (2, 400.0), (3, 800.0), (4, 1200.0)],
+            400.0,
+            0.0,
+        );
+        let mut spec =
+            Speculator::new(RepeatDrafter::new((2, 0), (4, 0)), 3).with_cost_model(curve);
+        let mut emitted = Vec::new();
+        while emitted.len() < 24 {
+            let batch = spec
+                .decode(&mut session, &mut lm, &mut state, &limits)
+                .expect("decode");
+            emitted.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            emitted,
+            solo(Shape::Sharp, &[], (Sampler::greedy(), 24)).tokens
+        );
+        let timing = spec.timing();
+        assert!(
+            timing.depth_counts[0] > 0,
+            "the pricer must choose the plain step, got depth_counts={:?}",
+            timing.depth_counts
+        );
+        assert!(
+            timing.depth_counts[1..].iter().sum::<u64>() < timing.depth_counts[0],
+            "an unprofitable curve must keep most steps plain, got depth_counts={:?}",
+            timing.depth_counts
+        );
+        assert!(spec.stats.line().contains("stand_down_adaptive="));
+    }
+
+    #[test]
     fn adaptive_upward_probe_standdown_backoff_and_staleness_refresh() {
         // 1. Upward probe: seed cost model favoring k=2 over k=3 initially (low stale pos_reach[2]),
         // with a sharp drafter that gets 100% acceptance so full_accept_streak >= 2 climbs to k=3+.

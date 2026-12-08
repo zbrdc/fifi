@@ -48,6 +48,48 @@ pub(crate) fn draft_mode_name(mode: DraftMode) -> &'static str {
     }
 }
 
+/// The `spec.price` decision: whether an arm prices its draft depth against ordinary decoding with
+/// the shared [`super::planner::VerifyCostModel`] instead of always spending the whole window room.
+///
+/// Technical reason: an arm that never prices `k = 0` cannot stand down when drafting costs more
+/// than it saves. `Speculator::decode` already prices `k = 0` as a first-class candidate and falls
+/// back to the plain one-row step when it wins, so this decision only says whether the pricer runs.
+/// Qualification scope: none. No arm carries a measured profitability receipt, so the qualified
+/// default is `false` and every arm keeps its current behaviour.
+/// Expansion criteria: per model x hardware profile, once that profile passes the R3 gates (token
+/// identity with speculation on and off, net decode gain on the code-edit set, no chat regression,
+/// verify-window state byte-equal).
+pub(crate) const SPEC_PRICE_VAR: &str = "FIFI_SPEC_PRICE";
+
+/// Tri-state override of [`SPEC_PRICE_VAR`]: `Some(true)` opts in, `Some(false)` is the explicit
+/// rollback, `None` follows the qualified default. An unset or blank value is `None`; a malformed
+/// value is refused, so a typo never reads as consent.
+pub(crate) fn spec_price_override(raw: Option<&str>) -> Result<Option<bool>, EngError> {
+    match raw {
+        Some(value) if !value.trim().is_empty() => {
+            crate::family::mem::resource_cost::parse_bool_flag(SPEC_PRICE_VAR, value).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The capability-qualified default of `spec.price`: `false` until an arm is qualified.
+pub(crate) const fn spec_price_qualified_default() -> bool {
+    false
+}
+
+/// Resolves `spec.price` as `env_override.unwrap_or(qualified_default)`.
+pub(crate) fn spec_price_resolved(raw: Option<&str>) -> Result<bool, EngError> {
+    Ok(spec_price_override(raw)?.unwrap_or_else(spec_price_qualified_default))
+}
+
+/// Reads `spec.price` from the environment. A value the environment cannot render as UTF-8 reads
+/// as unset, so it takes the qualified default instead of failing a start.
+pub(crate) fn spec_price_from_env() -> Result<bool, EngError> {
+    let raw = std::env::var(SPEC_PRICE_VAR).ok();
+    spec_price_resolved(raw.as_deref())
+}
+
 /// The members of an engine's speculation block, as the config parser holds them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SpecOptions {
@@ -259,6 +301,18 @@ mod tests {
 
     fn options() -> SpecOptions {
         SpecOptions::default()
+    }
+
+    #[test]
+    fn spec_price_follows_the_qualified_default_until_an_override_says_otherwise() {
+        assert!(!spec_price_qualified_default());
+        assert!(!spec_price_resolved(None).expect("unset"));
+        assert!(!spec_price_resolved(Some("  ")).expect("blank"));
+        assert!(spec_price_resolved(Some("1")).expect("opt in"));
+        assert!(spec_price_resolved(Some("true")).expect("opt in"));
+        assert!(!spec_price_resolved(Some("0")).expect("rollback"));
+        assert!(!spec_price_resolved(Some("off")).expect("rollback"));
+        assert!(spec_price_resolved(Some("maybe")).is_err());
     }
 
     #[test]
