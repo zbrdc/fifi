@@ -22,12 +22,6 @@ use crate::family::speculate::config::{DraftMode, SpecConfig, SpecOptions, draft
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
 use crate::family::speculate::driver::{RepeatDrafter, Speculator};
-#[cfg(any(
-    test,
-    all(feature = "native-cuda", target_os = "linux"),
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
-))]
-use crate::family::speculate::planner::VerifyCostModel;
 use crate::{EngError, tensor::Dtype, tokenizer::TokenizerPin};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -443,61 +437,11 @@ pub(crate) fn check_window_rows(config: &SpecConfig) -> Result<(), EngError> {
 pub(crate) fn speculator_of(
     config: &SpecConfig,
 ) -> Result<Option<Speculator<RepeatDrafter>>, EngError> {
-    speculator_of_priced(
+    check_window_rows(config)?;
+    crate::family::speculate::factory::ngram_speculator(
         config,
         crate::family::speculate::config::spec_price_from_env()?,
     )
-}
-
-/// [`speculator_of`] with the `spec.price` decision supplied, so the host tests and any caller
-/// that already resolved the decision do not read the environment.
-#[cfg(any(
-    test,
-    all(feature = "native-cuda", target_os = "linux"),
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
-))]
-pub(crate) fn speculator_of_priced(
-    config: &SpecConfig,
-    price: bool,
-) -> Result<Option<Speculator<RepeatDrafter>>, EngError> {
-    /// Per-model prior of the n-gram arm's verification cost curve, in milliseconds: the
-    /// single-row step, the marginal cost of each further row and the sampler overhead of a
-    /// verify step. The Qwen3.6 window is eager — every row goes through the one-row `run_token`
-    /// — so the marginal cost of a row is about one more single-row step and the prior seeds it
-    /// that way. `Speculator` measures `T(1)` with one plain step before it prices any depth, and
-    /// the online medians then replace both figures, so the prior only shapes the first windows.
-    const PRIOR_BASE_MS: f64 = 10.0;
-    const PRIOR_SLOPE_MS_PER_ROW: f64 = 10.0;
-    const PRIOR_SAMPLER_MS: f64 = 0.0;
-    check_window_rows(config)?;
-    match config.mode {
-        DraftMode::Disabled => Ok(None),
-        DraftMode::Ngram => {
-            let speculator = Speculator::new(
-                RepeatDrafter::new(
-                    (config.ngram_match_min, config.hybrid_tokens),
-                    (config.window_drafts(), config.hybrid_drafts()),
-                ),
-                config.max_rows - 1,
-            );
-            // With `spec.price` on, the shared pricer chooses the depth and `k = 0` — the plain
-            // one-row step — is a candidate like any other, so an unprofitable window stands down
-            // instead of spending the whole room.
-            Ok(Some(if price {
-                speculator.with_cost_model(VerifyCostModel::new(
-                    PRIOR_BASE_MS,
-                    PRIOR_SLOPE_MS_PER_ROW,
-                    PRIOR_SAMPLER_MS,
-                ))
-            } else {
-                speculator
-            }))
-        }
-        _ => Err(EngError::BadRequest(format!(
-            "draft_mode {} has no draft step yet",
-            draft_mode_name(config.mode)
-        ))),
-    }
 }
 
 /// The speculation members. An enabled mode needs an arm that has a verify window: the MLX
@@ -4201,39 +4145,6 @@ mod speculation_arming {
             speculator_of(&disabled)
                 .expect("a disabled entry feeds no window")
                 .is_none()
-        );
-    }
-
-    #[test]
-    fn spec_price_attaches_the_pricer_only_when_the_decision_is_on() {
-        use super::speculator_of_priced;
-        let config = config("ngram", 8);
-        let unpriced = speculator_of_priced(&config, false)
-            .expect("armed")
-            .expect("a drafter");
-        assert!(
-            unpriced.cost_model().is_none(),
-            "the rollback keeps the full-room drafter"
-        );
-        let priced = speculator_of_priced(&config, true)
-            .expect("armed")
-            .expect("a drafter");
-        let model = priced.cost_model().expect("a pricer");
-        assert_eq!(model.forward_ms(1), 10.0, "the eager-window prior");
-        assert_eq!(
-            model.slope_ms_per_row(),
-            10.0,
-            "one more single-row step per row"
-        );
-        assert!(
-            !model.has_bucket(1),
-            "the first decode measures T(1) with a plain step before any depth is priced"
-        );
-        assert!(
-            speculator_of_priced(&SpecConfig::default(), true)
-                .expect("off")
-                .is_none(),
-            "a disabled entry arms nothing either way"
         );
     }
 
