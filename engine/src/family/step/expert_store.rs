@@ -1864,9 +1864,17 @@ impl CompactedExpertStore {
         if deficit_bytes == 0 {
             return Ok(Vec::new());
         }
+        let live_free = ctx.memory_info().ok().map(|m| m.free as u64);
+        let ph = self
+            .resource_ledger()
+            .map(|l| l.pressure_headroom(live_free, 0, self.runtime_active_sessions.get().max(1)));
         let demand = MemoryPressureDemand {
             deficit_bytes,
             prefill_active: true,
+            kv_growth_bytes: deficit_bytes,
+            outstanding_commitment_bytes: ph.as_ref().map_or(0, |p| p.outstanding_commitment_bytes),
+            host_available_bytes: ph.as_ref().and_then(|p| p.host_available_bytes),
+            host_pinned_bytes: ph.as_ref().map_or(0, |p| p.host_pinned_bytes),
             ..MemoryPressureDemand::default()
         };
         let plan = self.controller.borrow().plan(heat, demand);
@@ -1911,13 +1919,22 @@ impl CompactedExpertStore {
             return Ok(WholeLayerPromotionOutcome::default());
         }
         let free_now = ctx.memory_info().ok().map_or(0, |m| m.free as u64);
-        let slack_bytes = free_now.saturating_sub(headroom_bytes);
+        let ph = self.resource_ledger().map(|l| {
+            l.pressure_headroom(Some(free_now), 0, self.runtime_active_sessions.get().max(1))
+        });
+        let outstanding = ph.as_ref().map_or(0, |p| p.outstanding_commitment_bytes);
+        let slack_bytes = free_now
+            .saturating_sub(headroom_bytes)
+            .saturating_sub(outstanding);
         if slack_bytes == 0 {
             return Ok(WholeLayerPromotionOutcome::default());
         }
         let demand = MemoryPressureDemand {
             slack_bytes,
             prefill_active: true,
+            outstanding_commitment_bytes: outstanding,
+            host_available_bytes: ph.as_ref().and_then(|p| p.host_available_bytes),
+            host_pinned_bytes: ph.as_ref().map_or(0, |p| p.host_pinned_bytes),
             ..MemoryPressureDemand::default()
         };
         let plan = self.plan(heat, demand);
@@ -3321,7 +3338,26 @@ impl CompactedExpertStore {
             .saturating_add(restore_count)
             .min(entry.n_experts);
         let new_bytes = (target_slots as u64).saturating_mul(entry.expert_bytes());
-        avail >= new_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES)
+        if avail >= new_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES) {
+            return true;
+        }
+        // Tight-VRAM safe full-restore fallback: when restoring an entire compacted layer back to
+        // `Full` on a tight card (e.g. final 1-2 compacted layers on a 24 GiB GPU), `migrate_layer`
+        // can pre-stage all 3 full stacks into admitted host RAM before dropping `Compacted`,
+        // needing only the net delta VRAM (`new_bytes - old_bytes`) + headroom.
+        if target_slots == entry.n_experts {
+            let delta_bytes = new_bytes.saturating_sub(entry.current_vram_bytes());
+            if avail >= delta_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES) {
+                let host_ok = match HostFacts::read("expert full restore", "CompactedExpertStore") {
+                    Ok(facts) => facts
+                        .admit_payload(new_bytes, "expert full restore host buffer")
+                        .is_ok(),
+                    Err(_) => true,
+                };
+                return host_ok;
+            }
+        }
+        false
     }
 
     /// Startup-only rollback after a cold-boot eviction fails to unlock its target (e.g.
@@ -3462,17 +3498,167 @@ impl CompactedExpertStore {
         let expert_bytes = self.layers[layer_idx].expert_bytes();
 
         // Case 1: Restore layer completely back to `LayerResidency::Full`.
-        // NEVER drop the existing valid compacted bank before allocating the replacement full
-        // bank, so an allocation or I/O failure leaves the layer intact and runnable.
+        // Prefer fast zero-drop D2D restore when dual-bank headroom is available; on tight 24 GiB
+        // cards where free VRAM covers the net delta (`full_bytes - old_bytes + headroom`) but not
+        // both full and compacted banks simultaneously, pre-read the full layer into admitted host
+        // RAM BEFORE dropping `Compacted`, with best-effort recovery from RAM on allocation error.
         if target_kept.len() == n_experts {
             if matches!(self.layers[layer_idx].residency, LayerResidency::Full(_)) {
                 return Ok(());
             }
             let full_bytes = expert_bytes * n_experts as u64;
-            if free_now < full_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES) {
-                return Err(EngError::MemoryPlan(format!(
-                    "expert_store: insufficient free VRAM ({free_now} B) for safe full restore of layer {layer_idx} ({full_bytes} B)"
-                )));
+            let fast_d2d_full = free_now >= full_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
+            if !fast_d2d_full {
+                let delta_bytes = full_bytes.saturating_sub(old_bytes);
+                if free_now < delta_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES) {
+                    return Err(EngError::MemoryPlan(format!(
+                        "expert_store: insufficient free VRAM ({free_now} B) for safe full restore of layer {layer_idx} ({full_bytes} B, delta {delta_bytes} B)"
+                    )));
+                }
+                if let Ok(facts) = HostFacts::read("expert full restore", "CompactedExpertStore") {
+                    let _ = facts.admit_payload(full_bytes, "expert full restore host buffer")?;
+                }
+                let full_usize = usize::try_from(full_bytes).map_err(|_| {
+                    EngError::BadRequest(
+                        "expert_store: full restore byte length overflows usize".into(),
+                    )
+                })?;
+                let [s0, s1, s2] = slice_bytes;
+                let stack_lens = [s0 * n_experts, s1 * n_experts, s2 * n_experts];
+                let stack_offs = [0usize, stack_lens[0], stack_lens[0] + stack_lens[1]];
+                // Pre-read ALL 3 full stacks into host RAM BEFORE dropping the live compacted bank.
+                let mut host_full = vec![0u8; full_usize];
+                for which in 0..3 {
+                    let off = stack_offs[which];
+                    let len = stack_lens[which];
+                    self.read_stack_bytes_at(
+                        &self.layers[layer_idx],
+                        which,
+                        0,
+                        &mut host_full[off..off + len],
+                    )?;
+                }
+                let prev_slot_map = match &self.layers[layer_idx].residency {
+                    LayerResidency::Compacted { block_table, .. } => {
+                        block_table.borrow().block_to_slot().map(|s| s.to_vec())
+                    }
+                    _ => None,
+                };
+                let ledger_opt = self.ledger.borrow().clone();
+                let _transient_guard = ledger_opt
+                    .as_ref()
+                    .map(|l| l.scoped_expert_transient_peak(delta_bytes));
+                self.layers[layer_idx].residency = LayerResidency::Empty;
+                let bank = match ExpertBank::new(ctx, geometry, n_experts) {
+                    Ok(b) => b,
+                    Err(alloc_err) => {
+                        // Best-effort recovery of the smaller compacted bank directly from `host_full`.
+                        if let Some(old_map) = prev_slot_map {
+                            let mut kept: Vec<(usize, usize)> = old_map
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(e, &slot)| (slot >= 0).then_some((slot as usize, e)))
+                                .collect();
+                            kept.sort_unstable_by_key(|&(slot, _)| slot);
+                            if !kept.is_empty()
+                                && let Ok(rec_bank) = ExpertBank::new(ctx, geometry, kept.len())
+                                && let Ok(mut up) = Self::ensure_transfer_uploader(
+                                    &self.transfer_uploader,
+                                    ctx,
+                                    s0.max(s1).max(s2),
+                                )
+                            {
+                                let mut ok = true;
+                                for &(slot, e) in &kept {
+                                    for (which, dst_buf) in [
+                                        (0usize, rec_bank.gate().buffer()),
+                                        (1usize, rec_bank.up().buffer()),
+                                        (2usize, rec_bank.down().buffer()),
+                                    ] {
+                                        let sb = slice_bytes[which];
+                                        let src_at = stack_offs[which] + e * sb;
+                                        if up
+                                            .upload(
+                                                ctx,
+                                                dst_buf,
+                                                slot * sb,
+                                                &host_full[src_at..src_at + sb],
+                                            )
+                                            .is_err()
+                                        {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if !ok {
+                                        break;
+                                    }
+                                }
+                                let _ = up.finish();
+                                if ok
+                                    && let Ok(row_dev) = ctx.upload(&encode_i32s(&old_map))
+                                    && let Ok(table) =
+                                        LayerBlockTable::new_indexed_from_slots(
+                                            [0u8; 8],
+                                            LogicalBlockKind::RoutedExpert,
+                                            layer_idx as u32,
+                                            0,
+                                            &old_map,
+                                            expert_bytes,
+                                            BlockGranularity::for_transfer_chunk(
+                                                expert_bytes,
+                                                COALESCED_TRANSFER_CHUNK_BYTES,
+                                            )
+                                            .unwrap_or_else(|| {
+                                                BlockGranularity::uniform(expert_bytes)
+                                                    .expect("non-zero expert_bytes")
+                                            }),
+                                        )
+                                {
+                                    self.layers[layer_idx].residency = LayerResidency::Compacted {
+                                        bank: rec_bank,
+                                        slot_row_dev: row_dev,
+                                        block_table: Box::new(RefCell::new(table)),
+                                    };
+                                }
+                            }
+                        }
+                        return Err(alloc_err);
+                    }
+                };
+                let started = Instant::now();
+                {
+                    let mut uploader = Self::ensure_transfer_uploader(
+                        &self.transfer_uploader,
+                        ctx,
+                        s0.max(s1).max(s2),
+                    )?;
+                    let up_res = (|| -> Result<(), EngError> {
+                        for (which, dst_buf) in [
+                            (0usize, bank.gate().buffer()),
+                            (1usize, bank.up().buffer()),
+                            (2usize, bank.down().buffer()),
+                        ] {
+                            let off = stack_offs[which];
+                            let len = stack_lens[which];
+                            uploader.upload(ctx, dst_buf, 0, &host_full[off..off + len])?;
+                        }
+                        uploader.finish()
+                    })();
+                    if let Err(err) = up_res {
+                        let _ = uploader.finish();
+                        return Err(err);
+                    }
+                }
+                stream.synchronize()?;
+                let h2d_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                self.controller
+                    .borrow_mut()
+                    .record_physical_reload(full_bytes, h2d_us.max(1));
+                let new_full =
+                    bank_into_stacks(bank, ctx, stream, &self.layers[layer_idx], &self.gguf)?;
+                self.layers[layer_idx].residency = LayerResidency::Full(new_full);
+                return Ok(());
             }
             let ledger_opt = self.ledger.borrow().clone();
             let _transient_guard = ledger_opt

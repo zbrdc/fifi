@@ -1576,6 +1576,8 @@ fn work_loop<E: ExecutorOps>(
                             Err(RecvTimeoutError::Timeout) => {
                                 if background || executor.background_pending() {
                                     executor.background_step();
+                                    shared.update_moe_heat(executor.moe_heat_report());
+                                    shared.update_moe_evict(executor.moe_evict_report());
                                     if !executor.background_pending() {
                                         sync_prefix_catalog(shared, executor);
                                     }

@@ -27,7 +27,6 @@ use crate::family::{
     engine_announce::{bounded_context, spawn_planned_engine},
     executor::{EitherExecutor, SerialDecode},
     flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec},
-    mem::phase_residency::KvGrowthStep,
     mem::resource_ledger::{PooledKvBackingSummary, ResourceLedger},
     project::Projector,
     project::cuda::{BorrowedLoader, CudaWeights, served_admission},
@@ -881,8 +880,8 @@ impl PooledDeviceStep for CardDevice {
         self.step.open_progressive_kv_from_env(self.gguf.header())
     }
 
-    fn apply_progressive_kv_growth(&mut self, step: &KvGrowthStep) -> Result<(), EngError> {
-        self.step.apply_progressive_kv_growth(step)
+    fn set_progressive_kv_ceiling(&mut self, target_tokens: usize) -> Result<(), EngError> {
+        self.step.set_progressive_kv_ceiling(target_tokens)
     }
 
     fn vocab_rows(&self) -> usize {

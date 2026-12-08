@@ -10,14 +10,11 @@
 
 use std::path::Path;
 
+#[cfg(feature = "native-cuda")]
+use crate::family::step::progressive_kv::{self as prog_kv, StepProgressiveKvCoordinator};
 use crate::{
     EngError, family::qwen::flash_next::factory::StartedEngine, sched::worker::ReadyNote,
     tokenizer::TokenizerBundle,
-};
-#[cfg(feature = "native-cuda")]
-use crate::{
-    family::mem::phase_residency::KvGrowthStep,
-    family::step::progressive_kv::{self as prog_kv, StepProgressiveKvCoordinator},
 };
 
 /// The server-family key a config names to select this family.
@@ -255,8 +252,8 @@ mod device {
             Raon1Device::open_progressive_kv_from_env(self)
         }
 
-        fn apply_progressive_kv_growth(&mut self, step: &KvGrowthStep) -> Result<(), EngError> {
-            Raon1Device::apply_progressive_kv_growth(self, step)
+        fn set_progressive_kv_ceiling(&mut self, target_tokens: usize) -> Result<(), EngError> {
+            Raon1Device::set_progressive_kv_ceiling(self, target_tokens)
         }
 
         fn vocab_rows(&self) -> usize {

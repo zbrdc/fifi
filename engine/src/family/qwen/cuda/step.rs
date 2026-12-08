@@ -28,7 +28,6 @@ use std::rc::Rc;
 use crate::EngError;
 use crate::family::mem::moe_evict::MoeEvictReport;
 use crate::family::mem::moe_heat::{MoeHeatGeometry, MoeHeatReport};
-use crate::family::mem::phase_residency::KvGrowthStep;
 use crate::family::project::cuda::CudaWeights;
 use crate::family::session::Kept;
 use crate::family::step::expert_store::CompactedExpertStore;
@@ -1460,14 +1459,11 @@ impl<'a> LoopStep<'a> {
         )
     }
 
-    pub(crate) fn apply_progressive_kv_growth(
+    pub(crate) fn set_progressive_kv_ceiling(
         &mut self,
-        step: &KvGrowthStep,
+        target_tokens: usize,
     ) -> Result<(), EngError> {
-        self.ceiling_cells = self
-            .ceiling_cells
-            .max(step.new_physical_tokens)
-            .min(self.trained_ceiling_cells);
+        self.ceiling_cells = target_tokens.min(self.trained_ceiling_cells);
         Ok(())
     }
 
@@ -1493,7 +1489,7 @@ impl<'a> LoopStep<'a> {
             self.moe_heat.as_ref(),
             &self.ctx,
             None,
-            Some((slack_bytes, false)),
+            Some((slack_bytes, true)),
             prefill_active,
             self.rows.piece_rows,
         )
@@ -1529,7 +1525,7 @@ impl<'a> LoopStep<'a> {
             self.family,
             piece_rows,
             0,
-            false,
+            true,
             op,
             || {
                 *r = Replay::default();

@@ -1416,6 +1416,20 @@ pub(crate) struct KvGrowthStep {
     pub(crate) whole_layers_demoted: usize,
 }
 
+/// Action returned when idle/post-burst demand drops enough to contract physical KV back toward
+/// `initial_physical_tokens`, returning physical VRAM to expert residency.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KvContractionStep {
+    pub(crate) old_physical_tokens: usize,
+    pub(crate) new_physical_tokens: usize,
+    pub(crate) freed_kv_bytes: u64,
+    pub(crate) new_kv_bytes: u64,
+    pub(crate) new_expert_budget_bytes: u64,
+    pub(crate) saved_vs_fixed_bytes: u64,
+    pub(crate) cache_slots_gained: usize,
+    pub(crate) whole_layers_promoted: usize,
+}
+
 /// Stateful progressive physical KV / expert-budget arbitrator.
 #[derive(Clone, Debug)]
 pub(crate) struct ProgressiveKvArbitrator {
@@ -1521,6 +1535,55 @@ impl ProgressiveKvArbitrator {
             saved_vs_fixed_bytes: self.saved_vs_fixed_bytes(),
             cache_slots_reclaimed,
             whole_layers_demoted,
+        }))
+    }
+
+    /// Contracts physical KV commitment back toward `initial_physical_tokens` when active
+    /// demand falls below a lower rung with symmetric hysteresis (`active_required_tokens == 0`
+    /// or `<= 75%` of the lower target rung), returning freed VRAM to expert residency.
+    pub(crate) fn maybe_contract(
+        &mut self,
+        active_required_tokens: usize,
+    ) -> Result<Option<KvContractionStep>, EngError> {
+        let floor_rung = self.cfg.target_rung(0);
+        let target = self.cfg.target_rung(active_required_tokens).max(floor_rung);
+        if target >= self.physical_tokens {
+            return Ok(None);
+        }
+        if active_required_tokens > 0
+            && active_required_tokens.saturating_mul(100) > target.saturating_mul(75)
+        {
+            return Ok(None);
+        }
+        let old_tokens = self.physical_tokens;
+        let old_kv = self.cfg.kv_bytes_for(old_tokens);
+        let new_kv = self.cfg.kv_bytes_for(target);
+        let new_expert_budget = self.cfg.total_arbitrable_bytes.saturating_sub(new_kv);
+        let mut next_geom = self.base_geometry.clone();
+        next_geom.expert_budget_bytes = new_expert_budget;
+        let next_alloc = next_geom.plan_allocation(self.cache_fraction);
+
+        let cache_slots_gained = next_alloc
+            .cache_slots
+            .saturating_sub(self.current_alloc.cache_slots);
+        let whole_layers_promoted = next_alloc
+            .whole_layers
+            .len()
+            .saturating_sub(self.current_alloc.whole_layers.len());
+
+        self.physical_tokens = target;
+        self.base_geometry = next_geom;
+        self.current_alloc = next_alloc;
+
+        Ok(Some(KvContractionStep {
+            old_physical_tokens: old_tokens,
+            new_physical_tokens: target,
+            freed_kv_bytes: old_kv.saturating_sub(new_kv),
+            new_kv_bytes: new_kv,
+            new_expert_budget_bytes: new_expert_budget,
+            saved_vs_fixed_bytes: self.saved_vs_fixed_bytes(),
+            cache_slots_gained,
+            whole_layers_promoted,
         }))
     }
 }
@@ -2335,5 +2398,42 @@ mod tests {
             fast.transition_cost.transfer_ms,
             slow.transition_cost.transfer_ms
         );
+    }
+
+    #[test]
+    fn progressive_kv_arbitrator_contracts_bidirectionally_and_restores_expert_budget() {
+        let geom = inkling_constrained_iq1m_geometry();
+        let cfg = ProgressiveKvConfig {
+            initial_physical_tokens: 16_384,
+            logical_max_tokens: 131_072,
+            block_tokens: 16,
+            fixed_kv_base_bytes: 0,
+            kv_bytes_per_token: 10_880,
+            total_arbitrable_bytes: 4 * (1 << 30),
+        };
+        let mut arb =
+            ProgressiveKvArbitrator::new(cfg, geom, DEFAULT_DECODE_CACHE_FRACTION).expect("arb");
+        let init_tokens = arb.physical_tokens();
+        let init_budget = arb.current_allocation().total_bytes();
+        assert_eq!(init_tokens, 16_384);
+
+        // Expand upward on 50K burst -> 65,536 tokens.
+        let grow = arb.ensure_capacity(50_300).expect("grow").expect("step");
+        assert_eq!(grow.new_physical_tokens, 65_536);
+        assert!(grow.added_kv_bytes > 0);
+        assert!(arb.current_allocation().total_bytes() <= init_budget);
+
+        // Hysteresis holds if active demand is still >75% of lower rung (e.g. 28K > 75% of 32K).
+        assert!(arb.maybe_contract(28_000).expect("hold").is_none());
+
+        // Idle calm (`active_required_tokens == 0`) contracts cleanly all the way back to 16,384!
+        let contract = arb
+            .maybe_contract(0)
+            .expect("contract")
+            .expect("contraction step");
+        assert_eq!(contract.old_physical_tokens, 65_536);
+        assert_eq!(contract.new_physical_tokens, 16_384);
+        assert_eq!(contract.freed_kv_bytes, grow.added_kv_bytes);
+        assert_eq!(arb.physical_tokens(), 16_384);
     }
 }

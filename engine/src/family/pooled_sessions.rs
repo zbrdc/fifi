@@ -31,7 +31,7 @@ use crate::{
         executor::{BatchPolicy, ExecutorOps, GenerationState, SessionCapacityBounds},
         mem::{
             kv_expert_arbitrage::{KvBlockClass, VramBoundaryArbitrator},
-            phase_residency::{KvGrowthStep, PhaseDecision, WorkloadTurn},
+            phase_residency::{KvContractionStep, KvGrowthStep, PhaseDecision, WorkloadTurn},
         },
         sampler::Sampler,
         session::{DecodeSession, Limits, SaveKind, StoreLimits, TokenStepper},
@@ -422,6 +422,10 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     }
     /// Contracts resident expert cache / whole layers before `CellPool` commits expanded KV cells.
     fn apply_progressive_kv_growth(&mut self, _step: &KvGrowthStep) -> Result<()> {
+        Ok(())
+    }
+    /// Contracts physical KV ceiling back toward `initial_physical_tokens` once burst demand recedes.
+    fn apply_progressive_kv_contraction(&mut self, _step: &KvContractionStep) -> Result<()> {
         Ok(())
     }
     /// Applies a breakeven-gated `DecodeAdaptiveCache` <-> `PrefillWholeLayer` transition.
@@ -845,7 +849,7 @@ impl<E: PartHost> PooledSessions<E> {
                 park_telemetry,
                 last_restore_semantic: false,
                 moe_calm_since: std::cell::Cell::new(None),
-                moe_restore_cooldown: Duration::from_secs(15),
+                moe_restore_cooldown: Duration::from_secs(5),
                 current_tenant_scope: [0u8; 32],
                 ledger,
                 step,
@@ -954,7 +958,7 @@ impl<E: PartHost> PooledSessions<E> {
             park_telemetry,
             last_restore_semantic: false,
             moe_calm_since: std::cell::Cell::new(None),
-            moe_restore_cooldown: Duration::from_secs(15),
+            moe_restore_cooldown: Duration::from_secs(5),
             current_tenant_scope: [0u8; 32],
             ledger,
             step,
@@ -1292,6 +1296,35 @@ impl<E: PartHost> PooledSessions<E> {
         Ok(())
     }
 
+    fn maybe_contract_progressive_kv(&mut self) {
+        if self.single {
+            return;
+        }
+        self.sweep_dropped_progressive_credits();
+        let active_cells = self.pool.total().saturating_sub(self.pool.free());
+        let contraction = self
+            .step
+            .progressive_kv_mut()
+            .and_then(|coord| coord.maybe_contract(active_cells).ok().flatten());
+        if let Some(step) = contraction {
+            self.invalidate_all_graphs();
+            if let Err(err) = self.step.apply_progressive_kv_contraction(&step) {
+                eprintln!("{}: progressive KV contraction failed: {err:?}", E::LABEL);
+                return;
+            }
+            let target_pool = step.new_physical_tokens.max(self.base_pool_total);
+            if self.pool.total() > target_pool {
+                let want = self.pool.total() - target_pool;
+                let shrink = want.min(self.pool.free());
+                if shrink > 0 {
+                    let _ = self.pool.shrink_total(shrink);
+                    self.ceiling = self.pool.total().min(self.max_pool_ceiling);
+                }
+            }
+            self.sync_allocated_cells();
+        }
+    }
+
     fn reclaimable_progressive_credits(&self, exclude_credit_id: u64) -> usize {
         if self.single {
             return 0;
@@ -1534,12 +1567,27 @@ impl<E: PartHost> PooledSessions<E> {
         self.warm_idle.len()
     }
 
+    fn active_non_idle_cells(&self) -> usize {
+        let live_cells = self.pool.total().saturating_sub(self.pool.free());
+        let warm_cells: usize = self.warm_idle.iter().map(|e| e.lease.cells()).sum();
+        let idle_cells: usize = self
+            .idle_slots
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|slot| slot.inner.borrow().idle)
+            .map(|slot| slot.inner.borrow().lease.cells())
+            .sum();
+        live_cells
+            .saturating_sub(warm_cells)
+            .saturating_sub(idle_cells)
+    }
+
     fn moe_restore_calm_now(&self) -> bool {
         if self.single || !self.step.has_evicted_experts() {
             return false;
         }
-        let live_cells = self.pool.total().saturating_sub(self.pool.free());
-        live_cells.saturating_mul(100) <= self.base_pool_total.saturating_mul(60)
+        let active_cells = self.active_non_idle_cells();
+        active_cells.saturating_mul(100) <= self.base_pool_total.saturating_mul(60)
     }
 
     fn update_moe_calm_clock(&self, now: Instant) {
@@ -1561,6 +1609,33 @@ impl<E: PartHost> PooledSessions<E> {
         )
     }
 
+    fn reclaim_idle_kv_for_expert_restore(&mut self) {
+        let mut live_idle = Vec::new();
+        self.idle_slots.retain(|weak| {
+            let Some(slot) = weak.upgrade() else {
+                return false;
+            };
+            let inner = slot.inner.borrow();
+            if inner.idle && (inner.part.is_some() || inner.lease.cells() > 0) {
+                live_idle.push(Rc::clone(&slot));
+            }
+            true
+        });
+        for slot in live_idle {
+            let _ = self.reclaim_unparked_idle_slot(&slot);
+        }
+        if self.effective_park_mode() == SessionParkMode::Auto {
+            while !self.warm_idle.is_empty() {
+                if self
+                    .evict_one_warm_idle(0, ParkReason::IdleTurnEnd)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+
     fn maybe_restore_experts_on_slack(&mut self) {
         let now = Instant::now();
         self.update_moe_calm_clock(now);
@@ -1570,6 +1645,9 @@ impl<E: PartHost> PooledSessions<E> {
         if now.saturating_duration_since(since) < self.moe_restore_cooldown {
             return;
         }
+        // Reclaim parked GPU KV parts into Honeycomb host RAM before measuring slack so finished
+        // burst sessions do not strand physical VRAM and block post-burst expert restoration.
+        self.reclaim_idle_kv_for_expert_restore();
         let extra_total = self.pool.total().saturating_sub(self.base_pool_total);
         let safe_shrink_cells = extra_total.min(self.pool.free());
         let all_extra_free = safe_shrink_cells == extra_total;
@@ -1582,6 +1660,10 @@ impl<E: PartHost> PooledSessions<E> {
             .part_bytes_at(self.pool.free())
             .saturating_sub(self.step.part_bytes_at(0));
         let staging_bytes = self.step.moe_evict_staging_bytes();
+        let ledger_outstanding = self.ledger.as_ref().map_or(0, |l| {
+            l.pressure_headroom(self.free_device_bytes(), 0, 1)
+                .outstanding_commitment_bytes
+        });
         let usable_slack = match self.free_device_bytes() {
             Some(free) => {
                 let floor = crate::family::mem::DEVICE.runtime_overhead_floor;
@@ -1591,26 +1673,33 @@ impl<E: PartHost> PooledSessions<E> {
                     // release `cold_stages` BEFORE migrating layers back to `Full`. Do not clamp
                     // by `shrink_slack_bytes` (which excludes `staging_reserve_bytes` and
                     // granule/VRAM-clamp remainders); `vram_slack` already deducts `floor`,
-                    // all unallocated `base_pool_total` cells, and all live allocated KV planes.
+                    // all unallocated `base_pool_total` cells, live KV planes, and ledger credits.
                     free.saturating_add(staging_bytes)
                         .saturating_sub(floor)
                         .saturating_sub(base_free_bytes)
+                        .saturating_sub(ledger_outstanding)
                 } else {
-                    shrink_slack_bytes
-                        .min(free.saturating_sub(floor).saturating_sub(base_free_bytes))
+                    shrink_slack_bytes.min(
+                        free.saturating_sub(floor)
+                            .saturating_sub(base_free_bytes)
+                            .saturating_sub(ledger_outstanding),
+                    )
                 }
             }
             None => {
                 if all_extra_free {
-                    shrink_slack_bytes.saturating_add(staging_bytes)
-                } else {
                     shrink_slack_bytes
+                        .saturating_add(staging_bytes)
+                        .saturating_sub(ledger_outstanding)
+                } else {
+                    shrink_slack_bytes.saturating_sub(ledger_outstanding)
                 }
             }
         };
         if usable_slack == 0 || !self.step.would_restore_on_slack(usable_slack, false) {
             // Back off by one cooldown interval so `background_pending()` never busy-spins when
             // calm slack is temporarily insufficient or dwell hysteresis still holds.
+            self.maybe_contract_progressive_kv();
             self.moe_calm_since.set(Some(Instant::now()));
             return;
         }
@@ -1627,15 +1716,15 @@ impl<E: PartHost> PooledSessions<E> {
                         self.sync_allocated_cells();
                     }
                 }
-                if let Some(err @ EngError::Backend { .. }) = partial_err {
-                    eprintln!("{}: expert slack restore backend fault: {err:?}", E::LABEL);
+                if let Some(err) = partial_err {
+                    eprintln!("{}: expert slack restore partial fault: {err:?}", E::LABEL);
                 }
             }
-            Err(err @ EngError::Backend { .. }) => {
-                eprintln!("{}: expert slack restore backend fault: {err:?}", E::LABEL);
+            Err(err) => {
+                eprintln!("{}: expert slack restore failed: {err:?}", E::LABEL);
             }
-            Err(_) => {}
         }
+        self.maybe_contract_progressive_kv();
         if self.step.has_evicted_experts() {
             self.moe_calm_since.set(Some(Instant::now()));
         } else {
@@ -4043,6 +4132,9 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             }
         }
         self.maybe_restore_experts_on_slack();
+        if !self.step.has_evicted_experts() && self.warm_idle.is_empty() {
+            self.maybe_contract_progressive_kv();
+        }
     }
 
     fn background_drain(&mut self) {
@@ -8419,6 +8511,81 @@ mod tests {
         // 5. Dropping s1 releases all remaining populated credits on next reclaim.
         drop(s1);
         engine.reclaim();
+        assert_eq!(
+            engine
+                .progressive_kv_snapshot()
+                .unwrap()
+                .outstanding_credits,
+            0
+        );
+    }
+
+    #[test]
+    fn pooled_sessions_bidirectional_kv_contraction_and_warm_idle_expert_restore() {
+        let mut fake = fake_with_progressive_kv(131_072, false);
+        fake.parking_armed = true;
+        fake.reclaimable_cells = 32_768;
+        fake.evicted_cells = 16_384;
+        let (mut engine, mut s1) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        let base_total = engine.pool.total();
+        assert_eq!(base_total, 16_384);
+
+        // 1. Expand progressive KV to 65,536 via a 50K prompt and park finished turn in `warm_idle`.
+        engine
+            .reset_for_request(&mut s1, 50_000, Some(64), false)
+            .expect("admit 50K burst");
+        assert_eq!(engine.pool.total(), 65_536);
+        assert_eq!(
+            engine.progressive_kv_snapshot().unwrap().physical_tokens,
+            65_536
+        );
+        let cancel = AtomicBool::new(false);
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park finished burst turn into warm_idle");
+        assert_eq!(
+            engine.warm_idle_len(),
+            1,
+            "Auto parking keeps finished burst session warm in warm_idle"
+        );
+
+        // 2. Even while finished 50K session sits in `warm_idle`, `moe_restore_calm_now` MUST see
+        //    0 active non-idle cells and immediately arm the calm cooldown (no 15s + 15s stacking!).
+        assert!(
+            engine.moe_restore_calm_now(),
+            "reclaimable warm_idle cells must not block post-burst calm detection"
+        );
+        assert!(
+            ExecutorOps::next_background_wait(&engine).is_some(),
+            "next_background_wait must schedule calm restoration"
+        );
+
+        // 3. Once calm cooldown elapses, `background_step` MUST:
+        //    (a) reclaim `warm_idle` GPU parts to Honeycomb host RAM,
+        //    (b) restore evicted experts back to 0, and
+        //    (c) bidirectionally contract progressive KV + CellPool back to `base_total` (16,384)!
+        engine.set_moe_restore_cooldown(Duration::ZERO);
+        ExecutorOps::background_step(&mut engine);
+        assert_eq!(
+            engine.warm_idle_len(),
+            0,
+            "warm_idle GPU part must be parked to Honeycomb before expert restoration"
+        );
+        assert_eq!(
+            engine.step.evicted_cells, 0,
+            "evicted experts must restore to 0 once post-burst calm elapses"
+        );
+        assert_eq!(
+            engine.pool.total(),
+            base_total,
+            "CellPool total must contract back to base_total (16,384)"
+        );
+        assert_eq!(
+            engine.progressive_kv_snapshot().unwrap().physical_tokens,
+            16_384,
+            "StepProgressiveKvCoordinator physical_tokens must contract back to initial rung"
+        );
         assert_eq!(
             engine
                 .progressive_kv_snapshot()

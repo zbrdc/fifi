@@ -643,6 +643,21 @@ impl StepProgressiveKvCoordinator {
         }
     }
 
+    pub(crate) fn maybe_contract(
+        &mut self,
+        active_required_tokens: usize,
+    ) -> Result<Option<crate::family::mem::phase_residency::KvContractionStep>, EngError> {
+        let effective = active_required_tokens.max(self.outstanding_credits());
+        let step = self.arbitrator.maybe_contract(effective)?;
+        if let Some(ref c) = step {
+            self.rung_transitions = self.rung_transitions.saturating_add(1);
+            if let Some(p) = self.phase.as_mut() {
+                p.sync_expert_budget(c.new_expert_budget_bytes);
+            }
+        }
+        Ok(step)
+    }
+
     fn apply_capacity_and_commit(
         &mut self,
         session_id: u64,
@@ -1152,16 +1167,48 @@ fn moe_demand_plan(
     prefill_active: bool,
     prefill_chunk_tokens: usize,
 ) -> Option<crate::family::mem::moe_evict::EvictPlan> {
+    let live_free = ctx.memory_info().ok().map(|m| m.free as u64);
+    let ph = store
+        .and_then(super::expert_store::CompactedExpertStore::resource_ledger)
+        .map(|l| l.pressure_headroom(live_free, 0, 1));
+    let host_avail = ph.as_ref().and_then(|p| p.host_available_bytes);
+    let host_pinned = ph.as_ref().map_or(0, |p| p.host_pinned_bytes);
+    let outstanding = ph.as_ref().map_or(0, |p| p.outstanding_commitment_bytes);
     let demand = match (deficit_bytes, slack_restore) {
         (Some(deficit), None) if deficit > 0 => {
-            crate::family::mem::moe_evict::MemoryPressureDemand {
-                deficit_bytes: deficit,
-                slack_bytes: 0,
-                prefill_active,
-                prefill_chunk_tokens,
-                allow_cold_boot: false,
-                force_restore_all: false,
-                ..Default::default()
+            if let Some(ref p) = ph {
+                let host_in = host_avail.map(|avail| {
+                    crate::family::mem::resource_ledger::MemoryHeadroomInput {
+                        capacity_bytes: avail.saturating_add(host_pinned),
+                        committed_physical_bytes: host_pinned,
+                        ..Default::default()
+                    }
+                });
+                let mut d =
+                    crate::family::mem::moe_evict::MemoryPressureDemand::from_shared_headroom(
+                        p.device,
+                        host_in,
+                        deficit,
+                        0,
+                        outstanding,
+                        0,
+                        host_pinned,
+                        prefill_active,
+                        prefill_chunk_tokens,
+                    );
+                d.deficit_bytes = d.deficit_bytes.max(deficit);
+                d.slack_bytes = 0;
+                d
+            } else {
+                crate::family::mem::moe_evict::MemoryPressureDemand {
+                    deficit_bytes: deficit,
+                    slack_bytes: 0,
+                    prefill_active,
+                    prefill_chunk_tokens,
+                    allow_cold_boot: false,
+                    force_restore_all: false,
+                    ..Default::default()
+                }
             }
         }
         (None, Some((slack, _)))
@@ -1170,11 +1217,15 @@ fn moe_demand_plan(
         {
             crate::family::mem::moe_evict::MemoryPressureDemand {
                 deficit_bytes: 0,
-                slack_bytes: slack,
+                slack_bytes: slack.saturating_sub(outstanding),
                 prefill_active,
                 prefill_chunk_tokens,
                 allow_cold_boot: false,
                 force_restore_all: false,
+                outstanding_commitment_bytes: outstanding,
+                host_available_bytes: host_avail,
+                host_pinned_bytes: host_pinned,
+                idle_calm: !prefill_active,
                 ..Default::default()
             }
         }

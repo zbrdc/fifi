@@ -29,7 +29,7 @@ use crate::{
             AsyncDiskOwner, DiskOwner, DiskParts, HostStoreDisk, KvCacheSettings, PumpPhase,
         },
         mem::{
-            phase_residency::{KvGrowthStep, PhaseDecision},
+            phase_residency::{KvContractionStep, KvGrowthStep, PhaseDecision},
             residency_transition::{
                 KvGrowthPlan, KvResizeOutcome, ResidencyTransitionTarget,
                 WholeLayerPromotionOutcome, execute_kv_growth, execute_phase_decision,
@@ -198,8 +198,8 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     ) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
         Ok(None)
     }
-    /// Contracts resident expert cache / whole layers before expanded KV cells commit.
-    fn apply_progressive_kv_growth(&mut self, _step: &KvGrowthStep) -> Result<(), EngError> {
+    /// Updates the device's physical KV ceiling for bidirectional progressive KV growth/contraction.
+    fn set_progressive_kv_ceiling(&mut self, _target_tokens: usize) -> Result<(), EngError> {
         Ok(())
     }
     /// Applies a breakeven-gated phase residency transition (`DecodeAdaptiveCache` <-> `PrefillWholeLayer`).
@@ -519,7 +519,8 @@ impl<D: PooledDeviceStep> ResidencyTransitionTarget for PooledStepTransitionTarg
         let old_context = self.kv_context;
         let old_bytes = self.kv_bytes;
         let new_bytes = if let Some(step) = self.pending_kv_step.take() {
-            self.dev.apply_progressive_kv_growth(&step)?;
+            self.dev
+                .set_progressive_kv_ceiling(step.new_physical_tokens)?;
             step.new_kv_bytes
         } else {
             old_bytes
@@ -540,7 +541,21 @@ impl<D: PooledDeviceStep> ResidencyTransitionTarget for PooledStepTransitionTarg
         if self.kv_context <= self.initial_kv_context {
             return Ok(None);
         }
-        Ok(None)
+        let old_context = self.kv_context;
+        let old_bytes = self.kv_bytes;
+        self.dev
+            .set_progressive_kv_ceiling(self.initial_kv_context)?;
+        let new_bytes = self.dev.part_bytes_at(self.initial_kv_context);
+        self.kv_context = self.initial_kv_context;
+        self.kv_bytes = new_bytes;
+        Ok(Some(KvResizeOutcome {
+            old_context,
+            new_context: self.initial_kv_context,
+            old_bytes,
+            new_bytes,
+            global_visits: 1,
+            min_free_bytes: self.free_device_bytes().unwrap_or(0),
+        }))
     }
 
     fn promote_whole_layers(
@@ -1035,7 +1050,10 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
 
     fn apply_progressive_kv_growth(&mut self, step: &KvGrowthStep) -> Result<(), EngError> {
         if self.stepper.device().free_device_bytes().is_none() {
-            return self.stepper.device_mut().apply_progressive_kv_growth(step);
+            return self
+                .stepper
+                .device_mut()
+                .set_progressive_kv_ceiling(step.new_physical_tokens);
         }
         let runtime_floor = crate::family::mem::DEVICE.runtime_overhead_floor;
         let populated = self
@@ -1067,6 +1085,15 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
             .and_then(StepProgressiveKvCoordinator::phase_runtime_mut);
         execute_kv_growth(rt, &mut target, populated, step.new_physical_tokens, true)?;
         Ok(())
+    }
+
+    fn apply_progressive_kv_contraction(
+        &mut self,
+        step: &KvContractionStep,
+    ) -> Result<(), EngError> {
+        self.stepper
+            .device_mut()
+            .set_progressive_kv_ceiling(step.new_physical_tokens)
     }
 
     fn apply_phase_residency_mode(&mut self, decision: &PhaseDecision) -> Result<(), EngError> {
@@ -5725,10 +5752,15 @@ mod tests {
                 }
                 w
             }
-            fn apply_progressive_kv_growth(&mut self, step: &KvGrowthStep) -> Result<(), EngError> {
+            fn set_progressive_kv_ceiling(&mut self, target_tokens: usize) -> Result<(), EngError> {
                 let mut s = self.st.borrow_mut();
-                s.ceiling = step.new_physical_tokens;
-                s.ops.push(format!("kv_grow:{}", step.new_physical_tokens));
+                let op = if target_tokens < s.ceiling {
+                    format!("kv_contract:{target_tokens}")
+                } else {
+                    format!("kv_grow:{target_tokens}")
+                };
+                s.ceiling = target_tokens;
+                s.ops.push(op);
                 Ok(())
             }
             fn run_expert_residency_op(

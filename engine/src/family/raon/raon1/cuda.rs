@@ -25,7 +25,6 @@ use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::mem::DEVICE;
 use crate::family::mem::moe_evict::{MemoryPressureDemand, MoeEvictConfig, MoeEvictReport};
 use crate::family::mem::moe_heat::{MoeHeatGeometry, MoeHeatReport};
-use crate::family::mem::phase_residency::KvGrowthStep;
 use crate::family::project::cuda::{
     BorrowedLoader, CudaWeight, CudaWeights, LoadOptions, Reserve, WeightLayout, served_admission,
 };
@@ -968,14 +967,11 @@ impl Raon1Device {
         )
     }
 
-    pub(crate) fn apply_progressive_kv_growth(
+    pub(crate) fn set_progressive_kv_ceiling(
         &mut self,
-        step: &KvGrowthStep,
+        target_tokens: usize,
     ) -> Result<(), EngError> {
-        self.ceiling = self
-            .ceiling
-            .max(step.new_physical_tokens)
-            .min(self.trained_ceiling);
+        self.ceiling = target_tokens.min(self.trained_ceiling);
         Ok(())
     }
 

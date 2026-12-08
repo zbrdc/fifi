@@ -945,6 +945,10 @@ pub(crate) struct MemoryPressureDemand {
     pub(crate) host_available_bytes: Option<u64>,
     /// Optional CUDA page-locked host bytes currently committed to expert/staging buffers.
     pub(crate) host_pinned_bytes: u64,
+    /// True when the caller has already satisfied sustained wall-clock idle-calm cooldown
+    /// (`PooledSessions::moe_restore_cooldown`) with no active burst traffic, permitting
+    /// restoration of recently evicted experts even when no new heat epochs advance while idle.
+    pub(crate) idle_calm: bool,
 }
 
 impl MemoryPressureDemand {
@@ -992,6 +996,7 @@ impl MemoryPressureDemand {
             transient_migration_overlap_bytes,
             host_available_bytes,
             host_pinned_bytes,
+            idle_calm: false,
         }
     }
 
@@ -2006,8 +2011,10 @@ impl MoeEvictController {
                     if !self.evicted[flat] {
                         continue;
                     }
-                    let dwell_ok = self.last_transition_epoch[flat]
-                        .is_none_or(|t| epoch.saturating_sub(t) >= self.cfg.min_evict_dwell_epochs);
+                    let dwell_ok = demand.idle_calm
+                        || self.last_transition_epoch[flat].is_none_or(|t| {
+                            epoch.saturating_sub(t) >= self.cfg.min_evict_dwell_epochs
+                        });
                     let (d, p) = self.expert_costs(heat, layer, expert, chunk);
                     candidates.push((layer, expert, bytes, d, p, dwell_ok));
                 }
@@ -2041,7 +2048,7 @@ impl MoeEvictController {
                 if !dwell_ok && !still_prefill_over {
                     continue;
                 }
-                let required_slack = if still_prefill_over {
+                let required_slack = if still_prefill_over || demand.idle_calm {
                     *bytes
                 } else {
                     (*bytes as f64 * self.cfg.restore_headroom_ratio).ceil() as u64
@@ -5679,7 +5686,17 @@ mod tests {
             p_hold.to_restore.is_empty(),
             "hysteresis dwell must resist immediate pressure oscillation"
         );
-        // Once dwell epochs elapse, slack restores evicted experts cleanly.
+        // Sustained wall-clock idle calm (`idle_calm: true`) bypasses frozen-epoch dwell deadlock.
+        let calm_slack = MemoryPressureDemand {
+            idle_calm: true,
+            ..osc_slack
+        };
+        let p_calm = ctrl.plan(&heat, calm_slack);
+        assert!(
+            !p_calm.to_restore.is_empty(),
+            "idle_calm must restore recently evicted experts even when no heat epochs advance while idle"
+        );
+        // Once dwell epochs elapse, active-mode slack also restores evicted experts cleanly.
         for _ in 0..3 {
             heat.ingest_epoch_deltas(&dec, &[0u32; 16]);
         }
