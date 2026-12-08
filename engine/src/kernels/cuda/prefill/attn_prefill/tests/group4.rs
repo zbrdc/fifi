@@ -24,19 +24,20 @@ fn attn_prefill_group4_matches_the_f64_host_reference() {
     if !testkit::device_present("attn_prefill_group4_matches_the_f64_host_reference") {
         return;
     }
-    // The launch refuses group 4 by rule where the arm is the SIMT kernel (PTX below sm_80, the
-    // Xavier), so there is nothing to match there. The skip rests on that fact alone: on sm_80
-    // and newer the dsplit arm is asserted, because the rule reads the same device query.
+    // The launch refuses group 4 by rule where the arm is the SIMT kernel (or Turing without
+    // extended pilot), so skip only when the capability query reports group 4 unsupported; on
+    // Ampere+ or qualified extended Turing, assert full f64 oracle parity.
     let ctx = CudaContext::new().expect("context");
-    if !ctx.is_ampere().expect("the compute capability query") {
+    if !ctx
+        .attn_prefill_f16_group4_supported()
+        .expect("the group 4 device query")
+    {
+        if ctx.is_ampere().expect("the compute capability query") {
+            panic!("sm_80 PTX or newer must serve group 4 through the dsplit arm");
+        }
         println!("SKIPPED attn_prefill_group4_matches_the_f64_host_reference: SIMT arm");
         return;
     }
-    assert!(
-        ctx.attn_prefill_f16_group4_supported()
-            .expect("the group 4 device query"),
-        "sm_80 PTX or newer serves group 4 through the dsplit arm"
-    );
     // The reference run creates its own context: release this one first, the lease limit is two.
     drop(ctx);
     check_matches_the_f64_host_reference(shape, KV_HEADS);

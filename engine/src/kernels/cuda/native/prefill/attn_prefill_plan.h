@@ -51,6 +51,51 @@ constexpr size_t dsplit_bytes(int tile, int head_dim, int threads) {
     return size_t(4 * tile) * size_t(head_dim) * 2 + size_t(threads / 32) * 2048;
 }
 
+/* Turing capability dispatch scope: FIFI_CUDA_ATTN_PREFILL_TURING=1 enables
+ * the qualified (256, 8) single-stage pilot; FIFI_CUDA_ATTN_PREFILL_TURING_EXTENDED=1
+ * additionally opts in the remaining compiled geometries ((128, 1/8), (256, 1/4))
+ * pending independent hardware qualification. */
+enum class TuringPilotScope { none, qualified_only, extended };
+
+constexpr TuringPilotScope parse_turing_scope(const char *pilot,
+                                              const char *extended) {
+    if (!adaptive_enabled(pilot)) return TuringPilotScope::none;
+    return adaptive_enabled(extended) ? TuringPilotScope::extended
+                                      : TuringPilotScope::qualified_only;
+}
+
+constexpr bool turing_geometry_compiled(int head_dim, int group) {
+    return (head_dim == 128 && (group == 1 || group == 8)) ||
+           (head_dim == 256 && (group == 1 || group == 4 || group == 8));
+}
+
+constexpr bool turing_pilot_allows(TuringPilotScope scope, int head_dim,
+                                   int group) {
+    if (scope == TuringPilotScope::none) return false;
+    if (head_dim == 256 && group == 8) return true;
+    return scope == TuringPilotScope::extended &&
+           turing_geometry_compiled(head_dim, group);
+}
+
+static_assert(parse_turing_scope(nullptr, "1") == TuringPilotScope::none &&
+                  parse_turing_scope(nullptr, nullptr) == TuringPilotScope::none,
+              "extended flag alone never activates Turing pilot");
+static_assert(parse_turing_scope("1", nullptr) == TuringPilotScope::qualified_only &&
+                  parse_turing_scope("1", "0") == TuringPilotScope::qualified_only,
+              "pilot without extended=1 restricts Turing single-stage to (256, 8)");
+static_assert(parse_turing_scope("1", "1") == TuringPilotScope::extended,
+              "explicit extended=1 opts in all qualified compiled geometries");
+static_assert(turing_pilot_allows(TuringPilotScope::qualified_only, 256, 8) &&
+                  !turing_pilot_allows(TuringPilotScope::qualified_only, 128, 8) &&
+                  !turing_pilot_allows(TuringPilotScope::qualified_only, 256, 4),
+              "qualified_only restricts Turing single-stage to (256, 8)");
+static_assert(turing_pilot_allows(TuringPilotScope::extended, 128, 1) &&
+                  turing_pilot_allows(TuringPilotScope::extended, 128, 8) &&
+                  turing_pilot_allows(TuringPilotScope::extended, 256, 1) &&
+                  turing_pilot_allows(TuringPilotScope::extended, 256, 4) &&
+                  !turing_pilot_allows(TuringPilotScope::extended, 64, 1),
+              "extended permits all qualified compiled prefill geometries");
+
 /* Compile these model/capacity boundaries with the actual CUDA translation
  * unit. They cover loaded PTX, the reported opt-in cap and static bytes. */
 static_assert(simt_bytes(64, 32, 128) == 32768, "D128 SIMT layout");

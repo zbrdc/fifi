@@ -1007,10 +1007,12 @@ PartArm arm_part(int device) {
 /* Turing pilot, opt-in and limited to the measured Qwen geometry. The single
  * stage fits 64 KiB: 32 KiB K/V plus 32 KiB exchange. Other devices and models
  * retain their existing selection. Read once per process; unset is rollback. */
-bool turing_attention_enabled() {
-    static const bool enabled = attn_prefill_plan::adaptive_enabled(
-        std::getenv("FIFI_CUDA_ATTN_PREFILL_TURING"));
-    return enabled;
+attn_prefill_plan::TuringPilotScope turing_pilot_scope() {
+    static const attn_prefill_plan::TuringPilotScope scope =
+        attn_prefill_plan::parse_turing_scope(
+            std::getenv("FIFI_CUDA_ATTN_PREFILL_TURING"),
+            std::getenv("FIFI_CUDA_ATTN_PREFILL_TURING_EXTENDED"));
+    return scope;
 }
 
 template <int kHeadDim, int kGroup>
@@ -1080,8 +1082,9 @@ PartArm arm_turing_or_selected(int device) {
  * constexpr guard keeps the other geometries from instantiating the pilot. */
 template <int kHeadDim, int kGroup>
 PartArm arm_part_for_device(int device) {
-    if constexpr (kHeadDim == 256 && kGroup == 8) {
-        if (turing_attention_enabled()) return arm_turing_or_selected<kHeadDim, kGroup>(device);
+    if constexpr (attn_prefill_plan::turing_geometry_compiled(kHeadDim, kGroup)) {
+        if (attn_prefill_plan::turing_pilot_allows(turing_pilot_scope(), kHeadDim, kGroup))
+            return arm_turing_or_selected<kHeadDim, kGroup>(device);
     }
     return arm_selected<kHeadDim, kGroup>(device);
 }
