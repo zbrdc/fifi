@@ -876,10 +876,10 @@ pub(crate) fn summarize_routed_weights(
 }
 
 fn resolve_first_host_override(override_env_vars: &[&str]) -> Result<Option<u64>, EngError> {
-    let (val, warning) = super::expert_placement::resolve_host_expert_bytes_override(
-        override_env_vars,
-        std::env::var_os,
-    )?;
+    let (val, warning) =
+        super::expert_placement::resolve_host_expert_bytes_override(override_env_vars, |name| {
+            std::env::var_os(name)
+        })?;
     if let Some(msg) = warning {
         eprintln!("{msg}");
     }
