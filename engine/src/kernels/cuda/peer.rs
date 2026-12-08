@@ -13,8 +13,11 @@
 use std::ffi::c_int;
 
 use super::context::select_device;
+use super::peer_ring::LinkTransport;
 use super::{INITIALIZE_OPERATION, TERMINAL, count_operation, ensure_usable, guard, native_error};
 use crate::EngError;
+use crate::family::hardware_capability::MemoryTopologyClass;
+use crate::family::mem::resource_cost::{HardwareClass, PcieLinkState, active_pcie_link_for};
 
 /// The most devices one engine may span. The config surface enforces the same
 /// bound; this is the backend's own statement of it.
@@ -92,32 +95,293 @@ pub(crate) fn check_device_list(devices: &[usize], visible: usize) -> Result<Vec
         .collect()
 }
 
-/// The verdict a probed set must pass before an engine may span it, as a
-/// refusal text. Pure over [`DeviceFacts`]: one compute capability across the
-/// set, and direct access for every ordered pair of distinct devices. The
-/// first failing pair is named with the usual causes, because "peer access
-/// off" alone sends the operator to three different settings.
-pub(crate) fn check_peer_facts(facts: &[DeviceFacts]) -> Result<(), String> {
+/// CUDA compute capability version tuple `(major, minor)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ComputeCapability {
+    pub(crate) major: c_int,
+    pub(crate) minor: c_int,
+}
+
+impl ComputeCapability {
+    pub(crate) const fn new(major: c_int, minor: c_int) -> Self {
+        Self { major, minor }
+    }
+
+    pub(crate) const fn supports_system_atomics(self) -> bool {
+        self.major >= 7
+    }
+
+    pub(crate) const fn supports_turing_plus(self) -> bool {
+        self.major > 7 || (self.major == 7 && self.minor >= 5)
+    }
+
+    pub(crate) const fn supports_ampere_mma(self) -> bool {
+        self.major >= 8
+    }
+}
+
+/// Per-device execution capabilities decoupled from peer transport topology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeviceExecutionCapability {
+    pub(crate) device: usize,
+    pub(crate) cc: ComputeCapability,
+    pub(crate) multiprocessors: u32,
+    pub(crate) supports_system_atomics: bool,
+    pub(crate) supports_turing_plus: bool,
+    pub(crate) supports_ampere_mma: bool,
+}
+
+impl DeviceExecutionCapability {
+    pub(crate) fn from_facts(fact: &DeviceFacts) -> Self {
+        let cc = ComputeCapability::new(fact.cc_major, fact.cc_minor);
+        Self {
+            device: fact.device,
+            cc,
+            multiprocessors: fact.multiprocessors,
+            supports_system_atomics: cc.supports_system_atomics(),
+            supports_turing_plus: cc.supports_turing_plus(),
+            supports_ampere_mma: cc.supports_ampere_mma(),
+        }
+    }
+}
+
+/// Summary transport classification across all peer routes in a multi-GPU set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerTransportKind {
+    DirectP2P,
+    HostStaged,
+    Mixed,
+}
+
+impl PeerTransportKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectP2P => "direct_p2p",
+            Self::HostStaged => "host_staged",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
+/// Opt-in policy gating heterogeneous compute-capability sets and host-staged P2P fallback.
+///
+/// Both switches default to `false` via canonical tri-state resolution (`=0` preserves rollback).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PeerTopologyPolicy {
+    pub(crate) allow_mixed_compute_capability: bool,
+    pub(crate) allow_host_staged_fallback: bool,
+    pub(crate) min_cc: ComputeCapability,
+}
+
+impl PeerTopologyPolicy {
+    /// Default strict production policy: identical compute capabilities and bidirectional direct P2P.
+    pub(crate) const fn strict() -> Self {
+        Self {
+            allow_mixed_compute_capability: false,
+            allow_host_staged_fallback: false,
+            min_cc: ComputeCapability::new(7, 0),
+        }
+    }
+
+    /// Reads opt-in overrides (`INFERENCE_CUDA_PEER_MIXED_CC`, `INFERENCE_CUDA_PEER_HOST_STAGED`)
+    /// through canonical tri-state resolution while keeping `strict()` as the default.
+    pub(crate) fn from_env() -> Self {
+        let parse_opt_in = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| crate::env_switch::parse_bool_word_yes_no(&v))
+                .unwrap_or(false)
+        };
+        Self {
+            allow_mixed_compute_capability: parse_opt_in("INFERENCE_CUDA_PEER_MIXED_CC"),
+            allow_host_staged_fallback: parse_opt_in("INFERENCE_CUDA_PEER_HOST_STAGED"),
+            ..Self::strict()
+        }
+    }
+}
+
+/// Per-device topology and negotiated PCIe link metadata imported from
+/// [`MemoryTopologyClass`] and [`PcieLinkState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PeerLinkProfile {
+    pub(crate) topology: MemoryTopologyClass,
+    pub(crate) pcie_link: Option<PcieLinkState>,
+}
+
+impl PeerLinkProfile {
+    pub(crate) const fn unknown() -> Self {
+        Self {
+            topology: MemoryTopologyClass::Unknown,
+            pcie_link: None,
+        }
+    }
+}
+
+/// Qualified capability and directional mixed-transport verdict for a multi-GPU set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PeerExecutionPlan {
+    pub(crate) devices: Vec<DeviceExecutionCapability>,
+    pub(crate) link_profiles: Vec<PeerLinkProfile>,
+    pub(crate) transport: PeerTransportKind,
+    pub(crate) routes: Vec<Vec<LinkTransport>>,
+    pub(crate) homogeneous_cc: bool,
+}
+
+impl PeerExecutionPlan {
+    pub(crate) fn route(&self, source: usize, owner: usize) -> Option<LinkTransport> {
+        self.routes
+            .get(source)
+            .and_then(|row| row.get(owner).copied())
+    }
+
+    pub(crate) fn has_direct_p2p(&self) -> bool {
+        self.routes
+            .iter()
+            .flatten()
+            .any(|&link| link == LinkTransport::DirectP2P)
+    }
+
+    pub(crate) fn ring_routes(&self) -> Vec<Vec<LinkTransport>> {
+        self.routes.clone()
+    }
+
+    /// Conservative effective host-staged DMA throughput (`GB/s`) along `source -> owner`
+    /// derived from the endpoints' upstream [`PcieLinkState`]s, or `None` when the route is
+    /// not `HostStaged` or either endpoint lacks a resolved PCIe link (e.g., unified memory).
+    pub(crate) fn staged_link_effective_gb_s(&self, source: usize, owner: usize) -> Option<f64> {
+        if self.route(source, owner) != Some(LinkTransport::HostStaged) {
+            return None;
+        }
+        let src_link = self.link_profiles.get(source)?.pcie_link?;
+        let dst_link = self.link_profiles.get(owner)?.pcie_link?;
+        Some(
+            src_link
+                .estimated_effective_gb_s()
+                .min(dst_link.estimated_effective_gb_s()),
+        )
+    }
+
+    /// Bottleneck effective PCIe throughput (`GB/s`) across all active `HostStaged` edges.
+    pub(crate) fn min_staged_link_effective_gb_s(&self) -> Option<f64> {
+        let mut bottleneck: Option<f64> = None;
+        for (src, row) in self.routes.iter().enumerate() {
+            for (dst, _) in row.iter().enumerate() {
+                if let Some(gb_s) = self.staged_link_effective_gb_s(src, dst) {
+                    bottleneck = Some(bottleneck.map_or(gb_s, |prev| prev.min(gb_s)));
+                }
+            }
+        }
+        bottleneck
+    }
+}
+
+/// Probes [`PeerLinkProfile`] (memory topology class + negotiated sysfs PCIe link) for each
+/// device in `facts` without opening an adapter lease.
+pub(crate) fn probe_peer_link_profiles(facts: &[DeviceFacts]) -> Vec<PeerLinkProfile> {
+    let Some(first) = facts.first() else {
+        return Vec::new();
+    };
+    let devices: Vec<usize> = facts.iter().map(|fact| fact.device).collect();
+    let Ok(visible) = super::device_count() else {
+        return vec![PeerLinkProfile::unknown(); facts.len()];
+    };
+    let Ok(ordinals) = check_device_list(&devices, visible) else {
+        return vec![PeerLinkProfile::unknown(); facts.len()];
+    };
+    let _dispatch = guard::DispatchGuard::enter(&TERMINAL);
+    if ensure_usable(&TERMINAL).is_err() {
+        return vec![PeerLinkProfile::unknown(); facts.len()];
+    }
+    let mut profiles = Vec::with_capacity(ordinals.len());
+    for &ordinal in &ordinals {
+        if select_device(ordinal).is_err() {
+            profiles.push(PeerLinkProfile::unknown());
+            continue;
+        }
+        let integrated = super::native::device_info::device_integrated().ok();
+        let topology = MemoryTopologyClass::from_cuda_integrated(integrated);
+        let hw_class = HardwareClass::from_cuda_topology(topology);
+        let bus_id = if topology == MemoryTopologyClass::Discrete {
+            super::native::device_info::device_attributes()
+                .ok()
+                .map(|attrs| attrs.bus_id)
+                .filter(|id| !id.is_empty())
+        } else {
+            None
+        };
+        let pcie_link = active_pcie_link_for(hw_class, bus_id.as_deref());
+        profiles.push(PeerLinkProfile {
+            topology,
+            pcie_link,
+        });
+    }
+    if let Ok(lead) = c_int::try_from(first.device) {
+        let _ = select_device(lead);
+    }
+    profiles
+}
+
+/// Validates device execution capabilities and directional peer transport without link priors.
+#[cfg(test)]
+pub(crate) fn plan_peer_execution(
+    facts: &[DeviceFacts],
+    policy: PeerTopologyPolicy,
+) -> Result<PeerExecutionPlan, String> {
+    plan_peer_execution_with_links(facts, policy, &[])
+}
+
+/// Validates device execution capabilities and directional peer transport while consuming
+/// upstream [`PeerLinkProfile`] metadata (`MemoryTopologyClass` + `PcieLinkState`).
+pub(crate) fn plan_peer_execution_with_links(
+    facts: &[DeviceFacts],
+    policy: PeerTopologyPolicy,
+    profiles: &[PeerLinkProfile],
+) -> Result<PeerExecutionPlan, String> {
     let Some(first) = facts.first() else {
         return Err("the device set is empty".to_owned());
     };
-    for fact in &facts[1..] {
+    let mut devices = Vec::with_capacity(facts.len());
+    let mut homogeneous_cc = true;
+    for fact in facts {
+        let cap = DeviceExecutionCapability::from_facts(fact);
         if (fact.cc_major, fact.cc_minor) != (first.cc_major, first.cc_minor) {
+            homogeneous_cc = false;
+            if !policy.allow_mixed_compute_capability {
+                return Err(format!(
+                    "device {} is compute capability {}.{} but device {} is {}.{}; \
+                     a device set needs one compute capability",
+                    fact.device,
+                    fact.cc_major,
+                    fact.cc_minor,
+                    first.device,
+                    first.cc_major,
+                    first.cc_minor
+                ));
+            }
+        }
+        if cap.cc < policy.min_cc || !cap.supports_system_atomics {
             return Err(format!(
-                "device {} is compute capability {}.{} but device {} is {}.{}; \
-                 a device set needs one compute capability",
-                fact.device,
-                fact.cc_major,
-                fact.cc_minor,
-                first.device,
-                first.cc_major,
-                first.cc_minor
+                "device {} is compute capability {}.{}; peer ring requires >= {}.{}",
+                fact.device, cap.cc.major, cap.cc.minor, policy.min_cc.major, policy.min_cc.minor
             ));
         }
+        devices.push(cap);
     }
+    let mut routes = Vec::with_capacity(facts.len());
+    let mut any_p2p = false;
+    let mut any_host_staged = false;
     for (i, fact) in facts.iter().enumerate() {
+        let mut row = Vec::with_capacity(facts.len());
         for (j, peer) in facts.iter().enumerate() {
-            if i != j && !fact.can_access.get(j).copied().unwrap_or(false) {
+            if i == j {
+                row.push(LinkTransport::LocalSelf);
+            } else if fact.can_access.get(j).copied().unwrap_or(false) {
+                any_p2p = true;
+                row.push(LinkTransport::DirectP2P);
+            } else if policy.allow_host_staged_fallback {
+                any_host_staged = true;
+                row.push(LinkTransport::HostStaged);
+            } else {
                 return Err(format!(
                     "device {} cannot directly access device {} \
                      (peer access off, IOMMU not in pass-through, or BAR1 too small)",
@@ -125,8 +389,45 @@ pub(crate) fn check_peer_facts(facts: &[DeviceFacts]) -> Result<(), String> {
                 ));
             }
         }
+        routes.push(row);
     }
-    Ok(())
+    let transport = match (any_p2p, any_host_staged) {
+        (true, true) => PeerTransportKind::Mixed,
+        (false, true) => PeerTransportKind::HostStaged,
+        (_, false) => PeerTransportKind::DirectP2P,
+    };
+    let link_profiles: Vec<PeerLinkProfile> = (0..facts.len())
+        .map(|i| {
+            profiles
+                .get(i)
+                .copied()
+                .unwrap_or_else(PeerLinkProfile::unknown)
+        })
+        .collect();
+    tracing::info!(
+        operation = "peer_topology_plan",
+        mode = transport.as_str(),
+        count = facts.len(),
+        state = if homogeneous_cc {
+            "homogeneous"
+        } else {
+            "mixed_cc"
+        },
+        "planned CUDA peer topology"
+    );
+    Ok(PeerExecutionPlan {
+        devices,
+        link_profiles,
+        transport,
+        routes,
+        homogeneous_cc,
+    })
+}
+
+/// Test-only shorthand for strict homogeneous direct-P2P validation.
+#[cfg(test)]
+pub(crate) fn check_peer_facts(facts: &[DeviceFacts]) -> Result<(), String> {
+    plan_peer_execution(facts, PeerTopologyPolicy::strict()).map(|_| ())
 }
 
 fn probe_error(status: c_int) -> EngError {
@@ -168,26 +469,55 @@ pub(crate) fn probe_device_set(devices: &[usize]) -> Result<Vec<DeviceFacts>, En
     Ok(facts)
 }
 
-/// Enables direct peer access for every ordered pair of distinct devices in
-/// the set. A pair the runtime reports as already enabled counts as enabled.
-/// On return the thread's current device is the first set member, selected
-/// through the context selection cache.
+fn enable_peer_pair(device: c_int, peer: c_int) -> Result<(), EngError> {
+    match super::native::peer_probe::peer_enable(device, peer) {
+        Ok(()) | Err(PEER_ACCESS_ALREADY_ENABLED) => {}
+        Err(status) => return Err(probe_error(status)),
+    }
+    // The native enable left `device` current; record exactly that in
+    // the selection cache before anything else selects a device.
+    select_device(device)
+}
+
+/// Enables direct peer access only on the qualified [`LinkTransport::DirectP2P`]
+/// directional edges of `plan`, allowing `DirectP2P` and `HostStaged` edges to
+/// coexist cleanly without failing mixed-topology sets.
+pub(crate) fn enable_qualified_peer_links(
+    facts: &[DeviceFacts],
+    plan: &PeerExecutionPlan,
+) -> Result<(), EngError> {
+    let devices: Vec<usize> = facts.iter().map(|fact| fact.device).collect();
+    let ordinals = check_device_list(&devices, super::device_count()?)?;
+    if plan.routes.len() != ordinals.len() {
+        return Err(EngError::BadRequest(format!(
+            "peer execution plan has {} route rows for {} devices",
+            plan.routes.len(),
+            ordinals.len()
+        )));
+    }
+    let _dispatch = guard::DispatchGuard::enter(&TERMINAL);
+    ensure_usable(&TERMINAL)?;
+    for (i, &device) in ordinals.iter().enumerate() {
+        for (j, &peer) in ordinals.iter().enumerate() {
+            if i != j && plan.route(i, j) == Some(LinkTransport::DirectP2P) {
+                enable_peer_pair(device, peer)?;
+            }
+        }
+    }
+    select_device(ordinals[0])
+}
+
+/// Test-only helper enabling all-pairs direct peer access cleanly.
+#[cfg(test)]
 pub(crate) fn enable_peer_access(devices: &[usize]) -> Result<(), EngError> {
     let ordinals = check_device_list(devices, super::device_count()?)?;
     let _dispatch = guard::DispatchGuard::enter(&TERMINAL);
     ensure_usable(&TERMINAL)?;
     for &device in &ordinals {
         for &peer in &ordinals {
-            if peer == device {
-                continue;
+            if peer != device {
+                enable_peer_pair(device, peer)?;
             }
-            match super::native::peer_probe::peer_enable(device, peer) {
-                Ok(()) | Err(PEER_ACCESS_ALREADY_ENABLED) => {}
-                Err(status) => return Err(probe_error(status)),
-            }
-            // The native enable left `device` current; record exactly that in
-            // the selection cache before anything else selects a device.
-            select_device(device)?;
         }
     }
     select_device(ordinals[0])
@@ -285,5 +615,115 @@ mod tests {
         );
         assert_eq!(facts[0].can_access, vec![true]);
         enable_peer_access(&[0]).expect("single-device enable is a no-op");
+    }
+
+    #[test]
+    fn capability_and_transport_plan_separates_heterogeneous_execution_from_fallback() {
+        let turing_ampere_p2p = [
+            facts(0, (7, 5), &[true, true]),
+            facts(1, (8, 6), &[true, true]),
+        ];
+        assert!(plan_peer_execution(&turing_ampere_p2p, PeerTopologyPolicy::strict()).is_err());
+
+        let mixed_policy = PeerTopologyPolicy {
+            allow_mixed_compute_capability: true,
+            allow_host_staged_fallback: false,
+            min_cc: ComputeCapability::new(7, 5),
+        };
+        let plan = plan_peer_execution(&turing_ampere_p2p, mixed_policy).expect("mixed direct");
+        assert!(!plan.homogeneous_cc);
+        assert_eq!(plan.transport, PeerTransportKind::DirectP2P);
+        assert!(plan.devices[0].supports_turing_plus && !plan.devices[0].supports_ampere_mma);
+        assert!(plan.devices[1].supports_turing_plus && plan.devices[1].supports_ampere_mma);
+
+        let turing_ampere_asymmetric = [
+            facts(0, (7, 5), &[true, false]),
+            facts(1, (8, 6), &[true, true]),
+        ];
+        let refusal = plan_peer_execution(&turing_ampere_asymmetric, mixed_policy)
+            .expect_err("strict directional refusal");
+        assert!(refusal.contains("device 0 cannot directly access device 1"));
+        let staged_policy = PeerTopologyPolicy {
+            allow_host_staged_fallback: true,
+            ..mixed_policy
+        };
+        let asymmetric_plan =
+            plan_peer_execution(&turing_ampere_asymmetric, staged_policy).expect("asymmetric");
+        assert_eq!(asymmetric_plan.transport, PeerTransportKind::Mixed);
+        assert_eq!(asymmetric_plan.route(0, 0), Some(LinkTransport::LocalSelf));
+        assert_eq!(asymmetric_plan.route(0, 1), Some(LinkTransport::HostStaged));
+        assert_eq!(asymmetric_plan.route(1, 0), Some(LinkTransport::DirectP2P));
+        assert!(asymmetric_plan.has_direct_p2p());
+
+        let fully_blocked = [
+            facts(0, (7, 5), &[true, false]),
+            facts(1, (8, 6), &[false, true]),
+        ];
+        let full_staged =
+            plan_peer_execution(&fully_blocked, staged_policy).expect("full host staged");
+        assert_eq!(full_staged.transport, PeerTransportKind::HostStaged);
+        assert!(!full_staged.has_direct_p2p());
+
+        // Three GPUs: card 1 <-> card 2 have DirectP2P while card 0 uses HostStaged.
+        let three_card_partial = [
+            facts(0, (7, 5), &[true, false, false]),
+            facts(1, (8, 6), &[false, true, true]),
+            facts(2, (8, 6), &[false, true, true]),
+        ];
+        let partial =
+            plan_peer_execution(&three_card_partial, staged_policy).expect("partial mixed");
+        assert_eq!(partial.transport, PeerTransportKind::Mixed);
+        assert_eq!(partial.route(1, 2), Some(LinkTransport::DirectP2P));
+        assert_eq!(partial.route(2, 1), Some(LinkTransport::DirectP2P));
+        assert_eq!(partial.route(0, 1), Some(LinkTransport::HostStaged));
+        assert_eq!(partial.route(1, 0), Some(LinkTransport::HostStaged));
+        assert!(partial.has_direct_p2p());
+
+        let link_profiles = [
+            PeerLinkProfile {
+                topology: MemoryTopologyClass::Discrete,
+                pcie_link: Some(PcieLinkState {
+                    generation: 3,
+                    width: 8,
+                }),
+            },
+            PeerLinkProfile {
+                topology: MemoryTopologyClass::Discrete,
+                pcie_link: Some(PcieLinkState {
+                    generation: 4,
+                    width: 16,
+                }),
+            },
+            PeerLinkProfile {
+                topology: MemoryTopologyClass::Discrete,
+                pcie_link: Some(PcieLinkState {
+                    generation: 4,
+                    width: 16,
+                }),
+            },
+        ];
+        let profiled =
+            plan_peer_execution_with_links(&three_card_partial, staged_policy, &link_profiles)
+                .expect("profiled mixed plan");
+        assert_eq!(profiled.staged_link_effective_gb_s(1, 2), None);
+        let staged_gb_s = profiled
+            .staged_link_effective_gb_s(0, 1)
+            .expect("host-staged edge carries PCIe bottleneck prior");
+        let expected_gb_s = link_profiles[0]
+            .pcie_link
+            .unwrap()
+            .estimated_effective_gb_s();
+        assert!((staged_gb_s - expected_gb_s).abs() < 1e-9);
+        assert_eq!(profiled.min_staged_link_effective_gb_s(), Some(staged_gb_s));
+
+        let pre_volta = [
+            facts(0, (6, 1), &[true, true]),
+            facts(1, (8, 6), &[true, true]),
+        ];
+        assert!(
+            plan_peer_execution(&pre_volta, staged_policy)
+                .expect_err("pre-volta")
+                .contains("peer ring requires >= 7.5")
+        );
     }
 }

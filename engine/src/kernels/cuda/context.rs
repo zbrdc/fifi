@@ -2351,7 +2351,7 @@ pub(crate) use native::resident::{host_register, host_unregister};
 #[cfg(test)]
 pub(crate) use nvfp4_launch::{Nvfp4GroupedPlan, Nvfp4LaunchStatus};
 pub(crate) use pinned::{PinnedWord, WordValue};
-pub(crate) use pinned_buf::{PinnedBuf, PinnedUploader};
+pub(crate) use pinned_buf::{PinnedBuf, PinnedPingPong, PinnedUploader};
 pub(crate) use pinned_stage::PINNED_STAGE_LIMIT_BYTES;
 pub(crate) use range::DeviceRange;
 pub(crate) use stream::{DeviceEvent, DeviceStream, TimingEvent};

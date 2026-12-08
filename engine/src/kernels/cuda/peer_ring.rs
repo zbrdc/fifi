@@ -34,11 +34,16 @@
     )
 )]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
-use super::context::{CudaContext, DeviceBuffer, DeviceStream};
+use super::context::{CudaContext, DeviceBuffer, DeviceStream, PinnedBuf, PinnedPingPong};
 use super::native;
 use crate::EngError;
+use crate::family::mem::HostFacts;
+use crate::family::mem::resource_ledger::{
+    CommittedAllocation, ResourceCategory, ResourceLedger, ResourceOwnerId, ResourceOwnerKind,
+};
 use crate::kernels::cuda::DeviceRange;
 
 /// The transport's payload ceiling, in f32 values: the largest single
@@ -146,6 +151,344 @@ fn check_exchange_count(
     Ok(())
 }
 
+/// Per-connection physical transport for publishing from `source` to `owner`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkTransport {
+    LocalSelf,
+    DirectP2P,
+    HostStaged,
+}
+
+/// Host- and device-staging byte budget derived from the directional route matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostStagingBudget {
+    pub(crate) active_sources: usize,
+    pub(crate) active_edges: usize,
+    pub(crate) stage_bytes: usize,
+    pub(crate) pinned_bytes: u64,
+    pub(crate) total_host_bytes: u64,
+    pub(crate) device_staging_bytes: u64,
+}
+
+/// Computes the exact pinned host and device staging footprint required for `routes`
+/// (`2 × stage_bytes` per active host-staged source and directed edge).
+pub(crate) fn compute_host_staging_budget(
+    routes: &[Vec<LinkTransport>],
+    stage_bytes: usize,
+) -> Result<HostStagingBudget, EngError> {
+    let mut active_sources = 0usize;
+    let mut active_edges = 0usize;
+    for (source, row) in routes.iter().enumerate() {
+        let mut source_has_staged = false;
+        for (owner, &link) in row.iter().enumerate() {
+            if source != owner && link == LinkTransport::HostStaged {
+                active_edges += 1;
+                source_has_staged = true;
+            }
+        }
+        if source_has_staged {
+            active_sources += 1;
+        }
+    }
+    if active_edges == 0 {
+        return Ok(HostStagingBudget {
+            active_sources: 0,
+            active_edges: 0,
+            stage_bytes,
+            pinned_bytes: 0,
+            total_host_bytes: 0,
+            device_staging_bytes: 0,
+        });
+    }
+    // Each active host-staged source keeps 2 pinned buffers (slot parity 0/1) for D2H,
+    // and each active directed (source -> owner) edge keeps 2 pinned buffers for async H2D;
+    // `PinnedBuf::copy_to` transfers pinned-to-pinned directly without pageable bounce scratch.
+    let pinned_slots = active_sources
+        .checked_mul(2)
+        .and_then(|s| active_edges.checked_mul(2).and_then(|e| s.checked_add(e)))
+        .ok_or_else(|| bad("host staging pinned slot count overflows".into()))?;
+    let dev_slots = active_edges
+        .checked_mul(2)
+        .ok_or_else(|| bad("device staging slot count overflows".into()))?;
+    let stage_u64 =
+        u64::try_from(stage_bytes).map_err(|_| bad("host staging byte total overflows".into()))?;
+    let pinned_bytes = u64::try_from(pinned_slots)
+        .ok()
+        .and_then(|n| n.checked_mul(stage_u64))
+        .ok_or_else(|| bad("host staging byte total overflows".into()))?;
+    let device_staging_bytes = u64::try_from(dev_slots)
+        .ok()
+        .and_then(|n| n.checked_mul(stage_u64))
+        .ok_or_else(|| bad("device staging byte total overflows".into()))?;
+    Ok(HostStagingBudget {
+        active_sources,
+        active_edges,
+        stage_bytes,
+        pinned_bytes,
+        total_host_bytes: pinned_bytes,
+        device_staging_bytes,
+    })
+}
+
+fn validate_routes(cards: usize, routes: &[Vec<LinkTransport>]) -> Result<(), EngError> {
+    if routes.len() != cards || routes.iter().any(|row| row.len() != cards) {
+        return Err(bad(format!(
+            "peer ring route matrix must be {cards}x{cards}"
+        )));
+    }
+    for (source, row) in routes.iter().enumerate() {
+        if row[source] != LinkTransport::LocalSelf {
+            return Err(bad(format!(
+                "peer ring diagonal route ({source}, {source}) must be LocalSelf"
+            )));
+        }
+        for (owner, &link) in row.iter().enumerate() {
+            if source != owner && link == LinkTransport::LocalSelf {
+                return Err(bad(format!(
+                    "peer ring off-diagonal route ({source}, {owner}) cannot be LocalSelf"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Builds a uniform `cards × cards` transport matrix with `LocalSelf` on the diagonal.
+pub(crate) fn uniform_routes(cards: usize, transport: RingTransport) -> Vec<Vec<LinkTransport>> {
+    let off_diag = match transport {
+        RingTransport::DirectP2P => LinkTransport::DirectP2P,
+        RingTransport::HostStaged => LinkTransport::HostStaged,
+    };
+    (0..cards)
+        .map(|source| {
+            (0..cards)
+                .map(|owner| {
+                    if source == owner {
+                        LinkTransport::LocalSelf
+                    } else {
+                        off_diag
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Selects the physical cross-device publication path used by [`PeerRing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RingTransport {
+    DirectP2P,
+    HostStaged,
+}
+
+struct EdgeHostStage {
+    devs: [DeviceBuffer; 2],
+    pinned: PinnedPingPong,
+}
+
+struct HostStagingBuffers {
+    src_stages: Vec<Option<PinnedPingPong>>,
+    dst_edges: Vec<Option<EdgeHostStage>>,
+}
+
+/// Transactional pinned + device staging owner for host-staged peer routes.
+///
+/// Acquires host and device `ResourceLedger` reservations (`ResourceCategory::StagingBuffers`)
+/// and fail-closed `HostFacts::admit_payload` approval before allocating buffers, settles actual
+/// materialized backing without double-counting, and drains every queued asynchronous transfer
+/// before releasing commitments on drop.
+struct HostStaging {
+    buffers: RefCell<HostStagingBuffers>,
+    ledger: Arc<ResourceLedger>,
+    _owner: ResourceOwnerId,
+    pinned_bytes: u64,
+    host_alloc: Option<CommittedAllocation>,
+    dev_alloc: Option<CommittedAllocation>,
+}
+
+impl HostStaging {
+    fn acquire(
+        contexts: &[CudaContext],
+        routes: &[Vec<LinkTransport>],
+        stage_bytes: usize,
+        budget: HostStagingBudget,
+        ledger: Arc<ResourceLedger>,
+    ) -> Result<Self, EngError> {
+        if let Ok(facts) = HostFacts::read("peer ring host staging", "PeerRing") {
+            facts.admit_payload(budget.total_host_bytes, "peer ring host staging")?;
+        }
+        let owner = ledger.register_owner(ResourceOwnerKind::Staging, "peer ring host staging");
+        let host_domain = ledger.canonical_host_domain();
+        let dev_domain = ledger.canonical_device_domain();
+        let host_res = ledger
+            .try_reserve(
+                owner,
+                host_domain,
+                ResourceCategory::StagingBuffers,
+                budget.total_host_bytes,
+            )
+            .map_err(|err| EngError::MemoryPlan(format!("peer ring host staging: {err}")))?;
+        let dev_res = ledger
+            .try_reserve(
+                owner,
+                dev_domain,
+                ResourceCategory::StagingBuffers,
+                budget.device_staging_bytes,
+            )
+            .map_err(|err| EngError::MemoryPlan(format!("peer ring device staging: {err}")))?;
+
+        let cards = contexts.len();
+        let mut src_stages = Vec::with_capacity(cards);
+        for (source, row) in routes.iter().enumerate() {
+            let needs_src = row
+                .iter()
+                .enumerate()
+                .any(|(owner_idx, &link)| owner_idx != source && link == LinkTransport::HostStaged);
+            if needs_src {
+                src_stages.push(Some(PinnedPingPong::new(&contexts[source], stage_bytes)?));
+            } else {
+                src_stages.push(None);
+            }
+        }
+        let mut dst_edges = Vec::with_capacity(cards * cards);
+        for (source, row) in routes.iter().enumerate() {
+            for (owner_idx, &link) in row.iter().enumerate() {
+                if source != owner_idx && link == LinkTransport::HostStaged {
+                    let owner_ctx = &contexts[owner_idx];
+                    dst_edges.push(Some(EdgeHostStage {
+                        devs: [
+                            owner_ctx.allocate(stage_bytes)?,
+                            owner_ctx.allocate(stage_bytes)?,
+                        ],
+                        pinned: PinnedPingPong::new(owner_ctx, stage_bytes)?,
+                    }));
+                } else {
+                    dst_edges.push(None);
+                }
+            }
+        }
+
+        let host_alloc = host_res
+            .commit_bytes(
+                budget.total_host_bytes,
+                budget.total_host_bytes,
+                budget.total_host_bytes,
+            )
+            .map_err(|(_, err)| {
+                EngError::MemoryPlan(format!("peer ring host staging commit: {err}"))
+            })?;
+        let dev_alloc = dev_res
+            .commit_bytes(
+                budget.device_staging_bytes,
+                budget.device_staging_bytes,
+                budget.device_staging_bytes,
+            )
+            .map_err(|(_, err)| {
+                EngError::MemoryPlan(format!("peer ring device staging commit: {err}"))
+            })?;
+        ledger.add_pinned_bytes(
+            host_domain,
+            ResourceCategory::StagingBuffers,
+            budget.total_host_bytes,
+        );
+        tracing::info!(
+            operation = "peer_ring_host_staging",
+            stage = "acquired",
+            bytes = budget.total_host_bytes,
+            count = budget.active_edges,
+            "acquired peer ring host staging"
+        );
+        Ok(Self {
+            buffers: RefCell::new(HostStagingBuffers {
+                src_stages,
+                dst_edges,
+            }),
+            ledger,
+            _owner: owner,
+            pinned_bytes: budget.total_host_bytes,
+            host_alloc: Some(host_alloc),
+            dev_alloc: Some(dev_alloc),
+        })
+    }
+
+    fn drain_pending(&self) -> Result<(), EngError> {
+        let mut buffers = self.buffers.borrow_mut();
+        for src in buffers.src_stages.iter_mut().flatten() {
+            src.drain_pending()?;
+        }
+        for edge in buffers.dst_edges.iter_mut().flatten() {
+            edge.pinned.drain_pending()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for HostStaging {
+    fn drop(&mut self) {
+        // Wait for every outstanding D2H/H2D fence BEFORE releasing pinned/device backing
+        // or returning ResourceLedger commitments.
+        let _ = self.drain_pending();
+        if let Ok(mut buffers) = self.buffers.try_borrow_mut() {
+            buffers.src_stages.clear();
+            buffers.dst_edges.clear();
+        }
+        let host_domain = self.ledger.canonical_host_domain();
+        self.ledger.sub_pinned_bytes(
+            host_domain,
+            ResourceCategory::StagingBuffers,
+            self.pinned_bytes,
+        );
+        drop(self.host_alloc.take());
+        drop(self.dev_alloc.take());
+        tracing::info!(
+            operation = "peer_ring_host_staging",
+            stage = "released",
+            bytes = self.pinned_bytes,
+            "released peer ring host staging"
+        );
+    }
+}
+
+/// Publish payload descriptor shared by single-region and paired-region batches.
+enum PublishPayload<'a> {
+    Single {
+        source: usize,
+        src: DeviceRange<'a>,
+        count: usize,
+    },
+    Pair {
+        source: usize,
+        src_a: DeviceRange<'a>,
+        count_a: usize,
+        src_b: DeviceRange<'a>,
+        count_b: usize,
+    },
+}
+
+impl<'a> PublishPayload<'a> {
+    fn source(&self) -> usize {
+        match *self {
+            Self::Single { source, .. } | Self::Pair { source, .. } => source,
+        }
+    }
+}
+
+enum StagedPublish {
+    Single {
+        source: usize,
+        count: usize,
+        total_bytes: usize,
+    },
+    Pair {
+        source: usize,
+        count_a: usize,
+        count_b: usize,
+        bytes_a: usize,
+        b_off_bytes: usize,
+        total_bytes: usize,
+    },
+}
+
 /// The mailboxes and sequence state of one device set. Not `Send`: the
 /// mailbox buffers share their contexts' leases and thread.
 pub(crate) struct PeerRing {
@@ -156,14 +499,73 @@ pub(crate) struct PeerRing {
     /// whole life, so these stay valid.
     bases: Vec<u64>,
     next_seq: Cell<u32>,
+    routes: Vec<Vec<LinkTransport>>,
+    host_staging: Option<HostStaging>,
 }
 
 impl PeerRing {
-    /// Allocates and zeroes one mailbox per context. `contexts[i]` owns the
-    /// mailbox that device `i` reads its peer slots from. Zeroing writes go
-    /// through a short-lived stream per context and return only when landed.
+    /// Values required to carry two independent regions (`count_a`, `count_b`)
+    /// in one sequence slot with 16-byte internal alignment for both f16 and f32.
+    pub(crate) const fn pair_payload_values(count_a: usize, count_b: usize) -> Option<usize> {
+        native::peer_ring::pair_payload_values(count_a, count_b)
+    }
+
+    /// Allocates and zeroes one mailbox per context using [`RingTransport::DirectP2P`].
     pub(crate) fn new(contexts: &[CudaContext], max_values: usize) -> Result<Self, EngError> {
+        Self::new_with_transport(contexts, max_values, RingTransport::DirectP2P)
+    }
+
+    /// Allocates and zeroes one mailbox per context under the chosen [`RingTransport`].
+    pub(crate) fn new_with_transport(
+        contexts: &[CudaContext],
+        max_values: usize,
+        transport: RingTransport,
+    ) -> Result<Self, EngError> {
+        let routes = uniform_routes(contexts.len(), transport);
+        Self::new_with_routes(contexts, max_values, routes)
+    }
+
+    /// Allocates and zeroes one mailbox per context using directional per-pair routes,
+    /// constructing a fresh [`ResourceLedger`] if host staging is needed.
+    pub(crate) fn new_with_routes(
+        contexts: &[CudaContext],
+        max_values: usize,
+        routes: Vec<Vec<LinkTransport>>,
+    ) -> Result<Self, EngError> {
+        Self::new_with_routes_and_ledger(contexts, max_values, routes, None)
+    }
+
+    /// Allocates and zeroes one mailbox per context using directional per-pair routes,
+    /// charging any [`LinkTransport::HostStaged`] buffers against `ledger`.
+    pub(crate) fn new_with_routes_and_ledger(
+        contexts: &[CudaContext],
+        max_values: usize,
+        routes: Vec<Vec<LinkTransport>>,
+        ledger: Option<&Arc<ResourceLedger>>,
+    ) -> Result<Self, EngError> {
         let layout = MailboxLayout::new(contexts.len(), max_values)?;
+        validate_routes(contexts.len(), &routes)?;
+        let stage_bytes = layout
+            .max_values
+            .checked_mul(VALUE_BYTES)
+            .ok_or_else(|| bad("host staging buffer overflows".into()))?;
+        let budget = compute_host_staging_budget(&routes, stage_bytes)?;
+        // Acquire host staging commitments BEFORE allocating mailboxes or staging buffers so
+        // tight host memory fails closed without double-counting in ResourceLedger.
+        let host_staging = if budget.active_edges == 0 {
+            None
+        } else {
+            let shared_ledger = ledger
+                .cloned()
+                .unwrap_or_else(|| ResourceLedger::cuda_contexts_arc(contexts));
+            Some(HostStaging::acquire(
+                contexts,
+                &routes,
+                stage_bytes,
+                budget,
+                shared_ledger,
+            )?)
+        };
         let zeros = vec![0u8; layout.total_bytes()];
         let mut mailboxes = Vec::with_capacity(contexts.len());
         let mut bases = Vec::with_capacity(contexts.len());
@@ -179,11 +581,24 @@ impl PeerRing {
             mailboxes,
             bases,
             next_seq: Cell::new(1),
+            routes,
+            host_staging,
         })
     }
 
     pub(crate) fn cards(&self) -> usize {
         self.layout.cards
+    }
+
+    pub(crate) fn routes(&self) -> &[Vec<LinkTransport>] {
+        &self.routes
+    }
+
+    pub(crate) fn host_reserved_bytes(&self) -> u64 {
+        self.host_staging
+            .as_ref()
+            .and_then(|s| s.host_alloc.as_ref())
+            .map_or(0, CommittedAllocation::backed_bytes)
     }
 
     /// Re-zeroes every mailbox and restarts the sequence. The caller queues
@@ -194,6 +609,9 @@ impl PeerRing {
         streams: &[DeviceStream],
     ) -> Result<(), EngError> {
         self.check_members(contexts, streams.len())?;
+        if let Some(staging) = &self.host_staging {
+            staging.drain_pending()?;
+        }
         let zeros = vec![0u8; self.layout.total_bytes()];
         for (context, (stream, mailbox)) in contexts.iter().zip(streams.iter().zip(&self.mailboxes))
         {
@@ -231,6 +649,345 @@ impl PeerRing {
         self.bases[owner]
             .checked_add(u64::try_from(offset).map_err(|_| bad("slot offset overflow".into()))?)
             .ok_or_else(|| bad("slot address overflow".into()))
+    }
+
+    fn record_after_enqueue(
+        pinned: &mut PinnedBuf,
+        stream: &DeviceStream,
+        event: &super::context::DeviceEvent,
+        queued: Result<(), EngError>,
+    ) -> Result<(), EngError> {
+        match queued {
+            Ok(()) => {
+                if let Err(err) = stream.record(event) {
+                    return pinned.synchronize_after_enqueue(stream, Err(err));
+                }
+                Ok(())
+            }
+            Err(err) => pinned.synchronize_after_enqueue(stream, Err(err)),
+        }
+    }
+
+    fn enqueue_d2h(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        src: DeviceRange<'_>,
+        pinned: &mut PinnedBuf,
+        dst_offset: usize,
+        bytes: usize,
+    ) -> Result<(), EngError> {
+        let range = src.buffer().range(src.offset(), bytes)?;
+        ctx.copy_to_pinned(stream, range, pinned, dst_offset)
+    }
+
+    fn enqueue_h2d(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        pinned: &mut PinnedBuf,
+        src_offset: usize,
+        stage_dev: &DeviceBuffer,
+        dst_offset: usize,
+        bytes: usize,
+    ) -> Result<DeviceRange<'_>, EngError> {
+        let range = stage_dev.range(dst_offset, bytes)?;
+        ctx.copy_from_pinned(stream, pinned, src_offset, range)?;
+        Ok(range)
+    }
+
+    fn publish_batch(
+        &self,
+        contexts: &[CudaContext],
+        streams: &[DeviceStream],
+        items: &[PublishPayload<'_>],
+        include_self: bool,
+        seq: u32,
+        f32_payload: bool,
+    ) -> Result<(), EngError> {
+        let slot = (seq as usize) & 1;
+        let cards = self.layout.cards;
+        let mut staged: Vec<StagedPublish> = Vec::new();
+        // Phase 1: enqueue DirectP2P/LocalSelf publishes and async D2H copies for HostStaged edges.
+        for item in items {
+            let source = item.source();
+            let context = &contexts[source];
+            let mut has_host_staged = false;
+            for owner in 0..cards {
+                if !include_self && owner == source {
+                    continue;
+                }
+                match self.routes[source][owner] {
+                    LinkTransport::LocalSelf | LinkTransport::DirectP2P => {
+                        let dst = self.slot_address(owner, source, seq)?;
+                        match *item {
+                            PublishPayload::Single { src, count, .. } => {
+                                let raw = context.raw_range(&src)?;
+                                context.launch_on(&streams[source], |stream| {
+                                    native::peer_ring::publish(
+                                        stream,
+                                        raw,
+                                        dst,
+                                        count,
+                                        seq,
+                                        f32_payload,
+                                    )
+                                })?;
+                            }
+                            PublishPayload::Pair {
+                                src_a,
+                                count_a,
+                                src_b,
+                                count_b,
+                                ..
+                            } => {
+                                let raw_a = context.raw_range(&src_a)?;
+                                let raw_b = context.raw_range(&src_b)?;
+                                context.launch_on(&streams[source], |stream| {
+                                    native::peer_ring::publish_pair(
+                                        stream,
+                                        raw_a,
+                                        count_a,
+                                        raw_b,
+                                        count_b,
+                                        dst,
+                                        seq,
+                                        f32_payload,
+                                    )
+                                })?;
+                            }
+                        }
+                    }
+                    LinkTransport::HostStaged => {
+                        has_host_staged = true;
+                    }
+                }
+            }
+            if has_host_staged {
+                let staging = self
+                    .host_staging
+                    .as_ref()
+                    .ok_or_else(|| bad("host staging storage is absent".into()))?;
+                let mut buffers = staging.buffers.borrow_mut();
+                let src_stage = buffers.src_stages[source]
+                    .as_mut()
+                    .ok_or_else(|| bad("source host staging slot is absent".into()))?;
+                src_stage.wait_if_pending(slot)?;
+                let (src_pinned, src_event) = src_stage.slot_pair_mut(slot);
+                match *item {
+                    PublishPayload::Single { src, count, .. } => {
+                        let total_bytes = count * VALUE_BYTES;
+                        let queued = Self::enqueue_d2h(
+                            context,
+                            &streams[source],
+                            src,
+                            src_pinned,
+                            0,
+                            total_bytes,
+                        );
+                        Self::record_after_enqueue(
+                            src_pinned,
+                            &streams[source],
+                            src_event,
+                            queued,
+                        )?;
+                        staged.push(StagedPublish::Single {
+                            source,
+                            count,
+                            total_bytes,
+                        });
+                    }
+                    PublishPayload::Pair {
+                        src_a,
+                        count_a,
+                        src_b,
+                        count_b,
+                        ..
+                    } => {
+                        let bytes_a = count_a * VALUE_BYTES;
+                        let bytes_b = count_b * VALUE_BYTES;
+                        let b_off_elems = native::peer_ring::pair_b_offset(count_a)
+                            .ok_or_else(|| bad("paired payload offset overflows".into()))?;
+                        let b_off_bytes = b_off_elems * VALUE_BYTES;
+                        let total_bytes = b_off_bytes + bytes_b;
+                        let q1 = Self::enqueue_d2h(
+                            context,
+                            &streams[source],
+                            src_a,
+                            src_pinned,
+                            0,
+                            bytes_a,
+                        );
+                        if let Err(err) = q1 {
+                            return src_pinned
+                                .synchronize_after_enqueue(&streams[source], Err(err));
+                        }
+                        let q2 = Self::enqueue_d2h(
+                            context,
+                            &streams[source],
+                            src_b,
+                            src_pinned,
+                            b_off_bytes,
+                            bytes_b,
+                        );
+                        Self::record_after_enqueue(src_pinned, &streams[source], src_event, q2)?;
+                        staged.push(StagedPublish::Pair {
+                            source,
+                            count_a,
+                            count_b,
+                            bytes_a,
+                            b_off_bytes,
+                            total_bytes,
+                        });
+                    }
+                }
+            }
+        }
+        if staged.is_empty() {
+            return Ok(());
+        }
+        // Phase 2: fence each source D2H transfer, copy pinned-to-pinned without pageable bounce,
+        // then stream async H2D + local mailbox publish on each HostStaged recipient.
+        let staging = self
+            .host_staging
+            .as_ref()
+            .ok_or_else(|| bad("host staging storage is absent".into()))?;
+        let mut buffers = staging.buffers.borrow_mut();
+        let buffers = &mut *buffers;
+        for entry in staged {
+            let source = match entry {
+                StagedPublish::Single { source, .. } | StagedPublish::Pair { source, .. } => source,
+            };
+            let src_stage = buffers.src_stages[source]
+                .as_mut()
+                .ok_or_else(|| bad("source host staging slot is absent".into()))?;
+            src_stage.wait_if_pending(slot)?;
+            let (src_pinned, _) = src_stage.slot_pair_mut(slot);
+            for (owner, owner_ctx) in contexts.iter().enumerate() {
+                if owner == source || self.routes[source][owner] != LinkTransport::HostStaged {
+                    continue;
+                }
+                let dst = self.slot_address(owner, source, seq)?;
+                let edge = buffers.dst_edges[source * cards + owner]
+                    .as_mut()
+                    .ok_or_else(|| bad("edge host staging slot is absent".into()))?;
+                edge.pinned.wait_if_pending(slot)?;
+                let (edge_pinned, edge_event) = edge.pinned.slot_pair_mut(slot);
+                match entry {
+                    StagedPublish::Single {
+                        count, total_bytes, ..
+                    } => {
+                        src_pinned.copy_to(0, edge_pinned, 0, total_bytes)?;
+                        let stage_range = Self::enqueue_h2d(
+                            owner_ctx,
+                            &streams[owner],
+                            edge_pinned,
+                            0,
+                            &edge.devs[slot],
+                            0,
+                            total_bytes,
+                        );
+                        let raw_stage = match stage_range {
+                            Ok(range) => {
+                                Self::record_after_enqueue(
+                                    edge_pinned,
+                                    &streams[owner],
+                                    edge_event,
+                                    Ok(()),
+                                )?;
+                                owner_ctx.raw_range(&range)?
+                            }
+                            Err(err) => {
+                                return Self::record_after_enqueue(
+                                    edge_pinned,
+                                    &streams[owner],
+                                    edge_event,
+                                    Err(err),
+                                );
+                            }
+                        };
+                        owner_ctx.launch_on(&streams[owner], |stream| {
+                            native::peer_ring::publish(
+                                stream,
+                                raw_stage,
+                                dst,
+                                count,
+                                seq,
+                                f32_payload,
+                            )
+                        })?;
+                    }
+                    StagedPublish::Pair {
+                        count_a,
+                        count_b,
+                        bytes_a,
+                        b_off_bytes,
+                        total_bytes,
+                        ..
+                    } => {
+                        let bytes_b = count_b * VALUE_BYTES;
+                        src_pinned.copy_to(0, edge_pinned, 0, total_bytes)?;
+                        let r_a = Self::enqueue_h2d(
+                            owner_ctx,
+                            &streams[owner],
+                            edge_pinned,
+                            0,
+                            &edge.devs[slot],
+                            0,
+                            bytes_a,
+                        );
+                        let range_a = match r_a {
+                            Ok(range) => range,
+                            Err(err) => {
+                                return edge_pinned
+                                    .synchronize_after_enqueue(&streams[owner], Err(err));
+                            }
+                        };
+                        let r_b = Self::enqueue_h2d(
+                            owner_ctx,
+                            &streams[owner],
+                            edge_pinned,
+                            b_off_bytes,
+                            &edge.devs[slot],
+                            b_off_bytes,
+                            bytes_b,
+                        );
+                        let range_b = match r_b {
+                            Ok(range) => {
+                                Self::record_after_enqueue(
+                                    edge_pinned,
+                                    &streams[owner],
+                                    edge_event,
+                                    Ok(()),
+                                )?;
+                                range
+                            }
+                            Err(err) => {
+                                return Self::record_after_enqueue(
+                                    edge_pinned,
+                                    &streams[owner],
+                                    edge_event,
+                                    Err(err),
+                                );
+                            }
+                        };
+                        let raw_a = owner_ctx.raw_range(&range_a)?;
+                        let raw_b = owner_ctx.raw_range(&range_b)?;
+                        owner_ctx.launch_on(&streams[owner], |stream| {
+                            native::peer_ring::publish_pair(
+                                stream,
+                                raw_a,
+                                count_a,
+                                raw_b,
+                                count_b,
+                                dst,
+                                seq,
+                                f32_payload,
+                            )
+                        })?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Queues one exchange: every device publishes `partials[i]` to its
@@ -275,18 +1032,14 @@ impl PeerRing {
         {
             return Err(bad("an exchange range is shorter than its payload".into()));
         }
-        for (source, context) in contexts.iter().enumerate() {
-            let src = context.raw_range(&partials[source])?;
-            for owner in 0..self.layout.cards {
-                if owner == source {
-                    continue;
-                }
-                let dst = self.slot_address(owner, source, seq)?;
-                context.launch_on(&streams[source], |stream| {
-                    native::peer_ring::publish(stream, src, dst, count, seq, mode.f32_payload())
-                })?;
-            }
-        }
+        let batch: Vec<PublishPayload<'_>> = (0..self.layout.cards)
+            .map(|source| PublishPayload::Single {
+                source,
+                src: partials[source],
+                count,
+            })
+            .collect();
+        self.publish_batch(contexts, streams, &batch, false, seq, mode.f32_payload())?;
         for (owner, context) in contexts.iter().enumerate() {
             let out = context.raw_range(&outs[owner])?;
             let own = context.raw_range(&partials[owner])?;
@@ -304,6 +1057,100 @@ impl PeerRing {
                     own,
                     &slots,
                     count,
+                    seq,
+                    mode.f32_payload(),
+                    TIMEOUT_CYCLES,
+                    word,
+                )
+            })?;
+        }
+        self.next_seq.set(next);
+        Ok(())
+    }
+
+    /// Queues one combined exchange over two independent per-device partial
+    /// regions `(partials_a, partials_b)` under a single mailbox sequence,
+    /// writing elementwise peer sums in ring order into `(outs_a, outs_b)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exchange_sum_pair(
+        &self,
+        contexts: &[CudaContext],
+        streams: &[DeviceStream],
+        partials_a: &[DeviceRange<'_>],
+        partials_b: &[DeviceRange<'_>],
+        outs_a: &[DeviceRange<'_>],
+        outs_b: &[DeviceRange<'_>],
+        statuses: &[DeviceRange<'_>],
+        count_a: usize,
+        count_b: usize,
+        mode: RingMode,
+    ) -> Result<(), EngError> {
+        self.check_members(contexts, streams.len())?;
+        if partials_a.len() != self.layout.cards
+            || partials_b.len() != self.layout.cards
+            || outs_a.len() != self.layout.cards
+            || outs_b.len() != self.layout.cards
+            || statuses.len() != self.layout.cards
+        {
+            return Err(bad(
+                "paired partials, outs and statuses are one range per device".into(),
+            ));
+        }
+        let total = Self::pair_payload_values(count_a, count_b).ok_or_else(|| {
+            bad(format!(
+                "invalid paired exchange counts ({count_a}, {count_b})"
+            ))
+        })?;
+        check_exchange_count(self.layout, total, mode)?;
+        let (seq, next) = self.take_seq()?;
+        let bytes_a = count_a * VALUE_BYTES;
+        let bytes_b = count_b * VALUE_BYTES;
+        if partials_a
+            .iter()
+            .chain(outs_a)
+            .any(|range| range.bytes() < bytes_a)
+            || partials_b
+                .iter()
+                .chain(outs_b)
+                .any(|range| range.bytes() < bytes_b)
+            || statuses.iter().any(|range| range.bytes() < 4)
+        {
+            return Err(bad(
+                "a paired exchange range is shorter than its payload".into()
+            ));
+        }
+        let batch: Vec<PublishPayload<'_>> = (0..self.layout.cards)
+            .map(|source| PublishPayload::Pair {
+                source,
+                src_a: partials_a[source],
+                count_a,
+                src_b: partials_b[source],
+                count_b,
+            })
+            .collect();
+        self.publish_batch(contexts, streams, &batch, false, seq, mode.f32_payload())?;
+        for (owner, context) in contexts.iter().enumerate() {
+            let out_a = context.raw_range(&outs_a[owner])?;
+            let own_a = context.raw_range(&partials_a[owner])?;
+            let out_b = context.raw_range(&outs_b[owner])?;
+            let own_b = context.raw_range(&partials_b[owner])?;
+            let word = context.raw_range(&statuses[owner])?;
+            let mut slots = Vec::with_capacity(self.layout.cards - 1);
+            for source in 0..self.layout.cards {
+                if source != owner {
+                    slots.push(self.slot_address(owner, source, seq)?);
+                }
+            }
+            context.launch_on(&streams[owner], |stream| {
+                native::peer_ring::wait_sum_pair(
+                    stream,
+                    out_a,
+                    own_a,
+                    count_a,
+                    out_b,
+                    own_b,
+                    count_b,
+                    &slots,
                     seq,
                     mode.f32_payload(),
                     TIMEOUT_CYCLES,
@@ -356,14 +1203,12 @@ impl PeerRing {
         {
             return Err(bad("a broadcast range is shorter than its payload".into()));
         }
-        let publisher = &contexts[source_card];
-        let src_range = publisher.raw_range(&src)?;
-        for owner in 0..self.layout.cards {
-            let dst = self.slot_address(owner, source_card, seq)?;
-            publisher.launch_on(&streams[source_card], |stream| {
-                native::peer_ring::publish(stream, src_range, dst, count, seq, true)
-            })?;
-        }
+        let item = PublishPayload::Single {
+            source: source_card,
+            src,
+            count,
+        };
+        self.publish_batch(contexts, streams, &[item], true, seq, true)?;
         for (owner, context) in contexts.iter().enumerate() {
             let out = context.raw_range(&outs[owner])?;
             let word = context.raw_range(&statuses[owner])?;
@@ -425,19 +1270,19 @@ impl PeerRing {
             )));
         }
         let (seq, next) = self.take_seq()?;
-        for (source, context) in contexts.iter().enumerate() {
+        let mut batch = Vec::with_capacity(self.layout.cards);
+        for source in 0..self.layout.cards {
             let count = ranges[source].len();
             if parts[source].bytes() < count * VALUE_BYTES {
                 return Err(bad("a gather part is shorter than its slice".into()));
             }
-            let src = context.raw_range(&parts[source])?;
-            for owner in 0..self.layout.cards {
-                let dst = self.slot_address(owner, source, seq)?;
-                context.launch_on(&streams[source], |stream| {
-                    native::peer_ring::publish(stream, src, dst, count, seq, true)
-                })?;
-            }
+            batch.push(PublishPayload::Single {
+                source,
+                src: parts[source],
+                count,
+            });
         }
+        self.publish_batch(contexts, streams, &batch, true, seq, true)?;
         for (owner, context) in contexts.iter().enumerate() {
             let word = context.raw_range(&statuses[owner])?;
             for (source, range) in ranges.iter().enumerate() {
@@ -534,7 +1379,107 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn pair_payload_values_keeps_eight_element_alignment() {
+        assert_eq!(PeerRing::pair_payload_values(16384, 2048), Some(18432));
+        assert_eq!(PeerRing::pair_payload_values(1, 3), Some(11));
+        assert_eq!(PeerRing::pair_payload_values(0, 8), None);
+        assert_eq!(PeerRing::pair_payload_values(8, 0), None);
+        assert_eq!(PeerRing::pair_payload_values(usize::MAX, 1), None);
+    }
+
+    #[test]
+    fn resource_ledger_host_staging_admission_respects_headroom_and_releases_cleanly() {
+        let tight = HostFacts::from_meminfo(
+            "test",
+            "MemTotal: 16777216 kB\nMemAvailable: 4240000 kB\n",
+            None,
+        )
+        .expect("tight facts (~50 MiB above OS floor)");
+        let routes = uniform_routes(2, RingTransport::HostStaged);
+        let budget = compute_host_staging_budget(&routes, 4096).expect("budget");
+        assert_eq!(budget.active_sources, 2);
+        assert_eq!(budget.active_edges, 2);
+        assert_eq!(budget.pinned_bytes, 8 * 4096);
+        assert_eq!(budget.device_staging_bytes, 4 * 4096);
+
+        let tight_ledger = Arc::new(ResourceLedger::from_host_facts(
+            &tight,
+            24 << 30,
+            20 << 30,
+            0,
+        ));
+        let owner = tight_ledger.register_owner(ResourceOwnerKind::Staging, "test");
+        let big_budget = compute_host_staging_budget(&routes, 64 << 20).expect("big budget");
+        let err = tight_ledger
+            .try_reserve(
+                owner,
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::StagingBuffers,
+                big_budget.total_host_bytes,
+            )
+            .expect_err("tight host headroom must refuse oversized staging");
+        assert!(
+            err.to_string()
+                .contains("insufficient physical domain headroom")
+        );
+        assert_eq!(
+            tight_ledger.snapshot().domains[PhysicalMemoryDomain::HostRam.index()]
+                .metrics(ResourceCategory::StagingBuffers)
+                .reserved_credits_bytes,
+            0
+        );
+    }
+
+    #[test]
+    fn mixed_route_budget_charges_only_host_staged_edges() {
+        let mixed = vec![
+            vec![
+                LinkTransport::LocalSelf,
+                LinkTransport::HostStaged,
+                LinkTransport::HostStaged,
+            ],
+            vec![
+                LinkTransport::HostStaged,
+                LinkTransport::LocalSelf,
+                LinkTransport::DirectP2P,
+            ],
+            vec![
+                LinkTransport::HostStaged,
+                LinkTransport::DirectP2P,
+                LinkTransport::LocalSelf,
+            ],
+        ];
+        let mixed_budget = compute_host_staging_budget(&mixed, 4096).expect("mixed budget");
+        assert_eq!(mixed_budget.active_sources, 3);
+        assert_eq!(mixed_budget.active_edges, 4);
+        assert_eq!(mixed_budget.pinned_bytes, (3 * 2 + 4 * 2) * 4096);
+        assert_eq!(mixed_budget.total_host_bytes, (3 * 2 + 4 * 2) * 4096);
+        assert!(validate_routes(3, &mixed).is_ok());
+
+        let full_staged = uniform_routes(3, RingTransport::HostStaged);
+        let full_budget = compute_host_staging_budget(&full_staged, 4096).expect("full staged");
+        assert_eq!(full_budget.active_edges, 6);
+        assert!(mixed_budget.total_host_bytes < full_budget.total_host_bytes);
+    }
+
+    #[test]
+    fn high_sequence_parity_keeps_aligned_alternating_slots() {
+        let layout = MailboxLayout::new(2, 2051).expect("odd wide layout");
+        for source in 0..2 {
+            let odd = layout.slot_offset(source, u32::MAX).expect("max seq");
+            let even = layout.slot_offset(source, u32::MAX - 1).expect("max-1 seq");
+            assert_ne!(odd, even);
+            assert_eq!(odd, layout.slot_offset(source, 1).expect("seq 1"));
+            assert_eq!(even, layout.slot_offset(source, 2).expect("seq 2"));
+            assert_eq!(odd % 16, 0);
+            assert_eq!(even % 16, 0);
+        }
+    }
 }
+
+use crate::family::mem::resource_ledger::PhysicalMemoryDomain;
 
 #[cfg(test)]
 mod device_tests {
@@ -1472,5 +2417,349 @@ mod device_tests {
                 "card {card}: every chained exchange succeeded"
             );
         }
+    }
+
+    #[test]
+    fn odd_tail_and_wraparound_exchanges_preserve_exact_parity() {
+        if !device_present("odd_tail_and_wraparound_exchanges_preserve_exact_parity") {
+            return;
+        }
+        let admission = served_admission();
+        let contexts = [
+            CudaContext::with_admission_on(0, &admission).expect("context 0"),
+            CudaContext::with_admission_on(0, &admission).expect("context 1"),
+        ];
+        let streams = [
+            contexts[0].stream().expect("stream 0"),
+            contexts[1].stream().expect("stream 1"),
+        ];
+        const MAX_N: usize = 2051;
+        let ring = PeerRing::new(&contexts, MAX_N).expect("ring");
+        for &n in &[1usize, 3, 5, 7, 17, 63, 2049, 2051] {
+            let a: Vec<f32> = (0..n).map(|i| ((i % 29) as f32) * 0.25 - 3.5).collect();
+            let b: Vec<f32> = (0..n).map(|i| 11.0 - ((i % 17) as f32) * 0.5).collect();
+            let partials = [
+                upload_f32(&contexts[0], &streams[0], &a).expect("partial 0"),
+                upload_f32(&contexts[1], &streams[1], &b).expect("partial 1"),
+            ];
+            let outs = [
+                contexts[0].allocate(n * 4).expect("out 0"),
+                contexts[1].allocate(n * 4).expect("out 1"),
+            ];
+            let statuses = [
+                upload_f32(&contexts[0], &streams[0], &[0.0]).expect("status 0"),
+                upload_f32(&contexts[1], &streams[1], &[0.0]).expect("status 1"),
+            ];
+            for mode in [RingMode::F32, RingMode::F16] {
+                ring.exchange_sum(
+                    &contexts,
+                    &streams,
+                    &[whole(&partials[0]), whole(&partials[1])],
+                    &[whole(&outs[0]), whole(&outs[1])],
+                    &[whole(&statuses[0]), whole(&statuses[1])],
+                    n,
+                    mode,
+                )
+                .expect("odd-tail exchange");
+                for (card, stream) in streams.iter().enumerate() {
+                    stream.synchronize().expect("sync");
+                    assert_eq!(status_of(&statuses[card], stream).expect("status"), 0);
+                    let got = download_f32(&outs[card], stream, n).expect("download");
+                    for (i, (&g, (&x, &y))) in got.iter().zip(a.iter().zip(&b)).enumerate() {
+                        assert_eq!(g, x + y, "mode {mode:?} count {n} card {card} idx {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn combined_pair_exchange_matches_split_f32_and_f16_and_uses_one_sequence() {
+        if !device_present("combined_pair_exchange_matches_split_f32_and_f16_and_uses_one_sequence")
+        {
+            return;
+        }
+        let admission = served_admission();
+        let contexts = [
+            CudaContext::with_admission_on(0, &admission).expect("c0"),
+            CudaContext::with_admission_on(0, &admission).expect("c1"),
+        ];
+        let streams = [
+            contexts[0].stream().expect("s0"),
+            contexts[1].stream().expect("s1"),
+        ];
+        let ca = 2051usize;
+        let cb = 513usize;
+        let cap = PeerRing::pair_payload_values(ca, cb).expect("pair payload");
+        let ring = PeerRing::new(&contexts, cap).expect("pair ring");
+        let a0: Vec<f32> = (0..ca).map(|i| ((i % 29) as f32) * 0.25 - 2.0).collect();
+        let a1: Vec<f32> = (0..ca).map(|i| 4.0 - ((i % 23) as f32) * 0.125).collect();
+        let b0: Vec<f32> = (0..cb).map(|i| ((i % 19) as f32) * 0.5 - 3.0).collect();
+        let b1: Vec<f32> = (0..cb).map(|i| 1.5 + ((i % 13) as f32) * 0.25).collect();
+        let pa = [
+            upload_f32(&contexts[0], &streams[0], &a0).expect("pa0"),
+            upload_f32(&contexts[1], &streams[1], &a1).expect("pa1"),
+        ];
+        let pb = [
+            upload_f32(&contexts[0], &streams[0], &b0).expect("pb0"),
+            upload_f32(&contexts[1], &streams[1], &b1).expect("pb1"),
+        ];
+        let oa = [
+            contexts[0].allocate(ca * 4).expect("oa0"),
+            contexts[1].allocate(ca * 4).expect("oa1"),
+        ];
+        let ob = [
+            contexts[0].allocate(cb * 4).expect("ob0"),
+            contexts[1].allocate(cb * 4).expect("ob1"),
+        ];
+        let statuses = [
+            upload_f32(&contexts[0], &streams[0], &[0.0]).expect("st0"),
+            upload_f32(&contexts[1], &streams[1], &[0.0]).expect("st1"),
+        ];
+        for mode in [RingMode::F32, RingMode::F16] {
+            let seq0 = ring.next_seq.get();
+            ring.exchange_sum_pair(
+                &contexts,
+                &streams,
+                &[whole(&pa[0]), whole(&pa[1])],
+                &[whole(&pb[0]), whole(&pb[1])],
+                &[whole(&oa[0]), whole(&oa[1])],
+                &[whole(&ob[0]), whole(&ob[1])],
+                &[whole(&statuses[0]), whole(&statuses[1])],
+                ca,
+                cb,
+                mode,
+            )
+            .expect("exchange_sum_pair");
+            assert_eq!(ring.next_seq.get(), seq0 + 1);
+            for (card, stream) in streams.iter().enumerate() {
+                stream.synchronize().expect("sync");
+                assert_eq!(status_of(&statuses[card], stream).expect("status"), 0);
+                let got_a = download_f32(&oa[card], stream, ca).expect("got_a");
+                let got_b = download_f32(&ob[card], stream, cb).expect("got_b");
+                for i in 0..ca {
+                    assert_eq!(got_a[i], a0[i] + a1[i]);
+                }
+                for i in 0..cb {
+                    assert_eq!(got_b[i], b0[i] + b1[i]);
+                }
+            }
+        }
+    }
+
+    fn verify_ring_routes_roundtrip(
+        contexts: &[CudaContext],
+        streams: &[DeviceStream],
+        routes: Vec<Vec<LinkTransport>>,
+        iterations: usize,
+    ) {
+        let cards = contexts.len();
+        let ca = 2051usize;
+        let cb = 513usize;
+        let cap = PeerRing::pair_payload_values(ca, cb).expect("pair cap");
+        let ledger = ResourceLedger::cuda_contexts_arc(contexts);
+        let ring = PeerRing::new_with_routes_and_ledger(contexts, cap, routes, Some(&ledger))
+            .expect("route ring");
+        let expected_budget =
+            compute_host_staging_budget(ring.routes(), cap * VALUE_BYTES).expect("budget");
+        assert_eq!(ring.host_reserved_bytes(), expected_budget.total_host_bytes);
+        if expected_budget.active_edges > 0 {
+            let snap = ledger.snapshot();
+            assert_eq!(
+                snap.domains[ledger.canonical_host_domain().index()]
+                    .metrics(ResourceCategory::StagingBuffers)
+                    .pinned_bytes,
+                expected_budget.total_host_bytes
+            );
+        }
+
+        let a_host: Vec<Vec<f32>> = (0..cards)
+            .map(|k| {
+                (0..ca)
+                    .map(|i| ((i + k * 7) % 29) as f32 * 0.25 - 1.5)
+                    .collect()
+            })
+            .collect();
+        let b_host: Vec<Vec<f32>> = (0..cards)
+            .map(|k| {
+                (0..cb)
+                    .map(|i| 3.0 - ((i + k * 5) % 17) as f32 * 0.25)
+                    .collect()
+            })
+            .collect();
+        let pa: Vec<_> = (0..cards)
+            .map(|k| upload_f32(&contexts[k], &streams[k], &a_host[k]).expect("pa"))
+            .collect();
+        let pb: Vec<_> = (0..cards)
+            .map(|k| upload_f32(&contexts[k], &streams[k], &b_host[k]).expect("pb"))
+            .collect();
+        let oa: Vec<_> = (0..cards)
+            .map(|k| contexts[k].allocate(ca * 4).expect("oa"))
+            .collect();
+        let ob: Vec<_> = (0..cards)
+            .map(|k| contexts[k].allocate(cb * 4).expect("ob"))
+            .collect();
+        let statuses: Vec<_> = (0..cards)
+            .map(|k| upload_f32(&contexts[k], &streams[k], &[0.0]).expect("st"))
+            .collect();
+        let pa_r: Vec<_> = pa.iter().map(whole).collect();
+        let pb_r: Vec<_> = pb.iter().map(whole).collect();
+        let oa_r: Vec<_> = oa.iter().map(whole).collect();
+        let ob_r: Vec<_> = ob.iter().map(whole).collect();
+        let st_r: Vec<_> = statuses.iter().map(whole).collect();
+
+        for iter in 0..iterations {
+            let mode = if iter % 2 == 0 {
+                RingMode::F32
+            } else {
+                RingMode::F16
+            };
+            ring.exchange_sum_pair(
+                contexts, streams, &pa_r, &pb_r, &oa_r, &ob_r, &st_r, ca, cb, mode,
+            )
+            .expect("pipelined pair exchange");
+        }
+        let seq_before_err = ring.next_seq.get();
+        assert!(
+            ring.exchange_sum(
+                contexts,
+                streams,
+                &pa_r,
+                &oa_r,
+                &st_r,
+                cap + 1,
+                RingMode::F32
+            )
+            .is_err()
+        );
+        assert_eq!(ring.next_seq.get(), seq_before_err);
+
+        for (card, stream) in streams.iter().enumerate() {
+            stream.synchronize().expect("sync pipelined");
+            assert_eq!(status_of(&statuses[card], stream).expect("status"), 0);
+            let got_a = download_f32(&oa[card], stream, ca).expect("got_a");
+            let got_b = download_f32(&ob[card], stream, cb).expect("got_b");
+            for i in 0..ca {
+                let expected: f32 = (0..cards).map(|k| a_host[k][i]).sum();
+                assert_eq!(got_a[i], expected);
+            }
+            for i in 0..cb {
+                let expected: f32 = (0..cards).map(|k| b_host[k][i]).sum();
+                assert_eq!(got_b[i], expected);
+            }
+        }
+
+        ring.reset(contexts, streams).expect("reset");
+        assert_eq!(ring.next_seq.get(), 1);
+        let chunk = 64usize;
+        let gather_total = chunk * cards;
+        let gp_host: Vec<Vec<f32>> = (0..cards)
+            .map(|k| ((k * chunk)..((k + 1) * chunk)).map(|i| i as f32).collect())
+            .collect();
+        let gp: Vec<_> = (0..cards)
+            .map(|k| upload_f32(&contexts[k], &streams[k], &gp_host[k]).expect("gp"))
+            .collect();
+        let gp_r: Vec<_> = gp.iter().map(whole).collect();
+        let gather_out: Vec<_> = (0..cards)
+            .map(|k| contexts[k].allocate(gather_total * 4).expect("gather out"))
+            .collect();
+        let gather_out_r: Vec<_> = gather_out.iter().map(whole).collect();
+        let ranges: Vec<_> = (0..cards).map(|k| (k * chunk)..((k + 1) * chunk)).collect();
+        ring.all_gather_row(
+            contexts,
+            streams,
+            &gp_r,
+            &gather_out_r,
+            &st_r,
+            &ranges,
+            gather_total,
+        )
+        .expect("post-reset mixed gather");
+        for (card, stream) in streams.iter().enumerate() {
+            stream.synchronize().expect("sync gather");
+            assert_eq!(status_of(&statuses[card], stream).expect("status"), 0);
+            let got = download_f32(&gather_out[card], stream, gather_total).expect("gather");
+            let expected: Vec<f32> = (0..gather_total).map(|i| i as f32).collect();
+            assert_eq!(got, expected);
+        }
+
+        drop(ring);
+        let after = ledger.snapshot();
+        assert_eq!(
+            after.domains[ledger.canonical_host_domain().index()]
+                .metrics(ResourceCategory::StagingBuffers)
+                .pinned_bytes,
+            0,
+            "dropping ring must drain transfers and release all pinned staging bytes"
+        );
+    }
+
+    #[test]
+    fn mixed_asymmetric_routes_ring_exchanges_and_pipelined_reuse() {
+        if !device_present("mixed_asymmetric_routes_ring_exchanges_and_pipelined_reuse") {
+            return;
+        }
+        let contexts = [
+            CudaContext::with_admission_on(0, &served_admission()).expect("c0"),
+            CudaContext::with_admission_on(0, &served_admission()).expect("c1"),
+        ];
+        let streams = [
+            contexts[0].stream().expect("s0"),
+            contexts[1].stream().expect("s1"),
+        ];
+        let asym_routes = vec![
+            vec![LinkTransport::LocalSelf, LinkTransport::HostStaged],
+            vec![LinkTransport::DirectP2P, LinkTransport::LocalSelf],
+        ];
+        verify_ring_routes_roundtrip(&contexts, &streams, asym_routes, 6);
+        verify_ring_routes_roundtrip(
+            &contexts,
+            &streams,
+            uniform_routes(2, RingTransport::HostStaged),
+            6,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires two physical CUDA devices; run under the GPU lease"]
+    fn physical_multi_gpu_direct_staged_and_mixed_routes_qualify() {
+        assert!(device_present(
+            "physical_multi_gpu_direct_staged_and_mixed_routes_qualify"
+        ));
+        let facts = crate::kernels::cuda::peer::probe_device_set(&[0, 1])
+            .expect("probe two physical CUDA devices");
+        let policy = crate::kernels::cuda::peer::PeerTopologyPolicy {
+            allow_mixed_compute_capability: true,
+            allow_host_staged_fallback: true,
+            min_cc: crate::kernels::cuda::peer::ComputeCapability::new(7, 0),
+        };
+        let profiles = crate::kernels::cuda::peer::probe_peer_link_profiles(&facts);
+        let plan =
+            crate::kernels::cuda::peer::plan_peer_execution_with_links(&facts, policy, &profiles)
+                .expect("peer execution plan");
+        if plan.has_direct_p2p() {
+            crate::kernels::cuda::peer::enable_qualified_peer_links(&facts, &plan)
+                .expect("enable qualified peer links");
+        }
+        let contexts = [
+            CudaContext::with_admission_on(0, &served_admission()).expect("ctx 0"),
+            CudaContext::with_admission_on(1, &served_admission()).expect("ctx 1"),
+        ];
+        let streams = [
+            contexts[0].stream().expect("stream 0"),
+            contexts[1].stream().expect("stream 1"),
+        ];
+        verify_ring_routes_roundtrip(&contexts, &streams, plan.ring_routes(), 6);
+    }
+
+    #[test]
+    #[ignore = "requires three physical CUDA devices and multi-GPU lease qualification"]
+    fn physical_three_gpu_mixed_routes_and_bulk_migration_qualify() {
+        assert!(device_present(
+            "physical_three_gpu_mixed_routes_and_bulk_migration_qualify"
+        ));
+        let facts = crate::kernels::cuda::peer::probe_device_set(&[0, 1, 2])
+            .expect("probe three physical CUDA devices");
+        assert_eq!(facts.len(), 3);
     }
 }

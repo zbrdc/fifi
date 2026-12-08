@@ -446,6 +446,66 @@ impl Drop for PinnedBuf {
     }
 }
 
+/// Reusable double-buffered page-locked storage (`2 × slot_bytes` + two host-sync [`DeviceEvent`]s)
+/// shared by host-to-device bulk uploads and peer-ring host-staged transfers.
+pub(crate) struct PinnedPingPong {
+    bufs: [PinnedBuf; 2],
+    events: [DeviceEvent; 2],
+}
+
+impl PinnedPingPong {
+    /// Allocates two `slot_bytes` page-locked buffers and paired host-sync events on `ctx`.
+    pub(crate) fn new(ctx: &CudaContext, slot_bytes: usize) -> Result<Self, EngError> {
+        if slot_bytes == 0 {
+            return Err(refuse("pinned ping-pong slot size must be positive"));
+        }
+        let b0 = ctx.pinned_buf(slot_bytes)?;
+        let b1 = ctx.pinned_buf(slot_bytes)?;
+        let e0 = ctx.host_sync_event()?;
+        let e1 = ctx.host_sync_event()?;
+        Ok(Self {
+            bufs: [b0, b1],
+            events: [e0, e1],
+        })
+    }
+
+    /// Total CUDA page-locked host RAM bytes held across both slots.
+    pub(crate) fn pinned_bytes(&self) -> u64 {
+        (self.bufs[0].len() as u64).saturating_add(self.bufs[1].len() as u64)
+    }
+
+    /// Mutable reference to the `(PinnedBuf, DeviceEvent)` pair for `slot & 1`.
+    pub(crate) fn slot_pair_mut(&mut self, slot: usize) -> (&mut PinnedBuf, &DeviceEvent) {
+        let idx = slot & 1;
+        (&mut self.bufs[idx], &self.events[idx])
+    }
+
+    /// Waits for `events[slot & 1]` if `bufs[slot & 1]` currently has an outstanding transfer.
+    pub(crate) fn wait_if_pending(&mut self, slot: usize) -> Result<(), EngError> {
+        let idx = slot & 1;
+        if self.bufs[idx].pending_stream().is_some() {
+            self.bufs[idx].wait(&self.events[idx])?;
+        }
+        Ok(())
+    }
+
+    /// Drains any pending transfers on both slots, returning the first fence error if any.
+    pub(crate) fn drain_pending(&mut self) -> Result<(), EngError> {
+        let mut first_err: Option<EngError> = None;
+        for slot in 0..2 {
+            if let Err(err) = self.wait_if_pending(slot)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Reusable double-buffered page-locked host-to-device bulk uploader (`2 × chunk_bytes` pinned
 /// host staging on a dedicated non-blocking [`DeviceStream`]).
 ///
@@ -454,8 +514,7 @@ impl Drop for PinnedBuf {
 /// permanently locking gigabytes of host RAM.
 pub(crate) struct PinnedUploader {
     stream: DeviceStream,
-    bufs: [PinnedBuf; 2],
-    events: [DeviceEvent; 2],
+    ping_pong: PinnedPingPong,
     in_flight: [bool; 2],
     next_slot: usize,
     chunk_bytes: usize,
@@ -471,14 +530,10 @@ impl PinnedUploader {
             return Err(refuse("pinned uploader chunk size must be positive"));
         }
         let stream = ctx.stream()?;
-        let b0 = ctx.pinned_buf(chunk_bytes)?;
-        let b1 = ctx.pinned_buf(chunk_bytes)?;
-        let e0 = ctx.host_sync_event()?;
-        let e1 = ctx.host_sync_event()?;
+        let ping_pong = PinnedPingPong::new(ctx, chunk_bytes)?;
         Ok(Self {
             stream,
-            bufs: [b0, b1],
-            events: [e0, e1],
+            ping_pong,
             in_flight: [false, false],
             next_slot: 0,
             chunk_bytes,
@@ -494,7 +549,7 @@ impl PinnedUploader {
     /// software `pinned_bytes`).
     #[allow(dead_code)]
     pub(crate) fn pinned_bytes(&self) -> u64 {
-        (self.bufs[0].len() as u64).saturating_add(self.bufs[1].len() as u64)
+        self.ping_pong.pinned_bytes()
     }
 
     /// Streams `bytes` into `dst` starting at byte `offset` through the double-buffered pinned
@@ -541,13 +596,17 @@ impl PinnedUploader {
             let take = (total_len - src_off).min(self.chunk_bytes);
             let slot = self.next_slot & 1;
             if self.in_flight[slot] {
-                self.bufs[slot].wait(&self.events[slot])?;
+                let (buf, event) = self.ping_pong.slot_pair_mut(slot);
+                buf.wait(event)?;
                 self.in_flight[slot] = false;
             }
-            self.bufs[slot].fill(take, |buf| fill_chunk(src_off, buf))?;
-            let range = dst.range(offset + src_off, take)?;
-            ctx.copy_from_pinned(&self.stream, &mut self.bufs[slot], 0, range)?;
-            self.stream.record(&self.events[slot])?;
+            {
+                let (buf, event) = self.ping_pong.slot_pair_mut(slot);
+                buf.fill(take, |dst_slice| fill_chunk(src_off, dst_slice))?;
+                let range = dst.range(offset + src_off, take)?;
+                ctx.copy_from_pinned(&self.stream, buf, 0, range)?;
+                self.stream.record(event)?;
+            }
             self.in_flight[slot] = true;
             self.next_slot = slot ^ 1;
             src_off += take;
@@ -561,7 +620,8 @@ impl PinnedUploader {
         let mut first_err: Option<EngError> = None;
         for slot in 0..2 {
             if self.in_flight[slot] {
-                let res = self.bufs[slot].wait(&self.events[slot]);
+                let (buf, event) = self.ping_pong.slot_pair_mut(slot);
+                let res = buf.wait(event);
                 self.in_flight[slot] = false;
                 if let Err(err) = res
                     && first_err.is_none()
