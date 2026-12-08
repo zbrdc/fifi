@@ -33,6 +33,8 @@
 //! buffers by drop order), then the borrowed weights and views, the state, the pinned word, the
 //! event and the stream; `Drop` synchronizes the stream first.
 
+use std::sync::Arc;
+
 use crate::family::exl3::launch::{Launch, MoeDims, RouteBufs};
 
 use super::{
@@ -453,6 +455,7 @@ pub(crate) struct QwenResidentStep<'a> {
     forked_experts: bool,
     pending_prefix: Option<PendingPrefix>,
     pub(super) park: Option<crate::family::session_park::SessionParkStore>,
+    pub(super) ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
 }
 
 pub(super) use crate::family::decode_step::ChunkVerdict;
@@ -644,6 +647,8 @@ impl<'a> QwenResidentStep<'a> {
             Some(paged) => ResidentState::allocate_from_plan(context, &stream, &paged.state)?,
             None => ResidentState::allocate(context, &stream, &res.dims, options)?,
         };
+        let ledger = crate::family::mem::resource_ledger::ResourceLedger::cuda_arc(context);
+        state.bind_resource_ledger(&ledger);
         let (event, word) = (context.host_sync_event()?, context.pinned_word()?);
         let layers: Vec<usize> = (0..res.table.len()).collect();
         // The tiled-experts hybrid: layer 0's gate stack loaded as tiles beside the native
@@ -809,7 +814,11 @@ impl<'a> QwenResidentStep<'a> {
             forked_experts: options.forked_experts,
             pending_prefix: None,
             park,
+            ledger: Arc::clone(&ledger),
         };
+        if let Some(ref p) = step.park {
+            p.telemetry_arc().attach_resource_ledger(ledger);
+        }
         let mut step = step;
         step.refill_prefill_report();
         Ok(step)

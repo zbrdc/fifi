@@ -391,6 +391,7 @@ pub(crate) fn render_metrics(state: &AppState) -> String {
         render_session_park_metrics(&mut out, &rows);
     }
     render_kv_transform_metrics(&mut out, &rows);
+    render_resource_ledger_metrics(&mut out, &rows);
 
     if let Some(nvml) = state.nvml_telemetry() {
         render_nvml_metrics(&mut out, &nvml.snapshot());
@@ -1658,6 +1659,240 @@ fn render_kv_transform_metrics(out: &mut String, rows: &[EngineRow]) {
     }
 }
 
+fn render_resource_ledger_metrics(out: &mut String, rows: &[EngineRow]) {
+    use crate::family::mem::resource_ledger::{
+        PhysicalMemoryDomain, ResourceCategory, ResourceLedgerSnapshot, ResourceMetrics,
+    };
+
+    let active_rows: Vec<&EngineRow> = rows
+        .iter()
+        .filter(|r| r.snapshot.resource_ledger.is_some())
+        .collect();
+    if active_rows.is_empty() {
+        return;
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP fifi_resource_ledger_pool_capacity_bytes Total physical memory pool capacity in bytes (single-pool on unified memory)."
+    );
+    let _ = writeln!(out, "# TYPE fifi_resource_ledger_pool_capacity_bytes gauge");
+    for row in &active_rows {
+        let snap = row.snapshot.resource_ledger.as_ref().expect("filtered");
+        let _ = writeln!(
+            out,
+            "fifi_resource_ledger_pool_capacity_bytes{{{},topology=\"{}\"}} {}",
+            labels(&row.id, &row.model),
+            snap.topology.as_str(),
+            snap.topology.total_physical_capacity_bytes()
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP fifi_resource_ledger_accelerator_budget_bytes Effective accelerator-addressable budget in bytes before static reserves."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE fifi_resource_ledger_accelerator_budget_bytes gauge"
+    );
+    for row in &active_rows {
+        let snap = row.snapshot.resource_ledger.as_ref().expect("filtered");
+        let _ = writeln!(
+            out,
+            "fifi_resource_ledger_accelerator_budget_bytes{{{},topology=\"{}\"}} {}",
+            labels(&row.id, &row.model),
+            snap.topology.as_str(),
+            snap.topology.accelerator_budget_bytes()
+        );
+    }
+
+    fn write_scope_metric(
+        out: &mut String,
+        name: &str,
+        help: &str,
+        rows: &[&EngineRow],
+        value: fn(&ResourceMetrics) -> u64,
+    ) {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} gauge");
+        for row in rows {
+            let snap: &ResourceLedgerSnapshot =
+                row.snapshot.resource_ledger.as_ref().expect("filtered");
+            let base = labels(&row.id, &row.model);
+            let _ = writeln!(
+                out,
+                "{name}{{{base},scope=\"effective_physical\"}} {}",
+                value(&snap.effective_physical)
+            );
+            for dom in PhysicalMemoryDomain::ALL {
+                let dm = snap.domain(dom);
+                if !dm.is_zero() {
+                    let _ = writeln!(
+                        out,
+                        "{name}{{{base},scope=\"{}\"}} {}",
+                        dom.as_str(),
+                        value(&dm)
+                    );
+                }
+            }
+        }
+    }
+
+    write_scope_metric(
+        out,
+        "fifi_resource_ledger_logical_bytes",
+        "Logical resource capacity exposed to the workload in bytes.",
+        &active_rows,
+        |m| m.logical_bytes,
+    );
+    write_scope_metric(
+        out,
+        "fifi_resource_ledger_backed_bytes",
+        "Actual physical memory allocated or mapped in bytes.",
+        &active_rows,
+        |m| m.backed_bytes,
+    );
+    write_scope_metric(
+        out,
+        "fifi_resource_ledger_occupied_bytes",
+        "Physical storage containing valid, useful workload data in bytes.",
+        &active_rows,
+        |m| m.occupied_bytes,
+    );
+    write_scope_metric(
+        out,
+        "fifi_resource_ledger_live_bytes",
+        "Memory actively required by currently executing operations in bytes.",
+        &active_rows,
+        |m| m.live_bytes,
+    );
+    write_scope_metric(
+        out,
+        "fifi_resource_ledger_peak_live_bytes",
+        "High-water mark of simultaneous execution memory demand in bytes.",
+        &active_rows,
+        |m| m.peak_live_bytes,
+    );
+    write_scope_metric(
+        out,
+        "fifi_resource_ledger_outstanding_credits",
+        "Guaranteed future physical allocations promised via reservation credits in bytes.",
+        &active_rows,
+        |m| m.outstanding_credits,
+    );
+    write_scope_metric(
+        out,
+        "fifi_resource_ledger_shared_bytes",
+        "Physical storage referenced by multiple logical consumers (CoW KV, shared weights) in bytes.",
+        &active_rows,
+        |m| m.shared_bytes,
+    );
+    write_scope_metric(
+        out,
+        "fifi_resource_ledger_reclaimable_bytes",
+        "Backed physical capacity safely releasable without aborting live work in bytes.",
+        &active_rows,
+        |m| m.reclaimable_bytes,
+    );
+    write_scope_metric(
+        out,
+        "fifi_resource_ledger_static_reserve_bytes",
+        "Capacity withheld by admission policy (OS floor, VRAM headroom, static reserve) in bytes.",
+        &active_rows,
+        |m| m.static_reserve_bytes,
+    );
+    write_scope_metric(
+        out,
+        "fifi_resource_ledger_transient_peak_bytes",
+        "Additional temporary memory required during state or resize transitions in bytes.",
+        &active_rows,
+        |m| m.transient_peak_bytes,
+    );
+    write_scope_metric(
+        out,
+        "fifi_resource_ledger_external_usage_bytes",
+        "Driver context and unrelated process consumption on the physical pool in bytes.",
+        &active_rows,
+        |m| m.external_usage_bytes,
+    );
+    write_scope_metric(
+        out,
+        "fifi_resource_ledger_pinned_bytes",
+        "Explicitly pinned non-reclaimable host memory tracked in bytes.",
+        &active_rows,
+        |m| m.pinned_bytes,
+    );
+
+    let has_categories = active_rows.iter().any(|row| {
+        let snap = row.snapshot.resource_ledger.as_ref().expect("filtered");
+        PhysicalMemoryDomain::ALL.iter().any(|&dom| {
+            ResourceCategory::ALL
+                .iter()
+                .any(|&cat| !snap.category(dom, cat).is_zero())
+        })
+    });
+    if has_categories {
+        fn write_cat_metric(
+            out: &mut String,
+            name: &str,
+            help: &str,
+            rows: &[&EngineRow],
+            value: fn(&ResourceMetrics) -> u64,
+        ) {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} gauge");
+            for row in rows {
+                let snap = row.snapshot.resource_ledger.as_ref().expect("filtered");
+                let base = labels(&row.id, &row.model);
+                for dom in PhysicalMemoryDomain::ALL {
+                    for cat in ResourceCategory::ALL {
+                        let m = snap.category(dom, cat);
+                        if !m.is_zero() {
+                            let _ = writeln!(
+                                out,
+                                "{name}{{{base},domain=\"{}\",category=\"{}\"}} {}",
+                                dom.as_str(),
+                                cat.as_str(),
+                                value(&m)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        write_cat_metric(
+            out,
+            "fifi_resource_ledger_category_logical_bytes",
+            "Per-category logical capacity exposed to the workload in bytes.",
+            &active_rows,
+            |m| m.logical_bytes,
+        );
+        write_cat_metric(
+            out,
+            "fifi_resource_ledger_category_backed_bytes",
+            "Per-category actual physical allocation in bytes.",
+            &active_rows,
+            |m| m.backed_bytes,
+        );
+        write_cat_metric(
+            out,
+            "fifi_resource_ledger_category_occupied_bytes",
+            "Per-category physical storage containing valid data in bytes.",
+            &active_rows,
+            |m| m.occupied_bytes,
+        );
+        write_cat_metric(
+            out,
+            "fifi_resource_ledger_category_reclaimable_bytes",
+            "Per-category safely releasable physical backing in bytes.",
+            &active_rows,
+            |m| m.reclaimable_bytes,
+        );
+    }
+}
+
 fn gpu_labels(id: &GpuIdentity) -> String {
     format!(
         "gpu_uuid=\"{}\",gpu_index=\"{}\",gpu_name=\"{}\",pci_bus_id=\"{}\"",
@@ -2163,6 +2398,7 @@ mod tests {
             moe_heat: None,
             moe_evict: None,
             session_park: None,
+            resource_ledger: None,
         };
         let mut out = String::new();
         render_dormant_metrics(
@@ -2446,6 +2682,7 @@ mod tests {
                 moe_heat: None,
                 moe_evict: None,
                 session_park: None,
+                resource_ledger: None,
             },
             kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         };
@@ -2518,6 +2755,7 @@ mod tests {
                 moe_heat: None,
                 moe_evict: None,
                 session_park: None,
+                resource_ledger: None,
             },
             kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         };
@@ -2595,6 +2833,7 @@ mod tests {
                 }))),
                 moe_evict: None,
                 session_park: None,
+                resource_ledger: None,
             },
             kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         };
@@ -2636,6 +2875,7 @@ mod tests {
                 moe_heat: Some(cmp.report()),
                 moe_evict: None,
                 session_park: None,
+                resource_ledger: None,
             },
             kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         };
@@ -2671,6 +2911,7 @@ mod tests {
                 moe_heat: None,
                 moe_evict: None,
                 session_park: None,
+                resource_ledger: None,
             },
             kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         };
@@ -2742,6 +2983,7 @@ mod tests {
                 moe_heat: None,
                 moe_evict: None,
                 session_park: None,
+                resource_ledger: None,
             },
             kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         };
@@ -2757,5 +2999,141 @@ mod tests {
             ),
             "expected KV transform gauge in:\n{out}"
         );
+    }
+
+    #[tokio::test]
+    async fn resource_ledger_metrics_render_all_twelve_quantities_over_http_without_unified_double_count()
+     {
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceMetrics,
+        };
+
+        let engine = testkit::engine(testkit::script("ok"));
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let entry = testkit::entry("e1", "mellum-mlx", &engine, 32_768);
+        let state = Arc::new(AppState::new(testkit::API_KEY, vec![entry]));
+        let app = router(state);
+
+        // Unattached engine emits no resource_ledger metrics by default.
+        let (st, _, body0) =
+            testkit::send(&app, testkit::get("/metrics", Some(testkit::API_KEY))).await;
+        assert_eq!(st, StatusCode::OK);
+        let text0 = String::from_utf8(body0.to_vec()).expect("utf8");
+        assert!(!text0.contains("fifi_resource_ledger_"));
+
+        // Attach a unified-memory ledger with mirrored host+device DenseWeights to verify HTTP
+        // exposition and single-pool anti-double-counting across all 12 metrics.
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let ledger = Arc::new(ResourceLedger::unified(36 * gib, Some(28 * gib)));
+        let weights = ResourceMetrics {
+            logical_bytes: 12 * gib,
+            backed_bytes: 12 * gib,
+            occupied_bytes: 12 * gib,
+            live_bytes: 12 * gib,
+            peak_live_bytes: 12 * gib,
+            shared_bytes: 12 * gib,
+            ..ResourceMetrics::default()
+        };
+        ledger.set_category_for_test(
+            PhysicalMemoryDomain::HostRam,
+            ResourceCategory::DenseWeights,
+            weights,
+        );
+        ledger.set_category_for_test(
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::DenseWeights,
+            weights,
+        );
+        ledger.set_category_for_test(
+            PhysicalMemoryDomain::UnifiedMemory,
+            ResourceCategory::GlobalKv,
+            ResourceMetrics {
+                logical_bytes: 8 * gib,
+                backed_bytes: 2 * gib,
+                occupied_bytes: 512 * mib,
+                live_bytes: 512 * mib,
+                peak_live_bytes: gib,
+                outstanding_credits: 128 * mib,
+                shared_bytes: 256 * mib,
+                reclaimable_bytes: 384 * mib,
+                transient_peak_bytes: 64 * mib,
+                pinned_bytes: 128 * mib,
+                ..ResourceMetrics::default()
+            },
+        );
+        ledger.set_domain_overhead(PhysicalMemoryDomain::UnifiedMemory, 6 * gib, 2 * gib);
+        engine.handle().attach_resource_ledger(ledger);
+
+        let (st, _, body) =
+            testkit::send(&app, testkit::get("/metrics", Some(testkit::API_KEY))).await;
+        assert_eq!(st, StatusCode::OK);
+        let text = String::from_utf8(body.to_vec()).expect("utf8");
+
+        let base = "engine=\"e1\",model=\"mellum-mlx\"";
+        for expected in [
+            &format!(
+                "fifi_resource_ledger_pool_capacity_bytes{{{base},topology=\"unified\"}} {}",
+                36 * gib
+            ),
+            &format!(
+                "fifi_resource_ledger_accelerator_budget_bytes{{{base},topology=\"unified\"}} {}",
+                28 * gib
+            ),
+            &format!(
+                "fifi_resource_ledger_logical_bytes{{{base},scope=\"effective_physical\"}} {}",
+                20 * gib
+            ),
+            &format!(
+                "fifi_resource_ledger_backed_bytes{{{base},scope=\"effective_physical\"}} {}",
+                14 * gib
+            ),
+            &format!(
+                "fifi_resource_ledger_occupied_bytes{{{base},scope=\"effective_physical\"}} {}",
+                12 * gib + 512 * mib
+            ),
+            &format!(
+                "fifi_resource_ledger_live_bytes{{{base},scope=\"effective_physical\"}} {}",
+                12 * gib + 512 * mib
+            ),
+            &format!(
+                "fifi_resource_ledger_peak_live_bytes{{{base},scope=\"effective_physical\"}} {}",
+                13 * gib
+            ),
+            &format!(
+                "fifi_resource_ledger_outstanding_credits{{{base},scope=\"effective_physical\"}} {}",
+                128 * mib
+            ),
+            &format!(
+                "fifi_resource_ledger_shared_bytes{{{base},scope=\"effective_physical\"}} {}",
+                12 * gib + 256 * mib
+            ),
+            &format!(
+                "fifi_resource_ledger_reclaimable_bytes{{{base},scope=\"effective_physical\"}} {}",
+                384 * mib
+            ),
+            &format!(
+                "fifi_resource_ledger_static_reserve_bytes{{{base},scope=\"effective_physical\"}} {}",
+                6 * gib
+            ),
+            &format!(
+                "fifi_resource_ledger_transient_peak_bytes{{{base},scope=\"effective_physical\"}} {}",
+                64 * mib
+            ),
+            &format!(
+                "fifi_resource_ledger_external_usage_bytes{{{base},scope=\"effective_physical\"}} {}",
+                2 * gib
+            ),
+            &format!(
+                "fifi_resource_ledger_pinned_bytes{{{base},scope=\"effective_physical\"}} {}",
+                128 * mib
+            ),
+            &format!(
+                "fifi_resource_ledger_category_backed_bytes{{{base},domain=\"unified_memory\",category=\"global_kv\"}} {}",
+                2 * gib
+            ),
+        ] {
+            assert!(text.contains(expected), "missing `{expected}` in:\n{text}");
+        }
     }
 }

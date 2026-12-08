@@ -462,9 +462,14 @@ fn make(
         Some(guard),
     );
     announce_failure(&driver, announce.as_ref());
-    let (driver, placement) = driver?;
+    let (driver, placement, ledger) = driver?;
     let (executor, session) = FlashCudaExecutor::open_with_disk(driver, rules, identity, kv_cache)?;
-    Ok((executor.with_expert_placement(placement), session))
+    Ok((
+        executor
+            .with_expert_placement(placement)
+            .with_resource_ledger(ledger),
+        session,
+    ))
 }
 
 /// The figures one `tuning plan` line reports.
@@ -584,7 +589,7 @@ pub(super) fn build_driver(
         prefill_chunk,
         guard,
     )
-    .map(|(driver, _)| driver)
+    .map(|(driver, _, _)| driver)
 }
 
 /// [`build_driver`], and when `announce` is given the context of `wanted` is a placeholder: the
@@ -598,7 +603,14 @@ fn build_driver_resolving(
     sampler_vocab: usize,
     prefill_chunk: u32,
     mut guard: Option<BuildGuard>,
-) -> Result<(StepDriver, ExpertPlacement), EngError> {
+) -> Result<
+    (
+        StepDriver,
+        ExpertPlacement,
+        std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ),
+    EngError,
+> {
     super::driver::chunk::prof::check_switch_spelling()?;
     let refill_timing =
         super::driver::chunk::prof::check_switch_env("INFERENCE_FLASH_NEXT_DISK_PROFILE")?;
@@ -1373,7 +1385,9 @@ fn build_driver_resolving(
         );
         StepDriver::Token(TokenDriver::new(CardDevice::new(step, moe), feeds, shape)?)
     };
-    Ok((driver, placement))
+    let ledger = crate::family::mem::resource_ledger::ResourceLedger::cuda_arc(ctx);
+    ledger.record_tier_plan(&load.context.plan, load.kv_bytes);
+    Ok((driver, placement, ledger))
 }
 
 /// The one driver type at the engine boundary: the plain token driver of decode, or the chunk

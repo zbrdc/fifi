@@ -6,7 +6,7 @@
 //! window rings). Exports and imports self-contained [`StateSnapshot`] payloads under the shared
 //! `step-state-v2` layout contract with zero device types.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::chunk_identity::optional_tenant_scope_digest;
 use super::derived_state::{CodecConfig, DerivedStore, PageKey, Plane, PlaneView};
@@ -17,6 +17,9 @@ use super::snapshot::{SnapshotShape, StateSnapshot};
 use crate::EngError;
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::mem::quota::Quota;
+use crate::family::mem::resource_ledger::{
+    CommittedAllocation, PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerKind,
+};
 
 /// Builds a validated canonical [`StepStateLayout`] for `RecurrentKind::Mamba` slots and uniform
 /// two-plane F32 NoPE (`PositionEncoding::None`) attention visits.
@@ -100,9 +103,17 @@ struct HostVisitPlanes {
     values: Option<Vec<f32>>,
 }
 
+#[derive(Debug)]
+struct HostStepLedgerHold {
+    ledger: Arc<ResourceLedger>,
+    domain: PhysicalMemoryDomain,
+    _recurrent: Option<CommittedAllocation>,
+    _kv: Option<CommittedAllocation>,
+}
+
 /// Portable F32 host backing for a [`StepStateLayout`], shared by CPU and host-stateful model
 /// families (such as Nemotron Mamba+Attention and Raon-1 RDA+MLA).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct HostStepState {
     layout: StepStateLayout,
     shape: SnapshotShape,
@@ -112,6 +123,26 @@ pub(crate) struct HostStepState {
     visits: Vec<HostVisitPlanes>,
     /// KVQ code pages of the sealed rows, present only when the switch or a builder asks.
     derived: Option<DerivedStore>,
+    ledger_hold: OnceLock<HostStepLedgerHold>,
+}
+
+impl Clone for HostStepState {
+    fn clone(&self) -> Self {
+        let cloned = Self {
+            layout: self.layout.clone(),
+            shape: self.shape.clone(),
+            fed: self.fed,
+            rings: self.rings.clone(),
+            records: self.records.clone(),
+            visits: self.visits.clone(),
+            derived: self.derived.clone(),
+            ledger_hold: OnceLock::new(),
+        };
+        if let Some(hold) = self.ledger_hold.get() {
+            cloned.bind_post_allocation_ledger(Arc::clone(&hold.ledger), hold.domain);
+        }
+        cloned
+    }
 }
 
 /// The unweighted metric of the reference fit: identity over one head dimension.
@@ -179,6 +210,60 @@ fn read_f32_le_into(
 }
 
 impl HostStepState {
+    /// Allocates zero-initialized F32 recurrent slots and per-visit KV planes for `layout`,
+    /// failing closed via [`ResourceLedger::try_reserve`] when physical headroom cannot cover
+    /// the standalone host buffers.
+    pub(crate) fn try_new_with_ledger(
+        layout: StepStateLayout,
+        ledger: &Arc<ResourceLedger>,
+        domain: PhysicalMemoryDomain,
+    ) -> Result<Self, EngError> {
+        let total = layout.standalone_bytes()?;
+        let recurrent_bytes = (layout.recurrent().total_bytes as u64).min(total);
+        let kv_bytes = total.saturating_sub(recurrent_bytes);
+        let owner = ledger.register_owner(ResourceOwnerKind::HostStepState, "host_step_state");
+        let rec_res = if recurrent_bytes > 0 {
+            Some(
+                ledger
+                    .try_reserve(
+                        owner,
+                        domain,
+                        ResourceCategory::RecurrentState,
+                        recurrent_bytes,
+                    )
+                    .map_err(|err| {
+                        EngError::MemoryPlan(format!(
+                            "host step state recurrent allocation denied: {err}"
+                        ))
+                    })?,
+            )
+        } else {
+            None
+        };
+        let kv_res = if kv_bytes > 0 {
+            Some(
+                ledger
+                    .try_reserve(owner, domain, ResourceCategory::SessionState, kv_bytes)
+                    .map_err(|err| {
+                        EngError::MemoryPlan(format!("host step state KV allocation denied: {err}"))
+                    })?,
+            )
+        } else {
+            None
+        };
+        let state = Self::new(layout)?;
+        if let Some(derived) = &state.derived {
+            derived.bind_resource_ledger(Arc::clone(ledger), domain);
+        }
+        let _ = state.ledger_hold.set(HostStepLedgerHold {
+            ledger: Arc::clone(ledger),
+            domain,
+            _recurrent: rec_res.map(|r| r.commit()),
+            _kv: kv_res.map(|r| r.commit()),
+        });
+        Ok(state)
+    }
+
     /// Allocates zero-initialized F32 recurrent slots and per-visit KV planes for `layout`.
     pub(crate) fn new(layout: StepStateLayout) -> Result<Self, EngError> {
         let shape = SnapshotShape::from_layout(&layout, 0)?;
@@ -270,6 +355,7 @@ impl HostStepState {
             records,
             visits,
             derived,
+            ledger_hold: OnceLock::new(),
         })
     }
 
@@ -290,6 +376,55 @@ impl HostStepState {
 
     pub(crate) fn derived(&self) -> Option<&DerivedStore> {
         self.derived.as_ref()
+    }
+
+    pub(crate) fn bind_resource_ledger(
+        &self,
+        ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+        domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
+    ) {
+        self.bind_resource_ledger_with(ledger, domain, true);
+    }
+
+    pub(crate) fn bind_post_allocation_ledger(
+        &self,
+        ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+        domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
+    ) {
+        self.bind_resource_ledger_with(ledger, domain, false);
+    }
+
+    fn bind_resource_ledger_with(
+        &self,
+        ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+        domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
+        adopt_preallocated: bool,
+    ) {
+        if let Some(derived) = &self.derived {
+            derived.bind_resource_ledger(Arc::clone(&ledger), domain);
+        }
+        let _ = self.ledger_hold.get_or_init(|| {
+            let total = self.layout.standalone_bytes().unwrap_or(0);
+            let recurrent_bytes = (self.layout.recurrent().total_bytes as u64).min(total);
+            let kv_bytes = total.saturating_sub(recurrent_bytes);
+            let owner = ledger.register_owner(ResourceOwnerKind::HostStepState, "host_step_state");
+            let record = |category, bytes| {
+                if adopt_preallocated {
+                    ledger.adopt_preallocated(owner, domain, category, bytes)
+                } else {
+                    ledger.record_committed(owner, domain, category, bytes)
+                }
+            };
+            let rec_alloc = (recurrent_bytes > 0)
+                .then(|| record(ResourceCategory::RecurrentState, recurrent_bytes));
+            let kv_alloc = (kv_bytes > 0).then(|| record(ResourceCategory::SessionState, kv_bytes));
+            HostStepLedgerHold {
+                ledger: Arc::clone(&ledger),
+                domain,
+                _recurrent: rec_alloc,
+                _kv: kv_alloc,
+            }
+        });
     }
 
     pub(crate) fn snapshot_shape(&self) -> &SnapshotShape {
@@ -831,5 +966,110 @@ mod tests {
             (0, 0, 0)
         );
         expect_same_exact_state(&plain, &derived);
+    }
+
+    #[test]
+    fn host_step_state_derived_quota_tracks_through_bound_resource_ledger() {
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
+        };
+
+        let ledger = Arc::new(ResourceLedger::discrete(0, 1 << 20));
+        let mut derived = derived_kv_state(&Arc::new(Quota::new(0, 1 << 20)));
+        derived.bind_resource_ledger(Arc::clone(&ledger), PhysicalMemoryDomain::HostRam);
+        fill_kv(&mut derived, 0, 64);
+        derived.advance(64).unwrap();
+        let bytes = derived.derived().unwrap().bytes();
+        assert!(bytes > 0);
+        let snap = ledger.snapshot();
+        assert!(
+            snap.category(PhysicalMemoryDomain::HostRam, ResourceCategory::GlobalKv)
+                .backed_bytes
+                >= bytes as u64
+        );
+        derived.reset();
+        let snap_reset = ledger.snapshot();
+        assert_eq!(
+            snap_reset
+                .category(PhysicalMemoryDomain::HostRam, ResourceCategory::GlobalKv)
+                .backed_bytes,
+            0
+        );
+    }
+
+    #[test]
+    fn host_step_state_try_new_with_ledger_enforces_budget_clone_and_drop_reclamation() {
+        let layout = mamba_f32_layout(64, 2, 16, 32, 2, 2, 16).unwrap();
+        let total = layout.standalone_bytes().unwrap();
+        let rec_bytes = layout.recurrent().total_bytes as u64;
+        let kv_bytes = total.saturating_sub(rec_bytes);
+        assert!(rec_bytes > 0 && kv_bytes > 0);
+
+        // Exhausted headroom fails closed BEFORE allocating buffers.
+        let tight = Arc::new(ResourceLedger::discrete(0, total - 1));
+        assert!(matches!(
+            HostStepState::try_new_with_ledger(
+                layout.clone(),
+                &tight,
+                PhysicalMemoryDomain::HostRam,
+            ),
+            Err(EngError::MemoryPlan(_))
+        ));
+        assert_eq!(
+            tight
+                .snapshot()
+                .domain(PhysicalMemoryDomain::HostRam)
+                .backed_bytes,
+            0
+        );
+
+        // Sufficient room admits 2 copies cleanly (`clone` simulates `import_snapshot` transient).
+        let ledger = Arc::new(ResourceLedger::discrete(0, total * 3));
+        {
+            let st =
+                HostStepState::try_new_with_ledger(layout, &ledger, PhysicalMemoryDomain::HostRam)
+                    .expect("admitted within host budget");
+            let snap1 = ledger.snapshot();
+            assert_eq!(
+                snap1
+                    .category(
+                        PhysicalMemoryDomain::HostRam,
+                        ResourceCategory::RecurrentState
+                    )
+                    .backed_bytes,
+                rec_bytes
+            );
+            assert_eq!(
+                snap1
+                    .category(
+                        PhysicalMemoryDomain::HostRam,
+                        ResourceCategory::SessionState
+                    )
+                    .backed_bytes,
+                kv_bytes
+            );
+
+            let cloned = st.clone();
+            let snap2 = ledger.snapshot();
+            assert_eq!(
+                snap2.domain(PhysicalMemoryDomain::HostRam).backed_bytes,
+                total * 2
+            );
+            drop(cloned);
+            assert_eq!(
+                ledger
+                    .snapshot()
+                    .domain(PhysicalMemoryDomain::HostRam)
+                    .backed_bytes,
+                total
+            );
+        }
+        assert_eq!(
+            ledger
+                .snapshot()
+                .domain(PhysicalMemoryDomain::HostRam)
+                .backed_bytes,
+            0
+        );
     }
 }

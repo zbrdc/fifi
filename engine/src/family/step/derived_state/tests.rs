@@ -465,3 +465,34 @@ fn the_switch_is_off_unless_the_operator_sets_it() {
     assert!(!enabled_from(Some("maybe")));
     assert!(!enabled_from(None), "the qualified default is off");
 }
+
+#[test]
+fn derived_store_charges_and_truncates_through_bound_resource_ledger() {
+    use crate::family::mem::resource_ledger::{
+        PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
+    };
+
+    let ledger = Arc::new(ResourceLedger::discrete(0, ROOM as u64));
+    let mut s = store(ROOM, config(64));
+    s.bind_resource_ledger(Arc::clone(&ledger), PhysicalMemoryDomain::HostRam);
+
+    let x = rows(64, 9);
+    let m = metric(N);
+    let id = s.fit(key(Plane::Key, 0, 64), view(&x), 128, &m).unwrap();
+    let expected = s.get(&id).unwrap().bytes() as u64;
+    assert!(expected > 0);
+
+    let snap1 = ledger.snapshot();
+    let m1 = snap1.category(PhysicalMemoryDomain::HostRam, ResourceCategory::GlobalKv);
+    assert_eq!(m1.logical_bytes, ROOM as u64);
+    assert_eq!(m1.backed_bytes, expected);
+    assert_eq!(m1.live_bytes, expected);
+
+    s.truncate(0);
+    assert!(s.is_empty());
+    let snap2 = ledger.snapshot();
+    let m2 = snap2.category(PhysicalMemoryDomain::HostRam, ResourceCategory::GlobalKv);
+    assert_eq!(m2.backed_bytes, 0);
+    assert_eq!(m2.live_bytes, 0);
+    assert_eq!(m2.peak_live_bytes, expected);
+}

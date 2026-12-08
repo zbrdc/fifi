@@ -130,6 +130,16 @@ pub(crate) struct DeviceFirstKv {
 }
 
 impl DeviceFirstKv {
+    pub(crate) fn bind_resource_ledger(
+        &self,
+        ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) {
+        self.backing.bind_resource_ledger(
+            std::sync::Arc::clone(ledger),
+            ledger.canonical_host_domain(),
+        );
+    }
+
     pub(crate) fn allocate(
         context: &CudaContext,
         stream: &DeviceStream,

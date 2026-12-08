@@ -2,6 +2,7 @@
 
 use crate::EngError;
 use crate::family::kv_disk::PumpPhase;
+use crate::family::mem::resource_ledger::ResourceLedger;
 use crate::family::sampler::{Sampler, TokenLogprob};
 use crate::family::session::{
     self, DecodeSession, Kept, Limits, PrefixStore, SaveKind, SnapshotBudget, StoreLimits,
@@ -539,6 +540,12 @@ pub(crate) trait ExecutorOps {
     fn session_park_telemetry_arc(&self) -> Option<Arc<SessionParkTelemetry>> {
         None
     }
+    /// Shared lock-free physical resource ledger handle for `/metrics` and `FIFI_RESOURCE_AUDIT`.
+    fn resource_ledger_arc(
+        &self,
+    ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+        None
+    }
     /// The largest prompt, in tokens, that the session budget could still admit for a fresh attempt
     /// of `st`: the pool-derived effective ceiling, not the configured context limit. The worker
     /// reports it as `PromptTooLong::limit_tokens` when an admission cannot be served even after
@@ -593,6 +600,14 @@ fn aligned_piece_for(
     piece.filter(|&p| p > 1)
 }
 
+fn attach_stepper_ledger<S: TokenStepper>(step: &mut S) -> Arc<ResourceLedger> {
+    let ledger = step
+        .resource_ledger_arc()
+        .unwrap_or_else(|| Arc::new(ResourceLedger::from_current_host(0, 0, 0)));
+    step.bind_resource_ledger(&ledger);
+    ledger
+}
+
 pub(crate) struct SerialDecode<S> {
     step: S,
     eos: Vec<u32>,
@@ -600,6 +615,7 @@ pub(crate) struct SerialDecode<S> {
     context_limit: usize,
     expert_placement: Option<super::expert_placement::ExpertPlacement>,
     reuse: Option<Reuse>,
+    ledger: Arc<ResourceLedger>,
 }
 
 /// The kept states of one executor: each is tagged with the generation of the model that
@@ -632,7 +648,13 @@ pub(crate) const KEPT_LIMITS: StoreLimits = StoreLimits {
 };
 
 impl<S: TokenStepper> SerialDecode<S> {
-    pub(crate) fn new(step: S, eos: Vec<u32>, sampler_vocab: usize, context_limit: usize) -> Self {
+    pub(crate) fn new(
+        mut step: S,
+        eos: Vec<u32>,
+        sampler_vocab: usize,
+        context_limit: usize,
+    ) -> Self {
+        let ledger = attach_stepper_ledger(&mut step);
         Self {
             step,
             eos,
@@ -640,7 +662,21 @@ impl<S: TokenStepper> SerialDecode<S> {
             context_limit,
             expert_placement: None,
             reuse: None,
+            ledger,
         }
+    }
+
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        allow(
+            dead_code,
+            reason = "wired by CUDA starts providing a device-aware ledger"
+        )
+    )]
+    pub(crate) fn with_resource_ledger(mut self, ledger: Arc<ResourceLedger>) -> Self {
+        self.step.bind_resource_ledger(&ledger);
+        self.ledger = ledger;
+        self
     }
 
     #[allow(dead_code, reason = "wired by specialist MoE executors")]
@@ -1289,6 +1325,10 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     fn session_park_telemetry_arc(&self) -> Option<Arc<SessionParkTelemetry>> {
         self.step.direct_park_telemetry()
     }
+
+    fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
+        Some(Arc::clone(&self.ledger))
+    }
 }
 
 /// Kept running state plus an optional trailing target-feature tap window for speculative prefix
@@ -1325,6 +1365,7 @@ pub(crate) struct SpeculativeDecode<S, D> {
     sampler_vocab: usize,
     context_limit: usize,
     reuse: Option<SpecReuse>,
+    ledger: Arc<ResourceLedger>,
 }
 
 impl<S: WindowModel, D: Drafter> SpeculativeDecode<S, D> {
@@ -1333,12 +1374,13 @@ impl<S: WindowModel, D: Drafter> SpeculativeDecode<S, D> {
         reason = "constructed by CPU and CUDA speculative serving and tests"
     )]
     pub(crate) fn new(
-        model: S,
+        mut model: S,
         speculator: Speculator<D>,
         eos: Vec<u32>,
         sampler_vocab: usize,
         context_limit: usize,
     ) -> Self {
+        let ledger = attach_stepper_ledger(&mut model);
         Self {
             model,
             speculator,
@@ -1346,6 +1388,7 @@ impl<S: WindowModel, D: Drafter> SpeculativeDecode<S, D> {
             sampler_vocab,
             context_limit,
             reuse: None,
+            ledger,
         }
     }
 
@@ -1789,6 +1832,10 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         self.model.kv_transform()
     }
+
+    fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
+        Some(Arc::clone(&self.ledger))
+    }
 }
 
 /// Dispatches between a default plain executor and an opt-in speculative executor without dynamic
@@ -2073,6 +2120,13 @@ where
         match self {
             Self::Plain(a) => a.session_park_telemetry_arc(),
             Self::Spec(b) => b.session_park_telemetry_arc(),
+        }
+    }
+
+    fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
+        match self {
+            Self::Plain(a) => a.resource_ledger_arc(),
+            Self::Spec(b) => b.resource_ledger_arc(),
         }
     }
 
@@ -4391,5 +4445,39 @@ mod tests {
         let prompt2: Vec<u32> = (1..=35).collect();
         exec.reset(&mut st).unwrap();
         assert_eq!(exec.restore_prefix(&mut st, &prompt2).unwrap(), 24);
+    }
+
+    #[test]
+    fn serial_decode_and_either_executor_expose_resource_ledger_and_bind_session_park_telemetry() {
+        use crate::family::executor::{EitherExecutor, SpeculativeDecode};
+        use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceLedger};
+        use crate::family::session_park::SessionParkTelemetry;
+        use crate::family::speculate::driver::RepeatDrafter;
+
+        let exec = SerialDecode::new(Step::default(), vec![1], 4, 64);
+        let ledger = exec
+            .resource_ledger_arc()
+            .expect("SerialDecode exposes ResourceLedger");
+        let custom = Arc::new(ResourceLedger::discrete(0, 1 << 30));
+        let wrapped = EitherExecutor::<_, SpeculativeDecode<Degraded, RepeatDrafter>>::Plain(
+            SerialDecode::new(Degraded, vec![1], 4, 32).with_resource_ledger(Arc::clone(&custom)),
+        );
+        assert!(Arc::ptr_eq(
+            &wrapped
+                .resource_ledger_arc()
+                .expect("EitherExecutor delegates ledger"),
+            &custom
+        ));
+        let tel = SessionParkTelemetry::default();
+        tel.attach_resource_ledger(Arc::clone(&ledger));
+        tel.set_storage_gauges(0, 1, 2048, 2048, 0);
+        assert_eq!(ledger.snapshot().local_nvme().occupied_bytes, 2048);
+        assert_eq!(
+            ledger
+                .snapshot()
+                .domain(PhysicalMemoryDomain::LocalNvme)
+                .occupied_bytes,
+            2048
+        );
     }
 }

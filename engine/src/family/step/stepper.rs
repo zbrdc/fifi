@@ -10,10 +10,12 @@
 
 use crate::EngError;
 use crate::family::executor::SerialDecode;
+use crate::family::mem::resource_ledger::ResourceLedger;
 use crate::family::sampler::Sampler;
 use crate::family::session::{DecodeSession, Kept, StoreLimits, TokenStepper, sample_logits};
 use crate::family::step::tail::{can_shortlist_sample, read_logits_row, sample_shortlist};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
+use std::sync::Arc;
 
 /// Builds the shared [`SerialDecode`] executor with prompt reuse and its initial [`DecodeSession`]
 /// over a [`DeviceStepper`].
@@ -315,6 +317,14 @@ pub(crate) trait DeviceStep {
     ) -> Result<(), EngError> {
         self.import_snapshot(snap)
     }
+
+    /// Physical `(device_total_bytes, device_free_bytes, static_reserve_bytes)` bounds for
+    /// [`ResourceLedger`] construction when this device owns an accelerator context.
+    fn device_memory_bounds(&self) -> Option<(u64, u64, u64)> {
+        let io = self.shortlist_io()?;
+        let info = io.ctx.memory_info().ok()?;
+        Some((info.total as u64, info.free as u64, 0))
+    }
 }
 
 /// Shared [`TokenStepper`] over any [`DeviceStep`].
@@ -325,18 +335,24 @@ pub(crate) struct DeviceStepper<D> {
     generation: u64,
     /// A step failed since the last full clear: what the cache planes hold is unknown.
     failed: bool,
+    ledger: Arc<ResourceLedger>,
 }
 
-impl<D> DeviceStepper<D> {
+impl<D: DeviceStep> DeviceStepper<D> {
     pub(crate) fn over(device: D) -> Self {
+        let (total, free, reserve) = device.device_memory_bounds().unwrap_or((0, 0, 0));
+        let ledger = Arc::new(ResourceLedger::from_current_host(total, free, reserve));
         Self {
             device,
             pos: 0,
             generation: 0,
             failed: false,
+            ledger,
         }
     }
+}
 
+impl<D> DeviceStepper<D> {
     pub(crate) fn device(&self) -> &D {
         &self.device
     }
@@ -555,6 +571,14 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
 
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         self.device.kv_transform()
+    }
+
+    fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
+        Some(Arc::clone(&self.ledger))
+    }
+
+    fn bind_resource_ledger(&mut self, ledger: &Arc<ResourceLedger>) {
+        self.ledger = Arc::clone(ledger);
     }
 }
 

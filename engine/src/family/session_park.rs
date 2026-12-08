@@ -1949,6 +1949,7 @@ pub(crate) struct SessionParkTelemetry {
     shared_disk_autowire_failures: AtomicU64,
     cell_pool: OnceLock<Arc<crate::family::cell_pool::CellPool>>,
     shared_disk_budget: OnceLock<Arc<crate::family::kv_disk::SharedDiskBudget>>,
+    resource_ledger: OnceLock<Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
     policy: Mutex<SessionParkPolicy>,
     save_hint: Mutex<SaveHint>,
     restore_skip_blocks: Mutex<Option<usize>>,
@@ -2137,6 +2138,7 @@ impl SessionParkTelemetry {
             .store(nvme_physical_bytes, Ordering::Relaxed);
         self.nvme_evicted_entries
             .store(u64::from(nvme_evicted_entries), Ordering::Relaxed);
+        self.sync_resource_ledger();
     }
 
     pub(crate) fn set_last_restore(
@@ -2250,6 +2252,7 @@ impl SessionParkTelemetry {
     }
 
     pub(crate) fn snapshot(&self) -> SessionParkSnapshot {
+        self.sync_resource_ledger();
         let r = |c: &AtomicU64| c.load(Ordering::Relaxed);
         let live_cells = self.cell_pool.get().map_or_else(
             || r(&self.live_allocated_cells),
@@ -2308,12 +2311,49 @@ impl SessionParkTelemetry {
         budget: Arc<crate::family::kv_disk::SharedDiskBudget>,
     ) {
         let _ = self.shared_disk_budget.set(budget);
+        self.sync_resource_ledger();
+    }
+
+    pub(crate) fn attach_resource_ledger(
+        &self,
+        ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) {
+        let _ = self.resource_ledger.set(ledger);
+        self.sync_resource_ledger();
+    }
+
+    pub(crate) fn sync_resource_ledger(&self) {
+        let Some(ledger) = self.resource_ledger.get() else {
+            return;
+        };
+        let written = self.nvme_written_bytes.load(Ordering::Relaxed);
+        let physical = self.nvme_physical_bytes.load(Ordering::Relaxed);
+        let physical_bytes = physical.max(written);
+        if let Some(budget) = self.shared_disk_budget.get() {
+            let shared = budget.snapshot();
+            ledger.record_local_nvme_budget(
+                crate::family::mem::resource_ledger::LocalNvmeBudgetInput::from_shared_disk_snapshot(
+                    &shared,
+                    physical_bytes,
+                ),
+            );
+        } else {
+            ledger.record_local_nvme_budget(
+                crate::family::mem::resource_ledger::LocalNvmeBudgetInput {
+                    honeycomb_physical_bytes: Some(physical_bytes),
+                    honeycomb_committed_bytes: physical_bytes,
+                    honeycomb_used_bytes: written,
+                    ..Default::default()
+                },
+            );
+        }
     }
 
     pub(crate) fn set_shared_disk_honeycomb_state(&self, used_bytes: u64, evictions: u64) {
         if let Some(budget) = self.shared_disk_budget.get() {
             budget.set_honeycomb_state(used_bytes, evictions);
         }
+        self.sync_resource_ledger();
     }
 
     pub(crate) fn sync_shared_disk_honeycomb_evictions(&self, evictions: u64) {
@@ -17324,6 +17364,39 @@ mod tests {
         let d_cow_unqual = gpu_cow_plan_decision((7, 2), None, false, None);
         assert_eq!(d_cow_unqual.source, PlanSource::Default);
         assert!(d_cow_unqual.chosen.starts_with("off "));
+        assert!(d_cow_unqual.chosen.starts_with("off "));
         assert_eq!(d_cow_unqual.alternatives.len(), 1);
+    }
+
+    #[test]
+    fn session_park_telemetry_and_shared_budget_sync_local_nvme_into_resource_ledger() {
+        use crate::family::kv_disk::SharedDiskBudget;
+        use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceLedger};
+
+        let budget = SharedDiskBudget::partition(4096, None, true);
+        budget.set_honeycomb_state(1024, 0);
+
+        let ledger = Arc::new(ResourceLedger::discrete(8 << 30, 16 << 30));
+        let tel = SessionParkTelemetry::default();
+        tel.attach_shared_disk_budget(Arc::clone(&budget));
+        tel.set_storage_gauges(0, 1, 1024, 1024, 0);
+        tel.attach_resource_ledger(Arc::clone(&ledger));
+
+        let snap = ledger.snapshot();
+        assert_eq!(snap.local_nvme().logical_bytes, 4096);
+        assert_eq!(snap.local_nvme().occupied_bytes, 1024);
+        assert_eq!(snap.local_nvme().reclaimable_bytes, 1024);
+        assert_eq!(
+            snap.effective_physical.backed_bytes, 0,
+            "LocalNvme Honeycomb bytes must stay isolated from RAM/VRAM rollups"
+        );
+        assert_eq!(
+            ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            8 << 30
+        );
+        assert_eq!(
+            ledger.domain_headroom(PhysicalMemoryDomain::HostRam),
+            16 << 30
+        );
     }
 }

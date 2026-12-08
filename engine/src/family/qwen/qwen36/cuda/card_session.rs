@@ -105,6 +105,7 @@ pub(crate) struct CardSession {
     pub(super) compact_draws: usize,
     eos: Arc<[u32]>,
     sampler_vocab: usize,
+    ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
 }
 
 /// Mutable inference state for one sequence across all peer shards. Weights, streams,
@@ -313,6 +314,22 @@ impl CardSession {
         if chunk.is_some() && effective_limits != prefix_limits {
             eprintln!("q36 cuda: prefix reuse disabled for experimental P2P chunked prefill");
         }
+        let (dev_total, dev_free) = stack.contexts().iter().fold((0u64, 0u64), |acc, ctx| {
+            ctx.memory_info().ok().map_or(acc, |info| {
+                (
+                    acc.0.saturating_add(info.total as u64),
+                    acc.1.saturating_add(info.free as u64),
+                )
+            })
+        });
+        let ledger = Arc::new(
+            crate::family::mem::resource_ledger::ResourceLedger::from_current_host(
+                dev_total, dev_free, 0,
+            ),
+        );
+        for state in &states {
+            state.bind_resource_ledger(&ledger);
+        }
         Ok(Self {
             stack,
             sequence: CardSequence::new(states),
@@ -344,6 +361,7 @@ impl CardSession {
             prefix_lookup: PrefixReport::default(),
             eos,
             sampler_vocab,
+            ledger,
         })
     }
 
@@ -869,6 +887,12 @@ impl TokenStepper for CardSession {
         }
         Ok(())
     }
+
+    fn resource_ledger_arc(
+        &self,
+    ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+        Some(Arc::clone(&self.ledger))
+    }
 }
 
 impl ExecutorOps for CardSession {
@@ -940,6 +964,12 @@ impl ExecutorOps for CardSession {
 
     fn set_tenant_scope(&mut self, scope: Option<&str>) {
         self.prefix.set_tenant_scope(scope);
+    }
+
+    fn resource_ledger_arc(
+        &self,
+    ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+        Some(Arc::clone(&self.ledger))
     }
 
     fn prefix_report(&self) -> Option<PrefixReport> {
@@ -1072,6 +1102,15 @@ impl TokenStepper for Q36CudaStep {
         match self {
             Self::Single(step) => TokenStepper::reset(step),
             Self::Cards(session) => TokenStepper::reset(&mut **session),
+        }
+    }
+
+    fn resource_ledger_arc(
+        &self,
+    ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+        match self {
+            Self::Single(step) => TokenStepper::resource_ledger_arc(step),
+            Self::Cards(session) => TokenStepper::resource_ledger_arc(&**session),
         }
     }
 }
@@ -1222,6 +1261,15 @@ impl ExecutorOps for Q36CudaStep {
         match self {
             Self::Single(step) => step.has_disk_tier(),
             Self::Cards(session) => session.has_disk_tier(),
+        }
+    }
+
+    fn resource_ledger_arc(
+        &self,
+    ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+        match self {
+            Self::Single(step) => ExecutorOps::resource_ledger_arc(step),
+            Self::Cards(session) => ExecutorOps::resource_ledger_arc(&**session),
         }
     }
 }

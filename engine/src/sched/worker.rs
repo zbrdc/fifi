@@ -186,6 +186,8 @@ struct Shared {
     moe_evict: Mutex<Option<crate::family::mem::moe_evict::MoeEvictReport>>,
     /// Optional telemetry for idle-session parking and semantic GDN anchors.
     session_park: OnceLock<Arc<crate::family::session_park::SessionParkTelemetry>>,
+    /// Optional lock-free physical resource accounting ledger for `/metrics` and `FIFI_RESOURCE_AUDIT`.
+    resource_ledger: OnceLock<Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
     /// Whether `total_kv_cells` and `max_session_cells` have been published by the executor.
     has_session_capacity: AtomicBool,
     /// Total KV cells in the executor's shared pool.
@@ -227,6 +229,7 @@ impl Shared {
             moe_heat: Mutex::new(None),
             moe_evict: Mutex::new(None),
             session_park: OnceLock::new(),
+            resource_ledger: OnceLock::new(),
             has_session_capacity: AtomicBool::new(false),
             total_kv_cells: AtomicUsize::new(0),
             max_session_cells: AtomicUsize::new(0),
@@ -631,7 +634,24 @@ impl EngineHandle {
             moe_heat: *lock(&self.shared.moe_heat),
             moe_evict: *lock(&self.shared.moe_evict),
             session_park: self.shared.session_park.get().map(|tel| tel.snapshot()),
+            resource_ledger: self.shared.resource_ledger.get().map(|l| l.snapshot()),
         }
+    }
+
+    /// Attaches a shared [`crate::family::mem::resource_ledger::ResourceLedger`] to this engine
+    /// if none has been registered yet.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "used by server metrics tests and runtime callers attaching a ledger post-build"
+        )
+    )]
+    pub(crate) fn attach_resource_ledger(
+        &self,
+        ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) {
+        let _ = self.shared.resource_ledger.set(ledger);
     }
 }
 
@@ -648,6 +668,7 @@ pub(crate) struct EngineMetricsSnapshot {
     pub(crate) moe_heat: Option<crate::family::mem::moe_heat::MoeHeatReport>,
     pub(crate) moe_evict: Option<crate::family::mem::moe_evict::MoeEvictReport>,
     pub(crate) session_park: Option<crate::family::session_park::SessionParkSnapshot>,
+    pub(crate) resource_ledger: Option<crate::family::mem::resource_ledger::ResourceLedgerSnapshot>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1120,6 +1141,22 @@ fn work_loaded<E: ExecutorOps>(
     shared.update_moe_evict(executor.moe_evict_report());
     if let Some(tel) = executor.session_park_telemetry_arc() {
         let _ = shared.session_park.set(tel);
+    }
+    let resolved_ledger = executor.resource_ledger_arc().or_else(|| {
+        (crate::family::mem::resource_ledger::resource_audit_enabled()
+            || shared.session_park.get().is_some())
+        .then(|| {
+            Arc::new(
+                crate::family::mem::resource_ledger::ResourceLedger::from_current_host(0, 0, 0),
+            )
+        })
+    });
+    if let Some(ledger) = resolved_ledger {
+        if let Some(tel) = shared.session_park.get() {
+            tel.attach_resource_ledger(Arc::clone(&ledger));
+        }
+        let _ = ledger.maybe_emit_audit_receipt("worker", "engine_ready");
+        let _ = shared.resource_ledger.set(ledger);
     }
     let max_seqs = executor.max_seqs();
     shared.slo.set_max_seqs(max_seqs);

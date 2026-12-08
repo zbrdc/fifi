@@ -177,6 +177,18 @@ impl Backing {
         Arc::ptr_eq(&self.quota, snapshot.0._charge.quota())
     }
 
+    pub(super) fn bind_resource_ledger(
+        &self,
+        ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+        domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
+    ) {
+        self.quota.attach_resource_ledger(
+            ledger,
+            domain,
+            crate::family::mem::resource_ledger::ResourceCategory::GlobalKv,
+        );
+    }
+
     /// The caller validated geometry and drained the owned stream before publication.
     pub(super) fn restore(&mut self, snapshot: &Snapshot, layers: usize, groups: usize) {
         for layer in 0..layers {
@@ -292,6 +304,18 @@ impl SpillBacking {
     pub(super) fn clear(&mut self) {
         self.pages.fill(None);
     }
+
+    pub(super) fn bind_resource_ledger(
+        &self,
+        ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+        domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
+    ) {
+        self.quota.attach_resource_ledger(
+            ledger,
+            domain,
+            crate::family::mem::resource_ledger::ResourceCategory::GlobalKv,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -383,5 +407,50 @@ mod tests {
         let other = Backing::new(2, 256, 128, 4096).expect("other");
         assert!(!other.same_domain(&saved));
         assert!(backing.same_domain(&saved));
+    }
+
+    #[test]
+    fn backing_snapshot_and_detach_charges_sync_to_resource_ledger_across_threads() {
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
+        };
+
+        let ledger = Arc::new(ResourceLedger::discrete(0, 65_536));
+        let mut backing = Backing::new(4, 256, 128, 8192).expect("backing");
+        backing.bind_resource_ledger(Arc::clone(&ledger), PhysicalMemoryDomain::HostRam);
+        let base = backing.owned_bytes() as u64;
+
+        let snap0 = ledger.snapshot();
+        let m0 = snap0.category(PhysicalMemoryDomain::HostRam, ResourceCategory::GlobalKv);
+        assert_eq!(m0.logical_bytes, 8192);
+        assert_eq!(m0.backed_bytes, base);
+
+        let saved = backing.snapshot(2, 2, 1).expect("snapshot");
+        let mut page = backing.detach(0).expect("quota").expect("shared");
+        page.bytes_mut().fill(9);
+        backing.publish(0, Some(page));
+        let held = backing.owned_bytes() as u64;
+        assert!(held > base);
+        let snap1 = ledger.snapshot();
+        assert_eq!(
+            snap1
+                .category(PhysicalMemoryDomain::HostRam, ResourceCategory::GlobalKv)
+                .backed_bytes,
+            held
+        );
+
+        std::thread::spawn(move || drop(saved))
+            .join()
+            .expect("drop snapshot");
+        let snap2 = ledger.snapshot();
+        let m2 = snap2.category(PhysicalMemoryDomain::HostRam, ResourceCategory::GlobalKv);
+        assert_eq!(m2.backed_bytes, base);
+        assert_eq!(m2.peak_live_bytes, held);
+
+        drop(backing);
+        let snap3 = ledger.snapshot();
+        let m3 = snap3.category(PhysicalMemoryDomain::HostRam, ResourceCategory::GlobalKv);
+        assert_eq!(m3.logical_bytes, 0);
+        assert_eq!(m3.backed_bytes, 0);
     }
 }

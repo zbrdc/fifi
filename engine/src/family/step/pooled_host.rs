@@ -349,6 +349,7 @@ pub(crate) struct PooledStepHost<D: PooledDeviceStep> {
     active_h2d: Option<AsyncSnapshotImport>,
     progressive_kv: Option<StepProgressiveKvCoordinator>,
     coalesce_qualified: bool,
+    ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
 }
 
 impl<D: PooledDeviceStep> PooledStepHost<D> {
@@ -917,6 +918,12 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
     fn coalesce_qualified_default(&self) -> bool {
         self.coalesce_qualified
     }
+
+    fn resource_ledger_arc(
+        &self,
+    ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+        Some(Arc::clone(&self.ledger))
+    }
 }
 
 impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
@@ -1347,6 +1354,24 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         }
         *st = DecodeSession::default();
     }
+
+    fn resource_ledger_arc(
+        &self,
+    ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+        Some(Arc::clone(&self.ledger))
+    }
+
+    fn bind_resource_ledger(
+        &mut self,
+        ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) {
+        self.ledger = Arc::clone(ledger);
+        self.stepper.bind_resource_ledger(ledger);
+        if let Some(park) = self.park.as_ref() {
+            park.telemetry_arc()
+                .attach_resource_ledger(Arc::clone(ledger));
+        }
+    }
 }
 
 pub(crate) type BuiltPooledStep<D> = (
@@ -1482,8 +1507,18 @@ pub(crate) fn finish_pooled_step_host<D: PooledDeviceStep>(
             coalesce_qualified,
         );
     }
+    let mut stepper = DeviceStepper::over(device);
+    let ledger = stepper.resource_ledger_arc().unwrap_or_else(|| {
+        Arc::new(crate::family::mem::resource_ledger::ResourceLedger::from_current_host(0, 0, 0))
+    });
+    stepper.bind_resource_ledger(&ledger);
+    if let Some(park_ref) = park.as_ref() {
+        park_ref
+            .telemetry_arc()
+            .attach_resource_ledger(Arc::clone(&ledger));
+    }
     let mut host = PooledStepHost {
-        stepper: DeviceStepper::over(device),
+        stepper,
         eos: Arc::from(eos),
         sampler_vocab: vocab,
         prefill_piece: chunk,
@@ -1496,6 +1531,7 @@ pub(crate) fn finish_pooled_step_host<D: PooledDeviceStep>(
         active_h2d: None,
         progressive_kv,
         coalesce_qualified,
+        ledger,
     };
     if host.disk.is_some() {
         host.log_host_budget();
@@ -5775,6 +5811,7 @@ mod tests {
             active_h2d: None,
             progressive_kv: Some(coord),
             coalesce_qualified: false,
+            ledger: crate::family::mem::resource_ledger::ResourceLedger::host_arc(),
         };
 
         // 1. Transactional prefill promotion via ResidencyTransitionTarget.

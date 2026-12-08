@@ -554,6 +554,22 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     ) -> Result<bool> {
         Ok(true)
     }
+    /// True when parts already own their individual physical ledger allocations (e.g. via
+    /// [`ResidentState::bind_resource_ledger`]), so [`PooledSessions`] avoids overwriting them with
+    /// [`ResourceLedger::record_cell_pool`].
+    const OWNS_PER_PART_LEDGER: bool = false;
+    /// Shared authoritative [`ResourceLedger`] owned by this part host, when available.
+    fn resource_ledger_arc(
+        &self,
+    ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+        None
+    }
+    /// Binds an authoritative shared [`ResourceLedger`] into part-host state when created later.
+    fn bind_resource_ledger(
+        &mut self,
+        _ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) {
+    }
     /// Cancels an active copy-stream H2D restore on an inactive `part`, resetting device state.
     fn abort_part_h2d_restore(&mut self, _part: &mut Self::Part, _st: &mut DecodeSession) {}
 }
@@ -620,6 +636,7 @@ pub(crate) struct PooledSessions<E: PartHost> {
     moe_calm_since: std::cell::Cell<Option<Instant>>,
     moe_restore_cooldown: Duration,
     current_tenant_scope: [u8; 32],
+    ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     step: E,
 }
 
@@ -664,6 +681,14 @@ impl<E: PartHost> PooledSessions<E> {
             PartHost::session_parking_armed(&step) || PartHost::semantic_anchors_armed(&step),
         );
         let pol = park_telemetry.policy();
+        let ledger = PartHost::resource_ledger_arc(&step).unwrap_or_else(|| {
+            let free = step.free_device_bytes().unwrap_or(0);
+            Arc::new(
+                crate::family::mem::resource_ledger::ResourceLedger::from_current_host(0, free, 0),
+            )
+        });
+        PartHost::bind_resource_ledger(&mut step, &ledger);
+        park_telemetry.attach_resource_ledger(Arc::clone(&ledger));
         let pressure_gate = PressureGate::new(pol.low_watermark_pct, pol.high_watermark_pct);
         let idle_timeout = Duration::from_millis(pol.idle_timeout_ms);
         if single {
@@ -716,6 +741,7 @@ impl<E: PartHost> PooledSessions<E> {
                 moe_calm_since: std::cell::Cell::new(None),
                 moe_restore_cooldown: Duration::from_secs(15),
                 current_tenant_scope: [0u8; 32],
+                ledger,
                 step,
             };
             this.sync_allocated_cells();
@@ -818,6 +844,7 @@ impl<E: PartHost> PooledSessions<E> {
             moe_calm_since: std::cell::Cell::new(None),
             moe_restore_cooldown: Duration::from_secs(15),
             current_tenant_scope: [0u8; 32],
+            ledger,
             step,
         };
         let mut seed = PooledSession {
@@ -1990,6 +2017,33 @@ impl<E: PartHost> PooledSessions<E> {
         self.step
             .set_moe_runtime_context(live_sessions, kv_pressure_ratio);
         self.update_moe_calm_clock(Instant::now());
+        if !E::OWNS_PER_PART_LEDGER {
+            let warm_idle_cells: usize = self
+                .warm_idle
+                .iter()
+                .map(|entry| E::part_cells(&entry.part))
+                .sum();
+            let stride = self
+                .step
+                .part_bytes_at(2)
+                .saturating_sub(self.step.part_bytes_at(1));
+            let bytes_per_cell = if stride > 0 {
+                stride
+            } else {
+                self.step.part_bytes_at(1)
+            };
+            self.ledger.record_cell_pool(
+                crate::family::mem::resource_ledger::CellPoolLedgerInput {
+                    pool: &self.pool,
+                    domain: self.ledger.canonical_device_domain(),
+                    bytes_per_cell,
+                    warm_idle_cells,
+                    logical_ceiling_cells: self.max_pool_ceiling,
+                    outstanding_credit_cells: 0,
+                    transient_resize_cells: 0,
+                },
+            );
+        }
     }
 
     fn map_alloc_err<T>(&self, result: Result<T>) -> Result<T> {
@@ -4041,6 +4095,12 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             || PartHost::semantic_anchors_armed(&self.step)
             || self.step.session_park_telemetry().is_some())
         .then(|| Arc::clone(&self.park_telemetry))
+    }
+
+    fn resource_ledger_arc(
+        &self,
+    ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+        Some(Arc::clone(&self.ledger))
     }
 
     fn session_capacity_bounds(&self) -> Option<SessionCapacityBounds> {

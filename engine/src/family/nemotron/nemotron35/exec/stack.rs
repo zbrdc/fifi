@@ -401,6 +401,16 @@ impl<S: WeightSource> NemotronStack<S> {
         self.working.as_ref().unwrap_or(&self.pristine)
     }
 
+    pub(in super::super) fn bind_resource_ledger(
+        &self,
+        ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) {
+        self.kv_state.bind_resource_ledger(
+            std::sync::Arc::clone(ledger),
+            ledger.canonical_host_domain(),
+        );
+    }
+
     /// Drops live replacements without reallocating state or reloading the retained weights.
     pub fn reset(&mut self) {
         self.working = None;

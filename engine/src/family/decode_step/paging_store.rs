@@ -88,6 +88,16 @@ impl PagedKv {
         Backing::minimum_bytes(count, plan.group.total, fixed)
     }
 
+    pub(crate) fn bind_resource_ledger(
+        &self,
+        ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) {
+        self.backing.bind_resource_ledger(
+            std::sync::Arc::clone(ledger),
+            ledger.canonical_host_domain(),
+        );
+    }
+
     pub(crate) fn allocate_planned(
         context: &CudaContext,
         plan: &PagingPlan,

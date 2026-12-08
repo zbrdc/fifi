@@ -273,6 +273,19 @@ pub(crate) trait TokenStepper {
             .map(crate::family::session_park::SessionParkStore::telemetry_arc)
             .cloned()
     }
+    /// Shared authoritative [`ResourceLedger`] owned by this stepper when already bound.
+    fn resource_ledger_arc(
+        &self,
+    ) -> Option<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+        None
+    }
+    /// Binds an authoritative shared [`ResourceLedger`] into stepper-owned state when the
+    /// stepper did not construct its own domain-aware ledger.
+    fn bind_resource_ledger(
+        &mut self,
+        _ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) {
+    }
 }
 
 /// The part of a model state that cannot be cut back to an earlier position, after `rows`

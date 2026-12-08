@@ -17,7 +17,11 @@
 //! The device is little endian, so every value is read and written as little-endian bytes.
 use crate::family::graph_state::book::{Admitted, CommitRefusal, Health, StateBook};
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, OnceLock},
+};
 
 use super::{
     paging_store::{
@@ -271,6 +275,7 @@ pub(crate) struct ResidentState {
     instance: Rc<()>,
     book: StateBook,
     resident_tip: Option<device_tip::DeviceTipKey>,
+    ledger_alloc: OnceLock<Option<crate::family::mem::resource_ledger::CommittedAllocation>>,
 }
 
 impl ResidentState {
@@ -333,6 +338,7 @@ impl ResidentState {
             instance: Rc::new(()),
             book,
             resident_tip: None,
+            ledger_alloc: OnceLock::new(),
         };
         if matches!(options.kv_mode, KvMode::Int8G32) {
             state.clear_kv(stream)?;
@@ -353,6 +359,56 @@ impl ResidentState {
                 *device_bytes
             }
         }
+    }
+
+    /// Binds this resident state's host backing (when paged or device-first cached) and physical
+    /// accelerator buffers to an authoritative shared [`ResourceLedger`].
+    pub(crate) fn bind_resource_ledger(
+        &self,
+        ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) {
+        self.bind_resource_ledger_with(ledger, true);
+    }
+
+    /// Attributes newly allocated post-snapshot KV and recurrent buffers onto `ledger` without
+    /// consuming startup baseline.
+    pub(crate) fn bind_post_allocation_ledger(
+        &self,
+        ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) {
+        self.bind_resource_ledger_with(ledger, false);
+    }
+
+    fn bind_resource_ledger_with(
+        &self,
+        ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+        adopt_preallocated: bool,
+    ) {
+        use crate::family::mem::resource_ledger::{ResourceCategory, ResourceOwnerKind};
+
+        match &self.kv {
+            KvStorage::Paged { store, .. } => store.borrow().bind_resource_ledger(ledger),
+            KvStorage::Cached { store, .. } => store.borrow().bind_resource_ledger(ledger),
+            KvStorage::Resident(_) => {}
+        }
+        let _ = self.ledger_alloc.get_or_init(|| {
+            let dev = ledger.canonical_device_domain();
+            if ledger.domain_capacity(dev) == 0 {
+                return None;
+            }
+            let total = (self.kv_bytes() as u64)
+                .saturating_add(self.delta.bytes() as u64)
+                .saturating_add(self.words.bytes() as u64);
+            if total == 0 {
+                return None;
+            }
+            let owner = ledger.register_owner(ResourceOwnerKind::PagedKv, "resident_state");
+            Some(if adopt_preallocated {
+                ledger.adopt_preallocated(owner, dev, ResourceCategory::GlobalKv, total)
+            } else {
+                ledger.record_committed(owner, dev, ResourceCategory::GlobalKv, total)
+            })
+        });
     }
 
     pub(crate) fn cached_store(&self) -> Option<&RefCell<DeviceFirstKv>> {
@@ -820,6 +876,7 @@ impl ResidentState {
             instance: Rc::new(()),
             book: StateBook::new(plan.capacity(), stream.id()),
             resident_tip: None,
+            ledger_alloc: OnceLock::new(),
         };
         state.reset(stream)?;
         Ok(state)

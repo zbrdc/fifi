@@ -18,9 +18,10 @@
 //! whole state is replaced.
 //!
 //! Bytes. Every page is charged through the `Quota`/`Charge` pair of the paged KV host
-//! backing, and the charge leaves with the last page owner. [`DerivedStore::charge`] is the
-//! one seam to replace when `ResourceCostEstimator`/`MemoryHeadroomInput` own admission;
-//! no second ledger lives here.
+//! backing, and the charge leaves with the last page owner. [`DerivedStore::charge`] routes
+//! through `Quota` bound to [`crate::family::mem::resource_ledger::ResourceLedger`] via
+//! [`DerivedStore::bind_resource_ledger`] (aligned with `ResourceCostEstimator`/
+//! `MemoryHeadroomInput` admission); no second ledger lives here.
 //!
 //! Generality. A page is keyed by tenant scope, state slot and logical visit, so repeated
 //! logical visits over shared weights, pages shared between sequences of equal identity,
@@ -354,6 +355,20 @@ impl DerivedStore {
         &self.config
     }
 
+    /// Binds this store's underlying [`Quota`] to a shared [`ResourceLedger`] so every derived
+    /// page allocation, truncate, and drop is reflected in `GlobalKv`.
+    pub(crate) fn bind_resource_ledger(
+        &self,
+        ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+        domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
+    ) {
+        self.quota.attach_resource_ledger(
+            ledger,
+            domain,
+            crate::family::mem::resource_ledger::ResourceCategory::GlobalKv,
+        );
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.pages.len()
     }
@@ -562,8 +577,9 @@ impl DerivedStore {
         self.offered = 0;
     }
 
-    /// The one place derived bytes enter a ledger. Replace this body when
-    /// `ResourceCostEstimator`/`MemoryHeadroomInput` replace the paged-KV `Quota`.
+    /// The one place derived bytes enter a ledger (`Quota` bound to
+    /// [`crate::family::mem::resource_ledger::ResourceLedger`] via [`Self::bind_resource_ledger`],
+    /// aligned with `ResourceCostEstimator`/`MemoryHeadroomInput`).
     fn charge(&self, bytes: usize) -> Result<Charge, DerivedError> {
         Charge::new(&self.quota, bytes).map_err(|_| DerivedError::OverQuota {
             need: bytes,

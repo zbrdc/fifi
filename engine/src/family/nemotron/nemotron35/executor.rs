@@ -30,6 +30,7 @@ pub(crate) struct NemotronExecutor<S> {
     eos: Vec<u32>,
     vocab_size: u32,
     context_limit: usize,
+    ledger: std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     source: PhantomData<fn() -> S>,
 }
 
@@ -47,11 +48,14 @@ impl<S: WeightSource> NemotronExecutor<S> {
         if stack.state().position() != 0 || stack.logits().is_some() {
             return Err(bad("executor requires a pristine stack"));
         }
+        let ledger = crate::family::mem::resource_ledger::ResourceLedger::host_arc();
+        stack.bind_resource_ledger(&ledger);
         Ok((
             Self {
                 eos,
                 vocab_size,
                 context_limit,
+                ledger,
                 source: PhantomData,
             },
             NemotronSession {
@@ -211,6 +215,12 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
     }
 
     fn boundary(&mut self, _st: &mut Self::Session) {}
+
+    fn resource_ledger_arc(
+        &self,
+    ) -> Option<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+        Some(std::sync::Arc::clone(&self.ledger))
+    }
 }
 
 fn bad(message: &str) -> EngError {

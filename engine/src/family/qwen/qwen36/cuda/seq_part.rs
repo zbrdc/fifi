@@ -85,6 +85,7 @@ impl<'a> QwenResidentStep<'a> {
         self.check_sessions()?;
         let options = self.seq_options(cells);
         let state = ResidentState::allocate(self.context, &self.stream, &self.res.dims, &options)?;
+        state.bind_post_allocation_ledger(&self.ledger);
         let mut part = SeqPart {
             graph: None,
             state,
@@ -149,6 +150,7 @@ impl<'a> QwenResidentStep<'a> {
         let grown = part
             .state
             .grown(self.context, &self.stream, &self.res.dims, &options)?;
+        grown.bind_post_allocation_ledger(&self.ledger);
         part.graph = None;
         part.warmed = false;
         part.state = grown;
@@ -368,6 +370,26 @@ impl crate::family::pooled_sessions::PartHost for QwenResidentStep<'static> {
         use crate::family::kv_disk::DiskOwner;
         self.disk_ref()
             .map_or(0, |d| d.longest_disk_candidate_len(prompt))
+    }
+
+    const OWNS_PER_PART_LEDGER: bool = true;
+
+    fn resource_ledger_arc(
+        &self,
+    ) -> Option<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+        Some(std::sync::Arc::clone(&self.ledger))
+    }
+
+    fn bind_resource_ledger(
+        &mut self,
+        ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) {
+        self.ledger = std::sync::Arc::clone(ledger);
+        self.state.bind_resource_ledger(ledger);
+        if let Some(park) = self.park.as_ref() {
+            park.telemetry_arc()
+                .attach_resource_ledger(std::sync::Arc::clone(ledger));
+        }
     }
 
     fn session_park_telemetry(

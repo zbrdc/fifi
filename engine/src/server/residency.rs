@@ -30,11 +30,76 @@ use super::residency_staging::{
     probe_worker_io_and_rss, round2,
 };
 use super::supervisor::WorkerView;
-use crate::family::mem::{HostFacts, Provenance};
+use crate::family::mem::resource_cost::MemoryHeadroomInput;
+use crate::family::mem::resource_ledger::{
+    CommittedAllocation, PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerId,
+    ResourceOwnerKind,
+};
+use crate::family::mem::{HOST_LEDGER_STAGE_KEY_ENV, HostFacts, HostLedger, Provenance};
 use crate::weights::host_backing::{
     HostBackingClass, HostWeightBackingReceipt, LogicalRegionKind, SharedHostWeightBacking,
     WeightRegionExtent, host_weight_backing_enabled,
 };
+
+static STAGE_KEY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct StageGuard {
+    key: Option<String>,
+}
+
+impl StageGuard {
+    fn acquire(model_dir: &Path) -> Self {
+        if !HostLedger::enabled() {
+            return Self { key: None };
+        }
+        let staged_bytes = path_regular_file_bytes(model_dir);
+        if staged_bytes == 0 {
+            return Self { key: None };
+        }
+        let seq = STAGE_KEY_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        let key = format!(
+            "pid={}:seq={seq}:{}",
+            std::process::id(),
+            model_dir.display()
+        );
+        if HostLedger::try_stage(&key, staged_bytes) {
+            Self { key: Some(key) }
+        } else {
+            Self { key: None }
+        }
+    }
+
+    fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+}
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        if let Some(ref key) = self.key {
+            HostLedger::unstage(key);
+        }
+    }
+}
+
+fn path_regular_file_bytes(path: &Path) -> u64 {
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.is_file()
+    {
+        return meta.len();
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .fold(0u64, u64::saturating_add)
+}
+
+const MIB_BYTES: u64 = 1024 * 1024;
 
 const WORKER_KEY_ENV: &str = "ENGINESRV_API_KEY";
 const LISTEN_PREFIX: &str = "enginesrv listening on ";
@@ -337,6 +402,8 @@ struct ManagedSlot {
     last_used_seq: u64,
     /// When the phase became `Failed`; the cooldown starts there.
     failed_at: Option<Instant>,
+    owner_id: ResourceOwnerId,
+    resident_alloc: Option<CommittedAllocation>,
 }
 
 struct ResidencyInner {
@@ -416,6 +483,7 @@ pub(crate) struct ResidencyManager {
     backing_promote: Mutex<BackingPromoteState>,
     inner: Mutex<ResidencyInner>,
     active_stage: Mutex<Option<ActiveStageJob>>,
+    ledger: Arc<ResourceLedger>,
     switch_lock: Arc<tokio::sync::Mutex<()>>,
     inflight_zero: Notify,
     spawn_seq: AtomicU64,
@@ -437,10 +505,18 @@ impl ResidencyManager {
         binary: Option<PathBuf>,
         vram_probe: VramProbeFn,
     ) -> Result<Self, StartupError> {
+        let initial_reading = vram_probe();
+        let (dev_total, dev_free) = initial_reading.map_or((0, 0), |reading| {
+            let total = reading.total_mib.saturating_mul(MIB_BYTES);
+            let used = reading.used_mib.saturating_mul(MIB_BYTES);
+            (total, total.saturating_sub(used))
+        });
+        let ledger = Arc::new(ResourceLedger::from_current_host(dev_total, dev_free, 0));
         let mut slots = Vec::with_capacity(config.engines.len());
         for (idx, engine) in config.engines.iter().enumerate() {
             let raw = config.raw_engines.get(idx);
             let worker_config_json = build_worker_config_json(config, engine, raw);
+            let owner_id = ledger.register_owner(ResourceOwnerKind::ResidencyModel, &engine.id);
             slots.push(ManagedSlot {
                 spec: ManagedSpec {
                     id: engine.id.clone(),
@@ -455,9 +531,11 @@ impl ResidencyManager {
                 load_count: 0,
                 failed_at: None,
                 last_used_seq: 0,
+                owner_id,
+                resident_alloc: None,
             });
         }
-        let vram_baseline_mib = vram_probe().map(|reading| reading.used_mib);
+        let vram_baseline_mib = initial_reading.map(|reading| reading.used_mib);
         let stage_selection = predictive_stage_selection();
         if let Some(baseline) = vram_baseline_mib {
             eprintln!(
@@ -510,6 +588,7 @@ impl ResidencyManager {
                 switches: VecDeque::new(),
             }),
             active_stage: Mutex::new(None),
+            ledger,
             switch_lock: Arc::new(tokio::sync::Mutex::new(())),
             inflight_zero: Notify::new(),
             spawn_seq: AtomicU64::new(0),
@@ -525,6 +604,29 @@ impl ResidencyManager {
             "test_override_off"
         };
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resource_ledger_arc(&self) -> &Arc<ResourceLedger> {
+        &self.ledger
+    }
+
+    pub(crate) fn headroom_input(
+        &self,
+        domain: PhysicalMemoryDomain,
+        transient_peak_bytes: u64,
+    ) -> MemoryHeadroomInput {
+        let active_sessions = self
+            .inner
+            .lock()
+            .unwrap_or_else(poison)
+            .slots
+            .iter()
+            .filter(|s| matches!(s.phase, SlotPhase::Resident(_)))
+            .count();
+        self.ledger
+            .snapshot()
+            .to_headroom_input(domain, transient_peak_bytes, active_sessions)
     }
 
     /// Starts opt-in advisory in-process page-cache warming for a dormant managed engine ahead of
@@ -1027,14 +1129,27 @@ impl ResidencyManager {
             slot.spec.clone()
         };
 
+        let dev_domain = self.ledger.canonical_device_domain();
+        let headroom = self.headroom_input(dev_domain, 0);
+        if headroom.capacity_bytes > 0 && headroom.available_with_reclaim_bytes() == 0 {
+            eprintln!(
+                "residency: WARNING loading {target_id} with 0 bytes free+reclaimable in {:?} \
+                 (capacity={} committed={})",
+                dev_domain, headroom.capacity_bytes, headroom.committed_physical_bytes
+            );
+        }
+        let stage_guard = StageGuard::acquire(&spec.model_dir);
+        let stage_key = stage_guard.key().map(str::to_owned);
+
         let load_began = Instant::now();
         let binary = self.binary.clone();
         let seq = self.spawn_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let load_timeout = Duration::from_secs(self.policy.load_timeout_secs);
         let spawn_result = tokio::task::spawn_blocking(move || {
-            spawn_and_wait_ready(&spec, binary, seq, load_timeout)
+            spawn_and_wait_ready(&spec, binary, seq, load_timeout, stage_key.as_deref())
         })
         .await;
+        drop(stage_guard);
         let (worker, worker_io, load_profile) = match spawn_result {
             Ok(Ok((worker, worker_io, load_profile))) => {
                 (Arc::new(worker), worker_io, load_profile)
@@ -1069,6 +1184,11 @@ impl ResidencyManager {
                 .ok()
                 .flatten();
         let total_switch_ms = total_began.elapsed().as_secs_f64() * 1000.0;
+        let probe = Arc::clone(&self.vram_probe);
+        let post_load_mib = tokio::task::spawn_blocking(move || probe().map(|r| r.used_mib))
+            .await
+            .ok()
+            .flatten();
 
         let promote_candidate = self.host_weight_backing_enabled
             && !is_integrated_uma_host()
@@ -1105,6 +1225,19 @@ impl ResidencyManager {
             slot.load_count = slot.load_count.saturating_add(1);
             slot.inflight += 1;
             slot.last_used_seq = use_seq;
+            let baseline = self.vram_baseline_mib.unwrap_or(0);
+            let dev = self.ledger.canonical_device_domain();
+            slot.resident_alloc = post_load_mib.and_then(|used| {
+                let delta = used.saturating_sub(baseline).saturating_mul(MIB_BYTES);
+                (delta > 0 && self.ledger.domain_capacity(dev) > 0).then(|| {
+                    self.ledger.record_committed(
+                        slot.owner_id,
+                        dev,
+                        ResourceCategory::DenseWeights,
+                        delta,
+                    )
+                })
+            });
             let receipt = SwitchReceipt {
                 switch_id,
                 from_engine,
@@ -1315,6 +1448,7 @@ impl ResidencyManager {
         let mut inner = self.inner.lock().unwrap_or_else(poison);
         if let Some(slot) = inner.slots.iter_mut().find(|s| s.spec.id == victim_id) {
             slot.phase = SlotPhase::Dormant;
+            slot.resident_alloc = None;
         }
         Ok(out)
     }
@@ -1340,6 +1474,7 @@ impl ResidencyManager {
         if let Some(slot) = inner.slots.iter_mut().find(|s| s.spec.id == target_id) {
             slot.phase = SlotPhase::Failed(error.to_string());
             slot.failed_at = Some(Instant::now());
+            slot.resident_alloc = None;
         }
     }
 
@@ -1354,6 +1489,7 @@ impl ResidencyManager {
             for slot in &mut inner.slots {
                 if matches!(slot.phase, SlotPhase::Resident(_)) {
                     let old = std::mem::replace(&mut slot.phase, SlotPhase::Dormant);
+                    slot.resident_alloc = None;
                     if let SlotPhase::Resident(worker) = old {
                         list.push((slot.spec.id.clone(), worker));
                     }
@@ -1812,6 +1948,7 @@ fn spawn_and_wait_ready(
     binary: Option<PathBuf>,
     seq: u64,
     load_timeout: Duration,
+    stage_key: Option<&str>,
 ) -> Result<
     (
         LiveWorker,
@@ -1834,16 +1971,19 @@ fn spawn_and_wait_ready(
     std::fs::write(&config_path, &spec.worker_config_json)
         .map_err(|e| format!("residency worker failed to write config: {e}"))?;
 
-    let child_result = Command::new(&exe)
-        .arg("serve")
+    let mut cmd = Command::new(&exe);
+    cmd.arg("serve")
         .arg("--config")
         .arg(&config_path)
         .env(WORKER_KEY_ENV, &key)
         .env(super::supervisor::SUPERVISED_ENV, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+        .stderr(Stdio::piped());
+    if let Some(stage_key) = stage_key {
+        cmd.env(HOST_LEDGER_STAGE_KEY_ENV, stage_key);
+    }
+    let child_result = cmd.spawn();
     let mut child = match child_result {
         Ok(child) => child,
         Err(error) => {
@@ -3252,5 +3392,169 @@ httpd.serve_forever()
         );
         assert!(alpha_handle.is_reclaimed());
         assert_eq!(backings.lock().unwrap_or_else(poison).summary(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn residency_manager_tracks_owner_allocations_across_load_eviction_and_shutdown() {
+        if !python3_available() {
+            eprintln!(
+                "SKIPPED residency_manager_tracks_owner_allocations_across_load_eviction_and_shutdown: no python3 in PATH"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("resident-model");
+        let script = dir.path().join("mock-vram-worker.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import http.server, json, os, pathlib, signal, socketserver, sys, threading
+
+cfg = json.load(open(sys.argv[3]))
+eid = cfg["engines"][0]["id"]
+marker = pathlib.Path({marker:?})
+marker.write_text(eid)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        body = json.dumps({{"engines": [{{"id": eid, "model": eid, "state": "ready", "context_limit": 1024}}]}}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+port = httpd.server_address[1]
+
+def on_term(signum, frame):
+    if marker.exists():
+        marker.unlink()
+    threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+signal.signal(signal.SIGTERM, on_term)
+sys.stdout.write(f"enginesrv listening on 127.0.0.1:{{port}}\n")
+sys.stdout.flush()
+httpd.serve_forever()
+"#,
+                marker = marker.to_string_lossy()
+            ),
+        )
+        .expect("write script");
+        assert!(
+            Command::new("chmod")
+                .arg("+x")
+                .arg(&script)
+                .status()
+                .expect("chmod")
+                .success()
+        );
+
+        let cfg_path = dir.path().join("coord.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{
+              "listen": "127.0.0.1:0",
+              "api_key_env": "ENGINESRV_KEY",
+              "residency": {
+                "max_resident": 1,
+                "drain_timeout_secs": 10,
+                "load_timeout_secs": 15,
+                "vram_tolerance_mib": 128
+              },
+              "engines": [
+                {"id": "qwen36", "family": "fake", "model": "qwen36", "model_dir": "/tmp/q", "tokenizer_dir": "/tmp/t"},
+                {"id": "inkling2", "family": "fake", "model": "inkling2", "model_dir": "/tmp/i", "tokenizer_dir": "/tmp/t"}
+              ]
+            }"#,
+        )
+        .expect("write cfg");
+        let config = Config::from_file(&cfg_path).expect("parse cfg");
+        let policy = config.residency.clone().expect("policy");
+        let marker_probe = marker.clone();
+        let probe: VramProbeFn = Arc::new(move || {
+            let delta = match std::fs::read_to_string(&marker_probe).as_deref() {
+                Ok("qwen36") => 4000,
+                Ok("inkling2") => 1500,
+                _ => 0,
+            };
+            Some(VramReading {
+                used_mib: 1000 + delta,
+                total_mib: 24576,
+            })
+        });
+        let manager = Arc::new(
+            ResidencyManager::from_config_with(&config, policy, Some(script), probe)
+                .expect("manager"),
+        );
+        let ledger = manager.resource_ledger_arc();
+        let dev = ledger.canonical_device_domain();
+        let baseline_dev_committed = ledger.snapshot().domain(dev).committed_physical_bytes();
+        if dev == crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice {
+            assert_eq!(baseline_dev_committed, 1000 * MIB_BYTES);
+        }
+
+        let q_lease = manager
+            .ensure_resident("qwen36")
+            .await
+            .expect("load qwen36");
+        let q_snap = ledger.snapshot();
+        assert_eq!(
+            q_snap
+                .category(dev, ResourceCategory::DenseWeights)
+                .backed_bytes,
+            4000 * MIB_BYTES
+        );
+        assert_eq!(
+            q_snap.domain(dev).committed_physical_bytes(),
+            baseline_dev_committed + 4000 * MIB_BYTES
+        );
+        drop(q_lease);
+
+        let i_lease = manager
+            .ensure_resident("inkling2")
+            .await
+            .expect("swap to inkling2");
+        let i_snap = ledger.snapshot();
+        assert_eq!(
+            i_snap
+                .category(dev, ResourceCategory::DenseWeights)
+                .backed_bytes,
+            1500 * MIB_BYTES
+        );
+        assert_eq!(
+            i_snap.domain(dev).committed_physical_bytes(),
+            baseline_dev_committed + 1500 * MIB_BYTES
+        );
+        drop(i_lease);
+
+        manager.stop_all();
+        let end_snap = ledger.snapshot();
+        assert_eq!(
+            end_snap
+                .category(dev, ResourceCategory::DenseWeights)
+                .backed_bytes,
+            0
+        );
+        assert_eq!(
+            end_snap.domain(dev).committed_physical_bytes(),
+            baseline_dev_committed
+        );
+    }
+
+    #[test]
+    fn stage_guard_measures_single_gguf_and_tracks_directory_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gguf = dir.path().join("model.gguf");
+        std::fs::write(&gguf, vec![0u8; 4096]).expect("write gguf");
+        assert_eq!(path_regular_file_bytes(&gguf), 4096);
+        assert_eq!(path_regular_file_bytes(dir.path()), 4096);
+        assert_eq!(path_regular_file_bytes(&dir.path().join("missing")), 0);
+        // Without HOST_LEDGER enabled in test env, acquire returns an inactive guard cleanly.
+        let g = StageGuard::acquire(&gguf);
+        assert!(g.key().is_none());
     }
 }

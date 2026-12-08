@@ -150,6 +150,12 @@ impl TokenStepper for QwenResidentStep<'_> {
     fn reset(&mut self) -> Result<()> {
         self.reset_state()
     }
+
+    fn resource_ledger_arc(
+        &self,
+    ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+        Some(Arc::clone(&self.ledger))
+    }
 }
 
 impl ExecutorOps for QwenResidentStep<'_> {
@@ -262,6 +268,12 @@ impl ExecutorOps for QwenResidentStep<'_> {
 
     fn has_disk_tier(&self) -> bool {
         crate::family::kv_disk::DiskOwner::disk_ref(self).is_some()
+    }
+
+    fn resource_ledger_arc(
+        &self,
+    ) -> Option<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+        Some(std::sync::Arc::clone(&self.ledger))
     }
 
     /// No transient routing or draft state exists: the step keeps nothing between turns.
