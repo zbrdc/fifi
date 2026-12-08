@@ -8,7 +8,7 @@ Two kinds of values appear below:
 - An unset **switch** keeps its default. A set switch is on only for `1`, `true`, or `on` (ignoring spaces and case). Any other value turns it off.
 - A variable with **accepted values** refuses startup when set to anything else, unless the table says otherwise.
 
-For internal diagnostics, tracing, and experimental kernel flags, see [Internal and experimental environment variables](internal-environment.md).
+Internal diagnostics, tracing, and experimental kernel flags are not part of this reference.
 
 ## Build
 

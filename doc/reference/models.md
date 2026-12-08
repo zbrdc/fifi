@@ -15,7 +15,7 @@
 | `qwen3_8_27b_dense` | Qwen3.8-27B (dense) | in source tree (MLX) | no | Not qualified end to end; single-sequence MLX only. |
 | `fake` | Deterministic test fixture | yes | yes | Built-in echo engine; loads no weights. |
 
-See [Current status](../explanation/status.md) for qualification states (`merged`, `measured`, `qualified`, `enabled by default`) and [Serve a model without a config file](../how-to/serve-a-model.md) for CLI auto-detection rules.
+See [Serve a model without a config file](../how-to/serve-a-model.md) for CLI auto-detection rules. The table's qualification words (`merged`, `measured`, `qualified`, `enabled by default`) name how far each model is qualified.
 
 On CUDA (and Apple Silicon Metal), any valid `.gguf` quantization of `Qwen3.6-35B-A3B` in `model_dir` serves (`Q36_ALLOW_UNPINNED_GGUF=0` restricts startup to the pinned `Q4_K_M` file). When multiple `.gguf` files exist in a directory, the loader picks the pinned `Q4_K_M` file if present, else the largest valid file. To bind CUDA startup to an exact SHA-256 file digest, set [`qwen36.gguf_sha256`](configuration.md#gguf-content-pinning-cuda).
 

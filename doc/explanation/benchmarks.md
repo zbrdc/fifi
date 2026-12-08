@@ -13,7 +13,7 @@ Every figure comes from a request sent to `enginesrv` over HTTP, unless a table 
 
 Each section names the model, the weights, the hardware, the context length and the conditions of the run. Where the source of a run does not record a condition, the section says so.
 
-The renderer generates each chart on this page from `scripts/charts/measurements.json`. Every number in a chart has a record there that points to the table and row of the source that reported it. The [chart process](../../scripts/charts/README.md) describes how to add a measurement and how to render.
+The renderer generates each chart on this page from `scripts/charts/measurements.json`. Every number in a chart has a record there that points to the table and row of the source that reported it (the `scripts/charts/README.md` chart process notes live in the source repository and are not included in this publication).
 
 ## One RTX 3090 (24 GB): Qwen3.6-35B-A3B
 
@@ -176,7 +176,9 @@ For next-token agreement with llama.cpp on the same weights, see [fifi and llama
 
 ## How to reproduce
 
-- [`scripts/head_to_head`](../../scripts/head_to_head/README.md) runs fifi, llama.cpp, and mistral.rs side by side on one card. It writes a record for every measurement.
-- [`scripts/bench_long_context.py`](../../scripts/bench_long_context.py) measures one cold request at a chosen prompt length.
-- [`scripts/bench_prefix_returns.py`](../../scripts/bench_prefix_returns.py) measures a cold conversation, a repeat, a competing conversation, and a return to the first.
-- [`scripts/bench_mixed_load.py`](../../scripts/bench_mixed_load.py) measures two overlapping chat clients.
+These scripts live under `scripts/` in the source repository and are not included in this publication:
+
+- `scripts/head_to_head/README.md` runs fifi, llama.cpp, and mistral.rs side by side on one card. It writes a record for every measurement.
+- `scripts/bench_long_context.py` measures one cold request at a chosen prompt length.
+- `scripts/bench_prefix_returns.py` measures a cold conversation, a repeat, a competing conversation, and a return to the first.
+- `scripts/bench_mixed_load.py` measures two overlapping chat clients.

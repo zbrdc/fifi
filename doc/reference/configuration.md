@@ -53,13 +53,13 @@ Startup skips this check for `tokenizer_dir` because it holds only small text fi
 ### CUDA FP16 prefill attention
 
 FP16 prefill attention uses the default PTX path.
-Set [`FIFI_CUDA_ATTN_PREFILL_ADAPT=1`](internal-environment.md#build-and-cuda-diagnostics) to pick tensor-core or compact SIMT kernels from device shared-memory and thread limits (requires compatible PTX via [`INFERENCE_CUDA_ARCHS`](environment.md#build)).
+Set `FIFI_CUDA_ATTN_PREFILL_ADAPT=1` to pick tensor-core or compact SIMT kernels from device shared-memory and thread limits (requires compatible PTX via [`INFERENCE_CUDA_ARCHS`](environment.md#build)).
 
 ## Flash-Next MLX prefill
 
 Set `flash_next.prefill_budget_bytes` to enable chunked prompt processing on MLX (omitting it processes one token at a time).
 Startup chooses the largest fitting chunk up to `flash_next.prefill_chunk` (default `16`, range `1`–`2,048`).
-For wave-cap, prefix-budget, and decode-cache tuning flags (`FIFI_FLASH_NEXT_MLX_*`), see [Internal and experimental environment variables](internal-environment.md).
+The wave-cap, prefix-budget, and decode-cache tuning flags (`FIFI_FLASH_NEXT_MLX_*`) are internal and not documented here.
 
 ## `qwen36`
 
