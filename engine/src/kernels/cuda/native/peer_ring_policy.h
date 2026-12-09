@@ -98,9 +98,10 @@ constexpr int payload_blocks_for_device(int count, int sm_count,
         return 1;
     }
     const int blocks = (count + kValuesPerBlock - 1) / kValuesPerBlock;
-    const int sm_cap =
-        (sm_count > 0 && sm_count < kMaxBlocks) ? sm_count : kMaxBlocks;
-    return blocks < sm_cap ? blocks : sm_cap;
+    if (mode == MultiblockMode::Auto && sm_count > 0 && sm_count < kMaxBlocks) {
+        return blocks < sm_count ? blocks : sm_count;
+    }
+    return blocks < kMaxBlocks ? blocks : kMaxBlocks;
 }
 
 constexpr int payload_blocks(int count, bool enabled) {
@@ -152,6 +153,8 @@ static_assert(payload_blocks_for_device(262144, 28, MultiblockMode::Auto) == 28,
               "RTX 3060 (28 SMs) caps blocks at SM count");
 static_assert(payload_blocks_for_device(262144, 68, MultiblockMode::Auto) == 64,
               "RTX 3080 (68 SMs) caps blocks at kMaxBlocks");
+static_assert(payload_blocks_for_device(262144, 28, MultiblockMode::On) == 64,
+              "exact=1 mode scales up to kMaxBlocks without SM cap");
 static_assert(payload_blocks_for_device(8192, 68, MultiblockMode::On) == 4,
               "small multiblock payload scales linearly");
 

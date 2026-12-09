@@ -2884,7 +2884,7 @@ impl ResourceLedger {
         let _ = self.sync_slot_locked(&book, slot_dom, ResourceCategory::RecurrentState);
     }
 
-    /// Hot-path atomic update of explicitly pinned host bytes (`cudaHostAlloc` / `cudaHostRegister`),
+    /// Hot-path update of explicitly pinned host bytes (`cudaHostAlloc` / `cudaHostRegister`),
     /// tracked independently of Linux `/proc/self/status` `VmPin`/`VmLck` because `nvidia.ko` leaves them `0`.
     #[cfg(test)]
     #[inline]
@@ -2894,11 +2894,14 @@ impl ResourceLedger {
         category: ResourceCategory,
         pinned_bytes: u64,
     ) {
-        let slot = &self.slots[domain.index()][category.index()];
-        slot.pinned_bytes.store(pinned_bytes, Ordering::Relaxed);
+        let mut book = self.lock_book();
+        let _pub = self.publish_guard(&book);
+        let slot_dom = self.slot_domain(domain);
+        book.snapshot_overlays[slot_dom.index()][category.index()].pinned_bytes = pinned_bytes;
+        let _ = self.sync_slot_locked(&book, slot_dom, category);
     }
 
-    /// Hot-path atomic increment of `pinned_bytes` (returns new value).
+    /// Domain-normalized additive increment of `pinned_bytes` (returns combined value).
     #[cfg_attr(
         not(all(feature = "native-cuda", target_os = "linux")),
         allow(
@@ -2913,11 +2916,16 @@ impl ResourceLedger {
         category: ResourceCategory,
         delta: u64,
     ) -> u64 {
-        let slot = &self.slots[domain.index()][category.index()];
-        saturating_fetch_add(&slot.pinned_bytes, delta)
+        let mut book = self.lock_book();
+        let _pub = self.publish_guard(&book);
+        let slot_dom = self.slot_domain(domain);
+        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
+            slot.pinned_bytes = slot.pinned_bytes.saturating_add(delta);
+        })
+        .pinned_bytes
     }
 
-    /// Hot-path atomic decrement of `pinned_bytes` (returns new value).
+    /// Domain-normalized additive decrement of `pinned_bytes` (returns combined value).
     #[cfg_attr(
         not(all(feature = "native-cuda", target_os = "linux")),
         allow(
@@ -2932,8 +2940,13 @@ impl ResourceLedger {
         category: ResourceCategory,
         delta: u64,
     ) -> u64 {
-        let slot = &self.slots[domain.index()][category.index()];
-        saturating_fetch_sub(&slot.pinned_bytes, delta)
+        let mut book = self.lock_book();
+        let _pub = self.publish_guard(&book);
+        let slot_dom = self.slot_domain(domain);
+        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
+            slot.pinned_bytes = slot.pinned_bytes.saturating_sub(delta);
+        })
+        .pinned_bytes
     }
 
     #[inline]
@@ -5877,6 +5890,51 @@ mod tests {
             PhysicalMemoryDomain::HostRam,
             ResourceCategory::StagingBuffers,
             64 * MIB,
+        );
+        // Second staging reservation+commit+drop must not clobber live additive pinned_bytes.
+        ledger.add_pinned_bytes(
+            PhysicalMemoryDomain::HostRam,
+            ResourceCategory::StagingBuffers,
+            32 * MIB,
+        );
+        let stage_owner =
+            ledger.register_owner(ResourceOwnerKind::Staging, "concurrent-staging-check");
+        let stage_res = ledger
+            .try_reserve(
+                stage_owner,
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::StagingBuffers,
+                16 * MIB,
+            )
+            .expect("reserve second staging");
+        let stage_alloc = stage_res
+            .commit_bytes(16 * MIB, 16 * MIB, 16 * MIB)
+            .expect("commit second staging");
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers,
+                )
+                .pinned_bytes,
+            160 * MIB
+        );
+        drop(stage_alloc);
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers,
+                )
+                .pinned_bytes,
+            160 * MIB
+        );
+        ledger.sub_pinned_bytes(
+            PhysicalMemoryDomain::HostRam,
+            ResourceCategory::StagingBuffers,
+            32 * MIB,
         );
         ledger.record_host_ledger_promises(512 * MIB);
 

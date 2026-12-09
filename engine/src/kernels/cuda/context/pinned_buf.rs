@@ -370,10 +370,6 @@ impl PinnedBuf {
 
     /// Copies `bytes` directly from `self` at `src_offset` into `dst` at `dst_offset`
     /// without routing through an intermediate pageable bounce buffer.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "staged for Stage 2 cross-context pinned staging")
-    )]
     pub(crate) fn copy_to(
         &self,
         src_offset: usize,
