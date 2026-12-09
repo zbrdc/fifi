@@ -1521,7 +1521,18 @@ impl PeerTransportGroup {
         Ok(())
     }
 
-    pub(crate) fn log_startup(&self, label: &str, transport: super::peer::PeerTransportKind) {
+    pub(crate) fn log_startup(
+        &self,
+        label: &str,
+        transport: super::peer::PeerTransportKind,
+        fallback_reason: super::peer::PeerFallbackReason,
+    ) {
+        let effective_reason =
+            if self.sync_broadcasts && fallback_reason == super::peer::PeerFallbackReason::None {
+                super::peer::PeerFallbackReason::OperatorOverride
+            } else {
+                fallback_reason
+            };
         let ledger_pinned = self
             .ledger
             .snapshot()
@@ -1531,7 +1542,8 @@ impl PeerTransportGroup {
             )
             .pinned_bytes;
         eprintln!(
-            "{label}: transport={transport:?}, routes={:?}, links={:?}, host_reserved={}B, ledger_pinned={}B, combine_moe_sum={}",
+            "{label}: transport={transport:?}, reason={}, routes={:?}, links={:?}, host_reserved={}B, ledger_pinned={}B, combine_moe_sum={}",
+            effective_reason.as_str(),
             self.ring.routes(),
             self.link_profiles,
             self.ring.host_reserved_bytes(),

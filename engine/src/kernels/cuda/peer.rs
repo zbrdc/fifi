@@ -145,6 +145,43 @@ impl DeviceExecutionCapability {
     }
 }
 
+/// Machine-readable reason when peer execution diverges from unqualified homogeneous direct P2P.
+#[allow(
+    dead_code,
+    reason = "shared fallback taxonomy for topology, operator overrides, and cost/resource gates"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerFallbackReason {
+    /// Homogeneous native direct P2P across all peer pairs.
+    None,
+    /// Topology or model shape geometry cannot run direct symmetric peer routes.
+    UnsupportedGeometry,
+    /// Backend peer P2P access (`can_access_peer`) is unavailable or asymmetric across pairs.
+    MissingBackendOperation,
+    /// Heterogeneous mixed-CC or opt-in transport mode lacks standalone multi-GPU qualification.
+    MissingQualification,
+    /// Authoritative physical memory or pinned host staging admission constrained the route.
+    ResourceConstraint,
+    /// Operator configuration (`INFERENCE_CUDA_*` / `Q36_P2P_SYNC_BROADCAST`) selected an override.
+    OperatorOverride,
+    /// Cost model (`staged_link_effective_gb_s` / transfer estimator) selected host-staged execution.
+    CostBasedDecision,
+}
+
+impl PeerFallbackReason {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::UnsupportedGeometry => "unsupported_geometry",
+            Self::MissingBackendOperation => "missing_backend_operation",
+            Self::MissingQualification => "missing_qualification",
+            Self::ResourceConstraint => "resource_constraint",
+            Self::OperatorOverride => "operator_override",
+            Self::CostBasedDecision => "cost_based_decision",
+        }
+    }
+}
+
 /// Summary transport classification across all peer routes in a multi-GPU set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PeerTransportKind {
@@ -223,6 +260,7 @@ pub(crate) struct PeerExecutionPlan {
     pub(crate) devices: Vec<DeviceExecutionCapability>,
     pub(crate) link_profiles: Vec<PeerLinkProfile>,
     pub(crate) transport: PeerTransportKind,
+    pub(crate) fallback_reason: PeerFallbackReason,
     pub(crate) routes: Vec<Vec<LinkTransport>>,
     pub(crate) homogeneous_cc: bool,
 }
@@ -396,6 +434,13 @@ pub(crate) fn plan_peer_execution_with_links(
         (false, true) => PeerTransportKind::HostStaged,
         (_, false) => PeerTransportKind::DirectP2P,
     };
+    let fallback_reason = if any_host_staged {
+        PeerFallbackReason::MissingBackendOperation
+    } else if !homogeneous_cc {
+        PeerFallbackReason::MissingQualification
+    } else {
+        PeerFallbackReason::None
+    };
     let link_profiles: Vec<PeerLinkProfile> = (0..facts.len())
         .map(|i| {
             profiles
@@ -407,6 +452,7 @@ pub(crate) fn plan_peer_execution_with_links(
     tracing::info!(
         operation = "peer_topology_plan",
         mode = transport.as_str(),
+        reason = fallback_reason.as_str(),
         count = facts.len(),
         state = if homogeneous_cc {
             "homogeneous"
@@ -419,6 +465,7 @@ pub(crate) fn plan_peer_execution_with_links(
         devices,
         link_profiles,
         transport,
+        fallback_reason,
         routes,
         homogeneous_cc,
     })
@@ -633,8 +680,20 @@ mod tests {
         let plan = plan_peer_execution(&turing_ampere_p2p, mixed_policy).expect("mixed direct");
         assert!(!plan.homogeneous_cc);
         assert_eq!(plan.transport, PeerTransportKind::DirectP2P);
+        assert_eq!(
+            plan.fallback_reason,
+            PeerFallbackReason::MissingQualification
+        );
         assert!(plan.devices[0].supports_turing_plus && !plan.devices[0].supports_ampere_mma);
         assert!(plan.devices[1].supports_turing_plus && plan.devices[1].supports_ampere_mma);
+
+        let same_cc_direct = [
+            facts(0, (8, 6), &[true, true]),
+            facts(1, (8, 6), &[true, true]),
+        ];
+        let direct_plan =
+            plan_peer_execution(&same_cc_direct, PeerTopologyPolicy::strict()).expect("direct");
+        assert_eq!(direct_plan.fallback_reason, PeerFallbackReason::None);
 
         let turing_ampere_asymmetric = [
             facts(0, (7, 5), &[true, false]),
@@ -650,6 +709,10 @@ mod tests {
         let asymmetric_plan =
             plan_peer_execution(&turing_ampere_asymmetric, staged_policy).expect("asymmetric");
         assert_eq!(asymmetric_plan.transport, PeerTransportKind::Mixed);
+        assert_eq!(
+            asymmetric_plan.fallback_reason,
+            PeerFallbackReason::MissingBackendOperation
+        );
         assert_eq!(asymmetric_plan.route(0, 0), Some(LinkTransport::LocalSelf));
         assert_eq!(asymmetric_plan.route(0, 1), Some(LinkTransport::HostStaged));
         assert_eq!(asymmetric_plan.route(1, 0), Some(LinkTransport::DirectP2P));

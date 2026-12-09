@@ -1430,9 +1430,11 @@ fn make_multi(
         chunk_payload,
         exec_plan.ring_routes(),
     )?;
-    stack
-        .transport()
-        .log_startup("q36 cuda: card stack", exec_plan.transport);
+    stack.transport().log_startup(
+        "q36 cuda: card stack",
+        exec_plan.transport,
+        exec_plan.fallback_reason,
+    );
     crate::family::mem::alloc_sampler::sample("q36_card_stack");
     stages.begin("loading weights");
     // CardStack already allocated the state pools and arenas on these contexts.
