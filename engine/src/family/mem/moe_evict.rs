@@ -328,54 +328,365 @@ fn bad_request(msg: impl Into<String>) -> EngError {
     EngError::BadRequest(format!("moe_evict: {}", msg.into()))
 }
 
-/// Hardware and workload capability inputs governing automatic adaptive expert residency
-/// enablement when `FIFI_MOE_EVICT` is unset/`auto` and `FIFI_MOE_EVICT_POLICY` is unset (an
-/// explicit `FIFI_MOE_EVICT_POLICY=auto` sets `policy_override = Some(Auto)` as `explicit-env`).
+/// Routed expert feed-forward activation and weight layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct MoeEvictCapability {
+pub(crate) enum MoeActivationKind {
+    /// SwiGLU routed experts (`gate` + `up` -> SiLU * `up` -> `down`).
+    Swiglu,
+    /// Situ routed expert blocks.
+    Situ,
+    /// Other family-specific packed routed expert layout.
+    Other,
+}
+
+/// Execution host managing KV growth, Honeycomb reclamation, and calm-window restoration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MoeExecutionHost {
+    /// Shared `PooledStepHost` over `LoopStep` with `StepProgressiveKvCoordinator` (`sessions > 1`).
+    PooledLoopStep,
+    /// Single-session `LoopStep` / `SerialDecode` host (`sessions <= 1`).
+    SoloLoopStep,
+    /// Family-owned or alternative host outside shared pooled `LoopStep` arbitration.
+    Other,
+}
+
+/// Cold-expert staging backend backing evicted-expert reload transfers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MoeColdStagingBackend {
+    /// Default fixed-slot `ColdStageBank` double-buffered staging.
+    FixedColdStageBank,
+    /// Opt-in variable-stride `RawStagePool` (`FIFI_EXPERT_RAW_STAGE_POOL=1`).
+    RawStagePool,
+}
+
+/// Structural compatibility inputs for adaptive MoE expert residency.
+///
+/// Captures routed expert layout, routing cardinality, execution host, progressive-KV
+/// coordination, and cold-staging mechanism without using attention geometry as a proxy for
+/// model identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MoeEvictStructuralProfile {
+    /// Routed MoE layers eligible for block-granular compaction.
+    pub(crate) routed_layers: usize,
+    /// Total routed experts per MoE layer.
+    pub(crate) experts_per_layer: usize,
+    /// Active routed experts selected per token (`top_k`).
+    pub(crate) top_k: usize,
+    /// Routed block activation and weight layout.
+    pub(crate) activation: MoeActivationKind,
+    /// Whether a gated shared expert runs alongside routed experts.
+    pub(crate) has_gated_shared_expert: bool,
+    /// Execution host managing session concurrency, KV growth, and calm windows.
+    pub(crate) execution_host: MoeExecutionHost,
+    /// Active cold-staging backend.
+    pub(crate) staging_backend: MoeColdStagingBackend,
+    /// Whether shared progressive KV coordination (`FIFI_STEP_PROGRESSIVE_KV`) is active.
+    pub(crate) progressive_kv_active: bool,
+}
+
+impl MoeEvictStructuralProfile {
+    /// Structural profile for the shared Qwen routed-expert `LoopStep` path.
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) const fn qwen_routed_step(
+        routed_layers: usize,
+        experts_per_layer: usize,
+        top_k: usize,
+        pooled: bool,
+    ) -> Self {
+        Self {
+            routed_layers,
+            experts_per_layer,
+            top_k,
+            activation: MoeActivationKind::Swiglu,
+            has_gated_shared_expert: true,
+            execution_host: if pooled {
+                MoeExecutionHost::PooledLoopStep
+            } else {
+                MoeExecutionHost::SoloLoopStep
+            },
+            staging_backend: MoeColdStagingBackend::FixedColdStageBank,
+            progressive_kv_active: true,
+        }
+    }
+
+    /// Structural profile for the Raon-1 routed-expert `LoopStep` path.
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) const fn raon_routed_step(
+        routed_layers: usize,
+        experts_per_layer: usize,
+        top_k: usize,
+        pooled: bool,
+    ) -> Self {
+        Self {
+            routed_layers,
+            experts_per_layer,
+            top_k,
+            activation: MoeActivationKind::Situ,
+            has_gated_shared_expert: false,
+            execution_host: if pooled {
+                MoeExecutionHost::PooledLoopStep
+            } else {
+                MoeExecutionHost::SoloLoopStep
+            },
+            staging_backend: MoeColdStagingBackend::FixedColdStageBank,
+            progressive_kv_active: true,
+        }
+    }
+
+    /// Structural profile for packed routed-expert hosts outside shared pooled `LoopStep`.
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) const fn packed_other(
+        routed_layers: usize,
+        experts_per_layer: usize,
+        top_k: usize,
+    ) -> Self {
+        Self {
+            routed_layers,
+            experts_per_layer,
+            top_k,
+            activation: MoeActivationKind::Other,
+            has_gated_shared_expert: false,
+            execution_host: MoeExecutionHost::Other,
+            staging_backend: MoeColdStagingBackend::FixedColdStageBank,
+            progressive_kv_active: false,
+        }
+    }
+
+    /// Returns a copy with `staging_backend` updated from the resolved staging environment.
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) const fn with_staging_backend(
+        mut self,
+        staging_backend: MoeColdStagingBackend,
+    ) -> Self {
+        self.staging_backend = staging_backend;
+        self
+    }
+
+    /// Returns a copy with `progressive_kv_active` updated from resolved progressive-KV state.
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) const fn with_progressive_kv(mut self, progressive_kv_active: bool) -> Self {
+        self.progressive_kv_active = progressive_kv_active;
+        self
+    }
+
+    /// True when routed layer and expert cardinality can participate in block-granular eviction.
+    pub(crate) const fn is_structurally_compatible(self) -> bool {
+        self.routed_layers > 0
+            && self.experts_per_layer > 1
+            && self.top_k > 0
+            && self.top_k < self.experts_per_layer
+    }
+}
+
+/// Parses a `"major.minor"` compute-capability string from [`crate::family::execution_identity::DeviceRef`].
+pub(crate) fn parse_compute_capability(raw: Option<&str>) -> Option<(u32, u32)> {
+    let text = raw?.trim();
+    let (maj, min) = text.split_once('.')?;
+    let major = maj.parse::<u32>().ok()?;
+    let minor = min.parse::<u32>().ok()?;
+    (major > 0).then_some((major, minor))
+}
+
+/// Runtime hardware and startup-memory feasibility inputs for adaptive MoE residency.
+///
+/// Consumes authoritative [`crate::family::execution_identity::DeviceRef`] plus context
+/// memory-domain and startup-fit observations instead of introducing a separate device-facts type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MoeEvictRuntimeFeasibility {
     /// True on discrete NVIDIA CUDA GPUs (`!ctx.is_integrated()`).
     pub(crate) discrete_cuda: bool,
-    /// CUDA compute capability `(major, minor)`; automatic promotion requires Ampere+ (`sm_80+`).
-    pub(crate) compute_capability: (u32, u32),
-    /// True when the loaded checkpoint carries routed MoE experts supported by the shared
-    /// adaptive residency implementation.
-    pub(crate) routed_moe_supported: bool,
-    /// True when this family has empirical live-serving AND pressure-driven eviction/restoration
-    /// qualification authorizing default-on `FIFI_MOE_EVICT` when unset/`auto`.
-    pub(crate) evict_default_qualified: bool,
-    /// True when this family has empirical live compaction & rebalance qualification authorizing
-    /// automatic `MoeEvictPolicy::Auto` (calibrated `CostAware` vs `PhaseAware`, never enabling
-    /// `unified_cost_gate`) whenever `FIFI_MOE_EVICT` is active and `FIFI_MOE_EVICT_POLICY` is unset.
-    pub(crate) policy_auto_qualified: bool,
-    /// True when the startup VRAM envelope fits full-residency boot without forcing eviction or
-    /// host spillover (so `CompactedExpertStore` boots in zero-overhead `FullDirect` mode and
-    /// compacts only under live memory pressure).
+    /// CUDA compute capability `(major, minor)` resolved from `DeviceRef::compute_capability`.
+    pub(crate) compute_capability: Option<(u32, u32)>,
+    /// True when startup VRAM fits full-residency boot without forcing initial eviction or host
+    /// spillover (`FullDirect` boot, compacting only under live memory pressure).
     pub(crate) fits_full_residency_boot: bool,
-    /// True when an incompatible execution path or explicit host-spillover override is active
-    /// (e.g. `dflash2`, explicit `FIFI_HOST_EXPERT_BYTES > 0`, or non-GPU `FIFI_MOE_HEAT_TELEMETRY`).
+    /// True when an incompatible execution path or explicit override is active (e.g. `dflash2`,
+    /// explicit `FIFI_HOST_EXPERT_BYTES > 0`, or non-GPU `FIFI_MOE_HEAT_TELEMETRY`).
     pub(crate) incompatible_path: bool,
 }
 
-impl MoeEvictCapability {
-    /// True when capability and startup physical memory qualify for automatic `FIFI_MOE_EVICT`
-    /// enablement (`FullDirect` boot + demand-driven compaction under live memory pressure).
-    pub(crate) const fn qualifies_automatic_evict(self) -> bool {
+impl MoeEvictRuntimeFeasibility {
+    /// Builds runtime feasibility inputs from an authoritative [`crate::family::execution_identity::DeviceRef`].
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) fn from_device_ref(
+        device: &crate::family::execution_identity::DeviceRef,
+        discrete_cuda: bool,
+        fits_full_residency_boot: bool,
+        incompatible_path: bool,
+    ) -> Self {
+        Self {
+            discrete_cuda,
+            compute_capability: parse_compute_capability(device.compute_capability.as_deref()),
+            fits_full_residency_boot,
+            incompatible_path,
+        }
+    }
+
+    /// Queries authoritative `DeviceRef`, memory domain, and environment compatibility from a live
+    /// CUDA context.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn from_cuda_context(
+        ctx: &crate::kernels::cuda::CudaContext,
+        fits_full_residency_boot: bool,
+        extra_incompatible_path: bool,
+    ) -> Result<Self, EngError> {
+        let discrete_cuda = !ctx.is_integrated()?;
+        let device = ctx.device_ref()?;
+        let env_incompatible = auto_evict_env_incompatible()?;
+        Ok(Self::from_device_ref(
+            device,
+            discrete_cuda,
+            fits_full_residency_boot,
+            extra_incompatible_path || env_incompatible,
+        ))
+    }
+
+    /// True when `DeviceRef` reports an Ampere (`sm_80`) or newer CUDA architecture.
+    pub(crate) const fn is_ampere_or_newer(self) -> bool {
+        match self.compute_capability {
+            Some((major, _)) => major >= 8,
+            None => false,
+        }
+    }
+
+    /// True when runtime hardware and startup memory can support automatic `FIFI_MOE_EVICT`.
+    pub(crate) const fn is_runtime_feasible_for_auto_evict(self) -> bool {
         self.discrete_cuda
-            && self.compute_capability.0 >= 8
-            && self.routed_moe_supported
-            && self.evict_default_qualified
+            && self.is_ampere_or_newer()
             && self.fits_full_residency_boot
             && !self.incompatible_path
     }
 
-    /// True when capability qualifies for automatic `MoeEvictPolicy::Auto` (calibrated `CostAware`
-    /// vs `PhaseAware`, never auto-enabling `unified_cost_gate`) whenever eviction is active.
+    /// True when runtime hardware can support automatic `MoeEvictPolicy::Auto` when active.
+    pub(crate) const fn is_runtime_feasible_for_auto_policy(self) -> bool {
+        self.discrete_cuda && self.is_ampere_or_newer() && !self.incompatible_path
+    }
+}
+
+/// Audited qualification envelope governing automatic `FIFI_MOE_EVICT` and `FIFI_MOE_EVICT_POLICY`
+/// defaults when unset.
+///
+/// Qualification is never inferred from geometric similarity alone: each variant names an explicit
+/// audited operating envelope whose structural and runtime invariants must all hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MoeEvictQualificationEnvelope {
+    /// Audited discrete Ampere+ pooled `LoopStep` Qwen3.6-35B-A3B envelope: 40 routed SwiGLU
+    /// layers, 256 experts/layer, `top_k = 8`, gated shared expert, `PooledLoopStep` with active
+    /// `StepProgressiveKvCoordinator`, and default fixed `ColdStageBank` staging. Authorizes
+    /// automatic `FIFI_MOE_EVICT` and `FIFI_MOE_EVICT_POLICY=auto` on that exact envelope while
+    /// keeping solo starts and opt-in `RawStagePool` default-off for `FIFI_MOE_EVICT` (retaining
+    /// automatic `Auto` policy when explicitly armed with `FIFI_MOE_EVICT=1`).
+    PooledSwigluCompactedQualified,
+    /// Audited for automatic `MoeEvictPolicy::Auto` when explicitly armed (`FIFI_MOE_EVICT=1`),
+    /// keeping unset `FIFI_MOE_EVICT` default-off.
+    #[cfg(test)]
+    PolicyAutoOnly,
+    /// Unqualified for automatic enablement or automatic policy promotion (opt-in `Static` only).
+    Unqualified,
+}
+
+impl MoeEvictQualificationEnvelope {
+    /// True when this audited qualification envelope authorizes default-on `FIFI_MOE_EVICT` for
+    /// `structural`.
+    pub(crate) const fn authorizes_automatic_evict(
+        self,
+        structural: MoeEvictStructuralProfile,
+    ) -> bool {
+        match self {
+            Self::PooledSwigluCompactedQualified => {
+                structural.is_structurally_compatible()
+                    && matches!(structural.activation, MoeActivationKind::Swiglu)
+                    && structural.has_gated_shared_expert
+                    && matches!(structural.execution_host, MoeExecutionHost::PooledLoopStep)
+                    && matches!(
+                        structural.staging_backend,
+                        MoeColdStagingBackend::FixedColdStageBank
+                    )
+                    && structural.progressive_kv_active
+                    && structural.routed_layers == 40
+                    && structural.experts_per_layer == 256
+                    && structural.top_k == 8
+            }
+            #[cfg(test)]
+            Self::PolicyAutoOnly => false,
+            Self::Unqualified => false,
+        }
+    }
+
+    /// True when this audited qualification envelope authorizes automatic `MoeEvictPolicy::Auto`
+    /// whenever eviction is active on `structural`.
+    pub(crate) const fn authorizes_automatic_policy(
+        self,
+        structural: MoeEvictStructuralProfile,
+    ) -> bool {
+        match self {
+            Self::PooledSwigluCompactedQualified => {
+                structural.is_structurally_compatible()
+                    && matches!(structural.activation, MoeActivationKind::Swiglu)
+                    && structural.has_gated_shared_expert
+                    && structural.routed_layers == 40
+                    && structural.experts_per_layer == 256
+                    && structural.top_k == 8
+            }
+            #[cfg(test)]
+            Self::PolicyAutoOnly => structural.is_structurally_compatible(),
+            Self::Unqualified => false,
+        }
+    }
+}
+
+/// Complete capability and qualification descriptor separating structural compatibility, runtime
+/// feasibility, and audited automatic-default selection for `FIFI_MOE_EVICT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MoeEvictPathDescriptor {
+    pub(crate) structural: MoeEvictStructuralProfile,
+    pub(crate) feasibility: MoeEvictRuntimeFeasibility,
+    pub(crate) qualification: MoeEvictQualificationEnvelope,
+}
+
+impl MoeEvictPathDescriptor {
+    /// True when structural compatibility, runtime feasibility, and the audited qualification
+    /// envelope all authorize automatic `FIFI_MOE_EVICT` enablement when unset/`auto`.
+    pub(crate) const fn qualifies_automatic_evict(self) -> bool {
+        self.structural.is_structurally_compatible()
+            && self.feasibility.is_runtime_feasible_for_auto_evict()
+            && self
+                .qualification
+                .authorizes_automatic_evict(self.structural)
+    }
+
+    /// True when structural compatibility, runtime feasibility, and the audited qualification
+    /// envelope authorize automatic `MoeEvictPolicy::Auto` whenever eviction is active.
     pub(crate) const fn qualifies_automatic_policy(self) -> bool {
-        self.discrete_cuda
-            && self.compute_capability.0 >= 8
-            && self.routed_moe_supported
-            && self.policy_auto_qualified
-            && !self.incompatible_path
+        self.structural.is_structurally_compatible()
+            && self.feasibility.is_runtime_feasible_for_auto_policy()
+            && self
+                .qualification
+                .authorizes_automatic_policy(self.structural)
+    }
+
+    /// Machine-readable reason why automatic `FIFI_MOE_EVICT` stays off (`None` when qualified).
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) const fn auto_evict_fallback_reason(self) -> Option<&'static str> {
+        if !self.structural.is_structurally_compatible() {
+            return Some("unsupported_structure");
+        }
+        if !self.feasibility.discrete_cuda || !self.feasibility.is_ampere_or_newer() {
+            return Some("unsupported_hardware");
+        }
+        if self.feasibility.incompatible_path {
+            return Some("incompatible_path");
+        }
+        if !self.feasibility.fits_full_residency_boot {
+            return Some("resource_constrained");
+        }
+        if !self
+            .qualification
+            .authorizes_automatic_evict(self.structural)
+        {
+            return Some("missing_qualification");
+        }
+        None
     }
 }
 
@@ -411,8 +722,8 @@ pub(crate) fn auto_evict_env_incompatible() -> Result<bool, EngError> {
 /// Configuration for [`MoeEvictController`].
 ///
 /// Unresolved defaults stay conservative (`enabled = false`, `policy = Static`) until resolved
-/// against hardware and physical-memory capability via [`Self::resolve_with_capability`] (or
-/// [`Self::resolve_for_cuda_context`]), following `env_override.unwrap_or(qualified_default)`.
+/// against hardware, structural, and qualification contracts via [`Self::resolve_with_descriptor`]
+/// (or [`Self::resolve_for_cuda_path`]), following `env_override.unwrap_or(qualified_default)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MoeEvictConfig {
     /// Effective enabled state (explicit override or capability-resolved default).
@@ -523,13 +834,13 @@ impl MoeEvictConfig {
     }
 
     /// Resolves unset `FIFI_MOE_EVICT` and `FIFI_MOE_EVICT_POLICY` through
-    /// `env_override.unwrap_or(qualified_default)` against hardware and physical-memory capability.
+    /// `env_override.unwrap_or(qualified_default)` against [`MoeEvictPathDescriptor`].
     /// Explicit overrides (`=0`, `=1`, `=static`, etc.) always take precedence.
-    pub(crate) fn resolve_with_capability(mut self, cap: MoeEvictCapability) -> Self {
-        let qualified_enable = cap.qualifies_automatic_evict();
+    pub(crate) fn resolve_with_descriptor(mut self, descriptor: MoeEvictPathDescriptor) -> Self {
+        let qualified_enable = descriptor.qualifies_automatic_evict();
         self.enabled = self.enable_override.unwrap_or(qualified_enable);
         self.explicitly_disabled = self.enable_override == Some(false);
-        let qualified_policy = if self.enabled && cap.qualifies_automatic_policy() {
+        let qualified_policy = if self.enabled && descriptor.qualifies_automatic_policy() {
             MoeEvictPolicy::Auto
         } else {
             MoeEvictPolicy::Static
@@ -541,8 +852,11 @@ impl MoeEvictConfig {
     /// Resolves unset `FIFI_MOE_EVICT_POLICY` while keeping `self.enabled` unchanged (used by
     /// conditional fallback paths that already decided whether eviction is active).
     #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-    pub(crate) fn resolve_policy_with_capability(mut self, cap: MoeEvictCapability) -> Self {
-        let qualified_policy = if self.enabled && cap.qualifies_automatic_policy() {
+    pub(crate) fn resolve_policy_with_descriptor(
+        mut self,
+        descriptor: MoeEvictPathDescriptor,
+    ) -> Self {
+        let qualified_policy = if self.enabled && descriptor.qualifies_automatic_policy() {
             MoeEvictPolicy::Auto
         } else {
             MoeEvictPolicy::Static
@@ -551,51 +865,108 @@ impl MoeEvictConfig {
         self
     }
 
-    /// Resolves capability-driven automatic enablement and policy from a live CUDA context.
+    /// Resolves capability-driven automatic enablement and policy from a live CUDA context using
+    /// [`MoeEvictPathDescriptor`] (consuming `DeviceRef`, memory domain, staging backend, and
+    /// progressive-KV state) and emits one bounded startup resolution trace event.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn resolve_for_cuda_context(
+    pub(crate) fn resolve_for_cuda_path(
         self,
         ctx: &crate::kernels::cuda::CudaContext,
-        routed_moe_supported: bool,
-        evict_default_qualified: bool,
-        policy_auto_qualified: bool,
+        structural: MoeEvictStructuralProfile,
+        qualification: MoeEvictQualificationEnvelope,
         fits_full_residency_boot: bool,
-        incompatible_path: bool,
+        extra_incompatible_path: bool,
     ) -> Result<Self, EngError> {
-        let discrete_cuda = !ctx.is_integrated()?;
-        let compute_capability = ctx.device_attributes()?.compute_capability;
-        Ok(self.resolve_with_capability(MoeEvictCapability {
-            discrete_cuda,
-            compute_capability,
-            routed_moe_supported,
-            evict_default_qualified,
-            policy_auto_qualified,
+        let feasibility = MoeEvictRuntimeFeasibility::from_cuda_context(
+            ctx,
             fits_full_residency_boot,
-            incompatible_path,
-        }))
+            extra_incompatible_path,
+        )?;
+        let raw_stage = crate::expert_tier::raw_stage_pool_from_env()?;
+        let staging_backend = if raw_stage {
+            MoeColdStagingBackend::RawStagePool
+        } else {
+            MoeColdStagingBackend::FixedColdStageBank
+        };
+        let prog_env = crate::family::step::progressive_kv::StepProgressiveKvEnv::from_env()?;
+        let progressive_kv_active = prog_env.override_enabled.unwrap_or(
+            crate::family::step::progressive_kv::qualified_default_step_progressive_kv_for_cuda(
+                !feasibility.discrete_cuda,
+            ),
+        );
+        let descriptor = MoeEvictPathDescriptor {
+            structural: structural
+                .with_staging_backend(staging_backend)
+                .with_progressive_kv(progressive_kv_active),
+            feasibility,
+            qualification,
+        };
+        let resolved = self.resolve_with_descriptor(descriptor);
+        tracing::info!(
+            operation = "moe_expert_evict_resolve",
+            resource = "expert_weights",
+            strategy = resolved.policy.as_str(),
+            outcome = if resolved.enabled {
+                "armed"
+            } else if resolved.explicitly_disabled {
+                "operator_override"
+            } else {
+                "fallback_off"
+            },
+            reason = if resolved.explicitly_disabled {
+                "operator_override"
+            } else if resolved.enabled {
+                resolved.resolution_source()
+            } else {
+                descriptor
+                    .auto_evict_fallback_reason()
+                    .unwrap_or("missing_qualification")
+            },
+            "resolved adaptive MoE expert residency path"
+        );
+        Ok(resolved)
     }
 
     /// Resolves unset `FIFI_MOE_EVICT_POLICY` from a live CUDA context while preserving `enabled`.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    pub(crate) fn resolve_policy_for_cuda_context(
+    pub(crate) fn resolve_policy_for_cuda_path(
         self,
         ctx: &crate::kernels::cuda::CudaContext,
-        routed_moe_supported: bool,
-        policy_auto_qualified: bool,
-        incompatible_path: bool,
+        structural: MoeEvictStructuralProfile,
+        qualification: MoeEvictQualificationEnvelope,
+        extra_incompatible_path: bool,
     ) -> Result<Self, EngError> {
-        let discrete_cuda = !ctx.is_integrated()?;
-        let compute_capability = ctx.device_attributes()?.compute_capability;
-        Ok(self.resolve_policy_with_capability(MoeEvictCapability {
-            discrete_cuda,
-            compute_capability,
-            routed_moe_supported,
-            evict_default_qualified: false,
-            policy_auto_qualified,
-            fits_full_residency_boot: true,
-            incompatible_path,
-        }))
+        let feasibility =
+            MoeEvictRuntimeFeasibility::from_cuda_context(ctx, true, extra_incompatible_path)?;
+        let descriptor = MoeEvictPathDescriptor {
+            structural,
+            feasibility,
+            qualification,
+        };
+        Ok(self.resolve_policy_with_descriptor(descriptor))
+    }
+
+    /// Resolves unset `FIFI_MOE_EVICT_POLICY` from a live CUDA context for a packed routed host
+    /// outside shared pooled `LoopStep` (building its [`MoeEvictPathDescriptor`] from `geom`).
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn resolve_policy_for_packed_cuda(
+        self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        geom: MoeHeatGeometry,
+        packed: bool,
+        extra_incompatible_path: bool,
+    ) -> Result<Self, EngError> {
+        let structural = MoeEvictStructuralProfile::packed_other(
+            if packed { geom.layers } else { 0 },
+            geom.experts_per_layer,
+            geom.top_k,
+        );
+        self.resolve_policy_for_cuda_path(
+            ctx,
+            structural,
+            MoeEvictQualificationEnvelope::Unqualified,
+            extra_incompatible_path,
+        )
     }
 
     /// Returns `"explicit-env"` when `FIFI_MOE_EVICT` was explicitly set, else `"qualified-default"`.
@@ -5965,56 +6336,166 @@ mod tests {
 
     #[test]
     fn capability_resolution_promotes_qualified_discrete_ampere_and_preserves_rollbacks() {
-        let sm86_fit = MoeEvictCapability {
-            discrete_cuda: true,
-            compute_capability: (8, 6),
-            routed_moe_supported: true,
-            evict_default_qualified: true,
-            policy_auto_qualified: true,
-            fits_full_residency_boot: true,
-            incompatible_path: false,
+        let dev_sm86 = crate::family::execution_identity::DeviceRef {
+            name: None,
+            uuid: None,
+            compute_capability: Some("8.6".to_owned()),
+            sm_count: Some(82),
+            vram_total_bytes: None,
+            driver: None,
+            cuda_runtime: None,
+            unified_addressing: None,
+            managed_memory: None,
+            pcie_link: None,
         };
-        let sm86_policy_only = MoeEvictCapability {
-            evict_default_qualified: false,
-            policy_auto_qualified: true,
+        let dev_sm89 = crate::family::execution_identity::DeviceRef {
+            compute_capability: Some("8.9".to_owned()),
+            ..dev_sm86.clone()
+        };
+        let dev_sm75 = crate::family::execution_identity::DeviceRef {
+            compute_capability: Some("7.5".to_owned()),
+            ..dev_sm86.clone()
+        };
+        let dev_unknown = crate::family::execution_identity::DeviceRef {
+            compute_capability: None,
+            ..dev_sm86.clone()
+        };
+
+        assert_eq!(parse_compute_capability(Some("8.6")), Some((8, 6)));
+        assert_eq!(parse_compute_capability(Some("0.0")), None);
+        assert_eq!(parse_compute_capability(Some("invalid")), None);
+        assert_eq!(parse_compute_capability(None), None);
+
+        let qwen_pooled = MoeEvictStructuralProfile::qwen_routed_step(40, 256, 8, true);
+        let qwen_solo = MoeEvictStructuralProfile::qwen_routed_step(40, 256, 8, false);
+        let qwen_raw_stage = qwen_pooled.with_staging_backend(MoeColdStagingBackend::RawStagePool);
+        let qwen_no_prog_kv = qwen_pooled.with_progressive_kv(false);
+        let qwen_other_layout = MoeEvictStructuralProfile::qwen_routed_step(48, 128, 8, true);
+        let raon_pooled = MoeEvictStructuralProfile::raon_routed_step(24, 128, 6, true);
+        let inkling_packed = MoeEvictStructuralProfile::packed_other(20, 64, 4);
+        let invalid_struct = MoeEvictStructuralProfile::packed_other(0, 64, 4);
+
+        let sm86_fit_feas =
+            MoeEvictRuntimeFeasibility::from_device_ref(&dev_sm86, true, true, false);
+        let sm89_small_feas =
+            MoeEvictRuntimeFeasibility::from_device_ref(&dev_sm89, true, false, false);
+        let turing_feas = MoeEvictRuntimeFeasibility::from_device_ref(&dev_sm75, true, true, false);
+        let unknown_cc_feas =
+            MoeEvictRuntimeFeasibility::from_device_ref(&dev_unknown, true, true, false);
+        let xavier_feas =
+            MoeEvictRuntimeFeasibility::from_device_ref(&dev_sm86, false, true, false);
+        let dflash2_feas = MoeEvictRuntimeFeasibility::from_device_ref(&dev_sm86, true, true, true);
+
+        let sm86_fit = MoeEvictPathDescriptor {
+            structural: qwen_pooled,
+            feasibility: sm86_fit_feas,
+            qualification: MoeEvictQualificationEnvelope::PooledSwigluCompactedQualified,
+        };
+        let sm86_policy_only = MoeEvictPathDescriptor {
+            structural: qwen_solo,
+            feasibility: sm86_fit_feas,
+            qualification: MoeEvictQualificationEnvelope::PooledSwigluCompactedQualified,
+        };
+        let sm86_policy_only_env = MoeEvictPathDescriptor {
+            structural: qwen_pooled,
+            feasibility: sm86_fit_feas,
+            qualification: MoeEvictQualificationEnvelope::PolicyAutoOnly,
+        };
+        let sm86_raw_stage = MoeEvictPathDescriptor {
+            structural: qwen_raw_stage,
             ..sm86_fit
         };
-        let sm86_unqualified_family = MoeEvictCapability {
-            evict_default_qualified: false,
-            policy_auto_qualified: false,
+        let sm86_no_prog_kv = MoeEvictPathDescriptor {
+            structural: qwen_no_prog_kv,
             ..sm86_fit
         };
-        let sm89_small_vram = MoeEvictCapability {
-            discrete_cuda: true,
-            compute_capability: (8, 9),
-            routed_moe_supported: true,
-            evict_default_qualified: true,
-            policy_auto_qualified: true,
-            fits_full_residency_boot: false,
-            incompatible_path: false,
+        let sm86_other_layout = MoeEvictPathDescriptor {
+            structural: qwen_other_layout,
+            ..sm86_fit
         };
-        let xavier_sm72 = MoeEvictCapability {
-            discrete_cuda: false,
-            compute_capability: (7, 2),
-            routed_moe_supported: true,
-            evict_default_qualified: true,
-            policy_auto_qualified: true,
-            fits_full_residency_boot: true,
-            incompatible_path: false,
+        let sm86_unqualified_raon = MoeEvictPathDescriptor {
+            structural: raon_pooled,
+            feasibility: sm86_fit_feas,
+            qualification: MoeEvictQualificationEnvelope::Unqualified,
         };
-        let dflash2 = MoeEvictCapability {
-            incompatible_path: true,
+        let sm86_unqualified_inkling = MoeEvictPathDescriptor {
+            structural: inkling_packed,
+            feasibility: sm86_fit_feas,
+            qualification: MoeEvictQualificationEnvelope::Unqualified,
+        };
+        let sm89_small_vram = MoeEvictPathDescriptor {
+            feasibility: sm89_small_feas,
+            ..sm86_fit
+        };
+        let turing = MoeEvictPathDescriptor {
+            feasibility: turing_feas,
+            ..sm86_fit
+        };
+        let unknown_cc = MoeEvictPathDescriptor {
+            feasibility: unknown_cc_feas,
+            ..sm86_fit
+        };
+        let xavier_integrated = MoeEvictPathDescriptor {
+            feasibility: xavier_feas,
+            ..sm86_fit
+        };
+        let dflash2 = MoeEvictPathDescriptor {
+            feasibility: dflash2_feas,
+            ..sm86_fit
+        };
+        let unsupported_struct = MoeEvictPathDescriptor {
+            structural: invalid_struct,
             ..sm86_fit
         };
 
-        // 1. Unset env (and explicit `auto`) auto-enable eviction + `Auto` policy on qualified SM86+,
-        //    leaving opt-in/experimental controls (`mailbox`, `unified_cost`, `low_vram_shrink`) off.
+        assert_eq!(sm86_fit.auto_evict_fallback_reason(), None);
+        assert_eq!(
+            unsupported_struct.auto_evict_fallback_reason(),
+            Some("unsupported_structure")
+        );
+        assert_eq!(
+            turing.auto_evict_fallback_reason(),
+            Some("unsupported_hardware")
+        );
+        assert_eq!(
+            unknown_cc.auto_evict_fallback_reason(),
+            Some("unsupported_hardware")
+        );
+        assert_eq!(
+            xavier_integrated.auto_evict_fallback_reason(),
+            Some("unsupported_hardware")
+        );
+        assert_eq!(
+            dflash2.auto_evict_fallback_reason(),
+            Some("incompatible_path")
+        );
+        assert_eq!(
+            sm89_small_vram.auto_evict_fallback_reason(),
+            Some("resource_constrained")
+        );
+        for missing_qual in [
+            sm86_policy_only,
+            sm86_policy_only_env,
+            sm86_raw_stage,
+            sm86_no_prog_kv,
+            sm86_other_layout,
+            sm86_unqualified_raon,
+            sm86_unqualified_inkling,
+        ] {
+            assert_eq!(
+                missing_qual.auto_evict_fallback_reason(),
+                Some("missing_qualification")
+            );
+        }
+
+        // 1. Unset env (and explicit `auto`) auto-enable eviction + `Auto` policy on the qualified
+        //    discrete Ampere+ pooled SwiGLU envelope, leaving opt-in/experimental controls off.
         for enable_raw in [None, Some(""), Some("auto")] {
             let resolved = MoeEvictConfig::parse_env_full(
                 enable_raw, None, None, None, None, None, None, None, None, None,
             )
             .unwrap()
-            .resolve_with_capability(sm86_fit);
+            .resolve_with_descriptor(sm86_fit);
             assert!(resolved.enabled);
             assert!(!resolved.explicitly_disabled);
             assert_eq!(resolved.policy, MoeEvictPolicy::Auto);
@@ -6026,26 +6507,35 @@ mod tests {
             assert_eq!(resolved.policy_resolution_source(), "qualified-default");
         }
 
-        // 2. Policy-only scope (Qwen3.6 Slice 2A: eviction stays opt-in while explicit `=1`
-        //    auto-promotes `Auto` policy with `=static` rollback), unqualified families (Raon-1,
-        //    Inkling-2), small-VRAM cards, integrated Xavier, and `dflash2` keep eviction off.
-        for cap in [
+        // 2. Solo starts, opt-in RawStagePool, disabled progressive KV, non-qualified layouts,
+        //    unqualified families (Raon-1, Inkling-2), small-VRAM cards, pre-Ampere/unknown CC,
+        //    integrated/UMA devices, and `dflash2` keep unset eviction off.
+        for desc in [
             sm86_policy_only,
-            sm86_unqualified_family,
+            sm86_policy_only_env,
+            sm86_raw_stage,
+            sm86_no_prog_kv,
+            sm86_other_layout,
+            sm86_unqualified_raon,
+            sm86_unqualified_inkling,
             sm89_small_vram,
-            xavier_sm72,
+            turing,
+            unknown_cc,
+            xavier_integrated,
             dflash2,
+            unsupported_struct,
         ] {
             let resolved = MoeEvictConfig::parse_env_full(
                 None, None, None, None, None, None, None, None, None, None,
             )
             .unwrap()
-            .resolve_with_capability(cap);
+            .resolve_with_descriptor(desc);
             assert!(!resolved.enabled);
             assert_eq!(resolved.policy, MoeEvictPolicy::Static);
         }
-        // Explicit `FIFI_MOE_EVICT=1` on policy-qualified Qwen3.6 upgrades unset policy to `Auto`,
-        // while honoring explicit `FIFI_MOE_EVICT_POLICY=static` rollback.
+
+        // Explicit `FIFI_MOE_EVICT=1` on solo or RawStagePool SwiGLU still upgrades unset policy
+        // to `Auto`, while honoring explicit `FIFI_MOE_EVICT_POLICY=static` rollback.
         let qwen_explicit = MoeEvictConfig::parse_env_full(
             Some("1"),
             None,
@@ -6059,7 +6549,7 @@ mod tests {
             None,
         )
         .unwrap()
-        .resolve_with_capability(sm86_policy_only);
+        .resolve_with_descriptor(sm86_policy_only);
         assert!(qwen_explicit.enabled);
         assert_eq!(qwen_explicit.policy, MoeEvictPolicy::Auto);
         assert_eq!(qwen_explicit.resolution_source(), "explicit-env");
@@ -6080,31 +6570,34 @@ mod tests {
             None,
         )
         .unwrap()
-        .resolve_with_capability(sm86_policy_only);
+        .resolve_with_descriptor(sm86_policy_only);
         assert!(qwen_explicit_static.enabled);
         assert_eq!(qwen_explicit_static.policy, MoeEvictPolicy::Static);
         assert_eq!(
             qwen_explicit_static.policy_resolution_source(),
             "explicit-env"
         );
-        // Explicit `FIFI_MOE_EVICT=1` on an unqualified family stays conservative `Static` unless
-        // policy is also explicitly overridden.
-        let raon_explicit = MoeEvictConfig::parse_env_full(
-            Some("1"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap()
-        .resolve_with_capability(sm86_unqualified_family);
-        assert!(raon_explicit.enabled);
-        assert_eq!(raon_explicit.policy, MoeEvictPolicy::Static);
+
+        // Explicit `FIFI_MOE_EVICT=1` on an unqualified family or non-audited geometry stays
+        // conservative `Static` unless policy is also explicitly overridden.
+        for non_audited in [sm86_unqualified_raon, sm86_other_layout] {
+            let explicit = MoeEvictConfig::parse_env_full(
+                Some("1"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .resolve_with_descriptor(non_audited);
+            assert!(explicit.enabled);
+            assert_eq!(explicit.policy, MoeEvictPolicy::Static);
+        }
 
         // 3. Explicit rollback (`FIFI_MOE_EVICT=0`) overrides qualified discrete SM86+.
         let rolled_back = MoeEvictConfig::parse_env_full(
@@ -6120,7 +6613,7 @@ mod tests {
             None,
         )
         .unwrap()
-        .resolve_with_capability(sm86_fit);
+        .resolve_with_descriptor(sm86_fit);
         assert!(!rolled_back.enabled);
         assert!(rolled_back.explicitly_disabled);
         assert!(!rolled_back.allows_conditional_default());
@@ -6142,7 +6635,7 @@ mod tests {
             None,
         )
         .unwrap()
-        .resolve_with_capability(sm86_fit);
+        .resolve_with_descriptor(sm86_fit);
         assert!(static_policy.enabled);
         assert_eq!(static_policy.policy, MoeEvictPolicy::Static);
         assert_eq!(static_policy.resolution_source(), "qualified-default");
@@ -6163,20 +6656,19 @@ mod tests {
             None,
         )
         .unwrap()
-        .resolve_with_capability(xavier_sm72);
+        .resolve_with_descriptor(xavier_integrated);
         assert!(explicit_unqual.enabled);
         assert_eq!(explicit_unqual.policy, MoeEvictPolicy::Static);
         assert_eq!(explicit_unqual.resolution_source(), "explicit-env");
 
-        // 6. Conditional-default policy resolver upgrades qualified discrete SM86+ active
-        //    eviction to `Auto` while keeping unqualified families (`policy_auto_qualified = false`)
-        //    and explicit `static` rollbacks conservative.
+        // 6. Conditional-default policy resolver upgrades qualified active eviction to `Auto`
+        //    while keeping unqualified families (`Unqualified`) conservative.
         let qualified_auto = MoeEvictConfig::parse_env_full(
             None, None, None, None, None, None, None, None, None, None,
         )
         .unwrap()
         .enabled_for_eviction()
-        .resolve_policy_with_capability(sm86_fit);
+        .resolve_policy_with_descriptor(sm86_policy_only_env);
         assert!(qualified_auto.enabled);
         assert_eq!(qualified_auto.policy, MoeEvictPolicy::Auto);
         let unqualified_static = MoeEvictConfig::parse_env_full(
@@ -6184,7 +6676,7 @@ mod tests {
         )
         .unwrap()
         .enabled_for_eviction()
-        .resolve_policy_with_capability(sm86_unqualified_family);
+        .resolve_policy_with_descriptor(sm86_unqualified_inkling);
         assert!(unqualified_static.enabled);
         assert_eq!(unqualified_static.policy, MoeEvictPolicy::Static);
 

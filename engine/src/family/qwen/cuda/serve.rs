@@ -27,6 +27,7 @@ use crate::family::{
     engine_announce::{bounded_context, spawn_planned_engine},
     executor::{EitherExecutor, SerialDecode},
     flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec},
+    mem::moe_evict::{MoeEvictQualificationEnvelope, MoeEvictStructuralProfile},
     mem::resource_ledger::{PooledKvBackingSummary, ResourceLedger},
     project::Projector,
     project::cuda::{BorrowedLoader, CudaWeights, served_admission},
@@ -35,6 +36,7 @@ use crate::family::{
     sampler::Sampler,
     session::{DecodeSession, Kept, StoreLimits},
     session_park::SingleEngineGuard,
+    step::expert_store,
     step::pooled_host::{PooledDeviceStep, finish_pooled_step_host},
     step::prefill_geometry::PrefillGeometry,
     step::progressive_kv::StepProgressiveKvCoordinator,
@@ -138,20 +140,19 @@ fn load_card_step(
         )?;
         let free_vram = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
         let fits_boot = total_weight_bytes.saturating_add(reserve) <= free_vram;
-        let env_incompatible = crate::family::mem::moe_evict::auto_evict_env_incompatible()?;
-        // Default-on `FIFI_MOE_EVICT` stays held (`evict_default_qualified = false`) after
-        // Slice 2B cleared post-burst restoration and reload/swap churn, pending combined-stack
-        // qualification of live progressive-KV + physical-eviction overlap on deeper concurrent
-        // bursts with neutral-or-better wall time and J/tok vs `phase_only`. When explicitly armed
-        // (`=1`), discrete Ampere+ Qwen3.6 auto-selects calibrated `Auto` replacement policy
-        // (`=static` rolls back).
-        let evict_cfg = evict_cfg.resolve_for_cuda_context(
+        // Resolve adaptive MoE residency through the shared path descriptor (consuming DeviceRef,
+        // structural routed layout, staging backend, progressive-KV state, and audited pooled
+        // qualification envelope). Explicit FIFI_MOE_EVICT=0 and FIFI_MOE_EVICT_POLICY=static
+        // rollbacks always take precedence.
+        let routed = expert_store::routed_visit_entries(&model_layers).1.len();
+        let path_struct =
+            MoeEvictStructuralProfile::qwen_routed_step(routed, experts, used, sessions > 1);
+        let evict_cfg = evict_cfg.resolve_for_cuda_path(
             &ctx,
-            true,
-            false,
-            true,
+            path_struct,
+            MoeEvictQualificationEnvelope::PooledSwigluCompactedQualified,
             fits_boot,
-            dflash2 || env_incompatible,
+            dflash2,
         )?;
         if evict_cfg.enabled && !dflash2 {
             let moe_dims = crate::family::step::moe::Dims {

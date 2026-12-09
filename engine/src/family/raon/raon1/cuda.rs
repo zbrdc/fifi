@@ -23,7 +23,10 @@ use crate::EngError;
 use crate::family::kv_disk::RecurrenceDescriptor;
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::mem::DEVICE;
-use crate::family::mem::moe_evict::{MemoryPressureDemand, MoeEvictConfig, MoeEvictReport};
+use crate::family::mem::moe_evict::{
+    MemoryPressureDemand, MoeEvictConfig, MoeEvictQualificationEnvelope, MoeEvictReport,
+    MoeEvictStructuralProfile,
+};
 use crate::family::mem::moe_heat::{MoeHeatGeometry, MoeHeatReport};
 use crate::family::project::cuda::{
     BorrowedLoader, CudaWeight, CudaWeights, LoadOptions, Reserve, WeightLayout, served_admission,
@@ -553,14 +556,17 @@ impl Raon1Device {
             .saturating_add(state_and_margin)
             .saturating_add(target_kv.saturating_mul(kv_per_position))
             <= free_boot;
-        let env_incompatible = crate::family::mem::moe_evict::auto_evict_env_incompatible()?;
-        let evict_cfg = evict_cfg.resolve_for_cuda_context(
+        let evict_cfg = evict_cfg.resolve_for_cuda_path(
             &ctx,
-            true,
-            false,
-            false,
+            MoeEvictStructuralProfile::raon_routed_step(
+                spec.layers.saturating_sub(spec.leading_dense),
+                spec.experts as usize,
+                spec.experts_used as usize,
+                mode != RaonLoadMode::ForceSerial,
+            ),
+            MoeEvictQualificationEnvelope::Unqualified,
             fits_boot,
-            env_incompatible,
+            false,
         )?;
         let (load_names, fixed, routed_bytes, host_expert_bytes) =
             crate::family::step::expert_store::plan_or_filter_routed_load(
