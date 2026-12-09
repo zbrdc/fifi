@@ -446,7 +446,6 @@ fn matvec_invariant_columns_match_single_column_launches() {
     }
 }
 
-#[test]
 /// Small-shape twin of `matvec_invariant_columns_match_single_column_launches`: k 256 (one
 /// super-block) onto a handful of rows, which is what a synthetic step fixture projects. Both the
 /// plain and the invariant entry are checked against single-column launches, and every
@@ -537,6 +536,7 @@ fn matvec_small_shapes_columns_match_single_column_launches() {
     );
 }
 
+#[test]
 fn quant_sizes_are_pure_and_exact() {
     assert_eq!(QuantType::Q4K.block_size(), 256);
     assert_eq!(QuantType::Q4K.block_bytes(), 144);
