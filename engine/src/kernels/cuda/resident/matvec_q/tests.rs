@@ -447,6 +447,96 @@ fn matvec_invariant_columns_match_single_column_launches() {
 }
 
 #[test]
+/// Small-shape twin of `matvec_invariant_columns_match_single_column_launches`: k 256 (one
+/// super-block) onto a handful of rows, which is what a synthetic step fixture projects. Both the
+/// plain and the invariant entry are checked against single-column launches, and every
+/// (entry, type, rows, ncols, column) whose bits differ is printed.
+#[test]
+fn matvec_small_shapes_columns_match_single_column_launches() {
+    if !testkit::device_present("matvec_small_shapes_columns_match_single_column_launches") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let k = 256usize;
+    let mut differing = Vec::new();
+    let mut checked = 0usize;
+    for (ti, ty) in [
+        QuantType::Q80,
+        QuantType::Q4K,
+        QuantType::Q50,
+        QuantType::Q6K,
+        QuantType::Q5K,
+        QuantType::Q40,
+        QuantType::Q3K,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for rows in [1usize, 2, 3, 4, 5, 8, 16, 37, 64, 256] {
+            let (w, x_q8, row_bytes) = rig(&ctx, &stream, ty, k, rows, 8, 0xB08_0000 + ti as u64);
+            for (name, invariant) in [("plain", false), ("invariant", true)] {
+                let run = |x: DeviceRange<'_>, y: &DeviceBuffer, ncols: usize| {
+                    let call = MatvecCall {
+                        ty,
+                        w: w.range(0, w.bytes()).expect("w range"),
+                        x_q8: x,
+                        y: y.range(0, rows * ncols * 4).expect("y range"),
+                        k,
+                        rows,
+                        ncols,
+                    };
+                    if invariant {
+                        ctx.matvec_q_invariant(&stream, call)
+                    } else {
+                        ctx.matvec_q(&stream, call)
+                    }
+                };
+                let mut single = Vec::with_capacity(8);
+                for c in 0..8 {
+                    let y = testkit::upload_filled(&ctx, 0, rows * 4);
+                    run(
+                        x_q8.range(c * row_bytes, row_bytes).expect("x range"),
+                        &y,
+                        1,
+                    )
+                    .expect("single");
+                    stream.synchronize().expect("drain");
+                    single.push(read_f32(&ctx, &y, rows * 4));
+                }
+                for ncols in 1..=8 {
+                    let y = testkit::upload_filled(&ctx, 0, rows * ncols * 4);
+                    run(
+                        x_q8.range(0, ncols * row_bytes).expect("x range"),
+                        &y,
+                        ncols,
+                    )
+                    .expect("batch");
+                    stream.synchronize().expect("drain");
+                    let got = read_f32(&ctx, &y, rows * ncols * 4);
+                    for (c, want) in single.iter().enumerate().take(ncols) {
+                        checked += 1;
+                        let bad = (0..rows)
+                            .filter(|&r| got[c * rows + r].to_bits() != want[r].to_bits())
+                            .count();
+                        if bad != 0 {
+                            differing.push((name, format!("{ty:?}"), rows, ncols, c, bad));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "matvec small shapes (k {k}): {checked} columns checked; differing (entry, type, rows, ncols, column, rows_hit) = {differing:?}"
+    );
+    assert!(
+        differing.is_empty(),
+        "{} of the small-shape columns differ from their single-column launch",
+        differing.len()
+    );
+}
+
 fn quant_sizes_are_pure_and_exact() {
     assert_eq!(QuantType::Q4K.block_size(), 256);
     assert_eq!(QuantType::Q4K.block_bytes(), 144);
