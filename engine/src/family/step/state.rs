@@ -42,7 +42,8 @@ pub(crate) struct VisitStateSpec {
 
 pub(crate) struct State<B = DefaultBuffer> {
     rows: usize,
-    /// Contract 4 session-state epoch: advanced by every rewind, restore or rollback
+    /// Contract 4 session-state epoch: advanced through `State::lifecycle(StateTransition)`
+    /// by every rewind, rollback, restore or reset; never by a capacity growth
     /// (`keep::put_back`, `keep::reset_running`) and read at a checkpoint.
     epoch: std::sync::atomic::AtomicU64,
     /// Contract 4: the kind that last advanced the epoch (0 = untouched).
@@ -763,6 +764,24 @@ impl State<DefaultBuffer> {
                 dst.range(0, dst.bytes())?,
             )?;
         }
+        // Contract 4: growth is computationally transparent, with or without rows to carry. The
+        // structure checks above have passed, so from here the grown state is the successor of
+        // this one: it keeps the lifecycle epoch and the kind of the state it replaces and
+        // records the next backing generation (monotonic across successive growths). A failed
+        // copy below drops `grown` and leaves this state, epoch and generation as they were.
+        grown
+            .epoch
+            .store(self.epoch(), std::sync::atomic::Ordering::Relaxed);
+        grown.last_transition.store(
+            self.last_transition
+                .load(std::sync::atomic::Ordering::Relaxed),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        grown.backing.store(
+            self.backing_generation(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        grown.rebacked();
         if fed == 0 {
             return Ok(grown);
         }
@@ -838,17 +857,6 @@ impl State<DefaultBuffer> {
                 ctx.copy_device(stream, si.range(0, bytes)?, di.range(0, bytes)?)?;
             }
         }
-        // Contract 4: growth is computationally transparent. The grown state keeps the lifecycle
-        // epoch of the state it replaces and records the new backing generation.
-        grown
-            .epoch
-            .store(self.epoch(), std::sync::atomic::Ordering::Relaxed);
-        grown.last_transition.store(
-            self.last_transition
-                .load(std::sync::atomic::Ordering::Relaxed),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        grown.rebacked();
         Ok(grown)
     }
 
@@ -1685,11 +1693,11 @@ impl State {
     ) -> Result<(), EngError> {
         self.validate_import(snap, target_fed)?;
         let spans = self.collect_snapshot_spans(&snap.shape, snap.fed, target_fed)?;
+        self.lifecycle(StateTransition::Restore);
+
         if spans.is_empty() {
             return Ok(());
         }
-
-        self.lifecycle(StateTransition::Restore);
 
         let chunk_cap = stage.chunk_bytes;
         let host_bytes: &[u8] = &snap.data;
@@ -2286,6 +2294,10 @@ fn try_alloc_zeroed(len: usize) -> Result<Vec<u8>, EngError> {
 pub(crate) struct DeltaCheckpoints {
     rings: Vec<crate::kernels::cuda::DeviceBuffer>,
     records: Vec<crate::kernels::cuda::DeviceBuffer>,
+    /// Contract 4: the backing generation of the state this set was sized for. Capacity growth
+    /// keeps the delta buffers' sizes, so a set stays valid across it; anything else that
+    /// changes them makes the set stale, and [`Self::restore`] refuses it.
+    backing: u64,
 }
 
 #[cfg(feature = "native-cuda")]
@@ -2309,10 +2321,22 @@ impl DeltaCheckpoints {
             rings.push(ctx.allocate(ring_buf.bytes())?);
             records.push(ctx.allocate(record_buf.bytes())?);
         }
-        Ok(Some(Self { rings, records }))
+        Ok(Some(Self {
+            rings,
+            records,
+            backing: state.backing_generation(),
+        }))
     }
 
     /// Returns destination device ranges for visit `slot` in checkpoint row `row`.
+    /// The backing generation this set was sized for (contract 4).
+    #[allow(
+        dead_code,
+        reason = "read beside the state's generation by the lifecycle tests and diagnostics"
+    )]
+    pub(crate) fn backing_generation(&self) -> u64 {
+        self.backing
+    }
     pub(crate) fn ranges_for(
         &self,
         row: usize,
@@ -2366,10 +2390,19 @@ impl DeltaCheckpoints {
         let Some((dst_ring, dst_record)) = state.delta_buffers_opt() else {
             return Ok(());
         };
-        state.lifecycle(StateTransition::Rollback);
         let idx = kept_rows - 1;
         let src_ring = &self.rings[idx];
         let src_record = &self.records[idx];
+        if src_ring.bytes() != dst_ring.bytes() || src_record.bytes() != dst_record.bytes() {
+            return Err(EngError::BadRequest(format!(
+                "delta checkpoints sized for ring {} / record {} bytes do not fit this state's ring {} / record {} bytes",
+                src_ring.bytes(),
+                src_record.bytes(),
+                dst_ring.bytes(),
+                dst_record.bytes()
+            )));
+        }
+        state.lifecycle(StateTransition::Rollback);
         ctx.copy_device(
             stream,
             src_ring.range(0, src_ring.bytes())?,
@@ -2729,6 +2762,50 @@ mod tests {
                 grown.backing_generation(),
                 backing + 1,
                 "growth records a new backing generation"
+            );
+            let regrown = grown
+                .grow_cuda(
+                    &ctx,
+                    &stream,
+                    &uniform_layout(1, 16, 32, 1, 48, row_shape, q8_kv),
+                    fed,
+                )
+                .expect("second growth");
+            assert_eq!(regrown.epoch(), epoch, "a second growth keeps the epoch");
+            assert_eq!(regrown.last_transition(), Some(StateTransition::Restore));
+            assert_eq!(
+                regrown.backing_generation(),
+                backing + 2,
+                "the backing generation advances monotonically"
+            );
+            let empty = regrown
+                .grow_cuda(
+                    &ctx,
+                    &stream,
+                    &uniform_layout(1, 16, 32, 1, 96, row_shape, q8_kv),
+                    0,
+                )
+                .expect("growth without rows");
+            assert_eq!(
+                (
+                    empty.epoch(),
+                    empty.last_transition(),
+                    empty.backing_generation()
+                ),
+                (epoch, Some(StateTransition::Restore), backing + 3),
+                "a growth that carries no rows is as transparent as any other"
+            );
+            let refused = regrown.grow_cuda(
+                &ctx,
+                &stream,
+                &uniform_layout(1, 32, 32, 1, 96, row_shape, q8_kv),
+                fed,
+            );
+            assert!(refused.is_err(), "a layout of another structure is refused");
+            assert_eq!(
+                (regrown.epoch(), regrown.backing_generation()),
+                (epoch, backing + 2),
+                "a refused growth leaves the state, epoch and generation as they were"
             );
             stream.synchronize().expect("sync");
 
@@ -4599,6 +4676,64 @@ mod tests {
         assert_eq!(
             (state.epoch(), state.last_transition()),
             (1, Some(StateTransition::Rollback))
+        );
+        stream.synchronize().expect("sync");
+    }
+
+    #[test]
+    fn a_delta_checkpoint_set_of_another_backing_is_refused_without_advancing_the_epoch() {
+        if !crate::kernels::cuda::device_present(
+            "a_delta_checkpoint_set_of_another_backing_is_refused_without_advancing_the_epoch",
+        ) {
+            return;
+        }
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let zeroed =
+            crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx));
+        let state = State::from_layout(&zeroed, &small_layout(16)).expect("state");
+        let checkpoints = DeltaCheckpoints::allocate(&ctx, &state, 8)
+            .expect("allocate")
+            .expect("the layout carries delta buffers");
+        assert_eq!(checkpoints.backing_generation(), state.backing_generation());
+        let other = State::from_layout(
+            &zeroed,
+            &uniform_layout(
+                1,
+                32,
+                32,
+                1,
+                16,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 64,
+                },
+                false,
+            ),
+        )
+        .expect("a state with other delta buffers");
+        assert!(
+            checkpoints.restore(&ctx, &stream, &other, 3).is_err(),
+            "a set sized for another backing is refused"
+        );
+        assert_eq!(
+            (other.epoch(), other.last_transition()),
+            (0, None),
+            "a refused rollback touches neither the state nor the epoch"
+        );
+        let grown = state
+            .grow_cuda(&ctx, &stream, &small_layout(64), 12)
+            .expect("growth");
+        assert_eq!(
+            grown.backing_generation(),
+            checkpoints.backing_generation() + 1
+        );
+        checkpoints
+            .restore(&ctx, &stream, &grown, 3)
+            .expect("capacity growth keeps the delta buffers: the set is still valid");
+        assert_eq!(
+            (grown.epoch(), grown.last_transition()),
+            (state.epoch() + 1, Some(StateTransition::Rollback))
         );
         stream.synchronize().expect("sync");
     }

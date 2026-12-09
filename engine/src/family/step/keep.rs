@@ -106,14 +106,16 @@ pub(crate) fn put_back(state: &State, stream: &DeviceStream, kept: &Kept) -> Res
             "a kept step state has another shape than the step".to_owned(),
         ));
     }
+    // Contract 4: the gate passes at write start, after the two checks above refused a stale or
+    // misshapen snapshot without touching the state. A write-back that fails part-way zeros the
+    // running state, and that reset records its own transition.
+    state.lifecycle(StateTransition::Rewind);
     let result = state
         .running()
         .zip(&kept.parts)
         .try_for_each(|(buffer, part)| buffer.write_at_enqueue(stream, 0, part));
     if result.is_err() {
         let _ = reset_running(state, stream);
-    } else {
-        state.lifecycle(StateTransition::Rewind);
     }
     result
 }
@@ -121,13 +123,12 @@ pub(crate) fn put_back(state: &State, stream: &DeviceStream, kept: &Kept) -> Res
 /// Queues the zeros of a new sequence for the running state alone. The cache planes keep their
 /// rows: a step reads no row at or above its position.
 pub(crate) fn reset_running(state: &State, stream: &DeviceStream) -> Result<(), EngError> {
-    let result = state
+    // Contract 4: at write start, so a zeroing that fails part-way still leaves a state no
+    // checkpoint of its origin can be equated with.
+    state.lifecycle(StateTransition::ResetRunning);
+    state
         .running()
-        .try_for_each(|buffer| buffer.zero_at(stream, 0, buffer.bytes()));
-    if result.is_ok() {
-        state.lifecycle(StateTransition::Rewind);
-    }
-    result
+        .try_for_each(|buffer| buffer.zero_at(stream, 0, buffer.bytes()))
 }
 
 /// Whether the host has room for one more kept step state of `bytes` now.
@@ -173,6 +174,19 @@ mod tests {
         let stream = ctx.stream().expect("cuda stream");
         let state = State::from_layout(&Zeroed(OnDevice(&ctx)), &layout()).expect("state");
         assert_eq!(state.epoch(), 0, "a new step starts at epoch 0");
+        let misshapen = Kept {
+            rows: 3,
+            parts: vec![vec![0u8; 7]],
+        };
+        assert!(
+            put_back(&state, &stream, &misshapen).is_err(),
+            "a kept state of another shape is refused"
+        );
+        assert_eq!(
+            (state.epoch(), state.last_transition()),
+            (0, None),
+            "a refused write-back touches neither the state nor the epoch"
+        );
         let kept = keep(&state, &stream, 3).expect("kept");
         put_back(&state, &stream, &kept).expect("put back");
         assert_eq!(state.epoch(), 1, "a write-back advances the epoch");
