@@ -61,8 +61,9 @@ mod device {
     use std::rc::Rc;
 
     /// The reserve left free after the weights and the admitted state: allocator slack and the
-    /// row scratch of a chunk. Not a model limit; a runtime headroom with its reason.
-    const RESERVE_BYTES: u64 = 2 << 30;
+    /// row scratch of a chunk. Not a model limit; a runtime headroom with its reason, read from the
+    /// shared device policy table (`DEVICE.load_headroom * 2`, matching `admission.rs`).
+    const RESERVE_BYTES: u64 = crate::family::mem::DEVICE.load_headroom.saturating_mul(2);
 
     /// The bytes one admitted position holds in every layer: K and V, f16, two KV heads of 128.
     pub(super) fn bytes_per_cell(spec: MiniCPM5Spec) -> u64 {

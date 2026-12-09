@@ -826,16 +826,9 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
                 .unwrap_or_else(|| args.model_dir.clone()),
             family: family.to_string(),
             model: None,
-            context_limit: matches!(
-                family,
-                RAON1_FAMILY
-                    | MINICPM5_FAMILY
-                    | sensenova::FAMILY
-                    | crate::family::inkling2::FAMILY
-                    | crate::family::flint::FAMILY
-            )
-            .then_some(args.context_limit)
-            .flatten(),
+            context_limit: (!uses_qwen36_options(family) && supports_runtime_context_limit(family))
+                .then_some(args.context_limit)
+                .flatten(),
             think_replay: None,
             notice_toolwrap: None,
             spell_check: None,
@@ -1896,14 +1889,28 @@ mod tests {
             let mut with_flag = args_for(dir.path());
             with_flag.context_limit = Some(4096);
             // Families on the shared planned-context start take --context; others refuse it.
-            if matches!(
+            let accepts_context = matches!(
                 *family,
                 super::RAON1_FAMILY
+                    | super::MINICPM5_FAMILY
                     | crate::family::qwen::sensenova::FAMILY
                     | crate::family::inkling2::FAMILY
                     | crate::family::flint::FAMILY
-            ) {
-                assert!(discover(&with_flag).is_ok(), "{architecture}: --context");
+            );
+            assert_eq!(
+                accepts_context,
+                super::supports_runtime_context_limit(family),
+                "{architecture}: supports_runtime_context_limit must agree"
+            );
+            if accepts_context {
+                let discovered_with = discover(&with_flag)
+                    .unwrap_or_else(|error| panic!("{architecture}: --context: {}", error.0));
+                let config_with = super::config_from(&discovered_with, &with_flag);
+                assert_eq!(
+                    config_with.engines[0].context_limit,
+                    Some(4096),
+                    "{architecture}: --context propagates into EngineConfig"
+                );
             } else {
                 let error = discover(&with_flag).unwrap_err().0;
                 assert!(error.contains("--context is not an option"), "{error}");

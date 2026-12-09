@@ -659,23 +659,18 @@ fn tiered_step_refuses_capture_with_a_typed_error() {
 /// them, so it must be declared before the state and drop first.
 #[test]
 fn the_step_graph_is_declared_before_the_state() {
-    let source = include_str!("step.rs");
-    let start = source
-        .find("pub(crate) struct QwenResidentStep<'a> {")
-        .expect("the step struct");
-    let end = start
-        + source[start..]
-            .find("\n}\n")
-            .expect("the end of the struct");
-    let fields = &source[start..end];
+    let fields = code_only(struct_section("pub(crate) struct QwenResidentStep<'a> {"));
     let declared = |name: &str| -> usize {
-        let needle = format!("\n    {name}: ");
-        fields
-            .find(&needle)
-            .unwrap_or_else(|| panic!("the field {name:?} is not declared in the step struct"))
+        for vis in ["", "pub ", "pub(super) ", "pub(crate) "] {
+            let needle = format!("\n    {vis}{name}: ");
+            if let Some(at) = fields.find(&needle) {
+                return at;
+            }
+        }
+        panic!("the field {name:?} is not declared in the step struct")
     };
     let graph = declared("graph");
-    for later in ["state", "context", "stream"] {
+    for later in ["context", "res", "state", "stream"] {
         assert!(
             graph < declared(later),
             "the one-row graph must be declared before {later}: it drops first"
