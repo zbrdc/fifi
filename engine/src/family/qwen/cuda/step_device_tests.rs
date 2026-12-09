@@ -8572,7 +8572,7 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
             }
         }
     }
-    for n in [7usize, 8] {
+    for n in 2..=8 {
         let mut diverging = Vec::new();
         let mut first_tap_identical = [0usize; TAPS];
         let mut diverging_rows = vec![0usize; n];
