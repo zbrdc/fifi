@@ -8349,6 +8349,9 @@ fn d1_real_device_ngram_arm_passes_the_logit_checks_on_the_shared_step() {
 #[test]
 fn d1_real_device_maps_every_window_length_against_one_row_steps() {
     use crate::family::speculate::d1_oracle::host_greedy;
+    use crate::family::speculate::taps::{
+        FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, TargetTapSpec,
+    };
     if !device_present("d1_real_device_window_length_map") {
         eprintln!("skipped: no CUDA device");
         return;
