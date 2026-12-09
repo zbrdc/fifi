@@ -8771,24 +8771,52 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
     subject.model.backend().take_test_stages();
     subject.run_window(inputs).expect("window");
     let window = subject.model.backend().take_test_stages();
-    /// The walks of a leg, each from its feed on.
-    fn walks(stages: &[TestStage]) -> Vec<&[TestStage]> {
-        let starts: Vec<usize> = stages
+    /// The walk of a leg from its last feed on, cut at the heads.
+    fn split(stages: &[TestStage]) -> (&[TestStage], &[TestStage]) {
+        let from = stages
             .iter()
-            .enumerate()
-            .filter(|(_, s)| s.point == "feed")
-            .map(|(i, _)| i)
-            .collect();
-        starts
+            .rposition(|s| s.point == "feed")
+            .expect("the step records the walk");
+        let walk = &stages[from..];
+        let head = walk
             .iter()
-            .enumerate()
-            .map(|(k, &from)| {
-                let to = starts.get(k + 1).map_or(stages.len(), |&next| next);
-                &stages[from..to]
-            })
+            .position(|s| s.point.starts_with("head"))
+            .unwrap_or(walk.len());
+        (&walk[..head], &walk[head..])
+    }
+    /// The stages before the heads as the walk's points, each with the mixer calls recorded
+    /// ahead of it: a point is a stage with buffers, the calls are the stages with ranges.
+    type Point<'a> = (&'a TestStage, Vec<&'a TestStage>);
+    fn points(body: &[TestStage]) -> Vec<Point<'_>> {
+        let mut out: Vec<Point<'_>> = Vec::new();
+        let mut calls: Vec<&TestStage> = Vec::new();
+        for stage in body {
+            if stage.ranges.is_empty() {
+                out.push((stage, std::mem::take(&mut calls)));
+            } else {
+                calls.push(stage);
+            }
+        }
+        out
+    }
+    /// The names of a point's calls, once each, in the order they were recorded.
+    fn names<'a>(calls: &[&'a TestStage]) -> Vec<&'a str> {
+        let mut names: Vec<&str> = Vec::new();
+        for call in calls {
+            if !names.contains(&call.point.as_str()) {
+                names.push(call.point.as_str());
+            }
+        }
+        names
+    }
+    /// The points of a leg, each with the names of the calls recorded ahead of it.
+    fn shape(points: &[Point<'_>]) -> Vec<String> {
+        points
+            .iter()
+            .map(|(stage, calls)| format!("{}{{{}}}", stage.point, names(calls).join(",")))
             .collect()
     }
-    /// The bytes of `name` at a walk point: the whole range of a mixer call, or `width` bytes of
+    /// The bytes of `name` at a point: the whole range of a mixer call, or `width` bytes of
     /// `row` of a buffer.
     fn part(stage: &TestStage, name: &str, index: usize, width: usize) -> Vec<u8> {
         stage
@@ -8805,6 +8833,15 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
             })
             .unwrap_or_default()
     }
+    /// The buffer of the residual double buffer that is live at a point; the other one is the
+    /// half a row has left behind, which nothing reads again.
+    fn live<'a>(stage: &TestStage, name: &'a str) -> &'a str {
+        if name.starts_with("resid") && stage.cur != 0 {
+            "resid1"
+        } else {
+            name
+        }
+    }
     let one_walks = walks(&one);
     let window_walk: &[TestStage] = walks(&window)[0];
     assert_eq!(
@@ -8812,130 +8849,160 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
         n,
         "the one-row steps each record a walk"
     );
-    let shape = |stages: &[&[TestStage]]| -> Vec<String> {
-        stages
-            .iter()
-            .map(|w| {
-                w.iter()
-                    .map(|s| {
-                        let parts: Vec<String> = s
-                            .ranges
-                            .iter()
-                            .map(|(name, row_bytes, bytes)| {
-                                format!("{name}[{row_bytes}+{}]", bytes.len())
-                            })
-                            .collect();
-                        format!("{}{{{}}}", s.point, parts.join(","))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .collect()
-    };
-    let vocab_row = SYNTH_VOCAB * 4;
-    let lengths: Vec<usize> = one_walks.iter().map(|w| w.len()).collect();
-    let points_of_walk = lengths[0];
+    let one_points: Vec<Vec<Point<'_>>> = one_walks.iter().map(|w| points(split(w).0)).collect();
+    let (window_body, window_heads) = split(window_walk);
+    let window_points = points(window_body);
     assert!(
-        lengths.iter().all(|&l| l == points_of_walk),
-        "the one-row steps record the same points: {lengths:?}"
+        one_points.iter().all(|p| shape(p) == shape(&one_points[0])),
+        "the one-row steps record the same points: {:?}",
+        one_points.iter().map(|p| shape(p)).collect::<Vec<_>>()
     );
-    // The point `r` steps on from a cursor position: the steps' lists all have the same shape.
-    let one_stages: Vec<&TestStage> = one_walks.iter().flat_map(|w| w.iter()).collect();
-    let at = |cursor: usize, r: usize| {
-        one_stages[(cursor / points_of_walk + r) * points_of_walk + cursor % points_of_walk]
-    };
+    assert_eq!(
+        shape(&window_points),
+        shape(&one_points[0]),
+        "the window's points stand beside the steps' (window {:?}, steps {:?})",
+        shape(&window_points),
+        shape(&one_points[0])
+    );
+    let vocab_row = SYNTH_VOCAB * 4;
     let mut first: Option<(String, String, usize)> = None;
     let mut note = |point: &str, name: &str, row: usize, differing_bytes: usize| {
         if differing_bytes != 0 && first.is_none() {
             first = Some((point.to_owned(), name.to_owned(), row));
         }
     };
-    let mut cursor = 0usize;
-    let mut call = 0usize;
-    for (index, stage) in window_walk.iter().enumerate() {
-        let is_head = stage.point.starts_with("head");
-        // The window's heads name their rows, one stage each; together they stand beside the
-        // steps' single head.
-        let more_of_kind = window_walk.get(index + 1).is_some_and(|next| {
-            if is_head {
-                next.point.starts_with("head")
-            } else {
-                next.point == stage.point
-            }
-        });
+    for (s, (window_point, window_calls)) in window_points.iter().enumerate() {
+        let point = window_point.point.as_str();
         let mut lines: Vec<String> = Vec::new();
-        if !stage.ranges.is_empty() {
-            for (name, row_bytes, bytes) in &stage.ranges {
-                let held = if *row_bytes != 0 {
-                    bytes.len() / row_bytes
-                } else {
-                    1
-                };
-                // A range of several rows: row `r` against step `r`'s. One row per call: the
-                // call `call` of this point against step `call`'s call.
-                let rows: Vec<usize> = if held > 1 {
-                    (0..n).collect()
-                } else {
-                    vec![call]
-                };
-                for r in rows {
-                    let theirs = part(at(cursor, r), name, 0, *row_bytes);
-                    let ours = if held > 1 {
-                        row(bytes, r, *row_bytes).to_vec()
-                    } else {
-                        bytes.clone()
-                    };
-                    let differing_bytes = differing(&theirs, &ours);
-                    lines.push(format!("{name}[row {r}]={differing_bytes}/{}", ours.len()));
-                    note(&stage.point, name, r, differing_bytes);
-                }
-            }
-        } else if is_head {
-            let r: usize = stage.point["head".len()..].parse().expect("a head row");
-            let differing_bytes = differing(
-                &part(at(cursor, r), "logits", 0, vocab_row),
-                &part(stage, "logits", 0, vocab_row),
-            );
-            lines.push(format!("logits[row {r}]={differing_bytes}"));
-            note(&stage.point, "logits", r, differing_bytes);
-        } else {
-            for r in 0..n {
-                let theirs = at(cursor, r);
-                assert_eq!(
-                    theirs.point, stage.point,
-                    "the window's {} stands beside the steps' {} (window {:?}, steps {:?})",
-                    stage.point,
-                    theirs.point,
-                    shape(&[window_walk]),
-                    shape(&one_walks)
+        // Row `r` of the window's buffers beside row `r`'s own step.
+        for r in 0..n {
+            let theirs = one_points[r][s].0;
+            let mut parts_line = Vec::new();
+            for (name, width) in compared(point) {
+                let name = live(window_point, name);
+                let differing_bytes = differing(
+                    &part(theirs, live(theirs, name), 0, width),
+                    &part(window_point, name, r, width),
                 );
-                let mut parts_line = Vec::new();
-                for (name, width) in compared(&stage.point) {
-                    let differing_bytes = differing(
-                        &part(theirs, name, 0, width),
-                        &part(stage, name, r, width),
-                    );
-                    parts_line.push(format!("{name}={differing_bytes}"));
-                    note(&stage.point, name, r, differing_bytes);
+                parts_line.push(format!("{name}={differing_bytes}"));
+                note(point, name, r, differing_bytes);
+            }
+            lines.push(format!("row {r}: {}", parts_line.join(" ")));
+        }
+        let window_names = names(window_calls);
+        let step_names = names(&one_points[0][s].1);
+        if window_names != step_names {
+            lines.push(format!(
+                "calls {window_names:?} beside the steps' {step_names:?}"
+            ));
+            note(point, "calls", 0, 1);
+            eprintln!("D1 stages: point={point} {}", lines.join(" | "));
+            continue;
+        }
+        for name in window_names {
+            let calls: Vec<&TestStage> = window_calls
+                .iter()
+                .filter(|c| c.point == name)
+                .copied()
+                .collect();
+            let theirs: Vec<&TestStage> = one_points
+                .iter()
+                .map(|p| {
+                    p[s].1
+                        .iter()
+                        .find(|c| c.point == name)
+                        .copied()
+                        .expect("every step makes this call")
+                })
+                .collect();
+            match calls.len() {
+                // One call for the window. A range of several rows: row `r` against step `r`'s
+                // row. A range a step reads once whole: against the state step `0` read.
+                1 => {
+                    for (i, (_, row_bytes, bytes)) in calls[0].ranges.iter().enumerate() {
+                        let held = if *row_bytes != 0 {
+                            bytes.len() / row_bytes
+                        } else {
+                            1
+                        };
+                        let rows: Vec<usize> = if held > 1 {
+                            (0..n).collect()
+                        } else {
+                            vec![0]
+                        };
+                        for r in rows {
+                            let Some((_, _, theirs)) = theirs[r].ranges.get(i) else {
+                                lines.push(format!("{name}: step {r} reads no such range"));
+                                note(point, name, r, 1);
+                                continue;
+                            };
+                            let ours = if held > 1 {
+                                row(bytes, r, *row_bytes)
+                            } else {
+                                bytes.as_slice()
+                            };
+                            let differing_bytes = differing(theirs, ours);
+                            lines.push(format!(
+                                "{name}[row {r}]={differing_bytes}/{}",
+                                ours.len()
+                            ));
+                            note(point, name, r, differing_bytes);
+                        }
+                    }
                 }
-                lines.push(format!("row {r}: {}", parts_line.join(" ")));
+                // One call per row: the window's call `r` beside step `r`'s call.
+                k if k == n => {
+                    for (r, (call, theirs)) in calls.iter().zip(&theirs).enumerate() {
+                        for ((name, _, bytes), (_, _, theirs_bytes)) in
+                            call.ranges.iter().zip(&theirs.ranges)
+                        {
+                            let differing_bytes = differing(theirs_bytes, bytes);
+                            lines.push(format!("{name} call {r}={differing_bytes}/{}", bytes.len()));
+                            note(point, name, r, differing_bytes);
+                        }
+                        if call.ranges.len() != theirs.ranges.len() {
+                            lines.push(format!(
+                                "{name} call {r}: {} ranges beside the step's {}",
+                                call.ranges.len(),
+                                theirs.ranges.len()
+                            ));
+                            note(point, name, r, 1);
+                        }
+                    }
+                }
+                count => {
+                    lines.push(format!(
+                        "{name}: {count} calls in the window, one or {n} expected"
+                    ));
+                    note(point, name, 0, 1);
+                }
             }
         }
-        if !lines.is_empty() {
-            eprintln!(
-                "D1 stages: point={} {}",
-                stage.point,
-                lines.join(" | ")
-            );
-        }
-        if more_of_kind {
-            call += 1;
-        } else {
-            cursor += 1;
-            call = 0;
-        }
+        eprintln!("D1 stages: point={point} {}", lines.join(" | "));
     }
-    assert_eq!(cursor, points_of_walk, "every point of a step was used");
+    // The window's heads name their rows, one stage each; each stands beside a step's head.
+    assert_eq!(
+        window_heads.len(),
+        n,
+        "the window runs one head per row: {:?}",
+        window_heads.iter().map(|h| h.point.as_str()).collect::<Vec<_>>()
+    );
+    for (r, head) in window_heads.iter().enumerate() {
+        assert_eq!(head.point, format!("head{r}"));
+        let theirs = split(one_walks[r]).1;
+        assert_eq!(
+            theirs.len(),
+            1,
+            "a one-row step runs one head: {:?}",
+            theirs.iter().map(|h| h.point.as_str()).collect::<Vec<_>>()
+        );
+        let differing_bytes = differing(
+            &part(theirs[0], "logits", 0, vocab_row),
+            &part(head, "logits", 0, vocab_row),
+        );
+        eprintln!("D1 stages: point=head{r} logits={differing_bytes}/{}", vocab_row);
+        note(&head.point, "logits", r, differing_bytes);
+    }
     eprintln!(
         "D1 stages: ranges that changed between two reads: {}",
         subject.model.backend().unstable_test_ranges()
@@ -8943,8 +9010,8 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
     assert!(
         chosen.is_none() && first.is_none(),
         "a window leaves its one-row steps: sweep hit (rows, last token, differing logits) {chosen:?}; first divergence (point, buffer, row) {first:?} for the {n}-row window over {inputs:?}; walks: window {:?}, steps {:?}",
-        shape(&[window_walk]),
-        shape(&one_walks)
+        shape(&window_points),
+        shape(&one_points[0])
     );
 }
 
