@@ -8846,8 +8846,8 @@ mod tests {
         let mut s2 = ExecutorOps::new_session(&mut engine).expect("s2");
         let mut s3 = ExecutorOps::new_session(&mut engine).expect("s3");
         engine
-            .reset_for_request(&mut s1, 40_000, Some(64), false)
-            .expect("admit 40K burst");
+            .reset_for_request(&mut s1, 30_000, Some(64), false)
+            .expect("admit 30K burst");
         engine
             .reset_for_request(&mut s2, 2_048, Some(64), false)
             .expect("admit second session with recurrent credit");

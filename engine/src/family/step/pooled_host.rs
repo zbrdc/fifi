@@ -6004,20 +6004,22 @@ mod tests {
             .expect("growth step 64K");
         host.apply_progressive_kv_growth(&growth)
             .expect("kv growth");
-        let ops = &st.borrow().ops;
-        let evict_idx = ops
-            .iter()
-            .position(|op| op.starts_with("evict_whole:"))
-            .expect("evict_whole must precede kv_grow under low free VRAM");
-        let grow_idx = ops
-            .iter()
-            .position(|op| op == "kv_grow:65536")
-            .expect("kv_grow must commit 65536");
-        assert!(evict_idx < grow_idx);
-        assert!(
-            !ops.iter().any(|op| op.starts_with("refill:")),
-            "lazy pooled ceiling growth must not immediately refill evicted experts before session KV allocation: {ops:?}"
-        );
+        {
+            let ops = &st.borrow().ops;
+            let evict_idx = ops
+                .iter()
+                .position(|op| op.starts_with("evict_whole:"))
+                .expect("evict_whole must precede kv_grow under low free VRAM");
+            let grow_idx = ops
+                .iter()
+                .position(|op| op == "kv_grow:65536")
+                .expect("kv_grow must commit 65536");
+            assert!(evict_idx < grow_idx);
+            assert!(
+                !ops.iter().any(|op| op.starts_with("refill:")),
+                "lazy pooled ceiling growth must not immediately refill evicted experts before session KV allocation: {ops:?}"
+            );
+        }
         assert_eq!(st.borrow().ceiling, 65_536);
 
         // 5. Best-effort partial restoration stops cleanly on `EngError::MemoryPlan` without
