@@ -13,7 +13,10 @@
 //! two-stream site. [`depth`] is the depth-attention site, attention residuals over depth.
 //!
 //! [`delta`] and [`attend`] are the mixers of a visit: the gated delta rule and the gated full
-//! attention, each over one row or a chunk.
+//! attention, each over one row or a chunk. A chunk a model declares a verify window
+//! ([`recipe::Model::verify_window`]) is served row by row by the one-row rule even though it
+//! has several rows, so each of its rows keeps the bits of a one-row step; a prompt's chunk
+//! takes the chunk scan.
 //!
 //! [`layout`] describes the byte geometry of a step's carried state (attention planes,
 //! non-pageable recurrent slabs, sliding-window ring bounds, checkpoint intervals, checksums and
