@@ -13,7 +13,8 @@
 | `qwen3_8_flash_next` | Qwen3.8-Flash-Next (80B-A3B) | experimental (MLX) | experimental (EXL3; GGUF opt-in) | EXL3 pack (`cuda_decode: true` default on Linux CUDA) or opt-in GGUF (`FIFI_FLASH_NEXT_GGUF=1`). |
 | `sensenova` | SenseNova-Loop-9B (text) | CPU (`<= 4,096` ctx) | opt-in (`FIFI_SENSENOVA_CUDA=1`) | `sensenova/SenseNova-Loop-9B-GGUF` (`--family sensenova`). |
 | `qwen3_8_27b_dense` | Qwen3.8-27B (dense) | in source tree (MLX) | no | Not qualified end to end; single-sequence MLX only. |
-| `minicpm5` | MiniCPM5 | no | **yes** (GGUF; implemented, not qualified) | MiniCPM5 GGUF (`general.architecture` = `minicpm5_moe`). No performance figures are published. |
+| `minicpm5` | MiniCPM5 | no | **yes** (GGUF; implemented, not qualified) | MiniCPM5 GGUF (`general.architecture` = `minicpm5_moe`). Implemented on CUDA over the shared step code; not qualified. No performance figures are published. |
+| — | Qwen4-35B-A3B | no | no (not served) | In the source tree: the recipe, the tokenizer and the GGUF weight loading are verified against the reference. Execution is not implemented and no device kernel is qualified. |
 | `fake` | Deterministic test fixture (not a model family) | yes | yes | Built-in echo engine; loads no weights. |
 
 The table lists twelve `family` ids for eleven model architectures: `inkling2_mini` and `inkling2_loop` are the two entries of Inkling 2 Mini. `fake` is a test fixture, not a model.

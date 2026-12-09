@@ -41,6 +41,8 @@ Each row names what is implemented, where it is qualified, what is enabled by de
 | `qwen3_8_flash_next` | Qwen3.8 Flash-Next (80B-A3B) | **CUDA** EXL3 / **Apple MLX** | Experimental | EXL3 CUDA & MLX active when configured; CUDA GGUF opt-in (`FIFI_FLASH_NEXT_GGUF=1`) | Configured limit **262,144** (populated execution 4K–32K) | Needs >= 14.2 GiB VRAM for EXL3 banks; cold prefill is PCIe-stream bound (`~66 tok/s`). |
 | `sensenova` | SenseNova-Loop-9B | **CPU** / opt-in **CUDA** GGUF | Experimental | CPU default (`<= 4,096` ctx); CUDA opt-in (`FIFI_SENSENOVA_CUDA=1`, up to 262K) | Configured limit 4,096 (CPU) / populated execution 8K+ (CUDA) | Pass `--family sensenova` on CLI startup. |
 | `qwen3_8_27b_dense` | Qwen3.8-27B (dense) | **Apple MLX** safetensors | In source tree | MLX only (`max_seqs: 1`) | 262,144 (basis not recorded) | Not device-qualified end to end; refused on CUDA. |
+| `minicpm5` | MiniCPM5 | **CUDA** GGUF | Implemented, not qualified | CUDA only; active when a MiniCPM5 GGUF is configured | not recorded | Runs on the shared step code through a family adapter, one session at a time. It serves on CUDA only; a build without CUDA refuses to start it. Batching, expert virtualization, progressive state and speculative execution are not implemented. No performance figures are published. |
+| — | Qwen4-35B-A3B | GGUF loading and tokenizer only | In source tree, not served | None | not applicable | The recipe, the tokenizer and the GGUF weight loading are verified against the reference. Execution is not implemented and no device kernel is qualified. |
 
 ---
 

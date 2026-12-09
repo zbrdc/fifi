@@ -69,7 +69,7 @@ fifi is distributed as source: there is no published binary or install script ye
 | SenseNova-Loop-9B | CPU, CUDA (opt-in) | GGUF |
 | MiniCPM5 | CUDA | GGUF |
 
-The [model reference](doc/reference/models.md) lists the `family` ids, the checkpoints, the weight formats and the context limits. [Current status](doc/explanation/status.md) records how far each model and each capability is qualified, and what is enabled by default.
+The [model reference](doc/reference/models.md) lists the `family` ids, the checkpoints, the weight formats and the context limits. MiniCPM5 is implemented on CUDA and is not qualified; no performance figures are published. Qwen4-35B-A3B is in the source tree but is not served: its recipe, tokenizer and GGUF weight loading are verified against the reference, and execution is not implemented. [Current status](doc/explanation/status.md) records how far each model and each capability is qualified, and what is enabled by default.
 
 ## Performance
 
@@ -95,7 +95,7 @@ Context is labelled with its basis in the table above. Admitted capacity is what
 
 fifi reads a 4K prompt 45% faster than llama.cpp on the same card and weights, and a 32K prompt 21% faster. Each engine used its default KV cache format.
 
-A second turn in a 32K conversation of `Qwen3.6-35B-A3B` with `Q4_K_M` weights on the RTX 3090 starts in 0.13 s when fifi holds the state in RAM; the lower bound the source also reports is unverified. It starts in 0.82 s when the state comes from NVMe. A cold prompt takes 8.31 s.
+A second turn in a 32K conversation of `Qwen3.6-35B-A3B` with `Q4_K_M` weights on the RTX 3090 starts in 0.13 s when fifi holds the state in RAM; the record marks the lower bound unverified. It starts in 0.82 s when the state comes from NVMe. A cold prompt takes 8.31 s.
 
 See [benchmarks](doc/explanation/benchmarks.md) for the method, the other models, the other charts, and the accuracy cost of the 8-bit KV cache.
 
