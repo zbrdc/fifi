@@ -283,6 +283,13 @@ impl<'a> PersistentRouted<'a> {
         self.record
     }
 
+    /// Physical CUDA device stack and page-locked host disk-refill bytes across all layers.
+    pub(in super::super::super) fn bank_and_staging_bytes(&self) -> (u64, u64) {
+        let dev = self.banks.iter().map(|b| b.device_bytes() as u64).sum();
+        let host = self.refills.iter().map(|r| r.pinned_bytes() as u64).sum();
+        (dev, host)
+    }
+
     #[cfg(test)]
     pub(in super::super::super) fn slot_row(&self, layer: usize) -> &[i32] {
         self.state.slot_row(layer)

@@ -14,7 +14,7 @@ use super::{
     GgufModel,
     expert_layout::{ExpertLayout, ExpertStacks},
 };
-use crate::EngError;
+use crate::{EngError, family::mem::moe_context::LoadPlan};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(in super::super::super) struct RoutedBudget {
@@ -34,6 +34,29 @@ fn add_layer(total: &mut RoutedBudget, stack: usize, record: usize) -> Result<()
         pinned_records,
     };
     Ok(())
+}
+
+/// Reconciles a planned staged [`LoadPlan`](crate::family::mem::moe_context::LoadPlan)
+/// with the actual allocations of `gguf_start::make`:
+/// - `kv_bytes` is set once to `step_context_bytes` (the combined `QsaK + QsaV + QsaIndexKeys`
+///   arena allocation, preventing double-counting of `IndexKeys`),
+/// - device experts record the actually built `top_k + 1` bank stacks (`device_expert_bytes`)
+///   with zero device prefill-ring staging, and
+/// - host allocations record zero pinned cold-expert store beside the per-layer
+///   [`PinnedDiskRefill`](super::expert_layout::PinnedDiskRefill) staging bytes (`host_staging_bytes`).
+pub(crate) fn staged_load_args(
+    load: &LoadPlan,
+    step_context_bytes: u64,
+    device_expert_bytes: u64,
+    host_staging_bytes: u64,
+) -> (LoadPlan, (Option<u64>, u64), (u64, u64)) {
+    let mut adopted = *load;
+    adopted.kv_bytes = step_context_bytes;
+    (
+        adopted,
+        (Some(device_expert_bytes), 0),
+        (0, host_staging_bytes),
+    )
 }
 
 /// Exact persistent stack and pinned-record payloads for the selected window.
@@ -218,5 +241,314 @@ mod tests {
         );
         assert!(add_layer(&mut total, usize::MAX, 1).is_err());
         assert_eq!(total.stacks, 50);
+    }
+
+    fn qsa_step_context_bytes(
+        model: &GgufModel,
+        positions: usize,
+        kv_storage: crate::family::kv_format::KvFormat,
+        index_format: crate::family::step::layout::QsaIndexFormat,
+    ) -> u64 {
+        use crate::family::{
+            kv_format::KvRowShape,
+            step::layout::{AttentionSpec, QsaIndexerSpec, StepStateLayout},
+        };
+        let model_shape = model.config().model_shape().unwrap();
+        let cached_layers = model.config().kinds().iter().filter(|&&qsa| qsa).count();
+        let qsa_dims = model_shape.qsa.dims();
+        let indexer =
+            QsaIndexerSpec::with_format(qsa_dims.ratio, qsa_dims.idx_dim, index_format).unwrap();
+        let spec = AttentionSpec::uniform(
+            kv_storage,
+            KvRowShape {
+                heads_kv: u64::from(qsa_dims.heads_kv),
+                head_dim: u64::from(qsa_dims.head_dim),
+            },
+            None,
+        )
+        .with_indexer(indexer);
+        let mut builder = StepStateLayout::builder(positions);
+        for _ in 0..cached_layers {
+            builder = builder.push_attention(spec);
+        }
+        builder.finalize().unwrap().kv_exact_bytes() as u64
+    }
+
+    #[test]
+    fn staged_load_ledger_adopts_kv_plus_index_keys_once_and_matches_actual_slots() {
+        use super::super::plan::Card;
+        use crate::family::{
+            kv_format::KvFormat as StorageKvFormat,
+            mem::{
+                HostFacts, HostMemory, PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
+                resource_ledger::TierPlanAdoption,
+            },
+            qwen::flash_next::moe::context_budget::KvFormat,
+            step::layout::QsaIndexFormat,
+        };
+
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        const POSITIONS: usize = 262_144;
+
+        let file = write_flash(&Spec::default());
+        let model = GgufModel::open(&file.first).unwrap().unwrap();
+        let layers = model.config().layers();
+        let slots = model.config().top_k() + 1;
+        let routed = routed_budget(&model, 0..layers, slots).unwrap();
+        let allocation = ExpertAllocation::for_model(&model, slots).unwrap();
+        assert_eq!(routed.stacks, allocation.device_bytes);
+
+        let facts = HostFacts::from_meminfo(
+            "staged-gguf-ledger",
+            &format!(
+                "MemTotal: {} kB\nMemAvailable: {} kB\n",
+                (128 * GIB) >> 10,
+                (96 * GIB) >> 10
+            ),
+            None,
+        )
+        .unwrap()
+        .with_process_resident(2 * GIB);
+
+        let total_vram = 64 * GIB;
+        let free_before = 48 * GIB;
+        let card = Card {
+            free_vram: free_before,
+            host: HostMemory::of(&facts),
+            ring_budget: 0,
+        };
+        let staged_plan = model.load_plan_staged(card).unwrap();
+
+        let mut kv_totals = [0u64; 2];
+        for (i, index_format) in [QsaIndexFormat::F32, QsaIndexFormat::Int8G32]
+            .into_iter()
+            .enumerate()
+        {
+            let load = staged_plan
+                .with_index_format(index_format)
+                .at_context(POSITIONS as u64, KvFormat::F16, slots)
+                .unwrap();
+            assert!(
+                load.context.plan.slots_per_layer() > slots,
+                "planner capacity exceeds gguf_start top_k+1 bank, requiring actual device_expert_bytes"
+            );
+
+            let step_context_bytes =
+                qsa_step_context_bytes(&model, POSITIONS, StorageKvFormat::F16, index_format);
+            assert_eq!(step_context_bytes, load.kv_bytes);
+            kv_totals[i] = step_context_bytes;
+
+            let (adopted, (dev_experts, dev_staging), (host_experts, host_staging)) =
+                staged_load_args(
+                    &load,
+                    step_context_bytes,
+                    routed.stacks as u64,
+                    routed.pinned_records as u64,
+                );
+            assert_eq!(dev_experts, Some(routed.stacks as u64));
+            assert_eq!(dev_staging, 0);
+            assert_eq!(host_experts, 0);
+            assert_eq!(host_staging, routed.pinned_records as u64);
+
+            let extra_device_overhead = 512 * MIB;
+            let post_alloc_used = adopted.trunk_bytes
+                + step_context_bytes
+                + routed.stacks as u64
+                + extra_device_overhead;
+            let ledger = ResourceLedger::from_host_facts(
+                &facts,
+                total_vram,
+                total_vram - post_alloc_used,
+                0,
+            );
+            ledger.adopt_tier_plan(TierPlanAdoption {
+                plan: &adopted.context.plan,
+                dense_bytes: adopted.trunk_bytes,
+                kv_bytes: adopted.kv_bytes,
+                device_staging_bytes: dev_staging,
+                device_expert_bytes: dev_experts,
+                host_expert_bytes: Some(host_experts),
+                host_staging_bytes: host_staging,
+            });
+            let snap = ledger.snapshot();
+            let dev = snap.domain(PhysicalMemoryDomain::DiscreteDevice);
+            assert_eq!(
+                dev.committed_physical_bytes(),
+                post_alloc_used,
+                "{index_format:?}: total VRAM must conserve without double-counting IndexKeys"
+            );
+            assert_eq!(
+                dev.external_usage_bytes, extra_device_overhead,
+                "{index_format:?}: only un-adopted runtime/scratch overhead remains in external_usage_bytes"
+            );
+            assert_eq!(
+                snap.category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv
+                )
+                .backed_bytes,
+                step_context_bytes,
+                "{index_format:?}: GlobalKv charges KV + IndexKeys once"
+            );
+            assert_eq!(
+                snap.category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::DenseWeights
+                )
+                .backed_bytes,
+                adopted.trunk_bytes
+            );
+            assert_eq!(
+                snap.category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::ExpertWeights
+                )
+                .backed_bytes,
+                routed.stacks as u64
+            );
+            assert_eq!(
+                snap.category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::ExpertWeights
+                )
+                .backed_bytes,
+                0
+            );
+            let host_staging_metrics = snap.category(
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::StagingBuffers,
+            );
+            assert_eq!(
+                host_staging_metrics.backed_bytes,
+                routed.pinned_records as u64
+            );
+            assert_eq!(
+                host_staging_metrics.pinned_bytes,
+                routed.pinned_records as u64
+            );
+        }
+        // 12 QSA layers * (262,144 / 4 = 65,536 blocks) * (512 - 136 = 376 B) = 295,698,432 B (282 MiB).
+        assert_eq!(kv_totals[0] - kv_totals[1], 295_698_432);
+    }
+
+    #[test]
+    fn staged_load_args_reconciles_f32_cache_and_unaligned_context_without_double_counting() {
+        use super::super::plan::Card;
+        use crate::family::{
+            kv_format::KvFormat as StorageKvFormat,
+            mem::{
+                HostFacts, HostMemory, PhysicalMemoryDomain, ProductionLedgerTopology,
+                ResourceCategory, ResourceLedger, resource_ledger::TierPlanAdoption,
+            },
+            qwen::flash_next::moe::context_budget::KvFormat,
+            step::layout::QsaIndexFormat,
+        };
+
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        const POSITIONS: usize = 4_097;
+
+        let file = write_flash(&Spec::default());
+        let model = GgufModel::open(&file.first).unwrap().unwrap();
+        let layers = model.config().layers();
+        let slots = model.config().top_k() + 1;
+        let routed = routed_budget(&model, 0..layers, slots).unwrap();
+        let facts = HostFacts::from_meminfo(
+            "staged-gguf-f32-kv",
+            &format!(
+                "MemTotal: {} kB\nMemAvailable: {} kB\n",
+                (128 * GIB) >> 10,
+                (96 * GIB) >> 10
+            ),
+            None,
+        )
+        .unwrap();
+        let load = model
+            .load_plan_staged(Card {
+                free_vram: 48 * GIB,
+                host: HostMemory::of(&facts),
+                ring_budget: 0,
+            })
+            .unwrap()
+            .with_index_format(QsaIndexFormat::Int8G32)
+            .at_context(POSITIONS as u64, KvFormat::F16, slots)
+            .unwrap();
+
+        let step_context_bytes = qsa_step_context_bytes(
+            &model,
+            POSITIONS,
+            StorageKvFormat::F32,
+            QsaIndexFormat::Int8G32,
+        );
+        assert!(step_context_bytes > load.kv_bytes);
+
+        let (adopted, (dev_experts, dev_staging), (host_experts, host_staging)) = staged_load_args(
+            &load,
+            step_context_bytes,
+            routed.stacks as u64,
+            routed.pinned_records as u64,
+        );
+        assert_eq!(adopted.kv_bytes, step_context_bytes);
+
+        let extra_unified_overhead = 512 * MIB;
+        let allocated_total = adopted.trunk_bytes
+            + step_context_bytes
+            + routed.stacks as u64
+            + routed.pinned_records as u64;
+        let unified_total = 128 * GIB;
+        let rss_after_alloc = allocated_total + extra_unified_overhead;
+        let unified_facts =
+            HostFacts::from_unified(unified_total).with_process_resident(rss_after_alloc);
+        let unified = ResourceLedger::from_production_topology(ProductionLedgerTopology::Unified {
+            facts: &unified_facts,
+            dynamic_available_bytes: Some(unified_total - rss_after_alloc),
+            working_set_ceiling_bytes: Some(96 * GIB),
+            accelerator_static_reserve_bytes: 0,
+        });
+        let before_total = unified
+            .snapshot()
+            .domain(PhysicalMemoryDomain::UnifiedMemory)
+            .committed_physical_bytes();
+        unified.adopt_tier_plan(TierPlanAdoption {
+            plan: &adopted.context.plan,
+            dense_bytes: adopted.trunk_bytes,
+            kv_bytes: adopted.kv_bytes,
+            device_staging_bytes: dev_staging,
+            device_expert_bytes: dev_experts,
+            host_expert_bytes: Some(host_experts),
+            host_staging_bytes: host_staging,
+        });
+        let snap = unified.snapshot();
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::UnifiedMemory,
+                ResourceCategory::GlobalKv
+            )
+            .backed_bytes,
+            step_context_bytes
+        );
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::UnifiedMemory,
+                ResourceCategory::StagingBuffers
+            )
+            .pinned_bytes,
+            routed.pinned_records as u64
+        );
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::UnifiedMemory,
+                ResourceCategory::ExecutionWorkspace
+            )
+            .backed_bytes,
+            extra_unified_overhead
+        );
+        assert_eq!(
+            snap.domain(PhysicalMemoryDomain::UnifiedMemory)
+                .committed_physical_bytes(),
+            before_total,
+            "unified adopt_tier_plan must conserve total physical RAM without host+device double-counting"
+        );
     }
 }

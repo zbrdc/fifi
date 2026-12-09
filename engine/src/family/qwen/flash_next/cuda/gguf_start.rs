@@ -27,9 +27,12 @@ use crate::{
     EngError,
     family::{
         executor::ExecutorOps,
+        mem::{ResourceLedger, moe_context::LoadPlan},
         project::cuda::CudaProjector,
         qwen::flash_next::{
-            load::gguf::{GgufModel, staged_trunk::GgufTrunk, token_feed::GgufTokenFeeds},
+            load::gguf::{
+                GgufModel, staged_budget, staged_trunk::GgufTrunk, token_feed::GgufTokenFeeds,
+            },
             step::ModelShape,
         },
         session::{DecodeSession, PrefixIdentity},
@@ -44,15 +47,14 @@ type GgufExecutor =
     FlashCudaExecutor<TokenDriver<GgufCardDevice<'static>, GgufTokenFeeds<'static>>>;
 
 /// What the calling thread hands the engine thread: the model it planned from, the context the
-/// caches hold, the tokenizer's limits, the store identity and the expert slots per layer the
-/// memory plan sized. Each is read once, on that thread, so they travel as one value.
+/// caches hold, the tokenizer's limits, the store identity and the settled memory plan (`LoadPlan`).
+/// Each is read once, on that thread, so they travel as one value.
 pub(in super::super) struct PlannedStart {
     pub(in super::super) model: GgufModel,
     pub(in super::super) positions: usize,
     pub(in super::super) rules: CudaRules,
     pub(in super::super) identity: PrefixIdentity,
-    pub(in super::super) planned_slots: usize,
-    pub(in super::super) index_format: crate::family::step::layout::QsaIndexFormat,
+    pub(in super::super) load: LoadPlan,
 }
 
 /// The sizes the driver checks and splits the layers by, for the GGUF step (the pack's rule:
@@ -107,19 +109,22 @@ fn make(
         positions,
         rules,
         identity,
-        planned_slots,
-        index_format,
+        load,
     } = planned;
+    let planned_slots = load.context.plan.slots_per_layer();
+    let index_format = load.context.index_format;
     let began = Instant::now();
     stage("the CUDA context");
     // The served admission and the Flash-Next kernel registry: how the pack's start opens its card.
-    let projector: &'static CudaProjector = Box::leak(Box::new(CudaProjector::new()?));
+    let projector = CudaProjector::new()?;
     register_served_kernels(projector.context())?;
-    let ctx: &'static CudaContext = projector.context();
-    let stream: &'static DeviceStream = Box::leak(Box::new(ctx.stream()?));
+    let stream = projector.context().stream()?;
     // LEAK: the owners are leaked for the process lifetime, giving the step `'static` borrows.
     // From the first leak a failure leaves the card loaded, so the one-engine flag is pinned here.
     guard.commit();
+    let projector: &'static CudaProjector = Box::leak(Box::new(projector));
+    let stream: &'static DeviceStream = Box::leak(Box::new(stream));
+    let ctx: &'static CudaContext = projector.context();
     let model: &'static GgufModel = Box::leak(Box::new(model));
     let shape = model.config().model_shape()?;
     let layers = model.config().layers();
@@ -132,8 +137,11 @@ fn make(
     )?));
     stage("the decode step");
     let step = GgufStep::new_with_index(ctx, stream, trunk, positions, index_format)?;
+    let step_context_bytes = u64::try_from(step.step().state_plan.bytes()?.context_bytes())
+        .map_err(|_| EngError::MemoryPlan("GGUF state context bytes overflow".into()))?;
     let slots = shape.moe.top_k() + 1;
     let owner = GgufMoeOwner::new(&step, slots)?;
+    let (device_expert_bytes, host_staging_bytes) = owner.bank_and_staging_bytes();
     // The memory plan the calling thread printed sized `planned_slots` experts per layer; this
     // executor builds fewer: an LRU bank of `slots`, refilled from the files on a miss.
     eprintln!(
@@ -150,6 +158,14 @@ fn make(
         driver_shape(&shape, layers, positions, rules.sampler_vocab),
     )?;
     let (executor, session) = FlashCudaExecutor::without_prefix_resume(driver, rules, identity)?;
+    let (adopted, dev, host) = staged_budget::staged_load_args(
+        &load,
+        step_context_bytes,
+        device_expert_bytes,
+        host_staging_bytes,
+    );
+    let ledger = ResourceLedger::adopt_cuda_load(ctx, &adopted, dev, host);
+    let executor = executor.with_resource_ledger(ledger);
     eprintln!(
         "flash-next gguf cuda: ready in {:.1} s, {positions} positions, prefix resume off \
          (store limits {:?})",
@@ -171,4 +187,91 @@ pub(in super::super) fn spawn(
     spawn_engine_noted(prefill_chunk, ready_note, move |stages| {
         make(&|name| stages.begin(name), planned, guard)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::family::{
+        mem::{HostMemory, PhysicalMemoryDomain, ResourceCategory},
+        qwen::flash_next::{
+            load::gguf::{plan::Card, smallmodel::write_small, staged_budget::routed_budget},
+            moe::context_budget::KvFormat,
+        },
+        step::layout::QsaIndexFormat,
+    };
+
+    #[test]
+    #[ignore = "needs a GPU (about 2 GiB)"]
+    fn staged_gguf_executor_adopts_ledger_with_single_counted_index_keys() {
+        let small = write_small(7);
+        let model = GgufModel::open(&small.first).unwrap().unwrap();
+        let layers = model.config().layers();
+        let slots = model.config().top_k() + 1;
+        let positions = 128usize;
+        let routed = routed_budget(&model, 0..layers, slots).unwrap();
+        let index_format = QsaIndexFormat::from_env().unwrap();
+        let load = model
+            .load_plan_staged(Card {
+                free_vram: 8 << 30,
+                host: HostMemory::from_pair(32 << 30, 24 << 30),
+                ring_budget: 0,
+            })
+            .unwrap()
+            .with_index_format(index_format)
+            .at_context(positions as u64, KvFormat::F16, slots)
+            .unwrap();
+        let guard = BuildGuard::acquire().unwrap();
+        let (executor, _session) = make(
+            &|_| {},
+            PlannedStart {
+                model,
+                positions,
+                rules: CudaRules {
+                    eos: Arc::from([]),
+                    sampler_vocab: 8,
+                },
+                identity: PrefixIdentity::default(),
+                load,
+            },
+            guard,
+        )
+        .unwrap();
+        let ledger = executor
+            .resource_ledger_arc()
+            .expect("staged GGUF executor ledger must be populated");
+        let snap = ledger.snapshot();
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv
+            )
+            .backed_bytes,
+            load.kv_bytes
+        );
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::DenseWeights
+            )
+            .backed_bytes,
+            load.trunk_bytes
+        );
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::ExpertWeights
+            )
+            .backed_bytes,
+            routed.stacks as u64
+        );
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::StagingBuffers
+            )
+            .pinned_bytes,
+            routed.pinned_records as u64
+        );
+    }
 }

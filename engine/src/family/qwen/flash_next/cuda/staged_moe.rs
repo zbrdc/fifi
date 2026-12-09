@@ -199,6 +199,11 @@ impl<'a> GgufMoeOwner<'a> {
         self.routed.record_bytes()
     }
 
+    /// Physical device stack and CUDA page-locked host staging bytes across all per-layer banks.
+    pub(super) fn bank_and_staging_bytes(&self) -> (u64, u64) {
+        self.routed.bank_and_staging_bytes()
+    }
+
     /// A binding may be recreated per layer or token, allowing step and owner to be moved
     /// together into a future executor. Refusal here does not mutate policy or device state.
     pub(super) fn bind<'s>(

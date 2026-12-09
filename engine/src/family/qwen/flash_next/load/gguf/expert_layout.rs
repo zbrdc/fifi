@@ -352,6 +352,10 @@ impl<'a> ExpertDeviceStacks<'a> {
         Ok(device)
     }
 
+    pub(in super::super::super) fn device_bytes(&self) -> usize {
+        self.buffer.bytes()
+    }
+
     /// Execute a disk-mode pass; the shared policy advances during planning, so
     /// any subsequent failure poisons it before this method returns.
     pub(in super::super::super) fn step_disk<P: crate::family::expert_bank::SlotPolicy>(
@@ -608,6 +612,10 @@ impl<'a> PinnedDiskRefill<'a> {
             layout,
             record,
         })
+    }
+
+    pub(in super::super::super) fn pinned_bytes(&self) -> usize {
+        self.record.len()
     }
 
     pub(in super::super::super) fn step<P: crate::family::expert_bank::SlotPolicy>(

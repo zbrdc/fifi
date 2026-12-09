@@ -79,20 +79,20 @@ pub(in crate::family::qwen::flash_next) fn start_staged(
     model: GgufModel,
     input: StartInput<'_>,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
-    let (context, planned_slots, index_format) = plan(&model, input.options)?;
+    let (context, load) = plan(&model, input.options)?;
     let gaps = model.kernel_gaps();
     if !gaps.is_empty() {
         return Err(model.kernel_refusal(&gaps));
     }
-    serve_gguf(model, context, planned_slots, index_format, input)
+    serve_gguf(model, context, load, input)
 }
 
-/// Opens the card for its free memory and chooses the context; returns it with the expert slots
-/// per layer the plan sized there (the executor prints what it builds beside it).
+/// Opens the card for its free memory and chooses the context; returns it with the settled
+/// [`LoadPlan`](crate::family::mem::moe_context::LoadPlan) for `gguf_start::make`.
 fn plan(
     model: &GgufModel,
     options: Option<&FlashOptions>,
-) -> Result<(u32, usize, crate::family::step::layout::QsaIndexFormat), EngError> {
+) -> Result<(u32, crate::family::mem::moe_context::LoadPlan), EngError> {
     let mut options = options.cloned().unwrap_or_default();
     if options.cuda_decode == Some(false) {
         return Err(EngError::BadRequest(
@@ -159,11 +159,7 @@ fn plan(
         tier_line(&load),
         facts.host.provenance_note()
     );
-    Ok((
-        context,
-        load.context.plan.slots_per_layer(),
-        load.context.index_format,
-    ))
+    Ok((context, load))
 }
 
 /// The serving half, the pack's `start` (`cuda/start.rs`) over the GGUF modules: the tokenizer
@@ -173,8 +169,7 @@ fn plan(
 fn serve_gguf(
     model: GgufModel,
     context: u32,
-    planned_slots: usize,
-    index_format: crate::family::step::layout::QsaIndexFormat,
+    load: crate::family::mem::moe_context::LoadPlan,
     input: StartInput<'_>,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     let settings = GgufStartSettings::new(
@@ -202,8 +197,7 @@ fn serve_gguf(
             positions,
             rules,
             identity,
-            planned_slots,
-            index_format,
+            load,
         },
         prefill_chunk,
         input.ready_note,
@@ -526,5 +520,102 @@ mod tests {
             "engine config: the Flash-Next CUDA decoder is off; set flash_next.cuda_decode to \
              true to serve on a card"
         );
+    }
+
+    #[test]
+    fn serve_gguf_error_before_spawn_leaves_build_guard_unacquired() {
+        use super::super::staged_budget::{routed_budget, staged_load_args};
+        use crate::family::{
+            mem::{
+                HostFacts, PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
+                resource_ledger::TierPlanAdoption,
+            },
+            qwen::flash_next::moe::context_budget::KvFormat,
+            step::layout::QsaIndexFormat,
+        };
+
+        let fixture = write_flash(&Spec::default());
+        let model = GgufModel::open(&fixture.first).unwrap().unwrap();
+        let layers = model.config().layers();
+        let slots = model.config().top_k() + 1;
+        let routed = routed_budget(&model, 0..layers, slots).unwrap();
+        let facts = HostFacts::from_meminfo(
+            "staged-gguf-ledger-start",
+            "MemTotal: 134217728 kB\nMemAvailable: 100663296 kB\n",
+            None,
+        )
+        .unwrap();
+        let load = model
+            .load_plan_staged(Card {
+                free_vram: 48 << 30,
+                host: HostMemory::of(&facts),
+                ring_budget: 0,
+            })
+            .unwrap()
+            .with_index_format(QsaIndexFormat::Int8G32)
+            .at_context(8192, KvFormat::F16, slots)
+            .unwrap();
+
+        let (adopted, (dev_experts, dev_staging), (host_experts, host_staging)) = staged_load_args(
+            &load,
+            load.kv_bytes,
+            routed.stacks as u64,
+            routed.pinned_records as u64,
+        );
+        assert_eq!(dev_experts, Some(routed.stacks as u64));
+        assert_eq!(dev_staging, 0);
+        assert_eq!(host_experts, 0);
+        assert_eq!(host_staging, routed.pinned_records as u64);
+
+        let total_vram = 64u64 << 30;
+        let used = adopted.trunk_bytes + adopted.kv_bytes + routed.stacks as u64 + (512 << 20);
+        let ledger = ResourceLedger::from_host_facts(&facts, total_vram, total_vram - used, 0);
+        ledger.adopt_tier_plan(TierPlanAdoption {
+            plan: &adopted.context.plan,
+            dense_bytes: adopted.trunk_bytes,
+            kv_bytes: adopted.kv_bytes,
+            device_staging_bytes: dev_staging,
+            device_expert_bytes: dev_experts,
+            host_expert_bytes: Some(host_experts),
+            host_staging_bytes: host_staging,
+        });
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv
+                )
+                .backed_bytes,
+            load.kv_bytes
+        );
+
+        let missing_dir = tempfile::tempdir().unwrap();
+        let env = FlashEnv {
+            gguf_serve: Some("1".into()),
+            ..FlashEnv::default()
+        };
+        let res = serve_gguf(
+            model,
+            8192,
+            load,
+            StartInput {
+                model_dir: missing_dir.path(),
+                tokenizer_dir: missing_dir.path(),
+                options: None,
+                env: &env,
+                ready_note: None,
+            },
+        );
+        assert!(
+            res.is_err(),
+            "missing manifest must refuse cleanly before BuildGuard::acquire"
+        );
+        let guard =
+            BuildGuard::acquire().expect("BuildGuard must remain free after serve_gguf failure");
+        drop(guard);
+        let reacquired =
+            BuildGuard::acquire().expect("dropping uncommitted BuildGuard resets flag");
+        drop(reacquired);
     }
 }
