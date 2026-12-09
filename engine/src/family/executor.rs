@@ -2486,19 +2486,21 @@ mod tests {
 
     #[test]
     fn a_score_that_does_not_fit_refuses_before_touching_the_session() {
-        let mut executor = SerialDecode::new(ScoreStep { fed: Vec::new() }, vec![], 3, 2);
+        let mut executor = SerialDecode::new(ScoreStep { fed: Vec::new() }, vec![], 3, 4);
         let mut session = DecodeSession::default();
-        executor.prefill(&mut session, &[0]).unwrap();
-        assert_eq!(session.history(), [0]);
+        // A two-token prefill feeds its head row and leaves the last token pending.
+        executor.prefill(&mut session, &[0, 1]).unwrap();
+        assert_eq!(session.history(), [0, 1]);
+        assert_eq!(executor.step.fed, [0]);
         let error = executor
             .score(
                 &mut session,
-                &score_request(vec![0, 1], vec![2], false),
+                &score_request(vec![0, 1, 2], vec![3], false),
                 &std::sync::atomic::AtomicBool::new(false),
             )
             .unwrap_err();
         assert!(matches!(error, EngError::PromptTooLong { .. }), "{error:?}");
-        assert_eq!(session.history(), [0]);
+        assert_eq!(session.history(), [0, 1]);
         assert_eq!(executor.step.fed, [0]);
     }
 
