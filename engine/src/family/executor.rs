@@ -2305,7 +2305,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{BatchPolicy, ExecutorOps, GenerationState, KEPT_LIMITS, Result, SerialDecode};
+    use super::{BatchPolicy, ExecutorOps, GenerationState, KEPT_LIMITS, SerialDecode};
     use crate::EngError;
     use crate::family::sampler::{Sampler, SamplingParams};
     use crate::family::session::{DecodeSession, Kept, SaveKind, StoreLimits, TokenStepper};
