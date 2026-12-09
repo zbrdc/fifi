@@ -590,12 +590,6 @@ impl CudaContext {
         Ok(*self.integrated.get_or_init(|| val))
     }
 
-    /// The device's multiprocessor count, 0 when the driver refuses the query.
-    pub(crate) fn sm_count(&self) -> u32 {
-        self.device_attributes()
-            .map_or(0, |attributes| attributes.sm_count)
-    }
-
     /// Stable physical-device identifier shared across [`CudaContext`] leases and ledgers on the
     /// same accelerator (`cuda:pci:<bus_id>` normalized when reported, else `cuda:ord:<ordinal>`).
     pub(crate) fn physical_device_key(&self) -> String {

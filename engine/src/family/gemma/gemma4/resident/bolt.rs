@@ -213,7 +213,8 @@ pub(crate) const fn attn_part_bytes(splits: usize, rows: usize) -> usize {
 }
 
 /// The split count on `ctx`'s device: the tuned count scaled by the device query's multiprocessor
-/// count. A driver that refuses the query keeps the tuned count.
+/// count. A driver that refuses the query fails through the refusing accessor, which records a
+/// `device.multiprocessors` refusal; the tuned count is no longer a silent fallback.
 ///
 /// [`ATTN_SPLITS_VAR`] overrides the count (1 to 128), for a comparison on one binary; a bad value
 /// fails the load.
@@ -221,7 +222,7 @@ fn device_attn_splits(ctx: &CudaContext) -> Result<usize, EngError> {
     crate::capability::tuning::attention_splits_or_env(
         ATTN_SPLITS_VAR,
         ATTN_SPLIT_MAX,
-        ctx.sm_count(),
+        ctx.device_multiprocessors()? as u32,
     )
 }
 
