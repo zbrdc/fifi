@@ -275,3 +275,157 @@ mod tests {
         );
     }
 }
+/// The executor [`make`] builds, on a card, with and without the feed's read-ahead hint.
+///
+/// The staged start binds the tokenizer to the protocol of a model of the family, which the small
+/// model's geometry is not, so no test reaches [`make`] through the factory. The hinted executor
+/// is [`make`]'s own, built as the ledger test above builds it. The unhinted one cannot be:
+/// `make` takes no hint, and its build guard pins one engine to a process. So it is built here
+/// owner for owner from `make`'s body, without the guard and without the ledger the start
+/// adopts, which counts memory and feeds no token.
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+mod feed_tests {
+    use super::*;
+    use crate::{
+        family::{
+            executor::GenerationState,
+            mem::HostMemory,
+            qwen::flash_next::{
+                load::gguf::{plan::Card, smallmodel::write_small},
+                moe::context_budget::KvFormat,
+            },
+            sampler::Sampler,
+            step::layout::QsaIndexFormat,
+        },
+        tokenizer::{IncrementalDecoder, Tokenizer},
+    };
+
+    const POSITIONS: usize = 1024;
+    const STEPS: u32 = 16;
+    /// The eight-byte byte-level tokenizer of the GGUF device tests.
+    const TOKENIZER_JSON: &str = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"post_processor":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7},"merges":[]}}"#;
+
+    fn rules() -> CudaRules {
+        CudaRules {
+            eos: Arc::from(vec![7u32]),
+            sampler_vocab: 8,
+        }
+    }
+
+    fn identity() -> PrefixIdentity {
+        PrefixIdentity::pinned("gguf-start-weights", "gguf-start-tok", "gguf-start-tmpl")
+    }
+
+    /// The settled memory plan the start hands [`make`], as the ledger test above builds one.
+    fn load_plan(model: &GgufModel, positions: usize) -> LoadPlan {
+        let slots = model.config().top_k() + 1;
+        model
+            .load_plan_staged(Card {
+                free_vram: 8 << 30,
+                host: HostMemory::from_pair(32 << 30, 24 << 30),
+                ring_budget: 0,
+            })
+            .expect("the staged plan")
+            .with_index_format(QsaIndexFormat::from_env().expect("the index format"))
+            .at_context(positions as u64, KvFormat::F16, slots)
+            .expect("the plan at the context")
+    }
+
+    /// [`make`]'s build, owner for owner, with the one difference the test reads: the feed does
+    /// not ask for its rows ahead of reading them. No build guard is taken, so this can follow
+    /// [`make`] in one process; the ledger `make` adopts at the end is not part of the build.
+    fn build_unhinted(
+        model: GgufModel,
+        index_format: QsaIndexFormat,
+    ) -> (GgufExecutor, DecodeSession) {
+        let projector: &'static CudaProjector =
+            Box::leak(Box::new(CudaProjector::new().expect("the card")));
+        register_served_kernels(projector.context()).expect("the served kernels");
+        let ctx = projector.context();
+        let stream: &'static DeviceStream = Box::leak(Box::new(ctx.stream().expect("a stream")));
+        let model: &'static GgufModel = Box::leak(Box::new(model));
+        let shape = model.config().model_shape().expect("the model's shape");
+        let layers = model.config().layers();
+        let trunk: &'static GgufTrunk<'static> = Box::leak(Box::new(
+            GgufTrunk::upload_with_final(model, ctx, stream, 0..layers).expect("the trunk"),
+        ));
+        let step = GgufStep::new_with_index(ctx, stream, trunk, POSITIONS, index_format)
+            .expect("the decode step");
+        let owner = GgufMoeOwner::new(&step, shape.moe.top_k() + 1).expect("the expert owner");
+        let ngram = Box::leak(Box::new(model.ngram().expect("the n-gram table")));
+        let feeds = GgufTokenFeeds::without_read_ahead(model, ngram, ple_threads())
+            .expect("the token feed");
+        let driver = TokenDriver::new(
+            GgufCardDevice::new(step, owner),
+            feeds,
+            driver_shape(&shape, layers, POSITIONS, rules().sampler_vocab),
+        )
+        .expect("the token driver");
+        FlashCudaExecutor::without_prefix_resume(driver, rules(), identity()).expect("the executor")
+    }
+
+    #[test]
+    #[ignore = "needs a GPU (about 2 GiB)"]
+    fn the_executor_the_start_builds_serves_the_same_greedy_tokens_with_and_without_the_read_ahead_hint()
+     {
+        let small = write_small(7);
+        let index_format = QsaIndexFormat::from_env().expect("the index format");
+        let tok = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).expect("tokenizer");
+        let open = || {
+            GgufModel::open(&small.first)
+                .expect("the small model opens")
+                .expect("a GGUF model")
+        };
+        // Tokens of the eight-byte vocabulary: none is the stop id 7 the rules name.
+        let prompt: Vec<u32> = (0..96u32).map(|i| i % 7).collect();
+        let run = |exec: &mut GgufExecutor, st: &mut DecodeSession| -> Vec<u32> {
+            exec.reset(st).expect("reset");
+            exec.prefill(st, &prompt).expect("prefill");
+            let mut g =
+                GenerationState::with_sampler(IncrementalDecoder::new(&tok), Sampler::greedy())
+                    .with_max_tokens(STEPS);
+            let mut out = Vec::with_capacity(STEPS as usize);
+            loop {
+                let batch = exec.decode(st, &mut g).expect("decode");
+                out.extend(batch.tokens);
+                if batch.finish.is_some() {
+                    break;
+                }
+            }
+            out
+        };
+
+        let positions = POSITIONS;
+        let (mut hinted_exec, mut hinted_st) = make(
+            &|_| {},
+            PlannedStart {
+                model: open(),
+                positions,
+                rules: rules(),
+                identity: identity(),
+                load: load_plan(&open(), positions),
+            },
+            BuildGuard::acquire().expect("the build guard"),
+        )
+        .expect("the start builds the executor");
+        let hinted = run(&mut hinted_exec, &mut hinted_st);
+
+        let (mut unhinted_exec, mut unhinted_st) = build_unhinted(open(), index_format);
+        let unhinted = run(&mut unhinted_exec, &mut unhinted_st);
+
+        assert!(
+            !hinted.is_empty(),
+            "the executor decodes at least one token"
+        );
+        assert_eq!(
+            hinted, unhinted,
+            "the hint changes no greedy token of the executor the start builds"
+        );
+        eprintln!(
+            "gguf start: the executor `make` builds over the small model serves {} greedy tokens, \
+             the same without the read-ahead hint: {:?}",
+            hinted.len(),
+            hinted
+        );
+    }
+}

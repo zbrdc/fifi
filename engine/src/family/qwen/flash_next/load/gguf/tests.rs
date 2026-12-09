@@ -3869,6 +3869,172 @@ fn the_token_feed_reads_the_same_rows_with_and_without_the_read_ahead_hint() {
     assert_eq!(hinted_ring, plain_ring);
 }
 
+/// A measurement, not a check of a bound: what the GGUF engine's feed pays per token for its
+/// n-gram rows without and with its read-ahead hint, and how many of the planned rows repeat.
+/// Cold: the table's and the embedding's pages were dropped first (`POSIX_FADV_DONTNEED` on
+/// their byte ranges). As found: tokens whose pages this test neither read nor dropped, one set
+/// per feed. Warm: an earlier pass of the same tokens read the pages. Decode-like: 64 tokens in
+/// turn after one drop, each read behind the token before, as a decode step feeds them. Prints
+/// one line per cell; checks that every value read is finite.
+#[cfg(target_os = "linux")] // it drops the table's pages with `posix_fadvise` to time cold reads
+#[test]
+#[ignore = "a measurement on the real model: needs FIFI_FLASH_GGUF, no card; prints"]
+fn real_file_ngram_gather_feed_without_and_with_read_ahead_timing() {
+    use super::{ngram::GgufNgramRows, ple_weights::GgufPleWeights, token_feed::GgufTokenFeeds};
+    use crate::family::qwen::flash_next::cuda::driver::TokenFeeds;
+    use crate::family::qwen::flash_next::ple;
+    use crate::family::recipe::Global;
+    use std::time::{Duration, Instant};
+
+    let path = crate::test_paths::required("FIFI_FLASH_GGUF");
+    let model: &'static GgufModel = Box::leak(Box::new(
+        GgufModel::open(&path)
+            .expect("open the real model")
+            .expect("a qwen4exp model at FIFI_FLASH_GGUF"),
+    ));
+    let ngram: &'static GgufNgramRows = Box::leak(Box::new(model.ngram().expect("table")));
+    let shape = model.config().model_shape().expect("shape");
+    let w = GgufPleWeights::load(model).expect("the PLE weights");
+    let w = w.view();
+    let threads = 2;
+    // Token ids from a fixed recurrence, all below the vocabulary.
+    let token_ids = |seed: u32, count: usize| -> Vec<u32> {
+        (0..count).fold(Vec::with_capacity(count), |mut out, _| {
+            let state = out.last().map_or(seed, |last| {
+                last.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+            });
+            out.push(state % shape.vocab as u32);
+            out
+        })
+    };
+    let tokens = token_ids(0x9E37_79B9, 512);
+    let found_plain = token_ids(0x85EB_CA6B, 512);
+    let found_hinted = token_ids(0xC2B2_AE35, 512);
+    let turn_plain = token_ids(0x27D4_EB2F, 64);
+    let turn_hinted = token_ids(0x1656_67B1, 64);
+    // The rows the tokens plan and how many repeat, the history growing by every token as the
+    // feed grows it.
+    let mut history: Vec<u32> = Vec::new();
+    let mut planned: Vec<u64> = Vec::new();
+    for &token in &tokens {
+        let plan = ple::plan_rows(&shape.ple, &w, &history, token).expect("plan");
+        planned.extend(plan.rows.iter().map(|&(_, local)| local as u64));
+        history = plan.history;
+    }
+    let mut distinct = planned.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    eprintln!(
+        "n-gram gather: {} tokens plan {} rows, {} of them distinct; the table holds {} rows",
+        tokens.len(),
+        planned.len(),
+        distinct.len(),
+        ngram.rows()
+    );
+    let drop_pages = |role: Global| {
+        let mapped = model
+            .map()
+            .get(super::tensors::Slot::Global(role), None)
+            .expect("the tensor is mapped");
+        let tensor = model
+            .weights
+            .header()
+            .tensor(&mapped.name)
+            .expect("the tensor");
+        let range = tensor.abs_range();
+        rustix::fs::fadvise(
+            model.weights.file_of(tensor),
+            range.start,
+            Some(std::num::NonZeroU64::new(range.end - range.start).expect("a non-empty tensor")),
+            rustix::fs::Advice::DontNeed,
+        )
+        .expect("drop the pages");
+    };
+    let cold = || {
+        drop_pages(Global::NgramTable);
+        drop_pages(Global::Embedding);
+    };
+    // One pass of the feed over `tokens`: the span of every `begin`. The history advances by
+    // each token's plan, without the PLE update's arithmetic.
+    let pass = |tokens: &[u32], hinted: bool| -> Vec<Duration> {
+        let mut feed = match hinted {
+            true => GgufTokenFeeds::new(model, ngram, threads),
+            false => GgufTokenFeeds::without_read_ahead(model, ngram, threads),
+        }
+        .expect("the feed");
+        let mut history: Vec<u32> = Vec::new();
+        let mut spans = Vec::with_capacity(tokens.len());
+        for &token in tokens {
+            let began = Instant::now();
+            let start = feed.begin(token).expect("start");
+            spans.push(began.elapsed());
+            assert!(start.stream.iter().all(|v| v.is_finite()));
+            assert!(start.ple_embedding.iter().all(|v| v.is_finite()));
+            let plan = ple::plan_rows(&shape.ple, &w, &history, token).expect("plan");
+            history = plan.history;
+            let (_, ring) = feed.ple_state().expect("the PLE state");
+            let ring = ring.to_vec();
+            feed.ple_resume(&history, &ring).expect("resume");
+        }
+        spans
+    };
+    let total = |spans: &[Duration]| spans.iter().sum::<Duration>();
+    let line = |label: &str, count: usize, plain: Duration, hinted: Duration| {
+        eprintln!(
+            "n-gram gather, {label}, {count} tokens: without the hint {:.1} ms ({:.1} us per \
+             token); with it {:.1} ms ({:.1} us per token)",
+            plain.as_secs_f64() * 1e3,
+            plain.as_secs_f64() * 1e6 / count as f64,
+            hinted.as_secs_f64() * 1e3,
+            hinted.as_secs_f64() * 1e6 / count as f64,
+        );
+    };
+    // As found, before this test reads these tokens: one set per feed.
+    line(
+        "as found",
+        512,
+        total(&pass(&found_plain, false)),
+        total(&pass(&found_hinted, true)),
+    );
+    // Warm: both feeds read the same tokens once, then again timed.
+    pass(&tokens, false);
+    pass(&tokens, true);
+    line(
+        "warm",
+        tokens.len(),
+        total(&pass(&tokens, false)),
+        total(&pass(&tokens, true)),
+    );
+    // Cold: the pages dropped before each pass.
+    cold();
+    let plain = total(&pass(&tokens, false));
+    cold();
+    let hinted = total(&pass(&tokens, true));
+    line("cold", tokens.len(), plain, hinted);
+    // Decode-like: one drop, then 64 tokens in turn, each read behind the token before.
+    cold();
+    let plain = pass(&turn_plain, false);
+    cold();
+    let hinted = pass(&turn_hinted, true);
+    line(
+        "decode-like",
+        turn_plain.len(),
+        total(&plain),
+        total(&hinted),
+    );
+    let slowest = |spans: &[Duration]| {
+        spans
+            .iter()
+            .max()
+            .map_or(0.0, |span| span.as_secs_f64() * 1e6)
+    };
+    eprintln!(
+        "n-gram gather, decode-like, slowest token: without the hint {:.1} us; with it {:.1} us",
+        slowest(&plain),
+        slowest(&hinted)
+    );
+}
+
 /// The GGUF feed against the host step: the same tokens through the feed (preloaded F32
 /// projections, gathered rows) and through `ple::step` over a projector that decodes from the
 /// file on every call. Needs FIFI_FLASH_GGUF.
