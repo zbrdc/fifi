@@ -8576,7 +8576,9 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
             }
         }
     }
-    let mut sweep_differing: Vec<(usize, Vec<(u32, bool)>, Vec<usize>)> = Vec::new();
+    /// (window length, last-row tokens that differ and kept the greedy choice, per-row counts).
+    type SweepDiffering = (usize, Vec<(u32, bool)>, Vec<usize>);
+    let mut sweep_differing: Vec<SweepDiffering> = Vec::new();
     for n in 2..=8 {
         let mut diverging = Vec::new();
         let mut first_tap_identical = [0usize; TAPS];
@@ -8887,8 +8889,8 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
         let point = window_point.point.as_str();
         let mut lines: Vec<String> = Vec::new();
         // Row `r` of the window's buffers beside row `r`'s own step.
-        for r in 0..n {
-            let theirs = one_points[r][s].0;
+        for (r, step_points) in one_points.iter().enumerate().take(n) {
+            let theirs = step_points[s].0;
             let mut parts_line = Vec::new();
             for (name, width) in compared(point) {
                 let name = live(window_point, name);
