@@ -19,9 +19,11 @@ use crate::kernels::cuda::context::{
 use crate::kernels::cuda::native::resident::kv_packed_attn::{
     AttnPackedDecodeRaw, KV_PACKED_INT4_ASYM_G32, KV_PACKED_INT4_SYM_G32, KV_PACKED_INT4_SYM_G64,
     KV_PACKED_INT5_SYM_G32, KV_PACKED_INT6_SYM_G32, KV_PACKED_INT8_SYM_G32, KvPackedPackRaw,
-    PACKED_HADAMARD_SKIP_SEED, attn_packed_decode_launch, attn_packed_prefill_launch,
+    KvPackedSlotRowSpec, PACKED_HADAMARD_SKIP_SEED, PACKED_SLOT_ROW_BYTES,
+    attn_packed_decode_launch, attn_packed_prefill_launch, encode_packed_slot_rows,
     kv_packed_pack_launch,
 };
+use crate::kernels::cuda::resident::step_params::STEP_PARAMS_BYTES;
 
 pub(crate) const HADAMARD_SKIP_SEED: u64 = PACKED_HADAMARD_SKIP_SEED;
 
@@ -149,6 +151,74 @@ pub(crate) fn attn_packed_part_bytes(
     attn_packed_part_bytes_for(1, n_head, splits, head_dim)
 }
 
+/// Pure byte size of the FA2 WMMA split-KV prefill partial scratch buffer:
+/// `q_blks * n_kv_head * splits * 128 * (2 + head_dim) * 4`, where `q_blks = ceil(m / (128 / G))`.
+pub(crate) fn attn_packed_prefill_part_bytes(
+    m: usize,
+    n_head: usize,
+    n_kv_head: usize,
+    splits: usize,
+    head_dim: usize,
+) -> Result<usize, EngError> {
+    if n_kv_head == 0 || !n_head.is_multiple_of(n_kv_head) {
+        return Err(rule(
+            "attn_packed_prefill_part_bytes",
+            "invalid n_head/n_kv_head",
+        ));
+    }
+    let g = n_head / n_kv_head;
+    if g == 0 || !128usize.is_multiple_of(g) {
+        return Err(rule("attn_packed_prefill_part_bytes", "unsupported G"));
+    }
+    let q_toks = 128 / g;
+    let q_blks = m.div_ceil(q_toks);
+    q_blks
+        .checked_mul(n_kv_head)
+        .and_then(|v| v.checked_mul(splits))
+        .and_then(|v| v.checked_mul(128))
+        .and_then(|v| v.checked_mul(2 + head_dim))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| EngError::MemoryPlan("attn_packed_prefill_part_bytes overflow".into()))
+}
+
+/// Chooses the FA2 WMMA prefill split count that fills available SMs while staying within
+/// `part_bytes` (returns `1` when `kv_len` is small or `part_bytes` cannot hold >= 2 splits).
+pub(crate) fn attn_packed_prefill_splits_for(
+    part_bytes: usize,
+    m: usize,
+    n_head: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+    kv_len: usize,
+    sm_count: usize,
+) -> usize {
+    if kv_len < 512 || part_bytes == 0 || n_kv_head == 0 || !n_head.is_multiple_of(n_kv_head) {
+        return 1;
+    }
+    let g = n_head / n_kv_head;
+    if g == 0 || !128usize.is_multiple_of(g) {
+        return 1;
+    }
+    let q_toks = 128 / g;
+    let q_blks = m.div_ceil(q_toks);
+    let base_blocks = q_blks.saturating_mul(n_kv_head).max(1);
+    let target_blocks = sm_count.max(1).saturating_mul(2);
+    let want_sm = target_blocks.div_ceil(base_blocks).max(1);
+    let max_by_keys = (kv_len / 256).max(1);
+    let one_split =
+        attn_packed_prefill_part_bytes(m, n_head, n_kv_head, 1, head_dim).unwrap_or(usize::MAX);
+    let max_by_part = part_bytes.checked_div(one_split).unwrap_or(0);
+    if max_by_part < 2 {
+        return 1;
+    }
+    want_sm.min(max_by_keys).min(max_by_part).clamp(1, 64)
+}
+
+/// Pure byte size of a pooled packed KV slot table holding `n` concurrent sequence rows.
+pub(crate) const fn kv_packed_slot_table_bytes(n: usize) -> usize {
+    n * PACKED_SLOT_ROW_BYTES
+}
+
 /// Pure byte size of one FP16 sink sidecar plane (`fp16 [n_kv_head][sink_tokens][head_dim]`).
 pub(crate) fn sink_sidecar_plane_bytes(
     n_kv_head: usize,
@@ -260,13 +330,15 @@ pub(crate) struct AttnPackedDecodeCall<'b> {
     pub(crate) apply_inverse_out: bool,
 }
 
-/// Tiled causal chunk prefill call (`BQ=16, BK=16`) directly over genuine packed K/V planes.
+/// WMMA Tensor Core FA2 tiled causal chunk prefill call directly over genuine packed K/V planes.
 pub(crate) struct AttnPackedPrefillCall<'b> {
     pub(crate) q: DeviceRange<'b>,
     pub(crate) k_plane: KvPackedPlane<'b>,
     pub(crate) v_plane: KvPackedPlane<'b>,
     pub(crate) k_sink: Option<DeviceRange<'b>>,
     pub(crate) v_sink: Option<DeviceRange<'b>>,
+    /// Optional split-KV partial scratch (`attn_packed_prefill_part_bytes`) when `splits > 1`.
+    pub(crate) part: Option<DeviceRange<'b>>,
     pub(crate) out: DeviceRange<'b>,
     pub(crate) proj: Option<DeviceRange<'b>>,
     pub(crate) sign_seed: u64,
@@ -279,6 +351,54 @@ pub(crate) struct AttnPackedPrefillCall<'b> {
     pub(crate) head_dim: usize,
     pub(crate) cells: usize,
     pub(crate) kv_len: usize,
+    pub(crate) splits: usize,
+    pub(crate) sink_tokens: usize,
+    pub(crate) apply_inverse_out: bool,
+    /// `true` when caller already applied forward Hadamard `H_d(D q)` to `q`.
+    pub(crate) q_rotated: bool,
+}
+
+/// One sequence slot inside a batched pooled decode window (`slot_table`).
+pub(crate) struct KvPackedSlotEntry<'b> {
+    pub(crate) k_plane: KvPackedPlane<'b>,
+    pub(crate) v_plane: KvPackedPlane<'b>,
+    pub(crate) k_sink: Option<DeviceRange<'b>>,
+    pub(crate) v_sink: Option<DeviceRange<'b>>,
+    pub(crate) params: DeviceRange<'b>,
+    pub(crate) cells: usize,
+}
+
+/// Batched pooled multi-sequence packed KV append (`slot_table`).
+pub(crate) struct KvPackedPackSlotsCall<'b> {
+    pub(crate) k: DeviceRange<'b>,
+    pub(crate) v: DeviceRange<'b>,
+    pub(crate) slot_table: DeviceRange<'b>,
+    pub(crate) k_mode: KvPackedPlaneMode,
+    pub(crate) v_mode: KvPackedPlaneMode,
+    pub(crate) sign_seed: u64,
+    pub(crate) rows: usize,
+    pub(crate) n_kv_head: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) sink_tokens: usize,
+}
+
+/// Batched pooled multi-sequence split-KV peak decode (`slot_table`).
+pub(crate) struct AttnPackedDecodeSlotsCall<'b> {
+    pub(crate) q: DeviceRange<'b>,
+    pub(crate) slot_table: DeviceRange<'b>,
+    pub(crate) part: DeviceRange<'b>,
+    pub(crate) out: DeviceRange<'b>,
+    pub(crate) proj: Option<DeviceRange<'b>>,
+    pub(crate) k_mode: KvPackedPlaneMode,
+    pub(crate) v_mode: KvPackedPlaneMode,
+    pub(crate) sign_seed: u64,
+    pub(crate) scale: f32,
+    pub(crate) m: usize,
+    pub(crate) ld: usize,
+    pub(crate) n_head: usize,
+    pub(crate) n_kv_head: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) splits: usize,
     pub(crate) sink_tokens: usize,
     pub(crate) apply_inverse_out: bool,
 }
@@ -403,22 +523,22 @@ impl CudaContext {
         let raw = KvPackedPackRaw {
             k: self.raw_range(&call.k)?,
             v: self.raw_range(&call.v)?,
-            k_lo: self.raw_range(&call.k_plane.lo)?,
+            k_lo: Some(self.raw_range(&call.k_plane.lo)?),
             k_hi: call
                 .k_plane
                 .hi
                 .as_ref()
                 .map(|r| self.raw_range(r))
                 .transpose()?,
-            k_scales: self.raw_range(&call.k_plane.scales)?,
-            v_lo: self.raw_range(&call.v_plane.lo)?,
+            k_scales: Some(self.raw_range(&call.k_plane.scales)?),
+            v_lo: Some(self.raw_range(&call.v_plane.lo)?),
             v_hi: call
                 .v_plane
                 .hi
                 .as_ref()
                 .map(|r| self.raw_range(r))
                 .transpose()?,
-            v_scales: self.raw_range(&call.v_plane.scales)?,
+            v_scales: Some(self.raw_range(&call.v_plane.scales)?),
             k_sink: call
                 .k_sink
                 .as_ref()
@@ -439,6 +559,7 @@ impl CudaContext {
                 .as_ref()
                 .map(|r| self.raw_range(r))
                 .transpose()?,
+            slot_table: None,
             sign_seed: call.sign_seed,
             k_mode: call.k_plane.mode.abi_code(),
             v_mode: call.v_plane.mode.abi_code(),
@@ -562,22 +683,22 @@ impl CudaContext {
 
         let raw = AttnPackedDecodeRaw {
             q: self.raw_range(&call.q)?,
-            k_lo: self.raw_range(&call.k_plane.lo)?,
+            k_lo: Some(self.raw_range(&call.k_plane.lo)?),
             k_hi: call
                 .k_plane
                 .hi
                 .as_ref()
                 .map(|r| self.raw_range(r))
                 .transpose()?,
-            k_scales: self.raw_range(&call.k_plane.scales)?,
-            v_lo: self.raw_range(&call.v_plane.lo)?,
+            k_scales: Some(self.raw_range(&call.k_plane.scales)?),
+            v_lo: Some(self.raw_range(&call.v_plane.lo)?),
             v_hi: call
                 .v_plane
                 .hi
                 .as_ref()
                 .map(|r| self.raw_range(r))
                 .transpose()?,
-            v_scales: self.raw_range(&call.v_plane.scales)?,
+            v_scales: Some(self.raw_range(&call.v_plane.scales)?),
             k_sink: call
                 .k_sink
                 .as_ref()
@@ -596,6 +717,7 @@ impl CudaContext {
                 .map(|r| self.raw_range(r))
                 .transpose()?,
             proj: call.proj.as_ref().map(|r| self.raw_range(r)).transpose()?,
+            slot_table: None,
             sign_seed: call.sign_seed,
             scale: call.scale,
             k_mode: call.k_plane.mode.abi_code(),
@@ -611,6 +733,7 @@ impl CudaContext {
             m: to_int(TAG, call.m)?,
             ld: to_int(TAG, call.ld)?,
             p0: 0,
+            q_rotated: false,
         };
         self.launch_on(stream, move |raw_stream| {
             attn_packed_decode_launch(raw_stream, raw)
@@ -661,7 +784,26 @@ impl CudaContext {
             call.head_dim,
         )?;
 
-        let written = [Claim::of("out", &call.out, qo_bytes)];
+        let splits = call.splits.max(1);
+        if splits > MAX_SPLITS {
+            return Err(rule(TAG, "splits out of range"));
+        }
+        let mut written = vec![Claim::of("out", &call.out, qo_bytes)];
+        if splits > 1 {
+            let pbytes = attn_packed_prefill_part_bytes(
+                call.m,
+                call.n_head,
+                call.n_kv_head,
+                splits,
+                call.head_dim,
+            )?;
+            let part = call
+                .part
+                .as_ref()
+                .ok_or_else(|| rule(TAG, "splits > 1 requires part buffer"))?;
+            require_fit("part", part, pbytes, 4)?;
+            written.push(Claim::of("part", part, pbytes));
+        }
         let mut read = vec![
             Claim::of("q", &call.q, qo_bytes),
             Claim::of("k_lo", &call.k_plane.lo, k_lo_b),
@@ -707,22 +849,22 @@ impl CudaContext {
 
         let raw = AttnPackedDecodeRaw {
             q: self.raw_range(&call.q)?,
-            k_lo: self.raw_range(&call.k_plane.lo)?,
+            k_lo: Some(self.raw_range(&call.k_plane.lo)?),
             k_hi: call
                 .k_plane
                 .hi
                 .as_ref()
                 .map(|r| self.raw_range(r))
                 .transpose()?,
-            k_scales: self.raw_range(&call.k_plane.scales)?,
-            v_lo: self.raw_range(&call.v_plane.lo)?,
+            k_scales: Some(self.raw_range(&call.k_plane.scales)?),
+            v_lo: Some(self.raw_range(&call.v_plane.lo)?),
             v_hi: call
                 .v_plane
                 .hi
                 .as_ref()
                 .map(|r| self.raw_range(r))
                 .transpose()?,
-            v_scales: self.raw_range(&call.v_plane.scales)?,
+            v_scales: Some(self.raw_range(&call.v_plane.scales)?),
             k_sink: call
                 .k_sink
                 .as_ref()
@@ -733,10 +875,15 @@ impl CudaContext {
                 .as_ref()
                 .map(|r| self.raw_range(r))
                 .transpose()?,
-            part: None,
+            part: if splits > 1 {
+                call.part.as_ref().map(|r| self.raw_range(r)).transpose()?
+            } else {
+                None
+            },
             out: self.raw_range(&call.out)?,
             kv_len_ptr: None,
             proj: call.proj.as_ref().map(|r| self.raw_range(r)).transpose()?,
+            slot_table: None,
             sign_seed: call.sign_seed,
             scale: call.scale,
             k_mode: call.k_plane.mode.abi_code(),
@@ -746,15 +893,242 @@ impl CudaContext {
             head_dim: to_int(TAG, call.head_dim)?,
             cells: to_int(TAG, call.cells)?,
             kv_len: to_int(TAG, call.kv_len)?,
-            splits: 1,
+            splits: to_int(TAG, splits)?,
             sink_tokens: to_int(TAG, call.sink_tokens)?,
             apply_inverse_out: call.apply_inverse_out,
             m: to_int(TAG, call.m)?,
             ld: to_int(TAG, call.ld)?,
             p0: to_int(TAG, call.p0)?,
+            q_rotated: call.q_rotated,
         };
         self.launch_on(stream, move |raw_stream| {
             attn_packed_prefill_launch(raw_stream, raw)
+        })
+    }
+
+    /// Encodes and uploads a pooled multi-sequence packed KV `slot_table` (`80 B` per sequence).
+    pub(crate) fn upload_kv_packed_slot_table(
+        &self,
+        stream: &DeviceStream,
+        dst: &crate::kernels::cuda::DeviceBuffer,
+        entries: &[KvPackedSlotEntry<'_>],
+        n_kv_head: usize,
+        head_dim: usize,
+        sink_tokens: usize,
+    ) -> Result<(), EngError> {
+        const TAG: &str = "upload_kv_packed_slot_table";
+        self.ensure_usable()?;
+        if entries.is_empty() || entries.len() > 16 {
+            return Err(rule(TAG, "slot count must be in 1..=16"));
+        }
+        check_geometry(TAG, head_dim, None, n_kv_head)?;
+        let need_bytes = kv_packed_slot_table_bytes(entries.len());
+        let dst_range = dst.range(0, need_bytes)?;
+        require_fit("slot_table", &dst_range, need_bytes, 8)?;
+        let sbytes = if sink_tokens > 0 {
+            sink_sidecar_plane_bytes(n_kv_head, sink_tokens, head_dim)?
+        } else {
+            0
+        };
+        let mut specs = Vec::with_capacity(entries.len());
+        for (idx, e) in entries.iter().enumerate() {
+            if !(1..=MAX_CELLS).contains(&e.cells) {
+                return Err(rule(TAG, &format!("slot {idx} cells out of range")));
+            }
+            check_plane(TAG, "k_plane", &e.k_plane, n_kv_head, e.cells, head_dim)?;
+            check_plane(TAG, "v_plane", &e.v_plane, n_kv_head, e.cells, head_dim)?;
+            require_fit("params", &e.params, STEP_PARAMS_BYTES, 4)?;
+            if sink_tokens > 0 {
+                let ks = e
+                    .k_sink
+                    .as_ref()
+                    .ok_or_else(|| rule(TAG, "sink_tokens > 0 requires k_sink"))?;
+                let vs = e
+                    .v_sink
+                    .as_ref()
+                    .ok_or_else(|| rule(TAG, "sink_tokens > 0 requires v_sink"))?;
+                require_fit("k_sink", ks, sbytes, 4)?;
+                require_fit("v_sink", vs, sbytes, 4)?;
+            }
+            specs.push(KvPackedSlotRowSpec {
+                k_lo: self.raw_range(&e.k_plane.lo)?,
+                k_hi: e
+                    .k_plane
+                    .hi
+                    .as_ref()
+                    .map(|r| self.raw_range(r))
+                    .transpose()?,
+                k_scales: self.raw_range(&e.k_plane.scales)?,
+                v_lo: self.raw_range(&e.v_plane.lo)?,
+                v_hi: e
+                    .v_plane
+                    .hi
+                    .as_ref()
+                    .map(|r| self.raw_range(r))
+                    .transpose()?,
+                v_scales: self.raw_range(&e.v_plane.scales)?,
+                k_sink: e.k_sink.as_ref().map(|r| self.raw_range(r)).transpose()?,
+                v_sink: e.v_sink.as_ref().map(|r| self.raw_range(r)).transpose()?,
+                params: self.raw_range(&e.params)?,
+                cells: to_int(TAG, e.cells)?,
+            });
+        }
+        let bytes = encode_packed_slot_rows(&specs);
+        dst.write_at(stream, 0, &bytes)
+    }
+
+    /// Packs `rows` concurrent pooled-window K/V rows into per-sequence packed caches via
+    /// `slot_table`.
+    pub(crate) fn kv_packed_pack_slots(
+        &self,
+        stream: &DeviceStream,
+        call: KvPackedPackSlotsCall<'_>,
+    ) -> Result<(), EngError> {
+        const TAG: &str = "kv_packed_pack_slots";
+        self.ensure_usable()?;
+        check_geometry(TAG, call.head_dim, None, call.n_kv_head)?;
+        if !(1..=16).contains(&call.rows) {
+            return Err(rule(TAG, "rows must be in 1..=16"));
+        }
+        let in_bytes = call
+            .rows
+            .checked_mul(call.n_kv_head)
+            .and_then(|v| v.checked_mul(call.head_dim))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| EngError::MemoryPlan("kv_packed_pack_slots input overflow".into()))?;
+        require_fit("k", &call.k, in_bytes, 4)?;
+        require_fit("v", &call.v, in_bytes, 4)?;
+        require_fit(
+            "slot_table",
+            &call.slot_table,
+            kv_packed_slot_table_bytes(call.rows),
+            8,
+        )?;
+        let raw = KvPackedPackRaw {
+            k: self.raw_range(&call.k)?,
+            v: self.raw_range(&call.v)?,
+            k_lo: None,
+            k_hi: None,
+            k_scales: None,
+            v_lo: None,
+            v_hi: None,
+            v_scales: None,
+            k_sink: None,
+            v_sink: None,
+            pos_ptr: None,
+            status_ptr: None,
+            slot_table: Some(self.raw_range(&call.slot_table)?),
+            sign_seed: call.sign_seed,
+            k_mode: call.k_mode.abi_code(),
+            v_mode: call.v_mode.abi_code(),
+            pos0: 0,
+            rows: to_int(TAG, call.rows)?,
+            n_kv_head: to_int(TAG, call.n_kv_head)?,
+            head_dim: to_int(TAG, call.head_dim)?,
+            cells: 1,
+            sink_tokens: to_int(TAG, call.sink_tokens)?,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            kv_packed_pack_launch(raw_stream, raw)
+        })
+    }
+
+    /// Runs batched pooled-window split-KV peak decode attention over `m` concurrent sequences via
+    /// `slot_table`.
+    pub(crate) fn attn_packed_decode_slots(
+        &self,
+        stream: &DeviceStream,
+        call: AttnPackedDecodeSlotsCall<'_>,
+    ) -> Result<(), EngError> {
+        const TAG: &str = "attn_packed_decode_slots";
+        self.ensure_usable()?;
+        check_geometry(TAG, call.head_dim, Some(call.n_head), call.n_kv_head)?;
+        if !call.scale.is_finite() || call.scale <= 0.0 {
+            return Err(rule(TAG, "scale must be positive and finite"));
+        }
+        if !(1..=16).contains(&call.m) || !(1..=MAX_SPLITS).contains(&call.splits) {
+            return Err(rule(TAG, "m or splits out of range"));
+        }
+        let qo_bytes = call
+            .m
+            .checked_mul(call.n_head)
+            .and_then(|v| v.checked_mul(call.head_dim))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| EngError::MemoryPlan("attn_packed_decode_slots qo overflow".into()))?;
+        let part_bytes =
+            attn_packed_part_bytes_for(call.m, call.n_head, call.splits, call.head_dim)?;
+        require_fit("q", &call.q, qo_bytes, 4)?;
+        require_fit("part", &call.part, part_bytes, 4)?;
+        require_fit("out", &call.out, qo_bytes, 4)?;
+        require_fit(
+            "slot_table",
+            &call.slot_table,
+            kv_packed_slot_table_bytes(call.m),
+            8,
+        )?;
+        let written = [
+            Claim::of("part", &call.part, part_bytes),
+            Claim::of("out", &call.out, qo_bytes),
+        ];
+        let mut read = vec![
+            Claim::of("q", &call.q, qo_bytes),
+            Claim::of(
+                "slot_table",
+                &call.slot_table,
+                kv_packed_slot_table_bytes(call.m),
+            ),
+        ];
+        if let Some(ref proj) = call.proj {
+            let min_ld = 2 * call.n_head * call.head_dim;
+            if call.ld < min_ld {
+                return Err(rule(TAG, "proj ld smaller than 2 * n_head * head_dim"));
+            }
+            let proj_bytes = call
+                .m
+                .checked_mul(call.ld)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| {
+                    EngError::MemoryPlan("attn_packed_decode_slots proj overflow".into())
+                })?;
+            require_fit("proj", proj, proj_bytes, 4)?;
+            read.push(Claim::of("proj", proj, proj_bytes));
+        }
+        check_disjoint(&written, &read)?;
+
+        let raw = AttnPackedDecodeRaw {
+            q: self.raw_range(&call.q)?,
+            k_lo: None,
+            k_hi: None,
+            k_scales: None,
+            v_lo: None,
+            v_hi: None,
+            v_scales: None,
+            k_sink: None,
+            v_sink: None,
+            part: Some(self.raw_range(&call.part)?),
+            out: self.raw_range(&call.out)?,
+            kv_len_ptr: None,
+            proj: call.proj.as_ref().map(|r| self.raw_range(r)).transpose()?,
+            slot_table: Some(self.raw_range(&call.slot_table)?),
+            sign_seed: call.sign_seed,
+            scale: call.scale,
+            k_mode: call.k_mode.abi_code(),
+            v_mode: call.v_mode.abi_code(),
+            n_head: to_int(TAG, call.n_head)?,
+            n_kv_head: to_int(TAG, call.n_kv_head)?,
+            head_dim: to_int(TAG, call.head_dim)?,
+            cells: 1,
+            kv_len: 1,
+            splits: to_int(TAG, call.splits)?,
+            sink_tokens: to_int(TAG, call.sink_tokens)?,
+            apply_inverse_out: call.apply_inverse_out,
+            m: to_int(TAG, call.m)?,
+            ld: to_int(TAG, call.ld)?,
+            p0: 0,
+            q_rotated: false,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            attn_packed_decode_launch(raw_stream, raw)
         })
     }
 }
@@ -1642,106 +2016,123 @@ mod tests {
                 },
             )
             .unwrap();
-            ctx.attn_packed_prefill(
-                &stream,
-                AttnPackedPrefillCall {
-                    q: d_q.range(0, d_q.bytes()).unwrap(),
-                    k_plane: kb.as_plane().unwrap(),
-                    v_plane: vb.as_plane().unwrap(),
-                    k_sink: d_ks.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
-                    v_sink: d_vs.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
-                    out: d_out.range(0, d_out.bytes()).unwrap(),
-                    proj: Some(d_proj.range(0, d_proj.bytes()).unwrap()),
-                    sign_seed,
-                    scale,
-                    m,
-                    ld,
-                    p0,
-                    n_head,
-                    n_kv_head,
-                    head_dim,
-                    cells,
-                    kv_len,
-                    sink_tokens,
-                    apply_inverse_out: true,
-                },
-            )
-            .unwrap();
-            stream.synchronize().unwrap();
-            let mut raw = vec![0u8; d_out.bytes()];
-            ctx.download(&d_out, &mut raw).unwrap();
-            let got = bytes_to_f32(&raw);
+            let pf_splits_list: &[usize] = if kv_len >= 32 { &[1, 4] } else { &[1] };
+            for &pf_splits in pf_splits_list {
+                let d_pf_part = (pf_splits > 1).then(|| {
+                    let pb =
+                        attn_packed_prefill_part_bytes(m, n_head, n_kv_head, pf_splits, head_dim)
+                            .unwrap();
+                    ctx.allocate(pb).unwrap()
+                });
+                ctx.attn_packed_prefill(
+                    &stream,
+                    AttnPackedPrefillCall {
+                        q: d_q.range(0, d_q.bytes()).unwrap(),
+                        k_plane: kb.as_plane().unwrap(),
+                        v_plane: vb.as_plane().unwrap(),
+                        k_sink: d_ks.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                        v_sink: d_vs.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                        part: d_pf_part.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                        out: d_out.range(0, d_out.bytes()).unwrap(),
+                        proj: Some(d_proj.range(0, d_proj.bytes()).unwrap()),
+                        sign_seed,
+                        scale,
+                        m,
+                        ld,
+                        p0,
+                        n_head,
+                        n_kv_head,
+                        head_dim,
+                        cells,
+                        kv_len,
+                        splits: pf_splits,
+                        sink_tokens,
+                        apply_inverse_out: true,
+                        q_rotated: false,
+                    },
+                )
+                .unwrap();
+                stream.synchronize().unwrap();
+                let mut raw = vec![0u8; d_out.bytes()];
+                ctx.download(&d_out, &mut raw).unwrap();
+                let got = bytes_to_f32(&raw);
 
-            let mut ref_out = vec![0.0f32; m * n_head * head_dim];
-            for kvh in 0..n_kv_head {
-                let mut k_deq = Vec::with_capacity(kv_len);
-                let mut v_deq = Vec::with_capacity(kv_len);
-                for pos in 0..kv_len {
-                    let base = (pos * n_kv_head + kvh) * head_dim;
-                    let kr = rotate_fwd_cpu(&k_host[base..base + head_dim], sign_seed);
-                    let vr = rotate_fwd_cpu(&v_host[base..base + head_dim], sign_seed);
-                    if pos < sink_tokens {
-                        k_deq.push(kr.into_iter().map(f16_roundtrip).collect::<Vec<_>>());
-                        v_deq.push(vr.into_iter().map(f16_roundtrip).collect::<Vec<_>>());
-                    } else {
-                        k_deq.push(quant_dequant_cpu(&kr, k_mode));
-                        v_deq.push(quant_dequant_cpu(&vr, v_mode));
-                    }
-                }
-                for r in 0..m {
-                    let lim = p0 + r + 1;
-                    for gh in 0..g {
-                        let h = kvh * g + gh;
-                        let q_off = (r * n_head + h) * head_dim;
-                        let qr = rotate_fwd_cpu(&q_host[q_off..q_off + head_dim], sign_seed);
-                        let mut scores = Vec::with_capacity(lim);
-                        let mut max_s = f32::NEG_INFINITY;
-                        for kv in &k_deq[..lim] {
-                            let dot: f32 = qr.iter().zip(kv.iter()).map(|(&a, &b)| a * b).sum();
-                            let s = dot * scale;
-                            max_s = max_s.max(s);
-                            scores.push(s);
+                let mut ref_out = vec![0.0f32; m * n_head * head_dim];
+                for kvh in 0..n_kv_head {
+                    let mut k_deq = Vec::with_capacity(kv_len);
+                    let mut v_deq = Vec::with_capacity(kv_len);
+                    for pos in 0..kv_len {
+                        let base = (pos * n_kv_head + kvh) * head_dim;
+                        let kr = rotate_fwd_cpu(&k_host[base..base + head_dim], sign_seed);
+                        let vr = rotate_fwd_cpu(&v_host[base..base + head_dim], sign_seed);
+                        if pos < sink_tokens {
+                            k_deq.push(kr.into_iter().map(f16_roundtrip).collect::<Vec<_>>());
+                            v_deq.push(vr.into_iter().map(f16_roundtrip).collect::<Vec<_>>());
+                        } else {
+                            k_deq.push(quant_dequant_cpu(&kr, k_mode));
+                            v_deq.push(quant_dequant_cpu(&vr, v_mode));
                         }
-                        let mut sum_w = 0.0f32;
-                        let mut acc = vec![0.0f32; head_dim];
-                        for (pos, &sc) in scores.iter().enumerate() {
-                            let w = (sc - max_s).exp();
-                            sum_w += w;
-                            for d in 0..head_dim {
-                                acc[d] += w * v_deq[pos][d];
+                    }
+                    for r in 0..m {
+                        let lim = p0 + r + 1;
+                        for gh in 0..g {
+                            let h = kvh * g + gh;
+                            let q_off = (r * n_head + h) * head_dim;
+                            let qr = rotate_fwd_cpu(&q_host[q_off..q_off + head_dim], sign_seed);
+                            let mut scores = Vec::with_capacity(lim);
+                            let mut max_s = f32::NEG_INFINITY;
+                            for kv in &k_deq[..lim] {
+                                let dot: f32 = qr.iter().zip(kv.iter()).map(|(&a, &b)| a * b).sum();
+                                let s = dot * scale;
+                                max_s = max_s.max(s);
+                                scores.push(s);
                             }
+                            let mut sum_w = 0.0f32;
+                            let mut acc = vec![0.0f32; head_dim];
+                            for (pos, &sc) in scores.iter().enumerate() {
+                                let w = (sc - max_s).exp();
+                                sum_w += w;
+                                for d in 0..head_dim {
+                                    acc[d] += w * v_deq[pos][d];
+                                }
+                            }
+                            for v in acc.iter_mut() {
+                                *v /= sum_w;
+                            }
+                            let mut inv = rotate_inv_cpu(&acc, sign_seed);
+                            let gate_off = r * ld + h * 2 * head_dim + head_dim;
+                            for d in 0..head_dim {
+                                let sig = 1.0 / (1.0 + (-proj_host[gate_off + d]).exp());
+                                inv[d] *= sig;
+                            }
+                            ref_out[q_off..q_off + head_dim].copy_from_slice(&inv);
                         }
-                        for v in acc.iter_mut() {
-                            *v /= sum_w;
-                        }
-                        let mut inv = rotate_inv_cpu(&acc, sign_seed);
-                        let gate_off = r * ld + h * 2 * head_dim + head_dim;
-                        for d in 0..head_dim {
-                            let sig = 1.0 / (1.0 + (-proj_host[gate_off + d]).exp());
-                            inv[d] *= sig;
-                        }
-                        ref_out[q_off..q_off + head_dim].copy_from_slice(&inv);
                     }
                 }
+                let mut max_abs = 0.0f32;
+                let mut sq_err = 0.0f64;
+                let mut sq_ref = 0.0f64;
+                for (&a, &b) in got.iter().zip(ref_out.iter()) {
+                    assert!(
+                        a.is_finite(),
+                        "{name} (splits={pf_splits}): non-finite prefill output"
+                    );
+                    max_abs = max_abs.max((a - b).abs());
+                    let diff = (a - b) as f64;
+                    sq_err += diff * diff;
+                    sq_ref += (b as f64) * (b as f64);
+                }
+                let rel_l2 = (sq_err / sq_ref.max(1e-30)).sqrt();
+                println!(
+                    "[phase_c_s3_prefill] {name:30} p0={p0:2} m={m:2} splits={pf_splits} max_abs={max_abs:.3e} rel_l2={rel_l2:.3e}"
+                );
+                // FA2 WMMA rounds Q, K, V, and P to FP16 (~5e-4 relative precision), matching
+                // production Int8G32 FA2 prefill (`attn_prefill_q8_d256.cuh`).
+                assert!(
+                    rel_l2 < 3e-3 && max_abs < 5e-3,
+                    "{name} (splits={pf_splits}): WMMA prefill parity failed (rel_l2={rel_l2:.3e}, max_abs={max_abs:.3e})"
+                );
             }
-            let mut max_abs = 0.0f32;
-            let mut sq_err = 0.0f64;
-            let mut sq_ref = 0.0f64;
-            for (&a, &b) in got.iter().zip(ref_out.iter()) {
-                assert!(a.is_finite(), "{name}: non-finite prefill output");
-                max_abs = max_abs.max((a - b).abs());
-                let diff = (a - b) as f64;
-                sq_err += diff * diff;
-                sq_ref += (b as f64) * (b as f64);
-            }
-            let rel_l2 = (sq_err / sq_ref.max(1e-30)).sqrt();
-            println!(
-                "[phase_c_s2_prefill] {name:30} p0={p0:2} m={m:2} max_abs={max_abs:.3e} rel_l2={rel_l2:.3e}"
-            );
-            assert!(
-                rel_l2 < 1e-4 && max_abs < 2e-4,
-                "{name}: prefill parity failed (rel_l2={rel_l2:.3e}, max_abs={max_abs:.3e})"
-            );
         }
 
         // 2. Multi-row device-pointer (`pos_ptr`, `kv_len_ptr`, `status_ptr`) + fused SiLU gate
@@ -1890,6 +2281,7 @@ mod tests {
                         v_plane: vb.as_plane().unwrap(),
                         k_sink: Some(d_ks.range(0, d_ks.bytes()).unwrap()),
                         v_sink: Some(d_vs.range(0, d_vs.bytes()).unwrap()),
+                        part: None,
                         out: d_out_pf.range(0, d_out_pf.bytes()).unwrap(),
                         proj: Some(d_proj.range(0, d_proj.bytes()).unwrap()),
                         sign_seed: s_seed,
@@ -1902,8 +2294,10 @@ mod tests {
                         head_dim,
                         cells,
                         kv_len: 16,
+                        splits: 1,
                         sink_tokens: 4,
                         apply_inverse_out: true,
+                        q_rotated: false,
                     },
                 )
                 .unwrap();
@@ -1915,19 +2309,25 @@ mod tests {
                 let o1 = bytes_to_f32(&b1);
                 let o2 = bytes_to_f32(&b2);
                 let mut max_abs = 0.0f32;
+                let mut sq_err = 0.0f64;
+                let mut sq_ref = 0.0f64;
                 for (&x, &y) in o1.iter().zip(o2.iter()) {
                     assert!(
                         x.is_finite() && y.is_finite(),
                         "{label}: non-finite on degenerate input"
                     );
                     max_abs = max_abs.max((x - y).abs());
+                    let d = (x - y) as f64;
+                    sq_err += d * d;
+                    sq_ref += (x as f64) * (x as f64);
                 }
+                let rel_l2 = (sq_err / sq_ref.max(1e-30)).sqrt();
                 println!(
-                    "[phase_c_s2_degen] {label:24} m={m} decode_vs_prefill max_abs={max_abs:.3e}"
+                    "[phase_c_s3_degen] {label:24} m={m} decode_vs_prefill max_abs={max_abs:.3e} rel_l2={rel_l2:.3e}"
                 );
                 assert!(
-                    max_abs < 2e-4,
-                    "{label}: decode vs prefill mismatch {max_abs:.3e}"
+                    rel_l2 < 3e-3,
+                    "{label}: decode vs WMMA prefill mismatch rel_l2={rel_l2:.3e} max_abs={max_abs:.3e}"
                 );
             }
 
@@ -1979,6 +2379,269 @@ mod tests {
                 1,
                 "OOB device pos_ptr must set status=1"
             );
+        }
+
+        // 3. Pooled `SlotTable` batched multi-sequence decode parity (3 heterogeneous-length
+        //    sequences in one `kv_packed_pack_slots` + `attn_packed_decode_slots` launch vs
+        //    serial single-sequence `kv_packed_pack` + `attn_packed_decode`, bit-exact `0.0`).
+        {
+            use crate::kernels::cuda::resident::step_params::StepParams;
+            let (n_head, n_kv_head, head_dim) = (16usize, 2usize, 256usize);
+            let ld = 2 * n_head * head_dim + 2 * n_kv_head * head_dim;
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let splits = 4usize;
+            let slot_cases = [
+                (
+                    "slot_int4_g32_dh_s4",
+                    KvPackedPlaneMode::Int4SymG32,
+                    KvPackedPlaneMode::Int4SymG32,
+                    KvTransformMeta::FWHT_D256_SINK4_F16.layer_seed(0),
+                    4usize,
+                ),
+                (
+                    "slot_int6_g32_dh",
+                    KvPackedPlaneMode::Int6SymG32,
+                    KvPackedPlaneMode::Int6SymG32,
+                    KvTransformMeta::FWHT_Q8_D256.layer_seed(1),
+                    0usize,
+                ),
+                (
+                    "slot_k8v4_sym_dh",
+                    KvPackedPlaneMode::Int8SymG32,
+                    KvPackedPlaneMode::Int4SymG32,
+                    KvTransformMeta::FWHT_Q8_D256.layer_seed(2),
+                    0usize,
+                ),
+            ];
+            let seq_specs: &[(usize, usize)] = &[(24, 11), (40, 29), (32, 3)];
+            for &(label, k_mode, v_mode, sign_seed, sink_tokens) in &slot_cases {
+                let m = seq_specs.len();
+                let mut k_bufs = Vec::with_capacity(m);
+                let mut v_bufs = Vec::with_capacity(m);
+                let mut ks_bufs = Vec::with_capacity(m);
+                let mut vs_bufs = Vec::with_capacity(m);
+                let mut p_bufs = Vec::with_capacity(m);
+                let mut q_all = Vec::with_capacity(m * n_head * head_dim);
+                let mut k_new_all = Vec::with_capacity(m * n_kv_head * head_dim);
+                let mut v_new_all = Vec::with_capacity(m * n_kv_head * head_dim);
+                let mut proj_all = Vec::with_capacity(m * ld);
+                let mut ref_outs = Vec::with_capacity(m * n_head * head_dim);
+
+                let d_part_1 = ctx
+                    .allocate(attn_packed_part_bytes_for(1, n_head, splits, head_dim).unwrap())
+                    .unwrap();
+                let d_out_1 = ctx.allocate(n_head * head_dim * 4).unwrap();
+                let sbytes = if sink_tokens > 0 {
+                    sink_sidecar_plane_bytes(n_kv_head, sink_tokens, head_dim).unwrap()
+                } else {
+                    0
+                };
+
+                for (si, &(cells, pos)) in seq_specs.iter().enumerate() {
+                    let kb_ref =
+                        PackedKvBuffers::allocate(&ctx, k_mode, n_kv_head, cells, head_dim)
+                            .unwrap();
+                    let vb_ref =
+                        PackedKvBuffers::allocate(&ctx, v_mode, n_kv_head, cells, head_dim)
+                            .unwrap();
+                    let kb_bat =
+                        PackedKvBuffers::allocate(&ctx, k_mode, n_kv_head, cells, head_dim)
+                            .unwrap();
+                    let vb_bat =
+                        PackedKvBuffers::allocate(&ctx, v_mode, n_kv_head, cells, head_dim)
+                            .unwrap();
+                    let ks_ref = (sbytes > 0).then(|| ctx.allocate(sbytes).unwrap());
+                    let vs_ref = (sbytes > 0).then(|| ctx.allocate(sbytes).unwrap());
+                    let ks_bat = (sbytes > 0).then(|| ctx.allocate(sbytes).unwrap());
+                    let vs_bat = (sbytes > 0).then(|| ctx.allocate(sbytes).unwrap());
+
+                    let k_pre = synth_vec(pos * n_kv_head * head_dim, 0x3100 + si as u64);
+                    let v_pre = synth_vec(pos * n_kv_head * head_dim, 0x3200 + si as u64);
+                    let d_k_pre = ctx.upload(&f32_slice_to_bytes(&k_pre)).unwrap();
+                    let d_v_pre = ctx.upload(&f32_slice_to_bytes(&v_pre)).unwrap();
+                    for (kb, vb, ks, vs) in [
+                        (&kb_ref, &vb_ref, &ks_ref, &vs_ref),
+                        (&kb_bat, &vb_bat, &ks_bat, &vs_bat),
+                    ] {
+                        ctx.kv_packed_pack(
+                            &stream,
+                            KvPackedPackCall {
+                                k: d_k_pre.range(0, d_k_pre.bytes()).unwrap(),
+                                v: d_v_pre.range(0, d_v_pre.bytes()).unwrap(),
+                                k_plane: kb.as_plane().unwrap(),
+                                v_plane: vb.as_plane().unwrap(),
+                                k_sink: ks.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                                v_sink: vs.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                                pos_ptr: None,
+                                status_ptr: None,
+                                sign_seed,
+                                pos0: 0,
+                                rows: pos,
+                                n_kv_head,
+                                head_dim,
+                                cells,
+                                sink_tokens,
+                            },
+                        )
+                        .unwrap();
+                    }
+
+                    let q_row = synth_vec(n_head * head_dim, 0x3300 + si as u64);
+                    let k_row = synth_vec(n_kv_head * head_dim, 0x3400 + si as u64);
+                    let v_row = synth_vec(n_kv_head * head_dim, 0x3500 + si as u64);
+                    let proj_row = synth_vec(ld, 0x3600 + si as u64);
+                    q_all.extend_from_slice(&q_row);
+                    k_new_all.extend_from_slice(&k_row);
+                    v_new_all.extend_from_slice(&v_row);
+                    proj_all.extend_from_slice(&proj_row);
+
+                    let d_q1 = ctx.upload(&f32_slice_to_bytes(&q_row)).unwrap();
+                    let d_k1 = ctx.upload(&f32_slice_to_bytes(&k_row)).unwrap();
+                    let d_v1 = ctx.upload(&f32_slice_to_bytes(&v_row)).unwrap();
+                    let d_p1 = ctx.upload(&f32_slice_to_bytes(&proj_row)).unwrap();
+                    ctx.kv_packed_pack(
+                        &stream,
+                        KvPackedPackCall {
+                            k: d_k1.range(0, d_k1.bytes()).unwrap(),
+                            v: d_v1.range(0, d_v1.bytes()).unwrap(),
+                            k_plane: kb_ref.as_plane().unwrap(),
+                            v_plane: vb_ref.as_plane().unwrap(),
+                            k_sink: ks_ref.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                            v_sink: vs_ref.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                            pos_ptr: None,
+                            status_ptr: None,
+                            sign_seed,
+                            pos0: pos,
+                            rows: 1,
+                            n_kv_head,
+                            head_dim,
+                            cells,
+                            sink_tokens,
+                        },
+                    )
+                    .unwrap();
+                    ctx.attn_packed_decode(
+                        &stream,
+                        AttnPackedDecodeCall {
+                            q: d_q1.range(0, d_q1.bytes()).unwrap(),
+                            k_plane: kb_ref.as_plane().unwrap(),
+                            v_plane: vb_ref.as_plane().unwrap(),
+                            k_sink: ks_ref.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                            v_sink: vs_ref.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                            part: d_part_1.range(0, d_part_1.bytes()).unwrap(),
+                            out: d_out_1.range(0, d_out_1.bytes()).unwrap(),
+                            kv_len_ptr: None,
+                            proj: Some(d_p1.range(0, d_p1.bytes()).unwrap()),
+                            sign_seed,
+                            scale,
+                            m: 1,
+                            ld,
+                            n_head,
+                            n_kv_head,
+                            head_dim,
+                            cells,
+                            kv_len: pos + 1,
+                            splits,
+                            sink_tokens,
+                            apply_inverse_out: true,
+                        },
+                    )
+                    .unwrap();
+                    stream.synchronize().unwrap();
+                    let mut raw1 = vec![0u8; d_out_1.bytes()];
+                    ctx.download(&d_out_1, &mut raw1).unwrap();
+                    ref_outs.extend_from_slice(&bytes_to_f32(&raw1));
+
+                    let sp = StepParams::new(0, pos as i32).unwrap();
+                    p_bufs.push(ctx.upload(&sp.to_bytes()).unwrap());
+                    k_bufs.push(kb_bat);
+                    v_bufs.push(vb_bat);
+                    ks_bufs.push(ks_bat);
+                    vs_bufs.push(vs_bat);
+                }
+
+                let d_q_all = ctx.upload(&f32_slice_to_bytes(&q_all)).unwrap();
+                let d_k_all = ctx.upload(&f32_slice_to_bytes(&k_new_all)).unwrap();
+                let d_v_all = ctx.upload(&f32_slice_to_bytes(&v_new_all)).unwrap();
+                let d_proj_all = ctx.upload(&f32_slice_to_bytes(&proj_all)).unwrap();
+                let d_part_m = ctx
+                    .allocate(attn_packed_part_bytes_for(m, n_head, splits, head_dim).unwrap())
+                    .unwrap();
+                let d_out_m = ctx.allocate(m * n_head * head_dim * 4).unwrap();
+                let d_st = ctx.allocate(kv_packed_slot_table_bytes(m)).unwrap();
+
+                let entries: Vec<KvPackedSlotEntry<'_>> = (0..m)
+                    .map(|si| KvPackedSlotEntry {
+                        k_plane: k_bufs[si].as_plane().unwrap(),
+                        v_plane: v_bufs[si].as_plane().unwrap(),
+                        k_sink: ks_bufs[si].as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                        v_sink: vs_bufs[si].as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                        params: p_bufs[si].range(0, STEP_PARAMS_BYTES).unwrap(),
+                        cells: seq_specs[si].0,
+                    })
+                    .collect();
+                ctx.upload_kv_packed_slot_table(
+                    &stream,
+                    &d_st,
+                    &entries,
+                    n_kv_head,
+                    head_dim,
+                    sink_tokens,
+                )
+                .unwrap();
+                ctx.kv_packed_pack_slots(
+                    &stream,
+                    KvPackedPackSlotsCall {
+                        k: d_k_all.range(0, d_k_all.bytes()).unwrap(),
+                        v: d_v_all.range(0, d_v_all.bytes()).unwrap(),
+                        slot_table: d_st.range(0, d_st.bytes()).unwrap(),
+                        k_mode,
+                        v_mode,
+                        sign_seed,
+                        rows: m,
+                        n_kv_head,
+                        head_dim,
+                        sink_tokens,
+                    },
+                )
+                .unwrap();
+                ctx.attn_packed_decode_slots(
+                    &stream,
+                    AttnPackedDecodeSlotsCall {
+                        q: d_q_all.range(0, d_q_all.bytes()).unwrap(),
+                        slot_table: d_st.range(0, d_st.bytes()).unwrap(),
+                        part: d_part_m.range(0, d_part_m.bytes()).unwrap(),
+                        out: d_out_m.range(0, d_out_m.bytes()).unwrap(),
+                        proj: Some(d_proj_all.range(0, d_proj_all.bytes()).unwrap()),
+                        k_mode,
+                        v_mode,
+                        sign_seed,
+                        scale,
+                        m,
+                        ld,
+                        n_head,
+                        n_kv_head,
+                        head_dim,
+                        splits,
+                        sink_tokens,
+                        apply_inverse_out: true,
+                    },
+                )
+                .unwrap();
+                stream.synchronize().unwrap();
+                let mut raw_m = vec![0u8; d_out_m.bytes()];
+                ctx.download(&d_out_m, &mut raw_m).unwrap();
+                let got_m = bytes_to_f32(&raw_m);
+                let mut max_abs = 0.0f32;
+                for (&a, &b) in got_m.iter().zip(ref_outs.iter()) {
+                    max_abs = max_abs.max((a - b).abs());
+                }
+                println!("[phase_c_s3_slot_table] {label:22} m={m} max_abs={max_abs:.3e}");
+                assert_eq!(
+                    max_abs, 0.0,
+                    "{label}: pooled SlotTable output must match serial single-seq bit-for-bit"
+                );
+            }
         }
         testkit::record_gpu_passed(
             "phase_c_s2_prefill_multirow_gate_device_ptrs_and_degenerate_parity",

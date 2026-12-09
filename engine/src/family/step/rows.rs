@@ -2922,6 +2922,31 @@ impl Device for Cuda {
                                     sink_tokens,
                                 },
                             )?;
+                            if q8_cfg.kv_transform.uses_hadamard() {
+                                crate::family::decode_step::hadamard::rotate_q_rows(
+                                    io.ctx,
+                                    io.stream,
+                                    q8_cfg.kv_transform,
+                                    cache.slot,
+                                    n,
+                                    hq,
+                                    hd,
+                                    query,
+                                )?;
+                            }
+                            let prefill_splits =
+                                crate::kernels::cuda::resident::kv_packed_attn::attn_packed_prefill_splits_for(
+                                    part.bytes(),
+                                    n,
+                                    hq,
+                                    hkv,
+                                    hd,
+                                    p0 + n,
+                                    sm_count,
+                                );
+                            let prefill_part = (prefill_splits > 1)
+                                .then(|| part.range(0, part.bytes()))
+                                .transpose()?;
                             return io.ctx.attn_packed_prefill(
                                 io.stream,
                                 AttnPackedPrefillCall {
@@ -2930,6 +2955,7 @@ impl Device for Cuda {
                                     v_plane,
                                     k_sink,
                                     v_sink,
+                                    part: prefill_part,
                                     out: attended,
                                     proj: has_gate.then_some(proj),
                                     sign_seed,
@@ -2942,8 +2968,10 @@ impl Device for Cuda {
                                     head_dim: hd,
                                     cells: cache_rows,
                                     kv_len: p0 + n,
+                                    splits: prefill_splits,
                                     sink_tokens,
                                     apply_inverse_out: true,
+                                    q_rotated: q8_cfg.kv_transform.uses_hadamard(),
                                 },
                             );
                         }

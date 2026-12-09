@@ -5,9 +5,11 @@
 
 use super::attend::{Cache, IndexerCache};
 use super::delta::{Delta, DeltaState};
+#[cfg(all(test, feature = "native-cuda"))]
+use super::layout::standalone_plane_layout;
 #[cfg(feature = "native-cuda")]
 use super::layout::{
-    CheckpointPlan, ring_cell_runs, standalone_plane_layout, visit_kv_bytes_per_position,
+    CheckpointPlan, ring_cell_runs, standalone_plane_subregions, visit_kv_bytes_per_position,
 };
 use super::layout::{
     PositionEncoding, QsaIndexerSpec, RecurrentKind, SlidingWindow, StepStateLayout,
@@ -19,7 +21,7 @@ use super::snapshot::{PartKind, SnapshotPart};
 #[cfg(feature = "native-cuda")]
 pub(crate) use super::snapshot::{
     SnapshotShape, StateSnapshot, VisitSnapshotShape, WindowSnapshotSpec,
-    check_snapshot_plane_format, snapshot_plane_bytes,
+    check_snapshot_plane_format, snapshot_plane_bytes_with_transform,
 };
 use crate::EngError;
 use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
@@ -601,14 +603,21 @@ impl State<DefaultBuffer> {
         let v_format = meta
             .v_format
             .ok_or_else(|| Self::missing("attention value plane"))?;
-        let (k_so, k_bytes) =
-            standalone_plane_layout(meta.k_format, meta.row_shape, physical_rows)?;
-        let (v_so, v_bytes) = standalone_plane_layout(v_format, meta.row_shape, physical_rows)?;
-        if k.bytes() != k_bytes || v.bytes() != v_bytes {
+        let k_sub = standalone_plane_subregions(
+            meta.k_format,
+            meta.transform,
+            meta.row_shape,
+            physical_rows,
+        )?;
+        let v_sub =
+            standalone_plane_subregions(v_format, meta.transform, meta.row_shape, physical_rows)?;
+        if k.bytes() != k_sub.total_bytes || v.bytes() != v_sub.total_bytes {
             return Err(EngError::BadRequest(format!(
-                "replace_attend_cache slot {slot}: buffer bytes ({}, {}) do not match layout ({k_bytes}, {v_bytes}) for {physical_rows} rows",
+                "replace_attend_cache slot {slot}: buffer bytes ({}, {}) do not match layout ({}, {}) for {physical_rows} rows",
                 k.bytes(),
                 v.bytes(),
+                k_sub.total_bytes,
+                v_sub.total_bytes,
             )));
         }
         let k_slot = self
@@ -623,8 +632,12 @@ impl State<DefaultBuffer> {
         *k_slot = k;
         *v_slot = v;
         meta.physical_rows = physical_rows;
-        meta.k_scales_offset = k_so;
-        meta.v_scales_offset = v_so;
+        meta.k_hi_offset = k_sub.hi_offset;
+        meta.k_scales_offset = k_sub.scales_offset;
+        meta.k_sink_offset = k_sub.sink_offset;
+        meta.v_hi_offset = v_sub.hi_offset;
+        meta.v_scales_offset = v_sub.scales_offset;
+        meta.v_sink_offset = v_sub.sink_offset;
         // Contract 4: the rows and the lifecycle epoch are unchanged, but every device offset
         // planned against the old planes (an async import begun earlier) is stale from here on.
         self.rebacked();
@@ -975,9 +988,17 @@ impl State<DefaultBuffer> {
             .enumerate()
         {
             check_snapshot_plane_format(spec.k_format, spec.row_shape)?;
-            let (k_so, k_bytes) =
-                standalone_plane_layout(spec.k_format, spec.row_shape, spec.physical_rows)?;
-            if spec.k_scales_offset != k_so || k_buf.bytes() != k_bytes {
+            let k_sub = standalone_plane_subregions(
+                spec.k_format,
+                spec.transform,
+                spec.row_shape,
+                spec.physical_rows,
+            )?;
+            if spec.k_hi_offset != k_sub.hi_offset
+                || spec.k_scales_offset != k_sub.scales_offset
+                || spec.k_sink_offset != k_sub.sink_offset
+                || k_buf.bytes() != k_sub.total_bytes
+            {
                 return Err(EngError::BadRequest(format!(
                     "step state snapshot: visit {slot} key plane layout drift"
                 )));
@@ -985,9 +1006,17 @@ impl State<DefaultBuffer> {
             match (spec.v_format, v_buf) {
                 (Some(vf), Some(vb)) => {
                     check_snapshot_plane_format(vf, spec.row_shape)?;
-                    let (v_so, v_bytes) =
-                        standalone_plane_layout(vf, spec.row_shape, spec.physical_rows)?;
-                    if spec.v_scales_offset != v_so || vb.bytes() != v_bytes {
+                    let v_sub = standalone_plane_subregions(
+                        vf,
+                        spec.transform,
+                        spec.row_shape,
+                        spec.physical_rows,
+                    )?;
+                    if spec.v_hi_offset != v_sub.hi_offset
+                        || spec.v_scales_offset != v_sub.scales_offset
+                        || spec.v_sink_offset != v_sub.sink_offset
+                        || vb.bytes() != v_sub.total_bytes
+                    {
                         return Err(EngError::BadRequest(format!(
                             "step state snapshot: visit {slot} value plane layout drift"
                         )));
@@ -1565,9 +1594,10 @@ impl State {
             push_plane_spans(
                 SpanTarget::Key(visit),
                 spec.physical_rows,
-                spec.k_scales_offset,
+                (spec.k_hi_offset, spec.k_scales_offset, spec.k_sink_offset),
                 spec.row_shape,
                 spec.k_format,
+                spec.transform,
                 snap_rows,
                 src_row_skip,
                 &runs,
@@ -1580,9 +1610,10 @@ impl State {
                 push_plane_spans(
                     SpanTarget::Value(visit),
                     spec.physical_rows,
-                    spec.v_scales_offset,
+                    (spec.v_hi_offset, spec.v_scales_offset, spec.v_sink_offset),
                     spec.row_shape,
                     vf,
+                    spec.transform,
                     snap_rows,
                     src_row_skip,
                     &runs,
@@ -2281,77 +2312,96 @@ impl AsyncStageOwner {
 fn push_plane_spans(
     target: SpanTarget,
     physical_rows: usize,
-    scales_offset: usize,
+    (hi_offset, scales_offset, sink_offset): (usize, usize, usize),
     row_shape: KvRowShape,
     format: KvFormat,
+    transform: KvTransformMeta,
     snap_rows: usize,
     src_row_skip: usize,
     runs: &[(usize, usize)],
     host_off: &mut usize,
     spans: &mut Vec<OwnedSnapshotSpan>,
 ) -> Result<(), EngError> {
-    let plane_len = snapshot_plane_bytes(snap_rows, row_shape, format)?;
+    let plane_len = snapshot_plane_bytes_with_transform(snap_rows, row_shape, format, transform)?;
     if snap_rows == 0 {
         return Ok(());
     }
     let plane_host_off = *host_off;
     let kv_heads = row_shape.heads_kv as usize;
     let head_dim = row_shape.head_dim as usize;
-    match format {
-        KvFormat::Int8 {
-            group: 32,
-            scale_bytes: 2,
-        } => {
-            let code_row = head_dim;
-            let codes_total = kv_heads * snap_rows * code_row;
-            let scale_row = (head_dim / 32) * size_of::<u16>();
-            for h in 0..kv_heads {
-                let mut logical_off = src_row_skip;
-                for &(cell_start, run_rows) in runs {
-                    if run_rows == 0 {
-                        continue;
-                    }
-                    let code_len = run_rows * code_row;
-                    spans.push(OwnedSnapshotSpan {
-                        target,
-                        dev_off: (h * physical_rows + cell_start) * code_row,
-                        host_off: plane_host_off + (h * snap_rows + logical_off) * code_row,
-                        len: code_len,
-                    });
-                    let scale_len = run_rows * scale_row;
-                    spans.push(OwnedSnapshotSpan {
-                        target,
-                        dev_off: scales_offset + (h * physical_rows + cell_start) * scale_row,
-                        host_off: plane_host_off
-                            + codes_total
-                            + (h * snap_rows + logical_off) * scale_row,
-                        len: scale_len,
-                    });
-                    logical_off += run_rows;
-                }
+    if format == KvFormat::F16 {
+        let row_bytes = kv_heads * head_dim * size_of::<u16>();
+        let mut logical_off = src_row_skip;
+        for &(cell_start, run_rows) in runs {
+            if run_rows == 0 {
+                continue;
             }
+            spans.push(OwnedSnapshotSpan {
+                target,
+                dev_off: cell_start * row_bytes,
+                host_off: plane_host_off + logical_off * row_bytes,
+                len: run_rows * row_bytes,
+            });
+            logical_off += run_rows;
         }
-        KvFormat::F16 => {
-            let row_bytes = kv_heads * head_dim * size_of::<u16>();
-            let mut logical_off = src_row_skip;
-            for &(cell_start, run_rows) in runs {
-                if run_rows == 0 {
-                    continue;
-                }
+        *host_off += plane_len;
+        return Ok(());
+    }
+    let single_head = KvRowShape {
+        heads_kv: 1,
+        head_dim: row_shape.head_dim,
+    };
+    let (lo_u64, hi_u64) = format.split_plane_bytes(single_head)?;
+    let sc_u64 = format.scale_bytes(single_head)?;
+    let (lo_row, hi_row, scale_row) = (lo_u64 as usize, hi_u64 as usize, sc_u64 as usize);
+    if scale_row == 0 {
+        return Err(EngError::BadRequest(format!(
+            "step state snapshot: unsupported KV format {format:?}"
+        )));
+    }
+    let lo_total = kv_heads * snap_rows * lo_row;
+    let hi_total = kv_heads * snap_rows * hi_row;
+    let sc_total = kv_heads * snap_rows * scale_row;
+    for h in 0..kv_heads {
+        let mut logical_off = src_row_skip;
+        for &(cell_start, run_rows) in runs {
+            if run_rows == 0 {
+                continue;
+            }
+            spans.push(OwnedSnapshotSpan {
+                target,
+                dev_off: (h * physical_rows + cell_start) * lo_row,
+                host_off: plane_host_off + (h * snap_rows + logical_off) * lo_row,
+                len: run_rows * lo_row,
+            });
+            if hi_row > 0 {
                 spans.push(OwnedSnapshotSpan {
                     target,
-                    dev_off: cell_start * row_bytes,
-                    host_off: plane_host_off + logical_off * row_bytes,
-                    len: run_rows * row_bytes,
+                    dev_off: hi_offset + (h * physical_rows + cell_start) * hi_row,
+                    host_off: plane_host_off + lo_total + (h * snap_rows + logical_off) * hi_row,
+                    len: run_rows * hi_row,
                 });
-                logical_off += run_rows;
             }
+            spans.push(OwnedSnapshotSpan {
+                target,
+                dev_off: scales_offset + (h * physical_rows + cell_start) * scale_row,
+                host_off: plane_host_off
+                    + lo_total
+                    + hi_total
+                    + (h * snap_rows + logical_off) * scale_row,
+                len: run_rows * scale_row,
+            });
+            logical_off += run_rows;
         }
-        other => {
-            return Err(EngError::BadRequest(format!(
-                "step state snapshot: unsupported KV format {other:?}"
-            )));
-        }
+    }
+    if transform.preserves_f16_sinks() {
+        let sink_bytes = transform.sink_tokens() * kv_heads * head_dim * size_of::<u16>();
+        spans.push(OwnedSnapshotSpan {
+            target,
+            dev_off: sink_offset,
+            host_off: plane_host_off + lo_total + hi_total + sc_total,
+            len: sink_bytes,
+        });
     }
     *host_off += plane_len;
     Ok(())

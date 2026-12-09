@@ -72,6 +72,7 @@ pub(super) fn step_pinned_stage_from_env() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LoopPrefixPath {
     q8_kv: bool,
+    kv_pair: Option<crate::family::kv_format::KvPlanePair>,
     kv_transform: KvTransformMeta,
     delta_slots: usize,
     attend_slots: usize,
@@ -111,6 +112,11 @@ impl LoopPart {
     pub(crate) fn invalidate_graphs(&mut self) {
         self.replay = Replay::default();
         self.tail_replay = Replay::default();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_backing_generation_for_test(&self) -> u64 {
+        self.state.backing_generation()
     }
 }
 
@@ -302,6 +308,8 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
             &step.ctx,
             &step.stream,
             step.q8_kv,
+            step.spec.kv_pair,
+            self.1.packed_slots.as_deref(),
             step.cow_pool.as_ref(),
             self.1.cow_bt.as_ref(),
             self.1.cascade_shared_prefix,
@@ -564,6 +572,7 @@ impl LoopStep<'_> {
     pub(crate) fn prefix_path(&self) -> LoopPrefixPath {
         LoopPrefixPath {
             q8_kv: self.q8_kv,
+            kv_pair: self.spec.kv_pair,
             kv_transform: self.kv_transform,
             delta_slots: self.spec.delta_slots,
             attend_slots: self.spec.attend_slots,
@@ -787,18 +796,23 @@ impl LoopStep<'_> {
     /// Whether this step can run batched multi-sequence decode windows (up to 16 rows in one trunk
     /// pass). Opt out with `FIFI_STEP_BATCHED_WINDOW=0`.
     pub(crate) fn can_batch_window(&self) -> bool {
+        let packed = self
+            .spec
+            .kv_pair
+            .is_some_and(crate::family::step::is_packed_kv_pair);
         let gqa_ok = self.attn_dims.heads == self.attn_dims.kv_heads * GROUP
-            || (self.q8_kv && self.attn_dims.heads == self.attn_dims.kv_heads * 4);
+            || ((self.q8_kv || packed) && self.attn_dims.heads == self.attn_dims.kv_heads * 4);
+        let tx_ok = if packed {
+            self.cow_pool.is_none() && self.dormant.is_none()
+        } else {
+            self.kv_transform.is_none() || self.kv_transform.uses_fused_kv8()
+        };
         self.batched_window
             && self.check_sessions().is_ok()
             && self.layers.iter().all(|l| matches!(l.site, Site::Plain))
             && !self.dq
             && !self.exact_chunks
-            && !self
-                .spec
-                .kv_pair
-                .is_some_and(crate::family::step::is_packed_kv_pair)
-            && (self.kv_transform.is_none() || self.kv_transform.uses_fused_kv8())
+            && tx_ok
             && self.attn_dims.head_dim == HEAD_DIM
             && gqa_ok
             && (self.spec.delta_slots == 0

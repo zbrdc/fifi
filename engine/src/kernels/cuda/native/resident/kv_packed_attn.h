@@ -36,10 +36,28 @@ enum inference_cuda_kv_packed_mode {
     INFERENCE_CUDA_KV_PACKED_INT8_SYM_G32 = 5,
 };
 
+/* Per-sequence descriptor for batched pooled-window decode (`slot_table != NULL`).
+ * Mirrors `inference_cuda_step_params` (`resident/step_params.h`) via `params`. */
+typedef struct inference_cuda_kv_packed_slot_row {
+    void *k_lo;
+    void *k_hi;
+    void *k_scales;
+    void *v_lo;
+    void *v_hi;
+    void *v_scales;
+    void *k_sink;
+    void *v_sink;
+    void *params;
+    int cells;
+    int _pad;
+} inference_cuda_kv_packed_slot_row;
+
 /* Pack `[rows][n_kv_head][head_dim]` F32 K and V rows into genuine packed physical planes at
  * `[base_pos .. base_pos + rows)`, where `base_pos = (pos_ptr != NULL) ? *pos_ptr : pos0`.
- * When `pos_ptr != NULL`, bounds are checked on device and out-of-range writes set `*status_ptr=1`
- * (enabling CUDA graph capture/replay without host-device sync).
+ * When `slot_table != NULL`, row `r` packs into `slot_table[r]` at `slot_table[r].params->pos`
+ * (batched multi-sequence pooled decode window).
+ * When `pos_ptr != NULL` or `slot_table != NULL`, bounds are checked on device and out-of-range
+ * writes set status flags (enabling CUDA graph capture/replay without host-device sync).
  * Applies orthogonal `H_d(D x)` before quantization unless
  * `sign_seed == INFERENCE_CUDA_PACKED_HADAMARD_SKIP_SEED`. When `sink_tokens > 0`, positions
  * `abs_pos < sink_tokens` are written verbatim (in rotated basis if active) to `k_sink`/`v_sink`
@@ -57,6 +75,7 @@ typedef struct inference_cuda_kv_packed_pack_args {
     void *v_sink;
     const void *pos_ptr;
     void *status_ptr;
+    const void *slot_table;
     uint64_t sign_seed;
     int k_mode;
     int v_mode;
@@ -68,20 +87,21 @@ typedef struct inference_cuda_kv_packed_pack_args {
     int sink_tokens;
 } inference_cuda_kv_packed_pack_args;
 
-/* Split-KV disjoint-register peak decode (`attn_packed_decode`) and tiled causal prefill
- * (`attn_packed_prefill`) over genuine packed K/V planes with optional fused query `H_d(D q)`,
- * optional FP16 sink sidecar, shared `attn_split_reduce.cuh` merge, optional fused inverse
- * `D(H_d o)`, and optional fused Qwen/LoopStep SiLU output gate (`proj`).
+/* Split-KV disjoint-register peak decode (`attn_packed_decode`) and WMMA Tensor Core FA2 tiled
+ * causal prefill (`attn_packed_prefill`) over genuine packed K/V planes with optional fused query
+ * `H_d(D q)`, optional FP16 sink sidecar, shared `attn_split_reduce.cuh` merge, optional fused
+ * inverse `D(H_d o)`, optional fused Qwen/LoopStep SiLU output gate (`proj`), and optional
+ * pooled multi-sequence `slot_table`.
  *
+ * Pooled slot-table mode (`slot_table != NULL`, decode): row `r` reads `slot_table[r]`'s plane
+ * pointers, `cells`, and `params->kv_len`.
  * Device-pointer mode (`kv_len_ptr != NULL`, CUDA graph safe): token `t` in `0..m-1` attends to
  * `(*kv_len_ptr) + t` keys (matching `attn_decode_q8.cu`).
- * Host-scalar mode (`kv_len_ptr == NULL`):
+ * Host-scalar mode (`kv_len_ptr == NULL` and `slot_table == NULL`):
  *   - `attn_packed_decode`: token `t` attends to `kv_len + t` keys.
  *   - `attn_packed_prefill`: token `t` at logical position `p0 + t` attends causally to `p0 + t + 1`
- *     keys (clamped by `kv_len`).
- *
- * Partial scratch layout (decode):
- *   `part` holds `m` sequential row slices of `n_kv_head * splits * G * (2 + D) * 4` bytes. */
+ *     keys (clamped by `kv_len`), using split-KV `part` when `part != NULL && splits > 1`.
+ *   - `q_rotated`: `1` when caller already applied `H_d(D q)` to `q`; `0` to rotate on-the-fly. */
 typedef struct inference_cuda_attn_packed_decode_args {
     const void *q;
     const void *k_lo;
@@ -96,6 +116,7 @@ typedef struct inference_cuda_attn_packed_decode_args {
     void *out;
     const void *kv_len_ptr;
     const void *proj;
+    const void *slot_table;
     uint64_t sign_seed;
     float scale;
     int k_mode;
@@ -111,18 +132,25 @@ typedef struct inference_cuda_attn_packed_decode_args {
     int m;
     int ld;
     int p0;
+    int q_rotated;
+    int _pad;
 } inference_cuda_attn_packed_decode_args;
 
 #ifdef __cplusplus
+static_assert(alignof(inference_cuda_kv_packed_slot_row) == 8 &&
+                  sizeof(inference_cuda_kv_packed_slot_row) == 80 &&
+                  offsetof(inference_cuda_kv_packed_slot_row, params) == 64 &&
+                  offsetof(inference_cuda_kv_packed_slot_row, cells) == 72,
+              "inference_cuda_kv_packed_slot_row layout");
 static_assert(alignof(inference_cuda_kv_packed_pack_args) == 8 &&
-                  sizeof(inference_cuda_kv_packed_pack_args) == 136 &&
-                  offsetof(inference_cuda_kv_packed_pack_args, sign_seed) == 96 &&
-                  offsetof(inference_cuda_kv_packed_pack_args, sink_tokens) == 132,
+                  sizeof(inference_cuda_kv_packed_pack_args) == 144 &&
+                  offsetof(inference_cuda_kv_packed_pack_args, sign_seed) == 104 &&
+                  offsetof(inference_cuda_kv_packed_pack_args, sink_tokens) == 140,
               "inference_cuda_kv_packed_pack_args layout");
 static_assert(alignof(inference_cuda_attn_packed_decode_args) == 8 &&
-                  sizeof(inference_cuda_attn_packed_decode_args) == 168 &&
-                  offsetof(inference_cuda_attn_packed_decode_args, sign_seed) == 104 &&
-                  offsetof(inference_cuda_attn_packed_decode_args, p0) == 164,
+                  sizeof(inference_cuda_attn_packed_decode_args) == 184 &&
+                  offsetof(inference_cuda_attn_packed_decode_args, sign_seed) == 112 &&
+                  offsetof(inference_cuda_attn_packed_decode_args, q_rotated) == 176,
               "inference_cuda_attn_packed_decode_args layout");
 #endif
 

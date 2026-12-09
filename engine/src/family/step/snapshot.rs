@@ -200,6 +200,28 @@ pub(crate) fn snapshot_plane_bytes(
     rows.checked_mul(per_pos).ok_or_else(overflow)
 }
 
+/// Snapshot byte size of one KV plane including any leading FP16 attention-sink sidecar
+/// declared by `transform`. Identical to [`snapshot_plane_bytes`] when `sink_tokens == 0`.
+pub(crate) fn snapshot_plane_bytes_with_transform(
+    rows: usize,
+    row_shape: KvRowShape,
+    format: KvFormat,
+    transform: KvTransformMeta,
+) -> Result<usize, EngError> {
+    let base = snapshot_plane_bytes(rows, row_shape, format)?;
+    if rows == 0 || !transform.preserves_f16_sinks() {
+        return Ok(base);
+    }
+    let overflow = || EngError::MemoryPlan("step state snapshot sink sidecar overflows".into());
+    let sink_bytes = transform
+        .sink_tokens()
+        .checked_mul(usize::try_from(row_shape.heads_kv).map_err(|_| overflow())?)
+        .and_then(|v| v.checked_mul(usize::try_from(row_shape.head_dim).ok()?))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(overflow)?;
+    base.checked_add(sink_bytes).ok_or_else(overflow)
+}
+
 impl SnapshotShape {
     /// Derives a canonical [`SnapshotShape`] directly from a validated [`StepStateLayout`].
     pub(crate) fn from_layout(
@@ -501,20 +523,31 @@ impl SnapshotShape {
                 parts.push(SnapshotPart { kind, bytes });
             }
         }
-        for visit in &self.visits {
+        for (slot, visit) in self.visits.iter().enumerate() {
             let stored_rows = visit.stored_range(fed).len();
+            let tx = self.effective_visit_transform(slot);
             let (k_kind, v_kind) = if visit.window.is_some() {
                 (PartKind::WindowKeys, PartKind::WindowValues)
             } else {
                 (PartKind::Keys, PartKind::Values)
             };
-            let k_bytes = snapshot_plane_bytes(stored_rows, visit.row_shape, visit.k_format)?;
+            let k_bytes = snapshot_plane_bytes_with_transform(
+                stored_rows,
+                visit.row_shape,
+                visit.k_format,
+                tx,
+            )?;
             parts.push(SnapshotPart {
                 kind: k_kind,
                 bytes: k_bytes,
             });
             if let Some(v_format) = visit.v_format {
-                let v_bytes = snapshot_plane_bytes(stored_rows, visit.row_shape, v_format)?;
+                let v_bytes = snapshot_plane_bytes_with_transform(
+                    stored_rows,
+                    visit.row_shape,
+                    v_format,
+                    tx,
+                )?;
                 parts.push(SnapshotPart {
                     kind: v_kind,
                     bytes: v_bytes,

@@ -47,20 +47,6 @@ impl KvStorage {
         }
     }
 
-    /// Projects an authoritative [`KvFormat`] onto Flint's KV storage adapter.
-    pub(crate) fn from_format(fmt: KvFormat) -> Result<Self, EngError> {
-        match fmt {
-            KvFormat::F16 => Ok(Self::F16),
-            KvFormat::Int8 {
-                group: 32,
-                scale_bytes: 2,
-            } => Ok(Self::Q8G32),
-            other => Err(EngError::BadRequest(format!(
-                "flint: unsupported KvFormat {other:?}"
-            ))),
-        }
-    }
-
     /// Payload and scale bytes per row of one K or V plane, computed by the
     /// shared format. This is the production path; Flint's fixed geometry
     /// (128 divides into 32-wide groups, 4*128 elements) cannot trip the

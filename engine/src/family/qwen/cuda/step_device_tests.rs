@@ -9235,8 +9235,8 @@ fn phase_c_s2_qwen36_served_packed_kv_qualification() {
     ))
     .expect("read executor.rs");
     let base_ids = tok.encode(&src_text).expect("encode executor.rs");
-    let mut long_ids = Vec::with_capacity(34_000);
-    while long_ids.len() < 34_000 {
+    let mut long_ids = Vec::with_capacity(262_400);
+    while long_ids.len() < 262_400 {
         long_ids.extend_from_slice(&base_ids);
     }
 
@@ -9434,25 +9434,269 @@ fn phase_c_s2_qwen36_served_packed_kv_qualification() {
             card.token_step_replayed(),
             "packed Int4G32+DH+sink4 must replay CUDA graph on consecutive decode steps"
         );
+        let bg_before = part.state_backing_generation_for_test();
         card.loop_step_mut()
             .grow_part(&mut part, 256)
             .expect("grow_part packed");
         assert_eq!(part.cells(), 256);
+        let bg_after = part.state_backing_generation_for_test();
+        assert!(
+            bg_after > bg_before,
+            "R2c grow_part must bump backing_generation ({bg_before} -> {bg_after})"
+        );
+        // Verify R2c packed snapshot export/import (including FP16 sink sidecars) is bit-exact.
+        // Restore to `p_toks.len()` first so DeltaNet recurrent state matches `p_toks.len()`.
+        card.reset().expect("reset before snapshot export");
+        card.put_back(&kept)
+            .expect("put_back before snapshot export");
+        let snap = card
+            .loop_step_mut()
+            .export_snapshot(p_toks.len())
+            .expect("export packed snapshot");
+        card.reset().expect("reset before snapshot import");
+        card.loop_step_mut()
+            .import_snapshot(&snap, Some(p_toks))
+            .expect("import packed snapshot");
+        let embd_snap = GgufMatrix::new(
+            gguf.header(),
+            "token_embd.weight",
+            vocab,
+            model.shape.hidden,
+        )
+        .expect("embedding tensor");
+        let mut proj_snap = GgufProjector::new(Arc::clone(&gguf));
+        let emb64 = proj_snap.rows(&embd_snap, &[base_ids[64]]).expect("emb64");
+        card.loop_step_mut()
+            .decode(&emb64, p_toks.len())
+            .expect("decode1_snap");
+        let l1_snap = drain_row(&ctx, card.loop_step_mut())[..vocab].to_vec();
+        assert_eq!(
+            max_abs_diff(&l1, &l1_snap),
+            0.0,
+            "packed snapshot export/import mismatch"
+        );
         println!(
-            "[phase_c_s2_q36_lifecycle] int4_g32_dh_s4 keep/put_back=EXACT(0.0) graph_replay=PASS grow_part(128->256)=PASS"
+            "[phase_c_s3_q36_lifecycle] int4_g32_dh_s4 keep/put_back=EXACT(0.0) snapshot_rt=EXACT(0.0) graph_replay=PASS grow_part(128->256)=PASS backing_gen={bg_before}->{bg_after}"
         );
     }
 
-    // Populated 32K served prefill + decode throughput, TTFT, ITL, actual physical KV MiB & VRAM.
-    let bench_prompt = 32_700usize;
+    // Packed Pooled `SlotTable` batched multi-sequence decode verification (`step_parts_drawn` vs
+    // serial single-sequence greedy oracle, concurrent grow_part, cancellation/drop, continuation).
+    {
+        let mut step_bat = LoopStep::open_model_with_kv_pair(
+            Rc::clone(&ctx),
+            loaded,
+            &model,
+            routing,
+            256,
+            KvPlanePair::INT4_SYM_G32,
+            KvTransformMeta::FWHT_D256_SINK4_F16,
+        )
+        .expect("open packed pooled batched");
+        assert!(
+            step_bat.can_batch_window(),
+            "packed Int4G32+DH+sink4 must enable PooledSessions SlotTable batched windows"
+        );
+        let mut step_ser = LoopStep::open_model_with_kv_pair(
+            Rc::clone(&ctx),
+            loaded,
+            &model,
+            routing,
+            256,
+            KvPlanePair::INT4_SYM_G32,
+            KvTransformMeta::FWHT_D256_SINK4_F16,
+        )
+        .expect("open packed pooled serial");
+        let embd = GgufMatrix::new(
+            gguf.header(),
+            "token_embd.weight",
+            vocab,
+            model.shape.hidden,
+        )
+        .expect("embedding tensor");
+        let mut proj_host = GgufProjector::new(Arc::clone(&gguf));
+        let lens = [32usize, 64usize, 96usize];
+        let mut parts_b: Vec<_> = (0..3)
+            .map(|_| step_bat.new_part(128).expect("new_part bat"))
+            .collect();
+        let mut parts_s: Vec<_> = (0..3)
+            .map(|_| step_ser.new_part(128).expect("new_part ser"))
+            .collect();
+        for (i, &len) in lens.iter().enumerate() {
+            let rows = proj_host.rows(&embd, &base_ids[..len]).expect("embed");
+            step_bat.swap_part(&mut parts_b[i]);
+            step_bat.reset().expect("reset bat");
+            step_bat.prefill(&rows, 0).expect("prefill bat");
+            step_bat.swap_part(&mut parts_b[i]);
+            parts_b[i].fed = len;
+
+            step_ser.swap_part(&mut parts_s[i]);
+            step_ser.reset().expect("reset ser");
+            step_ser.prefill(&rows, 0).expect("prefill ser");
+            step_ser.swap_part(&mut parts_s[i]);
+            parts_s[i].fed = len;
+        }
+        // Grow sequence 2 mid-flight before batched stepping.
+        step_bat
+            .grow_part(&mut parts_b[2], 256)
+            .expect("grow bat[2]");
+        step_ser
+            .grow_part(&mut parts_s[2], 256)
+            .expect("grow ser[2]");
+
+        let greedy = crate::family::sampler::Sampler::greedy();
+        let mut cur = [base_ids[32], base_ids[64], base_ids[96]];
+        for step_idx in 0..4usize {
+            let [p0, p1, p2] = &mut parts_b[..] else {
+                unreachable!()
+            };
+            let drawn_b = step_bat
+                .step_parts_drawn(
+                    &mut [p0, p1, p2],
+                    &cur,
+                    &[&greedy, &greedy, &greedy],
+                    vocab,
+                    |toks| proj_host.rows(&embd, toks),
+                )
+                .expect("packed step_parts_drawn");
+            let mut drawn_s = Vec::with_capacity(3);
+            for i in 0..3 {
+                let emb = proj_host.rows(&embd, &[cur[i]]).expect("embed 1");
+                let pos = parts_s[i].fed;
+                step_ser.swap_part(&mut parts_s[i]);
+                step_ser.decode(&emb, pos).expect("serial decode");
+                let logits = drain_row(&ctx, &step_ser);
+                step_ser.swap_part(&mut parts_s[i]);
+                parts_s[i].fed = pos + 1;
+                drawn_s.push(argmax(&logits[..vocab]));
+            }
+            assert_eq!(
+                drawn_b, drawn_s,
+                "packed SlotTable batched vs serial mismatch at step {step_idx}"
+            );
+            cur.copy_from_slice(&drawn_b);
+        }
+        // Cancel/drop middle sequence (parts_b[1]) and continue remaining 2 sequences cleanly.
+        parts_b.remove(1);
+        let [p0, p2] = &mut parts_b[..] else {
+            unreachable!()
+        };
+        let drawn_after_cancel = step_bat
+            .step_parts_drawn(
+                &mut [p0, p2],
+                &[cur[0], cur[2]],
+                &[&greedy, &greedy],
+                vocab,
+                |toks| proj_host.rows(&embd, toks),
+            )
+            .expect("packed step_parts_drawn after cancel");
+        assert_eq!(drawn_after_cancel.len(), 2);
+        println!(
+            "[phase_c_s3_q36_pooled] int4_g32_dh_s4 slot_table_batched_vs_serial=EXACT(3x4 steps) grow+cancel+continue=PASS"
+        );
+    }
+
+    let sample_power_w = || -> Option<f64> {
+        let out = std::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=power.draw", "--format=csv,noheader,nounits"])
+            .output()
+            .ok()?;
+        let s = String::from_utf8(out.stdout).ok()?;
+        s.lines().next()?.trim().parse::<f64>().ok()
+    };
+
+    // Populated 32K, 64K, and 128K served prefill + decode throughput, TTFT, ITL, actual physical
+    // KV MiB, VRAM peak, and full-workload NVML power/energy (counterbalanced Q8 fwd + rev at 32K).
     let bench_decode = 64usize;
-    let bench_rows = 32_768usize;
-    let bench_formats: &[(&str, KvPlanePair, KvTransformMeta)] = &[
-        (
-            "int8_g32_dh",
-            KvPlanePair::INT8_G32,
-            KvTransformMeta::FWHT_Q8_D256,
-        ),
+    let run_populated = |cap: usize,
+                         prompt: usize,
+                         label: &str,
+                         pair: KvPlanePair,
+                         tx: KvTransformMeta,
+                         q8_kv_ref: u64|
+     -> u64 {
+        let step = LoopStep::open_model_with_kv_pair(
+            Rc::clone(&ctx),
+            loaded,
+            &model,
+            routing,
+            cap,
+            pair,
+            tx,
+        )
+        .unwrap_or_else(|e| panic!("open {cap} {label}: {e:?}"));
+        let actual_kv_b = kv_state_bytes(&step);
+        let info_alloc = ctx.memory_info().expect("memory_info");
+        let vram_used_mib = (info_alloc.total - info_alloc.free) as f64 / (1024.0 * 1024.0);
+        let mut card = CardStep::new(step, &gguf, &model).expect("card");
+        card.reset().expect("reset");
+
+        let mut greedy = crate::family::sampler::Sampler::greedy();
+        let p_w0 = sample_power_w();
+        let t_prefill0 = Instant::now();
+        card.feed_rows(&long_ids[..prompt]).expect("prefill");
+        let mut cur_tok = card
+            .next_token(long_ids[prompt], &mut greedy, vocab)
+            .expect("ttft tok");
+        let ttft_ms = t_prefill0.elapsed().as_secs_f64() * 1000.0;
+        let p_w1 = sample_power_w();
+        let prefill_tok_s = (prompt as f64) / (ttft_ms * 1e-3);
+
+        for _ in 0..2 {
+            cur_tok = card
+                .next_token(cur_tok, &mut greedy, vocab)
+                .expect("warmup decode");
+        }
+        let replayed = card.token_step_replayed();
+        let d_w0 = sample_power_w();
+        let t_dec0 = Instant::now();
+        for _ in 0..bench_decode {
+            cur_tok = card
+                .next_token(cur_tok, &mut greedy, vocab)
+                .expect("decode");
+        }
+        let dec_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
+        let d_w1 = sample_power_w();
+        let dec_tok_s = (bench_decode as f64) / (dec_ms * 1e-3);
+        let itl_ms = dec_ms / (bench_decode as f64);
+        let vs_q8 = if q8_kv_ref > 0 {
+            (actual_kv_b as f64 / q8_kv_ref as f64 - 1.0) * 100.0
+        } else {
+            0.0
+        };
+        let pf_energy = match (p_w0, p_w1) {
+            (Some(a), Some(b)) => format!(
+                "{:.2} mJ/tok ({:.0}W)",
+                ((a + b) * 0.5) * ttft_ms / (prompt as f64),
+                (a + b) * 0.5
+            ),
+            _ => "n/a".to_owned(),
+        };
+        let dec_energy = match (d_w0, d_w1) {
+            (Some(a), Some(b)) => format!(
+                "{:.1} mJ/tok ({:.0}W)",
+                ((a + b) * 0.5) * dec_ms / (bench_decode as f64),
+                (a + b) * 0.5
+            ),
+            _ => "n/a".to_owned(),
+        };
+        println!(
+            "[phase_c_s3_q36_pop T={cap:6}] {label:16} | kv={:.1} MiB ({vs_q8:+.1}% vs Q8) | vram={vram_used_mib:.0} MiB | prefill={prefill_tok_s:.1} tok/s (TTFT={ttft_ms:.1} ms, E={pf_energy}) | decode={dec_tok_s:.2} tok/s (ITL={itl_ms:.2} ms, graph={replayed}, E={dec_energy})",
+            actual_kv_b as f64 / (1024.0 * 1024.0),
+        );
+        actual_kv_b
+    };
+
+    // 32K full portfolio + counterbalanced rev Int8G32 reference
+    let q8_kv_32k = run_populated(
+        32_768,
+        32_700,
+        "int8_g32_dh_fwd",
+        KvPlanePair::INT8_G32,
+        KvTransformMeta::FWHT_Q8_D256,
+        0,
+    );
+    for &(label, pair, tx) in &[
         (
             "int4_g32_dh_s4",
             KvPlanePair::INT4_SYM_G32,
@@ -9473,62 +9717,49 @@ fn phase_c_s2_qwen36_served_packed_kv_qualification() {
             KvPlanePair::INT6_SYM_G32,
             KvTransformMeta::FWHT_Q8_D256,
         ),
-    ];
-    let mut q8_kv_32k = 0u64;
-    for &(label, pair, tx) in bench_formats {
-        let step = LoopStep::open_model_with_kv_pair(
-            Rc::clone(&ctx),
-            loaded,
-            &model,
-            routing,
-            bench_rows,
-            pair,
-            tx,
-        )
-        .unwrap_or_else(|e| panic!("open 32K {label}: {e:?}"));
-        let actual_kv_b = kv_state_bytes(&step);
-        if label == "int8_g32_dh" {
-            q8_kv_32k = actual_kv_b;
-        }
-        let info_alloc = ctx.memory_info().expect("memory_info");
-        let vram_used_mib = (info_alloc.total - info_alloc.free) as f64 / (1024.0 * 1024.0);
-        let mut card = CardStep::new(step, &gguf, &model).expect("card 32K");
-        card.reset().expect("reset 32K");
+        (
+            "int5_g32_dh",
+            KvPlanePair::INT5_SYM_G32,
+            KvTransformMeta::FWHT_Q8_D256,
+        ),
+        (
+            "int8_g32_dh_rev",
+            KvPlanePair::INT8_G32,
+            KvTransformMeta::FWHT_Q8_D256,
+        ),
+    ] {
+        let _ = run_populated(32_768, 32_700, label, pair, tx, q8_kv_32k);
+    }
 
-        let mut greedy = crate::family::sampler::Sampler::greedy();
-        let t_prefill0 = Instant::now();
-        card.feed_rows(&long_ids[..bench_prompt])
-            .expect("prefill 32K");
-        let mut cur_tok = card
-            .next_token(long_ids[bench_prompt], &mut greedy, vocab)
-            .expect("ttft tok");
-        let ttft_ms = t_prefill0.elapsed().as_secs_f64() * 1000.0;
-        let prefill_tok_s = (bench_prompt as f64) / (ttft_ms * 1e-3);
-
-        // Warm 2 steps (step 1 captures CUDA graph, step 2 replays it) before timing decode.
-        for _ in 0..2 {
-            cur_tok = card
-                .next_token(cur_tok, &mut greedy, vocab)
-                .expect("warmup decode 32K");
-        }
-        let replayed = card.token_step_replayed();
-        let t_dec0 = Instant::now();
-        for _ in 0..bench_decode {
-            cur_tok = card
-                .next_token(cur_tok, &mut greedy, vocab)
-                .expect("decode 32K");
-        }
-        let dec_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
-        let dec_tok_s = (bench_decode as f64) / (dec_ms * 1e-3);
-        let itl_ms = dec_ms / (bench_decode as f64);
-        let vs_q8 = (actual_kv_b as f64 / q8_kv_32k.max(1) as f64 - 1.0) * 100.0;
-        println!(
-            "[phase_c_s2_q36_32k T=32768] {label:15} | kv={:.1} MiB ({vs_q8:+.1}% vs Q8) | vram={vram_used_mib:.0} MiB | prefill={prefill_tok_s:.1} tok/s (TTFT={ttft_ms:.1} ms) | decode={dec_tok_s:.2} tok/s (ITL={itl_ms:.2} ms, graph={replayed})",
-            actual_kv_b as f64 / (1024.0 * 1024.0),
+    // 64K and 128K populated matched Int8G32 vs packed Int4G32 & Int4G64
+    for &(cap, prompt) in &[(65_536usize, 65_468usize), (131_072usize, 131_004usize)] {
+        let q8_kv = run_populated(
+            cap,
+            prompt,
+            "int8_g32_dh",
+            KvPlanePair::INT8_G32,
+            KvTransformMeta::FWHT_Q8_D256,
+            0,
+        );
+        let _ = run_populated(
+            cap,
+            prompt,
+            "int4_g32_dh_s4",
+            KvPlanePair::INT4_SYM_G32,
+            KvTransformMeta::FWHT_D256_SINK4_F16,
+            q8_kv,
+        );
+        let _ = run_populated(
+            cap,
+            prompt,
+            "int4_g64_dh_s4",
+            KvPlanePair::INT4_SYM_G64,
+            KvTransformMeta::FWHT_D256_SINK4_F16,
+            q8_kv,
         );
     }
 
-    // 128K & 256K physical admission probe on 24 GiB RTX 3090: compare Int8G32 vs Int4G32.
+    // 256K physical admission comparison (admitted capacity vs populated execution)
     for &(label, pair, tx) in &[
         (
             "int8_g32_dh",
@@ -9540,28 +9771,31 @@ fn phase_c_s2_qwen36_served_packed_kv_qualification() {
             KvPlanePair::INT4_SYM_G32,
             KvTransformMeta::FWHT_D256_SINK4_F16,
         ),
+        (
+            "int4_g64_dh_s4",
+            KvPlanePair::INT4_SYM_G64,
+            KvTransformMeta::FWHT_D256_SINK4_F16,
+        ),
     ] {
-        for &cap in &[65_536usize, 131_072usize, 262_144usize] {
-            match LoopStep::open_model_with_kv_pair(
-                Rc::clone(&ctx),
-                loaded,
-                &model,
-                routing,
-                cap,
-                pair,
-                tx,
-            ) {
-                Ok(step) => {
-                    let kv_mib = kv_state_bytes(&step) as f64 / (1024.0 * 1024.0);
-                    let info = ctx.memory_info().expect("memory_info");
-                    let used_mib = (info.total - info.free) as f64 / (1024.0 * 1024.0);
-                    println!(
-                        "[phase_c_s2_q36_admit] {label:15} cap={cap:6} | ADMITTED | kv={kv_mib:.1} MiB | vram={used_mib:.0} MiB"
-                    );
-                }
-                Err(e) => {
-                    println!("[phase_c_s2_q36_admit] {label:15} cap={cap:6} | REFUSED ({e:?})");
-                }
+        match LoopStep::open_model_with_kv_pair(
+            Rc::clone(&ctx),
+            loaded,
+            &model,
+            routing,
+            262_144,
+            pair,
+            tx,
+        ) {
+            Ok(step) => {
+                let kv_mib = kv_state_bytes(&step) as f64 / (1024.0 * 1024.0);
+                let info = ctx.memory_info().expect("memory_info");
+                let used_mib = (info.total - info.free) as f64 / (1024.0 * 1024.0);
+                println!(
+                    "[phase_c_s3_q36_admit] {label:16} cap=262144 | ADMITTED | kv={kv_mib:.1} MiB | vram={used_mib:.0} MiB"
+                );
+            }
+            Err(e) => {
+                println!("[phase_c_s3_q36_admit] {label:16} cap=262144 | REFUSED ({e:?})");
             }
         }
     }

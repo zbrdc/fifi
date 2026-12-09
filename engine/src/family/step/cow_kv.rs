@@ -1182,11 +1182,90 @@ mod cuda {
 
     /// Dispatches batched multi-row decode append + attention over either the shared GPU CoW
     /// [`GpuKvBlockPool`] slab or contiguous per-part KV tables.
+    /// Batched pooled-window decode over genuine packed KV caches via `slot_table`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn multi_row_attend_packed_slots(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        kv_pair: crate::family::kv_format::KvPlanePair,
+        tx: KvTransformMeta,
+        slot: usize,
+        n: usize,
+        row_splits: usize,
+        scale: f32,
+        dims: [usize; 4],
+        bufs: [DeviceRange<'_>; 5],
+        part: &DeviceBuffer,
+        slot_table: &DeviceBuffer,
+    ) -> Result<(), EngError> {
+        use crate::kernels::cuda::resident::kv_packed_attn::{
+            AttnPackedDecodeSlotsCall, HADAMARD_SKIP_SEED, KvPackedPackSlotsCall,
+            attn_packed_part_bytes_for, kv_packed_slot_table_bytes, pair_modes,
+        };
+        let [hq, hkv, hd, ld] = dims;
+        let [query, k_rows, v_rows, proj, attended_f32] = bufs;
+        let (k_mode, v_mode) = pair_modes(kv_pair)?;
+        let sign_seed = if tx.uses_hadamard() {
+            tx.layer_seed(slot)
+        } else {
+            HADAMARD_SKIP_SEED
+        };
+        let sink_tokens = if tx.preserves_f16_sinks() {
+            tx.sink_tokens()
+        } else {
+            0
+        };
+        let st_range = slot_table.range(0, kv_packed_slot_table_bytes(n))?;
+        ctx.kv_packed_pack_slots(
+            stream,
+            KvPackedPackSlotsCall {
+                k: k_rows,
+                v: v_rows,
+                slot_table: st_range,
+                k_mode,
+                v_mode,
+                sign_seed,
+                rows: n,
+                n_kv_head: hkv,
+                head_dim: hd,
+                sink_tokens,
+            },
+        )?;
+        let per_split = attn_packed_part_bytes_for(n, hq, 1, hd)?;
+        let fits = part.bytes().checked_div(per_split).unwrap_or(1).max(1);
+        let splits = row_splits.min(fits).clamp(1, 128);
+        let part_bytes = attn_packed_part_bytes_for(n, hq, splits, hd)?;
+        ctx.attn_packed_decode_slots(
+            stream,
+            AttnPackedDecodeSlotsCall {
+                q: query,
+                slot_table: st_range,
+                part: part.range(0, part_bytes)?,
+                out: attended_f32,
+                proj: Some(proj),
+                k_mode,
+                v_mode,
+                sign_seed,
+                scale,
+                m: n,
+                ld,
+                n_head: hq,
+                n_kv_head: hkv,
+                head_dim: hd,
+                splits,
+                sink_tokens,
+                apply_inverse_out: true,
+            },
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn multi_row_attend_dispatch(
         ctx: &CudaContext,
         stream: &DeviceStream,
         q8_kv: bool,
+        kv_pair: Option<crate::family::kv_format::KvPlanePair>,
+        packed_slots: Option<&[DeviceBuffer]>,
         cow_pool: Option<&StepCowPool>,
         bt_rows: Option<&Kv8BtRows<'_>>,
         cascade_shared_prefix: usize,
@@ -1200,6 +1279,17 @@ mod cuda {
         part: &DeviceBuffer,
         kv_table: &KvRows<'_>,
     ) -> Result<(), EngError> {
+        if let (Some(pair), Some(tables)) = (
+            kv_pair.filter(|&p| crate::family::step::is_packed_kv_pair(p)),
+            packed_slots,
+        ) {
+            let slot_table = tables.get(slot).ok_or_else(|| {
+                EngError::BadRequest(format!("missing packed slot table for slot {slot}"))
+            })?;
+            return multi_row_attend_packed_slots(
+                ctx, stream, pair, tx, slot, n, row_splits, scale, dims, bufs, part, slot_table,
+            );
+        }
         if let (Some(pool), Some(bt)) = (cow_pool, bt_rows) {
             multi_row_attend_cow(
                 ctx,
@@ -1437,6 +1527,7 @@ mod cuda {
         pub(crate) conv: Vec<StateRows<'b>>,
         pub(crate) rec: Vec<StateRows<'b>>,
         pub(crate) kv: Vec<KvRows<'b>>,
+        pub(crate) packed_slots: Option<Vec<DeviceBuffer>>,
         pub(crate) cow_bt: Option<Kv8BtRows<'b>>,
         pub(crate) cascade_shared_prefix: usize,
         pub(crate) k_rows: DeviceRange<'b>,
@@ -1601,6 +1692,83 @@ mod cuda {
         }
         let kv = ctx.kv_rows_layers(stream, &window.kv_tables, &kv_layers)?;
 
+        let packed_slots = if let Some(kv_pair) = spec
+            .kv_pair
+            .filter(|&p| crate::family::step::is_packed_kv_pair(p))
+        {
+            use crate::kernels::cuda::resident::kv_packed_attn::{
+                KvPackedPlane, KvPackedSlotEntry, kv_packed_slot_table_bytes, pair_modes,
+                sink_sidecar_plane_bytes,
+            };
+            let (k_mode, v_mode) = pair_modes(kv_pair)?;
+            let table_bytes = kv_packed_slot_table_bytes(m);
+            let mut tables = Vec::with_capacity(attend_slots);
+            for slot in 0..attend_slots {
+                let mut entries = Vec::with_capacity(m);
+                let mut sink_tokens = 0usize;
+                for &(state, params, _) in parts {
+                    let cache = state.cache(slot)?;
+                    let vspec = state.visit_spec(slot)?;
+                    let hkv = vspec.row_shape.heads_kv as usize;
+                    let hd = vspec.row_shape.head_dim as usize;
+                    let (k_lo_b, k_hi_b, k_sc_b) =
+                        k_mode.plane_buffer_bytes(hkv, vspec.physical_rows, hd)?;
+                    let (v_lo_b, v_hi_b, v_sc_b) =
+                        v_mode.plane_buffer_bytes(hkv, vspec.physical_rows, hd)?;
+                    let st = if vspec.transform.preserves_f16_sinks() {
+                        vspec.transform.sink_tokens()
+                    } else {
+                        0
+                    };
+                    sink_tokens = st;
+                    let (k_sink, v_sink) = if st > 0 {
+                        let sb = sink_sidecar_plane_bytes(hkv, st, hd)?;
+                        (
+                            Some(cache.k.range(vspec.k_sink_offset, sb)?),
+                            Some(cache.v.range(vspec.v_sink_offset, sb)?),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    entries.push(KvPackedSlotEntry {
+                        k_plane: KvPackedPlane {
+                            mode: k_mode,
+                            lo: cache.k.range(0, k_lo_b)?,
+                            hi: (k_hi_b > 0)
+                                .then(|| cache.k.range(vspec.k_hi_offset, k_hi_b))
+                                .transpose()?,
+                            scales: cache.k.range(vspec.k_scales_offset, k_sc_b)?,
+                        },
+                        v_plane: KvPackedPlane {
+                            mode: v_mode,
+                            lo: cache.v.range(0, v_lo_b)?,
+                            hi: (v_hi_b > 0)
+                                .then(|| cache.v.range(vspec.v_hi_offset, v_hi_b))
+                                .transpose()?,
+                            scales: cache.v.range(vspec.v_scales_offset, v_sc_b)?,
+                        },
+                        k_sink,
+                        v_sink,
+                        params: params.range(0, STEP_PARAMS_BYTES)?,
+                        cells: vspec.physical_rows,
+                    });
+                }
+                let buf = ctx.allocate(table_bytes)?;
+                ctx.upload_kv_packed_slot_table(
+                    stream,
+                    &buf,
+                    &entries,
+                    spec.heads_kv,
+                    spec.head_dim,
+                    sink_tokens,
+                )?;
+                tables.push(buf);
+            }
+            Some(tables)
+        } else {
+            None
+        };
+
         let (cow_bt, cascade_shared_prefix) = match (cow_pool, cow_buf) {
             (Some(pool), Some(buf)) => {
                 let items: Vec<_> = parts
@@ -1630,6 +1798,7 @@ mod cuda {
             conv,
             rec,
             kv,
+            packed_slots,
             cow_bt,
             cascade_shared_prefix,
             k_rows: k_buf.range(0, kv_row_bytes)?,
