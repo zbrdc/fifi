@@ -1880,6 +1880,12 @@ impl AsyncSnapshotImport {
         self.fed
     }
 
+    /// Whether staging slot `slot_idx` still holds a transfer this import has to see finished:
+    /// one it enqueued itself, or one left behind by an import that was dropped or refused.
+    fn busy(stage: &SnapshotStage, in_flight: &[bool; 2], slot_idx: usize) -> bool {
+        in_flight[slot_idx] || stage.slots[slot_idx].pending_stream().is_some()
+    }
+
     /// Advances the H2D upload by at most `max_chunks` pinned staging chunks on `copy_stream`.
     ///
     /// - When `blocking` is `false` (active concurrent decode): polls completion non-blockingly
@@ -1897,7 +1903,9 @@ impl AsyncSnapshotImport {
     /// DMA is enqueued. Chunks enqueued by earlier steps target the buffers they were planned
     /// for; the caller owns those buffers until its fence behind `copy_stream` has passed, so a
     /// consumer that may replace the backing finishes, cancels or drops the import and fences
-    /// first.
+    /// first. Dropping needs no cleanup of the staging slots: the next import's [`Self::step`]
+    /// reclaims a slot any earlier import left in flight once the event recorded behind its
+    /// chunk has completed, and never writes into one before that.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(
         &mut self,
@@ -1917,9 +1925,11 @@ impl AsyncSnapshotImport {
                     self.backing
                 )));
             }
-            // 1. Reclaim any completed staging slots non-blockingly first.
+            // 1. Reclaim any completed staging slots non-blockingly first. The staging buffer is
+            //    the record of a transfer in flight, not this import's flags: a slot an import
+            //    that was dropped or refused left busy is reclaimed here the same way.
             for slot_idx in 0..2 {
-                if self.in_flight[slot_idx]
+                if Self::busy(stage, &self.in_flight, slot_idx)
                     && stage.slots[slot_idx].try_wait(&stage.done[slot_idx])?
                 {
                     self.in_flight[slot_idx] = false;
@@ -1932,9 +1942,9 @@ impl AsyncSnapshotImport {
 
             while self.span_idx < self.spans.len() && submitted < max_chunks {
                 // Pick a free slot, or wait if in blocking mode.
-                let slot_idx = if !self.in_flight[self.cur] {
+                let slot_idx = if !Self::busy(stage, &self.in_flight, self.cur) {
                     self.cur
-                } else if !self.in_flight[self.cur ^ 1] {
+                } else if !Self::busy(stage, &self.in_flight, self.cur ^ 1) {
                     self.cur ^= 1;
                     self.cur
                 } else if blocking {
@@ -1991,14 +2001,14 @@ impl AsyncSnapshotImport {
             if self.span_idx >= self.spans.len() {
                 if blocking {
                     for slot_idx in 0..2 {
-                        if self.in_flight[slot_idx] {
+                        if Self::busy(stage, &self.in_flight, slot_idx) {
                             stage.slots[slot_idx].wait(&stage.done[slot_idx])?;
                             self.in_flight[slot_idx] = false;
                         }
                     }
                 } else {
                     for slot_idx in 0..2 {
-                        if self.in_flight[slot_idx]
+                        if Self::busy(stage, &self.in_flight, slot_idx)
                             && stage.slots[slot_idx].try_wait(&stage.done[slot_idx])?
                         {
                             self.in_flight[slot_idx] = false;
@@ -4959,7 +4969,9 @@ mod tests {
         assert_eq!(dst.epoch(), 3, "exactly one restore");
 
         // Cancelling = dropping an import that has not finished. The caller fences behind the
-        // copy stream before it touches the state again; nothing else moves.
+        // copy stream before it touches the state again, and nothing else is asked of it: the
+        // staging slot the dropped import left in flight is reclaimed by the next import's own
+        // step, from the buffer's record, once the event recorded behind that chunk completes.
         let mut cancelled = grown
             .begin_cuda_snapshot_import_async(&snap)
             .expect("begin to cancel");
