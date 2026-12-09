@@ -710,6 +710,11 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn delta_checkpoints(&self) -> Option<&super::state::DeltaCheckpoints> {
         None
     }
+    /// Whether an `n`-row chunk is a speculative verify window: a few rows, whose mixers then
+    /// serve one row at a time by the one-row rule, so each keeps the bits of a one-row step.
+    fn verify_window(&self, _n: usize) -> bool {
+        false
+    }
     /// The widths, the rows and the place of an attention visit over `n` rows at `p0`.
     fn attend(
         &self,
@@ -1076,16 +1081,17 @@ impl<M: Model> Visits for Walk<'_, M> {
                         ..core.delta_rows()
                     };
                     let state = m.state().delta(*slot, &resolved)?;
-                    if n > 1
-                        && let Some(checkpoints) = m.delta_checkpoints()
-                    {
+                    // A verify window's rows go one at a time by the one-row rule, so each keeps
+                    // the bits of a one-row step, whether the walk keeps per-row checkpoints or
+                    // not. A longer chunk is a prompt's: its rows take the chunk scan.
+                    if n > 1 && (m.delta_checkpoints().is_some() || m.verify_window(n)) {
                         delta::mix_checkpointed(
                             &io,
                             &resolved,
                             &rows,
                             state,
                             *slot,
-                            checkpoints,
+                            m.delta_checkpoints(),
                             n,
                             p0,
                         )?;

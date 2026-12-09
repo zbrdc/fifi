@@ -512,9 +512,11 @@ pub(crate) fn mix<D: Device>(
 }
 
 /// CUDA-only variant of [`mix`] for multi-row speculative verify windows (`n > 1`) that runs
-/// input and output projections batched across all `n` rows, steps the causal convolution and
-/// delta recurrence one row at a time, and snapshots `state` into `checkpoints` after rows
-/// `0..n - 1` so partial acceptance rolls back on-device with zero trunk replay.
+/// input and output projections batched across all `n` rows and steps the causal convolution and
+/// delta recurrence one row at a time, so each row has the bits of a one-row step. A walk that
+/// keeps per-row checkpoints passes them and `state` is snapshotted after rows `0..n - 1`, so
+/// partial acceptance rolls back on-device with zero trunk replay; a walk without them passes
+/// `None` and nothing is kept.
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mix_checkpointed(
@@ -523,7 +525,7 @@ pub(crate) fn mix_checkpointed(
     rows: &DeltaRows<'_, super::rows::Cuda>,
     state: DeltaState<'_, super::rows::Cuda>,
     slot: usize,
-    checkpoints: &super::state::DeltaCheckpoints,
+    checkpoints: Option<&super::state::DeltaCheckpoints>,
     n: usize,
     p0: usize,
 ) -> Result<(), EngError> {
@@ -610,7 +612,9 @@ pub(crate) fn mix_checkpointed(
             state.record,
             read_row,
         )?;
-        if r + 1 < n {
+        if r + 1 < n
+            && let Some(checkpoints) = checkpoints
+        {
             let (ckpt_ring, ckpt_record) =
                 checkpoints.ranges_for(r, slot, ring_bytes, record_bytes)?;
             io.ctx
