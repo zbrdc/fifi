@@ -8696,9 +8696,10 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
                 names.push(("normed_q8", q8(SYNTH_HIDDEN, 1)));
             }
             p if p.starts_with("head") => names.push(("logits", SYNTH_VOCAB * 4)),
+            // A one-row step's projections read the float rows, so its norm packs no q8 rows
+            // there; the calls that read the rows are compared on their own.
             p if p.ends_with(".mixer") => {
                 names.push(("normed", f32_row));
-                names.push(("normed_q8", q8(SYNTH_HIDDEN, 1)));
                 names.push(("mix_out", f32_row));
             }
             _ => {
@@ -8836,10 +8837,12 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
     /// The buffer of the residual double buffer that is live at a point; the other one is the
     /// half a row has left behind, which nothing reads again.
     fn live<'a>(stage: &TestStage, name: &'a str) -> &'a str {
-        if name.starts_with("resid") && stage.cur != 0 {
-            "resid1"
-        } else {
+        if !name.starts_with("resid") {
             name
+        } else if stage.cur == 0 {
+            "resid0"
+        } else {
+            "resid1"
         }
     }
     /// The walks of a leg, each from its feed on.
@@ -8903,6 +8906,17 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
                 );
                 parts_line.push(format!("{name}={differing_bytes}"));
                 note(point, name, r, differing_bytes);
+                if differing_bytes != 0 && r == 0 {
+                    let a = part(theirs, name, 0, width);
+                    let b = part(window_point, name, r, width);
+                    let at = a.iter().zip(&b).position(|(x, y)| x != y).unwrap_or(0);
+                    eprintln!(
+                        "D1 stages: dump {point} {name} row {r}: step {} bytes, window {} bytes, first differing byte {}; step {:02x?}, window {:02x?}; start: step {:02x?}, window {:02x?}",
+                        a.len(), b.len(), at,
+                        &a[at..(at + 16).min(a.len())], &b[at..(at + 16).min(b.len())],
+                        &a[..16.min(a.len())], &b[..16.min(b.len())]
+                    );
+                }
             }
             lines.push(format!("row {r}: {}", parts_line.join(" ")));
         }
