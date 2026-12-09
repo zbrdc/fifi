@@ -5268,9 +5268,10 @@ mod tests {
         let blocks = (rows * k) / 256;
         let mut out = vec![0u8; blocks * 144];
         for blk in out.as_chunks_mut::<144>().0 {
-            // Moderate finite f16 scales (0x3800 = 0.5) so outputs stay finite and well-conditioned.
-            blk[0..2].copy_from_slice(&0x3800u16.to_le_bytes());
-            blk[2..4].copy_from_slice(&0x3400u16.to_le_bytes());
+            // Bounded f16 scales (0x2400 = 0.015625, 0x2000 = 0.0078125) keep SwiGLU intermediates
+            // well inside `store_q8_1_block_rounded`'s f16 scale ceiling on positive test inputs.
+            blk[0..2].copy_from_slice(&0x2400u16.to_le_bytes());
+            blk[2..4].copy_from_slice(&0x2000u16.to_le_bytes());
             for b in &mut blk[4..] {
                 *seed = seed
                     .wrapping_mul(6364136223846793005)
@@ -5905,43 +5906,40 @@ mod tests {
         let cmp_n4_staged_repeat = run_case(&store, 4, false); // verifies PinnedBuf reuse!
         let cmp_n12_grouped = run_case(&store, 12, false);
 
-        let max_rel_err = |a: &[f32], b: &[f32]| -> f32 {
-            a.iter()
-                .zip(b)
-                .map(|(&x, &y)| (x - y).abs() / x.abs().max(y.abs()).max(1e-3))
-                .fold(0.0f32, f32::max)
-        };
-        let err_n1 = max_rel_err(&ref_n1, &cmp_n1_mailbox);
-        let err_n4 = max_rel_err(&ref_n4, &cmp_n4_staged);
-        let err_n4_rep = max_rel_err(&ref_n4, &cmp_n4_staged_repeat);
-        let err_n12 = max_rel_err(&ref_n12, &cmp_n12_grouped);
+        crate::test_parity::assert_non_trivial_finite("compacted_forward ref_n1", &ref_n1, 1e-3);
+        crate::test_parity::assert_non_trivial_finite("compacted_forward ref_n4", &ref_n4, 1e-3);
+        crate::test_parity::assert_non_trivial_finite("compacted_forward ref_n12", &ref_n12, 1e-3);
+        crate::test_parity::assert_all_finite("compacted_forward cmp_n1_mailbox", &cmp_n1_mailbox);
+
+        let err_n1 = crate::test_parity::strict_max_rel_err(&ref_n1, &cmp_n1_mailbox, 1e-3);
+        let err_n4 = crate::test_parity::strict_max_rel_err(&ref_n4, &cmp_n4_staged, 1e-3);
+        let err_n4_rep =
+            crate::test_parity::strict_max_rel_err(&ref_n4, &cmp_n4_staged_repeat, 1e-3);
+        let err_n12 = crate::test_parity::strict_max_rel_err(&ref_n12, &cmp_n12_grouped, 1e-3);
         assert!(
             err_n1 < 2e-2,
             "n=1 Mailbox compacted vs Full diverged: max_rel_err={err_n1}"
         );
-        assert_eq!(
-            ref_n4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            cmp_n4_staged
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>(),
-            "n=4 small-n GPU staged vs Full must be 0-ULP bit-exact (max_rel_err={err_n4})"
+        crate::test_parity::assert_bits_eq_finite(
+            &format!(
+                "n=4 small-n GPU staged vs Full must be 0-ULP bit-exact (max_rel_err={err_n4})"
+            ),
+            &cmp_n4_staged,
+            &ref_n4,
         );
-        assert_eq!(
-            ref_n4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            cmp_n4_staged_repeat
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>(),
-            "n=4 repeat GPU staged vs Full must be 0-ULP bit-exact (max_rel_err={err_n4_rep})"
+        crate::test_parity::assert_bits_eq_finite(
+            &format!(
+                "n=4 repeat GPU staged vs Full must be 0-ULP bit-exact (max_rel_err={err_n4_rep})"
+            ),
+            &cmp_n4_staged_repeat,
+            &ref_n4,
         );
-        assert_eq!(
-            ref_n12.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            cmp_n12_grouped
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>(),
-            "n=12 grouped GPU staged vs Full must be 0-ULP bit-exact (max_rel_err={err_n12})"
+        crate::test_parity::assert_bits_eq_finite(
+            &format!(
+                "n=12 grouped GPU staged vs Full must be 0-ULP bit-exact (max_rel_err={err_n12})"
+            ),
+            &cmp_n12_grouped,
+            &ref_n12,
         );
 
         // Verify live telemetry recorded BOTH mailbox decode misses AND real PCIe H2D staging!
@@ -5959,21 +5957,27 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
     }
 
-    #[test]
-    #[ignore = "requires admitted CUDA GPU; run via fifi-gpu-run with --ignored --test-threads=1"]
-    fn situ_mixed_quant_offset_compacted_forward_matches_full_resident_with_live_cold_misses() {
+    #[derive(Clone, Copy)]
+    enum SituInputPattern {
+        PositiveRamp,
+        SignedCentered,
+    }
+
+    fn verify_situ_mixed_quant_case(
+        ctx: &std::rc::Rc<CudaContext>,
+        stream: &DeviceStream,
+        label: &str,
+        mut seed: u64,
+        pattern: SituInputPattern,
+    ) {
         use crate::family::project::cuda::BorrowedLoader;
         use crate::family::step::scratch::{Alloc, OnDevice};
         use std::rc::Rc;
 
-        if !device_present(
-            "situ_mixed_quant_offset_compacted_forward_matches_full_resident_with_live_cold_misses",
-        ) {
-            return;
-        }
         let tmp = std::env::temp_dir().join(format!(
-            "fifi_s5c_raon_situ_parity_{}.gguf",
-            std::process::id()
+            "fifi_s5c_raon_situ_parity_{}_{}.gguf",
+            std::process::id(),
+            label
         ));
         // Mirror Raon-1's exact routed geometry pattern:
         // - Leading dense block (`blk.0` absent from routed stacks; routed layer is `blk.1`)
@@ -5986,7 +5990,6 @@ mod tests {
             beta: 4.0,
             linear_beta: 25.0,
         };
-        let mut seed = 0x5C01_9A01u64;
         let next_f32 = |s: &mut u64| -> f32 {
             *s = s
                 .wrapping_mul(6364136223846793005)
@@ -6109,8 +6112,6 @@ mod tests {
             max_tensor_bytes: 1 << 30,
         };
         let gguf = Arc::new(GgufWeights::open_any_type(&tmp, limits, None).expect("open gguf"));
-        let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
-        let stream = ctx.stream().expect("stream");
         let non_routed_names = vec![
             "blk.1.ffn_gate_inp.weight".to_string(),
             "blk.1.exp_probs_b.bias".to_string(),
@@ -6124,7 +6125,7 @@ mod tests {
             "blk.1.ffn_down_shexp.weight".to_string(),
         ];
         let weights =
-            BorrowedLoader::load_native_dense(&ctx, &gguf, &non_routed_names, &dense_names, &[])
+            BorrowedLoader::load_native_dense(ctx, &gguf, &non_routed_names, &dense_names, &[])
                 .expect("load non-routed");
         let make_moe_names = || Names {
             router: "blk.1.ffn_gate_inp.weight".into(),
@@ -6201,7 +6202,7 @@ mod tests {
             ..MoeEvictConfig::default()
         };
         let mut store = CompactedExpertStore::from_gguf_with_join(
-            &ctx,
+            ctx,
             Arc::clone(&gguf),
             Some(&tmp),
             &model_layers,
@@ -6214,7 +6215,7 @@ mod tests {
         .expect("store");
         assert_eq!(store.routed_layer_count(), 1);
 
-        let alloc = OnDevice(&ctx);
+        let alloc = OnDevice(ctx);
         let sc = moe::Scratch::new(&alloc, dims, max_rows).expect("moe scratch");
         let product_q8 = alloc
             .zeroed(product_q8_bytes(hidden.max(inter), max_rows * top_k).expect("pq8"))
@@ -6226,81 +6227,94 @@ mod tests {
         let shared_act = alloc.floats(max_rows * inter).expect("shared_act");
         let shared_act_q8 = alloc.zeroed(q8(inter, max_rows)).expect("shared_act_q8");
 
-        let io = StepIo {
+        let make_io = |exact: bool| StepIo {
             family: "test_raon_situ",
-            ctx: ctx.as_ref(),
-            stream: &stream,
+            ctx: Rc::as_ref(ctx),
+            stream,
             weights: &weights,
             derived: None,
             product_q8: &product_q8,
             fixup: &fixup,
-            exact: false,
+            exact,
         };
 
-        let run_case = |store: &CompactedExpertStore, n: usize, use_mailbox: bool| -> Vec<f32> {
-            let mut x_host = vec![0.0f32; n * hidden];
-            for r in 0..n {
-                for j in 0..hidden {
-                    x_host[r * hidden + j] = 0.05 + 0.002 * ((r * 13 + j * 7) % 17) as f32;
+        let run_case_with_exact =
+            |store: &CompactedExpertStore, n: usize, use_mailbox: bool, exact: bool| -> Vec<f32> {
+                let io = make_io(exact);
+                let mut x_host = vec![0.0f32; n * hidden];
+                for r in 0..n {
+                    for j in 0..hidden {
+                        x_host[r * hidden + j] = match pattern {
+                            SituInputPattern::PositiveRamp => {
+                                0.05 + 0.002 * ((r * 13 + j * 7) % 17) as f32
+                            }
+                            SituInputPattern::SignedCentered => {
+                                0.035 + 0.006 * (((r * 17 + j * 11 + 5) % 29) as f32 - 14.0)
+                            }
+                        };
+                    }
                 }
-            }
-            let x_f32 = ctx.upload(&encode_f32s(&x_host)).expect("x_f32");
-            let x_q8 = alloc.zeroed(q8(hidden, n)).expect("x_q8");
-            CudaDev::quantize_q8_1_rows(
-                &io,
-                x_f32.range(0, n * hidden * 4).unwrap(),
-                &x_q8,
-                hidden,
-                n,
-            )
-            .expect("quantize x");
-            let out_buf = alloc.floats(n * hidden).expect("out");
-            let shared_sc = ffn::Scratch {
-                gate: Out {
-                    dst: shared_gu.range(0, n * 2 * inter * 4).unwrap(),
-                    ld: 2 * inter,
-                    col_off: 0,
-                },
-                up: Out {
-                    dst: shared_gu.range(0, n * 2 * inter * 4).unwrap(),
-                    ld: 2 * inter,
-                    col_off: inter,
-                },
-                act: Rows::both(&shared_act_q8, &shared_act),
-            };
-            if use_mailbox {
-                store.prepare_decode_step();
-            }
-            store
-                .forward_routed(
+                let x_f32 = ctx.upload(&encode_f32s(&x_host)).expect("x_f32");
+                let x_q8 = alloc.zeroed(q8(hidden, n)).expect("x_q8");
+                CudaDev::quantize_q8_1_rows(
                     &io,
-                    0,
-                    &moe_names,
-                    (dims, situ_join),
-                    &sc,
-                    Some(shared_sc),
-                    Rows::both(&x_q8, &x_f32),
+                    x_f32.range(0, n * hidden * 4).unwrap(),
+                    &x_q8,
+                    hidden,
                     n,
-                    &out_buf,
-                    use_mailbox,
                 )
-                .expect("forward_routed");
-            stream.synchronize().expect("sync");
-            if use_mailbox {
+                .expect("quantize x");
+                let out_buf = alloc.floats(n * hidden).expect("out");
+                let shared_sc = ffn::Scratch {
+                    gate: Out {
+                        dst: shared_gu.range(0, n * 2 * inter * 4).unwrap(),
+                        ld: 2 * inter,
+                        col_off: 0,
+                    },
+                    up: Out {
+                        dst: shared_gu.range(0, n * 2 * inter * 4).unwrap(),
+                        ld: 2 * inter,
+                        col_off: inter,
+                    },
+                    act: Rows::both(&shared_act_q8, &shared_act),
+                };
+                if use_mailbox {
+                    store.prepare_decode_step();
+                }
                 store
-                    .finish_decode_after_sync(&stream)
-                    .expect("finish mailbox");
-            }
-            let mut raw = vec![0u8; n * hidden * 4];
-            out_buf.read_at(&stream, 0, &mut raw).expect("read out");
-            raw.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect()
+                    .forward_routed(
+                        &io,
+                        0,
+                        &moe_names,
+                        (dims, situ_join),
+                        &sc,
+                        Some(shared_sc),
+                        Rows::both(&x_q8, &x_f32),
+                        n,
+                        &out_buf,
+                        use_mailbox,
+                    )
+                    .expect("forward_routed");
+                stream.synchronize().expect("sync");
+                if use_mailbox {
+                    store
+                        .finish_decode_after_sync(stream)
+                        .expect("finish mailbox");
+                }
+                let mut raw = vec![0u8; n * hidden * 4];
+                out_buf.read_at(stream, 0, &mut raw).expect("read out");
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect()
+            };
+        let run_case = |store: &CompactedExpertStore, n: usize, use_mailbox: bool| -> Vec<f32> {
+            run_case_with_exact(store, n, use_mailbox, false)
         };
 
         let ref_n1 = run_case(&store, 1, false);
+        let ref_n1_exact = run_case_with_exact(&store, 1, false, true);
         let ref_n4 = run_case(&store, 4, false);
         let ref_n12 = run_case(&store, 12, false);
 
@@ -6331,61 +6345,129 @@ mod tests {
                 ..Default::default()
             },
         );
-        let (mig, err) = store
-            .apply_plan(&ctx, &stream, &heat, &plan)
-            .expect("evict");
+        let (mig, err) = store.apply_plan(ctx, stream, &heat, &plan).expect("evict");
         assert!(err.is_none());
         assert!(mig.evicted_delta >= 8);
         assert!(store.any_compacted());
         assert!(
             store.mailbox.is_some(),
-            "offset blk.1 routed layer with Q4_K+Q8_0 and inter=128 must arm Mailbox"
+            "{label}: offset blk.1 routed layer with Q4_K+Q8_0 and inter=128 must arm Mailbox"
         );
 
         let cmp_n1_mailbox = run_case(&store, 1, true);
+        let cmp_n1_staged_exact = run_case_with_exact(&store, 1, false, true);
         let cmp_n4_staged = run_case(&store, 4, false);
         let cmp_n12_grouped = run_case(&store, 12, false);
 
-        let max_rel_err = |a: &[f32], b: &[f32]| -> f32 {
-            a.iter()
-                .zip(b)
-                .map(|(&x, &y)| (x - y).abs() / x.abs().max(y.abs()).max(1e-3))
-                .fold(0.0f32, f32::max)
-        };
-        let err_n1 = max_rel_err(&ref_n1, &cmp_n1_mailbox);
-        let err_n4 = max_rel_err(&ref_n4, &cmp_n4_staged);
-        let err_n12 = max_rel_err(&ref_n12, &cmp_n12_grouped);
+        // 1. Exact IEEE-754 bitwise GPU equivalence (`n=4` small-`n` staged and `n=12` grouped vs `Full`).
+        crate::test_parity::assert_non_trivial_finite(
+            &format!("Raon SiTU [{label}] ref_n4"),
+            &ref_n4,
+            1e-3,
+        );
+        crate::test_parity::assert_non_trivial_finite(
+            &format!("Raon SiTU [{label}] ref_n12"),
+            &ref_n12,
+            1e-3,
+        );
+        crate::test_parity::assert_bits_eq_finite(
+            &format!("Raon SiTU [{label}] n=4 staged vs Full (0-ULP GPU Q8_1)"),
+            &cmp_n4_staged,
+            &ref_n4,
+        );
+        crate::test_parity::assert_bits_eq_finite(
+            &format!("Raon SiTU [{label}] n=12 grouped vs Full (0-ULP GPU Q8_1)"),
+            &cmp_n12_grouped,
+            &ref_n12,
+        );
+
+        // 2. Equivalent-precision (`f32`-vs-`f32` `exact=true`): GPU staged `exact=true` vs `Full (exact=true)`.
+        crate::test_parity::assert_non_trivial_finite(
+            &format!("Raon SiTU [{label}] ref_n1_exact"),
+            &ref_n1_exact,
+            1e-3,
+        );
+        crate::test_parity::assert_all_finite(
+            &format!("Raon SiTU [{label}] cmp_n1_staged_exact"),
+            &cmp_n1_staged_exact,
+        );
+        let err_n1_exact =
+            crate::test_parity::strict_max_rel_err(&cmp_n1_staged_exact, &ref_n1_exact, 1e-3);
         assert!(
-            err_n1 < 2e-2,
-            "Raon SiTU n=1 Mailbox vs Full diverged: max_rel_err={err_n1}"
+            err_n1_exact < 1e-4,
+            "Raon SiTU [{label}] n=1 exact=true staged vs Full diverged: max_rel_err={err_n1_exact}"
         );
-        assert_eq!(
-            ref_n4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            cmp_n4_staged
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>(),
-            "Raon SiTU n=4 staged vs Full must be 0-ULP bit-exact (max_rel_err={err_n4})"
+        crate::test_parity::assert_bits_eq_finite(
+            &format!(
+                "Raon SiTU [{label}] n=1 staged (exact=true) vs Full (exact=true) (0-ULP f32, max_rel_err={err_n1_exact})"
+            ),
+            &cmp_n1_staged_exact,
+            &ref_n1_exact,
         );
-        assert_eq!(
-            ref_n12.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            cmp_n12_grouped
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>(),
-            "Raon SiTU n=12 grouped vs Full must be 0-ULP bit-exact (max_rel_err={err_n12})"
+
+        // 3. Cross-precision path (`CPU f32` `expert_cpu_any` cold misses + `GPU Q8_1` shared/hits vs
+        //    `Full GPU double-Q8_1`). On mixed-quant layers (`[Q4_K, Q4_K, Q8_0]`), `CpuPool`
+        //    evaluates cold misses `[24, 25]` in unquantized `f32`, while GPU `Full (exact=false)`
+        //    and Mailbox's `shared` + resident hits quantize both `x_q8` and `situ_quant` to symmetric
+        //    8-bit `Q8_1` (single-stage half-LSB step bound `1 / 254 ~= 3.94e-3`). Following
+        //    `expert_cpu_q8k.rs:675,723` (`5%` scale floor for cancellation coordinates, `< 3e-2`
+        //    mean relative error), enforce `max_abs <= 2.5e-3 * rms` (< one `Q8_1` half-step),
+        //    `mean_rel_err < 1e-2` (floor `0.05 * rms`), `max_rel_err < 5e-2` (= `2.5e-3 / 0.05`),
+        //    and cosine `>= 0.9999`.
+        let cross_bounds = crate::test_parity::CrossPrecisionBounds {
+            min_ref_max_abs: 1e-3,
+            min_cosine: 0.9999,
+            max_rms_rel_abs: 2.5e-3,
+            floor_rms_fraction: 0.05,
+            min_floor: 1e-3,
+            max_mean_rel_err: 1e-2,
+            max_rel_err: 5e-2,
+        };
+        let _cross_metrics = crate::test_parity::assert_cross_precision_parity(
+            &format!("Raon SiTU [{label}] n=1 Mailbox (CPU f32 misses) vs Full Q8_1"),
+            &cmp_n1_mailbox,
+            &ref_n1,
+            cross_bounds,
         );
         let rep = store.report();
         assert!(
             rep.mailbox_decode_misses_total >= 1,
-            "Raon SiTU n=1 Mailbox must serve live cold misses"
+            "{label}: Raon SiTU n=1 Mailbox must serve live cold misses"
         );
         assert!(
             rep.physical_reload_bytes_total > 0,
-            "Raon SiTU n=4/n=12 GPU staging must record real PCIe H2D reload bytes"
+            "{label}: Raon SiTU n=4/n=12 GPU staging must record real PCIe H2D reload bytes"
         );
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    #[ignore = "requires admitted CUDA GPU; run via fifi-gpu-run with --ignored --test-threads=1"]
+    fn situ_mixed_quant_offset_compacted_forward_matches_full_resident_with_live_cold_misses() {
+        use std::rc::Rc;
+
+        if !device_present(
+            "situ_mixed_quant_offset_compacted_forward_matches_full_resident_with_live_cold_misses",
+        ) {
+            return;
+        }
+        let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+        let stream = ctx.stream().expect("stream");
+        for (label, seed, pattern) in [
+            (
+                "seed_5c01_pos",
+                0x5C01_9A01u64,
+                SituInputPattern::PositiveRamp,
+            ),
+            (
+                "seed_9e37_signed",
+                0x9E37_79B9_7F4A_7C15u64,
+                SituInputPattern::SignedCentered,
+            ),
+        ] {
+            verify_situ_mixed_quant_case(&ctx, &stream, label, seed, pattern);
+        }
     }
 
     #[test]
@@ -6417,17 +6499,9 @@ mod tests {
         let (layers, n_experts, hidden, inter, top_k) =
             (1usize, 48usize, 2048usize, 512usize, 8usize);
         let mut seed = 0x5BE2_9001u64;
-        let scaled_q4k = |rows: usize, k: usize, seed: &mut u64| -> Vec<u8> {
-            let mut buf = random_q4k_weight(rows, k, seed);
-            for blk in buf.as_chunks_mut::<144>().0 {
-                blk[0..2].copy_from_slice(&0x2400u16.to_le_bytes()); // f16 0.015625
-                blk[2..4].copy_from_slice(&0x2000u16.to_le_bytes()); // f16 0.0078125
-            }
-            buf
-        };
-        let g = scaled_q4k(n_experts * inter, hidden, &mut seed);
-        let u = scaled_q4k(n_experts * inter, hidden, &mut seed);
-        let d = scaled_q4k(n_experts * hidden, inter, &mut seed);
+        let g = random_q4k_weight(n_experts * inter, hidden, &mut seed);
+        let u = random_q4k_weight(n_experts * inter, hidden, &mut seed);
+        let d = random_q4k_weight(n_experts * hidden, inter, &mut seed);
         let mut entries: Vec<(String, Vec<u64>, u32, Vec<u8>)> = vec![
             (
                 "blk.0.ffn_gate_exps.weight".into(),
@@ -6546,9 +6620,9 @@ mod tests {
             0,
             encode_f32s(&shared_gate_f32),
         ));
-        let sg = scaled_q4k(inter, hidden, &mut seed);
-        let su = scaled_q4k(inter, hidden, &mut seed);
-        let sd = scaled_q4k(hidden, inter, &mut seed);
+        let sg = random_q4k_weight(inter, hidden, &mut seed);
+        let su = random_q4k_weight(inter, hidden, &mut seed);
+        let sd = random_q4k_weight(hidden, inter, &mut seed);
         entries.push((
             "blk.0.ffn_gate_shexp.weight".into(),
             vec![hidden as u64, inter as u64],
@@ -6794,11 +6868,10 @@ mod tests {
             };
 
         let assert_bit_exact = |label: &str, expected: &[f32], actual: &[f32]| {
-            let exp_bits: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
-            let act_bits: Vec<u32> = actual.iter().map(|v| v.to_bits()).collect();
-            assert_eq!(
-                exp_bits, act_bits,
-                "{label}: must be 0-ULP bit-exact with Full"
+            crate::test_parity::assert_bits_eq_finite(
+                &format!("{label}: must be 0-ULP bit-exact with Full"),
+                actual,
+                expected,
             );
         };
 
@@ -6955,13 +7028,35 @@ mod tests {
         let mut downs_factor1_rounded = downs_gpu.clone();
 
         let stats = |name: &str, a: &[f32], b: &[f32]| {
+            assert_eq!(
+                a.len(),
+                b.len(),
+                "ISO_PARITY {name}: length mismatch ({} vs {})",
+                a.len(),
+                b.len()
+            );
             let mut max_abs = 0.0f32;
             let mut max_rel = 0.0f32;
             let mut max_ulp = 0u32;
             let mut exact_bits = 0usize;
+            let mut non_finite = 0usize;
             for (&x, &y) in a.iter().zip(b) {
+                if !x.is_finite() || !y.is_finite() {
+                    non_finite += 1;
+                    max_abs = f32::INFINITY;
+                    max_rel = f32::INFINITY;
+                    max_ulp = u32::MAX;
+                    continue;
+                }
                 let diff = (x - y).abs();
                 let rel = diff / x.abs().max(y.abs()).max(1e-3);
+                if !diff.is_finite() || !rel.is_finite() {
+                    non_finite += 1;
+                    max_abs = f32::INFINITY;
+                    max_rel = f32::INFINITY;
+                    max_ulp = u32::MAX;
+                    continue;
+                }
                 if diff > max_abs {
                     max_abs = diff;
                 }
@@ -6970,18 +7065,20 @@ mod tests {
                 }
                 if x.to_bits() == y.to_bits() {
                     exact_bits += 1;
-                } else if x.signum() == y.signum() {
-                    let ulp = x.to_bits().abs_diff(y.to_bits());
+                } else {
+                    let ulp = crate::test_parity::strict_ulp_apart(x, y).unwrap_or(u32::MAX);
                     if ulp > max_ulp {
                         max_ulp = ulp;
                     }
-                } else {
-                    max_ulp = u32::MAX;
                 }
             }
             eprintln!(
-                "ISO_PARITY | {name:44} | max_abs={max_abs:.6e} | max_rel={max_rel:.6e} | max_ulp={max_ulp:>10} | exact_bits={exact_bits}/{total}",
+                "ISO_PARITY | {name:44} | max_abs={max_abs:.6e} | max_rel={max_rel:.6e} | max_ulp={max_ulp:>10} | exact_bits={exact_bits}/{total} | non_finite={non_finite}",
                 total = a.len()
+            );
+            assert_eq!(
+                non_finite, 0,
+                "ISO_PARITY {name}: detected {non_finite} non-finite elements"
             );
         };
 
@@ -7355,17 +7452,9 @@ mod tests {
         let (layers, n_experts, hidden, inter, top_k) =
             (1usize, 32usize, 512usize, 256usize, 4usize);
         let mut seed = 0xE1A0_7711u64;
-        let scaled_q4k = |rows: usize, k: usize, seed: &mut u64| -> Vec<u8> {
-            let mut buf = random_q4k_weight(rows, k, seed);
-            for blk in buf.as_chunks_mut::<144>().0 {
-                blk[0..2].copy_from_slice(&0x2400u16.to_le_bytes());
-                blk[2..4].copy_from_slice(&0x2000u16.to_le_bytes());
-            }
-            buf
-        };
-        let g = scaled_q4k(n_experts * inter, hidden, &mut seed);
-        let u = scaled_q4k(n_experts * inter, hidden, &mut seed);
-        let d = scaled_q4k(n_experts * hidden, inter, &mut seed);
+        let g = random_q4k_weight(n_experts * inter, hidden, &mut seed);
+        let u = random_q4k_weight(n_experts * inter, hidden, &mut seed);
+        let d = random_q4k_weight(n_experts * hidden, inter, &mut seed);
         // Router col 0 picks [24, 25, 26, 27] (initially evicted cold, then promoted hot!).
         let mut router_f32 = vec![0.0f32; n_experts * hidden];
         for (e, bias) in [(24usize, 4.0f32), (25, 3.8), (26, 3.6), (27, 3.4)] {
@@ -7568,6 +7657,9 @@ mod tests {
         let ref_1 = run_n(&store, 1);
         let ref_4 = run_n(&store, 4);
         let ref_12 = run_n(&store, 12);
+        crate::test_parity::assert_non_trivial_finite("in_place_rebalance ref_1", &ref_1, 1e-3);
+        crate::test_parity::assert_non_trivial_finite("in_place_rebalance ref_4", &ref_4, 1e-3);
+        crate::test_parity::assert_non_trivial_finite("in_place_rebalance ref_12", &ref_12, 1e-3);
 
         // 2. Evict [24..32) initially (so router picks [24, 25, 26, 27] are ALL cold misses!).
         let geom = MoeHeatGeometry::with_default_granule(
@@ -7610,10 +7702,10 @@ mod tests {
             store.report().physical_reloads_total > reloads_before_cold,
             "before rebalance, [24..28) must be cold misses"
         );
-        assert_eq!(
-            ref_1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            cold_1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "pre-swap cold path must be 0-ULP bit-exact"
+        crate::test_parity::assert_bits_eq_finite(
+            "pre-swap cold path must be 0-ULP bit-exact",
+            &cold_1,
+            &ref_1,
         );
 
         // 3. Shift heat: [24..28) become hot across 6 prefill chunks while [16..24) go cold!
@@ -7727,26 +7819,27 @@ mod tests {
         out_post_swap
             .read_at(&stream, 0, &mut raw_post)
             .expect("read post");
-        let pre_bits: Vec<u32> = raw_pre
+        let pre_f32: Vec<f32> = raw_pre
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|c| u32::from_le_bytes(*c))
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
-        let post_bits: Vec<u32> = raw_post
+        let post_f32: Vec<f32> = raw_post
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|c| u32::from_le_bytes(*c))
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
-        let ref_12_bits: Vec<u32> = ref_12.iter().map(|v| v.to_bits()).collect();
-        assert_eq!(
-            pre_bits, ref_12_bits,
-            "unsync pre-swap output must be 0-ULP bit-exact (WAR fence)"
+        crate::test_parity::assert_bits_eq_finite(
+            "unsync pre-swap output must be 0-ULP bit-exact (WAR fence)",
+            &pre_f32,
+            &ref_12,
         );
-        assert_eq!(
-            post_bits, ref_12_bits,
-            "unsync post-swap output must be 0-ULP bit-exact (RAW fence)"
+        crate::test_parity::assert_bits_eq_finite(
+            "unsync post-swap output must be 0-ULP bit-exact (RAW fence)",
+            &post_f32,
+            &ref_12,
         );
         assert!(
             total_swaps >= 4,
@@ -7820,20 +7913,20 @@ mod tests {
             reloads_after_swap,
             "promoted [24..28) must execute as 0-reload resident bank hits"
         );
-        assert_eq!(
-            ref_1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            hot_1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "post-swap n=1 must be 0-ULP bit-exact"
+        crate::test_parity::assert_bits_eq_finite(
+            "post-swap n=1 must be 0-ULP bit-exact",
+            &hot_1,
+            &ref_1,
         );
-        assert_eq!(
-            ref_4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            hot_4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "post-swap n=4 must be 0-ULP bit-exact"
+        crate::test_parity::assert_bits_eq_finite(
+            "post-swap n=4 must be 0-ULP bit-exact",
+            &hot_4,
+            &ref_4,
         );
-        assert_eq!(
-            ref_12.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            hot_12.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "post-swap n=12 must be 0-ULP bit-exact"
+        crate::test_parity::assert_bits_eq_finite(
+            "post-swap n=12 must be 0-ULP bit-exact",
+            &hot_12,
+            &ref_12,
         );
 
         // 5. Verify same-binary E2-disabled synchronous control (`async_cold_staging = false`)
@@ -7868,29 +7961,20 @@ mod tests {
             .apply_plan(&ctx, &stream, &heat, &plan)
             .expect("sync evict");
         assert!(serr.is_none() && smig.evicted_delta == 8);
-        assert_eq!(
-            ref_1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            run_n(&sync_store, 1)
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>(),
-            "E2=0 sync control n=1 must be 0-ULP bit-exact"
+        crate::test_parity::assert_bits_eq_finite(
+            "E2=0 sync control n=1 must be 0-ULP bit-exact",
+            &run_n(&sync_store, 1),
+            &ref_1,
         );
-        assert_eq!(
-            ref_4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            run_n(&sync_store, 4)
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>(),
-            "E2=0 sync control n=4 must be 0-ULP bit-exact"
+        crate::test_parity::assert_bits_eq_finite(
+            "E2=0 sync control n=4 must be 0-ULP bit-exact",
+            &run_n(&sync_store, 4),
+            &ref_4,
         );
-        assert_eq!(
-            ref_12.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            run_n(&sync_store, 12)
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>(),
-            "E2=0 sync control n=12 must be 0-ULP bit-exact"
+        crate::test_parity::assert_bits_eq_finite(
+            "E2=0 sync control n=12 must be 0-ULP bit-exact",
+            &run_n(&sync_store, 12),
+            &ref_12,
         );
         // Exercise synchronous in-place rebalance fallback on `sync_store` too.
         for _ in 0..3 {
@@ -7903,13 +7987,10 @@ mod tests {
             sync_swaps >= 4,
             "sync fallback must promote [24..28), got {sync_swaps}"
         );
-        assert_eq!(
-            ref_12.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            run_n(&sync_store, 12)
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>(),
-            "E2=0 post-sync-swap n=12 must be 0-ULP bit-exact"
+        crate::test_parity::assert_bits_eq_finite(
+            "E2=0 post-sync-swap n=12 must be 0-ULP bit-exact",
+            &run_n(&sync_store, 12),
+            &ref_12,
         );
 
         let _ = std::fs::remove_file(&tmp);
@@ -8753,17 +8834,9 @@ mod tests {
                 .as_nanos()
         ));
         let mut seed = 0x5A1C_2026u64;
-        let scaled_q4k = |rows: usize, k: usize, seed: &mut u64| -> Vec<u8> {
-            let mut buf = random_q4k_weight(rows, k, seed);
-            for blk in buf.as_chunks_mut::<144>().0 {
-                blk[0..2].copy_from_slice(&0x2400u16.to_le_bytes());
-                blk[2..4].copy_from_slice(&0x2000u16.to_le_bytes());
-            }
-            buf
-        };
-        let g = scaled_q4k(n_experts * inter, hidden, &mut seed);
-        let u = scaled_q4k(n_experts * inter, hidden, &mut seed);
-        let d = scaled_q4k(n_experts * hidden, inter, &mut seed);
+        let g = random_q4k_weight(n_experts * inter, hidden, &mut seed);
+        let u = random_q4k_weight(n_experts * inter, hidden, &mut seed);
+        let d = random_q4k_weight(n_experts * hidden, inter, &mut seed);
         let mut router_f32 = vec![0.0f32; n_experts * hidden];
         for (e, bias) in [(24usize, 4.0f32), (25, 3.8), (26, 3.6), (27, 3.4)] {
             router_f32[e * hidden] = bias;
@@ -8930,7 +9003,7 @@ mod tests {
             fixup: &fixup,
             exact: false,
         };
-        let run_forward = |store: &CompactedExpertStore, n: usize| -> Vec<u32> {
+        let run_forward = |store: &CompactedExpertStore, n: usize| -> Vec<f32> {
             let mut host = vec![0.0f32; n * hidden];
             for r in 0..n {
                 host[r * hidden] = 1.0;
@@ -8969,11 +9042,13 @@ mod tests {
             raw.as_chunks::<4>()
                 .0
                 .iter()
-                .map(|c| f32::from_le_bytes(*c).to_bits())
+                .map(|c| f32::from_le_bytes(*c))
                 .collect()
         };
         let ref_1 = run_forward(&store, 1);
         let ref_6 = run_forward(&store, 6);
+        crate::test_parity::assert_non_trivial_finite("pressure ref_1", &ref_1, 1e-3);
+        crate::test_parity::assert_non_trivial_finite("pressure ref_6", &ref_6, 1e-3);
 
         let geom =
             MoeHeatGeometry::with_default_granule(layers, n_experts, top_k, expert_bytes, 10_880);
@@ -9047,8 +9122,16 @@ mod tests {
             .expect("compact");
         assert!(err.is_none() && mig.evicted_delta == 8);
         assert!(store.layers[0].current_vram_bytes() < vram_before);
-        assert_eq!(run_forward(&store, 1), ref_1, "compacted n=1 0-ULP parity");
-        assert_eq!(run_forward(&store, 6), ref_6, "compacted n=6 0-ULP parity");
+        crate::test_parity::assert_bits_eq_finite(
+            "compacted n=1 0-ULP parity",
+            &run_forward(&store, 1),
+            &ref_1,
+        );
+        crate::test_parity::assert_bits_eq_finite(
+            "compacted n=6 0-ULP parity",
+            &run_forward(&store, 6),
+            &ref_6,
+        );
         assert!(store.total_occupancy_summary().staging_bytes > 0);
         assert!(store.pinned_host_bytes() > store.scratch.ids_pinned.borrow().len() as u64);
 
@@ -9081,15 +9164,15 @@ mod tests {
                     .maybe_rebalance_in_place(&ctx, &stream, &heat, false, 512)
                     .expect("rebalance");
             }
-            assert_eq!(
-                run_forward(&store, 1),
-                ref_1,
-                "post-migration cycle {cycle} n=1 0-ULP parity"
+            crate::test_parity::assert_bits_eq_finite(
+                &format!("post-migration cycle {cycle} n=1 0-ULP parity"),
+                &run_forward(&store, 1),
+                &ref_1,
             );
-            assert_eq!(
-                run_forward(&store, 6),
-                ref_6,
-                "post-migration cycle {cycle} n=6 0-ULP parity"
+            crate::test_parity::assert_bits_eq_finite(
+                &format!("post-migration cycle {cycle} n=6 0-ULP parity"),
+                &run_forward(&store, 6),
+                &ref_6,
             );
         }
         assert!(
@@ -9177,15 +9260,15 @@ mod tests {
             store.total_occupancy_summary().resident_bytes,
             expert_bytes * n_experts as u64
         );
-        assert_eq!(
-            run_forward(&store, 1),
-            ref_1,
-            "restored Full n=1 0-ULP parity"
+        crate::test_parity::assert_bits_eq_finite(
+            "restored Full n=1 0-ULP parity",
+            &run_forward(&store, 1),
+            &ref_1,
         );
-        assert_eq!(
-            run_forward(&store, 6),
-            ref_6,
-            "restored Full n=6 0-ULP parity"
+        crate::test_parity::assert_bits_eq_finite(
+            "restored Full n=6 0-ULP parity",
+            &run_forward(&store, 6),
+            &ref_6,
         );
         record_device_test_passed(test_name);
     }
@@ -9521,23 +9604,38 @@ mod tests {
         );
 
         for (l, (r1, r4, r12)) in refs.iter().enumerate() {
+            crate::test_parity::assert_non_trivial_finite(
+                &format!("raw_stage_pool layer {l} r1"),
+                r1,
+                1e-3,
+            );
+            crate::test_parity::assert_non_trivial_finite(
+                &format!("raw_stage_pool layer {l} r4"),
+                r4,
+                1e-3,
+            );
+            crate::test_parity::assert_non_trivial_finite(
+                &format!("raw_stage_pool layer {l} r12"),
+                r12,
+                1e-3,
+            );
             let c1 = run_layer(&store, l, 1);
             let c4 = run_layer(&store, l, 4);
             let c12 = run_layer(&store, l, 12);
-            assert_eq!(
-                r1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                c1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                "layer {l} n=1 must match Full to 0 ULP"
+            crate::test_parity::assert_bits_eq_finite(
+                &format!("layer {l} n=1 must match Full to 0 ULP"),
+                &c1,
+                r1,
             );
-            assert_eq!(
-                r4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                c4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                "layer {l} n=4 must match Full to 0 ULP"
+            crate::test_parity::assert_bits_eq_finite(
+                &format!("layer {l} n=4 must match Full to 0 ULP"),
+                &c4,
+                r4,
             );
-            assert_eq!(
-                r12.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                c12.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                "layer {l} n=12 must match Full to 0 ULP"
+            crate::test_parity::assert_bits_eq_finite(
+                &format!("layer {l} n=12 must match Full to 0 ULP"),
+                &c12,
+                r12,
             );
         }
 

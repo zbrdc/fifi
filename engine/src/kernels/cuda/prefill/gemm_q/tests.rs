@@ -801,6 +801,13 @@ fn compute_single_tile_evict_first_digests() -> Option<Vec<SingleTileDigest>> {
             .unwrap_or_else(|e| panic!("{ty:?} k={k} n={n} m={m}: {e:?}"));
             stream.synchronize().expect("sync");
             let raw = testkit::read_bytes(&ctx, &dst_buf, dst_bytes);
+            let (chunks, rem) = raw.as_chunks::<4>();
+            assert!(rem.is_empty(), "gemm_q dst buffer must be 4-byte aligned");
+            let out_f32: Vec<f32> = chunks.iter().map(|c| f32::from_le_bytes(*c)).collect();
+            crate::test_parity::assert_all_finite(
+                &format!("gemm_q_dense_weight_evict_first {ty:?} k={k} n={n} m={m}"),
+                &out_f32,
+            );
             digests.push(SingleTileDigest {
                 ty,
                 k,

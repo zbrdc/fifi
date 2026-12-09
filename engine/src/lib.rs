@@ -15,6 +15,12 @@ pub mod server;
 pub mod storage_guard;
 pub mod tensor;
 #[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "shared test parity helpers consumed across host, CUDA, and Metal suites"
+)]
+pub(crate) mod test_parity;
+#[cfg(test)]
 mod test_paths;
 pub mod text;
 pub mod tokenizer;

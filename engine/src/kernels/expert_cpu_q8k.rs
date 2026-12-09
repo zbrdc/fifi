@@ -715,11 +715,9 @@ mod tests {
             &mut got,
         )
         .unwrap();
-        let max_abs = got
-            .iter()
-            .zip(&ref_out)
-            .map(|(g, r)| f64::from((g - r).abs()))
-            .fold(0.0f64, f64::max);
+        crate::test_parity::assert_all_finite("expert_forward_q8k ref_out", &ref_out);
+        crate::test_parity::assert_all_finite("expert_forward_q8k got", &got);
+        let max_abs = f64::from(crate::test_parity::strict_max_abs_diff(&got, &ref_out));
         let scale = f64::from(ref_out.iter().fold(0.0f32, |m, v| m.max(v.abs())));
         let mean_rel = got
             .iter()
@@ -888,8 +886,11 @@ mod tests {
             &mut again,
         )
         .unwrap();
-        assert_eq!(out, again, "reused scratch changed the result");
-        assert!(out.iter().all(|v| !v.is_nan()), "valid call must fill out");
+        crate::test_parity::assert_bits_eq_finite(
+            "reused scratch changed or left non-finite output",
+            &again,
+            &out,
+        );
     }
 
     /// Skips (prints, passes) on a host without AVX2: the scalar path is then the only path.
@@ -909,7 +910,6 @@ mod tests {
             q4k_q8k_matvec(backend, w, rows, k, &xq, &mut b).unwrap();
             (a, b)
         };
-        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         for (rows, k) in [
             (3usize, 256usize),
             (17, 256),
@@ -923,7 +923,11 @@ mod tests {
             let w = random_weights(&mut rng, rows, k);
             let x: Vec<f32> = (0..k).map(|_| rng.f32_between(-1.0, 1.0)).collect();
             let (a, b) = run(&w, rows, k, &x);
-            assert_eq!(bits(&a), bits(&b), "{rows}x{k} random data diverged");
+            crate::test_parity::assert_bits_eq_finite(
+                &format!("{rows}x{k} random data diverged"),
+                &b,
+                &a,
+            );
         }
         // Extreme 1: every nibble 15 with every scale and minimum 63, moderate d/dmin.
         let mut w = random_weights(&mut rng, 8, 512);
@@ -935,14 +939,14 @@ mod tests {
         }
         let x: Vec<f32> = (0..512).map(|_| rng.f32_between(-1.0, 1.0)).collect();
         let (a, b) = run(&w, 8, 512, &x);
-        assert_eq!(bits(&a), bits(&b), "all-15 nibbles with scales 63 diverged");
+        crate::test_parity::assert_bits_eq_finite("all-15 nibbles with scales 63 diverged", &b, &a);
         // Extreme 2: every q8 at +-127 (constant-magnitude activation).
         let mut x = vec![0.0f32; 512];
         for (i, v) in x.iter_mut().enumerate() {
             *v = if i % 2 == 0 { 1.25 } else { -1.25 };
         }
         let (a, b) = run(&w, 8, 512, &x);
-        assert_eq!(bits(&a), bits(&b), "every q8 at +-127 diverged");
+        crate::test_parity::assert_bits_eq_finite("every q8 at +-127 diverged", &b, &a);
         // Extreme 3: alternating signs with random magnitudes.
         let mut x = vec![0.0f32; 2048];
         for (i, v) in x.iter_mut().enumerate() {
@@ -954,7 +958,7 @@ mod tests {
         }
         let w = random_weights(&mut rng, 5, 2048);
         let (a, b) = run(&w, 5, 2048, &x);
-        assert_eq!(bits(&a), bits(&b), "alternating signs diverged");
+        crate::test_parity::assert_bits_eq_finite("alternating signs diverged", &b, &a);
     }
 
     /// Skips (prints, passes) on a host without AVX2: the scalar path is then the only path.
@@ -996,10 +1000,10 @@ mod tests {
         let (mut sa, mut sb) = (ExpertScratchQ8k::new(shape), ExpertScratchQ8k::new(shape));
         expert_forward_q8k(DotBackend::scalar(), shape, &slices, &x, &mut sa, &mut a).unwrap();
         expert_forward_q8k(backend, shape, &slices, &x, &mut sb, &mut b).unwrap();
-        assert_eq!(
-            a.iter().map(|f| f.to_bits()).collect::<Vec<_>>(),
-            b.iter().map(|f| f.to_bits()).collect::<Vec<_>>(),
-            "scalar and AVX2 expert forwards diverged"
+        crate::test_parity::assert_bits_eq_finite(
+            "scalar and AVX2 expert forwards diverged",
+            &b,
+            &a,
         );
     }
     #[test]
