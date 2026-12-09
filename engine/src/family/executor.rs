@@ -1982,6 +1982,28 @@ where
         }
     }
 
+    /// The wrapper is transparent for scoring too: the arm that is running owns both the
+    /// capability answer and the implementation, so a speculative arm that cannot expose a
+    /// logits row is not reported as a scoring executor.
+    fn supports_score(&self) -> bool {
+        match self {
+            Self::Plain(a) => a.supports_score(),
+            Self::Spec(b) => b.supports_score(),
+        }
+    }
+
+    fn score(
+        &mut self,
+        st: &mut Self::Session,
+        request: &ScoreRequest,
+        cancel: &AtomicBool,
+    ) -> Result<ScoreOutput> {
+        match self {
+            Self::Plain(a) => a.score(st, request, cancel),
+            Self::Spec(b) => b.score(st, request, cancel),
+        }
+    }
+
     fn check_prompt(&self, prompt_tokens: usize) -> Result<()> {
         match self {
             Self::Plain(a) => a.check_prompt(prompt_tokens),
@@ -4804,6 +4826,63 @@ mod tests {
                 .domain(PhysicalMemoryDomain::LocalNvme)
                 .occupied_bytes,
             2048
+        );
+    }
+
+    #[test]
+    fn either_executor_delegates_scoring_to_the_running_arm() {
+        struct NoScore;
+
+        impl ExecutorOps for NoScore {
+            type Session = DecodeSession;
+
+            fn history<'s>(&self, _st: &'s Self::Session) -> &'s [u32] {
+                &[]
+            }
+
+            fn reset(&mut self, _st: &mut Self::Session) -> Result<()> {
+                Ok(())
+            }
+
+            fn prefill(&mut self, _st: &mut Self::Session, _toks: &[u32]) -> Result<()> {
+                Ok(())
+            }
+
+            fn decode(
+                &mut self,
+                _st: &mut Self::Session,
+                _generation: &mut GenerationState,
+            ) -> Result<DecodeBatch> {
+                Err(EngError::BadRequest("no score arm".into()))
+            }
+        }
+
+        let request = score_request(vec![0], vec![1], false);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut session = DecodeSession::default();
+        let mut plain = super::EitherExecutor::<SerialDecode<ScoreStep>, NoScore>::Plain(
+            SerialDecode::new(ScoreStep { fed: Vec::new() }, vec![], 3, 8),
+        );
+        assert!(plain.supports_score());
+        let output = plain.score(&mut session, &request, &cancel).unwrap();
+        assert_eq!(output.continuation[0].token, 1);
+
+        let mut spec =
+            super::EitherExecutor::<SerialDecode<ScoreStep>, SerialDecode<ScoreStep>>::Spec(
+                SerialDecode::new(ScoreStep { fed: Vec::new() }, vec![], 3, 8),
+            );
+        assert!(spec.supports_score());
+        let output = spec.score(&mut session, &request, &cancel).unwrap();
+        assert_eq!(output.continuation[0].token, 1);
+
+        let mut unsupported = super::EitherExecutor::<NoScore, NoScore>::Spec(NoScore);
+        assert!(!unsupported.supports_score());
+        let error = unsupported
+            .score(&mut session, &request, &cancel)
+            .unwrap_err();
+        assert!(
+            matches!(&error, EngError::BadRequest(message) if message.contains("does not support token scoring")),
+            "{error:?}"
         );
     }
 }

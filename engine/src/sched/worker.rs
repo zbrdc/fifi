@@ -1988,6 +1988,17 @@ fn run_score_job<E: ExecutorOps>(
 ) -> EngineState {
     let prompt_tokens = u32::try_from(score.request.prompt.len()).unwrap_or(u32::MAX);
     let scored_tokens = u32::try_from(score.request.continuation.len()).unwrap_or(u32::MAX);
+    // A pooled or otherwise unsupported executor must be refused before its session is reset
+    // or its request state is touched. The route checks the published capability too; this
+    // second gate covers a load transition between that check and this dispatch.
+    if !executor.supports_score() {
+        let error =
+            EngError::BadRequest("score: this executor does not support token scoring".to_string());
+        let _ = state.send(JobState::at_job_end(&generation.sampler, None, None));
+        let _ = score.reply.send(Err(error.clone()));
+        send_terminal(events, JobEvent::Error(error));
+        return EngineState::Ready;
+    }
     if generation.cancel.load(Ordering::SeqCst) {
         send_cancelled(events, prompt_tokens);
         return EngineState::Ready;
@@ -8217,5 +8228,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_unsupported_score_is_refused_before_the_session_reset() {
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let mut executor = Spy::new(Vec::new(), &log);
+        let tokenizer = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).expect("tokenizer");
+        let generation = GenerationState::new(IncrementalDecoder::new(&tokenizer));
+        let mut session = <Spy as ExecutorOps>::Session::default();
+        let (reply, received) = tokio::sync::oneshot::channel();
+        let (events, mut event_rx) = tokio::sync::mpsc::channel(8);
+        let (state, _state_rx) = tokio::sync::oneshot::channel::<super::JobState>();
+        let shared = super::Shared::new();
+        let request = crate::family::scoring::ScoreRequest {
+            prompt: vec![0],
+            continuation: vec![0],
+            top_n: 1,
+            include_prompt_logprobs: false,
+        };
+        let next = super::run_score_job(
+            &mut executor,
+            &mut session,
+            super::ScoreJob { request, reply },
+            &generation,
+            &events,
+            state,
+            &shared,
+        );
+        assert!(matches!(next, EngineState::Ready));
+        let error = received
+            .try_recv()
+            .expect("score reply")
+            .expect_err("refused");
+        assert!(
+            matches!(&error, EngError::BadRequest(message) if message.contains("does not support token scoring")),
+            "{error:?}"
+        );
+        assert!(
+            !log.lock()
+                .expect("log lock")
+                .iter()
+                .any(|entry| entry == "reset"),
+            "the unsupported request reset the session"
+        );
+        let terminal = event_rx.try_recv().expect("terminal event");
+        assert!(matches!(terminal, JobEvent::Error(_)), "{terminal:?}");
     }
 }

@@ -53,6 +53,11 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
         include_prompt_logprobs,
     } = input;
     let entry = entry_of(state, &object)?;
+    if !entry.handle.supports_score() {
+        return Err(bad(
+            "score: the selected engine does not support token scoring",
+        ));
+    }
     let bundle = Arc::clone(&entry.bundle);
     let (prompt, continuation) = blocking(move || {
         let tokenizer = bundle.tokenizer();
