@@ -8939,14 +8939,15 @@ mod tests {
         let base_total = engine.pool.total();
         assert_eq!(base_total, 16_384);
 
-        // 1. Expand progressive KV to 65,536 via three concurrent turns (so `s2` and `s3` hold
-        //    dynamic recurrent credits exceeding 60% of `base_pool_total` on their own) and park
-        //    all finished turns in `warm_idle`.
+        // 1. Expand progressive KV to 65,536 via three concurrent turns (admit `s1` first so
+        //    progressive KV expands `CellPool` to 65,536 before `s2`/`s3` claim dynamic recurrent
+        //    credits exceeding 60% of `base_pool_total` on their own) and park all finished turns
+        //    in `warm_idle`.
+        engine
+            .reset_for_request(&mut s1, 34_000, Some(64), false)
+            .expect("admit 34K burst");
         let mut s2 = ExecutorOps::new_session(&mut engine).expect("s2");
         let mut s3 = ExecutorOps::new_session(&mut engine).expect("s3");
-        engine
-            .reset_for_request(&mut s1, 30_000, Some(64), false)
-            .expect("admit 30K burst");
         engine
             .reset_for_request(&mut s2, 2_048, Some(64), false)
             .expect("admit second session with recurrent credit");
@@ -9168,6 +9169,7 @@ mod tests {
         fake_prog.running.cells = 16_384;
         fake_prog.running.fed = 1_000;
         fake_prog.parking_armed = true;
+        fake_prog.total_bytes = Some(8 << 30);
         fake_prog.free_bytes = Some(floor.saturating_add(512 << 20));
         let (mut peng, mut ps1) =
             PooledSessions::new(fake_prog, DecodeSession::default(), 4, false).expect("prog eng");
@@ -9291,12 +9293,21 @@ mod tests {
     fn reset_for_request_applies_runtime_overhead_floor_once_and_guards_protected_commitments() {
         use crate::family::mem::resource_ledger::{ResourceCategory, ResourceOwnerKind};
 
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 60_000,
+        });
         let mut fake = fake_with_progressive_kv(65_536, false);
         fake.parking_armed = true;
+        fake.telemetry = Some(tel);
         fake.evict_max_cells = 16_384;
         fake.per_cell_bytes = 10_880;
         fake.per_session_fixed_bytes = 16 << 20;
         fake.running.cells = 16_384;
+        fake.total_bytes = Some(8 << 30);
         let floor = crate::family::mem::DEVICE.runtime_overhead_floor;
         let (mut engine, mut s1) =
             PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
@@ -10432,8 +10443,15 @@ mod tests {
         let layer = CaptureLayer::default();
         let captured = Arc::clone(&layer.events);
         let subscriber = tracing_subscriber::registry().with(layer);
+        // Keep a second live `Dispatch` so `tracing_core`'s `Dispatchers::has_just_one` stays
+        // `false`; otherwise parallel test threads running under `NoSubscriber` can register a
+        // callsite via `Rebuilder::JustOne` and cache `Interest::never()` while this scoped
+        // subscriber is active.
+        let _keep_multi_dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
+        let dispatch = tracing::Dispatch::new(subscriber);
 
-        tracing::subscriber::with_default(subscriber, || {
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::callsite::rebuild_interest_cache();
             // 1. Fixed-pool demand eviction + calm restore.
             let mut fake = Fake::new(false);
             fake.running.cells = 4096;
