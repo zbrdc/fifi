@@ -1564,6 +1564,7 @@ impl PeerTransportGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::family::mem::PhysicalMemoryDomain;
 
     #[test]
     fn wide_f32_exchange_does_not_extend_the_fp16_bound() {
