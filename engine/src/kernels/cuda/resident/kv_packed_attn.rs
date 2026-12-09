@@ -403,6 +403,18 @@ pub(crate) struct AttnPackedDecodeSlotsCall<'b> {
     pub(crate) apply_inverse_out: bool,
 }
 
+fn plane_lo_align(mode: KvPackedPlaneMode, head_dim: usize) -> usize {
+    if mode == KvPackedPlaneMode::Int8SymG32 && head_dim == 256 {
+        8
+    } else {
+        4
+    }
+}
+
+fn sink_ptr_align(head_dim: usize) -> usize {
+    if head_dim == 256 { 16 } else { 8 }
+}
+
 fn check_plane(
     tag: &str,
     prefix: &str,
@@ -412,7 +424,12 @@ fn check_plane(
     head_dim: usize,
 ) -> Result<(usize, usize, usize), EngError> {
     let (lo_need, hi_need, sc_need) = plane.mode.plane_buffer_bytes(n_kv_head, cells, head_dim)?;
-    require_fit(prefix, &plane.lo, lo_need, 4)?;
+    require_fit(
+        prefix,
+        &plane.lo,
+        lo_need,
+        plane_lo_align(plane.mode, head_dim),
+    )?;
     require_fit(prefix, &plane.scales, sc_need, 4)?;
     if hi_need > 0 {
         let hi = plane
@@ -501,8 +518,9 @@ impl CudaContext {
                 .v_sink
                 .as_ref()
                 .ok_or_else(|| rule(TAG, "sink_tokens > 0 requires v_sink"))?;
-            require_fit("k_sink", ks, sbytes, 4)?;
-            require_fit("v_sink", vs, sbytes, 4)?;
+            let sink_al = sink_ptr_align(call.head_dim);
+            require_fit("k_sink", ks, sbytes, sink_al)?;
+            require_fit("v_sink", vs, sbytes, sink_al)?;
             written.push(Claim::of("k_sink", ks, sbytes));
             written.push(Claim::of("v_sink", vs, sbytes));
         }
@@ -610,8 +628,8 @@ impl CudaContext {
             .ok_or_else(|| EngError::MemoryPlan("attn_packed_decode qo bytes overflow".into()))?;
         let part_bytes =
             attn_packed_part_bytes_for(call.m, call.n_head, call.splits, call.head_dim)?;
-        require_fit("q", &call.q, qo_bytes, 4)?;
-        require_fit("part", &call.part, part_bytes, 4)?;
+        require_fit("q", &call.q, qo_bytes, 16)?;
+        require_fit("part", &call.part, part_bytes, 8)?;
         require_fit("out", &call.out, qo_bytes, 4)?;
         let (k_lo_b, k_hi_b, k_sc_b) = check_plane(
             TAG,
@@ -674,8 +692,9 @@ impl CudaContext {
                 .v_sink
                 .as_ref()
                 .ok_or_else(|| rule(TAG, "sink_tokens > 0 requires v_sink"))?;
-            require_fit("k_sink", ks, sbytes, 4)?;
-            require_fit("v_sink", vs, sbytes, 4)?;
+            let sink_al = sink_ptr_align(call.head_dim);
+            require_fit("k_sink", ks, sbytes, sink_al)?;
+            require_fit("v_sink", vs, sbytes, sink_al)?;
             read.push(Claim::of("k_sink", ks, sbytes));
             read.push(Claim::of("v_sink", vs, sbytes));
         }
@@ -765,7 +784,7 @@ impl CudaContext {
             .and_then(|v| v.checked_mul(call.head_dim))
             .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| EngError::MemoryPlan("attn_packed_prefill qo bytes overflow".into()))?;
-        require_fit("q", &call.q, qo_bytes, 4)?;
+        require_fit("q", &call.q, qo_bytes, 16)?;
         require_fit("out", &call.out, qo_bytes, 4)?;
         let (k_lo_b, k_hi_b, k_sc_b) = check_plane(
             TAG,
@@ -801,7 +820,7 @@ impl CudaContext {
                 .part
                 .as_ref()
                 .ok_or_else(|| rule(TAG, "splits > 1 requires part buffer"))?;
-            require_fit("part", part, pbytes, 4)?;
+            require_fit("part", part, pbytes, 8)?;
             written.push(Claim::of("part", part, pbytes));
         }
         let mut read = vec![
@@ -840,8 +859,9 @@ impl CudaContext {
                 .v_sink
                 .as_ref()
                 .ok_or_else(|| rule(TAG, "sink_tokens > 0 requires v_sink"))?;
-            require_fit("k_sink", ks, sbytes, 4)?;
-            require_fit("v_sink", vs, sbytes, 4)?;
+            let sink_al = sink_ptr_align(call.head_dim);
+            require_fit("k_sink", ks, sbytes, sink_al)?;
+            require_fit("v_sink", vs, sbytes, sink_al)?;
             read.push(Claim::of("k_sink", ks, sbytes));
             read.push(Claim::of("v_sink", vs, sbytes));
         }
@@ -906,11 +926,14 @@ impl CudaContext {
         })
     }
 
-    /// Encodes and uploads a pooled multi-sequence packed KV `slot_table` (`80 B` per sequence).
-    pub(crate) fn upload_kv_packed_slot_table(
+    /// Encodes and uploads a pooled multi-sequence packed KV `slot_table` (`80 B` per sequence)
+    /// into `dst` at `dst_offset` (stream-ordered H2D copy).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upload_kv_packed_slot_table_at(
         &self,
         stream: &DeviceStream,
         dst: &crate::kernels::cuda::DeviceBuffer,
+        dst_offset: usize,
         entries: &[KvPackedSlotEntry<'_>],
         n_kv_head: usize,
         head_dim: usize,
@@ -923,13 +946,14 @@ impl CudaContext {
         }
         check_geometry(TAG, head_dim, None, n_kv_head)?;
         let need_bytes = kv_packed_slot_table_bytes(entries.len());
-        let dst_range = dst.range(0, need_bytes)?;
+        let dst_range = dst.range(dst_offset, need_bytes)?;
         require_fit("slot_table", &dst_range, need_bytes, 8)?;
         let sbytes = if sink_tokens > 0 {
             sink_sidecar_plane_bytes(n_kv_head, sink_tokens, head_dim)?
         } else {
             0
         };
+        let sink_al = sink_ptr_align(head_dim);
         let mut specs = Vec::with_capacity(entries.len());
         for (idx, e) in entries.iter().enumerate() {
             if !(1..=MAX_CELLS).contains(&e.cells) {
@@ -947,8 +971,8 @@ impl CudaContext {
                     .v_sink
                     .as_ref()
                     .ok_or_else(|| rule(TAG, "sink_tokens > 0 requires v_sink"))?;
-                require_fit("k_sink", ks, sbytes, 4)?;
-                require_fit("v_sink", vs, sbytes, 4)?;
+                require_fit("k_sink", ks, sbytes, sink_al)?;
+                require_fit("v_sink", vs, sbytes, sink_al)?;
             }
             specs.push(KvPackedSlotRowSpec {
                 k_lo: self.raw_range(&e.k_plane.lo)?,
@@ -974,7 +998,29 @@ impl CudaContext {
             });
         }
         let bytes = encode_packed_slot_rows(&specs);
-        dst.write_at(stream, 0, &bytes)
+        dst.write_at_enqueue(stream, dst_offset, &bytes)
+    }
+
+    /// Encodes and uploads a pooled multi-sequence packed KV `slot_table` at offset `0`.
+    #[cfg(test)]
+    pub(crate) fn upload_kv_packed_slot_table(
+        &self,
+        stream: &DeviceStream,
+        dst: &crate::kernels::cuda::DeviceBuffer,
+        entries: &[KvPackedSlotEntry<'_>],
+        n_kv_head: usize,
+        head_dim: usize,
+        sink_tokens: usize,
+    ) -> Result<(), EngError> {
+        self.upload_kv_packed_slot_table_at(
+            stream,
+            dst,
+            0,
+            entries,
+            n_kv_head,
+            head_dim,
+            sink_tokens,
+        )
     }
 
     /// Packs `rows` concurrent pooled-window K/V rows into per-sequence packed caches via
@@ -1057,8 +1103,8 @@ impl CudaContext {
             .ok_or_else(|| EngError::MemoryPlan("attn_packed_decode_slots qo overflow".into()))?;
         let part_bytes =
             attn_packed_part_bytes_for(call.m, call.n_head, call.splits, call.head_dim)?;
-        require_fit("q", &call.q, qo_bytes, 4)?;
-        require_fit("part", &call.part, part_bytes, 4)?;
+        require_fit("q", &call.q, qo_bytes, 16)?;
+        require_fit("part", &call.part, part_bytes, 8)?;
         require_fit("out", &call.out, qo_bytes, 4)?;
         require_fit(
             "slot_table",

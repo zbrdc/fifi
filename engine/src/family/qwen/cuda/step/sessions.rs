@@ -920,6 +920,14 @@ impl LoopStep<'_> {
         )?;
 
         let window = self.window.as_ref().expect("ensured in caller");
+        if self
+            .spec
+            .kv_pair
+            .is_some_and(crate::family::step::is_packed_kv_pair)
+        {
+            window.ensure_packed_kv_tables(&self.ctx, self.spec.attend_slots)?;
+        }
+        let packed_kv_guard = window.packed_kv_tables.borrow();
         let (k_buf, v_buf) = self
             .rows
             .kv_q8
@@ -935,6 +943,7 @@ impl LoopStep<'_> {
             &self.ctx,
             &self.stream,
             window,
+            packed_kv_guard.as_ref(),
             &self.spec,
             self.q8_kv,
             &part_refs,

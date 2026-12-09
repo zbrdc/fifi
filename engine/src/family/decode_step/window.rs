@@ -77,6 +77,9 @@ pub(crate) struct WindowScratch {
     pub(crate) logits: DeviceBuffer,
     pub(crate) draw: DrawBuffers,
     pub(crate) kv_tables: DeviceBuffer,
+    /// Lazily allocated persistent packed KV slot-table buffer (`attn_layers * cap * 80 B`),
+    /// sharing `WindowScratch` lifetime to eliminate per-step allocations and error-path UAF.
+    pub(crate) packed_kv_tables: std::cell::RefCell<Option<DeviceBuffer>>,
     pub(crate) state_tables: DeviceBuffer,
     pub(crate) status: DeviceBuffer,
 }
@@ -123,9 +126,35 @@ impl WindowScratch {
             logits,
             draw,
             kv_tables,
+            packed_kv_tables: std::cell::RefCell::new(None),
             state_tables,
             status,
         })
+    }
+
+    /// Lazily allocates persistent packed KV slot-table storage (`attn_layers * cap * 80 B`).
+    /// Zero bytes allocated on uniform `F16` / `Int8G32` workloads.
+    pub(crate) fn ensure_packed_kv_tables(
+        &self,
+        ctx: &CudaContext,
+        attn_layers: usize,
+    ) -> Result<(), EngError> {
+        let mut slot = self.packed_kv_tables.borrow_mut();
+        if slot.is_some() {
+            return Ok(());
+        }
+        let need = attn_layers
+            .max(1)
+            .checked_mul(
+                crate::kernels::cuda::resident::kv_packed_attn::kv_packed_slot_table_bytes(
+                    self.cap,
+                ),
+            )
+            .ok_or_else(|| {
+                EngError::MemoryPlan("window scratch: packed kv table size overflows".into())
+            })?;
+        *slot = Some(ctx.allocate(need)?);
+        Ok(())
     }
 
     /// Ensures `slot` holds a [`WindowScratch`] covering at least `rows` rows (in

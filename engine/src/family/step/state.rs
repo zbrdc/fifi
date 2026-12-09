@@ -1433,8 +1433,11 @@ fn copy_plane_cuda(
             dst.range(new_scales_off + h * new_rows * scale_row, scale_len)?,
         )?;
     }
-    if transform.preserves_f16_sinks() {
-        let sink_bytes = transform.sink_tokens() * kv_heads * head_dim * size_of::<u16>();
+    let sink_bytes = crate::family::kv_format::KvSinkSidecarLayout::plane_bytes_for_policy(
+        transform.sink,
+        row_shape,
+    )?;
+    if sink_bytes > 0 {
         ctx.copy_device(
             stream,
             src.range(old_sink_off, sink_bytes)?,
@@ -2394,8 +2397,11 @@ fn push_plane_spans(
             logical_off += run_rows;
         }
     }
-    if transform.preserves_f16_sinks() {
-        let sink_bytes = transform.sink_tokens() * kv_heads * head_dim * size_of::<u16>();
+    let sink_bytes = crate::family::kv_format::KvSinkSidecarLayout::plane_bytes_for_policy(
+        transform.sink,
+        row_shape,
+    )?;
+    if sink_bytes > 0 {
         spans.push(OwnedSnapshotSpan {
             target,
             dev_off: sink_offset,

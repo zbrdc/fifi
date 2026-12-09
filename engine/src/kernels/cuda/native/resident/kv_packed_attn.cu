@@ -1089,7 +1089,13 @@ __global__ void attn_packed_combine_k(inference_cuda_attn_packed_decode_args a) 
 
     float L = 0.0f;
     float A = 0.0f;
-    inference::attn_split_sum(a.splits, 0.0f, s_w, s_l, ac, ac_step, L, A);
+    for (int s = 0; s < a.splits; ++s) {
+        const float ws = s_w[s];
+        if (ws > 0.0f) {
+            L = fmaf(s_l[s], ws, L);
+            A = fmaf(ac[s * ac_step], ws, A);
+        }
+    }
     float val = (L > 0.0f) ? (A / L) : 0.0f;
 
     if (a.apply_inverse_out != 0 && a.sign_seed != INFERENCE_CUDA_PACKED_HADAMARD_SKIP_SEED) {
@@ -1898,7 +1904,13 @@ __global__ void attn_packed_prefill_combine_k(inference_cuda_attn_packed_decode_
 
     float L = 0.0f;
     float A = 0.0f;
-    inference::attn_split_sum(a.splits, 0.0f, s_w, s_l, ac, ac_step, L, A);
+    for (int s = 0; s < a.splits; ++s) {
+        const float ws = s_w[s];
+        if (ws > 0.0f) {
+            L = fmaf(s_l[s], ws, L);
+            A = fmaf(ac[s * ac_step], ws, A);
+        }
+    }
     float val = (L > 0.0f) ? (A / L) : 0.0f;
 
     if (a.apply_inverse_out != 0 && a.sign_seed != INFERENCE_CUDA_PACKED_HADAMARD_SKIP_SEED) {
@@ -2049,6 +2061,14 @@ int dispatch_prefill_dg(const inference_cuda_attn_packed_decode_args &a, cudaStr
     }
 }
 
+inline size_t mode_lo_align(int mode, int head_dim) {
+    return (mode == kModeInt8SymG32 && head_dim == 256) ? 8 : 4;
+}
+
+inline size_t sink_ptr_align(int head_dim) {
+    return (head_dim == 256) ? 16 : 8;
+}
+
 }  // namespace
 
 extern "C" int inference_cuda_kv_packed_pack_launch(const inference_cuda_kv_packed_pack_args *a,
@@ -2067,14 +2087,17 @@ extern "C" int inference_cuda_kv_packed_pack_launch(const inference_cuda_kv_pack
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             }
         } else {
+            const size_t k_lo_al = mode_lo_align(a->k_mode, a->head_dim);
+            const size_t v_lo_al = mode_lo_align(a->v_mode, a->head_dim);
+            const size_t sink_al = sink_ptr_align(a->head_dim);
             if (a->k_lo == nullptr || a->k_scales == nullptr || a->v_lo == nullptr ||
-                a->v_scales == nullptr || !aligned(a->k_lo, 4) || !aligned(a->k_scales, 4) ||
-                !aligned(a->v_lo, 4) || !aligned(a->v_scales, 4) ||
+                a->v_scales == nullptr || !aligned(a->k_lo, k_lo_al) || !aligned(a->k_scales, 4) ||
+                !aligned(a->v_lo, v_lo_al) || !aligned(a->v_scales, 4) ||
                 (mode_needs_hi(a->k_mode) && (a->k_hi == nullptr || !aligned(a->k_hi, 4))) ||
                 (mode_needs_hi(a->v_mode) && (a->v_hi == nullptr || !aligned(a->v_hi, 4))) ||
                 (a->sink_tokens > 0 &&
-                 (a->k_sink == nullptr || a->v_sink == nullptr || !aligned(a->k_sink, 4) ||
-                  !aligned(a->v_sink, 4))) ||
+                 (a->k_sink == nullptr || a->v_sink == nullptr || !aligned(a->k_sink, sink_al) ||
+                  !aligned(a->v_sink, sink_al))) ||
                 (a->pos_ptr != nullptr && !aligned(a->pos_ptr, 4)) ||
                 (a->status_ptr != nullptr && !aligned(a->status_ptr, 4)) || a->cells < 1 ||
                 a->cells > kMaxCells ||
@@ -2100,7 +2123,7 @@ extern "C" int inference_cuda_attn_packed_decode_launch(
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (a == nullptr || a->q == nullptr || a->part == nullptr || a->out == nullptr ||
-            !aligned(a->q, 4) || !aligned(a->part, 4) || !aligned(a->out, 4) ||
+            !aligned(a->q, 16) || !aligned(a->part, 8) || !aligned(a->out, 4) ||
             (a->proj != nullptr && (!aligned(a->proj, 4) || a->ld < 2 * a->n_head * a->head_dim)) ||
             (a->sink_tokens < 0) || !mode_pair_supported(a->k_mode, a->v_mode) ||
             !isfinite(a->scale) || a->scale <= 0.0f || a->n_head < 1 || a->n_head > kMaxHeads ||
@@ -2114,15 +2137,18 @@ extern "C" int inference_cuda_attn_packed_decode_launch(
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             }
         } else {
+            const size_t k_lo_al = mode_lo_align(a->k_mode, a->head_dim);
+            const size_t v_lo_al = mode_lo_align(a->v_mode, a->head_dim);
+            const size_t sink_al = sink_ptr_align(a->head_dim);
             if (a->k_lo == nullptr || a->k_scales == nullptr || a->v_lo == nullptr ||
-                a->v_scales == nullptr || !aligned(a->k_lo, 4) || !aligned(a->k_scales, 4) ||
-                !aligned(a->v_lo, 4) || !aligned(a->v_scales, 4) ||
+                a->v_scales == nullptr || !aligned(a->k_lo, k_lo_al) || !aligned(a->k_scales, 4) ||
+                !aligned(a->v_lo, v_lo_al) || !aligned(a->v_scales, 4) ||
                 (a->kv_len_ptr != nullptr && !aligned(a->kv_len_ptr, 4)) ||
                 (mode_needs_hi(a->k_mode) && (a->k_hi == nullptr || !aligned(a->k_hi, 4))) ||
                 (mode_needs_hi(a->v_mode) && (a->v_hi == nullptr || !aligned(a->v_hi, 4))) ||
                 (a->sink_tokens > 0 &&
-                 (a->k_sink == nullptr || a->v_sink == nullptr || !aligned(a->k_sink, 4) ||
-                  !aligned(a->v_sink, 4))) ||
+                 (a->k_sink == nullptr || a->v_sink == nullptr || !aligned(a->k_sink, sink_al) ||
+                  !aligned(a->v_sink, sink_al))) ||
                 a->cells < 1 || a->cells > kMaxCells ||
                 (a->kv_len_ptr == nullptr &&
                  (a->kv_len < 1 || (long long)a->kv_len + a->m - 1 > a->cells))) {
@@ -2160,16 +2186,18 @@ extern "C" int inference_cuda_attn_packed_prefill_launch(
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (a == nullptr || a->q == nullptr || a->k_lo == nullptr || a->k_scales == nullptr ||
             a->v_lo == nullptr || a->v_scales == nullptr || a->out == nullptr ||
-            !aligned(a->q, 4) || !aligned(a->k_lo, 4) || !aligned(a->k_scales, 4) ||
-            !aligned(a->v_lo, 4) || !aligned(a->v_scales, 4) || !aligned(a->out, 4) ||
-            (a->part != nullptr && !aligned(a->part, 4)) ||
+            !aligned(a->q, 16) || !aligned(a->k_lo, mode_lo_align(a->k_mode, a->head_dim)) ||
+            !aligned(a->k_scales, 4) || !aligned(a->v_lo, mode_lo_align(a->v_mode, a->head_dim)) ||
+            !aligned(a->v_scales, 4) || !aligned(a->out, 4) ||
+            (a->part != nullptr && !aligned(a->part, 8)) ||
             (a->proj != nullptr && (!aligned(a->proj, 4) || a->ld < 2 * a->n_head * a->head_dim)) ||
             (mode_needs_hi(a->k_mode) && (a->k_hi == nullptr || !aligned(a->k_hi, 4))) ||
             (mode_needs_hi(a->v_mode) && (a->v_hi == nullptr || !aligned(a->v_hi, 4))) ||
             (a->sink_tokens < 0) ||
             (a->sink_tokens > 0 &&
-             (a->k_sink == nullptr || a->v_sink == nullptr || !aligned(a->k_sink, 4) ||
-              !aligned(a->v_sink, 4))) ||
+             (a->k_sink == nullptr || a->v_sink == nullptr ||
+              !aligned(a->k_sink, sink_ptr_align(a->head_dim)) ||
+              !aligned(a->v_sink, sink_ptr_align(a->head_dim)))) ||
             !mode_pair_supported(a->k_mode, a->v_mode) || !isfinite(a->scale) ||
             a->scale <= 0.0f || a->n_head < 1 || a->n_head > kMaxHeads || a->n_kv_head < 1 ||
             a->n_kv_head > kMaxKvHeads || (a->n_head % a->n_kv_head) != 0 ||

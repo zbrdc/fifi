@@ -1888,9 +1888,34 @@ mod tests {
             },
         );
         assert!(q4_s4.footprint_report_for_vmm(8, 900, &vmm_uma, 0).is_err());
-        // Checked overflow and non-power-of-two alignment refusal.
+        // Checked overflow, addressing consistency, zero-block VMM, O(1) huge-region, and
+        // non-power-of-two alignment checks.
         assert!(q4_s4.footprint_report(usize::MAX, 0, vmm_gran, 0).is_err());
         assert!(q4_s4.storage_pages_per_block(3000).is_err());
+        assert!(
+            q4_s4
+                .with_addressing(KvAddressingLayout::BlockMajorSlab { block_tokens: 64 })
+                .is_err()
+        );
+        let rep_zero_blk = q4_s4
+            .footprint_report_with_regions(0, 0, vmm_gran, 20, 0)
+            .unwrap();
+        assert_eq!(rep_zero_blk.vmm_backed_bytes, 0);
+        assert_eq!(rep_zero_blk.physically_backed_bytes, 81_920);
+        let rep_o1 = q4_s4
+            .footprint_report_with_regions(8, 900, vmm_gran, 1_000_000_000, 0)
+            .unwrap();
+        assert_eq!(rep_o1.vmm_backed_bytes, (8 * 737_280 + 81_920) * vmm_gran);
+        assert!(
+            KvBlockReprDesc::derive(
+                KvPlanePair::uniform(KvFormat::F16, KvTransformMeta::NONE),
+                row,
+                10,
+                usize::MAX / 2,
+                DEFAULT_PLANE_ALIGN,
+            )
+            .is_err()
+        );
 
         // Delta 6 + landed Contract A (5a306f5097): 1:1 mapping from mutually exclusive
         // KvStorageFootprintReport fields into PooledKvVmmTelemetryInput.

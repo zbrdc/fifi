@@ -1196,11 +1196,11 @@ mod cuda {
         dims: [usize; 4],
         bufs: [DeviceRange<'_>; 5],
         part: &DeviceBuffer,
-        slot_table: &DeviceBuffer,
+        slot_table: DeviceRange<'_>,
     ) -> Result<(), EngError> {
         use crate::kernels::cuda::resident::kv_packed_attn::{
             AttnPackedDecodeSlotsCall, HADAMARD_SKIP_SEED, KvPackedPackSlotsCall,
-            attn_packed_part_bytes_for, kv_packed_slot_table_bytes, pair_modes,
+            attn_packed_part_bytes_for, pair_modes,
         };
         let [hq, hkv, hd, ld] = dims;
         let [query, k_rows, v_rows, proj, attended_f32] = bufs;
@@ -1215,13 +1215,12 @@ mod cuda {
         } else {
             0
         };
-        let st_range = slot_table.range(0, kv_packed_slot_table_bytes(n))?;
         ctx.kv_packed_pack_slots(
             stream,
             KvPackedPackSlotsCall {
                 k: k_rows,
                 v: v_rows,
-                slot_table: st_range,
+                slot_table,
                 k_mode,
                 v_mode,
                 sign_seed,
@@ -1239,7 +1238,7 @@ mod cuda {
             stream,
             AttnPackedDecodeSlotsCall {
                 q: query,
-                slot_table: st_range,
+                slot_table,
                 part: part.range(0, part_bytes)?,
                 out: attended_f32,
                 proj: Some(proj),
@@ -1265,7 +1264,7 @@ mod cuda {
         stream: &DeviceStream,
         q8_kv: bool,
         kv_pair: Option<crate::family::kv_format::KvPlanePair>,
-        packed_slots: Option<&[DeviceBuffer]>,
+        packed_slots: Option<&[DeviceRange<'_>]>,
         cow_pool: Option<&StepCowPool>,
         bt_rows: Option<&Kv8BtRows<'_>>,
         cascade_shared_prefix: usize,
@@ -1283,7 +1282,7 @@ mod cuda {
             kv_pair.filter(|&p| crate::family::step::is_packed_kv_pair(p)),
             packed_slots,
         ) {
-            let slot_table = tables.get(slot).ok_or_else(|| {
+            let slot_table = *tables.get(slot).ok_or_else(|| {
                 EngError::BadRequest(format!("missing packed slot table for slot {slot}"))
             })?;
             return multi_row_attend_packed_slots(
@@ -1527,7 +1526,7 @@ mod cuda {
         pub(crate) conv: Vec<StateRows<'b>>,
         pub(crate) rec: Vec<StateRows<'b>>,
         pub(crate) kv: Vec<KvRows<'b>>,
-        pub(crate) packed_slots: Option<Vec<DeviceBuffer>>,
+        pub(crate) packed_slots: Option<Vec<DeviceRange<'b>>>,
         pub(crate) cow_bt: Option<Kv8BtRows<'b>>,
         pub(crate) cascade_shared_prefix: usize,
         pub(crate) k_rows: DeviceRange<'b>,
@@ -1620,6 +1619,7 @@ mod cuda {
         ctx: &CudaContext,
         stream: &DeviceStream,
         window: &'b WindowScratch,
+        packed_kv_buf: Option<&'b DeviceBuffer>,
         spec: &StepPlanSpec,
         q8_kv: bool,
         parts: &[(&'b State, &'b DeviceBuffer, Option<&'b StepCowPart>)],
@@ -1700,29 +1700,42 @@ mod cuda {
                 KvPackedPlane, KvPackedSlotEntry, kv_packed_slot_table_bytes, pair_modes,
                 sink_sidecar_plane_bytes,
             };
+            let packed_buf = packed_kv_buf.ok_or_else(|| {
+                EngError::BadRequest(
+                    "packed window decode missing persistent packed_kv_tables".into(),
+                )
+            })?;
             let (k_mode, v_mode) = pair_modes(kv_pair)?;
+            let slot_stride = kv_packed_slot_table_bytes(window.cap);
             let table_bytes = kv_packed_slot_table_bytes(m);
+            let expected_tx = spec.kv_transform;
+            let expected_sinks = if expected_tx.preserves_f16_sinks() {
+                expected_tx.sink_tokens()
+            } else {
+                0
+            };
             let mut tables = Vec::with_capacity(attend_slots);
             for slot in 0..attend_slots {
                 let mut entries = Vec::with_capacity(m);
-                let mut sink_tokens = 0usize;
-                for &(state, params, _) in parts {
+                for (pidx, &(state, params, _)) in parts.iter().enumerate() {
                     let cache = state.cache(slot)?;
                     let vspec = state.visit_spec(slot)?;
+                    if vspec.k_format != kv_pair.k
+                        || vspec.v_format != Some(kv_pair.v)
+                        || vspec.transform != expected_tx
+                    {
+                        return Err(EngError::BadRequest(format!(
+                            "packed window decode: part {pidx} slot {slot} format/transform mismatch against step spec"
+                        )));
+                    }
                     let hkv = vspec.row_shape.heads_kv as usize;
                     let hd = vspec.row_shape.head_dim as usize;
                     let (k_lo_b, k_hi_b, k_sc_b) =
                         k_mode.plane_buffer_bytes(hkv, vspec.physical_rows, hd)?;
                     let (v_lo_b, v_hi_b, v_sc_b) =
                         v_mode.plane_buffer_bytes(hkv, vspec.physical_rows, hd)?;
-                    let st = if vspec.transform.preserves_f16_sinks() {
-                        vspec.transform.sink_tokens()
-                    } else {
-                        0
-                    };
-                    sink_tokens = st;
-                    let (k_sink, v_sink) = if st > 0 {
-                        let sb = sink_sidecar_plane_bytes(hkv, st, hd)?;
+                    let (k_sink, v_sink) = if expected_sinks > 0 {
+                        let sb = sink_sidecar_plane_bytes(hkv, expected_sinks, hd)?;
                         (
                             Some(cache.k.range(vspec.k_sink_offset, sb)?),
                             Some(cache.v.range(vspec.v_sink_offset, sb)?),
@@ -1753,16 +1766,17 @@ mod cuda {
                         cells: vspec.physical_rows,
                     });
                 }
-                let buf = ctx.allocate(table_bytes)?;
-                ctx.upload_kv_packed_slot_table(
+                let off = slot * slot_stride;
+                ctx.upload_kv_packed_slot_table_at(
                     stream,
-                    &buf,
+                    packed_buf,
+                    off,
                     &entries,
                     spec.heads_kv,
                     spec.head_dim,
-                    sink_tokens,
+                    expected_sinks,
                 )?;
-                tables.push(buf);
+                tables.push(packed_buf.range(off, table_bytes)?);
             }
             Some(tables)
         } else {

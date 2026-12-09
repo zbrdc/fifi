@@ -200,8 +200,9 @@ pub(crate) fn snapshot_plane_bytes(
     rows.checked_mul(per_pos).ok_or_else(overflow)
 }
 
-/// Snapshot byte size of one KV plane including any leading FP16 attention-sink sidecar
-/// declared by `transform`. Identical to [`snapshot_plane_bytes`] when `sink_tokens == 0`.
+/// Snapshot byte size of one KV plane including any leading attention-sink sidecar declared by
+/// `transform` (`PreserveF16` or `PreserveInt8`, via [`KvSinkSidecarLayout::plane_bytes_for_policy`]).
+/// Identical to [`snapshot_plane_bytes`] when `sink_tokens == 0`.
 pub(crate) fn snapshot_plane_bytes_with_transform(
     rows: usize,
     row_shape: KvRowShape,
@@ -209,17 +210,15 @@ pub(crate) fn snapshot_plane_bytes_with_transform(
     transform: KvTransformMeta,
 ) -> Result<usize, EngError> {
     let base = snapshot_plane_bytes(rows, row_shape, format)?;
-    if rows == 0 || !transform.preserves_f16_sinks() {
+    if rows == 0 {
         return Ok(base);
     }
-    let overflow = || EngError::MemoryPlan("step state snapshot sink sidecar overflows".into());
-    let sink_bytes = transform
-        .sink_tokens()
-        .checked_mul(usize::try_from(row_shape.heads_kv).map_err(|_| overflow())?)
-        .and_then(|v| v.checked_mul(usize::try_from(row_shape.head_dim).ok()?))
-        .and_then(|v| v.checked_mul(2))
-        .ok_or_else(overflow)?;
-    base.checked_add(sink_bytes).ok_or_else(overflow)
+    let sink_bytes = crate::family::kv_format::KvSinkSidecarLayout::plane_bytes_for_policy(
+        transform.sink,
+        row_shape,
+    )?;
+    base.checked_add(sink_bytes)
+        .ok_or_else(|| EngError::MemoryPlan("step state snapshot sink sidecar overflows".into()))
 }
 
 impl SnapshotShape {

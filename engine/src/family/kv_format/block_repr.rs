@@ -448,7 +448,7 @@ impl KvPlaneLayout {
         if self.primary_payload_bytes > 0 {
             out.push(KvBlockSubplane {
                 role: r_pri,
-                byte_offset: (base_offset + self.primary_offset) as u64,
+                byte_offset: base_offset.saturating_add(self.primary_offset) as u64,
                 byte_len: self.primary_payload_bytes as u64,
                 element_align,
                 axis_order,
@@ -457,7 +457,7 @@ impl KvPlaneLayout {
         if self.secondary_payload_bytes > 0 {
             out.push(KvBlockSubplane {
                 role: r_sec,
-                byte_offset: (base_offset + self.secondary_offset) as u64,
+                byte_offset: base_offset.saturating_add(self.secondary_offset) as u64,
                 byte_len: self.secondary_payload_bytes as u64,
                 element_align,
                 axis_order,
@@ -466,7 +466,7 @@ impl KvPlaneLayout {
         if self.scale_param_bytes > 0 {
             out.push(KvBlockSubplane {
                 role: r_scale,
-                byte_offset: (base_offset + self.scale_offset) as u64,
+                byte_offset: base_offset.saturating_add(self.scale_offset) as u64,
                 byte_len: self.scale_param_bytes as u64,
                 element_align,
                 axis_order,
@@ -475,7 +475,7 @@ impl KvPlaneLayout {
         if self.block_global_scale_bytes > 0 {
             out.push(KvBlockSubplane {
                 role: r_global,
-                byte_offset: (base_offset + self.block_global_scale_offset) as u64,
+                byte_offset: base_offset.saturating_add(self.block_global_scale_offset) as u64,
                 byte_len: self.block_global_scale_bytes as u64,
                 element_align,
                 axis_order,
@@ -657,6 +657,8 @@ impl KvBlockReprDesc {
         pair.validate(row)?;
         let k_plane = KvPlaneLayout::build(pair.k, row, block_tokens, plane_align)?;
         let v_plane = KvPlaneLayout::build(pair.v, row, block_tokens, plane_align)?;
+        let per_visit_aligned = checked_add(k_plane.aligned_bytes, v_plane.aligned_bytes)?;
+        let _ = checked_mul(per_visit_aligned, attend_slots)?;
         let sink_sidecar = KvSinkSidecarLayout::from_policy(
             pair.transform.sink,
             row,
@@ -702,6 +704,7 @@ impl KvBlockReprDesc {
         let _ = format.plane_position_bytes(row)?;
         transform.validate_for_formats(format, None, row.head_dim)?;
         let k_plane = KvPlaneLayout::build(format, row, block_tokens, plane_align)?;
+        let _ = checked_mul(k_plane.aligned_bytes, attend_slots)?;
         let sink_sidecar = KvSinkSidecarLayout::from_policy(
             transform.sink,
             row,
@@ -752,6 +755,7 @@ impl KvBlockReprDesc {
         let _ = format.plane_position_bytes(row)?;
         KvTransformMeta::NONE.validate_for_formats(format, None, row.head_dim)?;
         let k_plane = KvPlaneLayout::build(format, row, block_tokens, plane_align)?;
+        let _ = checked_mul(k_plane.aligned_bytes, attend_slots)?;
         Ok(Self {
             kind: KvBlockKind::QsaIndex { ratio },
             k_format: format,
@@ -797,11 +801,20 @@ impl KvBlockReprDesc {
     }
 
     /// Overrides the outer addressing layout (`HeadMajorFixedVaStride` vs `BlockMajorSlab`).
+    /// For `BlockMajorSlab`, `block_tokens` must match `self.block_tokens`.
     pub(crate) fn with_addressing(
         mut self,
         addressing: KvAddressingLayout,
     ) -> Result<Self, EngError> {
         addressing.validate()?;
+        if let KvAddressingLayout::BlockMajorSlab { block_tokens } = addressing
+            && block_tokens != self.block_tokens
+        {
+            return Err(EngError::BadRequest(format!(
+                "kv block repr: BlockMajorSlab block_tokens {block_tokens} must match descriptor block_tokens {}",
+                self.block_tokens
+            )));
+        }
         self.addressing = addressing;
         Ok(self)
     }
@@ -1013,7 +1026,11 @@ impl KvBlockReprDesc {
         let sidecar_is_separate = self
             .sink_sidecar
             .is_some_and(|s| s.placement == KvSidecarPlacement::SeparateFixedBuffer);
-        let (vmm_region_alloc_total, fixed_conventional_bytes) = if sidecar_is_separate {
+        let (vmm_region_alloc_total, fixed_conventional_bytes) = if allocated_blocks == 0 {
+            // With zero allocated VMM blocks, no VMM region is backed; any sequence sidecar is
+            // counted strictly as fixed conventional allocation.
+            (0, checked_add(sidecar_bytes, block_table_bytes)?)
+        } else if sidecar_is_separate {
             (
                 block_alloc_total,
                 checked_add(sidecar_bytes, block_table_bytes)?,
@@ -1028,16 +1045,24 @@ impl KvBlockReprDesc {
         let vmm_backed_bytes = if vmm_region_alloc_total == 0 {
             0
         } else {
+            // O(1) checked per-region rounding: `rem_regions` carry `base_per_region + 1` bytes
+            // and the remaining `independent_vmm_regions - rem_regions` carry `base_per_region`.
             let base_per_region = vmm_region_alloc_total / independent_vmm_regions;
             let rem_regions = vmm_region_alloc_total % independent_vmm_regions;
-            let mut sum = 0usize;
-            for r in 0..independent_vmm_regions {
-                let region_bytes = base_per_region + usize::from(r < rem_regions);
-                if region_bytes > 0 {
-                    sum = checked_add(sum, align_up(region_bytes, backing_granularity)?)?;
-                }
-            }
-            sum
+            let non_rem_regions = independent_vmm_regions - rem_regions;
+            let hi_part = if rem_regions > 0 {
+                let hi_sz = align_up(checked_add(base_per_region, 1)?, backing_granularity)?;
+                checked_mul(rem_regions, hi_sz)?
+            } else {
+                0
+            };
+            let lo_part = if non_rem_regions > 0 && base_per_region > 0 {
+                let lo_sz = align_up(base_per_region, backing_granularity)?;
+                checked_mul(non_rem_regions, lo_sz)?
+            } else {
+                0
+            };
+            checked_add(hi_part, lo_part)?
         };
         let estimated_vmm_stranded_bytes = vmm_backed_bytes.saturating_sub(vmm_region_alloc_total);
         let physically_backed_bytes = checked_add(vmm_backed_bytes, fixed_conventional_bytes)?;

@@ -460,8 +460,28 @@ pub(crate) fn parse_step_kv_plane_pair(
     Ok(Some(pair))
 }
 
+/// True when `pair` is one of the 8 compiled packed `(k, v)` kernel pairs implemented in
+/// `kv_packed_attn.cu` (`mode_pair_supported`).
+pub(crate) const fn is_compiled_packed_kv_pair(
+    pair: crate::family::kv_format::KvPlanePair,
+) -> bool {
+    use crate::family::kv_format::KvFormat;
+    matches!(
+        (pair.k, pair.v),
+        (KvFormat::INT4_G32, KvFormat::INT4_G32)
+            | (KvFormat::INT4_G64, KvFormat::INT4_G64)
+            | (KvFormat::INT4_ASYM_G32, KvFormat::INT4_ASYM_G32)
+            | (KvFormat::INT6_G32, KvFormat::INT6_G32)
+            | (KvFormat::INT5_G32, KvFormat::INT5_G32)
+            | (KvFormat::INT8_G32, KvFormat::INT4_G32)
+            | (KvFormat::INT8_G32, KvFormat::INT4_ASYM_G32)
+            | (KvFormat::INT6_G32, KvFormat::INT4_G32)
+    )
+}
+
 /// Resolves the active [`KvPlanePair`] for a step geometry, keeping all packed representations
-/// strictly opt-in/default-off until independently qualified.
+/// strictly opt-in/default-off until independently qualified and failing closed on any
+/// unimplemented representation or asymmetric combination.
 pub(crate) fn resolve_step_kv_plane_pair(
     heads: usize,
     kv_heads: usize,
@@ -472,6 +492,12 @@ pub(crate) fn resolve_step_kv_plane_pair(
     use crate::family::kv_format::{KvFormat, KvPlanePair, KvTransformMeta};
     if let Some(pair) = parse_step_kv_plane_pair(raw_override)? {
         if is_packed_kv_pair(pair) {
+            if !is_compiled_packed_kv_pair(pair) {
+                return Err(crate::EngError::BadRequest(format!(
+                    "FIFI_STEP_KV_FORMAT={} is not implemented by the packed LoopStep attention kernels",
+                    pair.canonical_label()
+                )));
+            }
             if !packed_kv_geometry_ok(heads, kv_heads, head_dim) {
                 return Err(crate::EngError::BadRequest(format!(
                     "FIFI_STEP_KV_FORMAT={} requires (head_dim=256, G in {{4,8}}) or (head_dim=128, G in {{8,16}}) (got heads={heads}, kv_heads={kv_heads}, head_dim={head_dim})",
@@ -480,11 +506,19 @@ pub(crate) fn resolve_step_kv_plane_pair(
             }
             return Ok(pair);
         }
-        let q8 = pair.k == layout::KV_INT8_G32;
-        if q8 && !q8_kv_geometry_ok(heads, kv_heads, head_dim) {
-            return Ok(KvPlanePair::uniform(KvFormat::F16, KvTransformMeta::NONE));
+        if pair.k == KvFormat::F16 && pair.v == KvFormat::F16 {
+            return Ok(pair);
         }
-        return Ok(pair);
+        if pair.k == layout::KV_INT8_G32 && pair.v == layout::KV_INT8_G32 {
+            if !q8_kv_geometry_ok(heads, kv_heads, head_dim) {
+                return Ok(KvPlanePair::uniform(KvFormat::F16, KvTransformMeta::NONE));
+            }
+            return Ok(pair);
+        }
+        return Err(crate::EngError::BadRequest(format!(
+            "FIFI_STEP_KV_FORMAT={} is not supported on LoopStep (supported: f16, q8, and compiled packed pairs)",
+            pair.canonical_label()
+        )));
     }
     let fmt = if default_q8_on && q8_kv_geometry_ok(heads, kv_heads, head_dim) {
         layout::KV_INT8_G32

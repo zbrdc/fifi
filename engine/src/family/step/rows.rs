@@ -2451,13 +2451,25 @@ impl Device for Cuda {
                             query, part, attended, pos, status,
                         );
                     }
-                    let use_packed = q8_cfg.k_format != super::layout::KV_INT8_G32
-                        || q8_cfg.v_format != super::layout::KV_INT8_G32
-                        || q8_cfg.kv_transform.sink_tokens() > 0;
+                    let use_packed = super::is_packed_kv_pair(
+                        crate::family::kv_format::KvPlanePair::asymmetric(
+                            q8_cfg.k_format,
+                            q8_cfg.v_format,
+                            q8_cfg.kv_transform,
+                        ),
+                    );
                     if use_packed {
                         if sinks.is_some() || cache.ring > 0 || cache.window.is_some() {
                             return Err(EngError::BadRequest(format!(
                                 "{}: packed KV row decode requires linear caches without learned attention sinks",
+                                io.family
+                            )));
+                        }
+                        if q8_cfg.kv_transform.sink_tokens() > 0
+                            && !q8_cfg.kv_transform.preserves_f16_sinks()
+                        {
+                            return Err(EngError::BadRequest(format!(
+                                "{}: packed KV row decode currently supports PreserveF16 sink sidecars only",
                                 io.family
                             )));
                         }
@@ -2818,13 +2830,25 @@ impl Device for Cuda {
                                 io.ctx, io.stream, cache.slot, cache.k, cache.v, cache_rows, p0, n,
                             )?;
                         }
-                        let use_packed = q8_cfg.k_format != super::layout::KV_INT8_G32
-                            || q8_cfg.v_format != super::layout::KV_INT8_G32
-                            || q8_cfg.kv_transform.sink_tokens() > 0;
+                        let use_packed = super::is_packed_kv_pair(
+                            crate::family::kv_format::KvPlanePair::asymmetric(
+                                q8_cfg.k_format,
+                                q8_cfg.v_format,
+                                q8_cfg.kv_transform,
+                            ),
+                        );
                         if use_packed {
                             if sinks.is_some() || cache.ring > 0 || cache.window.is_some() {
                                 return Err(EngError::BadRequest(format!(
                                     "{}: packed KV chunk prefill requires linear caches without learned attention sinks",
+                                    io.family
+                                )));
+                            }
+                            if q8_cfg.kv_transform.sink_tokens() > 0
+                                && !q8_cfg.kv_transform.preserves_f16_sinks()
+                            {
+                                return Err(EngError::BadRequest(format!(
+                                    "{}: packed KV chunk prefill currently supports PreserveF16 sink sidecars only",
                                     io.family
                                 )));
                             }
