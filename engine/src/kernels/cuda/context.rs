@@ -50,20 +50,50 @@ use super::{
     native_error, require_device,
 };
 use crate::EngError;
+use crate::family::execution_identity::DeviceRef;
 use crate::kernels::cuda::native::resident::matmul_q5_0::MAX_DENSE_TOKENS;
 use crate::weights::GgufType;
 use workspace::Workspace;
 
 mod alloc_cache;
 
-/// Static per-device facts used by prefill sizing and kernel selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DeviceFacts {
-    /// Compute capability as `major * 100 + minor * 10` (e.g., 860 for sm_86, 720 for sm_72).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) cc: i32,
-    /// Multiprocessor count on the bound device.
-    pub(crate) nsm: usize,
+/// One device's capability record, from the static attributes a context reads once. The record
+/// is the shared representation (`family::execution_identity::DeviceRef`); this owner fills what
+/// its attributes report and leaves the rest unknown, never zero. The figure the prefill sizing
+/// needs is derived from the record by the adapter below.
+pub(crate) fn device_record_of(attributes: &native::device_info::DeviceAttributes) -> DeviceRef {
+    let (major, minor) = attributes.compute_capability;
+    DeviceRef {
+        name: None,
+        uuid: None,
+        compute_capability: (major > 0).then(|| format!("{major}.{minor}")),
+        sm_count: (attributes.sm_count != 0).then_some(attributes.sm_count),
+        vram_total_bytes: None,
+        driver: None,
+        cuda_runtime: None,
+        unified_addressing: None,
+        managed_memory: None,
+        pcie_link: None,
+    }
+}
+
+/// The multiprocessor count a sizing decision budgets against, from a device's capability
+/// record. A record that carries none is a refusal, never a zero: the figure is hardware, and a
+/// start that cannot read it must not size an arena from a guess.
+pub(crate) fn multiprocessors_of(device: &DeviceRef) -> Result<usize, EngError> {
+    match device.sm_count {
+        Some(count) if count > 0 => Ok(count as usize),
+        _ => {
+            crate::family::hardware_capability::record_refusal(
+                "device.multiprocessors",
+                "no owner reports the device's multiprocessor count",
+            );
+            Err(EngError::Backend {
+                operation: "device multiprocessors",
+                message: "no owner reports the device's multiprocessor count".to_owned(),
+            })
+        }
+    }
 }
 
 /// Adapter leases held in this process.
@@ -192,6 +222,8 @@ pub(crate) struct CudaContext {
     device_attrs: OnceCell<native::device_info::DeviceAttributes>,
     /// Integrated-GPU flag (`cudaDevAttrIntegrated`) for this context's device, read at most once.
     integrated: OnceCell<bool>,
+    /// This context's device capability record, built at most once from `device_attrs`.
+    device_record: OnceCell<DeviceRef>,
     // Device region of one argmax reduction, allocated on first use.
     argmax_scratch: RefCell<Option<DeviceBuffer>>,
     /// The device regions of the pointer-table EXL3 launch, one per stream id: written by a
@@ -460,6 +492,7 @@ impl CudaContext {
             growth,
             device_attrs: OnceCell::new(),
             integrated: OnceCell::new(),
+            device_record: OnceCell::new(),
             argmax_scratch: RefCell::new(None),
             exl3_table_regions: RefCell::new(Vec::new()),
             iq_expert_tables: RefCell::new(None),
@@ -557,16 +590,21 @@ impl CudaContext {
             .map_or(0, |attributes| attributes.sm_count)
     }
 
-    /// Cached compute capability (as `major * 100 + minor * 10`) and SM count for prefill sizing
-    /// and dispatch. Safe to call on every launch (including inside a CUDA Graph capture window).
-    pub(crate) fn device_facts(&self) -> Result<DeviceFacts, EngError> {
+    /// This context's device capability record, built at most once from the cached static
+    /// attributes. Safe to call on every launch (including inside a CUDA Graph capture window):
+    /// after the first call it reads the cache only.
+    pub(crate) fn device_ref(&self) -> Result<&DeviceRef, EngError> {
+        if let Some(device) = self.device_record.get() {
+            return Ok(device);
+        }
         let attrs = self.device_attributes_cached()?;
-        let cc =
-            (attrs.compute_capability.0 as i32) * 100 + (attrs.compute_capability.1 as i32) * 10;
-        Ok(DeviceFacts {
-            cc,
-            nsm: attrs.sm_count as usize,
-        })
+        Ok(self.device_record.get_or_init(|| device_record_of(attrs)))
+    }
+
+    /// The device's multiprocessor count, from its capability record: the figure the prefill
+    /// sizing budgets against. A record that carries none is a refusal.
+    pub(crate) fn device_multiprocessors(&self) -> Result<usize, EngError> {
+        multiprocessors_of(self.device_ref()?)
     }
 
     /// Whether the bound device is Ampere (`sm_80`) or newer.

@@ -149,8 +149,8 @@ fn private_arena(step: &mut QwenResidentStep<'_>, budget: usize) -> Result<(), E
         state_allocated: layout.bytes()?,
         cap: ARENA_ROWS,
     };
-    let facts = step.context.device_facts()?;
-    let costs = chunk_costs(&step.res.dims, facts.nsm)?;
+    let nsm = step.context.device_multiprocessors()?;
+    let costs = chunk_costs(&step.res.dims, nsm)?;
     let admitted = admit_m_sess(&admission, &[], &costs)?;
     if admitted != Some(ARENA_ROWS) {
         return Err(EngError::MemoryPlan(format!(
@@ -162,7 +162,7 @@ fn private_arena(step: &mut QwenResidentStep<'_>, budget: usize) -> Result<(), E
         &step.stream,
         &step.res.dims,
         ARENA_ROWS,
-        facts,
+        nsm,
         budget,
     )?);
     step.refill_prefill_report();

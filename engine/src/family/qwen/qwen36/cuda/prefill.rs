@@ -39,7 +39,7 @@ use crate::{
     EngError,
     family::gguf_model::Role,
     kernels::cuda::{
-        ArenaTensor, DeviceArena, DeviceBuffer, DeviceFacts, DeviceRange, NativeWeight, plan_arena,
+        ArenaTensor, DeviceArena, DeviceBuffer, DeviceRange, NativeWeight, plan_arena,
         prefill::{
             attn_prefill::{
                 AttnKvStorage, AttnPrefillCall, AttnPrefillSegment, AttnPrefillShape,
@@ -794,7 +794,7 @@ pub(super) struct ChunkBufs<'a> {
     views: ChunkViews<'a>,
     part: DeviceRange<'a>,
     kv8_staging: Option<Kv8Staging<'a>>,
-    /// `DeviceFacts.nsm` of the constructor's facts; stage 5a's `sm_count`.
+    /// The multiprocessor count the constructor was given; stage 5a's `sm_count`.
     nsm: usize,
     m_sess: usize,
 }
@@ -803,21 +803,21 @@ impl<'a> ChunkBufs<'a> {
     pub(super) fn new(
         views: ChunkViews<'a>,
         part: DeviceRange<'a>,
-        facts: DeviceFacts,
+        nsm: usize,
         m_sess: usize,
     ) -> Result<Self, EngError> {
         check_bufs(&BufFacts {
             m_sess,
             part_bytes: part.bytes(),
             part_offset: part.offset(),
-            nsm: facts.nsm,
+            nsm,
             fixup_bytes: Some(views.get(ChunkSlot::Fixup)?.bytes()),
         })?;
         Ok(Self {
             views,
             part,
             kv8_staging: None,
-            nsm: facts.nsm,
+            nsm,
             m_sess,
         })
     }

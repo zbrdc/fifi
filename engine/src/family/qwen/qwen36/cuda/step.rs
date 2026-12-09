@@ -967,12 +967,12 @@ impl<'a> QwenResidentStep<'a> {
         if fixed {
             admit.cap = fixed_chunk_rows(layout.kv.capacity, admit.cap);
         }
-        let facts = self.context.device_facts()?;
-        let mut costs = chunk_costs(&self.res.dims, facts.nsm)?;
+        let nsm = self.context.device_multiprocessors()?;
+        let mut costs = chunk_costs(&self.res.dims, nsm)?;
         if admit.cap == 4096 {
             costs.insert(
                 0,
-                super::prefill_driver::tiered_large_cost(&self.res.dims, facts.nsm)?,
+                super::prefill_driver::tiered_large_cost(&self.res.dims, nsm)?,
             );
         }
         let direct_kv8 =
@@ -1120,7 +1120,7 @@ impl<'a> QwenResidentStep<'a> {
             &self.stream,
             &self.res.dims,
             m,
-            facts,
+            nsm,
             budget.device_free,
         )?;
         if let Some(plan) = staging {
@@ -1335,7 +1335,7 @@ impl<'a> QwenResidentStep<'a> {
 
     /// The multiprocessors the prefill arena was admitted on, 0 before there is one.
     pub(super) fn prefill_sm_count(&self) -> usize {
-        self.prefill.as_ref().map_or(0, |arena| arena.facts.nsm)
+        self.prefill.as_ref().map_or(0, |arena| arena.nsm)
     }
 
     pub(super) fn record_feed(&mut self, p0: usize, ns: u64) {
@@ -1405,7 +1405,7 @@ impl<'a> QwenResidentStep<'a> {
         let bufs = ChunkBufs::new(
             views,
             arena.part().range(0, arena.part_bytes())?,
-            arena.facts(),
+            arena.nsm(),
             arena.m_sess(),
         )?
         .with_kv8_staging(arena.kv8_staging()?);
@@ -2742,7 +2742,7 @@ impl<'a> QwenResidentStep<'a> {
         let bufs = ChunkBufs::new(
             views,
             arena.part().range(0, arena.part_bytes())?,
-            arena.facts(),
+            arena.nsm(),
             arena.m_sess(),
         )?;
         let weights = ChunkWeights::new(self.mixers.weights(), &self.moe, embed);

@@ -740,3 +740,74 @@ fn checked_tiled_accepts_q5_0_at_k_896_and_refuses_k_off_the_128_grid() {
         "bytes of blocks",
     );
 }
+
+// ---- the device record and the figures derived from it ---------------------------------------
+
+fn attributes(sm_count: u32, major: u32, minor: u32) -> native::device_info::DeviceAttributes {
+    native::device_info::DeviceAttributes {
+        sm_count,
+        compute_capability: (major, minor),
+        bus_id: "0000:01:00.0".to_owned(),
+    }
+}
+
+#[test]
+fn a_device_record_carries_what_the_attributes_report_and_nothing_else() {
+    let device = device_record_of(&attributes(82, 8, 6));
+    assert_eq!(device.compute_capability.as_deref(), Some("8.6"));
+    assert_eq!(device.sm_count, Some(82));
+    // What this owner does not report stays unknown; it is never zero.
+    assert_eq!(device.vram_total_bytes, None);
+    assert_eq!(device.name, None);
+    assert_eq!(device.uuid, None);
+    assert_eq!(device.driver, None);
+    assert_eq!(device.cuda_runtime, None);
+    assert_eq!(device.unified_addressing, None);
+    assert_eq!(device.managed_memory, None);
+    assert_eq!(device.pcie_link, None);
+    // A minor of zero is still a capability: sm_80 is one.
+    assert_eq!(
+        device_record_of(&attributes(108, 8, 0))
+            .compute_capability
+            .as_deref(),
+        Some("8.0")
+    );
+    // A driver that answers zero for either figure reports nothing, and a major of zero is not
+    // a compute capability whatever the minor says.
+    let silent = device_record_of(&attributes(0, 0, 0));
+    assert_eq!(silent.compute_capability, None);
+    assert_eq!(silent.sm_count, None);
+    assert_eq!(
+        device_record_of(&attributes(82, 0, 6)).compute_capability,
+        None
+    );
+}
+
+#[test]
+fn the_multiprocessor_count_is_the_records_figure_or_a_refusal() {
+    // Parity with the retired `DeviceFacts`: the figure the sizing budgets against is the
+    // attribute's own, for every count a device can report.
+    for count in [1_u32, 16, 82, 128] {
+        let attrs = attributes(count, 8, 6);
+        assert_eq!(
+            multiprocessors_of(&device_record_of(&attrs)).unwrap(),
+            attrs.sm_count as usize
+        );
+    }
+    // A record that carries none is a refusal, never a zero, and the refusal is recorded.
+    let gate = "device.multiprocessors";
+    let before = crate::family::hardware_capability::recorded_refusals()
+        .iter()
+        .filter(|row| row.name == gate)
+        .count();
+    let text = error_text::<usize>(multiprocessors_of(&device_record_of(&attributes(0, 8, 6))));
+    assert!(text.contains("multiprocessor count"), "{text}");
+    let after = crate::family::hardware_capability::recorded_refusals()
+        .iter()
+        .filter(|row| row.name == gate)
+        .count();
+    assert!(after >= 1);
+    if before == 0 {
+        assert_eq!(after, 1);
+    }
+}

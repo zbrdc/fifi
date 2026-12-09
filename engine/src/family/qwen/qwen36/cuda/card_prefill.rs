@@ -330,8 +330,8 @@ pub(super) fn build_card_chunk_with_stage_rows(
             shared_inter: stack.table().shared_inter(card)?.len(),
             ..dims.shape.moe
         };
-        let facts = context.device_facts()?;
-        let list = chunk_tensors_for(dims, &geometry, &host_moe, m_chunk, facts.nsm)?;
+        let nsm = context.device_multiprocessors()?;
+        let list = chunk_tensors_for(dims, &geometry, &host_moe, m_chunk, nsm)?;
         let tensors = list.iter().map(|(_, tensor)| *tensor).collect::<Vec<_>>();
         let needed = plan_arena(&tensors)?
             .total
@@ -345,7 +345,7 @@ pub(super) fn build_card_chunk_with_stage_rows(
             &stack.contexts()[card],
             &stack.streams()[card],
             list,
-            (m_chunk, facts, budget),
+            (m_chunk, nsm, budget),
         )?;
         crate::family::mem::alloc_sampler::sample_with(
             "q36_prefill_arena",
@@ -581,7 +581,7 @@ pub(crate) fn run_card_chunk(
                 .arena
                 .part()
                 .range(0, chunk.cards[card].arena.part_bytes())?,
-            chunk.cards[card].arena.facts(),
+            chunk.cards[card].arena.nsm(),
             chunk.m_sess,
         )?
         .with_kv8_staging(chunk.cards[card].arena.kv8_staging()?);

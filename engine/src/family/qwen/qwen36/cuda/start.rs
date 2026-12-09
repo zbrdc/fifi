@@ -1900,7 +1900,7 @@ fn require_prefill_room(
 
 /// The multiprocessor count the prefill admission sizes its chunk arena for.
 fn device_nsm(projector: &CudaProjector) -> Result<usize, EngError> {
-    Ok(projector.context().device_facts()?.nsm)
+    projector.context().device_multiprocessors()
 }
 
 /// What the card choice reads from the device: the free bytes before the weights are uploaded and

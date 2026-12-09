@@ -32,8 +32,7 @@ use crate::{
         project::cuda::WeightLayout,
     },
     kernels::cuda::{
-        ArenaTensor, CudaContext, DeviceArena, DeviceBuffer, DeviceFacts, DeviceRange,
-        DeviceStream,
+        ArenaTensor, CudaContext, DeviceArena, DeviceBuffer, DeviceRange, DeviceStream,
         prefill::{attn_prefill::CPF_ATTN_PART_CAP, kv8_dequant::staging_bytes},
     },
 };
@@ -592,7 +591,7 @@ pub(super) fn admit_guard(started: bool, admitted: bool) -> Result<(), EngError>
 /// `QwenResidentStep::admit_prefill` — never per request or per chunk — and held by the step for
 /// its life; the step's field is declared before the state, so the arena drops first.
 pub(super) struct PrefillArena {
-    /// `chunk_tensors(dims, m_sess, facts.nsm)`: the tensor list of the admitted size.
+    /// `chunk_tensors(dims, m_sess, nsm)`: the tensor list of the admitted size.
     list: Vec<(ChunkSlot, ArenaTensor)>,
     /// The one allocation that holds the chunk tensors.
     arena: DeviceArena,
@@ -602,8 +601,8 @@ pub(super) struct PrefillArena {
     part: DeviceBuffer,
     kv8_staging: Option<(Kv8StagingPlan, DeviceBuffer, bool)>,
     m_sess: usize,
-    /// The device facts of the admission (`cc`, `nsm`), kept for the chunk builds.
-    pub(super) facts: DeviceFacts,
+    /// The device's multiprocessor count at the admission, kept for the chunk builds.
+    pub(super) nsm: usize,
     /// The admission budget, for the run report.
     budget: usize,
 }
@@ -620,18 +619,18 @@ impl PrefillArena {
         stream: &DeviceStream,
         dims: &StepDims,
         m_sess: usize,
-        facts: DeviceFacts,
+        nsm: usize,
         budget: usize,
     ) -> Result<Self, EngError> {
-        let list = chunk_tensors(dims, m_sess, facts.nsm)?;
-        Self::allocate_list(ctx, stream, list, (m_sess, facts, budget))
+        let list = chunk_tensors(dims, m_sess, nsm)?;
+        Self::allocate_list(ctx, stream, list, (m_sess, nsm, budget))
     }
 
     pub(super) fn allocate_list(
         ctx: &CudaContext,
         stream: &DeviceStream,
         list: Vec<(ChunkSlot, ArenaTensor)>,
-        (m_sess, facts, budget): (usize, DeviceFacts, usize),
+        (m_sess, nsm, budget): (usize, usize, usize),
     ) -> Result<Self, EngError> {
         let tensors: Vec<ArenaTensor> = list.iter().map(|&(_, tensor)| tensor).collect();
         // The fill itself is the shared core's (`family::prefill::arena`): one arena, a whole-arena
@@ -663,7 +662,7 @@ impl PrefillArena {
             part,
             kv8_staging: None,
             m_sess,
-            facts,
+            nsm,
             budget,
         })
     }
@@ -732,8 +731,8 @@ impl PrefillArena {
         &self.part
     }
 
-    pub(super) fn facts(&self) -> DeviceFacts {
-        self.facts
+    pub(super) fn nsm(&self) -> usize {
+        self.nsm
     }
 
     pub(super) fn budget(&self) -> usize {

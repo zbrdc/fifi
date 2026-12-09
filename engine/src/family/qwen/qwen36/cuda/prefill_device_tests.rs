@@ -328,7 +328,7 @@ fn chunk_moe_resident_matches_the_host_reference() {
         let ctx = CudaContext::new()?;
         let stream = ctx.stream()?;
         println!("CUDA devices visible: 1");
-        let facts = ctx.device_facts()?;
+        let nsm = ctx.device_multiprocessors()?;
         let mut rng = Rng::new(0xC0FF_EE01);
         let hidden = DIMS.hidden;
         // The weights: routed stacks Q4_K, shared projections Q8_0, router f32.
@@ -450,7 +450,7 @@ fn chunk_moe_resident_matches_the_host_reference() {
         add(super::prefill_plan::ChunkSlot::Down, routed * hidden * F32)?;
         add(
             super::prefill_plan::ChunkSlot::Fixup,
-            gemm_q_fixup_bytes_for_sm(facts.nsm)?,
+            gemm_q_fixup_bytes_for_sm(nsm)?,
         )?;
         let mut slots = Vec::new();
         let names = [
@@ -1345,8 +1345,8 @@ fn rig_bufs<'a>(
     m_sess: usize,
 ) -> Result<ChunkBufs<'a>, EngError> {
     let views = ChunkViews::new(tensors, arena)?;
-    let facts = rig.ctx.device_facts()?;
-    ChunkBufs::new(views, part.range(0, part.bytes())?, facts, m_sess)
+    let nsm = rig.ctx.device_multiprocessors()?;
+    ChunkBufs::new(views, part.range(0, part.bytes())?, nsm, m_sess)
 }
 
 /// One rig session: the widened tensors, the zero-filled arena and the part buffer.
@@ -1468,7 +1468,7 @@ fn chunk_body_maps_faults_into_the_prefill_word() {
                 ff_fill(&rig.stream, &range, range.bytes())?;
             }
         }
-        let nsm = rig.ctx.device_facts()?.nsm;
+        let nsm = rig.ctx.device_multiprocessors()?;
         let (tensors, arena, part) = rig_session(&rig, 256, nsm, CPF_ATTN_PART_CAP)?;
         let bufs = rig_bufs(&rig, &tensors, &arena, &part, 256)?;
         let mixer = rig_mixer(&rig, false)?;
@@ -1578,7 +1578,7 @@ fn chunk_body_prefix_views_repeat_and_continue() {
                 ff_fill(&rig.stream, &range, range.bytes())?;
             }
         }
-        let nsm = rig.ctx.device_facts()?.nsm;
+        let nsm = rig.ctx.device_multiprocessors()?;
         let mixer = rig_mixer(&rig, false)?;
         let moe = rig_moe_slice(&rig, false)?;
         let weights = ChunkWeights::new(&mixer, &moe, &rig.embed);
@@ -1737,7 +1737,7 @@ fn chunk_body_indexes_state_by_layer_ordinal() {
                 ff_fill(&rig.stream, &range, range.bytes())?;
             }
         }
-        let nsm = rig.ctx.device_facts()?.nsm;
+        let nsm = rig.ctx.device_multiprocessors()?;
         let (tensors, arena, part) = rig_session(&rig, 128, nsm, CPF_ATTN_PART_CAP)?;
         let bufs = rig_bufs(&rig, &tensors, &arena, &part, 128)?;
         let mixer = rig_mixer(&rig, false)?;
@@ -1864,7 +1864,7 @@ fn chunk_body_indexes_weights_by_layer() {
     let phase = || -> Result<Dv4bOut, EngError> {
         let rig = build_rig()?;
         let mut state = rig_state(&rig, KvMode::Fp16)?;
-        let nsm = rig.ctx.device_facts()?.nsm;
+        let nsm = rig.ctx.device_multiprocessors()?;
         let (tensors, arena, part) = rig_session(&rig, 128, nsm, CPF_ATTN_PART_CAP)?;
         let bufs = rig_bufs(&rig, &tensors, &arena, &part, 128)?;
         let run_of = |moe_four: bool,
@@ -1939,7 +1939,7 @@ fn chunk_body_refuses_before_any_launch() {
     let phase = || -> Result<Vec<(String, Vec<u8>, i32)>, EngError> {
         let rig = build_rig()?;
         let mut state = rig_state(&rig, KvMode::Fp16)?;
-        let nsm = rig.ctx.device_facts()?.nsm;
+        let nsm = rig.ctx.device_multiprocessors()?;
         let (tensors, arena, part) = rig_session(&rig, 128, nsm, CPF_ATTN_PART_CAP)?;
         let bufs = rig_bufs(&rig, &tensors, &arena, &part, 128)?;
         let mixer = rig_mixer(&rig, false)?;
@@ -2040,7 +2040,7 @@ fn chunk_constructors_refuse_through_their_checks() {
     }
     let phase = || -> Result<[String; 4], EngError> {
         let rig = build_rig()?;
-        let nsm = rig.ctx.device_facts()?.nsm;
+        let nsm = rig.ctx.device_multiprocessors()?;
         // Row a: the 35-entry list over an arena of its first 34 tensors.
         let tensors = widened_tensors(&rig, 128, nsm)?;
         let short: Vec<ArenaTensor> = tensors.iter().take(34).map(|(_, t)| *t).collect();
@@ -2079,9 +2079,9 @@ fn chunk_constructors_refuse_through_their_checks() {
             .ctx
             .arena(&tensors.iter().map(|(_, t)| *t).collect::<Vec<_>>())?;
         let views = ChunkViews::new(&tensors, &arena)?;
-        let facts = rig.ctx.device_facts()?;
+        let nsm = rig.ctx.device_multiprocessors()?;
         let part = rig.ctx.allocate(CPF_ATTN_PART_CAP - 16)?;
-        let error = match ChunkBufs::new(views, part.range(0, part.bytes())?, facts, 128) {
+        let error = match ChunkBufs::new(views, part.range(0, part.bytes())?, nsm, 128) {
             Err(error) => error,
             Ok(_) => panic!("B2 refuses"),
         };
@@ -2310,7 +2310,7 @@ fn chunk_moe_tiered_arm_fails_clean_on_empty_banks() {
             (super::prefill_plan::ChunkSlot::Down, routed * hidden * F32),
             (
                 super::prefill_plan::ChunkSlot::Fixup,
-                gemm_q_fixup_bytes_for_sm(ctx.device_facts()?.nsm)?,
+                gemm_q_fixup_bytes_for_sm(ctx.device_multiprocessors()?)?,
             ),
         ] {
             sizes.push((slot, bytes));
@@ -2384,7 +2384,7 @@ fn fused_ab_digest() -> Result<Vec<(String, u64)>, EngError> {
             ff_fill(&rig.stream, &range, range.bytes())?;
         }
     }
-    let nsm = rig.ctx.device_facts()?.nsm;
+    let nsm = rig.ctx.device_multiprocessors()?;
     let (tensors, arena, part) = rig_session(&rig, 256, nsm, CPF_ATTN_PART_CAP)?;
     let bufs = rig_bufs(&rig, &tensors, &arena, &part, 256)?;
     let mixer = rig_mixer(&rig, false)?;
@@ -2566,7 +2566,7 @@ fn phase_class(tag: &str) -> &'static str {
 fn phase_shares_row(name: &str, kv_mode: KvMode) {
     let rig = build_rig().expect("rig");
     let mut state = rig_state(&rig, kv_mode).expect("state");
-    let nsm = rig.ctx.device_facts().expect("facts").nsm;
+    let nsm = rig.ctx.device_multiprocessors().expect("multiprocessors");
     let (tensors, arena, part) =
         rig_session(&rig, RIG_CAP, nsm, CPF_ATTN_PART_CAP).expect("session");
     let bufs = rig_bufs(&rig, &tensors, &arena, &part, RIG_CAP).expect("bufs");
@@ -2674,7 +2674,7 @@ fn serve_phase_hook_creates_no_event_when_unset() {
     }
     let rig = build_rig().expect("rig");
     let mut state = rig_state(&rig, KvMode::Fp16).expect("state");
-    let nsm = rig.ctx.device_facts().expect("facts").nsm;
+    let nsm = rig.ctx.device_multiprocessors().expect("multiprocessors");
     let (tensors, arena, part) =
         rig_session(&rig, RIG_CAP, nsm, CPF_ATTN_PART_CAP).expect("session");
     let bufs = rig_bufs(&rig, &tensors, &arena, &part, RIG_CAP).expect("bufs");

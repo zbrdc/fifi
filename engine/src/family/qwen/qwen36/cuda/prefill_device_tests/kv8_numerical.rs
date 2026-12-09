@@ -61,7 +61,7 @@ fn device_phase() -> Result<Vec<Snapshot>, EngError> {
     })?;
     let mut state = rig_state(&rig, KvMode::Int8G32)?;
     state.reset(&rig.stream)?;
-    let nsm = rig.ctx.device_facts()?.nsm;
+    let nsm = rig.ctx.device_multiprocessors()?;
     let (tensors, arena, part) = rig_session(&rig, 128, nsm, CPF_ATTN_PART_CAP)?;
     let bufs = rig_bufs(&rig, &tensors, &arena, &part, 128)?;
     let mixer = rig_mixer(&rig, false)?;
