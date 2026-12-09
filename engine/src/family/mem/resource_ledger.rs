@@ -5934,7 +5934,7 @@ mod tests {
 
     #[test]
     fn pinned_bytes_survive_concurrent_staging_reservations_and_commits() {
-        let ledger = ledger_16_16(16 * GIB, 24 * GIB);
+        let ledger = Arc::new(ResourceLedger::discrete(24 * GIB, 64 * GIB));
         let first_owner = ledger.register_owner(ResourceOwnerKind::Staging, "peer-ring-stage");
         let first_res = ledger
             .try_reserve(
