@@ -476,9 +476,12 @@ impl<D: PooledDeviceStep> ResidencyTransitionTarget for PooledStepTransitionTarg
             .dev
             .run_expert_residency_op(ExpertResidencyOp::RefillCache { slack_bytes })
             .map_err(|(_, err)| err)?;
-        // Best-effort opportunistic cache refill stops cleanly when VRAM reaches the runtime
-        // floor (`EngError::MemoryPlan`); propagate only fatal device/stranded `EngError::Backend`.
-        if let Some(err @ EngError::Backend { .. }) = res.partial_err {
+        // Best-effort opportunistic cache refill stops cleanly when live VRAM reaches the runtime
+        // floor (`EngError::MemoryPlan`); preserve propagation of corruption, backend,
+        // cancellation, and resource-ownership errors.
+        if let Some(err) = res.partial_err
+            && !matches!(err, EngError::MemoryPlan(_))
+        {
             return Err(err);
         }
         Ok((res.bytes, res.restored_slots))
@@ -5634,6 +5637,7 @@ mod tests {
             ops: Vec<String>,
             fail_promote: bool,
             promoted_layers: Vec<u32>,
+            refill_partial_err: Option<EngError>,
         }
 
         struct MockPart {
@@ -5801,9 +5805,11 @@ mod tests {
                     }
                     ExpertResidencyOp::RefillCache { slack_bytes } => {
                         s.ops.push(format!("refill:{slack_bytes}"));
+                        let partial_err = s.refill_partial_err.take();
                         Ok(ExpertResidencyOpResult {
                             bytes: 16 << 20,
                             restored_slots: 2,
+                            partial_err,
                             ..ExpertResidencyOpResult::default()
                         })
                     }
@@ -5836,6 +5842,7 @@ mod tests {
             ops: Vec::new(),
             fail_promote: false,
             promoted_layers: Vec::new(),
+            refill_partial_err: None,
         }));
         let dev = MockTransitionDevice { st: Rc::clone(&st) };
         let env = StepProgressiveKvEnv {
@@ -5957,15 +5964,44 @@ mod tests {
         );
         assert!(st.borrow().ops.iter().any(|op| op == "evict_specific:[2]"));
 
-        // 4. Progressive KV growth contracts experts before KV ceiling expands.
+        // 4a. Lazy logical KV ceiling growth with free VRAM >= runtime floor performs zero
+        //     physical allocation, zero phantom expert eviction, and zero immediate refill thrash.
+        st.borrow_mut().ops.clear();
+        st.borrow_mut().free_bytes = crate::family::mem::DEVICE
+            .runtime_overhead_floor
+            .saturating_add(128 << 20);
+        let growth_clean = host
+            .progressive_kv_mut()
+            .expect("coord")
+            .reserve_turn(1, 0, 20_000)
+            .expect("reserve clean")
+            .expect("growth step 32K");
+        host.apply_progressive_kv_growth(&growth_clean)
+            .expect("lazy kv growth under headroom");
+        {
+            let ops = &st.borrow().ops;
+            assert!(
+                !ops.iter().any(|op| op.starts_with("evict_whole:")),
+                "lazy ceiling growth above runtime floor must not trigger phantom expert eviction: {ops:?}"
+            );
+            assert!(
+                !ops.iter().any(|op| op.starts_with("refill:")),
+                "lazy ceiling growth must not trigger immediate cache refill thrash: {ops:?}"
+            );
+            assert!(ops.iter().any(|op| op == "kv_grow:32768"));
+        }
+        assert_eq!(st.borrow().ceiling, 32_768);
+
+        // 4b. When live free VRAM is already below runtime floor, progressive KV growth contracts
+        //     experts before KV ceiling expands and does NOT immediately refill evicted experts.
         st.borrow_mut().ops.clear();
         st.borrow_mut().free_bytes = 64 << 20;
         let growth = host
             .progressive_kv_mut()
             .expect("coord")
-            .reserve_turn(1, 0, 20_000)
-            .expect("reserve")
-            .expect("growth step");
+            .reserve_turn(2, 0, 20_000)
+            .expect("reserve low vram")
+            .expect("growth step 64K");
         host.apply_progressive_kv_growth(&growth)
             .expect("kv growth");
         let ops = &st.borrow().ops;
@@ -5975,13 +6011,58 @@ mod tests {
             .expect("evict_whole must precede kv_grow under low free VRAM");
         let grow_idx = ops
             .iter()
-            .position(|op| op == "kv_grow:32768")
-            .expect("kv_grow must commit 32768");
+            .position(|op| op == "kv_grow:65536")
+            .expect("kv_grow must commit 65536");
         assert!(evict_idx < grow_idx);
         assert!(
-            !ops.iter().any(|op| op.starts_with("refill_cache:")),
+            !ops.iter().any(|op| op.starts_with("refill:")),
             "lazy pooled ceiling growth must not immediately refill evicted experts before session KV allocation: {ops:?}"
         );
-        assert_eq!(st.borrow().ceiling, 32_768);
+        assert_eq!(st.borrow().ceiling, 65_536);
+
+        // 5. Best-effort partial restoration stops cleanly on `EngError::MemoryPlan` without
+        //    aborting the request, while preserving propagation of corruption (`Checkpoint`),
+        //    backend (`Backend`), and resource-ownership (`BadRequest`) errors.
+        st.borrow_mut().free_bytes = 2 << 30;
+        {
+            let mut target = PooledStepTransitionTarget {
+                dev: host.stepper.device_mut(),
+                runtime_floor: crate::family::mem::DEVICE.runtime_overhead_floor,
+                kv_context: 65_536,
+                initial_kv_context: 16_384,
+                kv_bytes: 0,
+                planned_growth: None,
+                pending_kv_step: None,
+            };
+            st.borrow_mut().refill_partial_err =
+                Some(EngError::MemoryPlan("vram floor reached on layer 9".into()));
+            let (bytes, slots) = target
+                .refill_disposable_cache()
+                .expect("best-effort MemoryPlan stop must not fail request");
+            assert_eq!((bytes, slots), (16 << 20, 2));
+
+            st.borrow_mut().refill_partial_err = Some(EngError::Backend {
+                operation: "expert_restore",
+                message: "stranded device bank".into(),
+            });
+            assert!(matches!(
+                target.refill_disposable_cache(),
+                Err(EngError::Backend { .. })
+            ));
+
+            st.borrow_mut().refill_partial_err =
+                Some(EngError::Checkpoint("corrupt expert shard digest".into()));
+            assert!(matches!(
+                target.refill_disposable_cache(),
+                Err(EngError::Checkpoint(_))
+            ));
+
+            st.borrow_mut().refill_partial_err =
+                Some(EngError::BadRequest("ownership mismatch".into()));
+            assert!(matches!(
+                target.refill_disposable_cache(),
+                Err(EngError::BadRequest(_))
+            ));
+        }
     }
 }

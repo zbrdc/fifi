@@ -1859,6 +1859,7 @@ impl<E: PartHost> PooledSessions<E> {
         cells: usize,
         min_cells: usize,
     ) -> Result<()> {
+        let recorded_kv_credit = self.recorded_kv_credit_bytes_for_slot(&session.slot);
         {
             let mut inner = session.slot.inner.borrow_mut();
             inner.idle = false;
@@ -1903,7 +1904,7 @@ impl<E: PartHost> PooledSessions<E> {
         } else {
             0
         };
-        self.reclaim_idle_for_demand(needed_more, needed_bytes)?;
+        self.reclaim_idle_for_demand_with_credit(needed_more, needed_bytes, recorded_kv_credit)?;
         self.rebalance_recurrent_credits();
         if session.slot.inner.borrow().lease.cells() == cells && held == Some(cells) {
             return Ok(());
@@ -2033,7 +2034,8 @@ impl<E: PartHost> PooledSessions<E> {
         }
         let needed_more = positions.saturating_sub(held);
         let needed_bytes = self.step.part_bytes_at(positions);
-        self.reclaim_idle_for_demand(needed_more, needed_bytes)?;
+        let recorded_kv_credit = self.recorded_kv_credit_bytes_for_slot(&session.slot);
+        self.reclaim_idle_for_demand_with_credit(needed_more, needed_bytes, recorded_kv_credit)?;
         if self.step.progressive_kv().is_some() {
             let credit_id = session.slot.inner.borrow().credit_id;
             let prog_target =
@@ -2058,8 +2060,11 @@ impl<E: PartHost> PooledSessions<E> {
             && (!self.warm_idle.is_empty()
                 || self.has_reclaimable_idle_slots()
                 || self.step.moe_evict_reclaimable().1 > 0)
-            && let Err(err @ EngError::Backend { .. }) =
-                self.reclaim_idle_for_demand(0, self.step.part_bytes_at(cells))
+            && let Err(err @ EngError::Backend { .. }) = self.reclaim_idle_for_demand_with_credit(
+                0,
+                self.step.part_bytes_at(cells),
+                self.recorded_kv_credit_bytes_for_slot(&session.slot),
+            )
         {
             session.slot.inner.borrow_mut().lease.resize(held);
             return Err(err);
@@ -2868,7 +2873,87 @@ impl<E: PartHost> PooledSessions<E> {
         Ok(false)
     }
 
+    /// Returns the `GlobalKv` pending-credit bytes already recorded in `ResourceLedger` for
+    /// `slot` (from `pending_target_cells` and `StepProgressiveKvCoordinator` turn credits).
+    fn recorded_kv_credit_bytes_for_slot(&self, slot: &Rc<SeqSlot<E::Part>>) -> u64 {
+        let bpc = match self.step.kv_backing_summary() {
+            crate::family::mem::resource_ledger::PooledKvBackingSummary::LinearPerPart {
+                bytes_per_cell,
+                ..
+            } => bytes_per_cell,
+            crate::family::mem::resource_ledger::PooledKvBackingSummary::PagedCowPool {
+                ..
+            } => 0,
+        };
+        if bpc == 0 {
+            return 0;
+        }
+        let is_res = self.resident.as_ref().is_some_and(|r| Rc::ptr_eq(r, slot));
+        let inner = slot.inner.borrow();
+        let part_cells = if is_res {
+            self.step.context_cells()
+        } else if let Some(part) = inner.part.as_ref() {
+            E::part_cells(part)
+        } else {
+            0
+        };
+        let slot_pending_cells = if is_res || inner.part.is_some() {
+            let pending_target = inner
+                .pending_target_cells
+                .unwrap_or(inner.lease.cells())
+                .max(inner.lease.cells());
+            pending_target.saturating_sub(part_cells)
+        } else {
+            inner.pending_target_cells.unwrap_or(inner.lease.cells())
+        };
+        let prog_turn_cells = self
+            .step
+            .progressive_kv()
+            .map_or(0, |coord| coord.session_state(inner.credit_id).1);
+        let cells = slot_pending_cells.saturating_add(prog_turn_cells);
+        (cells as u64).saturating_mul(bpc)
+    }
+
+    /// Returns outstanding device commitments in `ResourceLedger` that must remain protected
+    /// during `current_kv_demand_bytes`: excludes ONLY the caller's own `already_recorded_kv_bytes`
+    /// already represented in `current_kv_demand_bytes`, keeping independent concurrent `GlobalKv`
+    /// commitments and all non-`GlobalKv` commitments protected.
+    fn protected_device_outstanding_commitments(
+        &self,
+        current_kv_demand_bytes: u64,
+        already_recorded_kv_bytes: u64,
+    ) -> u64 {
+        let snap = self.ledger.snapshot();
+        let dev = self.ledger.canonical_device_domain();
+        let dev_metrics = if snap.topology.is_unified() {
+            snap.effective_physical
+        } else {
+            snap.domain(dev)
+        };
+        let kv_credits = snap
+            .category(
+                dev,
+                crate::family::mem::resource_ledger::ResourceCategory::GlobalKv,
+            )
+            .outstanding_credits;
+        let already_represented = already_recorded_kv_bytes
+            .min(current_kv_demand_bytes)
+            .min(kv_credits);
+        dev_metrics
+            .outstanding_credits
+            .saturating_sub(already_represented)
+    }
+
     fn reclaim_idle_kv_only(&mut self, needed_cells: usize, needed_bytes: u64) -> Result<()> {
+        self.reclaim_idle_kv_only_with_credit(needed_cells, needed_bytes, 0)
+    }
+
+    fn reclaim_idle_kv_only_with_credit(
+        &mut self,
+        needed_cells: usize,
+        needed_bytes: u64,
+        already_recorded_kv_bytes: u64,
+    ) -> Result<()> {
         if self.single {
             return Ok(());
         }
@@ -2900,8 +2985,14 @@ impl<E: PartHost> PooledSessions<E> {
             }
             if self.effective_park_mode() == SessionParkMode::Auto && !self.warm_idle.is_empty() {
                 let under_pressure = self.refresh_pressure_gate(needed_cells, needed_bytes);
-                let floor = if needed_bytes > 0 && self.step.moe_evict_reclaimable().1 > 0 {
-                    crate::family::mem::DEVICE.runtime_overhead_floor
+                let effective_floor = if needed_bytes > 0 && self.step.moe_evict_reclaimable().1 > 0
+                {
+                    crate::family::mem::DEVICE
+                        .runtime_overhead_floor
+                        .saturating_add(self.protected_device_outstanding_commitments(
+                            needed_bytes,
+                            already_recorded_kv_bytes,
+                        ))
                 } else {
                     0
                 };
@@ -2909,7 +3000,7 @@ impl<E: PartHost> PooledSessions<E> {
                     let free_cells_short = self.pool.free() < needed_cells;
                     let free_vram_short = self
                         .free_device_bytes()
-                        .is_some_and(|free| free < needed_bytes.saturating_add(floor));
+                        .is_some_and(|free| free < needed_bytes.saturating_add(effective_floor));
                     let gate_reclaim = under_pressure
                         && self.pressure_gate.should_continue_reclaim(
                             self.pool
@@ -2932,23 +3023,42 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     fn reclaim_idle_for_demand(&mut self, needed_cells: usize, needed_bytes: u64) -> Result<()> {
+        self.reclaim_idle_for_demand_with_credit(needed_cells, needed_bytes, 0)
+    }
+
+    fn reclaim_idle_for_demand_with_credit(
+        &mut self,
+        needed_cells: usize,
+        needed_bytes: u64,
+        already_recorded_kv_bytes: u64,
+    ) -> Result<()> {
         if self.single {
             return Ok(());
         }
-        self.reclaim_idle_kv_only(needed_cells, needed_bytes)?;
+        self.reclaim_idle_kv_only_with_credit(
+            needed_cells,
+            needed_bytes,
+            already_recorded_kv_bytes,
+        )?;
 
         // Demand-driven physical MoE eviction: fires ONLY after cheaper Honeycomb idle KV parking
         // and ONLY when a genuine physical VRAM (or fixed-pool cell) deficit remains. When
-        // progressive KV is active and free VRAM above the runtime floor already satisfies
-        // `needed_bytes`, avoid unnecessary expert eviction completely without double-subtracting
-        // this request's own pending progressive KV ledger commitments.
+        // progressive KV is active, deduct the runtime floor plus all protected `ResourceLedger`
+        // commitments (excluding ONLY this caller's already-recorded `GlobalKv` credit so neither
+        // unrelated reservations nor independent concurrent KV commitments are disregarded).
         let free_cells_short = self.pool.free() < needed_cells;
         let free_vram_now = self.free_device_bytes();
-        let floor = crate::family::mem::DEVICE.runtime_overhead_floor;
+        let effective_floor =
+            crate::family::mem::DEVICE
+                .runtime_overhead_floor
+                .saturating_add(self.protected_device_outstanding_commitments(
+                    needed_bytes,
+                    already_recorded_kv_bytes,
+                ));
         let prog_kv_active = self.step.progressive_kv().is_some();
         let (should_evict, deficit_bytes) = if prog_kv_active {
             if let Some(free) = free_vram_now {
-                let avail = free.saturating_sub(floor);
+                let avail = free.saturating_sub(effective_floor);
                 let vram_deficit = needed_bytes.saturating_sub(avail);
                 (vram_deficit > 0, vram_deficit)
             } else {
@@ -4053,7 +4163,8 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 .min(self.max_pool_ceiling);
             let need_more = target.saturating_sub(held).saturating_add(rec_overhead);
             let need_bytes = self.step.part_bytes_at(target);
-            self.reclaim_idle_for_demand(need_more, need_bytes)?;
+            let recorded_kv_credit = self.recorded_kv_credit_bytes_for_slot(&st.slot);
+            self.reclaim_idle_for_demand_with_credit(need_more, need_bytes, recorded_kv_credit)?;
             self.rebalance_recurrent_credits();
             let rec_overhead_now = if slot_needs_rec {
                 self.next_recurrent_credit_cells_for_new_slot()
@@ -8729,15 +8840,20 @@ mod tests {
         let base_total = engine.pool.total();
         assert_eq!(base_total, 16_384);
 
-        // 1. Expand progressive KV to 65,536 via two concurrent turns (so `s2` holds dynamic
-        //    recurrent credits as well as KV cells) and park both finished turns in `warm_idle`.
+        // 1. Expand progressive KV to 65,536 via three concurrent turns (so `s2` and `s3` hold
+        //    dynamic recurrent credits exceeding 60% of `base_pool_total` on their own) and park
+        //    all finished turns in `warm_idle`.
         let mut s2 = ExecutorOps::new_session(&mut engine).expect("s2");
+        let mut s3 = ExecutorOps::new_session(&mut engine).expect("s3");
         engine
-            .reset_for_request(&mut s1, 50_000, Some(64), false)
-            .expect("admit 50K burst");
+            .reset_for_request(&mut s1, 40_000, Some(64), false)
+            .expect("admit 40K burst");
         engine
-            .reset_for_request(&mut s2, 4_096, Some(64), false)
+            .reset_for_request(&mut s2, 2_048, Some(64), false)
             .expect("admit second session with recurrent credit");
+        engine
+            .reset_for_request(&mut s3, 2_048, Some(64), false)
+            .expect("admit third session with recurrent credit");
         assert_eq!(engine.pool.total(), 65_536);
         assert_eq!(
             engine.progressive_kv_snapshot().unwrap().physical_tokens,
@@ -8750,10 +8866,22 @@ mod tests {
         engine
             .park_idle_session(&mut s2, ParkReason::IdleTurnEnd, &cancel)
             .expect("park second turn with recurrent credit into warm_idle");
+        engine
+            .park_idle_session(&mut s3, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park third turn with recurrent credit into warm_idle");
         assert_eq!(
             engine.warm_idle_len(),
-            2,
+            3,
             "Auto parking keeps finished burst sessions warm in warm_idle"
+        );
+        let warm_rec_cells: usize = engine
+            .warm_idle
+            .iter()
+            .map(WarmIdleEntry::recurrent_credit_cells)
+            .sum();
+        assert!(
+            warm_rec_cells.saturating_mul(100) > base_total.saturating_mul(60),
+            "regression precondition: warm_idle recurrent credits ({warm_rec_cells}) must exceed 60% of base_pool_total ({base_total})"
         );
         assert_eq!(
             engine.active_non_idle_cells(),
@@ -8820,6 +8948,7 @@ mod tests {
         fake.parking_armed = true;
         fake.telemetry = Some(tel);
         fake.evict_max_cells = 32_768;
+        fake.total_bytes = Some(24 << 30);
         fake.free_bytes = Some(2 << 30);
         let (mut engine, mut s1) =
             PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
@@ -8851,6 +8980,84 @@ mod tests {
             engine.step.evicted_cells, 0,
             "sequential burst absorbed by Honeycomb + progressive KV must keep 0 experts evicted"
         );
+
+        // 3. Unrelated `ResourceLedger` device commitments AND independent concurrent `GlobalKv`
+        //    commitments MUST remain protected in BOTH Honeycomb-first parking and MoE demand
+        //    calculation, excluding ONLY the current caller's own already-recorded credit.
+        use crate::family::mem::resource_ledger::{ResourceCategory, ResourceOwnerKind};
+        let dom = engine.ledger.canonical_device_domain();
+        let ws_owner = engine
+            .ledger
+            .register_owner(ResourceOwnerKind::Staging, "unrelated_transfer");
+        let peer_kv_owner = engine
+            .ledger
+            .register_owner(ResourceOwnerKind::PagedKv, "independent_concurrent_kv");
+        let floor = crate::family::mem::DEVICE.runtime_overhead_floor;
+        engine.step.free_bytes = Some(floor.saturating_add(64 << 20));
+        // Park s2 into warm_idle, then hold a 48 MiB unrelated ExecutionWorkspace commitment so
+        // `free - floor - protected = 16 MiB < 32 MiB needed_bytes`: Honeycomb MUST park warm_idle
+        // FIRST before touching experts.
+        engine
+            .park_idle_session(&mut s2, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park s2");
+        assert_eq!(engine.warm_idle_len(), 1);
+        let ws_res = engine
+            .ledger
+            .try_reserve(
+                ws_owner,
+                dom,
+                ResourceCategory::ExecutionWorkspace,
+                48 << 20,
+            )
+            .expect("reserve unrelated workspace");
+        assert_eq!(
+            engine.protected_device_outstanding_commitments(32 << 20, 0),
+            48 << 20
+        );
+        // Honeycomb parking runs first when `free < needed_bytes + floor + protected`.
+        engine
+            .reclaim_idle_kv_only(0, 32 << 20)
+            .expect("honeycomb-first reclaim");
+        assert_eq!(
+            engine.warm_idle_len(),
+            0,
+            "unrelated ResourceLedger commitment must trigger Honeycomb-first warm_idle parking"
+        );
+        // With warm_idle now empty, the remaining genuine physical deficit (`32 - 16 = 16 MiB`)
+        // under the unrelated ResourceLedger commitment MUST trigger MoE eviction (not disregard it).
+        engine
+            .reclaim_idle_for_demand(0, 32 << 20)
+            .expect("respect unrelated commitment");
+        assert!(
+            engine.step.evicted_cells > 0,
+            "unrelated ResourceLedger commitment must not be disregarded when warm_idle is empty"
+        );
+        drop(ws_res);
+
+        // 4. Independent concurrent `GlobalKv` commitment (48 MiB from another owner) MUST stay
+        //    protected even when current demand is 32 MiB (already_recorded=0 -> protected=48 MiB),
+        //    while if the caller already recorded 16 MiB of its own credit (total GlobalKv=64 MiB),
+        //    ONLY those 16 MiB are excluded and the peer's 48 MiB remain protected.
+        let peer_kv_res = engine
+            .ledger
+            .try_reserve(peer_kv_owner, dom, ResourceCategory::GlobalKv, 48 << 20)
+            .expect("reserve independent concurrent GlobalKv");
+        assert_eq!(
+            engine.protected_device_outstanding_commitments(32 << 20, 0),
+            48 << 20,
+            "independent concurrent GlobalKv reservation must remain 100% protected when caller has 0 recorded credit"
+        );
+        let caller_kv_res = engine
+            .ledger
+            .try_reserve(ws_owner, dom, ResourceCategory::GlobalKv, 16 << 20)
+            .expect("reserve caller own GlobalKv credit");
+        assert_eq!(
+            engine.protected_device_outstanding_commitments(32 << 20, 16 << 20),
+            48 << 20,
+            "only caller's own already-recorded 16 MiB credit may be excluded; peer's 48 MiB GlobalKv commitment must stay protected"
+        );
+        drop(caller_kv_res);
+        drop(peer_kv_res);
     }
 
     #[test]
