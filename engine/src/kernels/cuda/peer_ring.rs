@@ -317,9 +317,8 @@ impl HostStaging {
         budget: HostStagingBudget,
         ledger: Arc<ResourceLedger>,
     ) -> Result<Self, EngError> {
-        if let Ok(facts) = HostFacts::read("peer ring host staging", "PeerRing") {
-            facts.admit_payload(budget.total_host_bytes, "peer ring host staging")?;
-        }
+        HostFacts::read("peer ring host staging", "PeerRing")?
+            .admit_payload(budget.total_host_bytes, "peer ring host staging")?;
         let owner = ledger.register_owner(ResourceOwnerKind::Staging, "peer ring host staging");
         let host_domain = ledger.canonical_host_domain();
         let dev_domain = ledger.canonical_device_domain();
@@ -1354,6 +1353,32 @@ impl PeerTransportGroup {
         sync_broadcasts: bool,
         combine_moe_sum: bool,
     ) -> Result<Self, EngError> {
+        Self::open_with_ledger(
+            devices,
+            admission,
+            ring_payload,
+            routes,
+            async_broadcasts,
+            sync_broadcasts,
+            combine_moe_sum,
+            None,
+        )
+    }
+
+    /// Opens a peer transport group sharing an optional caller-supplied [`ResourceLedger`]
+    /// (for example from `ResidencyManager` or `TierPlan`), falling back to one ledger over
+    /// the opened CUDA contexts when none is supplied.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_with_ledger(
+        devices: &[usize],
+        admission: &Admission,
+        ring_payload: usize,
+        routes: Vec<Vec<LinkTransport>>,
+        async_broadcasts: bool,
+        sync_broadcasts: bool,
+        combine_moe_sum: bool,
+        shared_ledger: Option<&Arc<ResourceLedger>>,
+    ) -> Result<Self, EngError> {
         if devices.is_empty() {
             return Err(EngError::BadRequest(
                 "the card stack needs at least one device".to_owned(),
@@ -1369,7 +1394,9 @@ impl PeerTransportGroup {
             streams.push(context.stream()?);
             contexts.push(context);
         }
-        let ledger = ResourceLedger::cuda_contexts_arc(&contexts);
+        let ledger = shared_ledger
+            .cloned()
+            .unwrap_or_else(|| ResourceLedger::cuda_contexts_arc(&contexts));
         let ring =
             PeerRing::new_with_routes_and_ledger(&contexts, ring_payload, routes, Some(&ledger))?;
         let broadcast_events = if async_broadcasts {

@@ -2899,6 +2899,13 @@ impl ResourceLedger {
     }
 
     /// Hot-path atomic increment of `pinned_bytes` (returns new value).
+    #[cfg_attr(
+        not(all(feature = "native-cuda", target_os = "linux")),
+        allow(
+            dead_code,
+            reason = "CUDA host-staging ledger accounting compiles under native-cuda"
+        )
+    )]
     #[inline]
     pub(crate) fn add_pinned_bytes(
         &self,
@@ -2911,6 +2918,13 @@ impl ResourceLedger {
     }
 
     /// Hot-path atomic decrement of `pinned_bytes` (returns new value).
+    #[cfg_attr(
+        not(all(feature = "native-cuda", target_os = "linux")),
+        allow(
+            dead_code,
+            reason = "CUDA host-staging ledger accounting compiles under native-cuda"
+        )
+    )]
     #[inline]
     pub(crate) fn sub_pinned_bytes(
         &self,
