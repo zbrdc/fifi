@@ -179,6 +179,8 @@ struct Shared {
     /// Whether the built executor enforces output constraints
     /// (`ExecutorOps::enforces_output_constraints`); read only after `constraints_published`.
     enforces_constraints: AtomicBool,
+    /// Whether the built executor implements `ExecutorOps::score`; published once at load.
+    supports_score: AtomicBool,
     /// What the batch worker's ticks and session pool did, as counters a reader snapshots.
     ticks: batch_worker::TickCounters,
     /// Admission and preemption counters for metrics exposition.
@@ -232,6 +234,7 @@ impl Shared {
             no_prefix_store: AtomicBool::new(false),
             constraints_published: AtomicBool::new(false),
             enforces_constraints: AtomicBool::new(false),
+            supports_score: AtomicBool::new(false),
             ticks: batch_worker::TickCounters::default(),
             admission: crate::sched::admission::AdmissionCounters::default(),
             slo: crate::sched::slo::SloTracker::default(),
@@ -438,6 +441,12 @@ impl EngineHandle {
     pub(crate) fn enforces_output_constraints(&self) -> bool {
         self.shared.constraints_published.load(Ordering::SeqCst)
             && self.shared.enforces_constraints.load(Ordering::SeqCst)
+    }
+
+    /// Whether this engine's loaded executor implements token scoring. False while loading,
+    /// failed, or for an executor that only inherits the explicit scoring refusal.
+    pub(crate) fn supports_score(&self) -> bool {
+        self.state() == EngineState::Ready && self.shared.supports_score.load(Ordering::SeqCst)
     }
 
     /// What the built executor has reported about output constraints: `None` until it has reported,
@@ -1205,6 +1214,9 @@ fn work_loaded<E: ExecutorOps>(
         .enforces_constraints
         .store(executor.enforces_output_constraints(), Ordering::SeqCst);
     shared.constraints_published.store(true, Ordering::SeqCst);
+    shared
+        .supports_score
+        .store(executor.supports_score(), Ordering::SeqCst);
     *lock(&shared.degradation) = executor.residency_degradation();
     if let Some(plan) = executor.mlx_execution_plan() {
         let _ = shared.mlx_execution.set(LoadedMlxExecution {

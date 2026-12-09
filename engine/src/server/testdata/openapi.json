@@ -1,5 +1,5 @@
 {
- "x-source-sha256": "df9d632ded069e0d8748572aa67d69d483c65d939c9032c74198e3a85659dffa",
+ "x-source-sha256": "09e8a2ab14503bcadcb7558a2059dbda92372b314d4a69ad9acf0bfc33380f8d",
  "components": {
   "securitySchemes": {
    "apiKey": {
@@ -530,6 +530,7 @@
     "required": [
      "prefix_reuse",
      "route_trace",
+     "token_scoring",
      "context_limit_override",
      "kv_dtypes",
      "thinking"
@@ -540,6 +541,10 @@
      },
      "route_trace": {
       "type": "boolean"
+     },
+     "token_scoring": {
+      "type": "boolean",
+      "description": "True only when the loaded executor implements `ExecutorOps::score`. The `POST /v1/score` route refuses an engine that advertises false rather than fabricating a score."
      },
      "context_limit_override": {
       "type": "boolean"
@@ -4095,6 +4100,19 @@
      "supervised": {
       "type": "boolean",
       "description": "True when a supervised worker process serves this engine: stopping it ends the worker, so its memory is freed at once. Such an engine is always runtime_added and never memory_held_until_restart."
+     },
+     "capabilities": {
+      "type": "object",
+      "required": [
+       "token_scoring"
+      ],
+      "description": "The capabilities this route can state from the loaded executor. A supervised or managed row omits the object because its worker's executor is not in this process.",
+      "properties": {
+       "token_scoring": {
+        "type": "boolean",
+        "description": "True only when the loaded executor implements `ExecutorOps::score`; `POST /v1/score` refuses an engine that advertises false rather than fabricating a score."
+       }
+      }
      }
     }
    },

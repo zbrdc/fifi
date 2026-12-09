@@ -311,6 +311,12 @@ pub(crate) trait ExecutorOps {
         st: &mut Self::Session,
         generation: &mut GenerationState,
     ) -> Result<DecodeBatch>;
+    /// Whether this executor implements [`Self::score`]. The default is `false` so an
+    /// executor that cannot expose a logits row advertises absence rather than a refusal
+    /// discovered only when a score is requested.
+    fn supports_score(&self) -> bool {
+        false
+    }
     /// Scores a prompt and continuation through the same model state and one-row path that
     /// decoding uses. A scoring job is serialized by the worker like any other job, so it never
     /// runs beside a live decode. The default is an explicit capability refusal: an executor that
@@ -969,6 +975,10 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         batch
     }
 
+    fn supports_score(&self) -> bool {
+        true
+    }
+
     fn score(
         &mut self,
         st: &mut Self::Session,
@@ -1028,12 +1038,12 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
             }
         }
         self.step.on_turn_end(false);
-        Ok(ScoreOutput::from_records(
+        ScoreOutput::from_records(
             request.prompt.len(),
             request.continuation.len(),
             prompt,
             continuation,
-        ))
+        )
     }
 
     fn after_emit(&mut self) -> Result<()> {

@@ -39,6 +39,9 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json:
                 "context_limit": entry.context_limit,
                 "runtime_added": state.owns_engine(&entry.id),
                 "memory_held_until_restart": entry.memory_held_until_restart(),
+                "capabilities": {
+                    "token_scoring": entry.handle.supports_score(),
+                },
             });
             let cells = row.as_object_mut().expect("row is an object");
             // Present only when the engine was named with an instance identity, like the stage

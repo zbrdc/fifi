@@ -12,6 +12,9 @@
 //! continuation token is judged in the exact history the model had. `nll`, `perplexity`, and the
 //! mean entropy cover the continuation only. A score never applies sampling transforms: these are
 //! raw model probabilities, not temperature-, top-p-, or grammar-shaped probabilities.
+//! A `-inf` entry is an intentional mask: it carries zero probability, is excluded from
+//! argmax, runner-up, top-N, and entropy, and a selected masked token is refused. NaN and `+inf`
+//! are unexpected model outputs and are refused before any reduction.
 
 use crate::EngError;
 
@@ -75,12 +78,14 @@ pub(crate) struct ScoreOutput {
 
 impl ScoreOutput {
     /// Builds the summary from the records. The caller has already scored every token.
+    /// A summary that is not finite is refused rather than serialized as a null or a
+    /// misleading infinity.
     pub(crate) fn from_records(
         prompt_tokens: usize,
         continuation_tokens: usize,
         prompt: Vec<Option<TokenScore>>,
         continuation: Vec<TokenScore>,
-    ) -> Self {
+    ) -> Result<Self> {
         let count = continuation.len();
         let (nll, mean_logprob, perplexity, entropy) = if count == 0 {
             (None, None, None, None)
@@ -99,7 +104,19 @@ impl ScoreOutput {
                 Some(entropy),
             )
         };
-        Self {
+        for (name, value) in [
+            ("nll", nll),
+            ("mean_logprob", mean_logprob),
+            ("perplexity", perplexity),
+            ("entropy", entropy),
+        ] {
+            if let Some(value) = value
+                && !value.is_finite()
+            {
+                return Err(score_error(format!("{name} is not finite")));
+            }
+        }
+        Ok(Self {
             prompt_tokens,
             continuation_tokens,
             prompt,
@@ -108,13 +125,14 @@ impl ScoreOutput {
             mean_logprob,
             perplexity,
             entropy,
-        }
+        })
     }
 }
 
-/// The first `vocab` entries of a row, with every value finite. A vocabulary below two ids has
-/// no runner-up; a row narrower than the vocabulary is a layout bug; a non-finite logit is
-/// refused rather than silently ranked.
+/// The first `vocab` entries of a row. `-inf` is an intentional mask (zero probability); NaN and
+/// `+inf` are unexpected model outputs and are refused. A vocabulary below two ids, or a row
+/// with fewer than two unmasked ids, has no runner-up. A row narrower than the vocabulary is a
+/// layout bug.
 pub(crate) fn visible_row(logits: &[f32], vocab: usize) -> std::result::Result<&[f32], String> {
     if vocab < 2 {
         return Err(format!("a vocabulary of {vocab} ids has no runner-up"));
@@ -125,8 +143,17 @@ pub(crate) fn visible_row(logits: &[f32], vocab: usize) -> std::result::Result<&
             logits.len()
         )
     })?;
-    if let Some(index) = visible.iter().position(|logit| !logit.is_finite()) {
-        return Err(format!("logit {index} is not finite"));
+    if let Some(index) = visible.iter().position(|logit| logit.is_nan()) {
+        return Err(format!("logit {index} is NaN"));
+    }
+    if let Some(index) = visible.iter().position(|logit| *logit == f32::INFINITY) {
+        return Err(format!("logit {index} is positive infinity"));
+    }
+    let unmasked = visible.iter().filter(|logit| logit.is_finite()).count();
+    if unmasked < 2 {
+        return Err(format!(
+            "a row with {unmasked} unmasked ids has no runner-up"
+        ));
     }
     Ok(visible)
 }
@@ -164,6 +191,12 @@ pub(crate) fn argmax_low_id(row: &[f32]) -> std::result::Result<u32, String> {
     let mut best: Option<(u32, f32)> = None;
     for (id, &value) in row.iter().enumerate() {
         if value.is_nan() {
+            return Err("the logits row contains NaN".to_string());
+        }
+        if value == f32::INFINITY {
+            return Err("the logits row contains positive infinity".to_string());
+        }
+        if value == f32::NEG_INFINITY {
             continue;
         }
         match best {
@@ -178,15 +211,30 @@ pub(crate) fn argmax_low_id(row: &[f32]) -> std::result::Result<u32, String> {
 /// The indices of the largest and second-largest values; ties go to the lower index. The row
 /// must hold at least two finite values.
 pub(crate) fn top_two(row: &[f32]) -> (usize, usize) {
-    let (mut best, mut second) = if row[1] > row[0] { (1, 0) } else { (0, 1) };
-    for (index, &value) in row.iter().enumerate().skip(2) {
-        if value > row[best] {
-            second = best;
-            best = index;
-        } else if value > row[second] {
-            second = index;
+    let mut best: Option<(usize, f32)> = None;
+    let mut second: Option<(usize, f32)> = None;
+    for (index, &value) in row.iter().enumerate() {
+        if !value.is_finite() {
+            continue;
+        }
+        match best {
+            Some((_, current)) if value > current => {
+                second = best;
+                best = Some((index, value));
+            }
+            Some((_, current)) if value == current => {
+                if second.is_none() {
+                    second = Some((index, value));
+                }
+            }
+            _ => match second {
+                Some((_, runner)) if value <= runner => {}
+                _ => second = Some((index, value)),
+            },
         }
     }
+    let (best, _) = best.expect("the caller checked for two unmasked ids");
+    let (second, _) = second.expect("the caller checked for two unmasked ids");
     (best, second)
 }
 
@@ -225,18 +273,30 @@ pub(crate) fn score_row(
             "token {token} at position {position} is outside the {vocab}-id vocabulary"
         ))
     })?;
+    if !token_logit.is_finite() {
+        return Err(score_error(format!(
+            "token {token} at position {position} is masked by negative infinity"
+        )));
+    }
     let lse = log_sum_exp(visible);
     let (argmax, runner_up) = top_two(visible);
     let logprob = f64::from(token_logit) - lse;
     let argmax_logprob = f64::from(visible[argmax]) - lse;
+    if !logprob.is_finite() || !argmax_logprob.is_finite() {
+        return Err(score_error(
+            "the row did not produce a finite log-probability".to_string(),
+        ));
+    }
     let entropy = visible
         .iter()
+        .filter(|logit| logit.is_finite())
         .map(|&logit| {
             let logprob = f64::from(logit) - lse;
             -logprob.exp() * logprob
         })
         .sum();
-    let top_logprobs = top_k(visible, top_n)
+    let unmasked = visible.iter().filter(|logit| logit.is_finite()).count();
+    let top_logprobs = top_k(visible, top_n.min(unmasked))
         .into_iter()
         .map(|token| TopLogprob {
             token,
@@ -309,15 +369,47 @@ mod tests {
         assert_eq!(score.margin, 0.0);
         let top: Vec<u32> = score.top_logprobs.iter().map(|entry| entry.token).collect();
         assert_eq!(top, [0, 1, 2, 3]);
+        let split = score_row(0, &[2.0, 1.0, 2.0], 3, 0, 3).unwrap();
+        assert_eq!(split.argmax, 0);
+        assert_eq!(split.runner_up, 1);
     }
 
     #[test]
     fn malformed_rows_and_ids_are_refused() {
         assert!(score_row(0, &[1.0, f32::NAN, 0.0], 3, 0, 2).is_err());
+        assert!(score_row(0, &[1.0, f32::INFINITY, 0.0], 3, 0, 2).is_err());
         assert!(score_row(0, &[1.0, 2.0], 3, 0, 2).is_err());
         assert!(score_row(0, &[1.0, 2.0, 3.0], 3, 3, 2).is_err());
         assert!(score_row(0, &[1.0], 1, 0, 2).is_err());
-        assert!(score_row(0, &[f32::INFINITY, 2.0], 2, 0, 2).is_err());
+        assert!(score_row(0, &[1.0, f32::NEG_INFINITY, 0.0], 3, 1, 2).is_err());
+        assert!(score_row(0, &[f32::NEG_INFINITY; 3], 3, 0, 2).is_err());
+        assert!(score_row(0, &[1.0, f32::NEG_INFINITY, f32::NEG_INFINITY], 3, 0, 2).is_err());
+    }
+
+    #[test]
+    fn negative_infinity_is_an_intentional_mask() {
+        let row = [2.0_f32, f32::NEG_INFINITY, 1.0, f32::NEG_INFINITY];
+        let score = score_row(0, &row, 4, 0, 4).unwrap();
+        assert_eq!(score.argmax, 0);
+        assert_eq!(score.runner_up, 2);
+        assert_eq!(score.top_logprobs.len(), 2);
+        assert_eq!(
+            score
+                .top_logprobs
+                .iter()
+                .map(|entry| entry.token)
+                .collect::<Vec<_>>(),
+            [0, 2]
+        );
+        let lse = (2.0_f64.exp() + 1.0_f64.exp()).ln();
+        assert!((score.logprob - (2.0 - lse)).abs() < 1e-12);
+        assert!(score.entropy.is_finite());
+        assert!(
+            score
+                .top_logprobs
+                .iter()
+                .all(|entry| entry.logprob.is_finite())
+        );
     }
 
     #[test]
@@ -342,7 +434,8 @@ mod tests {
         let first = score_row(0, &row, 2, 0, 1).unwrap();
         let second = score_row(1, &row, 2, 1, 1).unwrap();
         let output =
-            ScoreOutput::from_records(2, 2, vec![None, Some(first.clone())], vec![first, second]);
+            ScoreOutput::from_records(2, 2, vec![None, Some(first.clone())], vec![first, second])
+                .unwrap();
         let want_nll = 2.0 * (2.0_f64).ln();
         assert!((output.nll.unwrap() - want_nll).abs() < 1e-12);
         assert!((output.mean_logprob.unwrap() + (2.0_f64).ln()).abs() < 1e-12);
@@ -351,8 +444,16 @@ mod tests {
     }
 
     #[test]
+    fn a_nonfinite_summary_is_refused() {
+        let row = [f32::MIN, 0.0, f32::MIN];
+        let record = score_row(0, &row, 3, 0, 0).unwrap();
+        let error = ScoreOutput::from_records(1, 1, Vec::new(), vec![record]).unwrap_err();
+        assert!(format!("{error:?}").contains("perplexity"), "{error:?}");
+    }
+
+    #[test]
     fn an_empty_continuation_has_no_summary() {
-        let output = ScoreOutput::from_records(3, 0, vec![None, None, None], Vec::new());
+        let output = ScoreOutput::from_records(3, 0, vec![None, None, None], Vec::new()).unwrap();
         assert!(output.nll.is_none());
         assert!(output.perplexity.is_none());
         assert!(output.entropy.is_none());

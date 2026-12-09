@@ -448,6 +448,7 @@ components:
       required:
         - prefix_reuse
         - route_trace
+        - token_scoring
         - context_limit_override
         - kv_dtypes
         - thinking
@@ -456,6 +457,12 @@ components:
           type: boolean
         route_trace:
           type: boolean
+        token_scoring:
+          type: boolean
+          description: >-
+            True only when the loaded executor implements `ExecutorOps::score`.
+            The `POST /v1/score` route refuses an engine that advertises false
+            rather than fabricating a score.
         context_limit_override:
           type: boolean
         kv_dtypes:
@@ -2904,6 +2911,20 @@ components:
             stopping it ends the worker, so its memory is freed at
             once. Such an engine is always runtime_added and never
             memory_held_until_restart.
+        capabilities:
+          type: object
+          required: [token_scoring]
+          description: >-
+            The capabilities this route can state from the loaded
+            executor. A supervised or managed row omits the object
+            because its worker's executor is not in this process.
+          properties:
+            token_scoring:
+              type: boolean
+              description: >-
+                True only when the loaded executor implements
+                `ExecutorOps::score`; `POST /v1/score` refuses an engine
+                that advertises false rather than fabricating a score.
     HfDownloadJob:
       type: object
       required: [id, repo, revision, state]

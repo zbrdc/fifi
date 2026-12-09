@@ -203,6 +203,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_engine_advertises_scoring_when_its_executor_implements_it() {
+        let app = scoring_app(4_096);
+        let (status, _headers, body) =
+            testkit::send(&app, testkit::get("/v1/engines", Some(testkit::API_KEY))).await;
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_slice(&body).expect("engines JSON");
+        assert_eq!(body["engines"][0]["capabilities"]["token_scoring"], true);
+    }
+
+    #[tokio::test]
     async fn textual_score_reports_full_vocabulary_probabilities() {
         let app = scoring_app(4_096);
         let (status, body) = post(

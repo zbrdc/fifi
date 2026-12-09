@@ -483,6 +483,7 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
                     "prefix_reuse": prefix_reuse,
                     "prefix_reuse_reason": entry.prefix_reuse_reason,
                     "route_trace": engine_route_trace,
+                    "token_scoring": entry.handle.supports_score(),
                     "grammar_constrained": entry.handle.enforces_output_constraints(),
                     "context_limit_override": super::model_serve::supports_runtime_context_limit(&entry.family),
                     "kv_dtypes": super::model_serve::supported_runtime_kv_dtypes(&entry.family),
@@ -857,6 +858,7 @@ mod tests {
         // The engine under test is the `fake` family, which scripts its tokens and therefore
         // refuses a constrained request: the capability is reported as absent, not as present.
         assert_eq!(body["capabilities"]["grammar_constrained"], false);
+        assert_eq!(body["engines"][0]["capabilities"]["token_scoring"], false);
         assert_eq!(
             body["engines"][0]["capabilities"]["grammar_constrained"],
             false
