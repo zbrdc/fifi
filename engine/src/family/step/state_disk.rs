@@ -319,6 +319,56 @@ pub(crate) fn plane_subtensor_row_bytes(
             let param_row = (head_dim / group) * param_bytes;
             Ok(vec![head_dim / 2, param_row, param_row])
         }
+        KvFormat::Int6 { group, scale_bytes } => {
+            let group = group as usize;
+            let scale_bytes = scale_bytes as usize;
+            if group == 0 || !head_dim.is_multiple_of(4) || !head_dim.is_multiple_of(group) {
+                return Err(EngError::BadRequest("invalid Int6 plane geometry".into()));
+            }
+            Ok(vec![
+                head_dim / 2,
+                head_dim / 4,
+                (head_dim / group) * scale_bytes,
+            ])
+        }
+        KvFormat::Int5 { group, scale_bytes } => {
+            let group = group as usize;
+            let scale_bytes = scale_bytes as usize;
+            if group == 0 || !head_dim.is_multiple_of(8) || !head_dim.is_multiple_of(group) {
+                return Err(EngError::BadRequest("invalid Int5 plane geometry".into()));
+            }
+            Ok(vec![
+                head_dim / 2,
+                head_dim / 8,
+                (head_dim / group) * scale_bytes,
+            ])
+        }
+        KvFormat::Fp8E4m3 { .. }
+        | KvFormat::MxFp8 { .. }
+        | KvFormat::MxFp4 { .. }
+        | KvFormat::NvFp4 { .. }
+        | KvFormat::Int3Qjl { .. } => {
+            let single_head = KvRowShape {
+                heads_kv: 1,
+                head_dim: row_shape.head_dim,
+            };
+            let (lo, hi) = format.split_plane_bytes(single_head)?;
+            let scales = format.scale_bytes(single_head)?;
+            let mut parts = vec![usize::try_from(lo).map_err(|_| {
+                EngError::MemoryPlan("plane subtensor primary bytes overflow usize".into())
+            })?];
+            if hi > 0 {
+                parts.push(usize::try_from(hi).map_err(|_| {
+                    EngError::MemoryPlan("plane subtensor secondary bytes overflow usize".into())
+                })?);
+            }
+            if scales > 0 {
+                parts.push(usize::try_from(scales).map_err(|_| {
+                    EngError::MemoryPlan("plane subtensor scale bytes overflow usize".into())
+                })?);
+            }
+            Ok(parts)
+        }
     }
 }
 

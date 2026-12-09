@@ -2963,21 +2963,42 @@ fn profile_for(k_format: KvFormat, v_format: Option<KvFormat>) -> ParkProfile {
         ) => ParkProfile::F16,
         (
             KvFormat::Int8 { .. }
+            | KvFormat::Int6 { .. }
+            | KvFormat::Int5 { .. }
             | KvFormat::Int4 { .. }
             | KvFormat::Int4Asym { .. }
-            | KvFormat::Affine8 { .. },
+            | KvFormat::Affine8 { .. }
+            | KvFormat::Fp8E4m3 { .. }
+            | KvFormat::MxFp8 { .. }
+            | KvFormat::MxFp4 { .. }
+            | KvFormat::NvFp4 { .. }
+            | KvFormat::Int3Qjl { .. },
             None,
         )
         | (
             KvFormat::Int8 { .. }
+            | KvFormat::Int6 { .. }
+            | KvFormat::Int5 { .. }
             | KvFormat::Int4 { .. }
             | KvFormat::Int4Asym { .. }
-            | KvFormat::Affine8 { .. },
+            | KvFormat::Affine8 { .. }
+            | KvFormat::Fp8E4m3 { .. }
+            | KvFormat::MxFp8 { .. }
+            | KvFormat::MxFp4 { .. }
+            | KvFormat::NvFp4 { .. }
+            | KvFormat::Int3Qjl { .. },
             Some(
                 KvFormat::Int8 { .. }
+                | KvFormat::Int6 { .. }
+                | KvFormat::Int5 { .. }
                 | KvFormat::Int4 { .. }
                 | KvFormat::Int4Asym { .. }
-                | KvFormat::Affine8 { .. },
+                | KvFormat::Affine8 { .. }
+                | KvFormat::Fp8E4m3 { .. }
+                | KvFormat::MxFp8 { .. }
+                | KvFormat::MxFp4 { .. }
+                | KvFormat::NvFp4 { .. }
+                | KvFormat::Int3Qjl { .. },
             ),
         ) => ParkProfile::Q8,
         _ => ParkProfile::AsymmetricQ8KF16,

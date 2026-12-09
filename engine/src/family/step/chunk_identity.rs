@@ -364,6 +364,47 @@ pub(crate) fn encode_kv_format_tag(fmt: KvFormat) -> [u8; 9] {
             out[1..5].copy_from_slice(&group.to_le_bytes());
             out[5..9].copy_from_slice(&param_bytes.to_le_bytes());
         }
+        KvFormat::Int6 { group, scale_bytes } => {
+            out[0] = 8;
+            out[1..5].copy_from_slice(&group.to_le_bytes());
+            out[5..9].copy_from_slice(&scale_bytes.to_le_bytes());
+        }
+        KvFormat::Int5 { group, scale_bytes } => {
+            out[0] = 9;
+            out[1..5].copy_from_slice(&group.to_le_bytes());
+            out[5..9].copy_from_slice(&scale_bytes.to_le_bytes());
+        }
+        KvFormat::Fp8E4m3 { group, scale_bytes } => {
+            out[0] = 10;
+            out[1..5].copy_from_slice(&group.to_le_bytes());
+            out[5..9].copy_from_slice(&scale_bytes.to_le_bytes());
+        }
+        KvFormat::MxFp8 { group } => {
+            out[0] = 11;
+            out[1..5].copy_from_slice(&group.to_le_bytes());
+        }
+        KvFormat::MxFp4 { group } => {
+            out[0] = 12;
+            out[1..5].copy_from_slice(&group.to_le_bytes());
+        }
+        KvFormat::NvFp4 {
+            group,
+            global_scale_bytes,
+        } => {
+            out[0] = 13;
+            out[1..5].copy_from_slice(&group.to_le_bytes());
+            out[5..9].copy_from_slice(&global_scale_bytes.to_le_bytes());
+        }
+        KvFormat::Int3Qjl {
+            group,
+            scale_bytes,
+            qjl_bits,
+        } => {
+            out[0] = 14;
+            out[1..5].copy_from_slice(&group.to_le_bytes());
+            out[5..7].copy_from_slice(&(scale_bytes as u16).to_le_bytes());
+            out[7..9].copy_from_slice(&(qjl_bits as u16).to_le_bytes());
+        }
     }
     out
 }

@@ -22,6 +22,34 @@
 
 use crate::EngError;
 
+#[allow(
+    dead_code,
+    reason = "Phase C Group C physical-backing descriptor derived from authoritative KvFormat"
+)]
+pub(crate) mod block_repr;
+#[allow(
+    dead_code,
+    reason = "Phase C unified KV precision policy, capability triad, and resolver"
+)]
+pub(crate) mod policy;
+
+#[allow(
+    unused_imports,
+    reason = "re-exported shared precision contracts for Group C, LoopStep, and server callers"
+)]
+pub(crate) use block_repr::{
+    BLOCK_TABLE_ENTRY_BYTES, DEFAULT_PLANE_ALIGN, KvBlockReprDesc, KvPlaneLayout,
+    KvSinkSidecarLayout, KvStorageFootprintReport,
+};
+#[allow(
+    unused_imports,
+    reason = "re-exported shared precision contracts for Group C, LoopStep, and server callers"
+)]
+pub(crate) use policy::{
+    KvCandidateCapability, KvCapabilityTriad, KvFallbackReason, KvPrecisionOverride,
+    KvPrecisionPolicy, KvPrecisionPreset, KvPrecisionResolution, KvQualificationScope,
+};
+
 /// Orthogonal head-dimension basis applied to cached K/V planes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[allow(
@@ -277,6 +305,32 @@ impl KvTransformMeta {
         sign: KvSignPolicy::SplitMix64LayerV1 {
             salt: KvSignPolicy::DEFAULT_SALT,
         },
+        sink: KvSinkPolicy::PreserveF16 { tokens: 4 },
+        repr: KvStoredRepr::Native,
+    };
+
+    /// Randomized `D*H_256` (`head_dim = 256`) with 4-token F16 sink sidecar for native packed low-bit KV.
+    pub(crate) const FWHT_D256_SINK4_F16: Self = Self {
+        basis: KvBasis::SylvesterFwht256,
+        sign: KvSignPolicy::SplitMix64LayerV1 {
+            salt: KvSignPolicy::DEFAULT_SALT,
+        },
+        sink: KvSinkPolicy::PreserveF16 { tokens: 4 },
+        repr: KvStoredRepr::Native,
+    };
+
+    /// Plain `H_256` (`D = I`, `head_dim = 256`) with 4-token F16 sink sidecar (asymmetric Int4).
+    pub(crate) const H256_SINK4_F16: Self = Self {
+        basis: KvBasis::SylvesterFwht256,
+        sign: KvSignPolicy::None,
+        sink: KvSinkPolicy::PreserveF16 { tokens: 4 },
+        repr: KvStoredRepr::Native,
+    };
+
+    /// Plain `H_128` (`D = I`, `head_dim = 128`) with 4-token F16 sink sidecar (asymmetric Int4).
+    pub(crate) const H128_SINK4_F16: Self = Self {
+        basis: KvBasis::SylvesterFwht128,
+        sign: KvSignPolicy::None,
         sink: KvSinkPolicy::PreserveF16 { tokens: 4 },
         repr: KvStoredRepr::Native,
     };
@@ -625,7 +679,7 @@ impl KvTransformMeta {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum KvFormat {
     /// 2-byte elements, no scales.
     F16,
@@ -635,6 +689,20 @@ pub(crate) enum KvFormat {
     Bf16,
     /// 1-byte codes, `scale_bytes` of scale per group of `group` elements.
     Int8 { group: u32, scale_bytes: u32 },
+    /// 6-bit packed codes (`4+2` split-plane: `dim/2` low-nibble + `dim/4` high-crumb bytes),
+    /// `scale_bytes` of scale per group of `group` elements.
+    #[allow(
+        dead_code,
+        reason = "Phase C P1 packed 6-bit KV representation with 4+2 split-plane coalesced loads"
+    )]
+    Int6 { group: u32, scale_bytes: u32 },
+    /// 5-bit packed codes (`4+1` split-plane: `dim/2` low-nibble + `dim/8` high-bit bytes),
+    /// `scale_bytes` of scale per group of `group` elements.
+    #[allow(
+        dead_code,
+        reason = "Phase C P2 packed 5-bit KV representation with 4+1 split-plane coalesced loads"
+    )]
+    Int5 { group: u32, scale_bytes: u32 },
     /// 4-bit packed codes (2 elements per byte), `scale_bytes` of scale per group of `group` elements.
     #[allow(
         dead_code,
@@ -649,6 +717,42 @@ pub(crate) enum KvFormat {
     Int4Asym { group: u32, param_bytes: u32 },
     /// 1-byte affine codes, a scale AND a bias of `param_bytes` each per group.
     Affine8 { group: u32, param_bytes: u32 },
+    /// 1-byte FP8 E4M3 payload with optional `scale_bytes` per `group` (`scale_bytes == 0` when unscaled).
+    #[allow(
+        dead_code,
+        reason = "hardware-conditional FP8 E4M3 representation retained for native sm_89+/sm_120 paths"
+    )]
+    Fp8E4m3 { group: u32, scale_bytes: u32 },
+    /// OCP MXFP8: 1-byte FP8 elements + 1-byte E8M0 shared exponent per `group` (typically 32).
+    #[allow(
+        dead_code,
+        reason = "hardware-conditional MXFP8 representation retained for native acceleration"
+    )]
+    MxFp8 { group: u32 },
+    /// OCP MXFP4: 4-bit E2M1 packed (`dim/2`) + 1-byte E8M0 shared exponent per `group` (typically 32).
+    #[allow(
+        dead_code,
+        reason = "hardware-conditional MXFP4 representation retained for native acceleration"
+    )]
+    MxFp4 { group: u32 },
+    /// NVIDIA NVFP4: 4-bit E2M1 packed (`dim/2`) + 1-byte UE4M3 micro-scale per `group` (typically 16)
+    /// plus `global_scale_bytes` per row (`4` for per-row FP32, `0` when amortized per block in `KvBlockReprDesc`).
+    #[allow(
+        dead_code,
+        reason = "hardware-conditional NVFP4 representation with explicit second-level scale accounting"
+    )]
+    NvFp4 { group: u32, global_scale_bytes: u32 },
+    /// Exploratory 3-bit packed symmetric codes (`3*dim/8` bytes) + group scales + optional
+    /// `qjl_bits`-per-dim unbiased inner-product residual sign plane (TurboQuant QJL).
+    #[allow(
+        dead_code,
+        reason = "exploratory 3-bit + QJL representation with full residual and scale accounting"
+    )]
+    Int3Qjl {
+        group: u32,
+        scale_bytes: u32,
+        qjl_bits: u32,
+    },
 }
 
 /// One K/V plane's row shape (per layer, per position). No `planes` field: mixed-plane
@@ -669,33 +773,216 @@ fn checked_add2(a: u64, b: u64) -> Result<u64, EngError> {
         .ok_or_else(|| EngError::MemoryPlan("kv format: position bytes overflow u64".to_owned()))
 }
 
+#[allow(
+    dead_code,
+    reason = "authoritative KV format constants, split-plane geometry, and parser shared across families"
+)]
 impl KvFormat {
-    /// Payload bytes (the coded elements themselves) of one plane of one layer for one
-    /// position, checked.
-    pub(crate) fn payload_bytes(self, row: KvRowShape) -> Result<u64, EngError> {
+    pub(crate) const INT8_G32: Self = Self::Int8 {
+        group: 32,
+        scale_bytes: 2,
+    };
+    pub(crate) const INT8_G64: Self = Self::Int8 {
+        group: 64,
+        scale_bytes: 2,
+    };
+    pub(crate) const INT6_G32: Self = Self::Int6 {
+        group: 32,
+        scale_bytes: 2,
+    };
+    pub(crate) const INT5_G32: Self = Self::Int5 {
+        group: 32,
+        scale_bytes: 2,
+    };
+    pub(crate) const INT4_G32: Self = Self::Int4 {
+        group: 32,
+        scale_bytes: 2,
+    };
+    pub(crate) const INT4_G64: Self = Self::Int4 {
+        group: 64,
+        scale_bytes: 2,
+    };
+    pub(crate) const INT4_ASYM_G32: Self = Self::Int4Asym {
+        group: 32,
+        param_bytes: 2,
+    };
+    pub(crate) const FP8_E4M3_UNSCALED: Self = Self::Fp8E4m3 {
+        group: 1,
+        scale_bytes: 0,
+    };
+    pub(crate) const MXFP8_G32: Self = Self::MxFp8 { group: 32 };
+    pub(crate) const MXFP4_G32: Self = Self::MxFp4 { group: 32 };
+    pub(crate) const NVFP4_G16_ROW: Self = Self::NvFp4 {
+        group: 16,
+        global_scale_bytes: 4,
+    };
+    pub(crate) const NVFP4_G16_BLOCK: Self = Self::NvFp4 {
+        group: 16,
+        global_scale_bytes: 0,
+    };
+    pub(crate) const INT3_QJL_G32: Self = Self::Int3Qjl {
+        group: 32,
+        scale_bytes: 2,
+        qjl_bits: 1,
+    };
+    pub(crate) const INT3_SYM_G32: Self = Self::Int3Qjl {
+        group: 32,
+        scale_bytes: 2,
+        qjl_bits: 0,
+    };
+
+    /// Returns `true` for quantized or reduced-precision formats relative to F16/BF16/F32 references.
+    pub(crate) const fn is_lossy(self) -> bool {
+        !matches!(self, Self::F16 | Self::Bf16 | Self::F32)
+    }
+
+    /// Canonical format label used across snapshots, traces, and capability APIs.
+    pub(crate) fn canonical_name(self) -> String {
+        match self {
+            Self::F16 => "f16".to_owned(),
+            Self::F32 => "f32".to_owned(),
+            Self::Bf16 => "bf16".to_owned(),
+            Self::Int8 {
+                group: 32,
+                scale_bytes: 2,
+            } => "int8-g32".to_owned(),
+            Self::Int8 { group, scale_bytes } => format!("int8-g{group}-s{scale_bytes}"),
+            Self::Int6 {
+                group: 32,
+                scale_bytes: 2,
+            } => "int6-g32".to_owned(),
+            Self::Int6 { group, scale_bytes } => format!("int6-g{group}-s{scale_bytes}"),
+            Self::Int5 {
+                group: 32,
+                scale_bytes: 2,
+            } => "int5-g32".to_owned(),
+            Self::Int5 { group, scale_bytes } => format!("int5-g{group}-s{scale_bytes}"),
+            Self::Int4 { group, scale_bytes } => format!("int4-g{group}-s{scale_bytes}"),
+            Self::Int4Asym { group, param_bytes } => format!("int4-asym-g{group}-p{param_bytes}"),
+            Self::Affine8 { group, param_bytes } => format!("affine8-g{group}-p{param_bytes}"),
+            Self::Fp8E4m3 { group, scale_bytes } => format!("fp8-e4m3-g{group}-s{scale_bytes}"),
+            Self::MxFp8 { group } => format!("mxfp8-g{group}"),
+            Self::MxFp4 { group } => format!("mxfp4-g{group}"),
+            Self::NvFp4 {
+                group,
+                global_scale_bytes,
+            } => format!("nvfp4-g{group}-gs{global_scale_bytes}"),
+            Self::Int3Qjl {
+                group,
+                scale_bytes,
+                qjl_bits,
+            } => format!("int3-qjl{qjl_bits}-g{group}-s{scale_bytes}"),
+        }
+    }
+
+    /// Parses one plane format token (`f16`, `bf16`, `f32`, `q8`/`int8_g32`, `int8_g64`,
+    /// `int6_g32`, `int5_g32`, `int4_g32`, `int4_g64`, `int4_g32_asym`, `fp8_e4m3`, `mxfp8`,
+    /// `mxfp4`, `nvfp4`, `int3_qjl`).
+    pub(crate) fn parse_token(raw: &str) -> Result<Self, EngError> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "f16" | "fp16" => Ok(Self::F16),
+            "bf16" => Ok(Self::Bf16),
+            "f32" | "fp32" => Ok(Self::F32),
+            "q8" | "int8" | "int8_g32" | "q8_g32" => Ok(Self::INT8_G32),
+            "int8_g64" | "q8_g64" => Ok(Self::INT8_G64),
+            "q6" | "int6" | "int6_g32" | "q6_g32" => Ok(Self::INT6_G32),
+            "q5" | "int5" | "int5_g32" | "q5_g32" => Ok(Self::INT5_G32),
+            "q4" | "int4" | "int4_g32" | "int4_g32_sym" | "q4_g32" => Ok(Self::INT4_G32),
+            "int4_g64" | "int4_g64_sym" | "q4_g64" => Ok(Self::INT4_G64),
+            "int4_asym" | "int4_g32_asym" | "q4_asym" | "q4_g32_asym" => Ok(Self::INT4_ASYM_G32),
+            "fp8" | "fp8_e4m3" => Ok(Self::FP8_E4M3_UNSCALED),
+            "mxfp8" | "mxfp8_g32" => Ok(Self::MXFP8_G32),
+            "mxfp4" | "mxfp4_g32" => Ok(Self::MXFP4_G32),
+            "nvfp4" | "nvfp4_g16" | "nvfp4_g16_row" => Ok(Self::NVFP4_G16_ROW),
+            "nvfp4_blk" | "nvfp4_g16_blk" => Ok(Self::NVFP4_G16_BLOCK),
+            "int3" | "int3_g32" => Ok(Self::INT3_SYM_G32),
+            "int3_qjl" | "int3_g32_qjl" => Ok(Self::INT3_QJL_G32),
+            other => Err(EngError::BadRequest(format!(
+                "kv format: unknown format token {other:?}"
+            ))),
+        }
+    }
+
+    /// Returns `(primary_payload_bytes, secondary_payload_bytes)` for one plane of one layer for
+    /// one position. Split-plane formats (`Int6` 4+2, `Int5` 4+1, `Int3Qjl` 3+qjl) expose their
+    /// secondary bit-plane separately so aligned physical layouts avoid bit-straddling loads.
+    pub(crate) fn split_plane_bytes(self, row: KvRowShape) -> Result<(u64, u64), EngError> {
         let elements = checked_mul2(row.heads_kv, row.head_dim)?;
         match self {
-            Self::F16 | Self::Bf16 => checked_mul2(elements, 2),
-            Self::F32 => checked_mul2(elements, 4),
-            Self::Int8 { .. } | Self::Affine8 { .. } => Ok(elements),
-            Self::Int4 { .. } | Self::Int4Asym { .. } => {
-                if !row.head_dim.is_multiple_of(2) {
+            Self::F16 | Self::Bf16 => Ok((checked_mul2(elements, 2)?, 0)),
+            Self::F32 => Ok((checked_mul2(elements, 4)?, 0)),
+            Self::Int8 { .. }
+            | Self::Affine8 { .. }
+            | Self::Fp8E4m3 { .. }
+            | Self::MxFp8 { .. } => Ok((elements, 0)),
+            Self::Int6 { .. } => {
+                if !row.head_dim.is_multiple_of(4) {
                     return Err(EngError::BadRequest(format!(
-                        "kv format: Int4 requires even head_dim, got {}",
+                        "kv format: Int6 requires head_dim divisible by 4, got {}",
                         row.head_dim
                     )));
                 }
-                checked_mul2(row.heads_kv, row.head_dim / 2)
+                let lo4 = checked_mul2(row.heads_kv, row.head_dim / 2)?;
+                let hi2 = checked_mul2(row.heads_kv, row.head_dim / 4)?;
+                Ok((lo4, hi2))
+            }
+            Self::Int5 { .. } => {
+                if !row.head_dim.is_multiple_of(8) {
+                    return Err(EngError::BadRequest(format!(
+                        "kv format: Int5 requires head_dim divisible by 8, got {}",
+                        row.head_dim
+                    )));
+                }
+                let lo4 = checked_mul2(row.heads_kv, row.head_dim / 2)?;
+                let hi1 = checked_mul2(row.heads_kv, row.head_dim / 8)?;
+                Ok((lo4, hi1))
+            }
+            Self::Int4 { .. } | Self::Int4Asym { .. } | Self::MxFp4 { .. } | Self::NvFp4 { .. } => {
+                if !row.head_dim.is_multiple_of(2) {
+                    return Err(EngError::BadRequest(format!(
+                        "kv format: 4-bit format requires even head_dim, got {}",
+                        row.head_dim
+                    )));
+                }
+                Ok((checked_mul2(row.heads_kv, row.head_dim / 2)?, 0))
+            }
+            Self::Int3Qjl { qjl_bits, .. } => {
+                if !row.head_dim.is_multiple_of(8) {
+                    return Err(EngError::BadRequest(format!(
+                        "kv format: Int3Qjl requires head_dim divisible by 8, got {}",
+                        row.head_dim
+                    )));
+                }
+                let base3 = checked_mul2(row.heads_kv, checked_mul2(row.head_dim / 8, 3)?)?;
+                let qjl = checked_mul2(
+                    row.heads_kv,
+                    checked_mul2(row.head_dim / 8, u64::from(qjl_bits))?,
+                )?;
+                Ok((base3, qjl))
             }
         }
     }
 
-    /// Scale (or scale-and-bias) bytes of one plane of one layer for one position:
-    /// zero for the float forms. Checked, and a zero group is a `BadRequest`.
+    /// Payload bytes (the coded elements themselves) of one plane of one layer for one
+    /// position, checked.
+    pub(crate) fn payload_bytes(self, row: KvRowShape) -> Result<u64, EngError> {
+        let (lo, hi) = self.split_plane_bytes(row)?;
+        checked_add2(lo, hi)
+    }
+
+    /// Scale (or scale-and-bias / second-level global scale) bytes of one plane of one layer for
+    /// one position: zero for the float forms. Checked, and a zero group is a `BadRequest`.
     pub(crate) fn scale_bytes(self, row: KvRowShape) -> Result<u64, EngError> {
         match self {
             Self::F16 | Self::F32 | Self::Bf16 => Ok(0),
-            Self::Int8 { group, scale_bytes } | Self::Int4 { group, scale_bytes } => {
+            Self::Int8 { group, scale_bytes }
+            | Self::Int6 { group, scale_bytes }
+            | Self::Int5 { group, scale_bytes }
+            | Self::Int4 { group, scale_bytes }
+            | Self::Fp8E4m3 { group, scale_bytes }
+            | Self::Int3Qjl {
+                group, scale_bytes, ..
+            } => {
                 let span = group_span(group, row.head_dim)?;
                 let groups = checked_mul2(row.heads_kv, row.head_dim / span)?;
                 checked_mul2(groups, u64::from(scale_bytes))
@@ -705,6 +992,19 @@ impl KvFormat {
                 let groups = checked_mul2(row.heads_kv, row.head_dim / span)?;
                 checked_mul2(checked_mul2(groups, 2)?, u64::from(param_bytes))
             }
+            Self::MxFp8 { group } | Self::MxFp4 { group } => {
+                let span = group_span(group, row.head_dim)?;
+                checked_mul2(row.heads_kv, row.head_dim / span)
+            }
+            Self::NvFp4 {
+                group,
+                global_scale_bytes,
+            } => {
+                let span = group_span(group, row.head_dim)?;
+                let micro = checked_mul2(row.heads_kv, row.head_dim / span)?;
+                let global = checked_mul2(row.heads_kv, u64::from(global_scale_bytes))?;
+                checked_add2(micro, global)
+            }
         }
     }
 
@@ -713,9 +1013,130 @@ impl KvFormat {
         checked_add2(self.payload_bytes(row)?, self.scale_bytes(row)?)
     }
 
-    /// Same, doubled for K and V.
+    /// Same, doubled for uniform K and V.
     pub(crate) fn layer_position_bytes(self, row: KvRowShape) -> Result<u64, EngError> {
         checked_mul2(self.plane_position_bytes(row)?, 2)
+    }
+}
+
+/// Independent K and V plane representation paired with [`KvTransformMeta`].
+/// Supports uniform formats (`F16`, `Int8G32`, `Int6G32`, `Int5G32`, `Int4G32`, `Int4G64`,
+/// `Int4Asym`) as well as asymmetric K/V pairs (`K8V4_sym`, `K8V4_asym`, `K6V4_sym`) through one
+/// shared contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(
+    dead_code,
+    reason = "Phase C independent K/V plane pair shared across policy, layout, and packed kernels"
+)]
+pub(crate) struct KvPlanePair {
+    pub(crate) k: KvFormat,
+    pub(crate) v: KvFormat,
+    pub(crate) transform: KvTransformMeta,
+}
+
+#[allow(
+    dead_code,
+    reason = "Phase C independent K/V plane pair shared across policy, layout, and packed kernels"
+)]
+impl KvPlanePair {
+    pub(crate) const fn uniform(format: KvFormat, transform: KvTransformMeta) -> Self {
+        Self {
+            k: format,
+            v: format,
+            transform,
+        }
+    }
+
+    pub(crate) const fn asymmetric(k: KvFormat, v: KvFormat, transform: KvTransformMeta) -> Self {
+        Self { k, v, transform }
+    }
+
+    pub(crate) const fn is_lossy(self) -> bool {
+        self.k.is_lossy() || self.v.is_lossy()
+    }
+
+    pub(crate) fn layer_position_bytes(self, row: KvRowShape) -> Result<u64, EngError> {
+        checked_add2(
+            self.k.plane_position_bytes(row)?,
+            self.v.plane_position_bytes(row)?,
+        )
+    }
+
+    pub(crate) fn validate(self, row: KvRowShape) -> Result<(), EngError> {
+        let _ = self.layer_position_bytes(row)?;
+        self.transform
+            .validate_for_formats(self.k, Some(self.v), row.head_dim)
+    }
+
+    pub(crate) fn canonical_label(self) -> String {
+        let base = if self.k == self.v {
+            self.k.canonical_name()
+        } else {
+            format!(
+                "k:{},v:{}",
+                self.k.canonical_name(),
+                self.v.canonical_name()
+            )
+        };
+        match self.transform.canonical_tag() {
+            Some(tx) => format!("{base}+{tx}"),
+            None => base,
+        }
+    }
+
+    /// Parses a uniform format token, asymmetric shorthand (`k8v4`, `k8v4_sym`, `k8v4_asym`,
+    /// `k6v4`), or explicit `k:<fmt>,v:<fmt>` specification.
+    pub(crate) fn parse_spec(raw: &str) -> Result<Self, EngError> {
+        let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+        match norm.as_str() {
+            "k8v4" | "k8v4_sym" => {
+                return Ok(Self::asymmetric(
+                    KvFormat::INT8_G32,
+                    KvFormat::INT4_G32,
+                    KvTransformMeta::NONE,
+                ));
+            }
+            "k8v4_asym" => {
+                return Ok(Self::asymmetric(
+                    KvFormat::INT8_G32,
+                    KvFormat::INT4_ASYM_G32,
+                    KvTransformMeta::NONE,
+                ));
+            }
+            "k6v4" | "k6v4_sym" => {
+                return Ok(Self::asymmetric(
+                    KvFormat::INT6_G32,
+                    KvFormat::INT4_G32,
+                    KvTransformMeta::NONE,
+                ));
+            }
+            "int3_qjl" | "int3_g32_qjl" => {
+                // TurboQuant QJL 1-bit inner-product residual applies to K only (128/256 B/pair).
+                return Ok(Self::asymmetric(
+                    KvFormat::INT3_QJL_G32,
+                    KvFormat::INT3_SYM_G32,
+                    KvTransformMeta::NONE,
+                ));
+            }
+            _ => {}
+        }
+        if let Some((lhs, rhs)) = norm.split_once(',') {
+            let k_tok = lhs.trim().strip_prefix("k:").ok_or_else(|| {
+                EngError::BadRequest(format!("kv format: expected k:<fmt>,v:<fmt>, got {raw:?}"))
+            })?;
+            let v_tok = rhs.trim().strip_prefix("v:").ok_or_else(|| {
+                EngError::BadRequest(format!("kv format: expected k:<fmt>,v:<fmt>, got {raw:?}"))
+            })?;
+            return Ok(Self::asymmetric(
+                KvFormat::parse_token(k_tok)?,
+                KvFormat::parse_token(v_tok)?,
+                KvTransformMeta::NONE,
+            ));
+        }
+        Ok(Self::uniform(
+            KvFormat::parse_token(&norm)?,
+            KvTransformMeta::NONE,
+        ))
     }
 }
 
@@ -986,5 +1407,229 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn phase_c_format_and_plane_pair_byte_arithmetic_matches_verified_table() {
+        let r128 = KvRowShape {
+            heads_kv: 1,
+            head_dim: 128,
+        };
+        let r256 = KvRowShape {
+            heads_kv: 1,
+            head_dim: 256,
+        };
+        let cases: &[(&str, u64, u64)] = &[
+            ("f16", 512, 1024),
+            ("int8_g32", 272, 544),
+            ("int8_g64", 264, 528),
+            ("int6_g32", 208, 416),
+            ("k8v4_sym", 208, 416),
+            ("k8v4_asym", 216, 432),
+            ("int5_g32", 176, 352),
+            ("k6v4_sym", 176, 352),
+            ("int4_g32_asym", 160, 320),
+            ("int4_g32", 144, 288),
+            ("int4_g64", 136, 272),
+            ("mxfp8_g32", 264, 528),
+            ("mxfp4_g32", 136, 272),
+            ("nvfp4_g16_row", 152, 296),
+            ("nvfp4_g16_blk", 144, 288),
+            ("int3_g32", 112, 224),
+            ("int3_g32_qjl", 128, 256),
+        ];
+        for &(spec, exp128, exp256) in cases {
+            let pair = KvPlanePair::parse_spec(spec).unwrap_or_else(|e| panic!("{spec}: {e:?}"));
+            assert_eq!(
+                pair.layer_position_bytes(r128).unwrap(),
+                exp128,
+                "{spec} d=128"
+            );
+            assert_eq!(
+                pair.layer_position_bytes(r256).unwrap(),
+                exp256,
+                "{spec} d=256"
+            );
+        }
+        // Explicit independent k/v syntax matches shorthand.
+        let explicit_k8v4 = KvPlanePair::parse_spec("k:int8_g32,v:int4_g32_asym").unwrap();
+        assert_eq!(explicit_k8v4, KvPlanePair::parse_spec("k8v4_asym").unwrap());
+        // Split-plane breakdown checks for Int6 (4+2) and Int5 (4+1).
+        assert_eq!(
+            KvFormat::INT6_G32.split_plane_bytes(r256).unwrap(),
+            (128, 64)
+        );
+        assert_eq!(
+            KvFormat::INT5_G32.split_plane_bytes(r256).unwrap(),
+            (128, 32)
+        );
+        // Invalid head_dim divisibility refused cleanly.
+        assert!(
+            KvFormat::INT6_G32
+                .split_plane_bytes(KvRowShape {
+                    heads_kv: 1,
+                    head_dim: 130,
+                })
+                .is_err()
+        );
+        assert!(
+            KvFormat::INT5_G32
+                .split_plane_bytes(KvRowShape {
+                    heads_kv: 1,
+                    head_dim: 132,
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn block_repr_desc_separates_numerical_allocated_backed_and_occupied_bytes() {
+        let row = KvRowShape {
+            heads_kv: 2,
+            head_dim: 256,
+        };
+        let q8 = KvBlockReprDesc::derive(
+            KvPlanePair::uniform(KvFormat::INT8_G32, KvTransformMeta::FWHT_Q8_D256),
+            row,
+            10,
+            128,
+            DEFAULT_PLANE_ALIGN,
+        )
+        .unwrap();
+        let q4_s4 = KvBlockReprDesc::derive(
+            KvPlanePair::uniform(KvFormat::INT4_G32, KvTransformMeta::FWHT_D256_SINK4_F16),
+            row,
+            10,
+            128,
+            DEFAULT_PLANE_ALIGN,
+        )
+        .unwrap();
+        let q6 = KvBlockReprDesc::derive(
+            KvPlanePair::uniform(KvFormat::INT6_G32, KvTransformMeta::FWHT_Q8_D256),
+            row,
+            10,
+            128,
+            DEFAULT_PLANE_ALIGN,
+        )
+        .unwrap();
+        let nvfp4_blk = KvBlockReprDesc::derive(
+            KvPlanePair::uniform(KvFormat::NVFP4_G16_BLOCK, KvTransformMeta::NONE),
+            row,
+            10,
+            128,
+            DEFAULT_PLANE_ALIGN,
+        )
+        .unwrap();
+
+        // Exact block footprints for Qwen3.6 (10 global layers, 2 kv_heads, d=256, 128 tok/block):
+        // Q8: 10 * 128 * 2 * 544 = 1_392_640 B; Q4: 10 * 128 * 2 * 288 = 737_280 B (-47.06%);
+        // Q6: 10 * 128 * 2 * 416 = 1_064_960 B (-23.53%).
+        assert_eq!(q8.numerical_bytes_per_block().unwrap(), 1_392_640);
+        assert_eq!(q4_s4.numerical_bytes_per_block().unwrap(), 737_280);
+        assert_eq!(q6.numerical_bytes_per_block().unwrap(), 1_064_960);
+        assert_eq!(q6.k_plane.primary_payload_bytes, 128 * 2 * 128);
+        assert_eq!(q6.k_plane.secondary_payload_bytes, 128 * 2 * 64);
+        // Sink4 F16 sidecar is once per sequence across 10 visits: 10 * 4 * 2 * 1024 = 81_920 B.
+        assert_eq!(q4_s4.sink_sidecar_bytes(), 81_920);
+        // Block-amortized NVFP4 includes 4 B * heads_kv per plane per block.
+        assert_eq!(nvfp4_blk.k_plane.block_global_scale_bytes, 8);
+        assert_eq!(
+            nvfp4_blk.numerical_bytes_per_block().unwrap(),
+            737_280 + 10 * 2 * 8
+        );
+
+        // Runtime VMM granularity (e.g. 2 MiB) rounds physically_backed_bytes cleanly without
+        // conflating it with numerical_bytes, allocated_bytes, or occupied_bytes.
+        let vmm_gran = 2 * 1024 * 1024;
+        let rep = q4_s4.footprint_report(8, 900, vmm_gran, 262_144).unwrap();
+        assert_eq!(rep.numerical_bytes, 8 * 737_280 + 81_920);
+        assert_eq!(rep.allocated_bytes, 8 * 737_280 + 81_920 + 8 * 4);
+        assert_eq!(rep.physically_backed_bytes % vmm_gran, 0);
+        assert!(rep.physically_backed_bytes >= rep.allocated_bytes);
+        assert_eq!(rep.occupied_bytes, 10 * 900 * 2 * 288 + 81_920);
+        assert_eq!(rep.workspace_bytes, 262_144);
+        assert_eq!(q4_s4.storage_pages_per_block(4096).unwrap(), 180);
+
+        // Distinct physical representations produce distinct SHA-256 digests.
+        assert_ne!(q8.repr_digest(), q4_s4.repr_digest());
+        assert_ne!(q6.repr_digest(), q4_s4.repr_digest());
+    }
+
+    #[test]
+    fn precision_policy_enforces_pinning_presets_qualification_and_fallbacks() {
+        let f16_pair = KvPlanePair::uniform(KvFormat::F16, KvTransformMeta::NONE);
+        let q8_pair = KvPlanePair::uniform(KvFormat::INT8_G32, KvTransformMeta::FWHT_Q8_D256);
+        let q4_pair =
+            KvPlanePair::uniform(KvFormat::INT4_G32, KvTransformMeta::FWHT_D256_SINK4_F16);
+        let cands = [
+            KvCandidateCapability {
+                pair: f16_pair,
+                caps: KvCapabilityTriad {
+                    can_store: true,
+                    can_convert_and_consume: true,
+                    has_native_arithmetic: true,
+                },
+                qualification: KvQualificationScope::Reference,
+                bytes_per_position: 20_480,
+                perf_rank: 1,
+                quality_rank: 0,
+                unavailable_reason: KvFallbackReason::None,
+            },
+            KvCandidateCapability {
+                pair: q8_pair,
+                caps: KvCapabilityTriad {
+                    can_store: true,
+                    can_convert_and_consume: true,
+                    has_native_arithmetic: false,
+                },
+                qualification: KvQualificationScope::QualifiedAutomatic,
+                bytes_per_position: 10_880,
+                perf_rank: 0,
+                quality_rank: 1,
+                unavailable_reason: KvFallbackReason::None,
+            },
+            KvCandidateCapability {
+                pair: q4_pair,
+                caps: KvCapabilityTriad {
+                    can_store: true,
+                    can_convert_and_consume: true,
+                    has_native_arithmetic: false,
+                },
+                qualification: KvQualificationScope::Experimental,
+                bytes_per_position: 5_760,
+                perf_rank: 2,
+                quality_rank: 2,
+                unavailable_reason: KvFallbackReason::None,
+            },
+        ];
+
+        // MaxQuality pins lossless F16 and refuses silent downgrade when VRAM is tight.
+        let max_q = KvPrecisionPolicy::from_preset(KvPrecisionPreset::MaxQuality);
+        let ok = max_q.resolve(&cands, 100, Some(3_000_000), false).unwrap();
+        assert_eq!(ok.effective, f16_pair);
+        assert!(max_q.resolve(&cands, 100, Some(1_500_000), false).is_err());
+
+        // Pinned explicit F16 refuses silent downgrade with actionable MemoryPlan error.
+        let pin_f16 = KvPrecisionPolicy::parse("pin:f16").unwrap();
+        assert!(
+            pin_f16
+                .resolve(&cands, 100, Some(1_500_000), false)
+                .is_err()
+        );
+
+        // Quality preset prefers F16 when it fits, falls back to qualified Int8G32 with explicit
+        // ResourceConstraint reason when F16 exceeds budget, and never auto-picks Experimental Q4.
+        let qual = KvPrecisionPolicy::from_preset(KvPrecisionPreset::Quality);
+        let res = qual.resolve(&cands, 100, Some(1_500_000), false).unwrap();
+        assert_eq!(res.effective, q8_pair);
+        assert_eq!(res.fallback_reason, KvFallbackReason::ResourceConstraint);
+        assert!(qual.resolve(&cands, 100, Some(700_000), false).is_err());
+
+        // Experimental Q4 requires explicit selection + allow_experimental_opt_in=true.
+        let exp_q4 = KvPrecisionPolicy::explicit_pinned(q4_pair);
+        assert!(exp_q4.resolve(&cands, 100, Some(700_000), false).is_err());
+        let exp_ok = exp_q4.resolve(&cands, 100, Some(700_000), true).unwrap();
+        assert_eq!(exp_ok.effective, q4_pair);
+        assert_eq!(exp_ok.qualification, KvQualificationScope::Experimental);
     }
 }

@@ -107,19 +107,7 @@ pub(crate) struct SnapshotPart {
 }
 
 pub(crate) fn format_label(format: KvFormat) -> String {
-    match format {
-        KvFormat::F16 => "f16".to_owned(),
-        KvFormat::Bf16 => "bf16".to_owned(),
-        KvFormat::F32 => "f32".to_owned(),
-        KvFormat::Int8 {
-            group: 32,
-            scale_bytes: 2,
-        } => "int8-g32".to_owned(),
-        KvFormat::Int8 { group, scale_bytes } => format!("int8-g{group}-s{scale_bytes}"),
-        KvFormat::Int4 { group, scale_bytes } => format!("int4-g{group}-s{scale_bytes}"),
-        KvFormat::Int4Asym { group, param_bytes } => format!("int4-asym-g{group}-p{param_bytes}"),
-        KvFormat::Affine8 { group, param_bytes } => format!("affine8-g{group}-p{param_bytes}"),
-    }
+    format.canonical_name()
 }
 
 pub(crate) fn check_snapshot_plane_format(
@@ -137,6 +125,14 @@ pub(crate) fn check_snapshot_plane_format(
             group: 32,
             scale_bytes: 2,
         }
+        | KvFormat::Int6 {
+            group: 32,
+            scale_bytes: 2,
+        }
+        | KvFormat::Int5 {
+            group: 32,
+            scale_bytes: 2,
+        }
         | KvFormat::Int4 {
             group: 32,
             scale_bytes: 2,
@@ -148,6 +144,22 @@ pub(crate) fn check_snapshot_plane_format(
             if !row_shape.head_dim.is_multiple_of(32) {
                 return Err(EngError::BadRequest(format!(
                     "step state snapshot: g32 head_dim {} must be a multiple of 32",
+                    row_shape.head_dim
+                )));
+            }
+            Ok(())
+        }
+        KvFormat::Int8 {
+            group: 64,
+            scale_bytes: 2,
+        }
+        | KvFormat::Int4 {
+            group: 64,
+            scale_bytes: 2,
+        } => {
+            if !row_shape.head_dim.is_multiple_of(64) {
+                return Err(EngError::BadRequest(format!(
+                    "step state snapshot: g64 head_dim {} must be a multiple of 64",
                     row_shape.head_dim
                 )));
             }

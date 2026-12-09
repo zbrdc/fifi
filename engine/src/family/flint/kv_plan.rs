@@ -43,10 +43,21 @@ impl KvStorage {
         match self {
             Self::F16 => KvFormat::F16,
             // One f16 scale per 32-element group: 4 heads * (128/32) groups * 2 bytes.
-            Self::Q8G32 => KvFormat::Int8 {
+            Self::Q8G32 => KvFormat::INT8_G32,
+        }
+    }
+
+    /// Projects an authoritative [`KvFormat`] onto Flint's KV storage adapter.
+    pub(crate) fn from_format(fmt: KvFormat) -> Result<Self, EngError> {
+        match fmt {
+            KvFormat::F16 => Ok(Self::F16),
+            KvFormat::Int8 {
                 group: 32,
                 scale_bytes: 2,
-            },
+            } => Ok(Self::Q8G32),
+            other => Err(EngError::BadRequest(format!(
+                "flint: unsupported KvFormat {other:?}"
+            ))),
         }
     }
 

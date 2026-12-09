@@ -95,6 +95,7 @@ pub(in crate::kernels::cuda) mod inkling_controller;
 pub(in crate::kernels::cuda) mod kv8_append;
 pub(in crate::kernels::cuda) mod kv8_block_table;
 pub(in crate::kernels::cuda) mod kv_f16_append;
+pub(in crate::kernels::cuda) mod kv_packed_attn;
 pub(in crate::kernels::cuda) mod logit_mask;
 pub(in crate::kernels::cuda) mod mailbox;
 pub(in crate::kernels::cuda) mod matmul_expert;

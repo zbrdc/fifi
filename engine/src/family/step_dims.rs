@@ -38,10 +38,26 @@ impl KvMode {
     pub(crate) fn format(self) -> crate::family::kv_format::KvFormat {
         match self {
             Self::Fp16 => crate::family::kv_format::KvFormat::F16,
-            Self::Int8G32 => crate::family::kv_format::KvFormat::Int8 {
+            Self::Int8G32 => crate::family::kv_format::KvFormat::INT8_G32,
+        }
+    }
+
+    /// Projects an authoritative [`crate::family::kv_format::KvFormat`] onto the legacy two-mode
+    /// decode-step ABI adapter, failing closed on formats that require the Phase C packed path.
+    #[allow(
+        dead_code,
+        reason = "Phase C adapter projecting authoritative KvFormat onto legacy KvMode"
+    )]
+    pub(crate) fn from_format(fmt: crate::family::kv_format::KvFormat) -> Result<Self, EngError> {
+        match fmt {
+            crate::family::kv_format::KvFormat::F16 => Ok(Self::Fp16),
+            crate::family::kv_format::KvFormat::Int8 {
                 group: 32,
                 scale_bytes: 2,
-            },
+            } => Ok(Self::Int8G32),
+            other => Err(EngError::BadRequest(format!(
+                "step_dims: KvMode adapter does not represent {other:?}"
+            ))),
         }
     }
 }
@@ -57,22 +73,77 @@ pub(crate) enum KvRequest {
 
 #[cfg_attr(not(test), expect(dead_code, reason = "reached by tests only"))]
 impl KvRequest {
+    /// Projects this legacy request onto the authoritative shared [`KvPrecisionPolicy`].
+    pub(crate) fn to_precision_policy(self) -> crate::family::kv_format::KvPrecisionPolicy {
+        use crate::family::kv_format::{
+            KvFormat, KvPlanePair, KvPrecisionPolicy, KvPrecisionPreset, KvTransformMeta,
+        };
+        match self {
+            Self::Fp16 => KvPrecisionPolicy::explicit_pinned(KvPlanePair::uniform(
+                KvFormat::F16,
+                KvTransformMeta::NONE,
+            )),
+            Self::Int8 => KvPrecisionPolicy::explicit_pinned(KvPlanePair::uniform(
+                KvFormat::INT8_G32,
+                KvTransformMeta::NONE,
+            )),
+            Self::Auto => KvPrecisionPolicy::from_preset(KvPrecisionPreset::Quality),
+        }
+    }
+
     /// `budget` is the frozen headroom of the host, passed by the admission caller; there is no
     /// default number here, and `Auto` without a frozen budget is an error, not a guess.
+    /// Delegates to the shared [`crate::family::kv_format::KvPrecisionPolicy`] resolver so
+    /// admission uses one authoritative precision policy contract.
     pub(crate) fn resolve(
         self,
         fp16_bytes: usize,
         budget: Option<usize>,
     ) -> Result<KvMode, EngError> {
-        match (self, budget) {
-            (Self::Fp16, _) => Ok(KvMode::Fp16),
-            (Self::Int8, _) => Ok(KvMode::Int8G32),
-            (Self::Auto, Some(budget)) if fp16_bytes <= budget => Ok(KvMode::Fp16),
-            (Self::Auto, Some(_)) => Ok(KvMode::Int8G32),
-            (Self::Auto, None) => Err(EngError::BadRequest(
+        use crate::family::kv_format::{
+            KvCandidateCapability, KvCapabilityTriad, KvFallbackReason, KvFormat, KvPlanePair,
+            KvQualificationScope, KvTransformMeta,
+        };
+        if matches!(self, Self::Auto) && budget.is_none() {
+            return Err(EngError::BadRequest(
                 "KV mode auto needs the frozen headroom budget of this host".to_owned(),
-            )),
+            ));
         }
+        let policy = self.to_precision_policy();
+        let candidates = [
+            KvCandidateCapability {
+                pair: KvPlanePair::uniform(KvFormat::F16, KvTransformMeta::NONE),
+                caps: KvCapabilityTriad {
+                    can_store: true,
+                    can_convert_and_consume: true,
+                    has_native_arithmetic: true,
+                },
+                qualification: KvQualificationScope::Reference,
+                bytes_per_position: fp16_bytes as u64,
+                perf_rank: 1,
+                quality_rank: 0,
+                unavailable_reason: KvFallbackReason::None,
+            },
+            KvCandidateCapability {
+                pair: KvPlanePair::uniform(KvFormat::INT8_G32, KvTransformMeta::NONE),
+                caps: KvCapabilityTriad {
+                    can_store: true,
+                    can_convert_and_consume: true,
+                    has_native_arithmetic: false,
+                },
+                qualification: KvQualificationScope::QualifiedAutomatic,
+                bytes_per_position: 0,
+                perf_rank: 0,
+                quality_rank: 1,
+                unavailable_reason: KvFallbackReason::None,
+            },
+        ];
+        let budget_u64 = match self {
+            Self::Auto => budget.map(|b| b as u64),
+            Self::Fp16 | Self::Int8 => None,
+        };
+        let resolved = policy.resolve(&candidates, 1, budget_u64, false)?;
+        KvMode::from_format(resolved.effective.k)
     }
 }
 

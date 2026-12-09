@@ -26,7 +26,7 @@ use std::rc::Rc;
 
 use super::FAMILY;
 use crate::EngError;
-use crate::family::kv_format::KvRowShape;
+use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::kv_ring::{KvRing, ring_cells};
 use crate::family::project::cuda::CudaWeights;
 use crate::family::step::attend::Scoring;
@@ -118,11 +118,27 @@ impl Geometry {
             .collect()
     }
 
-    /// The state layout of `recipe` over `cells` positions.
+    /// The state layout of `recipe` over `cells` positions using the default `Int8G32` KV format.
     pub(crate) fn layout(
         &self,
         recipe: &[Layer],
         cells: usize,
+    ) -> Result<StepStateLayout, EngError> {
+        self.layout_with_format(recipe, cells, KV_INT8_G32)
+    }
+
+    /// The state layout of `recipe` over `cells` positions using any caller-selected [`KvFormat`]
+    /// (removing Gemma-4's hardcoded `Int8G32` constraint so F16 and packed formats work via the
+    /// shared `KvFormat` contract).
+    #[allow(
+        dead_code,
+        reason = "Phase C caller migration removing hardcoded Int8G32 on Gemma-4/Bolt layout"
+    )]
+    pub(crate) fn layout_with_format(
+        &self,
+        recipe: &[Layer],
+        cells: usize,
+        kv_format: KvFormat,
     ) -> Result<StepStateLayout, EngError> {
         StepStateLayout::from_step_layers(cells, recipe, None, |slot, _| {
             let attn = self.layer(slot)?;
@@ -135,7 +151,7 @@ impl Geometry {
                 None => None,
             };
             Ok(AttentionSpec::uniform(
-                KV_INT8_G32,
+                kv_format,
                 KvRowShape {
                     heads_kv: attn.kv_heads as u64,
                     head_dim: attn.head_dim as u64,

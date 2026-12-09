@@ -13,7 +13,9 @@
 //! - Explicit separation between logical sequence commitments and physical GPU block allocation,
 //!   with pre-mutation CoW reservation and transient peak accounting.
 
-use crate::family::kv_format::KvTransformMeta;
+use crate::family::kv_format::{
+    DEFAULT_PLANE_ALIGN, KvBlockReprDesc, KvFormat, KvPlanePair, KvRowShape, KvTransformMeta,
+};
 
 /// Fixed tokens per physical KV8 block (`128`, matching `SessionParkStore::BLOCK_TOKENS`).
 pub(crate) const COW_KV_BLOCK_TOKENS: usize = 128;
@@ -78,12 +80,36 @@ impl CowKvGeometry {
             )
     }
 
-    /// Physical VRAM bytes of one 128-token block across all attention visits and all 4 KV8 planes.
+    /// Authoritative [`KvBlockReprDesc`] derived from [`KvFormat`] and this pool's geometry
+    /// (Group C physical backing contract — replaces fixed Int8G32 stride math).
+    #[allow(
+        dead_code,
+        reason = "Group C physical backing descriptor projection for StepCowPool"
+    )]
+    pub(crate) fn block_repr_desc(&self) -> Result<KvBlockReprDesc, crate::EngError> {
+        let fmt = if self.q8_kv {
+            KvFormat::INT8_G32
+        } else {
+            KvFormat::F16
+        };
+        KvBlockReprDesc::derive(
+            KvPlanePair::uniform(fmt, self.kv_transform),
+            KvRowShape {
+                heads_kv: self.heads_kv as u64,
+                head_dim: self.head_dim as u64,
+            },
+            self.attend_slots,
+            COW_KV_BLOCK_TOKENS,
+            DEFAULT_PLANE_ALIGN,
+        )
+    }
+
+    /// Physical VRAM bytes of one 128-token block across all attention visits, derived from the
+    /// authoritative shared [`KvBlockReprDesc`] / [`KvFormat`] contract.
     pub(crate) fn bytes_per_block(&self) -> usize {
-        let per_pos = self.heads_kv * 2 * (self.head_dim + (self.head_dim / 32) * 2);
-        per_pos
-            .saturating_mul(COW_KV_BLOCK_TOKENS)
-            .saturating_mul(self.attend_slots)
+        self.block_repr_desc()
+            .and_then(|d| d.numerical_bytes_per_block())
+            .unwrap_or(0)
     }
 }
 

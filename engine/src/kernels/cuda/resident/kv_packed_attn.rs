@@ -1,0 +1,1820 @@
+//! Safe CUDA wrappers for Phase C genuine packed KV append and disjoint-register key-parallel
+//! peak split-KV decode attention (`native/resident/kv_packed_attn.cu`).
+//!
+//! Derives every physical plane byte extent directly from authoritative
+//! [`crate::family::kv_format::KvFormat`] and [`crate::family::kv_format::KvPlanePair`] rather
+//! than hardcoding fixed `Int8G32` strides.
+#![allow(
+    dead_code,
+    reason = "Phase C P1/P2 packed KV kernels verified by device parity, storage, and timing gates before serving promotion"
+)]
+
+use std::ffi::c_int;
+
+use crate::EngError;
+use crate::family::kv_format::{KvFormat, KvPlanePair, KvRowShape};
+use crate::kernels::cuda::context::{
+    Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
+};
+use crate::kernels::cuda::native::resident::kv_packed_attn::{
+    AttnPackedDecodeRaw, KV_PACKED_INT4_ASYM_G32, KV_PACKED_INT4_SYM_G32, KV_PACKED_INT4_SYM_G64,
+    KV_PACKED_INT5_SYM_G32, KV_PACKED_INT6_SYM_G32, KV_PACKED_INT8_SYM_G32, KvPackedPackRaw,
+    PACKED_HADAMARD_SKIP_SEED, attn_packed_decode_launch, kv_packed_pack_launch,
+};
+
+pub(crate) const HADAMARD_SKIP_SEED: u64 = PACKED_HADAMARD_SKIP_SEED;
+
+const MAX_HEADS: usize = 256;
+const MAX_KV_HEADS: usize = 64;
+const MAX_ROWS: usize = 65_535;
+const MAX_CELLS: usize = (1 << 30) - 1;
+const MAX_SPLITS: usize = 128;
+
+/// Backend ABI projection of supported packed KV plane modes, derived strictly from authoritative
+/// [`KvFormat`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum KvPackedPlaneMode {
+    Int4SymG32,
+    Int4SymG64,
+    Int4AsymG32,
+    Int6SymG32,
+    Int5SymG32,
+    Int8SymG32,
+}
+
+impl KvPackedPlaneMode {
+    /// Projects an authoritative [`KvFormat`] onto the CUDA packed plane ABI, failing closed on
+    /// unsupported representations.
+    pub(crate) fn from_kv_format(fmt: KvFormat) -> Result<Self, EngError> {
+        match fmt {
+            KvFormat::Int4 {
+                group: 32,
+                scale_bytes: 2,
+            } => Ok(Self::Int4SymG32),
+            KvFormat::Int4 {
+                group: 64,
+                scale_bytes: 2,
+            } => Ok(Self::Int4SymG64),
+            KvFormat::Int4Asym {
+                group: 32,
+                param_bytes: 2,
+            } => Ok(Self::Int4AsymG32),
+            KvFormat::Int6 {
+                group: 32,
+                scale_bytes: 2,
+            } => Ok(Self::Int6SymG32),
+            KvFormat::Int5 {
+                group: 32,
+                scale_bytes: 2,
+            } => Ok(Self::Int5SymG32),
+            KvFormat::Int8 {
+                group: 32,
+                scale_bytes: 2,
+            } => Ok(Self::Int8SymG32),
+            other => Err(EngError::BadRequest(format!(
+                "kv_packed_attn: unsupported KvFormat {other:?}"
+            ))),
+        }
+    }
+
+    pub(crate) const fn kv_format(self) -> KvFormat {
+        match self {
+            Self::Int4SymG32 => KvFormat::INT4_G32,
+            Self::Int4SymG64 => KvFormat::INT4_G64,
+            Self::Int4AsymG32 => KvFormat::INT4_ASYM_G32,
+            Self::Int6SymG32 => KvFormat::INT6_G32,
+            Self::Int5SymG32 => KvFormat::INT5_G32,
+            Self::Int8SymG32 => KvFormat::INT8_G32,
+        }
+    }
+
+    pub(crate) const fn abi_code(self) -> c_int {
+        match self {
+            Self::Int4SymG32 => KV_PACKED_INT4_SYM_G32,
+            Self::Int4SymG64 => KV_PACKED_INT4_SYM_G64,
+            Self::Int4AsymG32 => KV_PACKED_INT4_ASYM_G32,
+            Self::Int6SymG32 => KV_PACKED_INT6_SYM_G32,
+            Self::Int5SymG32 => KV_PACKED_INT5_SYM_G32,
+            Self::Int8SymG32 => KV_PACKED_INT8_SYM_G32,
+        }
+    }
+
+    /// Returns `(lo_bytes, hi_bytes, scale_bytes)` for `[n_kv_head][cells][head_dim]`, derived
+    /// directly from authoritative [`KvFormat`] byte arithmetic.
+    pub(crate) fn plane_buffer_bytes(
+        self,
+        n_kv_head: usize,
+        cells: usize,
+        head_dim: usize,
+    ) -> Result<(usize, usize, usize), EngError> {
+        let row = KvRowShape {
+            heads_kv: n_kv_head as u64,
+            head_dim: head_dim as u64,
+        };
+        let fmt = self.kv_format();
+        let (lo_row, hi_row) = fmt.split_plane_bytes(row)?;
+        let sc_row = fmt.scale_bytes(row)?;
+        let mul = |r: u64| -> Result<usize, EngError> {
+            let r_us = usize::try_from(r)
+                .map_err(|_| EngError::MemoryPlan("kv_packed_attn: row bytes overflow".into()))?;
+            r_us.checked_mul(cells)
+                .ok_or_else(|| EngError::MemoryPlan("kv_packed_attn: plane bytes overflow".into()))
+        };
+        Ok((mul(lo_row)?, mul(hi_row)?, mul(sc_row)?))
+    }
+}
+
+/// Pure byte size of the split-KV partial scratch buffer (`f32 [n_kv_head][splits][G][2 + D]`).
+pub(crate) fn attn_packed_part_bytes(
+    n_head: usize,
+    splits: usize,
+    head_dim: usize,
+) -> Result<usize, EngError> {
+    n_head
+        .checked_mul(splits)
+        .and_then(|v| v.checked_mul(2 + head_dim))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| EngError::MemoryPlan("attn_packed_part_bytes overflow".into()))
+}
+
+/// Pure byte size of one FP16 sink sidecar plane (`fp16 [n_kv_head][sink_tokens][head_dim]`).
+pub(crate) fn sink_sidecar_plane_bytes(
+    n_kv_head: usize,
+    sink_tokens: usize,
+    head_dim: usize,
+) -> Result<usize, EngError> {
+    n_kv_head
+        .checked_mul(sink_tokens)
+        .and_then(|v| v.checked_mul(head_dim))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| EngError::MemoryPlan("sink_sidecar_plane_bytes overflow".into()))
+}
+
+fn rule(tag: &str, detail: &str) -> EngError {
+    EngError::BadRequest(format!("{tag}: {detail}"))
+}
+
+fn to_int(tag: &str, value: usize) -> Result<c_int, EngError> {
+    c_int::try_from(value).map_err(|_| rule(tag, &format!("{value} exceeds i32::MAX")))
+}
+
+fn check_geometry(
+    tag: &str,
+    head_dim: usize,
+    n_head: Option<usize>,
+    n_kv_head: usize,
+) -> Result<(), EngError> {
+    if head_dim != 128 && head_dim != 256 {
+        return Err(rule(
+            tag,
+            &format!("head_dim {head_dim} not in {{128, 256}}"),
+        ));
+    }
+    if !(1..=MAX_KV_HEADS).contains(&n_kv_head) {
+        return Err(rule(tag, &format!("n_kv_head {n_kv_head} out of range")));
+    }
+    if let Some(nh) = n_head {
+        if !(1..=MAX_HEADS).contains(&nh) || !nh.is_multiple_of(n_kv_head) {
+            return Err(rule(
+                tag,
+                &format!("invalid n_head={nh} for n_kv_head={n_kv_head}"),
+            ));
+        }
+        let g = nh / n_kv_head;
+        let ok = matches!((head_dim, g), (256, 8) | (256, 4) | (128, 8) | (128, 16));
+        if !ok {
+            return Err(rule(
+                tag,
+                &format!("unsupported (head_dim={head_dim}, G={g}) peak geometry"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Borrowed device ranges for one packed K or V plane (`lo` + optional split-plane `hi` + `scales`).
+pub(crate) struct KvPackedPlane<'b> {
+    pub(crate) mode: KvPackedPlaneMode,
+    pub(crate) lo: DeviceRange<'b>,
+    pub(crate) hi: Option<DeviceRange<'b>>,
+    pub(crate) scales: DeviceRange<'b>,
+}
+
+/// Append/pack call for `[rows][n_kv_head][head_dim]` F32 K/V inputs into genuine packed planes.
+pub(crate) struct KvPackedPackCall<'b> {
+    pub(crate) k: DeviceRange<'b>,
+    pub(crate) v: DeviceRange<'b>,
+    pub(crate) k_plane: KvPackedPlane<'b>,
+    pub(crate) v_plane: KvPackedPlane<'b>,
+    pub(crate) k_sink: Option<DeviceRange<'b>>,
+    pub(crate) v_sink: Option<DeviceRange<'b>>,
+    pub(crate) sign_seed: u64,
+    pub(crate) pos0: usize,
+    pub(crate) rows: usize,
+    pub(crate) n_kv_head: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) cells: usize,
+    pub(crate) sink_tokens: usize,
+}
+
+/// Split-KV peak decode attention call over genuine packed K/V planes.
+pub(crate) struct AttnPackedDecodeCall<'b> {
+    pub(crate) q: DeviceRange<'b>,
+    pub(crate) k_plane: KvPackedPlane<'b>,
+    pub(crate) v_plane: KvPackedPlane<'b>,
+    pub(crate) k_sink: Option<DeviceRange<'b>>,
+    pub(crate) v_sink: Option<DeviceRange<'b>>,
+    pub(crate) part: DeviceRange<'b>,
+    pub(crate) out: DeviceRange<'b>,
+    pub(crate) sign_seed: u64,
+    pub(crate) scale: f32,
+    pub(crate) n_head: usize,
+    pub(crate) n_kv_head: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) cells: usize,
+    pub(crate) kv_len: usize,
+    pub(crate) splits: usize,
+    pub(crate) sink_tokens: usize,
+    pub(crate) apply_inverse_out: bool,
+}
+
+fn check_plane(
+    tag: &str,
+    prefix: &str,
+    plane: &KvPackedPlane<'_>,
+    n_kv_head: usize,
+    cells: usize,
+    head_dim: usize,
+) -> Result<(usize, usize, usize), EngError> {
+    let (lo_need, hi_need, sc_need) = plane.mode.plane_buffer_bytes(n_kv_head, cells, head_dim)?;
+    require_fit(prefix, &plane.lo, lo_need, 4)?;
+    require_fit(prefix, &plane.scales, sc_need, 4)?;
+    if hi_need > 0 {
+        let hi = plane
+            .hi
+            .as_ref()
+            .ok_or_else(|| rule(tag, "split-plane mode requires hi buffer"))?;
+        require_fit(prefix, hi, hi_need, 4)?;
+    }
+    Ok((lo_need, hi_need, sc_need))
+}
+
+fn check_disjoint(written: &[Claim<'_>], read: &[Claim<'_>]) -> Result<(), EngError> {
+    for (i, w) in written.iter().enumerate() {
+        for other in written[i + 1..].iter().chain(read.iter()) {
+            require_apart(w, other)?;
+        }
+    }
+    Ok(())
+}
+
+impl CudaContext {
+    /// Packs `[rows][n_kv_head][head_dim]` F32 K/V inputs into genuine packed physical planes.
+    pub(crate) fn kv_packed_pack(
+        &self,
+        stream: &DeviceStream,
+        call: KvPackedPackCall<'_>,
+    ) -> Result<(), EngError> {
+        const TAG: &str = "kv_packed_pack";
+        self.ensure_usable()?;
+        check_geometry(TAG, call.head_dim, None, call.n_kv_head)?;
+        if !(1..=MAX_ROWS).contains(&call.rows) || !(1..=MAX_CELLS).contains(&call.cells) {
+            return Err(rule(TAG, "rows or cells out of range"));
+        }
+        if call
+            .pos0
+            .checked_add(call.rows)
+            .is_none_or(|e| e > call.cells)
+        {
+            return Err(rule(TAG, "pos0 + rows exceeds cells"));
+        }
+        let in_bytes = call
+            .rows
+            .checked_mul(call.n_kv_head)
+            .and_then(|v| v.checked_mul(call.head_dim))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| EngError::MemoryPlan("kv_packed_pack input bytes overflow".into()))?;
+        require_fit("k", &call.k, in_bytes, 4)?;
+        require_fit("v", &call.v, in_bytes, 4)?;
+        let (k_lo_b, k_hi_b, k_sc_b) = check_plane(
+            TAG,
+            "k_plane",
+            &call.k_plane,
+            call.n_kv_head,
+            call.cells,
+            call.head_dim,
+        )?;
+        let (v_lo_b, v_hi_b, v_sc_b) = check_plane(
+            TAG,
+            "v_plane",
+            &call.v_plane,
+            call.n_kv_head,
+            call.cells,
+            call.head_dim,
+        )?;
+
+        let mut written = vec![
+            Claim::of("k_lo", &call.k_plane.lo, k_lo_b),
+            Claim::of("k_scales", &call.k_plane.scales, k_sc_b),
+            Claim::of("v_lo", &call.v_plane.lo, v_lo_b),
+            Claim::of("v_scales", &call.v_plane.scales, v_sc_b),
+        ];
+        if let Some(ref hi) = call.k_plane.hi {
+            written.push(Claim::of("k_hi", hi, k_hi_b));
+        }
+        if let Some(ref hi) = call.v_plane.hi {
+            written.push(Claim::of("v_hi", hi, v_hi_b));
+        }
+        if call.sink_tokens > 0 {
+            let sbytes = sink_sidecar_plane_bytes(call.n_kv_head, call.sink_tokens, call.head_dim)?;
+            let ks = call
+                .k_sink
+                .as_ref()
+                .ok_or_else(|| rule(TAG, "sink_tokens > 0 requires k_sink"))?;
+            let vs = call
+                .v_sink
+                .as_ref()
+                .ok_or_else(|| rule(TAG, "sink_tokens > 0 requires v_sink"))?;
+            require_fit("k_sink", ks, sbytes, 4)?;
+            require_fit("v_sink", vs, sbytes, 4)?;
+            written.push(Claim::of("k_sink", ks, sbytes));
+            written.push(Claim::of("v_sink", vs, sbytes));
+        }
+        let read = [
+            Claim::of("k", &call.k, in_bytes),
+            Claim::of("v", &call.v, in_bytes),
+        ];
+        check_disjoint(&written, &read)?;
+
+        let raw = KvPackedPackRaw {
+            k: self.raw_range(&call.k)?,
+            v: self.raw_range(&call.v)?,
+            k_lo: self.raw_range(&call.k_plane.lo)?,
+            k_hi: call
+                .k_plane
+                .hi
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
+            k_scales: self.raw_range(&call.k_plane.scales)?,
+            v_lo: self.raw_range(&call.v_plane.lo)?,
+            v_hi: call
+                .v_plane
+                .hi
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
+            v_scales: self.raw_range(&call.v_plane.scales)?,
+            k_sink: call
+                .k_sink
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
+            v_sink: call
+                .v_sink
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
+            sign_seed: call.sign_seed,
+            k_mode: call.k_plane.mode.abi_code(),
+            v_mode: call.v_plane.mode.abi_code(),
+            pos0: to_int(TAG, call.pos0)?,
+            rows: to_int(TAG, call.rows)?,
+            n_kv_head: to_int(TAG, call.n_kv_head)?,
+            head_dim: to_int(TAG, call.head_dim)?,
+            cells: to_int(TAG, call.cells)?,
+            sink_tokens: to_int(TAG, call.sink_tokens)?,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            kv_packed_pack_launch(raw_stream, raw)
+        })
+    }
+
+    /// Runs disjoint-register key-parallel peak split-KV decode attention over genuine packed K/V.
+    pub(crate) fn attn_packed_decode(
+        &self,
+        stream: &DeviceStream,
+        call: AttnPackedDecodeCall<'_>,
+    ) -> Result<(), EngError> {
+        const TAG: &str = "attn_packed_decode";
+        self.ensure_usable()?;
+        check_geometry(TAG, call.head_dim, Some(call.n_head), call.n_kv_head)?;
+        if !call.scale.is_finite() || call.scale <= 0.0 {
+            return Err(rule(TAG, "scale must be positive and finite"));
+        }
+        if !(1..=MAX_CELLS).contains(&call.cells)
+            || !(1..=call.cells).contains(&call.kv_len)
+            || !(1..=MAX_SPLITS).contains(&call.splits)
+        {
+            return Err(rule(TAG, "cells, kv_len, or splits out of range"));
+        }
+        let qo_bytes = call
+            .n_head
+            .checked_mul(call.head_dim)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| EngError::MemoryPlan("attn_packed_decode qo bytes overflow".into()))?;
+        let part_bytes = attn_packed_part_bytes(call.n_head, call.splits, call.head_dim)?;
+        require_fit("q", &call.q, qo_bytes, 4)?;
+        require_fit("part", &call.part, part_bytes, 4)?;
+        require_fit("out", &call.out, qo_bytes, 4)?;
+        let (k_lo_b, k_hi_b, k_sc_b) = check_plane(
+            TAG,
+            "k_plane",
+            &call.k_plane,
+            call.n_kv_head,
+            call.cells,
+            call.head_dim,
+        )?;
+        let (v_lo_b, v_hi_b, v_sc_b) = check_plane(
+            TAG,
+            "v_plane",
+            &call.v_plane,
+            call.n_kv_head,
+            call.cells,
+            call.head_dim,
+        )?;
+
+        let written = [
+            Claim::of("part", &call.part, part_bytes),
+            Claim::of("out", &call.out, qo_bytes),
+        ];
+        let mut read = vec![
+            Claim::of("q", &call.q, qo_bytes),
+            Claim::of("k_lo", &call.k_plane.lo, k_lo_b),
+            Claim::of("k_scales", &call.k_plane.scales, k_sc_b),
+            Claim::of("v_lo", &call.v_plane.lo, v_lo_b),
+            Claim::of("v_scales", &call.v_plane.scales, v_sc_b),
+        ];
+        if let Some(ref hi) = call.k_plane.hi {
+            read.push(Claim::of("k_hi", hi, k_hi_b));
+        }
+        if let Some(ref hi) = call.v_plane.hi {
+            read.push(Claim::of("v_hi", hi, v_hi_b));
+        }
+        if call.sink_tokens > 0 {
+            let sbytes = sink_sidecar_plane_bytes(call.n_kv_head, call.sink_tokens, call.head_dim)?;
+            let ks = call
+                .k_sink
+                .as_ref()
+                .ok_or_else(|| rule(TAG, "sink_tokens > 0 requires k_sink"))?;
+            let vs = call
+                .v_sink
+                .as_ref()
+                .ok_or_else(|| rule(TAG, "sink_tokens > 0 requires v_sink"))?;
+            require_fit("k_sink", ks, sbytes, 4)?;
+            require_fit("v_sink", vs, sbytes, 4)?;
+            read.push(Claim::of("k_sink", ks, sbytes));
+            read.push(Claim::of("v_sink", vs, sbytes));
+        }
+        check_disjoint(&written, &read)?;
+
+        let raw = AttnPackedDecodeRaw {
+            q: self.raw_range(&call.q)?,
+            k_lo: self.raw_range(&call.k_plane.lo)?,
+            k_hi: call
+                .k_plane
+                .hi
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
+            k_scales: self.raw_range(&call.k_plane.scales)?,
+            v_lo: self.raw_range(&call.v_plane.lo)?,
+            v_hi: call
+                .v_plane
+                .hi
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
+            v_scales: self.raw_range(&call.v_plane.scales)?,
+            k_sink: call
+                .k_sink
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
+            v_sink: call
+                .v_sink
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
+            part: self.raw_range(&call.part)?,
+            out: self.raw_range(&call.out)?,
+            sign_seed: call.sign_seed,
+            scale: call.scale,
+            k_mode: call.k_plane.mode.abi_code(),
+            v_mode: call.v_plane.mode.abi_code(),
+            n_head: to_int(TAG, call.n_head)?,
+            n_kv_head: to_int(TAG, call.n_kv_head)?,
+            head_dim: to_int(TAG, call.head_dim)?,
+            cells: to_int(TAG, call.cells)?,
+            kv_len: to_int(TAG, call.kv_len)?,
+            splits: to_int(TAG, call.splits)?,
+            sink_tokens: to_int(TAG, call.sink_tokens)?,
+            apply_inverse_out: call.apply_inverse_out,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            attn_packed_decode_launch(raw_stream, raw)
+        })
+    }
+}
+
+/// Checks whether a [`KvPlanePair`] maps directly onto a compiled packed peak kernel.
+pub(crate) fn pair_modes(
+    pair: KvPlanePair,
+) -> Result<(KvPackedPlaneMode, KvPackedPlaneMode), EngError> {
+    let km = KvPackedPlaneMode::from_kv_format(pair.k)?;
+    let vm = KvPackedPlaneMode::from_kv_format(pair.v)?;
+    Ok((km, vm))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::family::kv_format::{DEFAULT_PLANE_ALIGN, KvBlockReprDesc, KvTransformMeta};
+    use crate::family::mem::resource_ledger::{
+        PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceMetrics,
+    };
+    use crate::kernels::cuda::DeviceBuffer;
+    use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
+    use crate::kernels::cuda::resident::attn_decode_q8::{
+        AttnDecodeQ8Call, AttnQ8Shape, attn_q8_part_bytes,
+    };
+    use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape};
+    use crate::kernels::cuda::testkit;
+
+    fn rademacher_sign(seed: u64, idx: usize) -> f32 {
+        if seed == 0 {
+            return 1.0;
+        }
+        let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15u64.wrapping_mul((idx + 1) as u64));
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        if (z & 1) != 0 { -1.0 } else { 1.0 }
+    }
+
+    fn fwht_cpu(x: &mut [f32]) {
+        let n = x.len();
+        let mut stride = 1;
+        while stride < n {
+            let mut base = 0;
+            while base < n {
+                for j in 0..stride {
+                    let u = x[base + j];
+                    let w = x[base + j + stride];
+                    x[base + j] = u + w;
+                    x[base + j + stride] = u - w;
+                }
+                base += stride << 1;
+            }
+            stride <<= 1;
+        }
+        let norm = 1.0 / (n as f32).sqrt();
+        for v in x.iter_mut() {
+            *v *= norm;
+        }
+    }
+
+    fn rotate_fwd_cpu(src: &[f32], seed: u64) -> Vec<f32> {
+        if seed == HADAMARD_SKIP_SEED {
+            return src.to_vec();
+        }
+        let mut out: Vec<f32> = src
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v * rademacher_sign(seed, i))
+            .collect();
+        fwht_cpu(&mut out);
+        out
+    }
+
+    fn rotate_inv_cpu(src: &[f32], seed: u64) -> Vec<f32> {
+        if seed == HADAMARD_SKIP_SEED {
+            return src.to_vec();
+        }
+        let mut out = src.to_vec();
+        fwht_cpu(&mut out);
+        for (i, v) in out.iter_mut().enumerate() {
+            *v *= rademacher_sign(seed, i);
+        }
+        out
+    }
+
+    fn f16_roundtrip(v: f32) -> f32 {
+        half::f16::from_f32(v).to_f32()
+    }
+
+    fn quant_dequant_cpu(vals: &[f32], mode: KvPackedPlaneMode) -> Vec<f32> {
+        let mut out = vec![0.0f32; vals.len()];
+        match mode {
+            KvPackedPlaneMode::Int4SymG32 | KvPackedPlaneMode::Int4SymG64 => {
+                let g = if mode == KvPackedPlaneMode::Int4SymG64 {
+                    64
+                } else {
+                    32
+                };
+                for chunk in (0..vals.len()).step_by(g) {
+                    let amax = vals[chunk..chunk + g]
+                        .iter()
+                        .fold(0.0f32, |a, &x| a.max(x.abs()));
+                    let s = f16_roundtrip(amax / 7.0);
+                    for i in chunk..chunk + g {
+                        let q = if s == 0.0 {
+                            0
+                        } else {
+                            (vals[i] / s).round_ties_even().clamp(-7.0, 7.0) as i32
+                        };
+                        out[i] = (q as f32) * s;
+                    }
+                }
+            }
+            KvPackedPlaneMode::Int4AsymG32 => {
+                for chunk in (0..vals.len()).step_by(32) {
+                    let mn = vals[chunk..chunk + 32]
+                        .iter()
+                        .fold(f32::INFINITY, |a, &x| a.min(x));
+                    let mx = vals[chunk..chunk + 32]
+                        .iter()
+                        .fold(f32::NEG_INFINITY, |a, &x| a.max(x));
+                    let fmin = f16_roundtrip(mn);
+                    let s = f16_roundtrip((mx - fmin).max(0.0) / 15.0);
+                    for i in chunk..chunk + 32 {
+                        let q = if s == 0.0 {
+                            0
+                        } else {
+                            ((vals[i] - fmin) / s).round_ties_even().clamp(0.0, 15.0) as i32
+                        };
+                        out[i] = (q as f32) * s + fmin;
+                    }
+                }
+            }
+            KvPackedPlaneMode::Int6SymG32 => {
+                for chunk in (0..vals.len()).step_by(32) {
+                    let amax = vals[chunk..chunk + 32]
+                        .iter()
+                        .fold(0.0f32, |a, &x| a.max(x.abs()));
+                    let s = f16_roundtrip(amax / 31.0);
+                    for i in chunk..chunk + 32 {
+                        let q = if s == 0.0 {
+                            0
+                        } else {
+                            (vals[i] / s).round_ties_even().clamp(-31.0, 31.0) as i32
+                        };
+                        out[i] = (q as f32) * s;
+                    }
+                }
+            }
+            KvPackedPlaneMode::Int5SymG32 => {
+                for chunk in (0..vals.len()).step_by(32) {
+                    let amax = vals[chunk..chunk + 32]
+                        .iter()
+                        .fold(0.0f32, |a, &x| a.max(x.abs()));
+                    let s = f16_roundtrip(amax / 15.0);
+                    for i in chunk..chunk + 32 {
+                        let q = if s == 0.0 {
+                            0
+                        } else {
+                            (vals[i] / s).round_ties_even().clamp(-15.0, 15.0) as i32
+                        };
+                        out[i] = (q as f32) * s;
+                    }
+                }
+            }
+            KvPackedPlaneMode::Int8SymG32 => {
+                for chunk in (0..vals.len()).step_by(32) {
+                    let amax = vals[chunk..chunk + 32]
+                        .iter()
+                        .fold(0.0f32, |a, &x| a.max(x.abs()));
+                    let s = f16_roundtrip(amax / 127.0);
+                    for i in chunk..chunk + 32 {
+                        let q = if s == 0.0 {
+                            0
+                        } else {
+                            (vals[i] / s).round_ties_even().clamp(-127.0, 127.0) as i32
+                        };
+                        out[i] = (q as f32) * s;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn f32_slice_to_bytes(xs: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(xs.len() * 4);
+        for &v in xs {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn bytes_to_f32(bs: &[u8]) -> Vec<f32> {
+        bs.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    }
+
+    fn synth_vec(len: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed | 1;
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((s >> 40) as f32) / ((1u32 << 24) as f32) - 0.5;
+            let mult = if i % 97 == 0 { 6.5 } else { 1.4 };
+            out.push(u * mult);
+        }
+        out
+    }
+
+    struct PackedKvBuffers {
+        mode: KvPackedPlaneMode,
+        lo: DeviceBuffer,
+        hi: Option<DeviceBuffer>,
+        scales: DeviceBuffer,
+        total_bytes: usize,
+    }
+
+    impl PackedKvBuffers {
+        fn allocate(
+            ctx: &CudaContext,
+            mode: KvPackedPlaneMode,
+            n_kv_head: usize,
+            cells: usize,
+            head_dim: usize,
+        ) -> Result<Self, EngError> {
+            let (lo_b, hi_b, sc_b) = mode.plane_buffer_bytes(n_kv_head, cells, head_dim)?;
+            let lo = ctx.allocate(lo_b)?;
+            let hi = if hi_b > 0 {
+                Some(ctx.allocate(hi_b)?)
+            } else {
+                None
+            };
+            let scales = ctx.allocate(sc_b)?;
+            Ok(Self {
+                mode,
+                lo,
+                hi,
+                scales,
+                total_bytes: lo_b + hi_b + sc_b,
+            })
+        }
+
+        fn as_plane(&self) -> Result<KvPackedPlane<'_>, EngError> {
+            Ok(KvPackedPlane {
+                mode: self.mode,
+                lo: self.lo.range(0, self.lo.bytes())?,
+                hi: self
+                    .hi
+                    .as_ref()
+                    .map(|b| b.range(0, b.bytes()))
+                    .transpose()?,
+                scales: self.scales.range(0, self.scales.bytes())?,
+            })
+        }
+    }
+
+    struct ParityCase {
+        name: &'static str,
+        n_head: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+        k_mode: KvPackedPlaneMode,
+        v_mode: KvPackedPlaneMode,
+        sign_seed: u64,
+        sink_tokens: usize,
+        kv_len: usize,
+    }
+
+    #[test]
+    fn phase_c_packed_kv_parity_storage_and_ledger_across_all_modes_and_geometries() {
+        if !testkit::device_present("phase_c_packed_kv_parity") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda context");
+        let stream = ctx.stream().expect("cuda stream");
+
+        let cases = [
+            ParityCase {
+                name: "q36_int4_g32_dh_s4",
+                n_head: 16,
+                n_kv_head: 2,
+                head_dim: 256,
+                k_mode: KvPackedPlaneMode::Int4SymG32,
+                v_mode: KvPackedPlaneMode::Int4SymG32,
+                sign_seed: KvTransformMeta::FWHT_D256_SINK4_F16.layer_seed(0),
+                sink_tokens: 4,
+                kv_len: 257,
+            },
+            ParityCase {
+                name: "q36_int4_g64_dh_s4",
+                n_head: 16,
+                n_kv_head: 2,
+                head_dim: 256,
+                k_mode: KvPackedPlaneMode::Int4SymG64,
+                v_mode: KvPackedPlaneMode::Int4SymG64,
+                sign_seed: KvTransformMeta::FWHT_D256_SINK4_F16.layer_seed(1),
+                sink_tokens: 4,
+                kv_len: 257,
+            },
+            ParityCase {
+                name: "q36_int6_g32_dh",
+                n_head: 16,
+                n_kv_head: 2,
+                head_dim: 256,
+                k_mode: KvPackedPlaneMode::Int6SymG32,
+                v_mode: KvPackedPlaneMode::Int6SymG32,
+                sign_seed: KvTransformMeta::FWHT_Q8_D256.layer_seed(2),
+                sink_tokens: 0,
+                kv_len: 193,
+            },
+            ParityCase {
+                name: "q36_int4_asym_h_s4",
+                n_head: 16,
+                n_kv_head: 2,
+                head_dim: 256,
+                k_mode: KvPackedPlaneMode::Int4AsymG32,
+                v_mode: KvPackedPlaneMode::Int4AsymG32,
+                sign_seed: 0,
+                sink_tokens: 4,
+                kv_len: 193,
+            },
+            ParityCase {
+                name: "q36_int5_g32_dh",
+                n_head: 16,
+                n_kv_head: 2,
+                head_dim: 256,
+                k_mode: KvPackedPlaneMode::Int5SymG32,
+                v_mode: KvPackedPlaneMode::Int5SymG32,
+                sign_seed: KvTransformMeta::FWHT_Q8_D256.layer_seed(3),
+                sink_tokens: 0,
+                kv_len: 193,
+            },
+            ParityCase {
+                name: "q36_k8v4_sym_dh",
+                n_head: 16,
+                n_kv_head: 2,
+                head_dim: 256,
+                k_mode: KvPackedPlaneMode::Int8SymG32,
+                v_mode: KvPackedPlaneMode::Int4SymG32,
+                sign_seed: KvTransformMeta::FWHT_Q8_D256.layer_seed(4),
+                sink_tokens: 0,
+                kv_len: 193,
+            },
+            ParityCase {
+                name: "q36_k8v4_asym_h",
+                n_head: 16,
+                n_kv_head: 2,
+                head_dim: 256,
+                k_mode: KvPackedPlaneMode::Int8SymG32,
+                v_mode: KvPackedPlaneMode::Int4AsymG32,
+                sign_seed: 0,
+                sink_tokens: 0,
+                kv_len: 193,
+            },
+            ParityCase {
+                name: "q36_k6v4_sym_dh",
+                n_head: 16,
+                n_kv_head: 2,
+                head_dim: 256,
+                k_mode: KvPackedPlaneMode::Int6SymG32,
+                v_mode: KvPackedPlaneMode::Int4SymG32,
+                sign_seed: KvTransformMeta::FWHT_Q8_D256.layer_seed(5),
+                sink_tokens: 0,
+                kv_len: 193,
+            },
+            ParityCase {
+                name: "sensenova_d256_g4_int4_s4",
+                n_head: 8,
+                n_kv_head: 2,
+                head_dim: 256,
+                k_mode: KvPackedPlaneMode::Int4SymG32,
+                v_mode: KvPackedPlaneMode::Int4SymG32,
+                sign_seed: KvTransformMeta::FWHT_D256_SINK4_F16.layer_seed(0),
+                sink_tokens: 4,
+                kv_len: 131,
+            },
+            ParityCase {
+                name: "flint_d128_g8_int6_dh",
+                n_head: 16,
+                n_kv_head: 2,
+                head_dim: 128,
+                k_mode: KvPackedPlaneMode::Int6SymG32,
+                v_mode: KvPackedPlaneMode::Int6SymG32,
+                sign_seed: KvTransformMeta::FWHT_Q8_D128.layer_seed(0),
+                sink_tokens: 0,
+                kv_len: 131,
+            },
+            ParityCase {
+                name: "minicpm5_d128_g16_int4_g64_s4",
+                n_head: 32,
+                n_kv_head: 2,
+                head_dim: 128,
+                k_mode: KvPackedPlaneMode::Int4SymG64,
+                v_mode: KvPackedPlaneMode::Int4SymG64,
+                sign_seed: KvTransformMeta::FWHT_Q8_D128_SINK4_F16.layer_seed(0),
+                sink_tokens: 4,
+                kv_len: 131,
+            },
+            ParityCase {
+                name: "minicpm5_d128_g16_int5_plain",
+                n_head: 32,
+                n_kv_head: 2,
+                head_dim: 128,
+                k_mode: KvPackedPlaneMode::Int5SymG32,
+                v_mode: KvPackedPlaneMode::Int5SymG32,
+                sign_seed: HADAMARD_SKIP_SEED,
+                sink_tokens: 0,
+                kv_len: 131,
+            },
+        ];
+
+        for &ParityCase {
+            name,
+            n_head,
+            n_kv_head,
+            head_dim,
+            k_mode,
+            v_mode,
+            sign_seed,
+            sink_tokens,
+            kv_len,
+        } in &cases
+        {
+            let cells = kv_len + 16;
+            let g = n_head / n_kv_head;
+            let scale = 1.0 / (head_dim as f32).sqrt();
+
+            let q_host = synth_vec(n_head * head_dim, 0x1001 + kv_len as u64);
+            let k_host = synth_vec(kv_len * n_kv_head * head_dim, 0x2002 + head_dim as u64);
+            let v_host = synth_vec(kv_len * n_kv_head * head_dim, 0x3003 + g as u64);
+
+            let d_q = ctx.upload(&f32_slice_to_bytes(&q_host)).unwrap();
+            let d_k = ctx.upload(&f32_slice_to_bytes(&k_host)).unwrap();
+            let d_v = ctx.upload(&f32_slice_to_bytes(&v_host)).unwrap();
+
+            let k_bufs =
+                PackedKvBuffers::allocate(&ctx, k_mode, n_kv_head, cells, head_dim).unwrap();
+            let v_bufs =
+                PackedKvBuffers::allocate(&ctx, v_mode, n_kv_head, cells, head_dim).unwrap();
+            let sink_bytes = if sink_tokens > 0 {
+                sink_sidecar_plane_bytes(n_kv_head, sink_tokens, head_dim).unwrap()
+            } else {
+                0
+            };
+            let d_k_sink = (sink_bytes > 0).then(|| ctx.allocate(sink_bytes).unwrap());
+            let d_v_sink = (sink_bytes > 0).then(|| ctx.allocate(sink_bytes).unwrap());
+
+            // Verify genuine packed physical byte count matches authoritative KvPlanePair +
+            // KvBlockReprDesc + ResourceLedger (strictly smaller than Int8G32 carrier!).
+            let pair = KvPlanePair::asymmetric(
+                k_mode.kv_format(),
+                v_mode.kv_format(),
+                KvTransformMeta::NONE,
+            );
+            let row_shape = KvRowShape {
+                heads_kv: n_kv_head as u64,
+                head_dim: head_dim as u64,
+            };
+            let expected_kv_bytes =
+                (pair.layer_position_bytes(row_shape).unwrap() as usize) * cells;
+            assert_eq!(k_bufs.total_bytes + v_bufs.total_bytes, expected_kv_bytes);
+            let q8_bytes =
+                (KvFormat::INT8_G32.layer_position_bytes(row_shape).unwrap() as usize) * cells;
+            assert!(k_bufs.total_bytes + v_bufs.total_bytes < q8_bytes);
+
+            let ledger = ResourceLedger::discrete(24 << 30, 64 << 30);
+            let actual_alloc = (k_bufs.total_bytes + v_bufs.total_bytes + 2 * sink_bytes) as u64;
+            let live_occ = (pair.layer_position_bytes(row_shape).unwrap() * kv_len as u64)
+                + (2 * sink_bytes) as u64;
+            ledger.set_category_for_test(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+                ResourceMetrics {
+                    logical_bytes: actual_alloc,
+                    backed_bytes: actual_alloc,
+                    occupied_bytes: live_occ,
+                    live_bytes: actual_alloc,
+                    peak_live_bytes: actual_alloc,
+                    ..ResourceMetrics::default()
+                },
+            );
+            let snap = ledger.snapshot();
+            assert_eq!(
+                snap.domain(PhysicalMemoryDomain::DiscreteDevice)
+                    .backed_bytes,
+                actual_alloc
+            );
+            assert_eq!(
+                snap.domain(PhysicalMemoryDomain::DiscreteDevice)
+                    .occupied_bytes,
+                live_occ
+            );
+            let desc =
+                KvBlockReprDesc::derive(pair, row_shape, 1, 128, DEFAULT_PLANE_ALIGN).unwrap();
+            assert_eq!(
+                desc.numerical_bytes_per_block().unwrap(),
+                (pair.layer_position_bytes(row_shape).unwrap() as usize) * 128
+            );
+
+            // Pack in two chunks to exercise non-zero pos0 + sink boundary.
+            let c1 = 11.min(kv_len);
+            ctx.kv_packed_pack(
+                &stream,
+                KvPackedPackCall {
+                    k: d_k.range(0, c1 * n_kv_head * head_dim * 4).unwrap(),
+                    v: d_v.range(0, c1 * n_kv_head * head_dim * 4).unwrap(),
+                    k_plane: k_bufs.as_plane().unwrap(),
+                    v_plane: v_bufs.as_plane().unwrap(),
+                    k_sink: d_k_sink.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                    v_sink: d_v_sink.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                    sign_seed,
+                    pos0: 0,
+                    rows: c1,
+                    n_kv_head,
+                    head_dim,
+                    cells,
+                    sink_tokens,
+                },
+            )
+            .unwrap();
+            if kv_len > c1 {
+                let off = c1 * n_kv_head * head_dim * 4;
+                let rem = (kv_len - c1) * n_kv_head * head_dim * 4;
+                ctx.kv_packed_pack(
+                    &stream,
+                    KvPackedPackCall {
+                        k: d_k.range(off, rem).unwrap(),
+                        v: d_v.range(off, rem).unwrap(),
+                        k_plane: k_bufs.as_plane().unwrap(),
+                        v_plane: v_bufs.as_plane().unwrap(),
+                        k_sink: d_k_sink.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                        v_sink: d_v_sink.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                        sign_seed,
+                        pos0: c1,
+                        rows: kv_len - c1,
+                        n_kv_head,
+                        head_dim,
+                        cells,
+                        sink_tokens,
+                    },
+                )
+                .unwrap();
+            }
+
+            let mut gpu_outs = Vec::new();
+            for splits in [1usize, 8usize] {
+                let part_b = attn_packed_part_bytes(n_head, splits, head_dim).unwrap();
+                let d_part = ctx.allocate(part_b).unwrap();
+                let d_out = ctx.allocate(n_head * head_dim * 4).unwrap();
+                ctx.attn_packed_decode(
+                    &stream,
+                    AttnPackedDecodeCall {
+                        q: d_q.range(0, d_q.bytes()).unwrap(),
+                        k_plane: k_bufs.as_plane().unwrap(),
+                        v_plane: v_bufs.as_plane().unwrap(),
+                        k_sink: d_k_sink.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                        v_sink: d_v_sink.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                        part: d_part.range(0, d_part.bytes()).unwrap(),
+                        out: d_out.range(0, d_out.bytes()).unwrap(),
+                        sign_seed,
+                        scale,
+                        n_head,
+                        n_kv_head,
+                        head_dim,
+                        cells,
+                        kv_len,
+                        splits,
+                        sink_tokens,
+                        apply_inverse_out: true,
+                    },
+                )
+                .unwrap();
+                stream.synchronize().unwrap();
+                let mut raw_out = vec![0u8; d_out.bytes()];
+                ctx.download(&d_out, &mut raw_out).unwrap();
+                gpu_outs.push(bytes_to_f32(&raw_out));
+            }
+
+            // CPU FP32 reference for the identical quantized representation + sink sidecar.
+            let mut ref_out = vec![0.0f32; n_head * head_dim];
+            for kvh in 0..n_kv_head {
+                let mut k_deq = Vec::with_capacity(kv_len);
+                let mut v_deq = Vec::with_capacity(kv_len);
+                for pos in 0..kv_len {
+                    let base = (pos * n_kv_head + kvh) * head_dim;
+                    let kr = rotate_fwd_cpu(&k_host[base..base + head_dim], sign_seed);
+                    let vr = rotate_fwd_cpu(&v_host[base..base + head_dim], sign_seed);
+                    if pos < sink_tokens {
+                        k_deq.push(kr.into_iter().map(f16_roundtrip).collect::<Vec<_>>());
+                        v_deq.push(vr.into_iter().map(f16_roundtrip).collect::<Vec<_>>());
+                    } else {
+                        k_deq.push(quant_dequant_cpu(&kr, k_mode));
+                        v_deq.push(quant_dequant_cpu(&vr, v_mode));
+                    }
+                }
+                for gh in 0..g {
+                    let h = kvh * g + gh;
+                    let qr = rotate_fwd_cpu(&q_host[h * head_dim..(h + 1) * head_dim], sign_seed);
+                    let mut scores = Vec::with_capacity(kv_len);
+                    let mut max_s = f32::NEG_INFINITY;
+                    for kv in &k_deq {
+                        let dot: f32 = qr.iter().zip(kv.iter()).map(|(&a, &b)| a * b).sum();
+                        let s = dot * scale;
+                        max_s = max_s.max(s);
+                        scores.push(s);
+                    }
+                    let mut sum_w = 0.0f32;
+                    let mut acc = vec![0.0f32; head_dim];
+                    for (pos, &sc) in scores.iter().enumerate() {
+                        let w = (sc - max_s).exp();
+                        sum_w += w;
+                        for d in 0..head_dim {
+                            acc[d] += w * v_deq[pos][d];
+                        }
+                    }
+                    for v in acc.iter_mut() {
+                        *v /= sum_w;
+                    }
+                    let inv = rotate_inv_cpu(&acc, sign_seed);
+                    ref_out[h * head_dim..(h + 1) * head_dim].copy_from_slice(&inv);
+                }
+            }
+
+            for (idx, splits) in [1usize, 8usize].into_iter().enumerate() {
+                let got = &gpu_outs[idx];
+                let mut max_abs = 0.0f32;
+                let mut sq_err = 0.0f64;
+                let mut sq_ref = 0.0f64;
+                for (&a, &b) in got.iter().zip(ref_out.iter()) {
+                    assert!(
+                        a.is_finite(),
+                        "{name} splits={splits}: non-finite GPU output"
+                    );
+                    max_abs = max_abs.max((a - b).abs());
+                    let d = (a - b) as f64;
+                    sq_err += d * d;
+                    sq_ref += (b as f64) * (b as f64);
+                }
+                let rel_l2 = (sq_err / sq_ref.max(1e-30)).sqrt();
+                println!(
+                    "[phase_c_parity] {name:30} splits={splits} max_abs={max_abs:.3e} rel_l2={rel_l2:.3e} bytes={actual_alloc} vs_q8={:.2}%",
+                    (actual_alloc as f64 / q8_bytes as f64 - 1.0) * 100.0
+                );
+                assert!(
+                    rel_l2 < 1e-4 && max_abs < 2e-4,
+                    "{name} splits={splits}: parity failed (rel_l2={rel_l2:.3e}, max_abs={max_abs:.3e})"
+                );
+            }
+        }
+        testkit::record_gpu_passed(
+            "phase_c_packed_kv_parity_storage_and_ledger_across_all_modes_and_geometries",
+        );
+    }
+
+    fn sample_gpu_power_watts() -> Option<f64> {
+        let out = std::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=power.draw", "--format=csv,noheader,nounits"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(out.stdout).ok()?;
+        text.lines().next()?.trim().parse::<f64>().ok()
+    }
+
+    fn sample_window_power_watts() -> Option<f64> {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let w0 = sample_gpu_power_watts()?;
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let w1 = sample_gpu_power_watts()?;
+        Some(0.5 * (w0 + w1))
+    }
+
+    #[test]
+    fn phase_c_packed_kv_decode_bandwidth_benchmark_vs_q8_peak() {
+        if !testkit::device_present("phase_c_packed_kv_bench") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda context");
+        let stream = ctx.stream().expect("cuda stream");
+
+        let n_head = 16usize;
+        let n_kv_head = 2usize;
+        let head_dim = 256usize;
+        let kv_len = 32_768usize;
+        let cells = kv_len;
+        // 82 splits * 2 kv_heads = 164 blocks = exact 2 blocks/SM across RTX 3090's 82 SMs.
+        let splits = 82usize;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let iters = 40usize;
+        let energy_iters = 6000usize;
+
+        let q_host = synth_vec(n_head * head_dim, 0x9911);
+        let d_q = ctx.upload(&f32_slice_to_bytes(&q_host)).unwrap();
+        let d_out = ctx.allocate(n_head * head_dim * 4).unwrap();
+
+        let q8_code_b = n_kv_head * cells * head_dim;
+        let q8_scale_b = n_kv_head * cells * (head_dim / 32) * 2;
+        let d_k8 = ctx.allocate(q8_code_b).unwrap();
+        let d_ks8 = ctx.allocate(q8_scale_b).unwrap();
+        let d_v8 = ctx.allocate(q8_code_b).unwrap();
+        let d_vs8 = ctx.allocate(q8_scale_b).unwrap();
+        let chunk_vals = synth_vec(64 * n_kv_head * head_dim, 0x7777);
+        let d_k_in = ctx.upload(&f32_slice_to_bytes(&chunk_vals)).unwrap();
+        let d_v_in = ctx.upload(&f32_slice_to_bytes(&chunk_vals)).unwrap();
+        let e0 = ctx.event_timing().unwrap();
+        let e1 = ctx.event_timing().unwrap();
+        stream.synchronize().unwrap();
+        stream.record_timing(&e0).unwrap();
+        for p in (0..kv_len).step_by(64) {
+            ctx.kv8_chunk(
+                &stream,
+                Kv8Shape::linear(64, n_kv_head, head_dim, cells, Kv8CodeScale::StoredHalf),
+                Kv8Data {
+                    k: d_k_in.range(0, d_k_in.bytes()).unwrap(),
+                    v: d_v_in.range(0, d_v_in.bytes()).unwrap(),
+                    k_codes: d_k8.range(0, d_k8.bytes()).unwrap(),
+                    k_scales: d_ks8.range(0, d_ks8.bytes()).unwrap(),
+                    v_codes: d_v8.range(0, d_v8.bytes()).unwrap(),
+                    v_scales: d_vs8.range(0, d_vs8.bytes()).unwrap(),
+                },
+                p,
+            )
+            .unwrap();
+        }
+        stream.record_timing(&e1).unwrap();
+        stream.synchronize().unwrap();
+        let q8_pack_ms = e0.elapsed_ms_since(&e1).unwrap() as f64;
+        let q8_pack_us_per_64 = q8_pack_ms * 1000.0 / ((kv_len / 64) as f64);
+        let q8_pack_tok_s = (kv_len as f64) / (q8_pack_ms * 1e-3);
+        let d_kv_len = ctx.upload(&(kv_len as i32).to_le_bytes()).unwrap();
+        let q8_part_b = attn_q8_part_bytes(1, n_kv_head, head_dim, splits).unwrap();
+        let d_q8_part = ctx.allocate(q8_part_b).unwrap();
+        let q8_shape = AttnQ8Shape {
+            m: 1,
+            n_head,
+            n_kv_head,
+            head_dim,
+            cells,
+            ld: 0,
+        };
+        let q8_split = AttnSplit {
+            max_splits: splits,
+            min_keys: 256,
+        };
+        for _ in 0..5 {
+            ctx.attn_decode_q8(
+                &stream,
+                AttnDecodeQ8Call {
+                    shape: q8_shape,
+                    span: AttnSpan::FULL,
+                    split: q8_split,
+                    scale,
+                    q: d_q.range(0, d_q.bytes()).unwrap(),
+                    proj: None,
+                    k_codes: d_k8.range(0, d_k8.bytes()).unwrap(),
+                    k_scales: d_ks8.range(0, d_ks8.bytes()).unwrap(),
+                    v_codes: d_v8.range(0, d_v8.bytes()).unwrap(),
+                    v_scales: d_vs8.range(0, d_vs8.bytes()).unwrap(),
+                    kv_len: d_kv_len.range(0, 4).unwrap(),
+                    part: d_q8_part.range(0, d_q8_part.bytes()).unwrap(),
+                    out: d_out.range(0, d_out.bytes()).unwrap(),
+                },
+            )
+            .unwrap();
+        }
+        stream.synchronize().unwrap();
+        stream.record_timing(&e0).unwrap();
+        for _ in 0..iters {
+            ctx.attn_decode_q8(
+                &stream,
+                AttnDecodeQ8Call {
+                    shape: q8_shape,
+                    span: AttnSpan::FULL,
+                    split: q8_split,
+                    scale,
+                    q: d_q.range(0, d_q.bytes()).unwrap(),
+                    proj: None,
+                    k_codes: d_k8.range(0, d_k8.bytes()).unwrap(),
+                    k_scales: d_ks8.range(0, d_ks8.bytes()).unwrap(),
+                    v_codes: d_v8.range(0, d_v8.bytes()).unwrap(),
+                    v_scales: d_vs8.range(0, d_vs8.bytes()).unwrap(),
+                    kv_len: d_kv_len.range(0, 4).unwrap(),
+                    part: d_q8_part.range(0, d_q8_part.bytes()).unwrap(),
+                    out: d_out.range(0, d_out.bytes()).unwrap(),
+                },
+            )
+            .unwrap();
+        }
+        stream.record_timing(&e1).unwrap();
+        stream.synchronize().unwrap();
+        let q8_us = (e0.elapsed_ms_since(&e1).unwrap() as f64) * 1000.0 / (iters as f64);
+        let q8_bytes = (2 * (q8_code_b + q8_scale_b)) as f64;
+        let q8_gbps = q8_bytes / (q8_us * 1e3);
+        println!(
+            "[phase_c_bench T=32768 D=256 G=8 splits={splits}] int8_g32_peak   | bytes={:.2} MiB | lat={q8_us:.1} us | bw={q8_gbps:.1} GB/s | pack64={q8_pack_us_per_64:.1} us ({:.1}M tok/s)",
+            q8_bytes / (1024.0 * 1024.0),
+            q8_pack_tok_s / 1e6
+        );
+        // Sustained energy sample for int8_g32_peak.
+        stream.record_timing(&e0).unwrap();
+        for _ in 0..energy_iters {
+            ctx.attn_decode_q8(
+                &stream,
+                AttnDecodeQ8Call {
+                    shape: q8_shape,
+                    span: AttnSpan::FULL,
+                    split: q8_split,
+                    scale,
+                    q: d_q.range(0, d_q.bytes()).unwrap(),
+                    proj: None,
+                    k_codes: d_k8.range(0, d_k8.bytes()).unwrap(),
+                    k_scales: d_ks8.range(0, d_ks8.bytes()).unwrap(),
+                    v_codes: d_v8.range(0, d_v8.bytes()).unwrap(),
+                    v_scales: d_vs8.range(0, d_vs8.bytes()).unwrap(),
+                    kv_len: d_kv_len.range(0, 4).unwrap(),
+                    part: d_q8_part.range(0, d_q8_part.bytes()).unwrap(),
+                    out: d_out.range(0, d_out.bytes()).unwrap(),
+                },
+            )
+            .unwrap();
+        }
+        stream.record_timing(&e1).unwrap();
+        let w_q8 = sample_window_power_watts();
+        stream.synchronize().unwrap();
+        if let Some(w) = w_q8 {
+            let ms = e0.elapsed_ms_since(&e1).unwrap() as f64;
+            let mj = w * ms / (energy_iters as f64);
+            println!(
+                "[phase_c_energy T=32768 D=256 G=8] int8_g32_peak   | power={w:.1} W | span={ms:.1} ms | energy={mj:.3} mJ/layer-step"
+            );
+        }
+        // Matched Hadamard Q8 peak baseline (`attn_decode_q8_hadamard`).
+        let q8_dh_seed = KvTransformMeta::FWHT_Q8_D256.layer_seed(0);
+        for _ in 0..5 {
+            ctx.attn_decode_q8_hadamard(
+                &stream,
+                AttnDecodeQ8Call {
+                    shape: q8_shape,
+                    span: AttnSpan::FULL,
+                    split: q8_split,
+                    scale,
+                    q: d_q.range(0, d_q.bytes()).unwrap(),
+                    proj: None,
+                    k_codes: d_k8.range(0, d_k8.bytes()).unwrap(),
+                    k_scales: d_ks8.range(0, d_ks8.bytes()).unwrap(),
+                    v_codes: d_v8.range(0, d_v8.bytes()).unwrap(),
+                    v_scales: d_vs8.range(0, d_vs8.bytes()).unwrap(),
+                    kv_len: d_kv_len.range(0, 4).unwrap(),
+                    part: d_q8_part.range(0, d_q8_part.bytes()).unwrap(),
+                    out: d_out.range(0, d_out.bytes()).unwrap(),
+                },
+                q8_dh_seed,
+            )
+            .unwrap();
+        }
+        stream.synchronize().unwrap();
+        stream.record_timing(&e0).unwrap();
+        for _ in 0..iters {
+            ctx.attn_decode_q8_hadamard(
+                &stream,
+                AttnDecodeQ8Call {
+                    shape: q8_shape,
+                    span: AttnSpan::FULL,
+                    split: q8_split,
+                    scale,
+                    q: d_q.range(0, d_q.bytes()).unwrap(),
+                    proj: None,
+                    k_codes: d_k8.range(0, d_k8.bytes()).unwrap(),
+                    k_scales: d_ks8.range(0, d_ks8.bytes()).unwrap(),
+                    v_codes: d_v8.range(0, d_v8.bytes()).unwrap(),
+                    v_scales: d_vs8.range(0, d_vs8.bytes()).unwrap(),
+                    kv_len: d_kv_len.range(0, 4).unwrap(),
+                    part: d_q8_part.range(0, d_q8_part.bytes()).unwrap(),
+                    out: d_out.range(0, d_out.bytes()).unwrap(),
+                },
+                q8_dh_seed,
+            )
+            .unwrap();
+        }
+        stream.record_timing(&e1).unwrap();
+        stream.synchronize().unwrap();
+        let q8_dh_us = (e0.elapsed_ms_since(&e1).unwrap() as f64) * 1000.0 / (iters as f64);
+        let q8_dh_gbps = q8_bytes / (q8_dh_us * 1e3);
+        println!(
+            "[phase_c_bench T=32768 D=256 G=8 splits={splits}] int8_g32_dh_pk  | bytes={:.2} MiB | lat={q8_dh_us:.1} us | bw={q8_dh_gbps:.1} GB/s",
+            q8_bytes / (1024.0 * 1024.0)
+        );
+        stream.record_timing(&e0).unwrap();
+        for _ in 0..energy_iters {
+            ctx.attn_decode_q8_hadamard(
+                &stream,
+                AttnDecodeQ8Call {
+                    shape: q8_shape,
+                    span: AttnSpan::FULL,
+                    split: q8_split,
+                    scale,
+                    q: d_q.range(0, d_q.bytes()).unwrap(),
+                    proj: None,
+                    k_codes: d_k8.range(0, d_k8.bytes()).unwrap(),
+                    k_scales: d_ks8.range(0, d_ks8.bytes()).unwrap(),
+                    v_codes: d_v8.range(0, d_v8.bytes()).unwrap(),
+                    v_scales: d_vs8.range(0, d_vs8.bytes()).unwrap(),
+                    kv_len: d_kv_len.range(0, 4).unwrap(),
+                    part: d_q8_part.range(0, d_q8_part.bytes()).unwrap(),
+                    out: d_out.range(0, d_out.bytes()).unwrap(),
+                },
+                q8_dh_seed,
+            )
+            .unwrap();
+        }
+        stream.record_timing(&e1).unwrap();
+        let w_q8_dh = sample_window_power_watts();
+        stream.synchronize().unwrap();
+        if let Some(w) = w_q8_dh {
+            let ms = e0.elapsed_ms_since(&e1).unwrap() as f64;
+            let mj = w * ms / (energy_iters as f64);
+            println!(
+                "[phase_c_energy T=32768 D=256 G=8] int8_g32_dh_pk  | power={w:.1} W | span={ms:.1} ms | energy={mj:.3} mJ/layer-step"
+            );
+        }
+        drop((d_k8, d_ks8, d_v8, d_vs8, d_q8_part));
+
+        let part_b = attn_packed_part_bytes(n_head, splits, head_dim).unwrap();
+        let d_part = ctx.allocate(part_b).unwrap();
+        let d_ksink = ctx
+            .allocate(sink_sidecar_plane_bytes(n_kv_head, 4, head_dim).unwrap())
+            .unwrap();
+        let d_vsink = ctx
+            .allocate(sink_sidecar_plane_bytes(n_kv_head, 4, head_dim).unwrap())
+            .unwrap();
+
+        let bench_cases: &[(&str, KvPackedPlaneMode, KvPackedPlaneMode, u64, usize)] = &[
+            (
+                "int4_g32_plain",
+                KvPackedPlaneMode::Int4SymG32,
+                KvPackedPlaneMode::Int4SymG32,
+                HADAMARD_SKIP_SEED,
+                0,
+            ),
+            (
+                "int4_g32_dh_s4",
+                KvPackedPlaneMode::Int4SymG32,
+                KvPackedPlaneMode::Int4SymG32,
+                KvTransformMeta::FWHT_D256_SINK4_F16.layer_seed(0),
+                4,
+            ),
+            (
+                "int4_g64_plain",
+                KvPackedPlaneMode::Int4SymG64,
+                KvPackedPlaneMode::Int4SymG64,
+                HADAMARD_SKIP_SEED,
+                0,
+            ),
+            (
+                "int4_g64_dh_s4",
+                KvPackedPlaneMode::Int4SymG64,
+                KvPackedPlaneMode::Int4SymG64,
+                KvTransformMeta::FWHT_D256_SINK4_F16.layer_seed(0),
+                4,
+            ),
+            (
+                "int4_asym_h_s4",
+                KvPackedPlaneMode::Int4AsymG32,
+                KvPackedPlaneMode::Int4AsymG32,
+                0,
+                4,
+            ),
+            (
+                "int6_g32_plain",
+                KvPackedPlaneMode::Int6SymG32,
+                KvPackedPlaneMode::Int6SymG32,
+                HADAMARD_SKIP_SEED,
+                0,
+            ),
+            (
+                "int6_g32_dh",
+                KvPackedPlaneMode::Int6SymG32,
+                KvPackedPlaneMode::Int6SymG32,
+                KvTransformMeta::FWHT_Q8_D256.layer_seed(0),
+                0,
+            ),
+            (
+                "int5_g32_dh",
+                KvPackedPlaneMode::Int5SymG32,
+                KvPackedPlaneMode::Int5SymG32,
+                KvTransformMeta::FWHT_Q8_D256.layer_seed(0),
+                0,
+            ),
+            (
+                "k8v4_sym_dh",
+                KvPackedPlaneMode::Int8SymG32,
+                KvPackedPlaneMode::Int4SymG32,
+                KvTransformMeta::FWHT_Q8_D256.layer_seed(0),
+                0,
+            ),
+            (
+                "k8v4_asym_h",
+                KvPackedPlaneMode::Int8SymG32,
+                KvPackedPlaneMode::Int4AsymG32,
+                0,
+                0,
+            ),
+        ];
+
+        for &(label, km, vm, seed, sinks) in bench_cases {
+            let kb = PackedKvBuffers::allocate(&ctx, km, n_kv_head, cells, head_dim).unwrap();
+            let vb = PackedKvBuffers::allocate(&ctx, vm, n_kv_head, cells, head_dim).unwrap();
+            stream.synchronize().unwrap();
+            stream.record_timing(&e0).unwrap();
+            for p in (0..kv_len).step_by(64) {
+                ctx.kv_packed_pack(
+                    &stream,
+                    KvPackedPackCall {
+                        k: d_k_in.range(0, d_k_in.bytes()).unwrap(),
+                        v: d_v_in.range(0, d_v_in.bytes()).unwrap(),
+                        k_plane: kb.as_plane().unwrap(),
+                        v_plane: vb.as_plane().unwrap(),
+                        k_sink: (sinks > 0).then(|| d_ksink.range(0, d_ksink.bytes()).unwrap()),
+                        v_sink: (sinks > 0).then(|| d_vsink.range(0, d_vsink.bytes()).unwrap()),
+                        sign_seed: seed,
+                        pos0: p,
+                        rows: 64,
+                        n_kv_head,
+                        head_dim,
+                        cells,
+                        sink_tokens: sinks,
+                    },
+                )
+                .unwrap();
+            }
+            stream.record_timing(&e1).unwrap();
+            stream.synchronize().unwrap();
+            let pack_ms = e0.elapsed_ms_since(&e1).unwrap() as f64;
+            let pack_us_64 = pack_ms * 1000.0 / ((kv_len / 64) as f64);
+            let pack_tok_s = (kv_len as f64) / (pack_ms * 1e-3);
+            for _ in 0..5 {
+                ctx.attn_packed_decode(
+                    &stream,
+                    AttnPackedDecodeCall {
+                        q: d_q.range(0, d_q.bytes()).unwrap(),
+                        k_plane: kb.as_plane().unwrap(),
+                        v_plane: vb.as_plane().unwrap(),
+                        k_sink: (sinks > 0).then(|| d_ksink.range(0, d_ksink.bytes()).unwrap()),
+                        v_sink: (sinks > 0).then(|| d_vsink.range(0, d_vsink.bytes()).unwrap()),
+                        part: d_part.range(0, d_part.bytes()).unwrap(),
+                        out: d_out.range(0, d_out.bytes()).unwrap(),
+                        sign_seed: seed,
+                        scale,
+                        n_head,
+                        n_kv_head,
+                        head_dim,
+                        cells,
+                        kv_len,
+                        splits,
+                        sink_tokens: sinks,
+                        apply_inverse_out: true,
+                    },
+                )
+                .unwrap();
+            }
+            stream.synchronize().unwrap();
+            stream.record_timing(&e0).unwrap();
+            for _ in 0..iters {
+                ctx.attn_packed_decode(
+                    &stream,
+                    AttnPackedDecodeCall {
+                        q: d_q.range(0, d_q.bytes()).unwrap(),
+                        k_plane: kb.as_plane().unwrap(),
+                        v_plane: vb.as_plane().unwrap(),
+                        k_sink: (sinks > 0).then(|| d_ksink.range(0, d_ksink.bytes()).unwrap()),
+                        v_sink: (sinks > 0).then(|| d_vsink.range(0, d_vsink.bytes()).unwrap()),
+                        part: d_part.range(0, d_part.bytes()).unwrap(),
+                        out: d_out.range(0, d_out.bytes()).unwrap(),
+                        sign_seed: seed,
+                        scale,
+                        n_head,
+                        n_kv_head,
+                        head_dim,
+                        cells,
+                        kv_len,
+                        splits,
+                        sink_tokens: sinks,
+                        apply_inverse_out: true,
+                    },
+                )
+                .unwrap();
+            }
+            stream.record_timing(&e1).unwrap();
+            stream.synchronize().unwrap();
+            let us = (e0.elapsed_ms_since(&e1).unwrap() as f64) * 1000.0 / (iters as f64);
+            let total_b = (kb.total_bytes + vb.total_bytes) as f64;
+            let gbps = total_b / (us * 1e3);
+            let speedup = q8_us / us;
+            println!(
+                "[phase_c_bench T=32768 D=256 G=8 splits={splits}] {label:15} | bytes={:.2} MiB ({:+.1}%) | lat={us:.1} us ({speedup:.2}x vs Q8) | bw={gbps:.1} GB/s | pack64={pack_us_64:.1} us ({:.1}M tok/s)",
+                total_b / (1024.0 * 1024.0),
+                (total_b / q8_bytes - 1.0) * 100.0,
+                pack_tok_s / 1e6
+            );
+            if matches!(
+                label,
+                "int4_g32_plain"
+                    | "int4_g32_dh_s4"
+                    | "int4_g64_dh_s4"
+                    | "int6_g32_dh"
+                    | "k8v4_sym_dh"
+            ) {
+                stream.record_timing(&e0).unwrap();
+                for _ in 0..energy_iters {
+                    ctx.attn_packed_decode(
+                        &stream,
+                        AttnPackedDecodeCall {
+                            q: d_q.range(0, d_q.bytes()).unwrap(),
+                            k_plane: kb.as_plane().unwrap(),
+                            v_plane: vb.as_plane().unwrap(),
+                            k_sink: (sinks > 0).then(|| d_ksink.range(0, d_ksink.bytes()).unwrap()),
+                            v_sink: (sinks > 0).then(|| d_vsink.range(0, d_vsink.bytes()).unwrap()),
+                            part: d_part.range(0, d_part.bytes()).unwrap(),
+                            out: d_out.range(0, d_out.bytes()).unwrap(),
+                            sign_seed: seed,
+                            scale,
+                            n_head,
+                            n_kv_head,
+                            head_dim,
+                            cells,
+                            kv_len,
+                            splits,
+                            sink_tokens: sinks,
+                            apply_inverse_out: true,
+                        },
+                    )
+                    .unwrap();
+                }
+                stream.record_timing(&e1).unwrap();
+                let w_mode = sample_window_power_watts();
+                stream.synchronize().unwrap();
+                if let Some(w) = w_mode {
+                    let ms = e0.elapsed_ms_since(&e1).unwrap() as f64;
+                    let mj = w * ms / (energy_iters as f64);
+                    println!(
+                        "[phase_c_energy T=32768 D=256 G=8] {label:15} | power={w:.1} W | span={ms:.1} ms | energy={mj:.3} mJ/layer-step"
+                    );
+                }
+            }
+        }
+        // MiniCPM5 geometry (D=128, G=16, n_head=32, n_kv_head=2) at T=32768.
+        let m_n_head = 32usize;
+        let m_n_kv = 2usize;
+        let m_d = 128usize;
+        let m_scale = 1.0 / (m_d as f32).sqrt();
+        let d_mq = ctx
+            .upload(&f32_slice_to_bytes(&synth_vec(m_n_head * m_d, 0x5511)))
+            .unwrap();
+        let d_mout = ctx.allocate(m_n_head * m_d * 4).unwrap();
+        let d_mpart = ctx
+            .allocate(attn_packed_part_bytes(m_n_head, splits, m_d).unwrap())
+            .unwrap();
+        let d_mksink = ctx
+            .allocate(sink_sidecar_plane_bytes(m_n_kv, 4, m_d).unwrap())
+            .unwrap();
+        let d_mvsink = ctx
+            .allocate(sink_sidecar_plane_bytes(m_n_kv, 4, m_d).unwrap())
+            .unwrap();
+        let m_chunk = synth_vec(64 * m_n_kv * m_d, 0x3311);
+        let d_mk_in = ctx.upload(&f32_slice_to_bytes(&m_chunk)).unwrap();
+        let d_mv_in = ctx.upload(&f32_slice_to_bytes(&m_chunk)).unwrap();
+        let m_q8_bytes = (m_n_kv * cells * 272) as f64;
+        println!(
+            "[phase_c_bench T=32768 D=128 G=16 splits={splits}] int8_q8_peak_ref| bytes=17.00 MiB (ref MiniCPM5 2026-12-09-convergence.md: avg=61.2 us, min=56.5 us, bw=291.2 GB/s)"
+        );
+        for &(label, km, vm, seed, sinks) in &[
+            (
+                "int4_g32_plain",
+                KvPackedPlaneMode::Int4SymG32,
+                KvPackedPlaneMode::Int4SymG32,
+                HADAMARD_SKIP_SEED,
+                0usize,
+            ),
+            (
+                "int4_g32_dh_s4",
+                KvPackedPlaneMode::Int4SymG32,
+                KvPackedPlaneMode::Int4SymG32,
+                KvTransformMeta::FWHT_Q8_D128_SINK4_F16.layer_seed(0),
+                4usize,
+            ),
+            (
+                "int4_g64_dh_s4",
+                KvPackedPlaneMode::Int4SymG64,
+                KvPackedPlaneMode::Int4SymG64,
+                KvTransformMeta::FWHT_Q8_D128_SINK4_F16.layer_seed(0),
+                4usize,
+            ),
+            (
+                "int6_g32_dh",
+                KvPackedPlaneMode::Int6SymG32,
+                KvPackedPlaneMode::Int6SymG32,
+                KvTransformMeta::FWHT_Q8_D128.layer_seed(0),
+                0usize,
+            ),
+            (
+                "k8v4_sym_dh",
+                KvPackedPlaneMode::Int8SymG32,
+                KvPackedPlaneMode::Int4SymG32,
+                KvTransformMeta::FWHT_Q8_D128.layer_seed(0),
+                0usize,
+            ),
+        ] {
+            let kb = PackedKvBuffers::allocate(&ctx, km, m_n_kv, cells, m_d).unwrap();
+            let vb = PackedKvBuffers::allocate(&ctx, vm, m_n_kv, cells, m_d).unwrap();
+            for p in (0..kv_len).step_by(64) {
+                ctx.kv_packed_pack(
+                    &stream,
+                    KvPackedPackCall {
+                        k: d_mk_in.range(0, d_mk_in.bytes()).unwrap(),
+                        v: d_mv_in.range(0, d_mv_in.bytes()).unwrap(),
+                        k_plane: kb.as_plane().unwrap(),
+                        v_plane: vb.as_plane().unwrap(),
+                        k_sink: (sinks > 0).then(|| d_mksink.range(0, d_mksink.bytes()).unwrap()),
+                        v_sink: (sinks > 0).then(|| d_mvsink.range(0, d_mvsink.bytes()).unwrap()),
+                        sign_seed: seed,
+                        pos0: p,
+                        rows: 64,
+                        n_kv_head: m_n_kv,
+                        head_dim: m_d,
+                        cells,
+                        sink_tokens: sinks,
+                    },
+                )
+                .unwrap();
+            }
+            for _ in 0..5 {
+                ctx.attn_packed_decode(
+                    &stream,
+                    AttnPackedDecodeCall {
+                        q: d_mq.range(0, d_mq.bytes()).unwrap(),
+                        k_plane: kb.as_plane().unwrap(),
+                        v_plane: vb.as_plane().unwrap(),
+                        k_sink: (sinks > 0).then(|| d_mksink.range(0, d_mksink.bytes()).unwrap()),
+                        v_sink: (sinks > 0).then(|| d_mvsink.range(0, d_mvsink.bytes()).unwrap()),
+                        part: d_mpart.range(0, d_mpart.bytes()).unwrap(),
+                        out: d_mout.range(0, d_mout.bytes()).unwrap(),
+                        sign_seed: seed,
+                        scale: m_scale,
+                        n_head: m_n_head,
+                        n_kv_head: m_n_kv,
+                        head_dim: m_d,
+                        cells,
+                        kv_len,
+                        splits,
+                        sink_tokens: sinks,
+                        apply_inverse_out: true,
+                    },
+                )
+                .unwrap();
+            }
+            stream.synchronize().unwrap();
+            stream.record_timing(&e0).unwrap();
+            for _ in 0..iters {
+                ctx.attn_packed_decode(
+                    &stream,
+                    AttnPackedDecodeCall {
+                        q: d_mq.range(0, d_mq.bytes()).unwrap(),
+                        k_plane: kb.as_plane().unwrap(),
+                        v_plane: vb.as_plane().unwrap(),
+                        k_sink: (sinks > 0).then(|| d_mksink.range(0, d_mksink.bytes()).unwrap()),
+                        v_sink: (sinks > 0).then(|| d_mvsink.range(0, d_mvsink.bytes()).unwrap()),
+                        part: d_mpart.range(0, d_mpart.bytes()).unwrap(),
+                        out: d_mout.range(0, d_mout.bytes()).unwrap(),
+                        sign_seed: seed,
+                        scale: m_scale,
+                        n_head: m_n_head,
+                        n_kv_head: m_n_kv,
+                        head_dim: m_d,
+                        cells,
+                        kv_len,
+                        splits,
+                        sink_tokens: sinks,
+                        apply_inverse_out: true,
+                    },
+                )
+                .unwrap();
+            }
+            stream.record_timing(&e1).unwrap();
+            stream.synchronize().unwrap();
+            let us = (e0.elapsed_ms_since(&e1).unwrap() as f64) * 1000.0 / (iters as f64);
+            let total_b = (kb.total_bytes + vb.total_bytes) as f64;
+            let gbps = total_b / (us * 1e3);
+            println!(
+                "[phase_c_bench T=32768 D=128 G=16] {label:14} | bytes={:.2} MiB ({:+.1}%) | lat={us:.1} us | bw={gbps:.1} GB/s",
+                total_b / (1024.0 * 1024.0),
+                (total_b / m_q8_bytes - 1.0) * 100.0
+            );
+        }
+        testkit::record_gpu_passed("phase_c_packed_kv_decode_bandwidth_benchmark_vs_q8_peak");
+    }
+}
