@@ -1101,7 +1101,7 @@ impl<'a> LoopStep<'a> {
             dense_ff,
             shared_ff,
             has_gate,
-            ctx.sm_count() as usize,
+            ctx.device_multiprocessors()?,
             q8_kv,
             prefill_rows,
             prefill::indexer_scratch(&layers, cache_rows),

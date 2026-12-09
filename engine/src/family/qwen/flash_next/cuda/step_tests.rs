@@ -1460,7 +1460,14 @@ fn native_decode_projection_uses_supplied_scratch() {
     .unwrap();
     let config = include_bytes!("../../../../../tests/fixtures/qwen3_8_flash_next_config.json");
     let (model, kinds) = model_shape(config).unwrap();
-    let admitted = super::gguf_decode_arena_bytes(&model, &kinds, 1, ctx.sm_count(), 256).unwrap();
+    let admitted = super::gguf_decode_arena_bytes(
+        &model,
+        &kinds,
+        1,
+        ctx.device_multiprocessors().unwrap() as u32,
+        256,
+    )
+    .unwrap();
     let step =
         FlashStep::new_gguf_decode(&ctx, &stream, &weights, model, &kinds, 1, 256, 0..1).unwrap();
     assert_eq!(step.scratch_bytes_for_test() as u64, admitted);

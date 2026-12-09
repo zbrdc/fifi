@@ -143,7 +143,7 @@ impl ProbeBudget {
         let step = StepPlan::gguf_decode(
             &geometry,
             positions,
-            &StepOptions::for_sm_count(ctx.sm_count()),
+            &StepOptions::for_sm_count(ctx.device_multiprocessors()? as u32),
             model.map().max_quantized_input_width()?,
         )?;
         let zeros = shape

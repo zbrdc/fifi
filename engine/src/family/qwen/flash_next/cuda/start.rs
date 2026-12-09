@@ -735,7 +735,11 @@ fn build_driver_resolving(
     let geometry_for_arena = FlashGeometry::new(&model, &kinds)?;
     // The attention splits the step will launch with: the charge below sizes the same plan.
     let index_format = crate::family::step::layout::QsaIndexFormat::from_env()?;
-    let step_options = StepOptions::for_sm_count(projector.context().sm_count());
+    // The multiprocessor count is a hardware figure the capability record must carry; a record
+    // without one refuses here instead of sizing the splits from a silent zero. The count is a
+    // device figure that fits u32, which `for_sm_count` takes.
+    let step_options =
+        StepOptions::for_sm_count(projector.context().device_multiprocessors()? as u32);
     let plan_for = |context: u32| -> Result<FlashLoadPlan, EngError> {
         let prefill_arena_bytes = if rows > 1 {
             StepPlan::prefill_bytes(
@@ -1363,7 +1367,7 @@ fn build_driver_resolving(
         let device = CardChunkDevice::with_ple(step, moe, ple_route);
         let mut chunked = ChunkDriver::new(device, feeds, shape)?;
         chunked.chunk_cap = rows;
-        chunked.sm_count = projector.context().sm_count() as usize;
+        chunked.sm_count = projector.context().device_multiprocessors()?;
         chunked.ple_device = ple_on_card;
         let route_note = if ple_on_card {
             ", PLE projections on the card"

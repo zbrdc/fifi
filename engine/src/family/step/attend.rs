@@ -1829,7 +1829,7 @@ mod tests {
             fn open() -> Result<Self, EngError> {
                 let ctx = CudaContext::new()?;
                 let stream = ctx.stream()?;
-                let sm_count = ctx.sm_count() as usize;
+                let sm_count = ctx.device_multiprocessors()?;
                 let wq = synth_q8_0_weight(&ctx, "attn_q", 2 * HQ * HD, HIDDEN, 11, 0.0015)?;
                 let wk = synth_q8_0_weight(&ctx, "attn_k", HKV * HD, HIDDEN, 23, 0.0015)?;
                 let wv = synth_q8_0_weight(&ctx, "attn_v", HKV * HD, HIDDEN, 37, 0.0015)?;
@@ -1968,7 +1968,7 @@ mod tests {
                         },
                     )?;
                 }
-                let sm_count = self.ctx.sm_count() as usize;
+                let sm_count = self.ctx.device_multiprocessors()?;
                 mix(
                     &io,
                     &self.layer()?,
@@ -2245,7 +2245,7 @@ mod tests {
                     .map(|_| 0.5 * lcg_next(&mut rng))
                     .collect();
                 let (ld, width, cap) = (Self::ld(), Self::width(), Self::cap_blocks());
-                let sm_count = ctx.sm_count() as usize;
+                let sm_count = ctx.device_multiprocessors()?;
                 Ok(Self {
                     wq,
                     wk,
@@ -2391,7 +2391,7 @@ mod tests {
                         },
                     )?;
                 }
-                let sm_count = self.ctx.sm_count() as usize;
+                let sm_count = self.ctx.device_multiprocessors()?;
                 match dims {
                     Some(dims) => mix_sparse(
                         &io,

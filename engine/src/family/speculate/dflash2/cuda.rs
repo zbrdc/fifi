@@ -245,7 +245,7 @@ impl Dflash2Cuda {
             0
         };
         let q8_bytes = q8_matvec.max(q8_gemm);
-        let fixup_bytes = gemm_q_fixup_bytes_for_sm(cuda.sm_count() as usize)?;
+        let fixup_bytes = gemm_q_fixup_bytes_for_sm(cuda.device_multiprocessors()?)?;
 
         let kv_cap = config.sliding_window.max(1);
         let kv_layer_bytes = kv_cap * config.kv_width() * F32;

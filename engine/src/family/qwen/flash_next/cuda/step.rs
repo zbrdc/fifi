@@ -525,7 +525,7 @@ impl<'a> FlashStep<'a> {
             qsa_cache,
             index_format,
         )?;
-        let options = StepOptions::for_sm_count(ctx.sm_count());
+        let options = StepOptions::for_sm_count(ctx.device_multiprocessors()? as u32);
         let step_plan = if let Some(decode) = gguf {
             StepPlan::gguf_decode(&geometry, positions, &options, decode.max_k)?
         } else if shared_prefill {
