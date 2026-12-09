@@ -8464,10 +8464,10 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
     subject
         .feed_rows(&prompt)
         .expect("prefill through the window model");
-    let split = |row: &[f32]| {
+    fn split(row: &[f32]) -> (&[f32], &[f32]) {
         let (first, rest) = row.split_at(SYNTH_HIDDEN);
         (first, &rest[..SYNTH_HIDDEN])
-    };
+    }
     let gap = |a: &[f32], b: &[f32]| {
         let bits = a
             .iter()
