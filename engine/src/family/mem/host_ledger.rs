@@ -44,12 +44,12 @@
 //! facts are read; the Mac reader keeps the unified-memory pool. The ledger does not see the
 //! host load of processes that are not enginesrv; the OS floor stays the guard against them.
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// The environment name of the switch.
 pub(crate) const HOST_LEDGER_VAR: &str = "FIFI_HOST_LEDGER";
@@ -58,8 +58,870 @@ pub(crate) const HOST_LEDGER_VAR: &str = "FIFI_HOST_LEDGER";
 /// atomically into this worker's load promise under the ledger lock.
 pub(crate) const HOST_LEDGER_STAGE_KEY_ENV: &str = "FIFI_HOST_LEDGER_STAGE_KEY";
 
+/// Optional internal environment handoff specifying the shared `HostLedger` directory,
+/// canonical device key, and parent-authorized per-domain resource grant passed by
+/// `ResidencyManager` or `WorkerSupervisor` to supervised `enginesrv` child processes.
+pub(crate) const HOST_LEDGER_WORKER_GRANT_ENV: &str = "FIFI_HOST_LEDGER_WORKER_GRANT";
+
+/// Domain slot count shared with [`super::resource_ledger::PhysicalMemoryDomain`].
+pub(crate) const PHYSICAL_DOMAIN_COUNT: usize = 4;
+
 /// The lock file of the shared directory: not a pid, so no reader counts it as a promise.
 const LOCK_FILE: &str = ".lock";
+
+/// Prefix for cross-process quarantine records that intentionally outlive crashed/dead processes
+/// until confirmed release.
+const QUARANTINE_PREFIX: &str = "quar.";
+
+static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+static DIR_MUTEXES: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+/// Cross-process hardware topology kind recorded inside `.phys.` state files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CrossProcessTopologyKind {
+    Discrete,
+    Unified,
+}
+
+/// Physical pool selector used when computing cross-process aggregate commitments and headroom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CrossProcessPool {
+    DiscreteDevice,
+    HostRam,
+    UnifiedMemory,
+    UnifiedAccel,
+    LocalNvme,
+}
+
+/// Parent-issued worker resource grant recorded in the parent's `.phys.` commitment file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct IssuedGrantSpec {
+    pub(crate) grant_id: u64,
+    pub(crate) device_key: Option<String>,
+    pub(crate) strict_ceiling: bool,
+    pub(crate) authorized_bytes: [u64; PHYSICAL_DOMAIN_COUNT],
+    pub(crate) parent_backed_bytes: [u64; PHYSICAL_DOMAIN_COUNT],
+    pub(crate) unified_accel_authorized: u64,
+    pub(crate) unified_accel_parent_backed: u64,
+}
+
+/// Serialized worker grant payload passed from `ResidencyManager` or `WorkerSupervisor` to a
+/// spawned worker via [`HOST_LEDGER_WORKER_GRANT_ENV`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WorkerGrantSpec {
+    pub(crate) directory: PathBuf,
+    pub(crate) parent_pid: u32,
+    pub(crate) parent_instance_id: u64,
+    pub(crate) grant_id: u64,
+    pub(crate) device_key: Option<String>,
+    pub(crate) strict_ceiling: bool,
+    pub(crate) authorized_bytes: [u64; PHYSICAL_DOMAIN_COUNT],
+    pub(crate) unified_accel_authorized: u64,
+}
+
+/// Per-instance physical commitments published by one `ResourceLedger` instance.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LocalPhysicalState {
+    pub(crate) healthy_backed_bytes: [u64; PHYSICAL_DOMAIN_COUNT],
+    pub(crate) outstanding_credits: [u64; PHYSICAL_DOMAIN_COUNT],
+    pub(crate) unified_accel_healthy_backed: u64,
+    pub(crate) unified_accel_credits: u64,
+    pub(crate) claim_grant: Option<(u64, u64)>,
+    pub(crate) issued_grants: Vec<IssuedGrantSpec>,
+}
+
+/// Full peer commitment record serialized in `<pid>.phys.<instance_hex>.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PeerPhysicalRecord {
+    pub(crate) pid: u32,
+    pub(crate) instance_id: u64,
+    pub(crate) device_key: Option<String>,
+    pub(crate) topology: CrossProcessTopologyKind,
+    pub(crate) state: LocalPhysicalState,
+}
+
+/// Owner-independent physical quarantine record persisted in `quar.<instance_hex>.<handle_id>.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "serialized quarantine audit fields read by recovery tests and external quarantine inspection"
+    )
+)]
+pub(crate) struct CrossProcessQuarantineRecord {
+    pub(crate) owner_pid: u32,
+    pub(crate) instance_id: u64,
+    pub(crate) handle_id: u64,
+    pub(crate) owner_id: u64,
+    pub(crate) domain: u8,
+    pub(crate) slot_dom: u8,
+    pub(crate) category: u8,
+    pub(crate) device_key: Option<String>,
+    pub(crate) bytes: u64,
+    pub(crate) unified_accel: bool,
+    pub(crate) reason: String,
+}
+
+/// Authoritative point-in-time cross-process snapshot read under exclusive `HostLedger` lock.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CrossProcessSnapshot {
+    pub(crate) peers: Vec<PeerPhysicalRecord>,
+    pub(crate) quarantines: Vec<CrossProcessQuarantineRecord>,
+}
+
+/// Normalizes a PCI bus ID (`00000000:01:00.0` or `0000:01:00.0`) or device ordinal into a
+/// canonical shared physical-device identifier (`cuda:pci:<bus>` or `cuda:ord:<ordinal>`).
+pub(crate) fn canonical_gpu_device_key(pci_bus_id: Option<&str>, ordinal: usize) -> String {
+    if let Some(bus) = pci_bus_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = crate::capability::probe::pci_sysfs_address(bus)
+            .unwrap_or_else(|| bus.to_ascii_lowercase());
+        format!("cuda:pci:{normalized}")
+    } else {
+        format!("cuda:ord:{ordinal}")
+    }
+}
+
+/// Encodes [`WorkerGrantSpec`] for [`HOST_LEDGER_WORKER_GRANT_ENV`].
+pub(crate) fn encode_worker_grant_env(spec: &WorkerGrantSpec) -> Result<String, crate::EngError> {
+    serde_json::to_string(spec).map_err(|err| {
+        crate::EngError::BadRequest(format!("host ledger: failed to encode worker grant: {err}"))
+    })
+}
+
+/// Decodes and validates [`WorkerGrantSpec`] from [`HOST_LEDGER_WORKER_GRANT_ENV`].
+pub(crate) fn decode_worker_grant_env(raw: &str) -> Result<WorkerGrantSpec, crate::EngError> {
+    let spec: WorkerGrantSpec = serde_json::from_str(raw).map_err(|err| {
+        crate::EngError::BadRequest(format!(
+            "host ledger: malformed {HOST_LEDGER_WORKER_GRANT_ENV} JSON: {err}"
+        ))
+    })?;
+    if spec.directory.as_os_str().is_empty() || spec.parent_instance_id == 0 || spec.grant_id == 0 {
+        return Err(crate::EngError::BadRequest(format!(
+            "host ledger: invalid {HOST_LEDGER_WORKER_GRANT_ENV} grant identity"
+        )));
+    }
+    Ok(spec)
+}
+
+fn device_keys_share_pool(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn dir_mutex_for(directory: &Path) -> Arc<Mutex<()>> {
+    let key = std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+    let map = DIR_MUTEXES.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+fn allocate_instance_id() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u64(seq);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    hasher.write_u64(nanos);
+    let h = hasher.finish().rotate_left(13) ^ seq;
+    if h == 0 { 1 } else { h }
+}
+
+impl CrossProcessPool {
+    fn state_commitment(
+        self,
+        state: &LocalPhysicalState,
+        device_key: Option<&str>,
+        self_device_key: Option<&str>,
+        include_credits: bool,
+    ) -> u64 {
+        let cr = |idx: usize| -> u64 {
+            if include_credits {
+                state.outstanding_credits[idx]
+            } else {
+                0
+            }
+        };
+        match self {
+            Self::DiscreteDevice => {
+                if device_keys_share_pool(self_device_key, device_key) {
+                    state.healthy_backed_bytes[0].saturating_add(cr(0))
+                } else {
+                    0
+                }
+            }
+            Self::HostRam | Self::UnifiedMemory => state.healthy_backed_bytes[1]
+                .saturating_add(cr(1))
+                .saturating_add(state.healthy_backed_bytes[2])
+                .saturating_add(cr(2)),
+            Self::UnifiedAccel => {
+                if device_keys_share_pool(self_device_key, device_key) {
+                    state
+                        .unified_accel_healthy_backed
+                        .saturating_add(if include_credits {
+                            state.unified_accel_credits
+                        } else {
+                            0
+                        })
+                } else {
+                    0
+                }
+            }
+            Self::LocalNvme => state.healthy_backed_bytes[3].saturating_add(cr(3)),
+        }
+    }
+
+    fn grant_budgets(
+        self,
+        grant: &IssuedGrantSpec,
+        parent_key: Option<&str>,
+        self_device_key: Option<&str>,
+    ) -> (u64, u64) {
+        let g_key = grant.device_key.as_deref().or(parent_key);
+        match self {
+            Self::DiscreteDevice => {
+                if device_keys_share_pool(self_device_key, g_key) {
+                    (grant.authorized_bytes[0], grant.parent_backed_bytes[0])
+                } else {
+                    (0, 0)
+                }
+            }
+            Self::HostRam | Self::UnifiedMemory => (
+                grant.authorized_bytes[1].saturating_add(grant.authorized_bytes[2]),
+                grant.parent_backed_bytes[1].saturating_add(grant.parent_backed_bytes[2]),
+            ),
+            Self::UnifiedAccel => {
+                if device_keys_share_pool(self_device_key, g_key) {
+                    (
+                        grant.unified_accel_authorized,
+                        grant.unified_accel_parent_backed,
+                    )
+                } else {
+                    (0, 0)
+                }
+            }
+            Self::LocalNvme => (grant.authorized_bytes[3], grant.parent_backed_bytes[3]),
+        }
+    }
+
+    fn worker_grant_authorized(
+        self,
+        grant: &WorkerGrantSpec,
+        self_device_key: Option<&str>,
+    ) -> u64 {
+        match self {
+            Self::DiscreteDevice => {
+                if device_keys_share_pool(self_device_key, grant.device_key.as_deref()) {
+                    grant.authorized_bytes[0]
+                } else {
+                    0
+                }
+            }
+            Self::HostRam | Self::UnifiedMemory => {
+                grant.authorized_bytes[1].saturating_add(grant.authorized_bytes[2])
+            }
+            Self::UnifiedAccel => {
+                if device_keys_share_pool(self_device_key, grant.device_key.as_deref()) {
+                    grant.unified_accel_authorized
+                } else {
+                    0
+                }
+            }
+            Self::LocalNvme => grant.authorized_bytes[3],
+        }
+    }
+
+    fn quarantine_bytes(
+        self,
+        rec: &CrossProcessQuarantineRecord,
+        self_device_key: Option<&str>,
+    ) -> u64 {
+        match self {
+            Self::DiscreteDevice => {
+                if rec.slot_dom == 0
+                    && device_keys_share_pool(self_device_key, rec.device_key.as_deref())
+                {
+                    rec.bytes
+                } else {
+                    0
+                }
+            }
+            Self::HostRam | Self::UnifiedMemory => {
+                if rec.slot_dom == 1 || rec.slot_dom == 2 {
+                    rec.bytes
+                } else {
+                    0
+                }
+            }
+            Self::UnifiedAccel => {
+                if rec.unified_accel
+                    && device_keys_share_pool(self_device_key, rec.device_key.as_deref())
+                {
+                    rec.bytes
+                } else {
+                    0
+                }
+            }
+            Self::LocalNvme => {
+                if rec.slot_dom == 3 {
+                    rec.bytes
+                } else {
+                    0
+                }
+            }
+        }
+    }
+}
+
+impl CrossProcessSnapshot {
+    /// Returns true if any other live peer process on a matching device pool or non-zero host
+    /// pool exists in the directory, OR if any surviving quarantine record exists for `self_device_key`
+    /// / host pools (including cold peers at 0 committed bytes).
+    pub(crate) fn has_active_peers_for_device(&self, self_device_key: Option<&str>) -> bool {
+        let has_quarantine = self.quarantines.iter().any(|q| {
+            CrossProcessPool::DiscreteDevice.quarantine_bytes(q, self_device_key) > 0
+                || CrossProcessPool::HostRam.quarantine_bytes(q, self_device_key) > 0
+                || CrossProcessPool::UnifiedMemory.quarantine_bytes(q, self_device_key) > 0
+                || CrossProcessPool::UnifiedAccel.quarantine_bytes(q, self_device_key) > 0
+        });
+        if has_quarantine {
+            return true;
+        }
+        self.peers.iter().any(|peer| {
+            let same_dev = device_keys_share_pool(self_device_key, peer.device_key.as_deref());
+            let host = CrossProcessPool::HostRam.state_commitment(
+                &peer.state,
+                peer.device_key.as_deref(),
+                self_device_key,
+                true,
+            );
+            same_dev || host > 0
+        })
+    }
+
+    /// Returns total quarantine bytes across all owners (including crashed processes) for `pool`.
+    pub(crate) fn quarantine_total_for_pool(
+        &self,
+        self_device_key: Option<&str>,
+        pool: CrossProcessPool,
+    ) -> u64 {
+        self.quarantines
+            .iter()
+            .map(|q| pool.quarantine_bytes(q, self_device_key))
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Returns already-backed bytes (`healthy_backed` + surviving `quarantines`, excluding unbacked
+    /// `outstanding_credits`) deduplicated across parent-worker grant pairs so newly created
+    /// `ResourceLedger` instances do not double-count peers against startup OS/driver probes.
+    pub(crate) fn initial_backed_for_reconcile(
+        &self,
+        self_device_key: Option<&str>,
+        pool: CrossProcessPool,
+    ) -> u64 {
+        let mut grants: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+        let mut children: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+        let mut ungranted_sum = 0u64;
+
+        for peer in &self.peers {
+            let own = pool.state_commitment(
+                &peer.state,
+                peer.device_key.as_deref(),
+                self_device_key,
+                false,
+            );
+            let mut remaining = own;
+            for g in &peer.state.issued_grants {
+                let (_, req_backed) =
+                    pool.grant_budgets(g, peer.device_key.as_deref(), self_device_key);
+                let backed = req_backed.min(remaining);
+                remaining -= backed;
+                grants.insert((peer.instance_id, g.grant_id), backed);
+            }
+            if let Some(claim) = peer.state.claim_grant {
+                let entry = children.entry(claim).or_insert(0);
+                *entry = entry.saturating_add(own);
+            } else {
+                ungranted_sum = ungranted_sum.saturating_add(remaining);
+            }
+        }
+        for (claim, sum) in children {
+            if grants.contains_key(&claim) {
+                let entry = grants.get_mut(&claim).expect("checked");
+                *entry = (*entry).max(sum);
+            } else {
+                ungranted_sum = ungranted_sum.saturating_add(sum);
+            }
+        }
+        let grant_sum: u64 = grants.values().copied().fold(0u64, u64::saturating_add);
+        ungranted_sum
+            .saturating_add(grant_sum)
+            .saturating_add(self.quarantine_total_for_pool(self_device_key, pool))
+    }
+
+    /// Returns total live commitments (backed + credits) claimed by child peers against
+    /// `(parent_instance_id, grant_id)` on `pool`.
+    pub(crate) fn children_sum_for_grant(
+        &self,
+        parent_instance_id: u64,
+        grant_id: u64,
+        self_device_key: Option<&str>,
+        pool: CrossProcessPool,
+    ) -> u64 {
+        self.peers
+            .iter()
+            .filter(|peer| peer.state.claim_grant == Some((parent_instance_id, grant_id)))
+            .map(|peer| {
+                pool.state_commitment(
+                    &peer.state,
+                    peer.device_key.as_deref(),
+                    self_device_key,
+                    true,
+                )
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Computes aggregate committed physical bytes and remaining headroom for `self` on `pool`,
+    /// deduplicating parent-to-child worker grants, enforcing strict ceilings, and conserving
+    /// owner-independent quarantines.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn headroom_for_self(
+        &self,
+        self_instance_id: u64,
+        self_device_key: Option<&str>,
+        self_state: &LocalPhysicalState,
+        self_claim_grant: Option<&WorkerGrantSpec>,
+        pool: CrossProcessPool,
+        pool_capacity: u64,
+        local_static_reserve: u64,
+        local_external_usage: u64,
+    ) -> u64 {
+        let mut grants: BTreeMap<(u64, u64), (u64, bool, u64)> = BTreeMap::new();
+        let mut children: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+        let mut ungranted_list: Vec<(Option<(u64, u64)>, u64)> =
+            Vec::with_capacity(self.peers.len() + 1);
+
+        let mut ingest = |inst_id: u64, dev_key: Option<&str>, state: &LocalPhysicalState| {
+            let own = pool.state_commitment(state, dev_key, self_device_key, true);
+            let mut remaining = own;
+            for g in &state.issued_grants {
+                let (auth, req_backed) = pool.grant_budgets(g, dev_key, self_device_key);
+                let backed = req_backed.min(remaining);
+                remaining -= backed;
+                grants.insert((inst_id, g.grant_id), (backed, g.strict_ceiling, auth));
+            }
+            if let Some(claim) = state.claim_grant {
+                let entry = children.entry(claim).or_insert(0);
+                *entry = entry.saturating_add(own);
+                // If this child also issued sub-grants, count remaining beyond self own=0 -> none,
+                // OR if orphaned later we recover `own`. Keep `(Some(claim), own)` in list for
+                // orphan detection cleanly.
+                ungranted_list.push((Some(claim), own));
+            } else {
+                ungranted_list.push((None, remaining));
+            }
+        };
+
+        ingest(self_instance_id, self_device_key, self_state);
+        for peer in &self.peers {
+            if peer.instance_id == self_instance_id {
+                continue;
+            }
+            ingest(peer.instance_id, peer.device_key.as_deref(), &peer.state);
+        }
+
+        let mut standalone_or_orphan = 0u64;
+        for (claim, val) in ungranted_list {
+            match claim {
+                None => standalone_or_orphan = standalone_or_orphan.saturating_add(val),
+                Some(key) if !grants.contains_key(&key) => {
+                    standalone_or_orphan = standalone_or_orphan.saturating_add(val);
+                }
+                Some(_) => {}
+            }
+        }
+
+        let mut grants_total = 0u64;
+        for (key, (p_backed, _, _)) in &grants {
+            let child_sum = children.get(key).copied().unwrap_or(0);
+            grants_total = grants_total.saturating_add((*p_backed).max(child_sum));
+        }
+
+        let quar_total = self.quarantine_total_for_pool(self_device_key, pool);
+        let total_used = standalone_or_orphan
+            .saturating_add(grants_total)
+            .saturating_add(quar_total)
+            .saturating_add(local_static_reserve)
+            .saturating_add(local_external_usage);
+
+        let Some(claim_spec) = self_claim_grant else {
+            return pool_capacity.saturating_sub(total_used);
+        };
+        let self_quar: u64 = self
+            .quarantines
+            .iter()
+            .filter(|q| q.instance_id == self_instance_id)
+            .map(|q| pool.quarantine_bytes(q, self_device_key))
+            .fold(0u64, u64::saturating_add);
+        let claim_key = (claim_spec.parent_instance_id, claim_spec.grant_id);
+        if let Some(&(p_backed, live_strict, live_auth)) = grants.get(&claim_key) {
+            let child_sum = children.get(&claim_key).copied().unwrap_or(0);
+            let group_contrib = p_backed.max(child_sum);
+            let other_excl_group = total_used.saturating_sub(group_contrib);
+            let pool_ceiling_for_group = pool_capacity.saturating_sub(other_excl_group);
+            let max_children = if live_strict {
+                pool_ceiling_for_group.min(live_auth.saturating_sub(self_quar))
+            } else {
+                pool_ceiling_for_group
+            };
+            return max_children.saturating_sub(child_sum);
+        }
+
+        // Parent is gone (orphaned child): remain bounded cleanly by both physical capacity and
+        // the strict worker ceiling carried from startup.
+        let self_own = pool.state_commitment(self_state, self_device_key, self_device_key, true);
+        let other_excl_self = total_used.saturating_sub(self_own);
+        let pool_ceiling_for_self = pool_capacity.saturating_sub(other_excl_self);
+        let max_self = if claim_spec.strict_ceiling {
+            pool_ceiling_for_self.min(
+                pool.worker_grant_authorized(claim_spec, self_device_key)
+                    .saturating_sub(self_quar),
+            )
+        } else {
+            pool_ceiling_for_self
+        };
+        max_self.saturating_sub(self_own)
+    }
+}
+
+/// Exclusive lock guard synchronizing both threads within the same process (`_dir_guard`) and
+/// separate `enginesrv` processes (`_flock`). Field drop order releases OS `flock` before the
+/// intra-process mutex.
+pub(crate) struct BridgeLockGuard<'a> {
+    _flock: std::fs::File,
+    _dir_guard: MutexGuard<'a, ()>,
+}
+
+/// Live cross-process coordination bridge connecting a `ResourceLedger` instance to the shared
+/// `HostLedger` directory (`<pid>.phys.<instance_hex>.json` and `quar.<instance_hex>.<id>.json`).
+#[derive(Debug)]
+pub(crate) struct HostPhysicalBridge {
+    directory: PathBuf,
+    pid: u32,
+    instance_id: u64,
+    device_key: Option<String>,
+    topology: CrossProcessTopologyKind,
+    dir_mutex: Arc<Mutex<()>>,
+}
+
+impl HostPhysicalBridge {
+    pub(crate) fn new(
+        directory: PathBuf,
+        pid: u32,
+        device_key: Option<String>,
+        topology: CrossProcessTopologyKind,
+    ) -> Self {
+        let dir_mutex = dir_mutex_for(&directory);
+        Self {
+            directory,
+            pid,
+            instance_id: allocate_instance_id(),
+            device_key,
+            topology,
+            dir_mutex,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    #[inline]
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    #[inline]
+    pub(crate) const fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    #[inline]
+    pub(crate) fn device_key(&self) -> Option<&str> {
+        self.device_key.as_deref()
+    }
+
+    fn record_path(&self) -> PathBuf {
+        self.directory
+            .join(format!("{}.phys.{:016x}.json", self.pid, self.instance_id))
+    }
+
+    fn quarantine_path(&self, handle_id: u64) -> PathBuf {
+        quarantine_file_of(&self.directory, self.instance_id, handle_id)
+    }
+
+    /// Acquires the intra-process mutex followed by the OS advisory `flock` on `.lock`.
+    pub(crate) fn lock_exclusive(&self) -> Result<BridgeLockGuard<'_>, crate::EngError> {
+        let dir_guard = self.dir_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let flock = HostLedger::new(self.directory.clone(), self.pid).try_lock()?;
+        Ok(BridgeLockGuard {
+            _flock: flock,
+            _dir_guard: dir_guard,
+        })
+    }
+
+    /// Scans peer `<pid>.phys.*.json` files (reaping dead PIDs) and all surviving `quar.*.json`
+    /// files under exclusive lock.
+    pub(crate) fn snapshot_peers_locked(
+        &self,
+        _lock: &BridgeLockGuard<'_>,
+    ) -> Result<CrossProcessSnapshot, crate::EngError> {
+        scan_cross_process_dir_locked(&self.directory, self.pid, Some(self.instance_id))
+    }
+
+    /// Atomically publishes this instance's current [`LocalPhysicalState`].
+    pub(crate) fn publish_state_locked(
+        &self,
+        _lock: &BridgeLockGuard<'_>,
+        state: &LocalPhysicalState,
+    ) -> Result<(), crate::EngError> {
+        let record = PeerPhysicalRecord {
+            pid: self.pid,
+            instance_id: self.instance_id,
+            device_key: self.device_key.clone(),
+            topology: self.topology,
+            state: state.clone(),
+        };
+        let bytes = serde_json::to_vec(&record).map_err(|err| {
+            crate::EngError::MemoryPlan(format!(
+                "host ledger: failed to serialize physical commitment record: {err}"
+            ))
+        })?;
+        atomic_write_file(&self.directory, &self.record_path(), self.pid, &bytes)
+    }
+
+    /// Atomically persists an owner-independent quarantine file (`quar.<instance>.<handle>.json`).
+    pub(crate) fn write_quarantine_locked(
+        &self,
+        _lock: &BridgeLockGuard<'_>,
+        record: &CrossProcessQuarantineRecord,
+    ) -> Result<(), crate::EngError> {
+        let bytes = serde_json::to_vec(record).map_err(|err| {
+            crate::EngError::MemoryPlan(format!(
+                "host ledger: failed to serialize quarantine record: {err}"
+            ))
+        })?;
+        atomic_write_file(
+            &self.directory,
+            &self.quarantine_path(record.handle_id),
+            self.pid,
+            &bytes,
+        )
+    }
+
+    /// Confirms and removes a quarantine record ONLY when present with matching expected bytes.
+    pub(crate) fn confirm_remove_quarantine_locked(
+        &self,
+        _lock: &BridgeLockGuard<'_>,
+        handle_id: u64,
+        expected_bytes: u64,
+    ) -> Result<u64, crate::EngError> {
+        confirm_remove_quarantine_file(&self.directory, self.instance_id, handle_id, expected_bytes)
+    }
+}
+
+impl Drop for HostPhysicalBridge {
+    fn drop(&mut self) {
+        if let Ok(_lock) = self.lock_exclusive() {
+            let _ = std::fs::remove_file(self.record_path());
+        } else {
+            let _ = std::fs::remove_file(self.record_path());
+        }
+    }
+}
+
+fn quarantine_file_of(directory: &Path, instance_id: u64, handle_id: u64) -> PathBuf {
+    directory.join(format!(
+        "{QUARANTINE_PREFIX}{instance_id:016x}.{handle_id}.json"
+    ))
+}
+
+fn atomic_write_file(
+    directory: &Path,
+    dest: &Path,
+    pid: u32,
+    bytes: &[u8],
+) -> Result<(), crate::EngError> {
+    std::fs::create_dir_all(directory).map_err(|err| {
+        crate::EngError::MemoryPlan(format!(
+            "host ledger: failed to create directory {}: {err}",
+            directory.display()
+        ))
+    })?;
+    let tmp = directory.join(format!(
+        ".{pid}.{}.phys.tmp",
+        TEMPORARY.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, dest));
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(crate::EngError::MemoryPlan(format!(
+            "host ledger: failed atomic write to {}: {err}",
+            dest.display()
+        )));
+    }
+    Ok(())
+}
+
+fn scan_cross_process_dir_locked(
+    directory: &Path,
+    reader_pid: u32,
+    exclude_instance_id: Option<u64>,
+) -> Result<CrossProcessSnapshot, crate::EngError> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CrossProcessSnapshot::default());
+        }
+        Err(err) => {
+            return Err(crate::EngError::MemoryPlan(format!(
+                "host ledger: failed to read directory {}: {err}",
+                directory.display()
+            )));
+        }
+    };
+    let mut snap = CrossProcessSnapshot::default();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            crate::EngError::MemoryPlan(format!(
+                "host ledger: failed to iterate directory {}: {err}",
+                directory.display()
+            ))
+        })?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".tmp") || name == LOCK_FILE {
+            continue;
+        }
+        if name.starts_with(QUARANTINE_PREFIX) && name.ends_with(".json") {
+            match std::fs::read(&path) {
+                Ok(raw) => {
+                    let rec: CrossProcessQuarantineRecord =
+                        serde_json::from_slice(&raw).map_err(|err| {
+                            crate::EngError::MemoryPlan(format!(
+                                "host ledger: corrupted quarantine record {}: {err}",
+                                path.display()
+                            ))
+                        })?;
+                    snap.quarantines.push(rec);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(crate::EngError::MemoryPlan(format!(
+                        "host ledger: failed to read quarantine record {}: {err}",
+                        path.display()
+                    )));
+                }
+            }
+            continue;
+        }
+        if let Some((pid_str, suffix)) = name.split_once(".phys.")
+            && let Some(hex_str) = suffix.strip_suffix(".json")
+            && let (Ok(pid), Ok(inst_id)) =
+                (pid_str.parse::<u32>(), u64::from_str_radix(hex_str, 16))
+        {
+            if !process_alive(pid) {
+                if std::fs::remove_file(&path).is_ok() {
+                    eprintln!(
+                        "host ledger: pid {reader_pid} reaped stale physical commitment record of \
+                         dead pid {pid} (instance={inst_id:016x})"
+                    );
+                }
+                continue;
+            }
+            if exclude_instance_id == Some(inst_id) {
+                continue;
+            }
+            match std::fs::read(&path) {
+                Ok(raw) => {
+                    let rec: PeerPhysicalRecord = serde_json::from_slice(&raw).map_err(|err| {
+                        crate::EngError::MemoryPlan(format!(
+                            "host ledger: corrupted physical record {}: {err}",
+                            path.display()
+                        ))
+                    })?;
+                    snap.peers.push(rec);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(crate::EngError::MemoryPlan(format!(
+                        "host ledger: failed to read physical record {}: {err}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(snap)
+}
+
+fn confirm_remove_quarantine_file(
+    directory: &Path,
+    instance_id: u64,
+    handle_id: u64,
+    expected_bytes: u64,
+) -> Result<u64, crate::EngError> {
+    let path = quarantine_file_of(directory, instance_id, handle_id);
+    let raw = match std::fs::read(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(crate::EngError::BadRequest(format!(
+                "cross-process quarantine handle {instance_id:016x}:{handle_id} is unknown or already released"
+            )));
+        }
+        Err(err) => {
+            return Err(crate::EngError::MemoryPlan(format!(
+                "host ledger: failed to read quarantine file {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    let rec: CrossProcessQuarantineRecord = serde_json::from_slice(&raw).map_err(|err| {
+        crate::EngError::MemoryPlan(format!(
+            "host ledger: corrupted quarantine file {}: {err}",
+            path.display()
+        ))
+    })?;
+    if rec.bytes != expected_bytes {
+        return Err(crate::EngError::BadRequest(format!(
+            "cross-process quarantine handle {instance_id:016x}:{handle_id} size mismatch: expected {} bytes, got {expected_bytes}",
+            rec.bytes
+        )));
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(rec.bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(crate::EngError::BadRequest(format!(
+                "cross-process quarantine handle {instance_id:016x}:{handle_id} was already released"
+            )))
+        }
+        Err(err) => Err(crate::EngError::MemoryPlan(format!(
+            "host ledger: failed to remove quarantine file {}: {err}",
+            path.display()
+        ))),
+    }
+}
 
 /// The ledger of one process: the directory every enginesrv process of the user shares, and
 /// this process's pid, which names its own file.
@@ -96,6 +958,81 @@ pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 impl HostLedger {
     fn new(directory: PathBuf, pid: u32) -> Self {
         Self { directory, pid }
+    }
+
+    /// Decodes an optional worker budget grant from [`HOST_LEDGER_WORKER_GRANT_ENV`].
+    /// Fails closed on malformed JSON or invalid grant identity.
+    pub(crate) fn worker_grant_from_env() -> Result<Option<WorkerGrantSpec>, crate::EngError> {
+        let raw = match std::env::var(HOST_LEDGER_WORKER_GRANT_ENV) {
+            Ok(val) => val,
+            Err(std::env::VarError::NotPresent) => return Ok(None),
+            Err(err) => {
+                return Err(crate::EngError::BadRequest(format!(
+                    "{HOST_LEDGER_WORKER_GRANT_ENV} is unreadable: {err}"
+                )));
+            }
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        decode_worker_grant_env(trimmed).map(Some)
+    }
+
+    /// Reads all active owner-independent cross-process quarantine records in `directory`
+    /// (preserving crashed-process handles until confirmed physical release).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "cross-process quarantine inspection API exercised in recovery tests"
+        )
+    )]
+    pub(crate) fn list_cross_process_quarantined(
+        directory: &Path,
+    ) -> Result<Vec<CrossProcessQuarantineRecord>, crate::EngError> {
+        if !directory.exists() {
+            return Ok(Vec::new());
+        }
+        let mutex = dir_mutex_for(directory);
+        let _dir_guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let ledger = Self::new(directory.to_path_buf(), std::process::id());
+        let _flock = ledger.try_lock()?;
+        Ok(scan_cross_process_dir_locked(directory, ledger.pid, None)?.quarantines)
+    }
+
+    /// Releases a previously persisted cross-process quarantine record by `(instance_id, handle_id)`
+    /// once physical hardware release is positively confirmed. Works even after the original process
+    /// exited, and refuses unknown/double-release requests without underflow.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "cross-process quarantine release recovery API exercised in recovery tests"
+        )
+    )]
+    pub(crate) fn confirm_cross_process_quarantined_release(
+        directory: &Path,
+        instance_id: u64,
+        handle_id: u64,
+        expected_bytes: u64,
+    ) -> Result<u64, crate::EngError> {
+        let mutex = dir_mutex_for(directory);
+        let _dir_guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let ledger = Self::new(directory.to_path_buf(), std::process::id());
+        let _flock = ledger.try_lock()?;
+        confirm_remove_quarantine_file(directory, instance_id, handle_id, expected_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reap_stale_in_dir(
+        directory: &Path,
+    ) -> Result<CrossProcessSnapshot, crate::EngError> {
+        let mutex = dir_mutex_for(directory);
+        let _dir_guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let ledger = Self::new(directory.to_path_buf(), std::process::id());
+        let _flock = ledger.try_lock()?;
+        scan_cross_process_dir_locked(directory, ledger.pid, None)
     }
 
     /// `FIFI_HOST_LEDGER` as the operator set it: `None` when unset or unrecognized.
@@ -1097,5 +2034,211 @@ mod tests {
             "missing ledger directory before first publication cleanly promises zero"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn canonical_gpu_device_key_normalizes_pci_domains_and_ordinals() {
+        assert_eq!(
+            canonical_gpu_device_key(Some("00000000:01:00.0"), 0),
+            "cuda:pci:0000:01:00.0"
+        );
+        assert_eq!(
+            canonical_gpu_device_key(Some(" 0000:01:00.0 "), 3),
+            "cuda:pci:0000:01:00.0"
+        );
+        assert_eq!(
+            canonical_gpu_device_key(Some("00000000:AB:0C.2"), 0),
+            "cuda:pci:0000:ab:0c.2"
+        );
+        assert_eq!(canonical_gpu_device_key(None, 2), "cuda:ord:2");
+        assert_eq!(canonical_gpu_device_key(Some("  "), 1), "cuda:ord:1");
+    }
+
+    #[test]
+    fn worker_grant_env_round_trips_and_fails_closed_on_malformed() {
+        let spec = WorkerGrantSpec {
+            directory: PathBuf::from("/tmp/host-ledger-grant-test"),
+            parent_pid: 4242,
+            parent_instance_id: 0xdead_beef,
+            grant_id: 7,
+            device_key: Some("cuda:pci:0000:01:00.0".to_owned()),
+            strict_ceiling: true,
+            authorized_bytes: [8 << 30, 2 << 30, 0, 0],
+            unified_accel_authorized: 0,
+        };
+        let encoded = encode_worker_grant_env(&spec).expect("encode worker grant");
+        let decoded = decode_worker_grant_env(&encoded).expect("decode worker grant");
+        assert_eq!(decoded, spec);
+
+        assert!(decode_worker_grant_env("not json").is_err());
+        let mut zero_id = spec.clone();
+        zero_id.grant_id = 0;
+        let zero_json = encode_worker_grant_env(&zero_id).unwrap();
+        assert!(decode_worker_grant_env(&zero_json).is_err());
+    }
+
+    #[test]
+    fn cross_process_dead_pid_reaping_preserves_quarantines_and_refuses_double_release() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let dir = scratch("cross-proc-quarantine");
+        let dead_pid = i32::MAX as u32;
+        let dead_bridge = HostPhysicalBridge::new(
+            dir.clone(),
+            dead_pid,
+            Some("cuda:pci:0000:01:00.0".to_owned()),
+            CrossProcessTopologyKind::Discrete,
+        );
+        let dead_inst = dead_bridge.instance_id();
+        {
+            let lock = dead_bridge.lock_exclusive().expect("lock dead bridge");
+            dead_bridge
+                .publish_state_locked(
+                    &lock,
+                    &LocalPhysicalState {
+                        healthy_backed_bytes: [4 << 30, 0, 0, 0],
+                        outstanding_credits: [1 << 30, 0, 0, 0],
+                        ..LocalPhysicalState::default()
+                    },
+                )
+                .expect("publish dead state");
+            dead_bridge
+                .write_quarantine_locked(
+                    &lock,
+                    &CrossProcessQuarantineRecord {
+                        owner_pid: dead_pid,
+                        instance_id: dead_inst,
+                        handle_id: 99,
+                        owner_id: 3,
+                        domain: 0,
+                        slot_dom: 0,
+                        category: 2,
+                        device_key: Some("cuda:pci:0000:01:00.0".to_owned()),
+                        bytes: 512 << 20,
+                        unified_accel: false,
+                        reason: "graph_capture_still_live".to_owned(),
+                    },
+                )
+                .expect("write quarantine record");
+        }
+        std::mem::forget(dead_bridge);
+
+        let snap = HostLedger::reap_stale_in_dir(&dir).expect("reap dead pid");
+        assert!(
+            snap.peers.is_empty(),
+            "dead pid .phys. record must be reaped"
+        );
+        assert_eq!(snap.quarantines.len(), 1);
+        assert_eq!(snap.quarantines[0].bytes, 512 << 20);
+        assert_eq!(
+            snap.quarantine_total_for_pool(
+                Some("cuda:pci:0000:01:00.0"),
+                CrossProcessPool::DiscreteDevice
+            ),
+            512 << 20
+        );
+        // Legacy window reader ignores both .phys. and quar.* files cleanly.
+        let observer = HostLedger::new(dir.clone(), std::process::id());
+        assert_eq!(observer.others_promised_excluding(None), 0);
+
+        // Size mismatch must fail closed without releasing quarantine.
+        assert!(
+            HostLedger::confirm_cross_process_quarantined_release(&dir, dead_inst, 99, 128)
+                .is_err()
+        );
+        assert_eq!(
+            HostLedger::list_cross_process_quarantined(&dir)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // First confirmed release succeeds; duplicate release must fail closed.
+        assert_eq!(
+            HostLedger::confirm_cross_process_quarantined_release(&dir, dead_inst, 99, 512 << 20)
+                .unwrap(),
+            512 << 20
+        );
+        assert!(
+            HostLedger::list_cross_process_quarantined(&dir)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            HostLedger::confirm_cross_process_quarantined_release(&dir, dead_inst, 99, 512 << 20)
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_child_process_death_reaps_phys_commitment_while_retaining_quarantine() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let dir = scratch("real-child-reap");
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn child");
+        let child_pid = child.id();
+        let child_bridge = HostPhysicalBridge::new(
+            dir.clone(),
+            child_pid,
+            Some("cuda:pci:0000:01:00.0".to_owned()),
+            CrossProcessTopologyKind::Discrete,
+        );
+        let child_inst = child_bridge.instance_id();
+        {
+            let lock = child_bridge.lock_exclusive().expect("lock child bridge");
+            child_bridge
+                .publish_state_locked(
+                    &lock,
+                    &LocalPhysicalState {
+                        healthy_backed_bytes: [2 << 30, 0, 0, 0],
+                        ..LocalPhysicalState::default()
+                    },
+                )
+                .expect("publish live child record");
+            child_bridge
+                .write_quarantine_locked(
+                    &lock,
+                    &CrossProcessQuarantineRecord {
+                        owner_pid: child_pid,
+                        instance_id: child_inst,
+                        handle_id: 1,
+                        owner_id: 1,
+                        domain: 0,
+                        slot_dom: 0,
+                        category: 2,
+                        device_key: Some("cuda:pci:0000:01:00.0".to_owned()),
+                        bytes: 256 << 20,
+                        unified_accel: false,
+                        reason: "cuda_graph_in_flight".to_owned(),
+                    },
+                )
+                .expect("write child quarantine");
+        }
+        // Avoid Drop removing child's file before we kill the real OS child process.
+        std::mem::forget(child_bridge);
+
+        let while_alive = HostLedger::reap_stale_in_dir(&dir).expect("snapshot alive");
+        assert_eq!(while_alive.peers.len(), 1);
+        assert_eq!(while_alive.quarantines.len(), 1);
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let after_kill = HostLedger::reap_stale_in_dir(&dir).expect("snapshot after kill");
+        assert!(after_kill.peers.is_empty(), "dead child .phys. reaped");
+        assert_eq!(after_kill.quarantines.len(), 1, "quarantine survives death");
+
+        assert_eq!(
+            HostLedger::confirm_cross_process_quarantined_release(&dir, child_inst, 1, 256 << 20)
+                .unwrap(),
+            256 << 20
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

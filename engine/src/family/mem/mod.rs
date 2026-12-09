@@ -69,16 +69,16 @@ pub(crate) use resource_ledger::MacUnifiedLedgerInput;
 )]
 pub(crate) use resource_ledger::{
     CellPoolLedgerInput, CommittedAllocation, ExpertLedgerBinding, ExpertResidencyLedgerInput,
-    ExpertTransientPeakGuard, LedgerReservation, LocalNvmeBudgetInput, LogicalReservation,
-    MemoryTopology, OwnerLedgerSnapshot, PagedPoolLedgerInput, PhysicalMemoryDomain,
-    PooledKvBackingSummary, PooledKvLedgerInput, PooledKvVmmTelemetryInput,
-    PressureHeadroomSnapshot, ProductionLedgerTopology, ProgressiveKvLedgerInput,
-    QuarantinedPhysicalRecord, RESOURCE_AUDIT_ENV, RESOURCE_AUDIT_SCHEMA, ResourceAccountingReport,
-    ResourceCategory, ResourceLedger, ResourceLedgerSnapshot, ResourceLedgerVmmHooks,
-    ResourceMetrics, ResourceOwnerId, ResourceOwnerKind, ResourceReserveError,
-    ResourceSavingsAttribution, StepLayoutLedgerInput, parse_resource_audit_override,
-    parse_tristate_switch, resolve_qualified_switch, resource_audit_enabled,
-    resource_audit_enabled_for_path,
+    ExpertTransientPeakGuard, IssueWorkerGrantInput, IssuedWorkerGrantGuard, LedgerReservation,
+    LocalNvmeBudgetInput, LogicalReservation, MemoryTopology, OwnerLedgerSnapshot,
+    PagedPoolLedgerInput, PhysicalMemoryDomain, PooledKvBackingSummary, PooledKvLedgerInput,
+    PooledKvVmmTelemetryInput, PressureHeadroomSnapshot, ProductionLedgerTopology,
+    ProgressiveKvLedgerInput, QuarantinedPhysicalRecord, RESOURCE_AUDIT_ENV, RESOURCE_AUDIT_SCHEMA,
+    ResourceAccountingReport, ResourceCategory, ResourceLedger, ResourceLedgerSnapshot,
+    ResourceLedgerVmmHooks, ResourceMetrics, ResourceOwnerId, ResourceOwnerKind,
+    ResourceReserveError, ResourceSavingsAttribution, StepLayoutLedgerInput,
+    parse_resource_audit_override, parse_tristate_switch, resolve_qualified_switch,
+    resource_audit_enabled, resource_audit_enabled_for_path,
 };
 
 /// The host memory one more stored prefix entry may take now, by the rule a save of one is
@@ -153,7 +153,15 @@ pub(crate) fn process_resident_bytes() -> u64 {
 
 #[allow(unused_imports, reason = "the name a caller matches a provenance on")]
 pub(crate) use host::{HostFacts, Provenance};
-pub(crate) use host_ledger::{HOST_LEDGER_STAGE_KEY_ENV, HostLedger};
+#[allow(
+    unused_imports,
+    reason = "re-exported for host-ledger worker grants and canonical device keys"
+)]
+pub(crate) use host_ledger::{
+    CrossProcessQuarantineRecord, HOST_LEDGER_STAGE_KEY_ENV, HOST_LEDGER_VAR,
+    HOST_LEDGER_WORKER_GRANT_ENV, HostLedger, WorkerGrantSpec, canonical_gpu_device_key,
+    decode_worker_grant_env,
+};
 
 use std::path::{Path, PathBuf};
 

@@ -596,6 +596,16 @@ impl CudaContext {
             .map_or(0, |attributes| attributes.sm_count)
     }
 
+    /// Stable physical-device identifier shared across [`CudaContext`] leases and ledgers on the
+    /// same accelerator (`cuda:pci:<bus_id>` normalized when reported, else `cuda:ord:<ordinal>`).
+    pub(crate) fn physical_device_key(&self) -> String {
+        let bus = self
+            .device_attributes_cached()
+            .ok()
+            .map(|attrs| attrs.bus_id.as_str());
+        crate::family::mem::canonical_gpu_device_key(bus, self.device())
+    }
+
     /// This context's device capability record, built at most once from the cached static
     /// attributes. Safe to call on every launch (including inside a CUDA Graph capture window):
     /// after the first call it reads the cache only.

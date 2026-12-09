@@ -34,8 +34,19 @@ use serde_json::Value;
 
 use super::config::Config;
 use super::model_serve::config_json;
-use super::residency::ResidencyRefusal;
+use super::residency::{
+    PhysicalBackendDomain, ResidencyRefusal, probe_gpu_device_key, probe_gpu_vram_mib,
+};
+use super::residency_staging::is_integrated_uma_host;
 use super::state::AppState;
+use crate::family::mem::resource_ledger::{
+    IssuedWorkerGrantGuard, ResourceCategory, ResourceLedger, ResourceOwnerKind,
+};
+use crate::family::mem::{
+    HOST_LEDGER_VAR, HOST_LEDGER_WORKER_GRANT_ENV, HostFacts, HostLedger, Provenance,
+};
+
+const MIB_BYTES: u64 = 1024 * 1024;
 
 /// The environment variable a worker reads its API key from: the one
 /// every configuration built here names.
@@ -100,6 +111,9 @@ struct Worker {
     /// reads it once, so it goes when the last handle to the worker
     /// does.
     config_path: Option<PathBuf>,
+    // Declared after `child` so `Worker::drop` kills and waits for the child process BEFORE
+    // releasing the parent's `IssuedWorkerGrantGuard` and reservations.
+    grant: Mutex<Option<IssuedWorkerGrantGuard>>,
 }
 
 impl Drop for Worker {
@@ -127,33 +141,42 @@ fn poison<T>(error: std::sync::PoisonError<T>) -> T {
 /// record finds nothing left to end.
 fn terminate(worker: &Worker) {
     let mut child = worker.child.lock().unwrap_or_else(poison).take();
-    let Some(child) = child.as_mut() else {
-        return;
-    };
-    let pid = child.id();
-    let _ = Command::new("kill")
-        .arg(pid.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let deadline = std::time::Instant::now() + TERM_GRACE;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(100));
+    if let Some(child) = child.as_mut() {
+        let pid = child.id();
+        let _ = Command::new("kill")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let deadline = std::time::Instant::now() + TERM_GRACE;
+        let mut exited = false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    exited = true;
+                    break;
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                _ => break,
             }
-            _ => break,
+        }
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    let released_grant = worker.grant.lock().unwrap_or_else(poison).take();
+    drop(released_grant);
 }
 
 pub(crate) struct WorkerSupervisor {
     workers: Mutex<HashMap<String, Arc<Worker>>>,
     /// The worker executable; `None` is this binary, `enginesrv`.
     binary: Option<PathBuf>,
+    ledger: Mutex<Option<Arc<ResourceLedger>>>,
+    host_ledger_dir: Option<PathBuf>,
 }
 
 impl WorkerSupervisor {
@@ -161,6 +184,8 @@ impl WorkerSupervisor {
         Self {
             workers: Mutex::new(HashMap::new()),
             binary: None,
+            ledger: Mutex::new(None),
+            host_ledger_dir: None,
         }
     }
 
@@ -172,6 +197,116 @@ impl WorkerSupervisor {
             binary: Some(binary),
             ..Self::new()
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_host_ledger_dir(mut self, dir: PathBuf) -> Self {
+        self.host_ledger_dir = Some(dir);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ledger(self, ledger: Arc<ResourceLedger>) -> Self {
+        *self.ledger.lock().unwrap_or_else(poison) = Some(ledger);
+        self
+    }
+
+    fn backend_domain() -> PhysicalBackendDomain {
+        if is_integrated_uma_host() {
+            PhysicalBackendDomain::UnifiedMemory
+        } else {
+            PhysicalBackendDomain::DiscreteGpu
+        }
+    }
+
+    fn resolve_ledger(
+        &self,
+    ) -> Result<Option<(Arc<ResourceLedger>, PhysicalBackendDomain)>, String> {
+        if HostLedger::env_override() == Some(false) {
+            return Ok(None);
+        }
+        let backend = Self::backend_domain();
+        let mut slot = self.ledger.lock().unwrap_or_else(poison);
+        if let Some(ref existing) = *slot {
+            if let Some(dir) = self.host_ledger_dir.clone()
+                && !existing.has_cross_process_ledger()
+            {
+                let dev_key = Some(probe_gpu_device_key(backend));
+                existing
+                    .attach_host_ledger(dir, dev_key, None)
+                    .map_err(|err| {
+                        format!("memory_plan: host ledger attach failed: {}", err.describe())
+                    })?;
+            }
+            return Ok(Some((Arc::clone(existing), backend)));
+        }
+        if self.host_ledger_dir.is_none() && !HostLedger::enabled() {
+            return Ok(None);
+        }
+        let reading = probe_gpu_vram_mib();
+        let (dev_total, dev_free) = reading.map_or((0, 0), |r| {
+            let total = r.total_mib.saturating_mul(MIB_BYTES);
+            let used = r.used_mib.saturating_mul(MIB_BYTES);
+            (total, total.saturating_sub(used))
+        });
+        let ledger = match backend {
+            PhysicalBackendDomain::UnifiedMemory => {
+                let phys = HostFacts::read("worker supervisor", "supervisor")
+                    .ok()
+                    .map_or(dev_total, |facts| facts.total());
+                let ceiling = (dev_total > 0).then(|| dev_total.min(phys));
+                Arc::new(ResourceLedger::unified(phys, ceiling))
+            }
+            PhysicalBackendDomain::DiscreteGpu => {
+                match HostFacts::read("worker supervisor", "supervisor") {
+                    Ok(facts) if !matches!(facts.provenance(), Provenance::Unified) => Arc::new(
+                        ResourceLedger::from_host_facts(&facts, dev_total, dev_free, 0),
+                    ),
+                    Ok(facts) => Arc::new(ResourceLedger::discrete_with_device_snapshot(
+                        dev_total,
+                        dev_free,
+                        0,
+                        facts.total(),
+                    )),
+                    Err(_) => Arc::new(ResourceLedger::discrete_with_device_snapshot(
+                        dev_total, dev_free, 0, 0,
+                    )),
+                }
+            }
+        };
+        let dir = self
+            .host_ledger_dir
+            .clone()
+            .unwrap_or_else(HostLedger::shared_directory);
+        let dev_key = Some(probe_gpu_device_key(backend));
+        ledger
+            .attach_host_ledger(dir, dev_key, None)
+            .map_err(|err| format!("memory_plan: host ledger attach failed: {}", err.describe()))?;
+        *slot = Some(Arc::clone(&ledger));
+        Ok(Some((ledger, backend)))
+    }
+
+    fn reap_dead_worker_grants(&self) {
+        let dead_grants: Vec<IssuedWorkerGrantGuard> = {
+            let workers = self.workers.lock().unwrap_or_else(poison);
+            workers
+                .values()
+                .filter_map(|worker| {
+                    let exited = worker
+                        .child
+                        .lock()
+                        .unwrap_or_else(poison)
+                        .as_mut()
+                        .is_none_or(|child| matches!(child.try_wait(), Ok(Some(_))));
+                    if exited {
+                        worker.grant.lock().unwrap_or_else(poison).take()
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        drop(dead_grants);
     }
 
     pub(crate) fn count(&self) -> usize {
@@ -256,6 +391,59 @@ impl WorkerSupervisor {
             // panic here ends the front.
             return Err("the derived configuration carries no engine".to_string());
         }
+        self.reap_dead_worker_grants();
+        let mut grant: Option<IssuedWorkerGrantGuard> = None;
+        let mut grant_env: Option<String> = None;
+        if let Some((ledger, backend)) = self.resolve_ledger()?
+            && ledger.has_cross_process_ledger()
+        {
+            let demand = super::admission::plan_runtime_memory_demand(&config.engines[0])?;
+            let dev_domain = ledger.canonical_device_domain();
+            let host_domain = ledger.canonical_host_domain();
+            let mut requests = Vec::new();
+            if ledger.domain_capacity(dev_domain) > 0 {
+                for (cat, bytes) in demand.device_ledger_requests() {
+                    requests.push((dev_domain, cat, bytes));
+                }
+            }
+            if backend == PhysicalBackendDomain::DiscreteGpu
+                && ledger.domain_capacity(host_domain) > 0
+            {
+                let (host_persistent, host_transient) = demand.split_host_bytes();
+                if host_persistent > 0 {
+                    requests.push((
+                        host_domain,
+                        ResourceCategory::ExpertWeights,
+                        host_persistent,
+                    ));
+                }
+                if host_transient > 0 {
+                    requests.push((
+                        host_domain,
+                        ResourceCategory::StagingBuffers,
+                        host_transient,
+                    ));
+                }
+            }
+            let owner = ledger.register_owner(ResourceOwnerKind::Engine, id);
+            let dev_key = Some(probe_gpu_device_key(backend));
+            let issued = ledger
+                .try_reserve_and_issue_worker_grant(owner, &requests, dev_key, true)
+                .map_err(|err| {
+                    format!(
+                        "memory_plan: supervised admission refused for {id}: {}",
+                        err.describe()
+                    )
+                })?;
+            let encoded = issued.encoded_env().map_err(|err| {
+                format!(
+                    "memory_plan: failed to encode supervised worker grant for {id}: {}",
+                    err.describe()
+                )
+            })?;
+            grant_env = Some(encoded);
+            grant = Some(issued);
+        }
         let binary = match &self.binary {
             Some(binary) => binary.clone(),
             None => std::env::current_exe().map_err(|error| {
@@ -275,20 +463,30 @@ impl WorkerSupervisor {
         std::fs::write(&config_path, config_json(&config)).map_err(|error| {
             format!("the supervised worker needs a configuration file: {error}")
         })?;
-        let child = Command::new(binary)
-            .arg("serve")
+        let mut cmd = Command::new(binary);
+        cmd.arg("serve")
             .arg("--config")
             .arg(&config_path)
             .env(WORKER_KEY_ENV, &key)
             .env(SUPERVISED_ENV, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(ref env_val) = grant_env {
+            cmd.env(HOST_LEDGER_WORKER_GRANT_ENV, env_val);
+            if HostLedger::enabled() {
+                cmd.env(HOST_LEDGER_VAR, "1");
+            }
+        } else {
+            cmd.env_remove(HOST_LEDGER_WORKER_GRANT_ENV);
+        }
+        let child = cmd
             .spawn()
             .map_err(|error| format!("the supervised worker failed to start: {error}"));
         let mut child = match child {
             Ok(child) => child,
             Err(error) => {
+                drop(grant);
                 let _ = std::fs::remove_file(&config_path);
                 return Err(error);
             }
@@ -348,6 +546,7 @@ impl WorkerSupervisor {
                 instance_id: None,
             }),
             config_path: Some(config_path),
+            grant: Mutex::new(grant),
         });
         let mut workers = self.workers.lock().unwrap_or_else(poison);
         if workers.contains_key(id) {
@@ -422,6 +621,7 @@ impl WorkerSupervisor {
                 instance_id: None,
             }),
             config_path: None,
+            grant: Mutex::new(None),
         });
         self.workers
             .lock()
@@ -531,6 +731,8 @@ fn observe(url: &str, key: &str, worker: &Worker, tail: &Mutex<Vec<String>>) -> 
         .as_mut()
         .is_none_or(|child| matches!(child.try_wait(), Ok(Some(_))));
     if exited {
+        let released_grant = worker.grant.lock().unwrap_or_else(poison).take();
+        drop(released_grant);
         let mut status = worker.status.lock().unwrap_or_else(poison);
         status.state = "failed".to_string();
         status.error = Some(format!(
@@ -1264,6 +1466,7 @@ mod tests {
                 instance_id: None,
             }),
             config_path: Some(config_path.clone()),
+            grant: Mutex::new(None),
         });
         (worker, config_path, pid)
     }
@@ -1794,5 +1997,158 @@ mod tests {
             receipt_headers(&headers, false).is_empty(),
             "a front with its switch off forwarded a receipt"
         );
+    }
+
+    #[tokio::test]
+    async fn supervisor_reserves_enforces_strict_grants_and_cleans_dead_workers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host_ledger_dir = dir.path().join("sup-host-ledger");
+        let grant_dir = dir.path().join("sup-grants");
+        std::fs::create_dir_all(&host_ledger_dir).expect("host_ledger_dir");
+        std::fs::create_dir_all(&grant_dir).expect("grant_dir");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dummy port");
+        let addr = listener.local_addr().expect("addr").to_string();
+        drop(listener);
+
+        let script = dir.path().join("mock-sup-worker.sh");
+        let pid_dir = dir.path().join("sup-pids");
+        std::fs::create_dir_all(&pid_dir).expect("pid_dir");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 idx=0\n\
+                 while [ -f {grant_dir}/grant-$idx.json ]; do idx=$((idx+1)); done\n\
+                 printf '%s' \"${{{env_name}:-}}\" > {grant_dir}/grant-$idx.json\n\
+                 echo \"enginesrv listening on {addr}\"\n\
+                 exec sleep 60\n",
+                grant_dir = grant_dir.display(),
+                env_name = HOST_LEDGER_WORKER_GRANT_ENV,
+            ),
+        )
+        .expect("write script");
+        assert!(
+            Command::new("chmod")
+                .arg("+x")
+                .arg(&script)
+                .status()
+                .expect("chmod")
+                .success()
+        );
+
+        let write_fake_cfg = |name: &str| -> Config {
+            let path = dir.path().join(name);
+            std::fs::write(
+                &path,
+                json!({
+                    "listen": "127.0.0.1:0",
+                    "api_key_env": "ENGINESRV_KEY",
+                    "engines": [
+                        {"id": "fake-e", "family": "fake", "model": "m", "model_dir": "/tmp/f", "tokenizer_dir": "/tmp/t"}
+                    ]
+                })
+                .to_string(),
+            )
+            .expect("write cfg");
+            Config::from_file(&path).expect("parse cfg")
+        };
+
+        // 900 MiB discrete capacity: admits ONE fake worker (512 MiB) and refuses a second (1024 > 900).
+        let sup_ledger = Arc::new(ResourceLedger::discrete(900 * MIB_BYTES, 4_096 * MIB_BYTES));
+        let peer_ledger = Arc::new(ResourceLedger::discrete(900 * MIB_BYTES, 4_096 * MIB_BYTES));
+        let dev = sup_ledger.canonical_device_domain();
+        let dev_key = Some(probe_gpu_device_key(PhysicalBackendDomain::DiscreteGpu));
+        peer_ledger
+            .attach_host_ledger(host_ledger_dir.clone(), dev_key.clone(), None)
+            .expect("attach peer");
+
+        let supervisor = WorkerSupervisor::with_worker_binary(script)
+            .with_ledger(Arc::clone(&sup_ledger))
+            .with_host_ledger_dir(host_ledger_dir.clone());
+
+        // 1. Spawn w1 (512 MiB): succeeds, propagates strict worker grant, reduces peer headroom to 388 MiB.
+        supervisor
+            .spawn("w1", write_fake_cfg("w1.json"), Some("m1".into()))
+            .expect("spawn w1");
+        assert_eq!(peer_ledger.domain_headroom(dev), 388 * MIB_BYTES);
+
+        let grant_file = grant_dir.join("grant-0.json");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !grant_file.is_file() || std::fs::metadata(&grant_file).map_or(0, |m| m.len()) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "supervisor worker did not observe worker grant env"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let grant_raw = std::fs::read_to_string(&grant_file).expect("read grant-0");
+        let grant_spec =
+            crate::family::mem::decode_worker_grant_env(&grant_raw).expect("decode grant-0");
+        assert!(grant_spec.strict_ceiling);
+        assert_eq!(grant_spec.authorized_bytes[dev.index()], 512 * MIB_BYTES);
+
+        // 2. Second spawn w2 (512 MiB > 388 MiB remaining) fails closed BEFORE writing config or spawning.
+        let refused = supervisor
+            .spawn("w2", write_fake_cfg("w2.json"), Some("m2".into()))
+            .expect_err("w2 exceeds remaining aggregate headroom");
+        assert!(refused.starts_with("memory_plan: "), "{refused}");
+        assert!(!supervisor.contains("w2"));
+        let unwritten_cfg =
+            std::env::temp_dir().join(format!("fifi-worker-{}-w2.json", std::process::id()));
+        assert!(!unwritten_cfg.exists(), "{}", unwritten_cfg.display());
+
+        // 3. A child claiming w1's strict grant cannot exceed 512 MiB even on its own ledger.
+        let child_ledger = Arc::new(ResourceLedger::discrete(900 * MIB_BYTES, 4_096 * MIB_BYTES));
+        child_ledger
+            .attach_host_ledger(host_ledger_dir, dev_key, Some(grant_spec))
+            .expect("attach strict child");
+        let child_owner = child_ledger.register_owner(ResourceOwnerKind::Engine, "sup-child");
+        assert!(
+            child_ledger
+                .try_reserve(
+                    child_owner,
+                    dev,
+                    ResourceCategory::DenseWeights,
+                    513 * MIB_BYTES,
+                )
+                .is_err(),
+            "strict supervisor worker grant must refuse allocations over authorized ceiling"
+        );
+        let child_alloc = child_ledger
+            .try_reserve(
+                child_owner,
+                dev,
+                ResourceCategory::DenseWeights,
+                512 * MIB_BYTES,
+            )
+            .expect("within strict grant ceiling")
+            .commit();
+        // Still zero double-counting across parent w1 reservation and child commitment.
+        assert_eq!(peer_ledger.domain_headroom(dev), 388 * MIB_BYTES);
+        drop(child_alloc);
+        drop(child_ledger);
+
+        // 4. Simulate unexpected death (`SIGKILL`) of w1 child: next spawn reaps dead grant and admits w2!
+        {
+            let workers = supervisor.workers.lock().unwrap_or_else(poison);
+            let w1 = workers.get("w1").expect("w1");
+            if let Some(child) = w1.child.lock().unwrap_or_else(poison).as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        supervisor
+            .spawn("w2", write_fake_cfg("w2-retry.json"), Some("m2".into()))
+            .expect("reaping dead w1 grant frees 512 MiB and admits w2");
+        assert_eq!(peer_ledger.domain_headroom(dev), 388 * MIB_BYTES);
+
+        // 5. stop_all terminates all workers and restores full 900 MiB headroom cleanly.
+        supervisor.stop_all();
+        assert_eq!(peer_ledger.domain_headroom(dev), 900 * MIB_BYTES);
+        assert_eq!(sup_ledger.snapshot().domain(dev).outstanding_credits, 0);
     }
 }

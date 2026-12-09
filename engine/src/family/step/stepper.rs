@@ -10,7 +10,7 @@
 
 use crate::EngError;
 use crate::family::executor::SerialDecode;
-use crate::family::mem::resource_ledger::ResourceLedger;
+use crate::family::mem::resource_ledger::{ResourceLedger, ResourceOwnerId, ResourceOwnerKind};
 use crate::family::sampler::Sampler;
 use crate::family::session::{DecodeSession, Kept, StoreLimits, TokenStepper, sample_logits};
 use crate::family::step::tail::{can_shortlist_sample, read_logits_row, sample_shortlist};
@@ -326,6 +326,12 @@ pub(crate) trait DeviceStep {
         Some((info.total as u64, info.free as u64, 0))
     }
 
+    /// Canonical shared physical-device ledger key when backed by a concrete accelerator context,
+    /// allowing independent steppers on the same device to share one authoritative [`ResourceLedger`].
+    fn device_ledger_key(&self) -> Option<String> {
+        self.shortlist_io().map(|io| io.ctx.physical_device_key())
+    }
+
     /// Returns the shared [`CompactedExpertStore`] when this device owns one, allowing
     /// [`DeviceStepper`] to bind and adopt its `LayerBlockTable` occupancy onto `ResourceLedger`.
     #[cfg(feature = "native-cuda")]
@@ -357,6 +363,34 @@ pub(crate) trait DeviceStep {
         let _ = ledger;
     }
 
+    /// Owner-scoped variant of [`Self::adopt_initial_ledger`] that isolates per-stepper overlays
+    /// and deducts unattributed startup baseline only when `is_new_shared` is true.
+    fn adopt_initial_ledger_for_owner(
+        &self,
+        ledger: &Arc<ResourceLedger>,
+        owner: ResourceOwnerId,
+        is_new_shared: bool,
+    ) {
+        if self.step_state().is_some() || self.compacted_expert_store().is_some() {
+            if let Some((state, _)) = self.step_state() {
+                let (global_kv, swa_kv, recurrent) = state.category_backed_bytes();
+                ledger.adopt_preallocated_categories_for_owner(
+                    Some(owner),
+                    ledger.canonical_device_domain(),
+                    global_kv,
+                    swa_kv,
+                    recurrent,
+                    is_new_shared,
+                );
+            }
+            if let Some(store) = self.compacted_expert_store() {
+                store.bind_resource_ledger(ledger, is_new_shared);
+            }
+        } else if is_new_shared {
+            self.adopt_initial_ledger(ledger);
+        }
+    }
+
     /// Rebinds any device-resident resource tables onto a shared [`ResourceLedger`].
     fn bind_resource_ledger(&self, ledger: &Arc<ResourceLedger>) {
         #[cfg(feature = "native-cuda")]
@@ -371,6 +405,17 @@ pub(crate) trait DeviceStep {
     }
 }
 
+struct StepperOwnerDropGuard {
+    ledger: Arc<ResourceLedger>,
+    owner: ResourceOwnerId,
+}
+
+impl Drop for StepperOwnerDropGuard {
+    fn drop(&mut self) {
+        self.ledger.remove_owner_overlay(self.owner);
+    }
+}
+
 /// Shared [`TokenStepper`] over any [`DeviceStep`].
 pub(crate) struct DeviceStepper<D> {
     device: D,
@@ -380,28 +425,75 @@ pub(crate) struct DeviceStepper<D> {
     /// A step failed since the last full clear: what the cache planes hold is unknown.
     failed: bool,
     ledger: Arc<ResourceLedger>,
+    owner_id: ResourceOwnerId,
+    owner_guard: StepperOwnerDropGuard,
 }
 
 impl<D: DeviceStep> DeviceStepper<D> {
     pub(crate) fn over(device: D) -> Self {
-        let (total, free, reserve) = device.device_memory_bounds().unwrap_or((0, 0, 0));
-        let ledger = Arc::new(ResourceLedger::from_current_host(total, free, reserve));
-        device.adopt_initial_ledger(&ledger);
-        #[cfg(feature = "native-cuda")]
-        if let Some(store) = device.compacted_expert_store() {
-            store.bind_resource_ledger(&ledger, true);
-        }
+        Self::over_with_ledger_opt(device, None)
+    }
+
+    /// Constructs a [`DeviceStepper`] explicitly attached to a pre-constructed shared
+    /// [`ResourceLedger`] with its own isolated [`ResourceOwnerId`].
+    pub(crate) fn over_with_ledger(device: D, ledger: Arc<ResourceLedger>) -> Self {
+        Self::over_with_ledger_opt(device, Some(ledger))
+    }
+
+    fn over_with_ledger_opt(device: D, ledger_override: Option<Arc<ResourceLedger>>) -> Self {
+        let dev_key = device.device_ledger_key();
+        let (ledger, is_new_shared) = match ledger_override {
+            Some(explicit) => (explicit, false),
+            None => {
+                let bounds = device.device_memory_bounds();
+                let build = || {
+                    let (total, free, reserve) = bounds.unwrap_or((0, 0, 0));
+                    match ResourceLedger::try_from_current_host_with_device_key(
+                        total,
+                        free,
+                        reserve,
+                        dev_key.clone(),
+                    ) {
+                        Ok(l) => Arc::new(l),
+                        Err(err) => {
+                            eprintln!(
+                                "resource_ledger: fail-closed DeviceStepper ledger error: {}",
+                                err.describe()
+                            );
+                            Arc::new(ResourceLedger::from_current_host(0, 0, 0))
+                        }
+                    }
+                };
+                if let Some(ref key) = dev_key {
+                    ResourceLedger::shared_or_insert_for_device(key, build)
+                } else {
+                    (build(), true)
+                }
+            }
+        };
+        let owner_id = ledger.register_owner(ResourceOwnerKind::Engine, D::OPERATION);
+        device.adopt_initial_ledger_for_owner(&ledger, owner_id, is_new_shared);
+        device.bind_resource_ledger(&ledger);
         Self {
             device,
             pos: 0,
             generation: 0,
             failed: false,
+            owner_guard: StepperOwnerDropGuard {
+                ledger: Arc::clone(&ledger),
+                owner: owner_id,
+            },
+            owner_id,
             ledger,
         }
     }
 }
 
 impl<D> DeviceStepper<D> {
+    /// Returns the distinct [`ResourceOwnerId`] registered for this stepper on its [`ResourceLedger`].
+    pub(crate) const fn ledger_owner_id(&self) -> ResourceOwnerId {
+        self.owner_id
+    }
     pub(crate) fn device(&self) -> &D {
         &self.device
     }
@@ -621,7 +713,18 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
     }
 
     fn bind_resource_ledger(&mut self, ledger: &Arc<ResourceLedger>) {
-        self.ledger = Arc::clone(ledger);
+        if !Arc::ptr_eq(&self.ledger, ledger) {
+            self.ledger.remove_owner_overlay(self.owner_id);
+            let new_owner = ledger.register_owner(ResourceOwnerKind::Engine, D::OPERATION);
+            self.ledger = Arc::clone(ledger);
+            self.owner_id = new_owner;
+            self.owner_guard = StepperOwnerDropGuard {
+                ledger: Arc::clone(ledger),
+                owner: new_owner,
+            };
+            self.device
+                .adopt_initial_ledger_for_owner(ledger, new_owner, false);
+        }
         self.device.bind_resource_ledger(ledger);
     }
 }
@@ -993,5 +1096,132 @@ mod tests {
         assert_eq!(step.next_token(1, &mut bounded, 3).unwrap(), 0);
         assert_eq!(step.device().shortlist_decodes, 1);
         assert_eq!(step.device().host_logits, 3);
+    }
+
+    #[test]
+    fn shared_device_steppers_share_ledger_serialize_concurrent_reserves_and_clean_on_drop() {
+        use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
+        struct KeyedFakeDevice {
+            key: String,
+            bounds: Option<(u64, u64, u64)>,
+        }
+        impl DeviceStep for KeyedFakeDevice {
+            const OPERATION: &'static str = "keyed_fake";
+            fn feed_rows(&mut self, _tokens: &[u32], _pos: usize) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn takes_tokens(&self) -> bool {
+                false
+            }
+            fn decode_token(
+                &mut self,
+                _token: u32,
+                _pos: usize,
+                _sampler_vocab: usize,
+            ) -> Result<u32, EngError> {
+                Ok(0)
+            }
+            fn reset(&mut self) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn reset_running(&mut self) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn kept_bytes(&self) -> u64 {
+                0
+            }
+            fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+                Ok(Kept {
+                    rows,
+                    parts: Vec::new(),
+                })
+            }
+            fn put_back(&mut self, _kept: &Kept) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn device_memory_bounds(&self) -> Option<(u64, u64, u64)> {
+                self.bounds
+            }
+            fn device_ledger_key(&self) -> Option<String> {
+                Some(self.key.clone())
+            }
+        }
+
+        // Unprobed device_memory_bounds == None stays fail-closed (0 device capacity).
+        let unprobed = DeviceStepper::over(FakeDevice::default());
+        let unprobed_ledger = unprobed.resource_ledger_arc().unwrap();
+        assert_eq!(
+            unprobed_ledger.domain_capacity(PhysicalMemoryDomain::DiscreteDevice),
+            0
+        );
+        assert_eq!(
+            unprobed_ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            0
+        );
+        drop(unprobed);
+
+        const GIB: u64 = 1 << 30;
+        let shared_key = format!("cuda:pci:0000:fc:{:02x}.0", std::process::id() & 0xff);
+        let shared_backing = Arc::new(ResourceLedger::discrete(10 * GIB, 16 * GIB));
+        let (s1, new1) = ResourceLedger::shared_or_insert_for_device(&shared_key, || {
+            Arc::clone(&shared_backing)
+        });
+        assert!(new1);
+        let step1 = DeviceStepper::over(KeyedFakeDevice {
+            key: shared_key.clone(),
+            bounds: Some((10 * GIB, 10 * GIB, 0)),
+        });
+        let step2 = DeviceStepper::over(KeyedFakeDevice {
+            key: shared_key.clone(),
+            bounds: Some((10 * GIB, 10 * GIB, 0)),
+        });
+        let l1 = step1.resource_ledger_arc().unwrap();
+        let l2 = step2.resource_ledger_arc().unwrap();
+        assert!(Arc::ptr_eq(&s1, &l1));
+        assert!(Arc::ptr_eq(&l1, &l2));
+        assert_ne!(step1.ledger_owner_id(), step2.ledger_owner_id());
+
+        let ow1 = step1.ledger_owner_id();
+        let ow2 = step2.ledger_owner_id();
+        let winners = std::thread::scope(|scope| {
+            let la = Arc::clone(&l1);
+            let lb = Arc::clone(&l2);
+            let t1 = scope.spawn(move || {
+                la.try_reserve(
+                    ow1,
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::DenseWeights,
+                    6 * GIB,
+                )
+            });
+            let t2 = scope.spawn(move || {
+                lb.try_reserve(
+                    ow2,
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::DenseWeights,
+                    6 * GIB,
+                )
+            });
+            let mut wins = Vec::new();
+            for r in [t1.join().unwrap(), t2.join().unwrap()]
+                .into_iter()
+                .flatten()
+            {
+                wins.push(r);
+            }
+            wins
+        });
+        assert_eq!(winners.len(), 1);
+        assert_eq!(
+            l1.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            4 * GIB
+        );
+        drop(winners);
+        assert_eq!(
+            l1.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            10 * GIB
+        );
+        drop(step1);
+        drop(step2);
     }
 }

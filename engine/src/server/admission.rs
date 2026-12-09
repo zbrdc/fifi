@@ -172,6 +172,39 @@ impl RuntimeMemoryDemand {
         self.total_host_bytes().div_ceil(MIB)
     }
 
+    /// Maps device resource components into canonical [`PhysicalMemoryDomain`] /
+    /// [`ResourceCategory`] tuples (non-zero entries only).
+    pub(crate) fn device_ledger_requests(
+        &self,
+    ) -> Vec<(crate::family::mem::resource_ledger::ResourceCategory, u64)> {
+        use crate::family::mem::resource_ledger::ResourceCategory;
+        let weights_and_exp = self
+            .weights_device_bytes
+            .saturating_add(self.expansion_and_repack_bytes);
+        let ws_and_headroom = self
+            .workspace_and_peak_bytes
+            .saturating_add(self.headroom_bytes);
+        [
+            (ResourceCategory::DenseWeights, weights_and_exp),
+            (ResourceCategory::GlobalKv, self.inference_state_bytes),
+            (ResourceCategory::ExecutionWorkspace, ws_and_headroom),
+            (
+                ResourceCategory::StagingBuffers,
+                self.persistent_and_staging_bytes,
+            ),
+        ]
+        .into_iter()
+        .filter(|&(_, bytes)| bytes > 0)
+        .collect()
+    }
+
+    /// Splits host RAM demand into `(persistent_expert_bytes, transient_staging_bytes)`.
+    pub(crate) fn split_host_bytes(&self) -> (u64, u64) {
+        let persistent = self.host_persistent_bytes;
+        let transient = self.total_host_bytes().saturating_sub(persistent);
+        (persistent, transient)
+    }
+
     /// Formats component byte breakdown for admission diagnostics and HTTP 409 bodies.
     pub(crate) fn describe_breakdown(&self) -> String {
         let mib = |bytes: u64| bytes.div_ceil(MIB);

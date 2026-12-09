@@ -623,6 +623,11 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
         None
     }
+    /// Registered owner identifier for this part host on [`Self::resource_ledger_arc`], keeping
+    /// pooled KV overlays isolated when multiple steppers share one physical device ledger.
+    fn ledger_owner_id(&self) -> Option<crate::family::mem::resource_ledger::ResourceOwnerId> {
+        None
+    }
     /// Binds an authoritative shared [`ResourceLedger`] into part-host state when created later.
     fn bind_resource_ledger(
         &mut self,
@@ -2366,7 +2371,8 @@ impl<E: PartHost> PooledSessions<E> {
                 warm_idle_kv_bytes,
                 pending_credit_cells,
             ) = self.collect_pooled_kv_ledger_stats(dom, summary);
-            self.ledger.record_pooled_kv(
+            self.ledger.record_pooled_kv_for_owner(
+                self.step.ledger_owner_id(),
                 crate::family::mem::resource_ledger::PooledKvLedgerInput {
                     domain: dom,
                     pool: &self.pool,

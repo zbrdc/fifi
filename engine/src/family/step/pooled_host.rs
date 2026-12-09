@@ -1469,6 +1469,10 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         Some(Arc::clone(&self.ledger))
     }
 
+    fn ledger_owner_id(&self) -> Option<crate::family::mem::resource_ledger::ResourceOwnerId> {
+        Some(self.stepper.ledger_owner_id())
+    }
+
     fn bind_resource_ledger(
         &mut self,
         ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
@@ -1589,6 +1593,73 @@ pub(crate) fn finish_pooled_step_host<D: PooledDeviceStep>(
     disk: Option<HostStoreDisk>,
     park: Option<SessionParkStore>,
 ) -> Result<BuiltPooledStep<D>, EngError> {
+    finish_pooled_step_host_inner(
+        device,
+        eos,
+        vocab,
+        chunk,
+        max_seqs,
+        allow_single,
+        shape,
+        prefix_limits,
+        disk,
+        park,
+        None,
+    )
+}
+
+/// Like [`finish_pooled_step_host`], explicitly binding this [`PooledStepHost`] onto an existing
+/// shared [`ResourceLedger`].
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "explicit ledger injection API for coordinators and multi-stepper tests"
+    )
+)]
+pub(crate) fn finish_pooled_step_host_with_ledger<D: PooledDeviceStep>(
+    device: D,
+    eos: Vec<u32>,
+    vocab: usize,
+    chunk: usize,
+    max_seqs: usize,
+    allow_single: bool,
+    shape: SnapshotShape,
+    prefix_limits: StoreLimits,
+    disk: Option<HostStoreDisk>,
+    park: Option<SessionParkStore>,
+    ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+) -> Result<BuiltPooledStep<D>, EngError> {
+    finish_pooled_step_host_inner(
+        device,
+        eos,
+        vocab,
+        chunk,
+        max_seqs,
+        allow_single,
+        shape,
+        prefix_limits,
+        disk,
+        park,
+        Some(ledger),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_pooled_step_host_inner<D: PooledDeviceStep>(
+    device: D,
+    eos: Vec<u32>,
+    vocab: usize,
+    chunk: usize,
+    max_seqs: usize,
+    allow_single: bool,
+    shape: SnapshotShape,
+    prefix_limits: StoreLimits,
+    disk: Option<HostStoreDisk>,
+    park: Option<SessionParkStore>,
+    ledger_override: Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
+) -> Result<BuiltPooledStep<D>, EngError> {
     let progressive_kv = device.open_progressive_kv_from_env()?;
     let effective_seqs = device
         .funded_sessions()
@@ -1615,7 +1686,10 @@ pub(crate) fn finish_pooled_step_host<D: PooledDeviceStep>(
             coalesce_qualified,
         );
     }
-    let mut stepper = DeviceStepper::over(device);
+    let mut stepper = match ledger_override {
+        Some(explicit) => DeviceStepper::over_with_ledger(device, explicit),
+        None => DeviceStepper::over(device),
+    };
     let ledger = stepper.resource_ledger_arc().unwrap_or_else(|| {
         Arc::new(crate::family::mem::resource_ledger::ResourceLedger::from_current_host(0, 0, 0))
     });
@@ -6106,5 +6180,238 @@ mod tests {
                 Err(EngError::BadRequest(_))
             ));
         }
+    }
+
+    #[test]
+    fn multi_stepper_pooled_hosts_share_ledger_isolate_overlays_and_serialize_reserves() {
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
+        };
+        use crate::family::step::pooled_host::finish_pooled_step_host_with_ledger;
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        struct MultiPoolPart {
+            cells: usize,
+            fed: usize,
+            failed: bool,
+        }
+
+        struct MultiPoolMock {
+            init_cells: usize,
+            ceil_cells: usize,
+            fixed_bytes: u64,
+            bpc: u64,
+        }
+        impl DeviceStep for MultiPoolMock {
+            const OPERATION: &'static str = "multi_pool_mock";
+            fn feed_rows(&mut self, _tokens: &[u32], _pos: usize) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn takes_tokens(&self) -> bool {
+                false
+            }
+            fn decode_token(
+                &mut self,
+                _token: u32,
+                _pos: usize,
+                _sampler_vocab: usize,
+            ) -> Result<u32, EngError> {
+                Ok(0)
+            }
+            fn reset(&mut self) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn reset_running(&mut self) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn kept_bytes(&self) -> u64 {
+                0
+            }
+            fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+                Ok(Kept {
+                    rows,
+                    parts: Vec::new(),
+                })
+            }
+            fn put_back(&mut self, _kept: &Kept) -> Result<(), EngError> {
+                Ok(())
+            }
+        }
+        impl PooledDeviceStep for MultiPoolMock {
+            type Part = MultiPoolPart;
+            type PrefixPath = u64;
+            const LABEL: &'static str = "multi_mock";
+            fn prefix_path(&self) -> u64 {
+                1
+            }
+            fn context_cells(&self) -> usize {
+                self.init_cells
+            }
+            fn ceiling_cells(&self) -> usize {
+                self.ceil_cells
+            }
+            fn vocab_rows(&self) -> usize {
+                16
+            }
+            fn new_part(&mut self, cells: usize) -> Result<MultiPoolPart, EngError> {
+                Ok(MultiPoolPart {
+                    cells,
+                    fed: 0,
+                    failed: false,
+                })
+            }
+            fn swap_part(&mut self, _part: &mut MultiPoolPart) {}
+            fn grow_part(
+                &mut self,
+                part: &mut MultiPoolPart,
+                cells: usize,
+            ) -> Result<(), EngError> {
+                part.cells = cells;
+                Ok(())
+            }
+            fn part_cells(part: &MultiPoolPart) -> usize {
+                part.cells
+            }
+            fn part_fed(part: &MultiPoolPart) -> usize {
+                part.fed
+            }
+            fn part_cursor_mut(part: &mut MultiPoolPart) -> (&mut usize, &mut bool) {
+                (&mut part.fed, &mut part.failed)
+            }
+            fn part_bytes_at(&self, cells: usize) -> u64 {
+                self.fixed_bytes
+                    .saturating_add((cells as u64).saturating_mul(self.bpc))
+            }
+            fn free_device_bytes(&self) -> Option<u64> {
+                Some(8 * GIB)
+            }
+            fn snapshot_shape(&self) -> SnapshotShape {
+                SnapshotShape::for_test(None, None, vec![true], 2, 64, false)
+            }
+            fn snapshot_bytes(&self, _fed: usize) -> Result<usize, EngError> {
+                Ok(64)
+            }
+            fn sync_for_reclaim(&mut self) -> Result<(), EngError> {
+                Ok(())
+            }
+        }
+
+        let shared = Arc::new(ResourceLedger::discrete(10 * GIB, 16 * GIB));
+        let no_prefix = StoreLimits {
+            roots: 0,
+            entries: 0,
+        };
+        let (exec1, s1) = finish_pooled_step_host_with_ledger(
+            MultiPoolMock {
+                init_cells: 64,
+                ceil_cells: 128,
+                fixed_bytes: 0,
+                bpc: MIB,
+            },
+            vec![1],
+            16,
+            16,
+            1,
+            true,
+            SnapshotShape::for_test(None, None, vec![true], 2, 64, false),
+            no_prefix,
+            None,
+            None,
+            Arc::clone(&shared),
+        )
+        .expect("pooled host 1");
+        let (exec2, s2) = finish_pooled_step_host_with_ledger(
+            MultiPoolMock {
+                init_cells: 128,
+                ceil_cells: 256,
+                fixed_bytes: 0,
+                bpc: MIB,
+            },
+            vec![1],
+            16,
+            16,
+            1,
+            true,
+            SnapshotShape::for_test(None, None, vec![true], 2, 64, false),
+            no_prefix,
+            None,
+            None,
+            Arc::clone(&shared),
+        )
+        .expect("pooled host 2");
+
+        assert_ne!(
+            exec1.step_ref().ledger_owner_id(),
+            exec2.step_ref().ledger_owner_id()
+        );
+        let kv_before = shared
+            .snapshot()
+            .category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+            )
+            .backed_bytes;
+        // Host 1 (single=false): 64 MiB step + 128 MiB idle = 192 MiB;
+        // Host 2 (single=false): 128 MiB step + 256 MiB idle = 384 MiB.
+        assert_eq!(kv_before, (64 + 128 + 128 + 256) * MIB);
+
+        // Concurrent reservation race against shared ledger permits only one 6 GiB reserve.
+        let ow1 = exec1.step_ref().ledger_owner_id().unwrap();
+        let ow2 = exec2.step_ref().ledger_owner_id().unwrap();
+        let wins = std::thread::scope(|sc| {
+            let a = Arc::clone(&shared);
+            let b = Arc::clone(&shared);
+            let t1 = sc.spawn(move || {
+                a.try_reserve(
+                    ow1,
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::DenseWeights,
+                    6 * GIB,
+                )
+            });
+            let t2 = sc.spawn(move || {
+                b.try_reserve(
+                    ow2,
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::DenseWeights,
+                    6 * GIB,
+                )
+            });
+            [t1.join().unwrap(), t2.join().unwrap()]
+                .into_iter()
+                .filter_map(Result::ok)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(wins.len(), 1);
+        drop(wins);
+
+        drop(s1);
+        drop(exec1);
+        let kv_after_drop1 = shared
+            .snapshot()
+            .category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+            )
+            .backed_bytes;
+        assert_eq!(kv_after_drop1, (128 + 256) * MIB);
+
+        drop(s2);
+        drop(exec2);
+        assert_eq!(
+            shared
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv
+                )
+                .backed_bytes,
+            0
+        );
+        assert_eq!(
+            shared.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            10 * GIB
+        );
     }
 }

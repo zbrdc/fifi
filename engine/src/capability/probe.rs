@@ -238,11 +238,7 @@ pub(crate) fn cuda_hardware_profile_for_context(
     (hardware, bus_id)
 }
 
-#[cfg_attr(
-    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
-    allow(dead_code)
-)]
-fn pci_sysfs_address(bus_id: &str) -> Option<String> {
+pub(crate) fn pci_sysfs_address(bus_id: &str) -> Option<String> {
     let normalized = bus_id.trim().to_ascii_lowercase();
     let (domain, address) = normalized.split_once(':')?;
     if !(4..=8).contains(&domain.len()) || !domain.bytes().all(|b| b.is_ascii_hexdigit()) {

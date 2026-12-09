@@ -23,14 +23,23 @@
 //! `TierPlan` remains the placement-planning authority; `ResourceLedger` owns accounting only.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::fill::TierReceipt;
 use super::host::{HostFacts, Provenance};
+pub(crate) use super::host_ledger::PHYSICAL_DOMAIN_COUNT;
+use super::host_ledger::{
+    CrossProcessPool, CrossProcessQuarantineRecord, CrossProcessSnapshot, CrossProcessTopologyKind,
+    HostLedger, HostPhysicalBridge, IssuedGrantSpec, LocalPhysicalState, WorkerGrantSpec,
+    encode_worker_grant_env,
+};
+
+const _: () = assert!(PhysicalMemoryDomain::COUNT == PHYSICAL_DOMAIN_COUNT);
 use super::moe_context::TierPlan;
 use super::phase_residency::{ProgressiveKvArbitrator, ProgressiveKvConfig};
 #[cfg(any(test, target_os = "macos"))]
@@ -942,14 +951,217 @@ impl std::fmt::Display for ResourceReserveError {
 struct ReservationBook {
     next_owner_id: u64,
     next_vmm_id: u64,
+    next_grant_id: u64,
     local_nvme_capacity_bytes: Option<u64>,
     owners: BTreeMap<ResourceOwnerId, OwnerLedgerSnapshot>,
     vmm_credits: BTreeMap<u64, VmmCreditEntry>,
     vmm_physical_handles: BTreeMap<u64, VmmPhysicalEntry>,
     snapshot_overlays: [[ResourceMetrics; ResourceCategory::COUNT]; PhysicalMemoryDomain::COUNT],
+    owner_overlays: BTreeMap<
+        ResourceOwnerId,
+        [[ResourceMetrics; ResourceCategory::COUNT]; PhysicalMemoryDomain::COUNT],
+    >,
     additive_slots: [[ResourceMetrics; ResourceCategory::COUNT]; PhysicalMemoryDomain::COUNT],
     snapshot_unattributed_external: [u64; PhysicalMemoryDomain::COUNT],
     snapshot_unattributed_rss: [u64; PhysicalMemoryDomain::COUNT],
+    issued_grants: BTreeMap<u64, IssuedGrantSpec>,
+    claim_grant: Option<WorkerGrantSpec>,
+}
+
+/// Request parameters for registering a parent-to-worker resource budget grant via
+/// [`ResourceLedger::issue_worker_grant`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IssueWorkerGrantInput {
+    pub(crate) device_key: Option<String>,
+    pub(crate) strict_ceiling: bool,
+    pub(crate) authorized_bytes: [u64; PhysicalMemoryDomain::COUNT],
+    pub(crate) parent_backed_bytes: [u64; PhysicalMemoryDomain::COUNT],
+    pub(crate) unified_accel_authorized: u64,
+    pub(crate) unified_accel_parent_backed: u64,
+}
+
+/// Scoped RAII guard keeping an issued worker budget grant live in [`ResourceLedger`] and the
+/// shared [`HostLedger`] cross-process directory until the child stops, fails, or is reaped.
+#[derive(Debug)]
+pub(crate) struct IssuedWorkerGrantGuard {
+    ledger: Arc<ResourceLedger>,
+    grant_id: u64,
+    parent_instance_id: u64,
+    directory: PathBuf,
+    device_key: Option<String>,
+    strict_ceiling: bool,
+    authorized_bytes: Mutex<[u64; PhysicalMemoryDomain::COUNT]>,
+    unified_accel_authorized: AtomicU64,
+    backed_reservations: Mutex<Vec<LedgerReservation>>,
+    active: AtomicBool,
+}
+
+impl IssuedWorkerGrantGuard {
+    #[inline]
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "grant identity accessor used in tests and telemetry"
+        )
+    )]
+    pub(crate) const fn grant_id(&self) -> u64 {
+        self.grant_id
+    }
+
+    #[inline]
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "parent instance identity accessor used in tests and telemetry"
+        )
+    )]
+    pub(crate) const fn parent_instance_id(&self) -> u64 {
+        self.parent_instance_id
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "read by cross-process integration and unit tests")
+    )]
+    pub(crate) fn authorized_bytes(&self) -> [u64; PhysicalMemoryDomain::COUNT] {
+        *self
+            .authorized_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Returns the structured grant payload passed to a spawned worker via
+    /// [`super::HOST_LEDGER_WORKER_GRANT_ENV`].
+    pub(crate) fn worker_grant_spec(&self) -> WorkerGrantSpec {
+        WorkerGrantSpec {
+            directory: self.directory.clone(),
+            parent_pid: std::process::id(),
+            parent_instance_id: self.parent_instance_id,
+            grant_id: self.grant_id,
+            device_key: self.device_key.clone(),
+            strict_ceiling: self.strict_ceiling,
+            authorized_bytes: *self
+                .authorized_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            unified_accel_authorized: self.unified_accel_authorized.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Serializes [`Self::worker_grant_spec`] for child process environment propagation.
+    pub(crate) fn encoded_env(&self) -> Result<String, EngError> {
+        encode_worker_grant_env(&self.worker_grant_spec())
+    }
+
+    /// Reconciles authorized and parent-backed budgets dynamically (e.g., after post-load VRAM
+    /// measurement or worker growth) while preserving single-atomic aggregate accounting.
+    pub(crate) fn update_budgets(
+        &self,
+        authorized_bytes: [u64; PhysicalMemoryDomain::COUNT],
+        parent_backed_bytes: [u64; PhysicalMemoryDomain::COUNT],
+        unified_accel_authorized: u64,
+        unified_accel_parent_backed: u64,
+    ) -> Result<(), EngError> {
+        if !self.active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.ledger.with_cross_process_book_lock(|cp, book| {
+            let CrossProcessLock::Locked { bridge, guard } = cp else {
+                return Err(match cp {
+                    CrossProcessLock::Failed { error, .. } => {
+                        EngError::MemoryPlan(error.describe())
+                    }
+                    CrossProcessLock::Detached => EngError::MemoryPlan(
+                        "host ledger bridge detached before updating worker grant".to_owned(),
+                    ),
+                    CrossProcessLock::Locked { .. } => unreachable!(),
+                });
+            };
+            let prev = book
+                .issued_grants
+                .get(&self.grant_id)
+                .cloned()
+                .ok_or_else(|| {
+                    EngError::BadRequest(format!("unknown worker grant {}", self.grant_id))
+                })?;
+            if let Some(entry) = book.issued_grants.get_mut(&self.grant_id) {
+                entry.authorized_bytes = authorized_bytes;
+                entry.parent_backed_bytes = parent_backed_bytes;
+                entry.unified_accel_authorized = unified_accel_authorized;
+                entry.unified_accel_parent_backed = unified_accel_parent_backed;
+            }
+            if let Err(err) =
+                bridge.publish_state_locked(guard, &self.ledger.local_physical_state_locked(book))
+            {
+                book.issued_grants.insert(self.grant_id, prev);
+                return Err(err);
+            }
+            *self
+                .authorized_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = authorized_bytes;
+            self.unified_accel_authorized
+                .store(unified_accel_authorized, Ordering::Relaxed);
+            Ok(())
+        })
+    }
+
+    /// Atomically commits a parent reservation under this grant, counting only net physical growth
+    /// not already claimed by child workers under the same grant ID.
+    pub(crate) fn commit_reservation_bytes(
+        &self,
+        res: LedgerReservation,
+        actual_backed_bytes: u64,
+        occupied_bytes: u64,
+        live_bytes: u64,
+    ) -> Result<CommittedAllocation, (LedgerReservation, ResourceReserveError)> {
+        let gid = self.active.load(Ordering::Acquire).then_some(self.grant_id);
+        self.ledger.commit_reservation_for_grant(
+            res,
+            gid,
+            actual_backed_bytes,
+            occupied_bytes,
+            live_bytes,
+        )
+    }
+
+    /// Atomically records committed backing (checking grant-deduplicated headroom when `check_headroom`
+    /// is true) and associates it with this worker grant.
+    pub(crate) fn record_committed_under_grant(
+        &self,
+        owner: ResourceOwnerId,
+        domain: PhysicalMemoryDomain,
+        category: ResourceCategory,
+        backed_bytes: u64,
+        check_headroom: bool,
+    ) -> Result<CommittedAllocation, ResourceReserveError> {
+        let gid = self.active.load(Ordering::Acquire).then_some(self.grant_id);
+        self.ledger.record_committed_for_grant(
+            owner,
+            gid,
+            domain,
+            category,
+            backed_bytes,
+            check_headroom,
+        )
+    }
+}
+
+impl Drop for IssuedWorkerGrantGuard {
+    fn drop(&mut self) {
+        if !self.active.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let mut owned = self
+            .backed_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let drained: Vec<LedgerReservation> = owned.drain(..).collect();
+        drop(owned);
+        self.ledger.release_worker_grant(self.grant_id, drained);
+    }
 }
 
 /// Scoped RAII reservation handle issued by [`ResourceLedger::try_reserve`].
@@ -1026,7 +1238,7 @@ impl LedgerReservation {
     /// domain headroom atomically before transitioning; on refusal, `self` stays untouched and the
     /// reservation can still be rolled back cleanly on drop.
     pub(crate) fn commit_bytes(
-        mut self,
+        self,
         actual_backed_bytes: u64,
         occupied_bytes: u64,
         live_bytes: u64,
@@ -1044,28 +1256,13 @@ impl LedgerReservation {
             });
         }
         let ledger = Arc::clone(&self.ledger);
-        let mut book = ledger.lock_book();
-        if actual_backed_bytes > self.reserved_bytes {
-            let extra = actual_backed_bytes - self.reserved_bytes;
-            if let Err(err) =
-                ledger.check_headroom_locked(&book, self.owner, self.domain, self.category, extra)
-            {
-                drop(book);
-                return Err((self, err));
-            }
-        }
-        let alloc = ledger.commit_allocation_locked(
-            &mut book,
-            self.owner,
-            self.domain,
-            self.category,
-            self.reserved_bytes,
+        ledger.commit_reservation_for_grant(
+            self,
+            None,
             actual_backed_bytes,
             occupied_bytes,
             live_bytes,
-        );
-        self.active = false;
-        Ok(alloc)
+        )
     }
 
     /// Atomically migrates this reservation across owners, categories, or physical domains.
@@ -1084,60 +1281,56 @@ impl LedgerReservation {
             return Ok(());
         }
         let ledger = &self.ledger;
-        let mut book = ledger.lock_book();
-        ledger.check_transfer_headroom_locked(
-            &book,
-            to_owner,
-            self.domain,
-            to_domain,
-            to_category,
-            self.reserved_bytes,
-        )?;
-        let _pub = ledger.publish_guard(&book);
-        let bytes = self.reserved_bytes;
-        let from_slot_dom = ledger.slot_domain(self.domain);
-        let to_slot_dom = ledger.slot_domain(to_domain);
-        if from_slot_dom != to_slot_dom || self.category != to_category {
-            ledger.adjust_additive_locked(&mut book, from_slot_dom, self.category, |slot| {
-                slot.outstanding_credits = slot.outstanding_credits.saturating_sub(bytes);
-            });
-            ledger.adjust_additive_locked(&mut book, to_slot_dom, to_category, |slot| {
-                slot.outstanding_credits = slot.outstanding_credits.saturating_add(bytes);
-            });
-        }
-        match (
-            ledger.is_unified_accel(self.domain),
-            ledger.is_unified_accel(to_domain),
-        ) {
-            (true, false) => {
-                saturating_fetch_sub(&ledger.unified_accel_reserved, bytes);
+        ledger.with_cross_process_book_lock(|cp, book| {
+            ledger.check_transfer_headroom_with_cp_locked(
+                cp,
+                book,
+                to_owner,
+                self.domain,
+                to_domain,
+                to_category,
+                self.reserved_bytes,
+            )?;
+            let _pub = ledger.publish_guard(book);
+            let from_owner = self.owner;
+            let from_domain = self.domain;
+            let from_category = self.category;
+            let bytes = self.reserved_bytes;
+            ledger.transfer_credits_locked(
+                book,
+                from_owner,
+                from_domain,
+                from_category,
+                to_owner,
+                to_domain,
+                to_category,
+                bytes,
+            );
+            if ledger.publish_cross_process_locked(cp, book).is_err() {
+                ledger.transfer_credits_locked(
+                    book,
+                    to_owner,
+                    to_domain,
+                    to_category,
+                    from_owner,
+                    from_domain,
+                    from_category,
+                    bytes,
+                );
+                return Err(ResourceReserveError {
+                    owner: to_owner,
+                    domain: to_domain,
+                    category: to_category,
+                    requested_bytes: bytes,
+                    available_bytes: 0,
+                    reason: "cross-process host ledger publish failed",
+                });
             }
-            (false, true) => {
-                saturating_fetch_add(&ledger.unified_accel_reserved, bytes);
-            }
-            _ => {}
-        }
-
-        if let Some(src_owner) = book.owners.get_mut(&self.owner) {
-            let sd = self.domain.index();
-            src_owner.reserved_credits_bytes =
-                src_owner.reserved_credits_bytes.saturating_sub(bytes);
-            src_owner.domain_reserved[sd] = src_owner.domain_reserved[sd].saturating_sub(bytes);
-        }
-        let td = to_domain.index();
-        let dst_owner = book
-            .owners
-            .entry(to_owner)
-            .or_insert_with(|| OwnerLedgerSnapshot {
-                owner_id: to_owner.0,
-                ..OwnerLedgerSnapshot::default()
-            });
-        dst_owner.reserved_credits_bytes = dst_owner.reserved_credits_bytes.saturating_add(bytes);
-        dst_owner.domain_reserved[td] = dst_owner.domain_reserved[td].saturating_add(bytes);
-        self.owner = to_owner;
-        self.domain = to_domain;
-        self.category = to_category;
-        Ok(())
+            self.owner = to_owner;
+            self.domain = to_domain;
+            self.category = to_category;
+            Ok(())
+        })
     }
 
     /// Cancels this reservation explicitly, releasing all held credits immediately.
@@ -1153,21 +1346,12 @@ impl Drop for LedgerReservation {
         }
         self.active = false;
         let bytes = self.reserved_bytes;
-        let mut book = self.ledger.lock_book();
-        let _pub = self.ledger.publish_guard(&book);
-        let slot_dom = self.ledger.slot_domain(self.domain);
-        self.ledger
-            .adjust_additive_locked(&mut book, slot_dom, self.category, |slot| {
-                slot.outstanding_credits = slot.outstanding_credits.saturating_sub(bytes);
-            });
-        if self.ledger.is_unified_accel(self.domain) {
-            saturating_fetch_sub(&self.ledger.unified_accel_reserved, bytes);
-        }
-        if let Some(st) = book.owners.get_mut(&self.owner) {
-            let d = self.domain.index();
-            st.reserved_credits_bytes = st.reserved_credits_bytes.saturating_sub(bytes);
-            st.domain_reserved[d] = st.domain_reserved[d].saturating_sub(bytes);
-        }
+        self.ledger.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.ledger.publish_guard(book);
+            self.ledger
+                .release_credits_locked(book, self.owner, self.domain, self.category, bytes);
+            self.ledger.publish_cross_process_best_effort(cp, book);
+        });
     }
 }
 
@@ -1324,71 +1508,62 @@ impl CommittedAllocation {
             return Ok(());
         }
         let ledger = &self.ledger;
-        let mut book = ledger.lock_book();
-        ledger.check_transfer_headroom_locked(
-            &book,
-            to_owner,
-            self.domain,
-            to_domain,
-            to_category,
-            self.backed_bytes,
-        )?;
-        let _pub = ledger.publish_guard(&book);
-        let from_slot_dom = ledger.slot_domain(self.domain);
-        let to_slot_dom = ledger.slot_domain(to_domain);
-        let backed = self.backed_bytes;
-        let occupied = self.occupied_bytes;
-        let live = self.live_bytes;
-        if from_slot_dom != to_slot_dom || self.category != to_category {
-            ledger.adjust_additive_locked(&mut book, from_slot_dom, self.category, |src| {
-                src.backed_bytes = src.backed_bytes.saturating_sub(backed);
-                src.occupied_bytes = src.occupied_bytes.saturating_sub(occupied);
-                src.live_bytes = src.live_bytes.saturating_sub(live);
-            });
-            ledger.adjust_additive_locked(&mut book, to_slot_dom, to_category, |dst| {
-                dst.backed_bytes = dst.backed_bytes.saturating_add(backed);
-                dst.occupied_bytes = dst.occupied_bytes.saturating_add(occupied);
-                dst.live_bytes = dst.live_bytes.saturating_add(live);
-            });
-        }
-        match (
-            ledger.is_unified_accel(self.domain),
-            ledger.is_unified_accel(to_domain),
-        ) {
-            (true, false) => {
-                saturating_fetch_sub(&ledger.unified_accel_backed, backed);
+        ledger.with_cross_process_book_lock(|cp, book| {
+            ledger.check_transfer_headroom_with_cp_locked(
+                cp,
+                book,
+                to_owner,
+                self.domain,
+                to_domain,
+                to_category,
+                self.backed_bytes,
+            )?;
+            let _pub = ledger.publish_guard(book);
+            let from_owner = self.owner;
+            let from_domain = self.domain;
+            let from_category = self.category;
+            let backed = self.backed_bytes;
+            let occupied = self.occupied_bytes;
+            let live = self.live_bytes;
+            ledger.transfer_committed_locked(
+                book,
+                from_owner,
+                from_domain,
+                from_category,
+                to_owner,
+                to_domain,
+                to_category,
+                backed,
+                occupied,
+                live,
+            );
+            if ledger.publish_cross_process_locked(cp, book).is_err() {
+                ledger.transfer_committed_locked(
+                    book,
+                    to_owner,
+                    to_domain,
+                    to_category,
+                    from_owner,
+                    from_domain,
+                    from_category,
+                    backed,
+                    occupied,
+                    live,
+                );
+                return Err(ResourceReserveError {
+                    owner: to_owner,
+                    domain: to_domain,
+                    category: to_category,
+                    requested_bytes: backed,
+                    available_bytes: 0,
+                    reason: "cross-process host ledger publish failed",
+                });
             }
-            (false, true) => {
-                saturating_fetch_add(&ledger.unified_accel_backed, backed);
-            }
-            _ => {}
-        }
-
-        if let Some(src_owner) = book.owners.get_mut(&self.owner) {
-            let sd = self.domain.index();
-            src_owner.backed_bytes = src_owner.backed_bytes.saturating_sub(backed);
-            src_owner.domain_backed[sd] = src_owner.domain_backed[sd].saturating_sub(backed);
-            src_owner.occupied_bytes = src_owner.occupied_bytes.saturating_sub(occupied);
-            src_owner.live_bytes = src_owner.live_bytes.saturating_sub(live);
-        }
-        let td = to_domain.index();
-        let dst_owner = book
-            .owners
-            .entry(to_owner)
-            .or_insert_with(|| OwnerLedgerSnapshot {
-                owner_id: to_owner.0,
-                ..OwnerLedgerSnapshot::default()
-            });
-        dst_owner.backed_bytes = dst_owner.backed_bytes.saturating_add(backed);
-        dst_owner.domain_backed[td] = dst_owner.domain_backed[td].saturating_add(backed);
-        dst_owner.occupied_bytes = dst_owner.occupied_bytes.saturating_add(occupied);
-        dst_owner.live_bytes = dst_owner.live_bytes.saturating_add(live);
-        dst_owner.peak_live_bytes = max_u64(dst_owner.peak_live_bytes, dst_owner.live_bytes);
-
-        self.owner = to_owner;
-        self.domain = to_domain;
-        self.category = to_category;
-        Ok(())
+            self.owner = to_owner;
+            self.domain = to_domain;
+            self.category = to_category;
+            Ok(())
+        })
     }
 }
 
@@ -1401,25 +1576,27 @@ impl Drop for CommittedAllocation {
         let backed = self.backed_bytes;
         let occupied = self.occupied_bytes;
         let live = self.live_bytes;
-        let mut book = self.ledger.lock_book();
-        let _pub = self.ledger.publish_guard(&book);
-        let slot_dom = self.ledger.slot_domain(self.domain);
-        self.ledger
-            .adjust_additive_locked(&mut book, slot_dom, self.category, |slot| {
-                slot.backed_bytes = slot.backed_bytes.saturating_sub(backed);
-                slot.occupied_bytes = slot.occupied_bytes.saturating_sub(occupied);
-                slot.live_bytes = slot.live_bytes.saturating_sub(live);
-            });
-        if self.ledger.is_unified_accel(self.domain) {
-            saturating_fetch_sub(&self.ledger.unified_accel_backed, backed);
-        }
-        if let Some(st) = book.owners.get_mut(&self.owner) {
-            let d = self.domain.index();
-            st.backed_bytes = st.backed_bytes.saturating_sub(backed);
-            st.domain_backed[d] = st.domain_backed[d].saturating_sub(backed);
-            st.occupied_bytes = st.occupied_bytes.saturating_sub(occupied);
-            st.live_bytes = st.live_bytes.saturating_sub(live);
-        }
+        self.ledger.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.ledger.publish_guard(book);
+            let slot_dom = self.ledger.slot_domain(self.domain);
+            self.ledger
+                .adjust_additive_locked(book, slot_dom, self.category, |slot| {
+                    slot.backed_bytes = slot.backed_bytes.saturating_sub(backed);
+                    slot.occupied_bytes = slot.occupied_bytes.saturating_sub(occupied);
+                    slot.live_bytes = slot.live_bytes.saturating_sub(live);
+                });
+            if self.ledger.is_unified_accel(self.domain) {
+                saturating_fetch_sub(&self.ledger.unified_accel_backed, backed);
+            }
+            if let Some(st) = book.owners.get_mut(&self.owner) {
+                let d = self.domain.index();
+                st.backed_bytes = st.backed_bytes.saturating_sub(backed);
+                st.domain_backed[d] = st.domain_backed[d].saturating_sub(backed);
+                st.occupied_bytes = st.occupied_bytes.saturating_sub(occupied);
+                st.live_bytes = st.live_bytes.saturating_sub(live);
+            }
+            self.ledger.publish_cross_process_best_effort(cp, book);
+        });
     }
 }
 
@@ -1439,6 +1616,23 @@ impl Drop for PublishGuard<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CrossProcessLock<'a> {
+    Detached,
+    Locked {
+        bridge: &'a HostPhysicalBridge,
+        guard: &'a super::host_ledger::BridgeLockGuard<'a>,
+    },
+    Failed {
+        #[allow(dead_code)]
+        bridge: &'a HostPhysicalBridge,
+        error: &'a EngError,
+    },
+}
+
+static SHARED_DEVICE_LEDGERS: OnceLock<Mutex<BTreeMap<String, Weak<ResourceLedger>>>> =
+    OnceLock::new();
+
 /// Lock-free, fixed-size shared physical-resource accounting ledger.
 #[derive(Debug)]
 pub(crate) struct ResourceLedger {
@@ -1451,6 +1645,8 @@ pub(crate) struct ResourceLedger {
     unified_accel_backed: AtomicU64,
     local_nvme_capacity_has: AtomicBool,
     local_nvme_capacity_bytes: AtomicU64,
+    cross_process_active: AtomicBool,
+    cross_process: Mutex<Option<Arc<HostPhysicalBridge>>>,
     book: Mutex<ReservationBook>,
 }
 
@@ -1511,23 +1707,150 @@ impl ResourceLedger {
             unified_accel_backed: AtomicU64::new(0),
             local_nvme_capacity_has: AtomicBool::new(false),
             local_nvme_capacity_bytes: AtomicU64::new(0),
+            cross_process_active: AtomicBool::new(false),
+            cross_process: Mutex::new(None),
             book: Mutex::new(ReservationBook {
                 next_owner_id: 1,
                 next_vmm_id: 1,
+                next_grant_id: 1,
                 local_nvme_capacity_bytes: None,
                 owners: BTreeMap::new(),
                 vmm_credits: BTreeMap::new(),
                 vmm_physical_handles: BTreeMap::new(),
                 snapshot_overlays: empty_overlay_matrix(),
+                owner_overlays: BTreeMap::new(),
                 additive_slots: empty_overlay_matrix(),
                 snapshot_unattributed_external: [0; PhysicalMemoryDomain::COUNT],
                 snapshot_unattributed_rss: [0; PhysicalMemoryDomain::COUNT],
+                issued_grants: BTreeMap::new(),
+                claim_grant: None,
             }),
         }
     }
 
     fn lock_book(&self) -> MutexGuard<'_, ReservationBook> {
         self.book.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[inline]
+    fn with_cross_process_book_lock<R>(
+        &self,
+        f: impl FnOnce(CrossProcessLock<'_>, &mut ReservationBook) -> R,
+    ) -> R {
+        loop {
+            if !self.cross_process_active.load(Ordering::Acquire) {
+                let mut book = self.lock_book();
+                if self.cross_process_active.load(Ordering::Acquire) {
+                    continue;
+                }
+                return f(CrossProcessLock::Detached, &mut book);
+            }
+            let bridge_opt = self
+                .cross_process
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let Some(bridge_arc) = bridge_opt else {
+                let mut book = self.lock_book();
+                if self.cross_process_active.load(Ordering::Acquire) {
+                    continue;
+                }
+                return f(CrossProcessLock::Detached, &mut book);
+            };
+            match bridge_arc.lock_exclusive() {
+                Ok(guard) => {
+                    let mut book = self.lock_book();
+                    let same_bridge = self
+                        .cross_process
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &bridge_arc));
+                    if !same_bridge && self.cross_process_active.load(Ordering::Acquire) {
+                        drop(book);
+                        drop(guard);
+                        continue;
+                    }
+                    return f(
+                        CrossProcessLock::Locked {
+                            bridge: &bridge_arc,
+                            guard: &guard,
+                        },
+                        &mut book,
+                    );
+                }
+                Err(err) => {
+                    let mut book = self.lock_book();
+                    return f(
+                        CrossProcessLock::Failed {
+                            bridge: &bridge_arc,
+                            error: &err,
+                        },
+                        &mut book,
+                    );
+                }
+            }
+        }
+    }
+
+    fn local_physical_state_locked(&self, book: &ReservationBook) -> LocalPhysicalState {
+        let mut healthy_backed_bytes = [0u64; PhysicalMemoryDomain::COUNT];
+        let mut outstanding_credits = [0u64; PhysicalMemoryDomain::COUNT];
+        for (d, row) in self.slots.iter().enumerate() {
+            for slot in row {
+                let backed = slot.backed_bytes.load(Ordering::Relaxed);
+                let quar = slot.quarantined_bytes.load(Ordering::Relaxed);
+                healthy_backed_bytes[d] =
+                    healthy_backed_bytes[d].saturating_add(backed.saturating_sub(quar));
+                outstanding_credits[d] = outstanding_credits[d]
+                    .saturating_add(slot.outstanding_credits.load(Ordering::Relaxed));
+            }
+        }
+        let unified_accel_quar: u64 = book
+            .vmm_physical_handles
+            .values()
+            .filter(|entry| entry.quarantined && self.is_unified_accel(entry.domain))
+            .map(|entry| entry.bytes)
+            .fold(0u64, u64::saturating_add);
+        let unified_accel_healthy_backed = self
+            .unified_accel_backed
+            .load(Ordering::Relaxed)
+            .saturating_sub(unified_accel_quar);
+        let unified_accel_credits = self.unified_accel_reserved.load(Ordering::Relaxed);
+        LocalPhysicalState {
+            healthy_backed_bytes,
+            outstanding_credits,
+            unified_accel_healthy_backed,
+            unified_accel_credits,
+            claim_grant: book
+                .claim_grant
+                .as_ref()
+                .map(|g| (g.parent_instance_id, g.grant_id)),
+            issued_grants: book.issued_grants.values().cloned().collect(),
+        }
+    }
+
+    fn publish_cross_process_locked(
+        &self,
+        cp: CrossProcessLock<'_>,
+        book: &ReservationBook,
+    ) -> Result<(), EngError> {
+        match cp {
+            CrossProcessLock::Detached => Ok(()),
+            CrossProcessLock::Failed { error, .. } => Err(EngError::MemoryPlan(error.describe())),
+            CrossProcessLock::Locked { bridge, guard } => {
+                bridge.publish_state_locked(guard, &self.local_physical_state_locked(book))
+            }
+        }
+    }
+
+    fn publish_cross_process_best_effort(&self, cp: CrossProcessLock<'_>, book: &ReservationBook) {
+        if let Err(err) = self.publish_cross_process_locked(cp, book) {
+            eprintln!(
+                "resource_ledger: warning: failed to update cross-process host ledger state: {}",
+                err.describe()
+            );
+        }
     }
 
     /// Enters the writer-serialized publish window while `self.book` is held.
@@ -1563,7 +1886,10 @@ impl ResourceLedger {
         let _pub = self.publish_guard(book);
         let d = domain.index();
         let c = category.index();
-        let combined = book.snapshot_overlays[d][c].saturating_add(book.additive_slots[d][c]);
+        let mut combined = book.snapshot_overlays[d][c].saturating_add(book.additive_slots[d][c]);
+        for overlay in book.owner_overlays.values() {
+            combined = combined.saturating_add(overlay[d][c]);
+        }
         self.slots[d][c].store(combined);
         self.refresh_domain_peak(domain);
         combined
@@ -1584,25 +1910,52 @@ impl ResourceLedger {
     }
 
     #[inline]
-    fn set_category_locked(
+    fn set_category_for_owner_locked(
         &self,
         book: &mut ReservationBook,
+        owner: Option<ResourceOwnerId>,
         domain: PhysicalMemoryDomain,
         category: ResourceCategory,
         mut metrics: ResourceMetrics,
     ) {
         let d = domain.index();
         let c = category.index();
-        metrics.peak_live_bytes = max_u64(
-            book.snapshot_overlays[d][c].peak_live_bytes,
-            max_u64(metrics.peak_live_bytes, metrics.live_bytes),
-        );
-        book.snapshot_overlays[d][c] = metrics;
+        match owner {
+            None => {
+                metrics.peak_live_bytes = max_u64(
+                    book.snapshot_overlays[d][c].peak_live_bytes,
+                    max_u64(metrics.peak_live_bytes, metrics.live_bytes),
+                );
+                book.snapshot_overlays[d][c] = metrics;
+            }
+            Some(owner_id) => {
+                let mat = book
+                    .owner_overlays
+                    .entry(owner_id)
+                    .or_insert_with(empty_overlay_matrix);
+                metrics.peak_live_bytes = max_u64(
+                    mat[d][c].peak_live_bytes,
+                    max_u64(metrics.peak_live_bytes, metrics.live_bytes),
+                );
+                mat[d][c] = metrics;
+            }
+        }
         let _ = self.sync_slot_locked(book, domain, category);
     }
 
     #[inline]
-    fn slot_domain(&self, domain: PhysicalMemoryDomain) -> PhysicalMemoryDomain {
+    fn set_category_locked(
+        &self,
+        book: &mut ReservationBook,
+        domain: PhysicalMemoryDomain,
+        category: ResourceCategory,
+        metrics: ResourceMetrics,
+    ) {
+        self.set_category_for_owner_locked(book, None, domain, category, metrics);
+    }
+
+    #[inline]
+    pub(crate) fn slot_domain(&self, domain: PhysicalMemoryDomain) -> PhysicalMemoryDomain {
         if self.topology.is_unified() && !matches!(domain, PhysicalMemoryDomain::LocalNvme) {
             PhysicalMemoryDomain::UnifiedMemory
         } else {
@@ -1625,8 +1978,10 @@ impl ResourceLedger {
             && b != PhysicalMemoryDomain::LocalNvme
     }
 
-    fn check_transfer_headroom_locked(
+    #[allow(clippy::too_many_arguments)]
+    fn check_transfer_headroom_with_cp_locked(
         &self,
+        cp: CrossProcessLock<'_>,
         book: &ReservationBook,
         to_owner: ResourceOwnerId,
         from_domain: PhysicalMemoryDomain,
@@ -1637,7 +1992,7 @@ impl ResourceLedger {
         debug_assert_eq!(
             self.snapshot_seq.load(Ordering::Relaxed) & 1,
             0,
-            "ResourceLedger::check_transfer_headroom_locked called while PublishGuard is active"
+            "ResourceLedger::check_transfer_headroom_with_cp_locked called while PublishGuard is active"
         );
         if from_domain == to_domain {
             return Ok(());
@@ -1646,13 +2001,58 @@ impl ResourceLedger {
             // Within a unified physical pool, moving host/unified bytes into DiscreteDevice
             // leaves total physical pool usage unchanged while still bounded by the accelerator ceiling.
             if to_domain == PhysicalMemoryDomain::DiscreteDevice {
-                let accel_cap = self.topology.accelerator_budget_bytes();
-                let snap = self.snapshot();
-                let accel_used = snap
-                    .domain(PhysicalMemoryDomain::DiscreteDevice)
-                    .committed_physical_bytes()
-                    .saturating_add(snap.unified_accel_committed_bytes);
-                let available_bytes = accel_cap.saturating_sub(accel_used);
+                let available_bytes = match cp {
+                    CrossProcessLock::Detached => {
+                        let accel_cap = self.topology.accelerator_budget_bytes();
+                        let snap = self.snapshot();
+                        let accel_used = snap
+                            .domain(PhysicalMemoryDomain::DiscreteDevice)
+                            .committed_physical_bytes()
+                            .saturating_add(snap.unified_accel_committed_bytes);
+                        accel_cap.saturating_sub(accel_used)
+                    }
+                    CrossProcessLock::Failed { .. } => {
+                        return Err(ResourceReserveError {
+                            owner: to_owner,
+                            domain: to_domain,
+                            category: to_category,
+                            requested_bytes,
+                            available_bytes: 0,
+                            reason: "cross-process host ledger check failed",
+                        });
+                    }
+                    CrossProcessLock::Locked { bridge, guard } => {
+                        let peer_snap = match bridge.snapshot_peers_locked(guard) {
+                            Ok(s) => s,
+                            Err(_) => {
+                                return Err(ResourceReserveError {
+                                    owner: to_owner,
+                                    domain: to_domain,
+                                    category: to_category,
+                                    requested_bytes,
+                                    available_bytes: 0,
+                                    reason: "cross-process host ledger check failed",
+                                });
+                            }
+                        };
+                        let self_state = self.local_physical_state_locked(book);
+                        let over_d = self.domain_overhead
+                            [PhysicalMemoryDomain::DiscreteDevice.index()]
+                        .load();
+                        peer_snap.headroom_for_self(
+                            bridge.instance_id(),
+                            bridge.device_key(),
+                            &self_state,
+                            book.claim_grant.as_ref(),
+                            CrossProcessPool::UnifiedAccel,
+                            self.topology.accelerator_budget_bytes(),
+                            over_d
+                                .static_reserve_bytes
+                                .saturating_add(over_d.outstanding_credits),
+                            over_d.external_usage_bytes,
+                        )
+                    }
+                };
                 if requested_bytes > available_bytes {
                     return Err(ResourceReserveError {
                         owner: to_owner,
@@ -1666,7 +2066,14 @@ impl ResourceLedger {
             }
             return Ok(());
         }
-        self.check_headroom_locked(book, to_owner, to_domain, to_category, requested_bytes)
+        self.check_headroom_with_cp_locked(
+            cp,
+            book,
+            to_owner,
+            to_domain,
+            to_category,
+            requested_bytes,
+        )
     }
 
     fn domain_capacity_for_reserve(
@@ -1746,26 +2153,423 @@ impl ResourceLedger {
         cap.saturating_sub(used)
     }
 
-    fn check_headroom_locked(
+    fn domain_headroom_with_cp_locked(
         &self,
+        cp: CrossProcessLock<'_>,
+        book: &ReservationBook,
+        domain: PhysicalMemoryDomain,
+    ) -> Result<u64, EngError> {
+        let CrossProcessLock::Locked { bridge, guard } = cp else {
+            return match cp {
+                CrossProcessLock::Detached => Ok(self.domain_headroom_locked(book, domain)),
+                CrossProcessLock::Failed { error, .. } => {
+                    Err(EngError::MemoryPlan(error.describe()))
+                }
+                CrossProcessLock::Locked { .. } => unreachable!(),
+            };
+        };
+        let peer_snap = bridge.snapshot_peers_locked(guard)?;
+        let self_state = self.local_physical_state_locked(book);
+        if self.topology.is_unified() && !matches!(domain, PhysicalMemoryDomain::LocalNvme) {
+            let snap = self.snapshot();
+            let over_u = snap.domain_overhead[PhysicalMemoryDomain::UnifiedMemory.index()];
+            let over_d = snap.domain_overhead[PhysicalMemoryDomain::DiscreteDevice.index()];
+            let over_h = snap.domain_overhead[PhysicalMemoryDomain::HostRam.index()];
+            let eff_over = over_u.component_max(over_d).component_max(over_h);
+            let pool_avail = peer_snap.headroom_for_self(
+                bridge.instance_id(),
+                bridge.device_key(),
+                &self_state,
+                book.claim_grant.as_ref(),
+                CrossProcessPool::UnifiedMemory,
+                self.topology.total_physical_capacity_bytes(),
+                eff_over
+                    .static_reserve_bytes
+                    .saturating_add(eff_over.outstanding_credits),
+                eff_over.external_usage_bytes,
+            );
+            if domain == PhysicalMemoryDomain::DiscreteDevice {
+                let accel_avail = peer_snap.headroom_for_self(
+                    bridge.instance_id(),
+                    bridge.device_key(),
+                    &self_state,
+                    book.claim_grant.as_ref(),
+                    CrossProcessPool::UnifiedAccel,
+                    self.topology.accelerator_budget_bytes(),
+                    over_d
+                        .static_reserve_bytes
+                        .saturating_add(over_d.outstanding_credits),
+                    over_d.external_usage_bytes,
+                );
+                return Ok(pool_avail.min(accel_avail));
+            }
+            return Ok(pool_avail);
+        }
+        let cp_pool = match domain {
+            PhysicalMemoryDomain::DiscreteDevice => CrossProcessPool::DiscreteDevice,
+            PhysicalMemoryDomain::HostRam => CrossProcessPool::HostRam,
+            PhysicalMemoryDomain::UnifiedMemory => CrossProcessPool::UnifiedMemory,
+            PhysicalMemoryDomain::LocalNvme => CrossProcessPool::LocalNvme,
+        };
+        let cap = self.domain_capacity_for_reserve(book, domain);
+        let overhead = self.domain_overhead[domain.index()].load();
+        Ok(peer_snap.headroom_for_self(
+            bridge.instance_id(),
+            bridge.device_key(),
+            &self_state,
+            book.claim_grant.as_ref(),
+            cp_pool,
+            cap,
+            overhead
+                .static_reserve_bytes
+                .saturating_add(overhead.outstanding_credits),
+            overhead.external_usage_bytes,
+        ))
+    }
+
+    fn check_headroom_with_cp_locked(
+        &self,
+        cp: CrossProcessLock<'_>,
         book: &ReservationBook,
         owner: ResourceOwnerId,
         domain: PhysicalMemoryDomain,
         category: ResourceCategory,
         requested_bytes: u64,
     ) -> Result<(), ResourceReserveError> {
-        let available_bytes = self.domain_headroom_locked(book, domain);
+        let available_bytes = match self.domain_headroom_with_cp_locked(cp, book, domain) {
+            Ok(avail) => avail,
+            Err(_) => {
+                return Err(ResourceReserveError {
+                    owner,
+                    domain,
+                    category,
+                    requested_bytes,
+                    available_bytes: 0,
+                    reason: "cross-process host ledger check failed",
+                });
+            }
+        };
         if requested_bytes > available_bytes {
+            let reason = if book.claim_grant.as_ref().is_some_and(|g| g.strict_ceiling) {
+                "insufficient physical domain or worker grant headroom"
+            } else {
+                "insufficient physical domain headroom"
+            };
             return Err(ResourceReserveError {
                 owner,
                 domain,
                 category,
                 requested_bytes,
                 available_bytes,
-                reason: "insufficient physical domain headroom",
+                reason,
             });
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_grant_commit_headroom_with_cp_locked(
+        &self,
+        cp: CrossProcessLock<'_>,
+        book: &ReservationBook,
+        owner: ResourceOwnerId,
+        grant_id: Option<u64>,
+        domain: PhysicalMemoryDomain,
+        category: ResourceCategory,
+        extra_bytes: u64,
+        total_requested_bytes: u64,
+    ) -> Result<(), ResourceReserveError> {
+        let Some(gid) = grant_id else {
+            return self.check_headroom_with_cp_locked(
+                cp,
+                book,
+                owner,
+                domain,
+                category,
+                extra_bytes,
+            );
+        };
+        let CrossProcessLock::Locked { bridge, guard } = cp else {
+            return self.check_headroom_with_cp_locked(
+                cp,
+                book,
+                owner,
+                domain,
+                category,
+                extra_bytes,
+            );
+        };
+        let peer_snap = match bridge.snapshot_peers_locked(guard) {
+            Ok(snap) => snap,
+            Err(_) => {
+                return Err(ResourceReserveError {
+                    owner,
+                    domain,
+                    category,
+                    requested_bytes: total_requested_bytes,
+                    available_bytes: 0,
+                    reason: "cross-process host ledger check failed",
+                });
+            }
+        };
+        let slot_dom = self.slot_domain(domain);
+        let cp_pool = match slot_dom {
+            PhysicalMemoryDomain::DiscreteDevice => CrossProcessPool::DiscreteDevice,
+            PhysicalMemoryDomain::HostRam => CrossProcessPool::HostRam,
+            PhysicalMemoryDomain::UnifiedMemory => CrossProcessPool::UnifiedMemory,
+            PhysicalMemoryDomain::LocalNvme => CrossProcessPool::LocalNvme,
+        };
+        let avail_pool = self
+            .domain_headroom_with_cp_locked(cp, book, slot_dom)
+            .unwrap_or(0);
+        let net_extra = if let Some(entry) = book.issued_grants.get(&gid) {
+            let old_p = entry.parent_backed_bytes[slot_dom.index()];
+            let child_sum = peer_snap.children_sum_for_grant(
+                bridge.instance_id(),
+                gid,
+                bridge.device_key(),
+                cp_pool,
+            );
+            old_p
+                .saturating_add(extra_bytes)
+                .max(child_sum)
+                .saturating_sub(old_p.max(child_sum))
+        } else {
+            extra_bytes
+        };
+        if net_extra > avail_pool {
+            return Err(ResourceReserveError {
+                owner,
+                domain,
+                category,
+                requested_bytes: total_requested_bytes,
+                available_bytes: avail_pool,
+                reason: "insufficient physical domain headroom",
+            });
+        }
+        if self.is_unified_accel(domain) {
+            let accel_avail = self
+                .domain_headroom_with_cp_locked(cp, book, PhysicalMemoryDomain::DiscreteDevice)
+                .unwrap_or(0);
+            let net_accel = if let Some(entry) = book.issued_grants.get(&gid) {
+                let old_p = entry.unified_accel_parent_backed;
+                let child_sum = peer_snap.children_sum_for_grant(
+                    bridge.instance_id(),
+                    gid,
+                    bridge.device_key(),
+                    CrossProcessPool::UnifiedAccel,
+                );
+                old_p
+                    .saturating_add(extra_bytes)
+                    .max(child_sum)
+                    .saturating_sub(old_p.max(child_sum))
+            } else {
+                extra_bytes
+            };
+            if net_accel > accel_avail {
+                return Err(ResourceReserveError {
+                    owner,
+                    domain,
+                    category,
+                    requested_bytes: total_requested_bytes,
+                    available_bytes: accel_avail,
+                    reason: "insufficient accelerator working-set ceiling headroom",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_grant_commit_delta_locked(
+        &self,
+        book: &mut ReservationBook,
+        grant_id: Option<u64>,
+        domain: PhysicalMemoryDomain,
+        extra_bytes: u64,
+    ) -> Option<(u64, IssuedGrantSpec)> {
+        let gid = grant_id?;
+        if extra_bytes == 0 {
+            return None;
+        }
+        let prev = book.issued_grants.get(&gid).cloned()?;
+        let slot_dom = self.slot_domain(domain);
+        if let Some(entry) = book.issued_grants.get_mut(&gid) {
+            let idx = slot_dom.index();
+            entry.parent_backed_bytes[idx] =
+                entry.parent_backed_bytes[idx].saturating_add(extra_bytes);
+            if !entry.strict_ceiling {
+                entry.authorized_bytes[idx] =
+                    entry.authorized_bytes[idx].max(entry.parent_backed_bytes[idx]);
+            }
+            if self.is_unified_accel(domain) {
+                entry.unified_accel_parent_backed = entry
+                    .unified_accel_parent_backed
+                    .saturating_add(extra_bytes);
+                if !entry.strict_ceiling {
+                    entry.unified_accel_authorized = entry
+                        .unified_accel_authorized
+                        .max(entry.unified_accel_parent_backed);
+                }
+            }
+        }
+        Some((gid, prev))
+    }
+
+    fn commit_reservation_for_grant(
+        self: &Arc<Self>,
+        mut res: LedgerReservation,
+        grant_id: Option<u64>,
+        actual_backed_bytes: u64,
+        occupied_bytes: u64,
+        live_bytes: u64,
+    ) -> Result<CommittedAllocation, (LedgerReservation, ResourceReserveError)> {
+        if !res.active {
+            return Ok(self.inactive_committed(res.owner, res.domain, res.category));
+        }
+        let outcome = self.with_cross_process_book_lock(|cp, book| {
+            let extra = actual_backed_bytes.saturating_sub(res.reserved_bytes);
+            if extra > 0 {
+                self.check_grant_commit_headroom_with_cp_locked(
+                    cp,
+                    book,
+                    res.owner,
+                    grant_id,
+                    res.domain,
+                    res.category,
+                    extra,
+                    actual_backed_bytes,
+                )?;
+            }
+            let _pub = self.publish_guard(book);
+            let prev_grant =
+                self.apply_grant_commit_delta_locked(book, grant_id, res.domain, extra);
+            let alloc = self.commit_allocation_locked(
+                book,
+                res.owner,
+                res.domain,
+                res.category,
+                res.reserved_bytes,
+                actual_backed_bytes,
+                occupied_bytes,
+                live_bytes,
+            );
+            if let Err(err) = self.publish_cross_process_locked(cp, book) {
+                if let Some((gid, old_spec)) = prev_grant {
+                    book.issued_grants.insert(gid, old_spec);
+                }
+                let occ = alloc.occupied_bytes;
+                let live = alloc.live_bytes;
+                let mut tmp = alloc;
+                tmp.active = false;
+                self.undo_commit_allocation_locked(
+                    book,
+                    res.owner,
+                    res.domain,
+                    res.category,
+                    res.reserved_bytes,
+                    actual_backed_bytes,
+                    occ,
+                    live,
+                );
+                return Err(ResourceReserveError {
+                    owner: res.owner,
+                    domain: res.domain,
+                    category: res.category,
+                    requested_bytes: actual_backed_bytes,
+                    available_bytes: 0,
+                    reason: if err.describe().contains("cross-process") {
+                        "cross-process host ledger publish failed"
+                    } else {
+                        "host ledger publish failed"
+                    },
+                });
+            }
+            Ok(alloc)
+        });
+        match outcome {
+            Ok(alloc) => {
+                res.active = false;
+                Ok(alloc)
+            }
+            Err(err) => Err((res, err)),
+        }
+    }
+
+    fn record_committed_for_grant(
+        self: &Arc<Self>,
+        owner: ResourceOwnerId,
+        grant_id: Option<u64>,
+        domain: PhysicalMemoryDomain,
+        category: ResourceCategory,
+        backed_bytes: u64,
+        check_headroom: bool,
+    ) -> Result<CommittedAllocation, ResourceReserveError> {
+        if backed_bytes == 0 {
+            return Ok(self.inactive_committed(owner, domain, category));
+        }
+        self.with_cross_process_book_lock(|cp, book| {
+            if check_headroom {
+                self.check_grant_commit_headroom_with_cp_locked(
+                    cp,
+                    book,
+                    owner,
+                    grant_id,
+                    domain,
+                    category,
+                    backed_bytes,
+                    backed_bytes,
+                )?;
+            }
+            let _pub = self.publish_guard(book);
+            let prev_grant =
+                self.apply_grant_commit_delta_locked(book, grant_id, domain, backed_bytes);
+            let alloc = self.commit_allocation_locked(
+                book,
+                owner,
+                domain,
+                category,
+                0,
+                backed_bytes,
+                backed_bytes,
+                backed_bytes,
+            );
+            if check_headroom {
+                if let Err(err) = self.publish_cross_process_locked(cp, book) {
+                    if let Some((gid, old_spec)) = prev_grant {
+                        book.issued_grants.insert(gid, old_spec);
+                    }
+                    let occ = alloc.occupied_bytes;
+                    let live = alloc.live_bytes;
+                    let mut tmp = alloc;
+                    tmp.active = false;
+                    self.undo_commit_allocation_locked(
+                        book,
+                        owner,
+                        domain,
+                        category,
+                        0,
+                        backed_bytes,
+                        occ,
+                        live,
+                    );
+                    return Err(ResourceReserveError {
+                        owner,
+                        domain,
+                        category,
+                        requested_bytes: backed_bytes,
+                        available_bytes: 0,
+                        reason: if err.describe().contains("cross-process") {
+                            "cross-process host ledger publish failed"
+                        } else {
+                            "host ledger publish failed"
+                        },
+                    });
+                }
+            } else {
+                self.publish_cross_process_best_effort(cp, book);
+            }
+            Ok(alloc)
+        })
     }
 
     /// Registers a named resource owner and initializes its copyable [`OwnerLedgerSnapshot`].
@@ -1789,11 +2593,632 @@ impl ResourceLedger {
         self.lock_book().owners.get(&owner).copied()
     }
 
+    /// Removes per-owner overlay categories on teardown without disturbing sibling owners sharing
+    /// this [`ResourceLedger`] or aggregate additive allocations.
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        allow(
+            dead_code,
+            reason = "called when native CUDA DeviceStepper drops and cleans owner overlay"
+        )
+    )]
+    pub(crate) fn remove_owner_overlay(&self, owner: ResourceOwnerId) {
+        self.with_cross_process_book_lock(|cp, book| {
+            let Some(removed) = book.owner_overlays.remove(&owner) else {
+                return;
+            };
+            let _pub = self.publish_guard(book);
+            for (d, row) in removed.iter().enumerate() {
+                for (c, metrics) in row.iter().enumerate() {
+                    if !metrics.is_zero() {
+                        let _ = self.sync_slot_locked(
+                            book,
+                            PhysicalMemoryDomain::ALL[d],
+                            ResourceCategory::ALL[c],
+                        );
+                    }
+                }
+            }
+            self.publish_cross_process_best_effort(cp, book);
+        });
+    }
+
     /// Returns remaining reservable physical headroom (in bytes) for `domain` without double-counting
-    /// on unified memory topologies.
+    /// on unified memory topologies, including live cross-process [`HostLedger`] commitments and
+    /// surviving quarantines when attached (failing closed to `0` on ledger read error).
     pub(crate) fn domain_headroom(&self, domain: PhysicalMemoryDomain) -> u64 {
-        let book = self.lock_book();
-        self.domain_headroom_locked(&book, domain)
+        self.with_cross_process_book_lock(|cp, book| {
+            self.domain_headroom_with_cp_locked(cp, book, domain)
+                .unwrap_or(0)
+        })
+    }
+
+    /// Attaches a cross-process [`HostLedger`] physical-coordination directory onto this ledger,
+    /// reaping stale dead-PID records, reconciling initial backed peer/quarantine usage out of
+    /// local startup external baselines, publishing this instance's commitments atomically, and
+    /// optionally claiming a parent worker grant.
+    pub(crate) fn attach_host_ledger(
+        &self,
+        directory: PathBuf,
+        device_key: Option<String>,
+        claim_grant: Option<WorkerGrantSpec>,
+    ) -> Result<(), EngError> {
+        self.attach_host_ledger_for_pid(directory, std::process::id(), device_key, claim_grant)
+    }
+
+    pub(crate) fn attach_host_ledger_for_pid(
+        &self,
+        directory: PathBuf,
+        pid: u32,
+        device_key: Option<String>,
+        claim_grant: Option<WorkerGrantSpec>,
+    ) -> Result<(), EngError> {
+        let topo_kind = if self.topology.is_unified() {
+            CrossProcessTopologyKind::Unified
+        } else {
+            CrossProcessTopologyKind::Discrete
+        };
+        let prev_inst_id = self
+            .cross_process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|b| b.instance_id());
+        let new_bridge = Arc::new(HostPhysicalBridge::new(
+            directory, pid, device_key, topo_kind,
+        ));
+        let prev = {
+            let guard = new_bridge.lock_exclusive()?;
+            let mut peer_snap = new_bridge.snapshot_peers_locked(&guard)?;
+            if let Some(prev_id) = prev_inst_id {
+                peer_snap.peers.retain(|peer| peer.instance_id != prev_id);
+            }
+            let mut book = self.lock_book();
+            if let Some(grant) = claim_grant {
+                book.claim_grant = Some(grant);
+            }
+            {
+                let _pub = self.publish_guard(&book);
+                self.reconcile_external_with_peers_locked(
+                    &mut book,
+                    &peer_snap,
+                    new_bridge.device_key(),
+                );
+            }
+            new_bridge.publish_state_locked(&guard, &self.local_physical_state_locked(&book))?;
+            let prev = self
+                .cross_process
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replace(Arc::clone(&new_bridge));
+            self.cross_process_active.store(true, Ordering::Release);
+            drop(book);
+            prev
+        };
+        // Release `book` and `guard` before dropping `new_bridge` / `prev`, whose `Drop` acquires
+        // `HostPhysicalBridge::lock_exclusive` to remove its stale `.phys.` file.
+        drop(new_bridge);
+        drop(prev);
+        Ok(())
+    }
+
+    fn reconcile_external_with_peers_locked(
+        &self,
+        book: &mut ReservationBook,
+        peer_snap: &CrossProcessSnapshot,
+        dev_key: Option<&str>,
+    ) {
+        let mut pairs: [(PhysicalMemoryDomain, CrossProcessPool); 3] = [
+            (
+                PhysicalMemoryDomain::DiscreteDevice,
+                CrossProcessPool::DiscreteDevice,
+            ),
+            (PhysicalMemoryDomain::HostRam, CrossProcessPool::HostRam),
+            (
+                PhysicalMemoryDomain::UnifiedMemory,
+                CrossProcessPool::UnifiedMemory,
+            ),
+        ];
+        if self.topology.is_unified() {
+            pairs[0].1 = CrossProcessPool::UnifiedAccel;
+        }
+        for (dom, pool) in pairs {
+            if self.topology.is_unified() && dom == PhysicalMemoryDomain::HostRam {
+                continue;
+            }
+            if !self.topology.is_unified() && dom == PhysicalMemoryDomain::UnifiedMemory {
+                continue;
+            }
+            let backed = peer_snap.initial_backed_for_reconcile(dev_key, pool);
+            if backed == 0 {
+                continue;
+            }
+            let d = dom.index();
+            saturating_fetch_sub(&self.domain_overhead[d].external_usage_bytes, backed);
+            book.snapshot_unattributed_external[d] =
+                book.snapshot_unattributed_external[d].saturating_sub(backed);
+        }
+    }
+
+    /// Returns whether this ledger currently coordinates cross-process via `HostLedger`.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "queried by integration tests and coordinators")
+    )]
+    pub(crate) fn has_cross_process_ledger(&self) -> bool {
+        self.cross_process_active.load(Ordering::Acquire)
+    }
+
+    /// Returns true if any other live process or surviving quarantine record exists in the
+    /// attached cross-process `HostLedger` directory for this ledger's physical pool/device.
+    pub(crate) fn has_cross_process_peers(&self) -> Result<bool, EngError> {
+        self.with_cross_process_book_lock(|cp, _book| match cp {
+            CrossProcessLock::Detached => Ok(false),
+            CrossProcessLock::Failed { error, .. } => Err(EngError::MemoryPlan(error.describe())),
+            CrossProcessLock::Locked { bridge, guard } => {
+                let snap = bridge.snapshot_peers_locked(guard)?;
+                Ok(snap.has_active_peers_for_device(bridge.device_key()))
+            }
+        })
+    }
+
+    /// Returns the live bridge instance identifier when cross-process coordination is attached.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "read by cross-process quarantine recovery tests")
+    )]
+    pub(crate) fn cross_process_instance_id(&self) -> Option<u64> {
+        if !self.cross_process_active.load(Ordering::Acquire) {
+            return None;
+        }
+        self.cross_process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|b| b.instance_id())
+    }
+
+    /// Returns all active cross-process quarantine records persisted in the attached `HostLedger`
+    /// directory (preserving handles whose owning processes have died).
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "read by cross-process quarantine recovery tests")
+    )]
+    pub(crate) fn cross_process_quarantined_records(
+        &self,
+    ) -> Result<Vec<CrossProcessQuarantineRecord>, EngError> {
+        self.with_cross_process_book_lock(|cp, _book| match cp {
+            CrossProcessLock::Detached => Ok(Vec::new()),
+            CrossProcessLock::Failed { error, .. } => Err(EngError::MemoryPlan(error.describe())),
+            CrossProcessLock::Locked { bridge, guard } => {
+                Ok(bridge.snapshot_peers_locked(guard)?.quarantines)
+            }
+        })
+    }
+
+    /// Issues an explicit parent-to-worker budget grant without creating new reservations in the
+    /// parent ledger (suitable when caller already reserved/committed backing in parent or wants a
+    /// strict dynamic ceiling on child allocations).
+    pub(crate) fn issue_worker_grant(
+        self: &Arc<Self>,
+        input: IssueWorkerGrantInput,
+    ) -> Result<IssuedWorkerGrantGuard, EngError> {
+        self.with_cross_process_book_lock(|cp, book| {
+            let CrossProcessLock::Locked { bridge, guard } = cp else {
+                return Err(match cp {
+                    CrossProcessLock::Failed { error, .. } => {
+                        EngError::MemoryPlan(error.describe())
+                    }
+                    CrossProcessLock::Detached => EngError::MemoryPlan(
+                        "cannot issue cross-process worker grant without attached HostLedger"
+                            .to_owned(),
+                    ),
+                    CrossProcessLock::Locked { .. } => unreachable!(),
+                });
+            };
+            let grant_id = book.next_grant_id;
+            book.next_grant_id = book.next_grant_id.saturating_add(1);
+            let spec = IssuedGrantSpec {
+                grant_id,
+                device_key: input.device_key.clone(),
+                strict_ceiling: input.strict_ceiling,
+                authorized_bytes: input.authorized_bytes,
+                parent_backed_bytes: input.parent_backed_bytes,
+                unified_accel_authorized: input.unified_accel_authorized,
+                unified_accel_parent_backed: input.unified_accel_parent_backed,
+            };
+            book.issued_grants.insert(grant_id, spec);
+            if let Err(err) =
+                bridge.publish_state_locked(guard, &self.local_physical_state_locked(book))
+            {
+                book.issued_grants.remove(&grant_id);
+                return Err(err);
+            }
+            Ok(IssuedWorkerGrantGuard {
+                ledger: Arc::clone(self),
+                grant_id,
+                parent_instance_id: bridge.instance_id(),
+                directory: bridge.directory().to_path_buf(),
+                device_key: input.device_key,
+                strict_ceiling: input.strict_ceiling,
+                authorized_bytes: Mutex::new(input.authorized_bytes),
+                unified_accel_authorized: AtomicU64::new(input.unified_accel_authorized),
+                backed_reservations: Mutex::new(Vec::new()),
+                active: AtomicBool::new(true),
+            })
+        })
+    }
+
+    /// Atomically reserves parent `LedgerReservation`s across requested `(domain, category, bytes)`
+    /// tuples AND issues a parent-to-worker grant claiming them under a single `HostLedger` lock.
+    pub(crate) fn try_reserve_and_issue_worker_grant(
+        self: &Arc<Self>,
+        owner: ResourceOwnerId,
+        requests: &[(PhysicalMemoryDomain, ResourceCategory, u64)],
+        device_key: Option<String>,
+        strict_ceiling: bool,
+    ) -> Result<IssuedWorkerGrantGuard, EngError> {
+        self.with_cross_process_book_lock(|cp, book| {
+            let CrossProcessLock::Locked { bridge, guard } = cp else {
+                return Err(match cp {
+                    CrossProcessLock::Failed { error, .. } => {
+                        EngError::MemoryPlan(error.describe())
+                    }
+                    CrossProcessLock::Detached => EngError::MemoryPlan(
+                        "cannot reserve and issue worker grant without attached HostLedger"
+                            .to_owned(),
+                    ),
+                    CrossProcessLock::Locked { .. } => unreachable!(),
+                });
+            };
+            // Check per-pool cumulative demand atomically against cross-process headroom before mutating.
+            let mut per_dom_sum = [0u64; PhysicalMemoryDomain::COUNT];
+            let mut unified_pool_sum = 0u64;
+            let mut unified_accel_sum = 0u64;
+            for &(dom, _, bytes) in requests {
+                if bytes == 0 {
+                    continue;
+                }
+                if self.topology.is_unified() && !matches!(dom, PhysicalMemoryDomain::LocalNvme) {
+                    unified_pool_sum = unified_pool_sum.saturating_add(bytes);
+                    if dom == PhysicalMemoryDomain::DiscreteDevice {
+                        unified_accel_sum = unified_accel_sum.saturating_add(bytes);
+                    }
+                } else {
+                    per_dom_sum[dom.index()] = per_dom_sum[dom.index()].saturating_add(bytes);
+                }
+            }
+            for dom in PhysicalMemoryDomain::ALL {
+                let d = dom.index();
+                if per_dom_sum[d] > 0 {
+                    self.check_headroom_with_cp_locked(
+                        cp,
+                        book,
+                        owner,
+                        dom,
+                        ResourceCategory::DenseWeights,
+                        per_dom_sum[d],
+                    )
+                    .map_err(|e| EngError::MemoryPlan(e.to_string()))?;
+                }
+            }
+            if unified_pool_sum > 0 {
+                self.check_headroom_with_cp_locked(
+                    cp,
+                    book,
+                    owner,
+                    PhysicalMemoryDomain::UnifiedMemory,
+                    ResourceCategory::DenseWeights,
+                    unified_pool_sum,
+                )
+                .map_err(|e| EngError::MemoryPlan(e.to_string()))?;
+            }
+            if unified_accel_sum > 0 {
+                self.check_headroom_with_cp_locked(
+                    cp,
+                    book,
+                    owner,
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::DenseWeights,
+                    unified_accel_sum,
+                )
+                .map_err(|e| EngError::MemoryPlan(e.to_string()))?;
+            }
+
+            let _pub = self.publish_guard(book);
+            let mut parent_backed = [0u64; PhysicalMemoryDomain::COUNT];
+            let mut reservations = Vec::with_capacity(requests.len());
+            let mut accel_backed = 0u64;
+            for &(dom, cat, bytes) in requests {
+                if bytes == 0 {
+                    continue;
+                }
+                let res = self.reserve_credits_locked(book, owner, dom, cat, bytes);
+                let slot_dom = self.slot_domain(dom);
+                parent_backed[slot_dom.index()] =
+                    parent_backed[slot_dom.index()].saturating_add(bytes);
+                if self.is_unified_accel(dom) {
+                    accel_backed = accel_backed.saturating_add(bytes);
+                }
+                reservations.push(res);
+            }
+            let grant_id = book.next_grant_id;
+            book.next_grant_id = book.next_grant_id.saturating_add(1);
+            let spec = IssuedGrantSpec {
+                grant_id,
+                device_key: device_key.clone(),
+                strict_ceiling,
+                authorized_bytes: parent_backed,
+                parent_backed_bytes: parent_backed,
+                unified_accel_authorized: accel_backed,
+                unified_accel_parent_backed: accel_backed,
+            };
+            book.issued_grants.insert(grant_id, spec);
+            if let Err(err) =
+                bridge.publish_state_locked(guard, &self.local_physical_state_locked(book))
+            {
+                book.issued_grants.remove(&grant_id);
+                for mut res in reservations {
+                    res.active = false;
+                    self.release_credits_locked(
+                        book,
+                        res.owner,
+                        res.domain,
+                        res.category,
+                        res.reserved_bytes,
+                    );
+                }
+                return Err(err);
+            }
+            Ok(IssuedWorkerGrantGuard {
+                ledger: Arc::clone(self),
+                grant_id,
+                parent_instance_id: bridge.instance_id(),
+                directory: bridge.directory().to_path_buf(),
+                device_key,
+                strict_ceiling,
+                authorized_bytes: Mutex::new(parent_backed),
+                unified_accel_authorized: AtomicU64::new(accel_backed),
+                backed_reservations: Mutex::new(reservations),
+                active: AtomicBool::new(true),
+            })
+        })
+    }
+
+    fn release_worker_grant(&self, grant_id: u64, mut reservations: Vec<LedgerReservation>) {
+        self.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.publish_guard(book);
+            for res in &mut reservations {
+                if res.active {
+                    res.active = false;
+                    self.release_credits_locked(
+                        book,
+                        res.owner,
+                        res.domain,
+                        res.category,
+                        res.reserved_bytes,
+                    );
+                }
+            }
+            book.issued_grants.remove(&grant_id);
+            self.publish_cross_process_best_effort(cp, book);
+        });
+    }
+
+    fn reserve_credits_locked(
+        self: &Arc<Self>,
+        book: &mut ReservationBook,
+        owner: ResourceOwnerId,
+        domain: PhysicalMemoryDomain,
+        category: ResourceCategory,
+        bytes: u64,
+    ) -> LedgerReservation {
+        let slot_dom = self.slot_domain(domain);
+        self.adjust_additive_locked(book, slot_dom, category, |slot| {
+            slot.outstanding_credits = slot.outstanding_credits.saturating_add(bytes);
+        });
+        if self.is_unified_accel(domain) {
+            saturating_fetch_add(&self.unified_accel_reserved, bytes);
+        }
+        let d = domain.index();
+        let st = book
+            .owners
+            .entry(owner)
+            .or_insert_with(|| OwnerLedgerSnapshot {
+                owner_id: owner.0,
+                ..OwnerLedgerSnapshot::default()
+            });
+        st.reserved_credits_bytes = st.reserved_credits_bytes.saturating_add(bytes);
+        st.domain_reserved[d] = st.domain_reserved[d].saturating_add(bytes);
+        LedgerReservation {
+            ledger: Arc::clone(self),
+            owner,
+            domain,
+            category,
+            reserved_bytes: bytes,
+            active: true,
+        }
+    }
+
+    fn release_credits_locked(
+        &self,
+        book: &mut ReservationBook,
+        owner: ResourceOwnerId,
+        domain: PhysicalMemoryDomain,
+        category: ResourceCategory,
+        bytes: u64,
+    ) {
+        let slot_dom = self.slot_domain(domain);
+        self.adjust_additive_locked(book, slot_dom, category, |slot| {
+            slot.outstanding_credits = slot.outstanding_credits.saturating_sub(bytes);
+        });
+        if self.is_unified_accel(domain) {
+            saturating_fetch_sub(&self.unified_accel_reserved, bytes);
+        }
+        if let Some(st) = book.owners.get_mut(&owner) {
+            let d = domain.index();
+            st.reserved_credits_bytes = st.reserved_credits_bytes.saturating_sub(bytes);
+            st.domain_reserved[d] = st.domain_reserved[d].saturating_sub(bytes);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transfer_credits_locked(
+        &self,
+        book: &mut ReservationBook,
+        from_owner: ResourceOwnerId,
+        from_domain: PhysicalMemoryDomain,
+        from_category: ResourceCategory,
+        to_owner: ResourceOwnerId,
+        to_domain: PhysicalMemoryDomain,
+        to_category: ResourceCategory,
+        bytes: u64,
+    ) {
+        let from_slot_dom = self.slot_domain(from_domain);
+        let to_slot_dom = self.slot_domain(to_domain);
+        if from_slot_dom != to_slot_dom || from_category != to_category {
+            self.adjust_additive_locked(book, from_slot_dom, from_category, |slot| {
+                slot.outstanding_credits = slot.outstanding_credits.saturating_sub(bytes);
+            });
+            self.adjust_additive_locked(book, to_slot_dom, to_category, |slot| {
+                slot.outstanding_credits = slot.outstanding_credits.saturating_add(bytes);
+            });
+        }
+        match (
+            self.is_unified_accel(from_domain),
+            self.is_unified_accel(to_domain),
+        ) {
+            (true, false) => {
+                saturating_fetch_sub(&self.unified_accel_reserved, bytes);
+            }
+            (false, true) => {
+                saturating_fetch_add(&self.unified_accel_reserved, bytes);
+            }
+            _ => {}
+        }
+        if let Some(src_owner) = book.owners.get_mut(&from_owner) {
+            let sd = from_domain.index();
+            src_owner.reserved_credits_bytes =
+                src_owner.reserved_credits_bytes.saturating_sub(bytes);
+            src_owner.domain_reserved[sd] = src_owner.domain_reserved[sd].saturating_sub(bytes);
+        }
+        let td = to_domain.index();
+        let dst_owner = book
+            .owners
+            .entry(to_owner)
+            .or_insert_with(|| OwnerLedgerSnapshot {
+                owner_id: to_owner.0,
+                ..OwnerLedgerSnapshot::default()
+            });
+        dst_owner.reserved_credits_bytes = dst_owner.reserved_credits_bytes.saturating_add(bytes);
+        dst_owner.domain_reserved[td] = dst_owner.domain_reserved[td].saturating_add(bytes);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transfer_committed_locked(
+        &self,
+        book: &mut ReservationBook,
+        from_owner: ResourceOwnerId,
+        from_domain: PhysicalMemoryDomain,
+        from_category: ResourceCategory,
+        to_owner: ResourceOwnerId,
+        to_domain: PhysicalMemoryDomain,
+        to_category: ResourceCategory,
+        backed: u64,
+        occupied: u64,
+        live: u64,
+    ) {
+        let from_slot_dom = self.slot_domain(from_domain);
+        let to_slot_dom = self.slot_domain(to_domain);
+        if from_slot_dom != to_slot_dom || from_category != to_category {
+            self.adjust_additive_locked(book, from_slot_dom, from_category, |src| {
+                src.backed_bytes = src.backed_bytes.saturating_sub(backed);
+                src.occupied_bytes = src.occupied_bytes.saturating_sub(occupied);
+                src.live_bytes = src.live_bytes.saturating_sub(live);
+            });
+            self.adjust_additive_locked(book, to_slot_dom, to_category, |dst| {
+                dst.backed_bytes = dst.backed_bytes.saturating_add(backed);
+                dst.occupied_bytes = dst.occupied_bytes.saturating_add(occupied);
+                dst.live_bytes = dst.live_bytes.saturating_add(live);
+            });
+        }
+        match (
+            self.is_unified_accel(from_domain),
+            self.is_unified_accel(to_domain),
+        ) {
+            (true, false) => {
+                saturating_fetch_sub(&self.unified_accel_backed, backed);
+            }
+            (false, true) => {
+                saturating_fetch_add(&self.unified_accel_backed, backed);
+            }
+            _ => {}
+        }
+        if let Some(src_owner) = book.owners.get_mut(&from_owner) {
+            let sd = from_domain.index();
+            src_owner.backed_bytes = src_owner.backed_bytes.saturating_sub(backed);
+            src_owner.domain_backed[sd] = src_owner.domain_backed[sd].saturating_sub(backed);
+            src_owner.occupied_bytes = src_owner.occupied_bytes.saturating_sub(occupied);
+            src_owner.live_bytes = src_owner.live_bytes.saturating_sub(live);
+        }
+        let td = to_domain.index();
+        let dst_owner = book
+            .owners
+            .entry(to_owner)
+            .or_insert_with(|| OwnerLedgerSnapshot {
+                owner_id: to_owner.0,
+                ..OwnerLedgerSnapshot::default()
+            });
+        dst_owner.backed_bytes = dst_owner.backed_bytes.saturating_add(backed);
+        dst_owner.domain_backed[td] = dst_owner.domain_backed[td].saturating_add(backed);
+        dst_owner.occupied_bytes = dst_owner.occupied_bytes.saturating_add(occupied);
+        dst_owner.live_bytes = dst_owner.live_bytes.saturating_add(live);
+        dst_owner.peak_live_bytes = max_u64(dst_owner.peak_live_bytes, dst_owner.live_bytes);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn undo_commit_allocation_locked(
+        &self,
+        book: &mut ReservationBook,
+        owner: ResourceOwnerId,
+        domain: PhysicalMemoryDomain,
+        category: ResourceCategory,
+        restore_reserved_bytes: u64,
+        undo_backed_bytes: u64,
+        undo_occupied_bytes: u64,
+        undo_live_bytes: u64,
+    ) {
+        let slot_dom = self.slot_domain(domain);
+        self.adjust_additive_locked(book, slot_dom, category, |slot| {
+            if restore_reserved_bytes > 0 {
+                slot.outstanding_credits = slot
+                    .outstanding_credits
+                    .saturating_add(restore_reserved_bytes);
+            }
+            slot.backed_bytes = slot.backed_bytes.saturating_sub(undo_backed_bytes);
+            slot.occupied_bytes = slot.occupied_bytes.saturating_sub(undo_occupied_bytes);
+            slot.live_bytes = slot.live_bytes.saturating_sub(undo_live_bytes);
+        });
+        if restore_reserved_bytes > 0 && self.is_unified_accel(domain) {
+            saturating_fetch_add(&self.unified_accel_reserved, restore_reserved_bytes);
+        }
+        if self.is_unified_accel(domain) {
+            saturating_fetch_sub(&self.unified_accel_backed, undo_backed_bytes);
+        }
+        if let Some(st) = book.owners.get_mut(&owner) {
+            let d = domain.index();
+            if restore_reserved_bytes > 0 {
+                st.reserved_credits_bytes = st
+                    .reserved_credits_bytes
+                    .saturating_add(restore_reserved_bytes);
+                st.domain_reserved[d] =
+                    st.domain_reserved[d].saturating_add(restore_reserved_bytes);
+            }
+            st.backed_bytes = st.backed_bytes.saturating_sub(undo_backed_bytes);
+            st.domain_backed[d] = st.domain_backed[d].saturating_sub(undo_backed_bytes);
+            st.occupied_bytes = st.occupied_bytes.saturating_sub(undo_occupied_bytes);
+            st.live_bytes = st.live_bytes.saturating_sub(undo_live_bytes);
+        }
     }
 
     /// Returns the total physical capacity configured on `domain` (`0` when absent/unprobed).
@@ -1896,8 +3321,13 @@ impl ResourceLedger {
         if bytes == 0 {
             return self.inactive_committed(owner, domain, category);
         }
-        let mut book = self.lock_book();
-        self.commit_allocation_locked(&mut book, owner, domain, category, 0, bytes, bytes, bytes)
+        self.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.publish_guard(book);
+            let alloc = self
+                .commit_allocation_locked(book, owner, domain, category, 0, bytes, bytes, bytes);
+            self.publish_cross_process_best_effort(cp, book);
+            alloc
+        })
     }
 
     fn reclassify_preallocated_locked(
@@ -1950,6 +3380,34 @@ impl ResourceLedger {
         }
     }
 
+    fn set_adopted_category_for_owner_locked(
+        &self,
+        book: &mut ReservationBook,
+        owner: Option<ResourceOwnerId>,
+        domain: PhysicalMemoryDomain,
+        category: ResourceCategory,
+        metrics: ResourceMetrics,
+        reclassify_external: bool,
+    ) {
+        let _pub = self.publish_guard(book);
+        let d = domain.index();
+        let c = category.index();
+        if reclassify_external {
+            let prev_backed = match owner {
+                None => book.snapshot_overlays[d][c].backed_bytes,
+                Some(ow) => book
+                    .owner_overlays
+                    .get(&ow)
+                    .map_or(0, |m| m[d][c].backed_bytes),
+            };
+            let delta = metrics.backed_bytes.saturating_sub(prev_backed);
+            if delta > 0 {
+                self.reclassify_preallocated_locked(book, domain, category, delta, false);
+            }
+        }
+        self.set_category_for_owner_locked(book, owner, domain, category, metrics);
+    }
+
     fn set_adopted_category_locked(
         &self,
         book: &mut ReservationBook,
@@ -1957,13 +3415,7 @@ impl ResourceLedger {
         category: ResourceCategory,
         metrics: ResourceMetrics,
     ) {
-        let _pub = self.publish_guard(book);
-        let prev_backed = book.snapshot_overlays[domain.index()][category.index()].backed_bytes;
-        let delta = metrics.backed_bytes.saturating_sub(prev_backed);
-        if delta > 0 {
-            self.reclassify_preallocated_locked(book, domain, category, delta, false);
-        }
-        self.set_category_locked(book, domain, category, metrics);
+        self.set_adopted_category_for_owner_locked(book, None, domain, category, metrics, true);
     }
 
     /// Attributes already-allocated backing (`bytes`) onto `owner`, converting any matching
@@ -1979,11 +3431,89 @@ impl ResourceLedger {
         if bytes == 0 {
             return self.inactive_committed(owner, domain, category);
         }
-        let mut book = self.lock_book();
-        let _pub = self.publish_guard(&book);
+        self.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.publish_guard(book);
+            let slot_dom = self.slot_domain(domain);
+            self.reclassify_preallocated_locked(book, slot_dom, category, bytes, true);
+            let alloc = self
+                .commit_allocation_locked(book, owner, domain, category, 0, bytes, bytes, bytes);
+            self.publish_cross_process_best_effort(cp, book);
+            alloc
+        })
+    }
+
+    /// Reclassifies initial pre-allocated device KV and recurrent backing onto an owner-scoped
+    /// overlay (deducting startup baseline only when `reclassify_external` is true so shared
+    /// multi-stepper adoption neither clobbers nor double-deducts sibling steppers).
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        allow(
+            dead_code,
+            reason = "called by native CUDA DeviceStepper construction and tests"
+        )
+    )]
+    pub(crate) fn adopt_preallocated_categories_for_owner(
+        &self,
+        owner: Option<ResourceOwnerId>,
+        domain: PhysicalMemoryDomain,
+        global_kv_bytes: u64,
+        swa_kv_bytes: u64,
+        recurrent_bytes: u64,
+        reclassify_external: bool,
+    ) {
+        if global_kv_bytes == 0 && swa_kv_bytes == 0 && recurrent_bytes == 0 {
+            return;
+        }
         let slot_dom = self.slot_domain(domain);
-        self.reclassify_preallocated_locked(&mut book, slot_dom, category, bytes, true);
-        self.commit_allocation_locked(&mut book, owner, domain, category, 0, bytes, bytes, bytes)
+        self.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.publish_guard(book);
+            if global_kv_bytes > 0 {
+                self.set_adopted_category_for_owner_locked(
+                    book,
+                    owner,
+                    slot_dom,
+                    ResourceCategory::GlobalKv,
+                    ResourceMetrics {
+                        logical_bytes: global_kv_bytes,
+                        backed_bytes: global_kv_bytes,
+                        ..ResourceMetrics::default()
+                    },
+                    reclassify_external,
+                );
+            }
+            if swa_kv_bytes > 0 {
+                self.set_adopted_category_for_owner_locked(
+                    book,
+                    owner,
+                    slot_dom,
+                    ResourceCategory::SlidingWindowKv,
+                    ResourceMetrics {
+                        logical_bytes: swa_kv_bytes,
+                        backed_bytes: swa_kv_bytes,
+                        ..ResourceMetrics::default()
+                    },
+                    reclassify_external,
+                );
+            }
+            if recurrent_bytes > 0 {
+                self.set_adopted_category_for_owner_locked(
+                    book,
+                    owner,
+                    slot_dom,
+                    ResourceCategory::RecurrentState,
+                    ResourceMetrics {
+                        logical_bytes: recurrent_bytes,
+                        backed_bytes: recurrent_bytes,
+                        occupied_bytes: recurrent_bytes,
+                        live_bytes: recurrent_bytes,
+                        peak_live_bytes: recurrent_bytes,
+                        ..ResourceMetrics::default()
+                    },
+                    reclassify_external,
+                );
+            }
+            self.publish_cross_process_best_effort(cp, book);
+        });
     }
 
     /// Reclassifies initial pre-allocated device KV and recurrent backing out of the startup
@@ -1995,51 +3525,14 @@ impl ResourceLedger {
         swa_kv_bytes: u64,
         recurrent_bytes: u64,
     ) {
-        if global_kv_bytes == 0 && swa_kv_bytes == 0 && recurrent_bytes == 0 {
-            return;
-        }
-        let slot_dom = self.slot_domain(domain);
-        let mut book = self.lock_book();
-        let _pub = self.publish_guard(&book);
-        if global_kv_bytes > 0 {
-            self.set_adopted_category_locked(
-                &mut book,
-                slot_dom,
-                ResourceCategory::GlobalKv,
-                ResourceMetrics {
-                    logical_bytes: global_kv_bytes,
-                    backed_bytes: global_kv_bytes,
-                    ..ResourceMetrics::default()
-                },
-            );
-        }
-        if swa_kv_bytes > 0 {
-            self.set_adopted_category_locked(
-                &mut book,
-                slot_dom,
-                ResourceCategory::SlidingWindowKv,
-                ResourceMetrics {
-                    logical_bytes: swa_kv_bytes,
-                    backed_bytes: swa_kv_bytes,
-                    ..ResourceMetrics::default()
-                },
-            );
-        }
-        if recurrent_bytes > 0 {
-            self.set_adopted_category_locked(
-                &mut book,
-                slot_dom,
-                ResourceCategory::RecurrentState,
-                ResourceMetrics {
-                    logical_bytes: recurrent_bytes,
-                    backed_bytes: recurrent_bytes,
-                    occupied_bytes: recurrent_bytes,
-                    live_bytes: recurrent_bytes,
-                    peak_live_bytes: recurrent_bytes,
-                    ..ResourceMetrics::default()
-                },
-            );
-        }
+        self.adopt_preallocated_categories_for_owner(
+            None,
+            domain,
+            global_kv_bytes,
+            swa_kv_bytes,
+            recurrent_bytes,
+            true,
+        );
     }
 
     fn set_local_nvme_capacity_locked(
@@ -2078,33 +3571,24 @@ impl ResourceLedger {
         category: ResourceCategory,
         bytes: u64,
     ) -> Result<LedgerReservation, ResourceReserveError> {
-        let mut book = self.lock_book();
-        self.check_headroom_locked(&book, owner, domain, category, bytes)?;
-        let _pub = self.publish_guard(&book);
-        let slot_dom = self.slot_domain(domain);
-        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
-            slot.outstanding_credits = slot.outstanding_credits.saturating_add(bytes);
-        });
-        if self.is_unified_accel(domain) {
-            saturating_fetch_add(&self.unified_accel_reserved, bytes);
-        }
-        let d = domain.index();
-        let st = book
-            .owners
-            .entry(owner)
-            .or_insert_with(|| OwnerLedgerSnapshot {
-                owner_id: owner.0,
-                ..OwnerLedgerSnapshot::default()
-            });
-        st.reserved_credits_bytes = st.reserved_credits_bytes.saturating_add(bytes);
-        st.domain_reserved[d] = st.domain_reserved[d].saturating_add(bytes);
-        Ok(LedgerReservation {
-            ledger: Arc::clone(self),
-            owner,
-            domain,
-            category,
-            reserved_bytes: bytes,
-            active: true,
+        self.with_cross_process_book_lock(|cp, book| {
+            self.check_headroom_with_cp_locked(cp, book, owner, domain, category, bytes)?;
+            let _pub = self.publish_guard(book);
+            let res = self.reserve_credits_locked(book, owner, domain, category, bytes);
+            if self.publish_cross_process_locked(cp, book).is_err() {
+                let mut tmp = res;
+                tmp.active = false;
+                self.release_credits_locked(book, owner, domain, category, bytes);
+                return Err(ResourceReserveError {
+                    owner,
+                    domain,
+                    category,
+                    requested_bytes: bytes,
+                    available_bytes: 0,
+                    reason: "cross-process host ledger publish failed",
+                });
+            }
+            Ok(res)
         })
     }
 
@@ -2205,8 +3689,38 @@ impl ResourceLedger {
         &self,
         token: VmmPhysicalToken,
     ) -> Result<u64, EngError> {
-        let mut book = self.lock_book();
-        self.release_vmm_physical_locked(&mut book, token, true)
+        self.with_cross_process_book_lock(|cp, book| {
+            let Some(&peek) = book.vmm_physical_handles.get(&token.id) else {
+                return Err(EngError::BadRequest(format!(
+                    "VMM physical handle {} is unknown or already released",
+                    token.id
+                )));
+            };
+            if peek.bytes != token.bytes {
+                return Err(EngError::BadRequest(format!(
+                    "VMM physical handle {} size mismatch: expected {} bytes, got {}",
+                    token.id, peek.bytes, token.bytes
+                )));
+            }
+            if !peek.quarantined {
+                return Err(EngError::BadRequest(format!(
+                    "VMM physical handle {} is still live (not quarantined) and cannot be confirmed-released",
+                    token.id
+                )));
+            }
+            match cp {
+                CrossProcessLock::Detached => {}
+                CrossProcessLock::Failed { error, .. } => {
+                    return Err(EngError::MemoryPlan(error.describe()));
+                }
+                CrossProcessLock::Locked { bridge, guard } => {
+                    bridge.confirm_remove_quarantine_locked(guard, token.id, token.bytes)?;
+                }
+            }
+            let released = self.release_vmm_physical_locked(book, token, true)?;
+            self.publish_cross_process_best_effort(cp, book);
+            Ok(released)
+        })
     }
 
     /// Releases virtual address reservation accounting conservatively left behind when a buffer
@@ -2232,40 +3746,46 @@ impl ResourceLedger {
         if bytes == 0 {
             return Ok(VmmCreditToken { id: 0, bytes: 0 });
         }
-        let mut book = self.lock_book();
-        self.check_headroom_locked(&book, owner, domain, category, bytes)
-            .map_err(|err| EngError::MemoryPlan(err.to_string()))?;
-        let _pub = self.publish_guard(&book);
-        let slot_dom = self.slot_domain(domain);
-        let id = book.next_vmm_id;
-        book.next_vmm_id = book.next_vmm_id.saturating_add(1);
-        book.vmm_credits.insert(
-            id,
-            VmmCreditEntry {
-                owner,
-                domain,
-                slot_dom,
-                category,
-                remaining_bytes: bytes,
-            },
-        );
-        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
-            slot.outstanding_credits = slot.outstanding_credits.saturating_add(bytes);
-        });
-        if self.is_unified_accel(domain) {
-            saturating_fetch_add(&self.unified_accel_reserved, bytes);
-        }
-        let d = domain.index();
-        let st = book
-            .owners
-            .entry(owner)
-            .or_insert_with(|| OwnerLedgerSnapshot {
-                owner_id: owner.0,
-                ..OwnerLedgerSnapshot::default()
+        self.with_cross_process_book_lock(|cp, book| {
+            self.check_headroom_with_cp_locked(cp, book, owner, domain, category, bytes)
+                .map_err(|err| EngError::MemoryPlan(err.to_string()))?;
+            let _pub = self.publish_guard(book);
+            let slot_dom = self.slot_domain(domain);
+            let id = book.next_vmm_id;
+            book.next_vmm_id = book.next_vmm_id.saturating_add(1);
+            book.vmm_credits.insert(
+                id,
+                VmmCreditEntry {
+                    owner,
+                    domain,
+                    slot_dom,
+                    category,
+                    remaining_bytes: bytes,
+                },
+            );
+            self.adjust_additive_locked(book, slot_dom, category, |slot| {
+                slot.outstanding_credits = slot.outstanding_credits.saturating_add(bytes);
             });
-        st.reserved_credits_bytes = st.reserved_credits_bytes.saturating_add(bytes);
-        st.domain_reserved[d] = st.domain_reserved[d].saturating_add(bytes);
-        Ok(VmmCreditToken { id, bytes })
+            if self.is_unified_accel(domain) {
+                saturating_fetch_add(&self.unified_accel_reserved, bytes);
+            }
+            let d = domain.index();
+            let st = book
+                .owners
+                .entry(owner)
+                .or_insert_with(|| OwnerLedgerSnapshot {
+                    owner_id: owner.0,
+                    ..OwnerLedgerSnapshot::default()
+                });
+            st.reserved_credits_bytes = st.reserved_credits_bytes.saturating_add(bytes);
+            st.domain_reserved[d] = st.domain_reserved[d].saturating_add(bytes);
+            if let Err(err) = self.publish_cross_process_locked(cp, book) {
+                book.vmm_credits.remove(&id);
+                self.release_credits_locked(book, owner, domain, category, bytes);
+                return Err(err);
+            }
+            Ok(VmmCreditToken { id, bytes })
+        })
     }
 
     fn adopt_reservation_as_vmm_credit(
@@ -2310,101 +3830,141 @@ impl ResourceLedger {
         fallback_category: ResourceCategory,
         credit: VmmCreditToken,
     ) -> VmmPhysicalToken {
-        let mut book = self.lock_book();
-        let (owner, domain, slot_dom, category, consumed_credit) =
-            if let Some(mut entry) = book.vmm_credits.remove(&credit.id) {
-                let consumed = credit.bytes.min(entry.remaining_bytes);
-                entry.remaining_bytes -= consumed;
-                if entry.remaining_bytes > 0 {
-                    book.vmm_credits.insert(credit.id, entry);
-                }
-                (
-                    entry.owner,
-                    entry.domain,
-                    entry.slot_dom,
-                    entry.category,
-                    consumed,
-                )
-            } else {
-                (
-                    fallback_owner,
-                    fallback_domain,
-                    self.slot_domain(fallback_domain),
-                    fallback_category,
-                    0,
-                )
-            };
+        self.with_cross_process_book_lock(|cp, book| {
+            let (owner, domain, slot_dom, category, consumed_credit) =
+                if let Some(mut entry) = book.vmm_credits.remove(&credit.id) {
+                    let consumed = credit.bytes.min(entry.remaining_bytes);
+                    entry.remaining_bytes -= consumed;
+                    if entry.remaining_bytes > 0 {
+                        book.vmm_credits.insert(credit.id, entry);
+                    }
+                    (
+                        entry.owner,
+                        entry.domain,
+                        entry.slot_dom,
+                        entry.category,
+                        consumed,
+                    )
+                } else {
+                    (
+                        fallback_owner,
+                        fallback_domain,
+                        self.slot_domain(fallback_domain),
+                        fallback_category,
+                        0,
+                    )
+                };
 
-        let _pub = self.publish_guard(&book);
-        if consumed_credit > 0 && self.is_unified_accel(domain) {
-            saturating_fetch_sub(&self.unified_accel_reserved, consumed_credit);
-        }
-        if credit.bytes > 0 && self.is_unified_accel(domain) {
-            saturating_fetch_add(&self.unified_accel_backed, credit.bytes);
-        }
-
-        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
-            if consumed_credit > 0 {
-                slot.outstanding_credits = slot.outstanding_credits.saturating_sub(consumed_credit);
+            let _pub = self.publish_guard(book);
+            if consumed_credit > 0 && self.is_unified_accel(domain) {
+                saturating_fetch_sub(&self.unified_accel_reserved, consumed_credit);
             }
-            slot.backed_bytes = slot.backed_bytes.saturating_add(credit.bytes);
-        });
+            if credit.bytes > 0 && self.is_unified_accel(domain) {
+                saturating_fetch_add(&self.unified_accel_backed, credit.bytes);
+            }
 
-        let d = domain.index();
-        let st = book
-            .owners
-            .entry(owner)
-            .or_insert_with(|| OwnerLedgerSnapshot {
-                owner_id: owner.0,
-                ..OwnerLedgerSnapshot::default()
+            self.adjust_additive_locked(book, slot_dom, category, |slot| {
+                if consumed_credit > 0 {
+                    slot.outstanding_credits =
+                        slot.outstanding_credits.saturating_sub(consumed_credit);
+                }
+                slot.backed_bytes = slot.backed_bytes.saturating_add(credit.bytes);
             });
-        if consumed_credit > 0 {
-            st.reserved_credits_bytes = st.reserved_credits_bytes.saturating_sub(consumed_credit);
-            st.domain_reserved[d] = st.domain_reserved[d].saturating_sub(consumed_credit);
-        }
-        st.backed_bytes = st.backed_bytes.saturating_add(credit.bytes);
-        st.domain_backed[d] = st.domain_backed[d].saturating_add(credit.bytes);
 
-        let phys_id = book.next_vmm_id;
-        book.next_vmm_id = book.next_vmm_id.saturating_add(1);
-        book.vmm_physical_handles.insert(
-            phys_id,
-            VmmPhysicalEntry {
-                owner,
-                domain,
-                slot_dom,
-                category,
+            let d = domain.index();
+            let st = book
+                .owners
+                .entry(owner)
+                .or_insert_with(|| OwnerLedgerSnapshot {
+                    owner_id: owner.0,
+                    ..OwnerLedgerSnapshot::default()
+                });
+            if consumed_credit > 0 {
+                st.reserved_credits_bytes =
+                    st.reserved_credits_bytes.saturating_sub(consumed_credit);
+                st.domain_reserved[d] = st.domain_reserved[d].saturating_sub(consumed_credit);
+            }
+            st.backed_bytes = st.backed_bytes.saturating_add(credit.bytes);
+            st.domain_backed[d] = st.domain_backed[d].saturating_add(credit.bytes);
+
+            let phys_id = book.next_vmm_id;
+            book.next_vmm_id = book.next_vmm_id.saturating_add(1);
+            book.vmm_physical_handles.insert(
+                phys_id,
+                VmmPhysicalEntry {
+                    owner,
+                    domain,
+                    slot_dom,
+                    category,
+                    bytes: credit.bytes,
+                    quarantined: false,
+                    quarantine_reason: None,
+                },
+            );
+            self.publish_cross_process_best_effort(cp, book);
+            VmmPhysicalToken {
+                id: phys_id,
                 bytes: credit.bytes,
-                quarantined: false,
-                quarantine_reason: None,
-            },
-        );
-        VmmPhysicalToken {
-            id: phys_id,
-            bytes: credit.bytes,
-        }
+            }
+        })
     }
 
     fn mark_vmm_quarantined(&self, physical: &VmmPhysicalToken, reason: &'static str) {
-        let mut book = self.lock_book();
-        let Some(entry) = book.vmm_physical_handles.get_mut(&physical.id).copied() else {
-            return;
-        };
-        if entry.quarantined {
-            return;
-        }
-        if let Some(stored) = book.vmm_physical_handles.get_mut(&physical.id) {
-            stored.quarantined = true;
-            stored.quarantine_reason = Some(reason);
-        }
-        self.adjust_additive_locked(&mut book, entry.slot_dom, entry.category, |slot| {
-            slot.quarantined_bytes = slot.quarantined_bytes.saturating_add(entry.bytes);
+        self.with_cross_process_book_lock(|cp, book| {
+            let Some(entry) = book.vmm_physical_handles.get_mut(&physical.id).copied() else {
+                return;
+            };
+            if entry.quarantined {
+                return;
+            }
+            match cp {
+                CrossProcessLock::Locked { bridge, guard } => {
+                    let rec = CrossProcessQuarantineRecord {
+                        owner_pid: bridge.pid(),
+                        instance_id: bridge.instance_id(),
+                        handle_id: physical.id,
+                        owner_id: entry.owner.0,
+                        domain: entry.domain.index() as u8,
+                        slot_dom: entry.slot_dom.index() as u8,
+                        category: entry.category.index() as u8,
+                        device_key: bridge.device_key().map(str::to_owned),
+                        bytes: entry.bytes,
+                        unified_accel: self.is_unified_accel(entry.domain),
+                        reason: reason.to_owned(),
+                    };
+                    if let Err(err) = bridge.write_quarantine_locked(guard, &rec) {
+                        eprintln!(
+                            "resource_ledger: warning: failed persisting quarantine record for handle {}: {} (retaining physical backing under healthy accounting)",
+                            physical.id,
+                            err.describe()
+                        );
+                        return;
+                    }
+                }
+                CrossProcessLock::Failed { error, .. } => {
+                    eprintln!(
+                        "resource_ledger: warning: host ledger lock failed persisting quarantine record for handle {}: {} (retaining physical backing under healthy accounting)",
+                        physical.id,
+                        error.describe()
+                    );
+                    return;
+                }
+                CrossProcessLock::Detached => {}
+            }
+            if let Some(stored) = book.vmm_physical_handles.get_mut(&physical.id) {
+                stored.quarantined = true;
+                stored.quarantine_reason = Some(reason);
+            }
+            self.adjust_additive_locked(book, entry.slot_dom, entry.category, |slot| {
+                slot.quarantined_bytes = slot.quarantined_bytes.saturating_add(entry.bytes);
+            });
+            if let Some(st) = book.owners.get_mut(&entry.owner) {
+                let d = entry.domain.index();
+                st.quarantined_bytes = st.quarantined_bytes.saturating_add(entry.bytes);
+                st.domain_quarantined[d] = st.domain_quarantined[d].saturating_add(entry.bytes);
+            }
+            self.publish_cross_process_best_effort(cp, book);
         });
-        if let Some(st) = book.owners.get_mut(&entry.owner) {
-            let d = entry.domain.index();
-            st.quarantined_bytes = st.quarantined_bytes.saturating_add(entry.bytes);
-            st.domain_quarantined[d] = st.domain_quarantined[d].saturating_add(entry.bytes);
-        }
     }
 
     fn release_vmm_physical_locked(
@@ -2458,38 +4018,50 @@ impl ResourceLedger {
     }
 
     fn release_vmm_physical(&self, physical: VmmPhysicalToken) {
-        let mut book = self.lock_book();
-        let _ = self.release_vmm_physical_locked(&mut book, physical, false);
+        self.with_cross_process_book_lock(|cp, book| {
+            let was_quarantined = book
+                .vmm_physical_handles
+                .get(&physical.id)
+                .is_some_and(|e| e.quarantined);
+            if let Ok(released) = self.release_vmm_physical_locked(book, physical, false) {
+                if was_quarantined && let CrossProcessLock::Locked { bridge, guard } = cp {
+                    let _ = bridge.confirm_remove_quarantine_locked(guard, physical.id, released);
+                }
+                self.publish_cross_process_best_effort(cp, book);
+            }
+        });
     }
 
     fn cancel_vmm_credit(&self, credit: VmmCreditToken) {
         if credit.id == 0 || credit.bytes == 0 {
             return;
         }
-        let mut book = self.lock_book();
-        let Some(mut entry) = book.vmm_credits.remove(&credit.id) else {
-            return;
-        };
-        let cancel_bytes = credit.bytes.min(entry.remaining_bytes);
-        entry.remaining_bytes -= cancel_bytes;
-        if entry.remaining_bytes > 0 {
-            book.vmm_credits.insert(credit.id, entry);
-        }
-        if cancel_bytes == 0 {
-            return;
-        }
-        let _pub = self.publish_guard(&book);
-        if self.is_unified_accel(entry.domain) {
-            saturating_fetch_sub(&self.unified_accel_reserved, cancel_bytes);
-        }
-        self.adjust_additive_locked(&mut book, entry.slot_dom, entry.category, |slot| {
-            slot.outstanding_credits = slot.outstanding_credits.saturating_sub(cancel_bytes);
+        self.with_cross_process_book_lock(|cp, book| {
+            let Some(mut entry) = book.vmm_credits.remove(&credit.id) else {
+                return;
+            };
+            let cancel_bytes = credit.bytes.min(entry.remaining_bytes);
+            entry.remaining_bytes -= cancel_bytes;
+            if entry.remaining_bytes > 0 {
+                book.vmm_credits.insert(credit.id, entry);
+            }
+            if cancel_bytes == 0 {
+                return;
+            }
+            let _pub = self.publish_guard(book);
+            if self.is_unified_accel(entry.domain) {
+                saturating_fetch_sub(&self.unified_accel_reserved, cancel_bytes);
+            }
+            self.adjust_additive_locked(book, entry.slot_dom, entry.category, |slot| {
+                slot.outstanding_credits = slot.outstanding_credits.saturating_sub(cancel_bytes);
+            });
+            if let Some(st) = book.owners.get_mut(&entry.owner) {
+                let d = entry.domain.index();
+                st.reserved_credits_bytes = st.reserved_credits_bytes.saturating_sub(cancel_bytes);
+                st.domain_reserved[d] = st.domain_reserved[d].saturating_sub(cancel_bytes);
+            }
+            self.publish_cross_process_best_effort(cp, book);
         });
-        if let Some(st) = book.owners.get_mut(&entry.owner) {
-            let d = entry.domain.index();
-            st.reserved_credits_bytes = st.reserved_credits_bytes.saturating_sub(cancel_bytes);
-            st.domain_reserved[d] = st.domain_reserved[d].saturating_sub(cancel_bytes);
-        }
     }
 
     fn on_vmm_va_reserved(
@@ -2598,8 +4170,10 @@ impl ResourceLedger {
         category: ResourceCategory,
         metrics: ResourceMetrics,
     ) {
-        let mut book = self.lock_book();
-        self.set_category_locked(&mut book, domain, category, metrics);
+        self.with_cross_process_book_lock(|cp, book| {
+            self.set_category_locked(book, domain, category, metrics);
+            self.publish_cross_process_best_effort(cp, book);
+        });
     }
 
     #[cfg(test)]
@@ -2616,13 +4190,18 @@ impl ResourceLedger {
     #[cfg(test)]
     #[inline]
     pub(super) fn clear_category(&self, domain: PhysicalMemoryDomain, category: ResourceCategory) {
-        let mut book = self.lock_book();
-        let _pub = self.publish_guard(&book);
-        let d = domain.index();
-        let c = category.index();
-        book.snapshot_overlays[d][c] = ResourceMetrics::ZERO;
-        book.additive_slots[d][c] = ResourceMetrics::ZERO;
-        self.slots[d][c].reset_all();
+        self.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.publish_guard(book);
+            let d = domain.index();
+            let c = category.index();
+            book.snapshot_overlays[d][c] = ResourceMetrics::ZERO;
+            for overlay in book.owner_overlays.values_mut() {
+                overlay[d][c] = ResourceMetrics::ZERO;
+            }
+            book.additive_slots[d][c] = ResourceMetrics::ZERO;
+            self.slots[d][c].reset_all();
+            self.publish_cross_process_best_effort(cp, book);
+        });
     }
 
     #[inline]
@@ -2681,16 +4260,20 @@ impl ResourceLedger {
         category: ResourceCategory,
         delta: u64,
     ) -> u64 {
-        let mut book = self.lock_book();
-        let _pub = self.publish_guard(&book);
-        let slot_dom = self.slot_domain(domain);
-        if delta > 0 && self.is_unified_accel(domain) {
-            saturating_fetch_add(&self.unified_accel_backed, delta);
-        }
-        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
-            slot.backed_bytes = slot.backed_bytes.saturating_add(delta);
+        self.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.publish_guard(book);
+            let slot_dom = self.slot_domain(domain);
+            if delta > 0 && self.is_unified_accel(domain) {
+                saturating_fetch_add(&self.unified_accel_backed, delta);
+            }
+            let val = self
+                .adjust_additive_locked(book, slot_dom, category, |slot| {
+                    slot.backed_bytes = slot.backed_bytes.saturating_add(delta);
+                })
+                .backed_bytes;
+            self.publish_cross_process_best_effort(cp, book);
+            val
         })
-        .backed_bytes
     }
 
     /// Domain-normalized additive decrement of `backed_bytes` (returns new value).
@@ -2701,16 +4284,20 @@ impl ResourceLedger {
         category: ResourceCategory,
         delta: u64,
     ) -> u64 {
-        let mut book = self.lock_book();
-        let _pub = self.publish_guard(&book);
-        let slot_dom = self.slot_domain(domain);
-        if delta > 0 && self.is_unified_accel(domain) {
-            saturating_fetch_sub(&self.unified_accel_backed, delta);
-        }
-        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
-            slot.backed_bytes = slot.backed_bytes.saturating_sub(delta);
+        self.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.publish_guard(book);
+            let slot_dom = self.slot_domain(domain);
+            if delta > 0 && self.is_unified_accel(domain) {
+                saturating_fetch_sub(&self.unified_accel_backed, delta);
+            }
+            let val = self
+                .adjust_additive_locked(book, slot_dom, category, |slot| {
+                    slot.backed_bytes = slot.backed_bytes.saturating_sub(delta);
+                })
+                .backed_bytes;
+            self.publish_cross_process_best_effort(cp, book);
+            val
         })
-        .backed_bytes
     }
 
     /// Domain-normalized additive increment of `logical_bytes` (e.g. quota limit reservation).
@@ -2757,16 +4344,18 @@ impl ResourceLedger {
         if delta == 0 {
             return;
         }
-        let mut book = self.lock_book();
-        let _pub = self.publish_guard(&book);
-        let slot_dom = self.slot_domain(domain);
-        if self.is_unified_accel(domain) {
-            saturating_fetch_add(&self.unified_accel_backed, delta);
-        }
-        let _ = self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
-            slot.backed_bytes = slot.backed_bytes.saturating_add(delta);
-            slot.occupied_bytes = slot.occupied_bytes.saturating_add(delta);
-            slot.live_bytes = slot.live_bytes.saturating_add(delta);
+        self.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.publish_guard(book);
+            let slot_dom = self.slot_domain(domain);
+            if self.is_unified_accel(domain) {
+                saturating_fetch_add(&self.unified_accel_backed, delta);
+            }
+            let _ = self.adjust_additive_locked(book, slot_dom, category, |slot| {
+                slot.backed_bytes = slot.backed_bytes.saturating_add(delta);
+                slot.occupied_bytes = slot.occupied_bytes.saturating_add(delta);
+                slot.live_bytes = slot.live_bytes.saturating_add(delta);
+            });
+            self.publish_cross_process_best_effort(cp, book);
         });
     }
 
@@ -2781,16 +4370,18 @@ impl ResourceLedger {
         if delta == 0 {
             return;
         }
-        let mut book = self.lock_book();
-        let _pub = self.publish_guard(&book);
-        let slot_dom = self.slot_domain(domain);
-        if self.is_unified_accel(domain) {
-            saturating_fetch_sub(&self.unified_accel_backed, delta);
-        }
-        let _ = self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
-            slot.backed_bytes = slot.backed_bytes.saturating_sub(delta);
-            slot.occupied_bytes = slot.occupied_bytes.saturating_sub(delta);
-            slot.live_bytes = slot.live_bytes.saturating_sub(delta);
+        self.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.publish_guard(book);
+            let slot_dom = self.slot_domain(domain);
+            if self.is_unified_accel(domain) {
+                saturating_fetch_sub(&self.unified_accel_backed, delta);
+            }
+            let _ = self.adjust_additive_locked(book, slot_dom, category, |slot| {
+                slot.backed_bytes = slot.backed_bytes.saturating_sub(delta);
+                slot.occupied_bytes = slot.occupied_bytes.saturating_sub(delta);
+                slot.live_bytes = slot.live_bytes.saturating_sub(delta);
+            });
+            self.publish_cross_process_best_effort(cp, book);
         });
     }
 
@@ -3182,53 +4773,55 @@ impl ResourceLedger {
                     global_sidecar_one.saturating_add(idx.index_key_bytes(populated)? as u64);
             }
         }
-        let mut book = self.lock_book();
-        let _pub = self.publish_guard(&book);
-        self.set_category_locked(
-            &mut book,
-            slot_dom,
-            ResourceCategory::GlobalKv,
-            ResourceMetrics {
-                logical_bytes: total.saturating_mul(global_logical_one),
-                backed_bytes: total.saturating_mul(global_backed_one),
-                occupied_bytes: active.saturating_mul(global_occupied_one),
-                live_bytes: active.saturating_mul(global_occupied_one),
-                peak_live_bytes: active.saturating_mul(global_occupied_one),
-                reclaimable_bytes: idle.saturating_mul(global_backed_one),
-                sidecar_bytes: active
-                    .saturating_mul(global_sidecar_one)
-                    .min(active.saturating_mul(global_occupied_one)),
-                ..ResourceMetrics::default()
-            },
-        );
-        self.set_category_locked(
-            &mut book,
-            slot_dom,
-            ResourceCategory::SlidingWindowKv,
-            ResourceMetrics {
-                logical_bytes: total.saturating_mul(swa_logical_one),
-                backed_bytes: total.saturating_mul(swa_backed_one),
-                occupied_bytes: active.saturating_mul(swa_occupied_one),
-                live_bytes: active.saturating_mul(swa_occupied_one),
-                peak_live_bytes: active.saturating_mul(swa_occupied_one),
-                reclaimable_bytes: idle.saturating_mul(swa_backed_one),
-                ..ResourceMetrics::default()
-            },
-        );
-        self.set_category_locked(
-            &mut book,
-            slot_dom,
-            ResourceCategory::RecurrentState,
-            ResourceMetrics {
-                logical_bytes: total.saturating_mul(rec_exact_one),
-                backed_bytes: total.saturating_mul(rec_backed_one),
-                occupied_bytes: active.saturating_mul(rec_occ_active),
-                live_bytes: active.saturating_mul(rec_occ_active),
-                peak_live_bytes: active.saturating_mul(rec_occ_active),
-                reclaimable_bytes: idle.saturating_mul(rec_backed_one),
-                ..ResourceMetrics::default()
-            },
-        );
+        self.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.publish_guard(book);
+            self.set_category_locked(
+                book,
+                slot_dom,
+                ResourceCategory::GlobalKv,
+                ResourceMetrics {
+                    logical_bytes: total.saturating_mul(global_logical_one),
+                    backed_bytes: total.saturating_mul(global_backed_one),
+                    occupied_bytes: active.saturating_mul(global_occupied_one),
+                    live_bytes: active.saturating_mul(global_occupied_one),
+                    peak_live_bytes: active.saturating_mul(global_occupied_one),
+                    reclaimable_bytes: idle.saturating_mul(global_backed_one),
+                    sidecar_bytes: active
+                        .saturating_mul(global_sidecar_one)
+                        .min(active.saturating_mul(global_occupied_one)),
+                    ..ResourceMetrics::default()
+                },
+            );
+            self.set_category_locked(
+                book,
+                slot_dom,
+                ResourceCategory::SlidingWindowKv,
+                ResourceMetrics {
+                    logical_bytes: total.saturating_mul(swa_logical_one),
+                    backed_bytes: total.saturating_mul(swa_backed_one),
+                    occupied_bytes: active.saturating_mul(swa_occupied_one),
+                    live_bytes: active.saturating_mul(swa_occupied_one),
+                    peak_live_bytes: active.saturating_mul(swa_occupied_one),
+                    reclaimable_bytes: idle.saturating_mul(swa_backed_one),
+                    ..ResourceMetrics::default()
+                },
+            );
+            self.set_category_locked(
+                book,
+                slot_dom,
+                ResourceCategory::RecurrentState,
+                ResourceMetrics {
+                    logical_bytes: total.saturating_mul(rec_exact_one),
+                    backed_bytes: total.saturating_mul(rec_backed_one),
+                    occupied_bytes: active.saturating_mul(rec_occ_active),
+                    live_bytes: active.saturating_mul(rec_occ_active),
+                    peak_live_bytes: active.saturating_mul(rec_occ_active),
+                    reclaimable_bytes: idle.saturating_mul(rec_backed_one),
+                    ..ResourceMetrics::default()
+                },
+            );
+            self.publish_cross_process_best_effort(cp, book);
+        });
         Ok(())
     }
 
@@ -3251,39 +4844,41 @@ impl ResourceLedger {
         .min(backed_kv);
 
         let slot_dom = self.slot_domain(input.domain);
-        let mut book = self.lock_book();
-        let _pub = self.publish_guard(&book);
-        self.set_category_locked(
-            &mut book,
-            slot_dom,
-            ResourceCategory::GlobalKv,
-            ResourceMetrics {
-                logical_bytes: max_u64(logical_kv, backed_kv),
-                backed_bytes: backed_kv,
-                occupied_bytes: occupied_kv,
-                live_bytes: occupied_kv,
-                peak_live_bytes: occupied_kv,
-                ..ResourceMetrics::default()
-            },
-        );
+        self.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.publish_guard(book);
+            self.set_category_locked(
+                book,
+                slot_dom,
+                ResourceCategory::GlobalKv,
+                ResourceMetrics {
+                    logical_bytes: max_u64(logical_kv, backed_kv),
+                    backed_bytes: backed_kv,
+                    occupied_bytes: occupied_kv,
+                    live_bytes: occupied_kv,
+                    peak_live_bytes: occupied_kv,
+                    ..ResourceMetrics::default()
+                },
+            );
 
-        let alloc = input.arbitrator.current_allocation();
-        let backed_experts = alloc.total_bytes();
-        let logical_experts = max_u64(input.total_expert_logical_bytes, backed_experts);
-        self.set_category_locked(
-            &mut book,
-            slot_dom,
-            ResourceCategory::ExpertWeights,
-            ResourceMetrics {
-                logical_bytes: logical_experts,
-                backed_bytes: backed_experts,
-                occupied_bytes: backed_experts,
-                live_bytes: alloc.whole_bytes,
-                peak_live_bytes: backed_experts,
-                reclaimable_bytes: alloc.cache_bytes,
-                ..ResourceMetrics::default()
-            },
-        );
+            let alloc = input.arbitrator.current_allocation();
+            let backed_experts = alloc.total_bytes();
+            let logical_experts = max_u64(input.total_expert_logical_bytes, backed_experts);
+            self.set_category_locked(
+                book,
+                slot_dom,
+                ResourceCategory::ExpertWeights,
+                ResourceMetrics {
+                    logical_bytes: logical_experts,
+                    backed_bytes: backed_experts,
+                    occupied_bytes: backed_experts,
+                    live_bytes: alloc.whole_bytes,
+                    peak_live_bytes: backed_experts,
+                    reclaimable_bytes: alloc.cache_bytes,
+                    ..ResourceMetrics::default()
+                },
+            );
+            self.publish_cross_process_best_effort(cp, book);
+        });
     }
 
     /// Derives [`ResourceCategory::GlobalKv`] and [`ResourceCategory::RecurrentState`] metrics from
@@ -3293,125 +4888,141 @@ impl ResourceLedger {
     /// VMM physical/quarantined handles) on `(domain, GlobalKv)` so pooled snapshot updates never
     /// clobber live additive commitments or cause double-subtraction on RAII drops.
     pub(crate) fn record_pooled_kv(&self, input: PooledKvLedgerInput<'_>) {
+        self.record_pooled_kv_for_owner(None, input);
+    }
+
+    /// Owner-scoped variant of [`Self::record_pooled_kv`] allowing multiple steppers sharing one
+    /// [`ResourceLedger`] to track independent pooled KV overlays without clobbering siblings.
+    pub(crate) fn record_pooled_kv_for_owner(
+        &self,
+        owner: Option<ResourceOwnerId>,
+        input: PooledKvLedgerInput<'_>,
+    ) {
         let slot_dom = self.slot_domain(input.domain);
-        let mut book = self.lock_book();
-        let _pub = self.publish_guard(&book);
-        let fixed = match input.summary {
-            PooledKvBackingSummary::LinearPerPart {
-                fixed_bytes_per_part,
-                bytes_per_cell,
-            } => {
-                if bytes_per_cell == 0 {
-                    self.set_category_locked(
-                        &mut book,
-                        slot_dom,
-                        ResourceCategory::GlobalKv,
-                        ResourceMetrics::default(),
-                    );
-                } else {
-                    let backed = input.backed_linear_kv_bytes;
-                    let logical = input.logical_kv_bytes.max(backed);
-                    let occupied = input
-                        .active_occupied_tokens
-                        .saturating_mul(bytes_per_cell)
-                        .min(backed);
-                    let reclaimable = input.warm_idle_kv_bytes.min(backed);
-                    let credits =
-                        (input.pending_credit_cells as u64).saturating_mul(bytes_per_cell);
-                    self.set_category_locked(
-                        &mut book,
+        self.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.publish_guard(book);
+            let fixed = match input.summary {
+                PooledKvBackingSummary::LinearPerPart {
+                    fixed_bytes_per_part,
+                    bytes_per_cell,
+                } => {
+                    if bytes_per_cell == 0 {
+                        self.set_category_for_owner_locked(
+                            book,
+                            owner,
+                            slot_dom,
+                            ResourceCategory::GlobalKv,
+                            ResourceMetrics::default(),
+                        );
+                    } else {
+                        let backed = input.backed_linear_kv_bytes;
+                        let logical = input.logical_kv_bytes.max(backed);
+                        let occupied = input
+                            .active_occupied_tokens
+                            .saturating_mul(bytes_per_cell)
+                            .min(backed);
+                        let reclaimable = input.warm_idle_kv_bytes.min(backed);
+                        let credits =
+                            (input.pending_credit_cells as u64).saturating_mul(bytes_per_cell);
+                        self.set_category_for_owner_locked(
+                            book,
+                            owner,
+                            slot_dom,
+                            ResourceCategory::GlobalKv,
+                            ResourceMetrics {
+                                logical_bytes: logical,
+                                backed_bytes: backed,
+                                occupied_bytes: occupied,
+                                live_bytes: occupied,
+                                peak_live_bytes: occupied,
+                                outstanding_credits: credits,
+                                reclaimable_bytes: reclaimable,
+                                transient_peak_bytes: input.transient_resize_bytes,
+                                ..ResourceMetrics::default()
+                            },
+                        );
+                    }
+                    fixed_bytes_per_part
+                }
+                PooledKvBackingSummary::PagedCowPool {
+                    fixed_bytes_per_part,
+                    bytes_per_block,
+                    block_tokens,
+                    slab_backed_bytes,
+                    usable_blocks,
+                    in_use_blocks,
+                    shared_blocks,
+                    logical_ref_blocks,
+                    evictable_blocks,
+                    pending_unpin_blocks: _,
+                    reserved_private_blocks: _,
+                    transient_cow_blocks: _,
+                } => {
+                    let bpb = bytes_per_block;
+                    let bt = block_tokens.max(1) as u64;
+                    let logical_from_ceil = (input.logical_ceiling_cells as u64)
+                        .div_ceil(bt)
+                        .saturating_mul(bpb);
+                    let logical_from_refs = (logical_ref_blocks as u64).saturating_mul(bpb);
+                    let backed = slab_backed_bytes;
+                    let logical = logical_from_ceil.max(logical_from_refs).max(backed);
+                    let occupied = (in_use_blocks as u64).saturating_mul(bpb).min(backed);
+                    let shared = (shared_blocks as u64).saturating_mul(bpb).min(occupied);
+                    let reclaimable = (evictable_blocks as u64).saturating_mul(bpb).min(occupied);
+                    let live = occupied.saturating_sub(reclaimable);
+                    let free_in_slab = usable_blocks
+                        .saturating_sub(in_use_blocks)
+                        .saturating_add(evictable_blocks);
+                    let pending_blocks = input.pending_credit_cells.div_ceil(block_tokens.max(1));
+                    let unbacked_credits =
+                        (pending_blocks.saturating_sub(free_in_slab) as u64).saturating_mul(bpb);
+                    self.set_category_for_owner_locked(
+                        book,
+                        owner,
                         slot_dom,
                         ResourceCategory::GlobalKv,
                         ResourceMetrics {
                             logical_bytes: logical,
                             backed_bytes: backed,
                             occupied_bytes: occupied,
-                            live_bytes: occupied,
+                            live_bytes: live,
                             peak_live_bytes: occupied,
-                            outstanding_credits: credits,
+                            outstanding_credits: unbacked_credits,
+                            shared_bytes: shared,
                             reclaimable_bytes: reclaimable,
-                            transient_peak_bytes: input.transient_resize_bytes,
                             ..ResourceMetrics::default()
                         },
                     );
+                    fixed_bytes_per_part
                 }
-                fixed_bytes_per_part
-            }
-            PooledKvBackingSummary::PagedCowPool {
-                fixed_bytes_per_part,
-                bytes_per_block,
-                block_tokens,
-                slab_backed_bytes,
-                usable_blocks,
-                in_use_blocks,
-                shared_blocks,
-                logical_ref_blocks,
-                evictable_blocks,
-                pending_unpin_blocks: _,
-                reserved_private_blocks: _,
-                transient_cow_blocks: _,
-            } => {
-                let bpb = bytes_per_block;
-                let bt = block_tokens.max(1) as u64;
-                let logical_from_ceil = (input.logical_ceiling_cells as u64)
-                    .div_ceil(bt)
-                    .saturating_mul(bpb);
-                let logical_from_refs = (logical_ref_blocks as u64).saturating_mul(bpb);
-                let backed = slab_backed_bytes;
-                let logical = logical_from_ceil.max(logical_from_refs).max(backed);
-                let occupied = (in_use_blocks as u64).saturating_mul(bpb).min(backed);
-                let shared = (shared_blocks as u64).saturating_mul(bpb).min(occupied);
-                let reclaimable = (evictable_blocks as u64).saturating_mul(bpb).min(occupied);
-                let live = occupied.saturating_sub(reclaimable);
-                let free_in_slab = usable_blocks
-                    .saturating_sub(in_use_blocks)
-                    .saturating_add(evictable_blocks);
-                let pending_blocks = input.pending_credit_cells.div_ceil(block_tokens.max(1));
-                let unbacked_credits =
-                    (pending_blocks.saturating_sub(free_in_slab) as u64).saturating_mul(bpb);
-                self.set_category_locked(
-                    &mut book,
+            };
+            if fixed > 0 {
+                let backed_rec = (input.total_parts as u64).saturating_mul(fixed);
+                let reclaim_rec = (input.reclaimable_parts as u64)
+                    .saturating_mul(fixed)
+                    .min(backed_rec);
+                let live_rec = backed_rec.saturating_sub(reclaim_rec);
+                let logical_rec = (input.logical_parts_ceiling.max(input.total_parts) as u64)
+                    .saturating_mul(fixed)
+                    .max(backed_rec);
+                self.set_category_for_owner_locked(
+                    book,
+                    owner,
                     slot_dom,
-                    ResourceCategory::GlobalKv,
+                    ResourceCategory::RecurrentState,
                     ResourceMetrics {
-                        logical_bytes: logical,
-                        backed_bytes: backed,
-                        occupied_bytes: occupied,
-                        live_bytes: live,
-                        peak_live_bytes: occupied,
-                        outstanding_credits: unbacked_credits,
-                        shared_bytes: shared,
-                        reclaimable_bytes: reclaimable,
+                        logical_bytes: logical_rec,
+                        backed_bytes: backed_rec,
+                        occupied_bytes: live_rec,
+                        live_bytes: live_rec,
+                        peak_live_bytes: live_rec,
+                        reclaimable_bytes: reclaim_rec,
                         ..ResourceMetrics::default()
                     },
                 );
-                fixed_bytes_per_part
             }
-        };
-        if fixed > 0 {
-            let backed_rec = (input.total_parts as u64).saturating_mul(fixed);
-            let reclaim_rec = (input.reclaimable_parts as u64)
-                .saturating_mul(fixed)
-                .min(backed_rec);
-            let live_rec = backed_rec.saturating_sub(reclaim_rec);
-            let logical_rec = (input.logical_parts_ceiling.max(input.total_parts) as u64)
-                .saturating_mul(fixed)
-                .max(backed_rec);
-            self.set_category_locked(
-                &mut book,
-                slot_dom,
-                ResourceCategory::RecurrentState,
-                ResourceMetrics {
-                    logical_bytes: logical_rec,
-                    backed_bytes: backed_rec,
-                    occupied_bytes: live_rec,
-                    live_bytes: live_rec,
-                    peak_live_bytes: live_rec,
-                    reclaimable_bytes: reclaim_rec,
-                    ..ResourceMetrics::default()
-                },
-            );
-        }
+            self.publish_cross_process_best_effort(cp, book);
+        });
     }
 
     /// Publishes non-physical-slab occupancy, CoW sharing, sidecar/padding, reclaimability, and
@@ -3420,68 +5031,98 @@ impl ResourceLedger {
     /// `quarantined_bytes`, and `outstanding_credits` are already tracked via [`ResourceLedgerVmmHooks`].
     pub(crate) fn record_pooled_kv_vmm_telemetry(&self, input: PooledKvVmmTelemetryInput) {
         let slot_dom = self.slot_domain(input.domain);
-        let mut book = self.lock_book();
-        let _pub = self.publish_guard(&book);
-        let additive = book.additive_slots[slot_dom.index()][ResourceCategory::GlobalKv.index()];
-        let healthy_backed = additive
-            .backed_bytes
-            .saturating_sub(additive.quarantined_bytes);
-        let occupied = input
-            .occupied_bytes
-            .min(healthy_backed.saturating_sub(additive.occupied_bytes));
-        let sidecar = input.sidecar_bytes.min(occupied);
-        let reclaimable = input
-            .reclaimable_bytes
-            .min(healthy_backed.saturating_sub(additive.reclaimable_bytes));
-        let live = occupied
-            .saturating_sub(reclaimable)
-            .min(healthy_backed.saturating_sub(additive.live_bytes));
-        let shared = input.shared_bytes.min(occupied);
-        let owner_logical = input
-            .owner
-            .and_then(|ow| book.owners.get(&ow))
-            .map_or(additive.logical_bytes, |st| st.logical_bytes);
-        let logical_overlay = input.logical_ceiling_bytes.saturating_sub(owner_logical);
+        self.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.publish_guard(book);
+            let additive =
+                book.additive_slots[slot_dom.index()][ResourceCategory::GlobalKv.index()];
+            let healthy_backed = additive
+                .backed_bytes
+                .saturating_sub(additive.quarantined_bytes);
+            let d = slot_dom.index();
+            let c = ResourceCategory::GlobalKv.index();
+            let mut other_occ = 0u64;
+            let mut other_reclaim = 0u64;
+            let mut other_live = 0u64;
+            if input.owner.is_some() {
+                other_occ = other_occ.saturating_add(book.snapshot_overlays[d][c].occupied_bytes);
+                other_reclaim =
+                    other_reclaim.saturating_add(book.snapshot_overlays[d][c].reclaimable_bytes);
+                other_live = other_live.saturating_add(book.snapshot_overlays[d][c].live_bytes);
+            }
+            for (&ow, mat) in &book.owner_overlays {
+                if input.owner == Some(ow) {
+                    continue;
+                }
+                other_occ = other_occ.saturating_add(mat[d][c].occupied_bytes);
+                other_reclaim = other_reclaim.saturating_add(mat[d][c].reclaimable_bytes);
+                other_live = other_live.saturating_add(mat[d][c].live_bytes);
+            }
+            let occupied = input.occupied_bytes.min(
+                healthy_backed
+                    .saturating_sub(additive.occupied_bytes)
+                    .saturating_sub(other_occ),
+            );
+            let sidecar = input.sidecar_bytes.min(occupied);
+            let reclaimable = input.reclaimable_bytes.min(
+                healthy_backed
+                    .saturating_sub(additive.reclaimable_bytes)
+                    .saturating_sub(other_reclaim),
+            );
+            let live = occupied.saturating_sub(reclaimable).min(
+                healthy_backed
+                    .saturating_sub(additive.live_bytes)
+                    .saturating_sub(other_live),
+            );
+            let shared = input.shared_bytes.min(occupied);
+            let owner_logical = input
+                .owner
+                .and_then(|ow| book.owners.get(&ow))
+                .map_or(additive.logical_bytes, |st| st.logical_bytes);
+            let logical_overlay = input.logical_ceiling_bytes.saturating_sub(owner_logical);
 
-        self.set_category_locked(
-            &mut book,
-            slot_dom,
-            ResourceCategory::GlobalKv,
-            ResourceMetrics {
-                logical_bytes: logical_overlay,
-                occupied_bytes: occupied,
-                live_bytes: live,
-                peak_live_bytes: occupied,
-                shared_bytes: shared,
-                reclaimable_bytes: reclaimable,
-                transient_peak_bytes: input.transient_peak_bytes,
-                sidecar_bytes: sidecar,
-                padding_bytes: input.padding_bytes,
-                ..ResourceMetrics::default()
-            },
-        );
-        if input.recurrent_backed_bytes > 0 || input.recurrent_logical_bytes > 0 {
-            let rec_reclaim = input
-                .recurrent_reclaimable_bytes
-                .min(input.recurrent_backed_bytes);
-            let rec_live = input.recurrent_backed_bytes.saturating_sub(rec_reclaim);
-            self.set_category_locked(
-                &mut book,
+            self.set_category_for_owner_locked(
+                book,
+                input.owner,
                 slot_dom,
-                ResourceCategory::RecurrentState,
+                ResourceCategory::GlobalKv,
                 ResourceMetrics {
-                    logical_bytes: input
-                        .recurrent_logical_bytes
-                        .max(input.recurrent_backed_bytes),
-                    backed_bytes: input.recurrent_backed_bytes,
-                    occupied_bytes: rec_live,
-                    live_bytes: rec_live,
-                    peak_live_bytes: rec_live,
-                    reclaimable_bytes: rec_reclaim,
+                    logical_bytes: logical_overlay,
+                    occupied_bytes: occupied,
+                    live_bytes: live,
+                    peak_live_bytes: occupied,
+                    shared_bytes: shared,
+                    reclaimable_bytes: reclaimable,
+                    transient_peak_bytes: input.transient_peak_bytes,
+                    sidecar_bytes: sidecar,
+                    padding_bytes: input.padding_bytes,
                     ..ResourceMetrics::default()
                 },
             );
-        }
+            if input.recurrent_backed_bytes > 0 || input.recurrent_logical_bytes > 0 {
+                let rec_reclaim = input
+                    .recurrent_reclaimable_bytes
+                    .min(input.recurrent_backed_bytes);
+                let rec_live = input.recurrent_backed_bytes.saturating_sub(rec_reclaim);
+                self.set_category_for_owner_locked(
+                    book,
+                    input.owner,
+                    slot_dom,
+                    ResourceCategory::RecurrentState,
+                    ResourceMetrics {
+                        logical_bytes: input
+                            .recurrent_logical_bytes
+                            .max(input.recurrent_backed_bytes),
+                        backed_bytes: input.recurrent_backed_bytes,
+                        occupied_bytes: rec_live,
+                        live_bytes: rec_live,
+                        peak_live_bytes: rec_live,
+                        reclaimable_bytes: rec_reclaim,
+                        ..ResourceMetrics::default()
+                    },
+                );
+            }
+            self.publish_cross_process_best_effort(cp, book);
+        });
     }
 
     /// Derives [`ResourceCategory::GlobalKv`] metrics from a shared [`CellPool`].
@@ -3508,23 +5149,25 @@ impl ResourceLedger {
         let transient_peak_bytes = (input.transient_resize_cells as u64).saturating_mul(bpc);
 
         let slot_dom = self.slot_domain(input.domain);
-        let mut book = self.lock_book();
-        self.set_category_locked(
-            &mut book,
-            slot_dom,
-            ResourceCategory::GlobalKv,
-            ResourceMetrics {
-                logical_bytes,
-                backed_bytes,
-                occupied_bytes,
-                live_bytes: occupied_bytes,
-                peak_live_bytes: occupied_bytes,
-                outstanding_credits,
-                reclaimable_bytes,
-                transient_peak_bytes,
-                ..ResourceMetrics::default()
-            },
-        );
+        self.with_cross_process_book_lock(|cp, book| {
+            self.set_category_locked(
+                book,
+                slot_dom,
+                ResourceCategory::GlobalKv,
+                ResourceMetrics {
+                    logical_bytes,
+                    backed_bytes,
+                    occupied_bytes,
+                    live_bytes: occupied_bytes,
+                    peak_live_bytes: occupied_bytes,
+                    outstanding_credits,
+                    reclaimable_bytes,
+                    transient_peak_bytes,
+                    ..ResourceMetrics::default()
+                },
+            );
+            self.publish_cross_process_best_effort(cp, book);
+        });
     }
 
     /// Derives [`ResourceCategory::GlobalKv`] CoW block sharing, physical backing, and idle leaf
@@ -3562,23 +5205,26 @@ impl ResourceLedger {
             .saturating_mul(bpb);
 
         let slot_dom = self.slot_domain(input.domain);
-        let mut book = self.lock_book();
-        self.set_category_locked(
-            &mut book,
-            slot_dom,
-            ResourceCategory::GlobalKv,
-            ResourceMetrics {
-                logical_bytes,
-                backed_bytes,
-                occupied_bytes,
-                live_bytes: active_bytes,
-                peak_live_bytes: occupied_bytes,
-                outstanding_credits: (input.outstanding_credit_blocks as u64).saturating_mul(bpb),
-                shared_bytes: shared_blocks.saturating_mul(bpb),
-                reclaimable_bytes: evictable_blocks.saturating_mul(bpb),
-                ..ResourceMetrics::default()
-            },
-        );
+        self.with_cross_process_book_lock(|cp, book| {
+            self.set_category_locked(
+                book,
+                slot_dom,
+                ResourceCategory::GlobalKv,
+                ResourceMetrics {
+                    logical_bytes,
+                    backed_bytes,
+                    occupied_bytes,
+                    live_bytes: active_bytes,
+                    peak_live_bytes: occupied_bytes,
+                    outstanding_credits: (input.outstanding_credit_blocks as u64)
+                        .saturating_mul(bpb),
+                    shared_bytes: shared_blocks.saturating_mul(bpb),
+                    reclaimable_bytes: evictable_blocks.saturating_mul(bpb),
+                    ..ResourceMetrics::default()
+                },
+            );
+            self.publish_cross_process_best_effort(cp, book);
+        });
     }
 
     /// Constructs a unified-memory [`ResourceLedger`] directly from Apple Silicon [`MacMemory`]
@@ -3938,66 +5584,174 @@ impl ResourceLedger {
         ledger
     }
 
+    fn fail_closed_startup_ledger(device_total_bytes: u64) -> Self {
+        let blocked = Self::discrete(device_total_bytes, 0);
+        {
+            let book = blocked.lock_book();
+            for dom in PhysicalMemoryDomain::ALL {
+                blocked.set_domain_overhead_locked(&book, dom, u64::MAX / 2, 0);
+            }
+        }
+        blocked
+    }
+
+    fn apply_startup_cross_process_config(
+        &self,
+        passed_device_key: Option<String>,
+        has_device: bool,
+    ) -> Result<(), EngError> {
+        if HostLedger::env_override() == Some(false) {
+            return Ok(());
+        }
+        if let Some(grant) = HostLedger::worker_grant_from_env()? {
+            let dir = grant.directory.clone();
+            let dev_key = passed_device_key.or_else(|| {
+                if has_device {
+                    grant.device_key.clone()
+                } else {
+                    None
+                }
+            });
+            return self.attach_host_ledger(dir, dev_key, Some(grant));
+        }
+        if HostLedger::enabled() {
+            return self.attach_host_ledger(
+                HostLedger::shared_directory(),
+                passed_device_key,
+                None,
+            );
+        }
+        Ok(())
+    }
+
+    /// Fail-closed variant of [`Self::from_current_host`] returning `Err` if
+    /// `FIFI_HOST_LEDGER_WORKER_GRANT` is malformed or `HostLedger` cross-process attachment fails.
+    pub(crate) fn try_from_current_host_with_device_key(
+        device_total_bytes: u64,
+        device_free_bytes: u64,
+        device_static_reserve_bytes: u64,
+        device_key: Option<String>,
+    ) -> Result<Self, EngError> {
+        let ledger = match HostFacts::read("resource_ledger", "resource_ledger") {
+            Err(_) => Self::discrete_with_device_snapshot(
+                device_total_bytes,
+                device_free_bytes,
+                device_static_reserve_bytes,
+                0,
+            ),
+            Ok(facts) => {
+                if matches!(facts.provenance(), Provenance::Unified)
+                    || super::unified::is_integrated_uma_host()
+                {
+                    #[cfg(target_os = "macos")]
+                    let (dynamic_available_bytes, detected_working_set) = {
+                        let avail = super::unified::available_memory_bytes();
+                        let mac_ws = super::unified::mac_memory().and_then(|mac| {
+                            match (mac.metal_bytes, mac.ceiling_bytes) {
+                                (Some(m), Some(c)) => Some(m.min(c)),
+                                (Some(m), None) => Some(m),
+                                (None, Some(c)) => Some(c),
+                                (None, None) => None,
+                            }
+                        });
+                        (avail, mac_ws)
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let (dynamic_available_bytes, detected_working_set): (
+                        Option<u64>,
+                        Option<u64>,
+                    ) = (None, None);
+                    let working_set_ceiling_bytes = if device_total_bytes > 0 {
+                        Some(device_total_bytes)
+                    } else {
+                        detected_working_set
+                    };
+                    Self::from_production_topology(ProductionLedgerTopology::Unified {
+                        facts: &facts,
+                        dynamic_available_bytes,
+                        working_set_ceiling_bytes,
+                        accelerator_static_reserve_bytes: device_static_reserve_bytes,
+                    })
+                } else {
+                    Self::from_production_topology(ProductionLedgerTopology::Discrete {
+                        facts: &facts,
+                        device_capacity_bytes: device_total_bytes,
+                        device_free_bytes,
+                        device_static_reserve_bytes,
+                    })
+                }
+            }
+        };
+        let eff_key = if ledger.topology().is_unified() {
+            Some(device_key.unwrap_or_else(|| "unified".to_owned()))
+        } else {
+            device_key
+        };
+        ledger.apply_startup_cross_process_config(eff_key, device_total_bytes > 0)?;
+        Ok(ledger)
+    }
+
     /// Authoritative startup constructor reading [`HostFacts`] once cleanly and resolving either
     /// unified (Apple Silicon Metal/MLX or Tegra/Jetson UMA) or discrete topology for the current
-    /// host without duplicating host capacity.
+    /// host without duplicating host capacity. Fails closed to zero headroom if an explicit worker
+    /// grant or active cross-process `HostLedger` fails validation/attachment.
     pub(crate) fn from_current_host(
         device_total_bytes: u64,
         device_free_bytes: u64,
         device_static_reserve_bytes: u64,
     ) -> Self {
-        let Ok(facts) = HostFacts::read("resource_ledger", "resource_ledger") else {
-            return Self::discrete_with_device_snapshot(
-                device_total_bytes,
-                device_free_bytes,
-                device_static_reserve_bytes,
-                0,
-            );
-        };
-        if matches!(facts.provenance(), Provenance::Unified)
-            || super::unified::is_integrated_uma_host()
-        {
-            #[cfg(target_os = "macos")]
-            let (dynamic_available_bytes, detected_working_set) = {
-                let avail = super::unified::available_memory_bytes();
-                let mac_ws = super::unified::mac_memory().and_then(|mac| {
-                    match (mac.metal_bytes, mac.ceiling_bytes) {
-                        (Some(m), Some(c)) => Some(m.min(c)),
-                        (Some(m), None) => Some(m),
-                        (None, Some(c)) => Some(c),
-                        (None, None) => None,
-                    }
-                });
-                (avail, mac_ws)
-            };
-            #[cfg(not(target_os = "macos"))]
-            let (dynamic_available_bytes, detected_working_set): (
-                Option<u64>,
-                Option<u64>,
-            ) = (None, None);
-            let working_set_ceiling_bytes = if device_total_bytes > 0 {
-                Some(device_total_bytes)
-            } else {
-                detected_working_set
-            };
-            return Self::from_production_topology(ProductionLedgerTopology::Unified {
-                facts: &facts,
-                dynamic_available_bytes,
-                working_set_ceiling_bytes,
-                accelerator_static_reserve_bytes: device_static_reserve_bytes,
-            });
-        }
-        Self::from_production_topology(ProductionLedgerTopology::Discrete {
-            facts: &facts,
-            device_capacity_bytes: device_total_bytes,
+        match Self::try_from_current_host_with_device_key(
+            device_total_bytes,
             device_free_bytes,
             device_static_reserve_bytes,
-        })
+            None,
+        ) {
+            Ok(ledger) => ledger,
+            Err(err) => {
+                eprintln!(
+                    "resource_ledger: fail-closed startup cross-process host ledger error: {}",
+                    err.describe()
+                );
+                Self::fail_closed_startup_ledger(device_total_bytes)
+            }
+        }
     }
 
-    /// Convenience shared host ledger constructed from [`Self::from_current_host`].
+    /// Constructs a fresh, unshared host [`ResourceLedger`] from [`Self::from_current_host`].
     pub(crate) fn host_arc() -> Arc<Self> {
         Arc::new(Self::from_current_host(0, 0, 0))
+    }
+
+    /// Returns a process-wide shared `Arc<ResourceLedger>` keyed by canonical `device_key`, or
+    /// inserts one built by `build()` when no live reference exists for that physical device.
+    /// Returns `(ledger, is_new_shared)` where `is_new_shared` is `true` only for the creator.
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        allow(
+            dead_code,
+            reason = "called by native CUDA DeviceStepper construction and tests"
+        )
+    )]
+    pub(crate) fn shared_or_insert_for_device<F>(device_key: &str, build: F) -> (Arc<Self>, bool)
+    where
+        F: FnOnce() -> Arc<Self>,
+    {
+        let map = SHARED_DEVICE_LEDGERS.get_or_init(|| Mutex::new(BTreeMap::new()));
+        {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = guard.get(device_key).and_then(Weak::upgrade) {
+                return (existing, false);
+            }
+        }
+        let candidate = build();
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = guard.get(device_key).and_then(Weak::upgrade) {
+            return (existing, false);
+        }
+        guard.insert(device_key.to_owned(), Arc::downgrade(&candidate));
+        (candidate, true)
     }
 
     /// Convenience shared CUDA + host ledger reading live device memory info across one or more
@@ -4017,17 +5771,47 @@ impl ResourceLedger {
             && contexts
                 .iter()
                 .all(|ctx| ctx.is_integrated().unwrap_or(false));
+        let dev_key = if integrated {
+            Some("unified".to_owned())
+        } else if contexts.len() == 1 {
+            Some(contexts[0].physical_device_key())
+        } else if !contexts.is_empty() {
+            Some(
+                contexts
+                    .iter()
+                    .map(crate::kernels::cuda::CudaContext::physical_device_key)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+        } else {
+            None
+        };
         if integrated && let Ok(facts) = HostFacts::read("resource_ledger", "resource_ledger") {
-            return Arc::new(Self::from_production_topology(
-                ProductionLedgerTopology::Unified {
-                    facts: &facts,
-                    dynamic_available_bytes: None,
-                    working_set_ceiling_bytes: (total > 0).then_some(total),
-                    accelerator_static_reserve_bytes: 0,
-                },
-            ));
+            let ledger = Self::from_production_topology(ProductionLedgerTopology::Unified {
+                facts: &facts,
+                dynamic_available_bytes: None,
+                working_set_ceiling_bytes: (total > 0).then_some(total),
+                accelerator_static_reserve_bytes: 0,
+            });
+            if let Err(err) = ledger.apply_startup_cross_process_config(dev_key, total > 0) {
+                eprintln!(
+                    "resource_ledger: fail-closed startup cross-process host ledger error: {}",
+                    err.describe()
+                );
+                return Arc::new(Self::fail_closed_startup_ledger(total));
+            }
+            return Arc::new(ledger);
         }
-        Arc::new(Self::from_current_host(total, free, 0))
+        match Self::try_from_current_host_with_device_key(total, free, 0, dev_key) {
+            Ok(ledger) => Arc::new(ledger),
+            Err(err) => {
+                eprintln!(
+                    "resource_ledger: fail-closed startup cross-process host ledger error: {}",
+                    err.describe()
+                );
+                Arc::new(Self::fail_closed_startup_ledger(total))
+            }
+        }
     }
 
     /// Convenience shared CUDA + host ledger reading live device memory info from `context`.
@@ -4088,125 +5872,128 @@ impl ResourceLedger {
         };
         let cold_pinned = input.host_expert_bytes.unwrap_or(default_cold);
 
-        let write_cat =
-            |book: &mut ReservationBook, domain: PhysicalMemoryDomain, cat: ResourceCategory, m| {
+        self.with_cross_process_book_lock(|cp, book| {
+            let write_cat = |book: &mut ReservationBook,
+                             domain: PhysicalMemoryDomain,
+                             cat: ResourceCategory,
+                             m| {
                 if adopt_preallocated {
                     self.set_adopted_category_locked(book, domain, cat, m);
                 } else {
                     self.set_category_locked(book, domain, cat, m);
                 }
             };
-
-        let mut book = self.lock_book();
-        let _pub = self.publish_guard(&book);
-        if input.dense_bytes > 0 {
+            let _pub = self.publish_guard(book);
+            if input.dense_bytes > 0 {
+                write_cat(
+                    book,
+                    dev,
+                    ResourceCategory::DenseWeights,
+                    ResourceMetrics {
+                        logical_bytes: input.dense_bytes,
+                        backed_bytes: input.dense_bytes,
+                        occupied_bytes: input.dense_bytes,
+                        live_bytes: input.dense_bytes,
+                        peak_live_bytes: input.dense_bytes,
+                        ..ResourceMetrics::default()
+                    },
+                );
+            }
             write_cat(
-                &mut book,
+                book,
                 dev,
-                ResourceCategory::DenseWeights,
+                ResourceCategory::ExpertWeights,
                 ResourceMetrics {
-                    logical_bytes: input.dense_bytes,
-                    backed_bytes: input.dense_bytes,
-                    occupied_bytes: input.dense_bytes,
-                    live_bytes: input.dense_bytes,
-                    peak_live_bytes: input.dense_bytes,
+                    logical_bytes: total_expert_bytes.max(banked),
+                    backed_bytes: banked,
+                    occupied_bytes: banked,
+                    live_bytes: banked,
+                    peak_live_bytes: banked,
                     ..ResourceMetrics::default()
                 },
             );
-        }
-        write_cat(
-            &mut book,
-            dev,
-            ResourceCategory::ExpertWeights,
-            ResourceMetrics {
-                logical_bytes: total_expert_bytes.max(banked),
-                backed_bytes: banked,
-                occupied_bytes: banked,
-                live_bytes: banked,
-                peak_live_bytes: banked,
-                ..ResourceMetrics::default()
-            },
-        );
-        if input.kv_bytes > 0 {
-            write_cat(
-                &mut book,
-                dev,
-                ResourceCategory::GlobalKv,
-                ResourceMetrics {
-                    logical_bytes: input.kv_bytes,
-                    backed_bytes: input.kv_bytes,
-                    occupied_bytes: input.kv_bytes,
-                    live_bytes: input.kv_bytes,
-                    peak_live_bytes: input.kv_bytes,
-                    ..ResourceMetrics::default()
-                },
-            );
-        }
-        if host == dev {
-            let total_staging = input
-                .device_staging_bytes
-                .saturating_add(input.host_staging_bytes);
-            if total_staging > 0 {
+            if input.kv_bytes > 0 {
                 write_cat(
-                    &mut book,
+                    book,
                     dev,
-                    ResourceCategory::StagingBuffers,
+                    ResourceCategory::GlobalKv,
                     ResourceMetrics {
-                        logical_bytes: total_staging,
-                        backed_bytes: total_staging,
-                        occupied_bytes: total_staging,
-                        live_bytes: total_staging,
-                        peak_live_bytes: total_staging,
-                        pinned_bytes: input.host_staging_bytes,
+                        logical_bytes: input.kv_bytes,
+                        backed_bytes: input.kv_bytes,
+                        occupied_bytes: input.kv_bytes,
+                        live_bytes: input.kv_bytes,
+                        peak_live_bytes: input.kv_bytes,
                         ..ResourceMetrics::default()
                     },
                 );
             }
-        } else {
-            if cold_pinned > 0 {
-                write_cat(
-                    &mut book,
-                    host,
-                    ResourceCategory::ExpertWeights,
-                    ResourceMetrics {
-                        logical_bytes: cold_pinned,
-                        backed_bytes: cold_pinned,
-                        occupied_bytes: cold_pinned,
-                        pinned_bytes: cold_pinned,
-                        ..ResourceMetrics::default()
-                    },
-                );
+            if host == dev {
+                let total_staging = input
+                    .device_staging_bytes
+                    .saturating_add(input.host_staging_bytes);
+                if total_staging > 0 {
+                    write_cat(
+                        book,
+                        dev,
+                        ResourceCategory::StagingBuffers,
+                        ResourceMetrics {
+                            logical_bytes: total_staging,
+                            backed_bytes: total_staging,
+                            occupied_bytes: total_staging,
+                            live_bytes: total_staging,
+                            peak_live_bytes: total_staging,
+                            pinned_bytes: input.host_staging_bytes,
+                            ..ResourceMetrics::default()
+                        },
+                    );
+                }
+            } else {
+                if cold_pinned > 0 {
+                    write_cat(
+                        book,
+                        host,
+                        ResourceCategory::ExpertWeights,
+                        ResourceMetrics {
+                            logical_bytes: cold_pinned,
+                            backed_bytes: cold_pinned,
+                            occupied_bytes: cold_pinned,
+                            pinned_bytes: cold_pinned,
+                            ..ResourceMetrics::default()
+                        },
+                    );
+                }
+                if input.device_staging_bytes > 0 {
+                    write_cat(
+                        book,
+                        dev,
+                        ResourceCategory::StagingBuffers,
+                        ResourceMetrics {
+                            logical_bytes: input.device_staging_bytes,
+                            backed_bytes: input.device_staging_bytes,
+                            occupied_bytes: input.device_staging_bytes,
+                            live_bytes: input.device_staging_bytes,
+                            peak_live_bytes: input.device_staging_bytes,
+                            ..ResourceMetrics::default()
+                        },
+                    );
+                }
+                if input.host_staging_bytes > 0 {
+                    write_cat(
+                        book,
+                        host,
+                        ResourceCategory::StagingBuffers,
+                        ResourceMetrics {
+                            logical_bytes: input.host_staging_bytes,
+                            backed_bytes: input.host_staging_bytes,
+                            occupied_bytes: input.host_staging_bytes,
+                            pinned_bytes: input.host_staging_bytes,
+                            ..ResourceMetrics::default()
+                        },
+                    );
+                }
             }
-            if input.device_staging_bytes > 0 {
-                write_cat(
-                    &mut book,
-                    dev,
-                    ResourceCategory::StagingBuffers,
-                    ResourceMetrics {
-                        logical_bytes: input.device_staging_bytes,
-                        backed_bytes: input.device_staging_bytes,
-                        occupied_bytes: input.device_staging_bytes,
-                        live_bytes: input.device_staging_bytes,
-                        peak_live_bytes: input.device_staging_bytes,
-                        ..ResourceMetrics::default()
-                    },
-                );
-            }
-            if input.host_staging_bytes > 0 {
-                write_cat(
-                    &mut book,
-                    host,
-                    ResourceCategory::StagingBuffers,
-                    ResourceMetrics {
-                        logical_bytes: input.host_staging_bytes,
-                        backed_bytes: input.host_staging_bytes,
-                        occupied_bytes: input.host_staging_bytes,
-                        pinned_bytes: input.host_staging_bytes,
-                        ..ResourceMetrics::default()
-                    },
-                );
-            }
-        }
+            self.publish_cross_process_best_effort(cp, book);
+        });
     }
 
     /// Reclassifies post-allocation [`TierPlan`] dense weights, expert banks, KV cache, host cold
@@ -4295,47 +6082,49 @@ impl ResourceLedger {
             .kv_disk_quota_bytes
             .saturating_add(input.honeycomb_quota_bytes);
 
-        let mut book = self.lock_book();
-        let _pub = self.publish_guard(&book);
-        self.set_local_nvme_capacity_locked(&mut book, Some(input.total_quota_bytes));
-        self.set_category_locked(
-            &mut book,
-            dom,
-            ResourceCategory::GlobalKv,
-            ResourceMetrics {
-                logical_bytes: input.kv_disk_quota_bytes,
-                backed_bytes: input.kv_disk_used_bytes,
-                occupied_bytes: input.kv_disk_committed_bytes.max(input.kv_disk_used_bytes),
-                live_bytes: kv_live,
-                peak_live_bytes: input.kv_disk_used_bytes,
-                outstanding_credits: input.kv_disk_in_flight_bytes,
-                reclaimable_bytes: kv_reclaim,
-                ..ResourceMetrics::default()
-            },
-        );
-        self.set_category_locked(
-            &mut book,
-            dom,
-            ResourceCategory::SessionState,
-            ResourceMetrics {
-                logical_bytes: input.honeycomb_quota_bytes,
-                backed_bytes: hc_phys,
-                occupied_bytes: input
-                    .honeycomb_committed_bytes
-                    .max(input.honeycomb_used_bytes),
-                live_bytes: hc_live,
-                peak_live_bytes: hc_phys,
-                outstanding_credits: input.honeycomb_in_flight_bytes,
-                reclaimable_bytes: hc_unpinned_used.saturating_add(hc_holes),
-                ..ResourceMetrics::default()
-            },
-        );
-        self.set_domain_overhead_locked(
-            &book,
-            dom,
-            input.total_quota_bytes.saturating_sub(partitioned),
-            0,
-        );
+        self.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.publish_guard(book);
+            self.set_local_nvme_capacity_locked(book, Some(input.total_quota_bytes));
+            self.set_category_locked(
+                book,
+                dom,
+                ResourceCategory::GlobalKv,
+                ResourceMetrics {
+                    logical_bytes: input.kv_disk_quota_bytes,
+                    backed_bytes: input.kv_disk_used_bytes,
+                    occupied_bytes: input.kv_disk_committed_bytes.max(input.kv_disk_used_bytes),
+                    live_bytes: kv_live,
+                    peak_live_bytes: input.kv_disk_used_bytes,
+                    outstanding_credits: input.kv_disk_in_flight_bytes,
+                    reclaimable_bytes: kv_reclaim,
+                    ..ResourceMetrics::default()
+                },
+            );
+            self.set_category_locked(
+                book,
+                dom,
+                ResourceCategory::SessionState,
+                ResourceMetrics {
+                    logical_bytes: input.honeycomb_quota_bytes,
+                    backed_bytes: hc_phys,
+                    occupied_bytes: input
+                        .honeycomb_committed_bytes
+                        .max(input.honeycomb_used_bytes),
+                    live_bytes: hc_live,
+                    peak_live_bytes: hc_phys,
+                    outstanding_credits: input.honeycomb_in_flight_bytes,
+                    reclaimable_bytes: hc_unpinned_used.saturating_add(hc_holes),
+                    ..ResourceMetrics::default()
+                },
+            );
+            self.set_domain_overhead_locked(
+                book,
+                dom,
+                input.total_quota_bytes.saturating_sub(partitioned),
+                0,
+            );
+            self.publish_cross_process_best_effort(cp, book);
+        });
     }
 
     /// Records authoritative block-granular expert residency and staging occupancy (from shared
@@ -4364,120 +6153,121 @@ impl ResourceLedger {
             .temporary_peak_bytes
             .saturating_add(input.transient_migration_bytes);
 
-        let write_cat = |book: &mut ReservationBook,
-                         domain: PhysicalMemoryDomain,
-                         cat: ResourceCategory,
-                         mut m: ResourceMetrics| {
-            let prev_peak = book.snapshot_overlays[domain.index()][cat.index()].peak_live_bytes;
-            m.peak_live_bytes = prev_peak.max(m.peak_live_bytes).max(m.live_bytes);
-            if input.adopt_preallocated {
-                self.set_adopted_category_locked(book, domain, cat, m);
+        self.with_cross_process_book_lock(|cp, book| {
+            let write_cat = |book: &mut ReservationBook,
+                             domain: PhysicalMemoryDomain,
+                             cat: ResourceCategory,
+                             mut m: ResourceMetrics| {
+                let prev_peak = book.snapshot_overlays[domain.index()][cat.index()].peak_live_bytes;
+                m.peak_live_bytes = prev_peak.max(m.peak_live_bytes).max(m.live_bytes);
+                if input.adopt_preallocated {
+                    self.set_adopted_category_locked(book, domain, cat, m);
+                } else {
+                    self.set_category_locked(book, domain, cat, m);
+                }
+            };
+            let _pub = self.publish_guard(book);
+            if host == dev {
+                // Single shared physical pool (`UnifiedMemory`): sum distinct physical allocations
+                // once without mirroring across discrete device + host slots.
+                let total_backed = dev_backed.saturating_add(input.host_pinned_expert_bytes);
+                let total_occupied = occ
+                    .resident_bytes
+                    .saturating_add(input.host_pinned_expert_bytes);
+                let total_live = dev_live.saturating_add(input.host_pinned_expert_bytes);
+                write_cat(
+                    book,
+                    dev,
+                    ResourceCategory::ExpertWeights,
+                    ResourceMetrics {
+                        logical_bytes: input.logical_expert_bytes.max(total_backed),
+                        backed_bytes: total_backed,
+                        occupied_bytes: total_occupied,
+                        live_bytes: total_live,
+                        peak_live_bytes: total_live,
+                        reclaimable_bytes: occ.reclaimable_bytes,
+                        transient_peak_bytes: dev_transient,
+                        pinned_bytes: input.host_pinned_expert_bytes,
+                        quarantined_bytes: occ.poisoned_bytes,
+                        ..ResourceMetrics::default()
+                    },
+                );
+                let total_staging = dev_staging.saturating_add(input.host_pinned_staging_bytes);
+                write_cat(
+                    book,
+                    dev,
+                    ResourceCategory::StagingBuffers,
+                    ResourceMetrics {
+                        logical_bytes: total_staging,
+                        backed_bytes: total_staging,
+                        occupied_bytes: total_staging,
+                        live_bytes: total_staging,
+                        peak_live_bytes: total_staging,
+                        pinned_bytes: input.host_pinned_staging_bytes,
+                        ..ResourceMetrics::default()
+                    },
+                );
             } else {
-                self.set_category_locked(book, domain, cat, m);
+                write_cat(
+                    book,
+                    dev,
+                    ResourceCategory::ExpertWeights,
+                    ResourceMetrics {
+                        logical_bytes: input.logical_expert_bytes.max(dev_backed),
+                        backed_bytes: dev_backed,
+                        occupied_bytes: occ.resident_bytes,
+                        live_bytes: dev_live,
+                        peak_live_bytes: dev_live,
+                        reclaimable_bytes: occ.reclaimable_bytes,
+                        transient_peak_bytes: dev_transient,
+                        quarantined_bytes: occ.poisoned_bytes,
+                        ..ResourceMetrics::default()
+                    },
+                );
+                write_cat(
+                    book,
+                    dev,
+                    ResourceCategory::StagingBuffers,
+                    ResourceMetrics {
+                        logical_bytes: dev_staging,
+                        backed_bytes: dev_staging,
+                        occupied_bytes: dev_staging,
+                        live_bytes: dev_staging,
+                        peak_live_bytes: dev_staging,
+                        ..ResourceMetrics::default()
+                    },
+                );
+                write_cat(
+                    book,
+                    host,
+                    ResourceCategory::ExpertWeights,
+                    ResourceMetrics {
+                        logical_bytes: input.host_pinned_expert_bytes,
+                        backed_bytes: input.host_pinned_expert_bytes,
+                        occupied_bytes: input.host_pinned_expert_bytes,
+                        live_bytes: input.host_pinned_expert_bytes,
+                        peak_live_bytes: input.host_pinned_expert_bytes,
+                        pinned_bytes: input.host_pinned_expert_bytes,
+                        ..ResourceMetrics::default()
+                    },
+                );
+                write_cat(
+                    book,
+                    host,
+                    ResourceCategory::StagingBuffers,
+                    ResourceMetrics {
+                        logical_bytes: input.host_pinned_staging_bytes,
+                        backed_bytes: input.host_pinned_staging_bytes,
+                        occupied_bytes: input.host_pinned_staging_bytes,
+                        live_bytes: input.host_pinned_staging_bytes,
+                        peak_live_bytes: input.host_pinned_staging_bytes,
+                        pinned_bytes: input.host_pinned_staging_bytes,
+                        ..ResourceMetrics::default()
+                    },
+                );
             }
-        };
-
-        let mut book = self.lock_book();
-        let _pub = self.publish_guard(&book);
-        if host == dev {
-            // Single shared physical pool (`UnifiedMemory`): sum distinct physical allocations
-            // once without mirroring across discrete device + host slots.
-            let total_backed = dev_backed.saturating_add(input.host_pinned_expert_bytes);
-            let total_occupied = occ
-                .resident_bytes
-                .saturating_add(input.host_pinned_expert_bytes);
-            let total_live = dev_live.saturating_add(input.host_pinned_expert_bytes);
-            write_cat(
-                &mut book,
-                dev,
-                ResourceCategory::ExpertWeights,
-                ResourceMetrics {
-                    logical_bytes: input.logical_expert_bytes.max(total_backed),
-                    backed_bytes: total_backed,
-                    occupied_bytes: total_occupied,
-                    live_bytes: total_live,
-                    peak_live_bytes: total_live,
-                    reclaimable_bytes: occ.reclaimable_bytes,
-                    transient_peak_bytes: dev_transient,
-                    pinned_bytes: input.host_pinned_expert_bytes,
-                    quarantined_bytes: occ.poisoned_bytes,
-                    ..ResourceMetrics::default()
-                },
-            );
-            let total_staging = dev_staging.saturating_add(input.host_pinned_staging_bytes);
-            write_cat(
-                &mut book,
-                dev,
-                ResourceCategory::StagingBuffers,
-                ResourceMetrics {
-                    logical_bytes: total_staging,
-                    backed_bytes: total_staging,
-                    occupied_bytes: total_staging,
-                    live_bytes: total_staging,
-                    peak_live_bytes: total_staging,
-                    pinned_bytes: input.host_pinned_staging_bytes,
-                    ..ResourceMetrics::default()
-                },
-            );
-        } else {
-            write_cat(
-                &mut book,
-                dev,
-                ResourceCategory::ExpertWeights,
-                ResourceMetrics {
-                    logical_bytes: input.logical_expert_bytes.max(dev_backed),
-                    backed_bytes: dev_backed,
-                    occupied_bytes: occ.resident_bytes,
-                    live_bytes: dev_live,
-                    peak_live_bytes: dev_live,
-                    reclaimable_bytes: occ.reclaimable_bytes,
-                    transient_peak_bytes: dev_transient,
-                    quarantined_bytes: occ.poisoned_bytes,
-                    ..ResourceMetrics::default()
-                },
-            );
-            write_cat(
-                &mut book,
-                dev,
-                ResourceCategory::StagingBuffers,
-                ResourceMetrics {
-                    logical_bytes: dev_staging,
-                    backed_bytes: dev_staging,
-                    occupied_bytes: dev_staging,
-                    live_bytes: dev_staging,
-                    peak_live_bytes: dev_staging,
-                    ..ResourceMetrics::default()
-                },
-            );
-            write_cat(
-                &mut book,
-                host,
-                ResourceCategory::ExpertWeights,
-                ResourceMetrics {
-                    logical_bytes: input.host_pinned_expert_bytes,
-                    backed_bytes: input.host_pinned_expert_bytes,
-                    occupied_bytes: input.host_pinned_expert_bytes,
-                    live_bytes: input.host_pinned_expert_bytes,
-                    peak_live_bytes: input.host_pinned_expert_bytes,
-                    pinned_bytes: input.host_pinned_expert_bytes,
-                    ..ResourceMetrics::default()
-                },
-            );
-            write_cat(
-                &mut book,
-                host,
-                ResourceCategory::StagingBuffers,
-                ResourceMetrics {
-                    logical_bytes: input.host_pinned_staging_bytes,
-                    backed_bytes: input.host_pinned_staging_bytes,
-                    occupied_bytes: input.host_pinned_staging_bytes,
-                    live_bytes: input.host_pinned_staging_bytes,
-                    peak_live_bytes: input.host_pinned_staging_bytes,
-                    pinned_bytes: input.host_pinned_staging_bytes,
-                    ..ResourceMetrics::default()
-                },
-            );
-        }
+            self.publish_cross_process_best_effort(cp, book);
+        });
     }
 
     /// Scopes a transient expert-migration peak (`bytes`, e.g. temporary dual-slab D2D compaction
@@ -8198,5 +9988,557 @@ mod tests {
             capped_uma.domain_headroom(PhysicalMemoryDomain::UnifiedMemory),
             pool_avail
         );
+    }
+
+    #[test]
+    fn shared_or_insert_for_device_shares_ledger_and_isolates_owner_overlays() {
+        let key = format!("cuda:pci:0000:fe:{:02x}.0", std::process::id() & 0xff);
+        let (l1, new1) = ResourceLedger::shared_or_insert_for_device(&key, || {
+            Arc::new(ResourceLedger::discrete_with_device_snapshot(
+                24 * GIB,
+                20 * GIB,
+                0,
+                32 * GIB,
+            ))
+        });
+        assert!(new1);
+        let (l2, new2) = ResourceLedger::shared_or_insert_for_device(&key, || {
+            panic!("second construction for same device key must reuse existing shared ledger")
+        });
+        assert!(!new2);
+        assert!(Arc::ptr_eq(&l1, &l2));
+
+        let ow1 = l1.register_owner(ResourceOwnerKind::Engine, "stepper-a");
+        let ow2 = l2.register_owner(ResourceOwnerKind::Engine, "stepper-b");
+        l1.adopt_preallocated_categories_for_owner(
+            Some(ow1),
+            PhysicalMemoryDomain::DiscreteDevice,
+            2 * GIB,
+            0,
+            512 * MIB,
+            true,
+        );
+        // Joining owner (`is_new_shared == false`) keeps external untouched and preserves ow1!
+        l2.adopt_preallocated_categories_for_owner(
+            Some(ow2),
+            PhysicalMemoryDomain::DiscreteDevice,
+            3 * GIB,
+            0,
+            256 * MIB,
+            false,
+        );
+
+        let snap = l1.snapshot();
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv
+            )
+            .backed_bytes,
+            5 * GIB
+        );
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::RecurrentState
+            )
+            .backed_bytes,
+            768 * MIB
+        );
+        // External usage was 4 GiB; ow1 reclassified 2.5 GiB -> 1.5 GiB left; ow2 must not
+        // double-deduct from 1.5 GiB.
+        assert_eq!(
+            snap.domain_overhead[PhysicalMemoryDomain::DiscreteDevice.index()].external_usage_bytes,
+            GIB + 512 * MIB
+        );
+
+        l1.remove_owner_overlay(ow1);
+        let after_drop1 = l2.snapshot();
+        assert_eq!(
+            after_drop1
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv
+                )
+                .backed_bytes,
+            3 * GIB
+        );
+        assert_eq!(
+            after_drop1
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::RecurrentState
+                )
+                .backed_bytes,
+            256 * MIB
+        );
+
+        drop(l1);
+        drop(l2);
+        let (_, recreated) = ResourceLedger::shared_or_insert_for_device(&key, || {
+            Arc::new(ResourceLedger::discrete(24 * GIB, 32 * GIB))
+        });
+        assert!(recreated, "Weak entry must clear after all Arcs drop");
+    }
+
+    #[test]
+    fn cross_process_discrete_races_grants_quarantine_and_dead_pid_reaping() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger_dir = dir.path().to_path_buf();
+        let dev_key = Some("cuda:pci:0000:01:00.0".to_owned());
+
+        // 1. Late joiner deduplicates already-backed peer memory out of initial external baseline.
+        let p1 = Arc::new(ResourceLedger::discrete(10 * GIB, 16 * GIB));
+        p1.attach_host_ledger(ledger_dir.clone(), dev_key.clone(), None)
+            .expect("attach p1");
+        let ow1 = p1.register_owner(ResourceOwnerKind::Engine, "p1");
+        let a1 = p1
+            .try_reserve(
+                ow1,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::DenseWeights,
+                4 * GIB,
+            )
+            .expect("reserve p1 4G")
+            .commit();
+
+        // Suppose hardware reports 5 GiB used = 1 GiB driver external + 4 GiB backed by p1.
+        let p2 = Arc::new(ResourceLedger::discrete_with_device_snapshot(
+            10 * GIB,
+            5 * GIB,
+            0,
+            16 * GIB,
+        ));
+        p2.attach_host_ledger(ledger_dir.clone(), dev_key.clone(), None)
+            .expect("attach p2");
+        assert_eq!(
+            p2.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            5 * GIB,
+            "p2 must not double-count p1's 4 GiB in both external baseline and peer file"
+        );
+        drop(a1);
+        assert_eq!(
+            p2.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            9 * GIB,
+            "freeing p1 restores 4 GiB to p2 immediately"
+        );
+        drop(p2);
+
+        // 2. Concurrent multi-ledger admission race: only one of two 6 GiB contenders can fit in 10 GiB.
+        let c1 = Arc::new(ResourceLedger::discrete(10 * GIB, 16 * GIB));
+        let c2 = Arc::new(ResourceLedger::discrete(10 * GIB, 16 * GIB));
+        c1.attach_host_ledger(ledger_dir.clone(), dev_key.clone(), None)
+            .expect("attach c1");
+        c2.attach_host_ledger(ledger_dir.clone(), dev_key.clone(), None)
+            .expect("attach c2");
+
+        let winners = std::thread::scope(|s| {
+            let l1 = Arc::clone(&c1);
+            let l2 = Arc::clone(&c2);
+            let t1 = s.spawn(move || {
+                let ow = l1.register_owner(ResourceOwnerKind::Engine, "c1");
+                l1.try_reserve(
+                    ow,
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::DenseWeights,
+                    6 * GIB,
+                )
+            });
+            let t2 = s.spawn(move || {
+                let ow = l2.register_owner(ResourceOwnerKind::Engine, "c2");
+                l2.try_reserve(
+                    ow,
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::DenseWeights,
+                    6 * GIB,
+                )
+            });
+            let mut ok = Vec::new();
+            let mut errs = 0usize;
+            for res in [t1.join().unwrap(), t2.join().unwrap()] {
+                match res {
+                    Ok(r) => ok.push(r),
+                    Err(_) => errs += 1,
+                }
+            }
+            assert_eq!(
+                ok.len(),
+                1,
+                "exactly one contender may admit 6 GiB in 10 GiB"
+            );
+            assert_eq!(errs, 1);
+            ok
+        });
+        assert_eq!(
+            c1.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            4 * GIB
+        );
+        assert_eq!(
+            c2.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            4 * GIB
+        );
+        drop(winners);
+        drop(c2);
+        drop(c1);
+
+        // 3. Parent-to-worker grant subdivision, anti-double-counting, strict ceiling, dynamic growth.
+        let parent = Arc::new(ResourceLedger::discrete(10 * GIB, 16 * GIB));
+        parent
+            .attach_host_ledger(ledger_dir.clone(), dev_key.clone(), None)
+            .expect("attach parent");
+        let p_ow = parent.register_owner(ResourceOwnerKind::ResidencyModel, "worker-slot");
+        let grant = parent
+            .try_reserve_and_issue_worker_grant(
+                p_ow,
+                &[(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::DenseWeights,
+                    4 * GIB,
+                )],
+                dev_key.clone(),
+                true,
+            )
+            .expect("issue 4G grant");
+
+        let bystander = Arc::new(ResourceLedger::discrete(10 * GIB, 16 * GIB));
+        bystander
+            .attach_host_ledger(ledger_dir.clone(), dev_key.clone(), None)
+            .expect("attach bystander");
+        assert_eq!(
+            bystander.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            6 * GIB
+        );
+
+        let child = Arc::new(ResourceLedger::discrete(10 * GIB, 16 * GIB));
+        child
+            .attach_host_ledger(
+                ledger_dir.clone(),
+                dev_key.clone(),
+                Some(grant.worker_grant_spec()),
+            )
+            .expect("attach child");
+        let c_ow = child.register_owner(ResourceOwnerKind::Engine, "worker");
+        let c_alloc = child
+            .try_reserve(
+                c_ow,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::DenseWeights,
+                3 * GIB,
+            )
+            .expect("child reserves 3G inside 4G grant")
+            .commit();
+        // Aggregate must remain max(4G, 3G) = 4G, zero double-counting!
+        assert_eq!(
+            bystander.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            6 * GIB
+        );
+        // Exceeding strict 4G grant ceiling (+2G => 5G > 4G) must refuse despite 6G global headroom!
+        assert!(
+            child
+                .try_reserve(
+                    c_ow,
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv,
+                    2 * GIB,
+                )
+                .is_err()
+        );
+        // Dynamic budget expansion by parent allows +2G immediately without restarting worker.
+        grant
+            .update_budgets([6 * GIB, 0, 0, 0], [4 * GIB, 0, 0, 0], 0, 0)
+            .expect("expand grant ceiling to 6G");
+        let c_grow = child
+            .try_reserve(
+                c_ow,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+                2 * GIB,
+            )
+            .expect("child grows to 5G under expanded 6G grant")
+            .commit();
+        assert_eq!(
+            bystander.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            5 * GIB,
+            "aggregate tracks max(4G backed, 5G child) = 5G"
+        );
+
+        // 4. Child enters quarantine for 1 GiB and crashes (dead PID): quarantine survives crash and
+        //    blocks bystander until explicit confirmed release (double-release refused).
+        let hooks = child.device_vmm_hooks(c_ow, ResourceCategory::GlobalKv);
+        let q_cred = hooks.reserve_physical(GIB).expect("reserve vmm 1G");
+        let q_tok = hooks.commit_allocated(q_cred);
+        let child_inst = child.cross_process_instance_id().expect("child instance");
+        hooks.mark_quarantined(&q_tok, "graph_capture_still_live");
+        assert_eq!(
+            bystander.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            4 * GIB
+        );
+
+        // Simulate abrupt child crash: replace `.phys.` with a dead PID record while keeping `quar.`
+        let dead_pid = i32::MAX as u32;
+        let dead_rec_path = ledger_dir.join(format!("{dead_pid}.phys.{child_inst:016x}.json"));
+        let live_rec_path = ledger_dir.join(format!(
+            "{}.phys.{child_inst:016x}.json",
+            std::process::id()
+        ));
+        if live_rec_path.exists() {
+            std::fs::rename(&live_rec_path, &dead_rec_path).expect("simulate dead pid file");
+        }
+        std::mem::forget(c_grow);
+        std::mem::forget(c_alloc);
+        std::mem::forget(child);
+        drop(grant);
+
+        // Dead child healthy allocations are reaped, but 1 GiB quarantine stays active!
+        assert_eq!(
+            bystander.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            9 * GIB
+        );
+        let quar_recs = bystander
+            .cross_process_quarantined_records()
+            .expect("list cross-process quarantines");
+        assert_eq!(quar_recs.len(), 1);
+        assert_eq!(quar_recs[0].instance_id, child_inst);
+        assert_eq!(quar_recs[0].bytes, GIB);
+
+        assert_eq!(
+            HostLedger::confirm_cross_process_quarantined_release(
+                &ledger_dir,
+                child_inst,
+                q_tok.id,
+                GIB,
+            )
+            .expect("confirm quarantine release"),
+            GIB
+        );
+        assert!(
+            HostLedger::confirm_cross_process_quarantined_release(
+                &ledger_dir,
+                child_inst,
+                q_tok.id,
+                GIB,
+            )
+            .is_err(),
+            "double release must fail closed"
+        );
+        assert_eq!(
+            bystander.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            10 * GIB
+        );
+
+        drop(bystander);
+        drop(parent);
+        drop(p1);
+    }
+
+    #[test]
+    fn cross_process_unified_topology_conserves_single_pool_and_accel_ceiling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger_dir = dir.path().to_path_buf();
+        let ukey = Some("unified".to_owned());
+
+        let u1 = Arc::new(ResourceLedger::unified(16 * GIB, Some(10 * GIB)));
+        let u2 = Arc::new(ResourceLedger::unified(16 * GIB, Some(10 * GIB)));
+        u1.attach_host_ledger(ledger_dir.clone(), ukey.clone(), None)
+            .expect("attach u1");
+        u2.attach_host_ledger(ledger_dir.clone(), ukey.clone(), None)
+            .expect("attach u2");
+
+        let ow1 = u1.register_owner(ResourceOwnerKind::Engine, "u1");
+        let ow2 = u2.register_owner(ResourceOwnerKind::Engine, "u2");
+
+        // u1 takes 6 GiB accelerator memory -> leaves 10 GiB shared pool and 4 GiB accel ceiling.
+        let r_dev = u1
+            .try_reserve(
+                ow1,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::DenseWeights,
+                6 * GIB,
+            )
+            .expect("u1 reserves 6G accel")
+            .commit();
+        // u2 takes 5 GiB host memory from the same shared pool -> total 11 GiB of 16 GiB used.
+        let r_host = u2
+            .try_reserve(
+                ow2,
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::ExpertWeights,
+                5 * GIB,
+            )
+            .expect("u2 reserves 5G host")
+            .commit();
+
+        assert_eq!(u1.domain_headroom(PhysicalMemoryDomain::HostRam), 5 * GIB);
+        assert_eq!(
+            u1.domain_headroom(PhysicalMemoryDomain::UnifiedMemory),
+            5 * GIB
+        );
+        assert_eq!(
+            u1.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            4 * GIB,
+            "accel headroom bounded by min(16-11=5G pool, 10-6=4G accel ceiling)"
+        );
+
+        // If u2 takes another 2 GiB HostRam (total 13 GiB -> 3 GiB pool left), accel headroom drops
+        // to min(3G pool, 4G accel) = 3 GiB cleanly without double counting.
+        let r_host2 = u2
+            .try_reserve(
+                ow2,
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::StagingBuffers,
+                2 * GIB,
+            )
+            .expect("u2 reserves +2G host")
+            .commit();
+        assert_eq!(
+            u1.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            3 * GIB
+        );
+
+        drop(r_host2);
+        drop(r_host);
+        drop(r_dev);
+        assert_eq!(
+            u2.domain_headroom(PhysicalMemoryDomain::UnifiedMemory),
+            16 * GIB
+        );
+        assert_eq!(
+            u2.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            10 * GIB
+        );
+    }
+
+    #[test]
+    fn attach_host_ledger_reattach_same_and_different_dir_without_deadlock() {
+        let dir1 = tempfile::tempdir().expect("tempdir 1");
+        let dir2 = tempfile::tempdir().expect("tempdir 2");
+        let dev_key = Some("cuda:pci:0000:aa:00.0".to_owned());
+        let dev = PhysicalMemoryDomain::DiscreteDevice;
+
+        let ledger = Arc::new(ResourceLedger::discrete_with_device_snapshot(
+            12 * GIB,
+            10 * GIB,
+            0,
+            0,
+        ));
+        let ow = ledger.register_owner(ResourceOwnerKind::Engine, "reattach");
+        let alloc = ledger
+            .try_reserve(ow, dev, ResourceCategory::DenseWeights, 3 * GIB)
+            .expect("reserve 3G")
+            .commit();
+
+        ledger
+            .attach_host_ledger(dir1.path().to_path_buf(), dev_key.clone(), None)
+            .expect("initial attach");
+        let inst1 = ledger.cross_process_instance_id().expect("inst1");
+        assert_eq!(ledger.domain_headroom(dev), 7 * GIB);
+
+        // Re-attaching to the SAME directory must swap and drop the previous bridge outside locks
+        // without self-deadlock and preserve external usage (2G) + committed allocation (3G).
+        ledger
+            .attach_host_ledger(dir1.path().to_path_buf(), dev_key.clone(), None)
+            .expect("reattach same directory");
+        let inst2 = ledger.cross_process_instance_id().expect("inst2");
+        assert_ne!(inst1, inst2);
+        assert_eq!(ledger.domain_headroom(dev), 7 * GIB);
+        let phys_in_dir1 = std::fs::read_dir(dir1.path())
+            .expect("read dir1")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".phys."))
+            .count();
+        assert_eq!(phys_in_dir1, 1);
+
+        // Re-attaching to a DIFFERENT directory publishes clean state there and removes old record.
+        ledger
+            .attach_host_ledger(dir2.path().to_path_buf(), dev_key, None)
+            .expect("reattach dir2");
+        assert_eq!(ledger.domain_headroom(dev), 7 * GIB);
+        let phys_in_dir1_after = std::fs::read_dir(dir1.path())
+            .expect("read dir1 after move")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".phys."))
+            .count();
+        let phys_in_dir2_after = std::fs::read_dir(dir2.path())
+            .expect("read dir2 after move")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".phys."))
+            .count();
+        assert_eq!(phys_in_dir1_after, 0);
+        assert_eq!(phys_in_dir2_after, 1);
+        drop(alloc);
+    }
+
+    #[test]
+    fn shared_vmm_pooled_telemetry_isolates_owners_and_cleans_independently() {
+        let ledger = Arc::new(ResourceLedger::discrete(24 * GIB, 32 * GIB));
+        let ow1 = ledger.register_owner(ResourceOwnerKind::Engine, "vmm-pool-1");
+        let ow2 = ledger.register_owner(ResourceOwnerKind::Engine, "vmm-pool-2");
+        let dev = PhysicalMemoryDomain::DiscreteDevice;
+
+        let h1 = ledger.vmm_hooks(ow1, dev, ResourceCategory::GlobalKv);
+        let h2 = ledger.vmm_hooks(ow2, dev, ResourceCategory::GlobalKv);
+        let p1 = h1.commit_allocated(h1.reserve_physical(GIB).unwrap());
+        let p2 = h2.commit_allocated(h2.reserve_physical(2 * GIB).unwrap());
+
+        ledger.record_pooled_kv_vmm_telemetry(PooledKvVmmTelemetryInput {
+            domain: dev,
+            owner: Some(ow1),
+            logical_ceiling_bytes: 4 * GIB,
+            occupied_bytes: 512 * MIB,
+            sidecar_bytes: 64 * MIB,
+            padding_bytes: 8 * MIB,
+            shared_bytes: 128 * MIB,
+            reclaimable_bytes: 32 * MIB,
+            transient_peak_bytes: 16 * MIB,
+            recurrent_backed_bytes: 256 * MIB,
+            recurrent_logical_bytes: 512 * MIB,
+            recurrent_reclaimable_bytes: 64 * MIB,
+        });
+        ledger.record_pooled_kv_vmm_telemetry(PooledKvVmmTelemetryInput {
+            domain: dev,
+            owner: Some(ow2),
+            logical_ceiling_bytes: 8 * GIB,
+            occupied_bytes: 1_536 * MIB,
+            sidecar_bytes: 128 * MIB,
+            padding_bytes: 16 * MIB,
+            shared_bytes: 256 * MIB,
+            reclaimable_bytes: 64 * MIB,
+            transient_peak_bytes: 32 * MIB,
+            recurrent_backed_bytes: 512 * MIB,
+            recurrent_logical_bytes: GIB,
+            recurrent_reclaimable_bytes: 128 * MIB,
+        });
+
+        let kv = ledger.snapshot().category(dev, ResourceCategory::GlobalKv);
+        assert_eq!(kv.backed_bytes, 3 * GIB);
+        assert_eq!(kv.occupied_bytes, (512 + 1_536) * MIB);
+        assert_eq!(kv.sidecar_bytes, (64 + 128) * MIB);
+        assert_eq!(kv.padding_bytes, (8 + 16) * MIB);
+        assert_eq!(kv.shared_bytes, (128 + 256) * MIB);
+        assert_eq!(kv.reclaimable_bytes, (32 + 64) * MIB);
+
+        let rec = ledger
+            .snapshot()
+            .category(dev, ResourceCategory::RecurrentState);
+        assert_eq!(rec.backed_bytes, (256 + 512) * MIB);
+        assert_eq!(rec.logical_bytes, 512 * MIB + GIB);
+        assert_eq!(rec.reclaimable_bytes, (64 + 128) * MIB);
+
+        // Dropping/cleaning ow1 overlay preserves ow2's GlobalKv + RecurrentState telemetry intact.
+        ledger.remove_owner_overlay(ow1);
+        let kv_after = ledger.snapshot().category(dev, ResourceCategory::GlobalKv);
+        assert_eq!(kv_after.occupied_bytes, 1_536 * MIB);
+        assert_eq!(kv_after.sidecar_bytes, 128 * MIB);
+        assert_eq!(kv_after.padding_bytes, 16 * MIB);
+        let rec_after = ledger
+            .snapshot()
+            .category(dev, ResourceCategory::RecurrentState);
+        assert_eq!(rec_after.backed_bytes, 512 * MIB);
+        assert_eq!(rec_after.logical_bytes, GIB);
+        assert_eq!(rec_after.reclaimable_bytes, 128 * MIB);
+
+        ledger.remove_owner_overlay(ow2);
+        h1.release_physical(p1);
+        h2.release_physical(p2);
     }
 }
