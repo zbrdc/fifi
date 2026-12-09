@@ -39,7 +39,7 @@ fn refuse(detail: impl AsRef<str>) -> EngError {
 }
 
 /// Two additional part starts per layer, each rounded up by at most three bytes.
-pub(in super::super::super) fn stack_alignment_reserve(layers: usize) -> Result<u64, EngError> {
+pub(crate) fn stack_alignment_reserve(layers: usize) -> Result<u64, EngError> {
     u64::try_from(layers)
         .ok()
         .and_then(|n| n.checked_mul(6))
@@ -69,11 +69,11 @@ pub(in crate::family::qwen::flash_next) struct GgufSizes {
 /// What the machine offers: the card's free memory after the CUDA context exists, and the
 /// host's total and available memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::family::qwen::flash_next) struct Card {
-    pub(in crate::family::qwen::flash_next) free_vram: u64,
-    pub(in crate::family::qwen::flash_next) host: HostMemory,
+pub(crate) struct Card {
+    pub(crate) free_vram: u64,
+    pub(crate) host: HostMemory,
     /// Video memory set aside for the prefill ring before the bank sizes itself.
-    pub(in crate::family::qwen::flash_next) ring_budget: u64,
+    pub(crate) ring_budget: u64,
 }
 
 impl Card {
@@ -176,7 +176,7 @@ impl GgufModel {
     /// Stage a decode-only load plan after reserving the complete aligned GGUF step arena.
     /// Rebuild per context; this is not a prefill plan or production executor admission.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    pub(in super::super::super) fn load_plan_with_decode_arena(
+    pub(crate) fn load_plan_with_decode_arena(
         &self,
         card: Card,
         positions: usize,
@@ -205,10 +205,7 @@ impl GgufModel {
     }
 
     /// The same plan for the staged start, on [`Self::staged_sizes`].
-    pub(in super::super::super) fn load_plan_staged(
-        &self,
-        card: Card,
-    ) -> Result<FlashLoadPlan, EngError> {
+    pub(crate) fn load_plan_staged(&self, card: Card) -> Result<FlashLoadPlan, EngError> {
         self.plan_on(card, self.staged_sizes()?)
     }
 

@@ -19,17 +19,33 @@ use std::sync::Arc;
 
 use crate::EngError;
 use crate::family::cell_pool::INITIAL_CELLS;
+use crate::family::host_shape::HostShape;
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::mem::moe_evict::{HARD_MAX_EVICT_PCT, MoeEvictConfig};
 use crate::family::mem::{DEVICE, hybrid_kv};
 use crate::family::minicpm::minicpm5::{self, MiniCPM5Spec};
 use crate::family::qwen::qwen36::settings::{
-    Activation, KvDtype, SlotRequest, cache_growth_per_position, check_weight_format,
+    Activation, KvDtype, ROTARY_DIM, SlotRequest, cache_growth_per_position, check_weight_format,
     delta_state_bytes,
 };
 use crate::family::spec::{NEMOTRON_BOLT_E4B, QWEN3_6_35B_A3B};
-use crate::family::step::expert_placement::resolve_host_expert_bytes_override;
+#[cfg(any(
+    test,
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+use crate::family::step::expert_placement::swa_kv_device_reserve;
+use crate::family::step::expert_placement::{
+    DevicePlacementBudget, HostPlacementBudget, PlacementTopology, RoutedWeightRole,
+    RoutedWeightSummary, is_routed_expert_stack_name, kv_device_reserve, plan_routed_host_spill,
+    resolve_host_expert_bytes_override,
+};
 use crate::family::step::layout::{QsaIndexFormat, QsaIndexerSpec};
+#[cfg(any(
+    test,
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 use crate::family::step::prefill_geometry::DEFAULT_CHUNK_ROWS;
 use crate::family::step::step_q8_kv_enabled_with_default;
 use crate::family::{
@@ -37,9 +53,9 @@ use crate::family::{
     qwen::flash_next, qwen::qwen36, qwen::sensenova, raon::raon1, step::metal_serve,
 };
 use crate::weights::{
-    GgufHeader, GgufLimits, GgufWeights, IndexedSafetensorsPlan, MetaValue, ResolvedFileSet,
-    gguf_q8_0_encoded_bytes, gguf_tensor_native_bytes, resolve_indexed_safetensors,
-    resolve_referenced_files, resolve_single_or_split_gguf, resolve_single_or_split_gguf_any_type,
+    GgufHeader, GgufLimits, IndexedSafetensorsPlan, ResolvedFileSet, gguf_q8_0_encoded_bytes,
+    gguf_tensor_native_bytes, resolve_indexed_safetensors, resolve_referenced_files,
+    resolve_single_or_split_gguf, resolve_single_or_split_gguf_any_type,
 };
 
 use super::config::{EngineConfig, MINICPM5_ARCHITECTURE, RAON1_ARCHITECTURE};
@@ -47,18 +63,43 @@ use super::fake;
 
 const DEFAULT_HEADER_LIMIT: u64 = 100_000_000;
 const DEFAULT_TENSOR_LIMIT: u64 = 1 << 30;
+#[cfg(any(
+    test,
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 const FLINT_HEADER_LIMIT: u64 = 128 * 1024 * 1024;
+#[cfg(any(
+    test,
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 const FLINT_TENSOR_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
 const CONFIG_JSON_LIMIT: u64 = 1024 * 1024;
 const QWEN35MOE_ARCHITECTURE: &str = "qwen35moe";
 const FLASH_NEXT_GGUF_ARCHITECTURE: &str = "qwen4exp";
+#[cfg(any(
+    test,
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 const FLINT_GGUF_ARCHITECTURE: &str = "flint";
 const NGRAM_EMBEDDING_FILE: &str = "ngram_embedding.safetensors";
 const MIB: u64 = 1024 * 1024;
 const RAON_ASYNC_STAGE_BYTES: u64 = 2 * 16 * MIB;
 const RAON_STEP_PARAMS_BYTES: u64 = 4096;
+#[cfg(not(feature = "native-cuda"))]
 const RAON_KV_BYTES_PER_POSITION: u64 = 7 * 576 * 2;
 const Q36_MAX_CONTEXT_FLOOR: u32 = INITIAL_CELLS as u32;
+
+/// Target physical budget passed to loader-converged pre-spawn demand planning.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PhysicalAdmissionBudget {
+    pub(crate) free_device_bytes: Option<u64>,
+    pub(crate) outstanding_device_reservations_bytes: u64,
+    pub(crate) host_available_bytes: Option<u64>,
+    pub(crate) topology: PlacementTopology,
+}
 
 /// Structured runtime memory demand breakdown for pre-spawn admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +209,11 @@ fn default_gguf_limits() -> GgufLimits {
     }
 }
 
+#[cfg(any(
+    test,
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 fn flint_gguf_limits() -> GgufLimits {
     GgufLimits {
         max_header_bytes: FLINT_HEADER_LIMIT,
@@ -209,6 +255,14 @@ pub(crate) fn resolved_checkpoint_files(engine: &EngineConfig) -> Result<Vec<Pat
 pub(crate) fn plan_runtime_memory_demand(
     engine: &EngineConfig,
 ) -> Result<RuntimeMemoryDemand, String> {
+    plan_runtime_memory_demand_for_budget(engine, PhysicalAdmissionBudget::default())
+}
+
+/// Converged loader-derived memory demand planning parameterized by the target device/host budget.
+pub(crate) fn plan_runtime_memory_demand_for_budget(
+    engine: &EngineConfig,
+    budget: PhysicalAdmissionBudget,
+) -> Result<RuntimeMemoryDemand, String> {
     match engine.family.as_str() {
         f if f == fake::FAMILY => Ok(RuntimeMemoryDemand {
             family: engine.family.clone(),
@@ -225,16 +279,16 @@ pub(crate) fn plan_runtime_memory_demand(
             headroom_bytes: DEVICE.bolt_headroom,
         }),
         f if f == gemma4::FAMILY => plan_bolt_demand(engine),
-        f if f == raon1::serve::FAMILY => plan_raon1_demand(engine),
-        f if f == qwen36::factory::FAMILY => plan_q36_demand(engine, false),
-        f if f == qwen36::factory::DENSE_FAMILY => plan_q36_demand(engine, true),
-        f if f == flash_next::factory::FAMILY => plan_flash_next_demand(engine),
+        f if f == raon1::serve::FAMILY => plan_raon1_demand(engine, budget),
+        f if f == qwen36::factory::FAMILY => plan_q36_demand(engine, false, budget),
+        f if f == qwen36::factory::DENSE_FAMILY => plan_q36_demand(engine, true, budget),
+        f if f == flash_next::factory::FAMILY => plan_flash_next_demand(engine, budget),
         f if f == nemotron35::factory::FAMILY => plan_nemotron35_demand(engine),
         f if f == inkling2::FAMILY => plan_inkling2_demand(engine),
-        f if f == flint::FAMILY => plan_flint_demand(engine),
+        f if f == flint::FAMILY => plan_flint_demand(engine, budget),
         f if f == inkling2_mini::FAMILY => plan_inkling2_mini_demand(engine),
         f if f == minicpm5::serve::FAMILY => plan_minicpm5_demand(engine),
-        f if f == sensenova::FAMILY => plan_sensenova_demand(engine),
+        f if f == sensenova::FAMILY => plan_sensenova_demand(engine, budget),
         f if f == metal_serve::MELLUM_FAMILY => plan_mellum_demand(engine),
         other => Err(refuse_plan(
             engine,
@@ -344,7 +398,10 @@ fn plan_bolt_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, String
     })
 }
 
-fn plan_raon1_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, String> {
+fn plan_raon1_demand(
+    engine: &EngineConfig,
+    budget: PhysicalAdmissionBudget,
+) -> Result<RuntimeMemoryDemand, String> {
     let files = gguf_select::of_architecture(&engine.model_dir, RAON1_ARCHITECTURE)
         .map_err(|e| map_eng_err(engine, e))?;
     let selected = files
@@ -357,85 +414,166 @@ fn plan_raon1_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, Strin
     require_nonempty_files(engine, &resolved)?;
 
     let spec = model.spec();
+    let hy = raon1::reference::hyper(&model, spec).map_err(|e| map_eng_err(engine, e))?;
+    if !hy.weights_norm {
+        return Err(refuse_plan(
+            engine,
+            "raon1: normalized top-k router weights are required",
+        ));
+    }
     let header = model.header();
-    let mut weights_device_bytes = 0u64;
+    let excluded = [
+        "token_embd.weight",
+        "attn_k_b.weight",
+        "attn_v_b.weight",
+        "ssm_conv1d_q.weight",
+        "ssm_conv1d_k.weight",
+        "ssm_conv1d_v.weight",
+    ];
+    let mut split_entries = Vec::new();
+    let mut non_routed_bytes = 0u64;
     let mut expansion_bytes = 0u64;
-
     for tensor in header.tensors() {
         let name = tensor.name();
+        if excluded.iter().any(|s| name == *s || name.ends_with(s)) {
+            continue;
+        }
         let ty = tensor.ggml_type();
         let dims = tensor.dims();
         let native =
             gguf_tensor_native_bytes(name, ty, dims).map_err(|e| map_eng_err(engine, e))?;
-        let is_plain_dense_matrix =
-            dims.len() == 2 && ty.is_plain_float() && dims[0].is_multiple_of(32);
-        if is_plain_dense_matrix {
-            let encoded =
-                gguf_q8_0_encoded_bytes(name, dims).map_err(|e| map_eng_err(engine, e))?;
-            weights_device_bytes = weights_device_bytes.saturating_add(encoded);
-            if encoded > native {
-                expansion_bytes = expansion_bytes.saturating_add(encoded - native);
+        let is_plain_dense = dims.len() == 2 && ty.is_plain_float() && dims[0].is_multiple_of(32);
+        let dev = if is_plain_dense {
+            let q8 = gguf_q8_0_encoded_bytes(name, dims).map_err(|e| map_eng_err(engine, e))?;
+            if q8 > native {
+                expansion_bytes = expansion_bytes.saturating_add(q8 - native);
             }
+            q8
         } else {
-            weights_device_bytes = weights_device_bytes.saturating_add(native);
-            // Small F16/BF16 vectors widen to F32 at upload relative to stored bytes.
             let stored = tensor.byte_len();
             if native > stored {
                 expansion_bytes = expansion_bytes.saturating_add(native - stored);
             }
-        }
+            native
+        };
+        let role = if is_routed_expert_stack_name(name) {
+            if dims.len() == 3 && ty.is_tiled_block_quant() {
+                RoutedWeightRole::RoutedSpillable
+            } else {
+                RoutedWeightRole::RoutedNonSpillable
+            }
+        } else {
+            non_routed_bytes = non_routed_bytes.saturating_add(dev);
+            RoutedWeightRole::NonRouted
+        };
+        split_entries.push((role, dev));
     }
+    let summary =
+        RoutedWeightSummary::from_entries(split_entries).map_err(|e| map_eng_err(engine, e))?;
 
-    // Runtime F32 expansions matching `raon1/cuda.rs`:
-    // 1. Dequantized F32 MLA k_b and v_b factor buffers per MLA layer
-    // 2. Joined F32 convolution taps across DeltaNet layers
-    let mla_factor_bytes = (spec.mla_layers.len() as u64)
-        .saturating_mul(2)
-        .saturating_mul(spec.heads)
-        .saturating_mul(spec.kv_latent)
-        .saturating_mul(spec.head_dim)
-        .saturating_mul(4);
-    let rda_layers = (spec.layers.saturating_sub(spec.mla_layers.len())) as u64;
-    let width = spec.heads * spec.head_dim;
-    let joined_conv_taps = rda_layers
-        .saturating_mul(3)
-        .saturating_mul(width)
-        .saturating_mul(spec.conv_kernel)
-        .saturating_mul(4);
-    expansion_bytes = expansion_bytes
-        .saturating_add(mla_factor_bytes)
-        .saturating_add(joined_conv_taps);
-
-    // Recurrent DeltaNet state + conv ring + MLA latent KV cache + scratch.
-    let recurrent_per_layer = spec.heads * spec.head_dim * spec.head_dim * 4
-        + 3 * width * spec.conv_kernel.saturating_sub(1) * 4;
-    let fixed_state = rda_layers.saturating_mul(recurrent_per_layer);
     let context_cells = u64::from(engine.context_limit.unwrap_or(INITIAL_CELLS as u32));
-    let kv_bytes = context_cells.saturating_mul(RAON_KV_BYTES_PER_POSITION);
-    let chunk = 64u64;
-    let scratch_bytes = (chunk * spec.hidden * 8
-        + chunk * 3 * width * 3
-        + chunk * spec.dense_inter * 4
-        + spec.vocab)
-        * 4;
+    #[cfg(feature = "native-cuda")]
+    let (kv_bytes, fixed_state, scratch_bytes, headroom_base, extra_expansion) = {
+        let (_, _, _, [kv_per_pos, work_base, scratch_bytes]) =
+            raon1::cuda::Raon1Device::plan_demand_summary(spec, &hy, 0)
+                .map_err(|e| map_eng_err(engine, e))?;
+        let taps = (spec.layers.saturating_sub(spec.mla_layers.len()) as u64)
+            .saturating_mul(3 * spec.heads * spec.head_dim * spec.conv_kernel * 4);
+        let mla = (spec.mla_layers.len() as u64)
+            .saturating_mul(2 * spec.heads * spec.kv_latent * spec.head_dim * 4);
+        (
+            context_cells.saturating_mul(kv_per_pos),
+            work_base
+                .saturating_sub(mla)
+                .saturating_sub(taps)
+                .saturating_sub(scratch_bytes),
+            scratch_bytes,
+            DEVICE.raon_headroom,
+            mla.saturating_add(taps),
+        )
+    };
+    #[cfg(not(feature = "native-cuda"))]
+    let (kv_bytes, fixed_state, scratch_bytes, headroom_base, extra_expansion) = {
+        let passes = raon1::planned_loop_passes().map_err(|e| map_eng_err(engine, e))?;
+        let extra = (passes.saturating_sub(1)) as u64;
+        let loop_mla = spec
+            .mla_layers
+            .iter()
+            .filter(|&&l| (raon1::LOOP_CORE.0..=raon1::LOOP_CORE.1).contains(&l))
+            .count() as u64;
+        let base_mla = spec.mla_layers.len() as u64;
+        let total_mla = base_mla.saturating_add(extra.saturating_mul(loop_mla));
+        let loop_rda =
+            ((raon1::LOOP_CORE.1 - raon1::LOOP_CORE.0 + 1) as u64).saturating_sub(loop_mla);
+        let base_rda = (spec.layers.saturating_sub(spec.mla_layers.len())) as u64;
+        let total_rda = base_rda.saturating_add(extra.saturating_mul(loop_rda));
+        let width = spec.heads * spec.head_dim;
+        let mla = total_mla.saturating_div(total_mla.max(1)).saturating_mul(
+            (spec.mla_layers.len() as u64)
+                .saturating_mul(2 * spec.heads * spec.kv_latent * spec.head_dim * 4),
+        );
+        let taps = base_rda.saturating_mul(3 * width * spec.conv_kernel * 4);
+        let rec_per_visit = spec.heads * spec.head_dim * spec.head_dim * 4
+            + 3 * width * spec.conv_kernel.saturating_sub(1) * 4;
+        let kv_per_pos = total_mla
+            .saturating_mul(RAON_KV_BYTES_PER_POSITION)
+            .saturating_div(base_mla.max(1));
+        let chunk = 64u64;
+        let ws = (chunk * spec.hidden * 8
+            + chunk * 3 * width * 3
+            + chunk * spec.dense_inter * 4
+            + spec.vocab)
+            * 4;
+        (
+            context_cells.saturating_mul(kv_per_pos),
+            total_rda.saturating_mul(rec_per_visit),
+            ws,
+            DEVICE.raon_headroom,
+            mla.saturating_add(taps),
+        )
+    };
+    let expansion_and_repack_bytes = expansion_bytes.saturating_add(extra_expansion);
+    let persistent_and_staging_bytes =
+        RAON_ASYNC_STAGE_BYTES.saturating_add(RAON_STEP_PARAMS_BYTES);
+    let non_kv_base = expansion_and_repack_bytes
+        .saturating_add(fixed_state)
+        .saturating_add(scratch_bytes)
+        .saturating_add(persistent_and_staging_bytes)
+        .saturating_add(headroom_base);
+    let kv_per_cell = kv_bytes.checked_div(context_cells.max(1)).unwrap_or(0);
+    let device_reserve_bytes = kv_device_reserve("raon1", non_kv_base, kv_per_cell, context_cells)
+        .map_err(|e| map_eng_err(engine, e))?;
+    let (resident_weights, host_spilled) = resolve_spill_for_budget(
+        "raon1",
+        &summary,
+        device_reserve_bytes,
+        &["FIFI_HOST_EXPERT_BYTES"],
+        budget,
+    )
+    .map_err(|e| map_eng_err(engine, e))?;
+    let _ = non_routed_bytes;
 
     Ok(RuntimeMemoryDemand {
         family: engine.family.clone(),
         referenced_files: resolved.unique_files,
         unique_file_bytes: resolved.unique_bytes,
         deduplicated_links: resolved.deduplicated_links,
-        weights_device_bytes,
-        expansion_and_repack_bytes: expansion_bytes,
+        weights_device_bytes: resident_weights,
+        expansion_and_repack_bytes,
         inference_state_bytes: fixed_state.saturating_add(kv_bytes),
         workspace_and_peak_bytes: scratch_bytes,
-        persistent_and_staging_bytes: RAON_ASYNC_STAGE_BYTES.saturating_add(RAON_STEP_PARAMS_BYTES),
-        host_pinned_and_staging_bytes: RAON_ASYNC_STAGE_BYTES,
-        host_persistent_bytes: 0,
-        headroom_bytes: DEVICE.raon_headroom,
+        persistent_and_staging_bytes,
+        host_pinned_and_staging_bytes: RAON_ASYNC_STAGE_BYTES.saturating_add(host_spilled),
+        host_persistent_bytes: host_spilled,
+        headroom_bytes: headroom_base,
     })
 }
 
-fn plan_q36_demand(engine: &EngineConfig, dense_only: bool) -> Result<RuntimeMemoryDemand, String> {
+fn plan_q36_demand(
+    engine: &EngineConfig,
+    dense_only: bool,
+    budget: PhysicalAdmissionBudget,
+) -> Result<RuntimeMemoryDemand, String> {
     if let Some(opts) = &engine.qwen36 {
         check_weight_format(opts.weight_format.as_deref()).map_err(|e| map_eng_err(engine, e))?;
     }
@@ -535,33 +673,9 @@ fn plan_q36_demand(engine: &EngineConfig, dense_only: bool) -> Result<RuntimeMem
 
     let dense_set: HashSet<&str> = model.plan().dense_names().into_iter().collect();
     let header = model.weights.header();
-    let (dense_bytes, expert_bytes, expansion_bytes, largest_tensor) =
+    let (dense_bytes, _expert_bytes, expansion_bytes, largest_tensor, routed_summary) =
         account_gguf_split_tensors(header, Some(&dense_set), &[], false)
             .map_err(|e| map_eng_err(engine, e))?;
-
-    let tiered = engine.qwen36.as_ref().and_then(|q| q.tiered);
-    let (weights_device_bytes, host_spilled_experts, headroom_bytes) =
-        if let Some(tiered_opts) = tiered {
-            let total_experts = u64::from(QWEN3_6_35B_A3B.experts);
-            let per_expert = expert_bytes.checked_div(total_experts).unwrap_or(0);
-            let held_slots = match tiered_opts.slots {
-                Some(SlotRequest::Exactly(n)) => u64::try_from(n).unwrap_or(total_experts),
-                Some(SlotRequest::Fit) | None => 8u64.min(total_experts),
-            };
-            let tier_experts = per_expert.saturating_mul(held_slots);
-            let spilled = expert_bytes.saturating_sub(tier_experts);
-            (
-                dense_bytes.saturating_add(tier_experts),
-                spilled,
-                DEVICE.expert_tier_headroom,
-            )
-        } else {
-            (
-                dense_bytes.saturating_add(expert_bytes),
-                0,
-                DEVICE.load_headroom,
-            )
-        };
 
     let kv_mode = match engine.qwen36.as_ref().and_then(|q| q.kv_dtype.as_deref()) {
         Some("f32" | "fp16") => KvDtype::F32,
@@ -576,10 +690,84 @@ fn plan_q36_demand(engine: &EngineConfig, dense_only: bool) -> Result<RuntimeMem
         .or(engine.context_limit)
         .unwrap_or(Q36_MAX_CONTEXT_FLOOR);
     let delta_state = delta_state_bytes(&QWEN3_6_35B_A3B).map_err(|e| map_eng_err(engine, e))?;
-    let inference_state_bytes =
-        delta_state.saturating_add(kv_per_pos.saturating_mul(u64::from(ctx)));
+    let kv_bytes = kv_per_pos.saturating_mul(u64::from(ctx));
+    let inference_state_bytes = delta_state.saturating_add(kv_bytes);
     let workspace_and_peak_bytes = DEVICE.part_charge.saturating_add(DEVICE.spare_min);
     let staging_peak = largest_tensor.min(DEVICE.part_charge);
+    let persistent_base = DEVICE
+        .load_unplanned
+        .saturating_add(largest_tensor.min(128 * MIB));
+
+    let tiered = engine.qwen36.as_ref().and_then(|q| q.tiered);
+    let (weights_device_bytes, persistent_and_staging_bytes, host_spilled_experts, headroom_bytes) =
+        if let Some(tiered_opts) = tiered {
+            let fixed_before_tiered = dense_bytes
+                .saturating_add(expansion_bytes)
+                .saturating_add(inference_state_bytes)
+                .saturating_add(workspace_and_peak_bytes)
+                .saturating_add(persistent_base)
+                .saturating_add(DEVICE.admission_margin);
+            let free_after_fixed = if let Some(free_dev) = budget.free_device_bytes {
+                let avail = free_dev.saturating_sub(budget.outstanding_device_reservations_bytes);
+                let Some(rest) = avail.checked_sub(fixed_before_tiered) else {
+                    return Err(refuse_plan(
+                        engine,
+                        format!(
+                            "tiered overcommitted: fixed non-expert demand {fixed_before_tiered} B exceeds available device budget {avail} B"
+                        ),
+                    ));
+                };
+                Some(rest)
+            } else {
+                None
+            };
+            let host_shape = HostShape::from_spec(&QWEN3_6_35B_A3B, ROTARY_DIM)
+                .map_err(|e| map_eng_err(engine, e))?;
+            let slot_req = match tiered_opts.slots {
+                Some(SlotRequest::Exactly(n)) => Some(n),
+                Some(SlotRequest::Fit) | None => None,
+            };
+            let summary = qwen36::tiered::plan_tiered_demand_from_header(
+                header,
+                &host_shape,
+                slot_req,
+                free_after_fixed,
+                (DEVICE.load_headroom, 0),
+            )
+            .map_err(|e| map_eng_err(engine, e))?;
+            (
+                dense_bytes.saturating_add(summary.hot_bank_bytes),
+                persistent_base.saturating_add(summary.cold_staging_bytes),
+                summary.host_cold_bytes,
+                summary
+                    .fit_plan
+                    .reserve_bytes
+                    .saturating_add(DEVICE.admission_margin),
+            )
+        } else {
+            let base_non_kv = delta_state
+                .saturating_add(expansion_bytes)
+                .saturating_add(workspace_and_peak_bytes)
+                .saturating_add(persistent_base)
+                .saturating_add(DEVICE.load_headroom)
+                .saturating_add(DEVICE.admission_margin);
+            let device_reserve = kv_device_reserve("q36", base_non_kv, kv_per_pos, u64::from(ctx))
+                .map_err(|e| map_eng_err(engine, e))?;
+            let (resident_weights, spilled) = resolve_spill_for_budget(
+                "q36",
+                &routed_summary,
+                device_reserve,
+                &["FIFI_HOST_EXPERT_BYTES"],
+                budget,
+            )
+            .map_err(|e| map_eng_err(engine, e))?;
+            (
+                resident_weights,
+                persistent_base,
+                spilled,
+                DEVICE.load_headroom.saturating_add(DEVICE.admission_margin),
+            )
+        };
 
     Ok(RuntimeMemoryDemand {
         family: engine.family.clone(),
@@ -590,16 +778,14 @@ fn plan_q36_demand(engine: &EngineConfig, dense_only: bool) -> Result<RuntimeMem
         expansion_and_repack_bytes: expansion_bytes,
         inference_state_bytes,
         workspace_and_peak_bytes,
-        persistent_and_staging_bytes: DEVICE
-            .load_unplanned
-            .saturating_add(largest_tensor.min(128 * MIB)),
+        persistent_and_staging_bytes,
         host_pinned_and_staging_bytes: host_spilled_experts.saturating_add(staging_peak),
         host_persistent_bytes: host_spilled_experts,
-        headroom_bytes: headroom_bytes.saturating_add(DEVICE.admission_margin),
+        headroom_bytes,
     })
 }
 
-/// Computes `(dense_bytes, expert_bytes, expansion_bytes, largest_tensor_bytes)` for a GGUF header.
+/// Computes `(dense_bytes, expert_bytes, expansion_bytes, largest_tensor_bytes, routed_summary)` for a GGUF header.
 ///
 /// When `dense_set` is `Some(set)`, matrices in `set` are sized with Q8_0 promotion; when `None`,
 /// 2D plain-float matrices (except `output.weight` and excluded tensors) are promoted to Q8_0.
@@ -608,11 +794,12 @@ fn account_gguf_split_tensors(
     dense_set: Option<&HashSet<&str>>,
     excluded: &[&str],
     check_native: bool,
-) -> Result<(u64, u64, u64, u64), EngError> {
+) -> Result<(u64, u64, u64, u64, RoutedWeightSummary), EngError> {
     let mut dense_bytes = 0u64;
     let mut expert_bytes = 0u64;
     let mut expansion_bytes = 0u64;
     let mut largest_tensor = 0u64;
+    let mut role_entries = Vec::new();
 
     for tensor in header.tensors() {
         let name = tensor.name();
@@ -646,13 +833,28 @@ fn account_gguf_split_tensors(
             native
         };
         largest_tensor = largest_tensor.max(dev);
-        if name.ends_with("_exps.weight") {
-            expert_bytes = expert_bytes.saturating_add(dev);
-        } else {
+        let is_exps = name.ends_with("_exps.weight") || is_routed_expert_stack_name(name);
+        let role = if !is_exps {
             dense_bytes = dense_bytes.saturating_add(dev);
-        }
+            RoutedWeightRole::NonRouted
+        } else {
+            expert_bytes = expert_bytes.saturating_add(dev);
+            if dims.len() == 3 && is_routed_expert_stack_name(name) && ty.is_tiled_block_quant() {
+                RoutedWeightRole::RoutedSpillable
+            } else {
+                RoutedWeightRole::RoutedNonSpillable
+            }
+        };
+        role_entries.push((role, dev));
     }
-    Ok((dense_bytes, expert_bytes, expansion_bytes, largest_tensor))
+    let summary = RoutedWeightSummary::from_entries(role_entries)?;
+    Ok((
+        dense_bytes,
+        expert_bytes,
+        expansion_bytes,
+        largest_tensor,
+        summary,
+    ))
 }
 
 fn flash_next_exl3_state_bytes(
@@ -700,7 +902,54 @@ fn flash_next_exl3_state_bytes(
     )
 }
 
-fn plan_flash_next_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, String> {
+fn resolve_spill_for_budget(
+    label: &'static str,
+    summary: &RoutedWeightSummary,
+    device_reserve_bytes: u64,
+    override_env_vars: &[&str],
+    budget: PhysicalAdmissionBudget,
+) -> Result<(u64, u64), EngError> {
+    let moe_cfg = MoeEvictConfig::from_env()?;
+    let (explicit_override, _) =
+        resolve_host_expert_bytes_override(override_env_vars, |var| std::env::var_os(var))?;
+    if moe_cfg.enable_override == Some(true) {
+        let total_routed = summary.routed_bytes()?;
+        let (kept, spilled) = adjust_expert_bytes_with(total_routed, &moe_cfg, explicit_override);
+        let resident = summary
+            .resident_non_spillable_bytes()?
+            .saturating_add(kept.min(summary.spillable_routed_bytes));
+        let final_spilled = summary.total_device_bytes()?.saturating_sub(resident);
+        return Ok((
+            resident,
+            final_spilled.max(spilled.min(summary.spillable_routed_bytes)),
+        ));
+    }
+    let free_device_bytes = budget.free_device_bytes.unwrap_or(u64::MAX);
+    let plan = plan_routed_host_spill(
+        label,
+        summary,
+        DevicePlacementBudget {
+            free_device_bytes,
+            device_reserve_bytes,
+            outstanding_reservations_bytes: budget.outstanding_device_reservations_bytes,
+            temporary_staging_bytes: 0,
+            topology: budget.topology,
+        },
+        HostPlacementBudget {
+            unreserved_host_bytes: budget.host_available_bytes.unwrap_or(u64::MAX / 2),
+            host_headroom_bytes: 0,
+            prior_host_commitments_bytes: 0,
+            temporary_staging_bytes: 0,
+        },
+        explicit_override,
+    )?;
+    Ok((plan.resident_device_bytes, plan.planned_host_bytes))
+}
+
+fn plan_flash_next_demand(
+    engine: &EngineConfig,
+    budget: PhysicalAdmissionBudget,
+) -> Result<RuntimeMemoryDemand, String> {
     let config_path = engine.model_dir.join("config.json");
     let index_path = engine.model_dir.join("model.safetensors.index.json");
     if config_path.is_file() && index_path.is_file() {
@@ -723,9 +972,116 @@ fn plan_flash_next_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, 
         let resolved = resolve_referenced_files(&all_paths).map_err(|e| map_eng_err(engine, e))?;
         require_nonempty_files(engine, &resolved)?;
 
-        let (expansion, trunk_bytes) = flash_next_pack_runtime_bytes(&engine.model_dir, &pack);
         let ctx = u64::from(engine.context_limit.unwrap_or(INITIAL_CELLS as u32));
         let index_format = QsaIndexFormat::from_env().map_err(|e| map_eng_err(engine, e))?;
+
+        #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+        if let Ok((shape, _)) = flash_next::model_shape(&config_bytes) {
+            use crate::family::admission_sketch::{
+                ADMISSION_UNCERTAINTY_BAND_BYTES, FIXED_ADMISSION_MARGIN_BYTES,
+                PREFILL_SPARE_MIN_BYTES,
+            };
+            use crate::family::mem::moe_context::{
+                HostFrame, HostMemory, KvFormat as TierKvFormat, TierInputs, TierShape,
+            };
+            use flash_next::load::exl3_pack::inspect_flash_pack;
+            use flash_next::moe::load_plan::FlashLoadPlan;
+
+            let ckpt = crate::weights::exl3::Checkpoint::open(&engine.model_dir)
+                .map_err(|e| map_eng_err(engine, e))?;
+            let report = inspect_flash_pack(&ckpt.source, &ckpt.model_config)
+                .map_err(|e| map_eng_err(engine, e))?;
+            let ring_budget = flash_next::settings::ring_budget_bytes(
+                std::env::var("INFERENCE_FLASH_NEXT_RING_BUDGET")
+                    .ok()
+                    .as_deref(),
+            )
+            .map_err(|e| map_eng_err(engine, e))?;
+            let min_slots = shape.moe.top_k() + 1;
+            let host_avail = budget.host_available_bytes.unwrap_or(u64::MAX / 2);
+            let host = HostMemory::with_floor(host_avail, host_avail, 0);
+            let solve_exl3 = |free_vram: u64| -> Result<FlashLoadPlan, EngError> {
+                let placeholder = TierShape::from_pack(1, 1, shape.moe.top_k(), 1)?;
+                let card = TierInputs::measured(
+                    placeholder,
+                    (0, 0),
+                    crate::family::device_budget::KvPlan {
+                        positions: 1,
+                        bytes_per_position: 1,
+                    },
+                    free_vram,
+                    HostFrame::with_default_terms(host),
+                    0,
+                );
+                Ok(
+                    FlashLoadPlan::new(&report, &ckpt.model_config, ngram_bytes, card)?
+                        .with_index_format(index_format),
+                )
+            };
+            let reserve_sum = DEVICE
+                .runtime_overhead_floor
+                .saturating_add(DEVICE.part_charge)
+                .saturating_add(FIXED_ADMISSION_MARGIN_BYTES as u64)
+                .saturating_add(PREFILL_SPARE_MIN_BYTES as u64)
+                .saturating_add(ADMISSION_UNCERTAINTY_BAND_BYTES);
+            let free_vram = match budget.free_device_bytes {
+                Some(free) => free.saturating_sub(budget.outstanding_device_reservations_bytes),
+                None => {
+                    let probe_plan =
+                        solve_exl3(u64::MAX / 2).map_err(|e| map_eng_err(engine, e))?;
+                    let probe_load = probe_plan
+                        .at_context(ctx, TierKvFormat::F16, min_slots)
+                        .map_err(|e| map_eng_err(engine, e))?;
+                    probe_load
+                        .trunk_bytes
+                        .saturating_add(probe_plan.delta_state_bytes)
+                        .saturating_add(probe_load.kv_bytes)
+                        .saturating_add(
+                            (min_slots as u64)
+                                .saturating_mul(probe_load.context.plan.shape().slot_cost()),
+                        )
+                        .saturating_add(reserve_sum)
+                        .saturating_add(ring_budget)
+                }
+            };
+            let plan = solve_exl3(free_vram.saturating_sub(ring_budget))
+                .map_err(|e| map_eng_err(engine, e))?;
+            let load = plan
+                .at_context(ctx, TierKvFormat::F16, min_slots)
+                .map_err(|e| map_eng_err(engine, e))?;
+            let expansion = report.device_bytes.saturating_sub(pack.payload_bytes);
+            let host_cold = load.context.plan.cold_bytes();
+            let host_persistent = load
+                .embedding_bytes
+                .saturating_add(host_cold)
+                .saturating_add(load.ngram_bytes);
+            return Ok(RuntimeMemoryDemand {
+                family: engine.family.clone(),
+                referenced_files: resolved.unique_files,
+                unique_file_bytes: resolved.unique_bytes,
+                deduplicated_links: resolved
+                    .deduplicated_links
+                    .saturating_add(pack.files.deduplicated_links),
+                weights_device_bytes: load
+                    .trunk_bytes
+                    .saturating_add(load.context.plan.bank_bytes()),
+                expansion_and_repack_bytes: expansion,
+                inference_state_bytes: load.kv_bytes.saturating_add(plan.delta_state_bytes),
+                workspace_and_peak_bytes: DEVICE
+                    .part_charge
+                    .saturating_add(DEVICE.runtime_overhead_floor),
+                persistent_and_staging_bytes: ring_budget
+                    .saturating_add(DEVICE.load_unplanned)
+                    .saturating_add(pack.largest_tensor_bytes),
+                host_pinned_and_staging_bytes: DEVICE.part_charge.saturating_add(host_persistent),
+                host_persistent_bytes: host_persistent,
+                headroom_bytes: (FIXED_ADMISSION_MARGIN_BYTES as u64)
+                    .saturating_add(PREFILL_SPARE_MIN_BYTES as u64)
+                    .saturating_add(ADMISSION_UNCERTAINTY_BAND_BYTES),
+            });
+        }
+
+        let (expansion, trunk_bytes) = flash_next_pack_runtime_bytes(&engine.model_dir, &pack);
         let (inference_state_bytes, workspace_and_peak_bytes) =
             flash_next_exl3_state_bytes(&config_bytes, ctx, index_format);
 
@@ -755,25 +1111,129 @@ fn plan_flash_next_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, 
     let selected = candidates
         .first()
         .ok_or_else(|| refuse_plan(engine, "no Flash-Next EXL3 pack or qwen4exp GGUF resolved"))?;
-    let (weights, files) = resolve_single_or_split_gguf(&selected.path, default_gguf_limits())
-        .map_err(|e| map_eng_err(engine, e))?;
-    require_nonempty_files(engine, &files)?;
-    let (trunk_bytes, expansion) = sum_non_expert_gguf_bytes(weights.header());
 
-    Ok(RuntimeMemoryDemand {
-        family: engine.family.clone(),
-        referenced_files: files.unique_files,
-        unique_file_bytes: files.unique_bytes,
-        deduplicated_links: files.deduplicated_links,
-        weights_device_bytes: trunk_bytes,
-        expansion_and_repack_bytes: expansion,
-        inference_state_bytes: DEVICE.spare_min,
-        workspace_and_peak_bytes: DEVICE.part_charge,
-        persistent_and_staging_bytes: DEVICE.load_unplanned,
-        host_pinned_and_staging_bytes: files.unique_bytes.min(DEVICE.part_charge),
-        host_persistent_bytes: 0,
-        headroom_bytes: DEVICE.load_headroom,
-    })
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    {
+        use crate::family::admission_sketch::{
+            ADMISSION_UNCERTAINTY_BAND_BYTES, FIXED_ADMISSION_MARGIN_BYTES, PREFILL_SPARE_MIN_BYTES,
+        };
+        use crate::family::mem::moe_context::{HostMemory, KvFormat as TierKvFormat};
+        use flash_next::load::gguf::{GgufModel, plan::Card, plan::stack_alignment_reserve};
+
+        let model = GgufModel::open(&selected.path)
+            .map_err(|e| map_eng_err(engine, e))?
+            .ok_or_else(|| refuse_plan(engine, "no Flash-Next qwen4exp GGUF resolved"))?;
+        let files =
+            resolve_referenced_files(model.shard_paths()).map_err(|e| map_eng_err(engine, e))?;
+        require_nonempty_files(engine, &files)?;
+
+        let ring_budget = flash_next::settings::ring_budget_bytes(
+            std::env::var("INFERENCE_FLASH_NEXT_RING_BUDGET")
+                .ok()
+                .as_deref(),
+        )
+        .map_err(|e| map_eng_err(engine, e))?;
+        let index_format = QsaIndexFormat::from_env().map_err(|e| map_eng_err(engine, e))?;
+        let ctx_u32 = engine
+            .context_limit
+            .unwrap_or(INITIAL_CELLS as u32)
+            .min(model.config().max_positions);
+        let ctx = u64::from(ctx_u32);
+        let min_slots = model.config().top_k() + 1;
+        let host_avail = budget.host_available_bytes.unwrap_or(u64::MAX / 2);
+        let host = HostMemory::with_floor(host_avail, host_avail, 0);
+
+        let resolve_for = |free_vram: u64| -> Result<
+            (flash_next::moe::load_plan::FlashLoadPlan, u64),
+            EngError,
+        > {
+            let card = Card {
+                free_vram,
+                host,
+                ring_budget,
+            };
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            {
+                let (plan, arena) = model.load_plan_with_decode_arena(card, ctx_u32 as usize, 0)?;
+                Ok((plan.with_index_format(index_format), arena))
+            }
+            #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+            {
+                let plan = model.load_plan_staged(card)?;
+                Ok((plan.with_index_format(index_format), 0))
+            }
+        };
+
+        let free_vram = match budget.free_device_bytes {
+            Some(free) => free.saturating_sub(budget.outstanding_device_reservations_bytes),
+            None => {
+                let (probe_plan, probe_arena) =
+                    resolve_for(u64::MAX / 2).map_err(|e| map_eng_err(engine, e))?;
+                let probe_load = probe_plan
+                    .at_context(ctx, TierKvFormat::F16, min_slots)
+                    .map_err(|e| map_eng_err(engine, e))?;
+                let shape = probe_load.context.plan.shape();
+                let fixed_reserves = DEVICE
+                    .runtime_overhead_floor
+                    .saturating_add(DEVICE.part_charge)
+                    .saturating_add(FIXED_ADMISSION_MARGIN_BYTES as u64)
+                    .saturating_add(PREFILL_SPARE_MIN_BYTES as u64)
+                    .saturating_add(ADMISSION_UNCERTAINTY_BAND_BYTES);
+                probe_load
+                    .trunk_bytes
+                    .saturating_add(probe_plan.delta_state_bytes)
+                    .saturating_add(probe_load.kv_bytes)
+                    .saturating_add((min_slots as u64).saturating_mul(shape.slot_cost()))
+                    .saturating_add(probe_arena)
+                    .saturating_add(ring_budget)
+                    .saturating_add(
+                        stack_alignment_reserve(shape.layers)
+                            .map_err(|e| map_eng_err(engine, e))?,
+                    )
+                    .saturating_add(fixed_reserves)
+            }
+        };
+
+        let (plan, decode_arena) = resolve_for(free_vram).map_err(|e| map_eng_err(engine, e))?;
+        let load = plan
+            .at_context(ctx, TierKvFormat::F16, min_slots)
+            .map_err(|e| map_eng_err(engine, e))?;
+        let align_reserve = stack_alignment_reserve(load.context.plan.shape().layers)
+            .map_err(|e| map_eng_err(engine, e))?;
+        let host_persistent = load
+            .embedding_bytes
+            .saturating_add(load.context.plan.cold_bytes());
+        Ok(RuntimeMemoryDemand {
+            family: engine.family.clone(),
+            referenced_files: files.unique_files,
+            unique_file_bytes: files.unique_bytes,
+            deduplicated_links: files.deduplicated_links,
+            weights_device_bytes: load
+                .trunk_bytes
+                .saturating_add(load.context.plan.bank_bytes()),
+            expansion_and_repack_bytes: 0,
+            inference_state_bytes: load.kv_bytes.saturating_add(plan.delta_state_bytes),
+            workspace_and_peak_bytes: decode_arena
+                .saturating_add(DEVICE.part_charge)
+                .saturating_add(DEVICE.runtime_overhead_floor),
+            persistent_and_staging_bytes: ring_budget.saturating_add(align_reserve),
+            host_pinned_and_staging_bytes: host_persistent
+                .saturating_add(files.unique_bytes.min(DEVICE.part_charge)),
+            host_persistent_bytes: host_persistent,
+            headroom_bytes: (FIXED_ADMISSION_MARGIN_BYTES as u64)
+                .saturating_add(PREFILL_SPARE_MIN_BYTES as u64)
+                .saturating_add(ADMISSION_UNCERTAINTY_BAND_BYTES),
+        })
+    }
+
+    #[cfg(not(any(test, all(feature = "native-cuda", target_os = "linux"))))]
+    {
+        let _ = (selected, budget);
+        Err(refuse_plan(
+            engine,
+            "Flash-Next qwen4exp GGUF requires --features native-cuda on Linux",
+        ))
+    }
 }
 
 fn flash_next_pack_runtime_bytes(_dir: &Path, pack: &IndexedSafetensorsPlan) -> (u64, u64) {
@@ -894,76 +1354,6 @@ fn plan_inkling2_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, St
     })
 }
 
-struct FlintHeaderKv {
-    full_layers: u64,
-    swa_layers: u64,
-    heads_kv: u64,
-    head_dim: u64,
-    sliding_window: u64,
-    context: u64,
-}
-
-fn read_flint_header_kv(weights: &GgufWeights) -> Result<FlintHeaderKv, EngError> {
-    let header = weights.header();
-    let u32_key = |suffix: &str| -> Result<u64, EngError> {
-        let key = format!("{FLINT_GGUF_ARCHITECTURE}.{suffix}");
-        header
-            .meta_u32(&key)
-            .map(u64::from)
-            .filter(|&v| v > 0)
-            .ok_or_else(|| {
-                EngError::Checkpoint(format!("flint: {key} is missing, zero, or not u32"))
-            })
-    };
-    let block_count = u32_key("block_count")? as usize;
-    let heads_kv = u32_key("attention.head_count_kv")?;
-    let head_dim = u32_key("attention.key_length")?;
-    let context = u32_key("context_length")?;
-
-    let pattern_key = format!("{FLINT_GGUF_ARCHITECTURE}.attention.sliding_window_pattern");
-    let Some(MetaValue::Array(arr)) = header.meta(&pattern_key) else {
-        return Err(EngError::Checkpoint(format!(
-            "flint: {pattern_key} is missing or not an array"
-        )));
-    };
-    if arr.elem_type != 7 || arr.len as usize != block_count {
-        return Err(EngError::Checkpoint(format!(
-            "flint: {pattern_key} must be bool[{block_count}] (got elem_type={}, len={})",
-            arr.elem_type, arr.len
-        )));
-    }
-    let span =
-        usize::try_from(arr.byte_range.end.saturating_sub(arr.byte_range.start)).map_err(|_| {
-            EngError::Checkpoint("flint: sliding_window_pattern range overflows".into())
-        })?;
-    if span != block_count {
-        return Err(EngError::Checkpoint(format!(
-            "flint: {pattern_key} byte length {span} differs from {block_count}"
-        )));
-    }
-    let mut flags = vec![0u8; span];
-    weights.read_header_range(arr.byte_range.start, &mut flags)?;
-    let swa_layers = flags.iter().filter(|&&b| b != 0).count() as u64;
-    let full_layers = (block_count as u64).saturating_sub(swa_layers);
-    let sliding_window = if swa_layers > 0 {
-        u32_key("attention.sliding_window")?
-    } else {
-        header
-            .meta_u32(&format!(
-                "{FLINT_GGUF_ARCHITECTURE}.attention.sliding_window"
-            ))
-            .map_or(0, u64::from)
-    };
-    Ok(FlintHeaderKv {
-        full_layers,
-        swa_layers,
-        heads_kv,
-        head_dim,
-        sliding_window,
-        context,
-    })
-}
-
 fn adjust_expert_bytes_with(
     expert_bytes: u64,
     moe_cfg: &MoeEvictConfig,
@@ -988,16 +1378,6 @@ fn adjust_expert_bytes_with(
     }
 }
 
-fn adjust_expert_bytes_for_env(
-    expert_bytes: u64,
-    override_env_vars: &[&str],
-) -> Result<(u64, u64), EngError> {
-    let moe_cfg = MoeEvictConfig::from_env()?;
-    let (host_spill, _) =
-        resolve_host_expert_bytes_override(override_env_vars, |var| std::env::var_os(var))?;
-    Ok(adjust_expert_bytes_with(expert_bytes, &moe_cfg, host_spill))
-}
-
 fn embed_table_keep_free_bytes(header: &GgufHeader) -> u64 {
     let base = DEVICE
         .runtime_overhead_floor
@@ -1009,81 +1389,109 @@ fn embed_table_keep_free_bytes(header: &GgufHeader) -> u64 {
     base.saturating_add(table_bytes)
 }
 
-fn plan_flint_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, String> {
+fn plan_flint_demand(
+    engine: &EngineConfig,
+    budget: PhysicalAdmissionBudget,
+) -> Result<RuntimeMemoryDemand, String> {
     if has_gguf_checkpoint(&engine.model_dir) {
-        if !cfg!(any(
+        #[cfg(not(any(
             test,
             all(feature = "native-cuda", target_os = "linux"),
-            all(
-                feature = "native-metal",
-                target_os = "macos",
-                target_arch = "aarch64"
-            )
-        )) {
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )))]
+        {
+            let _ = budget;
             return Err(refuse_plan(
                 engine,
                 "Flint GGUF requires --features native-cuda on Linux or --features native-metal on Apple Silicon",
             ));
         }
-        let candidates = gguf_select::of_architecture(&engine.model_dir, FLINT_GGUF_ARCHITECTURE)
-            .map_err(|e| map_eng_err(engine, e))?;
-        let selected = candidates
-            .first()
-            .ok_or_else(|| refuse_plan(engine, "no valid Flint GGUF checkpoint resolved"))?;
-        let (weights, files) =
-            resolve_single_or_split_gguf_any_type(&selected.path, flint_gguf_limits())
+        #[cfg(any(
+            test,
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        ))]
+        {
+            let candidates =
+                gguf_select::of_architecture(&engine.model_dir, FLINT_GGUF_ARCHITECTURE)
+                    .map_err(|e| map_eng_err(engine, e))?;
+            let selected = candidates
+                .first()
+                .ok_or_else(|| refuse_plan(engine, "no valid Flint GGUF checkpoint resolved"))?;
+            let (weights, files) =
+                resolve_single_or_split_gguf_any_type(&selected.path, flint_gguf_limits())
+                    .map_err(|e| map_eng_err(engine, e))?;
+            require_nonempty_files(engine, &files)?;
+
+            let flint = flint::recipe::FlintGgufSpec::from_weights(&weights)
                 .map_err(|e| map_eng_err(engine, e))?;
-        require_nonempty_files(engine, &files)?;
+            let header = weights.header();
+            let (_, _, expansion_bytes, _, routed_summary) =
+                account_gguf_split_tensors(header, None, &[], false)
+                    .map_err(|e| map_eng_err(engine, e))?;
 
-        let kv_geom = read_flint_header_kv(&weights).map_err(|e| map_eng_err(engine, e))?;
-        let header = weights.header();
-        let (dense_bytes, expert_bytes, expansion_bytes, _largest) =
-            account_gguf_split_tensors(header, None, &[], false)
+            let swa_layers = flint.is_swa.iter().filter(|&&f| f).count();
+            let full_layers = flint.block_count.saturating_sub(swa_layers) as u64;
+            let row = KvRowShape {
+                heads_kv: flint.heads_kv as u64,
+                head_dim: flint.head_dim as u64,
+            };
+            let layer_per_pos = KvFormat::F16
+                .layer_position_bytes(row)
                 .map_err(|e| map_eng_err(engine, e))?;
-        let (kept_experts, spilled_experts) = adjust_expert_bytes_for_env(
-            expert_bytes,
-            &["FIFI_HOST_EXPERT_BYTES", "FIFI_FLINT_HOST_EXPERT_BYTES"],
-        )
-        .map_err(|e| map_eng_err(engine, e))?;
-
-        let row = KvRowShape {
-            heads_kv: kv_geom.heads_kv,
-            head_dim: kv_geom.head_dim,
-        };
-        let layer_per_pos = KvFormat::F16
-            .layer_position_bytes(row)
+            let target_ctx = u64::from(engine.context_limit.unwrap_or(INITIAL_CELLS as u32))
+                .min(flint.context as u64);
+            let full_kv_per_cell = full_layers.saturating_mul(layer_per_pos);
+            let slack = DEFAULT_CHUNK_ROWS as usize;
+            let swa_slots = (flint.sliding_window as u64).saturating_add(slack as u64);
+            let swa_bytes = (swa_layers as u64)
+                .saturating_mul(swa_slots)
+                .saturating_mul(layer_per_pos);
+            let full_kv_bytes = full_kv_per_cell.saturating_mul(target_ctx);
+            let keep_free = embed_table_keep_free_bytes(header);
+            let swa_full_reserve = swa_kv_device_reserve(
+                "flint",
+                keep_free,
+                swa_layers,
+                flint.sliding_window,
+                slack,
+                flint.heads_kv,
+                flint.head_dim,
+                full_kv_per_cell,
+                target_ctx,
+            )
             .map_err(|e| map_eng_err(engine, e))?;
-        let target_ctx =
-            u64::from(engine.context_limit.unwrap_or(INITIAL_CELLS as u32)).min(kv_geom.context);
-        let swa_slots = kv_geom
-            .sliding_window
-            .saturating_add(u64::from(DEFAULT_CHUNK_ROWS));
-        let swa_bytes = kv_geom
-            .swa_layers
-            .saturating_mul(swa_slots)
-            .saturating_mul(layer_per_pos);
-        let full_kv_bytes = kv_geom
-            .full_layers
-            .saturating_mul(target_ctx)
-            .saturating_mul(layer_per_pos);
-        let keep_free = embed_table_keep_free_bytes(header);
+            let headroom_bytes = DEVICE.flint_headroom.max(DEVICE.load_headroom);
+            let spill_reserve = swa_full_reserve
+                .saturating_add(headroom_bytes.saturating_sub(DEVICE.load_headroom))
+                .saturating_add(DEVICE.spare_min)
+                .saturating_add(expansion_bytes);
+            let (resident_weights, spilled_experts) = resolve_spill_for_budget(
+                "flint",
+                &routed_summary,
+                spill_reserve,
+                &["FIFI_HOST_EXPERT_BYTES", "FIFI_FLINT_HOST_EXPERT_BYTES"],
+                budget,
+            )
+            .map_err(|e| map_eng_err(engine, e))?;
 
-        return Ok(RuntimeMemoryDemand {
-            family: engine.family.clone(),
-            referenced_files: files.unique_files,
-            unique_file_bytes: files.unique_bytes,
-            deduplicated_links: files.deduplicated_links,
-            weights_device_bytes: dense_bytes.saturating_add(kept_experts),
-            expansion_and_repack_bytes: expansion_bytes,
-            inference_state_bytes: swa_bytes.saturating_add(full_kv_bytes),
-            workspace_and_peak_bytes: DEVICE.spare_min,
-            persistent_and_staging_bytes: keep_free
-                .saturating_add(DEVICE.load_unplanned)
-                .saturating_add(DEVICE.uncertainty_band),
-            host_pinned_and_staging_bytes: spilled_experts.saturating_add(DEVICE.part_charge),
-            host_persistent_bytes: spilled_experts,
-            headroom_bytes: DEVICE.flint_headroom.max(DEVICE.load_headroom),
-        });
+            return Ok(RuntimeMemoryDemand {
+                family: engine.family.clone(),
+                referenced_files: files.unique_files,
+                unique_file_bytes: files.unique_bytes,
+                deduplicated_links: files.deduplicated_links,
+                weights_device_bytes: resident_weights,
+                expansion_and_repack_bytes: expansion_bytes,
+                inference_state_bytes: swa_bytes.saturating_add(full_kv_bytes),
+                workspace_and_peak_bytes: DEVICE.spare_min,
+                persistent_and_staging_bytes: keep_free
+                    .saturating_add(DEVICE.load_unplanned)
+                    .saturating_add(DEVICE.uncertainty_band),
+                host_pinned_and_staging_bytes: spilled_experts.saturating_add(DEVICE.part_charge),
+                host_persistent_bytes: spilled_experts,
+                headroom_bytes,
+            });
+        }
     }
 
     if !cfg!(all(
@@ -1164,7 +1572,7 @@ fn plan_minicpm5_from_parts(
 ) -> Result<RuntimeMemoryDemand, String> {
     // MiniCPM5 streams `token_embd.weight` from host storage via `FileEmbedding` and uploads all
     // transformer layers + `output_norm.weight` + `output.weight` to CUDA (`minicpm5/step.rs`).
-    let (dense_bytes, expert_bytes, expansion_bytes, _) =
+    let (dense_bytes, expert_bytes, expansion_bytes, _, _) =
         account_gguf_split_tensors(header, None, &["token_embd.weight"], true)
             .map_err(|e| map_eng_err(engine, e))?;
     let host_spill = resolve_host_expert_bytes_override(&["FIFI_HOST_EXPERT_BYTES"], |var| {
@@ -1219,14 +1627,18 @@ fn plan_minicpm5_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, St
     plan_minicpm5_from_parts(engine, model.header(), model.spec(), resolved)
 }
 
-fn plan_sensenova_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, String> {
+fn plan_sensenova_demand(
+    engine: &EngineConfig,
+    budget: PhysicalAdmissionBudget,
+) -> Result<RuntimeMemoryDemand, String> {
     let cuda_enabled = std::env::var("FIFI_SENSENOVA_CUDA").is_ok_and(|v| v == "1");
-    plan_sensenova_demand_with(engine, cuda_enabled)
+    plan_sensenova_demand_with(engine, cuda_enabled, budget)
 }
 
 fn plan_sensenova_demand_with(
     engine: &EngineConfig,
     cuda_enabled: bool,
+    budget: PhysicalAdmissionBudget,
 ) -> Result<RuntimeMemoryDemand, String> {
     let path =
         sensenova::serve::select_gguf(&engine.model_dir).map_err(|e| map_eng_err(engine, e))?;
@@ -1234,7 +1646,7 @@ fn plan_sensenova_demand_with(
         .map_err(|e| map_eng_err(engine, e))?;
     require_nonempty_files(engine, &files)?;
     let header = weights.header();
-    let (total_weight_bytes, _, expansion, _) =
+    let (total_weight_bytes, _, expansion, _, _) =
         account_gguf_split_tensors(header, None, &[], false).map_err(|e| map_eng_err(engine, e))?;
     let embed_keep = embed_table_keep_free_bytes(header);
 
@@ -1251,19 +1663,31 @@ fn plan_sensenova_demand_with(
         );
     }
 
+    // Host CPU-only execution (`FIFI_SENSENOVA_CUDA != 1`) consumes zero device VRAM and holds
+    // weights plus host expansion/scratch in RAM.
+    let host_demand = total_weight_bytes.saturating_add(expansion);
+    if let Some(host_avail) = budget.host_available_bytes
+        && host_avail < host_demand
+    {
+        return Err(refuse_plan(
+            engine,
+            format!("CPU SenseNova host RAM demand {host_demand} B exceeds {host_avail} B"),
+        ));
+    }
+
     Ok(RuntimeMemoryDemand {
         family: engine.family.clone(),
         referenced_files: files.unique_files.clone(),
         unique_file_bytes: files.unique_bytes,
         deduplicated_links: files.deduplicated_links,
-        weights_device_bytes: total_weight_bytes,
-        expansion_and_repack_bytes: expansion,
+        weights_device_bytes: 0,
+        expansion_and_repack_bytes: 0,
         inference_state_bytes: 0,
-        workspace_and_peak_bytes: DEVICE.spare_min,
-        persistent_and_staging_bytes: DEVICE.load_unplanned,
-        host_pinned_and_staging_bytes: files.unique_bytes.min(DEVICE.part_charge),
-        host_persistent_bytes: 0,
-        headroom_bytes: DEVICE.load_headroom,
+        workspace_and_peak_bytes: 0,
+        persistent_and_staging_bytes: 0,
+        host_pinned_and_staging_bytes: 0,
+        host_persistent_bytes: host_demand,
+        headroom_bytes: 0,
     })
 }
 
@@ -1435,62 +1859,313 @@ mod tests {
         expert_cols: usize,
     ) {
         let mut out = b"GGUF".to_vec();
+        let n_tensors = 2u64 + is_swa.len() as u64;
         out.extend_from_slice(&3u32.to_le_bytes()); // v3
-        out.extend_from_slice(&2u64.to_le_bytes()); // 2 tensors
-        out.extend_from_slice(&8u64.to_le_bytes()); // 8 kv entries
+        out.extend_from_slice(&n_tensors.to_le_bytes());
+        let kv_count_at = out.len();
+        out.extend_from_slice(&0u64.to_le_bytes());
+        let mut kv_count = 0u64;
 
         let push_str = |buf: &mut Vec<u8>, s: &str| {
             buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
             buf.extend_from_slice(s.as_bytes());
         };
-        let push_kv_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+        let push_kv_str = |buf: &mut Vec<u8>, cnt: &mut u64, k: &str, v: &str| {
+            push_str(buf, k);
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            push_str(buf, v);
+            *cnt += 1;
+        };
+        let push_kv_u32 = |buf: &mut Vec<u8>, cnt: &mut u64, k: &str, v: u32| {
             push_str(buf, k);
             buf.extend_from_slice(&4u32.to_le_bytes());
             buf.extend_from_slice(&v.to_le_bytes());
+            *cnt += 1;
+        };
+        let push_kv_f32 = |buf: &mut Vec<u8>, cnt: &mut u64, k: &str, v: f32| {
+            push_str(buf, k);
+            buf.extend_from_slice(&6u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+            *cnt += 1;
+        };
+        let push_kv_bools = |buf: &mut Vec<u8>, cnt: &mut u64, k: &str, flags: &[bool]| {
+            push_str(buf, k);
+            buf.extend_from_slice(&9u32.to_le_bytes());
+            buf.extend_from_slice(&7u32.to_le_bytes());
+            buf.extend_from_slice(&(flags.len() as u64).to_le_bytes());
+            for &f in flags {
+                buf.push(u8::from(f));
+            }
+            *cnt += 1;
         };
 
-        push_str(&mut out, "general.architecture");
+        push_kv_str(&mut out, &mut kv_count, "general.architecture", "flint");
+        push_kv_u32(&mut out, &mut kv_count, "general.alignment", 32);
+        push_kv_u32(
+            &mut out,
+            &mut kv_count,
+            "flint.block_count",
+            is_swa.len() as u32,
+        );
+        push_kv_u32(&mut out, &mut kv_count, "flint.embedding_length", 256);
+        push_kv_u32(&mut out, &mut kv_count, "flint.attention.head_count", 8);
+        push_kv_u32(&mut out, &mut kv_count, "flint.attention.head_count_kv", 4);
+        push_kv_u32(&mut out, &mut kv_count, "flint.attention.key_length", 128);
+        push_kv_u32(&mut out, &mut kv_count, "flint.attention.value_length", 128);
+        push_kv_f32(
+            &mut out,
+            &mut kv_count,
+            "flint.attention.layer_norm_rms_epsilon",
+            1e-6,
+        );
+        push_kv_u32(
+            &mut out,
+            &mut kv_count,
+            "flint.attention.sliding_window",
+            512,
+        );
+        push_kv_u32(&mut out, &mut kv_count, "flint.context_length", 32_768);
+        push_kv_u32(&mut out, &mut kv_count, "flint.expert_count", 4);
+        push_kv_u32(&mut out, &mut kv_count, "flint.expert_used_count", 1);
+        push_kv_u32(
+            &mut out,
+            &mut kv_count,
+            "flint.expert_feed_forward_length",
+            256,
+        );
+        push_kv_u32(
+            &mut out,
+            &mut kv_count,
+            "flint.expert_shared_feed_forward_length",
+            256,
+        );
+        push_kv_bools(
+            &mut out,
+            &mut kv_count,
+            "flint.attention.sliding_window_pattern",
+            is_swa,
+        );
+        push_kv_bools(
+            &mut out,
+            &mut kv_count,
+            "flint.attention.rope_pattern",
+            is_swa,
+        );
+        push_str(&mut out, "tokenizer.ggml.tokens");
+        out.extend_from_slice(&9u32.to_le_bytes());
         out.extend_from_slice(&8u32.to_le_bytes());
-        push_str(&mut out, "flint");
+        out.extend_from_slice(&2u64.to_le_bytes());
+        push_str(&mut out, "a");
+        push_str(&mut out, "b");
+        kv_count += 1;
+        out[kv_count_at..kv_count_at + 8].copy_from_slice(&kv_count.to_le_bytes());
 
-        push_kv_u32(&mut out, "general.alignment", 32);
-        push_kv_u32(&mut out, "flint.block_count", is_swa.len() as u32);
-        push_kv_u32(&mut out, "flint.attention.head_count_kv", 4);
-        push_kv_u32(&mut out, "flint.attention.key_length", 128);
-        push_kv_u32(&mut out, "flint.attention.sliding_window", 512);
-        push_kv_u32(&mut out, "flint.context_length", 32_768);
-
-        push_str(&mut out, "flint.attention.sliding_window_pattern");
-        out.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
-        out.extend_from_slice(&7u32.to_le_bytes()); // BOOL
-        out.extend_from_slice(&(is_swa.len() as u64).to_le_bytes());
-        for &flag in is_swa {
-            out.push(u8::from(flag));
-        }
-
+        let mut off = 0u64;
         // Tensor 0: blk.0.attn_q.weight [dense_cols, 1] F16 -> promoted to Q8_0 (34 bytes per 32)
         push_str(&mut out, "blk.0.attn_q.weight");
         out.extend_from_slice(&2u32.to_le_bytes());
         out.extend_from_slice(&(dense_cols as u64).to_le_bytes());
         out.extend_from_slice(&1u64.to_le_bytes());
         out.extend_from_slice(&GgufType::F16.id().to_le_bytes());
-        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        off = off
+            .saturating_add((dense_cols * 2) as u64)
+            .next_multiple_of(32);
 
-        let t0_bytes = ((dense_cols * 2) as u64).next_multiple_of(32);
-        // Tensor 1: blk.0.ffn_gate_exps.weight [expert_cols, 1] Q4_K (144 B per 256)
+        // Tensor 1: blk.0.ffn_gate_exps.weight [expert_cols, 1, 1] Q4_K (144 B per 256)
         push_str(&mut out, "blk.0.ffn_gate_exps.weight");
-        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
         out.extend_from_slice(&(expert_cols as u64).to_le_bytes());
         out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
         out.extend_from_slice(&GgufType::Q4K.id().to_le_bytes());
-        out.extend_from_slice(&t0_bytes.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        off = off
+            .saturating_add(((expert_cols / 256) * 144) as u64)
+            .next_multiple_of(32);
+
+        // Tensors 2..: required shared expert tensor per routed layer
+        for i in 0..is_swa.len() {
+            push_str(&mut out, &format!("blk.{i}.ffn_gate_shexp.weight"));
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(&32u64.to_le_bytes());
+            out.extend_from_slice(&1u64.to_le_bytes());
+            out.extend_from_slice(&GgufType::F16.id().to_le_bytes());
+            out.extend_from_slice(&off.to_le_bytes());
+            off = off.saturating_add(64).next_multiple_of(32);
+        }
 
         while !out.len().is_multiple_of(32) {
             out.push(0);
         }
-        let t1_bytes = (expert_cols / 256) * 144;
-        out.resize(out.len() + t0_bytes as usize + t1_bytes, 0);
-        fs::write(path, out).unwrap();
+        let header_len = out.len() as u64;
+        fs::write(path, &out).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(header_len + off).unwrap();
+    }
+
+    fn write_sparse_q36_gguf(path: &Path) {
+        let inventory = gguf_model::Inventory::for_spec(&QWEN3_6_35B_A3B).unwrap();
+        let mut out = b"GGUF".to_vec();
+        let tensors = inventory.tensors();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&5u64.to_le_bytes());
+
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let push_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+            push_str(buf, k);
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+        push_str(&mut out, "general.architecture");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut out, "qwen35moe");
+        push_u32(&mut out, "qwen35moe.block_count", QWEN3_6_35B_A3B.layers);
+        push_u32(
+            &mut out,
+            "qwen35moe.embedding_length",
+            QWEN3_6_35B_A3B.hidden,
+        );
+        push_u32(&mut out, "qwen35moe.expert_count", QWEN3_6_35B_A3B.experts);
+        push_u32(
+            &mut out,
+            "qwen35moe.expert_used_count",
+            QWEN3_6_35B_A3B.top_k,
+        );
+
+        let mut off = 0u64;
+        for item in tensors {
+            let ty = match item.path() {
+                gguf_model::TensorPath::DeviceF32 => GgufType::F32,
+                gguf_model::TensorPath::DeviceTiled => {
+                    if is_routed_expert_stack_name(&item.name) {
+                        GgufType::Q4K
+                    } else {
+                        GgufType::Q80
+                    }
+                }
+            };
+            push_str(&mut out, &item.name);
+            out.extend_from_slice(&(item.dims.len() as u32).to_le_bytes());
+            for &d in &item.dims {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&ty.id().to_le_bytes());
+            out.extend_from_slice(&off.to_le_bytes());
+            let elems: u64 = item.dims.iter().product();
+            let bytes = elems / ty.block_elems() * ty.block_bytes();
+            off = off.saturating_add(bytes).next_multiple_of(32);
+        }
+        while !out.len().is_multiple_of(32) {
+            out.push(0);
+        }
+        let header_len = out.len() as u64;
+        fs::write(path, &out).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(header_len + off).unwrap();
+    }
+
+    fn write_sparse_raon1_gguf(path: &Path) {
+        let spec = raon1::RAON_1_MINI_PREVIEW;
+        let expected = spec.inventory();
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(expected.len() as u64).to_le_bytes());
+        let kv_count_at = out.len();
+        out.extend_from_slice(&0u64.to_le_bytes());
+        let mut kv_count = 0u64;
+
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let push_u32 = |buf: &mut Vec<u8>, cnt: &mut u64, k: &str, v: u64| {
+            push_str(buf, k);
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&(v as u32).to_le_bytes());
+            *cnt += 1;
+        };
+        let push_f32 = |buf: &mut Vec<u8>, cnt: &mut u64, k: &str, v: f32| {
+            push_str(buf, k);
+            buf.extend_from_slice(&6u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+            *cnt += 1;
+        };
+        push_str(&mut out, "general.architecture");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut out, "raon1");
+        kv_count += 1;
+        for (k, v) in [
+            ("raon1.block_count", spec.layers as u64),
+            ("raon1.embedding_length", spec.hidden),
+            ("raon1.vocab_size", spec.vocab),
+            ("raon1.attention.head_count", spec.heads),
+            ("raon1.attention.q_lora_rank", spec.q_lora),
+            ("raon1.attention.kv_lora_rank", spec.kv_latent),
+            ("raon1.attention.key_length", spec.kv_a_width),
+            ("raon1.attention.key_length_mla", spec.key_mla),
+            ("raon1.attention.value_length", spec.kv_latent),
+            ("raon1.attention.value_length_mla", spec.v_head),
+            ("raon1.kda.head_dim", spec.head_dim),
+            ("raon1.ssm.conv_kernel", spec.conv_kernel),
+            ("raon1.ssm.time_step_rank", spec.time_step_rank),
+            ("raon1.expert_count", spec.experts),
+            ("raon1.expert_used_count", spec.experts_used),
+            ("raon1.expert_shared_count", 1),
+            ("raon1.expert_feed_forward_length", spec.moe_inter),
+            ("raon1.feed_forward_length", spec.dense_inter),
+            ("raon1.leading_dense_block_count", spec.leading_dense as u64),
+            ("raon1.hyper_connection.count", spec.streams),
+            ("raon1.expert_gating_func", 2),
+            (
+                "raon1.rope.dimension_count",
+                spec.kv_a_width - spec.kv_latent,
+            ),
+        ] {
+            push_u32(&mut out, &mut kv_count, k, v);
+        }
+        for (k, v) in [
+            ("raon1.expert_weights_scale", 1.0f32),
+            ("raon1.attention.layer_norm_rms_epsilon", 1e-6),
+            ("raon1.attention.latent_norm_rms_epsilon", 1e-6),
+            ("raon1.hyper_connection.epsilon", 1e-6),
+            ("raon1.hyper_connection.magnitude", 1.0),
+            ("raon1.activation.situ_beta", 1.0),
+            ("raon1.activation.situ_linear_beta", 0.5),
+            ("raon1.kda.gate_lower_bound", -5.0),
+        ] {
+            push_f32(&mut out, &mut kv_count, k, v);
+        }
+        push_str(&mut out, "raon1.expert_weights_norm");
+        out.extend_from_slice(&7u32.to_le_bytes()); // BOOL
+        out.push(1);
+        kv_count += 1;
+        out[kv_count_at..kv_count_at + 8].copy_from_slice(&kv_count.to_le_bytes());
+
+        let mut off = 0u64;
+        for item in &expected {
+            push_str(&mut out, &item.name);
+            out.extend_from_slice(&(item.dims.len() as u32).to_le_bytes());
+            for &d in &item.dims {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&item.ty.id().to_le_bytes());
+            out.extend_from_slice(&off.to_le_bytes());
+            let elems: u64 = item.dims.iter().product();
+            let bytes = elems / item.ty.block_elems() * item.ty.block_bytes();
+            off = off.saturating_add(bytes).next_multiple_of(32);
+        }
+        while !out.len().is_multiple_of(32) {
+            out.push(0);
+        }
+        let header_len = out.len() as u64;
+        fs::write(path, &out).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(header_len + off).unwrap();
     }
 
     #[test]
@@ -1527,7 +2202,7 @@ mod tests {
     fn sensenova_gguf_resolves_ignores_unrelated_bins_and_accounts_expansion_and_headroom() {
         let dir = tempfile::tempdir().unwrap();
         let gguf = dir.path().join("model.gguf");
-        // 16384 F16 elems = 32768 bytes (< SMALL_VECTOR_BYTES 1 MiB) -> expands 2x to F32 on device!
+        // 16384 F16 elems = 32768 bytes (< SMALL_VECTOR_BYTES 1 MiB) -> expands 2x to F32 in CPU RAM.
         write_minimal_sensenova_gguf(&gguf, 16_384);
         // Unrelated files in the same directory are excluded.
         fs::write(
@@ -1537,14 +2212,27 @@ mod tests {
         .unwrap();
 
         let engine = test_engine("sense", "sensenova", dir.path().to_path_buf());
-        let demand =
-            plan_runtime_memory_demand_with_sensenova(&engine, false).expect("valid gguf resolves");
+        let demand = plan_runtime_memory_demand_with_sensenova(&engine, false)
+            .expect("valid CPU-mode gguf resolves");
         assert_eq!(demand.referenced_files.len(), 1);
         assert_eq!(demand.unique_file_bytes, fs::metadata(&gguf).unwrap().len());
-        // Expansion (+32768 B for small F16->F32) + headroom + unplanned >> raw file bytes!
-        assert!(demand.expansion_and_repack_bytes > 0);
-        assert!(demand.total_device_bytes() > demand.unique_file_bytes);
-        assert!(demand.required_mib() >= (DEVICE.load_headroom / MIB));
+        // Host CPU mode (`FIFI_SENSENOVA_CUDA != 1`) consumes zero GPU VRAM and tracks RAM demand.
+        assert_eq!(demand.weights_device_bytes, 0);
+        assert_eq!(demand.total_device_bytes(), 0);
+        assert_eq!(demand.required_mib(), 0);
+        assert!(demand.host_persistent_bytes > 32_768);
+
+        // Tight host RAM refuses CPU-mode SenseNova cleanly.
+        let tight = plan_sensenova_demand_with(
+            &engine,
+            false,
+            PhysicalAdmissionBudget {
+                host_available_bytes: Some(1024),
+                ..Default::default()
+            },
+        )
+        .expect_err("tight host RAM must refuse CPU-mode SenseNova");
+        assert!(tight.starts_with("memory_plan: "), "{tight}");
 
         // Corrupt GGUF fails closed even when CUDA KV sizing is enabled.
         let bad_dir = tempfile::tempdir().unwrap();
@@ -1557,7 +2245,7 @@ mod tests {
         engine: &EngineConfig,
         cuda_enabled: bool,
     ) -> Result<RuntimeMemoryDemand, String> {
-        plan_sensenova_demand_with(engine, cuda_enabled)
+        plan_sensenova_demand_with(engine, cuda_enabled, PhysicalAdmissionBudget::default())
     }
 
     #[test]
@@ -1604,7 +2292,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let gguf = dir.path().join("mini.gguf");
         write_minimal_sensenova_gguf(&gguf, 16_384);
-        let weights = GgufWeights::open_any_type(&gguf, default_gguf_limits(), None).unwrap();
+        let weights =
+            crate::weights::GgufWeights::open_any_type(&gguf, default_gguf_limits(), None).unwrap();
         let files = resolve_referenced_files(&[gguf]).unwrap();
         let engine = test_engine("mini", "minicpm5", dir.path().to_path_buf());
         let demand = plan_minicpm5_from_parts(
@@ -1767,5 +2456,210 @@ mod tests {
         assert_eq!(demand.weights_device_bytes, 0);
         assert_eq!(demand.headroom_bytes, DEVICE.bolt_headroom);
         assert_eq!(demand.required_mib(), DEVICE.bolt_headroom / MIB);
+    }
+
+    #[test]
+    fn flint_gguf_budget_spills_routed_stacks_to_host_and_fails_unified_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("flint.gguf");
+        // 512 MiB-scale routed expert stack (262_144 * 32 * 144 / 256? No: 262_144*4 Q4K = 589_824 B).
+        // Use 524_288 * 256 / 256 * 144 = 75_497_472 B (~72 MiB) routed stack so budget constraints
+        // force clean whole-stack spillover vs refusal cleanly without multi-GiB test allocation.
+        write_minimal_flint_gguf(&gguf, &[true, false], 256, 256 * 524_288);
+        let engine = test_engine("flint", "flint", dir.path().to_path_buf());
+
+        let unspilled = plan_runtime_memory_demand(&engine).expect("unconstrained flint resolves");
+        assert_eq!(unspilled.host_persistent_bytes, 0);
+        assert!(unspilled.weights_device_bytes >= 75_000_000);
+
+        // Tight budget that fits dense/reserve/KV (~1860 MiB) but cannot hold the 72 MiB routed stack
+        // triggers automatic whole-stack spillover via `plan_routed_host_spill`.
+        let tight_dev = unspilled.total_device_bytes() - 10 * MIB;
+        let spilled = plan_runtime_memory_demand_for_budget(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(tight_dev),
+                host_available_bytes: Some(2 * 1024 * MIB),
+                ..Default::default()
+            },
+        )
+        .expect("tight discrete budget spills routed stack to host");
+        assert!(spilled.host_persistent_bytes > 0);
+        assert!(spilled.total_device_bytes() <= tight_dev);
+
+        // Unified memory shares DRAM with host and fails closed rather than claiming host spill.
+        let unified_err = plan_runtime_memory_demand_for_budget(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(tight_dev),
+                host_available_bytes: Some(2 * 1024 * MIB),
+                topology: PlacementTopology::Unified {
+                    working_set_ceiling_bytes: None,
+                },
+                ..Default::default()
+            },
+        )
+        .expect_err("unified memory cannot relieve VRAM via host spill");
+        assert!(unified_err.starts_with("memory_plan: "), "{unified_err}");
+    }
+
+    #[test]
+    fn q36_tiered_gguf_uses_joint_tier_budget_and_fails_closed_on_invalid_slots() {
+        use crate::family::qwen::qwen36::settings::{Q36Options, TieredOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("q36.gguf");
+        write_sparse_q36_gguf(&gguf);
+
+        let mut engine = test_engine("q36", "qwen3_6_35b_a3b", dir.path().to_path_buf());
+        engine.qwen36 = Some(Q36Options {
+            tiered: Some(TieredOptions {
+                slots: Some(SlotRequest::Fit),
+                ..TieredOptions::default()
+            }),
+            context_limit: Some(2048),
+            ..Q36Options::default()
+        });
+
+        let demand_24g = plan_runtime_memory_demand_for_budget(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(24 * 1024 * MIB),
+                ..Default::default()
+            },
+        )
+        .expect("24 GiB Q36 tiered joint fit succeeds");
+        assert!(demand_24g.total_device_bytes() <= 24 * 1024 * MIB);
+        assert!(demand_24g.headroom_bytes >= DEVICE.load_headroom + DEVICE.admission_margin);
+
+        // 16 GiB requires host cold-expert spill; tighter 10 GiB spills even more cold experts.
+        let demand_16g = plan_runtime_memory_demand_for_budget(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(16 * 1024 * MIB),
+                ..Default::default()
+            },
+        )
+        .expect("16 GiB Q36 tiered joint fit succeeds");
+        assert!(demand_16g.total_device_bytes() <= 16 * 1024 * MIB);
+        assert!(demand_16g.host_persistent_bytes > 0);
+        assert!(demand_16g.weights_device_bytes < demand_24g.weights_device_bytes);
+
+        let demand_10g = plan_runtime_memory_demand_for_budget(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(10 * 1024 * MIB),
+                ..Default::default()
+            },
+        )
+        .expect("10 GiB Q36 tiered joint fit succeeds");
+        assert!(demand_10g.total_device_bytes() <= 10 * 1024 * MIB);
+        assert!(demand_10g.weights_device_bytes < demand_16g.weights_device_bytes);
+        assert!(demand_10g.host_persistent_bytes > demand_16g.host_persistent_bytes);
+
+        // Impossible budget refuses with memory_plan error.
+        let starved = plan_runtime_memory_demand_for_budget(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(512 * MIB),
+                ..Default::default()
+            },
+        )
+        .expect_err("512 MiB budget must refuse Q36 tiered");
+        assert!(starved.starts_with("memory_plan: "), "{starved}");
+
+        // Out-of-range explicit slots (> 256 experts) fail closed.
+        engine
+            .qwen36
+            .as_mut()
+            .unwrap()
+            .tiered
+            .as_mut()
+            .unwrap()
+            .slots = Some(SlotRequest::Exactly(257));
+        let bad_slots = plan_runtime_memory_demand(&engine).expect_err("257 slots must refuse");
+        assert!(bad_slots.starts_with("memory_plan: "), "{bad_slots}");
+    }
+
+    #[test]
+    fn flash_next_gguf_uses_load_plan_staged_and_honors_budget() {
+        use flash_next::load::gguf::testkit::{Spec, write_flash};
+
+        let written = write_flash(&Spec::default());
+        let mut engine = test_engine(
+            "flash-gguf",
+            "qwen3_8_flash_next",
+            written.dir.path().to_path_buf(),
+        );
+        engine.context_limit = Some(4096);
+
+        let min_demand = plan_runtime_memory_demand(&engine).expect("Flash-Next GGUF resolves");
+        assert!(min_demand.weights_device_bytes > 0);
+        assert!(min_demand.inference_state_bytes > 0);
+        assert!(min_demand.workspace_and_peak_bytes > 0);
+
+        let dev_24g = 24 * 1024 * MIB;
+        let demand_24g = plan_runtime_memory_demand_for_budget(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(dev_24g),
+                ..Default::default()
+            },
+        )
+        .expect("24 GiB Flash-Next GGUF plan succeeds");
+        assert!(demand_24g.total_device_bytes() <= dev_24g);
+
+        let tiny = plan_runtime_memory_demand_for_budget(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(2 * 1024 * MIB),
+                ..Default::default()
+            },
+        )
+        .expect_err("2 GiB budget must fail closed on Flash-Next GGUF");
+        assert!(tiny.starts_with("memory_plan: "), "{tiny}");
+    }
+
+    #[test]
+    fn raon1_loop_passes_parser_and_budget_accounting() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("raon1.gguf");
+        write_sparse_raon1_gguf(&gguf);
+        let engine = test_engine("raon1", "raon1", dir.path().to_path_buf());
+
+        let demand = plan_runtime_memory_demand(&engine).expect("sparse Raon-1 GGUF resolves");
+        assert!(demand.weights_device_bytes > 0);
+        assert!(demand.expansion_and_repack_bytes > 0);
+        assert!(demand.inference_state_bytes > 0);
+        assert_eq!(demand.headroom_bytes, DEVICE.raon_headroom);
+
+        // Tight budget that spills routed expert stacks works cleanly on discrete GPUs and fails
+        // on UnifiedMemory.
+        let tight = demand.total_device_bytes() - 10 * MIB;
+        let spilled = plan_runtime_memory_demand_for_budget(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(tight),
+                host_available_bytes: Some(32 * 1024 * MIB),
+                ..Default::default()
+            },
+        )
+        .expect("tight Raon-1 budget spills whole routed stacks");
+        assert!(spilled.host_persistent_bytes > 0);
+        assert!(spilled.total_device_bytes() <= tight);
+
+        let unified_err = plan_runtime_memory_demand_for_budget(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(tight),
+                host_available_bytes: Some(32 * 1024 * MIB),
+                topology: PlacementTopology::Unified {
+                    working_set_ceiling_bytes: None,
+                },
+                ..Default::default()
+            },
+        )
+        .expect_err("Raon-1 unified memory cannot spill to host");
+        assert!(unified_err.starts_with("memory_plan: "), "{unified_err}");
     }
 }

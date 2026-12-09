@@ -42,7 +42,7 @@ mod hyper_weights;
 pub(in super::super::super) mod native_f16;
 pub(super) mod ngram;
 pub(in crate::family::qwen::flash_next) mod placement;
-pub(in crate::family::qwen::flash_next) mod plan;
+pub(crate) mod plan;
 mod ple_weights;
 pub(super) mod projector;
 mod qwen4_recipe;
@@ -65,7 +65,7 @@ pub(in super::super) mod staged_trunk;
 pub(in super::super) mod start;
 pub(in crate::family::qwen::flash_next) mod tensors;
 #[cfg(test)]
-mod testkit;
+pub(crate) mod testkit;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(in super::super) mod token_feed;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -193,7 +193,7 @@ pub(in crate::family::qwen) const LIMITS: GgufLimits = GgufLimits {
 
 /// An opened Flash-Next GGUF: the checkpoint, its configuration and its tensor map.
 #[derive(Debug)]
-pub(in super::super) struct GgufModel {
+pub(crate) struct GgufModel {
     pub(in crate::family::qwen::flash_next) weights: std::sync::Arc<GgufWeights>,
     pub(super) config: GgufConfig,
     pub(super) map: TensorMap,
@@ -208,7 +208,7 @@ impl GgufModel {
     /// set whose first shard does): that one is an error naming why, because the model is
     /// there and unusable. A partial download of another model beside an EXL3 pack therefore
     /// leaves the pack's start alone.
-    pub(in super::super) fn open(model: &Path) -> Result<Option<Self>, EngError> {
+    pub(crate) fn open(model: &Path) -> Result<Option<Self>, EngError> {
         let Ok((_, files)) = gguf_select::candidates(model) else {
             return Ok(None);
         };
@@ -248,7 +248,12 @@ impl GgufModel {
         &self.weights.paths()[0]
     }
 
-    pub(in super::super) fn config(&self) -> &GgufConfig {
+    /// All resolved shard paths backing this model.
+    pub(crate) fn shard_paths(&self) -> &[std::path::PathBuf] {
+        self.weights.paths()
+    }
+
+    pub(crate) fn config(&self) -> &GgufConfig {
         &self.config
     }
 

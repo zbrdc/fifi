@@ -159,35 +159,7 @@ fn planned_max_context() -> Result<usize, EngError> {
     parse_max_context(text)
 }
 
-/// The looped-depth core: layers 12 to 22 (the coda, 23 and 24, is visited once).
-const LOOP_CORE: (usize, usize) = (12, 22);
-
-/// `FIFI_RAON_LOOP_PASSES`: passes over the looped-depth core. Unset is the stock single
-/// pass. Two passes is the experimental walk: per-pass state over shared weights, no trained
-/// adapter yet, so no reasoning-quality claim; default off. This build qualifies no deeper walk.
-fn planned_loop_passes() -> Result<usize, EngError> {
-    let Some(raw) = std::env::var_os("FIFI_RAON_LOOP_PASSES") else {
-        return Ok(1);
-    };
-    let text = raw
-        .to_str()
-        .ok_or_else(|| EngError::BadRequest("FIFI_RAON_LOOP_PASSES must be UTF-8".into()))?;
-    parse_loop_passes(text)
-}
-
-fn parse_loop_passes(text: &str) -> Result<usize, EngError> {
-    let passes = text.trim().parse::<usize>().map_err(|_| {
-        EngError::BadRequest(format!(
-            "FIFI_RAON_LOOP_PASSES={text:?} is not a valid integer"
-        ))
-    })?;
-    match passes {
-        1 | 2 => Ok(passes),
-        other => Err(EngError::BadRequest(format!(
-            "FIFI_RAON_LOOP_PASSES={other}: this build serves 1 and 2"
-        ))),
-    }
-}
+use super::{LOOP_CORE, planned_loop_passes};
 
 /// Diagnostic opt-in for unranked cold-boot expert eviction solely to fit `token_embd.weight`
 /// for CUDA Graph replay (`FIFI_RAON_MOE_EVICT_COLD_BOOT_EMBED=1`, default off).
@@ -453,6 +425,29 @@ pub(crate) type Stage = (String, Vec<f32>);
 pub(crate) use crate::family::step::walk::HeadRows;
 
 impl Raon1Device {
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn plan_demand_summary(
+        spec: Raon1Spec,
+        hy: &Hyper,
+        fixup_bytes: usize,
+    ) -> Result<(usize, Vec<Layer>, Vec<usize>, [u64; 3]), EngError> {
+        let passes = planned_loop_passes()?;
+        let visits = looped_visits(spec.layers, LOOP_CORE.0..=LOOP_CORE.1, passes)?;
+        let mla_of_slot = attention_slots(&visits, spec.mla_layers);
+        let mut layers: Vec<Layer> = visits
+            .into_iter()
+            .map(|v| layer_recipe(spec, hy, v.layer))
+            .collect();
+        number_slots(&mut layers);
+        let kv = kv_bytes_per_position(&layers);
+        let mla = (spec.mla_layers.len() * 2 * HEADS * RANK * HEAD_DIM * 4) as u64;
+        let plan = Count::default();
+        scratch(&plan, spec.vocab as usize, fixup_bytes)?;
+        let scratch_bytes = plan.total();
+        let work = mla + scratch_bytes + state_bytes(&layers)?;
+        Ok((passes, layers, mla_of_slot, [kv, work, scratch_bytes]))
+    }
+
     /// Opens the GGUF at `path` strictly and loads it onto the device. `context_limit` caps the
     /// positions the cache holds; `None` takes what the free device memory admits, up to the
     /// model's trained context. `announce` receives the planned context before the weights upload.
@@ -506,35 +501,26 @@ impl Raon1Device {
         crate::family::mem::alloc_sampler::sample("raon1_context");
         let stream = ctx.stream()?;
         let cuda_ctx_ms = t_ctx.elapsed().as_secs_f64() * 1e3;
-        let names: Vec<String> = spec
-            .inventory()
-            .into_iter()
-            .map(|expected| expected.name)
-            .filter(|name| {
-                name != "token_embd.weight"
-                    && !name.ends_with("attn_k_b.weight")
-                    && !name.ends_with("attn_v_b.weight")
-                    && !CONVS
-                        .iter()
-                        .any(|conv| name.ends_with(&format!("{conv}.weight")))
-            })
-            .collect();
-        let evict_cfg = MoeEvictConfig::from_env()?;
-        let cold_boot_embed = raon_cold_boot_embed_enabled()?;
-        let passes = planned_loop_passes()?;
-        let visits = looped_visits(spec.layers, LOOP_CORE.0..=LOOP_CORE.1, passes)?;
-        let mla_of_slot = attention_slots(&visits, spec.mla_layers);
-        let mut layers: Vec<Layer> = visits
-            .into_iter()
-            .map(|visit| layer_recipe(spec, &hy, visit.layer))
-            .collect();
-        number_slots(&mut layers);
-        let kv_per_position = kv_bytes_per_position(&layers);
+        let fixup = ctx.gemm_q_fixup_bytes()?;
+        let (passes, layers, mla_of_slot, [kv_per_position, work_base, scratch_bytes]) =
+            Self::plan_demand_summary(spec, &hy, fixup)?;
+        let state_and_margin = work_base + DEVICE.raon_headroom;
         let recurrence = RecurrenceDescriptor {
             passes,
             core: LOOP_CORE,
             adapter: String::new(),
         };
+        let names: Vec<String> = spec
+            .inventory()
+            .into_iter()
+            .map(|e| e.name)
+            .filter(|n| {
+                n != "token_embd.weight"
+                    && !n.ends_with("attn_k_b.weight")
+                    && !n.ends_with("attn_v_b.weight")
+                    && !CONVS.iter().any(|c| n.ends_with(&format!("{c}.weight")))
+            })
+            .collect();
         let dense = crate::family::step::recipe::dense_tensors(&layers, Some("output.weight"));
         let dense_refs: Vec<&str> = dense.iter().map(String::as_str).collect();
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -543,13 +529,8 @@ impl Raon1Device {
             &name_refs,
             &dense_refs,
         )?;
-        let mla_factor_bytes = (spec.mla_layers.len() * 2 * HEADS * RANK * HEAD_DIM * 4) as u64;
-        let fixup = ctx.gemm_q_fixup_bytes()?;
-        let plan = Count::default();
-        scratch(&plan, vocab, fixup)?;
-        let scratch_bytes = plan.total();
-        let state_and_margin =
-            mla_factor_bytes + scratch_bytes + state_bytes(&layers)? + DEVICE.raon_headroom;
+        let evict_cfg = MoeEvictConfig::from_env()?;
+        let cold_boot_embed = raon_cold_boot_embed_enabled()?;
         let target_kv = context_limit.unwrap_or(MIN_CONTEXT).max(MIN_CONTEXT) as u64;
         let free_boot = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
         let fits_boot = tensors
@@ -609,7 +590,7 @@ impl Raon1Device {
         announce(cells);
         let reserve = Reserve {
             kv_cache: cells as u64 * kv_per_position,
-            work: mla_factor_bytes + scratch_bytes + state_bytes(&layers)? + routed_bytes,
+            work: work_base + routed_bytes,
             headroom: DEVICE.raon_headroom,
         };
         let t_weights = std::time::Instant::now();
@@ -2251,6 +2232,7 @@ mod tests {
 
     #[test]
     fn loop_passes_serve_one_and_two_only() {
+        use super::super::parse_loop_passes;
         assert_eq!(parse_loop_passes("1").unwrap(), 1);
         assert_eq!(parse_loop_passes(" 2").unwrap(), 2);
         for refused in ["", "0", "3", "two"] {

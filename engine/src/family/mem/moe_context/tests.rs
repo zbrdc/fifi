@@ -391,3 +391,151 @@ fn tier_inputs_measured_golden_struct() {
     assert_eq!(inputs.host.memory.os_floor(), 8 * GIB);
     assert_eq!(inputs.host.terms, HostTerms::DEFAULT);
 }
+
+#[test]
+fn tier_plan_joint_staging_coordinates_hot_banks_and_host_tier() {
+    use crate::family::tier_budget::JointTieredMode;
+
+    let legacy_plain = TierPlan::new(&inputs(131_072, 2)).unwrap();
+    let env_plain = TierPlan::new_joint_from_env(&inputs(131_072, 2), None).unwrap();
+    assert_eq!(legacy_plain, env_plain);
+    assert_eq!(legacy_plain.device_stage(), None);
+    assert_eq!(legacy_plain.cold_stage_bytes(), 0);
+
+    // Constrain free VRAM after KV/state/arena to ~14 slots + 10 MiB spare above reserve so
+    // Legacy reserves 78 shared cold channels (~414 MiB) and drops hot slots from 14 to 9, while
+    // HotFirst packs all 14 hot slots first and updates host cold tiering consistently.
+    let shape_ref = shape();
+    let kv = KvPlan {
+        positions: 32_768,
+        bytes_per_position: position(2),
+    };
+    let non_expert = TRUNK_BYTES + STATE_BYTES;
+    let state = 64 * MIB;
+    let arena = 512 * MIB;
+    let reserve = 1400 * MIB;
+    let kv_bytes = kv.positions * kv.bytes_per_position;
+    let target_hot_bytes = 14 * shape_ref.slot_cost() + 10_000_000;
+    let usable = non_expert + state + arena + reserve + kv_bytes + target_hot_bytes;
+    let tight_inputs = TierInputs {
+        shape: shape_ref,
+        vram: VramBudget {
+            usable,
+            non_expert,
+            state,
+            arena,
+            desktop_reserve: reserve,
+        },
+        kv,
+        host: HostFrame::with_default_terms(HostMemory::from_pair(62 * GIB, 58 * GIB)),
+        ring_backing_bytes: 0,
+    };
+    let staging = TierStagingSpec {
+        cold_unit_bytes: 3 * EXPERT_BYTES,
+        legacy_cold_unit_bytes: 3 * EXPERT_BYTES,
+        cold_min_slots: 8,
+        cold_target_slots: 78,
+        exact_slots: false,
+        min_slots: Some(8),
+    };
+
+    let legacy =
+        TierPlan::new_joint(&tight_inputs, Some(staging), JointTieredMode::Legacy).unwrap();
+    let hot_first =
+        TierPlan::new_joint(&tight_inputs, Some(staging), JointTieredMode::HotFirst).unwrap();
+    let cold_target =
+        TierPlan::new_joint(&tight_inputs, Some(staging), JointTieredMode::ColdTarget).unwrap();
+
+    assert_eq!(legacy.slots_per_layer(), 9);
+    assert_eq!(legacy.device_stage().unwrap().cold_slots, 78);
+    assert_eq!(hot_first.slots_per_layer(), 14);
+    assert_eq!(hot_first.device_stage().unwrap().cold_slots, 0);
+    assert_eq!(cold_target.slots_per_layer(), 9);
+    assert_eq!(cold_target.device_stage().unwrap().cold_slots, 78);
+
+    // Every byte of device VRAM is accounted for identically in joint plans.
+    for plan in [legacy, hot_first, cold_target] {
+        assert_eq!(
+            non_expert
+                + state
+                + arena
+                + reserve
+                + kv_bytes
+                + plan.bank_bytes()
+                + plan.cold_stage_bytes()
+                + plan.vram_left(),
+            usable
+        );
+        assert_eq!(
+            plan.cold_bytes(),
+            (shape_ref.experts - plan.slots_per_layer()) as u64 * shape_ref.slot_cost()
+        );
+        assert_eq!(plan.store_tier(), TierChoice::Inclusive);
+    }
+    assert!(hot_first.cold_bytes() < legacy.cold_bytes());
+}
+
+#[test]
+fn tier_plan_joint_staging_preserves_int8g32_indexer_coexistence() {
+    use crate::family::{step::layout::QsaIndexFormat, tier_budget::JointTieredMode};
+
+    let g = KvGeometry {
+        cached_layers: 12,
+        heads_kv: 2,
+        head_dim: 256,
+        idx_dim: 128,
+        ratio: 4,
+    };
+    let f32_bpp = g
+        .position_bytes_with_index_format("test", KvFormat::F16, QsaIndexFormat::F32)
+        .unwrap();
+    let q8_bpp = g
+        .position_bytes_with_index_format("test", KvFormat::F16, QsaIndexFormat::Int8G32)
+        .unwrap();
+    let base_f32 = TierInputs::cost_model_3090(
+        shape(),
+        (TRUNK_BYTES, STATE_BYTES),
+        KvPlan {
+            positions: 262_144,
+            bytes_per_position: f32_bpp,
+        },
+        0,
+    );
+    let base_q8 = TierInputs::cost_model_3090(
+        shape(),
+        (TRUNK_BYTES, STATE_BYTES),
+        KvPlan {
+            positions: 262_144,
+            bytes_per_position: q8_bpp,
+        },
+        0,
+    );
+    let staging = TierStagingSpec {
+        cold_unit_bytes: 3 * EXPERT_BYTES,
+        legacy_cold_unit_bytes: 3 * EXPERT_BYTES,
+        cold_min_slots: 8,
+        cold_target_slots: 78,
+        exact_slots: false,
+        min_slots: None,
+    };
+
+    let plan_f32 =
+        TierPlan::new_joint(&base_f32, Some(staging), JointTieredMode::HotFirst).unwrap();
+    let plan_q8 = TierPlan::new_joint(&base_q8, Some(staging), JointTieredMode::HotFirst).unwrap();
+    assert_eq!(
+        plan_q8.slots_per_layer() - plan_f32.slots_per_layer(),
+        3,
+        "282 MiB QsaIndexFormat::Int8G32 savings at 256K unlocks 3 extra hot slots alongside joint staging"
+    );
+    assert_eq!(
+        (TRUNK_BYTES + STATE_BYTES)
+            + 64 * MIB
+            + 512 * MIB
+            + 1400 * MIB
+            + 262_144 * q8_bpp
+            + plan_q8.bank_bytes()
+            + plan_q8.cold_stage_bytes()
+            + plan_q8.vram_left(),
+        24 * GIB
+    );
+}

@@ -592,6 +592,30 @@ fn check_tensors(header: &GgufHeader, spec: Raon1Spec) -> Result<(), EngError> {
     Ok(())
 }
 
+/// The looped-depth core: layers 12 to 22 (the coda, 23 and 24, is visited once).
+pub(crate) const LOOP_CORE: (usize, usize) = (12, 22);
+
+/// Parses `FIFI_RAON_LOOP_PASSES` text (valid values: `1` or `2`).
+pub(crate) fn parse_loop_passes(text: &str) -> Result<usize, EngError> {
+    match text.trim().parse::<usize>() {
+        Ok(passes @ (1 | 2)) => Ok(passes),
+        _ => Err(EngError::BadRequest(format!(
+            "FIFI_RAON_LOOP_PASSES={text:?}: expected 1 or 2"
+        ))),
+    }
+}
+
+/// Resolves `FIFI_RAON_LOOP_PASSES` (default `1`).
+pub(crate) fn planned_loop_passes() -> Result<usize, EngError> {
+    let Some(raw) = std::env::var_os("FIFI_RAON_LOOP_PASSES") else {
+        return Ok(1);
+    };
+    parse_loop_passes(
+        raw.to_str()
+            .ok_or_else(|| EngError::BadRequest("FIFI_RAON_LOOP_PASSES must be UTF-8".into()))?,
+    )
+}
+
 #[cfg(feature = "native-cuda")]
 pub(crate) mod cuda;
 pub mod reference;

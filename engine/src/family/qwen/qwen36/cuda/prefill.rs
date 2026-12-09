@@ -2563,13 +2563,8 @@ pub(super) struct MoeChunkIo<'b> {
     pub(super) scratch: &'b ChunkViews<'b>,
 }
 
-/// Whether tiered sessions run chunked prefill: always, unless `Q36_TIERED_CHUNK=0` asks for the
-/// one-token path. The chunk arm reads each weight in the type its file stores, so nothing about
-/// the file turns it off; the session's own checks (an arena, the byte budget) do.
-pub(super) const TIERED_CHUNK_VAR: &str = "Q36_TIERED_CHUNK";
-pub(super) fn tiered_chunk_enabled(value: Option<&std::ffi::OsStr>) -> bool {
-    value != Some(std::ffi::OsStr::new("0"))
-}
+/// Maximum distinct cold channels per layer staged in `ColdStaging`, shared from `tiered`.
+pub(super) use super::super::tiered::COLD_CHANNELS_MAX;
 
 pub(super) enum ChunkMoe<'a, 'w> {
     Resident(&'a MoeLayerWeights<'w>),
@@ -2912,10 +2907,7 @@ pub(super) struct TieredChunkGroups {
     pub(super) cold_count: usize,
 }
 
-/// The most cold channels a layer stages: the depth the staging planner funds (the hottest
-/// distinct cold experts per layer top out at this many on this model).
-pub(super) const COLD_CHANNELS_MAX: usize = 78;
-
+/// Maximum distinct cold channels per layer staged in `ColdStaging`, shared from `tiered`.
 /// Ints of the bounds table of one tiered chunk layer: one bound per bank slot and per cold
 /// channel, and one more for the first. The launch builds exactly this many and the arena slot is
 /// planned for the most any plan can ask.

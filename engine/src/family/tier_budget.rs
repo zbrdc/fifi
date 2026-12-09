@@ -33,6 +33,7 @@ pub struct VramBudget {
     pub desktop_reserve: u64,
 }
 
+use crate::EngError;
 use crate::family::device_budget::KvPlan;
 
 /// The expert geometry: one expert size shared by every MoE layer.
@@ -171,6 +172,468 @@ pub fn plan_vram(
         bank_slots_per_layer,
         bank_bytes,
         vram_left: bank_free - bank_bytes,
+    })
+}
+
+/// Environment switch selecting opt-in joint hot-bank / cold-staging sizing (`hot_first`,
+/// `cold_target`, or default `legacy`/`0`).
+pub const TIERED_JOINT_FIT_VAR: &str = "FIFI_TIERED_JOINT_FIT";
+
+/// Optional MiB override replacing the post-arena load reserve when attaching tiered banks
+/// after weights, state, KV, and prefill scratch are already allocated.
+pub const TIERED_RESERVE_MIB_VAR: &str = "FIFI_TIERED_RESERVE_MIB";
+
+/// Policy for joint hot-bank and cold-staging allocation under constrained VRAM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JointTieredMode {
+    /// Existing behavior: sizes `cold_slots` from `min_slots` (`top_k`) spare first.
+    #[default]
+    Legacy,
+    /// Fits maximum hot expert slots per layer first, then sizes cold staging purely from
+    /// remaining fractional slack.
+    HotFirst,
+    /// Reserves `cold_target_slots` only when `min_slots` fit (stepping cold down before failing),
+    /// then packs all remaining room with hot slots without capping against `top_k`.
+    ColdTarget,
+}
+
+/// Resolves [`TIERED_JOINT_FIT_VAR`] with unset -> `Legacy` (default-off), `0`/`legacy`/`off` ->
+/// `Legacy`, `1`/`hot_first` -> `HotFirst`, `cold_target` -> `ColdTarget`, refusing invalid inputs.
+pub fn parse_joint_tiered_mode(raw: Option<&str>) -> Result<JointTieredMode, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(JointTieredMode::Legacy),
+        Some(v)
+            if v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("legacy")
+                || v.eq_ignore_ascii_case("off") =>
+        {
+            Ok(JointTieredMode::Legacy)
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("hot_first")
+                || v.eq_ignore_ascii_case("hot-first") =>
+        {
+            Ok(JointTieredMode::HotFirst)
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("cold_target") || v.eq_ignore_ascii_case("cold-target") =>
+        {
+            Ok(JointTieredMode::ColdTarget)
+        }
+        Some(other) => Err(format!(
+            "invalid {TIERED_JOINT_FIT_VAR}={other:?} (expected legacy|off|0, hot_first|1, or cold_target)"
+        )),
+    }
+}
+
+/// Parses an optional MiB reserve override replacing `default_reserve` on the base headroom.
+pub fn parse_tiered_reserve_override(
+    default_reserve: u64,
+    raw: Option<&str>,
+) -> Result<u64, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(default_reserve);
+    };
+    let mib = trimmed
+        .parse::<u64>()
+        .map_err(|e| format!("invalid {TIERED_RESERVE_MIB_VAR}={trimmed:?}: {e}"))?;
+    mib.checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("{TIERED_RESERVE_MIB_VAR}={trimmed:?} overflows u64"))
+}
+
+fn decode_opt_utf8(
+    name: &str,
+    raw: Option<std::ffi::OsString>,
+) -> Result<Option<String>, BudgetError> {
+    match raw {
+        None => Ok(None),
+        Some(val) => val
+            .into_string()
+            .map(Some)
+            .map_err(|_| bad_input(&format!("{name} is not valid UTF-8"))),
+    }
+}
+
+/// Resolves [`TIERED_JOINT_FIT_VAR`] from the environment with default-off (`Legacy`) when unset.
+#[cfg_attr(
+    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+    allow(
+        dead_code,
+        reason = "used by TierPlan::new_joint_from_env and tiered CUDA loaders"
+    )
+)]
+pub fn joint_tiered_mode_from_env() -> Result<JointTieredMode, BudgetError> {
+    let raw = decode_opt_utf8(TIERED_JOINT_FIT_VAR, std::env::var_os(TIERED_JOINT_FIT_VAR))?;
+    parse_joint_tiered_mode(raw.as_deref()).map_err(|msg| bad_input(&msg))
+}
+
+/// Resolves [`TIERED_RESERVE_MIB_VAR`] from the environment with `default_reserve` fallback.
+pub fn tiered_reserve_from_env(default_reserve: u64) -> Result<u64, BudgetError> {
+    let raw = decode_opt_utf8(
+        TIERED_RESERVE_MIB_VAR,
+        std::env::var_os(TIERED_RESERVE_MIB_VAR),
+    )?;
+    parse_tiered_reserve_override(default_reserve, raw.as_deref()).map_err(|msg| bad_input(&msg))
+}
+
+/// Resolves [`TIERED_JOINT_FIT_VAR`] and [`TIERED_RESERVE_MIB_VAR`] from the environment and
+/// delegates to [`plan_tiered_banks_and_staging`]. Returns `(plan, mode, reserve_overridden)`.
+pub fn plan_tiered_banks_and_staging_from_env(
+    input: &TieredFitInput,
+    default_base_reserve: u64,
+    extra_reserve: u64,
+) -> Result<(TieredFitPlan, JointTieredMode, bool), BudgetError> {
+    let mode = joint_tiered_mode_from_env()?;
+    let headroom = tiered_reserve_from_env(default_base_reserve)?;
+    let resolved = TieredFitInput {
+        reserve_bytes: headroom.saturating_add(extra_reserve),
+        ..*input
+    };
+    let plan = plan_tiered_banks_and_staging(&resolved, mode)?;
+    Ok((plan, mode, headroom != default_base_reserve))
+}
+
+/// Inputs for joint hot-bank and cold-staging admission after KV/state/arena are allocated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TieredFitInput {
+    pub free_bytes: u64,
+    pub reserve_bytes: u64,
+    pub slot_bytes_per_layer: u64,
+    pub layers: usize,
+    pub min_slots: usize,
+    pub max_experts: usize,
+    pub exact_slots: bool,
+    /// Bytes of 1 cold-staging slot summed across all distinct expert quant triples.
+    pub cold_unit_bytes: u64,
+    /// Conservative legacy unit (`widest_per_expert * stagings`), used only in `Legacy` mode to
+    /// preserve exact compatibility when distinct quant triples differ.
+    pub legacy_cold_unit_bytes: u64,
+    pub cold_min_slots: usize,
+    /// Desired cold staging depth (`0` disables cold staging).
+    pub cold_target_slots: usize,
+}
+
+/// Resolved tiered hot-bank and cold-staging plan plus exact VRAM accounting breakdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TieredFitPlan {
+    pub slots_per_layer: usize,
+    pub bank_bytes: u64,
+    pub cold_slots: usize,
+    pub cold_bytes: u64,
+    pub reserve_bytes: u64,
+    pub unallocated_vram_bytes: u64,
+}
+
+/// Shared host + device demand summary produced by [`plan_gguf_tiered_demand`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TieredDemandSummary {
+    pub(crate) hot_slots_per_layer: usize,
+    pub(crate) hot_bank_bytes: u64,
+    pub(crate) cold_slots: usize,
+    pub(crate) cold_staging_bytes: u64,
+    pub(crate) host_cold_bytes: u64,
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        allow(
+            dead_code,
+            reason = "joint fit plan breakdown used by CUDA tiered loader and unit tests"
+        )
+    )]
+    pub(crate) mode: JointTieredMode,
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        allow(
+            dead_code,
+            reason = "joint fit plan breakdown used by CUDA tiered loader and unit tests"
+        )
+    )]
+    pub(crate) fit_plan: TieredFitPlan,
+}
+
+/// Plans joint hot-bank and cold-staging allocation directly from a GGUF header without CUDA.
+/// Passing `None` for `free_bytes_after_fixed` sizes a synthetic budget matching the minimum (or
+/// exact) slot request beside the active reserve.
+pub(crate) fn plan_gguf_tiered_demand(
+    header: &crate::weights::GgufHeader,
+    names: &crate::weights::ExpertTensorNames,
+    (layers, experts, top_k, hidden, inter): (usize, usize, usize, usize, usize),
+    slot_request: Option<usize>,
+    (cold_target_slots, free_bytes_after_fixed): (usize, Option<u64>),
+    (default_base_reserve, extra_reserve): (u64, u64),
+) -> Result<TieredDemandSummary, EngError> {
+    use crate::weights::{GgufExpertIndex, GgufType, LocatorError};
+
+    let idx_err = |e: LocatorError| EngError::Checkpoint(format!("tiered: {e:?}"));
+    let index = GgufExpertIndex::new(
+        header,
+        &[header.file_len()],
+        names,
+        layers,
+        experts,
+        (hidden, inter),
+        None,
+    )
+    .map_err(idx_err)?;
+    index.require_native_rows(hidden, inter).map_err(idx_err)?;
+    let (min_slots, exact_slots) = match slot_request {
+        None => (top_k, false),
+        Some(count) => (count, true),
+    };
+    if min_slots < top_k || min_slots > experts {
+        return Err(EngError::MemoryPlan(format!(
+            "tiered: {min_slots} slots per layer is outside the model range {top_k}..={experts}",
+        )));
+    }
+    let mut seen: Vec<[GgufType; 3]> = Vec::new();
+    let mut cold_unit_bytes = 0u64;
+    let mut per_layer_total = 0u64;
+    let mut max_layer_expert = 0u64;
+    for layer in 0..layers {
+        let q = index.three_types(layer).map_err(idx_err)?;
+        let rec = index.record_bytes(layer).map_err(idx_err)?;
+        max_layer_expert = max_layer_expert.max(rec);
+        per_layer_total = per_layer_total.saturating_add(rec);
+        if !seen.contains(&q) {
+            seen.push(q);
+            cold_unit_bytes = cold_unit_bytes.saturating_add(rec);
+        }
+    }
+    let legacy_cold_unit_bytes = max_layer_expert.saturating_mul(seen.len().max(1) as u64);
+    let free_bytes = match free_bytes_after_fixed {
+        Some(free) => free,
+        None => {
+            let reserve = tiered_reserve_from_env(default_base_reserve)
+                .map_err(|e| EngError::MemoryPlan(format!("tiered: {e:?}")))?
+                .saturating_add(extra_reserve);
+            let slot_cost = (layers as u64).saturating_mul(max_layer_expert);
+            let min_bank = (min_slots as u64).saturating_mul(slot_cost);
+            let stage_need = if exact_slots {
+                (cold_target_slots as u64).saturating_mul(cold_unit_bytes)
+            } else {
+                0
+            };
+            reserve.saturating_add(min_bank).saturating_add(stage_need)
+        }
+    };
+    let (fit_plan, mode, _) = plan_tiered_banks_and_staging_from_env(
+        &TieredFitInput {
+            free_bytes,
+            reserve_bytes: default_base_reserve.saturating_add(extra_reserve),
+            slot_bytes_per_layer: max_layer_expert,
+            layers,
+            min_slots,
+            max_experts: experts,
+            exact_slots,
+            cold_unit_bytes,
+            legacy_cold_unit_bytes,
+            cold_min_slots: top_k,
+            cold_target_slots,
+        },
+        default_base_reserve,
+        extra_reserve,
+    )
+    .map_err(|e| {
+        EngError::MemoryPlan(format!(
+            "tiered: {min_slots} slots per layer of {layers} layers do not fit {free_bytes} free device bytes with {default_base_reserve}+{extra_reserve} reserved: {e:?}"
+        ))
+    })?;
+    let host_cold_bytes =
+        per_layer_total.saturating_mul((experts - fit_plan.slots_per_layer) as u64);
+    Ok(TieredDemandSummary {
+        hot_slots_per_layer: fit_plan.slots_per_layer,
+        hot_bank_bytes: fit_plan.bank_bytes,
+        cold_slots: fit_plan.cold_slots,
+        cold_staging_bytes: fit_plan.cold_bytes,
+        host_cold_bytes,
+        mode,
+        fit_plan,
+    })
+}
+
+impl TieredFitPlan {
+    /// Formats a structured summary line for tiered load diagnostics.
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        allow(
+            dead_code,
+            reason = "diagnostic receipt formatted by CUDA tiered loader and unit tests"
+        )
+    )]
+    pub fn format_receipt(&self, free_before_bytes: u64, mode: JointTieredMode) -> String {
+        format!(
+            "mode={mode:?} free_before={} reserve={} hot_slots={} hot_bank={} cold_slots={} cold_bank={} unallocated_left={}",
+            free_before_bytes,
+            self.reserve_bytes,
+            self.slots_per_layer,
+            self.bank_bytes,
+            self.cold_slots,
+            self.cold_bytes,
+            self.unallocated_vram_bytes
+        )
+    }
+}
+
+fn cold_fit_from_spare(
+    spare: u64,
+    cold_unit_bytes: u64,
+    cold_min_slots: usize,
+    cold_target_slots: usize,
+) -> Result<(usize, u64), BudgetError> {
+    if cold_target_slots < cold_min_slots || cold_unit_bytes == 0 || spare == 0 {
+        return Ok((0, 0));
+    }
+    let slots = usize::try_from((spare / cold_unit_bytes).min(cold_target_slots as u64))
+        .unwrap_or(cold_target_slots);
+    if slots < cold_min_slots {
+        return Ok((0, 0));
+    }
+    let bytes = (slots as u64)
+        .checked_mul(cold_unit_bytes)
+        .ok_or_else(|| bad_input("budget: cold staging bytes overflow u64"))?;
+    Ok((slots, bytes))
+}
+
+/// Solves hot per-layer bank depth and shared cold-staging depth jointly against `free_bytes`.
+pub fn plan_tiered_banks_and_staging(
+    input: &TieredFitInput,
+    mode: JointTieredMode,
+) -> Result<TieredFitPlan, BudgetError> {
+    if input.min_slots == 0 || input.min_slots > input.max_experts {
+        return Err(bad_input("budget: min_slots must be in 1..=max_experts"));
+    }
+    let layers_u64 = u64::try_from(input.layers)
+        .map_err(|_| bad_input("budget: expert layers overflows u64"))?;
+    let slot_cost = layers_u64
+        .checked_mul(input.slot_bytes_per_layer)
+        .ok_or_else(|| bad_input("budget: slot_bytes_per_layer * layers overflows u64"))?;
+    let fit_hot = |non_expert: u64| -> Result<usize, BudgetError> {
+        let budget = VramBudget {
+            usable: input.free_bytes,
+            non_expert,
+            state: 0,
+            arena: 0,
+            desktop_reserve: input.reserve_bytes,
+        };
+        let kv = KvPlan {
+            positions: 0,
+            bytes_per_position: 1,
+        };
+        let expert = ExpertSize {
+            bytes: input.slot_bytes_per_layer,
+            layers: input.layers,
+        };
+        let plan = plan_vram(&budget, &kv, &expert, input.min_slots, 0)?;
+        Ok(if input.exact_slots {
+            input.min_slots
+        } else {
+            plan.bank_slots_per_layer.min(input.max_experts)
+        })
+    };
+
+    let (slots_per_layer, cold_slots, cold_bytes) = match mode {
+        JointTieredMode::Legacy => {
+            let min_bank_bytes = (input.min_slots as u64)
+                .checked_mul(slot_cost)
+                .ok_or_else(|| bad_input("budget: minimum bank bytes overflow u64"))?;
+            let spare = input
+                .free_bytes
+                .saturating_sub(input.reserve_bytes)
+                .saturating_sub(min_bank_bytes);
+            let selector_unit = input.legacy_cold_unit_bytes.max(1);
+            let (selected_cold, _) = cold_fit_from_spare(
+                spare,
+                selector_unit,
+                input.cold_min_slots,
+                input.cold_target_slots,
+            )?;
+            let cold_bytes = if selected_cold >= input.cold_min_slots {
+                (selected_cold as u64)
+                    .checked_mul(input.cold_unit_bytes)
+                    .ok_or_else(|| bad_input("budget: cold staging bytes overflow u64"))?
+            } else {
+                0
+            };
+            let hot_slots = fit_hot(cold_bytes)?;
+            (
+                hot_slots,
+                if hot_slots >= input.min_slots {
+                    selected_cold
+                } else {
+                    0
+                },
+                cold_bytes,
+            )
+        }
+        JointTieredMode::HotFirst => {
+            let hot_slots = fit_hot(0)?;
+            let hot_bytes = (hot_slots as u64)
+                .checked_mul(slot_cost)
+                .ok_or_else(|| bad_input("budget: hot bank bytes overflow u64"))?;
+            let spare = input
+                .free_bytes
+                .saturating_sub(input.reserve_bytes)
+                .saturating_sub(hot_bytes);
+            let (cold_slots, cold_bytes) = cold_fit_from_spare(
+                spare,
+                input.cold_unit_bytes,
+                input.cold_min_slots,
+                input.cold_target_slots,
+            )?;
+            (hot_slots, cold_slots, cold_bytes)
+        }
+        JointTieredMode::ColdTarget => {
+            let full_hot = fit_hot(0)?;
+            let full_hot_bytes = (full_hot as u64)
+                .checked_mul(slot_cost)
+                .ok_or_else(|| bad_input("budget: hot bank bytes overflow u64"))?;
+            if input.exact_slots || full_hot == input.max_experts {
+                let spare = input
+                    .free_bytes
+                    .saturating_sub(input.reserve_bytes)
+                    .saturating_sub(full_hot_bytes);
+                let (cold_slots, cold_bytes) = cold_fit_from_spare(
+                    spare,
+                    input.cold_unit_bytes,
+                    input.cold_min_slots,
+                    input.cold_target_slots,
+                )?;
+                (full_hot, cold_slots, cold_bytes)
+            } else {
+                let min_bank_bytes = (input.min_slots as u64)
+                    .checked_mul(slot_cost)
+                    .ok_or_else(|| bad_input("budget: minimum bank bytes overflow u64"))?;
+                let room_above_min = input
+                    .free_bytes
+                    .saturating_sub(input.reserve_bytes)
+                    .saturating_sub(min_bank_bytes);
+                let (cold_slots, cold_bytes) = cold_fit_from_spare(
+                    room_above_min,
+                    input.cold_unit_bytes,
+                    input.cold_min_slots,
+                    input.cold_target_slots,
+                )?;
+                let hot_slots = fit_hot(cold_bytes)?;
+                (hot_slots, cold_slots, cold_bytes)
+            }
+        }
+    };
+
+    let bank_bytes = (slots_per_layer as u64)
+        .checked_mul(slot_cost)
+        .ok_or_else(|| bad_input("budget: hot bank bytes overflow u64"))?;
+    let unallocated_vram_bytes = input
+        .free_bytes
+        .saturating_sub(input.reserve_bytes)
+        .saturating_sub(bank_bytes)
+        .saturating_sub(cold_bytes);
+    Ok(TieredFitPlan {
+        slots_per_layer,
+        bank_bytes,
+        cold_slots,
+        cold_bytes,
+        reserve_bytes: input.reserve_bytes,
+        unallocated_vram_bytes,
     })
 }
 
@@ -383,5 +846,165 @@ mod tests {
             }
             other => panic!("expected Overcommitted, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn joint_tiered_mode_and_reserve_parsers_validate_inputs() {
+        use super::{JointTieredMode, parse_joint_tiered_mode, parse_tiered_reserve_override};
+
+        assert_eq!(
+            parse_joint_tiered_mode(None).unwrap(),
+            JointTieredMode::Legacy
+        );
+        assert_eq!(
+            parse_joint_tiered_mode(Some("")).unwrap(),
+            JointTieredMode::Legacy
+        );
+        assert_eq!(
+            parse_joint_tiered_mode(Some("0")).unwrap(),
+            JointTieredMode::Legacy
+        );
+        assert_eq!(
+            parse_joint_tiered_mode(Some("legacy")).unwrap(),
+            JointTieredMode::Legacy
+        );
+        assert_eq!(
+            parse_joint_tiered_mode(Some(" OFF ")).unwrap(),
+            JointTieredMode::Legacy
+        );
+        assert_eq!(
+            parse_joint_tiered_mode(Some("1")).unwrap(),
+            JointTieredMode::HotFirst
+        );
+        assert_eq!(
+            parse_joint_tiered_mode(Some("hot_first")).unwrap(),
+            JointTieredMode::HotFirst
+        );
+        assert_eq!(
+            parse_joint_tiered_mode(Some("cold-target")).unwrap(),
+            JointTieredMode::ColdTarget
+        );
+        assert_eq!(
+            parse_joint_tiered_mode(Some("cold_target")).unwrap(),
+            JointTieredMode::ColdTarget
+        );
+        assert!(parse_joint_tiered_mode(Some("invalid")).is_err());
+
+        let default_res = 1 << 30;
+        assert_eq!(
+            parse_tiered_reserve_override(default_res, None).unwrap(),
+            default_res
+        );
+        assert_eq!(
+            parse_tiered_reserve_override(default_res, Some(" 256 ")).unwrap(),
+            256 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_tiered_reserve_override(default_res, Some("0")).unwrap(),
+            0
+        );
+        assert!(parse_tiered_reserve_override(default_res, Some("nope")).is_err());
+        assert!(parse_tiered_reserve_override(default_res, Some("18446744073709551615")).is_err());
+    }
+
+    #[test]
+    fn joint_tiered_solver_eliminates_top_k_cold_starvation_under_hot_first() {
+        use super::{JointTieredMode, TieredFitInput, plan_tiered_banks_and_staging};
+
+        // Constrained 6 GB card post-KV/state/arena budget: ~1,000 MiB above reserve across 40 layers
+        // with 3 mixed expert quant triples (~5.31 MiB per shared cold channel across triples).
+        let reserve = 1_073_741_824u64;
+        let cold_unit = EXPERT_BYTES * 3;
+        let headroom_above_reserve = 14 * SLOT_COST + 10_000_000;
+        let input = TieredFitInput {
+            free_bytes: reserve + headroom_above_reserve,
+            reserve_bytes: reserve,
+            slot_bytes_per_layer: EXPERT_BYTES,
+            layers: LAYERS,
+            min_slots: 8,
+            max_experts: 256,
+            exact_slots: false,
+            cold_unit_bytes: cold_unit,
+            legacy_cold_unit_bytes: cold_unit,
+            cold_min_slots: 8,
+            cold_target_slots: 78,
+        };
+
+        // Legacy sizes cold_bytes against min_slots=8, reserving all 78 cold slots (~414 MiB) and
+        // cutting hot bank slots down from 14 to 8.
+        let legacy = plan_tiered_banks_and_staging(&input, JointTieredMode::Legacy).unwrap();
+        assert_eq!(legacy.slots_per_layer, 8);
+        assert_eq!(legacy.cold_slots, 78);
+
+        // HotFirst admits all 14 hot slots first and spends only leftover slack.
+        let hot_first = plan_tiered_banks_and_staging(&input, JointTieredMode::HotFirst).unwrap();
+        assert_eq!(hot_first.slots_per_layer, 14);
+        assert!(
+            hot_first.slots_per_layer > legacy.slots_per_layer,
+            "hot_first should recover hot bank slots lost to top_k-seeded cold reservation"
+        );
+        assert_eq!(hot_first.cold_slots, 0);
+        assert_eq!(
+            hot_first.bank_bytes
+                + hot_first.cold_bytes
+                + hot_first.reserve_bytes
+                + hot_first.unallocated_vram_bytes,
+            input.free_bytes
+        );
+
+        // When all model experts fit with spare, ColdTarget does not withhold hot slots either.
+        let fit_all_input = TieredFitInput {
+            free_bytes: reserve + 64 * SLOT_COST + 30 * cold_unit,
+            max_experts: 64,
+            ..input
+        };
+        let cold_all =
+            plan_tiered_banks_and_staging(&fit_all_input, JointTieredMode::ColdTarget).unwrap();
+        assert_eq!(cold_all.slots_per_layer, 64);
+        assert_eq!(cold_all.cold_slots, 30);
+        assert!(
+            cold_all
+                .format_receipt(fit_all_input.free_bytes, JointTieredMode::ColdTarget)
+                .contains("hot_slots=64")
+        );
+
+        // Under ColdTarget when hot < max_experts, reserve full cold_target (78) and give the rest
+        // to hot slots; under very tight memory above min_slots, degrade cold before failing.
+        let cold_partial =
+            plan_tiered_banks_and_staging(&input, JointTieredMode::ColdTarget).unwrap();
+        assert_eq!(cold_partial.cold_slots, 78);
+        assert_eq!(cold_partial.slots_per_layer, 8);
+        let tiny_input = TieredFitInput {
+            free_bytes: reserve + 8 * SLOT_COST + 10 * cold_unit,
+            ..input
+        };
+        let cold_degraded =
+            plan_tiered_banks_and_staging(&tiny_input, JointTieredMode::ColdTarget).unwrap();
+        assert_eq!(cold_degraded.slots_per_layer, 8);
+        assert_eq!(cold_degraded.cold_slots, 10);
+
+        // Exact slot counts preserve explicit requests across all modes.
+        let exact_input = TieredFitInput {
+            min_slots: 10,
+            exact_slots: true,
+            ..input
+        };
+        let exact_hot =
+            plan_tiered_banks_and_staging(&exact_input, JointTieredMode::HotFirst).unwrap();
+        let expected_cold = ((exact_input.free_bytes - exact_input.reserve_bytes - 10 * SLOT_COST)
+            / cold_unit)
+            .min(78) as usize;
+        assert_eq!(exact_hot.slots_per_layer, 10);
+        assert_eq!(exact_hot.cold_slots, expected_cold);
+
+        // Insufficient VRAM below min_slots * slot_cost fails cleanly with Overcommitted.
+        let starved = TieredFitInput {
+            free_bytes: reserve + 8 * SLOT_COST - 1,
+            ..input
+        };
+        assert!(matches!(
+            plan_tiered_banks_and_staging(&starved, JointTieredMode::HotFirst),
+            Err(BudgetError::Overcommitted { .. })
+        ));
     }
 }

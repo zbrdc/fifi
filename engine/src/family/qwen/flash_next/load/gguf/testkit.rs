@@ -199,7 +199,7 @@ pub(super) const REAL_EXPERT_TYPES: [(GgufType, GgufType); 48] = {
 
 /// What to write.
 #[derive(Clone)]
-pub(super) struct Spec {
+pub(crate) struct Spec {
     /// Shard files to split the tensors over (one writes a single file).
     pub(super) shards: usize,
     /// Per-layer routed-expert types: gate and up, then down.
@@ -612,9 +612,9 @@ pub(super) fn fuse(tensors: Vec<TensorSpec>, config: &GgufConfig) -> Vec<TensorS
 }
 
 /// A written model: the directory, the path of shard 1 and the open checkpoint.
-pub(super) struct Written {
-    pub(super) dir: tempfile::TempDir,
-    pub(super) first: PathBuf,
+pub(crate) struct Written {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) first: PathBuf,
 }
 
 impl Written {
@@ -638,7 +638,7 @@ impl Written {
 
 /// Writes the model of `spec` into a fresh directory. With several shards, shard 1 holds the
 /// metadata and no tensors and the rest share the tensors in table order.
-pub(super) fn write_flash(spec: &Spec) -> Written {
+pub(crate) fn write_flash(spec: &Spec) -> Written {
     write_full(spec, &Geometry::flash_next())
 }
 

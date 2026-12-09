@@ -237,6 +237,20 @@ pub(crate) struct SwitchReceipt {
     pub(crate) predictive_stage: Option<PredictiveStageReceipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) host_weight_backing: Option<HostWeightBackingReceipt>,
+    /// Pre-spawn planned device memory requirement for the loaded worker (bytes), when
+    /// co-resident / multi-slot admission estimation is active (`max_resident > 1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) planned_device_bytes: Option<u64>,
+    /// Post-load observed device VRAM delta attributed to this load (bytes), when probed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) observed_device_delta_bytes: Option<u64>,
+    /// Signed calibration difference `observed_device_delta_bytes - planned_device_bytes` (bytes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) estimator_delta_bytes: Option<i64>,
+    /// Pre-spawn vs post-load estimator calibration classification (`within_plan`,
+    /// `overshoot_admitted`, `probe_unavailable`, or `plan_unavailable`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) estimator_outcome: Option<String>,
 }
 
 /// Why a request could not reach its managed engine. A failed load leaves the engine not
@@ -1268,6 +1282,7 @@ impl ResidencyManager {
         let mut host_staging_reservation: Option<LedgerReservation> = None;
         let mut host_persistent_reservation: Option<LedgerReservation> = None;
         let mut step1b_vram_used_mib: Option<u64> = None;
+        let mut planned_device_bytes: Option<u64> = None;
         if remaining_live_residents > 0 {
             let others_promised = match HostLedger::try_others_promised_bytes() {
                 Ok(promised) => promised,
@@ -1284,6 +1299,12 @@ impl ResidencyManager {
             self.ledger.record_host_ledger_promises(others_promised);
 
             let backend_domain = self.backend_domain;
+            let dev_domain = self.ledger.canonical_device_domain();
+            let outstanding_device_bytes = self
+                .ledger
+                .snapshot()
+                .domain(dev_domain)
+                .outstanding_credits;
             let host_domain = self.ledger.canonical_host_domain();
             let host_cap = self.ledger.domain_capacity(host_domain);
             let host_avail_mib = (backend_domain == PhysicalBackendDomain::DiscreteGpu
@@ -1294,12 +1315,13 @@ impl ResidencyManager {
             let id_for_plan = target_id.to_string();
             let admission = tokio::task::spawn_blocking(move || {
                 let reading = probe();
-                let demand = check_co_resident_physical_admission_for_domain(
+                let demand = check_co_resident_physical_admission_with_budget(
                     &id_for_plan,
                     &engine_for_plan,
                     reading,
                     backend_domain,
                     host_avail_mib,
+                    outstanding_device_bytes,
                 )?;
                 Ok::<(RuntimeMemoryDemand, Option<u64>), String>((
                     demand,
@@ -1329,8 +1351,8 @@ impl ResidencyManager {
                 }
             };
             step1b_vram_used_mib = probed_used_mib;
+            planned_device_bytes = Some(demand.total_device_bytes());
 
-            let dev_domain = self.ledger.canonical_device_domain();
             let reserve_result: Result<(), String> = (|| {
                 if self.ledger.domain_capacity(dev_domain) > 0 {
                     let weights_and_exp = demand
@@ -1471,6 +1493,44 @@ impl ResidencyManager {
             None
         };
 
+        if planned_device_bytes.is_none() && self.policy.max_resident > 1 {
+            let backend_domain = self.backend_domain;
+            let probe = Arc::clone(&self.vram_probe);
+            let engine_for_plan = target_engine.clone();
+            let host_domain = self.ledger.canonical_host_domain();
+            let host_cap = self.ledger.domain_capacity(host_domain);
+            let host_avail_bytes = (host_cap > 0).then(|| self.ledger.domain_headroom(host_domain));
+            planned_device_bytes = tokio::task::spawn_blocking(move || {
+                let free_device_bytes = probe().map(|r| {
+                    r.total_mib
+                        .saturating_sub(r.used_mib)
+                        .saturating_mul(MIB_BYTES)
+                });
+                let budget = super::admission::PhysicalAdmissionBudget {
+                    free_device_bytes,
+                    outstanding_device_reservations_bytes: 0,
+                    host_available_bytes: host_avail_bytes,
+                    topology: match backend_domain {
+                        PhysicalBackendDomain::DiscreteGpu => {
+                            crate::family::step::expert_placement::PlacementTopology::Discrete
+                        }
+                        PhysicalBackendDomain::UnifiedMemory => {
+                            crate::family::step::expert_placement::PlacementTopology::Unified {
+                                working_set_ceiling_bytes: free_device_bytes,
+                            }
+                        }
+                    },
+                };
+                super::admission::plan_runtime_memory_demand_for_budget(&engine_for_plan, budget)
+                    .or_else(|_| super::admission::plan_runtime_memory_demand(&engine_for_plan))
+                    .ok()
+                    .map(|d| d.total_device_bytes())
+            })
+            .await
+            .ok()
+            .flatten();
+        }
+
         let before_load_mib = match step1b_vram_used_mib.or(vram_after_unload_mib) {
             Some(used) => Some(used),
             None => self.probe_used_vram_mib().await.or(self.vram_baseline_mib),
@@ -1595,17 +1655,70 @@ impl ResidencyManager {
         let measured_delta_bytes =
             vram_after_load_mib.map(|used| used.saturating_sub(baseline).saturating_mul(MIB_BYTES));
         let delta_bytes = measured_delta_bytes.unwrap_or(0);
-        let mut resident_allocs = reconcile_device_reservations(
+        let fail_closed_overshoot = remaining_live_residents > 0 && self.policy.max_resident > 1;
+        let mut resident_allocs = match reconcile_device_reservations(
             &self.ledger,
             target_owner_id,
             dev_domain,
             dev_reservations,
             measured_delta_bytes,
             target_id,
-        );
+            fail_closed_overshoot,
+        ) {
+            Ok(allocs) => allocs,
+            Err(err) => {
+                drop(host_persistent_reservation.take());
+                let stop_timeout = Duration::from_secs(self.policy.drain_timeout_secs);
+                let spawned_worker = worker;
+                let _ =
+                    tokio::task::spawn_blocking(move || spawned_worker.graceful_stop(stop_timeout))
+                        .await;
+                tracing::warn!(
+                    operation = "co_resident_admission",
+                    engine = target_id,
+                    family = target_engine.family.as_str(),
+                    slots = remaining_live_residents,
+                    bytes = delta_bytes,
+                    outcome = "overshoot_refused",
+                    reason = "post_load_overshoot_exceeded_headroom",
+                    "post-load VRAM overshoot exceeded ledger headroom; worker stopped and rolled back"
+                );
+                self.finish_capacity_rollback(target_id, predictive_stage.as_ref());
+                return Err(err);
+            }
+        };
         if let Some(res) = host_persistent_reservation.take() {
             resident_allocs.push(res.commit());
         }
+
+        let (
+            planned_receipt_bytes,
+            observed_receipt_bytes,
+            estimator_delta_bytes,
+            estimator_outcome,
+        ) = if self.policy.max_resident > 1 {
+            let delta = match (planned_device_bytes, measured_delta_bytes) {
+                (Some(planned), Some(observed)) => i64::try_from(observed)
+                    .ok()
+                    .zip(i64::try_from(planned).ok())
+                    .map(|(obs, pln)| obs.saturating_sub(pln)),
+                _ => None,
+            };
+            let outcome = match (planned_device_bytes, measured_delta_bytes) {
+                (Some(planned), Some(observed)) if observed > planned => "overshoot_admitted",
+                (Some(_), Some(_)) => "within_plan",
+                (Some(_), None) => "probe_unavailable",
+                (None, _) => "plan_unavailable",
+            };
+            (
+                planned_device_bytes,
+                measured_delta_bytes,
+                delta,
+                Some(outcome.to_string()),
+            )
+        } else {
+            (None, None, None, None)
+        };
 
         // 3. Install Resident worker, record receipt, and immediately acquire caller's lease.
         let (receipt, lease, resident_count) = {
@@ -1653,6 +1766,10 @@ impl ResidencyManager {
                 load_profile,
                 predictive_stage,
                 host_weight_backing,
+                planned_device_bytes: planned_receipt_bytes,
+                observed_device_delta_bytes: observed_receipt_bytes,
+                estimator_delta_bytes,
+                estimator_outcome: estimator_outcome.clone(),
             };
             if inner.switches.len() >= SWITCH_HISTORY_CAP {
                 inner.switches.pop_front();
@@ -1665,6 +1782,35 @@ impl ResidencyManager {
             };
             (receipt, lease, resident_count)
         };
+        if let (Some(outcome_label), Some(planned), Some(observed)) = (
+            receipt.estimator_outcome.as_deref(),
+            receipt.planned_device_bytes,
+            receipt.observed_device_delta_bytes,
+        ) {
+            if observed > planned {
+                tracing::warn!(
+                    operation = "co_resident_admission",
+                    engine = target_id,
+                    family = target_engine.family.as_str(),
+                    slots = resident_count,
+                    bytes = observed.saturating_sub(planned),
+                    outcome = outcome_label,
+                    reason = "actual_vram_delta_exceeded_plan_within_headroom",
+                    "co-resident post-load VRAM delta exceeded pre-spawn plan within ledger headroom"
+                );
+            } else {
+                tracing::info!(
+                    operation = "co_resident_admission",
+                    engine = target_id,
+                    family = target_engine.family.as_str(),
+                    slots = resident_count,
+                    bytes = planned.saturating_sub(observed),
+                    outcome = outcome_label,
+                    reason = "actual_vram_delta_within_plan",
+                    "co-resident post-load VRAM delta matched pre-spawn plan"
+                );
+            }
+        }
         tracing::info!(
             operation = "residency_switch",
             engine = target_id,
@@ -1963,6 +2109,35 @@ impl ResidencyManager {
             if let Some(slot) = inner.slots.iter_mut().find(|s| s.spec.id == target_id) {
                 slot.phase = SlotPhase::Failed(error.to_string());
                 slot.failed_at = Some(Instant::now());
+                std::mem::take(&mut slot.resident_allocs)
+            } else {
+                Vec::new()
+            }
+        };
+        drop(released_allocs);
+    }
+
+    fn finish_capacity_rollback(
+        &self,
+        target_id: &str,
+        predictive_stage: Option<&PredictiveStageReceipt>,
+    ) {
+        if let Some(stage) = predictive_stage {
+            self.record_wasted_stage(target_id, stage, "post_load_overshoot_rollback");
+        }
+        let failed_backing = self
+            .retained_backings
+            .lock()
+            .unwrap_or_else(poison)
+            .remove(target_id);
+        if let Some(backing) = failed_backing {
+            let _ = backing.reclaim_under_pressure();
+        }
+        let released_allocs = {
+            let mut inner = self.inner.lock().unwrap_or_else(poison);
+            if let Some(slot) = inner.slots.iter_mut().find(|s| s.spec.id == target_id) {
+                slot.phase = SlotPhase::Dormant;
+                slot.failed_at = None;
                 std::mem::take(&mut slot.resident_allocs)
             } else {
                 Vec::new()
@@ -2684,13 +2859,15 @@ fn parse_vram_csv_line(line: &str) -> Option<VramReading> {
 /// Strict domain-aware physical admission check before spawning an additional co-resident
 /// worker. Explicitly branches on [`PhysicalBackendDomain`], failing closed on unified-memory
 /// architectures (Apple Silicon / Jetson UMA) until unified co-resident probing is qualified, and
-/// checking loader-derived device + host demand on discrete GPUs.
-fn check_co_resident_physical_admission_for_domain(
+/// checking loader-derived device + host demand under live physical + reservation budgets on
+/// discrete GPUs.
+fn check_co_resident_physical_admission_with_budget(
     target_id: &str,
     engine: &EngineConfig,
     reading: Option<VramReading>,
     backend_domain: PhysicalBackendDomain,
     host_avail_mib: Option<u64>,
+    outstanding_device_bytes: u64,
 ) -> Result<RuntimeMemoryDemand, String> {
     if backend_domain == PhysicalBackendDomain::UnifiedMemory {
         return Err(format!(
@@ -2702,10 +2879,34 @@ fn check_co_resident_physical_admission_for_domain(
             "memory_plan: co-resident admission refused for {target_id}: physical GPU VRAM telemetry is unavailable"
         ));
     };
-    let demand = super::admission::plan_runtime_memory_demand(engine)?;
     let free_mib = vram.total_mib.saturating_sub(vram.used_mib);
+    let free_bytes = free_mib.saturating_mul(MIB_BYTES);
+    let effective_free_mib = free_bytes.saturating_sub(outstanding_device_bytes) / MIB_BYTES;
+    let budget = super::admission::PhysicalAdmissionBudget {
+        free_device_bytes: Some(free_bytes),
+        outstanding_device_reservations_bytes: outstanding_device_bytes,
+        host_available_bytes: host_avail_mib.map(|m| m.saturating_mul(MIB_BYTES)),
+        topology: crate::family::step::expert_placement::PlacementTopology::Discrete,
+    };
+    let demand = match super::admission::plan_runtime_memory_demand_for_budget(engine, budget) {
+        Ok(demand) => demand,
+        Err(budget_err) => {
+            if let Ok(baseline) = super::admission::plan_runtime_memory_demand(engine) {
+                let req = baseline.required_mib();
+                if effective_free_mib < req {
+                    return Err(format!(
+                        "memory_plan: co-resident admission refused for {target_id}: requires at least {req} MiB free VRAM ({}; {budget_err}), GPU has {free_mib} MiB free ({}/{} MiB used)",
+                        baseline.describe_breakdown(),
+                        vram.used_mib,
+                        vram.total_mib
+                    ));
+                }
+            }
+            return Err(budget_err);
+        }
+    };
     let required_mib = demand.required_mib();
-    if free_mib < required_mib {
+    if effective_free_mib < required_mib {
         return Err(format!(
             "memory_plan: co-resident admission refused for {target_id}: requires at least {required_mib} MiB free VRAM ({}), GPU has {free_mib} MiB free ({}/{} MiB used)",
             demand.describe_breakdown(),
@@ -2727,6 +2928,24 @@ fn check_co_resident_physical_admission_for_domain(
 }
 
 #[cfg(test)]
+fn check_co_resident_physical_admission_for_domain(
+    target_id: &str,
+    engine: &EngineConfig,
+    reading: Option<VramReading>,
+    backend_domain: PhysicalBackendDomain,
+    host_avail_mib: Option<u64>,
+) -> Result<RuntimeMemoryDemand, String> {
+    check_co_resident_physical_admission_with_budget(
+        target_id,
+        engine,
+        reading,
+        backend_domain,
+        host_avail_mib,
+        0,
+    )
+}
+
+#[cfg(test)]
 fn check_co_resident_physical_admission(
     target_id: &str,
     engine: &EngineConfig,
@@ -2744,6 +2963,10 @@ fn check_co_resident_physical_admission(
 /// Reconciles pre-spawn component [`LedgerReservation`] handles against the measured post-load
 /// child VRAM delta inside the serialized admission lock, preventing double-charging of already
 /// live slots while preserving category attribution.
+///
+/// When `fail_closed_overshoot` is set, an unbudgeted post-load overshoot that exceeds remaining
+/// [`ResourceLedger`] domain headroom fails closed without committing partial allocations so the
+/// caller can roll back reservations and terminate the worker cleanly.
 fn reconcile_device_reservations(
     ledger: &Arc<ResourceLedger>,
     owner: ResourceOwnerId,
@@ -2751,33 +2974,51 @@ fn reconcile_device_reservations(
     mut reservations: Vec<(ResourceCategory, LedgerReservation)>,
     measured_delta_bytes: Option<u64>,
     target_id: &str,
-) -> Vec<CommittedAllocation> {
+    fail_closed_overshoot: bool,
+) -> Result<Vec<CommittedAllocation>, String> {
     if ledger.domain_capacity(dev_domain) == 0 {
         reservations.clear();
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if reservations.is_empty() {
         return match measured_delta_bytes {
-            Some(bytes) if bytes > 0 => vec![ledger.record_committed(
-                owner,
-                dev_domain,
-                ResourceCategory::DenseWeights,
-                bytes,
-            )],
-            _ => Vec::new(),
+            Some(bytes) if bytes > 0 => {
+                if fail_closed_overshoot {
+                    let res = ledger
+                        .try_reserve(owner, dev_domain, ResourceCategory::DenseWeights, bytes)
+                        .map_err(|err| {
+                            format!(
+                                "memory_plan: post-load VRAM overshoot rollback for {target_id}: measured delta {} MiB exceeds planned 0 MiB and exceeds ResourceLedger headroom ({}; requested {} B, {} B available)",
+                                bytes / MIB_BYTES,
+                                err.reason,
+                                err.requested_bytes,
+                                err.available_bytes,
+                            )
+                        })?;
+                    Ok(vec![res.commit()])
+                } else {
+                    Ok(vec![ledger.record_committed(
+                        owner,
+                        dev_domain,
+                        ResourceCategory::DenseWeights,
+                        bytes,
+                    )])
+                }
+            }
+            _ => Ok(Vec::new()),
         };
     }
     let Some(actual_delta) = measured_delta_bytes else {
         // Post-load probe momentarily failed after admission succeeded: retain full planned
         // commitments so live VRAM never drops below planned reservation.
-        return reservations
+        return Ok(reservations
             .into_iter()
             .map(|(_, res)| res.commit())
-            .collect();
+            .collect());
     };
     if actual_delta == 0 {
         reservations.clear();
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let planned_total: u64 = reservations
@@ -2818,7 +3059,7 @@ fn reconcile_device_reservations(
             remaining = remaining.saturating_sub(portion);
             commit_or_reconcile(cat, res, portion, &mut committed);
         }
-        return committed;
+        return Ok(committed);
     }
 
     let overshoot = actual_delta - planned_total;
@@ -2827,6 +3068,32 @@ fn reconcile_device_reservations(
         .iter()
         .position(|(cat, _)| *cat == ResourceCategory::DenseWeights)
         .unwrap_or(last_idx);
+    if fail_closed_overshoot {
+        let (_w_cat, w_res) = reservations.swap_remove(weights_idx);
+        let w_portion = w_res.reserved_bytes().saturating_add(overshoot);
+        match w_res.commit_bytes(w_portion, w_portion, w_portion) {
+            Ok(alloc) => {
+                committed.push(alloc);
+                for (_cat, res) in reservations {
+                    committed.push(res.commit());
+                }
+                return Ok(committed);
+            }
+            Err((w_res, err)) => {
+                drop(w_res);
+                drop(reservations);
+                return Err(format!(
+                    "memory_plan: post-load VRAM overshoot rollback for {target_id}: measured delta {} MiB exceeds planned {} MiB (+{} MiB overshoot) and exceeds ResourceLedger headroom ({}; requested {} B, {} B available)",
+                    actual_delta / MIB_BYTES,
+                    planned_total / MIB_BYTES,
+                    overshoot.div_ceil(MIB_BYTES),
+                    err.reason,
+                    err.requested_bytes,
+                    err.available_bytes,
+                ));
+            }
+        }
+    }
     for (idx, (cat, res)) in reservations.into_iter().enumerate() {
         let portion = if idx == weights_idx {
             res.reserved_bytes().saturating_add(overshoot)
@@ -2835,7 +3102,7 @@ fn reconcile_device_reservations(
         };
         commit_or_reconcile(cat, res, portion, &mut committed);
     }
-    committed
+    Ok(committed)
 }
 
 #[cfg(test)]
@@ -4222,45 +4489,131 @@ httpd.serve_forever()
 
     fn write_test_flint_gguf(path: &Path, full_layers: usize, dense_cols: usize) {
         let mut out = b"GGUF".to_vec();
+        let n_tensors = 1u64 + full_layers as u64;
         out.extend_from_slice(&3u32.to_le_bytes());
-        out.extend_from_slice(&1u64.to_le_bytes());
-        out.extend_from_slice(&8u64.to_le_bytes());
+        out.extend_from_slice(&n_tensors.to_le_bytes());
+        let kv_count_at = out.len();
+        out.extend_from_slice(&0u64.to_le_bytes());
+        let mut kv_count = 0u64;
         let push_str = |buf: &mut Vec<u8>, s: &str| {
             buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
             buf.extend_from_slice(s.as_bytes());
         };
-        let push_kv_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+        let push_kv_str = |buf: &mut Vec<u8>, cnt: &mut u64, k: &str, v: &str| {
+            push_str(buf, k);
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            push_str(buf, v);
+            *cnt += 1;
+        };
+        let push_kv_u32 = |buf: &mut Vec<u8>, cnt: &mut u64, k: &str, v: u32| {
             push_str(buf, k);
             buf.extend_from_slice(&4u32.to_le_bytes());
             buf.extend_from_slice(&v.to_le_bytes());
+            *cnt += 1;
         };
-        push_str(&mut out, "general.architecture");
-        out.extend_from_slice(&8u32.to_le_bytes());
-        push_str(&mut out, "flint");
-        push_kv_u32(&mut out, "general.alignment", 32);
-        push_kv_u32(&mut out, "flint.block_count", full_layers as u32);
-        push_kv_u32(&mut out, "flint.attention.head_count_kv", 4);
-        push_kv_u32(&mut out, "flint.attention.key_length", 128);
-        push_kv_u32(&mut out, "flint.attention.sliding_window", 512);
-        push_kv_u32(&mut out, "flint.context_length", 32_768);
-        push_str(&mut out, "flint.attention.sliding_window_pattern");
+        let push_kv_f32 = |buf: &mut Vec<u8>, cnt: &mut u64, k: &str, v: f32| {
+            push_str(buf, k);
+            buf.extend_from_slice(&6u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+            *cnt += 1;
+        };
+        let push_kv_bools_false = |buf: &mut Vec<u8>, cnt: &mut u64, k: &str, len: usize| {
+            push_str(buf, k);
+            buf.extend_from_slice(&9u32.to_le_bytes());
+            buf.extend_from_slice(&7u32.to_le_bytes());
+            buf.extend_from_slice(&(len as u64).to_le_bytes());
+            buf.extend(std::iter::repeat_n(0u8, len));
+            *cnt += 1;
+        };
+        push_kv_str(&mut out, &mut kv_count, "general.architecture", "flint");
+        push_kv_u32(&mut out, &mut kv_count, "general.alignment", 32);
+        push_kv_u32(
+            &mut out,
+            &mut kv_count,
+            "flint.block_count",
+            full_layers as u32,
+        );
+        push_kv_u32(&mut out, &mut kv_count, "flint.embedding_length", 256);
+        push_kv_u32(&mut out, &mut kv_count, "flint.attention.head_count", 8);
+        push_kv_u32(&mut out, &mut kv_count, "flint.attention.head_count_kv", 4);
+        push_kv_u32(&mut out, &mut kv_count, "flint.attention.key_length", 128);
+        push_kv_u32(&mut out, &mut kv_count, "flint.attention.value_length", 128);
+        push_kv_f32(
+            &mut out,
+            &mut kv_count,
+            "flint.attention.layer_norm_rms_epsilon",
+            1e-6,
+        );
+        push_kv_u32(
+            &mut out,
+            &mut kv_count,
+            "flint.attention.sliding_window",
+            512,
+        );
+        push_kv_u32(&mut out, &mut kv_count, "flint.context_length", 32_768);
+        push_kv_u32(&mut out, &mut kv_count, "flint.expert_count", 4);
+        push_kv_u32(&mut out, &mut kv_count, "flint.expert_used_count", 1);
+        push_kv_u32(
+            &mut out,
+            &mut kv_count,
+            "flint.expert_feed_forward_length",
+            256,
+        );
+        push_kv_u32(
+            &mut out,
+            &mut kv_count,
+            "flint.expert_shared_feed_forward_length",
+            256,
+        );
+        push_kv_bools_false(
+            &mut out,
+            &mut kv_count,
+            "flint.attention.sliding_window_pattern",
+            full_layers,
+        );
+        push_kv_bools_false(
+            &mut out,
+            &mut kv_count,
+            "flint.attention.rope_pattern",
+            full_layers,
+        );
+        push_str(&mut out, "tokenizer.ggml.tokens");
         out.extend_from_slice(&9u32.to_le_bytes());
-        out.extend_from_slice(&7u32.to_le_bytes());
-        out.extend_from_slice(&(full_layers as u64).to_le_bytes());
-        out.extend(std::iter::repeat_n(0u8, full_layers));
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&2u64.to_le_bytes());
+        push_str(&mut out, "a");
+        push_str(&mut out, "b");
+        kv_count += 1;
+        out[kv_count_at..kv_count_at + 8].copy_from_slice(&kv_count.to_le_bytes());
 
+        let mut off = 0u64;
         push_str(&mut out, "blk.0.attn_q.weight");
         out.extend_from_slice(&2u32.to_le_bytes());
         out.extend_from_slice(&(dense_cols as u64).to_le_bytes());
         out.extend_from_slice(&1u64.to_le_bytes());
         out.extend_from_slice(&crate::weights::GgufType::F16.id().to_le_bytes());
-        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        off = off
+            .saturating_add((dense_cols * 2) as u64)
+            .next_multiple_of(32);
+
+        for i in 0..full_layers {
+            push_str(&mut out, &format!("blk.{i}.ffn_gate_shexp.weight"));
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(&32u64.to_le_bytes());
+            out.extend_from_slice(&1u64.to_le_bytes());
+            out.extend_from_slice(&crate::weights::GgufType::F16.id().to_le_bytes());
+            out.extend_from_slice(&off.to_le_bytes());
+            off = off.saturating_add(64).next_multiple_of(32);
+        }
+
         while !out.len().is_multiple_of(32) {
             out.push(0);
         }
-        let t0_bytes = (dense_cols * 2).next_multiple_of(32);
-        out.resize(out.len() + t0_bytes, 0);
-        std::fs::write(path, out).unwrap();
+        let header_len = out.len() as u64;
+        std::fs::write(path, &out).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(header_len + off).unwrap();
     }
 
     fn write_test_sensenova_gguf(path: &Path, payload_elems: usize) {
@@ -4333,9 +4686,9 @@ httpd.serve_forever()
 
         let valid_dir = tempfile::tempdir().expect("valid dir");
         let valid_gguf = valid_dir.path().join("model.gguf");
-        write_test_sensenova_gguf(&valid_gguf, 262_144);
+        write_test_flint_gguf(&valid_gguf, 1, 256);
         let valid_engine =
-            make_test_engine_config("sense", "sensenova", valid_dir.path().to_path_buf());
+            make_test_engine_config("flint-ok", "flint", valid_dir.path().to_path_buf());
 
         // 1. Missing physical VRAM probe refuses co-resident admission.
         let no_probe = check_co_resident_physical_admission("sense", &valid_engine, None)
@@ -4614,12 +4967,13 @@ httpd.serve_forever()
         }
         let dir = tempfile::tempdir().expect("tempdir");
         let vram_dir = dir.path().join("vram-live");
-        let gamma_dir = dir.path().join("gamma-sense");
+        let gamma_dir = dir.path().join("gamma-flint");
         let omega_dir = dir.path().join("omega-flint");
         std::fs::create_dir_all(&gamma_dir).expect("gamma_dir");
         std::fs::create_dir_all(&omega_dir).expect("omega_dir");
-        write_test_sensenova_gguf(&gamma_dir.join("model.gguf"), 262_144);
-        // 16 full layers @ 32K ctx (~1024 MiB KV + ~1474 MiB runtime/headroom = ~2498 MiB demand).
+        // 1 full layer @ 512 ctx (~1 MiB KV + ~1474 MiB runtime/headroom = ~1476 MiB demand).
+        write_test_flint_gguf(&gamma_dir.join("model.gguf"), 1, 256);
+        // 16 full layers @ 32K ctx (~1024 MiB KV + ~1474 MiB runtime/headroom = ~2499 MiB demand).
         write_test_flint_gguf(&omega_dir.join("model.gguf"), 16, 256);
 
         let script = write_vram_tracked_mock_worker(
@@ -4646,14 +5000,15 @@ httpd.serve_forever()
                 "engines": [
                     {"id": "alpha", "family": "fake", "model": "alpha", "model_dir": "/tmp/a", "tokenizer_dir": "/tmp/t"},
                     {"id": "beta", "family": "fake", "model": "beta", "model_dir": "/tmp/b", "tokenizer_dir": "/tmp/t"},
-                    {"id": "gamma", "family": "sensenova", "model": "gamma", "model_dir": gamma_dir, "tokenizer_dir": gamma_dir},
+                    {"id": "gamma", "family": "flint", "model": "gamma", "model_dir": gamma_dir, "tokenizer_dir": gamma_dir, "context_limit": 512, "kv_cache": {"enabled": false}},
                     {
                         "id": "omega",
                         "family": "flint",
                         "model": "omega",
                         "model_dir": omega_dir,
                         "tokenizer_dir": "/tmp/t",
-                        "context_limit": 32768
+                        "context_limit": 32768,
+                        "kv_cache": {"enabled": false}
                     }
                 ]
             })
@@ -4797,6 +5152,19 @@ httpd.serve_forever()
         let gamma_sw = sum_ac.switches.last().expect("gamma switch receipt");
         assert_eq!(gamma_sw.from_engine.as_deref(), Some("beta"));
         assert_eq!(gamma_sw.vram_within_baseline, None);
+        let gamma_planned = gamma_sw
+            .planned_device_bytes
+            .expect("gamma pre-spawn planned device bytes");
+        assert!(gamma_planned >= 1_400 * MIB_BYTES, "{gamma_planned}");
+        assert_eq!(
+            gamma_sw.observed_device_delta_bytes,
+            Some(1_400 * MIB_BYTES)
+        );
+        assert_eq!(
+            gamma_sw.estimator_delta_bytes,
+            Some(1_400 * MIB_BYTES as i64 - gamma_planned as i64)
+        );
+        assert_eq!(gamma_sw.estimator_outcome.as_deref(), Some("within_plan"));
         assert_eq!(ledger.owner_snapshot(beta_owner).unwrap().backed_bytes, 0);
         assert_eq!(
             ledger.owner_snapshot(alpha_owner).unwrap().backed_bytes,
@@ -4852,12 +5220,12 @@ httpd.serve_forever()
         }
         let dir = tempfile::tempdir().expect("tempdir");
         let vram_dir = dir.path().join("vram-race");
-        let beta_dir = dir.path().join("beta-sense");
-        let gamma_dir = dir.path().join("gamma-sense");
+        let beta_dir = dir.path().join("beta-flint");
+        let gamma_dir = dir.path().join("gamma-flint");
         std::fs::create_dir_all(&beta_dir).expect("beta_dir");
         std::fs::create_dir_all(&gamma_dir).expect("gamma_dir");
-        write_test_sensenova_gguf(&beta_dir.join("model.gguf"), 262_144);
-        write_test_sensenova_gguf(&gamma_dir.join("model.gguf"), 262_144);
+        write_test_flint_gguf(&beta_dir.join("model.gguf"), 1, 256);
+        write_test_flint_gguf(&gamma_dir.join("model.gguf"), 1, 256);
 
         let script = write_vram_tracked_mock_worker(
             dir.path(),
@@ -4881,8 +5249,8 @@ httpd.serve_forever()
                 },
                 "engines": [
                     {"id": "alpha", "family": "fake", "model": "alpha", "model_dir": "/tmp/a", "tokenizer_dir": "/tmp/t"},
-                    {"id": "beta", "family": "sensenova", "model": "beta", "model_dir": beta_dir, "tokenizer_dir": beta_dir},
-                    {"id": "gamma", "family": "sensenova", "model": "gamma", "model_dir": gamma_dir, "tokenizer_dir": gamma_dir}
+                    {"id": "beta", "family": "flint", "model": "beta", "model_dir": beta_dir, "tokenizer_dir": beta_dir, "context_limit": 512, "kv_cache": {"enabled": false}},
+                    {"id": "gamma", "family": "flint", "model": "gamma", "model_dir": gamma_dir, "tokenizer_dir": gamma_dir, "context_limit": 512, "kv_cache": {"enabled": false}}
                 ]
             })
             .to_string(),
@@ -5166,5 +5534,167 @@ httpd.serve_forever()
             ledger.snapshot().domain(dev).committed_physical_bytes(),
             baseline_dev_committed
         );
+    }
+
+    #[tokio::test]
+    async fn co_resident_estimator_receipts_and_overshoot_rollback() {
+        if !python3_available() {
+            eprintln!(
+                "SKIPPED co_resident_estimator_receipts_and_overshoot_rollback: no python3 in PATH"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vram_dir = dir.path().join("vram-overshoot");
+        let script = write_vram_tracked_mock_worker(
+            dir.path(),
+            &vram_dir,
+            r#"{"alpha": 20000, "mild": 600, "runaway": 3200}"#,
+            None,
+            None,
+        );
+        let cfg_path = dir.path().join("overshoot-co-res.json");
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "listen": "127.0.0.1:0",
+                "api_key_env": "ENGINESRV_KEY",
+                "residency": {
+                    "max_resident": 3,
+                    "co_resident_admission": true,
+                    "drain_timeout_secs": 10,
+                    "load_timeout_secs": 15,
+                    "vram_tolerance_mib": 128
+                },
+                "engines": [
+                    {"id": "alpha", "family": "fake", "model": "alpha", "model_dir": "/tmp/a", "tokenizer_dir": "/tmp/t"},
+                    {"id": "mild", "family": "fake", "model": "mild", "model_dir": "/tmp/m", "tokenizer_dir": "/tmp/t"},
+                    {"id": "runaway", "family": "fake", "model": "runaway", "model_dir": "/tmp/r", "tokenizer_dir": "/tmp/t"}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write overshoot cfg");
+        let config = Config::from_file(&cfg_path).expect("parse overshoot cfg");
+        let policy = config.residency.clone().expect("policy");
+        // Total 24,576 MiB - 1,000 MiB baseline = 23,576 MiB domain capacity.
+        let probe = make_vram_dir_probe(vram_dir.clone(), 1000, 24_576);
+        let manager = Arc::new(
+            ResidencyManager::from_config_with(&config, policy, Some(script), probe)
+                .expect("overshoot manager"),
+        );
+        let state =
+            Arc::new(AppState::new(testkit::API_KEY, vec![]).with_residency(Arc::clone(&manager)));
+        let app = router(state);
+        let ledger = manager.resource_ledger_arc();
+        let dev = ledger.canonical_device_domain();
+        let alpha_owner = manager.slot_owner_id("alpha").expect("alpha owner");
+        let mild_owner = manager.slot_owner_id("mild").expect("mild owner");
+        let runaway_owner = manager.slot_owner_id("runaway").expect("runaway owner");
+
+        // 1. First load records best-effort planned/observed estimator telemetry (alpha fake:
+        //    planned 512 MiB, observed 20,000 MiB -> leaves 3,576 MiB free).
+        let lease_a = manager.ensure_resident("alpha").await.expect("load alpha");
+        {
+            let (_, snap) = manager.snapshot();
+            let sw = snap.switches.last().expect("alpha receipt");
+            assert_eq!(sw.planned_device_bytes, Some(512 * MIB_BYTES));
+            assert_eq!(sw.observed_device_delta_bytes, Some(20_000 * MIB_BYTES));
+            assert_eq!(
+                sw.estimator_delta_bytes,
+                Some((20_000 - 512) as i64 * MIB_BYTES as i64)
+            );
+            assert_eq!(sw.estimator_outcome.as_deref(), Some("overshoot_admitted"));
+        }
+
+        // 2. Mild co-resident overshoot within ResourceLedger headroom is admitted and reconciled
+        //    accurately (`planned = 512 MiB`, `observed = 600 MiB`, leaving 2,976 MiB headroom).
+        let lease_m = manager.ensure_resident("mild").await.expect("load mild");
+        {
+            let (_, snap) = manager.snapshot();
+            let sw = snap.switches.last().expect("mild receipt");
+            assert_eq!(sw.planned_device_bytes, Some(512 * MIB_BYTES));
+            assert_eq!(sw.observed_device_delta_bytes, Some(600 * MIB_BYTES));
+            assert_eq!(sw.estimator_delta_bytes, Some(88 * MIB_BYTES as i64));
+            assert_eq!(sw.estimator_outcome.as_deref(), Some("overshoot_admitted"));
+            assert_eq!(
+                ledger.owner_snapshot(mild_owner).unwrap().backed_bytes,
+                600 * MIB_BYTES
+            );
+        }
+
+        // 3. Runaway co-resident overshoot (plans 512 MiB <= 2,976 MiB headroom, actually takes
+        //    3,200 MiB -> +2,688 MiB overshoot exceeds 2,976 - 512 = 2,464 MiB remaining headroom):
+        //    must fail closed with `memory_plan:`, kill runaway cleanly, zero `outstanding_credits`
+        //    and `backed_bytes`, restore runaway to Dormant, and leave alpha/mild serving.
+        let runaway_err = match manager.ensure_resident("runaway").await {
+            Ok(_) => panic!("post-load overshoot exceeding ResourceLedger headroom must roll back"),
+            Err(err) => err,
+        };
+        assert!(
+            runaway_err.message.starts_with("memory_plan: ")
+                && runaway_err.message.contains("overshoot"),
+            "{:?}",
+            runaway_err.message
+        );
+        assert!(runaway_err.retry_after_secs.is_none());
+        assert!(
+            !vram_dir.join("runaway").exists(),
+            "runaway child stopped cleanly"
+        );
+        assert_eq!(ledger.snapshot().domain(dev).outstanding_credits, 0);
+        assert_eq!(
+            ledger.owner_snapshot(runaway_owner).unwrap().backed_bytes,
+            0
+        );
+        assert_eq!(
+            ledger.owner_snapshot(alpha_owner).unwrap().backed_bytes,
+            20_000 * MIB_BYTES
+        );
+        assert_eq!(
+            ledger.owner_snapshot(mild_owner).unwrap().backed_bytes,
+            600 * MIB_BYTES
+        );
+        let (rows_after_rollback, sum_after_rollback) = manager.snapshot();
+        assert_eq!(
+            sum_after_rollback.resident_engines,
+            vec!["alpha".to_string(), "mild".to_string()]
+        );
+        let runaway_row = rows_after_rollback
+            .iter()
+            .find(|r| r.id == "runaway")
+            .expect("runaway row");
+        assert_eq!(
+            (runaway_row.state, runaway_row.residency_state),
+            ("stopped", "dormant")
+        );
+        assert!(runaway_row.error.is_none());
+
+        let (st_a, _, _) = testkit::send(
+            &app,
+            testkit::post_json(
+                "/v1/chat/completions",
+                &json!({"model": "alpha", "messages": [{"role": "user", "content": "alive"}]}),
+            ),
+        )
+        .await;
+        assert_eq!(st_a, StatusCode::OK);
+
+        // 4. Once alpha unloads and frees 20,000 MiB, dormant rollback allows runaway to retry and
+        //    load immediately without cooldown blockage.
+        drop(lease_a);
+        assert!(manager.unload_engine("alpha").await.expect("unload alpha"));
+        let lease_r = manager
+            .ensure_resident("runaway")
+            .await
+            .expect("runaway loads cleanly once capacity is freed");
+        assert_eq!(
+            ledger.owner_snapshot(runaway_owner).unwrap().backed_bytes,
+            3_200 * MIB_BYTES
+        );
+        drop(lease_m);
+        drop(lease_r);
+        manager.stop_all();
+        assert_eq!(ledger.snapshot().domain(dev).backed_bytes, 0);
     }
 }

@@ -10,7 +10,7 @@ pub(crate) mod factory;
 #[allow(unused_imports)]
 pub(in crate::family::qwen::flash_next) use crate::family::mem::moe_context as host_plan;
 mod hyper;
-pub(in crate::family::qwen) mod load;
+pub(crate) mod load;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) use load::exl3_pack::inspect_flash_pack;
 pub(crate) use load::model_shape;
@@ -31,7 +31,7 @@ pub(crate) fn preflight_rows_entry() -> Option<crate::family::plan_rows::RowsSou
 }
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 mod mlx;
-mod moe;
+pub(crate) mod moe;
 mod ple;
 #[allow(unused_imports)]
 pub(in crate::family::qwen::flash_next) use crate::family::prefill::mlx_waves as prefill_plan;

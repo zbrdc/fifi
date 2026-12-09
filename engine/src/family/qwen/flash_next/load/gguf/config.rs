@@ -63,12 +63,12 @@ pub(in crate::family::qwen::flash_next) struct NgramHash {
 
 /// The configuration read from the metadata.
 #[derive(Debug)]
-pub(in crate::family::qwen) struct GgufConfig {
+pub(crate) struct GgufConfig {
     pub(in crate::family::qwen) dims: Dims,
     pub(in crate::family::qwen::flash_next) hash: NgramHash,
     /// Rows of the n-gram table: the largest row any head addresses.
     pub(in crate::family::qwen::flash_next) ngram_rows_needed: u64,
-    pub(in crate::family::qwen::flash_next) max_positions: u32,
+    pub(crate) max_positions: u32,
     pub(in crate::family::qwen::flash_next) rope_sections: [u32; 4],
 }
 
@@ -418,7 +418,7 @@ impl GgufConfig {
     }
 
     /// Routed experts picked per token and layer.
-    pub(in crate::family::qwen::flash_next) fn top_k(&self) -> usize {
+    pub(crate) fn top_k(&self) -> usize {
         self.dims.top_k as usize
     }
 

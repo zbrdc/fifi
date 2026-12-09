@@ -167,6 +167,6 @@ mod step_plan;
 mod step_tests;
 #[cfg(test)]
 mod tests;
-mod tiered_load;
+pub(crate) mod tiered_load;
 mod tiered_step;
 mod trace;

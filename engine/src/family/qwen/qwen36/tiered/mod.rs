@@ -20,6 +20,56 @@ pub mod residency;
 pub mod server;
 pub mod watchdog;
 
+/// Environment override disabling chunked prefill in tiered Q36 sessions (`0` turns it off).
+pub(crate) const TIERED_CHUNK_VAR: &str = "Q36_TIERED_CHUNK";
+
+/// Maximum distinct cold-staging channels per layer funded for tiered chunked prefill.
+pub(crate) const COLD_CHANNELS_MAX: usize = 78;
+
+/// Whether the tiered session takes the chunked prefill arm (`Q36_TIERED_CHUNK != "0"`).
+pub(crate) fn tiered_chunk_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value != Some(std::ffi::OsStr::new("0"))
+}
+
+/// Resolves [`TIERED_CHUNK_VAR`] from the environment.
+pub(crate) fn tiered_chunk_arm() -> bool {
+    tiered_chunk_enabled(std::env::var_os(TIERED_CHUNK_VAR).as_deref())
+}
+
+/// Shared joint tiered demand summary returned by [`plan_tiered_demand_from_header`].
+pub(crate) use crate::family::tier_budget::TieredDemandSummary;
+
+/// Computes joint tiered hot-bank and cold-staging demand directly from a GGUF header without
+/// creating a CUDA context.
+pub(crate) fn plan_tiered_demand_from_header(
+    header: &crate::weights::GgufHeader,
+    shape: &super::host::HostShape,
+    slot_request: Option<usize>,
+    free_bytes_after_fixed: Option<u64>,
+    reserves: (u64, u64),
+) -> Result<TieredDemandSummary, crate::EngError> {
+    let moe = &shape.moe;
+    let cold_target = if tiered_chunk_arm() || slot_request.is_some() {
+        COLD_CHANNELS_MAX
+    } else {
+        0
+    };
+    crate::family::tier_budget::plan_gguf_tiered_demand(
+        header,
+        &locator::ExpertTensorNames::standard(),
+        (
+            shape.kinds.len(),
+            moe.experts,
+            moe.top_k,
+            shape.hidden,
+            moe.inter,
+        ),
+        slot_request,
+        (cold_target, free_bytes_after_fixed),
+        reserves,
+    )
+}
+
 impl crate::family::tier_budget::ExpertSize {
     /// WHY: the split is only meaningful for the same layer count the policy
     /// and residency tables index, so the geometry is borrowed from the one

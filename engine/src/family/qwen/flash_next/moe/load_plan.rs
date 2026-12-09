@@ -21,7 +21,7 @@ fn refuse(detail: String) -> EngError {
 
 /// Thin Flash-Next pack/config constructor wrapper around [`StreamedMoeLoadPlan`].
 #[derive(Debug, Clone, Copy)]
-pub(in super::super) struct FlashLoadPlan(StreamedMoeLoadPlan);
+pub(crate) struct FlashLoadPlan(StreamedMoeLoadPlan);
 
 impl Deref for FlashLoadPlan {
     type Target = StreamedMoeLoadPlan;
@@ -32,7 +32,7 @@ impl Deref for FlashLoadPlan {
 }
 
 impl FlashLoadPlan {
-    pub(in super::super) fn new(
+    pub(crate) fn new(
         report: &PackReport,
         model_config: &[u8],
         ngram_bytes: u64,
@@ -90,7 +90,7 @@ impl FlashLoadPlan {
         .map(Self)
     }
 
-    pub(in super::super) fn with_index_format(
+    pub(crate) fn with_index_format(
         self,
         index_format: crate::family::step::layout::QsaIndexFormat,
     ) -> Self {

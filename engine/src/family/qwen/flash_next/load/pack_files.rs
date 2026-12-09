@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// The n-gram table, 30.40 GiB at 3.05 bpw.
-pub(in crate::family) const NGRAM_FILE: &str = "ngram_embedding.safetensors";
+pub(crate) const NGRAM_FILE: &str = "ngram_embedding.safetensors";
 /// The MTP hyper-connection mixer of the stock pack. The step does not read it yet.
 pub(in crate::family) const MTP_PATCH_FILE: &str = "mtp_hyper_connection_mixer_patch.safetensors";
 /// Files outside the weight index that the guard names besides the n-gram table.
@@ -35,10 +35,10 @@ pub(in crate::family) const SIDE_FILES: [&str; 3] = [
 ];
 
 /// A pack opened through one guard.
-pub(in crate::family) struct FlashPackFiles {
-    pub(in crate::family) checkpoint: Checkpoint,
+pub(crate) struct FlashPackFiles {
+    pub(crate) checkpoint: Checkpoint,
     pub(in crate::family) ngram: NgramFile,
-    pub(in crate::family) report: PackReport,
+    pub(crate) report: PackReport,
 }
 
 /// The tensor-name prefix of the n-gram table: the layer with the PLE block.
@@ -66,7 +66,7 @@ pub(in crate::family) fn guard_side_files(dir: &Path, guard: &LocalGuard) -> Res
 }
 
 impl FlashPackFiles {
-    pub(in crate::family) fn open(dir: &Path) -> Result<Self, EngError> {
+    pub(crate) fn open(dir: &Path) -> Result<Self, EngError> {
         let guard = LocalGuard::new()?;
         guard.check(dir, "model weights")?;
         guard_side_files(dir, &guard)?;

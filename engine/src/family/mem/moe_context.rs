@@ -30,7 +30,10 @@ use crate::{
         expert_placement::{ExpertPlacement, ExpertPlacementMode},
         plan_decision::{PlanDecision, PlanFixity},
         plan_rows::PlanRows,
-        tier_budget::{BudgetError, ExpertSize, VramBudget, VramPlan, plan_vram},
+        tier_budget::{
+            BudgetError, ExpertSize, JointTieredMode, TieredFitInput, TieredFitPlan, VramBudget,
+            VramPlan, joint_tiered_mode_from_env, plan_tiered_banks_and_staging, plan_vram,
+        },
         tiered_classify::{Classified, LengthMismatch, classify_reference},
     },
 };
@@ -475,6 +478,24 @@ impl TierInputs {
     }
 }
 
+/// Optional device-resident cold-staging specification solved jointly with hot expert banks.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "joint tiering input consumed by TierPlan::new_joint and tests"
+    )
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TierStagingSpec {
+    pub(crate) cold_unit_bytes: u64,
+    pub(crate) legacy_cold_unit_bytes: u64,
+    pub(crate) cold_min_slots: usize,
+    pub(crate) cold_target_slots: usize,
+    pub(crate) exact_slots: bool,
+    pub(crate) min_slots: Option<usize>,
+}
+
 /// Settled VRAM/host/disk routed-expert tier split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TierPlan {
@@ -484,10 +505,31 @@ pub(crate) struct TierPlan {
     cold_bytes: u64,
     host_spare: u64,
     store_tier: TierChoice,
+    device_stage: Option<TieredFitPlan>,
 }
 
 impl TierPlan {
     pub(crate) fn new(inputs: &TierInputs) -> Result<Self, EngError> {
+        Self::new_joint(inputs, None, JointTieredMode::Legacy)
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "opt-in joint tier fitting entrypoint")
+    )]
+    pub(crate) fn new_joint_from_env(
+        inputs: &TierInputs,
+        staging: Option<TierStagingSpec>,
+    ) -> Result<Self, EngError> {
+        let mode = joint_tiered_mode_from_env().map_err(budget_error)?;
+        Self::new_joint(inputs, staging, mode)
+    }
+
+    pub(crate) fn new_joint(
+        inputs: &TierInputs,
+        staging: Option<TierStagingSpec>,
+        mode: JointTieredMode,
+    ) -> Result<Self, EngError> {
         let shape = inputs.shape;
         if shape.top_k == 0 || shape.top_k > shape.experts {
             return Err(refuse_tier(format!(
@@ -495,13 +537,43 @@ impl TierPlan {
                 shape.top_k, shape.experts
             )));
         }
+        let min_slots = staging.and_then(|s| s.min_slots).unwrap_or(shape.top_k);
         let size = ExpertSize {
             bytes: shape.expert_bytes,
             layers: shape.layers,
         };
-        let vram =
-            plan_vram(&inputs.vram, &inputs.kv, &size, shape.top_k, 0).map_err(budget_error)?;
-        let slots_per_layer = vram.bank_slots_per_layer.min(shape.experts);
+        let mut vram =
+            plan_vram(&inputs.vram, &inputs.kv, &size, min_slots, 0).map_err(budget_error)?;
+        let (slots_per_layer, device_stage) = if let Some(stage) = staging {
+            let post_kv_free = vram
+                .bank_bytes
+                .checked_add(vram.vram_left)
+                .and_then(|sum| sum.checked_add(inputs.vram.desktop_reserve))
+                .ok_or_else(|| refuse_tier("the post-KV VRAM bytes overflow".into()))?;
+            let fit = plan_tiered_banks_and_staging(
+                &TieredFitInput {
+                    free_bytes: post_kv_free,
+                    reserve_bytes: inputs.vram.desktop_reserve,
+                    slot_bytes_per_layer: shape.expert_bytes,
+                    layers: shape.layers,
+                    min_slots,
+                    max_experts: shape.experts,
+                    exact_slots: stage.exact_slots,
+                    cold_unit_bytes: stage.cold_unit_bytes,
+                    legacy_cold_unit_bytes: stage.legacy_cold_unit_bytes,
+                    cold_min_slots: stage.cold_min_slots,
+                    cold_target_slots: stage.cold_target_slots,
+                },
+                mode,
+            )
+            .map_err(budget_error)?;
+            vram.bank_slots_per_layer = fit.slots_per_layer;
+            vram.bank_bytes = fit.bank_bytes;
+            vram.vram_left = fit.unallocated_vram_bytes;
+            (fit.slots_per_layer, Some(fit))
+        } else {
+            (vram.bank_slots_per_layer.min(shape.experts), None)
+        };
         let cold_bytes = (shape.experts - slots_per_layer) as u64 * shape.slot_cost();
         let record_bytes = usize::try_from(shape.expert_bytes)
             .map_err(|_| refuse_tier("the expert record does not fit usize".into()))?;
@@ -559,6 +631,7 @@ impl TierPlan {
             cold_bytes,
             host_spare,
             store_tier,
+            device_stage,
         })
     }
 
@@ -572,6 +645,22 @@ impl TierPlan {
 
     pub(crate) fn cold_bytes(&self) -> u64 {
         self.cold_bytes
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "joint tier staging breakdown accessor")
+    )]
+    pub(crate) fn device_stage(&self) -> Option<crate::family::tier_budget::TieredFitPlan> {
+        self.device_stage
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "device cold staging bytes accessor on TierPlan")
+    )]
+    pub(crate) fn cold_stage_bytes(&self) -> u64 {
+        self.device_stage.map_or(0, |stage| stage.cold_bytes)
     }
 
     pub(crate) fn host_spare_bytes(&self) -> u64 {

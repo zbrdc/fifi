@@ -2,9 +2,9 @@
 //! checked against, and the host side built over the mapped GGUF.
 //!
 //! WHAT: [`names_without_experts`] drops the routed expert stacks from the device tensor list (the
-//! banks hold the hot experts instead), [`admit_banks`] refuses a bank that does not fit the free
-//! device memory through the admission arithmetic of `tiered/budget.rs`, and [`build_tiered`]
-//! allocates the banks and builds the [`TieredHost`] over a read-only mapping of the checkpoint.
+//! banks hold the hot experts instead), [`plan_tiered_demand_summary`] solves hot banks and cold
+//! staging jointly through `family::tier_budget`, and [`build_tiered`] allocates the banks and
+//! builds the [`TieredHost`] over a read-only mapping of the checkpoint.
 //! WHY: the 20 GB checkpoint cannot be resident in 6 GiB; everything but the experts still is.
 
 use std::path::Path;
@@ -21,10 +21,13 @@ use super::dims::{StepDims, TieredPlan};
 use super::step::QwenResidentStep;
 use super::tiered_step::{ColdSet, ColdStaging};
 use crate::EngError;
+#[cfg(test)]
 use crate::family::device_budget::KvPlan;
 use crate::family::expert_bank::pinned_region::PinnedRegion;
 use crate::family::mapped_file::MappedFile;
 use crate::family::mem::HostFacts;
+use crate::family::tier_budget::TieredDemandSummary;
+#[cfg(test)]
 use crate::family::tier_budget::{ExpertSize, VramBudget, plan_vram};
 use crate::kernels::cuda::{CudaContext, ExpertBank, ExpertBankGeometry};
 use crate::kernels::expert_cpu::ExpertShape;
@@ -133,11 +136,9 @@ pub(super) fn bank_slot_bytes(geometry: ExpertBankGeometry) -> Result<u64, EngEr
     Ok(minimum_bank / geometry.top_k as u64)
 }
 
-/// Refuses a plan whose banks do not fit `free` device bytes (after the weights, the KV cache
-/// and the step state are resident), through `plan_vram`: the minimum bank is the plan's own
-/// slots per layer, the desktop reserve is the loader's headroom, and `cold_bytes` (the chunk
-/// prefill's staging bank, when a nonzero one is derived) is charged as already spoken for
-/// inside `usable`. The message names the numbers.
+/// Refuses a plan whose banks do not fit `free` device bytes (legacy standalone helper kept for
+/// unit tests; runtime loads use [`plan_tiered_demand_summary`]).
+#[cfg(test)]
 pub(super) fn admit_banks(
     free: u64,
     geometry: ExpertBankGeometry,
@@ -165,7 +166,6 @@ pub(super) fn admit_banks(
         arena: 0,
         desktop_reserve: reserve,
     };
-    // The KV cache is already allocated by the step: it takes no part in this split.
     let kv = KvPlan {
         positions: 0,
         bytes_per_position: 1,
@@ -185,13 +185,8 @@ pub(super) fn admit_banks(
     })
 }
 
-/// The cold staging depth the free device memory funds: the hottest distinct cold experts
-/// per layer top out at 78 on this model, and every cap below that pushes experts back
-/// into the 0.24 ms/pair CPU pool, so the target is 78 whenever the spare above the
-/// reserve (after every layer's banks) reaches it. A probe-ceiling config leaves less
-/// than one bank-slot-set of spare by construction (`plan_vram` floors the slots), so the
-/// formula yields 0 there and the operator funds the staging by dropping 2 slots per
-/// layer (two slot-sets free 141,557,760 B >= the 138,018,816 B of 78 experts).
+/// Legacy standalone cold-cap helper kept for unit tests.
+#[cfg(test)]
 pub(super) fn cold_cap_for(
     request: &SlotRequest,
     chunk_arm: bool,
@@ -204,7 +199,6 @@ pub(super) fn cold_cap_for(
     if !funds_cold_staging(request, chunk_arm) {
         return 0;
     }
-    /// The measured maximum of DISTINCT cold experts serving one layer's picks.
     const COLD_TARGET: usize = super::prefill::COLD_CHANNELS_MAX;
     let per_expert = ExpertBank::bytes_for(geometry, geometry.top_k).unwrap_or(u64::MAX)
         / u64::try_from(geometry.top_k).unwrap_or(1);
@@ -212,24 +206,40 @@ pub(super) fn cold_cap_for(
         .unwrap_or(u64::MAX)
         .saturating_mul(u64::try_from(layers).unwrap_or(u64::MAX));
     let spare = free.saturating_sub(reserve).saturating_sub(banks);
-    // Every distinct type triple holds a staging bank of the same depth.
     let per_depth = per_expert.saturating_mul(u64::try_from(stagings.max(1)).unwrap_or(1));
     COLD_TARGET.min(usize::try_from(spare / per_depth.max(1)).unwrap_or(0))
 }
 
 /// Whether the tiered session takes the chunked prefill arm: always, unless `Q36_TIERED_CHUNK=0`.
-/// The arm reads every routed and shared expert in the type its file stores, so no file turns it
-/// off.
 pub(super) fn tiered_chunk_arm() -> bool {
-    super::prefill::tiered_chunk_enabled(
-        std::env::var_os(super::prefill::TIERED_CHUNK_VAR).as_deref(),
-    )
+    super::super::tiered::tiered_chunk_arm()
 }
 
-/// Whether a plan funds cold staging: a `Fit` plan on the one-token arm never reads it, so it
-/// builds none; an explicit slot count keeps the staging policy it asks for.
+/// Legacy helper kept for unit tests.
+#[cfg(test)]
 fn funds_cold_staging(request: &SlotRequest, chunk_arm: bool) -> bool {
     chunk_arm || *request != SlotRequest::Fit
+}
+
+/// Shared joint tiered planning entry point usable by both CUDA attach and pre-spawn admission.
+pub(crate) fn plan_tiered_demand_summary(
+    header: &GgufHeader,
+    dims: &StepDims,
+    request: SlotRequest,
+    free_bytes: Option<u64>,
+    reserves: (u64, u64),
+) -> Result<TieredDemandSummary, EngError> {
+    let slot_req = match request {
+        SlotRequest::Fit => None,
+        SlotRequest::Exactly(count) => Some(count),
+    };
+    super::super::tiered::plan_tiered_demand_from_header(
+        header,
+        &dims.shape,
+        slot_req,
+        free_bytes,
+        reserves,
+    )
 }
 
 pub(super) fn build_tiered(
@@ -342,49 +352,22 @@ pub(super) fn attach_tiered_parts(
         sessions,
     )
     .ok_or_else(|| EngError::MemoryPlan("tiered: the sessions' reserve overflows".into()))?;
-    let reserve = ADMISSION_RESERVE
-        .saturating_add(sessions_reserve)
-        .saturating_add(growth_reserve);
-    let layers = dims.shape.kinds.len();
-    let quants = expert_quant(source.0, dims)?;
-    let geometry = planning_geometry(dims, &quants)?;
-    // One staging bank per distinct record-type triple (see `build_tiered`).
-    let mut distinct: Vec<[GgufType; 3]> = Vec::new();
-    for quant in &quants {
-        if !distinct.contains(quant) {
-            distinct.push(*quant);
-        }
-    }
-    let planned = match plan.slots {
-        SlotRequest::Fit => geometry.top_k,
-        SlotRequest::Exactly(count) => count,
-    };
-    let cold_cap = cold_cap_for(
-        &plan.slots,
-        tiered_chunk_arm(),
-        free,
-        geometry,
-        (layers, distinct.len()),
-        planned,
-        reserve,
-    );
-    // Charge the staging the plan is about to allocate, so the reserve the banks leave
-    // behind still covers the loader's headroom after the staging exists.
-    let mut cold_bytes = 0u64;
-    if cold_cap >= geometry.top_k {
-        for quant in &distinct {
-            cold_bytes += ExpertBank::bytes_for(geometry_of(dims, *quant), cold_cap)?;
-        }
-    }
-    let slots = admit_banks(
-        free,
-        geometry,
-        layers,
+    let summary = plan_tiered_demand_summary(
+        source.0,
+        dims,
         plan.slots,
-        dims.shape.moe.experts,
-        reserve,
-        cold_bytes,
+        Some(free),
+        (
+            ADMISSION_RESERVE,
+            sessions_reserve.saturating_add(growth_reserve),
+        ),
     )?;
+    eprintln!(
+        "q36 cuda: tiered joint fit {}",
+        summary.fit_plan.format_receipt(free, summary.mode)
+    );
+    let slots = summary.hot_slots_per_layer;
+    let cold_cap = summary.cold_slots;
     let (banks, host, cold) = build_tiered(ctx, source, dims, plan, slots, cold_cap)?;
     step.attach_tiered(banks, host, cold)?;
     if plan.preload {
@@ -673,5 +656,30 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn slot_bytes_of_expert_index_match_expert_bank_bytes_for() {
+        let dims = dims();
+        for quant in [
+            [GgufType::Q4K; 3],
+            [GgufType::Q5K, GgufType::Q6K, GgufType::Q4K],
+            [GgufType::Q80; 3],
+        ] {
+            let geom = geometry_of(&dims, quant);
+            let bank_per_slot = bank_slot_bytes(geom).unwrap();
+            let block_per_slot = quant
+                .iter()
+                .zip([
+                    (dims.shape.moe.inter, dims.shape.hidden),
+                    (dims.shape.moe.inter, dims.shape.hidden),
+                    (dims.shape.hidden, dims.shape.moe.inter),
+                ])
+                .map(|(ty, (rows, cols))| {
+                    (rows as u64) * ((cols as u64) / ty.block_elems()) * ty.block_bytes()
+                })
+                .sum::<u64>();
+            assert_eq!(bank_per_slot, block_per_slot);
+        }
     }
 }

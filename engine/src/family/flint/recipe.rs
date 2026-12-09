@@ -5,11 +5,16 @@
 //! and unbiased sigmoid routing so both `LoopStep` (CUDA) and `MetalStepRunner` (Metal) share one
 //! authoritative specification with zero duplicated parsing.
 
+#![cfg_attr(
+    not(any(
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
+
 use crate::EngError;
-use crate::family::step::attend::{self, Scoring};
 use crate::family::step::layout::{PositionEncoding, SlidingWindow};
-use crate::family::step::moe;
-use crate::family::step::recipe::{Forward, Layer, Mixer, Site};
 use crate::weights::{ArrayMeta, GgufHeader, GgufWeights, MetaValue};
 
 /// GGUF `general.architecture` identifier for Flint checkpoints.
@@ -111,10 +116,6 @@ fn decode_bool_array(
 
 impl FlintGgufSpec {
     /// Parses from an already-opened [`GgufWeights`] without mapping tensor payloads.
-    #[cfg_attr(
-        not(all(feature = "native-cuda", target_os = "linux")),
-        allow(dead_code)
-    )]
     pub(crate) fn from_weights(weights: &GgufWeights) -> Result<Self, EngError> {
         Self::parse_with(weights.header(), &mut |arr, buf| {
             weights.read_header_range(arr.byte_range.start, buf)
@@ -122,13 +123,10 @@ impl FlintGgufSpec {
     }
 
     /// Parses from a full-file mapped buffer (e.g. Metal `WeightMap`).
-    #[cfg_attr(
-        not(any(
-            test,
-            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
-        )),
-        allow(dead_code)
-    )]
+    #[cfg(any(
+        test,
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
     pub(crate) fn from_mapped_bytes(
         header: &GgufHeader,
         file_bytes: &[u8],
@@ -331,68 +329,6 @@ impl FlintGgufSpec {
         })
     }
 
-    /// Authoritative shared [`Layer`] recipe for all trunk visits.
-    pub(crate) fn layers(&self) -> Vec<Layer> {
-        let mut out = Vec::with_capacity(self.block_count);
-        for i in 0..self.block_count {
-            let stem = format!("blk.{i}");
-            let sinks = self.has_sinks[i].then(|| format!("{stem}.attn_sinks.weight"));
-            let mixer = Mixer::Attend {
-                scoring: Scoring::Rotary {
-                    stem: stem.clone(),
-                    gate: None,
-                    norms: true,
-                    sinks,
-                },
-                slot: i,
-            };
-            let three = |tail: &str| {
-                ["gate", "up", "down"].map(|part| format!("{stem}.ffn_{part}{tail}.weight"))
-            };
-            let forward = if i < self.leading_dense {
-                Forward::Dense(three(""))
-            } else {
-                Forward::Routed(moe::Names {
-                    router: format!("{stem}.ffn_gate_inp.weight"),
-                    rule: moe::Router::Sigmoid {
-                        bias: None,
-                        rule: moe::SigmoidRule::Device,
-                    },
-                    stacks: three("_exps"),
-                    shared: three("_shexp"),
-                })
-            };
-            out.push(Layer {
-                norms: [
-                    Some(format!("{stem}.attn_norm.weight")),
-                    Some(format!("{stem}.ffn_norm.weight")),
-                ],
-                site: Site::Plain,
-                mixer,
-                forward,
-            });
-        }
-        out
-    }
-
-    /// Per-attention-slot geometry, switching between Full-NoPE (`rot_dims = 0`) and SWA-RoPE
-    /// (`rot_dims = self.rot_dims`) from the GGUF `rope_pattern`.
-    pub(crate) fn slot_dims(&self, row_splits: usize) -> Vec<attend::Dims> {
-        let scale = (self.head_dim as f32).sqrt().recip();
-        (0..self.block_count)
-            .map(|i| attend::Dims {
-                heads: self.heads_q,
-                kv_heads: self.heads_kv,
-                head_dim: self.head_dim,
-                scale,
-                eps: self.eps,
-                rot_dims: if self.has_rope[i] { self.rot_dims } else { 0 },
-                freq_base: self.freq_base,
-                row_splits,
-            })
-            .collect()
-    }
-
     /// Per-attention-slot logical sliding window (`None` on full attention layers).
     pub(crate) fn slot_windows(&self) -> Vec<Option<usize>> {
         self.is_swa
@@ -437,10 +373,6 @@ impl FlintGgufSpec {
 
     /// Converts geometry into a [`crate::family::qwen::sensenova::weights::LoopShape`] for shared
     /// `LoopStep` scratch planning.
-    #[cfg_attr(
-        not(all(feature = "native-cuda", target_os = "linux")),
-        allow(dead_code)
-    )]
     pub(crate) fn to_loop_shape(&self) -> crate::family::qwen::sensenova::weights::LoopShape {
         crate::family::qwen::sensenova::weights::LoopShape {
             hidden: self.hidden,
@@ -460,9 +392,89 @@ impl FlintGgufSpec {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+mod native_recipe {
+    use super::FlintGgufSpec;
+    use crate::family::step::{
+        attend::{self, Scoring},
+        moe,
+        recipe::{Forward, Layer, Mixer, Site},
+    };
+
+    impl FlintGgufSpec {
+        pub(crate) fn layers(&self) -> Vec<Layer> {
+            let mut out = Vec::with_capacity(self.block_count);
+            for i in 0..self.block_count {
+                let stem = format!("blk.{i}");
+                let sinks = self.has_sinks[i].then(|| format!("{stem}.attn_sinks.weight"));
+                let three = |tail: &str| {
+                    ["gate", "up", "down"].map(|part| format!("{stem}.ffn_{part}{tail}.weight"))
+                };
+                let forward = if i < self.leading_dense {
+                    Forward::Dense(three(""))
+                } else {
+                    Forward::Routed(moe::Names {
+                        router: format!("{stem}.ffn_gate_inp.weight"),
+                        rule: moe::Router::Sigmoid {
+                            bias: None,
+                            rule: moe::SigmoidRule::Device,
+                        },
+                        stacks: three("_exps"),
+                        shared: three("_shexp"),
+                    })
+                };
+                out.push(Layer {
+                    norms: [
+                        Some(format!("{stem}.attn_norm.weight")),
+                        Some(format!("{stem}.ffn_norm.weight")),
+                    ],
+                    site: Site::Plain,
+                    mixer: Mixer::Attend {
+                        scoring: Scoring::Rotary {
+                            stem,
+                            gate: None,
+                            norms: true,
+                            sinks,
+                        },
+                        slot: i,
+                    },
+                    forward,
+                });
+            }
+            out
+        }
+
+        pub(crate) fn slot_dims(&self, row_splits: usize) -> Vec<attend::Dims> {
+            let scale = (self.head_dim as f32).sqrt().recip();
+            (0..self.block_count)
+                .map(|i| attend::Dims {
+                    heads: self.heads_q,
+                    kv_heads: self.heads_kv,
+                    head_dim: self.head_dim,
+                    scale,
+                    eps: self.eps,
+                    rot_dims: if self.has_rope[i] { self.rot_dims } else { 0 },
+                    freq_base: self.freq_base,
+                    row_splits,
+                })
+                .collect()
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )
+))]
 mod tests {
     use super::*;
+    use crate::family::step::recipe::Forward;
 
     fn write_str(buf: &mut Vec<u8>, s: &str) {
         buf.extend_from_slice(&(s.len() as u64).to_le_bytes());

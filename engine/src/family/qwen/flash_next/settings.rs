@@ -415,7 +415,7 @@ fn manifest_path(
 /// value is the raw budget — the plan ring and the reserved-bytes line
 /// consume it as-is; only the free-memory carve saturates against it.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-pub(super) fn ring_budget_bytes(spec: Option<&str>) -> Result<u64, EngError> {
+pub(crate) fn ring_budget_bytes(spec: Option<&str>) -> Result<u64, EngError> {
     match spec {
         None => Ok(0),
         Some(text) => text.trim().parse::<u64>().map_err(|_| {

@@ -404,7 +404,7 @@ pub(in crate::family::qwen::flash_next) mod exl3_cuda_tests;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod graph_bench;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-pub(in crate::family::qwen::flash_next) mod load_plan;
+pub(crate) mod load_plan;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod projection_bench;
 #[cfg(test)]
