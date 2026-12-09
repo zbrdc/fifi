@@ -950,6 +950,17 @@ impl<S: TappedStep, E: TargetEmbedding> TappedSpecBackend<S, E> {
     pub(crate) fn tapped_features(&self) -> &[std::sync::Arc<[f32]>] {
         self.taps.features()
     }
+    /// The tapped rows of the chunk in flight, per window row.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "staged tap rows are inspected by the device tests"
+        )
+    )]
+    pub(crate) fn tapped_staging(&self) -> &[Vec<f32>] {
+        self.taps.staged()
+    }
     /// The backend over a step whose GGUF identity is already bound, or that has none to bind.
     pub(crate) fn over(step: S, taps: FeatureTapBuffer, output: E) -> Self {
         Self {

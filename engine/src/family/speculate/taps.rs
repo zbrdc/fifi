@@ -199,6 +199,18 @@ impl FeatureTapBuffer {
     pub(crate) fn features(&self) -> &[Arc<[f32]>] {
         &self.committed
     }
+    /// The rows of the chunk in flight (one concatenated tap vector per row), read by the device
+    /// tests before the chunk is committed.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "staged tap rows are inspected by the device tests"
+        )
+    )]
+    pub(crate) fn staged(&self) -> &[Vec<f32>] {
+        &self.staging
+    }
 
     /// Clears all committed and staged features and bumps the conditioning lineage.
     pub(crate) fn reset(&mut self) {

@@ -8496,14 +8496,19 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
         subject.restore(&base).expect("restore");
         subject.run_window(inputs).expect("window");
         let rows = subject.window_rows().expect("window rows");
-        let features = subject.model.backend().tapped_features();
+        let staged = subject.model.backend().tapped_staging();
+        assert_eq!(
+            staged.len(),
+            inputs.len(),
+            "the window stages one tapped row per input"
+        );
         let mut out = Vec::with_capacity(inputs.len());
         for (row, (got, want)) in rows.iter().zip(&reference).enumerate() {
-            let window_taps = features[pos + row].to_vec();
+            let (window_first, window_norm) = split(&staged[row]);
             out.push((
                 gap(got, want),
-                gap(split(&window_taps).0, split(&reference_taps[row]).0),
-                gap(split(&window_taps).1, split(&reference_taps[row]).1),
+                gap(window_first, split(&reference_taps[row]).0),
+                gap(window_norm, split(&reference_taps[row]).1),
                 got.iter().any(|x| !x.is_finite()),
                 host_greedy(got, SYNTH_VOCAB) == host_greedy(want, SYNTH_VOCAB),
             ));
