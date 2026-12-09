@@ -8425,10 +8425,10 @@ fn d1_real_device_maps_every_window_length_against_one_row_steps() {
 /// The map above feeds token 0 as the last input of its full window, so a difference in that row
 /// alone could come from the window's length or from the token. This probe taps every visit and
 /// the final norm beside the logits, runs five named windows, and then sweeps every token id
-/// through the last row of a seven-row and of an eight-row window, repeating the diverging ones
-/// three times from one snapshot (a result that moves between repetitions is a race; one that is
-/// stable but wrong is a path difference). It asserts that a full window without a zero token
-/// matches the one-row steps bit for bit; the sweep prints what it finds.
+/// through the last row of a window of two to eight rows, repeating a diverging one three times
+/// from one snapshot (a result that moves between repetitions is a race; one that is stable but
+/// wrong is a path difference). It asserts that every named window, and every window of the
+/// sweep, matches the one-row steps bit for bit in every row.
 #[test]
 fn d1_real_device_separates_the_full_window_from_a_zero_token() {
     use crate::family::speculate::d1_oracle::host_greedy;
@@ -8576,6 +8576,7 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
             }
         }
     }
+    let mut sweep_differing: Vec<(usize, Vec<(u32, bool)>, Vec<usize>)> = Vec::new();
     for n in 2..=8 {
         let mut diverging = Vec::new();
         let mut first_tap_identical = [0usize; TAPS];
@@ -8603,6 +8604,9 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
             "D1 last-token sweep: n={n} windows: {} of {SYNTH_VOCAB} tokens make the last row differ; among those the tap is identical for (visit0,1,2,3,final_norm) in {first_tap_identical:?}; (token, same greedy): {diverging:?}; windows whose row r differs, r -> count: {diverging_rows:?}",
             diverging.len()
         );
+        if diverging_rows.iter().any(|&count| count != 0) {
+            sweep_differing.push((n, diverging.clone(), diverging_rows.clone()));
+        }
         for &(token, _) in diverging.iter().take(8) {
             let mut inputs = [3u32, 1, 4, 1, 5, 2, 6, 0];
             inputs[n - 1] = token;
@@ -8617,12 +8621,475 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
             );
         }
     }
-    let without_zero: Vec<_> = differing
-        .iter()
-        .filter(|(label, _, _)| *label == "eight rows, no zero token")
-        .collect();
     assert!(
-        without_zero.is_empty(),
-        "a full window without a zero token differs from the one-row steps as (case, token, row): {without_zero:?}; every difference: {differing:?}"
+        differing.is_empty() && sweep_differing.is_empty(),
+        "windows that differ from the one-row steps: named (case, token, row): {differing:?}; sweep (rows, last-row tokens, rows' counts): {sweep_differing:?}"
     );
+}
+
+/// Names the first point of the step at which a window's row leaves its one-row step. A sweep
+/// first looks for a window of one to eight rows, over every token id in its last row, whose rows
+/// differ from the one-row steps; the test then records both legs for the sweep's first hit or,
+/// when the sweep is clean, for the five-row window that once left its step on its last row.
+/// Both legs record the step's scratch after the feed, after every half, after the final norm
+/// and after each row's head, and the ranges each mixer call received; the test sets every row
+/// of the window's buffers beside the row of its own step's, at every point, and names the first
+/// buffer where they differ. It passes when the sweep is clean and the recorded window differs
+/// nowhere. Runs under `fifi-gpu-run`; skips without a device.
+#[test]
+fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps() {
+    use crate::family::speculate::taps::{
+        FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, TargetTapSpec,
+    };
+    use crate::family::step::rows::q8;
+    use crate::family::step::spec_host::TestStage;
+    if !device_present("d1_first_divergent_stage") {
+        eprintln!("skipped: no CUDA device");
+        return;
+    }
+    let f: &'static SynthG4Fixture = Box::leak(Box::new(SynthG4Fixture::open()));
+    let step = LoopStep::open_model_with_kv(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+        false,
+    )
+    .expect("open LoopStep");
+    let taps = FeatureTapBuffer::new(
+        TargetTapSpec::new(
+            vec![0, 1, 2, 3, FINAL_NORM_TAP_SENTINEL],
+            SYNTH_HIDDEN,
+            step.visit_count(),
+        )
+        .expect("tap spec"),
+    );
+    let backend = TappedSpecBackend::over(step, taps, FixtureEmbedding(f));
+    let mut subject = D1OnStep::new(StepWindowModel::over(backend), SYNTH_VOCAB);
+    let prompt: Vec<u32> = (0..36u32)
+        .map(|i| (i * 13 + 7) % SYNTH_VOCAB as u32)
+        .collect();
+    subject
+        .feed_rows(&prompt)
+        .expect("prefill through the window model");
+    /// `width` bytes of `row`, cut short where the buffer ends.
+    fn row(buffer: &[u8], row: usize, width: usize) -> &[u8] {
+        let start = (row * width).min(buffer.len());
+        &buffer[start..(start + width).min(buffer.len())]
+    }
+    fn differing(a: &[u8], b: &[u8]) -> usize {
+        a.iter()
+            .zip(b)
+            .filter(|(x, y)| x != y)
+            .count()
+            + a.len().abs_diff(b.len())
+    }
+    /// The buffers of a walk point whose rows have a known width, with that width in bytes.
+    fn compared(point: &str) -> Vec<(&'static str, usize)> {
+        let f32_row = SYNTH_HIDDEN * 4;
+        let mut names = Vec::new();
+        match point {
+            "feed" => {}
+            "final" => {
+                names.push(("normed", f32_row));
+                names.push(("normed_q8", q8(SYNTH_HIDDEN, 1)));
+            }
+            p if p.starts_with("head") => names.push(("logits", SYNTH_VOCAB * 4)),
+            p if p.ends_with(".mixer") => {
+                names.push(("normed", f32_row));
+                names.push(("normed_q8", q8(SYNTH_HIDDEN, 1)));
+                names.push(("mix_out", f32_row));
+            }
+            _ => {
+                names.push(("normed", f32_row));
+                names.push(("normed_q8", q8(SYNTH_HIDDEN, 1)));
+                names.push(("forward_out", f32_row));
+            }
+        }
+        if point != "final" && !point.starts_with("head") {
+            names.splice(0..0, [("resid0", f32_row), ("resid1", f32_row)]);
+        }
+        names
+    }
+    const SEQ: [u32; 8] = [3, 1, 4, 1, 5, 2, 6, 9];
+    let base = subject.snapshot().expect("snapshot");
+    let mut chosen: Option<(usize, u32, usize)> = None;
+    'sweep: for n in 1..=SEQ.len() {
+        for token in 0..SYNTH_VOCAB as u32 {
+            let mut inputs = SEQ;
+            inputs[n - 1] = token;
+            subject.restore(&base).expect("restore");
+            let mut one_row = Vec::with_capacity(n);
+            for &t in &inputs[..n] {
+                one_row.push(subject.logits(t).expect("one-row step"));
+            }
+            subject.restore(&base).expect("restore");
+            subject.run_window(&inputs[..n]).expect("window");
+            let differing_values: usize = subject
+                .window_rows()
+                .expect("window rows")
+                .iter()
+                .zip(&one_row)
+                .map(|(window, step)| {
+                    window
+                        .iter()
+                        .zip(step)
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count()
+                })
+                .sum();
+            if differing_values != 0 {
+                chosen = Some((n, token, differing_values));
+                break 'sweep;
+            }
+        }
+    }
+    // The window compared at every point: the sweep's first hit, or else the five-row window
+    // that once left its step on its last row.
+    let (n, token) = chosen.map_or((5, 41), |(n, token, _)| (n, token));
+    let mut fixed = SEQ;
+    fixed[n - 1] = token;
+    let inputs = &fixed[..n];
+    let swept = if chosen.is_some() {
+        "a hit of the sweep"
+    } else {
+        "a clean sweep"
+    };
+    eprintln!("D1 stages: {swept}; a {n}-row window over {inputs:?} is compared at every point");
+    // Every one-row step records its own walk, so row `r` of the window has a step to stand
+    // beside: the window's `r`-th single-row mixer call, or row `r` of its multi-row call, and
+    // row `r` of its halves, against the `r`-th step's call and row.
+    subject.model.backend_mut().record_stages();
+    subject.restore(&base).expect("restore");
+    subject.model.backend().take_test_stages();
+    for &t in inputs {
+        subject.logits(t).expect("one-row step");
+    }
+    let one = subject.model.backend().take_test_stages();
+    subject.restore(&base).expect("restore");
+    subject.model.backend().take_test_stages();
+    subject.run_window(inputs).expect("window");
+    let window = subject.model.backend().take_test_stages();
+    /// The walks of a leg, each from its feed on.
+    fn walks(stages: &[TestStage]) -> Vec<&[TestStage]> {
+        let starts: Vec<usize> = stages
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.point == "feed")
+            .map(|(i, _)| i)
+            .collect();
+        starts
+            .iter()
+            .enumerate()
+            .map(|(k, &from)| {
+                let to = starts.get(k + 1).map_or(stages.len(), |&next| next);
+                &stages[from..to]
+            })
+            .collect()
+    }
+    /// The bytes of `name` at a walk point: the whole range of a mixer call, or `width` bytes of
+    /// `row` of a buffer.
+    fn part(stage: &TestStage, name: &str, index: usize, width: usize) -> Vec<u8> {
+        stage
+            .ranges
+            .iter()
+            .find(|r| r.0 == name)
+            .map(|r| r.2.clone())
+            .or_else(|| {
+                stage
+                    .buffers
+                    .iter()
+                    .find(|b| b.0 == name)
+                    .map(|b| row(&b.1, index, width).to_vec())
+            })
+            .unwrap_or_default()
+    }
+    let one_walks = walks(&one);
+    let window_walk: &[TestStage] = walks(&window)[0];
+    assert_eq!(
+        one_walks.len(),
+        n,
+        "the one-row steps each record a walk"
+    );
+    let shape = |stages: &[&[TestStage]]| -> Vec<String> {
+        stages
+            .iter()
+            .map(|w| {
+                w.iter()
+                    .map(|s| {
+                        let parts: Vec<String> = s
+                            .ranges
+                            .iter()
+                            .map(|(name, row_bytes, bytes)| {
+                                format!("{name}[{row_bytes}+{}]", bytes.len())
+                            })
+                            .collect();
+                        format!("{}{{{}}}", s.point, parts.join(","))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    };
+    let vocab_row = SYNTH_VOCAB * 4;
+    let lengths: Vec<usize> = one_walks.iter().map(|w| w.len()).collect();
+    let points_of_walk = lengths[0];
+    assert!(
+        lengths.iter().all(|&l| l == points_of_walk),
+        "the one-row steps record the same points: {lengths:?}"
+    );
+    // The point `r` steps on from a cursor position: the steps' lists all have the same shape.
+    let one_stages: Vec<&TestStage> = one_walks.iter().flat_map(|w| w.iter()).collect();
+    let at = |cursor: usize, r: usize| {
+        one_stages[(cursor / points_of_walk + r) * points_of_walk + cursor % points_of_walk]
+    };
+    let mut first: Option<(String, String, usize)> = None;
+    let mut note = |point: &str, name: &str, row: usize, differing_bytes: usize| {
+        if differing_bytes != 0 && first.is_none() {
+            first = Some((point.to_owned(), name.to_owned(), row));
+        }
+    };
+    let mut cursor = 0usize;
+    let mut call = 0usize;
+    for (index, stage) in window_walk.iter().enumerate() {
+        let is_head = stage.point.starts_with("head");
+        // The window's heads name their rows, one stage each; together they stand beside the
+        // steps' single head.
+        let more_of_kind = window_walk.get(index + 1).is_some_and(|next| {
+            if is_head {
+                next.point.starts_with("head")
+            } else {
+                next.point == stage.point
+            }
+        });
+        let mut lines: Vec<String> = Vec::new();
+        if !stage.ranges.is_empty() {
+            for (name, row_bytes, bytes) in &stage.ranges {
+                let held = if *row_bytes != 0 {
+                    bytes.len() / row_bytes
+                } else {
+                    1
+                };
+                // A range of several rows: row `r` against step `r`'s. One row per call: the
+                // call `call` of this point against step `call`'s call.
+                let rows: Vec<usize> = if held > 1 {
+                    (0..n).collect()
+                } else {
+                    vec![call]
+                };
+                for r in rows {
+                    let theirs = part(at(cursor, r), name, 0, *row_bytes);
+                    let ours = if held > 1 {
+                        row(bytes, r, *row_bytes).to_vec()
+                    } else {
+                        bytes.clone()
+                    };
+                    let differing_bytes = differing(&theirs, &ours);
+                    lines.push(format!("{name}[row {r}]={differing_bytes}/{}", ours.len()));
+                    note(&stage.point, name, r, differing_bytes);
+                }
+            }
+        } else if is_head {
+            let r: usize = stage.point["head".len()..].parse().expect("a head row");
+            let differing_bytes = differing(
+                &part(at(cursor, r), "logits", 0, vocab_row),
+                &part(stage, "logits", 0, vocab_row),
+            );
+            lines.push(format!("logits[row {r}]={differing_bytes}"));
+            note(&stage.point, "logits", r, differing_bytes);
+        } else {
+            for r in 0..n {
+                let theirs = at(cursor, r);
+                assert_eq!(
+                    theirs.point, stage.point,
+                    "the window's {} stands beside the steps' {} (window {:?}, steps {:?})",
+                    stage.point,
+                    theirs.point,
+                    shape(&[window_walk]),
+                    shape(&one_walks)
+                );
+                let mut parts_line = Vec::new();
+                for (name, width) in compared(&stage.point) {
+                    let differing_bytes = differing(
+                        &part(theirs, name, 0, width),
+                        &part(stage, name, r, width),
+                    );
+                    parts_line.push(format!("{name}={differing_bytes}"));
+                    note(&stage.point, name, r, differing_bytes);
+                }
+                lines.push(format!("row {r}: {}", parts_line.join(" ")));
+            }
+        }
+        if !lines.is_empty() {
+            eprintln!(
+                "D1 stages: point={} {}",
+                stage.point,
+                lines.join(" | ")
+            );
+        }
+        if more_of_kind {
+            call += 1;
+        } else {
+            cursor += 1;
+            call = 0;
+        }
+    }
+    assert_eq!(cursor, points_of_walk, "every point of a step was used");
+    eprintln!(
+        "D1 stages: ranges that changed between two reads: {}",
+        subject.model.backend().unstable_test_ranges()
+    );
+    assert!(
+        chosen.is_none() && first.is_none(),
+        "a window leaves its one-row steps: sweep hit (rows, last token, differing logits) {chosen:?}; first divergence (point, buffer, row) {first:?} for the {n}-row window over {inputs:?}; walks: window {:?}, steps {:?}",
+        shape(&[window_walk]),
+        shape(&one_walks)
+    );
+}
+
+/// Windows of one to eight rows beside their one-row steps, on both ways a session runs a
+/// window: the walked path a step takes before it opens the verify spec, and the device spec
+/// path with the verify graphs a production session opens (a capture, then replays). Four
+/// context positions, four token sequences, three runs each; every row's logits bit for bit,
+/// and the carried state after a window beside the state after its steps. Runs under
+/// `fifi-gpu-run`; skips without a device.
+#[test]
+fn d1_real_device_windows_of_one_to_eight_rows_keep_their_steps_bits() {
+    use crate::family::speculate::taps::{
+        FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, TargetTapSpec,
+    };
+
+    if !device_present("d1_windows_both_paths") {
+        eprintln!("skipped: no CUDA device");
+        return;
+    }
+    let f: &'static SynthG4Fixture = Box::leak(Box::new(SynthG4Fixture::open()));
+    let rows = SYNTH_CEILING_ROWS;
+
+    fn differing(a: &[f32], b: &[f32]) -> usize {
+        a.iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count()
+            + a.len().abs_diff(b.len())
+    }
+    let sequences: [[u32; 8]; 4] = [
+        [3, 1, 4, 1, 5, 2, 6, 9],
+        [3, 1, 4, 1, 41, 2, 6, 9],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+        [255, 128, 7, 63, 200, 1, 1, 1],
+    ];
+    for with_spec in [false, true] {
+        let mut step = LoopStep::open_model_with_kv(
+            f.ctx.clone(),
+            &f.loaded,
+            &f.model,
+            f.routing,
+            rows,
+            false,
+        )
+        .expect("open LoopStep");
+        let visits = step.visit_count();
+        if with_spec {
+            step.enable_verify_spec(7).expect("verify spec");
+        }
+        let taps = FeatureTapBuffer::new(
+            TargetTapSpec::new(
+                vec![0, 1, 2, 3, FINAL_NORM_TAP_SENTINEL],
+                SYNTH_HIDDEN,
+                visits,
+            )
+            .expect("tap spec"),
+        );
+        let backend = TappedSpecBackend::over(step, taps, FixtureEmbedding(f));
+        let mut subject = D1OnStep::new(StepWindowModel::over(backend), SYNTH_VOCAB);
+        let prompt: Vec<u32> = (0..36u32)
+            .map(|i| (i * 13 + 7) % SYNTH_VOCAB as u32)
+            .collect();
+        subject.feed_rows(&prompt).expect("prefill");
+        // Context positions: after the prompt, then past a few block and ring boundaries.
+        let mut bases: Vec<(usize, Kept)> = Vec::new();
+        for target in [subject.fed(), 64, 128, 200] {
+            while subject.fed() < target {
+                let token = (subject.fed() * 7 + 3) % SYNTH_VOCAB;
+                subject.feed(token as u32).expect("feed");
+            }
+            bases.push((subject.fed(), subject.snapshot().expect("snapshot")));
+        }
+        let path = if with_spec {
+            "verify-spec"
+        } else {
+            "walked"
+        };
+        let mut bad: Vec<String> = Vec::new();
+        let mut windows = 0usize;
+        for (pos, kept) in &bases {
+            for n in 1..=8usize {
+                for seq in &sequences {
+                    subject.restore(kept).expect("restore");
+                    let mut reference = Vec::with_capacity(n);
+                    for &t in &seq[..n] {
+                        reference.push(subject.logits(t).expect("one-row step"));
+                    }
+                    let after_steps =
+                        carried_snapshot(&f.ctx, subject.model.backend().test_step(), rows);
+                    for repeat in 0..3 {
+                        subject.restore(kept).expect("restore");
+                        subject.run_window(&seq[..n]).expect("window");
+                        windows += 1;
+                        for (row, (got, want)) in subject
+                            .window_rows()
+                            .expect("window rows")
+                            .iter()
+                            .zip(&reference)
+                            .enumerate()
+                        {
+                            let differing = differing(got, want);
+                            if differing != 0 {
+                                bad.push(format!(
+                                    "{path}: pos {pos} n {n} first token {} repeat {repeat} row {row}: {differing} logits differ",
+                                    seq[0]
+                                ));
+                            }
+                        }
+                        if repeat == 0 {
+                            let after_window =
+                                carried_snapshot(&f.ctx, subject.model.backend().test_step(), rows);
+                            // The trunk's residual staging row is scratch: after a window it
+                            // holds the first row's, after steps the last step's. Everything a
+                            // later row reads is compared.
+                            for ((name, x), (_, y)) in after_steps.iter().zip(&after_window) {
+                                if name == "Hidden" {
+                                    continue;
+                                }
+                                let differing = differing(x, y);
+                                if differing != 0 {
+                                    bad.push(format!(
+                                        "{path}: pos {pos} n {n} first token {}: carried {name}: {differing} values differ after the window",
+                                        seq[0]
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    subject.restore(kept).expect("restore");
+                }
+            }
+        }
+        let (captures, replays) = crate::family::step::spec_host::take_verify_graph_counts();
+        eprintln!(
+            "D1 windows ({path}): {windows} windows over {} positions; graph captures {captures}, replays {replays}; {} differences",
+            bases.len(),
+            bad.len()
+        );
+        for line in bad.iter().take(40) {
+            eprintln!("D1 windows ({path}): {line}");
+        }
+        assert!(
+            bad.is_empty(),
+            "{} differences on the {path} path; the first are printed above",
+            bad.len()
+        );
+    }
 }
