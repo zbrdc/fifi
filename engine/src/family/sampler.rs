@@ -5316,7 +5316,7 @@ mod open_draw_tests {
 
     #[test]
     fn repetition_penalty_shapes_the_next_draw_and_rolls_back() {
-        let params = SamplingParams::new(1.0, 1.0, 0)
+        let params = SamplingParams::new(0.0, 1.0, 0)
             .unwrap()
             .with_repetition_penalty(2.0)
             .unwrap();
@@ -5381,11 +5381,11 @@ mod open_draw_tests {
         );
         let typical = SamplingParams::new(1.0, 1.0, 0)
             .unwrap()
-            .with_typical_p(0.6)
+            .with_typical_p(0.9)
             .unwrap();
         assert_eq!(
             super::truncation_keep(typical, &weights),
-            vec![true, false, false, false]
+            vec![true, true, true, false]
         );
     }
 }
