@@ -4449,8 +4449,11 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         generation: &mut GenerationState,
     ) -> Result<DecodeBatch> {
         self.ensure_sized_if_pending(st)?;
-        // The pending token takes the position after the ones fed: one more cell than it has.
-        self.make_room(st, st.core.history().len())?;
+        // The pending token takes the position after the ones fed; add any pending phase-transition rows.
+        let trans_extra = generation
+            .pending_answer_transition()
+            .map_or(0, |t| t.len());
+        self.make_room(st, st.core.history().len().saturating_add(trans_extra))?;
         self.activate(&st.slot)?;
         self.step.before_decode();
         // The session ends at the cells one session can reach, not at the cells it holds now:

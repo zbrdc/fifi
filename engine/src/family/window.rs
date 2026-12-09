@@ -144,6 +144,10 @@ pub(crate) fn decode_window<F: WindowRows>(
     let mut results: Vec<Option<Result<DecodeBatch>>> = (0..rows).map(|_| None).collect();
     let mut stepping = Vec::with_capacity(rows);
     for slot in 0..rows {
+        if generations[slot].pending_answer_transition().is_some() {
+            results[slot] = Some(family.decode(&mut *sessions[slot], &mut *generations[slot]));
+            continue;
+        }
         match prepare_row(family, &mut *sessions[slot], &mut *generations[slot]) {
             Ok(Prepared::Done(batch)) => results[slot] = Some(Ok(batch)),
             Ok(Prepared::Step(growth)) => stepping.push((slot, growth)),

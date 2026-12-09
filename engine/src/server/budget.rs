@@ -58,6 +58,10 @@ pub(crate) struct ExpansionEligibility {
     pub(crate) blocked_by: Vec<Limit>,
 }
 
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
 /// The budget as admission planned it. Every choice of a request shares it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct BudgetPlan {
@@ -71,13 +75,19 @@ pub(crate) struct BudgetPlan {
     pub(crate) prompt_tokens: u32,
     /// The context limit less the prompt, at admission.
     pub(crate) available_context: u32,
-    /// The tokens reasoning may use. With thinking on, the whole budget: one pool, and the
-    /// answer gets what reasoning leaves. Nothing is reserved today.
+    /// The tokens reasoning may use. With thinking on, the whole budget unless reserved.
     pub(crate) reasoning_capacity: u32,
+    /// The tokens reserved for phase transition + answer generation (`0` when unreserved).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub(crate) reserved_answer_tokens: u32,
     /// The tokens the answer may use.
     pub(crate) answer_capacity: u32,
-    /// `shared` when thinking is on, else `answer_only`.
+    /// `shared` when thinking is on without reservation, `reserved_answer` when reserved,
+    /// `adaptive_early` when online causal intervention is armed, else `answer_only`.
     pub(crate) capacity_policy: &'static str,
+    /// Machine-readable reason an armed reasoning-policy switch fell back cleanly (omitted when none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) policy_fallback_reason: Option<&'static str>,
     pub(crate) expansion_eligibility: ExpansionEligibility,
 }
 
@@ -140,13 +150,89 @@ impl BudgetPlan {
             prompt_tokens,
             available_context,
             reasoning_capacity,
+            reserved_answer_tokens: 0,
             answer_capacity: effective,
             capacity_policy,
+            policy_fallback_reason: None,
             expansion_eligibility: ExpansionEligibility {
                 eligible: blocked_by.is_empty(),
                 blocked_by,
             },
         }
+    }
+
+    /// Reserves `transition_tokens + answer_gen_reserve` inside `effective_budget` and
+    /// `available_context` when thinking is enabled, preserving user `effective_budget`.
+    pub(crate) fn with_answer_reserve(
+        mut self,
+        transition_tokens: u32,
+        answer_gen_reserve: u32,
+        thinking_enabled: bool,
+    ) -> Self {
+        if !thinking_enabled || answer_gen_reserve == 0 {
+            return self;
+        }
+        let wanted = transition_tokens.saturating_add(answer_gen_reserve);
+        let max_reserve = self
+            .effective_budget
+            .min(self.available_context)
+            .saturating_sub(1);
+        let reserved = wanted.min(max_reserve);
+        if reserved > transition_tokens {
+            self.reserved_answer_tokens = reserved;
+            self.reasoning_capacity = self.effective_budget.saturating_sub(reserved);
+            self.answer_capacity = reserved.saturating_sub(transition_tokens);
+            self.capacity_policy = "reserved_answer";
+        } else {
+            self.policy_fallback_reason = Some("insufficient_budget_or_context");
+        }
+        self
+    }
+
+    /// Arms causal L1 adaptive early finalization within `effective_budget` with guaranteed
+    /// answer-reserve floor.
+    pub(crate) fn with_adaptive_answer_reserve(
+        mut self,
+        transition_tokens: u32,
+        answer_gen_reserve: u32,
+        thinking_enabled: bool,
+    ) -> Self {
+        self = self.with_answer_reserve(transition_tokens, answer_gen_reserve, thinking_enabled);
+        if self.reserved_answer_tokens > 0 {
+            self.capacity_policy = "adaptive_early";
+        }
+        self
+    }
+
+    pub(crate) fn with_policy_fallback_reason(mut self, reason: &'static str) -> Self {
+        if self.policy_fallback_reason.is_none() {
+            self.policy_fallback_reason = Some(reason);
+        }
+        self
+    }
+
+    /// Opt-in experimental R2 comparator: records bounded extra answer capacity available at
+    /// exhaustion (`available_context` minus `effective_budget` and `transition_tokens`).
+    pub(crate) fn with_exhaust_answer_extension(
+        mut self,
+        transition_tokens: u32,
+        extra_answer_tokens: u32,
+        thinking_enabled: bool,
+    ) -> Self {
+        if !thinking_enabled || extra_answer_tokens == 0 || self.reserved_answer_tokens > 0 {
+            return self;
+        }
+        let context_spare = self.available_context.saturating_sub(self.effective_budget);
+        let granted = context_spare
+            .saturating_sub(transition_tokens)
+            .min(extra_answer_tokens);
+        if granted > 0 {
+            self.answer_capacity = granted;
+            self.capacity_policy = "exhaust_plus_answer";
+        } else {
+            self.policy_fallback_reason = Some("insufficient_budget_or_context");
+        }
+        self
     }
 
     /// The context limit set the effective cap below the requested one.
@@ -184,6 +270,85 @@ impl BudgetPlan {
             termination_detail,
         }
     }
+}
+
+/// Fail-closed parser for opt-in R2 answer-capacity env switches (`0`/unset/`false`/`off`/`no` =>
+/// `0`; `1..=65_536` => `Some(n)`; invalid/non-UTF-8 => `0` with warning).
+fn resolve_r2_token_cap_from_os(name: &str, raw: Option<&std::ffi::OsStr>) -> u32 {
+    const MAX_R2_RESERVE: u32 = 65_536;
+    let Some(raw) = raw else {
+        return 0;
+    };
+    let Some(text) = raw.to_str() else {
+        tracing::warn!(switch = name, "non-UTF-8 R2 budget switch; keeping 0 (off)");
+        return 0;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    {
+        return 0;
+    }
+    match trimmed.parse::<u32>() {
+        Ok(n) if (1..=MAX_R2_RESERVE).contains(&n) => n,
+        _ => {
+            tracing::warn!(
+                switch = name,
+                value = trimmed,
+                "invalid R2 budget switch (expected 0 or 1..={MAX_R2_RESERVE}); keeping 0 (off)"
+            );
+            0
+        }
+    }
+}
+
+/// Opt-in reserved answer-generation token count (`FIFI_R2_ANSWER_RESERVE`, default `0`).
+pub(crate) fn r2_answer_reserve() -> u32 {
+    resolve_r2_token_cap_from_os(
+        "FIFI_R2_ANSWER_RESERVE",
+        std::env::var_os("FIFI_R2_ANSWER_RESERVE").as_deref(),
+    )
+}
+
+/// Experimental opt-in post-exhaustion answer-extension tokens (`FIFI_R2_EXHAUST_PLUS_ANSWER`,
+/// default `0`).
+pub(crate) fn r2_exhaust_plus_answer() -> u32 {
+    resolve_r2_token_cap_from_os(
+        "FIFI_R2_EXHAUST_PLUS_ANSWER",
+        std::env::var_os("FIFI_R2_EXHAUST_PLUS_ANSWER").as_deref(),
+    )
+}
+
+fn resolve_r2_bool_from_os(name: &str, raw: Option<&std::ffi::OsStr>) -> bool {
+    match crate::env_switch::parse_opt_utf8(name, raw) {
+        Ok(None) => false,
+        Ok(Some(text)) => match crate::env_switch::parse_bool_word(text, true) {
+            Some(v) => v,
+            None => {
+                tracing::warn!(
+                    switch = name,
+                    value = text,
+                    "invalid R2 bool switch; keeping off"
+                );
+                false
+            }
+        },
+        Err(err) => {
+            tracing::warn!(switch = name, error = %err, "non-UTF-8 R2 bool switch; keeping off");
+            false
+        }
+    }
+}
+
+/// Experimental opt-in worker-side causal L1 early finalization (`FIFI_R2_ADAPTIVE_EARLY`, default off).
+pub(crate) fn r2_adaptive_early() -> bool {
+    resolve_r2_bool_from_os(
+        "FIFI_R2_ADAPTIVE_EARLY",
+        std::env::var_os("FIFI_R2_ADAPTIVE_EARLY").as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -336,5 +501,79 @@ mod tests {
             serde_json::json!({"eligible": false, "blocked_by": ["context"]})
         );
         assert_eq!(json["termination"], "context_exhausted");
+    }
+
+    #[test]
+    fn answer_reserve_partitions_transition_and_answer_without_exceeding_cap() {
+        let reserved = BudgetPlan::new(100, 100, "max_tokens", 4_096, 10, true)
+            .with_answer_reserve(2, 16, true);
+        assert_eq!(reserved.capacity_policy, "reserved_answer");
+        assert_eq!(reserved.reserved_answer_tokens, 18);
+        assert_eq!(reserved.reasoning_capacity, 82);
+        assert_eq!(reserved.answer_capacity, 16);
+        assert_eq!(reserved.effective_budget, 100);
+
+        let clamped =
+            BudgetPlan::new(10, 10, "max_tokens", 4_096, 10, true).with_answer_reserve(2, 64, true);
+        assert_eq!(clamped.reserved_answer_tokens, 9);
+        assert_eq!(clamped.reasoning_capacity, 1);
+        assert_eq!(clamped.answer_capacity, 7);
+
+        let ignored_no_think = BudgetPlan::new(100, 100, "max_tokens", 4_096, 10, false)
+            .with_answer_reserve(2, 16, false);
+        assert_eq!(ignored_no_think.capacity_policy, "answer_only");
+        assert_eq!(ignored_no_think.reserved_answer_tokens, 0);
+
+        let extended = BudgetPlan::new(100, 100, "max_tokens", 4_096, 10, true)
+            .with_exhaust_answer_extension(2, 256, true);
+        assert_eq!(extended.capacity_policy, "exhaust_plus_answer");
+        assert_eq!(extended.answer_capacity, 256);
+
+        let tight_ctx = BudgetPlan::new(100, 100, "max_tokens", 120, 10, true)
+            .with_exhaust_answer_extension(2, 256, true);
+        // available_context = 110, spare above 100 = 10, minus 2 trans = 8.
+        assert_eq!(tight_ctx.answer_capacity, 8);
+        assert_eq!(tight_ctx.policy_fallback_reason, None);
+
+        let no_spare_ctx = BudgetPlan::new(100, 100, "max_tokens", 110, 10, true)
+            .with_exhaust_answer_extension(2, 256, true);
+        assert_eq!(no_spare_ctx.capacity_policy, "shared");
+        assert_eq!(
+            no_spare_ctx.policy_fallback_reason,
+            Some("insufficient_budget_or_context")
+        );
+    }
+
+    #[test]
+    fn r2_env_token_cap_fails_closed_on_invalid_or_disable_values() {
+        assert_eq!(
+            resolve_r2_token_cap_from_os("FIFI_R2_ANSWER_RESERVE", None),
+            0
+        );
+        for off in ["0", "false", "OFF", "no", "", "   ", "bad", "999999"] {
+            assert_eq!(
+                resolve_r2_token_cap_from_os(
+                    "FIFI_R2_ANSWER_RESERVE",
+                    Some(std::ffi::OsStr::new(off)),
+                ),
+                0
+            );
+        }
+        assert_eq!(
+            resolve_r2_token_cap_from_os(
+                "FIFI_R2_ANSWER_RESERVE",
+                Some(std::ffi::OsStr::new(" 256 ")),
+            ),
+            256
+        );
+        assert!(!resolve_r2_bool_from_os("FIFI_R2_ADAPTIVE_EARLY", None));
+        assert!(!resolve_r2_bool_from_os(
+            "FIFI_R2_ADAPTIVE_EARLY",
+            Some(std::ffi::OsStr::new("bogus")),
+        ));
+        assert!(resolve_r2_bool_from_os(
+            "FIFI_R2_ADAPTIVE_EARLY",
+            Some(std::ffi::OsStr::new("1")),
+        ));
     }
 }

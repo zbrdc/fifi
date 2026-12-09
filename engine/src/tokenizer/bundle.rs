@@ -605,6 +605,19 @@ impl TokenizerBundle {
         self.template.protocol
     }
 
+    /// Encodes this bundle's reasoning-to-content delimiter sequence without hard-coding markers.
+    pub fn transition_close_tokens(&self, constrained: bool) -> Result<Vec<u32>, EngError> {
+        let marker = self
+            .template
+            .protocol
+            .framing
+            .transition_close_text_for_mode(constrained);
+        if let Some(id) = self.tokenizer.token_id(&marker) {
+            return Ok(vec![id]);
+        }
+        self.tokenizer.encode(&marker)
+    }
+
     pub fn preserved_markers(&self) -> &PreservedMarkers {
         &self.preserved
     }

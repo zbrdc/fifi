@@ -14,7 +14,8 @@ use crate::family::speculate::budget::DraftBudget;
 use crate::family::speculate::driver::{Drafter, Speculator, WindowModel};
 use crate::family::step::state_disk::{StepDiskStats, StepDiskTier};
 use crate::sched::job::{PrefillBankReport, PrefixHit, PrefixReport};
-use crate::tokenizer::{DecodeBatch, IncrementalDecoder};
+use crate::tokenizer::toolcall::{Start, ToolCallParser, ToolSchemas};
+use crate::tokenizer::{ChatProtocol, DecodeBatch, IncrementalDecoder};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -50,6 +51,103 @@ pub(crate) const IDLE_PIECES_PER_TICK: usize = 8;
 pub(crate) const DEFAULT_SESSION_IDLE_TRIM: std::time::Duration =
     std::time::Duration::from_secs(30);
 
+/// Causal L1 repetition detector aligned with `arc_signals::StreamingSignals::_count_line`
+/// (`max_line_repeat >= 4` on trimmed lines `> 20` bytes) for comparator E (`FIFI_R2_ADAPTIVE_EARLY`).
+struct AdaptiveEarlyL1 {
+    partial_line: String,
+    line_counts: Vec<(u64, u16)>,
+    max_line_repeat: u16,
+}
+
+impl AdaptiveEarlyL1 {
+    const MIN_LINE_BYTES: usize = 20;
+    const REPEAT_TRIGGER: u16 = 4;
+    const MAX_TRACKED_LINES: usize = 32;
+
+    fn new() -> Self {
+        Self {
+            partial_line: String::new(),
+            line_counts: Vec::new(),
+            max_line_repeat: 0,
+        }
+    }
+
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    fn push_piece(&mut self, piece: &str) {
+        self.partial_line.push_str(piece);
+        while let Some(pos) = self.partial_line.find('\n') {
+            let trimmed = self.partial_line[..pos].trim();
+            if trimmed.len() > Self::MIN_LINE_BYTES {
+                let key = Self::fnv1a64(trimmed.as_bytes());
+                if let Some((_, count)) = self.line_counts.iter_mut().find(|(k, _)| *k == key) {
+                    *count = count.saturating_add(1);
+                    if *count > self.max_line_repeat {
+                        self.max_line_repeat = *count;
+                    }
+                } else {
+                    if self.line_counts.len() >= Self::MAX_TRACKED_LINES {
+                        self.line_counts.remove(0);
+                    }
+                    self.line_counts.push((key, 1));
+                    self.max_line_repeat = self.max_line_repeat.max(1);
+                }
+            }
+            self.partial_line.drain(..=pos);
+        }
+        // Cap unbounded lines without newlines to avoid unbounded string growth.
+        if self.partial_line.len() > 1024 {
+            let cut = self.partial_line.len() - 512;
+            let mut safe = cut;
+            while safe < self.partial_line.len() && !self.partial_line.is_char_boundary(safe) {
+                safe += 1;
+            }
+            self.partial_line.drain(..safe);
+        }
+    }
+
+    fn stalled(&self) -> bool {
+        self.max_line_repeat >= Self::REPEAT_TRIGGER
+    }
+}
+
+/// Worker-side deterministic reasoning-phase & state-preserving transition config (opt-in R2).
+pub(crate) struct AnswerPhaseTransition {
+    parser: ToolCallParser,
+    transition_tokens: Vec<u32>,
+    trigger_at_remaining: u32,
+    extend_on_exhaust: u32,
+    adaptive_l1: Option<AdaptiveEarlyL1>,
+    transition_injected: bool,
+}
+
+impl AnswerPhaseTransition {
+    pub(crate) fn new(
+        start: Start,
+        protocol: ChatProtocol,
+        transition_tokens: Vec<u32>,
+        trigger_at_remaining: u32,
+        extend_on_exhaust: u32,
+        adaptive_early: bool,
+    ) -> Self {
+        Self {
+            parser: ToolCallParser::for_protocol(start, ToolSchemas::default(), "", protocol),
+            transition_tokens,
+            trigger_at_remaining,
+            extend_on_exhaust,
+            adaptive_l1: adaptive_early.then(AdaptiveEarlyL1::new),
+            transition_injected: false,
+        }
+    }
+}
+
 /// Per-job generation state. The executor feeds the decoder inside `decode`.
 pub(crate) struct GenerationState {
     pub(crate) decoder: IncrementalDecoder,
@@ -63,6 +161,7 @@ pub(crate) struct GenerationState {
     min_tokens: u32,
     generated: u32,
     logprobs_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<TokenLogprob>>>,
+    phase_transition: Option<AnswerPhaseTransition>,
 }
 
 impl GenerationState {
@@ -80,6 +179,182 @@ impl GenerationState {
             min_tokens: 0,
             generated: 0,
             logprobs_tx: None,
+            phase_transition: None,
+        }
+    }
+
+    /// Arms worker-side phase-tracked answer reservation inside existing `max_tokens`.
+    pub(crate) fn with_answer_phase_transition(
+        mut self,
+        start: Start,
+        protocol: ChatProtocol,
+        transition_tokens: Vec<u32>,
+        trigger_at_remaining: u32,
+    ) -> Self {
+        if !transition_tokens.is_empty() && trigger_at_remaining > transition_tokens.len() as u32 {
+            self.phase_transition = Some(AnswerPhaseTransition::new(
+                start,
+                protocol,
+                transition_tokens,
+                trigger_at_remaining,
+                0,
+                false,
+            ));
+        }
+        self
+    }
+
+    /// Arms worker-side causal L1 adaptive early finalization (Comparator E) with fallback reserve.
+    pub(crate) fn with_answer_phase_adaptive(
+        mut self,
+        start: Start,
+        protocol: ChatProtocol,
+        transition_tokens: Vec<u32>,
+        trigger_at_remaining: u32,
+    ) -> Self {
+        if !transition_tokens.is_empty() && trigger_at_remaining > transition_tokens.len() as u32 {
+            self.phase_transition = Some(AnswerPhaseTransition::new(
+                start,
+                protocol,
+                transition_tokens,
+                trigger_at_remaining,
+                0,
+                true,
+            ));
+        }
+        self
+    }
+
+    /// Opt-in experimental R2 comparator (`+R` extra answer tokens only on exhaustion in reasoning).
+    pub(crate) fn with_answer_phase_extension(
+        mut self,
+        start: Start,
+        protocol: ChatProtocol,
+        transition_tokens: Vec<u32>,
+        extra_answer_tokens: u32,
+    ) -> Self {
+        if !transition_tokens.is_empty() && extra_answer_tokens > 0 {
+            self.phase_transition = Some(AnswerPhaseTransition::new(
+                start,
+                protocol,
+                transition_tokens,
+                0,
+                extra_answer_tokens,
+                false,
+            ));
+        }
+        self
+    }
+
+    /// Grants a one-shot answer-generation extension at `max_tokens` exhaustion while still
+    /// inside reasoning, bounded by `max_context_remaining` and suppressing further extension.
+    pub(crate) fn maybe_extend_answer_on_exhaust(&mut self, max_context_remaining: usize) -> bool {
+        let Some(t) = &mut self.phase_transition else {
+            return false;
+        };
+        if t.transition_injected
+            || t.extend_on_exhaust == 0
+            || self.cancel.load(std::sync::atomic::Ordering::SeqCst)
+            || !t.parser.in_reasoning()
+        {
+            return false;
+        }
+        let Some(limit) = self.max_tokens else {
+            return false;
+        };
+        if self.generated != limit {
+            return false;
+        }
+        let grant = (t.transition_tokens.len() as u32).saturating_add(t.extend_on_exhaust);
+        if max_context_remaining < grant as usize {
+            return false;
+        }
+        let Some(new_limit) = limit.checked_add(grant) else {
+            return false;
+        };
+        self.max_tokens = Some(new_limit);
+        t.trigger_at_remaining = grant;
+        t.extend_on_exhaust = 0;
+        true
+    }
+
+    pub(crate) fn record_text_piece(&mut self, piece: &str) {
+        if let Some(t) = &mut self.phase_transition
+            && !piece.is_empty()
+        {
+            let _ = t.parser.push(piece);
+            if t.parser.in_reasoning()
+                && let Some(l1) = &mut t.adaptive_l1
+            {
+                l1.push_piece(piece);
+            }
+        }
+    }
+
+    pub(crate) fn pending_answer_transition(&self) -> Option<&[u32]> {
+        let t = self.phase_transition.as_ref()?;
+        if t.transition_injected
+            || self.cancel.load(std::sync::atomic::Ordering::SeqCst)
+            || !t.parser.in_reasoning()
+        {
+            return None;
+        }
+        let rem = self.remaining_tokens()?;
+        let trans_len = t.transition_tokens.len() as u32;
+        if rem <= t.trigger_at_remaining && rem >= trans_len {
+            return Some(&t.transition_tokens);
+        }
+        if let (Some(l1), Some(limit)) = (&t.adaptive_l1, self.max_tokens)
+            && l1.stalled()
+            && u64::from(self.generated).saturating_mul(4) >= u64::from(limit).saturating_mul(3)
+            && rem > trans_len
+        {
+            return Some(&t.transition_tokens);
+        }
+        None
+    }
+
+    /// Context cells required by `decode`: `history_len` plus any pending transition rows.
+    pub(crate) fn decode_room_needed(&self, history_len: usize) -> usize {
+        history_len.saturating_add(self.pending_answer_transition().map_or(0, <[u32]>::len))
+    }
+
+    /// Speculative standdown guard ensuring drafts never cross a pending or imminent answer-phase transition.
+    pub(crate) fn should_standdown_for_answer_transition(&self, draft_cap: usize) -> bool {
+        let Some(t) = self.phase_transition.as_ref() else {
+            return false;
+        };
+        if t.transition_injected || !t.parser.in_reasoning() {
+            return false;
+        }
+        if self.pending_answer_transition().is_some() {
+            return true;
+        }
+        let Some(rem) = self.remaining_tokens() else {
+            return false;
+        };
+        let cap = u32::try_from(draft_cap).unwrap_or(u32::MAX);
+        if t.trigger_at_remaining > 0 && rem <= t.trigger_at_remaining.saturating_add(cap) {
+            return true;
+        }
+        if t.adaptive_l1.is_some()
+            && let Some(limit) = self.max_tokens
+            && u64::from(self.generated)
+                .saturating_add(u64::from(cap))
+                .saturating_mul(4)
+                >= u64::from(limit).saturating_mul(3)
+        {
+            return true;
+        }
+        if t.extend_on_exhaust > 0 && rem <= cap {
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn mark_answer_transition_injected(&mut self) {
+        if let Some(t) = &mut self.phase_transition {
+            t.transition_injected = true;
         }
     }
 
@@ -4890,5 +5165,168 @@ mod tests {
             matches!(&error, EngError::BadRequest(message) if message.contains("does not support token scoring")),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn answer_phase_transition_handles_delimited_and_section_tagged_protocols() {
+        use crate::tokenizer::protocol::{
+            CallGrammar, HistoryPolicy, LoadVerification, ReasoningFraming, ThinkingSchema,
+        };
+        use crate::tokenizer::{ChatProtocol, toolcall::Start};
+
+        let delimited = ChatProtocol::GENERIC;
+        let mut g_delim = new_state()
+            .with_max_tokens(10)
+            .with_answer_phase_transition(Start::Reasoning, delimited, vec![1, 2], 4);
+        assert_eq!(g_delim.pending_answer_transition(), None);
+        g_delim.record_generated(6); // remaining = 4 <= trigger_at_remaining(4)
+        assert_eq!(g_delim.pending_answer_transition(), Some(&[1, 2][..]));
+        g_delim.mark_answer_transition_injected();
+        assert_eq!(g_delim.pending_answer_transition(), None);
+
+        // Natural close before trigger suppresses transition injection.
+        let mut g_closed = new_state()
+            .with_max_tokens(10)
+            .with_answer_phase_transition(Start::Reasoning, delimited, vec![1, 2], 4);
+        g_closed.record_text_piece("draft</think>final");
+        g_closed.record_generated(6);
+        assert_eq!(g_closed.pending_answer_transition(), None);
+
+        // SectionTagged protocol (e.g., Inkling2 Mini / Solar): only fires inside reasoning section.
+        let section_proto = ChatProtocol {
+            name: "section_test",
+            thinking: ThinkingSchema::BooleanFlag { default_on: true },
+            framing: ReasoningFraming::SectionTagged {
+                turn_header: Some("<|message_model|>"),
+                thinking: "<|content_thinking|>",
+                content: "<|content_text|>",
+                end: "<|end_message|>",
+            },
+            calls: CallGrammar::XmlFunction,
+            history: HistoryPolicy {
+                developer_as_system: true,
+                escape_chatml: true,
+                strip_reasoning_unless_replay: true,
+                allow_tools: true,
+                openai_tool_call_shape: false,
+                data_ordinary: false,
+            },
+            preserved_markers: &[],
+            verification: LoadVerification {
+                enabled: false,
+                required_tokens: &[],
+                require_special_markers: false,
+                expected_generation_suffix: None,
+                thinking_on_marker: None,
+                thinking_off_marker: None,
+            },
+        };
+        assert_eq!(
+            section_proto.framing.transition_close_text_for_mode(true),
+            "<|content_text|>"
+        );
+        assert_eq!(
+            section_proto.framing.transition_close_text_for_mode(false),
+            "<|end_message|><|message_model|><|content_text|>"
+        );
+        let mut g_section = new_state().with_max_tokens(8).with_answer_phase_transition(
+            Start::Content,
+            section_proto,
+            vec![3, 4],
+            4,
+        );
+        g_section.record_text_piece("<|content_thinking|>reasoning...");
+        g_section.record_generated(2); // remaining = 6 -> speculative cap=2 stands down
+        assert!(g_section.should_standdown_for_answer_transition(2));
+        assert!(!g_section.should_standdown_for_answer_transition(1));
+        g_section.record_generated(2); // remaining = 4 <= 4
+        assert_eq!(g_section.pending_answer_transition(), Some(&[3, 4][..]));
+
+        // Cancellation blocks transition injection cleanly.
+        g_section.cancel.store(true, Ordering::SeqCst);
+        assert_eq!(g_section.pending_answer_transition(), None);
+
+        // Causal L1 native adaptive early finalization (Comparator E):
+        // triggers at >= 0.75 * max_tokens AND max_line_repeat >= 4 before fallback reserve.
+        let mut g_adapt = new_state().with_max_tokens(100).with_answer_phase_adaptive(
+            Start::Reasoning,
+            delimited,
+            vec![1, 2],
+            10,
+        );
+        for _ in 0..4 {
+            g_adapt.record_text_piece("Wait let me re-verify step x = 42 again.\n");
+        }
+        g_adapt.record_generated(74); // 74% < 75%: must not trigger yet
+        assert_eq!(g_adapt.pending_answer_transition(), None);
+        g_adapt.record_generated(1); // 75% >= 75%, remaining = 25 > 10: triggers early!
+        assert_eq!(g_adapt.pending_answer_transition(), Some(&[1, 2][..]));
+
+        // Streaming-fragmentation invariance: identical trigger when lines arrive byte-by-byte / sub-chunks.
+        let mut g_frag = new_state().with_max_tokens(100).with_answer_phase_adaptive(
+            Start::Reasoning,
+            delimited,
+            vec![1, 2],
+            10,
+        );
+        let trace_text = "Wait let me re-verify step x = 42 again.\n".repeat(4);
+        for chunk in trace_text.as_bytes().chunks(3) {
+            g_frag.record_text_piece(std::str::from_utf8(chunk).unwrap());
+        }
+        g_frag.record_generated(74);
+        assert_eq!(g_frag.pending_answer_transition(), None);
+        g_frag.record_generated(1);
+        assert_eq!(g_frag.pending_answer_transition(), Some(&[1, 2][..]));
+    }
+
+    #[test]
+    fn scoring_and_answer_transition_preserve_committed_session_state() {
+        use crate::tokenizer::{ChatProtocol, toolcall::Start};
+
+        const MULTI_TOK: &str = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"post_processor":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{"a":0,"b":1,"c":2,"d":3},"merges":[]}}"#;
+        let tok = Tokenizer::from_bytes(MULTI_TOK.as_bytes()).expect("parse multi tokenizer");
+
+        let mut executor = SerialDecode::new(ScoreStep { fed: Vec::new() }, vec![], 3, 8);
+        let mut session = DecodeSession::default();
+        executor.prefill(&mut session, &[0, 1]).unwrap();
+        let mut generation = GenerationState::new(IncrementalDecoder::new(&tok))
+            .with_max_tokens(5)
+            .with_min_tokens(3)
+            .with_answer_phase_transition(Start::Reasoning, ChatProtocol::GENERIC, vec![2], 3);
+
+        // First two decodes consume pending tokens cleanly before hitting trigger_at_remaining(3).
+        let b1 = executor.decode(&mut session, &mut generation).unwrap();
+        let b2 = executor.decode(&mut session, &mut generation).unwrap();
+        assert_eq!(b1.tokens.len() + b2.tokens.len(), 2);
+        // Remaining == 3 triggers transition [2] while min_tokens remaining > 0 stays enforced.
+        let b3 = executor.decode(&mut session, &mut generation).unwrap();
+        assert_eq!(b3.tokens, [2]);
+        let committed_history = session.history().to_vec();
+        let committed_fed = executor.step.fed.clone();
+
+        // An over-context score request refuses without mutating committed post-transition state.
+        let err = executor
+            .score(
+                &mut session,
+                &score_request(vec![0, 1, 2, 0, 1, 2, 0], vec![1, 2], false),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert!(matches!(err, EngError::PromptTooLong { .. }), "{err:?}");
+        assert_eq!(session.history(), committed_history.as_slice());
+        assert_eq!(executor.step.fed, committed_fed);
+
+        // Cancelled scoring resets cleanly without leaving partial state.
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let err = executor
+            .score(
+                &mut session,
+                &score_request(vec![0], vec![1], false),
+                &cancel,
+            )
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("cancelled"), "{err:?}");
+        assert!(session.history().is_empty());
+        assert!(executor.step.fed.is_empty());
     }
 }

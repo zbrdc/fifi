@@ -459,6 +459,88 @@ impl DecodeSession {
             DecodePreparation::Token(pending) => pending,
             DecodePreparation::Finished(batch) => return Ok(batch),
         };
+        if let Some(t_trans) = generation.pending_answer_transition().map(|t| t.to_vec()) {
+            let new_total = self
+                .history
+                .len()
+                .checked_add(t_trans.len())
+                .ok_or_else(|| EngError::BadRequest("transition length overflows".to_string()))?;
+            if new_total >= limits.context_limit {
+                return Err(EngError::ContextLimit(format!(
+                    "decode transition exceeds context limit ({new_total} >= {})",
+                    limits.context_limit
+                )));
+            }
+            let Some((&last_trans, head_trans)) = t_trans.split_last() else {
+                return Err(EngError::BadRequest(
+                    "empty transition sequence".to_string(),
+                ));
+            };
+            if t_trans.iter().any(|tok| limits.eos.contains(tok)) {
+                return Err(EngError::BadRequest(
+                    "phase-transition sequence cannot include EOS".to_string(),
+                ));
+            }
+            if t_trans
+                .iter()
+                .any(|&tok| usize::try_from(tok).map_or(true, |id| id >= limits.sampler_vocab))
+            {
+                return Err(EngError::Backend {
+                    operation: S::OPERATION,
+                    message: format!(
+                        "phase-transition token exceeds sampler vocabulary {}",
+                        limits.sampler_vocab
+                    ),
+                });
+            }
+            let mut rows = Vec::with_capacity(t_trans.len());
+            rows.push(pending);
+            rows.extend_from_slice(head_trans);
+            let fed_before = step.fed();
+            if let Err(error) = step.feed_rows(&rows) {
+                self.record_feed(fed_before, step.fed());
+                return Err(error);
+            }
+            self.pending = None;
+            let mut prefix_tokens = Vec::with_capacity(t_trans.len());
+            let mut prefix_text = String::new();
+            for &tok in &t_trans {
+                generation.sampler.record_device_draw(tok);
+                if let Err(error) = generation.sampler.observe_external_token(tok) {
+                    self.reset(step)?;
+                    return Err(error);
+                }
+                self.history.push(tok);
+                match generation.decoder.push(tok) {
+                    Ok(piece) => {
+                        generation.record_text_piece(&piece);
+                        prefix_text.push_str(&piece);
+                    }
+                    Err(error) => {
+                        self.reset(step)?;
+                        return Err(error);
+                    }
+                }
+                generation.record_generated(1);
+                prefix_tokens.push(tok);
+            }
+            self.pending = Some(last_trans);
+            generation.mark_answer_transition_injected();
+            return match self.prepare_decode(step, generation)? {
+                DecodePreparation::Token(_) => Ok(DecodeBatch {
+                    tokens: prefix_tokens,
+                    text: prefix_text,
+                    finish: None,
+                }),
+                DecodePreparation::Finished(mut batch) => {
+                    prefix_tokens.append(&mut batch.tokens);
+                    prefix_text.push_str(&batch.text);
+                    batch.tokens = prefix_tokens;
+                    batch.text = prefix_text;
+                    Ok(batch)
+                }
+            };
+        }
         // The token is consumed exactly when the model fed it. A failure before the feed (a failing
         // `logits`) keeps the token pending; a failure after it (a narrow row, an invalid row)
         // leaves no pending token, because a retry would feed the token twice.
@@ -583,7 +665,10 @@ impl DecodeSession {
         let mut text = String::new();
         if !limits.eos.contains(&token) {
             match generation.decoder.push(token) {
-                Ok(piece) => text = piece,
+                Ok(piece) => {
+                    generation.record_text_piece(&piece);
+                    text = piece;
+                }
                 Err(error) => {
                     self.reset(step)?;
                     return Err(error);
@@ -591,6 +676,10 @@ impl DecodeSession {
             }
             generation.record_generated(1);
             self.pending = Some(token);
+            if generation.remaining_tokens() == Some(0) {
+                let context_remaining = limits.context_limit.saturating_sub(self.history.len());
+                let _ = generation.maybe_extend_answer_on_exhaust(context_remaining);
+            }
         }
         match after_token(
             limits.eos,
@@ -8253,5 +8342,394 @@ mod tests {
         let id_alpha_dup = PrefixIdentity::pinned("w", "tok", "tpl").with_tenant("alpha");
         assert_ne!(id_alpha, id_beta);
         assert_eq!(id_alpha, id_alpha_dup);
+    }
+
+    #[test]
+    fn answer_phase_transition_matches_differential_replay_and_conserves_max_tokens() {
+        use crate::tokenizer::{ChatProtocol, OutputAssembler, toolcall::Start};
+
+        let tok = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).unwrap();
+        let eos: [u32; 0] = [];
+        let lim = limits(&eos);
+
+        let mut native_step = Fake::new();
+        let mut native_sess = DecodeSession::default();
+        native_sess
+            .prefill(&mut native_step, &[0, 1], LIMIT)
+            .unwrap();
+        let mut native_gen =
+            GenerationState::with_sampler(IncrementalDecoder::new(&tok), Sampler::greedy())
+                .with_max_tokens(5)
+                .with_answer_phase_transition(
+                    Start::Reasoning,
+                    ChatProtocol::GENERIC,
+                    vec![6, 7],
+                    3,
+                );
+
+        let b1 = native_sess
+            .decode(&mut native_step, &mut native_gen, &lim)
+            .unwrap();
+        assert_eq!(b1.tokens, [2]);
+        assert_eq!(native_gen.remaining_tokens(), Some(4));
+
+        let b2 = native_sess
+            .decode(&mut native_step, &mut native_gen, &lim)
+            .unwrap();
+        assert_eq!(b2.tokens, [3]);
+        assert_eq!(native_gen.remaining_tokens(), Some(3));
+
+        // Transition fires atomically at remaining == 3: emits [6, 7] leaving 7 pending;
+        // if the next next_token call fails before consuming pending 7, retrying recovers cleanly
+        // without dropping or double-injecting [6, 7].
+        let b3 = native_sess
+            .decode(&mut native_step, &mut native_gen, &lim)
+            .unwrap();
+        assert_eq!(b3.tokens, [6, 7]);
+        assert_eq!(b3.text, "gh");
+        assert_eq!(b3.finish, None);
+        assert_eq!(native_gen.remaining_tokens(), Some(1));
+
+        native_step.fail_logits = true;
+        assert!(
+            native_sess
+                .decode(&mut native_step, &mut native_gen, &lim)
+                .is_err()
+        );
+        native_step.fail_logits = false;
+
+        let b4 = native_sess
+            .decode(&mut native_step, &mut native_gen, &lim)
+            .unwrap();
+        assert_eq!(b4.tokens, [0]);
+        assert_eq!(b4.text, "a");
+        assert_eq!(b4.finish, Some(DecodeFinish::Length));
+        assert_eq!(native_gen.remaining_tokens(), Some(0));
+
+        // OutputAssembler sees transition + post-transition answer text across batches and stops cleanly.
+        let mut stop_gen =
+            GenerationState::with_sampler(IncrementalDecoder::new(&tok), Sampler::greedy())
+                .with_max_tokens(8)
+                .with_answer_phase_transition(
+                    Start::Reasoning,
+                    ChatProtocol::GENERIC,
+                    vec![6, 7],
+                    8,
+                );
+        let mut stop_step = Fake::new();
+        let mut stop_sess = DecodeSession::default();
+        stop_sess.prefill(&mut stop_step, &[0, 1], LIMIT).unwrap();
+        let mut assembler = OutputAssembler::new(vec!["gha".to_string()]).unwrap();
+        let sb1 = stop_sess
+            .decode(&mut stop_step, &mut stop_gen, &lim)
+            .unwrap();
+        assert_eq!(assembler.push_batch(&sb1).unwrap().finish, None);
+        let sb2 = stop_sess
+            .decode(&mut stop_step, &mut stop_gen, &lim)
+            .unwrap();
+        let delta = assembler.push_batch(&sb2).unwrap();
+        assert_eq!(delta.finish, Some(DecodeFinish::Stop));
+
+        // Greedy differential parity: uninterrupted prefill([0, 1, 2, 3, 6, 7]) + 1 greedy decode.
+        let mut replay_step = Fake::new();
+        let mut replay_sess = DecodeSession::default();
+        replay_sess
+            .prefill(&mut replay_step, &[0, 1, 2, 3, 6, 7], LIMIT)
+            .unwrap();
+        let mut replay_gen =
+            GenerationState::with_sampler(IncrementalDecoder::new(&tok), Sampler::greedy())
+                .with_max_tokens(1);
+        let rb = replay_sess
+            .decode(&mut replay_step, &mut replay_gen, &lim)
+            .unwrap();
+        assert_eq!(rb.tokens, [0]);
+        assert_eq!(native_sess.history(), replay_sess.history());
+        assert_eq!(native_step.fed, replay_step.fed);
+
+        // Differential parity with non-greedy seeded sampler + penalties:
+        // verifies transition tokens update penalty token_counts WITHOUT advancing RNG state,
+        // yielding bit-identical state_digest, history, feeds, and post-transition draws.
+        let params = SamplingParams::new(0.85, 0.95, 4)
+            .unwrap()
+            .with_penalties(0.4, 0.6)
+            .unwrap();
+        let make_pen_sampler = || Sampler::new(params, 123);
+        let mut pen_native_step = Fake::new();
+        let mut pen_native_sess = DecodeSession::default();
+        pen_native_sess
+            .prefill(&mut pen_native_step, &[0, 1], LIMIT)
+            .unwrap();
+        let mut pen_native_gen =
+            GenerationState::with_sampler(IncrementalDecoder::new(&tok), make_pen_sampler())
+                .with_max_tokens(7)
+                .with_answer_phase_transition(
+                    Start::Reasoning,
+                    ChatProtocol::GENERIC,
+                    vec![6, 7],
+                    5,
+                );
+        let p1 = pen_native_sess
+            .decode(&mut pen_native_step, &mut pen_native_gen, &lim)
+            .unwrap();
+        let p2 = pen_native_sess
+            .decode(&mut pen_native_step, &mut pen_native_gen, &lim)
+            .unwrap();
+        let rng_before_trans = pen_native_gen.sampler.rng_state();
+        // Fires transition [6, 7] atomically (0 RNG draws), then 3 post-transition draws.
+        let p3 = pen_native_sess
+            .decode(&mut pen_native_step, &mut pen_native_gen, &lim)
+            .unwrap();
+        assert_eq!(p3.tokens, [6, 7]);
+        assert_eq!(
+            pen_native_gen.sampler.rng_state(),
+            rng_before_trans,
+            "transition injection must not advance RNG"
+        );
+        let p4 = pen_native_sess
+            .decode(&mut pen_native_step, &mut pen_native_gen, &lim)
+            .unwrap();
+        let p5 = pen_native_sess
+            .decode(&mut pen_native_step, &mut pen_native_gen, &lim)
+            .unwrap();
+        let p6 = pen_native_sess
+            .decode(&mut pen_native_step, &mut pen_native_gen, &lim)
+            .unwrap();
+
+        let mut pen_replay_step = Fake::new();
+        let mut pen_replay_sess = DecodeSession::default();
+        pen_replay_sess
+            .prefill(&mut pen_replay_step, &[0, 1], LIMIT)
+            .unwrap();
+        let mut pen_replay_gen =
+            GenerationState::with_sampler(IncrementalDecoder::new(&tok), make_pen_sampler())
+                .with_max_tokens(7);
+        let rp1 = pen_replay_sess
+            .decode(&mut pen_replay_step, &mut pen_replay_gen, &lim)
+            .unwrap();
+        let rp2 = pen_replay_sess
+            .decode(&mut pen_replay_step, &mut pen_replay_gen, &lim)
+            .unwrap();
+        assert_eq!((&p1.tokens, &p2.tokens), (&rp1.tokens, &rp2.tokens));
+        let mut replay_sampler = pen_replay_gen.sampler;
+        assert_eq!(replay_sampler.rng_state(), rng_before_trans);
+        // Externally injecting [6, 7] updates penalties without advancing RNG:
+        let digest_before = replay_sampler.state_digest();
+        replay_sampler.observe_external_token(6).unwrap();
+        replay_sampler.observe_external_token(7).unwrap();
+        assert_eq!(
+            replay_sampler.rng_state(),
+            rng_before_trans,
+            "RNG must not advance on injected transition tokens"
+        );
+        assert_ne!(
+            replay_sampler.state_digest(),
+            digest_before,
+            "penalty token_counts must update state_digest"
+        );
+        // Verify uninterrupted prefill of [0, 1, p1, p2, 6, 7] with that exact sampler state matches step-for-step:
+        let mut unint_step = Fake::new();
+        let mut unint_sess = DecodeSession::default();
+        let mut pre = vec![0u32, 1];
+        pre.extend_from_slice(&p1.tokens);
+        pre.extend_from_slice(&p2.tokens);
+        pre.extend_from_slice(&[6, 7]);
+        unint_sess.prefill(&mut unint_step, &pre, LIMIT).unwrap();
+        let mut unint_gen =
+            GenerationState::with_sampler(IncrementalDecoder::new(&tok), replay_sampler)
+                .with_max_tokens(3);
+        let r1 = unint_sess
+            .decode(&mut unint_step, &mut unint_gen, &lim)
+            .unwrap();
+        let r2 = unint_sess
+            .decode(&mut unint_step, &mut unint_gen, &lim)
+            .unwrap();
+        let r3 = unint_sess
+            .decode(&mut unint_step, &mut unint_gen, &lim)
+            .unwrap();
+        assert_eq!(
+            (&p4.tokens[..], &p5.tokens[..], &p6.tokens[..]),
+            (&r1.tokens[..], &r2.tokens[..], &r3.tokens[..])
+        );
+        assert_eq!(pen_native_sess.history(), unint_sess.history());
+        assert_eq!(pen_native_step.fed, unint_step.fed);
+        assert_eq!(
+            pen_native_gen.sampler.state_digest(),
+            unint_gen.sampler.state_digest()
+        );
+    }
+
+    #[test]
+    fn answer_phase_transition_respects_cancellation_and_advances_grammar_constraints() {
+        use crate::tokenizer::{
+            ChatProtocol, OutputConstraintKind, compile_output_constraint, toolcall::Start,
+        };
+
+        // 1. Pre-cleanup non-mutation cancellation verification: use an audit stepper that logs
+        // every feed/reset event persistently so we assert ZERO mutation happened BEFORE end() reset.
+        struct AuditStepper {
+            inner: Fake,
+            pre_reset_fed: Vec<Vec<u32>>,
+        }
+        impl TokenStepper for AuditStepper {
+            const OPERATION: &'static str = "audit_cancel";
+            fn feed(&mut self, token: u32) -> Result<()> {
+                self.inner.feed(token)
+            }
+            fn feed_rows(&mut self, tokens: &[u32]) -> Result<()> {
+                self.inner.feed_rows(tokens)
+            }
+            fn logits(&mut self, token: u32) -> Result<Vec<f32>> {
+                self.inner.logits(token)
+            }
+            fn fed(&self) -> usize {
+                self.inner.fed()
+            }
+            fn reset(&mut self) -> Result<()> {
+                self.pre_reset_fed.push(self.inner.fed.clone());
+                self.inner.reset()
+            }
+        }
+
+        let tok = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).unwrap();
+        let eos: [u32; 0] = [];
+        let lim = limits(&eos);
+        let mut cancel_step = AuditStepper {
+            inner: Fake::new(),
+            pre_reset_fed: Vec::new(),
+        };
+        let mut cancel_sess = DecodeSession::default();
+        cancel_sess
+            .prefill(&mut cancel_step, &[0, 1], LIMIT)
+            .unwrap();
+        let mut cancel_gen =
+            GenerationState::with_sampler(IncrementalDecoder::new(&tok), Sampler::greedy())
+                .with_max_tokens(3)
+                .with_answer_phase_transition(
+                    Start::Reasoning,
+                    ChatProtocol::GENERIC,
+                    vec![6, 7],
+                    3,
+                );
+        cancel_gen.cancel.store(true, Ordering::SeqCst);
+        // Even BEFORE decode()/end() runs, cancellation immediately suppresses transition trigger
+        // and keeps history/remaining/batches intact.
+        assert_eq!(cancel_gen.pending_answer_transition(), None);
+        assert_eq!(cancel_gen.remaining_tokens(), Some(3));
+        assert_eq!(cancel_sess.history(), &[0, 1]);
+
+        let cancelled = cancel_sess
+            .decode(&mut cancel_step, &mut cancel_gen, &lim)
+            .unwrap();
+        assert!(cancelled.tokens.is_empty());
+        assert_eq!(cancelled.finish, Some(DecodeFinish::Cancelled));
+        assert_eq!(
+            cancel_step.pre_reset_fed,
+            vec![vec![0]],
+            "state BEFORE reset never saw transition tokens"
+        );
+        assert_eq!(cancel_step.inner.batches, vec![vec![0]]);
+        assert_eq!(cancel_step.inner.resets, 1);
+        assert_eq!(cancel_gen.remaining_tokens(), Some(3));
+        assert!(cancel_sess.history().is_empty());
+
+        // 2. Grammar constraint updates cleanly when transition tokens cross reasoning close.
+        let json_tok_spec = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":0,"content":"<eos>","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},{"id":1,"content":"</think>","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false}],"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"post_processor":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{"<eos>":0,"</think>":1,"{":2,"}":3,"\"":4,"a":5,":":6,"1":7},"merges":[]}}"#;
+        let g_tok = Tokenizer::from_bytes(json_tok_spec.as_bytes()).unwrap();
+        let eos_ids = [0u32];
+        let g_lim = Limits {
+            eos: &eos_ids,
+            sampler_vocab: g_tok.vocab_size() as usize,
+            context_limit: LIMIT,
+        };
+        let ctrl = compile_output_constraint(
+            &OutputConstraintKind::JsonObject,
+            ChatProtocol::GENERIC,
+            Start::Reasoning,
+            true,
+            &g_tok,
+            &eos_ids,
+        )
+        .unwrap();
+        let sampler = Sampler::greedy().with_lazy_grammar(ctrl);
+        let mut g_step = Fake::new();
+        let mut g_sess = DecodeSession::default();
+        g_sess.prefill(&mut g_step, &[5], LIMIT).unwrap(); // token "a" inside reasoning
+        let mut g_gen = GenerationState::with_sampler(IncrementalDecoder::new(&g_tok), sampler)
+            .with_max_tokens(3)
+            .with_answer_phase_transition(Start::Reasoning, ChatProtocol::GENERIC, vec![1], 3);
+        let gb1 = g_sess.decode(&mut g_step, &mut g_gen, &g_lim).unwrap();
+        assert_eq!(
+            gb1.tokens,
+            [1],
+            "transition </think> token emitted atomically first"
+        );
+        let gb2 = g_sess.decode(&mut g_step, &mut g_gen, &g_lim).unwrap();
+        assert_eq!(
+            gb2.tokens[0], 2,
+            "after </think>, JsonObject grammar must permit '{{' (token 2)"
+        );
+    }
+
+    #[test]
+    fn answer_phase_extension_grants_bounded_extra_budget_only_on_exhaustion_in_reasoning() {
+        use crate::tokenizer::{ChatProtocol, toolcall::Start};
+
+        let tok = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).unwrap();
+        let eos = [7u32];
+        let lim = limits(&eos);
+
+        let mut step = Fake::new();
+        let mut sess = DecodeSession::default();
+        sess.prefill(&mut step, &[0, 1], LIMIT).unwrap();
+        // max_tokens = 2 inside reasoning; on exhaustion at token 2, extend by |T_trans|(1) + 2 = 3.
+        let mut ext_gen =
+            GenerationState::with_sampler(IncrementalDecoder::new(&tok), Sampler::greedy())
+                .with_max_tokens(2)
+                .with_answer_phase_extension(Start::Reasoning, ChatProtocol::GENERIC, vec![5], 2);
+
+        let b1 = sess.decode(&mut step, &mut ext_gen, &lim).unwrap();
+        assert_eq!((b1.tokens.as_slice(), b1.finish), (&[2][..], None));
+
+        let b2 = sess.decode(&mut step, &mut ext_gen, &lim).unwrap();
+        // Token #2 reached max_tokens=2 inside reasoning -> granted +3 (still None, not Length!).
+        assert_eq!((b2.tokens.as_slice(), b2.finish), (&[3][..], None));
+        assert_eq!(ext_gen.remaining_tokens(), Some(3));
+
+        // Next decode injects transition token [5] atomically (from feed [3]); then decodes 6, then EOS 7.
+        let b3 = sess.decode(&mut step, &mut ext_gen, &lim).unwrap();
+        assert_eq!((b3.tokens.as_slice(), b3.finish), (&[5][..], None));
+        assert_eq!(ext_gen.remaining_tokens(), Some(2));
+
+        let b4 = sess.decode(&mut step, &mut ext_gen, &lim).unwrap();
+        assert_eq!((b4.tokens.as_slice(), b4.finish), (&[6][..], None));
+        assert_eq!(ext_gen.remaining_tokens(), Some(1));
+
+        // Final decode emits EOS token [7] and stops cleanly.
+        let b5 = sess.decode(&mut step, &mut ext_gen, &lim).unwrap();
+        assert_eq!(
+            (b5.tokens.as_slice(), b5.finish),
+            (&[7][..], Some(DecodeFinish::Stop))
+        );
+
+        // If reasoning closed naturally before max_tokens=2, NO extension is granted (ends Length at 2).
+        let mut closed_step = Fake::new();
+        let mut closed_sess = DecodeSession::default();
+        closed_sess
+            .prefill(&mut closed_step, &[0, 1], LIMIT)
+            .unwrap();
+        let mut closed_gen =
+            GenerationState::with_sampler(IncrementalDecoder::new(&tok), Sampler::greedy())
+                .with_max_tokens(2)
+                .with_answer_phase_extension(Start::Reasoning, ChatProtocol::GENERIC, vec![5], 2);
+        closed_gen.record_text_piece("</think>answer");
+        let c1 = closed_sess
+            .decode(&mut closed_step, &mut closed_gen, &lim)
+            .unwrap();
+        assert_eq!(c1.finish, None);
+        let c2 = closed_sess
+            .decode(&mut closed_step, &mut closed_gen, &lim)
+            .unwrap();
+        assert_eq!(c2.finish, Some(DecodeFinish::Length));
+        assert_eq!(closed_gen.remaining_tokens(), Some(0));
     }
 }

@@ -445,8 +445,12 @@ impl<D: Drafter> Speculator<D> {
             return Ok(batch);
         }
         // The EOS floor is a one-row policy: drafting past it could propose EOS before the
-        // floor. The plain path sets the sampler's mask and takes one token.
-        if generation.min_tokens_remaining() > 0 {
+        // floor. A pending native answer transition is likewise a one-row policy so the
+        // transition injection lands before any draft can cross it. The plain path sets the
+        // sampler's mask and takes one token.
+        if generation.min_tokens_remaining() > 0
+            || generation.should_standdown_for_answer_transition(self.max_drafts)
+        {
             return self.plain(StandDown::NoRoom, session, model, generation, limits);
         }
         let draft_cap = if self.adaptive_drafts {
@@ -1561,6 +1565,220 @@ mod tests {
             spec2.timing().standdown_probes <= 4,
             "bounded backoff must cap probe count on 40 unproductive tokens, got {}",
             spec2.timing().standdown_probes
+        );
+    }
+
+    #[test]
+    fn speculative_standdown_resolves_pending_state_before_answer_phase_transition() {
+        use crate::tokenizer::{ChatProtocol, toolcall::Start};
+
+        let mut lm = Lm::new(Shape::Sharp);
+        let mut session = DecodeSession::default();
+        session.prefill(&mut lm, &PROMPT, CONTEXT).expect("prefill");
+
+        let mut gen_spec = generation(Sampler::greedy(), 8).with_answer_phase_transition(
+            Start::Reasoning,
+            ChatProtocol::GENERIC,
+            vec![6, 7],
+            4,
+        );
+        let drafter = RepeatDrafter::new((2, 0), (4, 0));
+        let mut speculator = Speculator::new(drafter, 4);
+        let limits = Limits {
+            eos: &[],
+            sampler_vocab: VOCAB,
+            context_limit: CONTEXT,
+        };
+        let mut spec_tokens = Vec::new();
+        loop {
+            let batch = speculator
+                .decode(&mut session, &mut lm, &mut gen_spec, &limits)
+                .expect("decode");
+            spec_tokens.extend_from_slice(&batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+
+        // Compare against plain serial decode under the exact same GenerationState transition config.
+        let mut lm_solo = Lm::new(Shape::Sharp);
+        let mut sess_solo = DecodeSession::default();
+        sess_solo
+            .prefill(&mut lm_solo, &PROMPT, CONTEXT)
+            .expect("prefill");
+        let mut gen_solo = generation(Sampler::greedy(), 8).with_answer_phase_transition(
+            Start::Reasoning,
+            ChatProtocol::GENERIC,
+            vec![6, 7],
+            4,
+        );
+        let mut solo_tokens = Vec::new();
+        loop {
+            let b = sess_solo
+                .decode(&mut lm_solo, &mut gen_solo, &limits)
+                .expect("solo decode");
+            solo_tokens.extend_from_slice(&b.tokens);
+            if b.finish.is_some() {
+                break;
+            }
+        }
+
+        assert_eq!(spec_tokens.len(), 8);
+        assert_eq!(spec_tokens, solo_tokens);
+        assert_eq!(session.history(), sess_solo.history());
+        assert_eq!(&spec_tokens[4..6], &[6, 7]);
+
+        // AdaptiveEarlyL1 speculative parity: must stand down before crossing 0.75 * limit so
+        // speculative drafting cannot overshoot the causal L1 trigger point.
+        let mut lm_adapt_spec = Lm::new(Shape::Sharp);
+        let mut sess_adapt_spec = DecodeSession::default();
+        sess_adapt_spec
+            .prefill(&mut lm_adapt_spec, &PROMPT, CONTEXT)
+            .expect("prefill");
+        let mut gen_adapt_spec = generation(Sampler::greedy(), 12).with_answer_phase_adaptive(
+            Start::Reasoning,
+            ChatProtocol::GENERIC,
+            vec![6, 7],
+            3,
+        );
+        let mut lm_adapt_solo = Lm::new(Shape::Sharp);
+        let mut sess_adapt_solo = DecodeSession::default();
+        sess_adapt_solo
+            .prefill(&mut lm_adapt_solo, &PROMPT, CONTEXT)
+            .expect("prefill");
+        let mut gen_adapt_solo = generation(Sampler::greedy(), 12).with_answer_phase_adaptive(
+            Start::Reasoning,
+            ChatProtocol::GENERIC,
+            vec![6, 7],
+            3,
+        );
+        for _ in 0..4 {
+            gen_adapt_spec.record_text_piece("Wait let me re-verify step x = 42 again.\n");
+            gen_adapt_solo.record_text_piece("Wait let me re-verify step x = 42 again.\n");
+        }
+        let mut adapt_speculator = Speculator::new(RepeatDrafter::new((2, 0), (4, 0)), 4);
+        let mut adapt_spec_tokens = Vec::new();
+        loop {
+            let b = adapt_speculator
+                .decode(
+                    &mut sess_adapt_spec,
+                    &mut lm_adapt_spec,
+                    &mut gen_adapt_spec,
+                    &limits,
+                )
+                .expect("adapt spec decode");
+            adapt_spec_tokens.extend_from_slice(&b.tokens);
+            if b.finish.is_some() {
+                break;
+            }
+        }
+        let mut adapt_solo_tokens = Vec::new();
+        loop {
+            let b = sess_adapt_solo
+                .decode(&mut lm_adapt_solo, &mut gen_adapt_solo, &limits)
+                .expect("adapt solo decode");
+            adapt_solo_tokens.extend_from_slice(&b.tokens);
+            if b.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(adapt_spec_tokens, adapt_solo_tokens);
+        // 0.75 * 12 = 9 generated tokens -> [6, 7] injects at index 9..11 (exact match, 0 overshoot).
+        assert_eq!(&adapt_spec_tokens[9..11], &[6, 7]);
+    }
+
+    #[test]
+    fn speculative_standdown_min_tokens_sampling_extensions_preserve_transition_and_committed_state()
+     {
+        use crate::tokenizer::{ChatProtocol, toolcall::Start};
+
+        let params = SamplingParams::new(0.85, 0.95, 6)
+            .expect("params")
+            .with_penalties(0.25, 0.35)
+            .expect("penalties")
+            .with_extensions(0.05, 0.85, 1.15)
+            .expect("extensions");
+        let make_sampler = || Sampler::new(params, 42);
+
+        let mut lm = Lm::new(Shape::Soft);
+        let mut session = DecodeSession::default();
+        session.prefill(&mut lm, &PROMPT, CONTEXT).expect("prefill");
+        let mut gen_spec = generation(make_sampler(), 8)
+            .with_min_tokens(5)
+            .with_answer_phase_transition(Start::Reasoning, ChatProtocol::GENERIC, vec![6, 7], 4);
+        let drafter = RepeatDrafter::new((2, 0), (4, 0));
+        let mut speculator = Speculator::new(drafter, 4);
+        let limits = Limits {
+            eos: &[0, 4],
+            sampler_vocab: VOCAB,
+            context_limit: CONTEXT,
+        };
+
+        let mut spec_tokens = Vec::new();
+        let mut rng_before_transition = None;
+        let mut digest_before_transition = None;
+        let mut saw_transition = false;
+        loop {
+            let pre_rng = gen_spec.sampler.rng_state();
+            let pre_digest = gen_spec.sampler.state_digest();
+            let batch = speculator
+                .decode(&mut session, &mut lm, &mut gen_spec, &limits)
+                .expect("spec decode");
+            if batch.tokens.as_slice() == [6, 7] {
+                rng_before_transition = Some((pre_rng, gen_spec.sampler.rng_state()));
+                digest_before_transition = Some((pre_digest, gen_spec.sampler.state_digest()));
+                saw_transition = true;
+            }
+            spec_tokens.extend_from_slice(&batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        assert!(
+            saw_transition,
+            "expected [6, 7] transition batch: {spec_tokens:?}"
+        );
+        let (rng_pre, rng_post) = rng_before_transition.unwrap();
+        assert_eq!(
+            rng_pre, rng_post,
+            "transition injection must preserve RNG state"
+        );
+        let (dig_pre, dig_post) = digest_before_transition.unwrap();
+        assert_ne!(
+            dig_pre, dig_post,
+            "transition injection must record penalty/repetition state"
+        );
+        assert_eq!(&spec_tokens[4..6], &[6, 7]);
+        assert!(
+            spec_tokens.iter().take(5).all(|t| !limits.eos.contains(t)),
+            "min_tokens=5 must suppress EOS before floor: {spec_tokens:?}"
+        );
+
+        let mut lm_solo = Lm::new(Shape::Soft);
+        let mut sess_solo = DecodeSession::default();
+        sess_solo
+            .prefill(&mut lm_solo, &PROMPT, CONTEXT)
+            .expect("prefill");
+        let mut gen_solo = generation(make_sampler(), 8)
+            .with_min_tokens(5)
+            .with_answer_phase_transition(Start::Reasoning, ChatProtocol::GENERIC, vec![6, 7], 4);
+        let mut solo_tokens = Vec::new();
+        loop {
+            let b = sess_solo
+                .decode(&mut lm_solo, &mut gen_solo, &limits)
+                .expect("solo decode");
+            solo_tokens.extend_from_slice(&b.tokens);
+            if b.finish.is_some() {
+                break;
+            }
+        }
+
+        assert_eq!(spec_tokens, solo_tokens);
+        assert_eq!(session.history(), sess_solo.history());
+        assert_eq!(gen_spec.sampler.rng_state(), gen_solo.sampler.rng_state());
+        assert_eq!(
+            gen_spec.sampler.state_digest(),
+            gen_solo.sampler.state_digest()
         );
     }
 }

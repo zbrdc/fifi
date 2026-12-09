@@ -206,6 +206,11 @@ impl ToolCallParser {
         events
     }
 
+    /// Whether the parser is currently inside a reasoning span.
+    pub fn in_reasoning(&self) -> bool {
+        self.reasoning
+    }
+
     /// Ends the text. A held partial marker becomes text. An open call becomes `Unterminated`.
     pub fn finish(&mut self) -> Vec<ToolEvent> {
         let mut events = Vec::new();

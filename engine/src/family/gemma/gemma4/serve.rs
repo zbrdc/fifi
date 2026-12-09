@@ -444,9 +444,8 @@ mod device {
             st: &mut Self::Session,
             generation: &mut GenerationState,
         ) -> Result<DecodeBatch, EngError> {
-            // The pending token takes the position after the ones fed: one more cell than it has.
-            self.model
-                .make_room(&mut st.seq, st.pos, st.core.history().len())?;
+            let need = generation.decode_room_needed(st.core.history().len());
+            self.model.make_room(&mut st.seq, st.pos, need)?;
             let limits = Limits {
                 eos: &self.eos,
                 sampler_vocab: VOCAB,

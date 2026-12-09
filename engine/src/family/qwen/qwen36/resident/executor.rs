@@ -1548,6 +1548,10 @@ impl ExecutorOps for Q36Executor {
         for (slot, (session, generation)) in
             sessions.iter_mut().zip(generations.iter_mut()).enumerate()
         {
+            if generation.pending_answer_transition().is_some() {
+                results[slot] = Some(self.decode(session, generation));
+                continue;
+            }
             let Q36Session { state, core, .. } = &mut **session;
             let (mut step, _) = self.split(state);
             match core.prepare_decode(&mut step, generation)? {

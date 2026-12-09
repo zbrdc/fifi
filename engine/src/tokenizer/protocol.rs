@@ -407,6 +407,38 @@ impl ReasoningFraming {
             Self::SectionTagged { .. } => None,
         }
     }
+
+    /// Model-agnostic closing sequence for transitioning from reasoning into answer/content output.
+    pub const fn transition_close_text(self) -> &'static str {
+        match self {
+            Self::Delimited { close, .. } => close,
+            Self::SectionTagged { content, .. } => content,
+        }
+    }
+
+    /// Returns the answer-phase transition sequence: unconstrained `SectionTagged` closes the
+    /// thinking section and opens the assistant content header (`{end}{turn_header}{content}`),
+    /// while grammar-constrained decoding emits the `ReasoningPreamble::close_marker` form.
+    pub fn transition_close_text_for_mode(self, constrained: bool) -> String {
+        if constrained {
+            return self.transition_close_text().to_string();
+        }
+        match self {
+            Self::Delimited { close, .. } => close.to_string(),
+            Self::SectionTagged {
+                turn_header: Some(hdr),
+                content,
+                end,
+                ..
+            } => format!("{end}{hdr}{content}"),
+            Self::SectionTagged {
+                turn_header: None,
+                content,
+                end,
+                ..
+            } => format!("{end}{content}"),
+        }
+    }
 }
 
 /// Tool-call wire syntax inside assistant output.

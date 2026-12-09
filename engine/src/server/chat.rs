@@ -473,7 +473,7 @@ pub(super) fn admit_many_for_tenant(
     }
     let max_tokens = requested_tokens.min(entry.context_limit - prompt_tokens);
     let min_tokens = min_tokens.min(max_tokens);
-    let budget = BudgetPlan::new(
+    let mut budget = BudgetPlan::new(
         requested_tokens,
         max_tokens,
         cap_source,
@@ -481,6 +481,47 @@ pub(super) fn admit_many_for_tenant(
         prompt_tokens,
         thinking_enabled,
     );
+    let r2_reserve = super::budget::r2_answer_reserve();
+    let r2_adaptive = r2_reserve > 0 && super::budget::r2_adaptive_early();
+    let r2_exhaust = if r2_reserve == 0 {
+        super::budget::r2_exhaust_plus_answer()
+    } else {
+        0
+    };
+    let r2_trans_tokens = if matches!(reply, ReplyMode::Chat { .. })
+        && thinking_enabled
+        && (r2_reserve > 0 || r2_exhaust > 0)
+    {
+        match entry.bundle.transition_close_tokens(constraint.is_some()) {
+            Ok(toks) => toks,
+            Err(error) => return Err(failed(&mut log, error)),
+        }
+    } else {
+        if r2_reserve > 0 || r2_exhaust > 0 {
+            let reason = if !thinking_enabled {
+                "thinking_disabled"
+            } else {
+                "raw_reply_mode"
+            };
+            budget = budget.with_policy_fallback_reason(reason);
+        }
+        Vec::new()
+    };
+    if !r2_trans_tokens.is_empty() {
+        let trans_len = r2_trans_tokens.len() as u32;
+        budget = if r2_adaptive {
+            budget.with_adaptive_answer_reserve(trans_len, r2_reserve, thinking_enabled)
+        } else if r2_reserve > 0 {
+            budget.with_answer_reserve(trans_len, r2_reserve, thinking_enabled)
+        } else {
+            budget.with_exhaust_answer_extension(trans_len, r2_exhaust, thinking_enabled)
+        };
+    }
+    let exhaust_granted = if budget.capacity_policy == "exhaust_plus_answer" {
+        budget.answer_capacity
+    } else {
+        0
+    };
     log.set_budget(budget.clone());
     let head = ReplyHead {
         id: state.next_completion_id(),
@@ -607,9 +648,34 @@ pub(super) fn admit_many_for_tenant(
                 buffer,
             ));
         }
-        let generation = GenerationState::with_sampler(decoder, sampler)
+        let mut generation = GenerationState::with_sampler(decoder, sampler)
             .with_max_tokens(max_tokens)
             .with_min_tokens(min_tokens);
+        if budget.capacity_policy == "adaptive_early"
+            && budget.reserved_answer_tokens > 0
+            && !r2_trans_tokens.is_empty()
+        {
+            generation = generation.with_answer_phase_adaptive(
+                chat_start,
+                entry.bundle.protocol(),
+                r2_trans_tokens.clone(),
+                budget.reserved_answer_tokens,
+            );
+        } else if budget.reserved_answer_tokens > 0 && !r2_trans_tokens.is_empty() {
+            generation = generation.with_answer_phase_transition(
+                chat_start,
+                entry.bundle.protocol(),
+                r2_trans_tokens.clone(),
+                budget.reserved_answer_tokens,
+            );
+        } else if exhaust_granted > 0 && !r2_trans_tokens.is_empty() {
+            generation = generation.with_answer_phase_extension(
+                chat_start,
+                entry.bundle.protocol(),
+                r2_trans_tokens.clone(),
+                exhaust_granted,
+            );
+        }
         let (mut job, handle) = match Job::new(prompt.clone(), generation) {
             Ok(pair) => pair,
             Err(error) => {

@@ -852,3 +852,118 @@ fn seeded_modified_window_matches_solo_reordered_and_cancelled() {
     assert_eq!(cancelled[2], solo2);
     assert!(cancelled[1].len() < 6);
 }
+
+#[test]
+fn window_answer_phase_transition_preserves_request_local_isolation_and_cancellation() {
+    use crate::tokenizer::{ChatProtocol, toolcall::Start};
+
+    let tok = tokenizer();
+    let params = SamplingParams::new(0.85, 0.95, 4)
+        .unwrap()
+        .with_penalties(0.4, 0.6)
+        .unwrap();
+    let make_pen_gen = |limit: u32| {
+        GenerationState::with_sampler(IncrementalDecoder::new(&tok), Sampler::new(params, 707))
+            .with_max_tokens(limit)
+    };
+    let drive_solo_ordinary = |prompt: &[u32], limit: u32| -> (Vec<u32>, String) {
+        let mut family = Rows::new(1);
+        let mut sess = RowSession::default();
+        family.prefill(&mut sess, prompt).unwrap();
+        let mut gen_state = make_pen_gen(limit);
+        let mut out = Vec::new();
+        loop {
+            let batch = family.decode(&mut sess, &mut gen_state).unwrap();
+            out.extend_from_slice(&batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        (out, gen_state.sampler.state_digest())
+    };
+
+    let (solo_ordinary, solo_digest) = drive_solo_ordinary(&[4, 5], 5);
+
+    let mut family = Rows::new(3);
+    let mut s0 = RowSession::default();
+    let mut s1 = RowSession::default();
+    let mut s2 = RowSession::default();
+    family.prefill(&mut s0, &[1, 2]).unwrap();
+    family.prefill(&mut s1, &[4, 5]).unwrap();
+    family.prefill(&mut s2, &[6, 7]).unwrap();
+
+    let mut g0 = GenerationState::new(IncrementalDecoder::new(&tok))
+        .with_max_tokens(5)
+        .with_answer_phase_adaptive(Start::Reasoning, ChatProtocol::GENERIC, vec![10, 11], 3);
+    let mut g1 = make_pen_gen(5);
+    let mut g2 = GenerationState::new(IncrementalDecoder::new(&tok))
+        .with_max_tokens(5)
+        .with_answer_phase_transition(Start::Reasoning, ChatProtocol::GENERIC, vec![10, 11], 3);
+
+    let mut out0 = Vec::new();
+    let mut out1 = Vec::new();
+    let mut done = [false; 3];
+    let mut step = 0usize;
+    while done != [true, true, true] {
+        let mut s_refs: Vec<&mut RowSession> = Vec::new();
+        let mut g_refs: Vec<&mut GenerationState> = Vec::new();
+        let mut idx_map = Vec::new();
+        for (idx, (sess, gen_state)) in [&mut s0, &mut s1, &mut s2]
+            .into_iter()
+            .zip([&mut g0, &mut g1, &mut g2])
+            .enumerate()
+        {
+            if !done[idx] {
+                idx_map.push(idx);
+                s_refs.push(sess);
+                g_refs.push(gen_state);
+            }
+        }
+        let res = decode_window(&mut family, &mut s_refs, &mut g_refs).unwrap();
+        for (slot_pos, row_res) in res.into_iter().enumerate() {
+            let b = row_res.unwrap();
+            match idx_map[slot_pos] {
+                0 => out0.extend_from_slice(&b.tokens),
+                1 => out1.extend_from_slice(&b.tokens),
+                2 => {
+                    assert!(
+                        step == 0 || b.finish == Some(DecodeFinish::Cancelled),
+                        "cancelled slot must finish cleanly without leaking into peers"
+                    );
+                }
+                _ => unreachable!(),
+            }
+            if b.finish.is_some() {
+                done[idx_map[slot_pos]] = true;
+            }
+        }
+        step += 1;
+        if step == 1 {
+            g2.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    assert_eq!(
+        out0.len(),
+        5,
+        "slot 0 conserves max_tokens across transition"
+    );
+    assert_eq!(
+        &out0[2..4],
+        &[10, 11],
+        "slot 0 injected transition tokens at trigger=3"
+    );
+    assert_eq!(
+        out1, solo_ordinary,
+        "slot 1 tokens must remain isolated from peer slot 0"
+    );
+    assert_eq!(
+        g1.sampler.state_digest(),
+        solo_digest,
+        "slot 1 RNG + penalty sampler state_digest must remain isolated from peer transitions"
+    );
+    assert!(
+        s2.core.history().is_empty(),
+        "cancelled slot 2 resets cleanly"
+    );
+}
