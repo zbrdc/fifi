@@ -8566,7 +8566,7 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
             "the window keeps one row per input"
         );
         for (row, (entry, token)) in gaps.iter().zip(inputs).enumerate() {
-            show(label, inputs, row, token, entry, (same, 2));
+            show(label, inputs, row, *token, entry, (same, 2));
             if (entry.0).0 != 0 {
                 differing.push((label, token, row));
             }
