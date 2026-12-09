@@ -1538,17 +1538,10 @@ impl ProgressiveKvArbitrator {
         }))
     }
 
-    /// Contracts physical KV commitment back toward `initial_physical_tokens` when active
-    /// demand falls below a lower rung with symmetric hysteresis (`active_required_tokens == 0`
-    /// or `<= 75%` of the chosen target rung), stepping down to the smallest safe lower rung
-    /// instead of skipping intermediate rungs.
-    pub(crate) fn maybe_contract(
-        &mut self,
-        active_required_tokens: usize,
-    ) -> Result<Option<KvContractionStep>, EngError> {
+    fn contraction_target_rung(&self, active_required_tokens: usize) -> Option<usize> {
         let floor_rung = self.cfg.target_rung(0);
         if self.physical_tokens <= floor_rung {
-            return Ok(None);
+            return None;
         }
         let mut target = self.cfg.target_rung(active_required_tokens).max(floor_rung);
         while target < self.physical_tokens
@@ -1561,9 +1554,26 @@ impl ProgressiveKvArbitrator {
                 .min(self.physical_tokens);
             target = self.cfg.align_tokens(target).min(self.physical_tokens);
         }
-        if target >= self.physical_tokens {
+        (target < self.physical_tokens).then_some(target)
+    }
+
+    /// Read-only check matching [`Self::maybe_contract`]'s exact contraction rung predicate.
+    pub(crate) fn would_contract(&self, active_required_tokens: usize) -> bool {
+        self.contraction_target_rung(active_required_tokens)
+            .is_some()
+    }
+
+    /// Contracts physical KV commitment back toward `initial_physical_tokens` when active
+    /// demand falls below a lower rung with symmetric hysteresis (`active_required_tokens == 0`
+    /// or `<= 75%` of the chosen target rung), stepping down to the smallest safe lower rung
+    /// instead of skipping intermediate rungs.
+    pub(crate) fn maybe_contract(
+        &mut self,
+        active_required_tokens: usize,
+    ) -> Result<Option<KvContractionStep>, EngError> {
+        let Some(target) = self.contraction_target_rung(active_required_tokens) else {
             return Ok(None);
-        }
+        };
         let old_tokens = self.physical_tokens;
         let old_kv = self.cfg.kv_bytes_for(old_tokens);
         let new_kv = self.cfg.kv_bytes_for(target);

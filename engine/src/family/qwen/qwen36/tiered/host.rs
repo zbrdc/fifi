@@ -30,6 +30,7 @@ use super::policy::{ExpertPolicy, Swap};
 use super::report::TokenReport;
 use super::residency::{EventId, ResidencyError, ResidencyTable};
 use super::{PolicyMode, TieredConfig};
+use crate::family::mem::{ExpertLedgerBinding, ExpertResidencyLedgerInput};
 
 /// Why a host operation failed. Every error leaves the ledger consistent; a failed bank
 /// fill additionally desynchronises the policy from the ledger (see
@@ -266,6 +267,8 @@ pub struct TieredHost {
     cfg: TieredConfig,
     locator: ExpertLocator,
     region: Arc<dyn MappedRegion>,
+    #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+    pub(crate) host_pinned_bytes: u64,
     pool: CpuPool,
     timeout: Duration,
     policy: ExpertPolicy,
@@ -339,6 +342,7 @@ impl TieredHost {
             cfg,
             locator,
             region,
+            host_pinned_bytes: 0,
             pool,
             timeout,
             in_flight: None,
@@ -353,8 +357,12 @@ impl TieredHost {
         })
     }
 
-    pub fn occupancy_summary(&self) -> crate::expert_tier::LayerOccupancySnapshot {
-        self.table.occupancy_summary()
+    #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+    pub(crate) fn ledger_input(&self, b: [u64; 3]) -> ExpertResidencyLedgerInput {
+        let n = (self.cfg.layers * self.cfg.experts) as u64;
+        let logical = self.locator.expert_bytes().saturating_mul(n);
+        let bytes = [logical, b[0], b[1], self.host_pinned_bytes, b[2]];
+        ExpertLedgerBinding::input_for_bank_tier(bytes, self.table.occupancy_summary())
     }
 
     /// Classifies the picks of `layer` and starts the CPU jobs of the missed ones.

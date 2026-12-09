@@ -456,18 +456,25 @@ pub(super) struct RouteScratch {
 }
 
 impl<'w> TieredRuntime<'w> {
-    /// The host bytes this runtime pins: the cold staging ring and the route scratch (the route
-    /// readback and the pool-partial upload buffers). The experts themselves are not pinned.
-    pub(super) fn pinned_bytes(&self) -> u64 {
+    /// The host bytes this runtime pins for staging rings and route scratch.
+    fn staging_pinned_bytes(&self) -> u64 {
         let ring: usize = self
             .cold
             .stagings
             .iter()
-            .map(|cold| cold.ring.iter().map(|slot| slot.buf.len()).sum::<usize>())
+            .flat_map(|c| &c.ring)
+            .map(|s| s.buf.len())
             .sum();
         let route = self.route.pinned.as_ref().map_or(0, PinnedBuf::len)
             + self.route.partial.as_ref().map_or(0, PinnedBuf::len);
         u64::try_from(ring + route).unwrap_or(u64::MAX)
+    }
+
+    /// Total host bytes this runtime pins: the page-locked checkpoint region when CUDA host
+    /// registration succeeded, plus the cold staging ring and route scratch.
+    pub(super) fn pinned_bytes(&self) -> u64 {
+        self.staging_pinned_bytes()
+            .saturating_add(self.host.host_pinned_bytes)
     }
 
     pub(super) fn new(
@@ -510,31 +517,24 @@ impl<'w> TieredRuntime<'w> {
         })
     }
 
-    pub(super) fn attach_ledger(&mut self, ledger: &Arc<crate::family::mem::ResourceLedger>) {
+    fn ledger_input(&self) -> crate::family::mem::resource_ledger::ExpertResidencyLedgerInput {
         let cold: u64 = self
             .cold
             .stagings
             .iter()
             .map(|s| s.bank.total_bytes())
             .sum();
-        let banks_total: u64 = self.banks.iter().map(|b| b.total_bytes()).sum();
-        let mut occ = self.host.occupancy_summary();
-        occ.resident_bytes = occ.resident_bytes.max(banks_total);
-        self.ledger
-            .bind(ledger, banks_total, cold, self.pinned_bytes(), occ, false);
+        let banks: u64 = self.banks.iter().map(|b| b.total_bytes()).sum();
+        self.host
+            .ledger_input([banks, cold, self.staging_pinned_bytes()])
+    }
+
+    pub(super) fn attach_ledger(&mut self, ledger: &Arc<crate::family::mem::ResourceLedger>) {
+        self.ledger.bind_input(ledger, self.ledger_input());
     }
 
     fn sync_ledger(&self) {
-        let cold: u64 = self
-            .cold
-            .stagings
-            .iter()
-            .map(|s| s.bank.total_bytes())
-            .sum();
-        let banks_total: u64 = self.banks.iter().map(|b| b.total_bytes()).sum();
-        let mut occ = self.host.occupancy_summary();
-        occ.resident_bytes = occ.resident_bytes.max(banks_total);
-        self.ledger.sync_with(occ, cold, self.pinned_bytes(), false);
+        self.ledger.sync_input(self.ledger_input());
     }
 
     /// The weights of `layer` for any MoE launch — the per-token block today, the chunk

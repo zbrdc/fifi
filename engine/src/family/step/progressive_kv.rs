@@ -643,6 +643,11 @@ impl StepProgressiveKvCoordinator {
         }
     }
 
+    pub(crate) fn would_contract(&self, active_required_tokens: usize) -> bool {
+        let effective = active_required_tokens.max(self.outstanding_credits());
+        self.arbitrator.would_contract(effective)
+    }
+
     pub(crate) fn maybe_contract(
         &mut self,
         active_required_tokens: usize,

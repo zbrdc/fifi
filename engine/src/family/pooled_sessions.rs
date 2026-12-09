@@ -737,6 +737,9 @@ pub(crate) struct PooledSessions<E: PartHost> {
     /// watermark or an eviction commits so restoration requires sustained calm, never thrashing.
     moe_calm_since: std::cell::Cell<Option<Instant>>,
     moe_restore_cooldown: Duration,
+    /// Backoff deadline after a failed progressive KV contraction so `batch_worker` never
+    /// busy-spins on `Duration::ZERO` when contraction returns an error.
+    kv_contraction_backoff_until: std::cell::Cell<Option<Instant>>,
     current_tenant_scope: [u8; 32],
     ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     step: E,
@@ -854,6 +857,7 @@ impl<E: PartHost> PooledSessions<E> {
                 last_restore_semantic: false,
                 moe_calm_since: std::cell::Cell::new(None),
                 moe_restore_cooldown: Duration::from_secs(5),
+                kv_contraction_backoff_until: std::cell::Cell::new(None),
                 current_tenant_scope: [0u8; 32],
                 ledger,
                 step,
@@ -963,6 +967,7 @@ impl<E: PartHost> PooledSessions<E> {
             last_restore_semantic: false,
             moe_calm_since: std::cell::Cell::new(None),
             moe_restore_cooldown: Duration::from_secs(5),
+            kv_contraction_backoff_until: std::cell::Cell::new(None),
             current_tenant_scope: [0u8; 32],
             ledger,
             step,
@@ -1318,6 +1323,9 @@ impl<E: PartHost> PooledSessions<E> {
                 if let (Some(prev), Some(coord)) = (saved_coord, self.step.progressive_kv_mut()) {
                     *coord = prev;
                 }
+                let backoff = self.moe_restore_cooldown.max(Duration::from_secs(5));
+                self.kv_contraction_backoff_until
+                    .set(Some(Instant::now() + backoff));
                 tracing::warn!(
                     operation = "progressive_kv_contract",
                     family = E::LABEL,
@@ -1329,6 +1337,7 @@ impl<E: PartHost> PooledSessions<E> {
                 eprintln!("{}: progressive KV contraction failed: {err:?}", E::LABEL);
                 return;
             }
+            self.kv_contraction_backoff_until.set(None);
             let target_pool = step.new_physical_tokens.max(self.base_pool_total);
             if self.pool.total() > target_pool {
                 let want = self.pool.total() - target_pool;
@@ -1348,24 +1357,26 @@ impl<E: PartHost> PooledSessions<E> {
                 outcome = "contracted",
                 "progressive KV physical backing contracted"
             );
+        } else {
+            self.kv_contraction_backoff_until.set(None);
         }
     }
 
-    fn progressive_kv_contraction_ready(&self) -> bool {
-        if self.single || !self.warm_idle.is_empty() {
-            return false;
+    fn progressive_kv_contraction_wait(&self, now: Instant) -> Option<Duration> {
+        if self.single || self.step.has_evicted_experts() || !self.warm_idle.is_empty() {
+            return None;
         }
-        let Some(coord) = self.step.progressive_kv() else {
-            return false;
-        };
-        let cur = coord.physical_tokens();
-        let init = coord.initial_physical_tokens();
-        if cur <= init {
-            return false;
-        }
+        let coord = self.step.progressive_kv()?;
         let active = self.pool.total().saturating_sub(self.pool.free());
-        let effective = active.max(coord.outstanding_credits());
-        effective == 0 || effective.saturating_mul(100) <= (cur / 2).max(init).saturating_mul(75)
+        if !coord.would_contract(active) {
+            return None;
+        }
+        if let Some(until) = self.kv_contraction_backoff_until.get()
+            && now < until
+        {
+            return Some(until.saturating_duration_since(now));
+        }
+        Some(Duration::ZERO)
     }
 
     fn reclaimable_progressive_credits(&self, exclude_credit_id: u64) -> usize {
@@ -2873,8 +2884,45 @@ impl<E: PartHost> PooledSessions<E> {
         Ok(false)
     }
 
+    /// Total unused cell slack across active backed parts (matching `backed_active_slack` in
+    /// [`Self::collect_pooled_kv_ledger_stats`]).
+    fn backed_active_slack_cells(&self) -> usize {
+        let mut seen_ptrs: Vec<*const SeqSlot<E::Part>> = Vec::new();
+        let mut backed_active_slack = 0usize;
+        for weak in self.live_slots.iter().chain(&self.idle_slots) {
+            let Some(slot) = weak.upgrade() else {
+                continue;
+            };
+            let ptr = Rc::as_ptr(&slot);
+            if seen_ptrs.contains(&ptr) {
+                continue;
+            }
+            seen_ptrs.push(ptr);
+            let is_res = self.resident.as_ref().is_some_and(|r| Rc::ptr_eq(r, &slot));
+            let inner = slot.inner.borrow();
+            let (part_cells, part_fed) = if is_res {
+                (
+                    self.step.context_cells(),
+                    self.step
+                        .resident_fed()
+                        .unwrap_or_else(|| inner.lease.cells()),
+                )
+            } else if let Some(part) = inner.part.as_ref() {
+                (E::part_cells(part), E::part_fed(part))
+            } else {
+                (0, 0)
+            };
+            if (is_res || inner.part.is_some()) && (is_res || !inner.idle) {
+                backed_active_slack =
+                    backed_active_slack.saturating_add(part_cells.saturating_sub(part_fed));
+            }
+        }
+        backed_active_slack
+    }
+
     /// Returns the `GlobalKv` pending-credit bytes already recorded in `ResourceLedger` for
-    /// `slot` (from `pending_target_cells` and `StepProgressiveKvCoordinator` turn credits).
+    /// `slot` (from `pending_target_cells` and net unbacked `StepProgressiveKvCoordinator` turn
+    /// credits, matching [`Self::collect_pooled_kv_ledger_stats`]).
     fn recorded_kv_credit_bytes_for_slot(&self, slot: &Rc<SeqSlot<E::Part>>) -> u64 {
         let bpc = match self.step.kv_backing_summary() {
             crate::family::mem::resource_ledger::PooledKvBackingSummary::LinearPerPart {
@@ -2889,27 +2937,46 @@ impl<E: PartHost> PooledSessions<E> {
             return 0;
         }
         let is_res = self.resident.as_ref().is_some_and(|r| Rc::ptr_eq(r, slot));
-        let inner = slot.inner.borrow();
-        let part_cells = if is_res {
-            self.step.context_cells()
-        } else if let Some(part) = inner.part.as_ref() {
-            E::part_cells(part)
-        } else {
-            0
+        let (slot_pending_cells, credit_id, slot_backed_slack) = {
+            let inner = slot.inner.borrow();
+            let (part_cells, part_fed) = if is_res {
+                (
+                    self.step.context_cells(),
+                    self.step
+                        .resident_fed()
+                        .unwrap_or_else(|| inner.lease.cells()),
+                )
+            } else if let Some(part) = inner.part.as_ref() {
+                (E::part_cells(part), E::part_fed(part))
+            } else {
+                (0, 0)
+            };
+            let pending = if is_res || inner.part.is_some() {
+                let pending_target = inner
+                    .pending_target_cells
+                    .unwrap_or(inner.lease.cells())
+                    .max(inner.lease.cells());
+                pending_target.saturating_sub(part_cells)
+            } else {
+                inner.pending_target_cells.unwrap_or(inner.lease.cells())
+            };
+            let backed_slack = if (is_res || inner.part.is_some()) && (is_res || !inner.idle) {
+                part_cells.saturating_sub(part_fed)
+            } else {
+                0
+            };
+            (pending, inner.credit_id, backed_slack)
         };
-        let slot_pending_cells = if is_res || inner.part.is_some() {
-            let pending_target = inner
-                .pending_target_cells
-                .unwrap_or(inner.lease.cells())
-                .max(inner.lease.cells());
-            pending_target.saturating_sub(part_cells)
-        } else {
-            inner.pending_target_cells.unwrap_or(inner.lease.cells())
-        };
-        let prog_turn_cells = self
-            .step
-            .progressive_kv()
-            .map_or(0, |coord| coord.session_state(inner.credit_id).1);
+        let prog_turn_cells = self.step.progressive_kv().map_or(0, |coord| {
+            let slot_unbacked = coord
+                .session_state(credit_id)
+                .1
+                .saturating_sub(slot_backed_slack);
+            let total_net = coord
+                .committed_turn_credits()
+                .saturating_sub(self.backed_active_slack_cells());
+            slot_unbacked.min(total_net)
+        });
         let cells = slot_pending_cells.saturating_add(prog_turn_cells);
         (cells as u64).saturating_mul(bpc)
     }
@@ -2985,7 +3052,9 @@ impl<E: PartHost> PooledSessions<E> {
             }
             if self.effective_park_mode() == SessionParkMode::Auto && !self.warm_idle.is_empty() {
                 let under_pressure = self.refresh_pressure_gate(needed_cells, needed_bytes);
-                let effective_floor = if needed_bytes > 0 && self.step.moe_evict_reclaimable().1 > 0
+                let effective_floor = if needed_bytes > 0
+                    && (self.step.moe_evict_reclaimable().1 > 0
+                        || self.step.progressive_kv().is_some())
                 {
                     crate::family::mem::DEVICE
                         .runtime_overhead_floor
@@ -4216,15 +4285,24 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 && has_prefix_boundary;
             if !preserve_warm_for_prefix {
                 let held = st.slot.inner.borrow().lease.cells();
-                let need_bytes = self
-                    .step
-                    .part_bytes_at(cells)
-                    .saturating_add(crate::family::mem::DEVICE.runtime_overhead_floor);
+                let part_bytes = self.step.part_bytes_at(cells);
+                let recorded_kv_credit = self.recorded_kv_credit_bytes_for_slot(&st.slot);
+                let effective_floor =
+                    crate::family::mem::DEVICE
+                        .runtime_overhead_floor
+                        .saturating_add(self.protected_device_outstanding_commitments(
+                            part_bytes,
+                            recorded_kv_credit,
+                        ));
                 if self
                     .free_device_bytes()
-                    .is_some_and(|free| free < need_bytes)
+                    .is_some_and(|free| free < part_bytes.saturating_add(effective_floor))
                 {
-                    self.reclaim_idle_kv_only(cells.saturating_sub(held), need_bytes)?;
+                    self.reclaim_idle_kv_only_with_credit(
+                        cells.saturating_sub(held),
+                        part_bytes,
+                        recorded_kv_credit,
+                    )?;
                 }
             }
             // Reserve physical KV capacity and run expert cache contraction BEFORE committing
@@ -4386,7 +4464,9 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             || self
                 .moe_restore_cooldown_remaining(now)
                 .is_some_and(|rem| rem.is_zero())
-            || self.progressive_kv_contraction_ready()
+            || self
+                .progressive_kv_contraction_wait(now)
+                .is_some_and(|rem| rem.is_zero())
     }
 
     fn next_background_wait(&self) -> Option<Duration> {
@@ -4404,9 +4484,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             None
         };
         let restore_wait = self.moe_restore_cooldown_remaining(now);
-        let kv_contract_wait = self
-            .progressive_kv_contraction_ready()
-            .then_some(Duration::ZERO);
+        let kv_contract_wait = self.progressive_kv_contraction_wait(now);
         [step_wait, warm_wait, restore_wait, kv_contract_wait]
             .into_iter()
             .flatten()
@@ -4430,7 +4508,13 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             }
         }
         self.maybe_restore_experts_on_slack();
-        if !self.step.has_evicted_experts() && self.warm_idle.is_empty() {
+        if !self.step.has_evicted_experts()
+            && self.warm_idle.is_empty()
+            && self
+                .kv_contraction_backoff_until
+                .get()
+                .is_none_or(|until| Instant::now() >= until)
+        {
             self.maybe_contract_progressive_kv();
         }
     }
@@ -5074,6 +5158,7 @@ mod tests {
         sync_reclaim_calls: usize,
         abort_h2d_calls: usize,
         fail_sync_for_reclaim: bool,
+        fail_kv_contraction: bool,
         total_bytes: Option<u64>,
         bound_ledger: Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
         adopt_calls: std::cell::Cell<usize>,
@@ -5132,6 +5217,7 @@ mod tests {
                 sync_reclaim_calls: 0,
                 abort_h2d_calls: 0,
                 fail_sync_for_reclaim: false,
+                fail_kv_contraction: false,
                 total_bytes: None,
                 bound_ledger: None,
                 adopt_calls: std::cell::Cell::new(0),
@@ -5356,6 +5442,19 @@ mod tests {
                 step.new_expert_budget_bytes,
                 self.new_parts,
             ));
+            Ok(())
+        }
+
+        fn apply_progressive_kv_contraction(
+            &mut self,
+            _step: &crate::family::mem::phase_residency::KvContractionStep,
+        ) -> Result<()> {
+            if self.fail_kv_contraction {
+                return Err(EngError::Backend {
+                    operation: "fake_kv_contract",
+                    message: "simulated contraction failure".to_owned(),
+                });
+            }
             Ok(())
         }
 
@@ -9058,6 +9157,193 @@ mod tests {
         );
         drop(caller_kv_res);
         drop(peer_kv_res);
+
+        // 5. Active backed slot with unused slack (`part_cells=16_384`, `part_fed=1_000`,
+        //    `prog_turn_cells=15_384`) contributes 0 to `ResourceLedger` `GlobalKv.outstanding_credits`
+        //    because `collect_pooled_kv_ledger_stats` subtracts `backed_active_slack`. Therefore
+        //    `recorded_kv_credit_bytes_for_slot` MUST return 0 and MUST NOT deduct an independent
+        //    concurrent `48 MiB` `GlobalKv` reservation when that slot checks `make_room`.
+        let mut fake_prog = fake_with_progressive_kv(65_536, false);
+        fake_prog.per_cell_bytes = 10_880;
+        fake_prog.running.cells = 16_384;
+        fake_prog.running.fed = 1_000;
+        fake_prog.parking_armed = true;
+        fake_prog.free_bytes = Some(floor.saturating_add(512 << 20));
+        let (mut peng, mut ps1) =
+            PooledSessions::new(fake_prog, DecodeSession::default(), 4, false).expect("prog eng");
+        ExecutorOps::reset_for_request(&mut peng, &mut ps1, 1_000, Some(15_384), false)
+            .expect("reset ps1");
+        // Set the active backed part state directly (`part_cells=16_384, part_fed=1_000`) and
+        // confirm the progressive turn credit (`15_384`) is fully covered by `backed_active_slack`.
+        let ps1_cid = ps1.slot.inner.borrow().credit_id;
+        peng.activate(&ps1.slot).expect("activate ps1");
+        peng.step.running.cells = 16_384;
+        peng.step.running.fed = 1_000;
+        ps1.slot.inner.borrow_mut().pending_target_cells = None;
+        peng.step
+            .progressive_kv_mut()
+            .unwrap()
+            .reserve_turn(ps1_cid, 1_000, 15_384)
+            .expect("reserve 15_384 turn credit");
+        peng.sync_allocated_cells();
+        let peer_prog_owner = peng
+            .ledger
+            .register_owner(ResourceOwnerKind::PagedKv, "peer_concurrent_kv");
+        let peer_prog_res = peng
+            .ledger
+            .try_reserve(peer_prog_owner, dom, ResourceCategory::GlobalKv, 48 << 20)
+            .expect("peer 48 MiB GlobalKv reservation");
+        let recorded = peng.recorded_kv_credit_bytes_for_slot(&ps1.slot);
+        assert_eq!(
+            recorded, 0,
+            "active backed slot whose turn credit is covered by backed_active_slack booked 0 into ResourceLedger"
+        );
+        assert_eq!(
+            peng.protected_device_outstanding_commitments(64 << 20, recorded),
+            48 << 20,
+            "independent concurrent 48 MiB GlobalKv reservation must remain 100% protected"
+        );
+        drop(peer_prog_res);
+    }
+
+    #[test]
+    fn progressive_kv_contraction_avoids_busy_spin_during_evict_cooldown_and_error_backoff() {
+        let mut fake = fake_with_progressive_kv(65_536, false);
+        fake.evict_max_cells = 16_384;
+        fake.evicted_cells = 4_096;
+        fake.running.cells = 16_384;
+        let (mut engine, s1) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        engine.set_moe_restore_cooldown(Duration::from_secs(15));
+        let cid = s1.slot.inner.borrow().credit_id;
+        let growth = engine
+            .step
+            .progressive_kv_mut()
+            .unwrap()
+            .reserve_turn(cid, 0, 32_768)
+            .expect("grow to 64K rung");
+        engine
+            .apply_progressive_growth_step(growth)
+            .expect("apply growth");
+        assert!(engine.step.progressive_kv().unwrap().physical_tokens() > 16_384);
+        // Release active demand while experts remain evicted and `warm_idle` is empty.
+        engine.release_progressive_credit(cid);
+        engine.step.evicted_cells = 4_096;
+        engine.moe_calm_since.set(Some(Instant::now()));
+        assert!(engine.warm_idle.is_empty());
+        assert!(
+            !ExecutorOps::background_pending(&engine),
+            "background_pending must stay false while experts are evicted in cooldown (no busy-spin)"
+        );
+        assert!(
+            ExecutorOps::next_background_wait(&engine).is_some_and(|w| w > Duration::ZERO),
+            "next_background_wait must wait for restore cooldown instead of Duration::ZERO"
+        );
+
+        // Once experts are restored, verify exact `would_contract` match when active demand sits
+        // inside the `growth_headroom_tokens` band (cannot contract yet -> no busy-spin).
+        engine.step.evicted_cells = 0;
+        engine.moe_calm_since.set(None);
+        let cur = engine.step.progressive_kv().unwrap().physical_tokens();
+        assert!(cur >= 32_768);
+        // Reserve a non-zero credit that fits 75% of (cur/2) but fails `target_rung` because of
+        // `growth_headroom_tokens` (e.g., 15_000 + 2_048 = 17_048 > 16_384 -> target_rung = 32_768).
+        let _ = engine
+            .step
+            .progressive_kv_mut()
+            .unwrap()
+            .reserve_turn(cid, 0, 15_000);
+        if !engine.step.progressive_kv().unwrap().would_contract(0) {
+            assert!(
+                !ExecutorOps::background_pending(&engine),
+                "background_pending must match StepProgressiveKvCoordinator::would_contract exactly"
+            );
+        }
+
+        // Release all demand, simulate a contraction failure, and verify backoff prevents
+        // immediate `Duration::ZERO` re-arming.
+        engine.release_progressive_credit(cid);
+        engine.step.fail_kv_contraction = true;
+        assert!(ExecutorOps::background_pending(&engine));
+        ExecutorOps::background_step(&mut engine);
+        assert!(
+            !ExecutorOps::background_pending(&engine),
+            "contraction failure must arm backoff instead of busy-spinning"
+        );
+        assert!(
+            ExecutorOps::next_background_wait(&engine).is_some_and(|w| w > Duration::ZERO),
+            "next_background_wait must return positive backoff after contraction error"
+        );
+        // Clearing failure and backoff allows contraction to complete cleanly.
+        engine.step.fail_kv_contraction = false;
+        engine.kv_contraction_backoff_until.set(None);
+        assert!(ExecutorOps::background_pending(&engine));
+        ExecutorOps::background_step(&mut engine);
+        assert_eq!(
+            engine.step.progressive_kv().unwrap().physical_tokens(),
+            16_384
+        );
+        assert!(!ExecutorOps::background_pending(&engine));
+        drop(s1);
+    }
+
+    #[test]
+    fn reset_for_request_applies_runtime_overhead_floor_once_and_guards_protected_commitments() {
+        use crate::family::mem::resource_ledger::{ResourceCategory, ResourceOwnerKind};
+
+        let mut fake = fake_with_progressive_kv(65_536, false);
+        fake.parking_armed = true;
+        fake.evict_max_cells = 16_384;
+        fake.per_cell_bytes = 10_880;
+        fake.per_session_fixed_bytes = 16 << 20;
+        fake.running.cells = 16_384;
+        let floor = crate::family::mem::DEVICE.runtime_overhead_floor;
+        let (mut engine, mut s1) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        let mut s2 = engine.new_session().expect("s2");
+        let prompt_a: Vec<u32> = (0..128u32).map(|i| (i % 17) + 3).collect();
+        ExecutorOps::reset_for_request(&mut engine, &mut s1, prompt_a.len(), Some(32), false)
+            .expect("reset s1");
+        ExecutorOps::prefill(&mut engine, &mut s1, &prompt_a).expect("prefill s1");
+        let cancel = AtomicBool::new(false);
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park s1 into warm_idle");
+        assert_eq!(engine.warm_idle_len(), 1);
+
+        // 1. Free VRAM = `part_bytes + 1 * floor + 32 MiB`: plenty of room under single `floor`
+        //    (would have been falsely short under double `2 * floor`). `warm_idle` MUST survive.
+        let req_cells = 1024usize;
+        let part_bytes = engine.step.part_bytes_at(req_cells);
+        engine.step.free_bytes = Some(part_bytes.saturating_add(floor).saturating_add(32 << 20));
+        ExecutorOps::reset_for_request(&mut engine, &mut s2, 64, Some(32), false)
+            .expect("reset s2 with single floor margin");
+        assert_eq!(
+            engine.warm_idle_len(),
+            1,
+            "reset_for_request must not double-add runtime_overhead_floor and prematurely evict warm_idle"
+        );
+
+        // 2. Now add an unrelated 64 MiB `ResourceLedger` commitment so
+        //    `free = part_bytes + floor + 32 MiB < part_bytes + floor + 64 MiB`.
+        //    `reset_for_request` MUST detect the protected shortfall and reclaim `warm_idle` first.
+        let dom = engine.ledger.canonical_device_domain();
+        let owner = engine
+            .ledger
+            .register_owner(ResourceOwnerKind::Staging, "peer_stage");
+        let peer_res = engine
+            .ledger
+            .try_reserve(owner, dom, ResourceCategory::ExecutionWorkspace, 64 << 20)
+            .expect("reserve 64 MiB peer workspace");
+        let mut s3 = engine.new_session().expect("s3");
+        ExecutorOps::reset_for_request(&mut engine, &mut s3, 64, Some(32), false)
+            .expect("reset s3 under protected commitment");
+        assert_eq!(
+            engine.warm_idle_len(),
+            0,
+            "reset_for_request must honor protected_device_outstanding_commitments in its pre-reclaim guard"
+        );
+        drop(peer_res);
     }
 
     #[test]

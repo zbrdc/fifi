@@ -257,9 +257,10 @@ pub(super) fn build_tiered(
     .map_err(|error| checkpoint(format!("{error:?}")))?;
     let mapped = MappedFile::open(gguf, header.file_len())
         .map_err(|error| checkpoint(format!("mapping {}: {error}", gguf.display())))?;
-    let region: Arc<dyn MappedRegion> = match pinned_copy(&mapped) {
-        Some(pinned) => Arc::new(pinned),
-        None => Arc::new(mapped),
+    let mapped_len = u64::try_from(mapped.as_ref().len()).unwrap_or(u64::MAX);
+    let (region, host_pinned_bytes): (Arc<dyn MappedRegion>, u64) = match pinned_copy(&mapped) {
+        Some(pinned) => (Arc::new(pinned), mapped_len),
+        None => (Arc::new(mapped), 0),
     };
     let pool = tier_pool(plan.threads, shape)
         .map_err(|error| checkpoint(format!("cpu pool: {error:?}")))?;
@@ -285,6 +286,7 @@ pub(super) fn build_tiered(
     };
     let mut host = TieredHost::new(config, locator, region, pool, timeout)
         .map_err(|error| checkpoint(error.to_string()))?;
+    host.host_pinned_bytes = host_pinned_bytes;
     if let Some(guess) = guess {
         host.set_guess(guess, moe.top_k);
     }

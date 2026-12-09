@@ -159,9 +159,6 @@ impl ResidencyTable {
         if table.find_owned_slot(u32::from(expert)).is_some() {
             return Err(ResidencyError::AlreadyResident { layer, expert });
         }
-        if table.first_free_slot().is_none() {
-            return Err(ResidencyError::NoFreeSlot { layer });
-        }
         let (slot, _) = table
             .stage_block_auto(
                 u32::from(expert),
@@ -179,12 +176,11 @@ impl ResidencyTable {
     /// filling slot waits on (unknown, completed, or poisoned) is refused without
     /// touching the table; with duplicate ids the lowest `(layer, slot)` wins.
     pub fn event_complete(&mut self, event: EventId) -> Result<(), ResidencyError> {
-        for table in &mut self.tables {
-            if table.complete_stage_event(event).is_some() {
-                return Ok(());
-            }
-        }
-        Err(ResidencyError::UnknownEvent(event))
+        self.tables
+            .iter_mut()
+            .any(|t| t.complete_stage_event(event).is_some())
+            .then_some(())
+            .ok_or(ResidencyError::UnknownEvent(event))
     }
 
     /// Publishes every Ready slot (token boundary only): Published, generation
@@ -223,9 +219,6 @@ impl ResidencyTable {
         kind: ReaderKind,
     ) -> Result<(), ResidencyError> {
         let state = self.slot_state(layer, slot)?;
-        if state != SlotState::Published {
-            return Err(ResidencyError::BadState { layer, slot, state });
-        }
         self.tables[layer]
             .acquire_slot_reader(slot, kind.into(), 0)
             .map(|_| ())
@@ -263,9 +256,6 @@ impl ResidencyTable {
     /// never a timeout of its own, so a late fill event cannot race it.
     pub fn reclaim_poisoned(&mut self, layer: usize, slot: usize) -> Result<(), ResidencyError> {
         let state = self.slot_state(layer, slot)?;
-        if state != SlotState::Poisoned {
-            return Err(ResidencyError::BadState { layer, slot, state });
-        }
         self.tables[layer]
             .reclaim_poisoned(slot)
             .map(|_| ())
@@ -281,9 +271,6 @@ impl ResidencyTable {
     /// The state of one slot, for the integration wiring and the tests.
     pub fn slot_state(&self, layer: usize, slot: usize) -> Result<SlotState, ResidencyError> {
         self.check_layer(layer)?;
-        if slot >= self.cfg.bank_slots_per_layer {
-            return Err(ResidencyError::BadSlot { layer, slot });
-        }
         self.tables[layer]
             .slot_state(slot)
             .map(SlotState::from)

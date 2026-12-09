@@ -3412,6 +3412,7 @@ pub(crate) struct PressureHeadroomSnapshot {
 pub(crate) struct ExpertLedgerBinding {
     ledger: Option<Arc<ResourceLedger>>,
     logical_expert_bytes: u64,
+    host_pinned_expert_bytes: u64,
     host_pinned_staging_bytes: u64,
 }
 
@@ -3425,19 +3426,92 @@ impl ExpertLedgerBinding {
         occupancy: crate::expert_tier::LayerOccupancySnapshot,
         adopt_preallocated: bool,
     ) {
+        self.bind_with_host_pinned(
+            ledger,
+            logical_expert_bytes,
+            device_staging_bytes,
+            0,
+            host_pinned_staging_bytes,
+            occupancy,
+            adopt_preallocated,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_with_host_pinned(
+        &mut self,
+        ledger: &Arc<ResourceLedger>,
+        logical_expert_bytes: u64,
+        device_staging_bytes: u64,
+        host_pinned_expert_bytes: u64,
+        host_pinned_staging_bytes: u64,
+        occupancy: crate::expert_tier::LayerOccupancySnapshot,
+        adopt_preallocated: bool,
+    ) {
         let same_ledger = self
             .ledger
             .as_ref()
             .is_some_and(|cur| Arc::ptr_eq(cur, ledger));
         self.ledger = Some(Arc::clone(ledger));
         self.logical_expert_bytes = logical_expert_bytes.max(occupancy.resident_bytes);
+        self.host_pinned_expert_bytes = host_pinned_expert_bytes;
         self.host_pinned_staging_bytes = host_pinned_staging_bytes;
-        self.sync_with(
+        self.sync_with_host_pinned(
             occupancy,
             device_staging_bytes,
+            host_pinned_expert_bytes,
             host_pinned_staging_bytes,
             adopt_preallocated && !same_ledger,
         );
+    }
+
+    pub(crate) fn bind_input(
+        &mut self,
+        ledger: &Arc<ResourceLedger>,
+        input: ExpertResidencyLedgerInput,
+    ) {
+        self.bind_with_host_pinned(
+            ledger,
+            input.logical_expert_bytes,
+            input.device_staging_bytes,
+            input.host_pinned_expert_bytes,
+            input.host_pinned_staging_bytes,
+            input.occupancy,
+            input.adopt_preallocated,
+        );
+    }
+
+    pub(crate) fn sync_input(&self, input: ExpertResidencyLedgerInput) {
+        self.sync_with_host_pinned(
+            input.occupancy,
+            input.device_staging_bytes,
+            input.host_pinned_expert_bytes,
+            input.host_pinned_staging_bytes,
+            input.adopt_preallocated,
+        );
+    }
+
+    pub(crate) fn input_for_bank_tier(
+        bytes: [u64; 5],
+        mut occupancy: crate::expert_tier::LayerOccupancySnapshot,
+    ) -> ExpertResidencyLedgerInput {
+        let [
+            logical,
+            min_resident,
+            device_staging,
+            host_pinned_expert,
+            host_pinned_staging,
+        ] = bytes;
+        occupancy.resident_bytes = occupancy.resident_bytes.max(min_resident);
+        ExpertResidencyLedgerInput {
+            logical_expert_bytes: logical.max(occupancy.resident_bytes),
+            occupancy,
+            device_staging_bytes: device_staging,
+            host_pinned_expert_bytes: host_pinned_expert,
+            host_pinned_staging_bytes: host_pinned_staging,
+            transient_migration_bytes: 0,
+            adopt_preallocated: false,
+        }
     }
 
     pub(crate) fn sync(
@@ -3445,9 +3519,10 @@ impl ExpertLedgerBinding {
         occupancy: crate::expert_tier::LayerOccupancySnapshot,
         adopt_preallocated: bool,
     ) {
-        self.sync_with(
+        self.sync_with_host_pinned(
             occupancy,
             0,
+            self.host_pinned_expert_bytes,
             self.host_pinned_staging_bytes,
             adopt_preallocated,
         );
@@ -3460,12 +3535,29 @@ impl ExpertLedgerBinding {
         host_pinned_staging_bytes: u64,
         adopt_preallocated: bool,
     ) {
+        self.sync_with_host_pinned(
+            occupancy,
+            device_staging_bytes,
+            self.host_pinned_expert_bytes,
+            host_pinned_staging_bytes,
+            adopt_preallocated,
+        );
+    }
+
+    pub(crate) fn sync_with_host_pinned(
+        &self,
+        occupancy: crate::expert_tier::LayerOccupancySnapshot,
+        device_staging_bytes: u64,
+        host_pinned_expert_bytes: u64,
+        host_pinned_staging_bytes: u64,
+        adopt_preallocated: bool,
+    ) {
         ResourceLedger::sync_expert_residency_opt(
             self.ledger.as_ref(),
             occupancy,
             self.logical_expert_bytes.max(occupancy.resident_bytes),
             device_staging_bytes,
-            0,
+            host_pinned_expert_bytes,
             host_pinned_staging_bytes,
             adopt_preallocated,
         );
