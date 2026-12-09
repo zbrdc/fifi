@@ -84,6 +84,11 @@ use crate::kernels::cuda::resident::gdn_delta::{
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::gelu_ffn::{GeluFfnCall, GeluFfnQ8Call};
 #[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::kv_packed_attn::{
+    AttnPackedDecodeCall, AttnPackedPrefillCall, HADAMARD_SKIP_SEED, KvPackedPackCall,
+    KvPackedPlane, KvPackedPlaneMode, attn_packed_part_bytes_for, sink_sidecar_plane_bytes,
+};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::matvec_expert::ExpertMatvecCall as CudaExpertMatvecCall;
@@ -2446,6 +2451,141 @@ impl Device for Cuda {
                             query, part, attended, pos, status,
                         );
                     }
+                    let use_packed = q8_cfg.k_format != super::layout::KV_INT8_G32
+                        || q8_cfg.v_format != super::layout::KV_INT8_G32
+                        || q8_cfg.kv_transform.sink_tokens() > 0;
+                    if use_packed {
+                        if sinks.is_some() || cache.ring > 0 || cache.window.is_some() {
+                            return Err(EngError::BadRequest(format!(
+                                "{}: packed KV row decode requires linear caches without learned attention sinks",
+                                io.family
+                            )));
+                        }
+                        let k_mode = KvPackedPlaneMode::from_kv_format(q8_cfg.k_format)?;
+                        let v_mode = KvPackedPlaneMode::from_kv_format(q8_cfg.v_format)?;
+                        let (k_lo_b, k_hi_b, k_sc_b) =
+                            k_mode.plane_buffer_bytes(hkv, cache_rows, hd)?;
+                        let (v_lo_b, v_hi_b, v_sc_b) =
+                            v_mode.plane_buffer_bytes(hkv, cache_rows, hd)?;
+                        let k_rows = q8_cfg.k_rows.range(0, n * hkv * hd * 4)?;
+                        let v_rows = q8_cfg.v_rows.range(0, n * hkv * hd * 4)?;
+                        let k_plane = KvPackedPlane {
+                            mode: k_mode,
+                            lo: cache.k.range(0, k_lo_b)?,
+                            hi: (k_hi_b > 0)
+                                .then(|| cache.k.range(q8_cfg.k_hi_offset, k_hi_b))
+                                .transpose()?,
+                            scales: cache.k.range(q8_cfg.scales_offset, k_sc_b)?,
+                        };
+                        let v_plane = KvPackedPlane {
+                            mode: v_mode,
+                            lo: cache.v.range(0, v_lo_b)?,
+                            hi: (v_hi_b > 0)
+                                .then(|| cache.v.range(q8_cfg.v_hi_offset, v_hi_b))
+                                .transpose()?,
+                            scales: cache.v.range(q8_cfg.v_scales_offset, v_sc_b)?,
+                        };
+                        let tx = q8_cfg.kv_transform;
+                        let sink_tokens = tx.sink_tokens();
+                        let (k_sink, v_sink) = if sink_tokens > 0 {
+                            let sb = sink_sidecar_plane_bytes(hkv, sink_tokens, hd)?;
+                            (
+                                Some(cache.k.range(q8_cfg.k_sink_offset, sb)?),
+                                Some(cache.v.range(q8_cfg.v_sink_offset, sb)?),
+                            )
+                        } else {
+                            (None, None)
+                        };
+                        let sign_seed = if tx.uses_hadamard() {
+                            tx.layer_seed(cache.slot)
+                        } else {
+                            HADAMARD_SKIP_SEED
+                        };
+                        io.ctx.attn_prep_rows(
+                            io.stream,
+                            CudaAttnPrepRowsCall {
+                                shape: CudaAttnPrepShape {
+                                    m: n,
+                                    n_head: hq,
+                                    n_kv_head: hkv,
+                                    head_dim: hd,
+                                    n_rot: dims.rot_dims,
+                                    has_gate,
+                                    slot,
+                                    rows: cache_rows,
+                                    ld,
+                                },
+                                rope,
+                                admit_pos: 0,
+                                proj,
+                                norms,
+                                k_rows,
+                                v_rows,
+                                q: query,
+                                pos,
+                                status,
+                                inv_freq,
+                            },
+                        )?;
+                        io.ctx.kv_packed_pack(
+                            io.stream,
+                            KvPackedPackCall {
+                                k: k_rows,
+                                v: v_rows,
+                                k_plane: KvPackedPlane {
+                                    mode: k_plane.mode,
+                                    lo: k_plane.lo,
+                                    hi: k_plane.hi,
+                                    scales: k_plane.scales,
+                                },
+                                v_plane: KvPackedPlane {
+                                    mode: v_plane.mode,
+                                    lo: v_plane.lo,
+                                    hi: v_plane.hi,
+                                    scales: v_plane.scales,
+                                },
+                                k_sink,
+                                v_sink,
+                                pos_ptr: Some(pos),
+                                status_ptr: Some(status),
+                                sign_seed,
+                                pos0: 0,
+                                rows: n,
+                                n_kv_head: hkv,
+                                head_dim: hd,
+                                cells: cache_rows,
+                                sink_tokens,
+                            },
+                        )?;
+                        let splits = dims.row_splits.clamp(1, 128);
+                        return io.ctx.attn_packed_decode(
+                            io.stream,
+                            AttnPackedDecodeCall {
+                                q: query,
+                                k_plane,
+                                v_plane,
+                                k_sink,
+                                v_sink,
+                                part: part
+                                    .range(0, attn_packed_part_bytes_for(n, hq, splits, hd)?)?,
+                                out: attended,
+                                kv_len_ptr: Some(kv_len),
+                                proj: has_gate.then_some(proj),
+                                sign_seed,
+                                scale: dims.scale,
+                                m: n,
+                                ld: if has_gate { ld } else { 0 },
+                                n_head: hq,
+                                n_kv_head: hkv,
+                                head_dim: hd,
+                                cells: cache_rows,
+                                kv_len: 0,
+                                splits,
+                                sink_tokens,
+                                apply_inverse_out: true,
+                            },
+                        );
+                    }
                     let code_bytes = cache_rows * hkv * hd;
                     let scale_bytes = cache_rows * hkv * (hd / 32) * 2;
                     let k_rows = q8_cfg.k_rows.range(0, n * hkv * hd * 4)?;
@@ -2677,6 +2817,135 @@ impl Device for Cuda {
                             exec.prepare_chunk(
                                 io.ctx, io.stream, cache.slot, cache.k, cache.v, cache_rows, p0, n,
                             )?;
+                        }
+                        let use_packed = q8_cfg.k_format != super::layout::KV_INT8_G32
+                            || q8_cfg.v_format != super::layout::KV_INT8_G32
+                            || q8_cfg.kv_transform.sink_tokens() > 0;
+                        if use_packed {
+                            if sinks.is_some() || cache.ring > 0 || cache.window.is_some() {
+                                return Err(EngError::BadRequest(format!(
+                                    "{}: packed KV chunk prefill requires linear caches without learned attention sinks",
+                                    io.family
+                                )));
+                            }
+                            let k_mode = KvPackedPlaneMode::from_kv_format(q8_cfg.k_format)?;
+                            let v_mode = KvPackedPlaneMode::from_kv_format(q8_cfg.v_format)?;
+                            let (k_lo_b, k_hi_b, k_sc_b) =
+                                k_mode.plane_buffer_bytes(hkv, cache_rows, hd)?;
+                            let (v_lo_b, v_hi_b, v_sc_b) =
+                                v_mode.plane_buffer_bytes(hkv, cache_rows, hd)?;
+                            let k_rows = q8_cfg.k_rows.range(0, n * hkv * hd * 4)?;
+                            let v_rows = q8_cfg.v_rows.range(0, n * hkv * hd * 4)?;
+                            let k_plane = KvPackedPlane {
+                                mode: k_mode,
+                                lo: cache.k.range(0, k_lo_b)?,
+                                hi: (k_hi_b > 0)
+                                    .then(|| cache.k.range(q8_cfg.k_hi_offset, k_hi_b))
+                                    .transpose()?,
+                                scales: cache.k.range(q8_cfg.scales_offset, k_sc_b)?,
+                            };
+                            let v_plane = KvPackedPlane {
+                                mode: v_mode,
+                                lo: cache.v.range(0, v_lo_b)?,
+                                hi: (v_hi_b > 0)
+                                    .then(|| cache.v.range(q8_cfg.v_hi_offset, v_hi_b))
+                                    .transpose()?,
+                                scales: cache.v.range(q8_cfg.v_scales_offset, v_sc_b)?,
+                            };
+                            let tx = q8_cfg.kv_transform;
+                            let sink_tokens = tx.sink_tokens();
+                            let (k_sink, v_sink) = if sink_tokens > 0 {
+                                let sb = sink_sidecar_plane_bytes(hkv, sink_tokens, hd)?;
+                                (
+                                    Some(cache.k.range(q8_cfg.k_sink_offset, sb)?),
+                                    Some(cache.v.range(q8_cfg.v_sink_offset, sb)?),
+                                )
+                            } else {
+                                (None, None)
+                            };
+                            let sign_seed = if tx.uses_hadamard() {
+                                tx.layer_seed(cache.slot)
+                            } else {
+                                HADAMARD_SKIP_SEED
+                            };
+                            io.ctx.attn_prep_chunk(
+                                io.stream,
+                                AttnPrepChunkCall {
+                                    shape: AttnPrepChunkShape {
+                                        m: n,
+                                        n_head: hq,
+                                        n_kv_head: hkv,
+                                        head_dim: hd,
+                                        n_rot: dims.rot_dims,
+                                        has_gate,
+                                        slot,
+                                        rows: cache_rows,
+                                        ld,
+                                        p0: p0 as i64,
+                                    },
+                                    rope,
+                                    proj,
+                                    norms,
+                                    q: query,
+                                    mode: PrepChunkMode::RowsOut { k_rows, v_rows },
+                                    status: None,
+                                    inv_freq,
+                                },
+                            )?;
+                            io.ctx.kv_packed_pack(
+                                io.stream,
+                                KvPackedPackCall {
+                                    k: k_rows,
+                                    v: v_rows,
+                                    k_plane: KvPackedPlane {
+                                        mode: k_plane.mode,
+                                        lo: k_plane.lo,
+                                        hi: k_plane.hi,
+                                        scales: k_plane.scales,
+                                    },
+                                    v_plane: KvPackedPlane {
+                                        mode: v_plane.mode,
+                                        lo: v_plane.lo,
+                                        hi: v_plane.hi,
+                                        scales: v_plane.scales,
+                                    },
+                                    k_sink,
+                                    v_sink,
+                                    pos_ptr: None,
+                                    status_ptr: None,
+                                    sign_seed,
+                                    pos0: p0,
+                                    rows: n,
+                                    n_kv_head: hkv,
+                                    head_dim: hd,
+                                    cells: cache_rows,
+                                    sink_tokens,
+                                },
+                            )?;
+                            return io.ctx.attn_packed_prefill(
+                                io.stream,
+                                AttnPackedPrefillCall {
+                                    q: query,
+                                    k_plane,
+                                    v_plane,
+                                    k_sink,
+                                    v_sink,
+                                    out: attended,
+                                    proj: has_gate.then_some(proj),
+                                    sign_seed,
+                                    scale: dims.scale,
+                                    m: n,
+                                    ld: if has_gate { ld } else { 0 },
+                                    p0,
+                                    n_head: hq,
+                                    n_kv_head: hkv,
+                                    head_dim: hd,
+                                    cells: cache_rows,
+                                    kv_len: p0 + n,
+                                    sink_tokens,
+                                    apply_inverse_out: true,
+                                },
+                            );
                         }
                         let code_bytes = cache_rows * hkv * hd;
                         let scale_bytes = cache_rows * hkv * (hd / 32) * 2;

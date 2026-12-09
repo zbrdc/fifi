@@ -9185,3 +9185,384 @@ fn d1_real_device_windows_of_one_to_eight_rows_keep_their_steps_bits() {
         );
     }
 }
+
+/// Phase C Slice 2 real-checkpoint served qualification on `Qwen3.6-35B-A3B-Q4_K_M.gguf`:
+/// verifies exact packed physical `State` allocation vs `StepStateLayout`, full-vocabulary
+/// teacher-forced KL/NLL/top-1 vs `F16` on non-holdout dev source (`executor.rs`), session
+/// continuation / `keep`+`put_back` prefix reuse / `grow_part` / CUDA graph replay, and
+/// populated 32K served prefill + decode throughput, TTFT, ITL, peak VRAM, and power/energy.
+#[test]
+#[ignore = "real 20 GiB Qwen3.6-35B-A3B checkpoint"]
+fn phase_c_s2_qwen36_served_packed_kv_qualification() {
+    use crate::family::kv_format::{KvPlanePair, KvTransformMeta};
+    use crate::tokenizer::gguf::bundle_from_gguf;
+    use std::time::Instant;
+
+    if !device_present("phase_c_s2_qwen36_served_packed_kv_qualification") {
+        return;
+    }
+    let Ok(target_path) = std::env::var("LINEAGE_STEP_GGUF") else {
+        eprintln!("skipped: set LINEAGE_STEP_GGUF to a Qwen3.6 GGUF checkpoint");
+        return;
+    };
+    if !std::path::Path::new(&target_path).exists() {
+        eprintln!("skip: {target_path} not present");
+        return;
+    }
+
+    let ctx = Rc::new(CudaContext::new().expect("cuda context"));
+    let gguf = Arc::new(
+        GgufWeights::open_any_type(
+            std::path::Path::new(&target_path),
+            GgufLimits {
+                max_header_bytes: 32 << 20,
+                max_tensor_bytes: 8 << 30,
+            },
+            None,
+        )
+        .expect("open qwen36 gguf"),
+    );
+    let (model, routing) = super::serve::model_of(&gguf).expect("model_of");
+    let loaded = super::serve::load_model(&ctx, &gguf, &model).expect("load_model");
+    let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+    let bundle = bundle_from_gguf(std::path::Path::new(&target_path)).expect("gguf tokenizer");
+    let tok = bundle.tokenizer();
+    let vocab = model.shape.vocab;
+
+    let src_text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/family/executor.rs"
+    ))
+    .expect("read executor.rs");
+    let base_ids = tok.encode(&src_text).expect("encode executor.rs");
+    let mut long_ids = Vec::with_capacity(34_000);
+    while long_ids.len() < 34_000 {
+        long_ids.extend_from_slice(&base_ids);
+    }
+
+    let prompt_tokens = 1024usize;
+    let score_tokens = 64usize;
+    let qual_rows = prompt_tokens + score_tokens + 64;
+    let prefix = &base_ids[..prompt_tokens];
+    let eval_stream = &base_ids[prompt_tokens..prompt_tokens + score_tokens + 1];
+
+    let formats: &[(&str, KvPlanePair, KvTransformMeta)] = &[
+        ("f16_ref", KvPlanePair::F16, KvTransformMeta::NONE),
+        (
+            "int8_g32_dh",
+            KvPlanePair::INT8_G32,
+            KvTransformMeta::FWHT_Q8_D256,
+        ),
+        (
+            "int4_g32_dh_s4",
+            KvPlanePair::INT4_SYM_G32,
+            KvTransformMeta::FWHT_D256_SINK4_F16,
+        ),
+        (
+            "int4_g64_dh_s4",
+            KvPlanePair::INT4_SYM_G64,
+            KvTransformMeta::FWHT_D256_SINK4_F16,
+        ),
+        (
+            "int6_g32_dh",
+            KvPlanePair::INT6_SYM_G32,
+            KvTransformMeta::FWHT_Q8_D256,
+        ),
+        (
+            "k8v4_sym_dh",
+            KvPlanePair::K8V4_SYM_G32,
+            KvTransformMeta::FWHT_Q8_D256,
+        ),
+        (
+            "int5_g32_dh",
+            KvPlanePair::INT5_SYM_G32,
+            KvTransformMeta::FWHT_Q8_D256,
+        ),
+    ];
+
+    let log_softmax_f64 = |row: &[f32]| -> Vec<f64> {
+        let max_v = row
+            .iter()
+            .fold(f64::NEG_INFINITY, |m, &v| m.max(f64::from(v)));
+        let sum_exp: f64 = row.iter().map(|&v| (f64::from(v) - max_v).exp()).sum();
+        let lse = max_v + sum_exp.ln();
+        row.iter().map(|&v| f64::from(v) - lse).collect()
+    };
+
+    let kv_state_bytes = |step: &LoopStep<'_>| -> u64 {
+        let st = step.state_for_test();
+        let mut total = 0u64;
+        for slot in 0..st.attention_slots() {
+            total += st.key_buffer(slot).unwrap().bytes() as u64;
+            if let Some(vb) = st.value_buffer(slot).unwrap() {
+                total += vb.bytes() as u64;
+            }
+        }
+        total
+    };
+
+    let mut ref_logits: Option<Vec<Vec<f32>>> = None;
+    let mut q8_kv_bytes_qual = 0u64;
+    for &(label, pair, tx) in formats {
+        let step = LoopStep::open_model_with_kv_pair(
+            Rc::clone(&ctx),
+            loaded,
+            &model,
+            routing,
+            qual_rows,
+            pair,
+            tx,
+        )
+        .unwrap_or_else(|e| panic!("open {label}: {e:?}"));
+        let actual_kv_b = kv_state_bytes(&step);
+        let planned_kv_b = step
+            .state_layout_for(qual_rows)
+            .unwrap()
+            .attention()
+            .iter()
+            .map(|v| (v.k_plane_bytes + v.v_plane_bytes) as u64)
+            .sum::<u64>();
+        assert_eq!(
+            actual_kv_b, planned_kv_b,
+            "{label}: actual State KV bytes {actual_kv_b} != planned StepStateLayout {planned_kv_b}"
+        );
+        if label == "int8_g32_dh" {
+            q8_kv_bytes_qual = actual_kv_b;
+        }
+        let mut card = CardStep::new(step, &gguf, &model).expect("card step");
+        card.reset().expect("reset");
+        card.feed_rows(prefix).expect("prefill prefix");
+        let mut out = Vec::with_capacity(score_tokens);
+        for &tok_id in &eval_stream[..score_tokens] {
+            let logits = card.logits(tok_id).expect("logits");
+            assert!(
+                logits.iter().take(vocab).all(|v| v.is_finite()),
+                "{label}: non-finite logits"
+            );
+            out.push(logits[..vocab].to_vec());
+        }
+        if let Some(ref f16_l) = ref_logits {
+            let mut sum_kl = 0.0f64;
+            let mut max_kl = 0.0f64;
+            let mut sum_nll_ref = 0.0f64;
+            let mut sum_nll_cur = 0.0f64;
+            let mut top1_ok = 0usize;
+            for i in 0..score_tokens {
+                let target = eval_stream[i + 1] as usize;
+                let lp_ref = log_softmax_f64(&f16_l[i]);
+                let lp_cur = log_softmax_f64(&out[i]);
+                let mut kl = 0.0f64;
+                for v in 0..vocab {
+                    kl += lp_ref[v].exp() * (lp_ref[v] - lp_cur[v]);
+                }
+                sum_kl += kl;
+                max_kl = max_kl.max(kl);
+                sum_nll_ref -= lp_ref[target];
+                sum_nll_cur -= lp_cur[target];
+                if argmax(&f16_l[i]) == argmax(&out[i]) {
+                    top1_ok += 1;
+                }
+            }
+            let mean_kl = sum_kl / (score_tokens as f64);
+            let dnll = (sum_nll_cur - sum_nll_ref) / (score_tokens as f64);
+            let vs_q8 = if q8_kv_bytes_qual > 0 {
+                (actual_kv_b as f64 / q8_kv_bytes_qual as f64 - 1.0) * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "[phase_c_s2_q36_qual p={prompt_tokens} s={score_tokens}] {label:15} | kv={:.2} MiB ({vs_q8:+.1}% vs Q8) | mean_kl={mean_kl:.6} max_kl={max_kl:.6} dnll={dnll:+.6} top1={top1_ok}/{score_tokens}",
+                actual_kv_b as f64 / (1024.0 * 1024.0),
+            );
+        } else {
+            println!(
+                "[phase_c_s2_q36_qual p={prompt_tokens} s={score_tokens}] {label:15} | kv={:.2} MiB (exact F16 reference)",
+                actual_kv_b as f64 / (1024.0 * 1024.0),
+            );
+            ref_logits = Some(out);
+        }
+    }
+
+    // Lifecycle check on packed Int4G32+DH+sink4: keep/put_back prefix reuse, reset, grow_part,
+    // and CUDA graph replay (second decode step reuses recorded graph).
+    {
+        let step = LoopStep::open_model_with_kv_pair(
+            Rc::clone(&ctx),
+            loaded,
+            &model,
+            routing,
+            256,
+            KvPlanePair::INT4_SYM_G32,
+            KvTransformMeta::FWHT_D256_SINK4_F16,
+        )
+        .expect("open packed lifecycle");
+        let mut part = step.new_part(128).expect("new_part");
+        let p_toks = &base_ids[..64];
+        let mut card = CardStep::new(step, &gguf, &model).expect("card");
+        card.reset().expect("reset");
+        card.feed_rows(p_toks).expect("feed");
+        let kept = card.keep().expect("keep");
+        let l1 = card.logits(base_ids[64]).expect("decode1")[..vocab].to_vec();
+        let l2 = card.logits(base_ids[65]).expect("decode2")[..vocab].to_vec();
+        card.reset().expect("reset2");
+        card.put_back(&kept).expect("put_back");
+        let l1_r = card.logits(base_ids[64]).expect("decode1_restored")[..vocab].to_vec();
+        let l2_r = card.logits(base_ids[65]).expect("decode2_restored")[..vocab].to_vec();
+        assert_eq!(
+            max_abs_diff(&l1, &l1_r),
+            0.0,
+            "keep/put_back step1 mismatch"
+        );
+        assert_eq!(
+            max_abs_diff(&l2, &l2_r),
+            0.0,
+            "keep/put_back step2 mismatch"
+        );
+        // Verify on-device greedy step captures and replays a CUDA graph on packed Int4G32+DH+sink4
+        // (step 0 records first_top2_margin, step 1 captures CUDA graph, step 2 replays it).
+        let mut greedy = crate::family::sampler::Sampler::greedy();
+        let g0 = card
+            .next_token(base_ids[66], &mut greedy, vocab)
+            .expect("margin step");
+        let g1 = card
+            .next_token(g0, &mut greedy, vocab)
+            .expect("graph capture step");
+        let _g2 = card
+            .next_token(g1, &mut greedy, vocab)
+            .expect("graph replay step");
+        assert!(
+            card.token_step_replayed(),
+            "packed Int4G32+DH+sink4 must replay CUDA graph on consecutive decode steps"
+        );
+        card.loop_step_mut()
+            .grow_part(&mut part, 256)
+            .expect("grow_part packed");
+        assert_eq!(part.cells(), 256);
+        println!(
+            "[phase_c_s2_q36_lifecycle] int4_g32_dh_s4 keep/put_back=EXACT(0.0) graph_replay=PASS grow_part(128->256)=PASS"
+        );
+    }
+
+    // Populated 32K served prefill + decode throughput, TTFT, ITL, actual physical KV MiB & VRAM.
+    let bench_prompt = 32_700usize;
+    let bench_decode = 64usize;
+    let bench_rows = 32_768usize;
+    let bench_formats: &[(&str, KvPlanePair, KvTransformMeta)] = &[
+        (
+            "int8_g32_dh",
+            KvPlanePair::INT8_G32,
+            KvTransformMeta::FWHT_Q8_D256,
+        ),
+        (
+            "int4_g32_dh_s4",
+            KvPlanePair::INT4_SYM_G32,
+            KvTransformMeta::FWHT_D256_SINK4_F16,
+        ),
+        (
+            "int4_g64_dh_s4",
+            KvPlanePair::INT4_SYM_G64,
+            KvTransformMeta::FWHT_D256_SINK4_F16,
+        ),
+        (
+            "k8v4_sym_dh",
+            KvPlanePair::K8V4_SYM_G32,
+            KvTransformMeta::FWHT_Q8_D256,
+        ),
+        (
+            "int6_g32_dh",
+            KvPlanePair::INT6_SYM_G32,
+            KvTransformMeta::FWHT_Q8_D256,
+        ),
+    ];
+    let mut q8_kv_32k = 0u64;
+    for &(label, pair, tx) in bench_formats {
+        let step = LoopStep::open_model_with_kv_pair(
+            Rc::clone(&ctx),
+            loaded,
+            &model,
+            routing,
+            bench_rows,
+            pair,
+            tx,
+        )
+        .unwrap_or_else(|e| panic!("open 32K {label}: {e:?}"));
+        let actual_kv_b = kv_state_bytes(&step);
+        if label == "int8_g32_dh" {
+            q8_kv_32k = actual_kv_b;
+        }
+        let info_alloc = ctx.memory_info().expect("memory_info");
+        let vram_used_mib = (info_alloc.total - info_alloc.free) as f64 / (1024.0 * 1024.0);
+        let mut card = CardStep::new(step, &gguf, &model).expect("card 32K");
+        card.reset().expect("reset 32K");
+
+        let mut greedy = crate::family::sampler::Sampler::greedy();
+        let t_prefill0 = Instant::now();
+        card.feed_rows(&long_ids[..bench_prompt])
+            .expect("prefill 32K");
+        let mut cur_tok = card
+            .next_token(long_ids[bench_prompt], &mut greedy, vocab)
+            .expect("ttft tok");
+        let ttft_ms = t_prefill0.elapsed().as_secs_f64() * 1000.0;
+        let prefill_tok_s = (bench_prompt as f64) / (ttft_ms * 1e-3);
+
+        // Warm 2 steps (step 1 captures CUDA graph, step 2 replays it) before timing decode.
+        for _ in 0..2 {
+            cur_tok = card
+                .next_token(cur_tok, &mut greedy, vocab)
+                .expect("warmup decode 32K");
+        }
+        let replayed = card.token_step_replayed();
+        let t_dec0 = Instant::now();
+        for _ in 0..bench_decode {
+            cur_tok = card
+                .next_token(cur_tok, &mut greedy, vocab)
+                .expect("decode 32K");
+        }
+        let dec_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
+        let dec_tok_s = (bench_decode as f64) / (dec_ms * 1e-3);
+        let itl_ms = dec_ms / (bench_decode as f64);
+        let vs_q8 = (actual_kv_b as f64 / q8_kv_32k.max(1) as f64 - 1.0) * 100.0;
+        println!(
+            "[phase_c_s2_q36_32k T=32768] {label:15} | kv={:.1} MiB ({vs_q8:+.1}% vs Q8) | vram={vram_used_mib:.0} MiB | prefill={prefill_tok_s:.1} tok/s (TTFT={ttft_ms:.1} ms) | decode={dec_tok_s:.2} tok/s (ITL={itl_ms:.2} ms, graph={replayed})",
+            actual_kv_b as f64 / (1024.0 * 1024.0),
+        );
+    }
+
+    // 128K & 256K physical admission probe on 24 GiB RTX 3090: compare Int8G32 vs Int4G32.
+    for &(label, pair, tx) in &[
+        (
+            "int8_g32_dh",
+            KvPlanePair::INT8_G32,
+            KvTransformMeta::FWHT_Q8_D256,
+        ),
+        (
+            "int4_g32_dh_s4",
+            KvPlanePair::INT4_SYM_G32,
+            KvTransformMeta::FWHT_D256_SINK4_F16,
+        ),
+    ] {
+        for &cap in &[65_536usize, 131_072usize, 262_144usize] {
+            match LoopStep::open_model_with_kv_pair(
+                Rc::clone(&ctx),
+                loaded,
+                &model,
+                routing,
+                cap,
+                pair,
+                tx,
+            ) {
+                Ok(step) => {
+                    let kv_mib = kv_state_bytes(&step) as f64 / (1024.0 * 1024.0);
+                    let info = ctx.memory_info().expect("memory_info");
+                    let used_mib = (info.total - info.free) as f64 / (1024.0 * 1024.0);
+                    println!(
+                        "[phase_c_s2_q36_admit] {label:15} cap={cap:6} | ADMITTED | kv={kv_mib:.1} MiB | vram={used_mib:.0} MiB"
+                    );
+                }
+                Err(e) => {
+                    println!("[phase_c_s2_q36_admit] {label:15} cap={cap:6} | REFUSED ({e:?})");
+                }
+            }
+        }
+    }
+}

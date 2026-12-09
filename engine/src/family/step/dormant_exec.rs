@@ -3454,6 +3454,8 @@ pub(crate) struct StepPlanSpec {
     pub(crate) heads_kv: usize,
     pub(crate) head_dim: usize,
     pub(crate) q8_default_on: bool,
+    /// Optional authoritative K/V plane format pair (overrides `q8_kv` bool when set).
+    pub(crate) kv_pair: Option<crate::family::kv_format::KvPlanePair>,
     /// Canonical KV transform / stored-representation metadata for attention visits.
     pub(crate) kv_transform: KvTransformMeta,
     /// Sparse-attention indexer geometry, when the model's visits are indexer-scored: without it
@@ -3545,6 +3547,7 @@ impl StepPlanSpec {
             heads_kv,
             head_dim,
             q8_default_on,
+            kv_pair: None,
             kv_transform: KvTransformMeta::NONE,
             indexer: None,
             sliding_per_slot: None,
@@ -3555,6 +3558,15 @@ impl StepPlanSpec {
             rope_digest,
             tenant_scope: Sha256::digest(b"fifi-default-tenant-v1").into(),
         }
+    }
+
+    /// Attaches an authoritative K/V plane format pair to this plan spec.
+    pub(crate) const fn with_kv_pair(
+        mut self,
+        kv_pair: crate::family::kv_format::KvPlanePair,
+    ) -> Self {
+        self.kv_pair = Some(kv_pair);
+        self
     }
 
     /// Attaches canonical KV transform / stored-representation metadata to this plan spec.
@@ -3661,14 +3673,53 @@ impl StepPlanSpec {
     /// Whether this plan's KV cache is the 8-bit one. An indexer-scored plan is always f16: the
     /// sparse read refuses 8-bit keys and values by name, so the qualification of a dense step
     /// does not carry over to one whose visits are indexed.
+    /// Resolves the active [`KvPlanePair`] for this plan spec (explicit `kv_pair` if set,
+    /// otherwise `FIFI_STEP_KV_FORMAT` or `q8_default_on` within admitted geometry).
+    pub(crate) fn resolved_kv_pair(
+        &self,
+    ) -> Result<crate::family::kv_format::KvPlanePair, EngError> {
+        use crate::family::kv_format::{KvFormat, KvPlanePair, KvTransformMeta};
+        if let Some(pair) = self.kv_pair {
+            return Ok(pair);
+        }
+        if self.indexer.is_some() {
+            return Ok(KvPlanePair::uniform(KvFormat::F16, KvTransformMeta::NONE));
+        }
+        super::step_kv_plane_pair_with_default(
+            self.heads_q,
+            self.heads_kv,
+            self.head_dim,
+            self.q8_default_on,
+        )
+    }
+
+    /// Canonical format label for capability and serving telemetry (`"int8-g32"`, `"f16"`, or the
+    /// authoritative [`KvPlanePair::spec_tag`] for genuine packed representations).
+    pub(crate) fn kv_format_label(&self, q8_kv: bool) -> &'static str {
+        if let Some(pair) = self.kv_pair
+            && super::is_packed_kv_pair(pair)
+        {
+            return pair.spec_tag();
+        }
+        if q8_kv { "int8-g32" } else { "f16" }
+    }
+
+    /// True when the active representation uses quantized/packed KV storage (allocating f32 k/v
+    /// row scratch alongside packed planes rather than F16 direct append).
     pub(crate) fn q8_kv(&self) -> bool {
-        self.indexer.is_none()
-            && attend::step_q8_kv_enabled_with_default(
-                self.heads_q,
-                self.heads_kv,
-                self.head_dim,
-                self.q8_default_on,
-            )
+        if self.indexer.is_some() {
+            return false;
+        }
+        self.resolved_kv_pair()
+            .map(|p| !p.k.is_float())
+            .unwrap_or_else(|_| {
+                attend::step_q8_kv_enabled_with_default(
+                    self.heads_q,
+                    self.heads_kv,
+                    self.head_dim,
+                    self.q8_default_on,
+                )
+            })
     }
 
     /// Binds this plan spec to an opened GGUF checkpoint/tokenizer, adapter, and tenant scope.
@@ -3764,16 +3815,35 @@ impl StepPlanSpec {
                     self.family
                 )));
             }
-            let fmt = if q8_kv { KV_INT8_G32 } else { KvFormat::F16 };
+            let (k_fmt, v_fmt) = match self.kv_pair {
+                Some(pair) => (pair.k, pair.v),
+                None => {
+                    if q8_kv
+                        && let Ok(pair) = super::step_kv_plane_pair_with_default(
+                            self.heads_q,
+                            self.heads_kv,
+                            self.head_dim,
+                            self.q8_default_on,
+                        )
+                        && super::is_packed_kv_pair(pair)
+                    {
+                        (pair.k, pair.v)
+                    } else {
+                        let fmt = if q8_kv { KV_INT8_G32 } else { KvFormat::F16 };
+                        (fmt, fmt)
+                    }
+                }
+            };
             let shape = KvRowShape {
                 heads_kv: self.heads_kv as u64,
                 head_dim: self.head_dim as u64,
             };
+            let make_spec = |sw| {
+                AttentionSpec::asymmetric(k_fmt, v_fmt, shape, sw).with_transform(self.kv_transform)
+            };
             builder = match (self.indexer, &self.sliding_per_slot) {
                 (Some(indexer), None) => {
-                    let spec = AttentionSpec::uniform(fmt, shape, None)
-                        .with_indexer(indexer)
-                        .with_transform(self.kv_transform);
+                    let spec = make_spec(None).with_indexer(indexer);
                     (0..self.attend_slots).fold(builder, |b, _| b.push_attention(spec))
                 }
                 (Some(_), Some(_)) => {
@@ -3791,18 +3861,13 @@ impl StepPlanSpec {
                             self.attend_slots
                         )));
                     }
-                    windows.iter().fold(builder, |b, &sw| {
-                        b.push_attention(
-                            AttentionSpec::uniform(fmt, shape, sw)
-                                .with_transform(self.kv_transform),
-                        )
-                    })
+                    windows
+                        .iter()
+                        .fold(builder, |b, &sw| b.push_attention(make_spec(sw)))
                 }
-                (None, None) => (0..self.attend_slots).fold(builder, |b, _| {
-                    b.push_attention(
-                        AttentionSpec::uniform(fmt, shape, None).with_transform(self.kv_transform),
-                    )
-                }),
+                (None, None) => {
+                    (0..self.attend_slots).fold(builder, |b, _| b.push_attention(make_spec(None)))
+                }
             };
         }
         builder.finalize()

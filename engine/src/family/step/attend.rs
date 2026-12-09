@@ -826,6 +826,154 @@ pub(crate) fn step_kv_transform_from_env(
     )
 }
 
+/// Admits an already-parsed [`KvTransformMeta`] against an authoritative [`KvPlanePair`] and
+/// step geometry/modes, failing closed whenever unsupported.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit scalar geometry and feature admission guard"
+)]
+pub(crate) fn admit_step_kv_transform_for_pair(
+    tx: crate::family::kv_format::KvTransformMeta,
+    kv_pair: crate::family::kv_format::KvPlanePair,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    has_indexer: bool,
+    dormant_on: bool,
+) -> Result<crate::family::kv_format::KvTransformMeta, EngError> {
+    use crate::family::kv_format::KvStoredRepr;
+
+    if !super::is_packed_kv_pair(kv_pair) {
+        let q8_kv = kv_pair.k == super::layout::KV_INT8_G32;
+        return admit_step_kv_transform(
+            tx,
+            q8_kv,
+            heads,
+            kv_heads,
+            head_dim,
+            has_indexer,
+            dormant_on,
+        );
+    }
+    if has_indexer {
+        return Err(EngError::BadRequest(format!(
+            "packed KV format {} does not support sparse indexer-scored attention visits",
+            kv_pair.spec_tag()
+        )));
+    }
+    if dormant_on {
+        return Err(EngError::BadRequest(format!(
+            "packed KV format {} cannot be combined with dormant KV recall on shared LoopStep",
+            kv_pair.spec_tag()
+        )));
+    }
+    if !super::packed_kv_geometry_ok(heads, kv_heads, head_dim) {
+        return Err(EngError::BadRequest(format!(
+            "packed KV format {} requires (head_dim=256, G in {{4,8}}) or (head_dim=128, G in {{8,16}}) (got heads={heads}, kv_heads={kv_heads}, head_dim={head_dim})",
+            kv_pair.spec_tag()
+        )));
+    }
+    if tx.is_none() {
+        return Ok(tx);
+    }
+    tx.validate_for_formats(kv_pair.k, Some(kv_pair.v), head_dim as u64)?;
+    if tx.repr != KvStoredRepr::Native {
+        return Err(EngError::BadRequest(format!(
+            "{KV_HADAMARD_VAR}={} uses carrier repr {:?}; genuine packed {} requires native transform metadata",
+            tx.tag(),
+            tx.repr,
+            kv_pair.spec_tag()
+        )));
+    }
+    if tx.sink_tokens() > 0 && !tx.preserves_f16_sinks() {
+        return Err(EngError::BadRequest(format!(
+            "{KV_HADAMARD_VAR}={} requires PreserveF16 sink policy for genuine packed KV",
+            tx.tag()
+        )));
+    }
+    Ok(tx)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit capability, geometry, and feature-interaction resolution"
+)]
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "called by CUDA LoopStep::open_model_with_config")
+)]
+pub(crate) fn resolve_step_kv_transform_for_pair(
+    explicit: Option<crate::family::kv_format::KvTransformMeta>,
+    discrete_ampere_or_newer: bool,
+    kv_pair: crate::family::kv_format::KvPlanePair,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    has_indexer: bool,
+    dormant_on: bool,
+) -> Result<crate::family::kv_format::KvTransformMeta, EngError> {
+    use crate::family::kv_format::KvTransformMeta;
+
+    if !super::is_packed_kv_pair(kv_pair) {
+        return resolve_step_kv_transform_for_open(
+            explicit,
+            discrete_ampere_or_newer,
+            kv_pair.k == super::layout::KV_INT8_G32,
+            heads,
+            kv_heads,
+            head_dim,
+            has_indexer,
+            dormant_on,
+        );
+    }
+    let tx = match explicit {
+        Some(tx) => tx,
+        None => {
+            let raw = match std::env::var(KV_HADAMARD_VAR) {
+                Ok(val) => Some(val),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(EngError::BadRequest(format!(
+                        "{KV_HADAMARD_VAR} is not valid UTF-8"
+                    )));
+                }
+            };
+            match raw.as_deref().map(str::trim) {
+                None | Some("") | Some("auto") => kv_pair.transform,
+                Some(s)
+                    if s.eq_ignore_ascii_case("0")
+                        || s.eq_ignore_ascii_case("off")
+                        || s.eq_ignore_ascii_case("false")
+                        || s.eq_ignore_ascii_case("none") =>
+                {
+                    KvTransformMeta::NONE
+                }
+                Some(s)
+                    if s.eq_ignore_ascii_case("1")
+                        || s.eq_ignore_ascii_case("on")
+                        || s.eq_ignore_ascii_case("true") =>
+                {
+                    match head_dim {
+                        256 => KvTransformMeta::FWHT_D256_SINK4_F16,
+                        128 => KvTransformMeta::FWHT_Q8_D128_SINK4_F16,
+                        _ => KvTransformMeta::NONE,
+                    }
+                }
+                Some(text) => KvTransformMeta::parse(text)?,
+            }
+        }
+    };
+    admit_step_kv_transform_for_pair(
+        tx,
+        kv_pair,
+        heads,
+        kv_heads,
+        head_dim,
+        has_indexer,
+        dormant_on,
+    )
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "explicit capability, geometry, and feature-interaction resolution"
@@ -872,8 +1020,8 @@ pub(crate) fn resolve_step_kv_transform_for_open(
     not(feature = "native-cuda"),
     allow(dead_code, reason = "called by CUDA LoopStep::numeric_path")
 )]
-pub(crate) fn format_step_numeric_path(
-    q8_kv: bool,
+pub(crate) fn format_step_numeric_path_label(
+    kv_label: &str,
     dq: bool,
     exact_chunks: bool,
     piece_rows: usize,
@@ -885,8 +1033,7 @@ pub(crate) fn format_step_numeric_path(
         .map(|tag| format!("; kv_transform {tag}"))
         .unwrap_or_default();
     format!(
-        "kv {}; decode projections {}; chunk projections {}; prefill rows {}; routing {routing_desc:?}{tx_suffix}",
-        if q8_kv { "int8-g32" } else { "f16" },
+        "kv {kv_label}; decode projections {}; chunk projections {}; prefill rows {}; routing {routing_desc:?}{tx_suffix}",
         if dq {
             "f32 decode matvec"
         } else {
@@ -901,18 +1048,72 @@ pub(crate) fn format_step_numeric_path(
     )
 }
 
-/// Scratch and plane layout for `Int8G32` attention visits: post-rope f32 `k_rows`
-/// and `v_rows` (`[m][kv_heads][head_dim]`) plus the byte offset of the fp16 scale sub-plane
-/// inside each `Cache` buffer (`codes` at `0..`, `scales` at `scales_offset..`).
+/// Scratch and plane layout for quantized (`Int8G32` or genuine packed low-bit / asymmetric K/V)
+/// attention visits: post-rope f32 `k_rows` and `v_rows` (`[m][kv_heads][head_dim]`) plus
+/// per-plane formats and byte offsets of split-plane `hi`, `scales`, and optional FP16 `sink`
+/// sub-regions inside each `Cache` buffer.
 pub(crate) struct Q8Attend<'a, D: Device = DefaultDevice> {
     pub(crate) k_rows: &'a D::Buffer,
     pub(crate) v_rows: &'a D::Buffer,
+    pub(crate) k_format: crate::family::kv_format::KvFormat,
+    pub(crate) v_format: crate::family::kv_format::KvFormat,
+    pub(crate) k_hi_offset: usize,
     pub(crate) scales_offset: usize,
+    pub(crate) k_sink_offset: usize,
+    pub(crate) v_hi_offset: usize,
+    pub(crate) v_scales_offset: usize,
+    pub(crate) v_sink_offset: usize,
     pub(crate) kv_transform: crate::family::kv_format::KvTransformMeta,
     #[cfg(feature = "native-cuda")]
     pub(crate) dormant: Option<(&'a super::dormant_exec::StepDormantExecutor, usize)>,
     #[cfg(feature = "native-cuda")]
     pub(crate) cow: Option<super::cow_kv::StepCowAttend<'a>>,
+}
+
+impl<'a, D: Device> Q8Attend<'a, D> {
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn from_visit_spec(
+        k_rows: &'a D::Buffer,
+        v_rows: &'a D::Buffer,
+        spec: Option<super::state::VisitStateSpec>,
+        fallback_scales_offset: usize,
+        kv_transform: crate::family::kv_format::KvTransformMeta,
+        dormant: Option<(&'a super::dormant_exec::StepDormantExecutor, usize)>,
+        cow: Option<super::cow_kv::StepCowAttend<'a>>,
+    ) -> Self {
+        match spec {
+            Some(s) => Self {
+                k_rows,
+                v_rows,
+                k_format: s.k_format,
+                v_format: s.v_format.unwrap_or(s.k_format),
+                k_hi_offset: s.k_hi_offset,
+                scales_offset: s.k_scales_offset,
+                k_sink_offset: s.k_sink_offset,
+                v_hi_offset: s.v_hi_offset,
+                v_scales_offset: s.v_scales_offset,
+                v_sink_offset: s.v_sink_offset,
+                kv_transform,
+                dormant,
+                cow,
+            },
+            None => Self {
+                k_rows,
+                v_rows,
+                k_format: super::layout::KV_INT8_G32,
+                v_format: super::layout::KV_INT8_G32,
+                k_hi_offset: 0,
+                scales_offset: fallback_scales_offset,
+                k_sink_offset: 0,
+                v_hi_offset: 0,
+                v_scales_offset: fallback_scales_offset,
+                v_sink_offset: 0,
+                kv_transform,
+                dormant,
+                cow,
+            },
+        }
+    }
 }
 
 impl<D: Device> Clone for Q8Attend<'_, D> {
@@ -972,6 +1173,25 @@ pub(crate) fn check_loop_geometry(
 /// Byte offset of the fp16 scale sub-plane inside a packed `Int8G32` K or V `Cache` buffer.
 pub(crate) fn plane_scales_offset(rows: usize, kv_heads: usize, head_dim: usize) -> usize {
     (rows * kv_heads * head_dim).next_multiple_of(16)
+}
+
+/// Exact per-position KV bytes across `attend_slots` layers for an authoritative [`KvPlanePair`].
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "called by CUDA LoopStep memory planning")
+)]
+pub(crate) fn kv_pair_bytes_per_cell(
+    attend_slots: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    kv_pair: crate::family::kv_format::KvPlanePair,
+) -> Result<u64, EngError> {
+    let shape = crate::family::kv_format::KvRowShape {
+        heads_kv: kv_heads as u64,
+        head_dim: head_dim as u64,
+    };
+    let per_layer = kv_pair.layer_position_bytes(shape)?;
+    Ok((attend_slots as u64).saturating_mul(per_layer).max(1))
 }
 
 /// Total device bytes of one K or V `Cache` buffer for `rows` positions.
@@ -1701,7 +1921,14 @@ mod tests {
                     q8: use_q8.then(|| Q8Attend {
                         k_rows: &self.k_rows,
                         v_rows: &self.v_rows,
+                        k_format: crate::family::kv_format::KvFormat::INT8_G32,
+                        v_format: crate::family::kv_format::KvFormat::INT8_G32,
+                        k_hi_offset: 0,
                         scales_offset: plane_scales_offset(CACHE_ROWS, HKV, HD),
+                        k_sink_offset: 0,
+                        v_hi_offset: 0,
+                        v_scales_offset: plane_scales_offset(CACHE_ROWS, HKV, HD),
+                        v_sink_offset: 0,
                         kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
                         dormant: None,
                         cow: None,

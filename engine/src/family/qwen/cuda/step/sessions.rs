@@ -21,7 +21,7 @@ use super::*;
 use crate::family::decode_step::window::{
     WINDOW_MAX_ROWS, WindowScratch, batched_window_enabled, window_chunk_ranges,
 };
-use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
+use crate::family::kv_format::KvTransformMeta;
 use crate::family::mem::resource_ledger::{PooledKvBackingSummary, ResourceLedger};
 use crate::family::sampler::Sampler;
 use crate::family::step::cow_kv::{
@@ -32,7 +32,7 @@ use crate::family::step::cow_kv::{
     save_cow_park_anchor_opt, step_kv_backing_summary,
 };
 use crate::family::step::delta::{DeltaNames, Rule as DeltaRule, RuleNames as DeltaRuleNames};
-use crate::family::step::layout::{AttentionSpec, KV_INT8_G32, RecurrentKind, StepStateLayout};
+use crate::family::step::layout::StepStateLayout;
 use crate::family::step::recipe::{Layer, Mixer, Site, Walk};
 use crate::family::step::rows::{Cuda as CudaDev, Device, Out as StepOut, Rows as StepRows};
 use crate::family::step::scratch::{Alloc, OnDevice};
@@ -378,29 +378,8 @@ impl Visits for WindowWalk<'_, '_, '_> {
 }
 
 impl LoopStep<'_> {
-    pub(super) fn state_layout_for(&self, cells: usize) -> Result<StepStateLayout, EngError> {
-        let recurrent = (self.spec.delta_slots > 0).then_some((
-            RecurrentKind::DeltaNet,
-            self.spec.ring_floats,
-            self.spec.record_floats,
-        ));
-        let fmt = if self.q8_kv {
-            KV_INT8_G32
-        } else {
-            KvFormat::F16
-        };
-        let row_shape = KvRowShape {
-            heads_kv: self.spec.heads_kv as u64,
-            head_dim: self.spec.head_dim as u64,
-        };
-        StepStateLayout::from_step_layers(cells, &self.layers, recurrent, |_, _| {
-            let spec =
-                AttentionSpec::uniform(fmt, row_shape, None).with_transform(self.kv_transform);
-            Ok(match self.spec.indexer {
-                Some(i) => spec.with_indexer(i),
-                None => spec,
-            })
-        })
+    pub(crate) fn state_layout_for(&self, cells: usize) -> Result<StepStateLayout, EngError> {
+        self.spec.state_layout(cells, self.q8_kv)
     }
 
     /// Whether this step can host multiple sessions through [`crate::family::pooled_sessions::PooledSessions`].
@@ -608,8 +587,8 @@ impl LoopStep<'_> {
     /// a chunk and the routing of a two-stream range. A prefix kept outside the process is named
     /// by them, so a load that computes otherwise never reads one.
     pub(crate) fn numeric_path(&self) -> String {
-        attend::format_step_numeric_path(
-            self.q8_kv,
+        attend::format_step_numeric_path_label(
+            self.kv_format_label(),
             self.dq,
             self.exact_chunks,
             self.rows.piece_rows,
@@ -815,6 +794,10 @@ impl LoopStep<'_> {
             && self.layers.iter().all(|l| matches!(l.site, Site::Plain))
             && !self.dq
             && !self.exact_chunks
+            && !self
+                .spec
+                .kv_pair
+                .is_some_and(crate::family::step::is_packed_kv_pair)
             && (self.kv_transform.is_none() || self.kv_transform.uses_fused_kv8())
             && self.attn_dims.head_dim == HEAD_DIM
             && gqa_ok

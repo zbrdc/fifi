@@ -24,15 +24,19 @@ pub(crate) use super::snapshot::{
 use crate::EngError;
 use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
 
-/// Per-visit KV geometry and scale offsets carried by [`State`].
+/// Per-visit KV geometry and sub-region offsets carried by [`State`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VisitStateSpec {
     pub(crate) row_shape: KvRowShape,
     pub(crate) physical_rows: usize,
     pub(crate) k_format: KvFormat,
     pub(crate) v_format: Option<KvFormat>,
+    pub(crate) k_hi_offset: usize,
     pub(crate) k_scales_offset: usize,
+    pub(crate) k_sink_offset: usize,
+    pub(crate) v_hi_offset: usize,
     pub(crate) v_scales_offset: usize,
+    pub(crate) v_sink_offset: usize,
     pub(crate) sliding: Option<SlidingWindow>,
     /// The pooled indexer keys a sparse-attention visit carries, `None` for a dense visit.
     pub(crate) indexer: Option<QsaIndexerSpec>,
@@ -132,8 +136,12 @@ impl<B> State<B> {
                 physical_rows: visit.physical_rows,
                 k_format: visit.k_format,
                 v_format: visit.v_format,
+                k_hi_offset: visit.k_plane_hi_offset,
                 k_scales_offset: visit.k_plane_scales_offset,
+                k_sink_offset: visit.k_plane_sink_offset,
+                v_hi_offset: visit.v_plane_hi_offset,
                 v_scales_offset: visit.v_plane_scales_offset,
+                v_sink_offset: visit.v_plane_sink_offset,
                 sliding: visit.sliding,
                 indexer: visit.indexer,
                 transform: visit.transform,
@@ -210,8 +218,12 @@ impl<B> State<B> {
                 physical_rows: visit.physical_rows,
                 k_format: visit.k_format,
                 v_format: visit.v_format,
+                k_hi_offset: visit.k_plane_hi_offset,
                 k_scales_offset: visit.k_plane_scales_offset,
+                k_sink_offset: visit.k_plane_sink_offset,
+                v_hi_offset: visit.v_plane_hi_offset,
                 v_scales_offset: visit.v_plane_scales_offset,
+                v_sink_offset: visit.v_plane_sink_offset,
                 sliding: visit.sliding,
                 indexer: visit.indexer,
                 transform: visit.transform,
@@ -824,13 +836,22 @@ impl State<DefaultBuffer> {
                 ctx,
                 stream,
                 &self.keys[slot],
-                src_spec.physical_rows,
-                src_spec.k_scales_offset,
+                (
+                    src_spec.physical_rows,
+                    src_spec.k_hi_offset,
+                    src_spec.k_scales_offset,
+                    src_spec.k_sink_offset,
+                ),
                 &grown.keys[slot],
-                dst_spec.physical_rows,
-                dst_spec.k_scales_offset,
+                (
+                    dst_spec.physical_rows,
+                    dst_spec.k_hi_offset,
+                    dst_spec.k_scales_offset,
+                    dst_spec.k_sink_offset,
+                ),
                 src_spec.row_shape,
                 src_spec.k_format,
+                src_spec.transform,
                 fed,
             )?;
             if let (Some(sv), Some(dv), Some(vf)) =
@@ -840,13 +861,22 @@ impl State<DefaultBuffer> {
                     ctx,
                     stream,
                     sv,
-                    src_spec.physical_rows,
-                    src_spec.v_scales_offset,
+                    (
+                        src_spec.physical_rows,
+                        src_spec.v_hi_offset,
+                        src_spec.v_scales_offset,
+                        src_spec.v_sink_offset,
+                    ),
                     dv,
-                    dst_spec.physical_rows,
-                    dst_spec.v_scales_offset,
+                    (
+                        dst_spec.physical_rows,
+                        dst_spec.v_hi_offset,
+                        dst_spec.v_scales_offset,
+                        dst_spec.v_sink_offset,
+                    ),
                     src_spec.row_shape,
                     vf,
+                    src_spec.transform,
                     fed,
                 )?;
             }
@@ -1322,49 +1352,67 @@ fn copy_plane_cuda(
     ctx: &crate::kernels::cuda::CudaContext,
     stream: &crate::kernels::cuda::DeviceStream,
     src: &DefaultBuffer,
-    old_rows: usize,
-    old_scales_offset: usize,
+    (old_rows, old_hi_off, old_scales_off, old_sink_off): (usize, usize, usize, usize),
     dst: &DefaultBuffer,
-    new_rows: usize,
-    new_scales_offset: usize,
+    (new_rows, new_hi_off, new_scales_off, new_sink_off): (usize, usize, usize, usize),
     row_shape: KvRowShape,
     format: KvFormat,
+    transform: KvTransformMeta,
     fed: usize,
 ) -> Result<(), EngError> {
-    check_snapshot_plane_format(format, row_shape)?;
     let kv_heads = row_shape.heads_kv as usize;
     let head_dim = row_shape.head_dim as usize;
-    match format {
-        KvFormat::Int8 {
-            group: 32,
-            scale_bytes: 2,
-        } => {
-            let code_row = head_dim;
-            let code_len = fed * code_row;
-            let scale_row = (head_dim / 32) * size_of::<u16>();
-            let scale_len = fed * scale_row;
-            for h in 0..kv_heads {
-                ctx.copy_device(
-                    stream,
-                    src.range(h * old_rows * code_row, code_len)?,
-                    dst.range(h * new_rows * code_row, code_len)?,
-                )?;
-                ctx.copy_device(
-                    stream,
-                    src.range(old_scales_offset + h * old_rows * scale_row, scale_len)?,
-                    dst.range(new_scales_offset + h * new_rows * scale_row, scale_len)?,
-                )?;
-            }
-            Ok(())
-        }
-        KvFormat::F16 => {
-            let f16_len = fed * kv_heads * head_dim * size_of::<u16>();
-            ctx.copy_device(stream, src.range(0, f16_len)?, dst.range(0, f16_len)?)
-        }
-        other => Err(EngError::BadRequest(format!(
-            "step state grow: unsupported KV format {other:?}"
-        ))),
+    if format == KvFormat::F16 {
+        let f16_len = fed * kv_heads * head_dim * size_of::<u16>();
+        return ctx.copy_device(stream, src.range(0, f16_len)?, dst.range(0, f16_len)?);
     }
+    let single_head = KvRowShape {
+        heads_kv: 1,
+        head_dim: row_shape.head_dim,
+    };
+    let (lo_row_u64, hi_row_u64) = format.split_plane_bytes(single_head)?;
+    let scale_row_u64 = format.scale_bytes(single_head)?;
+    let (lo_row, hi_row, scale_row) = (
+        lo_row_u64 as usize,
+        hi_row_u64 as usize,
+        scale_row_u64 as usize,
+    );
+    if scale_row == 0 {
+        return Err(EngError::BadRequest(format!(
+            "step state grow: unsupported KV format {format:?}"
+        )));
+    }
+    for h in 0..kv_heads {
+        let lo_len = fed * lo_row;
+        ctx.copy_device(
+            stream,
+            src.range(h * old_rows * lo_row, lo_len)?,
+            dst.range(h * new_rows * lo_row, lo_len)?,
+        )?;
+        if hi_row > 0 {
+            let hi_len = fed * hi_row;
+            ctx.copy_device(
+                stream,
+                src.range(old_hi_off + h * old_rows * hi_row, hi_len)?,
+                dst.range(new_hi_off + h * new_rows * hi_row, hi_len)?,
+            )?;
+        }
+        let scale_len = fed * scale_row;
+        ctx.copy_device(
+            stream,
+            src.range(old_scales_off + h * old_rows * scale_row, scale_len)?,
+            dst.range(new_scales_off + h * new_rows * scale_row, scale_len)?,
+        )?;
+    }
+    if transform.preserves_f16_sinks() {
+        let sink_bytes = transform.sink_tokens() * kv_heads * head_dim * size_of::<u16>();
+        ctx.copy_device(
+            stream,
+            src.range(old_sink_off, sink_bytes)?,
+            dst.range(new_sink_off, sink_bytes)?,
+        )?;
+    }
+    Ok(())
 }
 
 /// Default per-slot page-locked staging size (8 MiB x 2 slots = 16 MiB total pinned host RAM)

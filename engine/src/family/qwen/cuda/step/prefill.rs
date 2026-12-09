@@ -520,13 +520,9 @@ impl Model for LoopStep<'_> {
             .get(slot)
             .copied()
             .unwrap_or(self.attn_dims);
-        let scales_offset = if self.q8_kv {
-            self.state
-                .visit_spec(slot)
-                .map(|spec| spec.k_scales_offset)
-                .unwrap_or_else(|_| {
-                    attend::plane_scales_offset(self.cache_rows, dims.kv_heads, dims.head_dim)
-                })
+        let spec_opt = self.state.visit_spec(slot).ok();
+        let fallback_scales = if self.q8_kv {
+            attend::plane_scales_offset(self.cache_rows, dims.kv_heads, dims.head_dim)
         } else {
             0
         };
@@ -547,19 +543,22 @@ impl Model for LoopStep<'_> {
                 .kv_q8
                 .as_ref()
                 .filter(|_| self.q8_kv)
-                .map(|(k_rows, v_rows)| attend::Q8Attend {
-                    k_rows,
-                    v_rows,
-                    scales_offset,
-                    kv_transform: self.kv_transform,
-                    dormant: self.dormant.as_deref().map(|exec| (exec, p0)),
-                    cow: self.active_cow.as_ref().map(|c| StepCowAttend {
-                        pool: c.pool(),
-                        handle: c.handle(),
-                        row_buf: c.row_buf(),
-                        params: &self.params,
-                        p0,
-                    }),
+                .map(|(k_rows, v_rows)| {
+                    attend::Q8Attend::from_visit_spec(
+                        k_rows,
+                        v_rows,
+                        spec_opt,
+                        fallback_scales,
+                        self.kv_transform,
+                        self.dormant.as_deref().map(|exec| (exec, p0)),
+                        self.active_cow.as_ref().map(|c| StepCowAttend {
+                            pool: c.pool(),
+                            handle: c.handle(),
+                            row_buf: c.row_buf(),
+                            params: &self.params,
+                            p0,
+                        }),
+                    )
                 }),
         };
         Ok((dims, attend_rows, at))

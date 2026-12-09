@@ -224,7 +224,14 @@ __global__ void kv_packed_pack_k(inference_cuda_kv_packed_pack_args a) {
     const int kvh = blockIdx.x;
     const int t = blockIdx.y;
     const int d = threadIdx.x;
-    const int abs_pos = a.pos0 + t;
+    const int base_pos = (a.pos_ptr != nullptr) ? *(const int *)a.pos_ptr : a.pos0;
+    const int abs_pos = base_pos + t;
+    if (abs_pos < 0 || abs_pos >= a.cells) {
+        if (a.status_ptr != nullptr && d == 0) {
+            *(int *)a.status_ptr = 1;
+        }
+        return;
+    }
     const size_t in_at = ((size_t)t * a.n_kv_head + kvh) * D + d;
     const size_t row_idx = (size_t)kvh * a.cells + (size_t)abs_pos;
 
@@ -462,10 +469,33 @@ __device__ __forceinline__ void unpack_unscaled_word(const PackedKeyWord<D, Mode
     } else if constexpr (Mode == kModeInt6SymG32) {
         scale_out = h2f((unsigned short)w.sc);
         bias_out = 0.0f;
-#pragma unroll
-        for (int i = 0; i < kDpL; ++i) {
-            const uint32_t q = ((w.lo >> (4 * i)) & 0x0Fu) | (((w.hi >> (2 * i)) & 0x03u) << 4);
-            out[i] = __uint_as_float(kF32MagicInt | q) - (kF32MagicBase + 32.0f);
+        const float neg = -(kF32MagicBase + 32.0f);
+        const uint32_t ue = w.lo & 0x0F0F0F0Fu;
+        const uint32_t uo = (w.lo >> 4) & 0x0F0F0F0Fu;
+        if constexpr (D == 256) {
+            const uint32_t he = ((w.hi & 0x0003u) << 4) | ((w.hi & 0x0030u) << 8) |
+                                ((w.hi & 0x0300u) << 12) | ((w.hi & 0x3000u) << 16);
+            const uint32_t ho = ((w.hi & 0x000Cu) << 2) | ((w.hi & 0x00C0u) << 6) |
+                                ((w.hi & 0x0C00u) << 10) | ((w.hi & 0xC000u) << 14);
+            const uint32_t pe = ue | he;
+            const uint32_t po = uo | ho;
+            out[0] = __uint_as_float(__byte_perm(pe, kF32MagicInt, 0x7650)) + neg;
+            out[1] = __uint_as_float(__byte_perm(po, kF32MagicInt, 0x7650)) + neg;
+            out[2] = __uint_as_float(__byte_perm(pe, kF32MagicInt, 0x7651)) + neg;
+            out[3] = __uint_as_float(__byte_perm(po, kF32MagicInt, 0x7651)) + neg;
+            out[4] = __uint_as_float(__byte_perm(pe, kF32MagicInt, 0x7652)) + neg;
+            out[5] = __uint_as_float(__byte_perm(po, kF32MagicInt, 0x7652)) + neg;
+            out[6] = __uint_as_float(__byte_perm(pe, kF32MagicInt, 0x7653)) + neg;
+            out[7] = __uint_as_float(__byte_perm(po, kF32MagicInt, 0x7653)) + neg;
+        } else {
+            const uint32_t he = ((w.hi & 0x0003u) << 4) | ((w.hi & 0x0030u) << 8);
+            const uint32_t ho = ((w.hi & 0x000Cu) << 2) | ((w.hi & 0x00C0u) << 6);
+            const uint32_t pe = ue | he;
+            const uint32_t po = uo | ho;
+            out[0] = __uint_as_float(__byte_perm(pe, kF32MagicInt, 0x7650)) + neg;
+            out[1] = __uint_as_float(__byte_perm(po, kF32MagicInt, 0x7650)) + neg;
+            out[2] = __uint_as_float(__byte_perm(pe, kF32MagicInt, 0x7651)) + neg;
+            out[3] = __uint_as_float(__byte_perm(po, kF32MagicInt, 0x7651)) + neg;
         }
     } else if constexpr (Mode == kModeInt5SymG32) {
         scale_out = h2f((unsigned short)w.sc);
@@ -549,16 +579,22 @@ __global__ void __launch_bounds__(256, 2)
     constexpr int kNq4 = kDpL / 4;
     constexpr int kPeakTile = (G == 4) ? 1024 : (8192 / G);
     constexpr int kFoldH = (G == 4) ? 2 : 4;
-    // Choose per-phase prefetch batch depth to keep all 52 specializations strictly <= 128 regs
-    // (zero local spills at 2 blocks/SM on sm_86).
-    constexpr int kKBatch = (G == 16) ? ((KMode == kModeInt4AsymG32) ? 2 : 4)
-                                      : ((KMode == kModeInt4AsymG32) ? 4 : 8);
+    // Choose per-phase prefetch batch depth to keep spilling specializations within 128 regs
+    // at 2 blocks/SM on sm_86 without harming high-bandwidth Int4/K8V4 fast paths.
+    constexpr int kKBatch = (G == 16)
+                                ? 2
+                                : ((D == 256 && G == 8 &&
+                                    (KMode == kModeInt4AsymG32 || KMode == kModeInt6SymG32 ||
+                                     KMode == kModeInt5SymG32))
+                                       ? 4
+                                       : 8);
     constexpr int kVBatch = (G == 16)
-                                ? ((VMode == kModeInt4AsymG32 || VMode == kModeInt6SymG32 ||
-                                    VMode == kModeInt5SymG32)
-                                       ? 2
-                                       : 4)
-                                : ((VMode == kModeInt4AsymG32) ? 4 : 8);
+                                ? 2
+                                : ((D == 256 && G == 8 &&
+                                    (VMode == kModeInt4AsymG32 || VMode == kModeInt6SymG32 ||
+                                     VMode == kModeInt5SymG32))
+                                       ? 4
+                                       : 8);
     constexpr int kKBlkShift = (kKBatch == 8) ? 6 : ((kKBatch == 4) ? 5 : 4);
     constexpr int kKBlkMask = -((int)1 << kKBlkShift);
     constexpr int kVBlkShift = (kVBatch == 8) ? 6 : ((kVBatch == 4) ? 5 : 4);
@@ -586,17 +622,24 @@ __global__ void __launch_bounds__(256, 2)
 
     const int s = blockIdx.x;
     const int kvh = blockIdx.y;
+    const int row = blockIdx.z;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
 
-    const int chunk = (a.kv_len + a.splits - 1) / a.splits;
+    const int base_kv_len = (a.kv_len_ptr != nullptr) ? *(const int *)a.kv_len_ptr : a.kv_len;
+    const int row_kv_len = min(a.cells, max(0, base_kv_len + row));
+
+    const int chunk = (row_kv_len + a.splits - 1) / a.splits;
     const int k_begin = s * chunk;
-    const int k_end = min(a.kv_len, k_begin + chunk);
+    const int k_end = min(row_kv_len, k_begin + chunk);
     if (k_begin >= k_end) {
         if (tid < G) {
+            const size_t n_cells = (size_t)a.n_kv_head * a.splits;
             const size_t cell = (size_t)kvh * a.splits + s;
-            float *ml = (float *)a.part + cell * G * 2;
+            float *part_row =
+                (float *)a.part + (size_t)row * n_cells * (size_t)G * (size_t)(2 + D);
+            float *ml = part_row + cell * G * 2;
             ml[tid * 2] = -INFINITY;
             ml[tid * 2 + 1] = 0.0f;
         }
@@ -624,13 +667,14 @@ __global__ void __launch_bounds__(256, 2)
                     ? ((const __half *)a.k_sink + (size_t)kvh * a.sink_tokens * D)
                     : nullptr;
 
+            const float *q_row = (const float *)a.q + (size_t)row * a.n_head * D;
             float4 qv[G][kNq4];
             if (a.sign_seed != INFERENCE_CUDA_PACKED_HADAMARD_SKIP_SEED) {
                 float *s_q_all = reinterpret_cast<float *>(s_p);
                 float *s_fwht = s_q_all + G * D;
                 const float sgn =
                     (tid < D) ? inference::hadamard_rademacher_sign(a.sign_seed, tid) : 1.0f;
-                const float *q_base = (const float *)a.q + (size_t)kvh * G * D;
+                const float *q_base = q_row + (size_t)kvh * G * D;
 #pragma unroll
                 for (int g = 0; g < G; ++g) {
                     const float q_in = (tid < D) ? (q_base[(size_t)g * D + tid] * sgn) : 0.0f;
@@ -648,7 +692,7 @@ __global__ void __launch_bounds__(256, 2)
                 }
                 __syncthreads();
             } else {
-                const float *q_kvh = (const float *)a.q + (size_t)kvh * G * D + kDpL * lane;
+                const float *q_kvh = q_row + (size_t)kvh * G * D + kDpL * lane;
 #pragma unroll
                 for (int g = 0; g < G; ++g) {
                     const float *qh = q_kvh + (size_t)g * D;
@@ -896,9 +940,14 @@ __global__ void __launch_bounds__(256, 2)
 
             const bool is_first = (base == k_begin);
             const bool is_last = (base + kPeakTile >= k_end);
-            const size_t n_cells = (size_t)a.n_kv_head * a.splits;
-            const size_t cell = (size_t)kvh * a.splits + s;
-            float *ac_dst = (float *)a.part + n_cells * G * 2 + cell * G * D;
+            float *ac_dst = nullptr;
+            if (is_last) {
+                const size_t n_cells = (size_t)a.n_kv_head * a.splits;
+                const size_t cell = (size_t)kvh * a.splits + s;
+                float *part_row =
+                    (float *)a.part + (size_t)row * n_cells * (size_t)G * (size_t)(2 + D);
+                ac_dst = part_row + n_cells * G * 2 + cell * G * D;
+            }
 
 #pragma unroll
             for (int g0 = 0; g0 < G; g0 += kFoldH) {
@@ -933,14 +982,17 @@ __global__ void __launch_bounds__(256, 2)
     }
 
     if (tid < G) {
+        const size_t n_cells = (size_t)a.n_kv_head * a.splits;
         const size_t cell = (size_t)kvh * a.splits + s;
-        float *ml = (float *)a.part + cell * G * 2;
+        float *part_row = (float *)a.part + (size_t)row * n_cells * (size_t)G * (size_t)(2 + D);
+        float *ml = part_row + cell * G * 2;
         ml[tid * 2] = s_m_run[tid];
         ml[tid * 2 + 1] = s_l_run[tid];
     }
 }
 
-/* Shared split-KV FP32 combine using `attn_split_reduce.cuh`, with optional fused inverse FWHT. */
+/* Shared split-KV FP32 combine using `attn_split_reduce.cuh`, with optional fused inverse FWHT
+ * and optional fused Qwen/LoopStep SiLU output gate (`proj`, applied strictly after inverse R^T). */
 template <int D, int G>
 __global__ void attn_packed_combine_k(inference_cuda_attn_packed_decode_args a) {
     __shared__ float s_w[kMaxSplits];
@@ -949,13 +1001,16 @@ __global__ void attn_packed_combine_k(inference_cuda_attn_packed_decode_args a) 
     __shared__ float s_fwht[D];
 
     const int head_global = blockIdx.x;
+    const int row = blockIdx.y;
     const int kvh = head_global / G;
     const int g = head_global % G;
     const int d = threadIdx.x;
 
     const size_t n_cells = (size_t)a.n_kv_head * a.splits;
-    const float *ml = (const float *)a.part + ((size_t)kvh * a.splits * G + g) * 2;
-    const float *ac = (const float *)a.part + n_cells * G * 2 +
+    const size_t row_part_floats = n_cells * (size_t)G * (size_t)(2 + D);
+    const float *part_row = (const float *)a.part + (size_t)row * row_part_floats;
+    const float *ml = part_row + ((size_t)kvh * a.splits * G + g) * 2;
+    const float *ac = part_row + n_cells * G * 2 +
                       ((size_t)kvh * a.splits * G + g) * D + d;
     const size_t ml_step = (size_t)G * 2;
     const size_t ac_step = (size_t)G * D;
@@ -976,7 +1031,205 @@ __global__ void attn_packed_combine_k(inference_cuda_attn_packed_decode_args a) 
         const float sgn = inference::hadamard_rademacher_sign(a.sign_seed, d);
         val = inference::fwht_block<D>(val, s_fwht) * sgn;
     }
-    ((float *)a.out)[(size_t)head_global * D + d] = val;
+    if (a.proj != nullptr) {
+        const float gate =
+            ((const float *)a.proj)[(size_t)row * a.ld + (size_t)head_global * 2 * D + D + d];
+        val *= 1.0f / (1.0f + expf(-gate));
+    }
+    ((float *)a.out)[((size_t)row * a.n_head + head_global) * D + d] = val;
+}
+
+/* Tiled causal chunk prefill (`BQ=16` query rows x `BK=16` keys, 33 KiB smem, 16x K/V unpack reuse)
+ * directly over genuine packed K/V planes with zero full-cache dequantization. */
+template <int D, int KMode, int VMode>
+__global__ void __launch_bounds__(256, 2)
+    attn_packed_prefill_k(inference_cuda_attn_packed_decode_args a) {
+    constexpr int kDpL = D / 32;
+    constexpr int kBQ = 16;
+    constexpr int kBK = 16;
+
+    __shared__ float s_k[kBK][D];
+    __shared__ float s_v[kBK][D];
+    __shared__ float s_fwht[D];
+
+    const int row_base = (int)blockIdx.x * kBQ;
+    const int head_global = (int)blockIdx.y;
+    const int g_ratio = a.n_head / a.n_kv_head;
+    const int kvh = head_global / g_ratio;
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int rows_in_tile = min(kBQ, a.m - row_base);
+    if (rows_in_tile <= 0) return;
+
+    const bool use_had = (a.sign_seed != INFERENCE_CUDA_PACKED_HADAMARD_SKIP_SEED);
+    const float sgn = (use_had && tid < D)
+                          ? inference::hadamard_rademacher_sign(a.sign_seed, tid)
+                          : 1.0f;
+
+    // Load (and optionally Hadamard-rotate) up to 16 query rows into s_k staging.
+    for (int rr = 0; rr < rows_in_tile; ++rr) {
+        const int r = row_base + rr;
+        float q_val =
+            (tid < D) ? ((const float *)a.q)[((size_t)r * a.n_head + head_global) * D + tid] : 0.0f;
+        if (use_had) {
+            q_val = inference::fwht_block<D>(q_val * sgn, s_fwht);
+        }
+        if (tid < D) {
+            s_k[rr][tid] = q_val * a.scale;
+        }
+    }
+    __syncthreads();
+
+    // Each warp owns 2 query rows: rr0 = 2*warp, rr1 = 2*warp + 1.
+    const int rr0 = 2 * warp;
+    const int rr1 = rr0 + 1;
+    const bool v0 = (rr0 < rows_in_tile);
+    const bool v1 = (rr1 < rows_in_tile);
+    const int lim0 = v0 ? min(a.kv_len, a.p0 + row_base + rr0 + 1) : 0;
+    const int lim1 = v1 ? min(a.kv_len, a.p0 + row_base + rr1 + 1) : 0;
+
+    float q0[kDpL];
+    float q1[kDpL];
+    float acc0[kDpL];
+    float acc1[kDpL];
+#pragma unroll
+    for (int i = 0; i < kDpL; ++i) {
+        q0[i] = v0 ? s_k[rr0][kDpL * lane + i] : 0.0f;
+        q1[i] = v1 ? s_k[rr1][kDpL * lane + i] : 0.0f;
+        acc0[i] = 0.0f;
+        acc1[i] = 0.0f;
+    }
+    float m0 = -INFINITY;
+    float l0 = 0.0f;
+    float m1 = -INFINITY;
+    float l1 = 0.0f;
+    __syncthreads();
+
+    const void *k_lo_h = plane_lo_head_base<D, KMode>(a.k_lo, kvh, a.cells);
+    const void *k_hi_h = plane_hi_head_base<D, KMode>(a.k_hi, kvh, a.cells);
+    const void *k_sc_h = plane_scale_head_base<D, KMode>(a.k_scales, kvh, a.cells);
+    const void *v_lo_h = plane_lo_head_base<D, VMode>(a.v_lo, kvh, a.cells);
+    const void *v_hi_h = plane_hi_head_base<D, VMode>(a.v_hi, kvh, a.cells);
+    const void *v_sc_h = plane_scale_head_base<D, VMode>(a.v_scales, kvh, a.cells);
+    const void *k_sink_h =
+        (a.sink_tokens > 0) ? ((const __half *)a.k_sink + (size_t)kvh * a.sink_tokens * D) : nullptr;
+    const void *v_sink_h =
+        (a.sink_tokens > 0) ? ((const __half *)a.v_sink + (size_t)kvh * a.sink_tokens * D) : nullptr;
+
+    const int max_k = min(a.kv_len, a.p0 + row_base + rows_in_tile);
+    for (int k_base = 0; k_base < max_k; k_base += kBK) {
+        const int tile_k = min(kBK, max_k - k_base);
+        // Cooperatively unpack 16 K and 16 V rows (2 rows per warp) into s_k / s_v.
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int bk = 2 * warp + sub;
+            if (bk < tile_k) {
+                const int pos = k_base + bk;
+                float kf[kDpL];
+                float vf[kDpL];
+                if (pos < a.sink_tokens) {
+                    load_sink_lane<D>(k_sink_h, pos, lane, kf);
+                    load_sink_lane<D>(v_sink_h, pos, lane, vf);
+                } else {
+                    const auto kw = fetch_key_word<D, KMode>(k_lo_h, k_hi_h, k_sc_h, (size_t)pos, lane);
+                    const auto vw = fetch_key_word<D, VMode>(v_lo_h, v_hi_h, v_sc_h, (size_t)pos, lane);
+                    float ksf, kmn, vsf, vmn;
+                    unpack_unscaled_word<D, KMode>(kw, kf, ksf, kmn);
+                    unpack_unscaled_word<D, VMode>(vw, vf, vsf, vmn);
+#pragma unroll
+                    for (int i = 0; i < kDpL; ++i) {
+                        kf[i] = fmaf(kf[i], ksf, kmn);
+                        vf[i] = fmaf(vf[i], vsf, vmn);
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < kDpL; ++i) {
+                    s_k[bk][kDpL * lane + i] = kf[i];
+                    s_v[bk][kDpL * lane + i] = vf[i];
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int bk = 0; bk < tile_k; ++bk) {
+            const int pos = k_base + bk;
+            if (v0 && pos < lim0) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < kDpL; ++i) {
+                    dot = fmaf(q0[i], s_k[bk][kDpL * lane + i], dot);
+                }
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffffu, dot, o);
+                }
+                const float m_new = fmaxf(m0, dot);
+                const float corr = (m0 == -INFINITY) ? 0.0f : expf(m0 - m_new);
+                const float w = expf(dot - m_new);
+                l0 = l0 * corr + w;
+                m0 = m_new;
+#pragma unroll
+                for (int i = 0; i < kDpL; ++i) {
+                    acc0[i] = fmaf(w, s_v[bk][kDpL * lane + i], acc0[i] * corr);
+                }
+            }
+            if (v1 && pos < lim1) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < kDpL; ++i) {
+                    dot = fmaf(q1[i], s_k[bk][kDpL * lane + i], dot);
+                }
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffffu, dot, o);
+                }
+                const float m_new = fmaxf(m1, dot);
+                const float corr = (m1 == -INFINITY) ? 0.0f : expf(m1 - m_new);
+                const float w = expf(dot - m_new);
+                l1 = l1 * corr + w;
+                m1 = m_new;
+#pragma unroll
+                for (int i = 0; i < kDpL; ++i) {
+                    acc1[i] = fmaf(w, s_v[bk][kDpL * lane + i], acc1[i] * corr);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    if (v0) {
+#pragma unroll
+        for (int i = 0; i < kDpL; ++i) {
+            s_v[rr0][kDpL * lane + i] = acc0[i] * inv0;
+        }
+    }
+    if (v1) {
+#pragma unroll
+        for (int i = 0; i < kDpL; ++i) {
+            s_v[rr1][kDpL * lane + i] = acc1[i] * inv1;
+        }
+    }
+    __syncthreads();
+
+    for (int rr = 0; rr < rows_in_tile; ++rr) {
+        const int r = row_base + rr;
+        float val = (tid < D) ? s_v[rr][tid] : 0.0f;
+        if (a.apply_inverse_out != 0 && use_had) {
+            val = inference::fwht_block<D>(val, s_fwht) * sgn;
+        }
+        if (tid < D) {
+            if (a.proj != nullptr) {
+                const float gate =
+                    ((const float *)a.proj)[(size_t)r * a.ld + (size_t)head_global * 2 * D + D + tid];
+                val *= 1.0f / (1.0f + expf(-gate));
+            }
+            ((float *)a.out)[((size_t)r * a.n_head + head_global) * D + tid] = val;
+        }
+    }
 }
 
 bool aligned(const void *p, size_t n) { return ((uintptr_t)p & (n - 1)) == 0; }
@@ -1021,7 +1274,8 @@ int dispatch_pack(const inference_cuda_kv_packed_pack_args &a, cudaStream_t s) {
 
 template <int D, int G>
 int dispatch_decode_dg(const inference_cuda_attn_packed_decode_args &a, cudaStream_t s) {
-    const dim3 pgrid((unsigned)a.splits, (unsigned)a.n_kv_head);
+    const unsigned m_rows = (unsigned)a.m;
+    const dim3 pgrid((unsigned)a.splits, (unsigned)a.n_kv_head, m_rows);
     if (a.k_mode == kModeInt4SymG32 && a.v_mode == kModeInt4SymG32) {
         attn_packed_peak_part_k<D, G, kModeInt4SymG32, kModeInt4SymG32><<<pgrid, 256, 0, s>>>(a);
     } else if (a.k_mode == kModeInt4SymG64 && a.v_mode == kModeInt4SymG64) {
@@ -1043,7 +1297,33 @@ int dispatch_decode_dg(const inference_cuda_attn_packed_decode_args &a, cudaStre
     }
     const cudaError_t err1 = cudaGetLastError();
     if (err1 != cudaSuccess) return (int)err1;
-    attn_packed_combine_k<D, G><<<(unsigned)a.n_head, D, 0, s>>>(a);
+    const dim3 cgrid((unsigned)a.n_head, m_rows);
+    attn_packed_combine_k<D, G><<<cgrid, D, 0, s>>>(a);
+    return 0;
+}
+
+template <int D>
+int dispatch_prefill_d(const inference_cuda_attn_packed_decode_args &a, cudaStream_t s) {
+    const dim3 grid((unsigned)((a.m + 15) / 16), (unsigned)a.n_head);
+    if (a.k_mode == kModeInt4SymG32 && a.v_mode == kModeInt4SymG32) {
+        attn_packed_prefill_k<D, kModeInt4SymG32, kModeInt4SymG32><<<grid, 256, 0, s>>>(a);
+    } else if (a.k_mode == kModeInt4SymG64 && a.v_mode == kModeInt4SymG64) {
+        attn_packed_prefill_k<D, kModeInt4SymG64, kModeInt4SymG64><<<grid, 256, 0, s>>>(a);
+    } else if (a.k_mode == kModeInt4AsymG32 && a.v_mode == kModeInt4AsymG32) {
+        attn_packed_prefill_k<D, kModeInt4AsymG32, kModeInt4AsymG32><<<grid, 256, 0, s>>>(a);
+    } else if (a.k_mode == kModeInt6SymG32 && a.v_mode == kModeInt6SymG32) {
+        attn_packed_prefill_k<D, kModeInt6SymG32, kModeInt6SymG32><<<grid, 256, 0, s>>>(a);
+    } else if (a.k_mode == kModeInt5SymG32 && a.v_mode == kModeInt5SymG32) {
+        attn_packed_prefill_k<D, kModeInt5SymG32, kModeInt5SymG32><<<grid, 256, 0, s>>>(a);
+    } else if (a.k_mode == kModeInt8SymG32 && a.v_mode == kModeInt4SymG32) {
+        attn_packed_prefill_k<D, kModeInt8SymG32, kModeInt4SymG32><<<grid, 256, 0, s>>>(a);
+    } else if (a.k_mode == kModeInt8SymG32 && a.v_mode == kModeInt4AsymG32) {
+        attn_packed_prefill_k<D, kModeInt8SymG32, kModeInt4AsymG32><<<grid, 256, 0, s>>>(a);
+    } else if (a.k_mode == kModeInt6SymG32 && a.v_mode == kModeInt4SymG32) {
+        attn_packed_prefill_k<D, kModeInt6SymG32, kModeInt4SymG32><<<grid, 256, 0, s>>>(a);
+    } else {
+        return INFERENCE_CUDA_INVALID_ARGUMENT;
+    }
     return 0;
 }
 
@@ -1063,10 +1343,12 @@ extern "C" int inference_cuda_kv_packed_pack_launch(const inference_cuda_kv_pack
             (a->sink_tokens > 0 &&
              (a->k_sink == nullptr || a->v_sink == nullptr || !aligned(a->k_sink, 4) ||
               !aligned(a->v_sink, 4))) ||
-            !mode_pair_supported(a->k_mode, a->v_mode) || a->pos0 < 0 || a->rows < 1 ||
+            (a->pos_ptr != nullptr && !aligned(a->pos_ptr, 4)) ||
+            (a->status_ptr != nullptr && !aligned(a->status_ptr, 4)) ||
+            !mode_pair_supported(a->k_mode, a->v_mode) || a->rows < 1 ||
             a->rows > kMaxRows || a->n_kv_head < 1 || a->n_kv_head > kMaxKvHeads ||
             (a->head_dim != 128 && a->head_dim != 256) || a->cells < 1 || a->cells > kMaxCells ||
-            (long long)a->pos0 + a->rows > a->cells) {
+            (a->pos_ptr == nullptr && (a->pos0 < 0 || (long long)a->pos0 + a->rows > a->cells))) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         cudaStream_t s = static_cast<cudaStream_t>(stream);
@@ -1090,6 +1372,8 @@ extern "C" int inference_cuda_attn_packed_decode_launch(
             a->out == nullptr || !aligned(a->q, 4) || !aligned(a->k_lo, 4) ||
             !aligned(a->k_scales, 4) || !aligned(a->v_lo, 4) || !aligned(a->v_scales, 4) ||
             !aligned(a->part, 4) || !aligned(a->out, 4) ||
+            (a->kv_len_ptr != nullptr && !aligned(a->kv_len_ptr, 4)) ||
+            (a->proj != nullptr && (!aligned(a->proj, 4) || a->ld < 2 * a->n_head * a->head_dim)) ||
             (mode_needs_hi(a->k_mode) && (a->k_hi == nullptr || !aligned(a->k_hi, 4))) ||
             (mode_needs_hi(a->v_mode) && (a->v_hi == nullptr || !aligned(a->v_hi, 4))) ||
             (a->sink_tokens < 0) ||
@@ -1100,8 +1384,10 @@ extern "C" int inference_cuda_attn_packed_decode_launch(
             a->scale <= 0.0f || a->n_head < 1 || a->n_head > kMaxHeads || a->n_kv_head < 1 ||
             a->n_kv_head > kMaxKvHeads || (a->n_head % a->n_kv_head) != 0 ||
             (a->head_dim != 128 && a->head_dim != 256) || a->cells < 1 || a->cells > kMaxCells ||
-            a->kv_len < 1 || a->kv_len > a->cells || a->splits < 1 || a->splits > kMaxSplits ||
-            (a->apply_inverse_out != 0 && a->apply_inverse_out != 1) || a->reserved != 0) {
+            a->m < 1 || a->m > 16 ||
+            (a->kv_len_ptr == nullptr && (a->kv_len < 1 || (long long)a->kv_len + a->m - 1 > a->cells)) ||
+            a->splits < 1 || a->splits > kMaxSplits ||
+            (a->apply_inverse_out != 0 && a->apply_inverse_out != 1)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const int g = a->n_head / a->n_kv_head;
@@ -1116,6 +1402,46 @@ extern "C" int inference_cuda_attn_packed_decode_launch(
         } else if (a->head_dim == 128 && g == 16) {
             rc = dispatch_decode_dg<128, 16>(*a, s);
         }
+        if (rc != 0) {
+            report_stage(out_stage, INFERENCE_CUDA_STAGE_LAUNCH);
+            return rc;
+        }
+        Failure f;
+        f.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, f.stage);
+        return (int)f.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_attn_packed_prefill_launch(
+    const inference_cuda_attn_packed_decode_args *a, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (a == nullptr || a->q == nullptr || a->k_lo == nullptr || a->k_scales == nullptr ||
+            a->v_lo == nullptr || a->v_scales == nullptr || a->out == nullptr ||
+            !aligned(a->q, 4) || !aligned(a->k_lo, 4) || !aligned(a->k_scales, 4) ||
+            !aligned(a->v_lo, 4) || !aligned(a->v_scales, 4) || !aligned(a->out, 4) ||
+            (a->proj != nullptr && (!aligned(a->proj, 4) || a->ld < 2 * a->n_head * a->head_dim)) ||
+            (mode_needs_hi(a->k_mode) && (a->k_hi == nullptr || !aligned(a->k_hi, 4))) ||
+            (mode_needs_hi(a->v_mode) && (a->v_hi == nullptr || !aligned(a->v_hi, 4))) ||
+            (a->sink_tokens < 0) ||
+            (a->sink_tokens > 0 &&
+             (a->k_sink == nullptr || a->v_sink == nullptr || !aligned(a->k_sink, 4) ||
+              !aligned(a->v_sink, 4))) ||
+            !mode_pair_supported(a->k_mode, a->v_mode) || !isfinite(a->scale) ||
+            a->scale <= 0.0f || a->n_head < 1 || a->n_head > kMaxHeads || a->n_kv_head < 1 ||
+            a->n_kv_head > kMaxKvHeads || (a->n_head % a->n_kv_head) != 0 ||
+            (a->head_dim != 128 && a->head_dim != 256) || a->cells < 1 || a->cells > kMaxCells ||
+            a->m < 1 || a->m > kMaxRows || a->p0 < 0 || a->kv_len < 1 || a->kv_len > a->cells ||
+            (long long)a->p0 + a->m > a->kv_len ||
+            (a->apply_inverse_out != 0 && a->apply_inverse_out != 1)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        cudaStream_t s = static_cast<cudaStream_t>(stream);
+        const int rc =
+            (a->head_dim == 256) ? dispatch_prefill_d<256>(*a, s) : dispatch_prefill_d<128>(*a, s);
         if (rc != 0) {
             report_stage(out_stage, INFERENCE_CUDA_STAGE_LAUNCH);
             return rc;

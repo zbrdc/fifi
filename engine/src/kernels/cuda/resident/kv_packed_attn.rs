@@ -19,7 +19,8 @@ use crate::kernels::cuda::context::{
 use crate::kernels::cuda::native::resident::kv_packed_attn::{
     AttnPackedDecodeRaw, KV_PACKED_INT4_ASYM_G32, KV_PACKED_INT4_SYM_G32, KV_PACKED_INT4_SYM_G64,
     KV_PACKED_INT5_SYM_G32, KV_PACKED_INT6_SYM_G32, KV_PACKED_INT8_SYM_G32, KvPackedPackRaw,
-    PACKED_HADAMARD_SKIP_SEED, attn_packed_decode_launch, kv_packed_pack_launch,
+    PACKED_HADAMARD_SKIP_SEED, attn_packed_decode_launch, attn_packed_prefill_launch,
+    kv_packed_pack_launch,
 };
 
 pub(crate) const HADAMARD_SKIP_SEED: u64 = PACKED_HADAMARD_SKIP_SEED;
@@ -124,17 +125,28 @@ impl KvPackedPlaneMode {
     }
 }
 
-/// Pure byte size of the split-KV partial scratch buffer (`f32 [n_kv_head][splits][G][2 + D]`).
+/// Pure byte size of the split-KV partial scratch buffer for `m` rows
+/// (`f32 [m][n_kv_head][splits][G][2 + D]`).
+pub(crate) fn attn_packed_part_bytes_for(
+    m: usize,
+    n_head: usize,
+    splits: usize,
+    head_dim: usize,
+) -> Result<usize, EngError> {
+    m.checked_mul(n_head)
+        .and_then(|v| v.checked_mul(splits))
+        .and_then(|v| v.checked_mul(2 + head_dim))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| EngError::MemoryPlan("attn_packed_part_bytes overflow".into()))
+}
+
+/// Pure byte size of the 1-row split-KV partial scratch buffer (`f32 [n_kv_head][splits][G][2 + D]`).
 pub(crate) fn attn_packed_part_bytes(
     n_head: usize,
     splits: usize,
     head_dim: usize,
 ) -> Result<usize, EngError> {
-    n_head
-        .checked_mul(splits)
-        .and_then(|v| v.checked_mul(2 + head_dim))
-        .and_then(|v| v.checked_mul(4))
-        .ok_or_else(|| EngError::MemoryPlan("attn_packed_part_bytes overflow".into()))
+    attn_packed_part_bytes_for(1, n_head, splits, head_dim)
 }
 
 /// Pure byte size of one FP16 sink sidecar plane (`fp16 [n_kv_head][sink_tokens][head_dim]`).
@@ -208,6 +220,10 @@ pub(crate) struct KvPackedPackCall<'b> {
     pub(crate) v_plane: KvPackedPlane<'b>,
     pub(crate) k_sink: Option<DeviceRange<'b>>,
     pub(crate) v_sink: Option<DeviceRange<'b>>,
+    /// Optional device `i32` position word (CUDA graph safe; overrides `pos0` when `Some`).
+    pub(crate) pos_ptr: Option<DeviceRange<'b>>,
+    /// Optional device `i32` status word written `1` on out-of-range device position.
+    pub(crate) status_ptr: Option<DeviceRange<'b>>,
     pub(crate) sign_seed: u64,
     pub(crate) pos0: usize,
     pub(crate) rows: usize,
@@ -226,14 +242,43 @@ pub(crate) struct AttnPackedDecodeCall<'b> {
     pub(crate) v_sink: Option<DeviceRange<'b>>,
     pub(crate) part: DeviceRange<'b>,
     pub(crate) out: DeviceRange<'b>,
+    /// Optional device `i32` key count word for token 0 (token `t` attends to `kv_len + t`).
+    pub(crate) kv_len_ptr: Option<DeviceRange<'b>>,
+    /// Optional `[m][ld]` strided Q|gate projection for fused Qwen/LoopStep SiLU output gate.
+    pub(crate) proj: Option<DeviceRange<'b>>,
     pub(crate) sign_seed: u64,
     pub(crate) scale: f32,
+    pub(crate) m: usize,
+    pub(crate) ld: usize,
     pub(crate) n_head: usize,
     pub(crate) n_kv_head: usize,
     pub(crate) head_dim: usize,
     pub(crate) cells: usize,
     pub(crate) kv_len: usize,
     pub(crate) splits: usize,
+    pub(crate) sink_tokens: usize,
+    pub(crate) apply_inverse_out: bool,
+}
+
+/// Tiled causal chunk prefill call (`BQ=16, BK=16`) directly over genuine packed K/V planes.
+pub(crate) struct AttnPackedPrefillCall<'b> {
+    pub(crate) q: DeviceRange<'b>,
+    pub(crate) k_plane: KvPackedPlane<'b>,
+    pub(crate) v_plane: KvPackedPlane<'b>,
+    pub(crate) k_sink: Option<DeviceRange<'b>>,
+    pub(crate) v_sink: Option<DeviceRange<'b>>,
+    pub(crate) out: DeviceRange<'b>,
+    pub(crate) proj: Option<DeviceRange<'b>>,
+    pub(crate) sign_seed: u64,
+    pub(crate) scale: f32,
+    pub(crate) m: usize,
+    pub(crate) ld: usize,
+    pub(crate) p0: usize,
+    pub(crate) n_head: usize,
+    pub(crate) n_kv_head: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) cells: usize,
+    pub(crate) kv_len: usize,
     pub(crate) sink_tokens: usize,
     pub(crate) apply_inverse_out: bool,
 }
@@ -281,10 +326,11 @@ impl CudaContext {
         if !(1..=MAX_ROWS).contains(&call.rows) || !(1..=MAX_CELLS).contains(&call.cells) {
             return Err(rule(TAG, "rows or cells out of range"));
         }
-        if call
-            .pos0
-            .checked_add(call.rows)
-            .is_none_or(|e| e > call.cells)
+        if call.pos_ptr.is_none()
+            && call
+                .pos0
+                .checked_add(call.rows)
+                .is_none_or(|e| e > call.cells)
         {
             return Err(rule(TAG, "pos0 + rows exceeds cells"));
         }
@@ -340,10 +386,18 @@ impl CudaContext {
             written.push(Claim::of("k_sink", ks, sbytes));
             written.push(Claim::of("v_sink", vs, sbytes));
         }
-        let read = [
+        let mut read = vec![
             Claim::of("k", &call.k, in_bytes),
             Claim::of("v", &call.v, in_bytes),
         ];
+        if let Some(ref pos) = call.pos_ptr {
+            require_fit("pos_ptr", pos, 4, 4)?;
+            read.push(Claim::of("pos_ptr", pos, 4));
+        }
+        if let Some(ref st) = call.status_ptr {
+            require_fit("status_ptr", st, 4, 4)?;
+            written.push(Claim::of("status_ptr", st, 4));
+        }
         check_disjoint(&written, &read)?;
 
         let raw = KvPackedPackRaw {
@@ -375,6 +429,16 @@ impl CudaContext {
                 .as_ref()
                 .map(|r| self.raw_range(r))
                 .transpose()?,
+            pos_ptr: call
+                .pos_ptr
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
+            status_ptr: call
+                .status_ptr
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
             sign_seed: call.sign_seed,
             k_mode: call.k_plane.mode.abi_code(),
             v_mode: call.v_plane.mode.abi_code(),
@@ -402,18 +466,29 @@ impl CudaContext {
         if !call.scale.is_finite() || call.scale <= 0.0 {
             return Err(rule(TAG, "scale must be positive and finite"));
         }
-        if !(1..=MAX_CELLS).contains(&call.cells)
-            || !(1..=call.cells).contains(&call.kv_len)
+        if !(1..=16).contains(&call.m)
+            || !(1..=MAX_CELLS).contains(&call.cells)
             || !(1..=MAX_SPLITS).contains(&call.splits)
         {
-            return Err(rule(TAG, "cells, kv_len, or splits out of range"));
+            return Err(rule(TAG, "m, cells, or splits out of range"));
+        }
+        if call.kv_len_ptr.is_none()
+            && (call.kv_len == 0
+                || call
+                    .kv_len
+                    .checked_add(call.m - 1)
+                    .is_none_or(|e| e > call.cells))
+        {
+            return Err(rule(TAG, "kv_len out of range"));
         }
         let qo_bytes = call
-            .n_head
-            .checked_mul(call.head_dim)
+            .m
+            .checked_mul(call.n_head)
+            .and_then(|v| v.checked_mul(call.head_dim))
             .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| EngError::MemoryPlan("attn_packed_decode qo bytes overflow".into()))?;
-        let part_bytes = attn_packed_part_bytes(call.n_head, call.splits, call.head_dim)?;
+        let part_bytes =
+            attn_packed_part_bytes_for(call.m, call.n_head, call.splits, call.head_dim)?;
         require_fit("q", &call.q, qo_bytes, 4)?;
         require_fit("part", &call.part, part_bytes, 4)?;
         require_fit("out", &call.out, qo_bytes, 4)?;
@@ -450,6 +525,23 @@ impl CudaContext {
         }
         if let Some(ref hi) = call.v_plane.hi {
             read.push(Claim::of("v_hi", hi, v_hi_b));
+        }
+        if let Some(ref kvl) = call.kv_len_ptr {
+            require_fit("kv_len_ptr", kvl, 4, 4)?;
+            read.push(Claim::of("kv_len_ptr", kvl, 4));
+        }
+        if let Some(ref proj) = call.proj {
+            let min_ld = 2 * call.n_head * call.head_dim;
+            if call.ld < min_ld {
+                return Err(rule(TAG, "proj ld smaller than 2 * n_head * head_dim"));
+            }
+            let proj_bytes = call
+                .m
+                .checked_mul(call.ld)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| EngError::MemoryPlan("attn_packed_decode proj overflow".into()))?;
+            require_fit("proj", proj, proj_bytes, 4)?;
+            read.push(Claim::of("proj", proj, proj_bytes));
         }
         if call.sink_tokens > 0 {
             let sbytes = sink_sidecar_plane_bytes(call.n_kv_head, call.sink_tokens, call.head_dim)?;
@@ -496,8 +588,14 @@ impl CudaContext {
                 .as_ref()
                 .map(|r| self.raw_range(r))
                 .transpose()?,
-            part: self.raw_range(&call.part)?,
+            part: Some(self.raw_range(&call.part)?),
             out: self.raw_range(&call.out)?,
+            kv_len_ptr: call
+                .kv_len_ptr
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
+            proj: call.proj.as_ref().map(|r| self.raw_range(r)).transpose()?,
             sign_seed: call.sign_seed,
             scale: call.scale,
             k_mode: call.k_plane.mode.abi_code(),
@@ -510,9 +608,153 @@ impl CudaContext {
             splits: to_int(TAG, call.splits)?,
             sink_tokens: to_int(TAG, call.sink_tokens)?,
             apply_inverse_out: call.apply_inverse_out,
+            m: to_int(TAG, call.m)?,
+            ld: to_int(TAG, call.ld)?,
+            p0: 0,
         };
         self.launch_on(stream, move |raw_stream| {
             attn_packed_decode_launch(raw_stream, raw)
+        })
+    }
+
+    /// Runs tiled causal chunk prefill (`BQ=16, BK=16`) directly over genuine packed K/V planes.
+    pub(crate) fn attn_packed_prefill(
+        &self,
+        stream: &DeviceStream,
+        call: AttnPackedPrefillCall<'_>,
+    ) -> Result<(), EngError> {
+        const TAG: &str = "attn_packed_prefill";
+        self.ensure_usable()?;
+        check_geometry(TAG, call.head_dim, Some(call.n_head), call.n_kv_head)?;
+        if !call.scale.is_finite() || call.scale <= 0.0 {
+            return Err(rule(TAG, "scale must be positive and finite"));
+        }
+        if !(1..=MAX_ROWS).contains(&call.m)
+            || !(1..=MAX_CELLS).contains(&call.cells)
+            || !(1..=call.cells).contains(&call.kv_len)
+            || call.p0.checked_add(call.m).is_none_or(|e| e > call.kv_len)
+        {
+            return Err(rule(TAG, "m, p0, cells, or kv_len out of range"));
+        }
+        let qo_bytes = call
+            .m
+            .checked_mul(call.n_head)
+            .and_then(|v| v.checked_mul(call.head_dim))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| EngError::MemoryPlan("attn_packed_prefill qo bytes overflow".into()))?;
+        require_fit("q", &call.q, qo_bytes, 4)?;
+        require_fit("out", &call.out, qo_bytes, 4)?;
+        let (k_lo_b, k_hi_b, k_sc_b) = check_plane(
+            TAG,
+            "k_plane",
+            &call.k_plane,
+            call.n_kv_head,
+            call.cells,
+            call.head_dim,
+        )?;
+        let (v_lo_b, v_hi_b, v_sc_b) = check_plane(
+            TAG,
+            "v_plane",
+            &call.v_plane,
+            call.n_kv_head,
+            call.cells,
+            call.head_dim,
+        )?;
+
+        let written = [Claim::of("out", &call.out, qo_bytes)];
+        let mut read = vec![
+            Claim::of("q", &call.q, qo_bytes),
+            Claim::of("k_lo", &call.k_plane.lo, k_lo_b),
+            Claim::of("k_scales", &call.k_plane.scales, k_sc_b),
+            Claim::of("v_lo", &call.v_plane.lo, v_lo_b),
+            Claim::of("v_scales", &call.v_plane.scales, v_sc_b),
+        ];
+        if let Some(ref hi) = call.k_plane.hi {
+            read.push(Claim::of("k_hi", hi, k_hi_b));
+        }
+        if let Some(ref hi) = call.v_plane.hi {
+            read.push(Claim::of("v_hi", hi, v_hi_b));
+        }
+        if let Some(ref proj) = call.proj {
+            let min_ld = 2 * call.n_head * call.head_dim;
+            if call.ld < min_ld {
+                return Err(rule(TAG, "proj ld smaller than 2 * n_head * head_dim"));
+            }
+            let proj_bytes = call
+                .m
+                .checked_mul(call.ld)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| EngError::MemoryPlan("attn_packed_prefill proj overflow".into()))?;
+            require_fit("proj", proj, proj_bytes, 4)?;
+            read.push(Claim::of("proj", proj, proj_bytes));
+        }
+        if call.sink_tokens > 0 {
+            let sbytes = sink_sidecar_plane_bytes(call.n_kv_head, call.sink_tokens, call.head_dim)?;
+            let ks = call
+                .k_sink
+                .as_ref()
+                .ok_or_else(|| rule(TAG, "sink_tokens > 0 requires k_sink"))?;
+            let vs = call
+                .v_sink
+                .as_ref()
+                .ok_or_else(|| rule(TAG, "sink_tokens > 0 requires v_sink"))?;
+            require_fit("k_sink", ks, sbytes, 4)?;
+            require_fit("v_sink", vs, sbytes, 4)?;
+            read.push(Claim::of("k_sink", ks, sbytes));
+            read.push(Claim::of("v_sink", vs, sbytes));
+        }
+        check_disjoint(&written, &read)?;
+
+        let raw = AttnPackedDecodeRaw {
+            q: self.raw_range(&call.q)?,
+            k_lo: self.raw_range(&call.k_plane.lo)?,
+            k_hi: call
+                .k_plane
+                .hi
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
+            k_scales: self.raw_range(&call.k_plane.scales)?,
+            v_lo: self.raw_range(&call.v_plane.lo)?,
+            v_hi: call
+                .v_plane
+                .hi
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
+            v_scales: self.raw_range(&call.v_plane.scales)?,
+            k_sink: call
+                .k_sink
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
+            v_sink: call
+                .v_sink
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
+            part: None,
+            out: self.raw_range(&call.out)?,
+            kv_len_ptr: None,
+            proj: call.proj.as_ref().map(|r| self.raw_range(r)).transpose()?,
+            sign_seed: call.sign_seed,
+            scale: call.scale,
+            k_mode: call.k_plane.mode.abi_code(),
+            v_mode: call.v_plane.mode.abi_code(),
+            n_head: to_int(TAG, call.n_head)?,
+            n_kv_head: to_int(TAG, call.n_kv_head)?,
+            head_dim: to_int(TAG, call.head_dim)?,
+            cells: to_int(TAG, call.cells)?,
+            kv_len: to_int(TAG, call.kv_len)?,
+            splits: 1,
+            sink_tokens: to_int(TAG, call.sink_tokens)?,
+            apply_inverse_out: call.apply_inverse_out,
+            m: to_int(TAG, call.m)?,
+            ld: to_int(TAG, call.ld)?,
+            p0: to_int(TAG, call.p0)?,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            attn_packed_prefill_launch(raw_stream, raw)
         })
     }
 }
@@ -1030,6 +1272,8 @@ mod tests {
                     v_plane: v_bufs.as_plane().unwrap(),
                     k_sink: d_k_sink.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
                     v_sink: d_v_sink.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                    pos_ptr: None,
+                    status_ptr: None,
                     sign_seed,
                     pos0: 0,
                     rows: c1,
@@ -1052,6 +1296,8 @@ mod tests {
                         v_plane: v_bufs.as_plane().unwrap(),
                         k_sink: d_k_sink.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
                         v_sink: d_v_sink.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                        pos_ptr: None,
+                        status_ptr: None,
                         sign_seed,
                         pos0: c1,
                         rows: kv_len - c1,
@@ -1079,8 +1325,12 @@ mod tests {
                         v_sink: d_v_sink.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
                         part: d_part.range(0, d_part.bytes()).unwrap(),
                         out: d_out.range(0, d_out.bytes()).unwrap(),
+                        kv_len_ptr: None,
+                        proj: None,
                         sign_seed,
                         scale,
+                        m: 1,
+                        ld: 0,
                         n_head,
                         n_kv_head,
                         head_dim,
@@ -1187,11 +1437,552 @@ mod tests {
     }
 
     fn sample_window_power_watts() -> Option<f64> {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(250));
         let w0 = sample_gpu_power_watts()?;
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        std::thread::sleep(std::time::Duration::from_millis(250));
         let w1 = sample_gpu_power_watts()?;
-        Some(0.5 * (w0 + w1))
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let w2 = sample_gpu_power_watts()?;
+        Some((w0 + w1 + w2) / 3.0)
+    }
+
+    #[test]
+    fn phase_c_s2_prefill_multirow_gate_device_ptrs_and_degenerate_parity() {
+        if !testkit::device_present("phase_c_s2_expanded_parity") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda context");
+        let stream = ctx.stream().expect("cuda stream");
+
+        // 1. Causal chunk prefill (`attn_packed_prefill`) with fused SiLU proj gate, Hadamard,
+        //    FP16 sink boundary crossing, and non-multiple-of-16 row counts (`m in {1, 7, 16, 33}`).
+        type PrefillCase = (
+            &'static str,
+            usize,
+            usize,
+            usize,
+            KvPackedPlaneMode,
+            KvPackedPlaneMode,
+            u64,
+            usize,
+            usize,
+            usize,
+        );
+        let prefill_cases: &[PrefillCase] = &[
+            (
+                "pf_q36_int4_g32_dh_s4_p0",
+                16,
+                2,
+                256,
+                KvPackedPlaneMode::Int4SymG32,
+                KvPackedPlaneMode::Int4SymG32,
+                KvTransformMeta::FWHT_D256_SINK4_F16.layer_seed(0),
+                4,
+                0,
+                33,
+            ),
+            (
+                "pf_q36_int4_g64_dh_s4_cont",
+                16,
+                2,
+                256,
+                KvPackedPlaneMode::Int4SymG64,
+                KvPackedPlaneMode::Int4SymG64,
+                KvTransformMeta::FWHT_D256_SINK4_F16.layer_seed(1),
+                4,
+                13,
+                19,
+            ),
+            (
+                "pf_q36_int6_g32_dh",
+                16,
+                2,
+                256,
+                KvPackedPlaneMode::Int6SymG32,
+                KvPackedPlaneMode::Int6SymG32,
+                KvTransformMeta::FWHT_Q8_D256.layer_seed(2),
+                0,
+                0,
+                16,
+            ),
+            (
+                "pf_q36_int5_g32_dh",
+                16,
+                2,
+                256,
+                KvPackedPlaneMode::Int5SymG32,
+                KvPackedPlaneMode::Int5SymG32,
+                KvTransformMeta::FWHT_Q8_D256.layer_seed(3),
+                0,
+                7,
+                17,
+            ),
+            (
+                "pf_q36_k8v4_sym_dh",
+                16,
+                2,
+                256,
+                KvPackedPlaneMode::Int8SymG32,
+                KvPackedPlaneMode::Int4SymG32,
+                KvTransformMeta::FWHT_Q8_D256.layer_seed(4),
+                0,
+                0,
+                7,
+            ),
+            (
+                "pf_q36_k8v4_asym_h",
+                16,
+                2,
+                256,
+                KvPackedPlaneMode::Int8SymG32,
+                KvPackedPlaneMode::Int4AsymG32,
+                0,
+                0,
+                0,
+                16,
+            ),
+            (
+                "pf_q36_int4_asym_h_s4",
+                16,
+                2,
+                256,
+                KvPackedPlaneMode::Int4AsymG32,
+                KvPackedPlaneMode::Int4AsymG32,
+                0,
+                4,
+                2,
+                15,
+            ),
+            (
+                "pf_minicpm5_d128_g16_int4_s4",
+                32,
+                2,
+                128,
+                KvPackedPlaneMode::Int4SymG32,
+                KvPackedPlaneMode::Int4SymG32,
+                KvTransformMeta::FWHT_Q8_D128_SINK4_F16.layer_seed(0),
+                4,
+                0,
+                21,
+            ),
+            (
+                "pf_flint_d128_g8_int6_plain",
+                16,
+                2,
+                128,
+                KvPackedPlaneMode::Int6SymG32,
+                KvPackedPlaneMode::Int6SymG32,
+                HADAMARD_SKIP_SEED,
+                0,
+                5,
+                11,
+            ),
+            (
+                "pf_sensenova_d256_g4_k6v4",
+                8,
+                2,
+                256,
+                KvPackedPlaneMode::Int6SymG32,
+                KvPackedPlaneMode::Int4SymG32,
+                KvTransformMeta::FWHT_Q8_D256.layer_seed(5),
+                0,
+                0,
+                1,
+            ),
+        ];
+
+        for &(name, n_head, n_kv_head, head_dim, k_mode, v_mode, sign_seed, sink_tokens, p0, m) in
+            prefill_cases
+        {
+            let kv_len = p0 + m;
+            let cells = kv_len + 8;
+            let g = n_head / n_kv_head;
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let ld = 2 * n_head * head_dim + 2 * n_kv_head * head_dim;
+
+            let q_host = synth_vec(m * n_head * head_dim, 0x4100 + m as u64);
+            let k_host = synth_vec(kv_len * n_kv_head * head_dim, 0x4200 + p0 as u64);
+            let v_host = synth_vec(kv_len * n_kv_head * head_dim, 0x4300 + head_dim as u64);
+            let proj_host = synth_vec(m * ld, 0x4400 + n_head as u64);
+
+            let d_q = ctx.upload(&f32_slice_to_bytes(&q_host)).unwrap();
+            let d_k = ctx.upload(&f32_slice_to_bytes(&k_host)).unwrap();
+            let d_v = ctx.upload(&f32_slice_to_bytes(&v_host)).unwrap();
+            let d_proj = ctx.upload(&f32_slice_to_bytes(&proj_host)).unwrap();
+            let d_out = ctx.allocate(m * n_head * head_dim * 4).unwrap();
+
+            let kb = PackedKvBuffers::allocate(&ctx, k_mode, n_kv_head, cells, head_dim).unwrap();
+            let vb = PackedKvBuffers::allocate(&ctx, v_mode, n_kv_head, cells, head_dim).unwrap();
+            let sbytes = if sink_tokens > 0 {
+                sink_sidecar_plane_bytes(n_kv_head, sink_tokens, head_dim).unwrap()
+            } else {
+                0
+            };
+            let d_ks = (sbytes > 0).then(|| ctx.allocate(sbytes).unwrap());
+            let d_vs = (sbytes > 0).then(|| ctx.allocate(sbytes).unwrap());
+
+            ctx.kv_packed_pack(
+                &stream,
+                KvPackedPackCall {
+                    k: d_k.range(0, d_k.bytes()).unwrap(),
+                    v: d_v.range(0, d_v.bytes()).unwrap(),
+                    k_plane: kb.as_plane().unwrap(),
+                    v_plane: vb.as_plane().unwrap(),
+                    k_sink: d_ks.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                    v_sink: d_vs.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                    pos_ptr: None,
+                    status_ptr: None,
+                    sign_seed,
+                    pos0: 0,
+                    rows: kv_len,
+                    n_kv_head,
+                    head_dim,
+                    cells,
+                    sink_tokens,
+                },
+            )
+            .unwrap();
+            ctx.attn_packed_prefill(
+                &stream,
+                AttnPackedPrefillCall {
+                    q: d_q.range(0, d_q.bytes()).unwrap(),
+                    k_plane: kb.as_plane().unwrap(),
+                    v_plane: vb.as_plane().unwrap(),
+                    k_sink: d_ks.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                    v_sink: d_vs.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                    out: d_out.range(0, d_out.bytes()).unwrap(),
+                    proj: Some(d_proj.range(0, d_proj.bytes()).unwrap()),
+                    sign_seed,
+                    scale,
+                    m,
+                    ld,
+                    p0,
+                    n_head,
+                    n_kv_head,
+                    head_dim,
+                    cells,
+                    kv_len,
+                    sink_tokens,
+                    apply_inverse_out: true,
+                },
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            let mut raw = vec![0u8; d_out.bytes()];
+            ctx.download(&d_out, &mut raw).unwrap();
+            let got = bytes_to_f32(&raw);
+
+            let mut ref_out = vec![0.0f32; m * n_head * head_dim];
+            for kvh in 0..n_kv_head {
+                let mut k_deq = Vec::with_capacity(kv_len);
+                let mut v_deq = Vec::with_capacity(kv_len);
+                for pos in 0..kv_len {
+                    let base = (pos * n_kv_head + kvh) * head_dim;
+                    let kr = rotate_fwd_cpu(&k_host[base..base + head_dim], sign_seed);
+                    let vr = rotate_fwd_cpu(&v_host[base..base + head_dim], sign_seed);
+                    if pos < sink_tokens {
+                        k_deq.push(kr.into_iter().map(f16_roundtrip).collect::<Vec<_>>());
+                        v_deq.push(vr.into_iter().map(f16_roundtrip).collect::<Vec<_>>());
+                    } else {
+                        k_deq.push(quant_dequant_cpu(&kr, k_mode));
+                        v_deq.push(quant_dequant_cpu(&vr, v_mode));
+                    }
+                }
+                for r in 0..m {
+                    let lim = p0 + r + 1;
+                    for gh in 0..g {
+                        let h = kvh * g + gh;
+                        let q_off = (r * n_head + h) * head_dim;
+                        let qr = rotate_fwd_cpu(&q_host[q_off..q_off + head_dim], sign_seed);
+                        let mut scores = Vec::with_capacity(lim);
+                        let mut max_s = f32::NEG_INFINITY;
+                        for kv in &k_deq[..lim] {
+                            let dot: f32 = qr.iter().zip(kv.iter()).map(|(&a, &b)| a * b).sum();
+                            let s = dot * scale;
+                            max_s = max_s.max(s);
+                            scores.push(s);
+                        }
+                        let mut sum_w = 0.0f32;
+                        let mut acc = vec![0.0f32; head_dim];
+                        for (pos, &sc) in scores.iter().enumerate() {
+                            let w = (sc - max_s).exp();
+                            sum_w += w;
+                            for d in 0..head_dim {
+                                acc[d] += w * v_deq[pos][d];
+                            }
+                        }
+                        for v in acc.iter_mut() {
+                            *v /= sum_w;
+                        }
+                        let mut inv = rotate_inv_cpu(&acc, sign_seed);
+                        let gate_off = r * ld + h * 2 * head_dim + head_dim;
+                        for d in 0..head_dim {
+                            let sig = 1.0 / (1.0 + (-proj_host[gate_off + d]).exp());
+                            inv[d] *= sig;
+                        }
+                        ref_out[q_off..q_off + head_dim].copy_from_slice(&inv);
+                    }
+                }
+            }
+            let mut max_abs = 0.0f32;
+            let mut sq_err = 0.0f64;
+            let mut sq_ref = 0.0f64;
+            for (&a, &b) in got.iter().zip(ref_out.iter()) {
+                assert!(a.is_finite(), "{name}: non-finite prefill output");
+                max_abs = max_abs.max((a - b).abs());
+                let diff = (a - b) as f64;
+                sq_err += diff * diff;
+                sq_ref += (b as f64) * (b as f64);
+            }
+            let rel_l2 = (sq_err / sq_ref.max(1e-30)).sqrt();
+            println!(
+                "[phase_c_s2_prefill] {name:30} p0={p0:2} m={m:2} max_abs={max_abs:.3e} rel_l2={rel_l2:.3e}"
+            );
+            assert!(
+                rel_l2 < 1e-4 && max_abs < 2e-4,
+                "{name}: prefill parity failed (rel_l2={rel_l2:.3e}, max_abs={max_abs:.3e})"
+            );
+        }
+
+        // 2. Multi-row device-pointer (`pos_ptr`, `kv_len_ptr`, `status_ptr`) + fused SiLU gate
+        //    + OOB status_ptr safety + degenerate extreme inputs (zeros, constants, +-1e4 outliers).
+        {
+            let (n_head, n_kv_head, head_dim, cells, m) =
+                (16usize, 2usize, 256usize, 48usize, 3usize);
+            let ld = 2 * n_head * head_dim + 2 * n_kv_head * head_dim;
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let seed = KvTransformMeta::FWHT_D256_SINK4_F16.layer_seed(0);
+            let mut k_host = vec![0.0f32; 16 * n_kv_head * head_dim];
+            let mut v_host = vec![0.0f32; 16 * n_kv_head * head_dim];
+            for pos in 0..16 {
+                for kvh in 0..n_kv_head {
+                    let base = (pos * n_kv_head + kvh) * head_dim;
+                    match pos {
+                        0..=3 => {
+                            // Sink rows: mixed constant + large outlier
+                            for d in 0..head_dim {
+                                k_host[base + d] = if d == 17 { 100.0 } else { 0.25 };
+                                v_host[base + d] = if d == 5 { -50.0 } else { 1.5 };
+                            }
+                        }
+                        4 | 5 => {
+                            // All-zeros rows (zero scale edge case)
+                        }
+                        6 | 7 => {
+                            // Constant non-zero rows (zero dynamic range for Int4Asym)
+                            for d in 0..head_dim {
+                                k_host[base + d] = 3.25;
+                                v_host[base + d] = -2.75;
+                            }
+                        }
+                        _ => {
+                            let s = synth_vec(head_dim, 0x8800 + (pos * 7 + kvh) as u64);
+                            k_host[base..base + head_dim].copy_from_slice(&s);
+                            v_host[base..base + head_dim].copy_from_slice(&s);
+                            if pos == 10 {
+                                k_host[base + 3] = 512.0;
+                                v_host[base + 11] = -512.0;
+                            }
+                        }
+                    }
+                }
+            }
+            let d_k = ctx.upload(&f32_slice_to_bytes(&k_host)).unwrap();
+            let d_v = ctx.upload(&f32_slice_to_bytes(&v_host)).unwrap();
+            let q_host = synth_vec(m * n_head * head_dim, 0x9901);
+            let proj_host = synth_vec(m * ld, 0x9902);
+            let d_q = ctx.upload(&f32_slice_to_bytes(&q_host)).unwrap();
+            let d_proj = ctx.upload(&f32_slice_to_bytes(&proj_host)).unwrap();
+            let d_pos = ctx.upload(&0i32.to_le_bytes()).unwrap();
+            let d_status = ctx.upload(&0i32.to_le_bytes()).unwrap();
+            let d_kv_len = ctx.upload(&14i32.to_le_bytes()).unwrap(); // rows 0,1,2 attend to 14,15,16
+
+            for &(label, km, vm, s_seed) in &[
+                (
+                    "degen_int4_g32_dh_s4",
+                    KvPackedPlaneMode::Int4SymG32,
+                    KvPackedPlaneMode::Int4SymG32,
+                    seed,
+                ),
+                (
+                    "degen_int4_asym_h_s4",
+                    KvPackedPlaneMode::Int4AsymG32,
+                    KvPackedPlaneMode::Int4AsymG32,
+                    0u64,
+                ),
+                (
+                    "degen_int6_g32_dh_s4",
+                    KvPackedPlaneMode::Int6SymG32,
+                    KvPackedPlaneMode::Int6SymG32,
+                    seed,
+                ),
+                (
+                    "degen_int5_g32_dh_s4",
+                    KvPackedPlaneMode::Int5SymG32,
+                    KvPackedPlaneMode::Int5SymG32,
+                    seed,
+                ),
+            ] {
+                let kb = PackedKvBuffers::allocate(&ctx, km, n_kv_head, cells, head_dim).unwrap();
+                let vb = PackedKvBuffers::allocate(&ctx, vm, n_kv_head, cells, head_dim).unwrap();
+                let sb = sink_sidecar_plane_bytes(n_kv_head, 4, head_dim).unwrap();
+                let d_ks = ctx.allocate(sb).unwrap();
+                let d_vs = ctx.allocate(sb).unwrap();
+                let d_part = ctx
+                    .allocate(attn_packed_part_bytes_for(m, n_head, 4, head_dim).unwrap())
+                    .unwrap();
+                let d_out = ctx.allocate(m * n_head * head_dim * 4).unwrap();
+                let d_out_pf = ctx.allocate(m * n_head * head_dim * 4).unwrap();
+
+                ctx.kv_packed_pack(
+                    &stream,
+                    KvPackedPackCall {
+                        k: d_k.range(0, d_k.bytes()).unwrap(),
+                        v: d_v.range(0, d_v.bytes()).unwrap(),
+                        k_plane: kb.as_plane().unwrap(),
+                        v_plane: vb.as_plane().unwrap(),
+                        k_sink: Some(d_ks.range(0, d_ks.bytes()).unwrap()),
+                        v_sink: Some(d_vs.range(0, d_vs.bytes()).unwrap()),
+                        pos_ptr: Some(d_pos.range(0, 4).unwrap()),
+                        status_ptr: Some(d_status.range(0, 4).unwrap()),
+                        sign_seed: s_seed,
+                        pos0: 0,
+                        rows: 16,
+                        n_kv_head,
+                        head_dim,
+                        cells,
+                        sink_tokens: 4,
+                    },
+                )
+                .unwrap();
+                ctx.attn_packed_decode(
+                    &stream,
+                    AttnPackedDecodeCall {
+                        q: d_q.range(0, d_q.bytes()).unwrap(),
+                        k_plane: kb.as_plane().unwrap(),
+                        v_plane: vb.as_plane().unwrap(),
+                        k_sink: Some(d_ks.range(0, d_ks.bytes()).unwrap()),
+                        v_sink: Some(d_vs.range(0, d_vs.bytes()).unwrap()),
+                        part: d_part.range(0, d_part.bytes()).unwrap(),
+                        out: d_out.range(0, d_out.bytes()).unwrap(),
+                        kv_len_ptr: Some(d_kv_len.range(0, 4).unwrap()),
+                        proj: Some(d_proj.range(0, d_proj.bytes()).unwrap()),
+                        sign_seed: s_seed,
+                        scale,
+                        m,
+                        ld,
+                        n_head,
+                        n_kv_head,
+                        head_dim,
+                        cells,
+                        kv_len: 0,
+                        splits: 4,
+                        sink_tokens: 4,
+                        apply_inverse_out: true,
+                    },
+                )
+                .unwrap();
+                ctx.attn_packed_prefill(
+                    &stream,
+                    AttnPackedPrefillCall {
+                        q: d_q.range(0, d_q.bytes()).unwrap(),
+                        k_plane: kb.as_plane().unwrap(),
+                        v_plane: vb.as_plane().unwrap(),
+                        k_sink: Some(d_ks.range(0, d_ks.bytes()).unwrap()),
+                        v_sink: Some(d_vs.range(0, d_vs.bytes()).unwrap()),
+                        out: d_out_pf.range(0, d_out_pf.bytes()).unwrap(),
+                        proj: Some(d_proj.range(0, d_proj.bytes()).unwrap()),
+                        sign_seed: s_seed,
+                        scale,
+                        m,
+                        ld,
+                        p0: 13,
+                        n_head,
+                        n_kv_head,
+                        head_dim,
+                        cells,
+                        kv_len: 16,
+                        sink_tokens: 4,
+                        apply_inverse_out: true,
+                    },
+                )
+                .unwrap();
+                stream.synchronize().unwrap();
+                let mut b1 = vec![0u8; d_out.bytes()];
+                let mut b2 = vec![0u8; d_out_pf.bytes()];
+                ctx.download(&d_out, &mut b1).unwrap();
+                ctx.download(&d_out_pf, &mut b2).unwrap();
+                let o1 = bytes_to_f32(&b1);
+                let o2 = bytes_to_f32(&b2);
+                let mut max_abs = 0.0f32;
+                for (&x, &y) in o1.iter().zip(o2.iter()) {
+                    assert!(
+                        x.is_finite() && y.is_finite(),
+                        "{label}: non-finite on degenerate input"
+                    );
+                    max_abs = max_abs.max((x - y).abs());
+                }
+                println!(
+                    "[phase_c_s2_degen] {label:24} m={m} decode_vs_prefill max_abs={max_abs:.3e}"
+                );
+                assert!(
+                    max_abs < 2e-4,
+                    "{label}: decode vs prefill mismatch {max_abs:.3e}"
+                );
+            }
+
+            // OOB device pos_ptr sets status_ptr = 1 cleanly without illegal memory access.
+            let d_oob_pos = ctx.upload(&(cells as i32).to_le_bytes()).unwrap();
+            let d_oob_status = ctx.upload(&0i32.to_le_bytes()).unwrap();
+            let kb = PackedKvBuffers::allocate(
+                &ctx,
+                KvPackedPlaneMode::Int4SymG32,
+                n_kv_head,
+                cells,
+                head_dim,
+            )
+            .unwrap();
+            let vb = PackedKvBuffers::allocate(
+                &ctx,
+                KvPackedPlaneMode::Int4SymG32,
+                n_kv_head,
+                cells,
+                head_dim,
+            )
+            .unwrap();
+            ctx.kv_packed_pack(
+                &stream,
+                KvPackedPackCall {
+                    k: d_k.range(0, n_kv_head * head_dim * 4).unwrap(),
+                    v: d_v.range(0, n_kv_head * head_dim * 4).unwrap(),
+                    k_plane: kb.as_plane().unwrap(),
+                    v_plane: vb.as_plane().unwrap(),
+                    k_sink: None,
+                    v_sink: None,
+                    pos_ptr: Some(d_oob_pos.range(0, 4).unwrap()),
+                    status_ptr: Some(d_oob_status.range(0, 4).unwrap()),
+                    sign_seed: HADAMARD_SKIP_SEED,
+                    pos0: 0,
+                    rows: 1,
+                    n_kv_head,
+                    head_dim,
+                    cells,
+                    sink_tokens: 0,
+                },
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            let mut st_bytes = [0u8; 4];
+            ctx.download(&d_oob_status, &mut st_bytes).unwrap();
+            assert_eq!(
+                i32::from_le_bytes(st_bytes),
+                1,
+                "OOB device pos_ptr must set status=1"
+            );
+        }
+        testkit::record_gpu_passed(
+            "phase_c_s2_prefill_multirow_gate_device_ptrs_and_degenerate_parity",
+        );
     }
 
     #[test]
@@ -1211,7 +2002,8 @@ mod tests {
         let splits = 82usize;
         let scale = 1.0 / (head_dim as f32).sqrt();
         let iters = 40usize;
-        let energy_iters = 6000usize;
+        // >= 1.0 s measurement windows per arm after 500 ms GPU clock stabilization pre-warm.
+        let energy_iters = 16_000usize;
 
         let q_host = synth_vec(n_head * head_dim, 0x9911);
         let d_q = ctx.upload(&f32_slice_to_bytes(&q_host)).unwrap();
@@ -1320,7 +2112,31 @@ mod tests {
             q8_bytes / (1024.0 * 1024.0),
             q8_pack_tok_s / 1e6
         );
-        // Sustained energy sample for int8_g32_peak.
+        // Pre-warm GPU clocks to steady P0 (~500 ms) BEFORE any energy measurement so the first
+        // arm never samples a cold-start power ramp.
+        for _ in 0..8000 {
+            ctx.attn_decode_q8(
+                &stream,
+                AttnDecodeQ8Call {
+                    shape: q8_shape,
+                    span: AttnSpan::FULL,
+                    split: q8_split,
+                    scale,
+                    q: d_q.range(0, d_q.bytes()).unwrap(),
+                    proj: None,
+                    k_codes: d_k8.range(0, d_k8.bytes()).unwrap(),
+                    k_scales: d_ks8.range(0, d_ks8.bytes()).unwrap(),
+                    v_codes: d_v8.range(0, d_v8.bytes()).unwrap(),
+                    v_scales: d_vs8.range(0, d_vs8.bytes()).unwrap(),
+                    kv_len: d_kv_len.range(0, 4).unwrap(),
+                    part: d_q8_part.range(0, d_q8_part.bytes()).unwrap(),
+                    out: d_out.range(0, d_out.bytes()).unwrap(),
+                },
+            )
+            .unwrap();
+        }
+        stream.synchronize().unwrap();
+        // Forward-pass warmed energy sample for int8_g32_peak (counterbalanced reverse pass below).
         stream.record_timing(&e0).unwrap();
         for _ in 0..energy_iters {
             ctx.attn_decode_q8(
@@ -1344,13 +2160,13 @@ mod tests {
             .unwrap();
         }
         stream.record_timing(&e1).unwrap();
-        let w_q8 = sample_window_power_watts();
+        let w_q8_fwd = sample_window_power_watts();
         stream.synchronize().unwrap();
-        if let Some(w) = w_q8 {
-            let ms = e0.elapsed_ms_since(&e1).unwrap() as f64;
-            let mj = w * ms / (energy_iters as f64);
+        let q8_fwd_ms = e0.elapsed_ms_since(&e1).unwrap() as f64;
+        if let Some(w) = w_q8_fwd {
+            let mj = w * q8_fwd_ms / (energy_iters as f64);
             println!(
-                "[phase_c_energy T=32768 D=256 G=8] int8_g32_peak   | power={w:.1} W | span={ms:.1} ms | energy={mj:.3} mJ/layer-step"
+                "[phase_c_energy_fwd T=32768 D=256 G=8] int8_g32_peak   | power={w:.1} W | span={q8_fwd_ms:.1} ms | energy={mj:.3} mJ/layer-step"
             );
         }
         // Matched Hadamard Q8 peak baseline (`attn_decode_q8_hadamard`).
@@ -1439,10 +2255,9 @@ mod tests {
             let ms = e0.elapsed_ms_since(&e1).unwrap() as f64;
             let mj = w * ms / (energy_iters as f64);
             println!(
-                "[phase_c_energy T=32768 D=256 G=8] int8_g32_dh_pk  | power={w:.1} W | span={ms:.1} ms | energy={mj:.3} mJ/layer-step"
+                "[phase_c_energy_fwd T=32768 D=256 G=8] int8_g32_dh_pk  | power={w:.1} W | span={ms:.1} ms | energy={mj:.3} mJ/layer-step"
             );
         }
-        drop((d_k8, d_ks8, d_v8, d_vs8, d_q8_part));
 
         let part_b = attn_packed_part_bytes(n_head, splits, head_dim).unwrap();
         let d_part = ctx.allocate(part_b).unwrap();
@@ -1541,6 +2356,8 @@ mod tests {
                         v_plane: vb.as_plane().unwrap(),
                         k_sink: (sinks > 0).then(|| d_ksink.range(0, d_ksink.bytes()).unwrap()),
                         v_sink: (sinks > 0).then(|| d_vsink.range(0, d_vsink.bytes()).unwrap()),
+                        pos_ptr: None,
+                        status_ptr: None,
                         sign_seed: seed,
                         pos0: p,
                         rows: 64,
@@ -1568,8 +2385,12 @@ mod tests {
                         v_sink: (sinks > 0).then(|| d_vsink.range(0, d_vsink.bytes()).unwrap()),
                         part: d_part.range(0, d_part.bytes()).unwrap(),
                         out: d_out.range(0, d_out.bytes()).unwrap(),
+                        kv_len_ptr: None,
+                        proj: None,
                         sign_seed: seed,
                         scale,
+                        m: 1,
+                        ld: 0,
                         n_head,
                         n_kv_head,
                         head_dim,
@@ -1595,8 +2416,12 @@ mod tests {
                         v_sink: (sinks > 0).then(|| d_vsink.range(0, d_vsink.bytes()).unwrap()),
                         part: d_part.range(0, d_part.bytes()).unwrap(),
                         out: d_out.range(0, d_out.bytes()).unwrap(),
+                        kv_len_ptr: None,
+                        proj: None,
                         sign_seed: seed,
                         scale,
+                        m: 1,
+                        ld: 0,
                         n_head,
                         n_kv_head,
                         head_dim,
@@ -1641,8 +2466,12 @@ mod tests {
                             v_sink: (sinks > 0).then(|| d_vsink.range(0, d_vsink.bytes()).unwrap()),
                             part: d_part.range(0, d_part.bytes()).unwrap(),
                             out: d_out.range(0, d_out.bytes()).unwrap(),
+                            kv_len_ptr: None,
+                            proj: None,
                             sign_seed: seed,
                             scale,
+                            m: 1,
+                            ld: 0,
                             n_head,
                             n_kv_head,
                             head_dim,
@@ -1662,11 +2491,49 @@ mod tests {
                     let ms = e0.elapsed_ms_since(&e1).unwrap() as f64;
                     let mj = w * ms / (energy_iters as f64);
                     println!(
-                        "[phase_c_energy T=32768 D=256 G=8] {label:15} | power={w:.1} W | span={ms:.1} ms | energy={mj:.3} mJ/layer-step"
+                        "[phase_c_energy_fwd T=32768 D=256 G=8] {label:15} | power={w:.1} W | span={ms:.1} ms | energy={mj:.3} mJ/layer-step"
                     );
                 }
             }
         }
+        // Counterbalanced reverse pass (Q8 DH then Q8 plain) to verify zero thermal/clock drift.
+        for &(rev_label, use_dh) in &[("int8_g32_dh_pk", true), ("int8_g32_peak", false)] {
+            stream.record_timing(&e0).unwrap();
+            for _ in 0..energy_iters {
+                let call = AttnDecodeQ8Call {
+                    shape: q8_shape,
+                    span: AttnSpan::FULL,
+                    split: q8_split,
+                    scale,
+                    q: d_q.range(0, d_q.bytes()).unwrap(),
+                    proj: None,
+                    k_codes: d_k8.range(0, d_k8.bytes()).unwrap(),
+                    k_scales: d_ks8.range(0, d_ks8.bytes()).unwrap(),
+                    v_codes: d_v8.range(0, d_v8.bytes()).unwrap(),
+                    v_scales: d_vs8.range(0, d_vs8.bytes()).unwrap(),
+                    kv_len: d_kv_len.range(0, 4).unwrap(),
+                    part: d_q8_part.range(0, d_q8_part.bytes()).unwrap(),
+                    out: d_out.range(0, d_out.bytes()).unwrap(),
+                };
+                if use_dh {
+                    ctx.attn_decode_q8_hadamard(&stream, call, q8_dh_seed)
+                        .unwrap();
+                } else {
+                    ctx.attn_decode_q8(&stream, call).unwrap();
+                }
+            }
+            stream.record_timing(&e1).unwrap();
+            let w_rev = sample_window_power_watts();
+            stream.synchronize().unwrap();
+            if let Some(w) = w_rev {
+                let ms = e0.elapsed_ms_since(&e1).unwrap() as f64;
+                let mj = w * ms / (energy_iters as f64);
+                println!(
+                    "[phase_c_energy_rev T=32768 D=256 G=8] {rev_label:15} | power={w:.1} W | span={ms:.1} ms | energy={mj:.3} mJ/layer-step"
+                );
+            }
+        }
+        drop((d_k8, d_ks8, d_v8, d_vs8, d_q8_part));
         // MiniCPM5 geometry (D=128, G=16, n_head=32, n_kv_head=2) at T=32768.
         let m_n_head = 32usize;
         let m_n_kv = 2usize;
@@ -1741,6 +2608,8 @@ mod tests {
                         v_plane: vb.as_plane().unwrap(),
                         k_sink: (sinks > 0).then(|| d_mksink.range(0, d_mksink.bytes()).unwrap()),
                         v_sink: (sinks > 0).then(|| d_mvsink.range(0, d_mvsink.bytes()).unwrap()),
+                        pos_ptr: None,
+                        status_ptr: None,
                         sign_seed: seed,
                         pos0: p,
                         rows: 64,
@@ -1763,8 +2632,12 @@ mod tests {
                         v_sink: (sinks > 0).then(|| d_mvsink.range(0, d_mvsink.bytes()).unwrap()),
                         part: d_mpart.range(0, d_mpart.bytes()).unwrap(),
                         out: d_mout.range(0, d_mout.bytes()).unwrap(),
+                        kv_len_ptr: None,
+                        proj: None,
                         sign_seed: seed,
                         scale: m_scale,
+                        m: 1,
+                        ld: 0,
                         n_head: m_n_head,
                         n_kv_head: m_n_kv,
                         head_dim: m_d,
@@ -1790,8 +2663,12 @@ mod tests {
                         v_sink: (sinks > 0).then(|| d_mvsink.range(0, d_mvsink.bytes()).unwrap()),
                         part: d_mpart.range(0, d_mpart.bytes()).unwrap(),
                         out: d_mout.range(0, d_mout.bytes()).unwrap(),
+                        kv_len_ptr: None,
+                        proj: None,
                         sign_seed: seed,
                         scale: m_scale,
+                        m: 1,
+                        ld: 0,
                         n_head: m_n_head,
                         n_kv_head: m_n_kv,
                         head_dim: m_d,

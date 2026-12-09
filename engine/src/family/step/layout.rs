@@ -160,25 +160,95 @@ impl PositionEncoding {
 const CHECKSUM_DOMAIN: &[u8] = b"fifi-step-state-checksum-v1\0";
 const F32_BYTES: usize = size_of::<f32>();
 
+/// Byte offsets and extents of sub-regions packed inside a single standalone K or V plane buffer:
+/// `[lo (0..lo_bytes) | align16 | hi (optional, Int6/Int5) | align16 | scales | align16 | sink (optional FP16)]`.
+///
+/// For `F16` and `Int8G32` with `sink_tokens == 0`, `hi_bytes == 0` and `sink_bytes == 0`, making
+/// this layout bit-for-bit identical to the historical `[codes | align16 | scales]` layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StandalonePlaneSubregions {
+    pub(crate) lo_bytes: usize,
+    pub(crate) hi_offset: usize,
+    pub(crate) hi_bytes: usize,
+    pub(crate) scales_offset: usize,
+    pub(crate) scales_bytes: usize,
+    pub(crate) sink_offset: usize,
+    pub(crate) sink_bytes: usize,
+    pub(crate) total_bytes: usize,
+}
+
+/// Computes exact packed sub-region offsets and total device bytes for one standalone K or V plane
+/// buffer, accounting for split-plane `hi` bits (`Int6`/`Int5`), scales/zero-points, 16-byte
+/// sub-plane alignment padding, and optional leading FP16 attention-sink sidecar rows.
+pub(crate) fn standalone_plane_subregions(
+    format: KvFormat,
+    transform: KvTransformMeta,
+    row_shape: KvRowShape,
+    physical_rows: usize,
+) -> Result<StandalonePlaneSubregions, EngError> {
+    let (lo_per_row_u64, hi_per_row_u64) = format.split_plane_bytes(row_shape)?;
+    let lo_per_row =
+        usize::try_from(lo_per_row_u64).map_err(|_| mem_overflow("kv lo payload bytes per row"))?;
+    let hi_per_row =
+        usize::try_from(hi_per_row_u64).map_err(|_| mem_overflow("kv hi payload bytes per row"))?;
+    let scale_per_row = usize::try_from(format.scale_bytes(row_shape)?)
+        .map_err(|_| mem_overflow("kv scale bytes per row"))?;
+    let lo_bytes = checked_mul(physical_rows, lo_per_row, "kv plane lo bytes")?;
+    let hi_bytes = checked_mul(physical_rows, hi_per_row, "kv plane hi bytes")?;
+    let hi_offset = if hi_bytes == 0 {
+        lo_bytes
+    } else {
+        align_up(lo_bytes, PLANE_SCALES_ALIGN)?
+    };
+    let after_hi = checked_add(hi_offset, hi_bytes, "kv plane after hi")?;
+    let scales_bytes = checked_mul(physical_rows, scale_per_row, "kv plane scales bytes")?;
+    let scales_offset = if scales_bytes == 0 {
+        after_hi
+    } else {
+        align_up(after_hi, PLANE_SCALES_ALIGN)?
+    };
+    let after_scales = checked_add(scales_offset, scales_bytes, "kv plane after scales")?;
+    let sink_rows = if transform.preserves_f16_sinks() {
+        transform.sink_tokens()
+    } else {
+        0
+    };
+    let heads_kv =
+        usize::try_from(row_shape.heads_kv).map_err(|_| mem_overflow("kv sink heads_kv"))?;
+    let head_dim =
+        usize::try_from(row_shape.head_dim).map_err(|_| mem_overflow("kv sink head_dim"))?;
+    let sink_row_bytes = checked_mul(
+        checked_mul(heads_kv, head_dim, "kv sink elements")?,
+        2,
+        "kv sink row bytes",
+    )?;
+    let sink_bytes = checked_mul(sink_rows, sink_row_bytes, "kv sink plane bytes")?;
+    let sink_offset = if sink_bytes == 0 {
+        after_scales
+    } else {
+        align_up(after_scales, PLANE_SCALES_ALIGN)?
+    };
+    let total_bytes = checked_add(sink_offset, sink_bytes, "standalone kv plane bytes")?;
+    Ok(StandalonePlaneSubregions {
+        lo_bytes,
+        hi_offset,
+        hi_bytes,
+        scales_offset,
+        scales_bytes,
+        sink_offset,
+        sink_bytes,
+        total_bytes,
+    })
+}
+
 /// Computes `(scales_offset, plane_bytes)` for a standalone per-visit K or V plane buffer.
 pub(crate) fn standalone_plane_layout(
     format: KvFormat,
     row_shape: KvRowShape,
     physical_rows: usize,
 ) -> Result<(usize, usize), EngError> {
-    let payload_per_row = usize::try_from(format.payload_bytes(row_shape)?)
-        .map_err(|_| mem_overflow("kv payload bytes per row"))?;
-    let scale_per_row = usize::try_from(format.scale_bytes(row_shape)?)
-        .map_err(|_| mem_overflow("kv scale bytes per row"))?;
-    let codes_bytes = checked_mul(physical_rows, payload_per_row, "kv plane codes bytes")?;
-    let scales_bytes = checked_mul(physical_rows, scale_per_row, "kv plane scales bytes")?;
-    if scale_per_row == 0 {
-        Ok((codes_bytes, codes_bytes))
-    } else {
-        let scales_offset = align_up(codes_bytes, PLANE_SCALES_ALIGN)?;
-        let total = checked_add(scales_offset, scales_bytes, "quantized kv plane bytes")?;
-        Ok((scales_offset, total))
-    }
+    let sub = standalone_plane_subregions(format, KvTransformMeta::NONE, row_shape, physical_rows)?;
+    Ok((sub.scales_offset, sub.total_bytes))
 }
 
 fn mem_overflow(what: &str) -> EngError {
@@ -840,7 +910,9 @@ struct PlaneMetrics {
     scales_bytes: usize,
     codes_aligned: usize,
     scales_aligned: usize,
+    plane_hi_offset: usize,
     plane_scales_offset: usize,
+    plane_sink_offset: usize,
     plane_bytes: usize,
     exact_bytes: usize,
     slab_bytes: usize,
@@ -855,7 +927,9 @@ impl PlaneMetrics {
             scales_bytes: 0,
             codes_aligned: 0,
             scales_aligned: 0,
+            plane_hi_offset: 0,
             plane_scales_offset: 0,
+            plane_sink_offset: 0,
             plane_bytes: 0,
             exact_bytes: 0,
             slab_bytes: 0,
@@ -864,6 +938,7 @@ impl PlaneMetrics {
 
     fn compute(
         format: KvFormat,
+        transform: KvTransformMeta,
         row_shape: KvRowShape,
         physical_rows: usize,
         batch_slots: usize,
@@ -917,9 +992,8 @@ impl PlaneMetrics {
             checked_mul(physical_rows, scale_bytes_per_row, "kv plane scales bytes")?;
         let codes_aligned = align_up(codes_bytes, align)?;
         let scales_aligned = align_up(scales_bytes, align)?;
-        let (plane_scales_offset, plane_bytes) =
-            standalone_plane_layout(format, row_shape, physical_rows)?;
-        let _ = checked_mul(batch_slots, plane_bytes, plane_label)?;
+        let sub = standalone_plane_subregions(format, transform, row_shape, physical_rows)?;
+        let _ = checked_mul(batch_slots, sub.total_bytes, plane_label)?;
 
         let exact_bytes = checked_add(codes_bytes, scales_bytes, "plane exact bytes")?;
         let slab_bytes = checked_add(codes_aligned, scales_aligned, "plane slab bytes")?;
@@ -930,8 +1004,10 @@ impl PlaneMetrics {
             scales_bytes,
             codes_aligned,
             scales_aligned,
-            plane_scales_offset,
-            plane_bytes,
+            plane_hi_offset: sub.hi_offset,
+            plane_scales_offset: sub.scales_offset,
+            plane_sink_offset: sub.sink_offset,
+            plane_bytes: sub.total_bytes,
             exact_bytes,
             slab_bytes,
         })
@@ -952,14 +1028,22 @@ pub(crate) struct AttentionVisitLayout {
     pub(crate) physical_rows: usize,
     pub(crate) k_payload_bytes_per_row: usize,
     pub(crate) k_scale_bytes_per_row: usize,
+    /// Offset of the split-plane high-bit sub-region inside a standalone K plane buffer (Int6/Int5).
+    pub(crate) k_plane_hi_offset: usize,
     /// Offset of the scale sub-region inside a standalone K plane buffer.
     pub(crate) k_plane_scales_offset: usize,
+    /// Offset of the optional FP16 sink sidecar sub-region inside a standalone K plane buffer.
+    pub(crate) k_plane_sink_offset: usize,
     /// Byte size of one standalone K plane buffer.
     pub(crate) k_plane_bytes: usize,
     pub(crate) v_payload_bytes_per_row: usize,
     pub(crate) v_scale_bytes_per_row: usize,
+    /// Offset of the split-plane high-bit sub-region inside a standalone V plane buffer (Int6/Int5).
+    pub(crate) v_plane_hi_offset: usize,
     /// Offset of the scale sub-region inside a standalone V plane buffer (0 when single-plane).
     pub(crate) v_plane_scales_offset: usize,
+    /// Offset of the optional FP16 sink sidecar sub-region inside a standalone V plane buffer.
+    pub(crate) v_plane_sink_offset: usize,
     /// Byte size of one standalone V plane buffer (0 when single-plane).
     pub(crate) v_plane_bytes: usize,
     /// Byte size of pooled indexer keys for `physical_rows` (0 when `indexer` is `None`).
@@ -1371,6 +1455,7 @@ impl StepStateLayoutBuilder {
             let physical_rows = spec.sliding.map_or(self.rows, |s| s.ring_capacity);
             let k_metrics = PlaneMetrics::compute(
                 spec.k_format,
+                spec.transform,
                 spec.row_shape,
                 physical_rows,
                 self.batch_slots,
@@ -1380,6 +1465,7 @@ impl StepStateLayoutBuilder {
             let v_metrics = match spec.v_format {
                 Some(vf) => PlaneMetrics::compute(
                     vf,
+                    spec.transform,
                     spec.row_shape,
                     physical_rows,
                     self.batch_slots,
@@ -1448,11 +1534,15 @@ impl StepStateLayoutBuilder {
                 physical_rows,
                 k_payload_bytes_per_row: k_metrics.payload_bytes_per_row,
                 k_scale_bytes_per_row: k_metrics.scale_bytes_per_row,
+                k_plane_hi_offset: k_metrics.plane_hi_offset,
                 k_plane_scales_offset: k_metrics.plane_scales_offset,
+                k_plane_sink_offset: k_metrics.plane_sink_offset,
                 k_plane_bytes: k_metrics.plane_bytes,
                 v_payload_bytes_per_row: v_metrics.payload_bytes_per_row,
                 v_scale_bytes_per_row: v_metrics.scale_bytes_per_row,
+                v_plane_hi_offset: v_metrics.plane_hi_offset,
                 v_plane_scales_offset: v_metrics.plane_scales_offset,
+                v_plane_sink_offset: v_metrics.plane_sink_offset,
                 v_plane_bytes: v_metrics.plane_bytes,
                 index_key_bytes,
                 raw_ring_bytes,
@@ -1935,6 +2025,7 @@ impl StepStateLayout {
 
             let k_metrics = PlaneMetrics::compute(
                 visit.k_format,
+                visit.transform,
                 visit.row_shape,
                 visit.physical_rows,
                 self.batch_slots,
@@ -1944,6 +2035,7 @@ impl StepStateLayout {
             let v_metrics = match visit.v_format {
                 Some(vf) => PlaneMetrics::compute(
                     vf,
+                    visit.transform,
                     visit.row_shape,
                     visit.physical_rows,
                     self.batch_slots,

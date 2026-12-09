@@ -37,7 +37,10 @@ enum inference_cuda_kv_packed_mode {
 };
 
 /* Pack `[rows][n_kv_head][head_dim]` F32 K and V rows into genuine packed physical planes at
- * `[pos0 .. pos0 + rows)`. Applies orthogonal `H_d(D x)` before quantization unless
+ * `[base_pos .. base_pos + rows)`, where `base_pos = (pos_ptr != NULL) ? *pos_ptr : pos0`.
+ * When `pos_ptr != NULL`, bounds are checked on device and out-of-range writes set `*status_ptr=1`
+ * (enabling CUDA graph capture/replay without host-device sync).
+ * Applies orthogonal `H_d(D x)` before quantization unless
  * `sign_seed == INFERENCE_CUDA_PACKED_HADAMARD_SKIP_SEED`. When `sink_tokens > 0`, positions
  * `abs_pos < sink_tokens` are written verbatim (in rotated basis if active) to `k_sink`/`v_sink`
  * (`fp16 [n_kv_head][sink_tokens][head_dim]`). */
@@ -52,6 +55,8 @@ typedef struct inference_cuda_kv_packed_pack_args {
     void *v_scales;
     void *k_sink;
     void *v_sink;
+    const void *pos_ptr;
+    void *status_ptr;
     uint64_t sign_seed;
     int k_mode;
     int v_mode;
@@ -63,13 +68,20 @@ typedef struct inference_cuda_kv_packed_pack_args {
     int sink_tokens;
 } inference_cuda_kv_packed_pack_args;
 
-/* Split-KV disjoint-register peak decode attention over genuine packed K/V planes with optional
- * fused query `H_d(D q)`, optional FP16 sink sidecar, shared `attn_split_reduce.cuh` merge, and
- * optional fused inverse `D(H_d o)` on output.
+/* Split-KV disjoint-register peak decode (`attn_packed_decode`) and tiled causal prefill
+ * (`attn_packed_prefill`) over genuine packed K/V planes with optional fused query `H_d(D q)`,
+ * optional FP16 sink sidecar, shared `attn_split_reduce.cuh` merge, optional fused inverse
+ * `D(H_d o)`, and optional fused Qwen/LoopStep SiLU output gate (`proj`).
  *
- * Partial scratch layout:
- *   `part` holds `ml[n_kv_head * splits * G * 2]` followed by `acc[n_kv_head * splits * G * D]`
- *   (identical to `attn_decode_q8.cu`, `n_kv_head * splits * G * (2 + D) * 4` bytes). */
+ * Device-pointer mode (`kv_len_ptr != NULL`, CUDA graph safe): token `t` in `0..m-1` attends to
+ * `(*kv_len_ptr) + t` keys (matching `attn_decode_q8.cu`).
+ * Host-scalar mode (`kv_len_ptr == NULL`):
+ *   - `attn_packed_decode`: token `t` attends to `kv_len + t` keys.
+ *   - `attn_packed_prefill`: token `t` at logical position `p0 + t` attends causally to `p0 + t + 1`
+ *     keys (clamped by `kv_len`).
+ *
+ * Partial scratch layout (decode):
+ *   `part` holds `m` sequential row slices of `n_kv_head * splits * G * (2 + D) * 4` bytes. */
 typedef struct inference_cuda_attn_packed_decode_args {
     const void *q;
     const void *k_lo;
@@ -82,6 +94,8 @@ typedef struct inference_cuda_attn_packed_decode_args {
     const void *v_sink;
     void *part;
     void *out;
+    const void *kv_len_ptr;
+    const void *proj;
     uint64_t sign_seed;
     float scale;
     int k_mode;
@@ -94,19 +108,21 @@ typedef struct inference_cuda_attn_packed_decode_args {
     int splits;
     int sink_tokens;
     int apply_inverse_out;
-    int reserved;
+    int m;
+    int ld;
+    int p0;
 } inference_cuda_attn_packed_decode_args;
 
 #ifdef __cplusplus
 static_assert(alignof(inference_cuda_kv_packed_pack_args) == 8 &&
-                  sizeof(inference_cuda_kv_packed_pack_args) == 120 &&
-                  offsetof(inference_cuda_kv_packed_pack_args, sign_seed) == 80 &&
-                  offsetof(inference_cuda_kv_packed_pack_args, sink_tokens) == 116,
+                  sizeof(inference_cuda_kv_packed_pack_args) == 136 &&
+                  offsetof(inference_cuda_kv_packed_pack_args, sign_seed) == 96 &&
+                  offsetof(inference_cuda_kv_packed_pack_args, sink_tokens) == 132,
               "inference_cuda_kv_packed_pack_args layout");
 static_assert(alignof(inference_cuda_attn_packed_decode_args) == 8 &&
-                  sizeof(inference_cuda_attn_packed_decode_args) == 144 &&
-                  offsetof(inference_cuda_attn_packed_decode_args, sign_seed) == 88 &&
-                  offsetof(inference_cuda_attn_packed_decode_args, apply_inverse_out) == 136,
+                  sizeof(inference_cuda_attn_packed_decode_args) == 168 &&
+                  offsetof(inference_cuda_attn_packed_decode_args, sign_seed) == 104 &&
+                  offsetof(inference_cuda_attn_packed_decode_args, p0) == 164,
               "inference_cuda_attn_packed_decode_args layout");
 #endif
 
@@ -114,6 +130,8 @@ int inference_cuda_kv_packed_pack_launch(const inference_cuda_kv_packed_pack_arg
                                          void *stream, int *out_stage);
 int inference_cuda_attn_packed_decode_launch(const inference_cuda_attn_packed_decode_args *args,
                                              void *stream, int *out_stage);
+int inference_cuda_attn_packed_prefill_launch(const inference_cuda_attn_packed_decode_args *args,
+                                              void *stream, int *out_stage);
 
 #ifdef __cplusplus
 }

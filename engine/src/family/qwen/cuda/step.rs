@@ -423,7 +423,7 @@ impl<'a> LoopStep<'a> {
     }
 
     pub(crate) fn kv_format_label(&self) -> &'static str {
-        if self.q8_kv { "int8-g32" } else { "f16" }
+        self.spec.kv_format_label(self.q8_kv)
     }
 
     pub(crate) fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
@@ -434,6 +434,7 @@ impl<'a> LoopStep<'a> {
         self.kv_transform.tag()
     }
 
+    #[cfg(test)]
     pub(crate) fn default_q8_kv(model: &Model) -> bool {
         let s = &model.shape;
         // This step's layers come from `qwen::recipe::layers`, which builds rotary reads only: a
@@ -469,13 +470,8 @@ impl<'a> LoopStep<'a> {
 
     pub(crate) fn kv_bytes_per_cell_for(model: &Model) -> Result<u64, EngError> {
         let spec = Self::plan_spec(model)?;
-        let q8 = Self::default_q8_kv(model);
-        let plane_cell_bytes = attend::plane_bytes(2, spec.heads_kv, spec.head_dim, q8)
-            .saturating_sub(attend::plane_bytes(1, spec.heads_kv, spec.head_dim, q8));
-        Ok((spec.attend_slots as u64)
-            .saturating_mul(2)
-            .saturating_mul(plane_cell_bytes as u64)
-            .max(1))
+        let pair = spec.resolved_kv_pair()?;
+        attend::kv_pair_bytes_per_cell(spec.attend_slots, spec.heads_kv, spec.head_dim, pair)
     }
 
     fn plan_spec(model: &Model) -> Result<StepPlanSpec, EngError> {
@@ -803,6 +799,36 @@ impl<'a> LoopStep<'a> {
     }
 
     #[cfg(test)]
+    pub(crate) fn open_model_with_kv_pair(
+        ctx: Rc<CudaContext>,
+        weights: &'a CudaWeights,
+        model: &Model,
+        routing: Routing,
+        cache_rows: usize,
+        kv_pair: crate::family::kv_format::KvPlanePair,
+        kv_transform: crate::family::kv_format::KvTransformMeta,
+    ) -> Result<Self, EngError> {
+        let q8_kv = !kv_pair.k.is_float();
+        let mut desc = StepSpec::from_qwen(model, routing, q8_kv)?;
+        desc.plan_spec = desc.plan_spec.with_kv_pair(kv_pair);
+        let mut none_store = None;
+        Self::open_spec_with(
+            ctx,
+            weights,
+            desc,
+            cache_rows,
+            q8_kv,
+            None,
+            &mut none_store,
+            false,
+            cache_rows,
+            Self::test_prefill_rows(model.shape.hidden),
+            Some(kv_transform),
+            (1, 0),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn open_model_with_kv_transform(
         ctx: Rc<CudaContext>,
         weights: &'a CudaWeights,
@@ -938,25 +964,38 @@ impl<'a> LoopStep<'a> {
         }
         let discrete_ampere_or_newer = ctx.is_ampere().unwrap_or(false)
             && !crate::kernels::cuda::device_is_integrated_on(ctx.device()).unwrap_or(true);
-        let kv_transform = attend::resolve_step_kv_transform_for_open(
+        let kv_pair = if let Some(pair) = spec.kv_pair {
+            pair
+        } else if q8_kv {
+            let resolved = spec.resolved_kv_pair()?;
+            if !resolved.k.is_float() {
+                resolved
+            } else {
+                crate::family::kv_format::KvPlanePair::INT8_G32
+            }
+        } else {
+            crate::family::kv_format::KvPlanePair::F16
+        };
+        let is_packed = crate::family::step::is_packed_kv_pair(kv_pair);
+        let kv_transform = attend::resolve_step_kv_transform_for_pair(
             explicit_kv_transform,
             discrete_ampere_or_newer,
-            q8_kv,
+            kv_pair,
             shape.heads_q,
             shape.heads_kv,
             shape.head_dim,
             spec.indexer.is_some(),
             dormant_cfg.is_some(),
         )?;
-        if !kv_transform.is_none() {
-            spec = spec.with_kv_transform(kv_transform);
-        }
+        spec = spec.with_kv_pair(kv_pair).with_kv_transform(kv_transform);
         let stream = ctx.stream()?;
         let params = ctx.upload(&[0u8; STEP_PARAMS_BYTES])?;
         let (d, a, ff) = (delta_dims, attn_dims, shape.feed_forward);
         let dg = [d.key_dim, d.value_dim, d.conv_kernel, h, ff, a.row_splits];
-        let cow_eligible =
-            cache_rows > 1 && has_gate && !attn_slot_window.iter().any(Option::is_some);
+        let cow_eligible = cache_rows > 1
+            && has_gate
+            && !is_packed
+            && !attn_slot_window.iter().any(Option::is_some);
         let (state, dormant, cow_pool, active_cow) = open_step_state_cow_or_dormant(
             &ctx,
             &stream,
@@ -1004,12 +1043,12 @@ impl<'a> LoopStep<'a> {
                         })
                         .count()
                 };
-                let plane_cell_bytes = attend::plane_bytes(2, spec.heads_kv, spec.head_dim, q8_kv)
-                    .saturating_sub(attend::plane_bytes(1, spec.heads_kv, spec.head_dim, q8_kv));
-                let kv_bytes_per_cell = (full_attend_slots as u64)
-                    .saturating_mul(2)
-                    .saturating_mul(plane_cell_bytes as u64)
-                    .max(1);
+                let kv_bytes_per_cell = attend::kv_pair_bytes_per_cell(
+                    full_attend_slots,
+                    spec.heads_kv,
+                    spec.head_dim,
+                    kv_pair,
+                )?;
                 let geom = MoeHeatGeometry::with_default_granule(
                     routed_count,
                     moe_dims.experts,

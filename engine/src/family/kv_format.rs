@@ -489,6 +489,10 @@ impl KvTransformMeta {
         self.sink.tokens() as usize
     }
 
+    pub(crate) const fn preserves_f16_sinks(self) -> bool {
+        matches!(self.sink, KvSinkPolicy::PreserveF16 { tokens } if tokens > 0)
+    }
+
     pub(crate) const fn layer_seed(self, layer_ordinal: usize) -> u64 {
         self.sign.layer_seed(layer_ordinal)
     }
@@ -831,9 +835,14 @@ impl KvFormat {
         qjl_bits: 0,
     };
 
+    /// Returns `true` for unquantized floating-point formats (`F16`, `BF16`, `F32`).
+    pub(crate) const fn is_float(self) -> bool {
+        matches!(self, Self::F16 | Self::Bf16 | Self::F32)
+    }
+
     /// Returns `true` for quantized or reduced-precision formats relative to F16/BF16/F32 references.
     pub(crate) const fn is_lossy(self) -> bool {
-        !matches!(self, Self::F16 | Self::Bf16 | Self::F32)
+        !self.is_float()
     }
 
     /// Canonical format label used across snapshots, traces, and capability APIs.
@@ -1039,6 +1048,18 @@ pub(crate) struct KvPlanePair {
     reason = "Phase C independent K/V plane pair shared across policy, layout, and packed kernels"
 )]
 impl KvPlanePair {
+    pub(crate) const F16: Self = Self::uniform(KvFormat::F16, KvTransformMeta::NONE);
+    pub(crate) const INT8_G32: Self = Self::uniform(KvFormat::INT8_G32, KvTransformMeta::NONE);
+    pub(crate) const INT4_SYM_G32: Self = Self::uniform(KvFormat::INT4_G32, KvTransformMeta::NONE);
+    pub(crate) const INT4_SYM_G64: Self = Self::uniform(KvFormat::INT4_G64, KvTransformMeta::NONE);
+    pub(crate) const INT6_SYM_G32: Self = Self::uniform(KvFormat::INT6_G32, KvTransformMeta::NONE);
+    pub(crate) const INT5_SYM_G32: Self = Self::uniform(KvFormat::INT5_G32, KvTransformMeta::NONE);
+    pub(crate) const K8V4_SYM_G32: Self = Self::asymmetric(
+        KvFormat::INT8_G32,
+        KvFormat::INT4_G32,
+        KvTransformMeta::NONE,
+    );
+
     pub(crate) const fn uniform(format: KvFormat, transform: KvTransformMeta) -> Self {
         Self {
             k: format,
@@ -1053,6 +1074,26 @@ impl KvPlanePair {
 
     pub(crate) const fn is_lossy(self) -> bool {
         self.k.is_lossy() || self.v.is_lossy()
+    }
+
+    /// Short canonical format tag for `FIFI_STEP_KV_FORMAT`, diagnostics, and receipts.
+    pub(crate) const fn spec_tag(self) -> &'static str {
+        match (self.k, self.v) {
+            (KvFormat::F16, KvFormat::F16) => "f16",
+            (KvFormat::Bf16, KvFormat::Bf16) => "bf16",
+            (KvFormat::F32, KvFormat::F32) => "f32",
+            (KvFormat::INT8_G32, KvFormat::INT8_G32) => "int8_g32",
+            (KvFormat::INT8_G64, KvFormat::INT8_G64) => "int8_g64",
+            (KvFormat::INT6_G32, KvFormat::INT6_G32) => "int6_g32",
+            (KvFormat::INT5_G32, KvFormat::INT5_G32) => "int5_g32",
+            (KvFormat::INT4_G32, KvFormat::INT4_G32) => "int4_g32",
+            (KvFormat::INT4_G64, KvFormat::INT4_G64) => "int4_g64",
+            (KvFormat::INT4_ASYM_G32, KvFormat::INT4_ASYM_G32) => "int4_g32_asym",
+            (KvFormat::INT8_G32, KvFormat::INT4_G32) => "k8v4_sym",
+            (KvFormat::INT8_G32, KvFormat::INT4_ASYM_G32) => "k8v4_asym",
+            (KvFormat::INT6_G32, KvFormat::INT4_G32) => "k6v4_sym",
+            _ => "custom",
+        }
     }
 
     pub(crate) fn layer_position_bytes(self, row: KvRowShape) -> Result<u64, EngError> {

@@ -390,6 +390,26 @@ pub(crate) fn q8_kv_geometry_ok(heads: usize, kv_heads: usize, head_dim: usize) 
     kv_heads > 0 && (heads == 8 * kv_heads || heads == 4 * kv_heads) && head_dim == 256
 }
 
+/// Pure geometry gate for genuine packed step attention (`kv_packed_attn.cu`):
+/// `(D=256, G in {4, 8})` or `(D=128, G in {8, 16})`.
+pub(crate) fn packed_kv_geometry_ok(heads: usize, kv_heads: usize, head_dim: usize) -> bool {
+    kv_heads > 0
+        && heads.is_multiple_of(kv_heads)
+        && matches!(
+            (head_dim, heads / kv_heads),
+            (256, 8) | (256, 4) | (128, 8) | (128, 16)
+        )
+}
+
+/// Returns `true` when `pair` selects a genuine packed low-bit or asymmetric K/V representation
+/// executed through `kv_packed_attn.cu` rather than uniform `F16` or `Int8G32`.
+pub(crate) fn is_packed_kv_pair(pair: crate::family::kv_format::KvPlanePair) -> bool {
+    use crate::family::kv_format::KvFormat;
+    let is_f16 = pair.k == KvFormat::F16 && pair.v == KvFormat::F16;
+    let is_q8 = pair.k == layout::KV_INT8_G32 && pair.v == layout::KV_INT8_G32;
+    !is_f16 && !is_q8
+}
+
 /// Parses an explicit `FIFI_STEP_KV_FORMAT` override: `Some(true)` for `q8`/`int8`/`1`/`on`/`true`,
 /// `Some(false)` for `f16`/`fp16`/`0`/`off`/`false`, or `None` when unset/unrecognized.
 pub(crate) fn parse_step_kv_format_override(raw: Option<&str>) -> Option<bool> {
@@ -411,6 +431,82 @@ pub(crate) fn parse_step_kv_format_override(raw: Option<&str>) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// Parses an explicit `FIFI_STEP_KV_FORMAT` value into an authoritative [`KvPlanePair`].
+/// Preserves legacy `q8`/`int8`/`1`/`on`/`true` and `f16`/`fp16`/`0`/`off`/`false` toggles while
+/// admitting explicit research-only packed specifications (`int4_g32`, `int4_g64`,
+/// `int4_asym_g32`, `int6_g32`, `int5_g32`, `k8v4_sym`, `k8v4_asym`, `k6v4_sym`).
+pub(crate) fn parse_step_kv_plane_pair(
+    raw: Option<&str>,
+) -> Result<Option<crate::family::kv_format::KvPlanePair>, crate::EngError> {
+    use crate::family::kv_format::{KvFormat, KvPlanePair, KvTransformMeta};
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let v = raw.trim();
+    if v.is_empty() {
+        return Ok(None);
+    }
+    if let Some(q8) = parse_step_kv_format_override(Some(v)) {
+        let fmt = if q8 {
+            layout::KV_INT8_G32
+        } else {
+            KvFormat::F16
+        };
+        return Ok(Some(KvPlanePair::uniform(fmt, KvTransformMeta::NONE)));
+    }
+    let pair = KvPlanePair::parse_spec(v)?;
+    Ok(Some(pair))
+}
+
+/// Resolves the active [`KvPlanePair`] for a step geometry, keeping all packed representations
+/// strictly opt-in/default-off until independently qualified.
+pub(crate) fn resolve_step_kv_plane_pair(
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    raw_override: Option<&str>,
+    default_q8_on: bool,
+) -> Result<crate::family::kv_format::KvPlanePair, crate::EngError> {
+    use crate::family::kv_format::{KvFormat, KvPlanePair, KvTransformMeta};
+    if let Some(pair) = parse_step_kv_plane_pair(raw_override)? {
+        if is_packed_kv_pair(pair) {
+            if !packed_kv_geometry_ok(heads, kv_heads, head_dim) {
+                return Err(crate::EngError::BadRequest(format!(
+                    "FIFI_STEP_KV_FORMAT={} requires (head_dim=256, G in {{4,8}}) or (head_dim=128, G in {{8,16}}) (got heads={heads}, kv_heads={kv_heads}, head_dim={head_dim})",
+                    pair.spec_tag()
+                )));
+            }
+            return Ok(pair);
+        }
+        let q8 = pair.k == layout::KV_INT8_G32;
+        if q8 && !q8_kv_geometry_ok(heads, kv_heads, head_dim) {
+            return Ok(KvPlanePair::uniform(KvFormat::F16, KvTransformMeta::NONE));
+        }
+        return Ok(pair);
+    }
+    let fmt = if default_q8_on && q8_kv_geometry_ok(heads, kv_heads, head_dim) {
+        layout::KV_INT8_G32
+    } else {
+        KvFormat::F16
+    };
+    Ok(KvPlanePair::uniform(fmt, KvTransformMeta::NONE))
+}
+
+/// Reads `FIFI_STEP_KV_FORMAT` and resolves the active [`KvPlanePair`] against `default_q8_on`.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "called by CUDA LoopStep")
+)]
+pub(crate) fn step_kv_plane_pair_with_default(
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    default_q8_on: bool,
+) -> Result<crate::family::kv_format::KvPlanePair, crate::EngError> {
+    let raw = std::env::var("FIFI_STEP_KV_FORMAT").ok();
+    resolve_step_kv_plane_pair(heads, kv_heads, head_dim, raw.as_deref(), default_q8_on)
 }
 
 /// Resolves whether `Int8G32` KV caches are enabled given an optional env override and a

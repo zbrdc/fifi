@@ -16817,6 +16817,7 @@ mod tests {
                 heads_kv: 2,
                 head_dim: 64,
                 q8_default_on: false,
+                kv_pair: None,
                 kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
                 indexer: None,
                 sliding_per_slot: None,
