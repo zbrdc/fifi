@@ -16,6 +16,7 @@
 )]
 
 use std::ops::Range;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -361,12 +362,14 @@ pub(crate) trait VmmAccountingHooks {
     fn on_va_released(&self, va_bytes: u64, logical_bytes: u64);
 }
 
-/// No-op accounting hooks for standalone low-level driver tests and microbenchmarks.
+/// No-op accounting hooks restricted strictly to host unit tests.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct NoopVmmAccountingHooks {
     next_id: AtomicU64,
 }
 
+#[cfg(test)]
 impl VmmAccountingHooks for NoopVmmAccountingHooks {
     fn reserve_physical(&self, bytes: u64) -> Result<VmmCreditToken, EngError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -407,6 +410,18 @@ impl<'a, A: VmmAccountingHooks> VmmCreditSubdivider<'a, A> {
             token: Some(token),
             remaining_bytes: total_bytes,
         })
+    }
+
+    /// Wraps an already-admitted [`VmmCreditToken`] (e.g., sliced out of an outer
+    /// `LedgerReservation`) without calling `hooks.reserve_physical` a second time, returning any
+    /// unspent remainder cleanly when finished or dropped.
+    pub(crate) fn from_pre_reserved(hooks: &'a A, token: VmmCreditToken) -> Self {
+        let remaining_bytes = token.bytes;
+        Self {
+            hooks,
+            token: Some(token),
+            remaining_bytes,
+        }
     }
 
     pub(crate) fn remaining_bytes(&self) -> u64 {
@@ -1972,6 +1987,72 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> Drop for VmmBackingCore<D, A> {
     }
 }
 
+fn multi_layer_total_bytes<D: VmmDriverOps, A: VmmAccountingHooks>(
+    layers: &[VmmBackingCore<D, A>],
+    chunk_range: &Range<usize>,
+) -> Result<u64, EngError> {
+    let mut total_bytes = 0u64;
+    for layer in layers {
+        let layer_bytes = (chunk_range.len() as u64)
+            .checked_mul(layer.chunk_bytes() as u64)
+            .ok_or_else(|| EngError::MemoryPlan("multi-layer VMM byte overflow".to_owned()))?;
+        total_bytes = total_bytes
+            .checked_add(layer_bytes)
+            .ok_or_else(|| EngError::MemoryPlan("multi-layer VMM byte overflow".to_owned()))?;
+    }
+    Ok(total_bytes)
+}
+
+/// Atomic multi-buffer (multi-layer) VMM growth transaction consuming pre-admitted slices from an
+/// existing [`VmmCreditSubdivider`] — zero double reservation. Any failure at layer `l` rolls
+/// back layers `0..l` atomically while leaving unspent slices inside `subdivider`.
+pub(crate) fn map_multi_layer_atomic_pre_reserved<D: VmmDriverOps, A: VmmAccountingHooks>(
+    layers: &mut [VmmBackingCore<D, A>],
+    chunk_range: Range<usize>,
+    tenant_epoch: u64,
+    subdivider: &mut VmmCreditSubdivider<'_, A>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), EngError> {
+    if layers.is_empty() || chunk_range.is_empty() {
+        return Ok(());
+    }
+    if cancelled() {
+        return Err(vmm_cancelled_error());
+    }
+    let total_bytes = multi_layer_total_bytes(layers, &chunk_range)?;
+    if total_bytes > subdivider.remaining_bytes() {
+        return Err(EngError::MemoryPlan(format!(
+            "multi-layer VMM pre-reserved credit {} bytes is below required {} bytes",
+            subdivider.remaining_bytes(),
+            total_bytes
+        )));
+    }
+    let mut mapped_layers: Vec<usize> = Vec::with_capacity(layers.len());
+    for (layer_idx, layer) in layers.iter_mut().enumerate() {
+        match layer.map_chunks_pre_reserved(
+            chunk_range.clone(),
+            tenant_epoch,
+            subdivider,
+            cancelled,
+        ) {
+            Ok(_) => mapped_layers.push(layer_idx),
+            Err(err) => {
+                // Roll back earlier layers atomically (never cancel rollback).
+                let mut rollback_err: Option<EngError> = None;
+                for prev in mapped_layers.into_iter().rev() {
+                    if let Err(rb) = layers[prev].unmap_chunks(chunk_range.clone(), &|| false)
+                        && rollback_err.is_none()
+                    {
+                        rollback_err = Some(rb);
+                    }
+                }
+                return Err(rollback_err.unwrap_or(err));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Atomic multi-buffer (multi-layer) VMM growth transaction sharing ONE aggregate
 /// [`VmmCreditSubdivider`] so physical bytes are reserved once and any failure at layer `l`
 /// rolls back layers `0..l` atomically.
@@ -1988,42 +2069,17 @@ pub(crate) fn map_multi_layer_atomic<D: VmmDriverOps, A: VmmAccountingHooks>(
     if cancelled() {
         return Err(vmm_cancelled_error());
     }
-    let mut total_bytes = 0u64;
-    for layer in layers.iter() {
-        let layer_bytes = (chunk_range.len() as u64)
-            .checked_mul(layer.chunk_bytes() as u64)
-            .ok_or_else(|| EngError::MemoryPlan("multi-layer VMM byte overflow".to_owned()))?;
-        total_bytes = total_bytes
-            .checked_add(layer_bytes)
-            .ok_or_else(|| EngError::MemoryPlan("multi-layer VMM byte overflow".to_owned()))?;
-    }
+    let total_bytes = multi_layer_total_bytes(layers, &chunk_range)?;
     let mut subdivider = VmmCreditSubdivider::reserve_aggregate(hooks, total_bytes)?;
-    let mut mapped_layers: Vec<usize> = Vec::with_capacity(layers.len());
-    for (layer_idx, layer) in layers.iter_mut().enumerate() {
-        match layer.map_chunks_pre_reserved(
-            chunk_range.clone(),
-            tenant_epoch,
-            &mut subdivider,
-            cancelled,
-        ) {
-            Ok(_) => mapped_layers.push(layer_idx),
-            Err(err) => {
-                // Roll back earlier layers atomically (never cancel rollback).
-                let mut rollback_err: Option<EngError> = None;
-                for prev in mapped_layers.into_iter().rev() {
-                    if let Err(rb) = layers[prev].unmap_chunks(chunk_range.clone(), &|| false)
-                        && rollback_err.is_none()
-                    {
-                        rollback_err = Some(rb);
-                    }
-                }
-                subdivider.finish();
-                return Err(rollback_err.unwrap_or(err));
-            }
-        }
-    }
+    let result = map_multi_layer_atomic_pre_reserved(
+        layers,
+        chunk_range,
+        tenant_epoch,
+        &mut subdivider,
+        cancelled,
+    );
     subdivider.finish();
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -3121,5 +3177,74 @@ mod tests {
             .release_external_handle_ref(0)
             .expect("release after capture closes");
         assert_eq!(driver.count_op("release"), 1);
+    }
+
+    #[test]
+    fn fault_17_pre_reserved_multi_layer_subdivider_zero_double_reservation_and_rollback() {
+        let g = 2 << 20;
+        let caps = discrete_caps(g, g);
+        let driver = MockVmmDriver::new();
+        let hooks = VerifierAccountingHooks::with_capacity((8 * g) as u64);
+        let mut layers = vec![
+            VmmBackingCore::reserve(driver.clone(), hooks.clone(), &caps, 2 * g, None)
+                .expect("layer 0"),
+            VmmBackingCore::reserve(driver.clone(), hooks.clone(), &caps, 2 * g, None)
+                .expect("layer 1"),
+            VmmBackingCore::reserve(driver.clone(), hooks.clone(), &caps, 2 * g, None)
+                .expect("layer 2"),
+        ];
+
+        // Insufficient pre-reserved aggregate credit fails BEFORE touching any layer.
+        let small_tok = hooks.reserve_physical((5 * g) as u64).expect("reserve 5g");
+        {
+            let mut small_sub = VmmCreditSubdivider::from_pre_reserved(&hooks, small_tok);
+            let err =
+                map_multi_layer_atomic_pre_reserved(&mut layers, 0..2, 1, &mut small_sub, &|| {
+                    false
+                })
+                .unwrap_err();
+            assert!(matches!(err, EngError::MemoryPlan(_)));
+        }
+        assert_eq!(
+            hooks.snapshot().0,
+            0,
+            "Drop returned 5g pre-reserved credit"
+        );
+
+        // Pre-reserve exact 6g once via outer credit -> inject OOM on 6th create -> full rollback.
+        driver.inject_fault_on(
+            OpKind::Create,
+            6,
+            VmmDriverError::OutOfMemory {
+                message: "layer 2 chunk 1 OOM".to_owned(),
+            },
+        );
+        let tok = hooks.reserve_physical((6 * g) as u64).expect("reserve 6g");
+        let calls_before = hooks.snapshot().4;
+        {
+            let mut sub = VmmCreditSubdivider::from_pre_reserved(&hooks, tok);
+            let err =
+                map_multi_layer_atomic_pre_reserved(&mut layers, 0..2, 1, &mut sub, &|| false)
+                    .unwrap_err();
+            assert!(matches!(err, EngError::MemoryPlan(_)));
+        }
+        // Zero additional reserve_physical calls beyond the initial outer reservation!
+        assert_eq!(hooks.snapshot().4, calls_before);
+        assert_eq!(hooks.snapshot().0, 0);
+        assert_eq!(hooks.snapshot().1, 0);
+        assert_eq!(driver.live_handle_count(), 0);
+
+        // Retry with pre-reserved aggregate succeeds atomically with 0 leftover credits.
+        let ok_tok = hooks.reserve_physical((6 * g) as u64).expect("reserve ok");
+        let calls_before_ok = hooks.snapshot().4;
+        {
+            let mut sub = VmmCreditSubdivider::from_pre_reserved(&hooks, ok_tok);
+            map_multi_layer_atomic_pre_reserved(&mut layers, 0..2, 2, &mut sub, &|| false)
+                .expect("pre-reserved multi-layer grow");
+            assert_eq!(sub.remaining_bytes(), 0);
+        }
+        assert_eq!(hooks.snapshot().4, calls_before_ok);
+        assert_eq!(hooks.snapshot().0, 0);
+        assert_eq!(hooks.snapshot().1, (6 * g) as u64);
     }
 }

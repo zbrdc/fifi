@@ -1830,6 +1830,34 @@ fn render_resource_ledger_metrics(out: &mut String, rows: &[EngineRow]) {
         &active_rows,
         |m| m.pinned_bytes,
     );
+    write_scope_metric(
+        out,
+        "fifi_resource_ledger_reserved_va_bytes",
+        "Granularity-aligned virtual address space reserved without physical backing in bytes.",
+        &active_rows,
+        |m| m.reserved_va_bytes,
+    );
+    write_scope_metric(
+        out,
+        "fifi_resource_ledger_quarantined_bytes",
+        "Physical memory held under owner-independent fail-closed quarantine awaiting confirmed release in bytes.",
+        &active_rows,
+        |m| m.quarantined_bytes,
+    );
+    write_scope_metric(
+        out,
+        "fifi_resource_ledger_sidecar_bytes",
+        "Quantization scales, block exponents, and sparse-index sidecar metadata inside occupied storage in bytes.",
+        &active_rows,
+        |m| m.sidecar_bytes,
+    );
+    write_scope_metric(
+        out,
+        "fifi_resource_ledger_padding_bytes",
+        "Alignment and granularity padding bytes beyond useful workload data.",
+        &active_rows,
+        |m| m.padding_bytes,
+    );
 
     let has_categories = active_rows.iter().any(|row| {
         let snap = row.snapshot.resource_ledger.as_ref().expect("filtered");
@@ -1896,6 +1924,20 @@ fn render_resource_ledger_metrics(out: &mut String, rows: &[EngineRow]) {
             "Per-category safely releasable physical backing in bytes.",
             &active_rows,
             |m| m.reclaimable_bytes,
+        );
+        write_cat_metric(
+            out,
+            "fifi_resource_ledger_category_reserved_va_bytes",
+            "Per-category virtual address reservation in bytes.",
+            &active_rows,
+            |m| m.reserved_va_bytes,
+        );
+        write_cat_metric(
+            out,
+            "fifi_resource_ledger_category_quarantined_bytes",
+            "Per-category quarantined physical backing awaiting confirmed release in bytes.",
+            &active_rows,
+            |m| m.quarantined_bytes,
         );
     }
 }
@@ -3078,6 +3120,10 @@ mod tests {
                 reclaimable_bytes: 384 * mib,
                 transient_peak_bytes: 64 * mib,
                 pinned_bytes: 128 * mib,
+                reserved_va_bytes: 4 * gib,
+                quarantined_bytes: 64 * mib,
+                sidecar_bytes: 32 * mib,
+                padding_bytes: 16 * mib,
                 ..ResourceMetrics::default()
             },
         );
@@ -3148,8 +3194,28 @@ mod tests {
                 128 * mib
             ),
             &format!(
+                "fifi_resource_ledger_reserved_va_bytes{{{base},scope=\"effective_physical\"}} {}",
+                4 * gib
+            ),
+            &format!(
+                "fifi_resource_ledger_quarantined_bytes{{{base},scope=\"effective_physical\"}} {}",
+                64 * mib
+            ),
+            &format!(
+                "fifi_resource_ledger_sidecar_bytes{{{base},scope=\"effective_physical\"}} {}",
+                32 * mib
+            ),
+            &format!(
+                "fifi_resource_ledger_padding_bytes{{{base},scope=\"effective_physical\"}} {}",
+                16 * mib
+            ),
+            &format!(
                 "fifi_resource_ledger_category_backed_bytes{{{base},domain=\"unified_memory\",category=\"global_kv\"}} {}",
                 2 * gib
+            ),
+            &format!(
+                "fifi_resource_ledger_category_quarantined_bytes{{{base},domain=\"unified_memory\",category=\"global_kv\"}} {}",
+                64 * mib
             ),
         ] {
             assert!(text.contains(expected), "missing `{expected}` in:\n{text}");

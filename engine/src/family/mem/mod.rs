@@ -68,10 +68,14 @@ pub(crate) use resource_ledger::MacUnifiedLedgerInput;
     reason = "re-exported shared physical-resource accounting types read by metrics, worker, and slices"
 )]
 pub(crate) use resource_ledger::{
-    CellPoolLedgerInput, ExpertLedgerBinding, ExpertResidencyLedgerInput, ExpertTransientPeakGuard,
-    LocalNvmeBudgetInput, MemoryTopology, PagedPoolLedgerInput, PhysicalMemoryDomain,
-    PressureHeadroomSnapshot, ProgressiveKvLedgerInput, RESOURCE_AUDIT_ENV, RESOURCE_AUDIT_SCHEMA,
-    ResourceCategory, ResourceLedger, ResourceLedgerSnapshot, ResourceMetrics,
+    CellPoolLedgerInput, CommittedAllocation, ExpertLedgerBinding, ExpertResidencyLedgerInput,
+    ExpertTransientPeakGuard, LedgerReservation, LocalNvmeBudgetInput, LogicalReservation,
+    MemoryTopology, OwnerLedgerSnapshot, PagedPoolLedgerInput, PhysicalMemoryDomain,
+    PooledKvBackingSummary, PooledKvLedgerInput, PooledKvVmmTelemetryInput,
+    PressureHeadroomSnapshot, ProductionLedgerTopology, ProgressiveKvLedgerInput,
+    QuarantinedPhysicalRecord, RESOURCE_AUDIT_ENV, RESOURCE_AUDIT_SCHEMA, ResourceAccountingReport,
+    ResourceCategory, ResourceLedger, ResourceLedgerSnapshot, ResourceLedgerVmmHooks,
+    ResourceMetrics, ResourceOwnerId, ResourceOwnerKind, ResourceReserveError,
     ResourceSavingsAttribution, StepLayoutLedgerInput, parse_resource_audit_override,
     parse_tristate_switch, resolve_qualified_switch, resource_audit_enabled,
     resource_audit_enabled_for_path,

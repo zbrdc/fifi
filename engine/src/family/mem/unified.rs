@@ -290,6 +290,40 @@ pub(crate) fn physical_memory_bytes() -> Option<u64> {
     None
 }
 
+/// Returns `true` when this host uses unified/integrated GPU memory sharing physical DRAM with
+/// host RAM (Apple Silicon on macOS; Jetson/Tegra device-tree or L4T markers on Linux).
+///
+/// Uses zero-context platform probes so resource ledgers and residency planning never initialize
+/// a GPU context prematurely.
+pub(crate) fn is_integrated_uma_host() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::path::Path::new("/etc/nv_tegra_release").exists() {
+            return true;
+        }
+        for dt_path in [
+            "/proc/device-tree/compatible",
+            "/sys/firmware/devicetree/base/compatible",
+        ] {
+            if let Ok(bytes) = std::fs::read(dt_path) {
+                let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                if text.contains("tegra") || text.contains("jetson") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
 /// The layer index of a routed expert tensor name (`...layers.N...switch_mlp...`), which Qwen3.6
 /// and Flint checkpoints share.
 fn expert_layer(name: &str) -> Option<u32> {

@@ -26,11 +26,12 @@ use super::stream::{DeviceEvent, DeviceStream, same_adapter};
 use super::{BufferStorage, CudaContext, DeviceBuffer, LIVE_BYTES, device_error, enter_on};
 use crate::EngError;
 use crate::family::hardware_capability;
+use crate::family::mem::resource_ledger::ResourceLedgerVmmHooks;
 use crate::kernels::cuda::guard::Lease;
 use crate::kernels::cuda::native::vmm as raw_vmm;
 use crate::kernels::cuda::{TERMINAL, ensure_usable};
 use crate::kernels::vmm_core::{
-    NoopVmmAccountingHooks, VmmBackingCore, VmmBackingLease, VmmBufferAccounting, VmmChunkState,
+    VmmBackingCore, VmmBackingLease, VmmBufferAccounting, VmmChunkState, VmmCreditSubdivider,
     VmmDeviceCapabilities, VmmDriverError, VmmDriverOps, VmmFallbackDecision, VmmFallbackReason,
     VmmGraphBinding, VmmProbeSnapshot, VmmRefusalReason, VmmSwitchConfig,
     decide_vmm_or_conventional, unknown_device_ref,
@@ -199,30 +200,34 @@ impl VmmDriverOps for LiveVmmDriver {
 }
 
 /// Safe CUDA VMM buffer owning one reserved virtual address range, its transactional chunk state
-/// machine, authoritative backing lifetime leases, and capture/terminal-safe teardown.
+/// machine, authoritative backing lifetime leases, non-bypassable [`ResourceLedgerVmmHooks`]
+/// accounting, and capture/terminal-safe teardown.
 pub(crate) struct DeviceVmmBuffer {
-    core: Option<VmmBackingCore<LiveVmmDriver, NoopVmmAccountingHooks>>,
+    core: Option<VmmBackingCore<LiveVmmDriver, ResourceLedgerVmmHooks>>,
     lease: Rc<Lease>,
     _thread_confined: PhantomData<*const ()>,
 }
 
 impl DeviceVmmBuffer {
-    /// Reserves one virtual address range on `ctx`'s device using runtime-queried granularity.
-    /// Allocates zero physical VRAM until [`Self::map_chunks`] succeeds.
+    /// Reserves one virtual address range on `ctx`'s device using runtime-queried granularity and
+    /// mandatory authoritative [`ResourceLedgerVmmHooks`] accounting. Allocates zero physical VRAM
+    /// until [`Self::map_chunks`] succeeds.
     pub(crate) fn reserve(
         ctx: &CudaContext,
+        hooks: ResourceLedgerVmmHooks,
         logical_bytes: usize,
         requested_chunk_bytes: Option<usize>,
     ) -> Result<Self, EngError> {
         ctx.ensure_usable()?;
         ensure_closed("a VMM reservation")?;
         let caps = ctx.probe_vmm();
-        Self::reserve_with_caps(ctx, &caps, logical_bytes, requested_chunk_bytes)
+        Self::reserve_with_caps(ctx, &caps, hooks, logical_bytes, requested_chunk_bytes)
     }
 
     fn reserve_with_caps(
         ctx: &CudaContext,
         caps: &VmmDeviceCapabilities,
+        hooks: ResourceLedgerVmmHooks,
         logical_bytes: usize,
         requested_chunk_bytes: Option<usize>,
     ) -> Result<Self, EngError> {
@@ -239,13 +244,8 @@ impl DeviceVmmBuffer {
             });
         }
         let driver = LiveVmmDriver::new(ctx)?;
-        let core = VmmBackingCore::reserve(
-            driver,
-            NoopVmmAccountingHooks::default(),
-            caps,
-            logical_bytes,
-            requested_chunk_bytes,
-        )?;
+        let core =
+            VmmBackingCore::reserve(driver, hooks, caps, logical_bytes, requested_chunk_bytes)?;
         Ok(Self {
             core: Some(core),
             lease: Rc::clone(&ctx.lease),
@@ -253,7 +253,7 @@ impl DeviceVmmBuffer {
         })
     }
 
-    fn core(&self) -> Result<&VmmBackingCore<LiveVmmDriver, NoopVmmAccountingHooks>, EngError> {
+    fn core(&self) -> Result<&VmmBackingCore<LiveVmmDriver, ResourceLedgerVmmHooks>, EngError> {
         self.core
             .as_ref()
             .ok_or_else(|| EngError::BadRequest("CUDA VMM buffer is already closed".to_owned()))
@@ -261,10 +261,14 @@ impl DeviceVmmBuffer {
 
     fn core_mut(
         &mut self,
-    ) -> Result<&mut VmmBackingCore<LiveVmmDriver, NoopVmmAccountingHooks>, EngError> {
+    ) -> Result<&mut VmmBackingCore<LiveVmmDriver, ResourceLedgerVmmHooks>, EngError> {
         self.core
             .as_mut()
             .ok_or_else(|| EngError::BadRequest("CUDA VMM buffer is already closed".to_owned()))
+    }
+
+    pub(crate) fn hooks(&self) -> Result<&ResourceLedgerVmmHooks, EngError> {
+        Ok(self.core()?.hooks())
     }
 
     pub(crate) fn va_base(&self) -> u64 {
@@ -312,6 +316,43 @@ impl DeviceVmmBuffer {
         ensure_usable(&TERMINAL)?;
         self.core_mut()?
             .map_chunks(chunk_range, tenant_epoch, cancelled)
+    }
+
+    pub(crate) fn map_chunks_pre_reserved(
+        &mut self,
+        chunk_range: Range<usize>,
+        tenant_epoch: u64,
+        subdivider: &mut VmmCreditSubdivider<'_, ResourceLedgerVmmHooks>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64, EngError> {
+        ensure_usable(&TERMINAL)?;
+        self.core_mut()?
+            .map_chunks_pre_reserved(chunk_range, tenant_epoch, subdivider, cancelled)
+    }
+
+    pub(crate) fn set_chunk_occupied_bytes(
+        &mut self,
+        chunk_idx: usize,
+        occupied_bytes: u64,
+    ) -> Result<(), EngError> {
+        self.core_mut()?
+            .set_chunk_occupied_bytes(chunk_idx, occupied_bytes)
+    }
+
+    pub(crate) fn pin_chunk(&mut self, chunk_idx: usize) -> Result<(), EngError> {
+        self.core_mut()?.pin_chunk(chunk_idx)
+    }
+
+    pub(crate) fn unpin_chunk(&mut self, chunk_idx: usize) -> Result<(), EngError> {
+        self.core_mut()?.unpin_chunk(chunk_idx)
+    }
+
+    pub(crate) fn acquire_external_handle_ref(&mut self, chunk_idx: usize) -> Result<(), EngError> {
+        self.core_mut()?.acquire_external_handle_ref(chunk_idx)
+    }
+
+    pub(crate) fn release_external_handle_ref(&mut self, chunk_idx: usize) -> Result<(), EngError> {
+        self.core_mut()?.release_external_handle_ref(chunk_idx)
     }
 
     pub(crate) fn unmap_chunks(
@@ -477,7 +518,7 @@ impl DeviceVmmBuffer {
     /// identity), and covers a valid in-bounds virtual address range.
     fn validate_active_lease(
         &self,
-        core: &VmmBackingCore<LiveVmmDriver, NoopVmmAccountingHooks>,
+        core: &VmmBackingCore<LiveVmmDriver, ResourceLedgerVmmHooks>,
         lease: &VmmBackingLease,
     ) -> Result<(), EngError> {
         if !lease.is_active() || !lease.belongs_to(core.lease_gate()) {
@@ -506,7 +547,7 @@ impl DeviceVmmBuffer {
     /// Full submission check: verifies active lease gate ownership AND current `backing_generation`.
     fn validate_submission_lease(
         &self,
-        core: &VmmBackingCore<LiveVmmDriver, NoopVmmAccountingHooks>,
+        core: &VmmBackingCore<LiveVmmDriver, ResourceLedgerVmmHooks>,
         lease: &VmmBackingLease,
     ) -> Result<(), EngError> {
         self.validate_active_lease(core, lease)?;
@@ -526,7 +567,7 @@ impl DeviceVmmBuffer {
 /// If the capture window closes normally, [`Self::run`] executes ordered `close()`. If the
 /// capture window abandons its deferred closures (e.g., on panic unwind before `TERMINAL` latches),
 /// [`Drop`] quarantines all live chunks with zero native driver calls.
-struct DeferredVmmClose(Option<VmmBackingCore<LiveVmmDriver, NoopVmmAccountingHooks>>);
+struct DeferredVmmClose(Option<VmmBackingCore<LiveVmmDriver, ResourceLedgerVmmHooks>>);
 
 impl DeferredVmmClose {
     fn run(mut self) {
@@ -706,24 +747,27 @@ impl CudaContext {
         caps
     }
 
-    /// Reserves a standalone [`DeviceVmmBuffer`] on this context's device.
+    /// Reserves a standalone [`DeviceVmmBuffer`] on this context's device backed by mandatory
+    /// [`ResourceLedgerVmmHooks`].
     pub(crate) fn reserve_vmm(
         &self,
+        hooks: ResourceLedgerVmmHooks,
         logical_bytes: usize,
         requested_chunk_bytes: Option<usize>,
     ) -> Result<DeviceVmmBuffer, EngError> {
-        DeviceVmmBuffer::reserve(self, logical_bytes, requested_chunk_bytes)
+        DeviceVmmBuffer::reserve(self, hooks, logical_bytes, requested_chunk_bytes)
     }
 
-    /// Allocates a VMM-backed [`DeviceBuffer`] when `switch.enabled` and device capabilities allow
-    /// it, otherwise falls back cleanly to a conventional [`DeviceBuffer`] with a machine-readable
-    /// [`VmmFallbackDecision`].
+    /// Allocates a VMM-backed [`DeviceBuffer`] bound to [`ResourceLedgerVmmHooks`] when
+    /// `switch.enabled` and device capabilities allow it, otherwise falls back cleanly to a
+    /// conventional [`DeviceBuffer`] with a machine-readable [`VmmFallbackDecision`].
     ///
     /// Short-circuits before probing the driver when `switch.enabled` is false so disabled VMM
     /// paths never record spurious hardware capability refusals.
     pub(crate) fn allocate_vmm_or_conventional(
         &self,
         switch: VmmSwitchConfig,
+        hooks: ResourceLedgerVmmHooks,
         logical_bytes: usize,
         requested_chunk_bytes: Option<usize>,
     ) -> Result<(DeviceBuffer, VmmFallbackDecision), EngError> {
@@ -750,6 +794,7 @@ impl CudaContext {
                 match DeviceVmmBuffer::reserve_with_caps(
                     self,
                     &caps,
+                    hooks,
                     logical_bytes,
                     requested_chunk_bytes,
                 ) {
@@ -776,11 +821,22 @@ impl CudaContext {
 
 #[cfg(test)]
 mod cuda_vmm_tests {
+    use std::sync::Arc;
     use std::time::Instant;
 
     use super::*;
+    use crate::family::mem::resource_ledger::{
+        ResourceCategory, ResourceLedger, ResourceOwnerKind,
+    };
     use crate::kernels::cuda::context::{BufferBacking, CapturePlan, live_device_bytes};
     use crate::kernels::cuda::device_present;
+
+    fn test_vmm_hooks(ctx: &CudaContext) -> (Arc<ResourceLedger>, ResourceLedgerVmmHooks) {
+        let ledger = ResourceLedger::cuda_arc(ctx);
+        let owner = ledger.register_owner(ResourceOwnerKind::PagedKv, "cuda_vmm_test");
+        let hooks = ledger.device_vmm_hooks(owner, ResourceCategory::GlobalKv);
+        (ledger, hooks)
+    }
 
     #[test]
     fn device_buffer_size_does_not_regress_with_vmm_storage() {
@@ -820,9 +876,11 @@ mod cuda_vmm_tests {
         let caps = ctx.probe_vmm();
         if !caps.supported {
             // Integrated or unsupported GPU must fall back cleanly to conventional allocation.
+            let (_ledger, hooks) = test_vmm_hooks(&ctx);
             let (buf, decision) = ctx
                 .allocate_vmm_or_conventional(
                     VmmSwitchConfig::resolve(Some("1")).unwrap(),
+                    hooks,
                     64 << 10,
                     None,
                 )
@@ -839,9 +897,11 @@ mod cuda_vmm_tests {
         assert!(caps.recommended_granularity >= caps.min_granularity);
 
         // Default-off switch falls back cleanly to conventional DeviceBuffer.
+        let (ledger, hooks) = test_vmm_hooks(&ctx);
         let (conv_buf, conv_dec) = ctx
             .allocate_vmm_or_conventional(
                 VmmSwitchConfig::resolve(None).unwrap(),
+                hooks.clone(),
                 caps.recommended_granularity,
                 None,
             )
@@ -857,9 +917,13 @@ mod cuda_vmm_tests {
 
         let g = caps.recommended_granularity;
         let live_before = live_device_bytes();
+        let cat_before = ledger
+            .snapshot()
+            .category(hooks.domain(), ResourceCategory::GlobalKv);
         let (mut vmm_db, vmm_dec) = ctx
             .allocate_vmm_or_conventional(
                 VmmSwitchConfig::resolve(Some("1")).unwrap(),
+                hooks.clone(),
                 4 * g,
                 Some(g),
             )
@@ -877,12 +941,28 @@ mod cuda_vmm_tests {
         assert_eq!(vmm_db.physical_device_bytes(), 0);
         assert_eq!(vmm_db.reserved_va_bytes(), 4 * g);
         assert_eq!(live_device_bytes(), live_before);
+        let cat_reserved = ledger
+            .snapshot()
+            .category(hooks.domain(), ResourceCategory::GlobalKv);
+        assert_eq!(
+            cat_reserved.reserved_va_bytes - cat_before.reserved_va_bytes,
+            (4 * g) as u64
+        );
+        assert_eq!(cat_reserved.backed_bytes, cat_before.backed_bytes);
 
         {
             let vmm = vmm_db.vmm_mut().expect("vmm storage");
             vmm.map_chunks(0..2, 1, &|| false).expect("grow 0..2");
             assert_eq!(vmm.accounting().committed_physical_bytes, (2 * g) as u64);
             assert_eq!(live_device_bytes(), live_before + 2 * g);
+            assert_eq!(
+                ledger
+                    .snapshot()
+                    .category(hooks.domain(), ResourceCategory::GlobalKv)
+                    .backed_bytes
+                    - cat_before.backed_bytes,
+                (2 * g) as u64
+            );
 
             vmm.map_chunks(2..4, 1, &|| false).expect("grow 2..4");
             assert_eq!(vmm.accounting().committed_physical_bytes, (4 * g) as u64);
@@ -898,6 +978,11 @@ mod cuda_vmm_tests {
         }
         drop(vmm_db);
         assert_eq!(live_device_bytes(), live_before);
+        let cat_after = ledger
+            .snapshot()
+            .category(hooks.domain(), ResourceCategory::GlobalKv);
+        assert_eq!(cat_after.backed_bytes, cat_before.backed_bytes);
+        assert_eq!(cat_after.reserved_va_bytes, cat_before.reserved_va_bytes);
     }
 
     #[test]
@@ -912,7 +997,8 @@ mod cuda_vmm_tests {
         }
         let g = caps.min_granularity;
         let stream = ctx.stream().expect("stream");
-        let mut vmm = ctx.reserve_vmm(g, Some(g)).expect("reserve");
+        let (_ledger, hooks) = test_vmm_hooks(&ctx);
+        let mut vmm = ctx.reserve_vmm(hooks, g, Some(g)).expect("reserve");
         let sample_len = g.min(64 * 1024);
         let mut host = vec![0u8; sample_len];
 
@@ -976,7 +1062,10 @@ mod cuda_vmm_tests {
         let g = caps.min_granularity;
         let stream_a = ctx.stream().expect("stream A");
         let stream_b = ctx.stream().expect("stream B");
-        let mut vmm = ctx.reserve_vmm(2 * g, Some(g)).expect("reserve 2 chunks");
+        let (_ledger, hooks) = test_vmm_hooks(&ctx);
+        let mut vmm = ctx
+            .reserve_vmm(hooks, 2 * g, Some(g))
+            .expect("reserve 2 chunks");
         let gen1 = vmm.map_chunks(0..1, 1, &|| false).expect("map chunk 0");
 
         let words = (g / 4).min(4096);
@@ -1108,8 +1197,11 @@ mod cuda_vmm_tests {
         }
         let g = caps.min_granularity;
         let stream = ctx.stream().expect("stream");
-        let mut buf_a = ctx.reserve_vmm(g, Some(g)).expect("reserve A");
-        let mut buf_b = ctx.reserve_vmm(g, Some(g)).expect("reserve B");
+        let (ledger, hooks_a) = test_vmm_hooks(&ctx);
+        let owner_b = ledger.register_owner(ResourceOwnerKind::PagedKv, "cuda_vmm_test_b");
+        let hooks_b = ledger.device_vmm_hooks(owner_b, ResourceCategory::GlobalKv);
+        let mut buf_a = ctx.reserve_vmm(hooks_a, g, Some(g)).expect("reserve A");
+        let mut buf_b = ctx.reserve_vmm(hooks_b, g, Some(g)).expect("reserve B");
         let gen_a = buf_a.map_chunks(0..1, 1, &|| false).expect("map A");
         let _gen_b = buf_b.map_chunks(0..1, 1, &|| false).expect("map B");
 
@@ -1165,7 +1257,8 @@ mod cuda_vmm_tests {
         let mut map_us = Vec::with_capacity(vmm_iters);
         let mut drain_fence_us = Vec::with_capacity(vmm_iters);
         let mut unmap_us = Vec::with_capacity(vmm_iters);
-        let mut vmm = ctx.reserve_vmm(2 * g, Some(g)).expect("reserve");
+        let (_ledger, hooks) = test_vmm_hooks(&ctx);
+        let mut vmm = ctx.reserve_vmm(hooks, 2 * g, Some(g)).expect("reserve");
         for i in 0..vmm_iters {
             let t_map = Instant::now();
             let generation = vmm

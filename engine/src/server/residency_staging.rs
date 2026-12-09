@@ -47,39 +47,7 @@ pub(crate) fn parse_switch_word(raw: &str) -> Option<bool> {
     }
 }
 
-/// Returns `true` when this host uses unified/integrated GPU memory where advisory page-cache
-/// warming shares physical DRAM with device weight allocations.
-///
-/// Uses zero-context platform probes (Apple Silicon on macOS; Tegra device-tree or L4T release
-/// markers on Linux) so the residency coordinator never initializes a GPU context.
-pub(crate) fn is_integrated_uma_host() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        true
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if Path::new("/etc/nv_tegra_release").exists() {
-            return true;
-        }
-        for dt_path in [
-            "/proc/device-tree/compatible",
-            "/sys/firmware/devicetree/base/compatible",
-        ] {
-            if let Ok(bytes) = std::fs::read(dt_path) {
-                let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-                if text.contains("tegra") || text.contains("jetson") {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        false
-    }
-}
+pub(crate) use crate::family::mem::unified::is_integrated_uma_host;
 
 /// Capability-scoped runtime policy resolution for `FIFI_RESIDENCY_PREDICTIVE_STAGE`, carrying
 /// both the effective boolean state and a structured telemetry reason.

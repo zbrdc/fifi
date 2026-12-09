@@ -1,17 +1,26 @@
 //! Shared physical-resource accounting ledger across discrete CUDA, Native Metal, MLX, and
 //! Tegra unified-memory execution backends.
 //!
-//! Tracks twelve orthogonal physical and logical memory/storage quantities across ten workload
+//! Tracks sixteen orthogonal physical and logical memory/storage quantities across ten workload
 //! [`ResourceCategory`] classes and four explicit [`PhysicalMemoryDomain`] pools (`DiscreteDevice`,
-//! `HostRam`, `UnifiedMemory`, and `LocalNvme`). Hot-path mutations operate exclusively on
-//! fixed-size `#[repr(C, align(64))]` [`AtomicU64`] slots, performing zero heap allocations on
-//! updates and point-in-time snapshots.
+//! `HostRam`, `UnifiedMemory`, and `LocalNvme`). Hot-path atomic test updates and snapshots
+//! perform zero heap allocations using `#[repr(C, align(64))]` [`AtomicU64`] slots, while
+//! authoritative reservations, RAII allocations, VMM hooks, and pool telemetry reconcile cleanly
+//! through [`ResourceLedger`].
 //!
 //! On [`MemoryTopology::Unified`] hosts (Apple Silicon Metal, Apple Silicon MLX, and NVIDIA
 //! Jetson/Tegra integrated memory), CPU and GPU share one physical DRAM pool. Aggregate physical
 //! rollups enforce single-pool capacity and deduplicate mirrored host/device views of the same
 //! resource category so shared physical RAM is never double-counted as both host and device
 //! capacity. `LocalNvme` accounts spill and KV disk quotas separately from physical RAM/VRAM.
+//!
+//! Authoritative production construction runs through [`ResourceLedger::from_production_topology`]
+//! (or its convenience wrappers [`ResourceLedger::from_current_host`] and
+//! [`ResourceLedger::cuda_contexts_arc`]), keeping **physical topology, static capacity, dynamic
+//! availability, working-set policy ceilings, and outstanding commitments** strictly distinct.
+//! Runtime owners construct one shared `Arc<ResourceLedger>` at the coordinator/runtime boundary
+//! and inject it into workers, executors, steppers, KV pools, and [`ResourceLedgerVmmHooks`].
+//! `TierPlan` remains the placement-planning authority; `ResourceLedger` owns accounting only.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,6 +40,7 @@ use crate::family::cell_pool::CellPool;
 use crate::family::expert_bank::bank_tier::TierChoice;
 use crate::family::kv_disk::SharedDiskBudgetSnapshot;
 use crate::family::step::layout::StepStateLayout;
+use crate::kernels::vmm_core::{VmmAccountingHooks, VmmCreditToken, VmmPhysicalToken};
 use crate::sched::paged_pool::{PagedBlockPool, PrefixBlockCache};
 
 /// Opt-in environment switch that emits structured JSON resource-ledger receipts (`0` default).
@@ -216,15 +226,16 @@ impl MemoryTopology {
     }
 }
 
-/// Exact eleven-metric accounting tuple for a category, domain, or topology rollup.
+/// Exact sixteen-metric accounting tuple for a category, domain, or topology rollup.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ResourceMetrics {
     /// Capacity exposed to the workload (e.g. advertised max context KV or full MoE checkpoint).
     pub(crate) logical_bytes: u64,
-    /// Actual physical memory currently allocated or mapped.
+    /// Actual physical memory currently allocated or mapped (including unmapped-allocated and
+    /// owner-independent quarantined handles whose physical release is not yet confirmed).
     pub(crate) backed_bytes: u64,
-    /// Physical storage currently holding valid, useful data.
+    /// Physical storage currently holding valid, useful data (numerical payload plus sidecars).
     pub(crate) occupied_bytes: u64,
     /// Memory actively required by currently executing operations.
     pub(crate) live_bytes: u64,
@@ -245,9 +256,57 @@ pub(crate) struct ResourceMetrics {
     /// Explicitly pinned non-reclaimable host memory (e.g. CUDA `cudaHostAlloc` / `cudaHostRegister`,
     /// which `nvidia.ko` pins outside Linux `VmPin`/`RLIMIT_MEMLOCK` visibility).
     pub(crate) pinned_bytes: u64,
+    /// Granularity-aligned virtual address space reserved without physical backing.
+    pub(crate) reserved_va_bytes: u64,
+    /// Subset of `backed_bytes` held under owner-independent fail-closed quarantine until physical
+    /// release (`cuMemRelease`) positively succeeds. Conservatively blocks conflicting admission and
+    /// is never counted as reclaimable.
+    pub(crate) quarantined_bytes: u64,
+    /// Metadata / quantization scale / zero-point / block-exponent / sparse-indexer key bytes held
+    /// alongside numerical payloads inside `occupied_bytes` / `backed_bytes`.
+    pub(crate) sidecar_bytes: u64,
+    /// Physical alignment / chunk-granularity / slab padding bytes beyond useful workload data.
+    pub(crate) padding_bytes: u64,
+}
+
+/// Multi-consumer accounting breakdown cleanly separating numerical payload, logical capacity,
+/// reserved VA, committed physical backing, occupied backing, sidecars/padding, quarantined
+/// commitments, and safely reclaimable capacity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ResourceAccountingReport {
+    pub(crate) numerical_payload_bytes: u64,
+    pub(crate) logical_bytes: u64,
+    pub(crate) reserved_va_bytes: u64,
+    pub(crate) committed_physical_bytes: u64,
+    pub(crate) backed_bytes: u64,
+    pub(crate) occupied_bytes: u64,
+    pub(crate) sidecar_bytes: u64,
+    pub(crate) padding_bytes: u64,
+    pub(crate) quarantined_bytes: u64,
+    pub(crate) reclaimable_bytes: u64,
+    pub(crate) outstanding_credits: u64,
 }
 
 impl ResourceMetrics {
+    pub(crate) const ZERO: Self = Self {
+        logical_bytes: 0,
+        backed_bytes: 0,
+        occupied_bytes: 0,
+        live_bytes: 0,
+        peak_live_bytes: 0,
+        outstanding_credits: 0,
+        shared_bytes: 0,
+        reclaimable_bytes: 0,
+        static_reserve_bytes: 0,
+        transient_peak_bytes: 0,
+        external_usage_bytes: 0,
+        pinned_bytes: 0,
+        reserved_va_bytes: 0,
+        quarantined_bytes: 0,
+        sidecar_bytes: 0,
+        padding_bytes: 0,
+    };
+
     #[inline]
     pub(crate) const fn is_zero(&self) -> bool {
         self.logical_bytes == 0
@@ -262,12 +321,16 @@ impl ResourceMetrics {
             && self.transient_peak_bytes == 0
             && self.external_usage_bytes == 0
             && self.pinned_bytes == 0
+            && self.reserved_va_bytes == 0
+            && self.quarantined_bytes == 0
+            && self.sidecar_bytes == 0
+            && self.padding_bytes == 0
     }
 
-    /// Steady-state physical commitment against pool capacity (`backed + credits + reserve + external`).
+    /// Steady-state physical commitment against pool capacity (`max(backed, quarantined) + credits + reserve + external`).
     #[inline]
     pub(crate) const fn committed_physical_bytes(&self) -> u64 {
-        self.backed_bytes
+        max_u64(self.backed_bytes, self.quarantined_bytes)
             .saturating_add(self.outstanding_credits)
             .saturating_add(self.static_reserve_bytes)
             .saturating_add(self.external_usage_bytes)
@@ -283,13 +346,57 @@ impl ResourceMetrics {
     /// Physical backing saved by decoupling logical capacity from physical allocation.
     #[inline]
     pub(crate) const fn virtualization_savings_bytes(&self) -> u64 {
-        self.logical_bytes.saturating_sub(self.backed_bytes)
+        self.logical_bytes
+            .saturating_sub(max_u64(self.backed_bytes, self.quarantined_bytes))
     }
 
     /// Allocated physical slack not currently populated by valid data (`backed - occupied`).
     #[inline]
     pub(crate) const fn unoccupied_backed_bytes(&self) -> u64 {
         self.backed_bytes.saturating_sub(self.occupied_bytes)
+    }
+
+    /// Pure numerical payload bytes inside occupied storage (`occupied - sidecar`).
+    #[inline]
+    pub(crate) const fn numerical_payload_bytes(&self) -> u64 {
+        let sidecar = min_u64(self.sidecar_bytes, self.occupied_bytes);
+        self.occupied_bytes.saturating_sub(sidecar)
+    }
+
+    /// Healthy (non-quarantined) physical backing bytes.
+    #[inline]
+    pub(crate) const fn healthy_backed_bytes(&self) -> u64 {
+        self.backed_bytes.saturating_sub(self.quarantined_bytes)
+    }
+
+    /// Reclaimable physical capacity guaranteed disjoint from quarantined allocations.
+    #[inline]
+    pub(crate) const fn effectively_reclaimable_bytes(&self) -> u64 {
+        min_u64(self.reclaimable_bytes, self.healthy_backed_bytes())
+    }
+
+    /// Reserved virtual address span currently lacking physical backing (`reserved_va - backed`).
+    #[inline]
+    pub(crate) const fn va_unbacked_slack_bytes(&self) -> u64 {
+        self.reserved_va_bytes.saturating_sub(self.backed_bytes)
+    }
+
+    /// Returns the orthogonal multi-consumer accounting breakdown for reporting and verification.
+    #[inline]
+    pub(crate) const fn accounting_report(&self) -> ResourceAccountingReport {
+        ResourceAccountingReport {
+            numerical_payload_bytes: self.numerical_payload_bytes(),
+            logical_bytes: self.logical_bytes,
+            reserved_va_bytes: self.reserved_va_bytes,
+            committed_physical_bytes: self.committed_physical_bytes(),
+            backed_bytes: self.backed_bytes,
+            occupied_bytes: self.occupied_bytes,
+            sidecar_bytes: self.sidecar_bytes,
+            padding_bytes: self.padding_bytes,
+            quarantined_bytes: self.quarantined_bytes,
+            reclaimable_bytes: self.effectively_reclaimable_bytes(),
+            outstanding_credits: self.outstanding_credits,
+        }
     }
 
     /// Component-wise saturating sum across disjoint categories or disjoint physical pools.
@@ -316,6 +423,10 @@ impl ResourceMetrics {
                 .external_usage_bytes
                 .saturating_add(rhs.external_usage_bytes),
             pinned_bytes: self.pinned_bytes.saturating_add(rhs.pinned_bytes),
+            reserved_va_bytes: self.reserved_va_bytes.saturating_add(rhs.reserved_va_bytes),
+            quarantined_bytes: self.quarantined_bytes.saturating_add(rhs.quarantined_bytes),
+            sidecar_bytes: self.sidecar_bytes.saturating_add(rhs.sidecar_bytes),
+            padding_bytes: self.padding_bytes.saturating_add(rhs.padding_bytes),
         }
     }
 
@@ -336,6 +447,10 @@ impl ResourceMetrics {
             transient_peak_bytes: max_u64(self.transient_peak_bytes, rhs.transient_peak_bytes),
             external_usage_bytes: max_u64(self.external_usage_bytes, rhs.external_usage_bytes),
             pinned_bytes: max_u64(self.pinned_bytes, rhs.pinned_bytes),
+            reserved_va_bytes: max_u64(self.reserved_va_bytes, rhs.reserved_va_bytes),
+            quarantined_bytes: max_u64(self.quarantined_bytes, rhs.quarantined_bytes),
+            sidecar_bytes: max_u64(self.sidecar_bytes, rhs.sidecar_bytes),
+            padding_bytes: max_u64(self.padding_bytes, rhs.padding_bytes),
         }
     }
 }
@@ -343,6 +458,11 @@ impl ResourceMetrics {
 #[inline]
 const fn max_u64(a: u64, b: u64) -> u64 {
     if a >= b { a } else { b }
+}
+
+#[inline]
+const fn min_u64(a: u64, b: u64) -> u64 {
+    if a <= b { a } else { b }
 }
 
 /// Attribution report separating physical allocation reclamation, admission-reserve release, and
@@ -384,7 +504,7 @@ impl ResourceSavingsAttribution {
     }
 }
 
-/// Cache-line-aligned lock-free atomic slot storing the eleven metrics for one `(domain, category)`.
+/// Cache-line-aligned lock-free atomic slot storing the sixteen metrics for one `(domain, category)`.
 #[repr(C, align(64))]
 #[derive(Debug, Default)]
 struct AtomicMetricSlot {
@@ -400,6 +520,10 @@ struct AtomicMetricSlot {
     transient_peak_bytes: AtomicU64,
     external_usage_bytes: AtomicU64,
     pinned_bytes: AtomicU64,
+    reserved_va_bytes: AtomicU64,
+    quarantined_bytes: AtomicU64,
+    sidecar_bytes: AtomicU64,
+    padding_bytes: AtomicU64,
 }
 
 impl AtomicMetricSlot {
@@ -417,6 +541,10 @@ impl AtomicMetricSlot {
             transient_peak_bytes: AtomicU64::new(0),
             external_usage_bytes: AtomicU64::new(0),
             pinned_bytes: AtomicU64::new(0),
+            reserved_va_bytes: AtomicU64::new(0),
+            quarantined_bytes: AtomicU64::new(0),
+            sidecar_bytes: AtomicU64::new(0),
+            padding_bytes: AtomicU64::new(0),
         }
     }
 
@@ -441,6 +569,12 @@ impl AtomicMetricSlot {
         self.external_usage_bytes
             .store(m.external_usage_bytes, Ordering::Relaxed);
         self.pinned_bytes.store(m.pinned_bytes, Ordering::Relaxed);
+        self.reserved_va_bytes
+            .store(m.reserved_va_bytes, Ordering::Relaxed);
+        self.quarantined_bytes
+            .store(m.quarantined_bytes, Ordering::Relaxed);
+        self.sidecar_bytes.store(m.sidecar_bytes, Ordering::Relaxed);
+        self.padding_bytes.store(m.padding_bytes, Ordering::Relaxed);
     }
 
     #[inline]
@@ -457,6 +591,10 @@ impl AtomicMetricSlot {
         self.transient_peak_bytes.store(0, Ordering::Relaxed);
         self.external_usage_bytes.store(0, Ordering::Relaxed);
         self.pinned_bytes.store(0, Ordering::Relaxed);
+        self.reserved_va_bytes.store(0, Ordering::Relaxed);
+        self.quarantined_bytes.store(0, Ordering::Relaxed);
+        self.sidecar_bytes.store(0, Ordering::Relaxed);
+        self.padding_bytes.store(0, Ordering::Relaxed);
     }
 
     #[inline]
@@ -476,6 +614,10 @@ impl AtomicMetricSlot {
             transient_peak_bytes: self.transient_peak_bytes.load(Ordering::Relaxed),
             external_usage_bytes: self.external_usage_bytes.load(Ordering::Relaxed),
             pinned_bytes: self.pinned_bytes.load(Ordering::Relaxed),
+            reserved_va_bytes: self.reserved_va_bytes.load(Ordering::Relaxed),
+            quarantined_bytes: self.quarantined_bytes.load(Ordering::Relaxed),
+            sidecar_bytes: self.sidecar_bytes.load(Ordering::Relaxed),
+            padding_bytes: self.padding_bytes.load(Ordering::Relaxed),
         }
     }
 }
@@ -517,6 +659,26 @@ impl ResourceLedgerSnapshot {
         self.domains[PhysicalMemoryDomain::LocalNvme.index()]
     }
 
+    /// Returns the multi-consumer physical/logical accounting report across effective shared RAM/VRAM.
+    #[inline]
+    pub(crate) const fn accounting_report(&self) -> ResourceAccountingReport {
+        self.effective_physical.accounting_report()
+    }
+
+    /// Returns the multi-consumer physical/logical accounting report for `domain` (returning the
+    /// deduplicated unified pool view on [`MemoryTopology::Unified`] except `LocalNvme`).
+    #[inline]
+    pub(crate) const fn domain_report(
+        &self,
+        domain: PhysicalMemoryDomain,
+    ) -> ResourceAccountingReport {
+        if self.topology.is_unified() && !matches!(domain, PhysicalMemoryDomain::LocalNvme) {
+            self.effective_physical.accounting_report()
+        } else {
+            self.domains[domain.index()].accounting_report()
+        }
+    }
+
     /// Converts a snapshot view of `domain` into [`MemoryHeadroomInput`] for estimator checks,
     /// using the deduplicated aggregate when the platform shares one unified physical pool.
     #[allow(
@@ -547,7 +709,9 @@ impl ResourceLedgerSnapshot {
             let accel_avail = capacity_bytes.saturating_sub(dev_used);
             let effective_avail = pool_avail.min(accel_avail);
             let committed_physical_bytes = capacity_bytes.saturating_sub(effective_avail);
-            let reclaimable_bytes = dev_metrics.reclaimable_bytes.min(committed_physical_bytes);
+            let reclaimable_bytes = dev_metrics
+                .effectively_reclaimable_bytes()
+                .min(committed_physical_bytes);
             let transient_peak_bytes = dev_metrics.transient_peak_bytes.max(transient_peak_bytes);
             return crate::family::mem::resource_cost::MemoryHeadroomInput {
                 capacity_bytes,
@@ -593,7 +757,9 @@ impl ResourceLedgerSnapshot {
             self.domain(domain)
         };
         let committed_physical_bytes = metrics.committed_physical_bytes();
-        let reclaimable_bytes = metrics.reclaimable_bytes.min(committed_physical_bytes);
+        let reclaimable_bytes = metrics
+            .effectively_reclaimable_bytes()
+            .min(committed_physical_bytes);
         let transient_peak_bytes = metrics.transient_peak_bytes.max(transient_peak_bytes);
         crate::family::mem::resource_cost::MemoryHeadroomInput {
             capacity_bytes,
@@ -638,6 +804,7 @@ impl ResourceLedgerSnapshot {
             }
         }
 
+        let report = self.accounting_report();
         json!({
             "schema_version": RESOURCE_AUDIT_SCHEMA,
             "engine": engine,
@@ -646,7 +813,14 @@ impl ResourceLedgerSnapshot {
             "total_physical_capacity_bytes": self.topology.total_physical_capacity_bytes(),
             "accelerator_budget_bytes": self.topology.accelerator_budget_bytes(),
             "effective_physical": self.effective_physical,
-            "committed_physical_bytes": self.effective_physical.committed_physical_bytes(),
+            "accounting_report": report,
+            "committed_physical_bytes": report.committed_physical_bytes,
+            "reserved_va_bytes": report.reserved_va_bytes,
+            "quarantined_bytes": report.quarantined_bytes,
+            "reclaimable_bytes": report.reclaimable_bytes,
+            "numerical_payload_bytes": report.numerical_payload_bytes,
+            "sidecar_bytes": report.sidecar_bytes,
+            "padding_bytes": report.padding_bytes,
             "transition_envelope_bytes": self.effective_physical.transition_envelope_bytes(),
             "virtualization_savings_bytes": self.effective_physical.virtualization_savings_bytes(),
             "domains": domain_map,
@@ -684,13 +858,57 @@ pub(crate) struct ResourceOwnerId(u64);
 pub(crate) struct OwnerLedgerSnapshot {
     pub(crate) owner_id: u64,
     pub(crate) kind: Option<ResourceOwnerKind>,
+    pub(crate) logical_bytes: u64,
+    pub(crate) reserved_va_bytes: u64,
     pub(crate) reserved_credits_bytes: u64,
     pub(crate) backed_bytes: u64,
+    pub(crate) quarantined_bytes: u64,
     pub(crate) occupied_bytes: u64,
     pub(crate) live_bytes: u64,
     pub(crate) peak_live_bytes: u64,
     pub(crate) domain_backed: [u64; PhysicalMemoryDomain::COUNT],
     pub(crate) domain_reserved: [u64; PhysicalMemoryDomain::COUNT],
+    pub(crate) domain_quarantined: [u64; PhysicalMemoryDomain::COUNT],
+}
+
+impl OwnerLedgerSnapshot {
+    /// Non-quarantined physical backing owned by this owner.
+    #[inline]
+    pub(crate) const fn healthy_backed_bytes(&self) -> u64 {
+        self.backed_bytes.saturating_sub(self.quarantined_bytes)
+    }
+}
+
+/// Authoritative record of one quarantined physical allocation handle retained inside
+/// [`ResourceLedger`] independently of its originating buffer/pool/worker lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QuarantinedPhysicalRecord {
+    pub(crate) token: VmmPhysicalToken,
+    pub(crate) owner: ResourceOwnerId,
+    pub(crate) domain: PhysicalMemoryDomain,
+    pub(crate) category: ResourceCategory,
+    pub(crate) bytes: u64,
+    pub(crate) reason: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VmmCreditEntry {
+    owner: ResourceOwnerId,
+    domain: PhysicalMemoryDomain,
+    slot_dom: PhysicalMemoryDomain,
+    category: ResourceCategory,
+    remaining_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VmmPhysicalEntry {
+    owner: ResourceOwnerId,
+    domain: PhysicalMemoryDomain,
+    slot_dom: PhysicalMemoryDomain,
+    category: ResourceCategory,
+    bytes: u64,
+    quarantined: bool,
+    quarantine_reason: Option<&'static str>,
 }
 
 /// Error returned when [`ResourceLedger::try_reserve`] or a cross-pool transfer cannot be admitted
@@ -723,8 +941,13 @@ impl std::fmt::Display for ResourceReserveError {
 #[derive(Default, Debug)]
 struct ReservationBook {
     next_owner_id: u64,
+    next_vmm_id: u64,
     local_nvme_capacity_bytes: Option<u64>,
     owners: BTreeMap<ResourceOwnerId, OwnerLedgerSnapshot>,
+    vmm_credits: BTreeMap<u64, VmmCreditEntry>,
+    vmm_physical_handles: BTreeMap<u64, VmmPhysicalEntry>,
+    snapshot_overlays: [[ResourceMetrics; ResourceCategory::COUNT]; PhysicalMemoryDomain::COUNT],
+    additive_slots: [[ResourceMetrics; ResourceCategory::COUNT]; PhysicalMemoryDomain::COUNT],
     snapshot_unattributed_external: [u64; PhysicalMemoryDomain::COUNT],
     snapshot_unattributed_rss: [u64; PhysicalMemoryDomain::COUNT],
 }
@@ -746,6 +969,11 @@ pub(crate) struct LedgerReservation {
 
 impl LedgerReservation {
     #[inline]
+    pub(crate) const fn owner(&self) -> ResourceOwnerId {
+        self.owner
+    }
+
+    #[inline]
     pub(crate) const fn reserved_bytes(&self) -> u64 {
         if self.active { self.reserved_bytes } else { 0 }
     }
@@ -758,6 +986,30 @@ impl LedgerReservation {
     #[inline]
     pub(crate) const fn category(&self) -> ResourceCategory {
         self.category
+    }
+
+    /// Splits `bytes` out of this active reservation into an independent child [`LedgerReservation`]
+    /// without double-reserving headroom or mutating ledger credit totals.
+    pub(crate) fn split(&mut self, bytes: u64) -> Result<LedgerReservation, ResourceReserveError> {
+        if !self.active || bytes > self.reserved_bytes {
+            return Err(ResourceReserveError {
+                owner: self.owner,
+                domain: self.domain,
+                category: self.category,
+                requested_bytes: bytes,
+                available_bytes: self.reserved_bytes(),
+                reason: "split exceeds remaining LedgerReservation credits",
+            });
+        }
+        self.reserved_bytes -= bytes;
+        Ok(LedgerReservation {
+            ledger: Arc::clone(&self.ledger),
+            owner: self.owner,
+            domain: self.domain,
+            category: self.category,
+            reserved_bytes: bytes,
+            active: bytes > 0,
+        })
     }
 
     /// Commits the full reserved byte budget as backed, occupied, and live physical memory.
@@ -844,11 +1096,13 @@ impl LedgerReservation {
         let bytes = self.reserved_bytes;
         let from_slot_dom = ledger.slot_domain(self.domain);
         let to_slot_dom = ledger.slot_domain(to_domain);
-        let src_slot = &ledger.slots[from_slot_dom.index()][self.category.index()];
-        let dst_slot = &ledger.slots[to_slot_dom.index()][to_category.index()];
         if from_slot_dom != to_slot_dom || self.category != to_category {
-            saturating_fetch_sub(&src_slot.outstanding_credits, bytes);
-            saturating_fetch_add(&dst_slot.outstanding_credits, bytes);
+            ledger.adjust_additive_locked(&mut book, from_slot_dom, self.category, |slot| {
+                slot.outstanding_credits = slot.outstanding_credits.saturating_sub(bytes);
+            });
+            ledger.adjust_additive_locked(&mut book, to_slot_dom, to_category, |slot| {
+                slot.outstanding_credits = slot.outstanding_credits.saturating_add(bytes);
+            });
         }
         match (
             ledger.is_unified_accel(self.domain),
@@ -900,8 +1154,10 @@ impl Drop for LedgerReservation {
         let bytes = self.reserved_bytes;
         let mut book = self.ledger.lock_book();
         let slot_dom = self.ledger.slot_domain(self.domain);
-        let slot = &self.ledger.slots[slot_dom.index()][self.category.index()];
-        saturating_fetch_sub(&slot.outstanding_credits, bytes);
+        self.ledger
+            .adjust_additive_locked(&mut book, slot_dom, self.category, |slot| {
+                slot.outstanding_credits = slot.outstanding_credits.saturating_sub(bytes);
+            });
         if self.ledger.is_unified_accel(self.domain) {
             saturating_fetch_sub(&self.ledger.unified_accel_reserved, bytes);
         }
@@ -909,6 +1165,62 @@ impl Drop for LedgerReservation {
             let d = self.domain.index();
             st.reserved_credits_bytes = st.reserved_credits_bytes.saturating_sub(bytes);
             st.domain_reserved[d] = st.domain_reserved[d].saturating_sub(bytes);
+        }
+    }
+}
+
+/// Scoped RAII handle accounting logical capacity and reserved VA space on [`ResourceLedger`]
+/// (normalized via `slot_domain` on unified-memory topologies) without consuming physical headroom.
+#[derive(Debug)]
+pub(crate) struct LogicalReservation {
+    ledger: Arc<ResourceLedger>,
+    owner: ResourceOwnerId,
+    domain: PhysicalMemoryDomain,
+    category: ResourceCategory,
+    logical_bytes: u64,
+    reserved_va_bytes: u64,
+    active: bool,
+}
+
+impl LogicalReservation {
+    #[inline]
+    pub(crate) const fn logical_bytes(&self) -> u64 {
+        if self.active { self.logical_bytes } else { 0 }
+    }
+
+    #[inline]
+    pub(crate) const fn reserved_va_bytes(&self) -> u64 {
+        if self.active {
+            self.reserved_va_bytes
+        } else {
+            0
+        }
+    }
+
+    /// Releases the logical capacity and reserved VA contribution explicitly.
+    pub(crate) fn cancel(self) {
+        drop(self);
+    }
+}
+
+impl Drop for LogicalReservation {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let logical = self.logical_bytes;
+        let va = self.reserved_va_bytes;
+        let mut book = self.ledger.lock_book();
+        let slot_dom = self.ledger.slot_domain(self.domain);
+        self.ledger
+            .adjust_additive_locked(&mut book, slot_dom, self.category, |slot| {
+                slot.logical_bytes = slot.logical_bytes.saturating_sub(logical);
+                slot.reserved_va_bytes = slot.reserved_va_bytes.saturating_sub(va);
+            });
+        if let Some(st) = book.owners.get_mut(&self.owner) {
+            st.logical_bytes = st.logical_bytes.saturating_sub(logical);
+            st.reserved_va_bytes = st.reserved_va_bytes.saturating_sub(va);
         }
     }
 }
@@ -931,6 +1243,21 @@ pub(crate) struct CommittedAllocation {
 
 impl CommittedAllocation {
     #[inline]
+    pub(crate) const fn owner(&self) -> ResourceOwnerId {
+        self.owner
+    }
+
+    #[inline]
+    pub(crate) const fn domain(&self) -> PhysicalMemoryDomain {
+        self.domain
+    }
+
+    #[inline]
+    pub(crate) const fn category(&self) -> ResourceCategory {
+        self.category
+    }
+
+    #[inline]
     pub(crate) const fn backed_bytes(&self) -> u64 {
         if self.active { self.backed_bytes } else { 0 }
     }
@@ -952,22 +1279,29 @@ impl CommittedAllocation {
         }
         let next_occ = occupied_bytes.min(self.backed_bytes);
         let next_live = live_bytes.min(self.backed_bytes);
+        let prev_occ = self.occupied_bytes;
+        let prev_live = self.live_bytes;
         let mut book = self.ledger.lock_book();
         let slot_dom = self.ledger.slot_domain(self.domain);
-        let slot = &self.ledger.slots[slot_dom.index()][self.category.index()];
-        adjust_atomic(&slot.occupied_bytes, self.occupied_bytes, next_occ);
-        adjust_atomic(&slot.live_bytes, self.live_bytes, next_live);
-        let cur_live = slot.live_bytes.load(Ordering::Relaxed);
-        slot.peak_live_bytes.fetch_max(cur_live, Ordering::Relaxed);
-        self.ledger.refresh_domain_peak(slot_dom);
+        self.ledger
+            .adjust_additive_locked(&mut book, slot_dom, self.category, |slot| {
+                slot.occupied_bytes = slot
+                    .occupied_bytes
+                    .saturating_sub(prev_occ)
+                    .saturating_add(next_occ);
+                slot.live_bytes = slot
+                    .live_bytes
+                    .saturating_sub(prev_live)
+                    .saturating_add(next_live);
+            });
         if let Some(st) = book.owners.get_mut(&self.owner) {
             st.occupied_bytes = st
                 .occupied_bytes
-                .saturating_sub(self.occupied_bytes)
+                .saturating_sub(prev_occ)
                 .saturating_add(next_occ);
             st.live_bytes = st
                 .live_bytes
-                .saturating_sub(self.live_bytes)
+                .saturating_sub(prev_live)
                 .saturating_add(next_live);
             st.peak_live_bytes = max_u64(st.peak_live_bytes, st.live_bytes);
         }
@@ -999,39 +1333,40 @@ impl CommittedAllocation {
         )?;
         let from_slot_dom = ledger.slot_domain(self.domain);
         let to_slot_dom = ledger.slot_domain(to_domain);
-        let src = &ledger.slots[from_slot_dom.index()][self.category.index()];
-        let dst = &ledger.slots[to_slot_dom.index()][to_category.index()];
+        let backed = self.backed_bytes;
+        let occupied = self.occupied_bytes;
+        let live = self.live_bytes;
         if from_slot_dom != to_slot_dom || self.category != to_category {
-            saturating_fetch_sub(&src.backed_bytes, self.backed_bytes);
-            saturating_fetch_sub(&src.occupied_bytes, self.occupied_bytes);
-            saturating_fetch_sub(&src.live_bytes, self.live_bytes);
-
-            saturating_fetch_add(&dst.backed_bytes, self.backed_bytes);
-            saturating_fetch_add(&dst.occupied_bytes, self.occupied_bytes);
-            let dst_live = saturating_fetch_add(&dst.live_bytes, self.live_bytes);
-            dst.peak_live_bytes.fetch_max(dst_live, Ordering::Relaxed);
-            ledger.refresh_domain_peak(to_slot_dom);
+            ledger.adjust_additive_locked(&mut book, from_slot_dom, self.category, |src| {
+                src.backed_bytes = src.backed_bytes.saturating_sub(backed);
+                src.occupied_bytes = src.occupied_bytes.saturating_sub(occupied);
+                src.live_bytes = src.live_bytes.saturating_sub(live);
+            });
+            ledger.adjust_additive_locked(&mut book, to_slot_dom, to_category, |dst| {
+                dst.backed_bytes = dst.backed_bytes.saturating_add(backed);
+                dst.occupied_bytes = dst.occupied_bytes.saturating_add(occupied);
+                dst.live_bytes = dst.live_bytes.saturating_add(live);
+            });
         }
         match (
             ledger.is_unified_accel(self.domain),
             ledger.is_unified_accel(to_domain),
         ) {
             (true, false) => {
-                saturating_fetch_sub(&ledger.unified_accel_backed, self.backed_bytes);
+                saturating_fetch_sub(&ledger.unified_accel_backed, backed);
             }
             (false, true) => {
-                saturating_fetch_add(&ledger.unified_accel_backed, self.backed_bytes);
+                saturating_fetch_add(&ledger.unified_accel_backed, backed);
             }
             _ => {}
         }
 
         if let Some(src_owner) = book.owners.get_mut(&self.owner) {
             let sd = self.domain.index();
-            src_owner.backed_bytes = src_owner.backed_bytes.saturating_sub(self.backed_bytes);
-            src_owner.domain_backed[sd] =
-                src_owner.domain_backed[sd].saturating_sub(self.backed_bytes);
-            src_owner.occupied_bytes = src_owner.occupied_bytes.saturating_sub(self.occupied_bytes);
-            src_owner.live_bytes = src_owner.live_bytes.saturating_sub(self.live_bytes);
+            src_owner.backed_bytes = src_owner.backed_bytes.saturating_sub(backed);
+            src_owner.domain_backed[sd] = src_owner.domain_backed[sd].saturating_sub(backed);
+            src_owner.occupied_bytes = src_owner.occupied_bytes.saturating_sub(occupied);
+            src_owner.live_bytes = src_owner.live_bytes.saturating_sub(live);
         }
         let td = to_domain.index();
         let dst_owner = book
@@ -1041,10 +1376,10 @@ impl CommittedAllocation {
                 owner_id: to_owner.0,
                 ..OwnerLedgerSnapshot::default()
             });
-        dst_owner.backed_bytes = dst_owner.backed_bytes.saturating_add(self.backed_bytes);
-        dst_owner.domain_backed[td] = dst_owner.domain_backed[td].saturating_add(self.backed_bytes);
-        dst_owner.occupied_bytes = dst_owner.occupied_bytes.saturating_add(self.occupied_bytes);
-        dst_owner.live_bytes = dst_owner.live_bytes.saturating_add(self.live_bytes);
+        dst_owner.backed_bytes = dst_owner.backed_bytes.saturating_add(backed);
+        dst_owner.domain_backed[td] = dst_owner.domain_backed[td].saturating_add(backed);
+        dst_owner.occupied_bytes = dst_owner.occupied_bytes.saturating_add(occupied);
+        dst_owner.live_bytes = dst_owner.live_bytes.saturating_add(live);
         dst_owner.peak_live_bytes = max_u64(dst_owner.peak_live_bytes, dst_owner.live_bytes);
 
         self.owner = to_owner;
@@ -1060,21 +1395,26 @@ impl Drop for CommittedAllocation {
             return;
         }
         self.active = false;
+        let backed = self.backed_bytes;
+        let occupied = self.occupied_bytes;
+        let live = self.live_bytes;
         let mut book = self.ledger.lock_book();
         let slot_dom = self.ledger.slot_domain(self.domain);
-        let slot = &self.ledger.slots[slot_dom.index()][self.category.index()];
-        saturating_fetch_sub(&slot.backed_bytes, self.backed_bytes);
-        saturating_fetch_sub(&slot.occupied_bytes, self.occupied_bytes);
-        saturating_fetch_sub(&slot.live_bytes, self.live_bytes);
+        self.ledger
+            .adjust_additive_locked(&mut book, slot_dom, self.category, |slot| {
+                slot.backed_bytes = slot.backed_bytes.saturating_sub(backed);
+                slot.occupied_bytes = slot.occupied_bytes.saturating_sub(occupied);
+                slot.live_bytes = slot.live_bytes.saturating_sub(live);
+            });
         if self.ledger.is_unified_accel(self.domain) {
-            saturating_fetch_sub(&self.ledger.unified_accel_backed, self.backed_bytes);
+            saturating_fetch_sub(&self.ledger.unified_accel_backed, backed);
         }
         if let Some(st) = book.owners.get_mut(&self.owner) {
             let d = self.domain.index();
-            st.backed_bytes = st.backed_bytes.saturating_sub(self.backed_bytes);
-            st.domain_backed[d] = st.domain_backed[d].saturating_sub(self.backed_bytes);
-            st.occupied_bytes = st.occupied_bytes.saturating_sub(self.occupied_bytes);
-            st.live_bytes = st.live_bytes.saturating_sub(self.live_bytes);
+            st.backed_bytes = st.backed_bytes.saturating_sub(backed);
+            st.domain_backed[d] = st.domain_backed[d].saturating_sub(backed);
+            st.occupied_bytes = st.occupied_bytes.saturating_sub(occupied);
+            st.live_bytes = st.live_bytes.saturating_sub(live);
         }
     }
 }
@@ -1108,6 +1448,20 @@ const fn empty_category_row() -> [AtomicMetricSlot; ResourceCategory::COUNT] {
     ]
 }
 
+const fn empty_overlay_row() -> [ResourceMetrics; ResourceCategory::COUNT] {
+    [ResourceMetrics::ZERO; ResourceCategory::COUNT]
+}
+
+const fn empty_overlay_matrix()
+-> [[ResourceMetrics; ResourceCategory::COUNT]; PhysicalMemoryDomain::COUNT] {
+    [
+        empty_overlay_row(),
+        empty_overlay_row(),
+        empty_overlay_row(),
+        empty_overlay_row(),
+    ]
+}
+
 impl ResourceLedger {
     /// Creates a zeroed ledger for `topology`.
     pub(crate) const fn new(topology: MemoryTopology) -> Self {
@@ -1137,8 +1491,13 @@ impl ResourceLedger {
             local_nvme_capacity_bytes: AtomicU64::new(0),
             book: Mutex::new(ReservationBook {
                 next_owner_id: 1,
+                next_vmm_id: 1,
                 local_nvme_capacity_bytes: None,
                 owners: BTreeMap::new(),
+                vmm_credits: BTreeMap::new(),
+                vmm_physical_handles: BTreeMap::new(),
+                snapshot_overlays: empty_overlay_matrix(),
+                additive_slots: empty_overlay_matrix(),
                 snapshot_unattributed_external: [0; PhysicalMemoryDomain::COUNT],
                 snapshot_unattributed_rss: [0; PhysicalMemoryDomain::COUNT],
             }),
@@ -1150,8 +1509,55 @@ impl ResourceLedger {
     }
 
     #[inline]
+    fn sync_slot_locked(
+        &self,
+        book: &ReservationBook,
+        domain: PhysicalMemoryDomain,
+        category: ResourceCategory,
+    ) -> ResourceMetrics {
+        let d = domain.index();
+        let c = category.index();
+        let combined = book.snapshot_overlays[d][c].saturating_add(book.additive_slots[d][c]);
+        self.slots[d][c].store(combined);
+        self.refresh_domain_peak(domain);
+        combined
+    }
+
+    #[inline]
+    fn adjust_additive_locked(
+        &self,
+        book: &mut ReservationBook,
+        slot_dom: PhysicalMemoryDomain,
+        category: ResourceCategory,
+        f: impl FnOnce(&mut ResourceMetrics),
+    ) -> ResourceMetrics {
+        let entry = &mut book.additive_slots[slot_dom.index()][category.index()];
+        f(entry);
+        entry.peak_live_bytes = max_u64(entry.peak_live_bytes, entry.live_bytes);
+        self.sync_slot_locked(book, slot_dom, category)
+    }
+
+    #[inline]
+    fn set_category_locked(
+        &self,
+        book: &mut ReservationBook,
+        domain: PhysicalMemoryDomain,
+        category: ResourceCategory,
+        mut metrics: ResourceMetrics,
+    ) {
+        let d = domain.index();
+        let c = category.index();
+        metrics.peak_live_bytes = max_u64(
+            book.snapshot_overlays[d][c].peak_live_bytes,
+            max_u64(metrics.peak_live_bytes, metrics.live_bytes),
+        );
+        book.snapshot_overlays[d][c] = metrics;
+        let _ = self.sync_slot_locked(book, domain, category);
+    }
+
+    #[inline]
     fn slot_domain(&self, domain: PhysicalMemoryDomain) -> PhysicalMemoryDomain {
-        if self.topology.is_unified() && domain != PhysicalMemoryDomain::LocalNvme {
+        if self.topology.is_unified() && !matches!(domain, PhysicalMemoryDomain::LocalNvme) {
             PhysicalMemoryDomain::UnifiedMemory
         } else {
             domain
@@ -1260,7 +1666,7 @@ impl ResourceLedger {
 
     fn domain_headroom_locked(&self, book: &ReservationBook, domain: PhysicalMemoryDomain) -> u64 {
         let snap = self.snapshot();
-        if self.topology.is_unified() && domain != PhysicalMemoryDomain::LocalNvme {
+        if self.topology.is_unified() && !matches!(domain, PhysicalMemoryDomain::LocalNvme) {
             let pool_cap = self.topology.total_physical_capacity_bytes();
             let pool_used = snap.effective_physical.committed_physical_bytes();
             let pool_avail = pool_cap.saturating_sub(pool_used);
@@ -1350,21 +1756,22 @@ impl ResourceLedger {
         let occ = occupied_bytes.min(actual_backed_bytes);
         let live = live_bytes.min(actual_backed_bytes);
         let slot_dom = self.slot_domain(domain);
-        let slot = &self.slots[slot_dom.index()][category.index()];
-        if released_reserved_bytes > 0 {
-            saturating_fetch_sub(&slot.outstanding_credits, released_reserved_bytes);
-            if self.is_unified_accel(domain) {
-                saturating_fetch_sub(&self.unified_accel_reserved, released_reserved_bytes);
+        self.adjust_additive_locked(book, slot_dom, category, |slot| {
+            if released_reserved_bytes > 0 {
+                slot.outstanding_credits = slot
+                    .outstanding_credits
+                    .saturating_sub(released_reserved_bytes);
             }
+            slot.backed_bytes = slot.backed_bytes.saturating_add(actual_backed_bytes);
+            slot.occupied_bytes = slot.occupied_bytes.saturating_add(occ);
+            slot.live_bytes = slot.live_bytes.saturating_add(live);
+        });
+        if released_reserved_bytes > 0 && self.is_unified_accel(domain) {
+            saturating_fetch_sub(&self.unified_accel_reserved, released_reserved_bytes);
         }
-        saturating_fetch_add(&slot.backed_bytes, actual_backed_bytes);
         if self.is_unified_accel(domain) {
             saturating_fetch_add(&self.unified_accel_backed, actual_backed_bytes);
         }
-        saturating_fetch_add(&slot.occupied_bytes, occ);
-        let new_live = saturating_fetch_add(&slot.live_bytes, live);
-        slot.peak_live_bytes.fetch_max(new_live, Ordering::Relaxed);
-        self.refresh_domain_peak(slot_dom);
         let d = domain.index();
         let st = book
             .owners
@@ -1451,10 +1858,12 @@ impl ResourceLedger {
             let from_rss = book.snapshot_unattributed_rss[d].min(*rem);
             if from_rss > 0 {
                 book.snapshot_unattributed_rss[d] -= from_rss;
-                let exec_slot = &self.slots[d][ResourceCategory::ExecutionWorkspace.index()];
-                saturating_fetch_sub(&exec_slot.backed_bytes, from_rss);
-                saturating_fetch_sub(&exec_slot.occupied_bytes, from_rss);
-                saturating_fetch_sub(&exec_slot.live_bytes, from_rss);
+                let exec_idx = ResourceCategory::ExecutionWorkspace.index();
+                let exec = &mut book.snapshot_overlays[d][exec_idx];
+                exec.backed_bytes = exec.backed_bytes.saturating_sub(from_rss);
+                exec.occupied_bytes = exec.occupied_bytes.saturating_sub(from_rss);
+                exec.live_bytes = exec.live_bytes.saturating_sub(from_rss);
+                let _ = self.sync_slot_locked(book, domain, ResourceCategory::ExecutionWorkspace);
                 *rem -= from_rss;
             }
         };
@@ -1485,14 +1894,12 @@ impl ResourceLedger {
         category: ResourceCategory,
         metrics: ResourceMetrics,
     ) {
-        let prev_backed = self.slots[domain.index()][category.index()]
-            .backed_bytes
-            .load(Ordering::Relaxed);
+        let prev_backed = book.snapshot_overlays[domain.index()][category.index()].backed_bytes;
         let delta = metrics.backed_bytes.saturating_sub(prev_backed);
         if delta > 0 {
             self.reclassify_preallocated_locked(book, domain, category, delta, false);
         }
-        self.set_category(domain, category, metrics);
+        self.set_category_locked(book, domain, category, metrics);
     }
 
     /// Attributes already-allocated backing (`bytes`) onto `owner`, converting any matching
@@ -1526,11 +1933,12 @@ impl ResourceLedger {
         if global_kv_bytes == 0 && swa_kv_bytes == 0 && recurrent_bytes == 0 {
             return;
         }
+        let slot_dom = self.slot_domain(domain);
         let mut book = self.lock_book();
         if global_kv_bytes > 0 {
             self.set_adopted_category_locked(
                 &mut book,
-                domain,
+                slot_dom,
                 ResourceCategory::GlobalKv,
                 ResourceMetrics {
                     logical_bytes: global_kv_bytes,
@@ -1542,7 +1950,7 @@ impl ResourceLedger {
         if swa_kv_bytes > 0 {
             self.set_adopted_category_locked(
                 &mut book,
-                domain,
+                slot_dom,
                 ResourceCategory::SlidingWindowKv,
                 ResourceMetrics {
                     logical_bytes: swa_kv_bytes,
@@ -1554,7 +1962,7 @@ impl ResourceLedger {
         if recurrent_bytes > 0 {
             self.set_adopted_category_locked(
                 &mut book,
-                domain,
+                slot_dom,
                 ResourceCategory::RecurrentState,
                 ResourceMetrics {
                     logical_bytes: recurrent_bytes,
@@ -1597,8 +2005,9 @@ impl ResourceLedger {
         let mut book = self.lock_book();
         self.check_headroom_locked(&book, owner, domain, category, bytes)?;
         let slot_dom = self.slot_domain(domain);
-        let slot = &self.slots[slot_dom.index()][category.index()];
-        saturating_fetch_add(&slot.outstanding_credits, bytes);
+        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
+            slot.outstanding_credits = slot.outstanding_credits.saturating_add(bytes);
+        });
         if self.is_unified_accel(domain) {
             saturating_fetch_add(&self.unified_accel_reserved, bytes);
         }
@@ -1620,6 +2029,437 @@ impl ResourceLedger {
             reserved_bytes: bytes,
             active: true,
         })
+    }
+
+    /// Reserves logical capacity and/or virtual address space on the topology-normalized domain
+    /// slot without consuming physical headroom. Dropping the returned [`LogicalReservation`]
+    /// releases both cleanly.
+    pub(crate) fn reserve_logical(
+        self: &Arc<Self>,
+        owner: ResourceOwnerId,
+        domain: PhysicalMemoryDomain,
+        category: ResourceCategory,
+        logical_bytes: u64,
+        reserved_va_bytes: u64,
+    ) -> LogicalReservation {
+        if logical_bytes == 0 && reserved_va_bytes == 0 {
+            return LogicalReservation {
+                ledger: Arc::clone(self),
+                owner,
+                domain,
+                category,
+                logical_bytes: 0,
+                reserved_va_bytes: 0,
+                active: false,
+            };
+        }
+        let mut book = self.lock_book();
+        let slot_dom = self.slot_domain(domain);
+        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
+            slot.logical_bytes = slot.logical_bytes.saturating_add(logical_bytes);
+            slot.reserved_va_bytes = slot.reserved_va_bytes.saturating_add(reserved_va_bytes);
+        });
+        let st = book
+            .owners
+            .entry(owner)
+            .or_insert_with(|| OwnerLedgerSnapshot {
+                owner_id: owner.0,
+                ..OwnerLedgerSnapshot::default()
+            });
+        st.logical_bytes = st.logical_bytes.saturating_add(logical_bytes);
+        st.reserved_va_bytes = st.reserved_va_bytes.saturating_add(reserved_va_bytes);
+        LogicalReservation {
+            ledger: Arc::clone(self),
+            owner,
+            domain,
+            category,
+            logical_bytes,
+            reserved_va_bytes,
+            active: true,
+        }
+    }
+
+    /// Creates authoritative [`ResourceLedgerVmmHooks`] binding VMM allocations, credits, VA, and
+    /// owner-independent quarantine onto `(owner, domain, category)` of this ledger.
+    pub(crate) fn vmm_hooks(
+        self: &Arc<Self>,
+        owner: ResourceOwnerId,
+        domain: PhysicalMemoryDomain,
+        category: ResourceCategory,
+    ) -> ResourceLedgerVmmHooks {
+        ResourceLedgerVmmHooks::new(Arc::clone(self), owner, domain, category)
+    }
+
+    /// Convenience builder binding VMM hooks onto `self.canonical_device_domain()`.
+    pub(crate) fn device_vmm_hooks(
+        self: &Arc<Self>,
+        owner: ResourceOwnerId,
+        category: ResourceCategory,
+    ) -> ResourceLedgerVmmHooks {
+        ResourceLedgerVmmHooks::for_device(Arc::clone(self), owner, category)
+    }
+
+    /// Returns all currently quarantined physical handles retained inside this ledger (independent
+    /// of whether their original buffer, pool, worker, or model has dropped).
+    pub(crate) fn quarantined_records(&self) -> Vec<QuarantinedPhysicalRecord> {
+        let book = self.lock_book();
+        book.vmm_physical_handles
+            .iter()
+            .filter_map(|(&id, entry)| {
+                entry.quarantined.then_some(QuarantinedPhysicalRecord {
+                    token: VmmPhysicalToken {
+                        id,
+                        bytes: entry.bytes,
+                    },
+                    owner: entry.owner,
+                    domain: entry.domain,
+                    category: entry.category,
+                    bytes: entry.bytes,
+                    reason: entry.quarantine_reason.unwrap_or("quarantined"),
+                })
+            })
+            .collect()
+    }
+
+    /// Releases a previously quarantined VMM physical handle ONLY once after external resolution
+    /// positively confirms `cuMemRelease` succeeded. Refuses live (non-quarantined) handles,
+    /// double-release, or unknown/mismatched tokens without underflow.
+    pub(crate) fn confirm_quarantined_release(
+        &self,
+        token: VmmPhysicalToken,
+    ) -> Result<u64, EngError> {
+        let mut book = self.lock_book();
+        self.release_vmm_physical_locked(&mut book, token, true)
+    }
+
+    /// Releases virtual address reservation accounting conservatively left behind when a buffer
+    /// entered quarantine and deferred `cuMemAddressFree` until physical handles resolved.
+    pub(crate) fn confirm_vmm_va_release(
+        &self,
+        owner: ResourceOwnerId,
+        domain: PhysicalMemoryDomain,
+        category: ResourceCategory,
+        va_bytes: u64,
+        logical_bytes: u64,
+    ) {
+        self.on_vmm_va_released(owner, domain, category, va_bytes, logical_bytes);
+    }
+
+    fn reserve_vmm_credit(
+        &self,
+        owner: ResourceOwnerId,
+        domain: PhysicalMemoryDomain,
+        category: ResourceCategory,
+        bytes: u64,
+    ) -> Result<VmmCreditToken, EngError> {
+        if bytes == 0 {
+            return Ok(VmmCreditToken { id: 0, bytes: 0 });
+        }
+        let mut book = self.lock_book();
+        self.check_headroom_locked(&book, owner, domain, category, bytes)
+            .map_err(|err| EngError::MemoryPlan(err.to_string()))?;
+        let slot_dom = self.slot_domain(domain);
+        let id = book.next_vmm_id;
+        book.next_vmm_id = book.next_vmm_id.saturating_add(1);
+        book.vmm_credits.insert(
+            id,
+            VmmCreditEntry {
+                owner,
+                domain,
+                slot_dom,
+                category,
+                remaining_bytes: bytes,
+            },
+        );
+        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
+            slot.outstanding_credits = slot.outstanding_credits.saturating_add(bytes);
+        });
+        if self.is_unified_accel(domain) {
+            saturating_fetch_add(&self.unified_accel_reserved, bytes);
+        }
+        let d = domain.index();
+        let st = book
+            .owners
+            .entry(owner)
+            .or_insert_with(|| OwnerLedgerSnapshot {
+                owner_id: owner.0,
+                ..OwnerLedgerSnapshot::default()
+            });
+        st.reserved_credits_bytes = st.reserved_credits_bytes.saturating_add(bytes);
+        st.domain_reserved[d] = st.domain_reserved[d].saturating_add(bytes);
+        Ok(VmmCreditToken { id, bytes })
+    }
+
+    fn adopt_reservation_as_vmm_credit(
+        &self,
+        mut reservation: LedgerReservation,
+    ) -> Result<VmmCreditToken, EngError> {
+        if !std::ptr::eq(self, Arc::as_ptr(&reservation.ledger)) {
+            return Err(EngError::BadRequest(
+                "cannot adopt LedgerReservation issued by another ResourceLedger".to_owned(),
+            ));
+        }
+        if !reservation.active || reservation.reserved_bytes == 0 {
+            reservation.active = false;
+            return Ok(VmmCreditToken { id: 0, bytes: 0 });
+        }
+        let mut book = self.lock_book();
+        let bytes = reservation.reserved_bytes;
+        let owner = reservation.owner;
+        let domain = reservation.domain;
+        let category = reservation.category;
+        let slot_dom = self.slot_domain(domain);
+        reservation.active = false;
+        let id = book.next_vmm_id;
+        book.next_vmm_id = book.next_vmm_id.saturating_add(1);
+        book.vmm_credits.insert(
+            id,
+            VmmCreditEntry {
+                owner,
+                domain,
+                slot_dom,
+                category,
+                remaining_bytes: bytes,
+            },
+        );
+        Ok(VmmCreditToken { id, bytes })
+    }
+
+    fn commit_vmm_allocated(
+        &self,
+        fallback_owner: ResourceOwnerId,
+        fallback_domain: PhysicalMemoryDomain,
+        fallback_category: ResourceCategory,
+        credit: VmmCreditToken,
+    ) -> VmmPhysicalToken {
+        let mut book = self.lock_book();
+        let (owner, domain, slot_dom, category, consumed_credit) =
+            if let Some(mut entry) = book.vmm_credits.remove(&credit.id) {
+                let consumed = credit.bytes.min(entry.remaining_bytes);
+                entry.remaining_bytes -= consumed;
+                if entry.remaining_bytes > 0 {
+                    book.vmm_credits.insert(credit.id, entry);
+                }
+                (
+                    entry.owner,
+                    entry.domain,
+                    entry.slot_dom,
+                    entry.category,
+                    consumed,
+                )
+            } else {
+                (
+                    fallback_owner,
+                    fallback_domain,
+                    self.slot_domain(fallback_domain),
+                    fallback_category,
+                    0,
+                )
+            };
+
+        if consumed_credit > 0 && self.is_unified_accel(domain) {
+            saturating_fetch_sub(&self.unified_accel_reserved, consumed_credit);
+        }
+        if credit.bytes > 0 && self.is_unified_accel(domain) {
+            saturating_fetch_add(&self.unified_accel_backed, credit.bytes);
+        }
+
+        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
+            if consumed_credit > 0 {
+                slot.outstanding_credits = slot.outstanding_credits.saturating_sub(consumed_credit);
+            }
+            slot.backed_bytes = slot.backed_bytes.saturating_add(credit.bytes);
+        });
+
+        let d = domain.index();
+        let st = book
+            .owners
+            .entry(owner)
+            .or_insert_with(|| OwnerLedgerSnapshot {
+                owner_id: owner.0,
+                ..OwnerLedgerSnapshot::default()
+            });
+        if consumed_credit > 0 {
+            st.reserved_credits_bytes = st.reserved_credits_bytes.saturating_sub(consumed_credit);
+            st.domain_reserved[d] = st.domain_reserved[d].saturating_sub(consumed_credit);
+        }
+        st.backed_bytes = st.backed_bytes.saturating_add(credit.bytes);
+        st.domain_backed[d] = st.domain_backed[d].saturating_add(credit.bytes);
+
+        let phys_id = book.next_vmm_id;
+        book.next_vmm_id = book.next_vmm_id.saturating_add(1);
+        book.vmm_physical_handles.insert(
+            phys_id,
+            VmmPhysicalEntry {
+                owner,
+                domain,
+                slot_dom,
+                category,
+                bytes: credit.bytes,
+                quarantined: false,
+                quarantine_reason: None,
+            },
+        );
+        VmmPhysicalToken {
+            id: phys_id,
+            bytes: credit.bytes,
+        }
+    }
+
+    fn mark_vmm_quarantined(&self, physical: &VmmPhysicalToken, reason: &'static str) {
+        let mut book = self.lock_book();
+        let Some(entry) = book.vmm_physical_handles.get_mut(&physical.id).copied() else {
+            return;
+        };
+        if entry.quarantined {
+            return;
+        }
+        if let Some(stored) = book.vmm_physical_handles.get_mut(&physical.id) {
+            stored.quarantined = true;
+            stored.quarantine_reason = Some(reason);
+        }
+        self.adjust_additive_locked(&mut book, entry.slot_dom, entry.category, |slot| {
+            slot.quarantined_bytes = slot.quarantined_bytes.saturating_add(entry.bytes);
+        });
+        if let Some(st) = book.owners.get_mut(&entry.owner) {
+            let d = entry.domain.index();
+            st.quarantined_bytes = st.quarantined_bytes.saturating_add(entry.bytes);
+            st.domain_quarantined[d] = st.domain_quarantined[d].saturating_add(entry.bytes);
+        }
+    }
+
+    fn release_vmm_physical_locked(
+        &self,
+        book: &mut ReservationBook,
+        physical: VmmPhysicalToken,
+        require_quarantined: bool,
+    ) -> Result<u64, EngError> {
+        let Some(&peek) = book.vmm_physical_handles.get(&physical.id) else {
+            return Err(EngError::BadRequest(format!(
+                "VMM physical handle {} is unknown or already released",
+                physical.id
+            )));
+        };
+        if peek.bytes != physical.bytes {
+            return Err(EngError::BadRequest(format!(
+                "VMM physical handle {} size mismatch: expected {} bytes, got {}",
+                physical.id, peek.bytes, physical.bytes
+            )));
+        }
+        if require_quarantined && !peek.quarantined {
+            return Err(EngError::BadRequest(format!(
+                "VMM physical handle {} is still live (not quarantined) and cannot be confirmed-released",
+                physical.id
+            )));
+        }
+        let entry = book
+            .vmm_physical_handles
+            .remove(&physical.id)
+            .expect("verified present");
+        if self.is_unified_accel(entry.domain) {
+            saturating_fetch_sub(&self.unified_accel_backed, entry.bytes);
+        }
+        self.adjust_additive_locked(book, entry.slot_dom, entry.category, |slot| {
+            slot.backed_bytes = slot.backed_bytes.saturating_sub(entry.bytes);
+            if entry.quarantined {
+                slot.quarantined_bytes = slot.quarantined_bytes.saturating_sub(entry.bytes);
+            }
+        });
+        if let Some(st) = book.owners.get_mut(&entry.owner) {
+            let d = entry.domain.index();
+            st.backed_bytes = st.backed_bytes.saturating_sub(entry.bytes);
+            st.domain_backed[d] = st.domain_backed[d].saturating_sub(entry.bytes);
+            if entry.quarantined {
+                st.quarantined_bytes = st.quarantined_bytes.saturating_sub(entry.bytes);
+                st.domain_quarantined[d] = st.domain_quarantined[d].saturating_sub(entry.bytes);
+            }
+        }
+        Ok(entry.bytes)
+    }
+
+    fn release_vmm_physical(&self, physical: VmmPhysicalToken) {
+        let mut book = self.lock_book();
+        let _ = self.release_vmm_physical_locked(&mut book, physical, false);
+    }
+
+    fn cancel_vmm_credit(&self, credit: VmmCreditToken) {
+        if credit.id == 0 || credit.bytes == 0 {
+            return;
+        }
+        let mut book = self.lock_book();
+        let Some(mut entry) = book.vmm_credits.remove(&credit.id) else {
+            return;
+        };
+        let cancel_bytes = credit.bytes.min(entry.remaining_bytes);
+        entry.remaining_bytes -= cancel_bytes;
+        if entry.remaining_bytes > 0 {
+            book.vmm_credits.insert(credit.id, entry);
+        }
+        if cancel_bytes == 0 {
+            return;
+        }
+        if self.is_unified_accel(entry.domain) {
+            saturating_fetch_sub(&self.unified_accel_reserved, cancel_bytes);
+        }
+        self.adjust_additive_locked(&mut book, entry.slot_dom, entry.category, |slot| {
+            slot.outstanding_credits = slot.outstanding_credits.saturating_sub(cancel_bytes);
+        });
+        if let Some(st) = book.owners.get_mut(&entry.owner) {
+            let d = entry.domain.index();
+            st.reserved_credits_bytes = st.reserved_credits_bytes.saturating_sub(cancel_bytes);
+            st.domain_reserved[d] = st.domain_reserved[d].saturating_sub(cancel_bytes);
+        }
+    }
+
+    fn on_vmm_va_reserved(
+        &self,
+        owner: ResourceOwnerId,
+        domain: PhysicalMemoryDomain,
+        category: ResourceCategory,
+        va_bytes: u64,
+        logical_bytes: u64,
+    ) {
+        if va_bytes == 0 && logical_bytes == 0 {
+            return;
+        }
+        let mut book = self.lock_book();
+        let slot_dom = self.slot_domain(domain);
+        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
+            slot.reserved_va_bytes = slot.reserved_va_bytes.saturating_add(va_bytes);
+            slot.logical_bytes = slot.logical_bytes.saturating_add(logical_bytes);
+        });
+        let st = book
+            .owners
+            .entry(owner)
+            .or_insert_with(|| OwnerLedgerSnapshot {
+                owner_id: owner.0,
+                ..OwnerLedgerSnapshot::default()
+            });
+        st.reserved_va_bytes = st.reserved_va_bytes.saturating_add(va_bytes);
+        st.logical_bytes = st.logical_bytes.saturating_add(logical_bytes);
+    }
+
+    fn on_vmm_va_released(
+        &self,
+        owner: ResourceOwnerId,
+        domain: PhysicalMemoryDomain,
+        category: ResourceCategory,
+        va_bytes: u64,
+        logical_bytes: u64,
+    ) {
+        if va_bytes == 0 && logical_bytes == 0 {
+            return;
+        }
+        let mut book = self.lock_book();
+        let slot_dom = self.slot_domain(domain);
+        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
+            slot.reserved_va_bytes = slot.reserved_va_bytes.saturating_sub(va_bytes);
+            slot.logical_bytes = slot.logical_bytes.saturating_sub(logical_bytes);
+        });
+        if let Some(st) = book.owners.get_mut(&owner) {
+            st.reserved_va_bytes = st.reserved_va_bytes.saturating_sub(va_bytes);
+            st.logical_bytes = st.logical_bytes.saturating_sub(logical_bytes);
+        }
     }
 
     /// Creates a discrete device + host DRAM ledger.
@@ -1668,7 +2508,8 @@ impl ResourceLedger {
         }
     }
 
-    /// Replaces the current metrics of `(domain, category)` while preserving monotonic `peak_live_bytes`.
+    /// Replaces the snapshot overlay metrics of `(domain, category)` while preserving additive
+    /// allocations, VMM physical handles/quarantine, and monotonic `peak_live_bytes`.
     #[inline]
     pub(super) fn set_category(
         &self,
@@ -1676,8 +2517,8 @@ impl ResourceLedger {
         category: ResourceCategory,
         metrics: ResourceMetrics,
     ) {
-        self.slots[domain.index()][category.index()].store(metrics);
-        self.refresh_domain_peak(domain);
+        let mut book = self.lock_book();
+        self.set_category_locked(&mut book, domain, category, metrics);
     }
 
     #[cfg(test)]
@@ -1694,7 +2535,12 @@ impl ResourceLedger {
     #[cfg(test)]
     #[inline]
     pub(super) fn clear_category(&self, domain: PhysicalMemoryDomain, category: ResourceCategory) {
-        self.slots[domain.index()][category.index()].reset_all();
+        let mut book = self.lock_book();
+        let d = domain.index();
+        let c = category.index();
+        book.snapshot_overlays[d][c] = ResourceMetrics::ZERO;
+        book.additive_slots[d][c] = ResourceMetrics::ZERO;
+        self.slots[d][c].reset_all();
     }
 
     /// Sets pool-wide admission reserve (`static_reserve_bytes`) and driver/other-process usage
@@ -1728,7 +2574,7 @@ impl ResourceLedger {
         slot.occupied_bytes.store(occupied_bytes, Ordering::Relaxed);
     }
 
-    /// Hot-path atomic increment of `backed_bytes` (returns new value).
+    /// Domain-normalized additive increment of `backed_bytes` (returns new value).
     #[inline]
     pub(super) fn add_backed_bytes(
         &self,
@@ -1736,11 +2582,18 @@ impl ResourceLedger {
         category: ResourceCategory,
         delta: u64,
     ) -> u64 {
-        let slot = &self.slots[domain.index()][category.index()];
-        saturating_fetch_add(&slot.backed_bytes, delta)
+        let mut book = self.lock_book();
+        let slot_dom = self.slot_domain(domain);
+        if delta > 0 && self.is_unified_accel(domain) {
+            saturating_fetch_add(&self.unified_accel_backed, delta);
+        }
+        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
+            slot.backed_bytes = slot.backed_bytes.saturating_add(delta);
+        })
+        .backed_bytes
     }
 
-    /// Hot-path atomic decrement of `backed_bytes` (returns new value).
+    /// Domain-normalized additive decrement of `backed_bytes` (returns new value).
     #[inline]
     pub(super) fn sub_backed_bytes(
         &self,
@@ -1748,11 +2601,18 @@ impl ResourceLedger {
         category: ResourceCategory,
         delta: u64,
     ) -> u64 {
-        let slot = &self.slots[domain.index()][category.index()];
-        saturating_fetch_sub(&slot.backed_bytes, delta)
+        let mut book = self.lock_book();
+        let slot_dom = self.slot_domain(domain);
+        if delta > 0 && self.is_unified_accel(domain) {
+            saturating_fetch_sub(&self.unified_accel_backed, delta);
+        }
+        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
+            slot.backed_bytes = slot.backed_bytes.saturating_sub(delta);
+        })
+        .backed_bytes
     }
 
-    /// Hot-path atomic increment of `logical_bytes` (e.g. quota limit reservation).
+    /// Domain-normalized additive increment of `logical_bytes` (e.g. quota limit reservation).
     #[inline]
     pub(super) fn add_logical_bytes(
         &self,
@@ -1760,11 +2620,15 @@ impl ResourceLedger {
         category: ResourceCategory,
         delta: u64,
     ) -> u64 {
-        let slot = &self.slots[domain.index()][category.index()];
-        saturating_fetch_add(&slot.logical_bytes, delta)
+        let mut book = self.lock_book();
+        let slot_dom = self.slot_domain(domain);
+        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
+            slot.logical_bytes = slot.logical_bytes.saturating_add(delta);
+        })
+        .logical_bytes
     }
 
-    /// Hot-path atomic decrement of `logical_bytes`.
+    /// Domain-normalized additive decrement of `logical_bytes`.
     #[inline]
     pub(super) fn sub_logical_bytes(
         &self,
@@ -1772,12 +2636,16 @@ impl ResourceLedger {
         category: ResourceCategory,
         delta: u64,
     ) -> u64 {
-        let slot = &self.slots[domain.index()][category.index()];
-        saturating_fetch_sub(&slot.logical_bytes, delta)
+        let mut book = self.lock_book();
+        let slot_dom = self.slot_domain(domain);
+        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
+            slot.logical_bytes = slot.logical_bytes.saturating_sub(delta);
+        })
+        .logical_bytes
     }
 
-    /// Hot-path RAII byte charge increment (`backed`, `occupied`, `live`, `peak_live`) used by
-    /// host `Quota` / `Charge` and derived-state allocations.
+    /// Domain-normalized RAII byte charge increment (`backed`, `occupied`, `live`, `peak_live`)
+    /// used by host `Quota` / `Charge` and derived-state allocations.
     #[inline]
     pub(super) fn add_charged_bytes(
         &self,
@@ -1788,15 +2656,19 @@ impl ResourceLedger {
         if delta == 0 {
             return;
         }
-        let slot = &self.slots[domain.index()][category.index()];
-        saturating_fetch_add(&slot.backed_bytes, delta);
-        saturating_fetch_add(&slot.occupied_bytes, delta);
-        let live = saturating_fetch_add(&slot.live_bytes, delta);
-        slot.peak_live_bytes.fetch_max(live, Ordering::Relaxed);
-        self.refresh_domain_peak(domain);
+        let mut book = self.lock_book();
+        let slot_dom = self.slot_domain(domain);
+        if self.is_unified_accel(domain) {
+            saturating_fetch_add(&self.unified_accel_backed, delta);
+        }
+        let _ = self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
+            slot.backed_bytes = slot.backed_bytes.saturating_add(delta);
+            slot.occupied_bytes = slot.occupied_bytes.saturating_add(delta);
+            slot.live_bytes = slot.live_bytes.saturating_add(delta);
+        });
     }
 
-    /// Hot-path RAII byte charge release (`backed`, `occupied`, `live`) on `Charge`/`Quota` drop.
+    /// Domain-normalized RAII byte charge release (`backed`, `occupied`, `live`) on `Charge`/`Quota` drop.
     #[inline]
     pub(super) fn sub_charged_bytes(
         &self,
@@ -1807,10 +2679,16 @@ impl ResourceLedger {
         if delta == 0 {
             return;
         }
-        let slot = &self.slots[domain.index()][category.index()];
-        saturating_fetch_sub(&slot.backed_bytes, delta);
-        saturating_fetch_sub(&slot.occupied_bytes, delta);
-        saturating_fetch_sub(&slot.live_bytes, delta);
+        let mut book = self.lock_book();
+        let slot_dom = self.slot_domain(domain);
+        if self.is_unified_accel(domain) {
+            saturating_fetch_sub(&self.unified_accel_backed, delta);
+        }
+        let _ = self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
+            slot.backed_bytes = slot.backed_bytes.saturating_sub(delta);
+            slot.occupied_bytes = slot.occupied_bytes.saturating_sub(delta);
+            slot.live_bytes = slot.live_bytes.saturating_sub(delta);
+        });
     }
 
     /// Hot-path atomic update of `live_bytes`, monotonically updating category and domain
@@ -1872,7 +2750,7 @@ impl ResourceLedger {
             .store(reclaimable_bytes, Ordering::Relaxed);
     }
 
-    /// Hot-path atomic update of `transient_peak_bytes` (e.g. during contiguous KV resize or phase swap).
+    /// Domain-normalized update of `transient_peak_bytes` (e.g. during contiguous KV resize or phase swap).
     #[inline]
     pub(super) fn set_transient_peak_bytes(
         &self,
@@ -1880,9 +2758,11 @@ impl ResourceLedger {
         category: ResourceCategory,
         transient_peak_bytes: u64,
     ) {
-        let slot = &self.slots[domain.index()][category.index()];
-        slot.transient_peak_bytes
-            .store(transient_peak_bytes, Ordering::Relaxed);
+        let mut book = self.lock_book();
+        let slot_dom = self.slot_domain(domain);
+        book.snapshot_overlays[slot_dom.index()][category.index()].transient_peak_bytes =
+            transient_peak_bytes;
+        let _ = self.sync_slot_locked(&book, slot_dom, category);
     }
 
     /// Hot-path update of `transient_peak_bytes` across `GlobalKv` and `RecurrentState` together
@@ -2109,8 +2989,20 @@ impl ResourceLedger {
             .max(rec_exact_one);
         let rec_occ_active = if populated > 0 { rec_exact_one } else { 0 };
 
-        self.set_category(
-            input.domain,
+        let slot_dom = self.slot_domain(input.domain);
+        let mut global_sidecar_one = 0u64;
+        for visit in input.layout.attention() {
+            if visit.sliding.is_none()
+                && let Some(idx) = visit.indexer
+            {
+                global_sidecar_one =
+                    global_sidecar_one.saturating_add(idx.index_key_bytes(populated)? as u64);
+            }
+        }
+        let mut book = self.lock_book();
+        self.set_category_locked(
+            &mut book,
+            slot_dom,
             ResourceCategory::GlobalKv,
             ResourceMetrics {
                 logical_bytes: total.saturating_mul(global_logical_one),
@@ -2119,11 +3011,15 @@ impl ResourceLedger {
                 live_bytes: active.saturating_mul(global_occupied_one),
                 peak_live_bytes: active.saturating_mul(global_occupied_one),
                 reclaimable_bytes: idle.saturating_mul(global_backed_one),
+                sidecar_bytes: active
+                    .saturating_mul(global_sidecar_one)
+                    .min(active.saturating_mul(global_occupied_one)),
                 ..ResourceMetrics::default()
             },
         );
-        self.set_category(
-            input.domain,
+        self.set_category_locked(
+            &mut book,
+            slot_dom,
             ResourceCategory::SlidingWindowKv,
             ResourceMetrics {
                 logical_bytes: total.saturating_mul(swa_logical_one),
@@ -2135,8 +3031,9 @@ impl ResourceLedger {
                 ..ResourceMetrics::default()
             },
         );
-        self.set_category(
-            input.domain,
+        self.set_category_locked(
+            &mut book,
+            slot_dom,
             ResourceCategory::RecurrentState,
             ResourceMetrics {
                 logical_bytes: total.saturating_mul(rec_exact_one),
@@ -2169,8 +3066,11 @@ impl ResourceLedger {
         }
         .min(backed_kv);
 
-        self.set_category(
-            input.domain,
+        let slot_dom = self.slot_domain(input.domain);
+        let mut book = self.lock_book();
+        self.set_category_locked(
+            &mut book,
+            slot_dom,
             ResourceCategory::GlobalKv,
             ResourceMetrics {
                 logical_bytes: max_u64(logical_kv, backed_kv),
@@ -2185,8 +3085,9 @@ impl ResourceLedger {
         let alloc = input.arbitrator.current_allocation();
         let backed_experts = alloc.total_bytes();
         let logical_experts = max_u64(input.total_expert_logical_bytes, backed_experts);
-        self.set_category(
-            input.domain,
+        self.set_category_locked(
+            &mut book,
+            slot_dom,
             ResourceCategory::ExpertWeights,
             ResourceMetrics {
                 logical_bytes: logical_experts,
@@ -2202,15 +3103,22 @@ impl ResourceLedger {
 
     /// Derives [`ResourceCategory::GlobalKv`] and [`ResourceCategory::RecurrentState`] metrics from
     /// authoritative pooled KV backing, avoiding ceiling-as-physical billing and GPU CoW blow-ups.
+    ///
+    /// Reconciles cleanly with concurrent additive allocations (`CommittedAllocation`, `Quota`, and
+    /// VMM physical/quarantined handles) on `(domain, GlobalKv)` so pooled snapshot updates never
+    /// clobber live additive commitments or cause double-subtraction on RAII drops.
     pub(crate) fn record_pooled_kv(&self, input: PooledKvLedgerInput<'_>) {
+        let slot_dom = self.slot_domain(input.domain);
+        let mut book = self.lock_book();
         let fixed = match input.summary {
             PooledKvBackingSummary::LinearPerPart {
                 fixed_bytes_per_part,
                 bytes_per_cell,
             } => {
                 if bytes_per_cell == 0 {
-                    self.set_category(
-                        input.domain,
+                    self.set_category_locked(
+                        &mut book,
+                        slot_dom,
                         ResourceCategory::GlobalKv,
                         ResourceMetrics::default(),
                     );
@@ -2224,8 +3132,9 @@ impl ResourceLedger {
                     let reclaimable = input.warm_idle_kv_bytes.min(backed);
                     let credits =
                         (input.pending_credit_cells as u64).saturating_mul(bytes_per_cell);
-                    self.set_category(
-                        input.domain,
+                    self.set_category_locked(
+                        &mut book,
+                        slot_dom,
                         ResourceCategory::GlobalKv,
                         ResourceMetrics {
                             logical_bytes: logical,
@@ -2274,8 +3183,9 @@ impl ResourceLedger {
                 let pending_blocks = input.pending_credit_cells.div_ceil(block_tokens.max(1));
                 let unbacked_credits =
                     (pending_blocks.saturating_sub(free_in_slab) as u64).saturating_mul(bpb);
-                self.set_category(
-                    input.domain,
+                self.set_category_locked(
+                    &mut book,
+                    slot_dom,
                     ResourceCategory::GlobalKv,
                     ResourceMetrics {
                         logical_bytes: logical,
@@ -2301,8 +3211,9 @@ impl ResourceLedger {
             let logical_rec = (input.logical_parts_ceiling.max(input.total_parts) as u64)
                 .saturating_mul(fixed)
                 .max(backed_rec);
-            self.set_category(
-                input.domain,
+            self.set_category_locked(
+                &mut book,
+                slot_dom,
                 ResourceCategory::RecurrentState,
                 ResourceMetrics {
                     logical_bytes: logical_rec,
@@ -2311,6 +3222,75 @@ impl ResourceLedger {
                     live_bytes: live_rec,
                     peak_live_bytes: live_rec,
                     reclaimable_bytes: reclaim_rec,
+                    ..ResourceMetrics::default()
+                },
+            );
+        }
+    }
+
+    /// Publishes non-physical-slab occupancy, CoW sharing, sidecar/padding, reclaimability, and
+    /// logical ceiling telemetry for VMM-backed pooled KV consumers (`GpuKvBlockPool` /
+    /// `StepProgressiveKvCoordinator`) whose physical `backed_bytes`, `reserved_va_bytes`,
+    /// `quarantined_bytes`, and `outstanding_credits` are already tracked via [`ResourceLedgerVmmHooks`].
+    pub(crate) fn record_pooled_kv_vmm_telemetry(&self, input: PooledKvVmmTelemetryInput) {
+        let slot_dom = self.slot_domain(input.domain);
+        let mut book = self.lock_book();
+        let additive = book.additive_slots[slot_dom.index()][ResourceCategory::GlobalKv.index()];
+        let healthy_backed = additive
+            .backed_bytes
+            .saturating_sub(additive.quarantined_bytes);
+        let occupied = input
+            .occupied_bytes
+            .min(healthy_backed.saturating_sub(additive.occupied_bytes));
+        let sidecar = input.sidecar_bytes.min(occupied);
+        let reclaimable = input
+            .reclaimable_bytes
+            .min(healthy_backed.saturating_sub(additive.reclaimable_bytes));
+        let live = occupied
+            .saturating_sub(reclaimable)
+            .min(healthy_backed.saturating_sub(additive.live_bytes));
+        let shared = input.shared_bytes.min(occupied);
+        let owner_logical = input
+            .owner
+            .and_then(|ow| book.owners.get(&ow))
+            .map_or(additive.logical_bytes, |st| st.logical_bytes);
+        let logical_overlay = input.logical_ceiling_bytes.saturating_sub(owner_logical);
+
+        self.set_category_locked(
+            &mut book,
+            slot_dom,
+            ResourceCategory::GlobalKv,
+            ResourceMetrics {
+                logical_bytes: logical_overlay,
+                occupied_bytes: occupied,
+                live_bytes: live,
+                peak_live_bytes: occupied,
+                shared_bytes: shared,
+                reclaimable_bytes: reclaimable,
+                transient_peak_bytes: input.transient_peak_bytes,
+                sidecar_bytes: sidecar,
+                padding_bytes: input.padding_bytes,
+                ..ResourceMetrics::default()
+            },
+        );
+        if input.recurrent_backed_bytes > 0 || input.recurrent_logical_bytes > 0 {
+            let rec_reclaim = input
+                .recurrent_reclaimable_bytes
+                .min(input.recurrent_backed_bytes);
+            let rec_live = input.recurrent_backed_bytes.saturating_sub(rec_reclaim);
+            self.set_category_locked(
+                &mut book,
+                slot_dom,
+                ResourceCategory::RecurrentState,
+                ResourceMetrics {
+                    logical_bytes: input
+                        .recurrent_logical_bytes
+                        .max(input.recurrent_backed_bytes),
+                    backed_bytes: input.recurrent_backed_bytes,
+                    occupied_bytes: rec_live,
+                    live_bytes: rec_live,
+                    peak_live_bytes: rec_live,
+                    reclaimable_bytes: rec_reclaim,
                     ..ResourceMetrics::default()
                 },
             );
@@ -2340,8 +3320,11 @@ impl ResourceLedger {
         let outstanding_credits = (input.outstanding_credit_cells as u64).saturating_mul(bpc);
         let transient_peak_bytes = (input.transient_resize_cells as u64).saturating_mul(bpc);
 
-        self.set_category(
-            input.domain,
+        let slot_dom = self.slot_domain(input.domain);
+        let mut book = self.lock_book();
+        self.set_category_locked(
+            &mut book,
+            slot_dom,
             ResourceCategory::GlobalKv,
             ResourceMetrics {
                 logical_bytes,
@@ -2391,8 +3374,11 @@ impl ResourceLedger {
             .saturating_sub(evictable_blocks)
             .saturating_mul(bpb);
 
-        self.set_category(
-            input.domain,
+        let slot_dom = self.slot_domain(input.domain);
+        let mut book = self.lock_book();
+        self.set_category_locked(
+            &mut book,
+            slot_dom,
             ResourceCategory::GlobalKv,
             ResourceMetrics {
                 logical_bytes,
@@ -2579,6 +3565,109 @@ impl ResourceLedger {
         ledger
     }
 
+    /// Constructs an authoritative [`ResourceLedger`] from live [`ProductionLedgerTopology`] inputs,
+    /// keeping physical topology, static capacity, dynamic availability, working-set policy ceiling,
+    /// and outstanding commitments strictly distinct across discrete and unified hosts.
+    pub(crate) fn from_production_topology(input: ProductionLedgerTopology<'_>) -> Self {
+        match input {
+            ProductionLedgerTopology::Discrete {
+                facts,
+                device_capacity_bytes,
+                device_free_bytes,
+                device_static_reserve_bytes,
+            } => {
+                let rss = facts.process_resident();
+                let others_promised = facts.others_promised();
+                let ledger = Self::discrete(device_capacity_bytes, facts.total());
+                let host_external = facts
+                    .total()
+                    .saturating_sub(facts.budget())
+                    .saturating_sub(rss);
+                ledger.set_domain_overhead(
+                    PhysicalMemoryDomain::HostRam,
+                    facts.os_floor(),
+                    host_external,
+                );
+                ledger.record_host_ledger_promises(others_promised);
+                ledger.apply_discrete_device_snapshot(
+                    device_capacity_bytes,
+                    device_free_bytes,
+                    device_static_reserve_bytes,
+                );
+                {
+                    let mut book = ledger.lock_book();
+                    book.snapshot_unattributed_external[PhysicalMemoryDomain::HostRam.index()] =
+                        host_external;
+                    book.snapshot_unattributed_rss[PhysicalMemoryDomain::HostRam.index()] = rss;
+                    if rss > 0 {
+                        ledger.set_category_locked(
+                            &mut book,
+                            PhysicalMemoryDomain::HostRam,
+                            ResourceCategory::ExecutionWorkspace,
+                            ResourceMetrics {
+                                logical_bytes: rss,
+                                backed_bytes: rss,
+                                occupied_bytes: rss,
+                                live_bytes: rss,
+                                peak_live_bytes: rss,
+                                ..ResourceMetrics::default()
+                            },
+                        );
+                    }
+                }
+                ledger
+            }
+            ProductionLedgerTopology::Unified {
+                facts,
+                dynamic_available_bytes,
+                working_set_ceiling_bytes,
+                accelerator_static_reserve_bytes,
+            } => {
+                let rss = facts.process_resident();
+                let others_promised = facts.others_promised();
+                let static_reserve = facts.os_floor().max(accelerator_static_reserve_bytes);
+                let host_policy_cap = facts.total().saturating_sub(static_reserve);
+                let effective_working_set = working_set_ceiling_bytes
+                    .map(|ceiling| ceiling.min(host_policy_cap))
+                    .unwrap_or(host_policy_cap);
+                let ledger = Self::unified(facts.total(), Some(effective_working_set));
+                let avail = dynamic_available_bytes
+                    .unwrap_or_else(|| facts.budget())
+                    .min(facts.total());
+                let external = facts.total().saturating_sub(avail).saturating_sub(rss);
+                ledger.set_domain_overhead(
+                    PhysicalMemoryDomain::UnifiedMemory,
+                    static_reserve,
+                    external,
+                );
+                ledger.record_host_ledger_promises(others_promised);
+                {
+                    let mut book = ledger.lock_book();
+                    book.snapshot_unattributed_external
+                        [PhysicalMemoryDomain::UnifiedMemory.index()] = external;
+                    book.snapshot_unattributed_rss[PhysicalMemoryDomain::UnifiedMemory.index()] =
+                        rss;
+                    if rss > 0 {
+                        ledger.set_category_locked(
+                            &mut book,
+                            PhysicalMemoryDomain::UnifiedMemory,
+                            ResourceCategory::ExecutionWorkspace,
+                            ResourceMetrics {
+                                logical_bytes: rss,
+                                backed_bytes: rss,
+                                occupied_bytes: rss,
+                                live_bytes: rss,
+                                peak_live_bytes: rss,
+                                ..ResourceMetrics::default()
+                            },
+                        );
+                    }
+                }
+                ledger
+            }
+        }
+    }
+
     /// Constructs an authoritative [`ResourceLedger`] from live host/device facts without duplicating
     /// host memory authorities (`Unified` for integrated-memory systems, `Discrete` otherwise).
     pub(crate) fn from_host_facts(
@@ -2587,86 +3676,20 @@ impl ResourceLedger {
         device_free_bytes: u64,
         device_static_reserve_bytes: u64,
     ) -> Self {
-        let rss = facts.process_resident();
-        let others_promised = facts.others_promised();
         if matches!(facts.provenance(), Provenance::Unified) {
-            let budget = facts.total().saturating_sub(facts.os_floor());
-            let working_set = if device_total_bytes > 0 {
-                device_total_bytes.min(budget)
-            } else {
-                budget
-            };
-            let ledger = Self::unified(facts.total(), Some(working_set));
-            let external = facts
-                .total()
-                .saturating_sub(facts.budget())
-                .saturating_sub(rss);
-            ledger.set_domain_overhead(
-                PhysicalMemoryDomain::UnifiedMemory,
-                facts.os_floor(),
-                external,
-            );
-            ledger.record_host_ledger_promises(others_promised);
-            {
-                let mut book = ledger.lock_book();
-                book.snapshot_unattributed_external[PhysicalMemoryDomain::UnifiedMemory.index()] =
-                    external;
-                book.snapshot_unattributed_rss[PhysicalMemoryDomain::UnifiedMemory.index()] = rss;
-            }
-            if rss > 0 {
-                ledger.set_category(
-                    PhysicalMemoryDomain::UnifiedMemory,
-                    ResourceCategory::ExecutionWorkspace,
-                    ResourceMetrics {
-                        logical_bytes: rss,
-                        backed_bytes: rss,
-                        occupied_bytes: rss,
-                        live_bytes: rss,
-                        peak_live_bytes: rss,
-                        ..ResourceMetrics::default()
-                    },
-                );
-            }
-            return ledger;
+            return Self::from_production_topology(ProductionLedgerTopology::Unified {
+                facts,
+                dynamic_available_bytes: None,
+                working_set_ceiling_bytes: (device_total_bytes > 0).then_some(device_total_bytes),
+                accelerator_static_reserve_bytes: device_static_reserve_bytes,
+            });
         }
-
-        let ledger = Self::discrete(device_total_bytes, facts.total());
-        let host_external = facts
-            .total()
-            .saturating_sub(facts.budget())
-            .saturating_sub(rss);
-        ledger.set_domain_overhead(
-            PhysicalMemoryDomain::HostRam,
-            facts.os_floor(),
-            host_external,
-        );
-        ledger.record_host_ledger_promises(others_promised);
-        ledger.apply_discrete_device_snapshot(
-            device_total_bytes,
+        Self::from_production_topology(ProductionLedgerTopology::Discrete {
+            facts,
+            device_capacity_bytes: device_total_bytes,
             device_free_bytes,
             device_static_reserve_bytes,
-        );
-        {
-            let mut book = ledger.lock_book();
-            book.snapshot_unattributed_external[PhysicalMemoryDomain::HostRam.index()] =
-                host_external;
-            book.snapshot_unattributed_rss[PhysicalMemoryDomain::HostRam.index()] = rss;
-        }
-        if rss > 0 {
-            ledger.set_category(
-                PhysicalMemoryDomain::HostRam,
-                ResourceCategory::ExecutionWorkspace,
-                ResourceMetrics {
-                    logical_bytes: rss,
-                    backed_bytes: rss,
-                    occupied_bytes: rss,
-                    live_bytes: rss,
-                    peak_live_bytes: rss,
-                    ..ResourceMetrics::default()
-                },
-            );
-        }
-        ledger
+        })
     }
 
     fn apply_discrete_device_snapshot(
@@ -2706,9 +3729,9 @@ impl ResourceLedger {
         ledger
     }
 
-    /// Reads [`HostFacts`] once cleanly and constructs a [`ResourceLedger`] for the current host
-    /// with optional discrete-device bounds (`0` on host-only executors).
-    #[cfg(any(test, target_os = "linux"))]
+    /// Authoritative startup constructor reading [`HostFacts`] once cleanly and resolving either
+    /// unified (Apple Silicon Metal/MLX or Tegra/Jetson UMA) or discrete topology for the current
+    /// host without duplicating host capacity.
     pub(crate) fn from_current_host(
         device_total_bytes: u64,
         device_free_bytes: u64,
@@ -2722,26 +3745,45 @@ impl ResourceLedger {
                 0,
             );
         };
-        Self::from_host_facts(
-            &facts,
-            device_total_bytes,
+        if matches!(facts.provenance(), Provenance::Unified)
+            || super::unified::is_integrated_uma_host()
+        {
+            #[cfg(target_os = "macos")]
+            let (dynamic_available_bytes, detected_working_set) = {
+                let avail = super::unified::available_memory_bytes();
+                let mac_ws = super::unified::mac_memory().and_then(|mac| {
+                    match (mac.metal_bytes, mac.ceiling_bytes) {
+                        (Some(m), Some(c)) => Some(m.min(c)),
+                        (Some(m), None) => Some(m),
+                        (None, Some(c)) => Some(c),
+                        (None, None) => None,
+                    }
+                });
+                (avail, mac_ws)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let (dynamic_available_bytes, detected_working_set): (
+                Option<u64>,
+                Option<u64>,
+            ) = (None, None);
+            let working_set_ceiling_bytes = if device_total_bytes > 0 {
+                Some(device_total_bytes)
+            } else {
+                detected_working_set
+            };
+            return Self::from_production_topology(ProductionLedgerTopology::Unified {
+                facts: &facts,
+                dynamic_available_bytes,
+                working_set_ceiling_bytes,
+                accelerator_static_reserve_bytes: device_static_reserve_bytes,
+            });
+        }
+        Self::from_production_topology(ProductionLedgerTopology::Discrete {
+            facts: &facts,
+            device_capacity_bytes: device_total_bytes,
             device_free_bytes,
             device_static_reserve_bytes,
-        )
-    }
-
-    #[cfg(not(any(test, target_os = "linux")))]
-    pub(crate) fn from_current_host(
-        device_total_bytes: u64,
-        device_free_bytes: u64,
-        device_static_reserve_bytes: u64,
-    ) -> Self {
-        Self::discrete_with_device_snapshot(
-            device_total_bytes,
-            device_free_bytes,
-            device_static_reserve_bytes,
-            0,
-        )
+        })
     }
 
     /// Convenience shared host ledger constructed from [`Self::from_current_host`].
@@ -2750,7 +3792,8 @@ impl ResourceLedger {
     }
 
     /// Convenience shared CUDA + host ledger reading live device memory info across one or more
-    /// `contexts` without duplicating host memory reads.
+    /// `contexts` without duplicating host memory reads. Uses unified physical accounting when all
+    /// attached CUDA contexts report integrated/UMA topology (e.g., NVIDIA Jetson/Tegra).
     #[cfg(feature = "native-cuda")]
     pub(crate) fn cuda_contexts_arc(contexts: &[crate::kernels::cuda::CudaContext]) -> Arc<Self> {
         let (total, free) = contexts.iter().fold((0u64, 0u64), |acc, ctx| {
@@ -2761,6 +3804,20 @@ impl ResourceLedger {
                 )
             })
         });
+        let integrated = !contexts.is_empty()
+            && contexts
+                .iter()
+                .all(|ctx| ctx.is_integrated().unwrap_or(false));
+        if integrated && let Ok(facts) = HostFacts::read("resource_ledger", "resource_ledger") {
+            return Arc::new(Self::from_production_topology(
+                ProductionLedgerTopology::Unified {
+                    facts: &facts,
+                    dynamic_available_bytes: None,
+                    working_set_ceiling_bytes: (total > 0).then_some(total),
+                    accelerator_static_reserve_bytes: 0,
+                },
+            ));
+        }
         Arc::new(Self::from_current_host(total, free, 0))
     }
 
@@ -2827,7 +3884,7 @@ impl ResourceLedger {
                 if adopt_preallocated {
                     self.set_adopted_category_locked(book, domain, cat, m);
                 } else {
-                    self.set_category(domain, cat, m);
+                    self.set_category_locked(book, domain, cat, m);
                 }
             };
 
@@ -2997,7 +4054,9 @@ impl ResourceLedger {
         } else {
             0
         };
-        self.set_category(
+        let mut book = self.lock_book();
+        self.set_category_locked(
+            &mut book,
             dom,
             ResourceCategory::GlobalKv,
             ResourceMetrics {
@@ -3029,7 +4088,8 @@ impl ResourceLedger {
             0
         };
         let hc_holes = hc_phys.saturating_sub(input.honeycomb_used_bytes);
-        self.set_category(
+        self.set_category_locked(
+            &mut book,
             dom,
             ResourceCategory::SessionState,
             ResourceMetrics {
@@ -3045,6 +4105,7 @@ impl ResourceLedger {
                 ..ResourceMetrics::default()
             },
         );
+        drop(book);
         let partitioned = input
             .kv_disk_quota_bytes
             .saturating_add(input.honeycomb_quota_bytes);
@@ -3081,14 +4142,12 @@ impl ResourceLedger {
                          domain: PhysicalMemoryDomain,
                          cat: ResourceCategory,
                          mut m: ResourceMetrics| {
-            let prev_peak = self.slots[domain.index()][cat.index()]
-                .peak_live_bytes
-                .load(Ordering::Relaxed);
+            let prev_peak = book.snapshot_overlays[domain.index()][cat.index()].peak_live_bytes;
             m.peak_live_bytes = prev_peak.max(m.peak_live_bytes).max(m.live_bytes);
             if input.adopt_preallocated {
                 self.set_adopted_category_locked(book, domain, cat, m);
             } else {
-                self.set_category(domain, cat, m);
+                self.set_category_locked(book, domain, cat, m);
             }
         };
 
@@ -3114,6 +4173,7 @@ impl ResourceLedger {
                     reclaimable_bytes: occ.reclaimable_bytes,
                     transient_peak_bytes: dev_transient,
                     pinned_bytes: input.host_pinned_expert_bytes,
+                    quarantined_bytes: occ.poisoned_bytes,
                     ..ResourceMetrics::default()
                 },
             );
@@ -3145,6 +4205,7 @@ impl ResourceLedger {
                     peak_live_bytes: dev_live,
                     reclaimable_bytes: occ.reclaimable_bytes,
                     transient_peak_bytes: dev_transient,
+                    quarantined_bytes: occ.poisoned_bytes,
                     ..ResourceMetrics::default()
                 },
             );
@@ -3197,10 +4258,12 @@ impl ResourceLedger {
     /// prior peak on drop.
     pub(crate) fn scoped_expert_transient_peak(&self, bytes: u64) -> ExpertTransientPeakGuard<'_> {
         let domain = self.canonical_device_domain();
-        let slot = &self.slots[domain.index()][ResourceCategory::ExpertWeights.index()];
-        let prev = slot.transient_peak_bytes.load(Ordering::Relaxed);
+        let mut book = self.lock_book();
+        let idx = ResourceCategory::ExpertWeights.index();
+        let prev = book.snapshot_overlays[domain.index()][idx].transient_peak_bytes;
         let peak = prev.max(bytes);
-        slot.transient_peak_bytes.store(peak, Ordering::Relaxed);
+        book.snapshot_overlays[domain.index()][idx].transient_peak_bytes = peak;
+        let _ = self.sync_slot_locked(&book, domain, ResourceCategory::ExpertWeights);
         ExpertTransientPeakGuard {
             ledger: self,
             domain,
@@ -3770,6 +4833,204 @@ pub(crate) struct MacUnifiedLedgerInput {
     pub(crate) available_bytes: Option<u64>,
 }
 
+/// Authoritative topology and runtime inputs for constructing the production [`ResourceLedger`]
+/// via [`ResourceLedger::from_production_topology`], keeping physical topology, static capacity,
+/// dynamic availability, working-set policy ceilings, and outstanding commitments strictly distinct.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ProductionLedgerTopology<'a> {
+    /// Separate host DRAM (`HostFacts`) and discrete GPU VRAM snapshot.
+    Discrete {
+        facts: &'a HostFacts,
+        device_capacity_bytes: u64,
+        device_free_bytes: u64,
+        device_static_reserve_bytes: u64,
+    },
+    /// Single unified physical DRAM pool shared by host CPU and integrated accelerator (Apple
+    /// Silicon Metal/MLX or NVIDIA Jetson/Tegra). `working_set_ceiling_bytes` bounds accelerator
+    /// working sets inside the shared pool and never adds physical capacity.
+    Unified {
+        facts: &'a HostFacts,
+        dynamic_available_bytes: Option<u64>,
+        working_set_ceiling_bytes: Option<u64>,
+        accelerator_static_reserve_bytes: u64,
+    },
+}
+
+/// Non-physical-slab KV occupancy, CoW sharing, sidecar/padding, reclaimability, and logical
+/// ceiling inputs for [`ResourceLedger::record_pooled_kv_vmm_telemetry`].
+///
+/// Designed for VMM-backed pooled consumers (`GpuKvBlockPool` / `StepProgressiveKvCoordinator`)
+/// whose physical `backed_bytes`, `reserved_va_bytes`, `quarantined_bytes`, and
+/// `outstanding_credits` are already owned additively by [`ResourceLedgerVmmHooks`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PooledKvVmmTelemetryInput {
+    pub(crate) domain: PhysicalMemoryDomain,
+    pub(crate) owner: Option<ResourceOwnerId>,
+    pub(crate) logical_ceiling_bytes: u64,
+    pub(crate) occupied_bytes: u64,
+    pub(crate) sidecar_bytes: u64,
+    pub(crate) padding_bytes: u64,
+    pub(crate) shared_bytes: u64,
+    pub(crate) reclaimable_bytes: u64,
+    pub(crate) transient_peak_bytes: u64,
+    pub(crate) recurrent_backed_bytes: u64,
+    pub(crate) recurrent_logical_bytes: u64,
+    pub(crate) recurrent_reclaimable_bytes: u64,
+}
+
+/// Authoritative [`ResourceLedger`]-backed implementation of [`VmmAccountingHooks`].
+///
+/// Binds VMM virtual reservations, admission credits, aggregate `VmmCreditSubdivider` slices,
+/// `cuMemCreate` physical commitments, owner-independent quarantine survival, and confirmed physical
+/// releases directly onto one shared `Arc<ResourceLedger>`.
+#[derive(Clone, Debug)]
+pub(crate) struct ResourceLedgerVmmHooks {
+    ledger: Arc<ResourceLedger>,
+    owner: ResourceOwnerId,
+    domain: PhysicalMemoryDomain,
+    category: ResourceCategory,
+}
+
+impl ResourceLedgerVmmHooks {
+    pub(crate) fn new(
+        ledger: Arc<ResourceLedger>,
+        owner: ResourceOwnerId,
+        domain: PhysicalMemoryDomain,
+        category: ResourceCategory,
+    ) -> Self {
+        Self {
+            ledger,
+            owner,
+            domain,
+            category,
+        }
+    }
+
+    pub(crate) fn for_device(
+        ledger: Arc<ResourceLedger>,
+        owner: ResourceOwnerId,
+        category: ResourceCategory,
+    ) -> Self {
+        let domain = ledger.canonical_device_domain();
+        Self::new(ledger, owner, domain, category)
+    }
+
+    #[inline]
+    pub(crate) fn ledger(&self) -> &Arc<ResourceLedger> {
+        &self.ledger
+    }
+
+    #[inline]
+    pub(crate) const fn owner(&self) -> ResourceOwnerId {
+        self.owner
+    }
+
+    #[inline]
+    pub(crate) const fn domain(&self) -> PhysicalMemoryDomain {
+        self.domain
+    }
+
+    #[inline]
+    pub(crate) const fn category(&self) -> ResourceCategory {
+        self.category
+    }
+
+    fn check_reservation_match(
+        &self,
+        reservation: &LedgerReservation,
+        op: &str,
+    ) -> Result<(), EngError> {
+        if !Arc::ptr_eq(&self.ledger, &reservation.ledger) {
+            return Err(EngError::BadRequest(format!(
+                "cannot {op} LedgerReservation issued by another ResourceLedger"
+            )));
+        }
+        if reservation.owner() != self.owner
+            || reservation.domain() != self.domain
+            || reservation.category() != self.category
+        {
+            return Err(EngError::BadRequest(format!(
+                "LedgerReservation metadata mismatch for VMM {op} (hook=({}, {}, {}), reservation=({}, {}, {}))",
+                self.owner.0,
+                self.domain.as_str(),
+                self.category.as_str(),
+                reservation.owner().0,
+                reservation.domain().as_str(),
+                reservation.category().as_str(),
+            )));
+        }
+        Ok(())
+    }
+
+    /// Adopts an already-admitted [`LedgerReservation`] into a VMM credit token with zero double
+    /// reservation (suitable for `VmmCreditSubdivider::from_pre_reserved`).
+    pub(crate) fn adopt_reservation(
+        &self,
+        reservation: LedgerReservation,
+    ) -> Result<VmmCreditToken, EngError> {
+        self.check_reservation_match(&reservation, "adopt")?;
+        self.ledger.adopt_reservation_as_vmm_credit(reservation)
+    }
+
+    /// Carves `bytes` out of an active aggregate `parent` [`LedgerReservation`] into a VMM credit
+    /// token with zero double reservation.
+    pub(crate) fn slice_reservation(
+        &self,
+        parent: &mut LedgerReservation,
+        bytes: u64,
+    ) -> Result<VmmCreditToken, EngError> {
+        self.check_reservation_match(parent, "slice")?;
+        let child = parent
+            .split(bytes)
+            .map_err(|err| EngError::MemoryPlan(err.to_string()))?;
+        self.ledger.adopt_reservation_as_vmm_credit(child)
+    }
+}
+
+impl VmmAccountingHooks for ResourceLedgerVmmHooks {
+    fn reserve_physical(&self, bytes: u64) -> Result<VmmCreditToken, EngError> {
+        self.ledger
+            .reserve_vmm_credit(self.owner, self.domain, self.category, bytes)
+    }
+
+    fn commit_allocated(&self, credit: VmmCreditToken) -> VmmPhysicalToken {
+        self.ledger
+            .commit_vmm_allocated(self.owner, self.domain, self.category, credit)
+    }
+
+    fn mark_quarantined(&self, physical: &VmmPhysicalToken, reason: &'static str) {
+        self.ledger.mark_vmm_quarantined(physical, reason);
+    }
+
+    fn release_physical(&self, physical: VmmPhysicalToken) {
+        self.ledger.release_vmm_physical(physical);
+    }
+
+    fn cancel_credit(&self, credit: VmmCreditToken) {
+        self.ledger.cancel_vmm_credit(credit);
+    }
+
+    fn on_va_reserved(&self, va_bytes: u64, logical_bytes: u64) {
+        self.ledger.on_vmm_va_reserved(
+            self.owner,
+            self.domain,
+            self.category,
+            va_bytes,
+            logical_bytes,
+        );
+    }
+
+    fn on_va_released(&self, va_bytes: u64, logical_bytes: u64) {
+        self.ledger.on_vmm_va_released(
+            self.owner,
+            self.domain,
+            self.category,
+            va_bytes,
+            logical_bytes,
+        );
+    }
+}
+
 /// Parses a tri-state environment override (`None` when unset/`auto`, `Some(false)` for `0`/`false`/`off`/`no`,
 /// `Some(true)` for `1`/`true`/`on`/`yes`) so switches resolve via `env_override.unwrap_or(default_for_qualified_path)`.
 pub(crate) fn parse_tristate_switch(
@@ -3840,15 +5101,6 @@ fn saturating_fetch_sub(atom: &AtomicU64, delta: u64) -> u64 {
             Ok(_) => return next,
             Err(actual) => cur = actual,
         }
-    }
-}
-
-#[inline]
-fn adjust_atomic(atom: &AtomicU64, old: u64, new: u64) {
-    if new >= old {
-        let _ = saturating_fetch_add(atom, new - old);
-    } else {
-        let _ = saturating_fetch_sub(atom, old - new);
     }
 }
 
@@ -5423,6 +6675,747 @@ mod tests {
         assert_eq!(
             snap.effective_physical.committed_physical_bytes(),
             unified.committed_physical_bytes()
+        );
+    }
+
+    #[test]
+    fn logical_and_va_reservations_normalize_unified_domain_and_preserve_savings() {
+        let ledger = Arc::new(ResourceLedger::unified(36 * GIB, Some(28 * GIB)));
+        let owner = ledger.register_owner(ResourceOwnerKind::PagedKv, "unified-va");
+
+        // Reserve logical + VA via DiscreteDevice and add logical bytes via HostRam on a Unified
+        // ledger; all logical/VA accounting must land in UnifiedMemory matching CommittedAllocation.
+        let log_guard = ledger.reserve_logical(
+            owner,
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+            16 * GIB,
+            16 * GIB + 64 * MIB,
+        );
+        ledger.add_logical_bytes(
+            PhysicalMemoryDomain::HostRam,
+            ResourceCategory::GlobalKv,
+            2 * GIB,
+        );
+        let quota = Arc::new(crate::family::mem::quota::Quota::with_resource_ledger(
+            (128 * MIB) as usize,
+            (512 * MIB) as usize,
+            Arc::clone(&ledger),
+            PhysicalMemoryDomain::HostRam,
+            ResourceCategory::GlobalKv,
+        ));
+        let physical = ledger
+            .try_reserve(
+                owner,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+                4 * GIB,
+            )
+            .expect("4 GiB fits")
+            .commit();
+
+        let snap = ledger.snapshot();
+        // Raw DiscreteDevice / HostRam slots must stay zeroed because slot_domain normalized both to UnifiedMemory.
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv
+            ),
+            ResourceMetrics::ZERO
+        );
+        assert_eq!(
+            snap.category(PhysicalMemoryDomain::HostRam, ResourceCategory::GlobalKv),
+            ResourceMetrics::ZERO
+        );
+        let um = snap.category(
+            PhysicalMemoryDomain::UnifiedMemory,
+            ResourceCategory::GlobalKv,
+        );
+        assert_eq!(um.logical_bytes, 18 * GIB + 512 * MIB);
+        assert_eq!(um.reserved_va_bytes, 16 * GIB + 64 * MIB);
+        assert_eq!(um.backed_bytes, 4 * GIB + 128 * MIB);
+        assert_eq!(
+            um.virtualization_savings_bytes(),
+            (18 * GIB + 512 * MIB) - (4 * GIB + 128 * MIB)
+        );
+        assert_eq!(
+            snap.effective_physical.virtualization_savings_bytes(),
+            um.virtualization_savings_bytes()
+        );
+        // Logical + VA reservations must consume zero physical headroom beyond actual physical backing,
+        // while HostRam quota deducts from the unified pool without eating the DiscreteDevice ceiling.
+        assert_eq!(
+            ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            24 * GIB
+        );
+        assert_eq!(
+            ledger.domain_headroom(PhysicalMemoryDomain::UnifiedMemory),
+            32 * GIB - 128 * MIB
+        );
+
+        ledger.sub_logical_bytes(
+            PhysicalMemoryDomain::HostRam,
+            ResourceCategory::GlobalKv,
+            2 * GIB,
+        );
+        drop(quota);
+        drop(physical);
+        log_guard.cancel();
+
+        let end = ledger.snapshot();
+        assert_eq!(
+            end.effective_physical,
+            ResourceMetrics {
+                peak_live_bytes: 4 * GIB + 128 * MIB,
+                ..ResourceMetrics::ZERO
+            }
+        );
+        assert_eq!(
+            ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            28 * GIB
+        );
+    }
+
+    #[test]
+    fn record_pooled_kv_reconciles_with_additive_allocations_vmm_and_quarantine() {
+        let ledger = Arc::new(ResourceLedger::discrete(24 * GIB, 64 * GIB));
+        let add_owner = ledger.register_owner(ResourceOwnerKind::Engine, "additive");
+        let vmm_owner = ledger.register_owner(ResourceOwnerKind::PagedKv, "vmm");
+        let quota_owner = Arc::new(crate::family::mem::quota::Quota::with_resource_ledger(
+            (256 * MIB) as usize,
+            GIB as usize,
+            Arc::clone(&ledger),
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+        ));
+        let additive_alloc = ledger
+            .try_reserve(
+                add_owner,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+                2 * GIB,
+            )
+            .unwrap()
+            .commit();
+        let hooks = ledger.vmm_hooks(
+            vmm_owner,
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+        );
+        let c_live = hooks.reserve_physical(GIB).unwrap();
+        let p_live = hooks.commit_allocated(c_live);
+        let c_quar = hooks.reserve_physical(512 * MIB).unwrap();
+        let p_quar = hooks.commit_allocated(c_quar);
+        hooks.mark_quarantined(&p_quar, "interleave_test_quarantine");
+
+        // Interleave record_pooled_kv updates before and after additive mutations/drops.
+        let dummy_pool = CellPool::new(1024);
+        let push_pooled = |backed_kv: u64, credits_cells: usize| {
+            ledger.record_pooled_kv(PooledKvLedgerInput {
+                domain: PhysicalMemoryDomain::DiscreteDevice,
+                pool: &dummy_pool,
+                summary: PooledKvBackingSummary::LinearPerPart {
+                    fixed_bytes_per_part: 0,
+                    bytes_per_cell: 1 << 20,
+                },
+                total_parts: 2,
+                reclaimable_parts: 0,
+                logical_parts_ceiling: 4,
+                backed_linear_kv_bytes: backed_kv,
+                logical_kv_bytes: 8 * GIB,
+                active_occupied_tokens: 1024,
+                warm_idle_kv_bytes: 0,
+                pending_credit_cells: credits_cells,
+                logical_ceiling_cells: 8192,
+                transient_resize_bytes: 0,
+            });
+        };
+
+        push_pooled(4 * GIB, 128);
+        let m1 = ledger.snapshot().category(
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+        );
+        // Expected backed = 4G (pooled) + 2G (CommittedAllocation) + 256M (Quota) + 1G (live VMM) + 512M (quar VMM)
+        assert_eq!(m1.backed_bytes, 7 * GIB + 768 * MIB);
+        assert_eq!(m1.outstanding_credits, 128 * MIB);
+        assert_eq!(m1.quarantined_bytes, 512 * MIB);
+
+        // Dropping additive allocation & Quota while pooled is active must neither underflow nor
+        // clobber pooled backing, nor release quarantined VMM backing.
+        drop(additive_alloc);
+        drop(quota_owner);
+        hooks.release_physical(p_live);
+
+        let m2 = ledger.snapshot().category(
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+        );
+        assert_eq!(m2.backed_bytes, 4 * GIB + 512 * MIB);
+        assert_eq!(m2.quarantined_bytes, 512 * MIB);
+
+        // Clearing pooled KV via PagedCowPool(0) / bytes_per_cell=0 must leave quarantined bytes intact!
+        ledger.record_pooled_kv(PooledKvLedgerInput {
+            domain: PhysicalMemoryDomain::DiscreteDevice,
+            pool: &dummy_pool,
+            summary: PooledKvBackingSummary::LinearPerPart {
+                fixed_bytes_per_part: 0,
+                bytes_per_cell: 0,
+            },
+            total_parts: 0,
+            reclaimable_parts: 0,
+            logical_parts_ceiling: 0,
+            backed_linear_kv_bytes: 0,
+            logical_kv_bytes: 0,
+            active_occupied_tokens: 0,
+            warm_idle_kv_bytes: 0,
+            pending_credit_cells: 0,
+            logical_ceiling_cells: 0,
+            transient_resize_bytes: 0,
+        });
+        let m3 = ledger.snapshot().category(
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+        );
+        assert_eq!(m3.backed_bytes, 512 * MIB);
+        assert_eq!(m3.quarantined_bytes, 512 * MIB);
+        assert_eq!(
+            ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            24 * GIB - 512 * MIB
+        );
+
+        assert_eq!(
+            ledger.confirm_quarantined_release(p_quar).unwrap(),
+            512 * MIB
+        );
+        assert_eq!(
+            ledger.snapshot().category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv
+            ),
+            ResourceMetrics {
+                peak_live_bytes: 3 * GIB + 256 * MIB,
+                ..ResourceMetrics::ZERO
+            }
+        );
+    }
+
+    #[test]
+    fn vmm_hooks_aggregate_credit_subdivision_concurrent_and_partial_conservation() {
+        use crate::kernels::vmm_core::VmmCreditSubdivider;
+
+        let cap = 1024 * MIB;
+        let ledger = Arc::new(ResourceLedger::discrete(cap, 2 * GIB));
+        let owner = ledger.register_owner(ResourceOwnerKind::ProgressiveKv, "subdivider");
+        let hooks = ledger.vmm_hooks(
+            owner,
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+        );
+
+        // 1. Deterministic parent/child split + partial commitment + child release before parent drop.
+        let mut parent = ledger
+            .try_reserve(
+                owner,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+                256 * MIB,
+            )
+            .expect("reserve 256 MiB parent");
+        assert_eq!(
+            ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            cap - 256 * MIB
+        );
+
+        let other_ledger = Arc::new(ResourceLedger::discrete(cap, 2 * GIB));
+        let other_owner_foreign =
+            other_ledger.register_owner(ResourceOwnerKind::ProgressiveKv, "foreign");
+        let mut foreign_res = other_ledger
+            .try_reserve(
+                other_owner_foreign,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+                64 * MIB,
+            )
+            .unwrap();
+        assert!(hooks.slice_reservation(&mut foreign_res, 32 * MIB).is_err());
+        assert_eq!(foreign_res.reserved_bytes(), 64 * MIB);
+        foreign_res.cancel();
+
+        let slice_tok = hooks
+            .slice_reservation(&mut parent, 128 * MIB)
+            .expect("slice 128 MiB without double-reservation");
+        // Slicing must not change total outstanding credits (zero double reservation!).
+        assert_eq!(parent.reserved_bytes(), 128 * MIB);
+        assert_eq!(
+            ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            cap - 256 * MIB
+        );
+
+        let (child1, child2) = {
+            let mut sub = VmmCreditSubdivider::from_pre_reserved(&hooks, slice_tok);
+            let s1 = sub.take_slice(32 * MIB).unwrap();
+            let s2 = sub.take_slice(48 * MIB).unwrap();
+            let unused = sub.take_slice(16 * MIB).unwrap();
+            sub.return_slice(unused);
+            let p1 = hooks.commit_allocated(s1);
+            let p2 = hooks.commit_allocated(s2);
+            // Subdivider drops here -> remaining 48 MiB of the 128 MiB slice returns cleanly!
+            (p1, p2)
+        };
+        let mid_snap = ledger.snapshot();
+        let mid_cat = mid_snap.category(
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+        );
+        assert_eq!(mid_cat.backed_bytes, 80 * MIB);
+        assert_eq!(mid_cat.outstanding_credits, 128 * MIB);
+        assert_eq!(
+            ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            cap - 208 * MIB
+        );
+
+        // Release child1 while parent still holds 128 MiB unspent credit -> exact credit preserved!
+        hooks.release_physical(child1);
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv
+                )
+                .outstanding_credits,
+            128 * MIB
+        );
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv
+                )
+                .backed_bytes,
+            48 * MIB
+        );
+
+        // Release parent before child2 -> child2 stays conservatively backed until its own release!
+        parent.cancel();
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv
+                )
+                .outstanding_credits,
+            0
+        );
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv
+                )
+                .backed_bytes,
+            48 * MIB
+        );
+        hooks.release_physical(child2);
+        assert_eq!(
+            ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            cap
+        );
+
+        // 2. Concurrent multi-threaded aggregate subdivision, partial commit, cancellation, and drop.
+        std::thread::scope(|scope| {
+            for t in 0..8u64 {
+                let l = Arc::clone(&ledger);
+                scope.spawn(move || {
+                    let ow = l.register_owner(ResourceOwnerKind::Engine, "conc-sub");
+                    let hk = l.vmm_hooks(
+                        ow,
+                        PhysicalMemoryDomain::DiscreteDevice,
+                        ResourceCategory::GlobalKv,
+                    );
+                    for iter in 0..24u64 {
+                        let agg_bytes = (8 + ((t + iter) % 4) * 4) * MIB;
+                        if let Ok(mut agg) = l.try_reserve(
+                            ow,
+                            PhysicalMemoryDomain::DiscreteDevice,
+                            ResourceCategory::GlobalKv,
+                            agg_bytes,
+                        ) {
+                            let child_res = agg.split(agg_bytes / 2).expect("split half");
+                            let tok = hk.adopt_reservation(child_res).expect("adopt");
+                            let mut sub = VmmCreditSubdivider::from_pre_reserved(&hk, tok);
+                            let mut tokens = Vec::new();
+                            while sub.remaining_bytes() >= 2 * MIB && tokens.len() < 2 {
+                                let sl = sub.take_slice(2 * MIB).unwrap();
+                                tokens.push(hk.commit_allocated(sl));
+                            }
+                            if iter.is_multiple_of(3) {
+                                sub.finish();
+                                agg.cancel();
+                            } else {
+                                drop(agg);
+                                drop(sub);
+                            }
+                            for p in tokens {
+                                hk.release_physical(p);
+                            }
+                        }
+                        let snap = l.snapshot();
+                        assert!(
+                            snap.domain(PhysicalMemoryDomain::DiscreteDevice)
+                                .committed_physical_bytes()
+                                <= cap
+                        );
+                    }
+                });
+            }
+        });
+
+        let end_snap = ledger.snapshot();
+        assert_eq!(end_snap.effective_physical.committed_physical_bytes(), 0);
+        assert_eq!(end_snap.effective_physical.outstanding_credits, 0);
+        assert_eq!(end_snap.effective_physical.backed_bytes, 0);
+        assert_eq!(
+            ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            cap
+        );
+    }
+
+    #[test]
+    fn owner_independent_quarantine_survives_buffer_pool_drop_and_refuses_double_release() {
+        use crate::family::execution_identity::DeviceRef;
+        use crate::kernels::vmm_core::{
+            VmmBackingCore, VmmDeviceCapabilities, VmmDriverError, VmmDriverOps, VmmProbeSnapshot,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        #[derive(Clone, Default)]
+        struct HostQuarantineDriver {
+            terminal: Arc<AtomicBool>,
+            next_handle: Arc<AtomicU64>,
+        }
+
+        impl VmmDriverOps for HostQuarantineDriver {
+            fn device_ordinal(&self) -> i32 {
+                0
+            }
+            fn is_terminal(&self) -> bool {
+                self.terminal.load(AtomicOrdering::Acquire)
+            }
+            fn capture_window_open(&self) -> bool {
+                false
+            }
+            fn reserve_va(&self, _bytes: usize, _alignment: usize) -> Result<u64, VmmDriverError> {
+                Ok(0x1_0000_0000)
+            }
+            fn free_va(&self, _va: u64, _bytes: usize) -> Result<(), VmmDriverError> {
+                Ok(())
+            }
+            fn create_physical(&self, _bytes: usize) -> Result<u64, VmmDriverError> {
+                Ok(self.next_handle.fetch_add(1, AtomicOrdering::Relaxed) + 1)
+            }
+            fn release_physical(&self, _handle: u64) -> Result<(), VmmDriverError> {
+                Ok(())
+            }
+            fn map_chunk(
+                &self,
+                _va: u64,
+                _bytes: usize,
+                _handle: u64,
+            ) -> Result<(), VmmDriverError> {
+                Ok(())
+            }
+            fn set_access_rw(&self, _va: u64, _bytes: usize) -> Result<(), VmmDriverError> {
+                Ok(())
+            }
+            fn set_access_none(&self, _va: u64, _bytes: usize) -> Result<(), VmmDriverError> {
+                Ok(())
+            }
+            fn unmap_chunk(&self, _va: u64, _bytes: usize) -> Result<(), VmmDriverError> {
+                Ok(())
+            }
+            fn zero_and_fence(&self, _va: u64, _bytes: usize) -> Result<(), VmmDriverError> {
+                Ok(())
+            }
+            fn wait_fence(&self, _fence_id: u64) -> Result<(), VmmDriverError> {
+                Ok(())
+            }
+        }
+
+        let g = (2 * MIB) as usize;
+        let dev_cap = 4 * (2 * MIB);
+        let ledger = Arc::new(ResourceLedger::discrete(dev_cap, 16 * MIB));
+        let model_owner = ledger.register_owner(ResourceOwnerKind::ResidencyModel, "kv-owner");
+        let other_owner = ledger.register_owner(ResourceOwnerKind::Engine, "competing-model");
+
+        let dev_ref = DeviceRef {
+            name: Some("test-gpu".to_owned()),
+            uuid: None,
+            compute_capability: Some("8.6".to_owned()),
+            sm_count: Some(82),
+            vram_total_bytes: Some(dev_cap),
+            driver: None,
+            cuda_runtime: None,
+            unified_addressing: Some(true),
+            managed_memory: Some(true),
+            pcie_link: None,
+        };
+        let caps = VmmDeviceCapabilities::evaluate(
+            0,
+            &dev_ref,
+            false,
+            VmmProbeSnapshot {
+                supported: true,
+                min_granularity: g,
+                recommended_granularity: g,
+                refusal_hint: None,
+            },
+        );
+        let drv = HostQuarantineDriver::default();
+
+        // Scope owns buffer + hooks; buffer closes while backend is terminal so chunk 0..2
+        // quarantine inside ResourceLedger before buffer + hooks drop completely.
+        {
+            let hooks = ledger.vmm_hooks(
+                model_owner,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+            );
+            let mut vmm =
+                VmmBackingCore::reserve(drv.clone(), hooks, &caps, 3 * g, Some(g)).expect("va");
+            vmm.map_chunks(0..2, 1, &|| false).expect("map 2 chunks");
+            drv.terminal.store(true, AtomicOrdering::Release);
+            drop(vmm);
+        }
+
+        // Live non-quarantined VMM handles must be refused by confirm_quarantined_release.
+        let live_hooks = ledger.vmm_hooks(
+            other_owner,
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+        );
+        let live_tok = live_hooks.commit_allocated(live_hooks.reserve_physical(2 * MIB).unwrap());
+        assert!(
+            ledger.confirm_quarantined_release(live_tok).is_err(),
+            "confirm_quarantined_release must refuse live non-quarantined VMM physical handles"
+        );
+        live_hooks.release_physical(live_tok);
+
+        // Original buffer and hooks are gone; ResourceLedger MUST retain quarantined physical
+        // commitments AND VA reservation and conservatively refuse conflicting admission.
+        let records = ledger.quarantined_records();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].owner, model_owner);
+        assert_eq!(records[0].bytes, 2 * MIB);
+        let snap = ledger.snapshot();
+        let cat = snap.category(
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+        );
+        assert_eq!(cat.quarantined_bytes, 4 * MIB);
+        assert_eq!(cat.backed_bytes, 4 * MIB);
+        assert_eq!(cat.reserved_va_bytes, 6 * MIB);
+        assert_eq!(cat.logical_bytes, 6 * MIB);
+        assert_eq!(cat.effectively_reclaimable_bytes(), 0);
+        assert_eq!(
+            ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            4 * MIB
+        );
+        assert!(
+            ledger
+                .try_reserve(
+                    other_owner,
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::DenseWeights,
+                    4 * MIB + 1,
+                )
+                .is_err(),
+            "conflicting admission exceeding remaining 4 MiB headroom must fail while 4 MiB quarantined"
+        );
+        let ow_snap = ledger.owner_snapshot(model_owner).unwrap();
+        assert_eq!(ow_snap.quarantined_bytes, 4 * MIB);
+        assert_eq!(ow_snap.healthy_backed_bytes(), 0);
+
+        // Confirm physical release handle by handle and reject duplicate release without underflow.
+        for rec in &records {
+            assert_eq!(
+                ledger.confirm_quarantined_release(rec.token).unwrap(),
+                2 * MIB
+            );
+            assert!(
+                ledger.confirm_quarantined_release(rec.token).is_err(),
+                "double-release of physical handle must fail safely without underflow"
+            );
+        }
+        ledger.confirm_vmm_va_release(
+            model_owner,
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+            6 * MIB,
+            6 * MIB,
+        );
+        assert!(ledger.quarantined_records().is_empty());
+        assert_eq!(
+            ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            dev_cap
+        );
+        assert_eq!(ledger.snapshot().effective_physical, ResourceMetrics::ZERO);
+    }
+
+    #[test]
+    fn multi_consumer_reporting_and_production_unified_constructors_keep_concepts_distinct() {
+        // 1. Concurrent resident models + VMM pooled telemetry + quantized KV
+        //    sidecars & padding without physical/logical double counting.
+        let ledger = Arc::new(ResourceLedger::discrete(24 * GIB, 64 * GIB));
+        let model_a = ledger.register_owner(ResourceOwnerKind::ResidencyModel, "model-a");
+        let model_b = ledger.register_owner(ResourceOwnerKind::ResidencyModel, "model-b");
+        let hooks_a = ledger.vmm_hooks(
+            model_a,
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+        );
+        let hooks_b = ledger.vmm_hooks(
+            model_b,
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+        );
+        hooks_a.on_va_reserved(4 * GIB, 4 * GIB);
+        let pa = hooks_a.commit_allocated(hooks_a.reserve_physical(512 * MIB).unwrap());
+        hooks_b.on_va_reserved(2 * GIB, 2 * GIB);
+        let pb = hooks_b.commit_allocated(hooks_b.reserve_physical(256 * MIB).unwrap());
+
+        ledger.record_pooled_kv_vmm_telemetry(PooledKvVmmTelemetryInput {
+            domain: PhysicalMemoryDomain::DiscreteDevice,
+            owner: Some(model_a),
+            logical_ceiling_bytes: 6 * GIB,
+            occupied_bytes: 600 * MIB,
+            sidecar_bytes: 88 * MIB,
+            padding_bytes: 16 * MIB,
+            shared_bytes: 128 * MIB,
+            reclaimable_bytes: 64 * MIB,
+            transient_peak_bytes: 32 * MIB,
+            recurrent_backed_bytes: 128 * MIB,
+            recurrent_logical_bytes: 256 * MIB,
+            recurrent_reclaimable_bytes: 32 * MIB,
+        });
+
+        let report = ledger.snapshot().accounting_report();
+        // Logical capacity sums model_a pooled ceiling (6G) + model_b VMM logical (2G) + rec (256M)
+        assert_eq!(report.logical_bytes, 8 * GIB + 256 * MIB);
+        assert_eq!(report.reserved_va_bytes, 6 * GIB);
+        // Physical backed is NEVER double-counted by VMM telemetry: 512M + 256M + 128M (rec)
+        assert_eq!(report.backed_bytes, 896 * MIB);
+        assert_eq!(report.sidecar_bytes, 88 * MIB);
+        assert_eq!(report.padding_bytes, 16 * MIB);
+        assert_eq!(
+            report.numerical_payload_bytes,
+            report.occupied_bytes - report.sidecar_bytes
+        );
+        assert_eq!(report.reclaimable_bytes, 96 * MIB);
+
+        // Verify coexisting non-VMM additive CommittedAllocation clamps VMM telemetry overlay so
+        // combined.occupied_bytes <= combined.healthy_backed_bytes().
+        let co_owner = ledger.register_owner(ResourceOwnerKind::Engine, "coexist");
+        let co_alloc = ledger
+            .try_reserve(
+                co_owner,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+                128 * MIB,
+            )
+            .unwrap()
+            .commit();
+        ledger.record_pooled_kv_vmm_telemetry(PooledKvVmmTelemetryInput {
+            domain: PhysicalMemoryDomain::DiscreteDevice,
+            owner: Some(model_a),
+            logical_ceiling_bytes: 6 * GIB,
+            occupied_bytes: 768 * MIB,
+            sidecar_bytes: 64 * MIB,
+            padding_bytes: 16 * MIB,
+            shared_bytes: 128 * MIB,
+            reclaimable_bytes: 64 * MIB,
+            transient_peak_bytes: 0,
+            recurrent_backed_bytes: 0,
+            recurrent_logical_bytes: 0,
+            recurrent_reclaimable_bytes: 0,
+        });
+        let co_cat = ledger.snapshot().category(
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+        );
+        assert_eq!(co_cat.backed_bytes, 896 * MIB);
+        assert!(co_cat.occupied_bytes <= co_cat.healthy_backed_bytes());
+        assert_eq!(co_cat.occupied_bytes, 896 * MIB);
+        drop(co_alloc);
+
+        hooks_a.release_physical(pa);
+        hooks_b.release_physical(pb);
+        hooks_a.on_va_released(4 * GIB, 4 * GIB);
+        hooks_b.on_va_released(2 * GIB, 2 * GIB);
+
+        // 2. Production unified constructor preserves topology, static capacity, dynamic availability,
+        //    working-set policy ceiling, and HostLedger commitments strictly distinct even when Linux
+        //    meminfo (`Tegra` / `Jetson`) supplies HostFacts.
+        let tegra_facts = HostFacts::from_meminfo(
+            "tegra",
+            &format!(
+                "MemTotal: {} kB\nMemAvailable: {} kB\n",
+                (32 * GIB) >> 10,
+                (20 * GIB) >> 10
+            ),
+            None,
+        )
+        .unwrap()
+        .with_process_resident(2 * GIB)
+        .with_others_promised(GIB);
+        let uma_ledger =
+            ResourceLedger::from_production_topology(ProductionLedgerTopology::Unified {
+                facts: &tegra_facts,
+                dynamic_available_bytes: None,
+                working_set_ceiling_bytes: Some(24 * GIB),
+                accelerator_static_reserve_bytes: 0,
+            });
+        let usnap = uma_ledger.snapshot();
+        assert_eq!(usnap.topology.total_physical_capacity_bytes(), 32 * GIB);
+        assert_eq!(usnap.topology.accelerator_budget_bytes(), 24 * GIB);
+        assert_eq!(
+            usnap.effective_physical.static_reserve_bytes,
+            tegra_facts.os_floor()
+        );
+        assert_eq!(usnap.effective_physical.external_usage_bytes, 10 * GIB);
+        assert_eq!(usnap.effective_physical.outstanding_credits, GIB);
+        let pool_avail = (20 * GIB) - tegra_facts.os_floor() - GIB;
+        assert_eq!(
+            uma_ledger.domain_headroom(PhysicalMemoryDomain::UnifiedMemory),
+            pool_avail
+        );
+        // With 24 GiB working-set ceiling exceeding pool_avail, DiscreteDevice headroom is bounded
+        // cleanly by the shared physical pool without exceeding pool_avail.
+        assert_eq!(
+            uma_ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            pool_avail
+        );
+
+        // When working-set policy ceiling (10 GiB) sits below pool_avail, DiscreteDevice enforces
+        // the policy ceiling independently while UnifiedMemory preserves full pool availability.
+        let capped_uma =
+            ResourceLedger::from_production_topology(ProductionLedgerTopology::Unified {
+                facts: &tegra_facts,
+                dynamic_available_bytes: None,
+                working_set_ceiling_bytes: Some(10 * GIB),
+                accelerator_static_reserve_bytes: 0,
+            });
+        assert_eq!(
+            capped_uma.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            10 * GIB
+        );
+        assert_eq!(
+            capped_uma.domain_headroom(PhysicalMemoryDomain::UnifiedMemory),
+            pool_avail
         );
     }
 }
