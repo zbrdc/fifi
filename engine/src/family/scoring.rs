@@ -129,6 +129,126 @@ impl ScoreOutput {
     }
 }
 
+/// A model-specific calibration of the raw selected-token margin. The identity calibration keeps
+/// the raw gap; a fitted scale/offset is supplied by the evaluation that owns the model. A
+/// calibrated margin is still not a correctness probability and is not comparable across models
+/// without their own tokenizer-aware calibration.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MarginCalibration {
+    pub(crate) scale: f64,
+    pub(crate) offset: f64,
+}
+
+impl MarginCalibration {
+    pub(crate) const IDENTITY: Self = Self {
+        scale: 1.0,
+        offset: 0.0,
+    };
+
+    pub(crate) fn apply(self, raw: f64) -> Option<f64> {
+        let value = raw * self.scale + self.offset;
+        (value.is_finite() && self.scale.is_finite() && self.offset.is_finite()).then_some(value)
+    }
+}
+
+/// Aggregated continuation signals for ARC research. These are descriptive statistics over the
+/// offline score, not a claim that the sampled answer is correct.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "ARC signal consumer lands after scoring qualification"
+    )
+)]
+pub(crate) struct AnswerSignals {
+    pub(crate) tokens: usize,
+    pub(crate) mean_logprob: f64,
+    pub(crate) mean_calibrated_margin: f64,
+    pub(crate) mean_entropy: f64,
+    /// The mean probability mass of the highest-ranked candidate, when top-N was requested.
+    pub(crate) mean_top1_mass: Option<f64>,
+}
+
+impl ScoreOutput {
+    /// Continuation-only signals: prompt rows are excluded exactly as they are from NLL and
+    /// perplexity. A continuation without a top-N report has no top-1 mass; it does not invent
+    /// one from the selected token.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "ARC signal consumer lands after scoring qualification"
+        )
+    )]
+    pub(crate) fn answer_signals(&self, calibration: MarginCalibration) -> Option<AnswerSignals> {
+        let tokens = self.continuation.len();
+        if tokens == 0 {
+            return None;
+        }
+        let mean = |values: Vec<f64>| values.iter().sum::<f64>() / tokens as f64;
+        let margins = self
+            .continuation
+            .iter()
+            .map(|record| calibration.apply(record.margin))
+            .collect::<Option<Vec<_>>>()?;
+        let top1 = self
+            .continuation
+            .iter()
+            .map(|record| record.top_logprobs.first().map(|entry| entry.logprob.exp()))
+            .collect::<Option<Vec<_>>>()
+            .map(mean);
+        Some(AnswerSignals {
+            tokens,
+            mean_logprob: self.mean_logprob?,
+            mean_calibrated_margin: mean(margins),
+            mean_entropy: self.entropy?,
+            mean_top1_mass: top1,
+        })
+    }
+}
+
+/// What ARC may do with a score signal. There is deliberately no `Finalize` or `Correct`:
+/// confidence never establishes answer correctness, so the strongest signal is a request to
+/// verify. Low confidence keeps reasoning/repair available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnswerVerdict {
+    ContinueReasoning,
+    Verify,
+}
+
+/// Thresholds for the research policy. All must hold before `Verify`; a missing signal keeps
+/// reasoning rather than treating absence as confidence.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SignalPolicy {
+    pub(crate) min_calibrated_margin: f64,
+    pub(crate) max_entropy: f64,
+    pub(crate) min_mean_logprob: f64,
+    pub(crate) min_top1_mass: f64,
+}
+
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "ARC signal consumer lands after scoring qualification"
+    )
+)]
+pub(crate) fn answer_verdict(signals: &AnswerSignals, policy: SignalPolicy) -> AnswerVerdict {
+    let top1_confident = signals
+        .mean_top1_mass
+        .is_some_and(|mass| mass >= policy.min_top1_mass);
+    if top1_confident
+        && signals.mean_calibrated_margin >= policy.min_calibrated_margin
+        && signals.mean_entropy <= policy.max_entropy
+        && signals.mean_logprob >= policy.min_mean_logprob
+    {
+        AnswerVerdict::Verify
+    } else {
+        AnswerVerdict::ContinueReasoning
+    }
+}
+
 /// The first `vocab` entries of a row. `-inf` is an intentional mask (zero probability); NaN and
 /// `+inf` are unexpected model outputs and are refused. A vocabulary below two ids, or a row
 /// with fewer than two unmasked ids, has no runner-up. A row narrower than the vocabulary is a
@@ -317,6 +437,95 @@ fn score_error(message: String) -> EngError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn signal_record(logprob: f64, margin: f64, entropy: f64, top1: f64) -> TokenScore {
+        TokenScore {
+            position: 0,
+            token: 1,
+            logprob,
+            argmax: 1,
+            runner_up: 2,
+            margin,
+            entropy,
+            top_logprobs: vec![TopLogprob {
+                token: 1,
+                logprob: top1.ln(),
+            }],
+        }
+    }
+
+    fn signal_output(continuation: Vec<TokenScore>) -> ScoreOutput {
+        let prompt = vec![Some(signal_record(-9.0, 9.0, 9.0, 0.1))];
+        ScoreOutput::from_records(1, continuation.len(), prompt, continuation).unwrap()
+    }
+
+    #[test]
+    fn answer_signals_are_continuation_only_and_confidence_only_requests_verification() {
+        let output = signal_output(vec![
+            signal_record(-0.1, 4.0, 0.2, 0.9),
+            signal_record(-0.2, 3.0, 0.3, 0.8),
+        ]);
+        let signals = output
+            .answer_signals(MarginCalibration::IDENTITY)
+            .expect("signals");
+        assert_eq!(signals.tokens, 2);
+        assert!((signals.mean_logprob + 0.15).abs() < 1e-12);
+        assert!((signals.mean_entropy - 0.25).abs() < 1e-12);
+        assert!((signals.mean_top1_mass.unwrap() - 0.85).abs() < 1e-12);
+        let policy = SignalPolicy {
+            min_calibrated_margin: 2.5,
+            max_entropy: 0.5,
+            min_mean_logprob: -0.5,
+            min_top1_mass: 0.7,
+        };
+        assert_eq!(answer_verdict(&signals, policy), AnswerVerdict::Verify);
+        // Confidence never establishes correctness: the strongest action is verification.
+        assert_ne!(
+            answer_verdict(&signals, policy),
+            AnswerVerdict::ContinueReasoning
+        );
+
+        // A model-specific calibration can move the threshold without changing the score.
+        let calibrated = output
+            .answer_signals(MarginCalibration {
+                scale: 0.5,
+                offset: 0.0,
+            })
+            .expect("calibrated signals");
+        assert!(
+            (calibrated.mean_calibrated_margin - signals.mean_calibrated_margin / 2.0).abs()
+                < 1e-12
+        );
+        assert_eq!(
+            answer_verdict(&calibrated, policy),
+            AnswerVerdict::ContinueReasoning
+        );
+        assert!(
+            signal_output(Vec::new())
+                .answer_signals(MarginCalibration::IDENTITY)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_missing_top_n_report_keeps_reasoning_rather_than_assuming_confidence() {
+        let mut record = signal_record(-0.1, 4.0, 0.2, 0.9);
+        record.top_logprobs.clear();
+        let signals = signal_output(vec![record])
+            .answer_signals(MarginCalibration::IDENTITY)
+            .expect("signals");
+        assert!(signals.mean_top1_mass.is_none());
+        let policy = SignalPolicy {
+            min_calibrated_margin: 2.5,
+            max_entropy: 0.5,
+            min_mean_logprob: -0.5,
+            min_top1_mass: 0.7,
+        };
+        assert_eq!(
+            answer_verdict(&signals, policy),
+            AnswerVerdict::ContinueReasoning
+        );
+    }
 
     #[test]
     fn a_row_scores_the_true_token_and_the_full_distribution() {
