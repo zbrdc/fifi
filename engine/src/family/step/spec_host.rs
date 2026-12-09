@@ -397,8 +397,8 @@ pub(crate) struct TestStage {
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 pub(crate) mod test_stages {
     use super::{CudaContext, DeviceBuffer, DeviceStream, EngError, TestStage};
-    use crate::kernels::cuda::DeviceRange;
     use crate::family::step::scratch::Core;
+    use crate::kernels::cuda::DeviceRange;
     use std::cell::{Cell, RefCell};
 
     thread_local! {

@@ -8679,11 +8679,7 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
         &buffer[start..(start + width).min(buffer.len())]
     }
     fn differing(a: &[u8], b: &[u8]) -> usize {
-        a.iter()
-            .zip(b)
-            .filter(|(x, y)| x != y)
-            .count()
-            + a.len().abs_diff(b.len())
+        a.iter().zip(b).filter(|(x, y)| x != y).count() + a.len().abs_diff(b.len())
     }
     /// The buffers of a walk point whose rows have a known width, with that width in bytes.
     fn compared(point: &str) -> Vec<(&'static str, usize)> {
@@ -8864,11 +8860,7 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
     }
     let one_walks = walks(&one);
     let window_walk: &[TestStage] = walks(&window)[0];
-    assert_eq!(
-        one_walks.len(),
-        n,
-        "the one-row steps each record a walk"
-    );
+    assert_eq!(one_walks.len(), n, "the one-row steps each record a walk");
     let one_points: Vec<Vec<Point<'_>>> = one_walks.iter().map(|w| points(split(w).0)).collect();
     let (window_body, window_heads) = split(window_walk);
     let window_points = points(window_body);
@@ -8912,9 +8904,13 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
                     let at = a.iter().zip(&b).position(|(x, y)| x != y).unwrap_or(0);
                     eprintln!(
                         "D1 stages: dump {point} {name} row {r}: step {} bytes, window {} bytes, first differing byte {}; step {:02x?}, window {:02x?}; start: step {:02x?}, window {:02x?}",
-                        a.len(), b.len(), at,
-                        &a[at..(at + 16).min(a.len())], &b[at..(at + 16).min(b.len())],
-                        &a[..16.min(a.len())], &b[..16.min(b.len())]
+                        a.len(),
+                        b.len(),
+                        at,
+                        &a[at..(at + 16).min(a.len())],
+                        &b[at..(at + 16).min(b.len())],
+                        &a[..16.min(a.len())],
+                        &b[..16.min(b.len())]
                     );
                 }
             }
@@ -8956,11 +8952,7 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
                         } else {
                             1
                         };
-                        let rows: Vec<usize> = if held > 1 {
-                            (0..n).collect()
-                        } else {
-                            vec![0]
-                        };
+                        let rows: Vec<usize> = if held > 1 { (0..n).collect() } else { vec![0] };
                         for r in rows {
                             let Some((_, _, theirs)) = theirs[r].ranges.get(i) else {
                                 lines.push(format!("{name}: step {r} reads no such range"));
@@ -8973,10 +8965,7 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
                                 bytes.as_slice()
                             };
                             let differing_bytes = differing(theirs, ours);
-                            lines.push(format!(
-                                "{name}[row {r}]={differing_bytes}/{}",
-                                ours.len()
-                            ));
+                            lines.push(format!("{name}[row {r}]={differing_bytes}/{}", ours.len()));
                             note(point, name, r, differing_bytes);
                         }
                     }
@@ -8988,7 +8977,8 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
                             call.ranges.iter().zip(&theirs.ranges)
                         {
                             let differing_bytes = differing(theirs_bytes, bytes);
-                            lines.push(format!("{name} call {r}={differing_bytes}/{}", bytes.len()));
+                            lines
+                                .push(format!("{name} call {r}={differing_bytes}/{}", bytes.len()));
                             note(point, name, r, differing_bytes);
                         }
                         if call.ranges.len() != theirs.ranges.len() {
@@ -9016,7 +9006,10 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
         window_heads.len(),
         n,
         "the window runs one head per row: {:?}",
-        window_heads.iter().map(|h| h.point.as_str()).collect::<Vec<_>>()
+        window_heads
+            .iter()
+            .map(|h| h.point.as_str())
+            .collect::<Vec<_>>()
     );
     for (r, head) in window_heads.iter().enumerate() {
         assert_eq!(head.point, format!("head{r}"));
@@ -9031,7 +9024,10 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
             &part(&theirs[0], "logits", 0, vocab_row),
             &part(head, "logits", 0, vocab_row),
         );
-        eprintln!("D1 stages: point=head{r} logits={differing_bytes}/{}", vocab_row);
+        eprintln!(
+            "D1 stages: point=head{r} logits={differing_bytes}/{}",
+            vocab_row
+        );
         note(&head.point, "logits", r, differing_bytes);
     }
     eprintln!(
@@ -9115,11 +9111,7 @@ fn d1_real_device_windows_of_one_to_eight_rows_keep_their_steps_bits() {
             }
             bases.push((subject.fed(), subject.snapshot().expect("snapshot")));
         }
-        let path = if with_spec {
-            "verify-spec"
-        } else {
-            "walked"
-        };
+        let path = if with_spec { "verify-spec" } else { "walked" };
         let mut bad: Vec<String> = Vec::new();
         let mut windows = 0usize;
         for (pos, kept) in &bases {
