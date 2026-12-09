@@ -414,6 +414,84 @@ fn matvec_dq_cols_matches_single_column_bit_exact() {
     }
 }
 
+/// Small-shape twin of `matvec_dq_cols_matches_single_column_bit_exact`: k 256 (one super-block)
+/// onto a handful of rows, which is what a synthetic step fixture projects. A verify window of
+/// five or more rows was seen to diverge from the one-row steps on its last row alone, so every
+/// (type, rows, ncols, column) whose bits differ from the single-column launch is printed.
+#[test]
+fn matvec_dq_cols_small_shapes_match_single_column_bit_exact() {
+    if !testkit::device_present("matvec_dq_cols_small_shapes_match_single_column_bit_exact") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let (k, y_ld) = (256usize, 72usize);
+    let mut differing = Vec::new();
+    for (ti, ty) in TYPES.into_iter().enumerate() {
+        for rows in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 16, 37, 64] {
+            let mut rng = testkit::Rng::new(0xD5_0000 + ti as u64 * 1000 + rows as u64);
+            let w_bytes = reference::build_weight(ty, rows, k, &mut rng);
+            let w = testkit::upload_bytes(&ctx, &w_bytes);
+            let x_all: Vec<f32> = (0..8 * k).map(|_| (rng.normal() as f32) * 0.05).collect();
+            let x_dev = testkit::upload_f32(&ctx, &x_all);
+            let mut single = Vec::with_capacity(8);
+            for c in 0..8 {
+                let y = testkit::upload_filled(&ctx, 0, rows * F32);
+                ctx.matvec_dq(
+                    &stream,
+                    MatvecDqCall {
+                        ty,
+                        w: w.range(0, w_bytes.len()).expect("w"),
+                        x: x_dev.range(c * k * F32, k * F32).expect("x"),
+                        y: y.range(0, rows * F32).expect("y"),
+                        k,
+                        rows,
+                    },
+                )
+                .expect("single-column matvec_dq");
+                stream.synchronize().expect("drain");
+                single.push(testkit::floats(&testkit::read_bytes(&ctx, &y, rows * F32)));
+            }
+            for ncols in 1..=8 {
+                let total = ncols * y_ld;
+                let y = testkit::upload_filled(&ctx, 0, total * F32);
+                ctx.matvec_dq_cols(
+                    &stream,
+                    MatvecDqColsCall {
+                        ty,
+                        w: w.range(0, w_bytes.len()).expect("w"),
+                        x: x_dev.range(0, ncols * k * F32).expect("x"),
+                        y: y.range(0, ((ncols - 1) * y_ld + rows) * F32).expect("y"),
+                        k,
+                        rows,
+                        ncols,
+                        y_ld,
+                    },
+                )
+                .expect("matvec_dq_cols");
+                stream.synchronize().expect("drain");
+                let got = testkit::floats(&testkit::read_bytes(&ctx, &y, total * F32));
+                for (c, want) in single.iter().enumerate().take(ncols) {
+                    let bad = (0..rows)
+                        .filter(|&r| got[c * y_ld + r].to_bits() != want[r].to_bits())
+                        .count();
+                    if bad != 0 {
+                        differing.push((format!("{ty:?}"), rows, ncols, c, bad));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "dq cols small shapes (k {k}): differing (type, rows, ncols, column, rows_hit) = {differing:?}"
+    );
+    assert!(
+        differing.is_empty(),
+        "{} of the small-shape columns differ from their single-column launch",
+        differing.len()
+    );
+}
+
 /// Stage 2's decider on the first shape that made the dq route slow: k 4096, 12288 rows, Q6_K
 /// (18 weights of the step have it). The one-column matvec and the new kernel on the same weight
 /// in the same process, one sample of each interleaved with the first arm alternated, medians
