@@ -8469,6 +8469,10 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
     fn tap(row: &[f32], i: usize) -> &[f32] {
         &row[i * SYNTH_HIDDEN..(i + 1) * SYNTH_HIDDEN]
     }
+    /// One row against its one-row step: the logits gap, the gap of every tap, and whether the
+    /// greedy choices agree.
+    type Gap = ((usize, f32), Vec<(usize, f32)>, bool);
+
     fn gap(a: &[f32], b: &[f32]) -> (usize, f32) {
         let bits = a
             .iter()
@@ -8489,7 +8493,7 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
         subject: &mut D1OnStep<FixtureEmbedding<'static>>,
         inputs: &[u32],
         repeats: usize,
-    ) -> (Vec<((usize, f32), Vec<(usize, f32)>, bool)>, usize) {
+    ) -> (Vec<Gap>, usize) {
         let pos = subject.fed();
         let base = subject.snapshot().expect("snapshot");
         let mut reference = Vec::with_capacity(inputs.len());
@@ -8579,7 +8583,7 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
         for token in 0..SYNTH_VOCAB as u32 {
             let mut inputs = [3u32, 1, 4, 1, 5, 2, 6, 0];
             inputs[n - 1] = token;
-            let (gaps, same) = compare(&mut subject, &inputs[..n], 1);
+            let (gaps, _) = compare(&mut subject, &inputs[..n], 1);
             for (row, (logits, _, _)) in gaps.iter().enumerate() {
                 if logits.0 != 0 {
                     diverging_rows[row] += 1;
