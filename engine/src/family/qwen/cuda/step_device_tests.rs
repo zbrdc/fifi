@@ -8424,9 +8424,10 @@ fn d1_real_device_maps_every_window_length_against_one_row_steps() {
 
 /// The map above feeds token 0 as the last input of its full window, so a difference in that row
 /// alone could come from the window's length or from the token. This probe runs full windows
-/// without a zero token, a shorter window that ends in one, and a one-row window of it, and
-/// prints the same per-row map for each; it then asserts that a full window without a zero
-/// token matches the one-row steps bit for bit.
+/// without a zero token, a shorter window that ends in one, and a one-row window of it, taps the
+/// first block's output and the final norm beside the logits, and then sweeps every token id
+/// through the last row of a seven-row and of an eight-row window. It asserts that a full window
+/// without a zero token matches the one-row steps bit for bit; the sweep prints what it finds.
 #[test]
 fn d1_real_device_separates_the_full_window_from_a_zero_token() {
     use crate::family::speculate::d1_oracle::host_greedy;
@@ -8449,7 +8450,7 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
     .expect("open LoopStep");
     let taps = FeatureTapBuffer::new(
         TargetTapSpec::new(
-            vec![FINAL_NORM_TAP_SENTINEL],
+            vec![0, FINAL_NORM_TAP_SENTINEL],
             SYNTH_HIDDEN,
             step.visit_count(),
         )
@@ -8463,6 +8464,53 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
     subject
         .feed_rows(&prompt)
         .expect("prefill through the window model");
+    let split = |row: &[f32]| {
+        let (first, rest) = row.split_at(SYNTH_HIDDEN);
+        (first, &rest[..SYNTH_HIDDEN])
+    };
+    let gap = |a: &[f32], b: &[f32]| {
+        let bits = a
+            .iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+        let worst = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        (bits, worst)
+    };
+    // Runs `inputs` as one-row steps and as one window from the same state; returns, per row,
+    // the logits gap and the two tap gaps (first block, final norm) of the window against the steps.
+    let compare = |subject: &mut D1OnStep<FixtureEmbedding<'static>>, inputs: &[u32]| {
+        let pos = subject.fed();
+        let base = subject.snapshot().expect("snapshot");
+        let mut reference = Vec::with_capacity(inputs.len());
+        let mut reference_taps = Vec::with_capacity(inputs.len());
+        for &token in inputs {
+            reference.push(subject.logits(token).expect("one-row step"));
+            let k = reference.len() - 1;
+            reference_taps.push(subject.model.backend().tapped_features()[pos + k].to_vec());
+        }
+        subject.restore(&base).expect("restore");
+        subject.run_window(inputs).expect("window");
+        let rows = subject.window_rows().expect("window rows");
+        let features = subject.model.backend().tapped_features();
+        let mut out = Vec::with_capacity(inputs.len());
+        for (row, (got, want)) in rows.iter().zip(&reference).enumerate() {
+            let window_taps = features[pos + row].to_vec();
+            out.push((
+                gap(got, want),
+                gap(split(&window_taps).0, split(&reference_taps[row]).0),
+                gap(split(&window_taps).1, split(&reference_taps[row]).1),
+                got.iter().any(|x| !x.is_finite()),
+                host_greedy(got, SYNTH_VOCAB) == host_greedy(want, SYNTH_VOCAB),
+            ));
+        }
+        subject.restore(&base).expect("restore");
+        out
+    };
     let cases: [(&str, &[u32]); 5] = [
         ("eight rows, no zero token", &[3, 1, 4, 1, 5, 2, 6, 9]),
         ("seven rows, last token zero", &[3, 1, 4, 1, 5, 2, 0]),
@@ -8472,40 +8520,48 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
     ];
     let mut differing = Vec::new();
     for (label, inputs) in cases {
-        let base = subject.snapshot().expect("snapshot");
-        let mut reference = Vec::with_capacity(inputs.len());
-        for &token in inputs {
-            reference.push(subject.logits(token).expect("one-row step"));
-        }
-        subject.restore(&base).expect("restore");
-        subject.run_window(inputs).expect("window");
-        let rows = subject.window_rows().expect("window rows");
-        subject.restore(&base).expect("restore");
+        let gaps = compare(&mut subject, inputs);
         assert_eq!(
-            rows.len(),
+            gaps.len(),
             inputs.len(),
             "the window keeps one row per input"
         );
-        for (row, (got, want)) in rows.iter().zip(&reference).enumerate() {
-            let bits = got
-                .iter()
-                .zip(want)
-                .filter(|(a, b)| a.to_bits() != b.to_bits())
-                .count() as u32;
-            let worst = got
-                .iter()
-                .zip(want)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            let same_choice = host_greedy(got, SYNTH_VOCAB) == host_greedy(want, SYNTH_VOCAB);
+        for (row, ((logits, first, norm, non_finite, same_choice), token)) in
+            gaps.iter().zip(inputs).enumerate()
+        {
             eprintln!(
-                "D1 zero-token probe: {label} ({inputs:?}) row={row} token={} differing={bits} worst_abs_diff={worst:.3e} same_greedy={same_choice}",
-                inputs[row]
+                "D1 zero-token probe: {label} ({inputs:?}) row={row} token={token} logits_differing={} logits_worst={:.3e} first_block_differing={} first_block_worst={:.3e} final_norm_differing={} final_norm_worst={:.3e} non_finite={non_finite} same_greedy={same_choice}",
+                logits.0, logits.1, first.0, first.1, norm.0, norm.1
             );
-            if bits != 0 {
-                differing.push((label, inputs[row], row));
+            if logits.0 != 0 {
+                differing.push((label, token, row));
             }
         }
+    }
+    for n in [7usize, 8] {
+        let mut diverging = Vec::new();
+        let mut first_block_or_norm_only = [0usize; 2];
+        for token in 0..SYNTH_VOCAB as u32 {
+            let mut inputs = [3u32, 1, 4, 1, 5, 2, 6, 0];
+            inputs[n - 1] = token;
+            let gaps = compare(&mut subject, &inputs[..n]);
+            let (logits, first, norm, _, same_choice) = gaps[n - 1];
+            if logits.0 != 0 {
+                if first.0 == 0 {
+                    first_block_or_norm_only[0] += 1;
+                }
+                if norm.0 == 0 {
+                    first_block_or_norm_only[1] += 1;
+                }
+                diverging.push((token, logits.0, same_choice));
+            }
+        }
+        eprintln!(
+            "D1 last-token sweep: n={n} windows: {} of {SYNTH_VOCAB} tokens make the last row differ; first block identical in {} of them, final norm identical in {} of them; (token, differing logits, same greedy): {diverging:?}",
+            diverging.len(),
+            first_block_or_norm_only[0],
+            first_block_or_norm_only[1]
+        );
     }
     let without_zero: Vec<_> = differing
         .iter()

@@ -951,6 +951,17 @@ impl<S: TappedStep, E: TargetEmbedding> TappedSpecBackend<S, E> {
 }
 
 impl<S: TappedStep> TappedSpecBackend<S, CudaHeadOutput> {
+    /// The tapped features per position, read by the device tests beside the logits.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "tapped features are inspected by the device tests"
+        )
+    )]
+    pub(crate) fn tapped_features(&self) -> &[std::sync::Arc<[f32]>] {
+        self.taps.features()
+    }
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "host embed cache telemetry inspected in tests")
