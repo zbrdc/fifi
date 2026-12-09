@@ -45,6 +45,12 @@ pub(crate) struct State<B = DefaultBuffer> {
     /// Contract 4 session-state epoch: advanced by every rewind, restore or rollback
     /// (`keep::put_back`, `keep::reset_running`) and read at a checkpoint.
     epoch: std::sync::atomic::AtomicU64,
+    /// Contract 4: the kind that last advanced the epoch (0 = untouched).
+    last_transition: std::sync::atomic::AtomicU8,
+    /// Contract 4 backing generation: advanced when the physical buffers behind the state are
+    /// replaced (a capacity growth) while the rows keep their computational identity and
+    /// lifecycle epoch.
+    backing: std::sync::atomic::AtomicU64,
     #[cfg_attr(
         not(any(test, feature = "native-cuda")),
         expect(
@@ -148,6 +154,8 @@ impl<B> State<B> {
         Ok(Self {
             rows: layout.rows(),
             epoch: std::sync::atomic::AtomicU64::new(0),
+            last_transition: std::sync::atomic::AtomicU8::new(0),
+            backing: std::sync::atomic::AtomicU64::new(0),
             recurrent_slots: rec.slots,
             recurrent_kind,
             position_encoding: layout.position_encoding().cloned(),
@@ -216,6 +224,8 @@ impl<B> State<B> {
         Ok(Self {
             rows: layout.rows(),
             epoch: std::sync::atomic::AtomicU64::new(0),
+            last_transition: std::sync::atomic::AtomicU8::new(0),
+            backing: std::sync::atomic::AtomicU64::new(0),
             recurrent_slots: rec.slots,
             recurrent_kind,
             position_encoding: layout.position_encoding().cloned(),
@@ -262,9 +272,41 @@ impl<B> State<B> {
         self.epoch.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Advances the session-state epoch by one rewind, restore or rollback.
-    pub(crate) fn bump_epoch(&self) {
+    /// The transition that last advanced the epoch, or `None` while the state is untouched.
+    #[allow(
+        dead_code,
+        reason = "read with the epoch at a checkpoint by the session-state identity's first production consumer"
+    )]
+    pub(crate) fn last_transition(&self) -> Option<StateTransition> {
+        StateTransition::from_code(
+            self.last_transition
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+    /// Contract 4 lifecycle gate: the one place the session-state epoch advances. A rewind,
+    /// rollback, restore or reset passes here once, when it starts to write, so a transition
+    /// that fails part-way leaves a state no checkpoint of its origin can be equated with
+    /// (S5). A transition rejected before it writes does not pass here. Capacity growth does
+    /// not pass here either: it is computationally transparent and keeps the epoch.
+    pub(crate) fn lifecycle(&self, transition: StateTransition) {
+        self.last_transition
+            .store(transition as u8, std::sync::atomic::Ordering::Relaxed);
         self.epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// The backing generation (contract 4): how many times the physical buffers behind the
+    /// state were replaced since it was built.
+    #[allow(
+        dead_code,
+        reason = "read with the epoch at a checkpoint by the session-state identity's first production consumer"
+    )]
+    pub(crate) fn backing_generation(&self) -> u64 {
+        self.backing.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Contract 4 backing change: the state moved to other physical buffers with its rows
+    /// and lifecycle epoch intact. Only [`Self::grow_cuda`] does this today.
+    fn rebacked(&self) {
+        self.backing
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -450,6 +492,7 @@ impl<B> State<B> {
         &self,
         stream: &D::Stream,
     ) -> Result<(), EngError> {
+        self.lifecycle(StateTransition::Reset);
         self.buffers()
             .try_for_each(|buffer| D::zero_buffer(buffer, stream))
     }
@@ -464,6 +507,7 @@ impl<B> State<B> {
         &self,
         stream: &D::Stream,
     ) -> Result<(), EngError> {
+        self.lifecycle(StateTransition::ResetRunning);
         self.running()
             .try_for_each(|buffer| D::zero_buffer(buffer, stream))
     }
@@ -794,6 +838,17 @@ impl State<DefaultBuffer> {
                 ctx.copy_device(stream, si.range(0, bytes)?, di.range(0, bytes)?)?;
             }
         }
+        // Contract 4: growth is computationally transparent. The grown state keeps the lifecycle
+        // epoch of the state it replaces and records the new backing generation.
+        grown
+            .epoch
+            .store(self.epoch(), std::sync::atomic::Ordering::Relaxed);
+        grown.last_transition.store(
+            self.last_transition
+                .load(std::sync::atomic::Ordering::Relaxed),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        grown.rebacked();
         Ok(grown)
     }
 
@@ -1182,6 +1237,7 @@ impl State<DefaultBuffer> {
     ) -> Result<(), EngError> {
         self.validate_import(snap, target_fed)?;
         let spans = self.collect_snapshot_spans(&snap.shape, snap.fed, target_fed)?;
+        self.lifecycle(StateTransition::Restore);
         let result = (|| -> Result<(), EngError> {
             for span in &spans {
                 span.buf.write_at_enqueue(
@@ -1225,6 +1281,7 @@ impl State<DefaultBuffer> {
         stream: &crate::kernels::cuda::DeviceStream,
         data: &[u8],
     ) -> Result<usize, EngError> {
+        self.lifecycle(StateTransition::Restore);
         let mut at = 0usize;
         for buf in self.running() {
             let len = buf.bytes();
@@ -1632,6 +1689,8 @@ impl State {
             return Ok(());
         }
 
+        self.lifecycle(StateTransition::Restore);
+
         let chunk_cap = stage.chunk_bytes;
         let host_bytes: &[u8] = &snap.data;
         let mut in_flight = [false; 2];
@@ -1714,6 +1773,7 @@ impl State {
     ) -> Result<AsyncSnapshotImport, EngError> {
         self.validate_import(snap, snap.fed)?;
         let spans = self.collect_owned_snapshot_spans(&snap.shape, snap.fed, snap.fed)?;
+        self.lifecycle(StateTransition::Restore);
         Ok(AsyncSnapshotImport {
             data: std::rc::Rc::clone(&snap.data),
             fed: snap.fed,
@@ -2306,6 +2366,7 @@ impl DeltaCheckpoints {
         let Some((dst_ring, dst_record)) = state.delta_buffers_opt() else {
             return Ok(());
         };
+        state.lifecycle(StateTransition::Rollback);
         let idx = kept_rows - 1;
         let src_ring = &self.rings[idx];
         let src_record = &self.records[idx];
@@ -2319,6 +2380,37 @@ impl DeltaCheckpoints {
             src_record.range(0, src_record.bytes())?,
             dst_record.range(0, dst_record.bytes())?,
         )
+    }
+}
+
+/// Contract 4 lifecycle transition: what changes the state's content. The kind is recorded by
+/// [`State::lifecycle`] beside the epoch it advances, so a reader can tell which transition
+/// produced the current state, not only that there was one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StateTransition {
+    /// Rows and running state go back to an earlier checkpoint (`step::keep::put_back`).
+    Rewind = 1,
+    /// A verify window's discarded rows are rolled back from a delta checkpoint.
+    Rollback = 2,
+    /// Content comes in from a snapshot (a parked session, a copy-on-write fixed import, a
+    /// staged or an asynchronous restore).
+    Restore = 3,
+    /// Every row is dropped (`State::reset_on`).
+    Reset = 4,
+    /// The running state is dropped and the rows stay (`State::reset_running_on`).
+    ResetRunning = 5,
+}
+
+impl StateTransition {
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Rewind),
+            2 => Some(Self::Rollback),
+            3 => Some(Self::Restore),
+            4 => Some(Self::Reset),
+            5 => Some(Self::ResetRunning),
+            _ => None,
+        }
     }
 }
 
@@ -2626,9 +2718,18 @@ mod tests {
                 .write_at_enqueue(&stream, 0, &v_src)
                 .expect("write v");
 
+            state.lifecycle(StateTransition::Restore);
+            let (epoch, backing) = (state.epoch(), state.backing_generation());
             let grown = state
                 .grow_cuda(&ctx, &stream, &new_layout, fed)
                 .expect("grow_cuda");
+            assert_eq!(grown.epoch(), epoch, "growth keeps the lifecycle epoch");
+            assert_eq!(grown.last_transition(), Some(StateTransition::Restore));
+            assert_eq!(
+                grown.backing_generation(),
+                backing + 1,
+                "growth records a new backing generation"
+            );
             stream.synchronize().expect("sync");
 
             let (g_ring, g_rec) = grown.delta_buffers().expect("grown delta");
@@ -3785,13 +3886,24 @@ mod tests {
             )
             .unwrap();
             // Without rollback slack, shortening 29 -> 28 must be refused.
+            let epoch_before = dst.epoch();
             assert!(
                 dst.import_cuda_snapshot_at(&stream, &snap_no_rb, 28)
                     .is_err()
             );
+            assert_eq!(
+                dst.epoch(),
+                epoch_before,
+                "a rejected import does not advance the epoch"
+            );
             // With rollback slack 3 (stored 18..29), shortening to 26 (needs 18..26) succeeds!
             dst.import_cuda_snapshot_staged_at(&ctx, &stream, &mut stage, &snap_rb3, 26)
                 .expect("shortened restore covered by rollback slack");
+            assert_eq!(
+                (dst.epoch(), dst.last_transition()),
+                (epoch_before + 1, Some(StateTransition::Restore)),
+                "a staged restore advances the epoch once"
+            );
             stream.synchronize().unwrap();
             let dst_swa = dst.visit_spec(1).unwrap();
             let mut got_k = vec![0u8; dst.key_buffer(1).unwrap().bytes()];
@@ -3810,6 +3922,11 @@ mod tests {
             }
             // Shortening to 25 (needs 17..25, not covered by 18..29) must be refused!
             assert!(dst.import_cuda_snapshot_at(&stream, &snap_rb3, 25).is_err());
+            assert_eq!(
+                dst.epoch(),
+                epoch_before + 1,
+                "a rejected import keeps the epoch"
+            );
 
             // Explicit refusals for every incompatible layout dimension:
             let wrong_window = State::from_layout(
@@ -4371,5 +4488,118 @@ mod tests {
             );
         }
         record_device_test_passed(NAME);
+    }
+    fn small_layout(rows: usize) -> StepStateLayout {
+        uniform_layout(
+            1,
+            16,
+            32,
+            1,
+            rows,
+            KvRowShape {
+                heads_kv: 2,
+                head_dim: 64,
+            },
+            false,
+        )
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn every_restore_path_advances_the_epoch_once_and_names_itself() {
+        if !crate::kernels::cuda::device_present(
+            "every_restore_path_advances_the_epoch_once_and_names_itself",
+        ) {
+            return;
+        }
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let zeroed =
+            crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx));
+        let src = State::from_layout(&zeroed, &small_layout(32)).expect("source");
+        let dst = State::from_layout(&zeroed, &small_layout(64)).expect("destination");
+        assert_eq!(
+            (dst.epoch(), dst.last_transition(), dst.backing_generation()),
+            (0, None, 0),
+            "a new step starts untouched"
+        );
+        let snap = src.export_cuda_snapshot(&stream, 24).expect("export");
+        assert!(
+            dst.import_cuda_snapshot_at(&stream, &snap, snap.fed + 1)
+                .is_err(),
+            "a target past the snapshot's rows is rejected before anything is written"
+        );
+        assert_eq!(dst.epoch(), 0, "a rejected import keeps the epoch");
+        dst.import_cuda_snapshot_at(&stream, &snap, 24)
+            .expect("plain restore");
+        assert_eq!(
+            (dst.epoch(), dst.last_transition()),
+            (1, Some(StateTransition::Restore))
+        );
+        let running: usize = dst.running().map(|buffer| buffer.bytes()).sum();
+        let fixed = vec![0u8; running];
+        dst.import_cuda_fixed_from(&stream, &fixed)
+            .expect("fixed import");
+        assert_eq!(
+            (dst.epoch(), dst.last_transition()),
+            (2, Some(StateTransition::Restore))
+        );
+        dst.begin_cuda_snapshot_import_async(&snap)
+            .expect("async import begins");
+        assert_eq!(
+            (dst.epoch(), dst.last_transition()),
+            (3, Some(StateTransition::Restore))
+        );
+        assert_eq!(
+            dst.backing_generation(),
+            0,
+            "restores write the same buffers: no backing change"
+        );
+        dst.reset_on::<super::super::rows::Cuda>(&stream)
+            .expect("reset");
+        assert_eq!(
+            (dst.epoch(), dst.last_transition()),
+            (4, Some(StateTransition::Reset))
+        );
+        dst.reset_running_on::<super::super::rows::Cuda>(&stream)
+            .expect("reset running");
+        assert_eq!(
+            (dst.epoch(), dst.last_transition()),
+            (5, Some(StateTransition::ResetRunning))
+        );
+        stream.synchronize().expect("sync");
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn a_delta_checkpoint_restore_advances_the_epoch_and_a_rejected_one_does_not() {
+        if !crate::kernels::cuda::device_present(
+            "a_delta_checkpoint_restore_advances_the_epoch_and_a_rejected_one_does_not",
+        ) {
+            return;
+        }
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let state = State::from_layout(
+            &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+            &small_layout(16),
+        )
+        .expect("state");
+        let checkpoints = DeltaCheckpoints::allocate(&ctx, &state, 8)
+            .expect("allocate")
+            .expect("the layout carries delta buffers");
+        assert!(
+            checkpoints.restore(&ctx, &stream, &state, 0).is_err(),
+            "zero kept rows is rejected"
+        );
+        assert_eq!(state.epoch(), 0, "a rejected rollback keeps the epoch");
+        checkpoints
+            .restore(&ctx, &stream, &state, 3)
+            .expect("rollback");
+        assert_eq!(
+            (state.epoch(), state.last_transition()),
+            (1, Some(StateTransition::Rollback))
+        );
+        stream.synchronize().expect("sync");
     }
 }

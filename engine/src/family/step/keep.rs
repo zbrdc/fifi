@@ -11,7 +11,7 @@
 //! session-state epoch (contract 4, `family::execution_identity.rs`).
 
 use super::layout::PoisonChecksum;
-use super::state::State;
+use super::state::{State, StateTransition};
 use crate::EngError;
 use crate::family::session::Kept;
 use crate::kernels::cuda::DeviceStream;
@@ -113,7 +113,7 @@ pub(crate) fn put_back(state: &State, stream: &DeviceStream, kept: &Kept) -> Res
     if result.is_err() {
         let _ = reset_running(state, stream);
     } else {
-        state.bump_epoch();
+        state.lifecycle(StateTransition::Rewind);
     }
     result
 }
@@ -125,7 +125,7 @@ pub(crate) fn reset_running(state: &State, stream: &DeviceStream) -> Result<(), 
         .running()
         .try_for_each(|buffer| buffer.zero_at(stream, 0, buffer.bytes()));
     if result.is_ok() {
-        state.bump_epoch();
+        state.lifecycle(StateTransition::Rewind);
     }
     result
 }
@@ -175,8 +175,10 @@ mod tests {
         assert_eq!(state.epoch(), 0, "a new step starts at epoch 0");
         let kept = keep(&state, &stream, 3).expect("kept");
         put_back(&state, &stream, &kept).expect("put back");
-        assert_eq!(state.epoch(), 1, "a restore advances the epoch");
+        assert_eq!(state.epoch(), 1, "a write-back advances the epoch");
+        assert_eq!(state.last_transition(), Some(StateTransition::Rewind));
         reset_running(&state, &stream).expect("reset");
         assert_eq!(state.epoch(), 2, "a reset advances the epoch");
+        assert_eq!(state.last_transition(), Some(StateTransition::ResetRunning));
     }
 }

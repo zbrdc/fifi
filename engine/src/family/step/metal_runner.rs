@@ -1259,6 +1259,7 @@ impl MetalStepRunner {
                 self.family
             )));
         }
+        self.state.lifecycle(super::state::StateTransition::Rewind);
         let write_res = self
             .state
             .running()
@@ -2411,8 +2412,14 @@ mod tests {
         assert_eq!(stepper.fed(), 0);
         assert_eq!(stepper.kept_generation(), 1, "soft reset keeps generation");
 
+        let epoch_before = stepper.runner.state.epoch();
         stepper.put_back(&kept).expect("put_back at pos 4");
         assert_eq!(stepper.fed(), 4);
+        assert_eq!(
+            stepper.runner.state.epoch(),
+            epoch_before + 1,
+            "a Metal write-back advances the session-state epoch"
+        );
         // Diverge after pos 4 first to prove suffix rows are cleanly overwritten on restore.
         stepper.feed_rows(&[31, 32, 33]).expect("divergent tail");
         stepper.reset().expect("reset after divergent tail");
