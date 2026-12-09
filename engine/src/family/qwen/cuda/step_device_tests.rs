@@ -8423,11 +8423,12 @@ fn d1_real_device_maps_every_window_length_against_one_row_steps() {
 }
 
 /// The map above feeds token 0 as the last input of its full window, so a difference in that row
-/// alone could come from the window's length or from the token. This probe runs full windows
-/// without a zero token, a shorter window that ends in one, and a one-row window of it, taps the
-/// first block's output and the final norm beside the logits, and then sweeps every token id
-/// through the last row of a seven-row and of an eight-row window. It asserts that a full window
-/// without a zero token matches the one-row steps bit for bit; the sweep prints what it finds.
+/// alone could come from the window's length or from the token. This probe taps every visit and
+/// the final norm beside the logits, runs five named windows, and then sweeps every token id
+/// through the last row of a seven-row and of an eight-row window, repeating the diverging ones
+/// three times from one snapshot (a result that moves between repetitions is a race; one that is
+/// stable but wrong is a path difference). It asserts that a full window without a zero token
+/// matches the one-row steps bit for bit; the sweep prints what it finds.
 #[test]
 fn d1_real_device_separates_the_full_window_from_a_zero_token() {
     use crate::family::speculate::d1_oracle::host_greedy;
@@ -8438,6 +8439,7 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
         eprintln!("skipped: no CUDA device");
         return;
     }
+    const TAPS: usize = 5;
     let f: &'static SynthG4Fixture = Box::leak(Box::new(SynthG4Fixture::open()));
     let step = LoopStep::open_model_with_kv(
         f.ctx.clone(),
@@ -8450,7 +8452,7 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
     .expect("open LoopStep");
     let taps = FeatureTapBuffer::new(
         TargetTapSpec::new(
-            vec![0, FINAL_NORM_TAP_SENTINEL],
+            vec![0, 1, 2, 3, FINAL_NORM_TAP_SENTINEL],
             SYNTH_HIDDEN,
             step.visit_count(),
         )
@@ -8464,11 +8466,10 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
     subject
         .feed_rows(&prompt)
         .expect("prefill through the window model");
-    fn split(row: &[f32]) -> (&[f32], &[f32]) {
-        let (first, rest) = row.split_at(SYNTH_HIDDEN);
-        (first, &rest[..SYNTH_HIDDEN])
+    fn tap(row: &[f32], i: usize) -> &[f32] {
+        &row[i * SYNTH_HIDDEN..(i + 1) * SYNTH_HIDDEN]
     }
-    let gap = |a: &[f32], b: &[f32]| {
+    fn gap(a: &[f32], b: &[f32]) -> (usize, f32) {
         let bits = a
             .iter()
             .zip(b)
@@ -8480,10 +8481,15 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max);
         (bits, worst)
-    };
-    // Runs `inputs` as one-row steps and as one window from the same state; returns, per row,
-    // the logits gap and the two tap gaps (first block, final norm) of the window against the steps.
-    let compare = |subject: &mut D1OnStep<FixtureEmbedding<'static>>, inputs: &[u32]| {
+    }
+    /// Runs `inputs` as one-row steps and then `repeats` times as one window from the same
+    /// state. Per row: the logits gap, the tap gaps and whether the greedy choices agree; then
+    /// how many of the repeated windows' last rows equal the first repetition bit for bit.
+    fn compare(
+        subject: &mut D1OnStep<FixtureEmbedding<'static>>,
+        inputs: &[u32],
+        repeats: usize,
+    ) -> (Vec<((usize, f32), Vec<(usize, f32)>, bool)>, usize) {
         let pos = subject.fed();
         let base = subject.snapshot().expect("snapshot");
         let mut reference = Vec::with_capacity(inputs.len());
@@ -8494,27 +8500,55 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
             reference_taps.push(subject.model.backend().tapped_features()[pos + k].to_vec());
         }
         subject.restore(&base).expect("restore");
-        subject.run_window(inputs).expect("window");
-        let rows = subject.window_rows().expect("window rows");
-        let staged = subject.model.backend().tapped_staging();
-        assert_eq!(
-            staged.len(),
-            inputs.len(),
-            "the window stages one tapped row per input"
-        );
         let mut out = Vec::with_capacity(inputs.len());
-        for (row, (got, want)) in rows.iter().zip(&reference).enumerate() {
-            let (window_first, window_norm) = split(&staged[row]);
-            out.push((
-                gap(got, want),
-                gap(window_first, split(&reference_taps[row]).0),
-                gap(window_norm, split(&reference_taps[row]).1),
-                got.iter().any(|x| !x.is_finite()),
-                host_greedy(got, SYNTH_VOCAB) == host_greedy(want, SYNTH_VOCAB),
-            ));
+        let mut same_as_first = 0usize;
+        let mut first_last_row: Option<Vec<f32>> = None;
+        for _ in 0..repeats {
+            subject.run_window(inputs).expect("window");
+            let rows = subject.window_rows().expect("window rows");
+            let staged = subject.model.backend().tapped_staging();
+            assert_eq!(
+                staged.len(),
+                inputs.len(),
+                "the window stages one tapped row per input"
+            );
+            if let Some(first) = &first_last_row {
+                if rows[inputs.len() - 1]
+                    .iter()
+                    .zip(first)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+                {
+                    same_as_first += 1;
+                }
+            } else {
+                first_last_row = Some(rows[inputs.len() - 1].clone());
+                for (row, (got, want)) in rows.iter().zip(&reference).enumerate() {
+                    out.push((
+                        gap(got, want),
+                        (0..TAPS)
+                            .map(|i| gap(tap(&staged[row], i), tap(&reference_taps[row], i)))
+                            .collect(),
+                        host_greedy(got, SYNTH_VOCAB) == host_greedy(want, SYNTH_VOCAB),
+                    ));
+                }
+            }
+            subject.restore(&base).expect("restore");
         }
-        subject.restore(&base).expect("restore");
-        out
+        (out, same_as_first)
+    }
+    let show = |label: &str,
+                inputs: &[u32],
+                row: usize,
+                token: u32,
+                entry: &((usize, f32), Vec<(usize, f32)>, bool),
+                repeats: (usize, usize)| {
+        let (logits, taps, same_choice) = entry;
+        let differing: Vec<usize> = taps.iter().map(|t| t.0).collect();
+        let worst: Vec<f32> = taps.iter().map(|t| t.1).collect();
+        eprintln!(
+            "D1 window probe: {label} ({inputs:?}) row={row} token={token} logits_differing={} logits_worst={:.3e} taps_differing(visit0,1,2,3,final_norm)={differing:?} taps_worst={worst:?} same_greedy={same_choice} window_repeated_equal={}/{}",
+            logits.0, logits.1, repeats.0, repeats.1
+        );
     };
     let cases: [(&str, &[u32]); 5] = [
         ("eight rows, no zero token", &[3, 1, 4, 1, 5, 2, 6, 9]),
@@ -8525,48 +8559,53 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
     ];
     let mut differing = Vec::new();
     for (label, inputs) in cases {
-        let gaps = compare(&mut subject, inputs);
+        let (gaps, same) = compare(&mut subject, inputs, 3);
         assert_eq!(
             gaps.len(),
             inputs.len(),
             "the window keeps one row per input"
         );
-        for (row, ((logits, first, norm, non_finite, same_choice), token)) in
-            gaps.iter().zip(inputs).enumerate()
-        {
-            eprintln!(
-                "D1 zero-token probe: {label} ({inputs:?}) row={row} token={token} logits_differing={} logits_worst={:.3e} first_block_differing={} first_block_worst={:.3e} final_norm_differing={} final_norm_worst={:.3e} non_finite={non_finite} same_greedy={same_choice}",
-                logits.0, logits.1, first.0, first.1, norm.0, norm.1
-            );
-            if logits.0 != 0 {
+        for (row, (entry, token)) in gaps.iter().zip(inputs).enumerate() {
+            show(label, inputs, row, token, entry, (same, 2));
+            if (entry.0).0 != 0 {
                 differing.push((label, token, row));
             }
         }
     }
     for n in [7usize, 8] {
         let mut diverging = Vec::new();
-        let mut first_block_or_norm_only = [0usize; 2];
+        let mut first_tap_identical = [0usize; TAPS];
         for token in 0..SYNTH_VOCAB as u32 {
             let mut inputs = [3u32, 1, 4, 1, 5, 2, 6, 0];
             inputs[n - 1] = token;
-            let gaps = compare(&mut subject, &inputs[..n]);
-            let (logits, first, norm, _, same_choice) = gaps[n - 1];
+            let (gaps, same) = compare(&mut subject, &inputs[..n], 1);
+            let (logits, taps, same_choice) = &gaps[n - 1];
             if logits.0 != 0 {
-                if first.0 == 0 {
-                    first_block_or_norm_only[0] += 1;
+                for (i, t) in taps.iter().enumerate() {
+                    if t.0 == 0 {
+                        first_tap_identical[i] += 1;
+                    }
                 }
-                if norm.0 == 0 {
-                    first_block_or_norm_only[1] += 1;
-                }
-                diverging.push((token, logits.0, same_choice));
+                diverging.push((token, same_choice));
             }
         }
         eprintln!(
-            "D1 last-token sweep: n={n} windows: {} of {SYNTH_VOCAB} tokens make the last row differ; first block identical in {} of them, final norm identical in {} of them; (token, differing logits, same greedy): {diverging:?}",
-            diverging.len(),
-            first_block_or_norm_only[0],
-            first_block_or_norm_only[1]
+            "D1 last-token sweep: n={n} windows: {} of {SYNTH_VOCAB} tokens make the last row differ; among those the tap is identical for (visit0,1,2,3,final_norm) in {first_tap_identical:?}; (token, same greedy): {diverging:?}",
+            diverging.len()
         );
+        for &(token, _) in diverging.iter().take(8) {
+            let mut inputs = [3u32, 1, 4, 1, 5, 2, 6, 0];
+            inputs[n - 1] = token;
+            let (gaps, same) = compare(&mut subject, &inputs[..n], 3);
+            show(
+                &format!("sweep n={n}"),
+                &inputs[..n],
+                n - 1,
+                token,
+                &gaps[n - 1],
+                (same, 2),
+            );
+        }
     }
     let without_zero: Vec<_> = differing
         .iter()
