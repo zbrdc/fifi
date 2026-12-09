@@ -321,6 +321,22 @@ mod tests {
     }
 
     #[test]
+    fn extreme_finite_rows_stay_finite_and_normalised() {
+        let row = [f32::MAX, f32::MIN, 0.0];
+        let score = score_row(0, &row, 3, 0, 3).unwrap();
+        assert_eq!(score.argmax, 0);
+        assert!(score.logprob.is_finite());
+        assert!(score.entropy.is_finite());
+        let mass: f64 = score
+            .top_logprobs
+            .iter()
+            .map(|entry| entry.logprob.exp())
+            .sum();
+        assert!((mass - 1.0).abs() < 1e-12, "top-N mass {mass}");
+        assert!(score.top_logprobs[1].logprob.is_finite());
+    }
+
+    #[test]
     fn a_summary_covers_the_continuation_only() {
         let row = [0.0_f32, 0.0];
         let first = score_row(0, &row, 2, 0, 1).unwrap();

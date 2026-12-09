@@ -143,7 +143,10 @@ async fn await_score(
 
 #[cfg(test)]
 mod tests {
-    use crate::sched::worker::{Engine, EngineState};
+    use crate::EngError;
+    use crate::family::executor::SerialDecode;
+    use crate::family::session::{DecodeSession, TokenStepper};
+    use crate::sched::worker::{Engine, EngineState, spawn_engine};
     use crate::server::router::router;
     use crate::server::state::AppState;
     use crate::server::testkit;
@@ -158,9 +161,151 @@ mod tests {
         router(Arc::new(AppState::new(testkit::API_KEY, vec![entry])))
     }
 
+    #[derive(Default)]
+    struct RouteStep {
+        fed: Vec<u32>,
+    }
+
+    impl TokenStepper for RouteStep {
+        const OPERATION: &'static str = "test_route_score";
+
+        fn feed(&mut self, token: u32) -> Result<(), EngError> {
+            self.fed.push(token);
+            Ok(())
+        }
+
+        fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+            self.fed.push(token);
+            Ok(vec![1.0; 300])
+        }
+
+        fn fed(&self) -> usize {
+            self.fed.len()
+        }
+
+        fn reset(&mut self) -> Result<(), EngError> {
+            self.fed.clear();
+            Ok(())
+        }
+    }
+
+    fn scoring_app(context_limit: usize) -> Router {
+        let engine = spawn_engine(512, move |_| {
+            Ok((
+                SerialDecode::new(RouteStep::default(), vec![], 300, context_limit),
+                DecodeSession::default(),
+            ))
+        })
+        .expect("spawn scoring engine");
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let entry = testkit::entry("e1", "model-a", &engine, context_limit as u32);
+        router(Arc::new(AppState::new(testkit::API_KEY, vec![entry])))
+    }
+
+    #[tokio::test]
+    async fn textual_score_reports_full_vocabulary_probabilities() {
+        let app = scoring_app(4_096);
+        let (status, body) = post(
+            &app,
+            &json!({
+                "model": "model-a",
+                "prompt": "ab",
+                "continuation": "c",
+                "top_n": 2
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["object"], "score");
+        assert_eq!(body["prompt_tokens"], 2);
+        assert_eq!(body["continuation_tokens"], 1);
+        assert_eq!(body["prompt_logprobs"], json!([null, null]));
+        let record = &body["continuation"][0];
+        assert_eq!(record["position"], 0);
+        assert_eq!(record["token"], 99);
+        assert_eq!(record["argmax"], 0);
+        assert_eq!(record["runner_up"], 1);
+        assert_eq!(record["top_logprobs"].as_array().unwrap().len(), 2);
+        let logprob = -(300.0_f64).ln();
+        assert!((record["logprob"].as_f64().unwrap() - logprob).abs() < 1e-12);
+        assert!((body["nll"].as_f64().unwrap() + logprob).abs() < 1e-12);
+        assert!((body["mean_logprob"].as_f64().unwrap() - logprob).abs() < 1e-12);
+        assert!((body["perplexity"].as_f64().unwrap() - 300.0).abs() < 1e-9);
+        assert_eq!(body["usage"]["prompt_tokens"], 2);
+        assert_eq!(body["usage"]["scored_tokens"], 1);
+        assert_eq!(body["usage"]["total_tokens"], 3);
+    }
+
+    #[tokio::test]
+    async fn generation_and_scoring_share_the_engine_without_crossing_state() {
+        let app = scoring_app(4_096);
+        let score_body = json!({
+            "model": "model-a",
+            "prompt": "ab",
+            "continuation": "c"
+        });
+        let generation_body = json!({
+            "model": "model-a",
+            "prompt": "ab",
+            "max_tokens": 1,
+            "temperature": 0
+        });
+        let (scored, generated) = tokio::join!(
+            post(&app, &score_body),
+            post_to(&app, "/v1/completions", &generation_body)
+        );
+        assert_eq!(scored.0, StatusCode::OK, "{}", scored.1);
+        assert_eq!(generated.0, StatusCode::OK, "{}", generated.1);
+        assert_eq!(scored.1["continuation_tokens"], 1);
+        assert_eq!(generated.1["choices"][0]["finish_reason"], "length");
+    }
+
+    #[tokio::test]
+    async fn an_empty_prompt_is_refused_before_the_job() {
+        let app = scoring_app(4_096);
+        let (status, body) = post(
+            &app,
+            &json!({"model": "model-a", "prompt": "", "continuation": "c"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("at least one token"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_context_that_does_not_fit_is_refused_before_the_job() {
+        let app = scoring_app(4);
+        let (status, body) = post(
+            &app,
+            &json!({
+                "model": "model-a",
+                "prompt": "abc",
+                "continuation": "de"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("too long"),
+            "{body}"
+        );
+    }
+
     async fn post(app: &Router, body: &Value) -> (StatusCode, Value) {
-        let (status, _headers, body) =
-            testkit::send(app, testkit::post_json("/v1/score", body)).await;
+        post_to(app, "/v1/score", body).await
+    }
+
+    async fn post_to(app: &Router, path: &str, body: &Value) -> (StatusCode, Value) {
+        let (status, _headers, body) = testkit::send(app, testkit::post_json(path, body)).await;
         let body: Value = serde_json::from_slice(&body).unwrap();
         (status, body)
     }

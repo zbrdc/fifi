@@ -2417,6 +2417,131 @@ mod tests {
         assert_eq!(executor.step.fed, [0, 1]);
     }
 
+    fn score_request(
+        prompt: Vec<u32>,
+        continuation: Vec<u32>,
+        include_prompt_logprobs: bool,
+    ) -> crate::family::scoring::ScoreRequest {
+        crate::family::scoring::ScoreRequest {
+            prompt,
+            continuation,
+            top_n: 2,
+            include_prompt_logprobs,
+        }
+    }
+
+    #[test]
+    fn prompt_logprobs_are_optional_and_do_not_change_the_continuation() {
+        let mut executor = SerialDecode::new(ScoreStep { fed: Vec::new() }, vec![], 3, 8);
+        let mut session = DecodeSession::default();
+        let output = executor
+            .score(
+                &mut session,
+                &score_request(vec![0, 1], vec![2], false),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(output.prompt.iter().all(Option::is_none));
+        assert_eq!(output.continuation.len(), 1);
+        let lse = (2.0_f64 + 2.0_f64.exp()).ln();
+        assert!((output.continuation[0].logprob - (2.0 - lse)).abs() < 1e-12);
+        assert_eq!(executor.step.fed, [0, 1]);
+    }
+
+    #[test]
+    fn a_one_token_prompt_scores_the_continuation_from_its_row() {
+        let mut executor = SerialDecode::new(ScoreStep { fed: Vec::new() }, vec![], 3, 8);
+        let mut session = DecodeSession::default();
+        let output = executor
+            .score(
+                &mut session,
+                &score_request(vec![0], vec![1], false),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        let lse = (2.0_f64 + 2.0_f64.exp()).ln();
+        assert!((output.continuation[0].logprob - (2.0 - lse)).abs() < 1e-12);
+        assert_eq!(executor.step.fed, [0]);
+    }
+
+    #[test]
+    fn an_empty_continuation_has_no_summary_but_scores_the_prompt() {
+        let mut executor = SerialDecode::new(ScoreStep { fed: Vec::new() }, vec![], 3, 8);
+        let mut session = DecodeSession::default();
+        let output = executor
+            .score(
+                &mut session,
+                &score_request(vec![0, 1], Vec::new(), true),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(output.nll.is_none());
+        assert!(output.mean_logprob.is_none());
+        assert!(output.perplexity.is_none());
+        assert!(output.entropy.is_none());
+        assert!(output.prompt[1].is_some());
+        assert!(output.continuation.is_empty());
+        assert_eq!(executor.step.fed, [0, 1]);
+    }
+
+    #[test]
+    fn a_score_that_does_not_fit_refuses_before_touching_the_session() {
+        let mut executor = SerialDecode::new(ScoreStep { fed: Vec::new() }, vec![], 3, 2);
+        let mut session = DecodeSession::default();
+        executor.prefill(&mut session, &[0]).unwrap();
+        assert_eq!(session.history(), [0]);
+        let error = executor
+            .score(
+                &mut session,
+                &score_request(vec![0, 1], vec![2], false),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert!(matches!(error, EngError::PromptTooLong { .. }), "{error:?}");
+        assert_eq!(session.history(), [0]);
+        assert_eq!(executor.step.fed, [0]);
+    }
+
+    #[test]
+    fn a_cancelled_score_resets_the_session_and_reports_cancelled() {
+        let mut executor = SerialDecode::new(ScoreStep { fed: Vec::new() }, vec![], 3, 8);
+        let mut session = DecodeSession::default();
+        executor.prefill(&mut session, &[0]).unwrap();
+        let error = executor
+            .score(
+                &mut session,
+                &score_request(vec![0], vec![1], false),
+                &std::sync::atomic::AtomicBool::new(true),
+            )
+            .unwrap_err();
+        assert!(format!("{error:?}").contains("cancelled"));
+        assert!(session.history().is_empty());
+        assert!(executor.step.fed.is_empty());
+    }
+
+    #[test]
+    fn a_score_reads_only_the_sampler_vocabulary() {
+        let mut executor = SerialDecode::new(ScoreStep { fed: Vec::new() }, vec![], 2, 8);
+        let mut session = DecodeSession::default();
+        let output = executor
+            .score(
+                &mut session,
+                &score_request(vec![0], vec![1], false),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        let lse = (1.0 + 2.0_f64.exp()).ln();
+        assert!((output.continuation[0].logprob - (2.0 - lse)).abs() < 1e-12);
+        let error = executor
+            .score(
+                &mut session,
+                &score_request(vec![0], vec![2], false),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert!(format!("{error:?}").contains("outside the 2-id vocabulary"));
+    }
+
     #[test]
     fn serial_decode_feeds_each_prompt_token_once_and_honors_the_budget() {
         for pieces in [&[&[0, 0, 0][..]][..], &[&[0][..], &[0, 0][..]][..]] {
