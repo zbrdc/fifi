@@ -169,6 +169,11 @@ fn gemm_q_weight_type(ctx: &CudaContext, weight: &NativeWeight) -> Option<GemmQT
     )
 }
 
+/// Whether `weight` takes the Ampere INT8 `gemm_q_mmid` path on `ctx` (vs `gemm_dq_mmid` fallback).
+pub(crate) fn routed_uses_gemm_q(ctx: &CudaContext, weight: &NativeWeight) -> bool {
+    gemm_q_weight_type(ctx, weight).is_some()
+}
+
 /// Whether a routed GEMM serves the stack `weight` on any supported CUDA device.
 pub(crate) fn routed_serves(weight: &NativeWeight) -> bool {
     let quant = weight.quant();
@@ -316,6 +321,29 @@ mod tests {
     };
     use crate::kernels::cuda::{CHUNK_LIMIT, DeviceBuffer, QuantTensor, device_present};
     use crate::weights::{GgufType, dequantize};
+
+    #[test]
+    fn gguf_moe_quant_class_agrees_with_cuda_kernel_tables() {
+        use crate::weights::MoeQuantClass;
+
+        for gguf in GgufType::native_types() {
+            let quant = QuantType::from_gguf(gguf).expect("native type maps to QuantType");
+            let class = gguf.moe_quant_class();
+            let has_gemm_q =
+                GemmQType::of(quant).is_some() || GemmQType::of_codebook(quant).is_some();
+            let expect = match (quant.expert_uses_window(), quant.is_codebook(), has_gemm_q) {
+                (false, false, true) => MoeQuantClass::StandardInHouse,
+                (true, false, true) => MoeQuantClass::StandardWindow,
+                (false, true, true) => MoeQuantClass::CodebookInHouse,
+                (true, true, true) => MoeQuantClass::CodebookWindow,
+                (true, _, false) => MoeQuantClass::DequantOnly,
+                other => panic!("unexpected kernel matrix for {gguf:?}: {other:?}"),
+            };
+            assert_eq!(class, expect, "{gguf:?} moe_quant_class drifted");
+        }
+        assert_eq!(GgufType::Mxfp4.moe_quant_class(), MoeQuantClass::Mxfp4);
+        assert_eq!(GgufType::Nvfp4.moe_quant_class(), MoeQuantClass::Nvfp4);
+    }
 
     #[test]
     fn routed_gemm_q_policy_covers_codebook_rollback_arch_and_stride_alignment() {

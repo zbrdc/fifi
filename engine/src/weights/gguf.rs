@@ -97,6 +97,32 @@ pub enum VecDotQuant {
     Q80,
 }
 
+/// Kernel execution family of a GGUF storage type for MoE grouped-vs-loop dispatch modeling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoeQuantClass {
+    /// Standard block/K-quant served by in-house sub-warp `matvec_expert_q` + fused SwiGLU
+    /// and non-LUT `gemm_q_mmid` (`Q4_K`, `Q5_0`, `Q6_K`, `Q8_0`).
+    StandardInHouse,
+    /// Standard K-quant using the window `matvec_gguf` loop path (no fused SwiGLU) and
+    /// non-LUT `gemm_q_mmid` (`Q5_K`).
+    StandardWindow,
+    /// Codebook or 2-bit format served by in-house `matvec_expert_q` + fused SwiGLU and
+    /// codebook `gemm_q_mmid` (`IQ1_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ4_NL`, `Q2_0`).
+    CodebookInHouse,
+    /// Codebook format using the window `matvec_gguf` loop path (no fused SwiGLU) and
+    /// codebook `gemm_q_mmid` (`IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ1_M`).
+    CodebookWindow,
+    /// Quantized format without `gemm_q_mmid`: window `matvec_gguf` loop vs `gemm_dq_mmid`
+    /// (`Q3_K`, `Q4_0`, `Q2_K`).
+    DequantOnly,
+    /// Microscaled FP4 (`MXFP4`): loop-only in CUDA routed MoE until a grouped kernel exists.
+    Mxfp4,
+    /// Two-level FP4 (`NVFP4`): Ampere+ `gemm_q_mmid` capable when grouped-eligible.
+    Nvfp4,
+    /// Plain floating-point or non-native storage type (no grouped routed MoE kernel).
+    Other,
+}
+
 impl GgufType {
     /// Plain floating-point storage types (`F32`, `F16`, `BF16`).
     pub const PLAIN_FLOATS: [Self; 3] = [Self::F32, Self::F16, Self::Bf16];
@@ -327,6 +353,27 @@ impl GgufType {
             Self::Iq1M => 56,
             Self::Iq4Xs => 136,
         }
+    }
+
+    /// Classifies `self` into the MoE kernel/format family used by grouped-vs-loop dispatch policy.
+    pub const fn moe_quant_class(self) -> MoeQuantClass {
+        match self {
+            Self::Q4K | Self::Q50 | Self::Q6K | Self::Q80 => MoeQuantClass::StandardInHouse,
+            Self::Q5K => MoeQuantClass::StandardWindow,
+            Self::Iq4Nl | Self::Q20 | Self::Iq1S | Self::Iq2Xxs | Self::Iq2Xs | Self::Iq2S => {
+                MoeQuantClass::CodebookInHouse
+            }
+            Self::Iq3Xxs | Self::Iq3S | Self::Iq4Xs | Self::Iq1M => MoeQuantClass::CodebookWindow,
+            Self::Q3K | Self::Q40 | Self::Q2K => MoeQuantClass::DequantOnly,
+            Self::Mxfp4 => MoeQuantClass::Mxfp4,
+            Self::Nvfp4 => MoeQuantClass::Nvfp4,
+            _ => MoeQuantClass::Other,
+        }
+    }
+
+    /// Average stored weight bytes per logical element (`block_bytes / block_elems`).
+    pub fn moe_bytes_per_elem(self) -> f64 {
+        self.block_bytes() as f64 / self.block_elems().max(1) as f64
     }
 }
 

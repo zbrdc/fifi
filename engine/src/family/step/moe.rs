@@ -7,12 +7,25 @@
 //! go through the experts token by token; a chunk goes grouped by expert where the backend and
 //! stacks allow it, so every expert's weights are read once.
 
+use std::sync::OnceLock;
+
 #[cfg(feature = "native-cuda")]
 use super::experts::Picks;
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 use super::ffn;
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 use super::rows::{DefaultBuffer, DefaultDevice, Device, Out, Rows, StepIo, q8};
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 use super::scratch::Alloc;
-use crate::EngError;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::prefill::gemm_q::gemm_q_grouped_act_bytes;
 #[cfg(feature = "native-cuda")]
@@ -26,10 +39,757 @@ use crate::kernels::cuda::resident::router::{
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::step_params::StepStatus;
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
+use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream, NativeWeight};
+use crate::weights::{GgufType, MoeQuantClass};
+use crate::{EngError, env_switch};
 
-/// Rows from which the experts run grouped on backends that support grouped execution.
+/// Rows from which the experts run grouped by default on backends that support grouped execution.
 pub(super) const GROUPED_FROM: usize = 9;
+
+/// Minimum row count override (`>= 1`) for grouped MoE execution.
+pub(crate) const ENV_MOE_GROUPED_FROM: &str = "FIFI_MOE_GROUPED_FROM";
+
+/// Policy selector override (`0`/`legacy`/`off`, `fixed`, `1`/`adaptive`, `loop`, `grouped`).
+pub(crate) const ENV_MOE_GROUPED_POLICY: &str = "FIFI_MOE_GROUPED_POLICY";
+
+/// Weight-stack execution capability and quantization storage metadata for one MoE projection
+/// (`gate`, `up`, or `down`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StackDispatchProfile {
+    pub(crate) quant_class: MoeQuantClass,
+    pub(crate) bytes_per_elem: f64,
+    pub(crate) grouped_supported: bool,
+    pub(crate) uses_gemm_q: bool,
+    pub(crate) fused_swiglu_capable: bool,
+}
+
+impl StackDispatchProfile {
+    /// Fallback capability profile when a backend stack is not backed by GGUF metadata.
+    pub(crate) fn generic(grouped_supported: bool) -> Self {
+        Self {
+            quant_class: MoeQuantClass::Other,
+            bytes_per_elem: 0.5625,
+            grouped_supported,
+            uses_gemm_q: grouped_supported,
+            fused_swiglu_capable: false,
+        }
+    }
+
+    /// Builds a profile from GGUF storage type and backend execution support flags.
+    pub(crate) fn from_gguf(
+        ty: GgufType,
+        grouped_supported: bool,
+        uses_gemm_q: bool,
+        fused_swiglu_capable: bool,
+    ) -> Self {
+        Self {
+            quant_class: ty.moe_quant_class(),
+            bytes_per_elem: ty.moe_bytes_per_elem().max(0.125),
+            grouped_supported,
+            uses_gemm_q,
+            fused_swiglu_capable,
+        }
+    }
+}
+
+/// Inspects a CUDA native expert stack to populate its [`StackDispatchProfile`].
+#[cfg(feature = "native-cuda")]
+pub(crate) fn cuda_stack_profile(ctx: &CudaContext, weight: &NativeWeight) -> StackDispatchProfile {
+    use crate::kernels::cuda::prefill::grouped::{routed_serves, routed_uses_gemm_q};
+    use crate::kernels::cuda::resident::matvec_expert::ExpertKernel;
+
+    let grouped = routed_serves(weight);
+    let uses_gemm_q = grouped && routed_uses_gemm_q(ctx, weight);
+    let fused_cap = fused_moe_swiglu_enabled()
+        && matches!(ExpertKernel::of(weight.quant()), ExpertKernel::InHouse);
+    StackDispatchProfile::from_gguf(weight.quant().gguf(), grouped, uses_gemm_q, fused_cap)
+}
+
+/// How active `(token, slot)` picks scatter across the `n_experts` expert tables.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum RoutingSpread {
+    /// Uniform routing choosing `used` distinct experts per token row.
+    ExpectedUniform,
+    /// Skewed routing where `concentration` (`0.0..=1.0`) collapses picks onto `used` hot experts.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "skewed spread estimator exercised by unit tests and upcoming telemetry wiring"
+        )
+    )]
+    ExpectedSkewed { concentration: f64 },
+    /// Exact count of distinct active experts observed on the host.
+    #[cfg_attr(
+        not(any(feature = "native-cuda", test)),
+        allow(
+            dead_code,
+            reason = "populated by host-observed CUDA expert paths and unit tests"
+        )
+    )]
+    Observed { unique_experts: usize },
+}
+
+/// Device vs host-staged residency state of active experts evaluated by a routed block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpertResidency {
+    /// Full resident stacks in device memory.
+    Resident,
+    /// Resident hot bank plus host-staged cold experts uploaded in bounded chunks.
+    #[cfg_attr(
+        not(any(feature = "native-cuda", test)),
+        allow(
+            dead_code,
+            reason = "constructed by CUDA CompactedExpertStore and unit tests"
+        )
+    )]
+    CompactedStaged {
+        #[allow(
+            dead_code,
+            reason = "diagnostic capacity field retained for future adaptive residency modeling"
+        )]
+        resident_slots: usize,
+        cold_unique: usize,
+        cold_hits: usize,
+        max_staged_per_batch: usize,
+    },
+}
+
+/// Analytical hardware and kernel-overhead parameters for [`GroupedPolicy::Adaptive`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AdaptiveModelParams {
+    pub(crate) launch_overhead_us: f64,
+    pub(crate) dram_bytes_per_us: f64,
+    pub(crate) l2_bytes_per_us: f64,
+    pub(crate) l2_capacity_bytes: f64,
+    pub(crate) grouped_sort_base_us: f64,
+    pub(crate) grouped_sort_per_slot_us: f64,
+    pub(crate) grouped_sort_per_expert_us: f64,
+    pub(crate) workspace_alloc_base_us: f64,
+    pub(crate) cold_stage_batch_us: f64,
+    pub(crate) cold_loop_per_hit_us: f64,
+}
+
+impl AdaptiveModelParams {
+    /// Baseline parameters calibrated for Ampere discrete GPUs (RTX 3090, 6 MiB L2, ~750 GB/s DRAM).
+    pub(crate) const fn rtx3090_default() -> Self {
+        Self {
+            launch_overhead_us: 3.5,
+            dram_bytes_per_us: 750_000.0,
+            l2_bytes_per_us: 2_200_000.0,
+            l2_capacity_bytes: 6.0 * 1024.0 * 1024.0,
+            grouped_sort_base_us: 18.0,
+            grouped_sort_per_slot_us: 0.08,
+            grouped_sort_per_expert_us: 0.04,
+            workspace_alloc_base_us: 25.0,
+            cold_stage_batch_us: 30.0,
+            cold_loop_per_hit_us: 9.0,
+        }
+    }
+}
+
+/// MoE grouped-vs-loop dispatch policy.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum GroupedPolicy {
+    /// Legacy fixed-threshold policy (`m >= grouped_from`), preserving `GROUPED_FROM = 9` by default.
+    Fixed { grouped_from: usize },
+    /// Analytical shape-, quant-, spread-, residency-, and workspace-aware policy (opt-in).
+    Adaptive {
+        min_rows: usize,
+        params: AdaptiveModelParams,
+    },
+    /// Force per-token loop execution even for large chunks.
+    AlwaysLoop,
+    /// Force grouped execution whenever weights and `!exact` allow it.
+    AlwaysGrouped,
+}
+
+/// Shape, quant, spread, residency, and scratch state inputs for [`GroupedPolicy::decide`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MoeDispatchQuery {
+    pub(crate) exact: bool,
+    pub(crate) m: usize,
+    pub(crate) hidden: usize,
+    pub(crate) inner: usize,
+    pub(crate) n_experts: usize,
+    pub(crate) used: usize,
+    pub(crate) fused_swiglu_join: bool,
+    pub(crate) gate: StackDispatchProfile,
+    pub(crate) up: StackDispatchProfile,
+    pub(crate) down: StackDispatchProfile,
+    pub(crate) spread: RoutingSpread,
+    pub(crate) residency: ExpertResidency,
+    pub(crate) workspace_preallocated: bool,
+}
+
+/// Machine-readable reason a [`MoeDispatchDecision`] was selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoeDispatchReason {
+    ExactMode,
+    ZeroWork,
+    UnsupportedWeights,
+    BelowMinRows,
+    FixedThreshold,
+    ForcedLoop,
+    ForcedGrouped,
+    AdaptiveCostModel,
+}
+
+impl MoeDispatchReason {
+    /// Returns the stable machine-readable identifier for tracing and diagnostics.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExactMode => "exact_mode",
+            Self::ZeroWork => "zero_work",
+            Self::UnsupportedWeights => "unsupported_weights",
+            Self::BelowMinRows => "below_min_rows",
+            Self::FixedThreshold => "fixed_threshold",
+            Self::ForcedLoop => "operator_override_loop",
+            Self::ForcedGrouped => "operator_override_grouped",
+            Self::AdaptiveCostModel => "measured_cost_model",
+        }
+    }
+}
+
+/// Grouped-vs-loop dispatch outcome and analytical diagnostics for one MoE block evaluation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MoeDispatchDecision {
+    pub(crate) gate_up: bool,
+    pub(crate) down: bool,
+    pub(crate) reason: MoeDispatchReason,
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "analytical dispatch diagnostics inspected by policy unit tests and GPU microbench"
+        )
+    )]
+    pub(crate) effective_unique_experts: f64,
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "analytical dispatch diagnostics inspected by policy unit tests and GPU microbench"
+        )
+    )]
+    pub(crate) cost_loop_us: f64,
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "analytical dispatch diagnostics inspected by policy unit tests and GPU microbench"
+        )
+    )]
+    pub(crate) cost_grouped_us: f64,
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "analytical dispatch diagnostics inspected by policy unit tests and GPU microbench"
+        )
+    )]
+    pub(crate) gate_up_pad_efficiency: f64,
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "analytical dispatch diagnostics inspected by policy unit tests and GPU microbench"
+        )
+    )]
+    pub(crate) down_pad_efficiency: f64,
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "analytical dispatch diagnostics inspected by policy unit tests and GPU microbench"
+        )
+    )]
+    pub(crate) uses_fused_swiglu_in_loop: bool,
+}
+
+impl MoeDispatchDecision {
+    /// True when both `(gate, up)` and `down` execute grouped.
+    #[cfg_attr(
+        not(any(feature = "native-cuda", test)),
+        allow(dead_code, reason = "queried by compacted CUDA store and tests")
+    )]
+    pub(crate) const fn all_grouped(&self) -> bool {
+        self.gate_up && self.down
+    }
+
+    /// Modeled cost (microseconds) of the chosen dispatch regime.
+    #[cfg_attr(not(test), allow(dead_code, reason = "inspected by policy unit tests"))]
+    pub(crate) fn chosen_cost_us(&self) -> f64 {
+        if self.gate_up || self.down {
+            self.cost_grouped_us
+        } else {
+            self.cost_loop_us
+        }
+    }
+}
+
+/// Grouped `mmid` column tile width (`BN=16` for narrow `gemm_q_mmid`, `BN=64` for `gemm_dq_mmid`).
+pub(crate) const fn grouped_column_tile_width(
+    quant_class: MoeQuantClass,
+    uses_gemm_q: bool,
+) -> usize {
+    match (quant_class, uses_gemm_q) {
+        (MoeQuantClass::DequantOnly, _) | (_, false) => 64,
+        _ => 16,
+    }
+}
+
+/// Estimates distinct active experts touched by `m` tokens picking `used` experts from `n_experts`.
+pub(crate) fn expected_unique_experts(
+    m: usize,
+    used: usize,
+    n_experts: usize,
+    spread: RoutingSpread,
+) -> f64 {
+    if m == 0 || used == 0 || n_experts == 0 {
+        return 0.0;
+    }
+    let slots = m.saturating_mul(used);
+    let min_u = used.min(n_experts).min(slots) as f64;
+    let max_u = slots.min(n_experts) as f64;
+    match spread {
+        RoutingSpread::Observed { unique_experts } => {
+            (unique_experts as f64).clamp(1.0_f64.min(max_u), max_u)
+        }
+        RoutingSpread::ExpectedUniform => uniform_unique_experts(m, used, n_experts),
+        RoutingSpread::ExpectedSkewed { concentration } => {
+            let c = if concentration.is_finite() {
+                concentration.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let u_uni = uniform_unique_experts(m, used, n_experts);
+            let u = min_u + (1.0 - c) * (u_uni - min_u).max(0.0);
+            u.clamp(min_u, max_u)
+        }
+    }
+}
+
+fn uniform_unique_experts(m: usize, used: usize, n_experts: usize) -> f64 {
+    let k_eff = used.min(n_experts) as f64;
+    let e = n_experts as f64;
+    let p_miss = (e - k_eff) / e;
+    let u = e * (1.0 - p_miss.powi(m.min(i32::MAX as usize) as i32));
+    u.clamp(k_eff, (m.saturating_mul(used).min(n_experts)) as f64)
+}
+
+fn stack_quant_factors(profile: StackDispatchProfile) -> (f64, f64) {
+    // Returns `(loop_bandwidth_penalty, grouped_unpack_penalty)`.
+    match profile.quant_class {
+        MoeQuantClass::StandardInHouse => (1.04, 1.00),
+        MoeQuantClass::CodebookInHouse => (1.22, 1.12),
+        MoeQuantClass::StandardWindow => (1.42, 1.04),
+        MoeQuantClass::CodebookWindow => (1.65, 1.15),
+        MoeQuantClass::DequantOnly => (1.58, 1.24),
+        MoeQuantClass::Mxfp4 | MoeQuantClass::Nvfp4 | MoeQuantClass::Other => {
+            if profile.uses_gemm_q {
+                (1.25, 1.15)
+            } else {
+                (1.40, 1.25)
+            }
+        }
+    }
+}
+
+fn stack_pad_metrics(profile: StackDispatchProfile, slots_per_expert: f64) -> (f64, f64, f64) {
+    let bn = grouped_column_tile_width(profile.quant_class, profile.uses_gemm_q) as f64;
+    let tiles = 1.0 + ((slots_per_expert - bn).max(0.0)) / bn;
+    let eff = (slots_per_expert / (tiles * bn)).clamp(0.0, 1.0);
+    let pad_waste = (bn - slots_per_expert.min(bn)) / bn;
+    (eff, tiles, pad_waste)
+}
+
+fn loop_l2_reuse_fraction(working_set: f64, unique: f64, slots: f64, l2_cap: f64) -> f64 {
+    let raw_reuse = (1.0 - unique / slots.max(1.0)).max(0.0);
+    if working_set <= l2_cap {
+        raw_reuse
+    } else {
+        ((l2_cap / working_set) * raw_reuse).clamp(0.0, 1.0)
+    }
+}
+
+fn can_use_fused_swiglu(
+    q: &MoeDispatchQuery,
+    fused_cap_gu: bool,
+    gu_grouped: bool,
+    dn_grouped: bool,
+) -> bool {
+    !gu_grouped
+        && !dn_grouped
+        && !q.exact
+        && q.fused_swiglu_join
+        && fused_cap_gu
+        && q.m.saturating_mul(q.used) <= 64
+        && q.inner >= 32
+        && q.inner.is_multiple_of(32)
+}
+
+fn score_dispatch_regime(
+    q: &MoeDispatchQuery,
+    params: &AdaptiveModelParams,
+    gu_grouped: bool,
+    dn_grouped: bool,
+    u: f64,
+    fused_cap_gu: bool,
+) -> f64 {
+    let slots = (q.m as f64) * (q.used as f64);
+    let slots_per_exp = slots / u.max(1.0);
+    let (gate_l_pen, gate_g_pen) = stack_quant_factors(q.gate);
+    let (up_l_pen, up_g_pen) = stack_quant_factors(q.up);
+    let (dn_l_pen, dn_g_pen) = stack_quant_factors(q.down);
+    let gu_l_pen = 0.5 * (gate_l_pen + up_l_pen);
+    let gu_g_pen = 0.5 * (gate_g_pen + up_g_pen);
+
+    let gu_exp_bytes =
+        (q.hidden as f64) * (q.inner as f64) * (q.gate.bytes_per_elem + q.up.bytes_per_elem);
+    let dn_exp_bytes = (q.inner as f64) * (q.hidden as f64) * q.down.bytes_per_elem;
+    let working_set = u
+        * (if gu_grouped { 0.0 } else { gu_exp_bytes }
+            + if dn_grouped { 0.0 } else { dn_exp_bytes });
+
+    let l2_reuse = loop_l2_reuse_fraction(working_set, u, slots, params.l2_capacity_bytes);
+    let (_, gu_tiles, gu_pad_waste) = stack_pad_metrics(q.gate, slots_per_exp);
+    let (_, dn_tiles, dn_pad_waste) = stack_pad_metrics(q.down, slots_per_exp);
+
+    let can_fused_swiglu = can_use_fused_swiglu(q, fused_cap_gu, gu_grouped, dn_grouped);
+
+    let (staged_batches, staged_cold_u, cold_hits) = match q.residency {
+        ExpertResidency::Resident => (0.0, 0usize, 0usize),
+        ExpertResidency::CompactedStaged {
+            cold_unique,
+            cold_hits,
+            max_staged_per_batch,
+            ..
+        } => {
+            let b = if cold_unique == 0 {
+                0
+            } else {
+                cold_unique.div_ceil(max_staged_per_batch.max(1))
+            };
+            (b as f64, cold_unique, cold_hits)
+        }
+    };
+    let has_cold = staged_cold_u > 0;
+
+    // 1. Kernel launches (`build_ids`, quantize/gather, matvec/mmid, join, combine).
+    let mut launches = 0.0;
+    if gu_grouped || dn_grouped {
+        // One `build_ids` + `quantize_gather` setup if resident; compacted uses host bounds.
+        launches += if !has_cold { 2.0 } else { 1.0 + staged_batches };
+    }
+    if gu_grouped {
+        // `gate` + `up` grouped + `ffn::joined`
+        launches += if !has_cold {
+            3.0
+        } else {
+            3.0 + 2.0 * staged_batches
+        };
+    } else if can_fused_swiglu {
+        launches += (q.m as f64) + if dn_grouped { 0.0 } else { 1.0 };
+    } else {
+        launches += 2.0 * (q.m as f64) + 1.0;
+    }
+    if dn_grouped {
+        launches += if !has_cold { 2.0 } else { 1.0 + staged_batches };
+    } else {
+        launches += q.m as f64;
+    }
+
+    // 2. Gate/Up weight & activation traffic cost (us).
+    let gu_cost_us = if gu_grouped {
+        let dram_bytes = u * gu_tiles * gu_exp_bytes;
+        let tile_us = u * gu_tiles * (0.20 + 0.37 * gu_pad_waste) * gu_g_pen;
+        (dram_bytes * gu_g_pen) / params.dram_bytes_per_us + tile_us
+    } else {
+        let dram_bytes = (slots * gu_exp_bytes) * (1.0 - l2_reuse);
+        let l2_bytes = (slots * gu_exp_bytes) * l2_reuse;
+        let act_bytes =
+            slots * (2.0 * (q.inner as f64) * 4.0) * if can_fused_swiglu { 0.45 } else { 1.0 };
+        (dram_bytes * gu_l_pen) / params.dram_bytes_per_us
+            + (l2_bytes * gu_l_pen + act_bytes) / params.l2_bytes_per_us
+    };
+
+    // 3. Down projection traffic cost (us).
+    let dn_cost_us = if dn_grouped {
+        let dram_bytes = u * dn_tiles * dn_exp_bytes;
+        let tile_us = u * dn_tiles * (0.10 + 0.18 * dn_pad_waste) * dn_g_pen;
+        (dram_bytes * dn_g_pen) / params.dram_bytes_per_us + tile_us
+    } else {
+        let dram_bytes = (slots * dn_exp_bytes) * (1.0 - l2_reuse);
+        let l2_bytes = (slots * dn_exp_bytes) * l2_reuse;
+        let act_bytes =
+            slots * ((q.hidden as f64) * 4.0) * if can_fused_swiglu { 0.45 } else { 1.0 };
+        (dram_bytes * dn_l_pen) / params.dram_bytes_per_us
+            + (l2_bytes * dn_l_pen + act_bytes) / params.l2_bytes_per_us
+    };
+
+    // 4. Shared sort/scatter/workspace setup when either side runs grouped.
+    let setup_us = if gu_grouped || dn_grouped {
+        let sort_us = if has_cold {
+            slots * params.grouped_sort_per_slot_us + (q.n_experts as f64) * 0.01
+        } else {
+            params.grouped_sort_base_us
+                + slots * params.grouped_sort_per_slot_us
+                + (q.n_experts as f64) * params.grouped_sort_per_expert_us
+        };
+        let ws_us = if q.workspace_preallocated {
+            0.0
+        } else {
+            params.workspace_alloc_base_us
+        };
+        sort_us + ws_us
+    } else {
+        0.0
+    };
+
+    // 5. Cold staging & scatter differential for `CompactedStaged`.
+    let cold_diff_us = if has_cold {
+        if gu_grouped && dn_grouped {
+            staged_batches * params.cold_stage_batch_us
+        } else {
+            staged_batches * (params.cold_stage_batch_us * 0.4)
+                + (cold_hits as f64) * params.cold_loop_per_hit_us
+        }
+    } else {
+        0.0
+    };
+
+    launches * params.launch_overhead_us + gu_cost_us + dn_cost_us + setup_us + cold_diff_us
+}
+
+impl GroupedPolicy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Fixed { .. } => "fixed",
+            Self::Adaptive { .. } => "adaptive",
+            Self::AlwaysLoop => "loop",
+            Self::AlwaysGrouped => "grouped",
+        }
+    }
+
+    /// Parses policy settings from the provided environment-variable lookup function.
+    ///
+    /// Keeps the experimental shape-aware adaptive policy off by default (`Fixed { grouped_from: 9 }`)
+    /// and honors explicit `0` / `legacy` / `off` / `false` / `no` rollback to legacy fixed-threshold
+    /// execution (`GROUPED_FROM = 9`).
+    pub(crate) fn from_lookup<F>(lookup: F) -> Result<Self, EngError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let raw_from = lookup(ENV_MOE_GROUPED_FROM);
+        let grouped_from_opt = match raw_from {
+            None => None,
+            Some(v) => {
+                let t = v.trim();
+                let n = t.parse::<usize>().map_err(|_| {
+                    EngError::BadRequest(format!(
+                        "{ENV_MOE_GROUPED_FROM}: expected positive integer, got '{v}'"
+                    ))
+                })?;
+                if n == 0 {
+                    return Err(EngError::BadRequest(format!(
+                        "{ENV_MOE_GROUPED_FROM}: must be >= 1, got 0"
+                    )));
+                }
+                Some(n)
+            }
+        };
+
+        let raw_policy = lookup(ENV_MOE_GROUPED_POLICY);
+        match raw_policy.as_deref().map(str::trim) {
+            None => Ok(Self::Fixed {
+                grouped_from: grouped_from_opt.unwrap_or(GROUPED_FROM),
+            }),
+            Some(s)
+                if s == "0"
+                    || s.eq_ignore_ascii_case("legacy")
+                    || s.eq_ignore_ascii_case("off")
+                    || s.eq_ignore_ascii_case("false")
+                    || s.eq_ignore_ascii_case("no") =>
+            {
+                Ok(Self::Fixed {
+                    grouped_from: GROUPED_FROM,
+                })
+            }
+            Some(s) if s.eq_ignore_ascii_case("fixed") || s.eq_ignore_ascii_case("threshold") => {
+                Ok(Self::Fixed {
+                    grouped_from: grouped_from_opt.unwrap_or(GROUPED_FROM),
+                })
+            }
+            Some(s) if s == "1" || s.eq_ignore_ascii_case("adaptive") => Ok(Self::Adaptive {
+                min_rows: grouped_from_opt.unwrap_or(2),
+                params: AdaptiveModelParams::rtx3090_default(),
+            }),
+            Some(s) if s.eq_ignore_ascii_case("loop") || s.eq_ignore_ascii_case("never") => {
+                Ok(Self::AlwaysLoop)
+            }
+            Some(s) if s.eq_ignore_ascii_case("grouped") || s.eq_ignore_ascii_case("always") => {
+                Ok(Self::AlwaysGrouped)
+            }
+            Some(other) => Err(EngError::BadRequest(format!(
+                "{ENV_MOE_GROUPED_POLICY}: expected one of '0', 'legacy', 'off', 'fixed', 'threshold', '1', 'adaptive', 'loop', 'never', 'grouped', 'always', got '{other}'"
+            ))),
+        }
+    }
+
+    fn from_env() -> Result<Self, EngError> {
+        let env_from =
+            env_switch::read_env_opt(ENV_MOE_GROUPED_FROM, std::env::var("FIFI_MOE_GROUPED_FROM"))
+                .map_err(EngError::BadRequest)?;
+        let env_policy = env_switch::read_env_opt(
+            ENV_MOE_GROUPED_POLICY,
+            std::env::var("FIFI_MOE_GROUPED_POLICY"),
+        )
+        .map_err(EngError::BadRequest)?;
+        Self::from_lookup(|key| match key {
+            ENV_MOE_GROUPED_FROM => env_from.clone(),
+            ENV_MOE_GROUPED_POLICY => env_policy.clone(),
+            _ => None,
+        })
+    }
+
+    /// Evaluates grouped-vs-loop dispatch for `(gate, up)` and `down` stacks.
+    pub(crate) fn decide(&self, q: &MoeDispatchQuery) -> MoeDispatchDecision {
+        let has_work = q.m > 0 && q.used > 0 && q.hidden > 0 && q.inner > 0 && q.n_experts > 0;
+        let gu_ok = has_work && !q.exact && q.gate.grouped_supported && q.up.grouped_supported;
+        let dn_ok = has_work && !q.exact && q.down.grouped_supported;
+        let u = expected_unique_experts(q.m, q.used, q.n_experts, q.spread);
+        let slots_per_exp = if u > 0.0 {
+            ((q.m as f64) * (q.used as f64)) / u
+        } else {
+            0.0
+        };
+        let (gu_eff, _, _) = stack_pad_metrics(q.gate, slots_per_exp);
+        let (dn_eff, _, _) = stack_pad_metrics(q.down, slots_per_exp);
+        let fused_cap_gu = q.gate.fused_swiglu_capable && q.up.fused_swiglu_capable;
+        let default_params = AdaptiveModelParams::rtx3090_default();
+        let cost_loop = if has_work {
+            score_dispatch_regime(q, &default_params, false, false, u, fused_cap_gu)
+        } else {
+            0.0
+        };
+        let cost_grouped = if gu_ok || dn_ok {
+            score_dispatch_regime(q, &default_params, gu_ok, dn_ok, u, fused_cap_gu)
+        } else {
+            f64::INFINITY
+        };
+
+        let make = |gu: bool, dn: bool, reason: MoeDispatchReason, cl: f64, cg: f64| {
+            let uses_fused = can_use_fused_swiglu(q, fused_cap_gu, gu, dn);
+            MoeDispatchDecision {
+                gate_up: gu,
+                down: dn,
+                reason,
+                effective_unique_experts: u,
+                cost_loop_us: cl,
+                cost_grouped_us: cg,
+                gate_up_pad_efficiency: gu_eff,
+                down_pad_efficiency: dn_eff,
+                uses_fused_swiglu_in_loop: uses_fused,
+            }
+        };
+
+        if q.exact {
+            return make(
+                false,
+                false,
+                MoeDispatchReason::ExactMode,
+                cost_loop,
+                cost_grouped,
+            );
+        }
+        if !has_work {
+            return make(false, false, MoeDispatchReason::ZeroWork, 0.0, 0.0);
+        }
+        if !gu_ok && !dn_ok {
+            return make(
+                false,
+                false,
+                MoeDispatchReason::UnsupportedWeights,
+                cost_loop,
+                cost_grouped,
+            );
+        }
+
+        match *self {
+            Self::AlwaysLoop => make(
+                false,
+                false,
+                MoeDispatchReason::ForcedLoop,
+                cost_loop,
+                cost_grouped,
+            ),
+            Self::AlwaysGrouped => make(
+                gu_ok,
+                dn_ok,
+                MoeDispatchReason::ForcedGrouped,
+                cost_loop,
+                cost_grouped,
+            ),
+            Self::Fixed { grouped_from } => {
+                let over = q.m >= grouped_from;
+                make(
+                    over && gu_ok,
+                    over && dn_ok,
+                    MoeDispatchReason::FixedThreshold,
+                    cost_loop,
+                    cost_grouped,
+                )
+            }
+            Self::Adaptive { min_rows, params } => {
+                let cl = score_dispatch_regime(q, &params, false, false, u, fused_cap_gu);
+                let cg_full = score_dispatch_regime(q, &params, gu_ok, dn_ok, u, fused_cap_gu);
+                if q.m < min_rows {
+                    return make(false, false, MoeDispatchReason::BelowMinRows, cl, cg_full);
+                }
+                let mut best = (false, false, cl);
+                for (cand_gu, cand_dn) in [(gu_ok, dn_ok), (gu_ok, false), (false, dn_ok)] {
+                    if !cand_gu && !cand_dn {
+                        continue;
+                    }
+                    let c = score_dispatch_regime(q, &params, cand_gu, cand_dn, u, fused_cap_gu);
+                    // Small tie-break (0.25 us) preserves deterministic Loop when equal.
+                    if c + 0.25 < best.2 {
+                        best = (cand_gu, cand_dn, c);
+                    }
+                }
+                let cg = if best.0 || best.1 { best.2 } else { cg_full };
+                make(best.0, best.1, MoeDispatchReason::AdaptiveCostModel, cl, cg)
+            }
+        }
+    }
+}
+
+/// Active process-wide MoE grouped-vs-loop dispatch policy (default-off legacy `Fixed { grouped_from: 9 }`).
+pub(crate) fn grouped_policy() -> Result<GroupedPolicy, EngError> {
+    static POLICY: OnceLock<Result<GroupedPolicy, EngError>> = OnceLock::new();
+    match POLICY.get_or_init(|| {
+        let res = GroupedPolicy::from_env();
+        if let Ok(policy) = res {
+            tracing::info!(
+                operation = "moe_grouped_policy_resolve",
+                resource = "moe_ffn",
+                switch = ENV_MOE_GROUPED_POLICY,
+                strategy = policy.as_str(),
+                mode = match policy {
+                    GroupedPolicy::Fixed { .. } => "legacy",
+                    GroupedPolicy::Adaptive { .. } => "adaptive",
+                    GroupedPolicy::AlwaysLoop | GroupedPolicy::AlwaysGrouped => "override",
+                },
+                "resolved MoE grouped-vs-loop dispatch policy"
+            );
+        }
+        res
+    }) {
+        Ok(p) => Ok(*p),
+        Err(e) => Err(e.clone()),
+    }
+}
 
 #[cfg(feature = "native-cuda")]
 pub(super) fn product_q8_bytes(k: usize, cols: usize) -> Result<usize, EngError> {
@@ -141,20 +901,36 @@ pub(crate) struct CombineDims {
 }
 
 /// The rows a per-token expert product reads.
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 pub(crate) enum ExpertInput<'a, D: Device = DefaultDevice> {
     Q8(D::Range<'a>),
     F32(D::Range<'a>),
 }
 
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 impl<D: Device> Clone for ExpertInput<'_, D> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 impl<D: Device> Copy for ExpertInput<'_, D> {}
 
 /// The rows of a routed block, for chunks of up to `rows` token rows.
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 pub(crate) struct Scratch<B = DefaultBuffer> {
     logits: B,
     pub(crate) status: B,
@@ -201,6 +977,10 @@ pub(crate) struct Scratch<B = DefaultBuffer> {
     pub(crate) ane_shared: Option<super::metal_ane::MetalAneShared>,
 }
 
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 impl<B> Scratch<B> {
     pub(crate) fn new<A: Alloc<Buf = B>>(a: &A, d: Dims, rows: usize) -> Result<Self, EngError> {
         let slots = rows * d.used;
@@ -297,6 +1077,10 @@ pub(crate) fn scratch_word_error(status: StepStatus) -> Result<(), EngError> {
 /// The block over `n` normed rows `x` into `out`, rows back to back, on device `D`. `join` is the
 /// activation of every expert, `shared` the scratch of the shared expert's feed-forward (omitted
 /// for [`Router::SoftmaxOnly`]).
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_on<D: Device>(
     io: &StepIo<'_, D>,
@@ -307,6 +1091,26 @@ pub(crate) fn forward_on<D: Device>(
     x: Rows<'_, D>,
     n: usize,
     out: &D::Buffer,
+) -> Result<(), EngError> {
+    let policy = grouped_policy()?;
+    forward_on_with_policy(io, names, (d, join), sc, shared, x, n, out, policy)
+}
+
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn forward_on_with_policy<D: Device>(
+    io: &StepIo<'_, D>,
+    names: &Names,
+    (d, join): (Dims, ffn::Join),
+    sc: &Scratch<D::Buffer>,
+    shared: Option<ffn::Scratch<'_, D>>,
+    x: Rows<'_, D>,
+    n: usize,
+    out: &D::Buffer,
+    policy: GroupedPolicy,
 ) -> Result<(), EngError> {
     let (hidden, inner, used) = (d.hidden, d.inner, d.used);
     let Some(x_f32) = x.f32 else {
@@ -419,9 +1223,37 @@ pub(crate) fn forward_on<D: Device>(
     let [gate, up, down] = &names.stacks;
     let gu_row = used * 2 * inner * 4;
     let stride = 2 * inner;
-    let grouped = |name: &str| !io.exact && n >= GROUPED_FROM && D::moe_grouped_serves(io, name);
-    let gate_up = grouped(gate) && grouped(up);
-    let down_grouped = grouped(down);
+    let decision = policy.decide(&MoeDispatchQuery {
+        exact: io.exact,
+        m: n,
+        hidden,
+        inner,
+        n_experts: d.experts,
+        used,
+        fused_swiglu_join: matches!(join, ffn::Join::Swiglu),
+        gate: D::moe_stack_profile(io, gate),
+        up: D::moe_stack_profile(io, up),
+        down: D::moe_stack_profile(io, down),
+        spread: RoutingSpread::ExpectedUniform,
+        residency: ExpertResidency::Resident,
+        workspace_preallocated: true,
+    });
+    let gate_up = decision.gate_up;
+    let down_grouped = decision.down;
+    tracing::trace!(
+        operation = "moe_grouped_dispatch",
+        resource = "moe_ffn",
+        mode = if gate_up && down_grouped {
+            "grouped"
+        } else if gate_up || down_grouped {
+            "mixed"
+        } else {
+            "loop"
+        },
+        reason = decision.reason.as_str(),
+        rows = n,
+        "resolved MoE chunk dispatch"
+    );
     let ids = if gate_up || down_grouped {
         Some(D::moe_grouped_picks(io, d, sc, n)?)
     } else {
@@ -716,7 +1548,7 @@ pub(super) fn run_shared_cuda(
 
 /// Whether `gate` and `up` native stacks support the fused in-house SwiGLU expert matvec.
 #[cfg(feature = "native-cuda")]
-pub(crate) fn fused_moe_swiglu_enabled() -> bool {
+pub(super) fn fused_moe_swiglu_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| crate::env_switch::rollback_default_on("FIFI_CUDA_FUSED_MOE_SWIGLU"))
 }
@@ -736,12 +1568,12 @@ pub(super) fn fused_swiglu_serves_weights(
 }
 
 /// Runs the routed gate/up/activation/down expert projections into `sc.down` without calling
-/// `moe_combine`. Shared by [`run_stacks_cuda`] (full-resident) and
+/// `moe_combine`. Shared by [`run_stacks_cuda_with_policy`] (full-resident and Mailbox) and
 /// [`super::expert_store::CompactedExpertStore`] (so small-`n` cold-staged passes can overwrite
 /// missed slots in `sc.down` and run `moe_combine` once in exact original pick order).
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_stacks_down_cuda(
+pub(super) fn run_stacks_down_cuda_with_policy(
     io: &StepIo<'_>,
     stacks: [&crate::kernels::cuda::NativeWeight; 3],
     n_expert: usize,
@@ -750,10 +1582,12 @@ pub(super) fn run_stacks_down_cuda(
     ids_buf: &crate::kernels::cuda::DeviceBuffer,
     x: Rows<'_>,
     n: usize,
+    policy: GroupedPolicy,
+    spread: RoutingSpread,
 ) -> Result<(), EngError> {
     use super::experts::{self, Picks};
     use super::rows::Cuda as CudaDev;
-    use crate::kernels::cuda::prefill::grouped::{routed_gemm, routed_serves};
+    use crate::kernels::cuda::prefill::grouped::routed_gemm;
 
     let (hidden, inner, used) = (d.hidden, d.inner, d.used);
     let Some(x_f32) = x.f32 else {
@@ -765,10 +1599,37 @@ pub(super) fn run_stacks_down_cuda(
     let [gate, up, down] = stacks;
     let gu_row = used * 2 * inner * 4;
     let stride = 2 * inner;
-    let grouped =
-        |w: &crate::kernels::cuda::NativeWeight| !io.exact && n >= GROUPED_FROM && routed_serves(w);
-    let gate_up = grouped(gate) && grouped(up);
-    let down_grouped = grouped(down);
+    let decision = policy.decide(&MoeDispatchQuery {
+        exact: io.exact,
+        m: n,
+        hidden,
+        inner,
+        n_experts: n_expert,
+        used,
+        fused_swiglu_join: matches!(join, ffn::Join::Swiglu),
+        gate: cuda_stack_profile(io.ctx, gate),
+        up: cuda_stack_profile(io.ctx, up),
+        down: cuda_stack_profile(io.ctx, down),
+        spread,
+        residency: ExpertResidency::Resident,
+        workspace_preallocated: true,
+    });
+    let gate_up = decision.gate_up;
+    let down_grouped = decision.down;
+    tracing::trace!(
+        operation = "moe_grouped_dispatch",
+        resource = "moe_ffn",
+        mode = if gate_up && down_grouped {
+            "grouped"
+        } else if gate_up || down_grouped {
+            "mixed"
+        } else {
+            "loop"
+        },
+        reason = decision.reason.as_str(),
+        rows = n,
+        "resolved CUDA stack MoE dispatch"
+    );
     let ids = if gate_up || down_grouped {
         Some(
             Picks {
@@ -971,9 +1832,87 @@ pub(super) fn run_stacks_cuda(
     n: usize,
     out: &crate::kernels::cuda::DeviceBuffer,
 ) -> Result<(), EngError> {
+    run_stacks_cuda_observed(
+        io,
+        stacks,
+        n_expert,
+        (d, join),
+        sc,
+        ids_buf,
+        weights_buf,
+        gated,
+        x,
+        n,
+        out,
+        RoutingSpread::ExpectedUniform,
+    )
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_stacks_cuda_observed(
+    io: &StepIo<'_>,
+    stacks: [&crate::kernels::cuda::NativeWeight; 3],
+    n_expert: usize,
+    (d, join): (Dims, ffn::Join),
+    sc: &Scratch,
+    ids_buf: &crate::kernels::cuda::DeviceBuffer,
+    weights_buf: &crate::kernels::cuda::DeviceBuffer,
+    gated: Option<(DeviceRange<'_>, DeviceRange<'_>)>,
+    x: Rows<'_>,
+    n: usize,
+    out: &crate::kernels::cuda::DeviceBuffer,
+    spread: RoutingSpread,
+) -> Result<(), EngError> {
+    let policy = grouped_policy()?;
+    run_stacks_cuda_with_policy(
+        io,
+        stacks,
+        n_expert,
+        (d, join),
+        sc,
+        ids_buf,
+        weights_buf,
+        gated,
+        x,
+        n,
+        out,
+        policy,
+        spread,
+    )
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_stacks_cuda_with_policy(
+    io: &StepIo<'_>,
+    stacks: [&crate::kernels::cuda::NativeWeight; 3],
+    n_expert: usize,
+    (d, join): (Dims, ffn::Join),
+    sc: &Scratch,
+    ids_buf: &crate::kernels::cuda::DeviceBuffer,
+    weights_buf: &crate::kernels::cuda::DeviceBuffer,
+    gated: Option<(DeviceRange<'_>, DeviceRange<'_>)>,
+    x: Rows<'_>,
+    n: usize,
+    out: &crate::kernels::cuda::DeviceBuffer,
+    policy: GroupedPolicy,
+    spread: RoutingSpread,
+) -> Result<(), EngError> {
     use super::rows::Cuda as CudaDev;
 
-    run_stacks_down_cuda(io, stacks, n_expert, (d, join), sc, ids_buf, x, n)?;
+    run_stacks_down_cuda_with_policy(
+        io,
+        stacks,
+        n_expert,
+        (d, join),
+        sc,
+        ids_buf,
+        x,
+        n,
+        policy,
+        spread,
+    )?;
     let (hidden, used) = (d.hidden, d.used);
     let shared_rows = sc.shared.range(0, n * hidden * 4)?;
     CudaDev::moe_combine(
@@ -1088,4 +2027,796 @@ pub(crate) fn stacked_row(
         },
         row.schedule,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile_for(ty: GgufType) -> StackDispatchProfile {
+        match ty.moe_quant_class() {
+            MoeQuantClass::StandardInHouse | MoeQuantClass::CodebookInHouse => {
+                StackDispatchProfile::from_gguf(ty, true, true, true)
+            }
+            MoeQuantClass::StandardWindow
+            | MoeQuantClass::CodebookWindow
+            | MoeQuantClass::Nvfp4 => StackDispatchProfile::from_gguf(ty, true, true, false),
+            MoeQuantClass::DequantOnly => StackDispatchProfile::from_gguf(ty, true, false, false),
+            MoeQuantClass::Mxfp4 | MoeQuantClass::Other => {
+                StackDispatchProfile::from_gguf(ty, false, false, false)
+            }
+        }
+    }
+
+    fn qwen36_query(m: usize, ty: GgufType) -> MoeDispatchQuery {
+        let profile = profile_for(ty);
+        MoeDispatchQuery {
+            exact: false,
+            m,
+            hidden: 2048,
+            inner: 768,
+            n_experts: 256,
+            used: 8,
+            fused_swiglu_join: true,
+            gate: profile,
+            up: profile,
+            down: profile,
+            spread: RoutingSpread::ExpectedUniform,
+            residency: ExpertResidency::Resident,
+            workspace_preallocated: true,
+        }
+    }
+
+    fn default_adaptive() -> GroupedPolicy {
+        GroupedPolicy::Adaptive {
+            min_rows: 2,
+            params: AdaptiveModelParams::rtx3090_default(),
+        }
+    }
+
+    #[test]
+    fn default_policy_matches_grouped_from_9_across_shapes() {
+        let policy = GroupedPolicy::from_lookup(|_| None).expect("default policy");
+        assert_eq!(
+            policy,
+            GroupedPolicy::Fixed {
+                grouped_from: GROUPED_FROM
+            }
+        );
+        for ty in GgufType::TILED_BLOCK_QUANTS {
+            for m in [1usize, 2, 4, 8] {
+                let d = policy.decide(&qwen36_query(m, ty));
+                assert!(!d.all_grouped(), "m={m} should stay loop for {ty:?}");
+                assert_eq!(d.reason, MoeDispatchReason::FixedThreshold);
+            }
+            for m in [9usize, 16, 32] {
+                let d = policy.decide(&qwen36_query(m, ty));
+                assert!(d.all_grouped(), "m={m} should run grouped for {ty:?}");
+                assert_eq!(d.reason, MoeDispatchReason::FixedThreshold);
+            }
+        }
+        for codebook in [GgufType::Iq2S, GgufType::Iq3Xxs] {
+            assert!(!policy.decide(&qwen36_query(8, codebook)).all_grouped());
+            assert!(policy.decide(&qwen36_query(9, codebook)).all_grouped());
+        }
+        let mxfp4 = policy.decide(&qwen36_query(16, GgufType::Mxfp4));
+        assert!(!mxfp4.gate_up && !mxfp4.down);
+        assert_eq!(mxfp4.reason, MoeDispatchReason::UnsupportedWeights);
+
+        let mut exact_q = qwen36_query(16, GgufType::Q4K);
+        exact_q.exact = true;
+        let exact_d = policy.decide(&exact_q);
+        assert!(!exact_d.gate_up && !exact_d.down);
+        assert_eq!(exact_d.reason, MoeDispatchReason::ExactMode);
+    }
+
+    #[test]
+    fn env_policy_parsing_and_fail_closed_validation() {
+        let lookup = |from: Option<&str>, pol: Option<&str>| {
+            GroupedPolicy::from_lookup(move |k| match k {
+                ENV_MOE_GROUPED_FROM => from.map(str::to_owned),
+                ENV_MOE_GROUPED_POLICY => pol.map(str::to_owned),
+                _ => None,
+            })
+        };
+
+        assert_eq!(
+            lookup(Some("4"), None).unwrap(),
+            GroupedPolicy::Fixed { grouped_from: 4 }
+        );
+        assert_eq!(
+            lookup(Some(" 12 "), Some(" fixed ")).unwrap(),
+            GroupedPolicy::Fixed { grouped_from: 12 }
+        );
+        assert_eq!(
+            lookup(None, Some("threshold")).unwrap(),
+            GroupedPolicy::Fixed {
+                grouped_from: GROUPED_FROM
+            }
+        );
+        for rollback in ["0", "legacy", "LEGACY", "off", "false", "no"] {
+            assert_eq!(
+                lookup(None, Some(rollback)).unwrap(),
+                GroupedPolicy::Fixed {
+                    grouped_from: GROUPED_FROM
+                },
+                "rollback word {rollback:?} should restore default Fixed(9)"
+            );
+            assert_eq!(
+                lookup(Some("4"), Some(rollback)).unwrap(),
+                GroupedPolicy::Fixed {
+                    grouped_from: GROUPED_FROM
+                },
+                "rollback word {rollback:?} must supersede FIFI_MOE_GROUPED_FROM"
+            );
+        }
+        assert_eq!(lookup(None, Some("ADAPTIVE")).unwrap(), default_adaptive());
+        assert_eq!(lookup(None, Some("1")).unwrap(), default_adaptive());
+        assert_eq!(
+            lookup(Some("6"), Some("adaptive")).unwrap(),
+            GroupedPolicy::Adaptive {
+                min_rows: 6,
+                params: AdaptiveModelParams::rtx3090_default(),
+            }
+        );
+        assert_eq!(
+            lookup(Some("4"), Some("1")).unwrap(),
+            GroupedPolicy::Adaptive {
+                min_rows: 4,
+                params: AdaptiveModelParams::rtx3090_default(),
+            }
+        );
+        assert_eq!(
+            lookup(None, Some("loop")).unwrap(),
+            GroupedPolicy::AlwaysLoop
+        );
+        assert_eq!(
+            lookup(None, Some("never")).unwrap(),
+            GroupedPolicy::AlwaysLoop
+        );
+        assert_eq!(
+            lookup(None, Some("grouped")).unwrap(),
+            GroupedPolicy::AlwaysGrouped
+        );
+        assert_eq!(
+            lookup(None, Some("always")).unwrap(),
+            GroupedPolicy::AlwaysGrouped
+        );
+
+        assert!(lookup(Some("0"), None).is_err());
+        assert!(lookup(Some("-2"), None).is_err());
+        assert!(lookup(Some("abc"), None).is_err());
+        assert!(lookup(Some(""), None).is_err());
+        assert!(lookup(None, Some("")).is_err());
+        assert!(lookup(None, Some("bogus")).is_err());
+        assert!(
+            env_switch::read_env_opt(
+                ENV_MOE_GROUPED_POLICY,
+                Err(std::env::VarError::NotUnicode(std::ffi::OsString::from(
+                    "invalid"
+                )))
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn moe_dispatch_reason_labels_cover_all_fallbacks() {
+        assert_eq!(MoeDispatchReason::ExactMode.as_str(), "exact_mode");
+        assert_eq!(MoeDispatchReason::ZeroWork.as_str(), "zero_work");
+        assert_eq!(
+            MoeDispatchReason::UnsupportedWeights.as_str(),
+            "unsupported_weights"
+        );
+        assert_eq!(MoeDispatchReason::BelowMinRows.as_str(), "below_min_rows");
+        assert_eq!(
+            MoeDispatchReason::FixedThreshold.as_str(),
+            "fixed_threshold"
+        );
+        assert_eq!(
+            MoeDispatchReason::ForcedLoop.as_str(),
+            "operator_override_loop"
+        );
+        assert_eq!(
+            MoeDispatchReason::ForcedGrouped.as_str(),
+            "operator_override_grouped"
+        );
+        assert_eq!(
+            MoeDispatchReason::AdaptiveCostModel.as_str(),
+            "measured_cost_model"
+        );
+
+        let mut zero_q = qwen36_query(0, GgufType::Q4K);
+        assert_eq!(
+            default_adaptive().decide(&zero_q).reason,
+            MoeDispatchReason::ZeroWork
+        );
+        zero_q.m = 1;
+        assert_eq!(
+            default_adaptive().decide(&zero_q).reason,
+            MoeDispatchReason::BelowMinRows
+        );
+        assert_eq!(
+            GroupedPolicy::AlwaysLoop.decide(&zero_q).reason,
+            MoeDispatchReason::ForcedLoop
+        );
+        assert_eq!(
+            GroupedPolicy::AlwaysGrouped.decide(&zero_q).reason,
+            MoeDispatchReason::ForcedGrouped
+        );
+    }
+
+    #[test]
+    fn adaptive_policy_sweeps_m_2_to_32_for_resident_uniform_qwen36() {
+        let adaptive = default_adaptive();
+        // Light & standard InHouse block quants (Q4_K, Q5_0) gain from fused SwiGLU through m = 8
+        // (m*k <= 64) and transition cleanly to grouped execution at m = 9.
+        for ty in [GgufType::Q4K, GgufType::Q50] {
+            let mut prev_loop = 0.0f64;
+            for m in [1usize, 2, 4, 8, 9, 16, 32] {
+                let d = adaptive.decide(&qwen36_query(m, ty));
+                assert!(d.cost_loop_us > prev_loop);
+                prev_loop = d.cost_loop_us;
+                assert!(
+                    d.effective_unique_experts >= 8.0 - 1e-9
+                        && d.effective_unique_experts <= (m * 8).min(256) as f64 + 1e-9
+                );
+                if m <= 8 {
+                    assert!(
+                        !d.all_grouped(),
+                        "{ty:?} uniform m={m} should stay loop (loop={} grouped={})",
+                        d.cost_loop_us,
+                        d.cost_grouped_us
+                    );
+                    assert!(d.uses_fused_swiglu_in_loop);
+                } else {
+                    assert!(
+                        d.all_grouped(),
+                        "{ty:?} uniform m={m} should flip grouped (loop={} grouped={})",
+                        d.cost_loop_us,
+                        d.cost_grouped_us
+                    );
+                    assert!(!d.uses_fused_swiglu_in_loop);
+                }
+            }
+        }
+        // Heavier InHouse weights (Q6_K, Q8_0) carry ~1.5-1.9x more bytes per expert, so
+        // deduplicating repeated active experts pays off earlier at m = 8 (staying loop for m <= 4).
+        for ty in [GgufType::Q6K, GgufType::Q80] {
+            for m in [2usize, 4] {
+                assert!(!adaptive.decide(&qwen36_query(m, ty)).all_grouped());
+            }
+            for m in [8usize, 9, 16, 32] {
+                assert!(adaptive.decide(&qwen36_query(m, ty)).all_grouped());
+            }
+        }
+        // `E = 128` has higher birthday collision rate than `E = 256`, bringing m = 8 grouped.
+        let mut q128 = qwen36_query(8, GgufType::Q4K);
+        q128.n_experts = 128;
+        assert!(adaptive.decide(&q128).all_grouped());
+    }
+
+    #[test]
+    fn adaptive_policy_quant_format_transitions() {
+        let adaptive = default_adaptive();
+        assert_eq!(
+            grouped_column_tile_width(MoeQuantClass::StandardInHouse, true),
+            16
+        );
+        assert_eq!(
+            grouped_column_tile_width(MoeQuantClass::DequantOnly, false),
+            64
+        );
+
+        // CodebookWindow (IQ3_XXS) lacks fused SwiGLU and pays scalar LUT decode overhead,
+        // crossing to grouped earlier (m = 4) than StandardInHouse (Q4_K, m = 9).
+        assert!(
+            !adaptive
+                .decide(&qwen36_query(2, GgufType::Iq3Xxs))
+                .all_grouped()
+        );
+        assert!(
+            adaptive
+                .decide(&qwen36_query(4, GgufType::Iq3Xxs))
+                .all_grouped()
+        );
+
+        // CodebookInHouse (IQ2_S) gets fused SwiGLU at m <= 8 and crosses at m = 9.
+        assert!(
+            !adaptive
+                .decide(&qwen36_query(8, GgufType::Iq2S))
+                .all_grouped()
+        );
+        assert!(
+            adaptive
+                .decide(&qwen36_query(9, GgufType::Iq2S))
+                .all_grouped()
+        );
+
+        // DequantOnly (Q3_K) and Nvfp4 lack fused SwiGLU and switch by m = 8; Mxfp4 is loop-only.
+        assert!(
+            !adaptive
+                .decide(&qwen36_query(4, GgufType::Q3K))
+                .all_grouped()
+        );
+        assert!(
+            adaptive
+                .decide(&qwen36_query(8, GgufType::Q3K))
+                .all_grouped()
+        );
+        assert!(
+            !adaptive
+                .decide(&qwen36_query(4, GgufType::Nvfp4))
+                .all_grouped()
+        );
+        assert!(
+            adaptive
+                .decide(&qwen36_query(8, GgufType::Nvfp4))
+                .all_grouped()
+        );
+        assert!(
+            !adaptive
+                .decide(&qwen36_query(32, GgufType::Mxfp4))
+                .all_grouped()
+        );
+
+        // Heterogeneous stacks: Q4_K gate/up can still run grouped if down is Mxfp4 loop-only.
+        let mut mixed = qwen36_query(16, GgufType::Q4K);
+        mixed.down = profile_for(GgufType::Mxfp4);
+        let d = adaptive.decide(&mixed);
+        assert!(d.gate_up && !d.down);
+    }
+
+    #[test]
+    fn adaptive_policy_routing_skew_and_observed_reuse() {
+        let adaptive = default_adaptive();
+        let mut q_uni = qwen36_query(4, GgufType::Q4K);
+        q_uni.spread = RoutingSpread::ExpectedUniform;
+        let d_uni = adaptive.decide(&q_uni);
+        assert!(!d_uni.all_grouped());
+        assert!((d_uni.chosen_cost_us() - d_uni.cost_loop_us).abs() < 1e-9);
+
+        // High concentration reuses the hot expert working set across all tokens -> flips at m = 4.
+        let mut q_skew = q_uni;
+        q_skew.spread = RoutingSpread::ExpectedSkewed {
+            concentration: 0.95,
+        };
+        let d_skew = adaptive.decide(&q_skew);
+        assert!(d_skew.all_grouped());
+        assert!((d_skew.chosen_cost_us() - d_skew.cost_grouped_us).abs() < 1e-9);
+        assert!(d_skew.cost_grouped_us < d_uni.cost_grouped_us);
+        assert!(d_skew.gate_up_pad_efficiency > d_uni.gate_up_pad_efficiency);
+
+        // Observed reuse across all m=4 tokens using only 8 unique experts flips to grouped.
+        let mut q_obs_reuse = q_uni;
+        q_obs_reuse.spread = RoutingSpread::Observed { unique_experts: 8 };
+        let d_obs_reuse = adaptive.decide(&q_obs_reuse);
+        assert!(d_obs_reuse.all_grouped());
+
+        // Observed maximal scatter (32 unique experts across 32 slots) keeps m = 4 in loop.
+        let mut q_obs_scatter = q_uni;
+        q_obs_scatter.spread = RoutingSpread::Observed { unique_experts: 32 };
+        let d_obs_scatter = adaptive.decide(&q_obs_scatter);
+        assert!(!d_obs_scatter.all_grouped());
+
+        // Non-finite skewed concentration falls back cleanly to uniform spread.
+        let mut q_nan_skew = q_uni;
+        q_nan_skew.spread = RoutingSpread::ExpectedSkewed {
+            concentration: f64::NAN,
+        };
+        assert_eq!(adaptive.decide(&q_nan_skew), d_uni);
+    }
+
+    #[test]
+    fn adaptive_policy_residency_compacted_staged_vs_resident() {
+        let adaptive = default_adaptive();
+
+        // Single sparse cold miss on m = 2 decode batch stays loop.
+        let mut q_sparse_cold = qwen36_query(2, GgufType::Q4K);
+        q_sparse_cold.residency = ExpertResidency::CompactedStaged {
+            resident_slots: 64,
+            cold_unique: 1,
+            cold_hits: 1,
+            max_staged_per_batch: 8,
+        };
+        assert!(!adaptive.decide(&q_sparse_cold).all_grouped());
+
+        // High cold miss reuse (m = 4, 8 cold hits over 4 unique experts) flips compacted grouped.
+        let mut q_reuse_cold = qwen36_query(4, GgufType::Q4K);
+        q_reuse_cold.residency = ExpertResidency::CompactedStaged {
+            resident_slots: 64,
+            cold_unique: 4,
+            cold_hits: 12,
+            max_staged_per_batch: 8,
+        };
+        let d_reuse = adaptive.decide(&q_reuse_cold);
+        assert!(d_reuse.all_grouped());
+
+        // Higher cold hit count increases loop scatter/copy cost while grouped handles it in 1 batch.
+        let mut q_fewer_hits = q_reuse_cold;
+        q_fewer_hits.residency = ExpertResidency::CompactedStaged {
+            resident_slots: 64,
+            cold_unique: 4,
+            cold_hits: 4,
+            max_staged_per_batch: 8,
+        };
+        assert!(d_reuse.cost_loop_us > adaptive.decide(&q_fewer_hits).cost_loop_us);
+    }
+
+    #[test]
+    fn adaptive_policy_workspace_and_launch_overhead() {
+        let adaptive = default_adaptive();
+        let q_pre = qwen36_query(9, GgufType::Q4K);
+        let mut q_dyn = q_pre;
+        q_dyn.workspace_preallocated = false;
+
+        let d_pre = adaptive.decide(&q_pre);
+        let d_dyn = adaptive.decide(&q_dyn);
+        assert!(d_dyn.cost_grouped_us > d_pre.cost_grouped_us + 20.0);
+
+        // Larger expert count raises histogram/scan overhead inside GPU `build_ids`.
+        let mut q_many_exp = qwen36_query(8, GgufType::Q4K);
+        q_many_exp.n_experts = 512;
+        assert!(
+            adaptive.decide(&q_many_exp).cost_grouped_us
+                > adaptive
+                    .decide(&qwen36_query(8, GgufType::Q4K))
+                    .cost_grouped_us
+        );
+
+        // Elevated launch latency shifts m = 8 Q4_K toward single-grid grouped execution.
+        let high_launch = GroupedPolicy::Adaptive {
+            min_rows: 2,
+            params: AdaptiveModelParams {
+                launch_overhead_us: 9.0,
+                ..AdaptiveModelParams::rtx3090_default()
+            },
+        };
+        assert!(
+            high_launch
+                .decide(&qwen36_query(8, GgufType::Q4K))
+                .all_grouped()
+        );
+    }
+}
+
+#[cfg(all(test, feature = "native-cuda"))]
+mod cuda_tests {
+    use super::super::rows::{Cuda as CudaDev, Device};
+    use super::super::scratch::{Alloc, OnDevice};
+    use super::*;
+    use crate::family::project::cuda::CudaWeights;
+    use crate::kernels::cuda::resident::matvec_q::{MatvecCall, QuantType};
+    use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
+    use crate::kernels::cuda::{DeviceBuffer, QuantTensor, device_present};
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0
+        }
+    }
+
+    fn make_blocks(ty: GgufType, rows: usize, k: usize, rng: &mut Lcg) -> Vec<u8> {
+        const SCALES: [u16; 4] = [0x1c00, 0x2000, 0x2400, 0x2800];
+        let (bb, be) = (ty.block_bytes() as usize, ty.block_elems() as usize);
+        let mut bytes = vec![0u8; rows * (k / be) * bb];
+        for chunk in bytes.chunks_mut(8) {
+            let w = rng.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&w[..chunk.len()]);
+        }
+        for block in bytes.chunks_mut(bb) {
+            let d = SCALES[(rng.next_u64() % 4) as usize].to_le_bytes();
+            if ty == GgufType::Q3K {
+                block[bb - 2..bb].copy_from_slice(&d);
+            } else {
+                block[0..2].copy_from_slice(&d);
+                if ty == GgufType::Q4K {
+                    block[2..4].copy_from_slice(&SCALES[0].to_le_bytes());
+                }
+            }
+        }
+        bytes
+    }
+
+    fn upload_stack(
+        ctx: &CudaContext,
+        ty: GgufType,
+        bytes: &[u8],
+        experts: usize,
+        rows: usize,
+        k: usize,
+    ) -> NativeWeight {
+        ctx.upload_native(
+            QuantTensor {
+                name: "moe_bench_stack",
+                ty,
+                n_rows: experts * rows,
+                k,
+                source_len: bytes.len(),
+            },
+            16 << 20,
+            &mut |at, buf| {
+                buf.copy_from_slice(&bytes[at..at + buf.len()]);
+                Ok(())
+            },
+        )
+        .expect("upload stack")
+        .with_experts(Some(experts))
+    }
+
+    fn read_f32s(stream: &DeviceStream, buf: &DeviceBuffer, n: usize) -> Vec<f32> {
+        let mut raw = vec![0u8; n * 4];
+        buf.read_at(stream, 0, &mut raw).expect("read f32s");
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect()
+    }
+
+    fn build_picks(m: usize, used: usize, experts: usize, skewed: bool) -> (Vec<i32>, usize) {
+        let mut ids = vec![0i32; m * used];
+        let mut seen = vec![false; experts];
+        let mut rng = Lcg(0x9e37_79b9_7f4a_7c15);
+        for t in 0..m {
+            let mut chosen = Vec::with_capacity(used);
+            while chosen.len() < used {
+                let candidate = if skewed {
+                    ((rng.next_u64() % used as u64) as i32) * (experts as i32 / used as i32)
+                } else {
+                    (rng.next_u64() % experts as u64) as i32
+                };
+                if !chosen.contains(&candidate) {
+                    chosen.push(candidate);
+                }
+            }
+            for (k_idx, id) in chosen.into_iter().enumerate() {
+                ids[t * used + k_idx] = id;
+                seen[id as usize] = true;
+            }
+        }
+        let unique = seen.into_iter().filter(|&v| v).count();
+        (ids, unique)
+    }
+
+    fn cosine_and_max_diff(a: &[f32], b: &[f32]) -> (f64, f64) {
+        let (mut dot, mut na, mut nb, mut max_diff) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in a.iter().zip(b) {
+            assert!(
+                x.is_finite() && y.is_finite(),
+                "non-finite output: {x} vs {y}"
+            );
+            let fx = x as f64;
+            let fy = y as f64;
+            dot += fx * fy;
+            na += fx * fx;
+            nb += fy * fy;
+            max_diff = max_diff.max((fx - fy).abs());
+        }
+        let denom = (na.sqrt() * nb.sqrt()).max(1e-12);
+        (dot / denom, max_diff)
+    }
+
+    fn encode_le<T: Copy>(slice: &[T], to_le: impl Fn(T) -> [u8; 4]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(slice.len() * 4);
+        for &v in slice {
+            out.extend_from_slice(&to_le(v));
+        }
+        out
+    }
+
+    /// CUDA device microbenchmark comparing `AlwaysLoop` vs `AlwaysGrouped` across `m = 2..32`,
+    /// uniform vs skewed routing, and standard (`Q4_K`) vs codebook (`IQ2_S`, `IQ3_XXS`) quants.
+    #[test]
+    #[ignore = "device: needs the card"]
+    fn cuda_moe_grouped_vs_loop_bench() {
+        if !device_present("cuda_moe_grouped_vs_loop_bench") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda context");
+        let stream = ctx.stream().expect("stream");
+        let alloc = OnDevice(&ctx);
+        let weights = CudaWeights::from_weights(Vec::new()).expect("empty weights");
+
+        let d = Dims {
+            hidden: 2048,
+            inner: 768,
+            experts: 256,
+            used: 8,
+            gated_shared: false,
+        };
+        let max_m = 32usize;
+        let sc = Scratch::new(&alloc, d, max_m).expect("scratch");
+        let product_q8 = alloc
+            .zeroed(product_q8_bytes(d.hidden.max(d.inner), max_m * d.used).expect("pq8"))
+            .expect("product_q8");
+        let fixup = alloc
+            .zeroed(ctx.gemm_q_fixup_bytes().expect("fixup bytes"))
+            .expect("fixup");
+        let io = StepIo {
+            family: "moe_bench",
+            ctx: &ctx,
+            stream: &stream,
+            weights: &weights,
+            derived: None,
+            product_q8: &product_q8,
+            fixup: &fixup,
+            exact: false,
+        };
+
+        let mut x_host = vec![0.0f32; max_m * d.hidden];
+        for (i, v) in x_host.iter_mut().enumerate() {
+            *v = ((i % 29) as f32 - 14.0) * 0.015;
+        }
+        let x_f32 = ctx
+            .upload(&encode_le(&x_host, f32::to_le_bytes))
+            .expect("x_f32");
+        let x_q8 = alloc.zeroed(q8(d.hidden, max_m)).expect("x_q8");
+        CudaDev::quantize_rows(
+            &io,
+            x_f32.range(0, max_m * d.hidden * 4).expect("x_f32 range"),
+            x_q8.range(0, q8(d.hidden, max_m)).expect("x_q8 range"),
+            d.hidden,
+            max_m,
+        )
+        .expect("quantize x");
+
+        // 68 MB L2 flush matvec (> 6 MiB RTX 3090 L2).
+        let (flush_k, flush_rows) = (1024usize, 64_000usize);
+        let flush_bytes = QuantType::Q80
+            .weight_bytes(flush_rows, flush_k)
+            .expect("flush sz");
+        let flush_w = alloc.zeroed(flush_bytes).expect("flush w");
+        let flush_x = alloc
+            .zeroed(q8_1_bytes(flush_k, 1).expect("flush q8"))
+            .expect("flush x");
+        let flush_y = alloc.zeroed(flush_rows * 4).expect("flush y");
+        let flush_l2 = || {
+            ctx.matvec_q(
+                &stream,
+                MatvecCall {
+                    ty: QuantType::Q80,
+                    w: flush_w.range(0, flush_bytes).expect("fw"),
+                    x_q8: flush_x.range(0, flush_x.bytes()).expect("fx"),
+                    y: flush_y.range(0, flush_rows * 4).expect("fy"),
+                    k: flush_k,
+                    rows: flush_rows,
+                    ncols: 1,
+                },
+            )
+            .expect("flush");
+        };
+
+        let time_pair = |launch: &dyn Fn()| -> (f32, f32) {
+            for _ in 0..4 {
+                launch();
+            }
+            stream.synchronize().expect("warmup");
+            let mut warm = Vec::with_capacity(20);
+            for _ in 0..20 {
+                let s = ctx.bench_mark(&stream).expect("s");
+                launch();
+                let e = ctx.bench_mark(&stream).expect("e");
+                stream.synchronize().expect("drain");
+                warm.push(ctx.bench_elapsed_ms(s, e).expect("ms") * 1000.0);
+                ctx.bench_destroy(s).expect("ds");
+                ctx.bench_destroy(e).expect("de");
+            }
+            warm.sort_by(|a, b| a.total_cmp(b));
+
+            let mut cold = Vec::with_capacity(10);
+            for _ in 0..10 {
+                flush_l2();
+                let s = ctx.bench_mark(&stream).expect("s");
+                launch();
+                let e = ctx.bench_mark(&stream).expect("e");
+                stream.synchronize().expect("drain");
+                cold.push(ctx.bench_elapsed_ms(s, e).expect("ms") * 1000.0);
+                ctx.bench_destroy(s).expect("ds");
+                ctx.bench_destroy(e).expect("de");
+            }
+            cold.sort_by(|a, b| a.total_cmp(b));
+            (warm[warm.len() / 2], cold[cold.len() / 2])
+        };
+
+        let adaptive = GroupedPolicy::Adaptive {
+            min_rows: 2,
+            params: AdaptiveModelParams::rtx3090_default(),
+        };
+        let mut rng = Lcg(0xdead_beef_cafe_babe);
+        let formats = [
+            ("Q4_K", GgufType::Q4K),
+            ("IQ2_S", GgufType::Iq2S),
+            ("IQ3_XXS", GgufType::Iq3Xxs),
+        ];
+
+        for (label, ty) in formats {
+            let gu_bytes = make_blocks(ty, d.experts * d.inner, d.hidden, &mut rng);
+            let dn_bytes = make_blocks(ty, d.experts * d.hidden, d.inner, &mut rng);
+            let gate = upload_stack(&ctx, ty, &gu_bytes, d.experts, d.inner, d.hidden);
+            let up = upload_stack(&ctx, ty, &gu_bytes, d.experts, d.inner, d.hidden);
+            let down = upload_stack(&ctx, ty, &dn_bytes, d.experts, d.hidden, d.inner);
+            let prof_gu = cuda_stack_profile(&ctx, &gate);
+            let prof_dn = cuda_stack_profile(&ctx, &down);
+
+            for (spread_name, skewed) in [("uniform", false), ("skewed", true)] {
+                println!(
+                    "\n=== {label} ({spread_name}) E={} k={} hidden={} inner={} ===",
+                    d.experts, d.used, d.hidden, d.inner
+                );
+                for m in [2usize, 4, 8, 9, 16, 32] {
+                    let (ids_host, unique) = build_picks(m, d.used, d.experts, skewed);
+                    sc.ids
+                        .write_at_enqueue(&stream, 0, &encode_le(&ids_host, i32::to_le_bytes))
+                        .expect("upload ids");
+                    stream.synchronize().expect("sync ids");
+
+                    let pred = adaptive.decide(&MoeDispatchQuery {
+                        exact: false,
+                        m,
+                        hidden: d.hidden,
+                        inner: d.inner,
+                        n_experts: d.experts,
+                        used: d.used,
+                        fused_swiglu_join: true,
+                        gate: prof_gu,
+                        up: prof_gu,
+                        down: prof_dn,
+                        spread: RoutingSpread::Observed {
+                            unique_experts: unique,
+                        },
+                        residency: ExpertResidency::Resident,
+                        workspace_preallocated: true,
+                    });
+
+                    let run_policy = |pol: GroupedPolicy| {
+                        run_stacks_down_cuda_with_policy(
+                            &io,
+                            [&gate, &up, &down],
+                            d.experts,
+                            (d, ffn::Join::Swiglu),
+                            &sc,
+                            &sc.ids,
+                            Rows::both(&x_q8, &x_f32),
+                            m,
+                            pol,
+                            RoutingSpread::Observed {
+                                unique_experts: unique,
+                            },
+                        )
+                        .expect("run_stacks");
+                    };
+
+                    run_policy(GroupedPolicy::AlwaysLoop);
+                    stream.synchronize().expect("loop sync");
+                    let out_loop = read_f32s(&stream, &sc.down, m * d.used * d.hidden);
+
+                    run_policy(GroupedPolicy::AlwaysGrouped);
+                    stream.synchronize().expect("grouped sync");
+                    let out_grp = read_f32s(&stream, &sc.down, m * d.used * d.hidden);
+                    let (cos, max_diff) = cosine_and_max_diff(&out_loop, &out_grp);
+                    assert!(
+                        cos > 0.99,
+                        "{label} {spread_name} m={m} loop vs grouped mismatch: cos={cos} max_diff={max_diff}"
+                    );
+
+                    let (lw, lc) = time_pair(&|| run_policy(GroupedPolicy::AlwaysLoop));
+                    let (gw, gc) = time_pair(&|| run_policy(GroupedPolicy::AlwaysGrouped));
+                    let pred_str = if pred.all_grouped() { "G" } else { "L" };
+                    println!(
+                        "m={m:2} u={unique:3} pred={pred_str}({:5.1}/{:5.1}us) | loop warm={lw:7.1} cold={lc:7.1} us | grp warm={gw:7.1} cold={gc:7.1} us | cold_speedup={:.2}x cos={cos:.5}",
+                        pred.cost_loop_us,
+                        pred.cost_grouped_us,
+                        lc / gc.max(1e-3),
+                    );
+                }
+            }
+        }
+    }
 }

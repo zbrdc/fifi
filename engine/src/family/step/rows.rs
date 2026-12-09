@@ -525,6 +525,10 @@ pub(crate) trait Device: Copy + 'static {
         false
     }
 
+    fn moe_stack_profile(io: &StepIo<'_, Self>, name: &str) -> moe::StackDispatchProfile {
+        moe::StackDispatchProfile::generic(Self::moe_grouped_serves(io, name))
+    }
+
     fn moe_grouped_picks<'a>(
         io: &StepIo<'_, Self>,
         _d: moe::Dims,
@@ -1919,18 +1923,10 @@ impl Device for Cuda {
     }
 
     fn moe_fused_swiglu_serves(io: &StepIo<'_, Cuda>, gate: &str, up: &str) -> bool {
-        if !super::moe::fused_moe_swiglu_enabled() {
-            return false;
-        }
         let (Ok(g), Ok(u)) = (io.native(gate), io.native(up)) else {
             return false;
         };
-        g.quant() == u.quant()
-            && g.k() == u.k()
-            && g.n_rows() == u.n_rows()
-            && g.buffer().bytes() == u.buffer().bytes()
-            && crate::kernels::cuda::resident::matvec_expert::ExpertKernel::of(u.quant())
-                == crate::kernels::cuda::resident::matvec_expert::ExpertKernel::InHouse
+        moe::fused_swiglu_serves_weights(g, u)
     }
 
     fn matvec_expert_swiglu(
@@ -2001,6 +1997,12 @@ impl Device for Cuda {
 
     fn moe_grouped_serves(io: &StepIo<'_, Cuda>, name: &str) -> bool {
         experts::serves(io, name)
+    }
+
+    fn moe_stack_profile(io: &StepIo<'_, Cuda>, name: &str) -> moe::StackDispatchProfile {
+        io.native(name)
+            .map(|w| moe::cuda_stack_profile(io.ctx, w))
+            .unwrap_or_else(|_| moe::StackDispatchProfile::generic(false))
     }
 
     fn moe_grouped_picks<'a>(
@@ -3199,6 +3201,12 @@ pub(crate) struct MetalExpertPicks<'a> {
 }
 
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+fn metal_fused_moe_swiglu_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("FIFI_METAL_FUSED_MOE_SWIGLU").as_deref() != Ok("0"))
+}
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 impl Device for Metal {
     type Context = MetalContext;
     type Stream = MetalFrame;
@@ -3767,10 +3775,7 @@ impl Device for Metal {
     }
 
     fn moe_fused_swiglu_serves(io: &StepIo<'_, Metal>, gate: &str, up: &str) -> bool {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *ENABLED
-            .get_or_init(|| std::env::var("FIFI_METAL_FUSED_MOE_SWIGLU").as_deref() != Ok("0"));
-        if !enabled {
+        if !metal_fused_moe_swiglu_enabled() {
             return false;
         }
         matches!(
@@ -3829,6 +3834,21 @@ impl Device for Metal {
     fn moe_grouped_serves(io: &StepIo<'_, Metal>, name: &str) -> bool {
         io.native(name)
             .is_ok_and(|w| matches!(w.encoding(), MetalWeightEncoding::Quant(_)))
+    }
+
+    fn moe_stack_profile(io: &StepIo<'_, Metal>, name: &str) -> moe::StackDispatchProfile {
+        let Ok(w) = io.native(name) else {
+            return moe::StackDispatchProfile::generic(false);
+        };
+        match w.encoding() {
+            MetalWeightEncoding::Quant(quant) => moe::StackDispatchProfile::from_gguf(
+                quant.gguf(),
+                true,
+                false,
+                metal_fused_moe_swiglu_enabled(),
+            ),
+            MetalWeightEncoding::Dense(_) => moe::StackDispatchProfile::generic(false),
+        }
     }
 
     fn moe_grouped_picks<'a>(

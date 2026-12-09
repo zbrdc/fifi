@@ -225,15 +225,14 @@ pub(crate) mod metal_serve;
     target_arch = "aarch64"
 ))]
 mod metal_tests;
-#[cfg(any(
-    feature = "native-cuda",
-    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
-))]
 #[cfg_attr(
-    not(feature = "native-cuda"),
+    not(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
     allow(
         dead_code,
-        reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers host builds where no family compiles them"
+        reason = "host builds compile and test the shared MoE dispatch policy; CUDA and Metal families run forward_on"
     )
 )]
 pub(crate) mod moe;

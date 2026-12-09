@@ -47,16 +47,16 @@ use crate::family::qwen::qwen36::tiered::locator::ExpertLocator;
 use crate::family::qwen::qwen36::tiered::server::{LayerServer, RequestPort, ServerRequest};
 use crate::family::step::ffn;
 use crate::family::step::moe::{
-    self, CombineDims, ExpertInput, ExpertStep, GROUPED_FROM, Names, Scratch, product_q8_bytes,
-    run_router_cuda, run_shared_cuda, run_stacks_cuda, run_stacks_down_cuda,
+    self, CombineDims, ExpertInput, ExpertResidency, ExpertStep, GroupedPolicy, MoeDispatchQuery,
+    Names, RoutingSpread, Scratch, cuda_stack_profile, grouped_policy, product_q8_bytes,
+    run_router_cuda, run_shared_cuda, run_stacks_cuda, run_stacks_cuda_observed,
+    run_stacks_cuda_with_policy, run_stacks_down_cuda_with_policy,
 };
 use crate::family::step::moe_heat_gpu::StepMoeHeat;
 use crate::family::step::recipe::{Forward, Layer};
 use crate::family::step::rows::{Cuda as CudaDev, Device, Out, Rows, StepIo, q8};
 use crate::kernels::cuda::prefill::gemm_q::{GemmQIds, GemmQIdsOut, GemmQIdsShape, HostIds};
-use crate::kernels::cuda::prefill::grouped::{
-    Q8Cursor, RoutedQuant, RoutedX, routed_gemm, routed_serves,
-};
+use crate::kernels::cuda::prefill::grouped::{Q8Cursor, RoutedQuant, RoutedX, routed_gemm};
 use crate::kernels::cuda::prefill::swiglu_rows::{SwigluRowsCall, SwigluRowsShape};
 use crate::kernels::cuda::resident::tiered_classify::{
     BASE_PICKS, CTRL_BYTES, ClassifyCall, ClassifyShape, LOG_BYTES_PER_PICK, REQUEST_BYTES,
@@ -663,6 +663,27 @@ fn host_ram_admits(bytes: u64, purpose: &'static str) -> bool {
         Ok(facts) => facts.admit_payload(bytes, purpose).is_ok(),
         Err(_) => true,
     }
+}
+
+fn unique_resident_slots(slot_ids: &[i32], bank_slots: usize) -> usize {
+    if bank_slots == 0 || slot_ids.is_empty() {
+        return 0;
+    }
+    let mut seen = vec![false; bank_slots];
+    let mut unique = 0usize;
+    for &slot in slot_ids {
+        if slot >= 0 {
+            let idx = slot as usize;
+            if idx < bank_slots && !seen[idx] {
+                seen[idx] = true;
+                unique += 1;
+                if unique == bank_slots {
+                    break;
+                }
+            }
+        }
+    }
+    unique
 }
 
 /// Reusable scratch buffers for compacted-layer classification, route readback, and small-batch
@@ -2846,6 +2867,21 @@ impl CompactedExpertStore {
         Ok((vram, pinned))
     }
 
+    fn staging_cap_for_layer(&self, layer: &LayerEntry) -> usize {
+        if let Some(pool) = self.raw_pool.borrow().as_ref() {
+            return pool
+                .layout_for_layer(layer)
+                .map_or(self.cold_cap, |l| l.slots)
+                .max(1);
+        }
+        self.cold_stages
+            .borrow()
+            .iter()
+            .find(|s| s.quant == layer.geometry.quant)
+            .map_or(self.cold_cap, |s| s.cap)
+            .max(1)
+    }
+
     fn ledger_outstanding_commitments(&self, free_vram: Option<u64>) -> u64 {
         self.resource_ledger().map_or(0, |l| {
             l.pressure_headroom(free_vram, 0, self.runtime_active_sessions.get().max(1))
@@ -4235,7 +4271,9 @@ impl CompactedExpertStore {
                         },
                         mailbox,
                     )?;
-                    run_stacks_cuda(
+                    // Mailbox cold misses share fallback slot 0 with weight 0; always use per-slot
+                    // loop matvec inside the captured n=1 graph so grouped ID uniqueness is never violated.
+                    run_stacks_cuda_with_policy(
                         io,
                         [bank.gate(), bank.up(), bank.down()],
                         bank.slots_of(),
@@ -4247,6 +4285,8 @@ impl CompactedExpertStore {
                         x,
                         1,
                         out,
+                        GroupedPolicy::AlwaysLoop,
+                        RoutingSpread::ExpectedUniform,
                     )?;
                     io.ctx.tiered_wait_add(
                         io.stream,
@@ -4361,6 +4401,8 @@ impl CompactedExpertStore {
         }
 
         let bank_slots = bank.slots_of();
+        let unique_resident = unique_resident_slots(&coalescer.slot_ids, bank_slots);
+        let unique_experts = unique_resident + coalescer.cold_unique.len();
 
         // Fast path: ZERO cold misses in this chunk/window -> 100% bit-exact bank launch!
         if coalescer.cold_unique.is_empty() {
@@ -4369,7 +4411,7 @@ impl CompactedExpertStore {
             self.scratch
                 .slot_ids
                 .write_at_enqueue(io.stream, 0, &slot_bytes)?;
-            return run_stacks_cuda(
+            return run_stacks_cuda_observed(
                 io,
                 [bank.gate(), bank.up(), bank.down()],
                 bank_slots,
@@ -4381,17 +4423,49 @@ impl CompactedExpertStore {
                 x,
                 n,
                 out,
+                RoutingSpread::Observed { unique_experts },
             );
         }
 
-        // Grouped GPU-exact path (`n >= GROUPED_FROM`, e.g., prefill or large batched windows):
+        // Grouped GPU-exact path (default `n >= GROUPED_FROM`, e.g., prefill or large batched
+        // windows, or adaptive/overridden via `FIFI_MOE_GROUPED_*`):
         // single permutation `ids_dst` + `expert_bounds` covering `[bank | cold_batch_0 | ...]`,
         // zero dummy columns, single `moe_combine` with unmodified `sc.weights` -> 100% bit-exact!
-        let can_grouped = !io.exact
-            && n >= GROUPED_FROM
-            && routed_serves(bank.gate())
-            && routed_serves(bank.up())
-            && routed_serves(bank.down());
+        let stage_cap = self.staging_cap_for_layer(layer);
+        let decision = grouped_policy()?.decide(&MoeDispatchQuery {
+            exact: io.exact,
+            m: n,
+            hidden: d.hidden,
+            inner: d.inner,
+            n_experts: layer.n_experts,
+            used: d.used,
+            fused_swiglu_join: matches!(join, ffn::Join::Swiglu),
+            gate: cuda_stack_profile(io.ctx, bank.gate()),
+            up: cuda_stack_profile(io.ctx, bank.up()),
+            down: cuda_stack_profile(io.ctx, bank.down()),
+            spread: RoutingSpread::Observed { unique_experts },
+            residency: ExpertResidency::CompactedStaged {
+                resident_slots: bank_slots,
+                cold_unique: coalescer.cold_unique.len(),
+                cold_hits: stats.absent_pick_refs,
+                max_staged_per_batch: stage_cap,
+            },
+            workspace_preallocated: true,
+        });
+        tracing::trace!(
+            operation = "moe_grouped_compacted_dispatch",
+            resource = "moe_ffn",
+            mode = if decision.all_grouped() {
+                "grouped"
+            } else {
+                "loop"
+            },
+            reason = decision.reason.as_str(),
+            rows = n,
+            slots = bank_slots,
+            "resolved compacted MoE chunk dispatch"
+        );
+        let can_grouped = bank_slots >= d.used && decision.all_grouped();
         if can_grouped {
             return self.forward_compacted_grouped(
                 io,
@@ -4422,7 +4496,8 @@ impl CompactedExpertStore {
             self.scratch
                 .slot_ids
                 .write_at_enqueue(io.stream, 0, &encode_i32s(&hit_slot_ids))?;
-            run_stacks_down_cuda(
+            // Small-n cold-miss fallback slots and partial `!all_grouped()` fallbacks stay on loop.
+            run_stacks_down_cuda_with_policy(
                 io,
                 [bank.gate(), bank.up(), bank.down()],
                 bank_slots,
@@ -4431,6 +4506,8 @@ impl CompactedExpertStore {
                 &self.scratch.slot_ids,
                 x,
                 n,
+                GroupedPolicy::AlwaysLoop,
+                RoutingSpread::Observed { unique_experts },
             )?;
         }
 
