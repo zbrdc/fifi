@@ -2899,9 +2899,8 @@ impl ResourceLedger {
     }
 
     /// Hot-path atomic increment of `pinned_bytes` (returns new value).
-    #[cfg(test)]
     #[inline]
-    pub(super) fn add_pinned_bytes(
+    pub(crate) fn add_pinned_bytes(
         &self,
         domain: PhysicalMemoryDomain,
         category: ResourceCategory,
@@ -2912,9 +2911,8 @@ impl ResourceLedger {
     }
 
     /// Hot-path atomic decrement of `pinned_bytes` (returns new value).
-    #[cfg(test)]
     #[inline]
-    pub(super) fn sub_pinned_bytes(
+    pub(crate) fn sub_pinned_bytes(
         &self,
         domain: PhysicalMemoryDomain,
         category: ResourceCategory,

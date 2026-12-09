@@ -697,15 +697,15 @@ impl PeerRing {
         ctx.copy_to_pinned(stream, range, pinned, dst_offset)
     }
 
-    fn enqueue_h2d(
+    fn enqueue_h2d<'a>(
         ctx: &CudaContext,
         stream: &DeviceStream,
         pinned: &mut PinnedBuf,
         src_offset: usize,
-        stage_dev: &DeviceBuffer,
+        stage_dev: &'a DeviceBuffer,
         dst_offset: usize,
         bytes: usize,
-    ) -> Result<DeviceRange<'_>, EngError> {
+    ) -> Result<DeviceRange<'a>, EngError> {
         let range = stage_dev.range(dst_offset, bytes)?;
         ctx.copy_from_pinned(stream, pinned, src_offset, range)?;
         Ok(range)
@@ -1245,17 +1245,6 @@ impl PeerRing {
     /// anything accumulated from earlier rows already lives in every
     /// replica. Ranges must be in ring order and exactly tile `total`.
     /// Status handling is the exchange's.
-    pub(crate) fn log_startup(&self, label: &str, transport: super::peer::PeerTransportKind) {
-        eprintln!(
-            "{label}: transport={transport:?}, routes={:?}, links={:?}, host_reserved={}B, live_pinned={}B, combine_moe_sum={}",
-            self.ring.routes(),
-            self.link_profiles,
-            self.ring.host_reserved_bytes(),
-            super::CudaContext::live_pinned_bytes(),
-            self.combine_moe_sum,
-        );
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn all_gather_row(
         &self,
@@ -1533,12 +1522,20 @@ impl PeerTransportGroup {
     }
 
     pub(crate) fn log_startup(&self, label: &str, transport: super::peer::PeerTransportKind) {
+        let ledger_pinned = self
+            .ledger
+            .snapshot()
+            .category(
+                self.ledger.canonical_host_domain(),
+                ResourceCategory::StagingBuffers,
+            )
+            .pinned_bytes;
         eprintln!(
-            "{label}: transport={transport:?}, routes={:?}, links={:?}, host_reserved={}B, live_pinned={}B, combine_moe_sum={}",
+            "{label}: transport={transport:?}, routes={:?}, links={:?}, host_reserved={}B, ledger_pinned={}B, combine_moe_sum={}",
             self.ring.routes(),
             self.link_profiles,
             self.ring.host_reserved_bytes(),
-            super::CudaContext::live_pinned_bytes(),
+            ledger_pinned,
             self.combine_moe_sum,
         );
     }
@@ -1677,9 +1674,13 @@ mod tests {
                 .contains("insufficient physical domain headroom")
         );
         assert_eq!(
-            tight_ledger.snapshot().domains[PhysicalMemoryDomain::HostRam.index()]
-                .metrics(ResourceCategory::StagingBuffers)
-                .reserved_credits_bytes,
+            tight_ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers
+                )
+                .outstanding_credits,
             0
         );
     }
@@ -1740,8 +1741,6 @@ mod tests {
         }
     }
 }
-
-use crate::family::mem::resource_ledger::PhysicalMemoryDomain;
 
 #[cfg(test)]
 mod device_tests {
@@ -2828,9 +2827,11 @@ mod device_tests {
         if expected_budget.active_edges > 0 {
             let snap = ledger.snapshot();
             assert_eq!(
-                snap.domains[ledger.canonical_host_domain().index()]
-                    .metrics(ResourceCategory::StagingBuffers)
-                    .pinned_bytes,
+                snap.category(
+                    ledger.canonical_host_domain(),
+                    ResourceCategory::StagingBuffers,
+                )
+                .pinned_bytes,
                 expected_budget.total_host_bytes
             );
         }
@@ -2948,8 +2949,11 @@ mod device_tests {
         drop(ring);
         let after = ledger.snapshot();
         assert_eq!(
-            after.domains[ledger.canonical_host_domain().index()]
-                .metrics(ResourceCategory::StagingBuffers)
+            after
+                .category(
+                    ledger.canonical_host_domain(),
+                    ResourceCategory::StagingBuffers,
+                )
                 .pinned_bytes,
             0,
             "dropping ring must drain transfers and release all pinned staging bytes"

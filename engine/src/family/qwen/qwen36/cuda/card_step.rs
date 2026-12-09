@@ -45,7 +45,7 @@ use crate::kernels::cuda::peer_ring::{
 use std::sync::Arc;
 
 use crate::kernels::cuda::{
-    Admission, CudaContext, DeviceArena, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream,
+    Admission, CudaContext, DeviceArena, DeviceBuffer, DeviceRange, DeviceStream,
 };
 
 /// One card's device allocations. Field order is drop order; every buffer
@@ -414,7 +414,7 @@ mod device_tests {
         for (sync_broadcasts, async_broadcasts) in
             [(false, false), (true, false), (false, true), (true, true)]
         {
-            stack.sync_broadcasts = sync_broadcasts;
+            stack.transport.sync_broadcasts = sync_broadcasts;
             stack.set_async_broadcasts_for_test(async_broadcasts);
             for _ in 0..32 {
                 for message in 0..3 {

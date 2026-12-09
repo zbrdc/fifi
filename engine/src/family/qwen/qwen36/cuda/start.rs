@@ -1327,7 +1327,7 @@ fn make_multi(
     // much sliced mass leaves the card for pinned host RAM at load. The
     // receipt's reason line says which candidate won and why.
     let waterfill = std::env::var_os("Q36_P2P_WATERFILL").is_some_and(|v| v == "1");
-    let mut planned = None;
+    let planned;
     let even_table;
     let table: &ShardTable = if waterfill {
         let mut profiles = profiles_from_facts(&facts);
