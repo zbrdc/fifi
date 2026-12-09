@@ -43,8 +43,8 @@ pub(crate) struct VisitStateSpec {
 pub(crate) struct State<B = DefaultBuffer> {
     rows: usize,
     /// Contract 4 session-state epoch: advanced through `State::lifecycle(StateTransition)`
-    /// by every rewind, rollback, restore or reset; never by a capacity growth
-    /// (`keep::put_back`, `keep::reset_running`) and read at a checkpoint.
+    /// by every rewind, rollback, restore or reset; never by a capacity growth or a backing
+    /// replacement, and read at a checkpoint.
     epoch: std::sync::atomic::AtomicU64,
     /// Contract 4: the kind that last advanced the epoch (0 = untouched).
     last_transition: std::sync::atomic::AtomicU8,
@@ -299,13 +299,14 @@ impl<B> State<B> {
     /// state were replaced since it was built.
     #[allow(
         dead_code,
-        reason = "read with the epoch at a checkpoint by the session-state identity's first production consumer"
+        reason = "read by the async snapshot import with native-cuda; on the other builds it is read with the epoch at a checkpoint by the session-state identity's first production consumer"
     )]
     pub(crate) fn backing_generation(&self) -> u64 {
         self.backing.load(std::sync::atomic::Ordering::Relaxed)
     }
     /// Contract 4 backing change: the state moved to other physical buffers with its rows
-    /// and lifecycle epoch intact. Only [`Self::grow_cuda`] does this today.
+    /// and lifecycle epoch intact: capacity growth ([`Self::grow_cuda`]) and an attend-cache
+    /// replacement ([`Self::replace_attend_cache`]).
     fn rebacked(&self) {
         self.backing
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -612,6 +613,9 @@ impl State<DefaultBuffer> {
         meta.physical_rows = physical_rows;
         meta.k_scales_offset = k_so;
         meta.v_scales_offset = v_so;
+        // Contract 4: the rows and the lifecycle epoch are unchanged, but every device offset
+        // planned against the old planes (an async import begun earlier) is stale from here on.
+        self.rebacked();
         Ok(())
     }
 
@@ -1790,6 +1794,7 @@ impl State {
             span_pos: 0,
             in_flight: [false; 2],
             cur: 0,
+            backing: self.backing_generation(),
         })
     }
 
@@ -1864,6 +1869,9 @@ pub(crate) struct AsyncSnapshotImport {
     span_pos: usize,
     in_flight: [bool; 2],
     cur: usize,
+    /// Contract 4: the backing generation whose buffers the spans' device offsets were planned
+    /// against; a state of another generation refuses every further step.
+    backing: u64,
 }
 
 #[cfg(feature = "native-cuda")]
@@ -1882,6 +1890,14 @@ impl AsyncSnapshotImport {
     ///
     /// Returns `Ok(true)` once every span has been copied and both staging slots are released;
     /// callers must then fence the compute stream behind `copy_stream` via a [`DeviceEvent`].
+    ///
+    /// Contract 4: the spans carry device offsets planned against the buffers of one backing
+    /// generation. When the state has grown or its attend cache was replaced since the import
+    /// began, every further [`Self::step`] fails closed with [`EngError::BadRequest`] before any
+    /// DMA is enqueued. Chunks enqueued by earlier steps target the buffers they were planned
+    /// for; the caller owns those buffers until its fence behind `copy_stream` has passed, so a
+    /// consumer that may replace the backing finishes, cancels or drops the import and fences
+    /// first.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(
         &mut self,
@@ -1893,6 +1909,14 @@ impl AsyncSnapshotImport {
         blocking: bool,
     ) -> Result<bool, EngError> {
         let res = (|| -> Result<bool, EngError> {
+            // Contract 4: fail closed on a state of another backing before anything is enqueued.
+            if state.backing_generation() != self.backing {
+                return Err(EngError::BadRequest(format!(
+                    "async snapshot import: the state is at backing generation {} and the import was planned for {}; begin a new import",
+                    state.backing_generation(),
+                    self.backing
+                )));
+            }
             // 1. Reclaim any completed staging slots non-blockingly first.
             for slot_idx in 0..2 {
                 if self.in_flight[slot_idx]
@@ -4566,6 +4590,7 @@ mod tests {
         }
         record_device_test_passed(NAME);
     }
+    #[cfg(feature = "native-cuda")]
     fn small_layout(rows: usize) -> StepStateLayout {
         uniform_layout(
             1,
@@ -4680,6 +4705,7 @@ mod tests {
         stream.synchronize().expect("sync");
     }
 
+    #[cfg(feature = "native-cuda")]
     #[test]
     fn a_delta_checkpoint_set_of_another_backing_is_refused_without_advancing_the_epoch() {
         if !crate::kernels::cuda::device_present(
@@ -4736,5 +4762,215 @@ mod tests {
             (state.epoch() + 1, Some(StateTransition::Rollback))
         );
         stream.synchronize().expect("sync");
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn replacing_the_attend_cache_advances_the_backing_generation_and_keeps_the_epoch() {
+        if !crate::kernels::cuda::device_present(
+            "replacing_the_attend_cache_advances_the_backing_generation_and_keeps_the_epoch",
+        ) {
+            return;
+        }
+        use crate::family::step::scratch::Alloc as _;
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let zeroed =
+            crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx));
+        let mut state = State::from_layout(&zeroed, &small_layout(16)).expect("state");
+        let (epoch, backing) = (state.epoch(), state.backing_generation());
+        let (shape, k_format, v_format) = {
+            let meta = &state.visit_meta[0];
+            (
+                meta.row_shape,
+                meta.k_format.expect("key plane"),
+                meta.v_format.expect("value plane"),
+            )
+        };
+        let (_, k_bytes) = standalone_plane_layout(k_format, shape, 32).expect("key layout");
+        let (_, v_bytes) = standalone_plane_layout(v_format, shape, 32).expect("value layout");
+        let planes = |rows: usize| {
+            let (_, k) = standalone_plane_layout(k_format, shape, rows).expect("key layout");
+            let (_, v) = standalone_plane_layout(v_format, shape, rows).expect("value layout");
+            (
+                zeroed.zeroed(k).expect("key plane"),
+                zeroed.zeroed(v).expect("value plane"),
+            )
+        };
+        let (small, right) = planes(16);
+        assert!(
+            state.replace_attend_cache(0, small, right, 32).is_err(),
+            "a plane of another size is refused"
+        );
+        assert_eq!(
+            state.backing_generation(),
+            backing,
+            "a refused replacement keeps the backing"
+        );
+        for _ in 0..2 {
+            let (k, v) = planes(32);
+            state.replace_attend_cache(0, k, v, 32).expect("replace");
+        }
+        assert_eq!(
+            (state.epoch(), state.last_transition()),
+            (epoch, None),
+            "a replacement is not a lifecycle transition"
+        );
+        assert_eq!(
+            state.backing_generation(),
+            backing + 2,
+            "each replacement records the next backing"
+        );
+        let mut policy =
+            crate::family::step::replay::GraphBudgetPolicy::<(usize, u64)>::with_bytes_per_node(
+                100 * 1024,
+                4096,
+            )
+            .expect("policy");
+        let _ = policy.admit((0, state.backing_generation()), 5);
+        assert!(
+            policy
+                .invalidate_if_key_changed(state.backing_generation())
+                .is_empty(),
+            "the same backing keeps the captured graphs"
+        );
+        let (k, v) = planes(32);
+        state.replace_attend_cache(0, k, v, 32).expect("replace");
+        assert_eq!(
+            policy.invalidate_if_key_changed(state.backing_generation()),
+            vec![(0, backing + 2)],
+            "a graph owner keyed on the backing generation drops what it captured before"
+        );
+        assert_eq!(state.backing_generation(), backing + 3);
+        stream.synchronize().expect("sync");
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn a_stale_async_import_fails_closed_and_a_cancelled_one_leaves_the_state_alone() {
+        if !crate::kernels::cuda::device_present(
+            "a_stale_async_import_fails_closed_and_a_cancelled_one_leaves_the_state_alone",
+        ) {
+            return;
+        }
+        use crate::family::step::scratch::Alloc as _;
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let copy = ctx.stream().expect("copy stream");
+        let mut stage = SnapshotStage::new(&ctx).expect("stage");
+        let zeroed =
+            crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx));
+        let src = State::from_layout(&zeroed, &small_layout(32)).expect("source");
+        let mut dst = State::from_layout(&zeroed, &small_layout(64)).expect("destination");
+        let ring_bytes: Vec<u8> = (0..64).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+        src.delta_buffers()
+            .expect("source delta")
+            .0
+            .write_at_enqueue(&stream, 0, &ring_bytes)
+            .expect("seed the source ring");
+        stream.synchronize().expect("sync");
+        let snap = src.export_cuda_snapshot(&stream, 24).expect("export");
+        let ring_of = |state: &State| {
+            let ring = state.delta_buffers().expect("delta buffers").0;
+            let mut got = vec![0u8; ring.bytes()];
+            ctx.download(ring, &mut got).expect("download");
+            got
+        };
+        assert!(ring_of(&dst).iter().all(|&b| b == 0), "a new state is zero");
+
+        // A capacity growth between begin and step: the import is refused and writes nothing.
+        let mut import = dst.begin_cuda_snapshot_import_async(&snap).expect("begin");
+        let grown = dst
+            .grow_cuda(&ctx, &stream, &small_layout(96), 24)
+            .expect("growth");
+        let refused = import.step(&grown, &ctx, &copy, &mut stage, 8, true);
+        assert!(
+            matches!(refused, Err(EngError::BadRequest(_))),
+            "an import planned for the previous backing fails closed: {refused:?}"
+        );
+        assert!(
+            ring_of(&grown).iter().all(|&b| b == 0),
+            "the refused step wrote nothing into the new backing"
+        );
+        assert_eq!(
+            (
+                grown.epoch(),
+                grown.last_transition(),
+                grown.backing_generation()
+            ),
+            (1, Some(StateTransition::Restore), 1),
+            "begin recorded the restore once; the refusal recorded nothing more"
+        );
+
+        // An attend-cache replacement between begin and step, in place.
+        let mut again = dst
+            .begin_cuda_snapshot_import_async(&snap)
+            .expect("begin again");
+        let (shape, k_format, v_format) = {
+            let meta = &dst.visit_meta[0];
+            (
+                meta.row_shape,
+                meta.k_format.expect("key plane"),
+                meta.v_format.expect("value plane"),
+            )
+        };
+        let (_, k_bytes) = standalone_plane_layout(k_format, shape, 32).expect("key layout");
+        let (_, v_bytes) = standalone_plane_layout(v_format, shape, 32).expect("value layout");
+        dst.replace_attend_cache(
+            0,
+            zeroed.zeroed(k_bytes).expect("key plane"),
+            zeroed.zeroed(v_bytes).expect("value plane"),
+            32,
+        )
+        .expect("replace");
+        let refused = again.step(&dst, &ctx, &copy, &mut stage, 8, true);
+        assert!(
+            matches!(refused, Err(EngError::BadRequest(_))),
+            "an import planned for the replaced planes fails closed: {refused:?}"
+        );
+        assert!(
+            ring_of(&dst).iter().all(|&b| b == 0),
+            "the refused step wrote nothing into the replaced state"
+        );
+        assert_eq!(
+            (dst.epoch(), dst.last_transition(), dst.backing_generation()),
+            (2, Some(StateTransition::Restore), 1)
+        );
+
+        // An import begun after the replacement runs to completion on the same stage.
+        let mut fresh = dst
+            .begin_cuda_snapshot_import_async(&snap)
+            .expect("fresh begin");
+        while !fresh
+            .step(&dst, &ctx, &copy, &mut stage, 8, true)
+            .expect("fresh import")
+        {}
+        assert_eq!(ring_of(&dst), ring_bytes, "the fresh import landed");
+        assert_eq!(dst.epoch(), 3, "exactly one restore");
+
+        // Cancelling = dropping an import that has not finished. The caller fences behind the
+        // copy stream before it touches the state again; nothing else moves.
+        let mut cancelled = grown
+            .begin_cuda_snapshot_import_async(&snap)
+            .expect("begin to cancel");
+        let _ = cancelled
+            .step(&grown, &ctx, &copy, &mut stage, 1, false)
+            .expect("one step");
+        drop(cancelled);
+        copy.synchronize().expect("the caller's fence");
+        assert_eq!(grown.epoch(), 2, "cancelling records nothing more");
+        let mut after = grown
+            .begin_cuda_snapshot_import_async(&snap)
+            .expect("begin after cancel");
+        while !after
+            .step(&grown, &ctx, &copy, &mut stage, 8, true)
+            .expect("import after cancel")
+        {}
+        assert_eq!(
+            ring_of(&grown),
+            ring_bytes,
+            "the import after cancel landed"
+        );
+        assert_eq!(grown.epoch(), 3);
     }
 }
