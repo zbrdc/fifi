@@ -8237,7 +8237,7 @@ mod tests {
         let tokenizer = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).expect("tokenizer");
         let generation = GenerationState::new(IncrementalDecoder::new(&tokenizer));
         let mut session = <Spy as ExecutorOps>::Session::default();
-        let (reply, received) = tokio::sync::oneshot::channel();
+        let (reply, mut received) = tokio::sync::oneshot::channel();
         let (events, mut event_rx) = tokio::sync::mpsc::channel(8);
         let (state, _state_rx) = tokio::sync::oneshot::channel::<super::JobState>();
         let shared = super::Shared::new();

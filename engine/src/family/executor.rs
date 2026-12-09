@@ -2305,7 +2305,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{BatchPolicy, ExecutorOps, GenerationState, KEPT_LIMITS, SerialDecode};
+    use super::{BatchPolicy, ExecutorOps, GenerationState, KEPT_LIMITS, Result, SerialDecode};
     use crate::EngError;
     use crate::family::sampler::{Sampler, SamplingParams};
     use crate::family::session::{DecodeSession, Kept, SaveKind, StoreLimits, TokenStepper};
@@ -4840,19 +4840,25 @@ mod tests {
                 &[]
             }
 
-            fn reset(&mut self, _st: &mut Self::Session) -> Result<()> {
+            fn reset(&mut self, _st: &mut Self::Session) -> std::result::Result<(), EngError> {
                 Ok(())
             }
 
-            fn prefill(&mut self, _st: &mut Self::Session, _toks: &[u32]) -> Result<()> {
+            fn prefill(
+                &mut self,
+                _st: &mut Self::Session,
+                _toks: &[u32],
+            ) -> std::result::Result<(), EngError> {
                 Ok(())
             }
+
+            fn boundary(&mut self, _st: &mut Self::Session) {}
 
             fn decode(
                 &mut self,
                 _st: &mut Self::Session,
                 _generation: &mut GenerationState,
-            ) -> Result<DecodeBatch> {
+            ) -> std::result::Result<DecodeBatch, EngError> {
                 Err(EngError::BadRequest("no score arm".into()))
             }
         }

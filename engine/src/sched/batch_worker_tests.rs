@@ -5389,7 +5389,7 @@ fn a_batch_job_cancelled_before_it_starts_reports_one_cancellation() {
 fn a_pooled_score_is_refused_before_admission_and_returns_the_score_error() {
     let log = Log::default();
     let (engine, release) = start(WindowFake::new(&log));
-    let (job, events, reply) = Job::new_score(
+    let (job, events, mut reply) = Job::new_score(
         vec![0, 1],
         generation(1),
         ScoreRequest {
