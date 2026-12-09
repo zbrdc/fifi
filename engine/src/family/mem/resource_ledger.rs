@@ -2654,7 +2654,7 @@ impl ResourceLedger {
         self.set_domain_overhead_locked(&book, domain, static_reserve_bytes, external_usage_bytes);
     }
 
-    /// Hot-path atomic update of `backed_bytes` and `occupied_bytes` for `(domain, category)`.
+    /// Hot-path update of `backed_bytes` and `occupied_bytes` for `(domain, category)`.
     #[cfg(test)]
     #[inline]
     pub(super) fn update_backing(
@@ -2664,9 +2664,13 @@ impl ResourceLedger {
         backed_bytes: u64,
         occupied_bytes: u64,
     ) {
-        let slot = &self.slots[domain.index()][category.index()];
-        slot.backed_bytes.store(backed_bytes, Ordering::Relaxed);
-        slot.occupied_bytes.store(occupied_bytes, Ordering::Relaxed);
+        let mut book = self.lock_book();
+        let _pub = self.publish_guard(&book);
+        let slot_dom = self.slot_domain(domain);
+        let overlay = &mut book.snapshot_overlays[slot_dom.index()][category.index()];
+        overlay.backed_bytes = backed_bytes;
+        overlay.occupied_bytes = occupied_bytes;
+        let _ = self.sync_slot_locked(&book, slot_dom, category);
     }
 
     /// Domain-normalized additive increment of `backed_bytes` (returns new value).
@@ -5891,51 +5895,6 @@ mod tests {
             ResourceCategory::StagingBuffers,
             64 * MIB,
         );
-        // Second staging reservation+commit+drop must not clobber live additive pinned_bytes.
-        ledger.add_pinned_bytes(
-            PhysicalMemoryDomain::HostRam,
-            ResourceCategory::StagingBuffers,
-            32 * MIB,
-        );
-        let stage_owner =
-            ledger.register_owner(ResourceOwnerKind::Staging, "concurrent-staging-check");
-        let stage_res = ledger
-            .try_reserve(
-                stage_owner,
-                PhysicalMemoryDomain::HostRam,
-                ResourceCategory::StagingBuffers,
-                16 * MIB,
-            )
-            .expect("reserve second staging");
-        let stage_alloc = stage_res
-            .commit_bytes(16 * MIB, 16 * MIB, 16 * MIB)
-            .expect("commit second staging");
-        assert_eq!(
-            ledger
-                .snapshot()
-                .category(
-                    PhysicalMemoryDomain::HostRam,
-                    ResourceCategory::StagingBuffers,
-                )
-                .pinned_bytes,
-            160 * MIB
-        );
-        drop(stage_alloc);
-        assert_eq!(
-            ledger
-                .snapshot()
-                .category(
-                    PhysicalMemoryDomain::HostRam,
-                    ResourceCategory::StagingBuffers,
-                )
-                .pinned_bytes,
-            160 * MIB
-        );
-        ledger.sub_pinned_bytes(
-            PhysicalMemoryDomain::HostRam,
-            ResourceCategory::StagingBuffers,
-            32 * MIB,
-        );
         ledger.record_host_ledger_promises(512 * MIB);
 
         // Local NVMe budget accounting must stay isolated from RAM+VRAM effective_physical sums.
@@ -5971,6 +5930,86 @@ mod tests {
 
         let doc = snap.audit_value("e1", "part_c_m1_test");
         assert!(doc["domains"].get("local_nvme").is_some());
+    }
+
+    #[test]
+    fn pinned_bytes_survive_concurrent_staging_reservations_and_commits() {
+        let ledger = ledger_16_16(16 * GIB, 24 * GIB);
+        let first_owner = ledger.register_owner(ResourceOwnerKind::Staging, "peer-ring-stage");
+        let first_res = ledger
+            .try_reserve(
+                first_owner,
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::StagingBuffers,
+                32 * MIB,
+            )
+            .expect("reserve first staging");
+        let first_alloc = first_res
+            .commit_bytes(32 * MIB, 32 * MIB, 32 * MIB)
+            .expect("commit first staging");
+        assert_eq!(
+            ledger.add_pinned_bytes(
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::StagingBuffers,
+                32 * MIB,
+            ),
+            32 * MIB
+        );
+
+        let second_owner =
+            ledger.register_owner(ResourceOwnerKind::Staging, "concurrent-staging-check");
+        let second_res = ledger
+            .try_reserve(
+                second_owner,
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::StagingBuffers,
+                16 * MIB,
+            )
+            .expect("reserve second staging");
+        let second_alloc = second_res
+            .commit_bytes(16 * MIB, 16 * MIB, 16 * MIB)
+            .expect("commit second staging");
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers,
+                )
+                .pinned_bytes,
+            32 * MIB
+        );
+        drop(second_alloc);
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers,
+                )
+                .pinned_bytes,
+            32 * MIB
+        );
+
+        assert_eq!(
+            ledger.sub_pinned_bytes(
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::StagingBuffers,
+                32 * MIB,
+            ),
+            0
+        );
+        drop(first_alloc);
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers,
+                )
+                .pinned_bytes,
+            0
+        );
     }
 
     #[test]
