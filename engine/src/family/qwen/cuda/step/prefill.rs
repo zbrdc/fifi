@@ -15,9 +15,7 @@ use crate::family::speculate::taps::FeatureTapBuffer;
 use crate::family::step::layout::QsaIndexerSpec;
 use crate::family::step::prefill_geometry::ROW_ADD_MAX;
 use crate::family::step::recipe::{Layer, Mixer, Model, Walk};
-use crate::family::step::rows::{
-    FEW_ROWS, Out as StepOut, Rows as StepRows, VERIFY_WINDOW_ROWS, StepIo,
-};
+use crate::family::step::rows::{FEW_ROWS, Out as StepOut, Rows as StepRows, StepIo};
 use crate::family::step::scratch::{Alloc, Core, OnDevice};
 use crate::family::step::spec_host::{
     StepModelHost, TappedStep, VerifySpecState, decode_greedy_tapped_model, decode_tapped_model,
@@ -310,9 +308,7 @@ impl LoopStep<'_> {
     /// and scores in f32: a few rows always, speculative verify windows up to 8 rows, and every
     /// chunk on the decoding routes, whose tensor-core attention would round its queries.
     fn at_step_position(&self, n: usize) -> bool {
-        n <= FEW_ROWS
-            || self.exact_chunks
-            || (self.verify_window_active.get() && n <= VERIFY_WINDOW_ROWS)
+        n <= FEW_ROWS || self.exact_chunks || self.verify_window(n)
     }
 
     /// The uploads of one chunk: its embedding rows into the residual and, for one row, the
@@ -478,7 +474,7 @@ impl Model for LoopStep<'_> {
     }
 
     fn verify_window(&self, n: usize) -> bool {
-        self.verify_window_active.get() && n <= VERIFY_WINDOW_ROWS
+        self.verify_window_active.get() && n <= crate::family::step::rows::VERIFY_WINDOW_ROWS
     }
 
     fn delta_checkpoints(&self) -> Option<&DeltaCheckpoints> {
