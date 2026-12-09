@@ -1,6 +1,8 @@
 # Benchmarks
 
-This page reports what `enginesrv` delivers on tested hardware. The project measured these figures on 2 December 2026 and reported them then. The raw per-run records are not in this repository, so no figure here is independently verified from raw records. Run-to-run variance on these hosts is about 4%, so treat smaller differences as noise.
+This page reports what `enginesrv` delivers on tested hardware. The project measured these figures on 2 December 2026 and reported them then. The raw per-run records are not in this repository, so no figure here is independently verified from raw records. Fourteen figures in eight rows of the earlier version of this page have no measurement record in the source repository. Those cells now read unverified and await a measurement. The rest are taken from the measurement tables kept with the charts and benchmark scripts, except seven figures that appear only in a document: an earlier qualification report, a planning note, or the context limit recorded in `models.md`. Run-to-run variance on these hosts is about 4%, so treat smaller differences as noise.
+
+This page is organized by capability: prompt reading and token generation, context capacity, state reuse across turns, concurrent requests, memory, and numerical quality. Each section names the model, the weights, the hardware and the conditions of its runs. Model switching has no published measurement on this page; see [Share one GPU across multiple models](../how-to/single-gpu-residency.md).
 
 ## What the terms mean
 
@@ -8,14 +10,19 @@ This page reports what `enginesrv` delivers on tested hardware. The project meas
 - **Token speed** is the rate at which the engine generates reply tokens, in tokens per second.
 - **Time to first token** is the wait between sending a request and receiving the first reply token.
 - **Context length** is the number of tokens the engine holds at once. It is the prompt plus the reply.
+- **Architectural limit** is the context length the checkpoint was trained for.
+- **Configured limit** is the context length the engine's configuration or a switch allows.
+- **Admitted capacity** is the largest context startup admission accepted for a card, a weight file and a cache format.
+- **Populated execution** is a run that actually held that many tokens.
+- **Independently qualified context** is a context length an independent qualification covers for that family and hardware.
 
 Every figure comes from a request sent to `enginesrv` over HTTP, unless a table says otherwise. The MLX-LM figures come from a Python process with no HTTP server.
 
 Each section names the model, the weights, the hardware, the context length and the conditions of the run. Where the source of a run does not record a condition, the section says so.
 
-The renderer generates each chart on this page from `scripts/charts/measurements.json`. Every number in a chart has a record there that points to the table and row of the source that reported it (the `scripts/charts/README.md` chart process notes live in the source repository and are not included in this publication).
+The renderer generates each chart on this page from `scripts/charts/measurements.json`. Every number in a chart has a record there that points to the table and row of the source that reported it (the record and the `scripts/charts/README.md` chart process notes live in the source repository and are not included in this publication).
 
-## One RTX 3090 (24 GB): Qwen3.6-35B-A3B
+## Prompt reading and token generation on one RTX 3090 (24 GB)
 
 `Qwen3.6-35B-A3B` with `Q4_K_M` weights is the main model for a 24 GB card. The reference engine is `llama.cpp` build 12768 on the same card with the same weights. fifi used its default 8-bit KV cache and llama.cpp its default 16-bit KV cache. The head-to-head run held a 21 GiB lease of VRAM on the card.
 
@@ -34,11 +41,11 @@ The renderer generates each chart on this page from `scripts/charts/measurements
 | 32K | 5,054 | 4,184 |
 | 128K | 2,960 | out of memory |
 
-fifi reads a 4K prompt 45% faster than llama.cpp and a 32K prompt 21% faster. At 128K, llama.cpp cannot hold the context with its default 16-bit KV cache, so it has no figure. For a 32K prompt, fifi used 34% less GPU energy than llama.cpp: 2,092 J against 3,157 J.
+fifi reads a 4K prompt 45% faster than llama.cpp and a 32K prompt 21% faster. At 128K, llama.cpp cannot hold the context with its default 16-bit KV cache, so it has no figure. The source also compared GPU energy for a 32K prompt; those figures are unverified.
 
 ### Token speed by context length
 
-This run compares the two KV cache formats at four context lengths. The source of the run does not record the weight quantization.
+This run compares the two KV cache formats at four context lengths. Each row is a populated execution at that length. The source of the run does not record the weight quantization.
 
 | Context length | 8-bit KV cache (tokens/s) | 16-bit KV cache (tokens/s) |
 | ---: | ---: | ---: |
@@ -47,15 +54,15 @@ This run compares the two KV cache formats at four context lengths. The source o
 | 128K | 137.3 | 96.4 |
 | 256K | 108.2 | out of memory |
 
-The default 8-bit KV cache stores each token in half the memory of a 16-bit cache. That is why the 8-bit cache reaches 256K in this run. It also reads less memory for each generated token, so it is faster at every length. See [what the numbers cost in accuracy](#what-the-numbers-cost-in-accuracy) for the quality change.
+The default 8-bit KV cache stores each token in half the memory of a 16-bit cache. That is why the 8-bit cache reaches 256K in this run. It also reads less memory for each generated token, so it is faster at every length. See [what the numbers cost in accuracy](#numerical-quality) for the quality change.
 
 Startup admission with `Q4_K_M` weights stops at 237,778 tokens on the full card. Do not read the 256K row as a `Q4_K_M` figure.
 
 With a short prompt of 2K to 4K tokens, fifi generates 155 to 168 tokens per second over HTTP. llama.cpp generates about 167 tokens per second in the same comparison. The two engines are within about 7% at short lengths.
 
-## How much context fits on one 24 GB card
+## Context capacity on one 24 GB card
 
-fifi computes the memory a model needs before it loads weights. It admits the largest context that fits and refuses to start when the requested context does not fit.
+fifi computes the memory a model needs before it loads weights. The table below is `Qwen3.6-35B-A3B` on one RTX 3090 (24 GB) at three weight quantizations. It admits the largest context that fits, the admitted capacity, and refuses to start when the requested context does not fit.
 
 <p align="center">
   <picture>
@@ -66,18 +73,18 @@ fifi computes the memory a model needs before it loads weights. It admits the la
 
 | Weights | Size on disk (GiB) | Largest context, 16-bit KV | Largest context, 8-bit KV | Free VRAM at the largest 8-bit context (MiB) | 32K perplexity |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `Q4_K_M` | 19.02 | 126,524 | 237,778 | 362 | 4.493 |
-| `UD-IQ4_XS` | 16.51 | 258,390 | 262,144 | 2,698 | 4.665 |
-| `UD-IQ3_XXS` | 12.30 | 262,144 | 262,144 | 7,095 | 4.782 |
+| `Q4_K_M` | 19.02 | 126,524 | 237,778 | 362 | unverified |
+| `UD-IQ4_XS` | 16.51 | 258,390 | 262,144 | 2,698 | unverified |
+| `UD-IQ3_XXS` | 12.30 | 262,144 | 262,144 | unverified | unverified |
 
 - Pick `Q4_K_M` for the best quality.
 - Pick `UD-IQ4_XS` when a desktop display shares the card.
 - Pick `UD-IQ3_XXS` when you want the most free memory for several sessions.
-- Avoid `Q3_K_M`. It reads a 4K prompt at 1,739 tokens per second, slower than `UD-IQ3_XXS`, and its 32K perplexity is 4.752.
+- Avoid `Q3_K_M`. It reads a 4K prompt at 1,739 tokens per second, slower than `UD-IQ3_XXS`; its 32K perplexity is unverified.
 
-The ceiling for this model is 262,144 tokens. The two smaller weight files reach it with either cache.
+The configured limit for this model is 262,144 tokens. The two smaller weight files reach it with either cache.
 
-## A follow-up turn in a long conversation
+## State reuse across turns
 
 A chat client sends the whole conversation again on every turn. fifi saves the state of the conversation after each turn. On the next turn it restores that state and reads only the new tokens. The table lists the wait for the first token of that next turn. The runs use `Q4_K_M` weights on the RTX 3090. The source does not record the KV cache format.
 
@@ -90,23 +97,23 @@ A chat client sends the whole conversation again on every turn. fifi saves the s
 
 | Conversation length | Cold prompt (s) | From NVMe (s) | From RAM (s) | llama.cpp prompt cache (s) |
 | ---: | ---: | ---: | ---: | ---: |
-| 32K | 8.31 | 0.82 | 0.05–0.13 | 3.95 |
+| 32K | 8.31 | 0.82 | 0.13 (lower bound unverified) | 3.95 |
 | 67K | 20.31 | 1.36 | not measured | not measured |
 | 128K | 47.20 | 1.31 | not measured | not measured |
 
 The 32K and 67K rows read from NVMe after the operating system dropped the file from its cache. The 128K row reads from NVMe after a full server restart. Every restored turn produced the same tokens as a cold prompt.
 
-A 32K follow-up turn used 118.8 J of GPU energy. A cold prompt of the same length used 2,621.8 J.
+GPU energy for a 32K follow-up turn and for a cold prompt of the same length is unverified.
 
-Raon-1-mini with `Q4_K_M` weights on the same card restores a 144K conversation from RAM in 0.57 s. A cold prompt of that length takes 67.31 s.
+Raon-1-mini with `Q4_K_M` weights on the same card restores a 144K conversation from RAM in 0.57 s. The cold-prompt time for that length is unverified.
 
 Restoring from NVMe is not always faster. On Inkling 2 Mini, a prompt of about 1.3K tokens takes 2.76 s to restore and 0.68 s to compute cold. The source does not record the hardware or the weights of this run. The engine compares the two costs and computes the prompt when that is faster.
 
-In one coding session with `Q4_K_M` weights on the same card, fifi served 113 turns with 16 subagents. It reused 95.9% of the prompt tokens and returned no HTTP errors.
+In one coding session with `Q4_K_M` weights on the same card, fifi served 113 turns with 16 subagents. It returned no HTTP errors; the share of prompt tokens it reused is unverified.
 
-## Eight requests at once
+## Concurrent requests
 
-The test sends eight 2,000-token prompts at the same time. The source does not record the reply length or the llama.cpp server settings.
+The test sends eight 2,000-token prompts to `Qwen3.6-35B-A3B` with `Q4_K_M` weights on one RTX 3090 (24 GB) at the same time. The source does not record the reply length or the llama.cpp server settings.
 
 <p align="center">
   <picture>
@@ -125,7 +132,7 @@ fifi serves the eight requests in one batch but does not merge their matrix mult
 
 All 16 fifi replies matched the reply of the same request sent alone. None of the 16 llama.cpp replies matched.
 
-## Apple M4 Max (36 GB): fifi and MLX-LM
+## Prompt reading, token generation and memory on an Apple M4 Max (36 GB)
 
 On this Mac, fifi uses its native Metal backend. It selects Metal by default when the working set is at least 28 GiB. Set `FIFI_Q36_METAL=0` to use the MLX backend instead.
 
@@ -142,33 +149,33 @@ On this Mac, fifi uses its native Metal backend. It selects Metal by default whe
 | Prompt speed, 32K (tokens/s) | 953 | 1,221 |
 | Token speed, 4K (tokens/s) | 76.7 | 115.3 |
 | Token speed, 32K (tokens/s) | 65.2 | 95.4 |
-| Process memory (GiB) | 1.88–6.43 | about 20 |
+| Process memory (GiB) | 6.43 (lower figures unverified) | about 20 |
 
-MLX-LM is faster on a single turn. It runs inside a Python process with no HTTP server, and it reads its own 4-bit weights. fifi serves over HTTP and maps `Q4_K_M` weights from disk, so it uses far less memory: 1.88–6.43 GiB across these runs against about 20 GiB. That leaves room for other applications and for longer contexts.
+MLX-LM is faster on a single turn. It runs inside a Python process with no HTTP server, and it reads its own 4-bit weights. fifi serves over HTTP and maps `Q4_K_M` weights from disk, so it uses far less memory: 6.43 GiB in the recorded run against about 20 GiB; lower figures from other runs are not verified. That leaves room for other applications and for longer contexts.
 
-fifi reads a 250K prompt at 274 tokens per second and generates at 23.6 tokens per second. The fifi MLX backend, with 4-bit MLX weights, generates at 16.7 tokens per second at that length. A 32K follow-up turn starts in 1.10 s.
+fifi reads a 250K prompt at 274 tokens per second; its generation speed at that length is unverified. The fifi MLX backend, with 4-bit MLX weights, generates at 16.7 tokens per second at that length. A 32K follow-up turn starts in 1.10 s.
 
-## Other models
+## Conditions across other models
 
-| Model | System | Weights | Prompt speed (tokens/s) | Token speed (tokens/s) | Largest context (tokens) |
-| --- | --- | --- | ---: | ---: | ---: |
-| Raon-1-mini (28B) | RTX 3090 (24 GB) | `Q4_K_M` | 4,857 at 8K | 104.9 at 8K | 262,144 |
-| Nemotron Bolt E4B | RTX 3090 (24 GB) | `Q4_K_M` | 2,767 at 4K | 85.1 at 4K | 65,536 |
-| Inkling 2 Mini | RTX 3090 (24 GB) | GGUF, quantization not recorded | 2,683 at 32K | 65.7–87.5 | not recorded |
-| Qwen3.8 Flash-Next (80B) | RTX 3090 (24 GB) | EXL3 3.05 bpw | 66–72 at 4K | 23–29 | 262,144 |
-| Inkling 2 Mini | M4 Max (36 GB) | safetensors | about 255 at 2K | 31.1 at 2K | 262,144 |
-| Mellum 2.1 | M4 Max (36 GB) | `Q8_0` | 1,693 at 4K | 106.2–114.8 at 4K | 32,768 |
-| Flint | M4 Max (36 GB) | MLX `int4` | 1,366 at 4K | 48.5 at 4K | 32,768 |
+| Model | System | Weights | Prompt speed (tokens/s) | Token speed (tokens/s) | Context (tokens) | Basis |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| Raon-1-mini (28B) | RTX 3090 (24 GB) | `Q4_K_M` | unverified at 8K | 104.9 at 8K | 262,144 | configured limit |
+| Nemotron Bolt E4B | RTX 3090 (24 GB) | `Q4_K_M` | unverified at 4K | unverified at 4K | 65,536 | auto-sized, typical on 24 GB (not a measured run) |
+| Inkling 2 Mini | RTX 3090 (24 GB) | GGUF, quantization not recorded | unverified at 32K | unverified | not recorded | not recorded |
+| Qwen3.8 Flash-Next (80B) | RTX 3090 (24 GB) | EXL3 3.05 bpw | 66–72 at 4K | 23–29 | 262,144 | configured limit |
+| Inkling 2 Mini | M4 Max (36 GB) | safetensors | about 255 at 2K | 31.1 at 2K | 262,144 | independently qualified context |
+| Mellum 2.1 | M4 Max (36 GB) | `Q8_0` | unverified at 4K | 106.2 at 4K (upper bound unverified) | 32,768 | independently qualified context |
+| Flint | M4 Max (36 GB) | MLX `int4` | unverified at 4K | unverified at 4K | 32,768 | configured limit |
 
-Largest context is what startup admission accepted. The source states the KV cache format for two rows: 8-bit for Raon-1-mini and 16-bit for Inkling 2 Mini on the M4 Max.
+The basis column says what each context figure is. A configured limit is what the engine's configuration allows. An independently qualified context is one an independent qualification covers. Admitted capacity is what startup admission accepted. None of them is a measured inference result. The Nemotron Bolt figure is the value `models.md` records as typical on a 24 GB card when the context is auto-sized; it is not a measured inference result. The source states the KV cache format for two rows: 8-bit for Raon-1-mini and 16-bit for Inkling 2 Mini on the M4 Max.
 
 A range is the spread across the runs in the source. The source does not record what differs between them.
 
-Qwen3.8 Flash-Next has 80B parameters, so its weights do not fit in 24 GB of VRAM. The engine streams the expert weights from host RAM, which limits both speeds. It needs at least 14.18 GiB of VRAM.
+Qwen3.8 Flash-Next has 80B parameters, so its weights do not fit in 24 GB of VRAM. The engine streams the expert weights from host RAM, which limits both speeds. Its VRAM requirement is unverified.
 
-## What the numbers cost in accuracy
+## Numerical quality
 
-The 8-bit KV cache changes the output of the model slightly. In the long-context decode run, perplexity at 32K is 4.526 with the 8-bit cache and 4.516 with the 16-bit cache. The gap between the two caches is 0.010 at 32K, 0.002 at 64K and 0.007 at 128K. At 256K the 16-bit cache does not fit, so there is no 16-bit figure.
+The source reports that the 8-bit KV cache changes the output of the model slightly; the perplexity figures behind that statement are unverified. At 256K the 16-bit cache does not fit, so there is no 16-bit figure.
 
 A retrieval test in the same run places 8 facts in the prompt and asks for all 8. It passed 8 of 8 at every length from 32K to 256K with the 8-bit cache.
 

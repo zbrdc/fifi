@@ -68,8 +68,8 @@ Request fields on `POST /v1/chat/completions`:
 | `top_k` | `generation_config.json`, else `0` | `0` disables top-k filtering. |
 | `stop` | none | Stop string or array of strings matched on decoded text. |
 | `tools` | none | OpenAI function tool definitions. |
-| `tool_choice` | `auto` | `auto` or `none` (`required` and named functions return `400`). |
-| `response_format` | `text` | `json_object` and `json_schema` return `400` (no constrained decoding). |
+| `tool_choice` | `auto` | `none`, `auto`, `required`, or a named function object. A forced choice cannot be combined with a JSON output constraint. |
+| `response_format` | `text` | `text`, `json_object` or `json_schema`. JSON constraints cannot be combined with a forced `tool_choice`. An engine that does not enforce output constraints refuses them with `400`; `GET /v1/system` reports `grammar_constrained` per engine. |
 | `x-thinking` | `default` | `on`, `off`, or `default` (`400` on model-controlled `flint`). |
 | `chat_template_kwargs` | none | Accepts `enable_thinking` (`true` or `false`). |
 | `reasoning_effort` | none | `none`, `minimal`, `low`, `medium`, `high`, or `xhigh` matching `engines[].capabilities.thinking.efforts` on `GET /v1/system`. |
@@ -83,8 +83,8 @@ Reply messages include `content`, optional `tool_calls`, and optional `reasoning
 
 `POST /v1/responses` implements the stateless OpenAI Responses API over the same engine, tool, and prefix-reuse pipeline as chat completions:
 
-- **Accepted fields**: `model`, `input` (string or array of `message`, `reasoning`, `function_call`, and `function_call_output` items), `instructions`, `tools` (`function`, `custom`, and `namespace` tools), `tool_choice` (`"auto"` or `"none"`), `reasoning` (`effort`, `summary`), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `stream`, `store` (`false` or omitted), `x-engine`, `x-session`, and `x-thinking`.
-- **Stateless contract**: `store: true`, `previous_response_id`, `conversation`, `background: true`, `include`, hosted built-in tools, and `text.format` of `json_object` or `json_schema` return `400`.
+- **Accepted fields**: `model`, `input` (string or array of `message`, `reasoning`, `function_call`, and `function_call_output` items), `instructions`, `tools` (`function`, `custom`, and `namespace` tools), `tool_choice` (`"auto"`, `"none"`, `"required"`, or a named function), `reasoning` (`effort`, `summary`), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `stream`, `store` (`false` or omitted), `x-engine`, `x-session`, and `x-thinking`.
+- **Stateless contract**: `store: true`, `previous_response_id`, `conversation`, `background: true`, `include` and hosted built-in tools return `400`. `text.format` of `json_object` or `json_schema` is accepted, and cannot be combined with a forced `tool_choice`.
 - **Streaming & usage**: `stream: true` emits `response.created`, `response.in_progress`, output item and content delta events, and terminal `response.completed` / `response.incomplete` / `response.failed` events. `usage` reports `input_tokens`, `input_tokens_details.cached_tokens`, `output_tokens`, `output_tokens_details.reasoning_tokens`, and `total_tokens`.
 
 ## Completions

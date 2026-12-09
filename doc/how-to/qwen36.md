@@ -92,7 +92,7 @@ Prerequisites on Linux:
    | `qwen36-cuda-3090-kv8-prefix-262k.json` | 262,144 | Full 256K ceiling (use `UD-IQ4_XS` / `UD-IQ3_XXS` alongside a desktop GUI, or a headless 24 GB card). |
    | `qwen36-rtx3090-24gb-fp16kv.json` | 98,304 | 16-bit FP16 KV cache on specialist `QwenResidentStep` (port `18795`). |
 
-   See [Benchmarks](../explanation/benchmarks.md#how-much-context-fits-on-one-24-gb-card) for quantization comparisons.
+   See [Benchmarks](../explanation/benchmarks.md#context-capacity-on-one-24-gb-card) for quantization comparisons.
 
 5. Update `model_dir` and `tokenizer_dir` in your chosen profile, then start the server:
 

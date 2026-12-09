@@ -13,9 +13,12 @@
 | `qwen3_8_flash_next` | Qwen3.8-Flash-Next (80B-A3B) | experimental (MLX) | experimental (EXL3; GGUF opt-in) | EXL3 pack (`cuda_decode: true` default on Linux CUDA) or opt-in GGUF (`FIFI_FLASH_NEXT_GGUF=1`). |
 | `sensenova` | SenseNova-Loop-9B (text) | CPU (`<= 4,096` ctx) | opt-in (`FIFI_SENSENOVA_CUDA=1`) | `sensenova/SenseNova-Loop-9B-GGUF` (`--family sensenova`). |
 | `qwen3_8_27b_dense` | Qwen3.8-27B (dense) | in source tree (MLX) | no | Not qualified end to end; single-sequence MLX only. |
-| `fake` | Deterministic test fixture | yes | yes | Built-in echo engine; loads no weights. |
+| `minicpm5` | MiniCPM5 | no | **yes** (GGUF; implemented, not qualified) | MiniCPM5 GGUF (`general.architecture` = `minicpm5_moe`). No performance figures are published. |
+| `fake` | Deterministic test fixture (not a model family) | yes | yes | Built-in echo engine; loads no weights. |
 
-See [Serve a model without a config file](../how-to/serve-a-model.md) for CLI auto-detection rules. The table's qualification words (`merged`, `measured`, `qualified`, `enabled by default`) name how far each model is qualified.
+The table lists twelve `family` ids for eleven model architectures: `inkling2_mini` and `inkling2_loop` are the two entries of Inkling 2 Mini. `fake` is a test fixture, not a model.
+
+See [Serve a model without a config file](../how-to/serve-a-model.md) for CLI auto-detection rules and [Current status](../explanation/status.md) for how far each model is qualified. The table's qualification words (`merged`, `measured`, `qualified`, `enabled by default`) name how far each model is qualified.
 
 On CUDA (and Apple Silicon Metal), any valid `.gguf` quantization of `Qwen3.6-35B-A3B` in `model_dir` serves (`Q36_ALLOW_UNPINNED_GGUF=0` restricts startup to the pinned `Q4_K_M` file). When multiple `.gguf` files exist in a directory, the loader picks the pinned `Q4_K_M` file if present, else the largest valid file. To bind CUDA startup to an exact SHA-256 file digest, set [`qwen36.gguf_sha256`](configuration.md#gguf-content-pinning-cuda).
 
@@ -45,6 +48,8 @@ Without `FIFI_SENSENOVA_CUDA=1`, the experimental CPU reference path serves text
 | Mixed NVFP4 and MXFP8 safetensors | Inkling 2 Mini on Apple Silicon (Metal & MLX), CUDA, and CPU |
 
 ## Context limits
+
+These are configured limits: the default when a switch is unset and the maximum the engine supports. They are not measured inference results. [The benchmarks page](../explanation/benchmarks.md) reports admitted capacity and the runs that were measured.
 
 | Model and backend | Default when unset | Maximum supported |
 | --- | ---: | --- |
