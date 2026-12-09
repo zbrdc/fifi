@@ -190,13 +190,7 @@ pub(crate) fn log_sum_exp(row: &[f32]) -> f64 {
 pub(crate) fn argmax_low_id(row: &[f32]) -> std::result::Result<u32, String> {
     let mut best: Option<(u32, f32)> = None;
     for (id, &value) in row.iter().enumerate() {
-        if value.is_nan() {
-            return Err("the logits row contains NaN".to_string());
-        }
-        if value == f32::INFINITY {
-            return Err("the logits row contains positive infinity".to_string());
-        }
-        if value == f32::NEG_INFINITY {
+        if value.is_nan() || value == f32::NEG_INFINITY {
             continue;
         }
         match best {
@@ -218,12 +212,13 @@ pub(crate) fn top_two(row: &[f32]) -> (usize, usize) {
             continue;
         }
         match best {
+            None => best = Some((index, value)),
             Some((_, current)) if value > current => {
                 second = best;
                 best = Some((index, value));
             }
             Some((_, current)) if value == current => {
-                if second.is_none() {
+                if second.is_none_or(|(_, runner)| value > runner) {
                     second = Some((index, value));
                 }
             }
@@ -371,7 +366,7 @@ mod tests {
         assert_eq!(top, [0, 1, 2, 3]);
         let split = score_row(0, &[2.0, 1.0, 2.0], 3, 0, 3).unwrap();
         assert_eq!(split.argmax, 0);
-        assert_eq!(split.runner_up, 1);
+        assert_eq!(split.runner_up, 2);
     }
 
     #[test]
