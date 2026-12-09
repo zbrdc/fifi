@@ -8421,3 +8421,98 @@ fn d1_real_device_maps_every_window_length_against_one_row_steps() {
         "window rows that differ from the one-row step as (window length, row): {differing:?}"
     );
 }
+
+/// The map above feeds token 0 as the last input of its full window, so a difference in that row
+/// alone could come from the window's length or from the token. This probe runs full windows
+/// without a zero token, a shorter window that ends in one, and a one-row window of it, and
+/// prints the same per-row map for each; it then asserts that a full window without a zero
+/// token matches the one-row steps bit for bit.
+#[test]
+fn d1_real_device_separates_the_full_window_from_a_zero_token() {
+    use crate::family::speculate::d1_oracle::host_greedy;
+    use crate::family::speculate::taps::{
+        FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, TargetTapSpec,
+    };
+    if !device_present("d1_full_window_vs_zero_token") {
+        eprintln!("skipped: no CUDA device");
+        return;
+    }
+    let f: &'static SynthG4Fixture = Box::leak(Box::new(SynthG4Fixture::open()));
+    let step = LoopStep::open_model_with_kv(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+        false,
+    )
+    .expect("open LoopStep");
+    let taps = FeatureTapBuffer::new(
+        TargetTapSpec::new(
+            vec![FINAL_NORM_TAP_SENTINEL],
+            SYNTH_HIDDEN,
+            step.visit_count(),
+        )
+        .expect("tap spec"),
+    );
+    let backend = TappedSpecBackend::over(step, taps, FixtureEmbedding(f));
+    let mut subject = D1OnStep::new(StepWindowModel::over(backend), SYNTH_VOCAB);
+    let prompt: Vec<u32> = (0..36u32)
+        .map(|i| (i * 13 + 7) % SYNTH_VOCAB as u32)
+        .collect();
+    subject
+        .feed_rows(&prompt)
+        .expect("prefill through the window model");
+    let cases: [(&str, &[u32]); 5] = [
+        ("eight rows, no zero token", &[3, 1, 4, 1, 5, 2, 6, 9]),
+        ("seven rows, last token zero", &[3, 1, 4, 1, 5, 2, 0]),
+        ("eight rows, zero in the middle", &[3, 1, 0, 1, 5, 2, 6, 9]),
+        ("one row, token zero", &[0]),
+        ("eight rows, last token zero", &[3, 1, 4, 1, 5, 2, 6, 0]),
+    ];
+    let mut differing = Vec::new();
+    for (label, inputs) in cases {
+        let base = subject.snapshot().expect("snapshot");
+        let mut reference = Vec::with_capacity(inputs.len());
+        for &token in inputs {
+            reference.push(subject.logits(token).expect("one-row step"));
+        }
+        subject.restore(&base).expect("restore");
+        subject.run_window(inputs).expect("window");
+        let rows = subject.window_rows().expect("window rows");
+        subject.restore(&base).expect("restore");
+        assert_eq!(
+            rows.len(),
+            inputs.len(),
+            "the window keeps one row per input"
+        );
+        for (row, (got, want)) in rows.iter().zip(&reference).enumerate() {
+            let bits = got
+                .iter()
+                .zip(want)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count() as u32;
+            let worst = got
+                .iter()
+                .zip(want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let same_choice = host_greedy(got, SYNTH_VOCAB) == host_greedy(want, SYNTH_VOCAB);
+            eprintln!(
+                "D1 zero-token probe: {label} ({inputs:?}) row={row} token={} differing={bits} worst_abs_diff={worst:.3e} same_greedy={same_choice}",
+                inputs[row]
+            );
+            if bits != 0 {
+                differing.push((label, inputs[row], row));
+            }
+        }
+    }
+    let without_zero: Vec<_> = differing
+        .iter()
+        .filter(|(label, _, _)| *label == "eight rows, no zero token")
+        .collect();
+    assert!(
+        without_zero.is_empty(),
+        "a full window without a zero token differs from the one-row steps as (case, token, row): {without_zero:?}; every difference: {differing:?}"
+    );
+}
