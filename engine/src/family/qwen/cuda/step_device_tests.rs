@@ -8575,10 +8575,16 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
     for n in [7usize, 8] {
         let mut diverging = Vec::new();
         let mut first_tap_identical = [0usize; TAPS];
+        let mut diverging_rows = vec![0usize; n];
         for token in 0..SYNTH_VOCAB as u32 {
             let mut inputs = [3u32, 1, 4, 1, 5, 2, 6, 0];
             inputs[n - 1] = token;
             let (gaps, same) = compare(&mut subject, &inputs[..n], 1);
+            for (row, (logits, _, _)) in gaps.iter().enumerate() {
+                if logits.0 != 0 {
+                    diverging_rows[row] += 1;
+                }
+            }
             let (logits, taps, same_choice) = &gaps[n - 1];
             if logits.0 != 0 {
                 for (i, t) in taps.iter().enumerate() {
@@ -8590,7 +8596,7 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
             }
         }
         eprintln!(
-            "D1 last-token sweep: n={n} windows: {} of {SYNTH_VOCAB} tokens make the last row differ; among those the tap is identical for (visit0,1,2,3,final_norm) in {first_tap_identical:?}; (token, same greedy): {diverging:?}",
+            "D1 last-token sweep: n={n} windows: {} of {SYNTH_VOCAB} tokens make the last row differ; among those the tap is identical for (visit0,1,2,3,final_norm) in {first_tap_identical:?}; (token, same greedy): {diverging:?}; windows whose row r differs, r -> count: {diverging_rows:?}",
             diverging.len()
         );
         for &(token, _) in diverging.iter().take(8) {
