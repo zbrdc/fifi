@@ -48,7 +48,8 @@ impl CudaContext {
 }
 
 /// One compact device row score: the selected token's log-probability, the full-row entropy,
-/// the argmax/runner-up margin, and a bounded five-entry report. Nothing reads the row back.
+/// the selected-token margin from argmax (`max - selected`), and a bounded top report
+/// (`top[..top_len]`). Nothing reads the row back.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RowScore {
     pub(crate) selected_logprob: f32,
@@ -57,12 +58,13 @@ pub(crate) struct RowScore {
     pub(crate) runner_up: u32,
     pub(crate) margin: f32,
     pub(crate) top: [(u32, f32); 5],
+    pub(crate) top_len: usize,
 }
 
 impl CudaContext {
     /// Scores one row on the device through the shared top-logits reduction. `-inf` masks are
     /// skipped; NaN, `+inf`, a masked selected token, and a row with fewer than two unmasked ids
-    /// are refused. The host receives 56 bytes, never the vocabulary row.
+    /// are refused. The host receives 60 bytes, never the vocabulary row.
     pub(crate) fn row_score(
         &self,
         stream: &DeviceStream,
@@ -83,14 +85,17 @@ impl CudaContext {
         }
         require_fit("logits", &row, n * 4, 4)?;
         let x = self.raw_range(&row)?;
-        let out = self.upload(&[0u8; 56])?;
-        let range = out.range(0, 56)?;
+        let out = self.upload(&[0u8; 60])?;
+        let range = out.range(0, 60)?;
         let raw = self.raw_range(&range)?;
         self.launch_on(stream, |s| top_logits::launch_score(s, raw, x, n, selected))?;
         stream.synchronize()?;
-        let mut bytes = [0u8; 56];
+        let mut bytes = [0u8; 60];
         self.download(&out, &mut bytes)?;
-        let status = u32::from_le_bytes(bytes[52..56].try_into().expect("status word"));
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("word"));
+        let float =
+            |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().expect("float word"));
+        let status = word(56);
         if status != 0 {
             return Err(EngError::BadRequest(match status {
                 1 => "row score found a NaN or positive-infinity logit".to_owned(),
@@ -100,9 +105,12 @@ impl CudaContext {
                 other => format!("row score failed with status {other}"),
             }));
         }
-        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("id word"));
-        let float =
-            |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().expect("float word"));
+        let top_len = word(52) as usize;
+        if !(2..=n.min(5)).contains(&top_len) {
+            return Err(EngError::BadRequest(
+                "row score returned an invalid top count".to_owned(),
+            ));
+        }
         let argmax = word(0);
         let runner_up = word(4);
         let selected_logprob = float(40);
@@ -119,7 +127,7 @@ impl CudaContext {
             ));
         }
         let mut top = [(0u32, 0.0f32); 5];
-        for (index, entry) in top.iter_mut().enumerate() {
+        for (index, entry) in top.iter_mut().take(top_len).enumerate() {
             let id = word(index * 4);
             let logprob = float(20 + index * 4);
             if id as usize >= n || !logprob.is_finite() {
@@ -136,17 +144,74 @@ impl CudaContext {
             runner_up,
             margin,
             top,
+            top_len,
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::RowScore;
+    use crate::family::scoring::score_row;
+    use crate::kernels::cuda::{CudaContext, DeviceStream, testkit};
+    use crate::test_parity::{assert_all_finite, assert_all_finite_f64, strict_max_abs_diff_f64};
+
+    fn assert_row_score_parity(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        values: &[f32],
+        selected: u32,
+        label: &str,
+    ) -> RowScore {
+        let n = values.len();
+        let row = testkit::upload_f32(ctx, values);
+        let range = row.range(0, n * 4).expect("row");
+        let got = ctx
+            .row_score(stream, range, n, selected)
+            .expect("device score");
+        let want = score_row(0, values, n, selected, 5).expect("host score");
+        assert_eq!(got.argmax, want.argmax, "{label}: argmax");
+        assert_eq!(got.runner_up, want.runner_up, "{label}: runner_up");
+        let got_summary = [
+            f64::from(got.selected_logprob),
+            f64::from(got.entropy),
+            f64::from(got.margin),
+        ];
+        let want_summary = [want.logprob, want.entropy, want.margin];
+        assert_all_finite_f64(&format!("{label} got_summary"), &got_summary);
+        assert_all_finite_f64(&format!("{label} want_summary"), &want_summary);
+        assert!(
+            strict_max_abs_diff_f64(&got_summary, &want_summary) < 1e-6,
+            "{label}: summary mismatch got={got_summary:?} want={want_summary:?}"
+        );
+        assert_eq!(got.top_len, want.top_logprobs.len(), "{label}: top_len");
+        let mut got_lp = Vec::with_capacity(got.top_len);
+        let mut want_lp = Vec::with_capacity(got.top_len);
+        for (index, &(id, logprob)) in got.top[..got.top_len].iter().enumerate() {
+            assert_eq!(
+                id, want.top_logprobs[index].token,
+                "{label}: top id[{index}]"
+            );
+            assert_all_finite(&format!("{label} top lp[{index}]"), &[logprob]);
+            got_lp.push(f64::from(logprob));
+            want_lp.push(want.top_logprobs[index].logprob);
+        }
+        assert!(
+            strict_max_abs_diff_f64(&got_lp, &want_lp) < 1e-6,
+            "{label}: top logprob mismatch got={got_lp:?} want={want_lp:?}"
+        );
+        for &unused in &got.top[got.top_len..] {
+            assert_eq!(
+                unused,
+                (0, 0.0),
+                "{label}: unused top slot must remain zero"
+            );
+        }
+        got
+    }
 
     #[test]
     fn compact_row_score_matches_the_host_reference_with_masks() {
-        use crate::family::scoring::score_row;
-        use crate::kernels::cuda::{CudaContext, testkit};
         if !testkit::device_present("compact row score qualification") {
             return;
         }
@@ -163,20 +228,10 @@ mod tests {
             -2.0,
         ];
         let n = values.len();
+        let got = assert_row_score_parity(&ctx, &stream, &values, 2, "six_unmasked_with_masks");
+        assert_eq!(got.top_len, 5);
         let row = testkit::upload_f32(&ctx, &values);
-        let range = row.range(0, (n * 4) as u64).expect("row");
-        let got = ctx.row_score(&stream, range, n, 2).expect("device score");
-        let want = score_row(2, &values, n, 0, 5).expect("host score");
-        assert_eq!(got.argmax, want.argmax);
-        assert_eq!(got.runner_up, want.runner_up);
-        assert!((f64::from(got.selected_logprob) - want.logprob).abs() < 1e-6);
-        assert!((f64::from(got.entropy) - want.entropy).abs() < 1e-6);
-        assert!((f64::from(got.margin) - want.margin).abs() < 1e-6);
-        assert_eq!(got.top_len, want.top_logprobs.len());
-        for (index, (id, logprob)) in got.top[..got.top_len].iter().enumerate() {
-            assert_eq!(*id, want.top_logprobs[index].token);
-            assert!((f64::from(*logprob) - want.top_logprobs[index].logprob).abs() < 1e-6);
-        }
+        let range = row.range(0, n * 4).expect("row");
         assert!(
             ctx.row_score(&stream, range, n, 1).is_err(),
             "masked selected"
@@ -186,6 +241,61 @@ mod tests {
             ctx.row_score(&stream, bad.range(0, 32).expect("row"), 8, 0)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn compact_row_score_handles_fewer_than_five_unmasked_and_refuses_invalid_inputs() {
+        if !testkit::device_present("compact row score boundary qualification") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+
+        let two_unmasked = [f32::NEG_INFINITY, 1.5_f32, f32::NEG_INFINITY, -0.5];
+        let got_two = assert_row_score_parity(&ctx, &stream, &two_unmasked, 3, "two_unmasked");
+        assert_eq!(got_two.top_len, 2);
+
+        let three_tied = [1.0_f32, f32::NEG_INFINITY, 1.0, 0.25, f32::NEG_INFINITY];
+        let got_three =
+            assert_row_score_parity(&ctx, &stream, &three_tied, 2, "three_unmasked_tied");
+        assert_eq!(got_three.top_len, 3);
+        assert_eq!(got_three.margin, 0.0);
+
+        // Fewer than two unmasked logits (both zero and one unmasked) must fail status == 2.
+        for (label, bad_masked) in [
+            ("all_masked", [f32::NEG_INFINITY; 4]),
+            (
+                "one_unmasked",
+                [f32::NEG_INFINITY, 1.0, f32::NEG_INFINITY, f32::NEG_INFINITY],
+            ),
+        ] {
+            let dev = testkit::upload_f32(&ctx, &bad_masked);
+            let err = ctx
+                .row_score(&stream, dev.range(0, 16).expect("row"), 4, 1)
+                .unwrap_err();
+            assert!(
+                err.describe().contains("fewer than two unmasked ids"),
+                "{label}: {err:?}"
+            );
+        }
+
+        // Positive infinity must fail status == 1.
+        let pos_inf = testkit::upload_f32(&ctx, &[1.0, f32::INFINITY, 0.0, -1.0]);
+        let inf_err = ctx
+            .row_score(&stream, pos_inf.range(0, 16).expect("row"), 4, 0)
+            .unwrap_err();
+        assert!(
+            inf_err.describe().contains("NaN or positive-infinity"),
+            "{inf_err:?}"
+        );
+
+        // Host-side range and bound validation.
+        let small = testkit::upload_f32(&ctx, &[1.0, 2.0, 3.0, 4.0]);
+        let small_range = small.range(0, 16).expect("row");
+        assert!(ctx.row_score(&stream, small_range, 1, 0).is_err());
+        assert!(ctx.row_score(&stream, small_range, 4, 4).is_err());
+        let short_range = small.range(0, 12).expect("short");
+        assert!(ctx.row_score(&stream, short_range, 4, 0).is_err());
     }
 
     #[test]

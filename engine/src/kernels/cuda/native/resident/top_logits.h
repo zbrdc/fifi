@@ -17,8 +17,8 @@ static_assert(sizeof(inference_cuda_top_logits_args) == 24 &&
 int inference_cuda_top_logits_launch(const inference_cuda_top_logits_args *args,
                                     void *stream, int *out_stage);
 
-/* Compact row score: u32 argmax, u32 runner-up, f32 selected, f32 entropy, f32 margin,
- * f32 top_logprob[5], u32 top_id[5], u32 count, u32 status. 60 bytes. */
+/* Compact row score: u32 top_id[5], f32 top_logprob[5], f32 summary[3] (selected, entropy,
+ * margin), u32 count, u32 status. 60 bytes. */
 typedef struct inference_cuda_row_score_args {
     void *out;
     const void *x;
