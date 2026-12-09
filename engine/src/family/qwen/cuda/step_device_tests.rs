@@ -8842,6 +8842,23 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
             name
         }
     }
+    /// The walks of a leg, each from its feed on.
+    fn walks(stages: &[TestStage]) -> Vec<&[TestStage]> {
+        let starts: Vec<usize> = stages
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.point == "feed")
+            .map(|(i, _)| i)
+            .collect();
+        starts
+            .iter()
+            .enumerate()
+            .map(|(k, &from)| {
+                let to = starts.get(k + 1).map_or(stages.len(), |&next| next);
+                &stages[from..to]
+            })
+            .collect()
+    }
     let one_walks = walks(&one);
     let window_walk: &[TestStage] = walks(&window)[0];
     assert_eq!(
@@ -8997,7 +9014,7 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
             theirs.iter().map(|h| h.point.as_str()).collect::<Vec<_>>()
         );
         let differing_bytes = differing(
-            &part(theirs[0], "logits", 0, vocab_row),
+            &part(&theirs[0], "logits", 0, vocab_row),
             &part(head, "logits", 0, vocab_row),
         );
         eprintln!("D1 stages: point=head{r} logits={differing_bytes}/{}", vocab_row);
