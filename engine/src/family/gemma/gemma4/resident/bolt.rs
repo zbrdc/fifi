@@ -219,10 +219,17 @@ pub(crate) const fn attn_part_bytes(splits: usize, rows: usize) -> usize {
 /// [`ATTN_SPLITS_VAR`] overrides the count (1 to 128), for a comparison on one binary; a bad value
 /// fails the load.
 fn device_attn_splits(ctx: &CudaContext) -> Result<usize, EngError> {
+    attn_splits_from_discovery(ctx.device_multiprocessors())
+}
+
+/// Bolt's split count from a multiprocessor discovery outcome. A refused query fails the load; the
+/// tuned count is not a silent fallback, so the refusal reaches the caller with its
+/// `device.multiprocessors` gate.
+fn attn_splits_from_discovery(discovered: Result<usize, EngError>) -> Result<usize, EngError> {
     crate::capability::tuning::attention_splits_or_env(
         ATTN_SPLITS_VAR,
         ATTN_SPLIT_MAX,
-        ctx.device_multiprocessors()? as u32,
+        discovered? as u32,
     )
 }
 
@@ -5050,5 +5057,20 @@ mod tests {
                 .unwrap(),
             256
         );
+    }
+}
+
+#[cfg(test)]
+mod discovery_refusal_tests {
+    use super::*;
+
+    /// Bolt refuses the load when the driver refuses the multiprocessor query, instead of keeping
+    /// the tuned split count the way the retired silent-zero accessor did.
+    #[test]
+    fn a_refused_multiprocessor_query_fails_the_bolt_load() {
+        let refused = Err(EngError::BadRequest(
+            "device.multiprocessors refused".to_owned(),
+        ));
+        assert!(attn_splits_from_discovery(refused).is_err());
     }
 }
