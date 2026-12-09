@@ -17,6 +17,7 @@ The full schema contract is in [`api/openapi.yaml`](../../api/openapi.yaml).
 | `POST /v1/chat/completions` | yes | OpenAI-style chat completion, with or without streaming. |
 | `POST /v1/completions` | yes | Raw text completion of one prompt string, with or without streaming (no chat template). |
 | `POST /v1/responses` | yes | Stateless OpenAI Responses API, with or without streaming. See [Responses](#responses). |
+| `POST /v1/score` | yes | Conditional token and sequence scoring with raw model probabilities (`fifi` extension). See [Scoring](#scoring). |
 | `POST /v1/messages` | yes (`Bearer` or `x-api-key`) | Anthropic-style Messages request, with or without streaming. |
 | `POST /v1/messages/count_tokens` | yes (`Bearer` or `x-api-key`) | Token count of a Messages prompt without generation. |
 | `POST /v1/token/encode` | yes | Token IDs of raw `text` or template-rendered `messages`. |
@@ -104,6 +105,12 @@ Reply messages include `content`, optional `tool_calls`, and optional `reasoning
 `POST /v1/completions` continues one non-empty `prompt` string without applying a chat template or adding a BOS token. Special token strings (such as `<|im_end|>`) tokenize directly, and raw output text is returned unparsed. Prefix boundaries are not saved or restored on this route.
 
 Accepted fields: `model`, `prompt`, `stream`, `max_tokens` (default `2,048`), `min_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `typical_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `logit_bias`, `seed`, `n` (`1` to `8`), `logprobs` (`0` to `5`), `stream_options.include_usage`, `stop`, `x-engine`, and `x-session`. `echo: true` and non-null `best_of` or `suffix` return `400`. Request bodies over `16 MiB` return `400`.
+
+## Scoring
+
+`POST /v1/score` is a documented `fifi` extension, not OpenAI compatibility. It scores a prompt and an optional continuation with the raw model distribution and reports per-token log-probabilities, the greedy argmax and runner-up, the top-two margin, the full-vocabulary entropy, and the top-N entries. `nll`, `mean_logprob`, `perplexity`, and `entropy` cover the continuation only; `entropy` is the full-distribution entropy, never the entropy of the truncated top-N report. The first prompt token has no preceding row, so `prompt_logprobs[0]` is always `null`.
+
+Accepted fields: `model`, `x-engine`, `x-session`, exactly one of `prompt` or `prompt_tokens`, at most one of `continuation` or `continuation_tokens`, `top_n` (`0` to `100`, default `5`), and `include_prompt_logprobs` (default `false`). Text is tokenized as written with no start token; token ids are used directly. A request that sets both forms of a region, neither prompt form, or a sampling field (`temperature`, `top_p`, `top_k`, `min_p`, `typical_p`, penalties, `logit_bias`, `seed`, `stop`, `stop_tokens`, `logprobs`, `best_of`, `n`, `stream`) gets `400`: the score is always the raw distribution, never a sampling-transformed one. The prompt and continuation together must fit below the engine's context limit. The request runs through the same admission, queue, cancellation, session isolation, and request-log accounting as generation; an executor that cannot expose a logits row refuses with `400` rather than fabricating a score.
 
 ## Token, template and spell-check routes
 

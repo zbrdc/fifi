@@ -63,7 +63,7 @@ fn encode_source(object: &Map<String, Value>) -> Result<Source, ServerError> {
 }
 
 /// The engine that `x-session`, `x-engine`, or `model` selects.
-fn entry_of(
+pub(super) fn entry_of(
     state: &AppState,
     object: &Map<String, Value>,
 ) -> Result<std::sync::Arc<EngineEntry>, ServerError> {
@@ -76,7 +76,12 @@ fn entry_of(
 /// Writes the request-log line of a served request that ran no job. `tokens` is the token count
 /// the request worked on, 0 when it tokenized nothing. Like `count_tokens`, the line has neither
 /// finish reason nor timings, and a failed request writes none.
-fn log_served(state: &AppState, entry: &EngineEntry, tokens: usize, endpoint: &'static str) {
+pub(super) fn log_served(
+    state: &AppState,
+    entry: &EngineEntry,
+    tokens: usize,
+    endpoint: &'static str,
+) {
     let tokens = u32::try_from(tokens).unwrap_or(u32::MAX);
     let mut log = RequestLog::new(
         state.request_log(),

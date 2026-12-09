@@ -24,8 +24,8 @@
 //! other `EngineHandle` clones to drop (`scheduler.md`: a stopped engine cancels its jobs).
 
 use super::job::{
-    Job, JobEvent, JobState, JobUsage, PrefillPieces, QUEUE_CAPACITY, send_cancelled, send_data,
-    send_terminal,
+    Job, JobEvent, JobState, JobUsage, PrefillPieces, QUEUE_CAPACITY, ScoreJob, send_cancelled,
+    send_data, send_terminal,
 };
 use crate::EngError;
 use crate::family::engine_identity::EngineInstance;
@@ -1346,6 +1346,7 @@ fn work_loaded<E: ExecutorOps>(
         let Job {
             prompt,
             generation,
+            score,
             events,
             state,
             arrived_at: _,
@@ -1380,6 +1381,7 @@ fn work_loaded<E: ExecutorOps>(
             &mut session,
             &plan,
             generation,
+            score,
             events,
             state,
             prefill_chunk,
@@ -1675,6 +1677,7 @@ fn run_job<E: ExecutorOps>(
     session: &mut E::Session,
     plan: &PromptPlan<'_>,
     mut generation: GenerationState,
+    score: Option<ScoreJob>,
     events: &mpsc::Sender<JobEvent>,
     state: oneshot::Sender<JobState>,
     prefill_chunk: usize,
@@ -1697,6 +1700,9 @@ fn run_job<E: ExecutorOps>(
         tracing::warn!(stage = "prompt_check", "job failed");
         send_terminal(events, JobEvent::Error(error));
         return EngineState::Ready;
+    }
+    if let Some(score) = score {
+        return run_score_job(executor, session, score, &generation, events, state, shared);
     }
     // A constraint this executor does not enforce is refused before any state change: the
     // alternative is a reply that silently ignores the client's `response_format`.
@@ -1951,6 +1957,58 @@ fn run_job<E: ExecutorOps>(
                 }),
             );
             return EngineState::Ready;
+        }
+    }
+}
+
+/// Runs one scoring job through the same executor and worker that serve generation. The job
+/// already passed the prompt and context checks; the executor resets its own session and exposes
+/// its logits rows. The one-shot reply carries the score, while the ordinary `Finished` event
+/// carries usage, so cancellation and accounting stay shared.
+fn run_score_job<E: ExecutorOps>(
+    executor: &mut E,
+    session: &mut E::Session,
+    score: ScoreJob,
+    generation: &GenerationState,
+    events: &mpsc::Sender<JobEvent>,
+    state: oneshot::Sender<JobState>,
+    shared: &Shared,
+) -> EngineState {
+    let prompt_tokens = u32::try_from(score.request.prompt.len()).unwrap_or(u32::MAX);
+    let scored_tokens = u32::try_from(score.request.continuation.len()).unwrap_or(u32::MAX);
+    if generation.cancel.load(Ordering::SeqCst) {
+        send_cancelled(events, prompt_tokens);
+        return EngineState::Ready;
+    }
+    let result = executor.score(session, &score.request, &generation.cancel);
+    let _ = state.send(JobState::at_job_end(&generation.sampler, None, None));
+    // A score is one shot: reset the session before returning so its prompt and continuation
+    // state do not sit resident until the next request.
+    let next = reset_state(executor, session, shared);
+    match result {
+        Ok(output) => {
+            let _ = score.reply.send(Ok(output));
+            send_terminal(
+                events,
+                JobEvent::Finished(JobUsage {
+                    prompt_tokens,
+                    completion_tokens: scored_tokens,
+                    reused_tokens: 0,
+                    prefix: None,
+                    prefill_bank: None,
+                    dormant: None,
+                    prefill_pieces: PrefillPieces::default(),
+                    first_token_margin: None,
+                    session_park: None,
+                    layer_visits: None,
+                }),
+            );
+            next
+        }
+        Err(error) => {
+            let _ = score.reply.send(Err(error.clone()));
+            send_terminal(events, JobEvent::Error(error));
+            next
         }
     }
 }

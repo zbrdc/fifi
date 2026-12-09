@@ -2,6 +2,7 @@
 //! in the context the generator actually had.
 
 use crate::EngError;
+use crate::family::scoring::{top_two, visible_row};
 use crate::family::session::TokenStepper;
 use serde::{Deserialize, Serialize};
 
@@ -92,7 +93,7 @@ impl TokenRecord {
         generated: u32,
         vocab: usize,
     ) -> Result<Self> {
-        let visible = visible_row(logits, vocab)?;
+        let visible = visible_row(logits, vocab).map_err(score_error)?;
         let generated_logit = *visible.get(generated as usize).ok_or_else(|| {
             score_error(format!(
                 "generated id {generated} at position {position} is outside the {vocab}-id vocabulary"
@@ -203,7 +204,7 @@ pub(crate) fn greedy_generate(
     model.reset()?;
     let mut row = model.prefill_logits(prompt)?;
     loop {
-        let (next, _) = top_two(visible_row(&row, vocab)?);
+        let (next, _) = top_two(visible_row(&row, vocab).map_err(score_error)?);
         generated.push(next as u32);
         if generated.len() == tokens {
             return Ok(generated);
@@ -268,7 +269,7 @@ impl<M> LogitBiasFault<M> {
         vocab: usize,
     ) -> Result<Option<TokenRecord>> {
         let biased = self.bias_at(position, row.to_vec());
-        let (choice, _) = top_two(visible_row(&biased, vocab)?);
+        let (choice, _) = top_two(visible_row(&biased, vocab).map_err(score_error)?);
         let record = TokenRecord::from_logits(position, row, choice as u32, vocab)?;
         Ok((!record.matched()).then_some(record))
     }
@@ -322,39 +323,6 @@ pub(crate) fn prefill_record(
     model.reset()?;
     let row = model.prefill_logits(&context)?;
     TokenRecord::from_logits(position, &row, token, vocab)
-}
-
-fn visible_row(logits: &[f32], vocab: usize) -> Result<&[f32]> {
-    if vocab < 2 {
-        return Err(score_error(format!(
-            "a vocabulary of {vocab} ids has no runner-up"
-        )));
-    }
-    let visible = logits.get(..vocab).ok_or_else(|| {
-        score_error(format!(
-            "a logits row of {} values is narrower than the {vocab}-id vocabulary",
-            logits.len()
-        ))
-    })?;
-    if let Some(index) = visible.iter().position(|logit| !logit.is_finite()) {
-        return Err(score_error(format!("logit {index} is not finite")));
-    }
-    Ok(visible)
-}
-
-/// The indices of the largest and second-largest values; ties go to the lower index. The row has
-/// at least two finite values.
-fn top_two(row: &[f32]) -> (usize, usize) {
-    let (mut best, mut second) = if row[1] > row[0] { (1, 0) } else { (0, 1) };
-    for (index, &value) in row.iter().enumerate().skip(2) {
-        if value > row[best] {
-            second = best;
-            best = index;
-        } else if value > row[second] {
-            second = index;
-        }
-    }
-    (best, second)
 }
 
 fn score_error(message: String) -> EngError {

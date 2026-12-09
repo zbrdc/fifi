@@ -1,0 +1,339 @@
+//! Token and sequence scoring shared by every executor.
+//!
+//! One logits row is reduced in f64 after it is narrowed to the tokenizer vocabulary: the
+//! true-token log-probability, the greedy argmax (ties to the lower id), the runner-up, the
+//! full-distribution entropy, and the `top_n` entries. Probabilities are always normalised over
+//! the full visible row, never over a truncated top-N set; the top-N entries are a report, not a
+//! second distribution. The reductions are host-side in this slice and are the reference for a
+//! later device reduction.
+//!
+//! A sequence score separates the prompt from the continuation. The first prompt token has no
+//! preceding row and therefore no prompt log-probability; every later prompt token and every
+//! continuation token is judged in the exact history the model had. `nll`, `perplexity`, and the
+//! mean entropy cover the continuation only. A score never applies sampling transforms: these are
+//! raw model probabilities, not temperature-, top-p-, or grammar-shaped probabilities.
+
+use crate::EngError;
+
+type Result<T> = std::result::Result<T, EngError>;
+
+/// The f64 log-probability of `token` and the full-row summary around it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TokenScore {
+    /// The index of the token in its sequence (prompt or continuation).
+    pub(crate) position: usize,
+    pub(crate) token: u32,
+    /// `log p(token)` in nats, normalised over the full visible vocabulary.
+    pub(crate) logprob: f64,
+    /// The greedy choice, ties to the lower id.
+    pub(crate) argmax: u32,
+    /// The best id other than `argmax`.
+    pub(crate) runner_up: u32,
+    /// `log p(argmax) - log p(token)`, zero for a matched token.
+    pub(crate) margin: f64,
+    /// The full-distribution entropy of this row, in nats.
+    pub(crate) entropy: f64,
+    /// The `top_n` entries, in falling order, ties to the lower id.
+    pub(crate) top_logprobs: Vec<TopLogprob>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TopLogprob {
+    pub(crate) token: u32,
+    pub(crate) logprob: f64,
+}
+
+/// What one scoring request asks for.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ScoreRequest {
+    pub(crate) prompt: Vec<u32>,
+    pub(crate) continuation: Vec<u32>,
+    /// The number of entries in each `top_logprobs` report; zero reports none.
+    pub(crate) top_n: usize,
+    /// Whether to report prompt-token log-probabilities. The first prompt token is `None`
+    /// because no row precedes it.
+    pub(crate) include_prompt_logprobs: bool,
+}
+
+/// The score of one prompt and its continuation.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ScoreOutput {
+    pub(crate) prompt_tokens: usize,
+    pub(crate) continuation_tokens: usize,
+    /// One entry per prompt token; the first is `None` because it has no preceding row.
+    pub(crate) prompt: Vec<Option<TokenScore>>,
+    pub(crate) continuation: Vec<TokenScore>,
+    /// The negative log-likelihood of the continuation, or `None` when it is empty.
+    pub(crate) nll: Option<f64>,
+    /// `nll / continuation_tokens`, or `None` when the continuation is empty.
+    pub(crate) mean_logprob: Option<f64>,
+    /// `exp(mean_logprob)`, or `None` when the continuation is empty.
+    pub(crate) perplexity: Option<f64>,
+    /// The mean full-distribution entropy over the continuation, or `None` when it is empty.
+    pub(crate) entropy: Option<f64>,
+}
+
+impl ScoreOutput {
+    /// Builds the summary from the records. The caller has already scored every token.
+    pub(crate) fn from_records(
+        prompt_tokens: usize,
+        continuation_tokens: usize,
+        prompt: Vec<Option<TokenScore>>,
+        continuation: Vec<TokenScore>,
+    ) -> Self {
+        let count = continuation.len();
+        let (nll, mean_logprob, perplexity, entropy) = if count == 0 {
+            (None, None, None, None)
+        } else {
+            let nll: f64 = continuation.iter().map(|record| -record.logprob).sum();
+            let mean = nll / count as f64;
+            let entropy = continuation
+                .iter()
+                .map(|record| record.entropy)
+                .sum::<f64>()
+                / count as f64;
+            (Some(nll), Some(mean), Some(mean.exp()), Some(entropy))
+        };
+        Self {
+            prompt_tokens,
+            continuation_tokens,
+            prompt,
+            continuation,
+            nll,
+            mean_logprob,
+            perplexity,
+            entropy,
+        }
+    }
+}
+
+/// The first `vocab` entries of a row, with every value finite. A vocabulary below two ids has
+/// no runner-up; a row narrower than the vocabulary is a layout bug; a non-finite logit is
+/// refused rather than silently ranked.
+pub(crate) fn visible_row(logits: &[f32], vocab: usize) -> std::result::Result<&[f32], String> {
+    if vocab < 2 {
+        return Err(format!("a vocabulary of {vocab} ids has no runner-up"));
+    }
+    let visible = logits.get(..vocab).ok_or_else(|| {
+        format!(
+            "a logits row of {} values is narrower than the {vocab}-id vocabulary",
+            logits.len()
+        )
+    })?;
+    if let Some(index) = visible.iter().position(|logit| !logit.is_finite()) {
+        return Err(format!("logit {index} is not finite"));
+    }
+    Ok(visible)
+}
+
+/// `ln(sum(exp(row)))` in f64, stable at the maximum. A row with a NaN returns NaN and an
+/// all-`-inf` row returns `-inf`; callers that require finite values use [`visible_row`] first.
+pub(crate) fn log_sum_exp(row: &[f32]) -> f64 {
+    let max = row
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, |a, b| if b > a { b } else { a });
+    if row.iter().any(|value| value.is_nan()) {
+        return f64::NAN;
+    }
+    if !max.is_finite() {
+        return f64::from(max);
+    }
+    let max = f64::from(max);
+    max + row
+        .iter()
+        .map(|&value| (f64::from(value) - max).exp())
+        .sum::<f64>()
+        .ln()
+}
+
+/// The greedy argmax, ties to the lower id, NaN never ranks. An empty or all-NaN row is refused.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the qualification scoring modules consume it in their tests"
+    )
+)]
+pub(crate) fn argmax_low_id(row: &[f32]) -> std::result::Result<u32, String> {
+    let mut best: Option<(u32, f32)> = None;
+    for (id, &value) in row.iter().enumerate() {
+        if value.is_nan() {
+            continue;
+        }
+        match best {
+            Some((_, current)) if value <= current => {}
+            _ => best = Some((id as u32, value)),
+        }
+    }
+    best.map(|(id, _)| id)
+        .ok_or_else(|| "no finite entry in the logits row".to_string())
+}
+
+/// The indices of the largest and second-largest values; ties go to the lower index. The row
+/// must hold at least two finite values.
+pub(crate) fn top_two(row: &[f32]) -> (usize, usize) {
+    let (mut best, mut second) = if row[1] > row[0] { (1, 0) } else { (0, 1) };
+    for (index, &value) in row.iter().enumerate().skip(2) {
+        if value > row[best] {
+            second = best;
+            best = index;
+        } else if value > row[second] {
+            second = index;
+        }
+    }
+    (best, second)
+}
+
+/// The `k` largest indices in falling order, ties to the lower index. `k` is clamped to the row
+/// length; zero returns an empty list.
+pub(crate) fn top_k(row: &[f32], k: usize) -> Vec<u32> {
+    let k = k.min(row.len());
+    if k == 0 {
+        return Vec::new();
+    }
+    let mut by_value = |a: &u32, b: &u32| {
+        row[*b as usize]
+            .total_cmp(&row[*a as usize])
+            .then_with(|| a.cmp(b))
+    };
+    let mut order: Vec<u32> = (0..row.len() as u32).collect();
+    if k < order.len() {
+        order.select_nth_unstable_by(k, &mut by_value);
+        order.truncate(k);
+    }
+    order.sort_by(by_value);
+    order
+}
+
+/// Scores `token` against one full logits row, narrowed to `vocab` ids.
+pub(crate) fn score_row(
+    position: usize,
+    row: &[f32],
+    vocab: usize,
+    token: u32,
+    top_n: usize,
+) -> Result<TokenScore> {
+    let visible = visible_row(row, vocab).map_err(score_error)?;
+    let token_logit = *visible.get(token as usize).ok_or_else(|| {
+        score_error(format!(
+            "token {token} at position {position} is outside the {vocab}-id vocabulary"
+        ))
+    })?;
+    let lse = log_sum_exp(visible);
+    let (argmax, runner_up) = top_two(visible);
+    let logprob = f64::from(token_logit) - lse;
+    let argmax_logprob = f64::from(visible[argmax]) - lse;
+    let entropy = visible
+        .iter()
+        .map(|&logit| {
+            let logprob = f64::from(logit) - lse;
+            -logprob.exp() * logprob
+        })
+        .sum();
+    let top_logprobs = top_k(visible, top_n)
+        .into_iter()
+        .map(|token| TopLogprob {
+            token,
+            logprob: f64::from(visible[token as usize]) - lse,
+        })
+        .collect();
+    Ok(TokenScore {
+        position,
+        token,
+        logprob,
+        argmax: argmax as u32,
+        runner_up: runner_up as u32,
+        margin: argmax_logprob - logprob,
+        entropy,
+        top_logprobs,
+    })
+}
+
+fn score_error(message: String) -> EngError {
+    EngError::BadRequest(format!("score: {message}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_scores_the_true_token_and_the_full_distribution() {
+        // exps [1, e, e^2]: P(1) = e / (1 + e + e^2).
+        let row = [0.0_f32, 1.0, 2.0];
+        let score = score_row(3, &row, 3, 1, 2).unwrap();
+        assert_eq!(score.position, 3);
+        assert_eq!(score.token, 1);
+        assert_eq!(score.argmax, 2);
+        assert_eq!(score.runner_up, 1);
+        let lse = (1.0 + 1.0_f64.exp() + 2.0_f64.exp()).ln();
+        assert!((score.logprob - (1.0 - lse)).abs() < 1e-12);
+        assert!((score.margin - (2.0 - 1.0)).abs() < 1e-12);
+        assert_eq!(score.top_logprobs.len(), 2);
+        assert_eq!(score.top_logprobs[0].token, 2);
+        assert_eq!(score.top_logprobs[1].token, 1);
+        // Full-row entropy, not the entropy of the two reported entries.
+        let want: f64 = [0.0, 1.0, 2.0]
+            .iter()
+            .map(|value| {
+                let lp = value - lse;
+                -lp.exp() * lp
+            })
+            .sum();
+        assert!((score.entropy - want).abs() < 1e-12);
+    }
+
+    #[test]
+    fn padding_is_normalised_with_the_visible_row_only() {
+        let row = [1.0_f32, 1.0, 1.0, 1.0, 1.0, 9.0];
+        let score = score_row(0, &row, 5, 0, 5).unwrap();
+        let lse = (5.0_f64 * 1.0_f64.exp()).ln();
+        assert!((score.logprob - (1.0 - lse)).abs() < 1e-12);
+        assert_eq!(score.argmax, 0);
+        assert_eq!(score.runner_up, 1);
+        assert_eq!(score.top_logprobs.len(), 5);
+        assert!(score.top_logprobs.iter().all(|entry| entry.token < 5));
+    }
+
+    #[test]
+    fn ties_break_to_the_lower_id() {
+        let score = score_row(0, &[2.0, 2.0, 2.0, 1.0], 4, 2, 4).unwrap();
+        assert_eq!(score.argmax, 0);
+        assert_eq!(score.runner_up, 1);
+        assert_eq!(score.margin, 0.0);
+        let top: Vec<u32> = score.top_logprobs.iter().map(|entry| entry.token).collect();
+        assert_eq!(top, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn malformed_rows_and_ids_are_refused() {
+        assert!(score_row(0, &[1.0, f32::NAN, 0.0], 3, 0, 2).is_err());
+        assert!(score_row(0, &[1.0, 2.0], 3, 0, 2).is_err());
+        assert!(score_row(0, &[1.0, 2.0, 3.0], 3, 3, 2).is_err());
+        assert!(score_row(0, &[1.0], 1, 0, 2).is_err());
+        assert!(score_row(0, &[f32::INFINITY, 2.0], 2, 0, 2).is_err());
+    }
+
+    #[test]
+    fn a_summary_covers_the_continuation_only() {
+        let row = [0.0_f32, 0.0];
+        let first = score_row(0, &row, 2, 0, 1).unwrap();
+        let second = score_row(1, &row, 2, 1, 1).unwrap();
+        let output =
+            ScoreOutput::from_records(2, 2, vec![None, Some(first.clone())], vec![first, second]);
+        let want_nll = 2.0 * (2.0_f64).ln();
+        assert!((output.nll.unwrap() - want_nll).abs() < 1e-12);
+        assert!((output.mean_logprob.unwrap() + (2.0_f64).ln()).abs() < 1e-12);
+        assert!((output.perplexity.unwrap() - 2.0).abs() < 1e-12);
+        assert!(output.entropy.unwrap() > 0.0);
+    }
+
+    #[test]
+    fn an_empty_continuation_has_no_summary() {
+        let output = ScoreOutput::from_records(3, 0, vec![None, None, None], Vec::new());
+        assert!(output.nll.is_none());
+        assert!(output.perplexity.is_none());
+        assert!(output.entropy.is_none());
+    }
+}

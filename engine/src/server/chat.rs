@@ -731,7 +731,7 @@ pub(crate) fn warm_flag_on() -> bool {
     crate::env_switch::env_allows_default_on(WARM_TURNS_VAR)
 }
 
-fn refusal(error: SubmitError) -> ServerError {
+pub(super) fn refusal(error: SubmitError) -> ServerError {
     match error {
         SubmitError::QueueFull => ServerError::Overloaded("the engine queue is full".to_string()),
         SubmitError::SloOverloaded(reject) => ServerError::OverloadedRetry {

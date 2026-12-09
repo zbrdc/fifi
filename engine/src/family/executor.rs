@@ -4,6 +4,7 @@ use crate::EngError;
 use crate::family::kv_disk::PumpPhase;
 use crate::family::mem::resource_ledger::ResourceLedger;
 use crate::family::sampler::{Sampler, TokenLogprob};
+use crate::family::scoring::{ScoreOutput, ScoreRequest, score_row};
 use crate::family::session::{
     self, DecodeSession, Kept, Limits, PrefixStore, SaveKind, SnapshotBudget, StoreLimits,
     TokenStepper,
@@ -310,6 +311,20 @@ pub(crate) trait ExecutorOps {
         st: &mut Self::Session,
         generation: &mut GenerationState,
     ) -> Result<DecodeBatch>;
+    /// Scores a prompt and continuation through the same model state and one-row path that
+    /// decoding uses. A scoring job is serialized by the worker like any other job, so it never
+    /// runs beside a live decode. The default is an explicit capability refusal: an executor that
+    /// cannot expose a logits row must say so rather than return a fabricated score.
+    fn score(
+        &mut self,
+        _st: &mut Self::Session,
+        _request: &ScoreRequest,
+        _cancel: &AtomicBool,
+    ) -> Result<ScoreOutput> {
+        Err(EngError::BadRequest(
+            "this executor does not support token scoring".into(),
+        ))
+    }
     /// Completes deferred work after a batch is sent, before another decode or job reset.
     fn after_emit(&mut self) -> Result<()> {
         Ok(())
@@ -952,6 +967,73 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
             Err(_) => self.step.on_turn_end(true),
         }
         batch
+    }
+
+    fn score(
+        &mut self,
+        st: &mut Self::Session,
+        request: &ScoreRequest,
+        cancel: &AtomicBool,
+    ) -> Result<ScoreOutput> {
+        if request.prompt.is_empty() {
+            return Err(EngError::BadRequest(
+                "score: the prompt needs at least one token".into(),
+            ));
+        }
+        let total = request
+            .prompt
+            .len()
+            .checked_add(request.continuation.len())
+            .ok_or_else(|| EngError::BadRequest("score: the context length overflows".into()))?;
+        session::check_prompt(total, self.context_limit)?;
+        self.reset(st)?;
+        self.step.set_request_budget(
+            total,
+            Some(u32::try_from(request.continuation.len()).unwrap_or(u32::MAX)),
+        );
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(EngError::BadRequest("score: cancelled".into()));
+        }
+        let vocab = self.sampler_vocab;
+        let top_n = request.top_n;
+        let mut prompt = vec![None; request.prompt.len()];
+        let mut row = if request.include_prompt_logprobs {
+            let mut row = self.step.logits(request.prompt[0])?;
+            for position in 1..request.prompt.len() {
+                prompt[position] = Some(score_row(
+                    position,
+                    &row,
+                    vocab,
+                    request.prompt[position],
+                    top_n,
+                )?);
+                row = self.step.logits(request.prompt[position])?;
+            }
+            row
+        } else {
+            if request.prompt.len() > 1 {
+                self.step
+                    .feed_rows(&request.prompt[..request.prompt.len() - 1])?;
+            }
+            self.step.logits(request.prompt[request.prompt.len() - 1])?
+        };
+        let mut continuation = Vec::with_capacity(request.continuation.len());
+        for (position, &token) in request.continuation.iter().enumerate() {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(EngError::BadRequest("score: cancelled".into()));
+            }
+            continuation.push(score_row(position, &row, vocab, token, top_n)?);
+            if position + 1 < request.continuation.len() {
+                row = self.step.logits(token)?;
+            }
+        }
+        self.step.on_turn_end(false);
+        Ok(ScoreOutput::from_records(
+            request.prompt.len(),
+            request.continuation.len(),
+            prompt,
+            continuation,
+        ))
     }
 
     fn after_emit(&mut self) -> Result<()> {
@@ -2263,6 +2345,76 @@ mod tests {
             self.0.clear();
             Ok(())
         }
+    }
+
+    struct ScoreStep {
+        fed: Vec<u32>,
+    }
+
+    impl TokenStepper for ScoreStep {
+        const OPERATION: &'static str = "test_score";
+
+        fn feed(&mut self, token: u32) -> Result<(), EngError> {
+            self.fed.push(token);
+            Ok(())
+        }
+
+        fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+            self.fed.push(token);
+            Ok(match self.fed.len() {
+                1 => vec![0.0, 2.0, 0.0],
+                2 => vec![0.0, 0.0, 2.0],
+                _ => vec![0.0, 0.0, 0.0],
+            })
+        }
+
+        fn fed(&self) -> usize {
+            self.fed.len()
+        }
+
+        fn reset(&mut self) -> Result<(), EngError> {
+            self.fed.clear();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn score_separates_prompt_and_continuation_and_reports_full_rows() {
+        let mut executor = SerialDecode::new(ScoreStep { fed: Vec::new() }, vec![], 3, 8);
+        let mut session = DecodeSession::default();
+        let request = crate::family::scoring::ScoreRequest {
+            prompt: vec![0, 1],
+            continuation: vec![2],
+            top_n: 2,
+            include_prompt_logprobs: true,
+        };
+        let output = executor
+            .score(
+                &mut session,
+                &request,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(output.prompt_tokens, 2);
+        assert_eq!(output.continuation_tokens, 1);
+        assert!(output.prompt[0].is_none());
+        let prompt = output.prompt[1].as_ref().unwrap();
+        assert_eq!((prompt.position, prompt.token, prompt.argmax), (1, 1, 1));
+        let lse = (2.0_f64 + 2.0_f64.exp()).ln();
+        assert!((prompt.logprob - (2.0 - lse)).abs() < 1e-12);
+        let continuation = &output.continuation[0];
+        assert_eq!(
+            (
+                continuation.position,
+                continuation.token,
+                continuation.argmax
+            ),
+            (0, 2, 2)
+        );
+        assert!((continuation.logprob - (2.0 - lse)).abs() < 1e-12);
+        assert_eq!(continuation.top_logprobs.len(), 2);
+        assert!((output.nll.unwrap() - (lse - 2.0)).abs() < 1e-12);
+        assert_eq!(executor.step.fed, [0, 1]);
     }
 
     #[test]

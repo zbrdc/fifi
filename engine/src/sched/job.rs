@@ -15,6 +15,7 @@ use crate::EngError;
 use crate::family::execution_identity::digest_of;
 use crate::family::executor::GenerationState;
 use crate::family::sampler::TokenLogprob;
+use crate::family::scoring::{ScoreOutput, ScoreRequest};
 use crate::family::session::SaveKind;
 use crate::family::session_park::SessionParkReport;
 use crate::tokenizer::{DecodeBatch, DecodeFinish};
@@ -575,6 +576,8 @@ fn finish_name(finish: DecodeFinish) -> &'static str {
 pub(crate) struct Job {
     pub(super) prompt: Vec<u32>,
     pub(super) generation: GenerationState,
+    /// Present for a scoring job; `None` for a generation job.
+    pub(super) score: Option<ScoreJob>,
     pub(super) events: mpsc::Sender<JobEvent>,
     /// One-shot report of the state kinds this job's worker could name while their owner was
     /// alive (log-only). Dropping the sender without sending is the worker's silence.
@@ -593,6 +596,21 @@ pub(crate) struct Job {
     /// the request with `set_request_id`; until then, and whenever tracing is off, it is a
     /// disabled span whose `enter` is a no-op.
     pub(super) span: tracing::Span,
+}
+
+/// The one-shot result of a scoring job and the channel that carries it.
+pub(crate) type ScoreResult = std::result::Result<ScoreOutput, EngError>;
+pub(crate) type ScoreReply = oneshot::Receiver<ScoreResult>;
+type ScoreReplySender = oneshot::Sender<ScoreResult>;
+/// A submitted scoring job, its event handle, and the one-shot score receiver.
+pub(crate) type ScoreJobParts = (Job, JobHandle, ScoreReply);
+
+/// One scoring job's request and the one-shot reply of its score. The worker still sends the
+/// ordinary `Finished` event, so admission, cancellation, accounting, and the request log see the
+/// same job shape as generation.
+pub(crate) struct ScoreJob {
+    pub(crate) request: ScoreRequest,
+    pub(crate) reply: ScoreReplySender,
 }
 
 pub(crate) struct JobHandle {
@@ -624,6 +642,7 @@ impl Job {
             Job {
                 prompt,
                 generation,
+                score: None,
                 events,
                 state,
                 arrived_at: Instant::now(),
@@ -639,6 +658,20 @@ impl Job {
                 cancel,
             },
         ))
+    }
+
+    /// Builds a scoring job. `prompt` is the full context (prompt plus continuation) so the
+    /// shared admission and context checks see the whole request; the score itself keeps the two
+    /// regions apart.
+    pub(crate) fn new_score(
+        prompt: Vec<u32>,
+        generation: GenerationState,
+        request: ScoreRequest,
+    ) -> Result<ScoreJobParts, EngError> {
+        let (mut job, handle) = Self::new(prompt, generation)?;
+        let (reply, received) = oneshot::channel();
+        job.score = Some(ScoreJob { request, reply });
+        Ok((job, handle, received))
     }
 
     /// Takes the one-shot state sender out of the job for the one report a worker sends, leaving a

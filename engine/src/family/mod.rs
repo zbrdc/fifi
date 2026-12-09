@@ -178,6 +178,7 @@ pub mod route;
     reason = "the server jobs and the family executors build samplers through the seam; the allow covers the members only tests still reach"
 )]
 pub(crate) mod sampler;
+pub(crate) mod scoring;
 #[allow(
     dead_code,
     reason = "the Bolt start plans its sequence count with it; the allow covers host builds, where only the tests call it"

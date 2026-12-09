@@ -237,22 +237,7 @@ impl Drop for RowsWriter {
 /// `ln(sum(exp(row)))` in f64, stable at the max. An all-NaN or empty row
 /// is a caller bug the runner rejects; this returns -inf / NaN faithfully.
 pub(crate) fn log_sum_exp(row: &[f32]) -> f64 {
-    let max = row
-        .iter()
-        .copied()
-        .fold(f32::NEG_INFINITY, |a, b| if b > a { b } else { a });
-    if row.iter().any(|v| v.is_nan()) {
-        return f64::NAN;
-    }
-    if !max.is_finite() {
-        return f64::from(max);
-    }
-    let max = f64::from(max);
-    max + row
-        .iter()
-        .map(|&v| (f64::from(v) - max).exp())
-        .sum::<f64>()
-        .ln()
+    crate::family::scoring::log_sum_exp(row)
 }
 
 /// The log-probability of `true_id` under the row: `logit - lse`. A `true_id`
@@ -269,32 +254,18 @@ pub(crate) fn logprob_true(row: &[f32], true_id: u32) -> Result<f64, &'static st
 /// The greedy argmax, ties to the lower id, NaN never ranks. An empty row or
 /// an all-NaN row is refused (the runner treats it as a device failure).
 pub(crate) fn argmax_low_id(row: &[f32]) -> Result<u32, &'static str> {
-    let mut best: Option<(u32, f32)> = None;
-    for (id, &v) in row.iter().enumerate() {
-        if v.is_nan() {
-            continue;
-        }
-        match best {
-            Some((_, b)) if v <= b => {}
-            _ => best = Some((id as u32, v)),
-        }
-    }
-    best.map(|(id, _)| id)
-        .ok_or("no finite entry in the logits row")
+    crate::family::scoring::argmax_low_id(row).map_err(|_| "no finite entry in the logits row")
 }
 
 /// The `TOP_ROWS` largest entries of `row`, as ids (ties to the lower id) and their
 /// log-probabilities under `lse`.
 fn top_rows(row: &[f32], lse: f64) -> (Vec<u32>, Vec<f32>) {
-    let mut order: Vec<u32> = (0..row.len() as u32).collect();
-    let by_value = |a: &u32, b: &u32| {
-        row[*b as usize]
-            .total_cmp(&row[*a as usize])
-            .then_with(|| a.cmp(b))
-    };
-    order.select_nth_unstable_by(TOP_ROWS, by_value);
-    order.truncate(TOP_ROWS);
-    order.sort_by(by_value);
+    let order = crate::family::scoring::top_k(row, TOP_ROWS);
+    assert_eq!(
+        order.len(),
+        TOP_ROWS,
+        "a sidecar row is shorter than TOP_ROWS"
+    );
     let logprobs = order
         .iter()
         .map(|&i| (f64::from(row[i as usize]) - lse) as f32)

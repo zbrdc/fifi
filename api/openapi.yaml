@@ -2119,6 +2119,148 @@ components:
         length:
           type: integer
           description: The count of the ids.
+    ScoreRequest:
+      type: object
+      description: >-
+        Server extension. Exactly one of prompt or prompt_tokens is
+        required; exactly one of continuation or continuation_tokens may
+        be set. Text is tokenized as written, with no start token. Sampling
+        fields are refused with 400.
+      properties:
+        model:
+          type: string
+          description: A model name from GET /v1/models, as on the chat path.
+        x-engine:
+          type: string
+          description: >-
+            Server extension. The id of the engine to use. It overrides model,
+            and an unknown id gets 404.
+        x-session:
+          type: string
+          description: >-
+            Server extension. A named session binds to the engine that serves
+            its first request and returns to it afterwards.
+        prompt:
+          type: string
+          description: The prompt text.
+        prompt_tokens:
+          type: array
+          items:
+            type: integer
+          description: The prompt ids.
+        continuation:
+          type: string
+          description: The continuation text.
+        continuation_tokens:
+          type: array
+          items:
+            type: integer
+          description: The continuation ids.
+        top_n:
+          type: integer
+          minimum: 0
+          maximum: 100
+          default: 5
+          description: The number of entries in each top_logprobs report; zero reports none.
+        include_prompt_logprobs:
+          type: boolean
+          default: false
+          description: >-
+            Report prompt-token log-probabilities. The first prompt token is
+            always null because no row precedes it.
+    ScoreResponse:
+      type: object
+      required:
+        - object
+        - model
+        - prompt_tokens
+        - continuation_tokens
+        - prompt_logprobs
+        - continuation
+        - usage
+      properties:
+        object:
+          type: string
+          enum: [score]
+        model:
+          type: string
+        prompt_tokens:
+          type: integer
+        continuation_tokens:
+          type: integer
+        prompt_logprobs:
+          type: array
+          description: One entry per prompt token; the first is null.
+          items:
+            oneOf:
+              - $ref: "#/components/schemas/ScoreToken"
+              - type: "null"
+        continuation:
+          type: array
+          items:
+            $ref: "#/components/schemas/ScoreToken"
+        nll:
+          type: [number, "null"]
+          description: Negative log-likelihood of the continuation; null when it is empty.
+        mean_logprob:
+          type: [number, "null"]
+        perplexity:
+          type: [number, "null"]
+        entropy:
+          type: [number, "null"]
+          description: Mean full-vocabulary entropy over the continuation.
+        usage:
+          type: object
+          required: [prompt_tokens, scored_tokens, total_tokens]
+          properties:
+            prompt_tokens:
+              type: integer
+            scored_tokens:
+              type: integer
+            total_tokens:
+              type: integer
+    ScoreToken:
+      type: object
+      required:
+        - position
+        - token
+        - logprob
+        - argmax
+        - runner_up
+        - margin
+        - entropy
+        - top_logprobs
+      properties:
+        position:
+          type: integer
+          description: The index in its prompt or continuation sequence.
+        token:
+          type: integer
+        logprob:
+          type: number
+          description: log p(token) in nats, normalised over the full vocabulary.
+        argmax:
+          type: integer
+        runner_up:
+          type: integer
+        margin:
+          type: number
+          description: log p(argmax) - log p(token); zero for a match.
+        entropy:
+          type: number
+          description: Full-vocabulary entropy in nats.
+        top_logprobs:
+          type: array
+          items:
+            $ref: "#/components/schemas/ScoreTopLogprob"
+    ScoreTopLogprob:
+      type: object
+      required: [token, logprob]
+      properties:
+        token:
+          type: integer
+        logprob:
+          type: number
     SpellCheckRequest:
       type: object
       description: >-
@@ -3347,6 +3489,51 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/CapacityConflict"
+        "422":
+          $ref: "#/components/responses/CheckpointFailure"
+        "500":
+          $ref: "#/components/responses/BackendFailure"
+        "503":
+          $ref: "#/components/responses/Overloaded"
+  /v1/score:
+    post:
+      operationId: scoreTokens
+      summary: Conditional token and sequence scoring (server extension)
+      description: |-
+        Server extension, not OpenAI compatibility. Scores a prompt and
+        continuation with the raw model distribution. No temperature,
+        top_p, top_k, min_p, typical_p, penalty, grammar, or logit bias
+        is applied: a request that sets one of those fields gets 400
+        rather than a silently different distribution. The first prompt
+        token has no preceding row and its prompt_logprobs entry is null.
+        nll, mean_logprob, perplexity, and entropy cover the continuation
+        only; entropy is the full-vocabulary entropy, never the entropy of
+        the reported top-N set. The request uses the engine queue,
+        cancellation, session, and usage accounting of a generation job.
+      requestBody:
+        description: >-
+          The body may be at most 16 MiB. A larger body gets
+          400 bad_request.
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScoreRequest"
+      responses:
+        "200":
+          description: The per-token scores and the continuation summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScoreResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ContextLengthExceeded"
         "422":
           $ref: "#/components/responses/CheckpointFailure"
         "500":

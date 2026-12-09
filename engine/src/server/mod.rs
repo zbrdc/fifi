@@ -43,6 +43,8 @@ mod route_trace;
 mod router;
 pub(crate) mod run;
 mod sampler_trace;
+mod score;
+mod score_wire;
 mod self_correct;
 mod slo_api;
 mod sse;
