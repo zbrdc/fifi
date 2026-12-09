@@ -391,6 +391,9 @@ extern "C" int inference_cuda_vmm_zero_async(uint64_t va,
             cudaMemsetAsync(reinterpret_cast<void *>(static_cast<uintptr_t>(va)), 0, bytes,
                             static_cast<cudaStream_t>(stream)),
             INFERENCE_CUDA_STAGE_LAUNCH);
+        if (!failure.ok()) {
+            (void)cudaGetLastError();
+        }
         report_stage(out_stage, failure.stage);
         return static_cast<int>(failure.err);
     } catch (...) {
@@ -413,6 +416,9 @@ extern "C" int inference_cuda_vmm_fill_u8_async(uint64_t va,
             cudaMemsetAsync(reinterpret_cast<void *>(static_cast<uintptr_t>(va)),
                             static_cast<int>(value), bytes, static_cast<cudaStream_t>(stream)),
             INFERENCE_CUDA_STAGE_LAUNCH);
+        if (!failure.ok()) {
+            (void)cudaGetLastError();
+        }
         report_stage(out_stage, failure.stage);
         return static_cast<int>(failure.err);
     } catch (...) {

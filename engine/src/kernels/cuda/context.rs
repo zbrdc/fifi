@@ -1563,6 +1563,11 @@ impl CudaContext {
                 "the CUDA buffer belongs to another adapter".to_owned(),
             ));
         }
+        if matches!(buffer.storage, BufferStorage::Vmm(_)) {
+            return Err(EngError::BadRequest(
+                "VMM-backed CUDA buffers require an active VmmBackingLease".to_owned(),
+            ));
+        }
         buffer
             .raw_view()
             .ok_or_else(|| EngError::BadRequest("the CUDA buffer was already freed".to_owned()))

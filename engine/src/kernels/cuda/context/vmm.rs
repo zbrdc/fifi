@@ -178,10 +178,23 @@ impl VmmDriverOps for LiveVmmDriver {
     }
 
     fn wait_fence(&self, fence_id: u64) -> Result<(), VmmDriverError> {
-        let Some(event) = self.fences.borrow_mut().remove(&fence_id) else {
-            return Ok(());
+        let sync_res = {
+            let fences = self.fences.borrow();
+            let Some(event) = fences.get(&fence_id) else {
+                return Err(VmmDriverError::InvalidArgument(format!(
+                    "unknown VMM fence id {fence_id}"
+                )));
+            };
+            event.synchronize()
         };
-        event.synchronize().map_err(Self::map_eng_err)
+        match sync_res {
+            Ok(()) => {
+                // Remove and destroy the event ONLY after hardware completion is confirmed.
+                let _ = self.fences.borrow_mut().remove(&fence_id);
+                Ok(())
+            }
+            Err(err) => Err(Self::map_eng_err(err)),
+        }
     }
 }
 
@@ -204,6 +217,17 @@ impl DeviceVmmBuffer {
         ctx.ensure_usable()?;
         ensure_closed("a VMM reservation")?;
         let caps = ctx.probe_vmm();
+        Self::reserve_with_caps(ctx, &caps, logical_bytes, requested_chunk_bytes)
+    }
+
+    fn reserve_with_caps(
+        ctx: &CudaContext,
+        caps: &VmmDeviceCapabilities,
+        logical_bytes: usize,
+        requested_chunk_bytes: Option<usize>,
+    ) -> Result<Self, EngError> {
+        ctx.ensure_usable()?;
+        ensure_closed("a VMM reservation")?;
         if !caps.supported {
             let reason = caps
                 .refusal
@@ -218,7 +242,7 @@ impl DeviceVmmBuffer {
         let core = VmmBackingCore::reserve(
             driver,
             NoopVmmAccountingHooks::default(),
-            &caps,
+            caps,
             logical_bytes,
             requested_chunk_bytes,
         )?;
@@ -324,6 +348,10 @@ impl DeviceVmmBuffer {
 
     /// Records a real GPU [`DeviceEvent`] on `stream` and attaches it to `lease` so any
     /// subsequent structural mutation MUST drain `stream`'s queued work before unmapping.
+    ///
+    /// Permits active leases owned by this buffer's gate even after a concurrent exclusion attempt
+    /// advanced `backing_generation`, so in-flight readers can always register their completion
+    /// fence before releasing the lease.
     pub(crate) fn record_lease_fence(
         &self,
         ctx: &CudaContext,
@@ -334,7 +362,7 @@ impl DeviceVmmBuffer {
         ensure_closed("a VMM fence registration")?;
         same_adapter(&self.lease, stream.lease(), "stream")?;
         let core = self.core()?;
-        self.validate_lease(core, lease)?;
+        self.validate_active_lease(core, lease)?;
         let event = ctx.host_sync_event()?;
         stream.record(&event)?;
         let fence_id = core.driver().register_fence(event);
@@ -352,7 +380,7 @@ impl DeviceVmmBuffer {
         ensure_usable(&TERMINAL)?;
         same_adapter(&self.lease, stream.lease(), "stream")?;
         let core = self.core()?;
-        self.validate_lease(core, lease)?;
+        self.validate_submission_lease(core, lease)?;
         let stream_raw = stream.raw()?;
         let _dispatch = enter_on(self.lease.device())?;
         raw_vmm::fill_u8_async(stream_raw, lease.va(), lease.bytes(), value)
@@ -372,7 +400,7 @@ impl DeviceVmmBuffer {
         ensure_closed("a VMM byte read")?;
         same_adapter(&self.lease, stream.lease(), "stream")?;
         let core = self.core()?;
-        self.validate_lease(core, lease)?;
+        self.validate_submission_lease(core, lease)?;
         if out.is_empty() || out.len() > lease.bytes() {
             return Err(EngError::BadRequest(format!(
                 "VMM read of {} bytes does not fit lease of {} bytes",
@@ -398,7 +426,7 @@ impl DeviceVmmBuffer {
         ensure_usable(&TERMINAL)?;
         same_adapter(&self.lease, stream.lease(), "stream")?;
         let core = self.core()?;
-        self.validate_lease(core, lease)?;
+        self.validate_submission_lease(core, lease)?;
         if !lease.va().is_multiple_of(4) || !lease.bytes().is_multiple_of(4) {
             return Err(EngError::BadRequest(
                 "VMM add_u32 requires 4-byte aligned virtual address and byte length".to_owned(),
@@ -423,7 +451,7 @@ impl DeviceVmmBuffer {
         ensure_closed("a VMM u32 read")?;
         same_adapter(&self.lease, stream.lease(), "stream")?;
         let core = self.core()?;
-        self.validate_lease(core, lease)?;
+        self.validate_submission_lease(core, lease)?;
         let need_bytes = out.len().saturating_mul(4);
         if out.is_empty() || !lease.va().is_multiple_of(4) || need_bytes > lease.bytes() {
             return Err(EngError::BadRequest(
@@ -445,11 +473,23 @@ impl DeviceVmmBuffer {
         core.close()
     }
 
-    fn validate_lease(
+    /// Verifies that `lease` is active, belongs to this buffer's [`VmmLeaseGate`] (pointer
+    /// identity), and covers a valid in-bounds virtual address range.
+    fn validate_active_lease(
         &self,
         core: &VmmBackingCore<LiveVmmDriver, NoopVmmAccountingHooks>,
         lease: &VmmBackingLease,
     ) -> Result<(), EngError> {
+        if !lease.is_active() || !lease.belongs_to(core.lease_gate()) {
+            return Err(EngError::BadRequest(
+                "VMM backing lease is inactive or belongs to another buffer".to_owned(),
+            ));
+        }
+        if core.is_closed() || core.is_poisoned() {
+            return Err(EngError::BadRequest(
+                "VMM backing is closed or poisoned fail-closed".to_owned(),
+            ));
+        }
         let end = lease
             .offset()
             .checked_add(lease.bytes())
@@ -457,9 +497,19 @@ impl DeviceVmmBuffer {
         let expected_va = core.va_base().saturating_add(lease.offset() as u64);
         if lease.va() != expected_va || end > core.reserved_va_bytes() {
             return Err(EngError::BadRequest(
-                "VMM backing lease belongs to another buffer or exceeds reserved VA".to_owned(),
+                "VMM backing lease range does not match this buffer".to_owned(),
             ));
         }
+        Ok(())
+    }
+
+    /// Full submission check: verifies active lease gate ownership AND current `backing_generation`.
+    fn validate_submission_lease(
+        &self,
+        core: &VmmBackingCore<LiveVmmDriver, NoopVmmAccountingHooks>,
+        lease: &VmmBackingLease,
+    ) -> Result<(), EngError> {
+        self.validate_active_lease(core, lease)?;
         if lease.generation() != core.backing_generation() {
             return Err(EngError::BadRequest(format!(
                 "stale VMM backing lease generation {} (current {})",
@@ -468,6 +518,33 @@ impl DeviceVmmBuffer {
             )));
         }
         Ok(())
+    }
+}
+
+/// Deferred teardown owner stored inside `graph::run_or_defer`.
+///
+/// If the capture window closes normally, [`Self::run`] executes ordered `close()`. If the
+/// capture window abandons its deferred closures (e.g., on panic unwind before `TERMINAL` latches),
+/// [`Drop`] quarantines all live chunks with zero native driver calls.
+struct DeferredVmmClose(Option<VmmBackingCore<LiveVmmDriver, NoopVmmAccountingHooks>>);
+
+impl DeferredVmmClose {
+    fn run(mut self) {
+        if let Some(mut core) = self.0.take() {
+            if TERMINAL.load(Ordering::Acquire) {
+                core.quarantine_without_driver_calls("deferred_close_backend_terminal");
+            } else if core.close().is_err() || !core.is_closed() {
+                core.quarantine_without_driver_calls("deferred_close_incomplete");
+            }
+        }
+    }
+}
+
+impl Drop for DeferredVmmClose {
+    fn drop(&mut self) {
+        if let Some(mut core) = self.0.take() {
+            core.quarantine_without_driver_calls("abandoned_deferred_capture_drop");
+        }
     }
 }
 
@@ -480,12 +557,21 @@ impl Drop for DeviceVmmBuffer {
             return;
         }
         if TERMINAL.load(Ordering::Acquire) {
-            let _ = core.close();
+            core.quarantine_without_driver_calls("drop_backend_terminal");
             return;
         }
-        graph::run_or_defer(move || {
-            let _ = core.close();
-        });
+        if graph::window_open() {
+            let deferred = DeferredVmmClose(Some(core));
+            graph::run_or_defer(move || deferred.run());
+            return;
+        }
+        if std::thread::panicking() {
+            core.quarantine_without_driver_calls("drop_during_panic_unwind");
+            return;
+        }
+        if core.close().is_err() || !core.is_closed() {
+            core.quarantine_without_driver_calls("drop_close_incomplete");
+        }
     }
 }
 
@@ -566,6 +652,7 @@ impl CudaContext {
                 },
             );
         }
+        let mut detail_reason: Option<String> = None;
         let probe = match self.enter() {
             Ok(_dispatch) => match raw_vmm::probe(device) {
                 Ok(raw) => {
@@ -590,13 +677,10 @@ impl CudaContext {
                     }
                 }
                 Err(status) => {
-                    hardware_capability::record_refusal(
-                        VMM_CAPABILITY_GATE,
-                        &format!(
-                            "driver VMM probe failed: {} (status {status})",
-                            raw_vmm::status_message(status)
-                        ),
-                    );
+                    detail_reason = Some(format!(
+                        "driver VMM probe failed: {} (status {status})",
+                        raw_vmm::status_message(status)
+                    ));
                     VmmProbeSnapshot {
                         supported: false,
                         min_granularity: 0,
@@ -614,7 +698,10 @@ impl CudaContext {
         };
         let caps = VmmDeviceCapabilities::evaluate(device, &dev_ref, false, probe);
         if let Some(refusal) = caps.refusal {
-            hardware_capability::record_refusal(VMM_CAPABILITY_GATE, refusal.as_str());
+            hardware_capability::record_refusal(
+                VMM_CAPABILITY_GATE,
+                detail_reason.as_deref().unwrap_or(refusal.as_str()),
+            );
         }
         caps
     }
@@ -631,6 +718,9 @@ impl CudaContext {
     /// Allocates a VMM-backed [`DeviceBuffer`] when `switch.enabled` and device capabilities allow
     /// it, otherwise falls back cleanly to a conventional [`DeviceBuffer`] with a machine-readable
     /// [`VmmFallbackDecision`].
+    ///
+    /// Short-circuits before probing the driver when `switch.enabled` is false so disabled VMM
+    /// paths never record spurious hardware capability refusals.
     pub(crate) fn allocate_vmm_or_conventional(
         &self,
         switch: VmmSwitchConfig,
@@ -643,12 +733,26 @@ impl CudaContext {
                 "cuda allocate_vmm_or_conventional of zero bytes".to_owned(),
             ));
         }
+        if !switch.enabled {
+            let fallback = self.allocate(logical_bytes)?;
+            return Ok((
+                fallback,
+                VmmFallbackDecision::UseConventional {
+                    reason: VmmFallbackReason::CapabilityRefused(VmmRefusalReason::SwitchDisabled),
+                },
+            ));
+        }
         let caps = self.probe_vmm();
         let decision =
             decide_vmm_or_conventional(switch, &caps, logical_bytes, requested_chunk_bytes);
         match decision {
             VmmFallbackDecision::UseVmm { .. } => {
-                match self.reserve_vmm(logical_bytes, requested_chunk_bytes) {
+                match DeviceVmmBuffer::reserve_with_caps(
+                    self,
+                    &caps,
+                    logical_bytes,
+                    requested_chunk_bytes,
+                ) {
                     Ok(vmm) => Ok((DeviceBuffer::from_vmm(vmm), decision)),
                     Err(EngError::MemoryPlan(_)) => {
                         let fallback = self.allocate(logical_bytes)?;
@@ -988,6 +1092,48 @@ mod cuda_vmm_tests {
         // Explicit teardown order: destroy graph first, then close VMM buffer.
         drop(graph2);
         vmm.close().expect("close vmm");
+    }
+
+    #[test]
+    fn live_vmm_cross_buffer_lease_rejected_and_active_lease_fences_after_refused_unmap() {
+        if !device_present(
+            "live_vmm_cross_buffer_lease_rejected_and_active_lease_fences_after_refused_unmap",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda context");
+        let caps = ctx.probe_vmm();
+        if !caps.supported {
+            return;
+        }
+        let g = caps.min_granularity;
+        let stream = ctx.stream().expect("stream");
+        let mut buf_a = ctx.reserve_vmm(g, Some(g)).expect("reserve A");
+        let mut buf_b = ctx.reserve_vmm(g, Some(g)).expect("reserve B");
+        let gen_a = buf_a.map_chunks(0..1, 1, &|| false).expect("map A");
+        let _gen_b = buf_b.map_chunks(0..1, 1, &|| false).expect("map B");
+
+        // Lease from buffer A MUST be rejected by buffer B (Arc::ptr_eq gate identity).
+        let lease_a = buf_a.acquire_lease(0..4096, gen_a).expect("lease A");
+        assert!(buf_b.add_u32_on(&lease_a, &stream, 1).is_err());
+        assert!(buf_b.record_lease_fence(&ctx, &lease_a, &stream).is_err());
+
+        // Refused unmap_chunks advances backing_generation while lease_a is active; active
+        // lease_a MUST still be able to attach its hardware completion fence before dropping!
+        buf_a.add_u32_on(&lease_a, &stream, 3).expect("add on A");
+        assert!(buf_a.unmap_chunks(0..1, &|| false).is_err());
+        assert!(buf_a.backing_generation() > gen_a);
+        buf_a
+            .record_lease_fence(&ctx, &lease_a, &stream)
+            .expect("active lease must attach fence even after refused exclusion bumped gen");
+        drop(lease_a);
+
+        // Now unmap_chunks drains the attached hardware fence and succeeds cleanly!
+        buf_a
+            .unmap_chunks(0..1, &|| false)
+            .expect("unmap A after drain");
+        buf_a.close().expect("close A");
+        buf_b.close().expect("close B");
     }
 
     #[test]

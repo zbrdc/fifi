@@ -20,6 +20,11 @@ impl DeviceBuffer {
     /// Returns `BadRequest` for an empty range, a range past the end of the
     /// allocation, or a buffer that was already freed.
     pub(crate) fn range(&self, offset: usize, bytes: usize) -> Result<DeviceRange<'_>, EngError> {
+        if self.backing() == super::BufferBacking::Vmm {
+            return Err(EngError::BadRequest(
+                "VMM-backed CUDA buffers require an active VmmBackingLease".to_owned(),
+            ));
+        }
         let Some(raw) = self.raw_view() else {
             return Err(EngError::BadRequest(
                 "the CUDA buffer was already freed".to_owned(),

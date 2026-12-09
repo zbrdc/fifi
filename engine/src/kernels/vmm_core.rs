@@ -397,7 +397,6 @@ pub(crate) struct VmmCreditSubdivider<'a, A: VmmAccountingHooks> {
     hooks: &'a A,
     token: Option<VmmCreditToken>,
     remaining_bytes: u64,
-    next_slice_id: u64,
 }
 
 impl<'a, A: VmmAccountingHooks> VmmCreditSubdivider<'a, A> {
@@ -407,7 +406,6 @@ impl<'a, A: VmmAccountingHooks> VmmCreditSubdivider<'a, A> {
             hooks,
             token: Some(token),
             remaining_bytes: total_bytes,
-            next_slice_id: token.id.saturating_mul(1_000_000),
         })
     }
 
@@ -416,7 +414,7 @@ impl<'a, A: VmmAccountingHooks> VmmCreditSubdivider<'a, A> {
     }
 
     /// Carves `bytes` out of the pre-reserved aggregate credit without performing another
-    /// admission reservation.
+    /// admission reservation, preserving the parent reservation `id` for downstream ledger debit.
     pub(crate) fn take_slice(&mut self, bytes: u64) -> Result<VmmCreditToken, EngError> {
         if bytes > self.remaining_bytes {
             return Err(EngError::MemoryPlan(format!(
@@ -425,9 +423,9 @@ impl<'a, A: VmmAccountingHooks> VmmCreditSubdivider<'a, A> {
             )));
         }
         self.remaining_bytes -= bytes;
-        self.next_slice_id = self.next_slice_id.saturating_add(1);
+        let parent_id = self.token.map_or(0, |t| t.id);
         Ok(VmmCreditToken {
-            id: self.next_slice_id,
+            id: parent_id,
             bytes,
         })
     }
@@ -810,6 +808,17 @@ impl VmmBackingLease {
         self.lease_id
     }
 
+    /// True iff this lease is owned by `gate` (pointer identity check preventing cross-buffer
+    /// lease reuse when CUDA recycles virtual addresses across distinct buffers).
+    pub(crate) fn belongs_to(&self, gate: &VmmLeaseGate) -> bool {
+        Arc::ptr_eq(&self.gate, &gate.inner)
+    }
+
+    /// True while this lease has not yet been explicitly released or dropped.
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
     /// Records an asynchronous device completion fence (e.g. a recorded stream event ID) that
     /// MUST be drained before any subsequent structural mutation unmaps backing.
     pub(crate) fn attach_async_fence(&self, fence_id: u64) {
@@ -1175,7 +1184,7 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
     /// `external_ref_count` to `0` AND `mapping_count == 0` does it execute `cuMemRelease` and
     /// credit physical recovery on positive success (or quarantine on failure).
     pub(crate) fn release_external_handle_ref(&mut self, chunk_idx: usize) -> Result<(), EngError> {
-        let Some(chunk) = self.chunks.get_mut(chunk_idx) else {
+        let Some(chunk) = self.chunks.get(chunk_idx) else {
             return Err(EngError::BadRequest(format!(
                 "chunk index {chunk_idx} out of bounds"
             )));
@@ -1185,6 +1194,16 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
                 "chunk {chunk_idx} has zero external handle references"
             )));
         }
+        let will_release = chunk.external_ref_count == 1
+            && chunk.mapping_count == 0
+            && chunk.state == VmmChunkState::AllocatedUnmapped;
+        if will_release && self.driver.capture_window_open() {
+            return Err(EngError::BadRequest(
+                "cuda capture: VMM external handle release is not allowed inside a capture window"
+                    .to_owned(),
+            ));
+        }
+        let chunk = &mut self.chunks[chunk_idx];
         chunk.external_ref_count -= 1;
         if chunk.external_ref_count == 0
             && chunk.mapping_count == 0
@@ -1379,8 +1398,8 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
             let credit = match credit_source.take_slice(self.chunk_bytes as u64) {
                 Ok(c) => c,
                 Err(err) => {
-                    let _ = self.rollback_partial_map(&touched);
-                    return Err(err);
+                    let rb = self.rollback_partial_map(&touched);
+                    return Err(rb.unwrap_or(err));
                 }
             };
             let handle = match self.driver.create_physical(self.chunk_bytes) {
@@ -1446,6 +1465,27 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
         for &idx in touched.iter().rev() {
             let chunk_va = self.chunk_va(idx);
             let chunk = &mut self.chunks[idx];
+            if self.driver.is_terminal() {
+                if chunk.state.is_physically_committed()
+                    && chunk.state != VmmChunkState::Quarantined
+                {
+                    if let Some(tok) = chunk.physical_token.as_ref() {
+                        self.hooks
+                            .mark_quarantined(tok, "map_rollback_backend_terminal");
+                    }
+                    chunk.state = VmmChunkState::Quarantined;
+                    chunk.quarantine_reason = Some("map_rollback_backend_terminal");
+                    self.quarantine_events += 1;
+                    self.gate.mark_poisoned();
+                }
+                if quarantine_err.is_none() {
+                    quarantine_err = Some(EngError::Backend {
+                        operation: "cuda vmm map rollback",
+                        message: "CUDA backend terminal during map rollback".to_owned(),
+                    });
+                }
+                continue;
+            }
             if chunk.state == VmmChunkState::MappedSanitizing {
                 // Defense-in-depth revocation before unmap; failure is non-fatal if unmap works.
                 let _ = self.driver.set_access_none(chunk_va, self.chunk_bytes);
@@ -1660,6 +1700,23 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
             let Some(handle) = chunk.handle else {
                 continue;
             };
+            if self.driver.is_terminal() {
+                if let Some(tok) = chunk.physical_token.as_ref() {
+                    self.hooks
+                        .mark_quarantined(tok, "unmap_rollback_backend_terminal");
+                }
+                chunk.state = VmmChunkState::Quarantined;
+                chunk.quarantine_reason = Some("unmap_rollback_backend_terminal");
+                self.quarantine_events += 1;
+                self.gate.mark_poisoned();
+                if quarantine_err.is_none() {
+                    quarantine_err = Some(EngError::Backend {
+                        operation: "cuda vmm unmap rollback",
+                        message: "CUDA backend terminal during unmap rollback".to_owned(),
+                    });
+                }
+                continue;
+            }
             let map_res = self.driver.map_chunk(chunk_va, self.chunk_bytes, handle);
             if let Err(err) = map_res {
                 if let Some(tok) = chunk.physical_token.as_ref() {
@@ -1695,25 +1752,38 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
         quarantine_err
     }
 
+    /// Fail-closed containment without issuing any driver calls (used on terminal backend latch,
+    /// abandoned deferred capture drops, or panic unwinds). Retains all physical commitments
+    /// conservatively under quarantine and marks the lease gate closed.
+    pub(crate) fn quarantine_without_driver_calls(&mut self, reason: &'static str) {
+        if self.gate.is_closed() {
+            return;
+        }
+        self.quarantine_all_live(reason);
+        self.gate.mark_closed();
+    }
+
     /// Explicit, ordered asynchronous-safe teardown: excludes new readers, verifies zero active
-    /// leases, drains all recorded completion fences, unmaps and releases all physical handles
-    /// (conservatively quarantining any handle whose unmap/release fails or when backend is
-    /// terminal), and frees the virtual address range only when zero mappings remain.
+    /// leases, drains all recorded completion fences, unmaps and releases non-quarantined physical
+    /// handles (never retrying already-quarantined handles and conservatively quarantining any
+    /// handle whose unmap/release fails or when backend is terminal), and frees the virtual
+    /// address range only when zero mappings or quarantined handles remain.
     pub(crate) fn close(&mut self) -> Result<(), EngError> {
         if self.gate.is_closed() {
             return Ok(());
         }
+
+        // Terminal driver containment takes priority over capture-window checks: make zero driver
+        // calls and keep physical commitments conservatively charged.
+        if self.driver.is_terminal() {
+            self.quarantine_without_driver_calls("teardown_backend_terminal");
+            return Ok(());
+        }
+
         if self.driver.capture_window_open() {
             return Err(EngError::BadRequest(
                 "cuda capture: VMM close is not allowed inside a capture window".to_owned(),
             ));
-        }
-
-        // Terminal driver containment: make zero driver calls and keep physical commitments alive.
-        if self.driver.is_terminal() {
-            self.quarantine_all_live("teardown_backend_terminal");
-            self.gate.mark_closed();
-            return Ok(());
         }
 
         // Exclude new readers even if buffer was already poisoned.
@@ -1741,9 +1811,35 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
 
         let mut first_err: Option<EngError> = None;
         let mut any_still_mapped = false;
+        let mut any_quarantined = false;
         for idx in 0..self.chunks.len() {
             let chunk_va = self.chunk_va(idx);
             let chunk = &mut self.chunks[idx];
+            // Never retry unmap or release on an already-quarantined chunk: preserves fail-closed
+            // physical commitments and prevents double-release hazards on indeterminate handles.
+            if chunk.state == VmmChunkState::Quarantined {
+                any_quarantined = true;
+                if chunk.mapping_count > 0 {
+                    any_still_mapped = true;
+                }
+                continue;
+            }
+            if self.driver.is_terminal() {
+                if chunk.state.is_physically_committed() {
+                    if let Some(tok) = chunk.physical_token.as_ref() {
+                        self.hooks
+                            .mark_quarantined(tok, "close_backend_became_terminal");
+                    }
+                    chunk.state = VmmChunkState::Quarantined;
+                    chunk.quarantine_reason = Some("close_backend_became_terminal");
+                    self.quarantine_events += 1;
+                    any_quarantined = true;
+                    if chunk.mapping_count > 0 {
+                        any_still_mapped = true;
+                    }
+                }
+                continue;
+            }
             if chunk.mapping_count > 0 {
                 let _ = self.driver.set_access_none(chunk_va, self.chunk_bytes);
                 match self.driver.unmap_chunk(chunk_va, self.chunk_bytes) {
@@ -1752,6 +1848,7 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
                     }
                     Err(err) => {
                         any_still_mapped = true;
+                        any_quarantined = true;
                         if let Some(tok) = chunk.physical_token.as_ref() {
                             self.hooks.mark_quarantined(tok, "close_cuMemUnmap_failed");
                         }
@@ -1779,6 +1876,7 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
                             self.confirmed_releases += 1;
                         }
                         Err(err) => {
+                            any_quarantined = true;
                             if let Some(tok) = chunk.physical_token.as_ref() {
                                 self.hooks
                                     .mark_quarantined(tok, "close_cuMemRelease_failed");
@@ -1798,7 +1896,7 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
             }
         }
 
-        if !any_still_mapped && !self.va_released {
+        if !any_still_mapped && !any_quarantined && !self.va_released {
             match self.driver.free_va(self.va_base, self.reserved_va_bytes) {
                 Ok(()) => {
                     self.va_released = true;
@@ -1816,7 +1914,7 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
         let mut st = self.gate.inner.lock().expect("VmmLeaseGate lock poisoned");
         st.mutating = false;
         st.closed = true;
-        if first_err.is_some() {
+        if first_err.is_some() || any_quarantined {
             st.poisoned = true;
         }
         drop(st);
@@ -1853,13 +1951,24 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> Drop for VmmBackingCore<D, A> {
             return;
         }
         if self.driver.is_terminal() {
-            self.quarantine_all_live("drop_backend_terminal");
-            self.gate.mark_closed();
+            self.quarantine_without_driver_calls("drop_backend_terminal");
             return;
         }
-        // Best-effort defensive teardown when a caller drops without calling `close()`.
-        // Never panics; retains physical commitments on any unmap/release failure.
-        let _ = self.close();
+        if self.driver.capture_window_open() {
+            self.quarantine_without_driver_calls("drop_during_capture_window");
+            return;
+        }
+        if std::thread::panicking() {
+            self.quarantine_without_driver_calls("drop_during_panic_unwind");
+            return;
+        }
+        // Best-effort defensive teardown when dropped without explicit `close()`.
+        // Any incomplete close (e.g. active lease or fence drain failure) quarantines all
+        // remaining live physical handles and closes the gate conservatively.
+        if self.close().is_err() || !self.gate.is_closed() {
+            self.quarantine_all_live("drop_close_incomplete");
+            self.gate.mark_closed();
+        }
     }
 }
 
@@ -2484,6 +2593,14 @@ mod tests {
         assert_eq!(acct.reclaimable_bytes, 0);
         let (credits, committed, quarantined, _, _) = hooks.snapshot();
         assert_eq!((credits, committed, quarantined), (0, g as u64, g as u64));
+
+        // B1 regression: dropping or closing the poisoned buffer MUST NOT retry `cuMemRelease`
+        // or wipe quarantined physical commitments!
+        let releases_before_drop = driver.count_op("release");
+        drop(buf);
+        assert_eq!(driver.count_op("release"), releases_before_drop);
+        let (credits, committed, quarantined, _, _) = hooks.snapshot();
+        assert_eq!((credits, committed, quarantined), (0, g as u64, g as u64));
     }
 
     #[test]
@@ -2526,6 +2643,18 @@ mod tests {
         // Only the confirmed-free 1*g remains admittable.
         let ok_tok = hooks.reserve_physical(g as u64).expect("1 chunk free");
         hooks.cancel_credit(ok_tok);
+
+        // B1 regression: closing/dropping `buf` MUST retain quarantined commitment and refuse
+        // conflicting admission without retrying `cuMemRelease`.
+        let releases_before_drop = driver.count_op("release");
+        drop(buf);
+        assert_eq!(driver.count_op("release"), releases_before_drop);
+        assert_eq!(hooks.snapshot().1, g as u64);
+        assert_eq!(hooks.snapshot().2, g as u64);
+        assert!(matches!(
+            hooks.reserve_physical((2 * g) as u64),
+            Err(EngError::MemoryPlan(_))
+        ));
     }
 
     #[test]
@@ -2598,6 +2727,14 @@ mod tests {
         assert_eq!(buf.accounting().committed_physical_bytes, (2 * g) as u64);
         assert_eq!(buf.accounting().quarantined_bytes, g as u64);
         assert_eq!(hooks.snapshot().1, (2 * g) as u64);
+        assert_eq!(hooks.snapshot().2, g as u64);
+
+        // B1 regression: dropping the buffer releases clean Published chunk 1, but NEVER retries
+        // quarantined chunk 0 and NEVER frees VA while quarantined handles exist!
+        let frees_before_drop = driver.count_op("free_va");
+        drop(buf);
+        assert_eq!(driver.count_op("free_va"), frees_before_drop);
+        assert_eq!(hooks.snapshot().1, g as u64);
         assert_eq!(hooks.snapshot().2, g as u64);
     }
 
@@ -2883,5 +3020,106 @@ mod tests {
         handle.join().unwrap();
         assert!(observed_rejection.load(Ordering::Acquire));
         drop(excl);
+    }
+
+    #[test]
+    fn fault_15_drop_during_active_lease_capture_or_drain_failure_quarantines_conservatively() {
+        let g = 2 << 20;
+        let caps = discrete_caps(g, g);
+
+        // Case A: Drop while an active lease is still held -> close() refuses, Drop quarantines
+        // live handles and closes gate with zero unsafe unmaps/releases!
+        let driver_a = MockVmmDriver::new();
+        let hooks_a = VerifierAccountingHooks::with_capacity((2 * g) as u64);
+        let mut buf_a = VmmBackingCore::reserve(driver_a.clone(), hooks_a.clone(), &caps, g, None)
+            .expect("reserve A");
+        let gen_a = buf_a.map_chunks(0..1, 1, &|| false).expect("map A");
+        let gate_a = buf_a.lease_gate().clone();
+        let lease_a = buf_a.acquire_lease(0..g, gen_a).expect("lease A");
+        drop(buf_a);
+        assert!(gate_a.is_closed());
+        assert!(gate_a.is_poisoned());
+        assert_eq!(driver_a.count_op("unmap"), 0);
+        assert_eq!(driver_a.count_op("release"), 0);
+        assert_eq!(hooks_a.snapshot().1, g as u64);
+        assert_eq!(hooks_a.snapshot().2, g as u64);
+        drop(lease_a);
+
+        // Case B: Drop during open capture window -> zero driver calls, quarantined & closed!
+        let driver_b = MockVmmDriver::new();
+        let hooks_b = VerifierAccountingHooks::with_capacity((2 * g) as u64);
+        let mut buf_b = VmmBackingCore::reserve(driver_b.clone(), hooks_b.clone(), &caps, g, None)
+            .expect("reserve B");
+        buf_b.map_chunks(0..1, 1, &|| false).expect("map B");
+        let gate_b = buf_b.lease_gate().clone();
+        driver_b.set_capture_open(true);
+        drop(buf_b);
+        assert!(gate_b.is_closed());
+        assert!(gate_b.is_poisoned());
+        assert_eq!(driver_b.count_op("unmap"), 0);
+        assert_eq!(driver_b.count_op("release"), 0);
+        assert_eq!(hooks_b.snapshot().1, g as u64);
+        assert_eq!(hooks_b.snapshot().2, g as u64);
+
+        // Case C: Drop when pending fence wait fails -> quarantined & closed!
+        let driver_c = MockVmmDriver::new();
+        let hooks_c = VerifierAccountingHooks::with_capacity((2 * g) as u64);
+        let mut buf_c = VmmBackingCore::reserve(driver_c.clone(), hooks_c.clone(), &caps, g, None)
+            .expect("reserve C");
+        let gen_c = buf_c.map_chunks(0..1, 1, &|| false).expect("map C");
+        let gate_c = buf_c.lease_gate().clone();
+        let lease_c = buf_c.acquire_lease(0..g, gen_c).expect("lease C");
+        lease_c.attach_async_fence(77);
+        drop(lease_c);
+        driver_c.inject_fault_on(
+            OpKind::WaitFence,
+            1,
+            VmmDriverError::DeviceFailure {
+                status: 700,
+                message: "fence wait failed during drop".to_owned(),
+            },
+        );
+        drop(buf_c);
+        assert!(gate_c.is_closed());
+        assert!(gate_c.is_poisoned());
+        assert_eq!(driver_c.count_op("unmap"), 0);
+        assert_eq!(hooks_c.snapshot().1, g as u64);
+        assert_eq!(hooks_c.snapshot().2, g as u64);
+    }
+
+    #[test]
+    fn fault_16_lease_gate_identity_and_capture_refusal_on_external_ref_release() {
+        let g = 2 << 20;
+        let caps = discrete_caps(g, g);
+        let driver = MockVmmDriver::new();
+        let hooks = VerifierAccountingHooks::with_capacity((4 * g) as u64);
+        let mut buf_a = VmmBackingCore::reserve(driver.clone(), hooks.clone(), &caps, g, None)
+            .expect("reserve A");
+        let mut buf_b = VmmBackingCore::reserve(driver.clone(), hooks.clone(), &caps, g, None)
+            .expect("reserve B");
+        let gen_a = buf_a.map_chunks(0..1, 1, &|| false).expect("map A");
+        let _gen_b = buf_b.map_chunks(0..1, 1, &|| false).expect("map B");
+        let lease_a = buf_a.acquire_lease(0..g, gen_a).expect("lease A");
+        assert!(lease_a.is_active());
+        assert!(lease_a.belongs_to(buf_a.lease_gate()));
+        assert!(!lease_a.belongs_to(buf_b.lease_gate()));
+        drop(lease_a);
+
+        // Final external-handle release must refuse cleanly inside a capture window without
+        // decrementing external_ref_count or calling cuMemRelease.
+        buf_a.acquire_external_handle_ref(0).expect("ref");
+        buf_a.unmap_chunks(0..1, &|| false).expect("unmap A");
+        driver.set_capture_open(true);
+        assert!(matches!(
+            buf_a.release_external_handle_ref(0),
+            Err(EngError::BadRequest(_))
+        ));
+        assert_eq!(driver.count_op("release"), 0);
+        assert_eq!(buf_a.chunk_record(0).unwrap().external_ref_count, 1);
+        driver.set_capture_open(false);
+        buf_a
+            .release_external_handle_ref(0)
+            .expect("release after capture closes");
+        assert_eq!(driver.count_op("release"), 1);
     }
 }
