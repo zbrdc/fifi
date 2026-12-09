@@ -1199,6 +1199,49 @@ impl Sampler {
         handle
     }
 
+    /// Whether an accelerator greedy path may select the next token directly on the device
+    /// while preserving active grammar bitmasks, first-token margin latching, and sample-trace
+    /// capture.
+    pub(crate) fn can_take_device_greedy(
+        &self,
+        require_latched_margin: bool,
+        allow_capture: bool,
+    ) -> bool {
+        self.is_greedy()
+            && !self.is_grammar_mask_active()
+            && (!require_latched_margin || self.first_top2_margin().is_some())
+            && (allow_capture || !self.capture_armed())
+    }
+
+    /// Post-margin, uncaptured device-greedy check bounded to a non-empty `u32` tokenizer
+    /// vocabulary within `1..=session_vocab`.
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        allow(dead_code, reason = "called by CardSession::next_token")
+    )]
+    pub(crate) fn can_take_device_greedy_vocab(&self, vocab: usize, session_vocab: usize) -> bool {
+        self.can_take_device_greedy(true, false)
+            && (1..=session_vocab).contains(&vocab)
+            && u32::try_from(vocab).is_ok()
+    }
+
+    /// Records a token chosen by an accelerator greedy path and advances any attached
+    /// pre-trigger lazy grammar controller.
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        allow(
+            dead_code,
+            reason = "called by DeviceStepper, QwenResidentStep, and CardSession"
+        )
+    )]
+    pub(crate) fn accept_device_greedy(&mut self, token: u32) -> Result<(), EngError> {
+        self.record_device_greedy(token);
+        if self.is_constrained() {
+            self.observe_external_token(token)?;
+        }
+        Ok(())
+    }
+
     /// Records an already-selected device argmax without changing the token or RNG state.
     /// Like host greedy sampling, this records one kept token and no probabilities. The
     /// device argmax returns only the selected token, not the runner-up logit, so the
@@ -4807,6 +4850,39 @@ mod tests {
         unarmed.record_device_greedy(7);
         assert!(unarmed.capture.is_none());
         assert_eq!(unarmed.rng_state(), unarmed_rng);
+    }
+
+    #[test]
+    fn shared_device_greedy_contract_checks_margin_capture_grammar_and_vocabulary() {
+        use crate::tokenizer::{AllowedTokenSet, LazyGrammarConfig, LazyGrammarController};
+
+        let mut sampler = Sampler::greedy();
+        assert!(sampler.can_take_device_greedy(false, false));
+        assert!(!sampler.can_take_device_greedy(true, false));
+        sampler.sample(&[0.0, 3.0, 1.0]).expect("latch margin");
+        assert!(sampler.can_take_device_greedy(true, false));
+        assert!(sampler.can_take_device_greedy_vocab(3, 3));
+        assert!(!sampler.can_take_device_greedy_vocab(4, 3));
+        assert!(!sampler.can_take_device_greedy_vocab(0, 3));
+
+        let mut captured = Sampler::greedy();
+        captured.arm_capture(1);
+        assert!(!captured.can_take_device_greedy(false, false));
+        assert!(captured.can_take_device_greedy(false, true));
+
+        let controller = LazyGrammarController::new(
+            LazyGrammarConfig::new(32, 31, vec![10]).with_bound_token(10),
+            AllowedTokenSet::new(vec![20], vec![22]),
+        )
+        .into_boxed();
+        let mut constrained = Sampler::greedy().with_lazy_grammar(controller);
+        assert!(!constrained.is_grammar_mask_active());
+        assert!(constrained.can_take_device_greedy(false, true));
+        constrained
+            .accept_device_greedy(10)
+            .expect("advance trigger");
+        assert!(constrained.is_grammar_mask_active());
+        assert!(!constrained.can_take_device_greedy(false, true));
     }
 
     #[test]

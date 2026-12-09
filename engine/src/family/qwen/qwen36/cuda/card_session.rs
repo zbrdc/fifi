@@ -826,12 +826,7 @@ impl TokenStepper for CardSession {
         sampler: &mut Sampler,
         vocab: usize,
     ) -> Result<u32, EngError> {
-        if self.compact_greedy
-            && sampler.allows_device_greedy()
-            && sampler.first_top2_margin().is_some()
-            && (1..=self.vocab).contains(&vocab)
-            && u32::try_from(vocab).is_ok()
-        {
+        if self.compact_greedy && sampler.can_take_device_greedy_vocab(vocab, self.vocab) {
             let winners = self.run_token(token, TokenOutput::ShardWinners)?;
             if let Some(id) = self
                 .winning_token(&winners, vocab)
@@ -842,7 +837,7 @@ impl TokenStepper for CardSession {
                 {
                     self.compact_draws += 1;
                 }
-                sampler.record_device_greedy(id);
+                sampler.accept_device_greedy(id)?;
                 return Ok(id);
             }
             // A head shard may extend past the tokenizer. If its best value is in

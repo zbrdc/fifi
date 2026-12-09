@@ -2495,9 +2495,9 @@ impl<'a> QwenResidentStep<'a> {
             }
             return Ok(None);
         }
-        if sampler.params().is_greedy() {
+        if sampler.can_take_device_greedy(false, true) {
             let selected = self.run_token(token, false)?;
-            sampler.record_device_greedy(selected);
+            sampler.accept_device_greedy(selected)?;
             return Ok(Some(selected));
         }
         if sampler.capture_armed() {

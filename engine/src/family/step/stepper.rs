@@ -488,22 +488,16 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
         sampler_vocab: usize,
     ) -> Result<u32, EngError> {
         let greedy_on_device = self.device.takes_tokens()
-            && sampler.is_greedy()
-            && !sampler.capture_armed()
-            && !sampler.is_grammar_mask_active()
+            && sampler.can_take_device_greedy(true, false)
             && !sampler.has_logits_modifiers()
-            && !sampler.wants_logprobs()
-            && sampler.first_top2_margin().is_some();
+            && !sampler.wants_logprobs();
         if greedy_on_device {
             self.begin();
             let picked = self.device.decode_token(token, self.pos, sampler_vocab);
             let picked = self.checked(picked)?;
             self.pos += 1;
-            sampler.record_device_greedy(picked);
-            if sampler.is_constrained() {
-                let observed = sampler.observe_external_token(picked);
-                self.checked(observed)?;
-            }
+            let accepted = sampler.accept_device_greedy(picked);
+            self.checked(accepted)?;
             return Ok(picked);
         }
         if self.device.takes_shortlist()
