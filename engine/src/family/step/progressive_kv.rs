@@ -45,6 +45,7 @@ pub(crate) enum ExpertResidencyOp<'a> {
     ReclaimDemand {
         deficit_bytes: u64,
         pool_free_cells: usize,
+        protected_commitments: u64,
         prefill_active: bool,
     },
     RestoreSlack {
@@ -1163,15 +1164,22 @@ pub(crate) fn advertised_context_cells(
 }
 
 #[cfg(feature = "native-cuda")]
-fn moe_demand_plan(
+#[allow(clippy::too_many_arguments)]
+fn moe_assess_demand_plan(
     store: Option<&super::expert_store::CompactedExpertStore>,
     heat: Option<&super::moe_heat_gpu::StepMoeHeat>,
     ctx: &crate::kernels::cuda::CudaContext,
     deficit_bytes: Option<u64>,
     slack_restore: Option<(u64, bool)>,
+    protected_commitments: Option<u64>,
     prefill_active: bool,
     prefill_chunk_tokens: usize,
-) -> Option<crate::family::mem::moe_evict::EvictPlan> {
+) -> (
+    Option<crate::family::mem::moe_evict::EvictPlan>,
+    crate::family::mem::moe_evict::ReclaimDisposition,
+) {
+    use crate::family::mem::moe_evict::{EvictPlanReason, ReclaimDisposition};
+
     let live_free = ctx.memory_info().ok().map(|m| m.free as u64);
     let ph = store
         .and_then(super::expert_store::CompactedExpertStore::resource_ledger)
@@ -1179,6 +1187,7 @@ fn moe_demand_plan(
     let host_avail = ph.as_ref().and_then(|p| p.host_available_bytes);
     let host_pinned = ph.as_ref().map_or(0, |p| p.host_pinned_bytes);
     let outstanding = ph.as_ref().map_or(0, |p| p.outstanding_commitment_bytes);
+    let protected = protected_commitments.unwrap_or(outstanding);
     let demand = match (deficit_bytes, slack_restore) {
         (Some(deficit), None) if deficit > 0 => {
             if let Some(ref p) = ph {
@@ -1205,7 +1214,7 @@ fn moe_demand_plan(
                 // adding `outstanding` while keeping authoritative host & ledger telemetry attached.
                 d.deficit_bytes = deficit;
                 d.slack_bytes = 0;
-                d.outstanding_commitment_bytes = outstanding;
+                d.outstanding_commitment_bytes = protected;
                 d
             } else {
                 crate::family::mem::moe_evict::MemoryPressureDemand {
@@ -1232,17 +1241,54 @@ fn moe_demand_plan(
                 prefill_chunk_tokens,
                 allow_cold_boot: false,
                 force_restore_all: false,
-                outstanding_commitment_bytes: outstanding,
+                outstanding_commitment_bytes: protected,
                 host_available_bytes: host_avail,
                 host_pinned_bytes: host_pinned,
                 idle_calm: !prefill_active,
                 ..Default::default()
             }
         }
-        _ => return None,
+        _ => {
+            return (
+                None,
+                ReclaimDisposition::PolicyDeferred {
+                    reason: EvictPlanReason::NoPressure,
+                },
+            );
+        }
     };
-    let check_ctx = slack_restore.and_then(|(_, check)| check.then_some(ctx));
-    super::expert_store::CompactedExpertStore::plan_demand(store, heat, check_ctx, demand)
+    let check_ctx = match slack_restore {
+        Some((_, false)) => None,
+        _ => Some(ctx),
+    };
+    super::expert_store::CompactedExpertStore::assess_demand(
+        store, heat, check_ctx, demand, protected,
+    )
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_assess_demand(
+    store: Option<&super::expert_store::CompactedExpertStore>,
+    heat: Option<&super::moe_heat_gpu::StepMoeHeat>,
+    ctx: &crate::kernels::cuda::CudaContext,
+    deficit_bytes: Option<u64>,
+    slack_restore: Option<(u64, bool)>,
+    protected_commitments: Option<u64>,
+    prefill_active: bool,
+    prefill_chunk_tokens: usize,
+) -> crate::family::mem::moe_evict::ReclaimDisposition {
+    moe_assess_demand_plan(
+        store,
+        heat,
+        ctx,
+        deficit_bytes,
+        slack_restore,
+        protected_commitments,
+        prefill_active,
+        prefill_chunk_tokens,
+    )
+    .1
 }
 
 #[cfg(feature = "native-cuda")]
@@ -1256,16 +1302,17 @@ pub(crate) fn moe_would_demand(
     prefill_active: bool,
     prefill_chunk_tokens: usize,
 ) -> bool {
-    moe_demand_plan(
+    moe_assess_demand(
         store,
         heat,
         ctx,
         deficit_bytes,
         slack_restore,
+        None,
         prefill_active,
         prefill_chunk_tokens,
     )
-    .is_some()
+    .is_feasible()
 }
 
 #[cfg(feature = "native-cuda")]
@@ -1278,21 +1325,33 @@ pub(crate) fn moe_run_demand(
     family: &str,
     deficit_bytes: Option<(u64, usize)>,
     slack_restore: Option<(u64, bool)>,
+    protected_commitments: Option<u64>,
     prefill_active: bool,
     prefill_chunk_tokens: usize,
     invalidate: impl FnOnce(),
 ) -> Result<((usize, u64), Option<EngError>), EngError> {
-    let Some(planned) = moe_demand_plan(
+    let (Some(planned), _) = moe_assess_demand_plan(
         store.as_ref(),
         heat,
         ctx,
         deficit_bytes.map(|(d, _)| d),
         slack_restore,
+        protected_commitments,
         prefill_active,
         prefill_chunk_tokens,
     ) else {
         return Ok(((0, 0), None));
     };
+    let live_free = ctx.memory_info().ok().map(|m| m.free as u64);
+    let protected = protected_commitments.unwrap_or_else(|| {
+        store
+            .as_ref()
+            .and_then(super::expert_store::CompactedExpertStore::resource_ledger)
+            .map_or(0, |l| {
+                l.pressure_headroom(live_free, 0, 1)
+                    .outstanding_commitment_bytes
+            })
+    });
     invalidate();
     stream.synchronize()?;
     if let Some((_, pool_free_cells)) = deficit_bytes {
@@ -1304,6 +1363,7 @@ pub(crate) fn moe_run_demand(
             &planned,
             family,
             pool_free_cells,
+            protected,
         )
     } else {
         super::expert_store::CompactedExpertStore::apply_restore(
@@ -1313,6 +1373,7 @@ pub(crate) fn moe_run_demand(
             stream,
             &planned,
             family,
+            protected,
         )
     }
 }
@@ -1445,6 +1506,7 @@ pub(crate) fn run_cuda_expert_residency_op(
                 family,
                 None,
                 Some((usable, prefer_prefill_restore)),
+                None,
                 false,
                 prefill_chunk_tokens,
                 invalidate,
@@ -1462,6 +1524,7 @@ pub(crate) fn run_cuda_expert_residency_op(
         ExpertResidencyOp::ReclaimDemand {
             deficit_bytes,
             pool_free_cells,
+            protected_commitments,
             prefill_active,
         } => {
             let ((slots, bytes), partial_err) = moe_run_demand(
@@ -1472,6 +1535,7 @@ pub(crate) fn run_cuda_expert_residency_op(
                 family,
                 Some((deficit_bytes, pool_free_cells)),
                 None,
+                Some(protected_commitments),
                 prefill_active,
                 prefill_chunk_tokens,
                 invalidate,
@@ -1497,6 +1561,7 @@ pub(crate) fn run_cuda_expert_residency_op(
                 family,
                 None,
                 Some((usable, prefer_prefill_restore)),
+                None,
                 prefill_active,
                 prefill_chunk_tokens,
                 invalidate,

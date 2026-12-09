@@ -859,9 +859,14 @@ impl PooledDeviceStep for CardDevice {
         part.invalidate_graphs();
     }
 
-    fn would_reclaim_for_demand(&self, deficit_bytes: u64, prefill_active: bool) -> bool {
+    fn assess_reclaim_for_demand(
+        &self,
+        deficit_bytes: u64,
+        protected_commitments: u64,
+        prefill_active: bool,
+    ) -> crate::family::mem::moe_evict::ReclaimDisposition {
         self.step
-            .would_reclaim_for_demand(deficit_bytes, prefill_active)
+            .assess_reclaim_for_demand(deficit_bytes, protected_commitments, prefill_active)
     }
 
     fn would_restore_on_slack(&self, slack_bytes: u64, prefill_active: bool) -> bool {

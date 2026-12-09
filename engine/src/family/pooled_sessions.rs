@@ -389,6 +389,32 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn would_reclaim_for_demand(&self, _deficit_bytes: u64, _prefill_active: bool) -> bool {
         false
     }
+    /// Pre-disruption reclamation feasibility assessment distinguishing feasible reclamation,
+    /// policy-selected deferral, infeasible physical migration, and exhausted capacity.
+    fn assess_reclaim_for_demand(
+        &self,
+        deficit_bytes: u64,
+        _protected_commitments: u64,
+        prefill_active: bool,
+    ) -> crate::family::mem::moe_evict::ReclaimDisposition {
+        use crate::family::mem::moe_evict::{
+            EvictPlanReason, PlanFeasibilityReport, ReclaimDisposition,
+        };
+        if self.would_reclaim_for_demand(deficit_bytes, prefill_active) {
+            ReclaimDisposition::Feasible(PlanFeasibilityReport {
+                executable_layers: 1,
+                expected_net_vram_delta_bytes: deficit_bytes.min(i64::MAX as u64) as i64,
+                estimated_migration_bytes: 0,
+                additional_staging_vram_bytes: 0,
+                released_staging_vram_bytes: 0,
+                graph_invalidation_required: true,
+            })
+        } else {
+            ReclaimDisposition::PolicyDeferred {
+                reason: EvictPlanReason::NoPressure,
+            }
+        }
+    }
     /// Pure pre-check returning `true` when slack restoration has a non-empty plan.
     fn would_restore_on_slack(&self, _slack_bytes: u64, _prefill_active: bool) -> bool {
         false
@@ -402,6 +428,16 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
         _prefill_active: bool,
     ) -> Result<((usize, u64), Option<EngError>)> {
         Ok(((0, 0), None))
+    }
+    /// Runs cost-bounded physical expert eviction while honoring `protected_commitments`.
+    fn reclaim_experts_for_demand_with_protected(
+        &mut self,
+        deficit_bytes: u64,
+        pool_free_cells: usize,
+        _protected_commitments: u64,
+        prefill_active: bool,
+    ) -> Result<((usize, u64), Option<EngError>)> {
+        self.reclaim_experts_for_demand(deficit_bytes, pool_free_cells, prefill_active)
     }
     /// Runs hysteresis-guarded expert restoration on idle slack and returns
     /// `((shrink_cells, restored_bytes), partial_err)`.
@@ -3117,13 +3153,11 @@ impl<E: PartHost> PooledSessions<E> {
         // unrelated reservations nor independent concurrent KV commitments are disregarded).
         let free_cells_short = self.pool.free() < needed_cells;
         let free_vram_now = self.free_device_bytes();
-        let effective_floor =
-            crate::family::mem::DEVICE
-                .runtime_overhead_floor
-                .saturating_add(self.protected_device_outstanding_commitments(
-                    needed_bytes,
-                    already_recorded_kv_bytes,
-                ));
+        let protected_commitments =
+            self.protected_device_outstanding_commitments(needed_bytes, already_recorded_kv_bytes);
+        let effective_floor = crate::family::mem::DEVICE
+            .runtime_overhead_floor
+            .saturating_add(protected_commitments);
         let prog_kv_active = self.step.progressive_kv().is_some();
         let (should_evict, deficit_bytes) = if prog_kv_active {
             if let Some(free) = free_vram_now {
@@ -3169,45 +3203,69 @@ impl<E: PartHost> PooledSessions<E> {
                 (false, 0)
             }
         };
-        if should_evict
-            && deficit_bytes > 0
-            && self.step.moe_evict_reclaimable().1 > 0
-            && self.step.would_reclaim_for_demand(deficit_bytes, false)
-        {
-            self.invalidate_all_graphs();
-            let ((unlocked_cells, net_bytes), partial_err) =
+        if should_evict && deficit_bytes > 0 {
+            let strategy = if prog_kv_active {
+                "progressive_kv_overflow"
+            } else {
+                "fixed_pool_overflow"
+            };
+            let disposition = if self.step.moe_evict_reclaimable().1 == 0 {
+                crate::family::mem::moe_evict::ReclaimDisposition::ResourceConstrained {
+                    reason: "no_reclaimable_experts",
+                }
+            } else {
                 self.step
-                    .reclaim_experts_for_demand(deficit_bytes, self.pool.free(), false)?;
-            if unlocked_cells > 0 || net_bytes > 0 {
-                self.moe_calm_since.set(None);
-            }
-            if unlocked_cells > 0 {
-                self.pool.grow_total(unlocked_cells);
-                self.ceiling = self.pool.total().min(self.max_pool_ceiling);
-                self.sync_allocated_cells();
-            }
-            tracing::info!(
-                operation = "moe_expert_evict",
-                family = E::LABEL,
-                resource = "expert_weights",
-                strategy = if prog_kv_active {
-                    "progressive_kv_overflow"
-                } else {
-                    "fixed_pool_overflow"
-                },
-                bytes = net_bytes,
-                cells = unlocked_cells,
-                outcome = if partial_err.is_some() {
-                    "partial"
-                } else {
-                    "evicted"
-                },
-                "demand-driven expert eviction committed after Honeycomb arbitration"
-            );
-            if let Some(err) = partial_err
-                && (matches!(err, EngError::Backend { .. }) || unlocked_cells == 0)
-            {
-                return Err(err);
+                    .assess_reclaim_for_demand(deficit_bytes, protected_commitments, false)
+            };
+            if disposition.is_feasible() {
+                self.invalidate_all_graphs();
+                let ((unlocked_cells, net_bytes), partial_err) =
+                    self.step.reclaim_experts_for_demand_with_protected(
+                        deficit_bytes,
+                        self.pool.free(),
+                        protected_commitments,
+                        false,
+                    )?;
+                if unlocked_cells > 0 || net_bytes > 0 {
+                    self.moe_calm_since.set(None);
+                }
+                if unlocked_cells > 0 {
+                    self.pool.grow_total(unlocked_cells);
+                    self.ceiling = self.pool.total().min(self.max_pool_ceiling);
+                    self.sync_allocated_cells();
+                }
+                tracing::info!(
+                    operation = "moe_expert_evict",
+                    family = E::LABEL,
+                    resource = "expert_weights",
+                    strategy,
+                    bytes = net_bytes,
+                    cells = unlocked_cells,
+                    outcome = if partial_err.is_some() {
+                        "partial"
+                    } else {
+                        "evicted"
+                    },
+                    reason = "pressure_evict",
+                    "demand-driven expert eviction committed after Honeycomb arbitration"
+                );
+                if let Some(err) = partial_err
+                    && (matches!(err, EngError::Backend { .. }) || unlocked_cells == 0)
+                {
+                    return Err(err);
+                }
+            } else {
+                tracing::info!(
+                    operation = "moe_expert_evict",
+                    family = E::LABEL,
+                    resource = "expert_weights",
+                    strategy,
+                    bytes = deficit_bytes,
+                    cells = 0usize,
+                    outcome = disposition.outcome_str(),
+                    reason = disposition.reason_str(),
+                    "demand-driven expert eviction skipped before graph invalidation"
+                );
             }
         }
         Ok(())
@@ -4088,7 +4146,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             need_vram.saturating_sub(free.saturating_add(reclaim_vram))
         });
         let deficit_bytes = cell_deficit_bytes.max(vram_deficit_bytes);
-        self.step.would_reclaim_for_demand(deficit_bytes, false)
+        let protected_commitments = self.protected_device_outstanding_commitments(need_vram, 0);
+        self.step
+            .assess_reclaim_for_demand(deficit_bytes, protected_commitments, false)
+            .is_feasible()
     }
 
     /// Prefix entries live in host memory and the sessions on the device: dropping an entry does
@@ -5164,6 +5225,8 @@ mod tests {
         adopt_calls: std::cell::Cell<usize>,
         observed_transient_peaks: Vec<(u64, u64)>,
         kv_summary_override: Option<crate::family::mem::resource_ledger::PooledKvBackingSummary>,
+        reclaim_disposition_override: Option<crate::family::mem::moe_evict::ReclaimDisposition>,
+        last_assessed_protected: std::cell::Cell<Option<u64>>,
     }
 
     impl Fake {
@@ -5223,6 +5286,8 @@ mod tests {
                 adopt_calls: std::cell::Cell::new(0),
                 observed_transient_peaks: Vec::new(),
                 kv_summary_override: None,
+                reclaim_disposition_override: None,
+                last_assessed_protected: std::cell::Cell::new(None),
             }
         }
 
@@ -5394,6 +5459,36 @@ mod tests {
 
         fn would_reclaim_for_demand(&self, deficit_bytes: u64, _prefill_active: bool) -> bool {
             deficit_bytes > 0 && self.evicted_cells < self.evict_max_cells
+        }
+
+        fn assess_reclaim_for_demand(
+            &self,
+            deficit_bytes: u64,
+            protected_commitments: u64,
+            prefill_active: bool,
+        ) -> crate::family::mem::moe_evict::ReclaimDisposition {
+            self.last_assessed_protected
+                .set(Some(protected_commitments));
+            if let Some(disp) = self.reclaim_disposition_override {
+                return disp;
+            }
+            use crate::family::mem::moe_evict::{
+                EvictPlanReason, PlanFeasibilityReport, ReclaimDisposition,
+            };
+            if self.would_reclaim_for_demand(deficit_bytes, prefill_active) {
+                ReclaimDisposition::Feasible(PlanFeasibilityReport {
+                    executable_layers: 1,
+                    expected_net_vram_delta_bytes: deficit_bytes.min(i64::MAX as u64) as i64,
+                    estimated_migration_bytes: 0,
+                    additional_staging_vram_bytes: 0,
+                    released_staging_vram_bytes: 0,
+                    graph_invalidation_required: true,
+                })
+            } else {
+                ReclaimDisposition::PolicyDeferred {
+                    reason: EvictPlanReason::NoPressure,
+                }
+            }
         }
 
         fn would_restore_on_slack(&self, slack_bytes: u64, _prefill_active: bool) -> bool {
@@ -10394,6 +10489,7 @@ mod tests {
             "cells",
             "bytes",
             "outcome",
+            "reason",
         ];
 
         type CapturedEvents = Arc<Mutex<Vec<(String, Vec<String>)>>>;
@@ -10505,5 +10601,155 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn infeasible_policy_deferred_and_resource_constrained_reclaim_avoid_graph_invalidation() {
+        use crate::family::mem::moe_evict::{
+            EvictPlanReason, MigrationInfeasibility, ReclaimDisposition,
+        };
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceOwnerKind,
+        };
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+        #[derive(Clone, Default)]
+        struct OutcomeLayer {
+            events: Arc<Mutex<Vec<(String, String, String)>>>,
+        }
+
+        struct OutcomeVisitor {
+            op: String,
+            outcome: String,
+            reason: String,
+        }
+
+        impl Visit for OutcomeVisitor {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                let text = format!("{value:?}").trim_matches('"').to_string();
+                match field.name() {
+                    "operation" => self.op = text,
+                    "outcome" => self.outcome = text,
+                    "reason" => self.reason = text,
+                    _ => {}
+                }
+            }
+
+            fn record_str(&mut self, field: &Field, value: &str) {
+                match field.name() {
+                    "operation" => self.op = value.to_string(),
+                    "outcome" => self.outcome = value.to_string(),
+                    "reason" => self.reason = value.to_string(),
+                    _ => {}
+                }
+            }
+        }
+
+        impl<S: tracing::Subscriber> Layer<S> for OutcomeLayer {
+            fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+                let mut v = OutcomeVisitor {
+                    op: String::new(),
+                    outcome: String::new(),
+                    reason: String::new(),
+                };
+                event.record(&mut v);
+                if v.op == "moe_expert_evict" {
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push((v.op, v.outcome, v.reason));
+                }
+            }
+        }
+
+        let layer = OutcomeLayer::default();
+        let captured = Arc::clone(&layer.events);
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let _keep_multi_dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::callsite::rebuild_interest_cache();
+            let mut fake = fake_with_progressive_kv(131_072, false);
+            fake.total_bytes = Some(8 << 30);
+            fake.free_bytes = Some(420 << 20);
+            fake.evict_max_cells = 32_768;
+            fake.per_cell_bytes = 10_880;
+            let (mut eng, s0) =
+                PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+            // Reserve 48 MiB under an unrelated peer owner to verify protected commitments flow
+            // straight into `assess_reclaim_for_demand`.
+            let peer = eng.ledger.register_owner(ResourceOwnerKind::Engine, "peer");
+            let _peer_res = eng
+                .ledger
+                .try_reserve(
+                    peer,
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::ExecutionWorkspace,
+                    48 << 20,
+                )
+                .expect("peer reserve");
+
+            let before_inv = eng.step.running.graph_invalidations;
+
+            // 1. Infeasible reclamation -> zero graph invalidation, distinct outcome/reason.
+            eng.step.reclaim_disposition_override = Some(ReclaimDisposition::InfeasibleReclaim(
+                MigrationInfeasibility::LowVramShrinkDisabled {
+                    layer: 0,
+                    available_bytes: 360 << 20,
+                    fast_d2d_required_bytes: 388 << 20,
+                },
+            ));
+            eng.reclaim_idle_for_demand_with_credit(32_768, 350 << 20, 0)
+                .expect("infeasible reclaim must not error");
+            assert_eq!(
+                eng.step.running.graph_invalidations, before_inv,
+                "infeasible reclaim must NEVER invalidate CUDA graphs"
+            );
+            assert_eq!(
+                eng.step.last_assessed_protected.get(),
+                Some(48 << 20),
+                "protected ResourceLedger commitments must be forwarded into feasibility assessment"
+            );
+
+            // 2. Policy-selected deferral (WarmupHold) -> zero graph invalidation.
+            eng.step.reclaim_disposition_override = Some(ReclaimDisposition::PolicyDeferred {
+                reason: EvictPlanReason::WarmupHold,
+            });
+            eng.reclaim_idle_for_demand_with_credit(32_768, 350 << 20, 0)
+                .expect("policy deferral must not error");
+            assert_eq!(eng.step.running.graph_invalidations, before_inv);
+
+            // 3. Resource-constrained admission (0 reclaimable experts) -> zero graph invalidation.
+            eng.step.reclaim_disposition_override = None;
+            eng.step.evict_max_cells = 0;
+            eng.reclaim_idle_for_demand_with_credit(32_768, 350 << 20, 0)
+                .expect("exhausted reclaimable capacity must not error");
+            assert_eq!(eng.step.running.graph_invalidations, before_inv);
+
+            drop(s0);
+        });
+
+        let events = captured.lock().unwrap();
+        assert!(
+            events.iter().any(|(_, out, reason)| {
+                out == "infeasible_reclaim" && reason == "low_vram_shrink_disabled"
+            }),
+            "expected infeasible_reclaim/low_vram_shrink_disabled trace event, saw {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(_, out, reason)| out == "policy_deferred" && reason == "warmup_hold"),
+            "expected policy_deferred/warmup_hold trace event, saw {events:?}"
+        );
+        assert!(
+            events.iter().any(|(_, out, reason)| {
+                out == "resource_constrained" && reason == "no_reclaimable_experts"
+            }),
+            "expected resource_constrained/no_reclaimable_experts trace event, saw {events:?}"
+        );
     }
 }

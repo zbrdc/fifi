@@ -135,26 +135,36 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
         }
         0
     }
-    /// Pure pre-check returning `true` when demand-driven expert eviction has a non-empty plan.
-    fn would_reclaim_for_demand(&self, _deficit_bytes: u64, _prefill_active: bool) -> bool {
-        false
+    /// Pure pre-disruption feasibility assessment distinguishing feasible reclamation from
+    /// policy-selected deferral, infeasible migration, and exhausted capacity.
+    fn assess_reclaim_for_demand(
+        &self,
+        _deficit_bytes: u64,
+        _protected_commitments: u64,
+        _prefill_active: bool,
+    ) -> crate::family::mem::moe_evict::ReclaimDisposition {
+        crate::family::mem::moe_evict::ReclaimDisposition::ResourceConstrained {
+            reason: "no_expert_store",
+        }
     }
-    /// Pure pre-check returning `true` when slack restoration has a non-empty plan.
+    /// Pure pre-check returning `true` when slack restoration has a non-empty feasible plan.
     fn would_restore_on_slack(&self, _slack_bytes: u64, _prefill_active: bool) -> bool {
         false
     }
     /// Runs cost-bounded physical expert eviction and returns
     /// `((unlocked_kv_cells, net_bytes), partial_err)`.
-    fn reclaim_experts_for_demand(
+    fn reclaim_experts_for_demand_with_protected(
         &mut self,
         deficit_bytes: u64,
         pool_free_cells: usize,
+        protected_commitments: u64,
         prefill_active: bool,
     ) -> Result<((usize, u64), Option<EngError>), EngError> {
         let r = self
             .run_expert_residency_op(ExpertResidencyOp::ReclaimDemand {
                 deficit_bytes,
                 pool_free_cells,
+                protected_commitments,
                 prefill_active,
             })
             .map_err(|(_, err)| err)?;
@@ -997,10 +1007,22 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         self.stepper.device().moe_evict_staging_bytes()
     }
 
+    fn assess_reclaim_for_demand(
+        &self,
+        deficit_bytes: u64,
+        protected_commitments: u64,
+        prefill_active: bool,
+    ) -> crate::family::mem::moe_evict::ReclaimDisposition {
+        self.stepper.device().assess_reclaim_for_demand(
+            deficit_bytes,
+            protected_commitments,
+            prefill_active,
+        )
+    }
+
     fn would_reclaim_for_demand(&self, deficit_bytes: u64, prefill_active: bool) -> bool {
-        self.stepper
-            .device()
-            .would_reclaim_for_demand(deficit_bytes, prefill_active)
+        self.assess_reclaim_for_demand(deficit_bytes, 0, prefill_active)
+            .is_feasible()
     }
 
     fn would_restore_on_slack(&self, slack_bytes: u64, prefill_active: bool) -> bool {
@@ -1015,11 +1037,29 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         pool_free_cells: usize,
         prefill_active: bool,
     ) -> Result<((usize, u64), Option<EngError>), EngError> {
-        self.stepper.device_mut().reclaim_experts_for_demand(
+        self.reclaim_experts_for_demand_with_protected(
             deficit_bytes,
             pool_free_cells,
+            0,
             prefill_active,
         )
+    }
+
+    fn reclaim_experts_for_demand_with_protected(
+        &mut self,
+        deficit_bytes: u64,
+        pool_free_cells: usize,
+        protected_commitments: u64,
+        prefill_active: bool,
+    ) -> Result<((usize, u64), Option<EngError>), EngError> {
+        self.stepper
+            .device_mut()
+            .reclaim_experts_for_demand_with_protected(
+                deficit_bytes,
+                pool_free_cells,
+                protected_commitments,
+                prefill_active,
+            )
     }
 
     fn restore_experts_on_slack(

@@ -1467,17 +1467,19 @@ impl<'a> LoopStep<'a> {
         Ok(())
     }
 
-    pub(crate) fn would_reclaim_for_demand(
+    pub(crate) fn assess_reclaim_for_demand(
         &self,
         deficit_bytes: u64,
+        protected_commitments: u64,
         prefill_active: bool,
-    ) -> bool {
-        prog_kv::moe_would_demand(
+    ) -> crate::family::mem::moe_evict::ReclaimDisposition {
+        prog_kv::moe_assess_demand(
             self.expert_store.as_ref(),
             self.moe_heat.as_ref(),
             &self.ctx,
             Some(deficit_bytes),
             None,
+            Some(protected_commitments),
             prefill_active,
             self.rows.piece_rows,
         )

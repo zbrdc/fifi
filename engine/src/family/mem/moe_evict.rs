@@ -308,8 +308,12 @@ pub(crate) const DEFAULT_RESTORE_HEADROOM_RATIO: f64 = 1.5;
 /// Default staging/bounce buffer VRAM reserved whenever at least one expert is evicted (`64 MiB`).
 pub(crate) const DEFAULT_STAGING_RESERVE_BYTES: u64 = 64 << 20;
 /// Minimum free VRAM headroom required before using the fast D2D compaction path (`64 MiB`).
-#[cfg(feature = "native-cuda")]
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
 pub(crate) const D2D_COMPACT_HEADROOM_BYTES: u64 = 64 << 20;
+/// Minimum free VRAM headroom required for an explicitly armed low-VRAM host-staged shrink
+/// (`FIFI_MOE_EVICT_LOW_VRAM_SHRINK=1`, `16 MiB`).
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+pub(crate) const LOW_VRAM_SHRINK_HEADROOM_BYTES: u64 = 16 << 20;
 /// Default EWMA smoothing factor for physical PCIe bandwidth calibration.
 pub(crate) const DEFAULT_PCIE_EWMA_ALPHA: f64 = 0.2;
 /// Default initial nominal PCIe H2D prior (`16.0 GB/s`) before topology or live sample
@@ -1028,6 +1032,633 @@ pub(crate) enum EvictPlanReason {
     PrefillRestore,
     /// Full rollback restoration (controller disabled or `force_restore_all`).
     ForceRestoreAll,
+}
+
+impl EvictPlanReason {
+    /// Machine-readable reason code for bounded tracing and admission diagnostics.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::NoPressure => "no_pressure",
+            Self::WarmupHold => "warmup_hold",
+            Self::PressureEvict => "pressure_evict",
+            Self::BudgetCapped => "budget_capped",
+            Self::SlackRestore => "slack_restore",
+            Self::PrefillRestore => "prefill_restore",
+            Self::ForceRestoreAll => "force_restore_all",
+        }
+    }
+}
+
+/// Execution strategy selected by the single shared migration feasibility evaluator for one layer.
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayerMigrationMode {
+    /// Layer is already in the requested residency state.
+    Noop,
+    /// Non-destructive dual-bank D2D restoration to full residency.
+    FastD2dFull,
+    /// Tight-VRAM host-RAM pre-staged full restoration (requires net delta VRAM + host admission).
+    HostStagedFullRestore,
+    /// Non-destructive dual-bank D2D compaction/resize of a compacted bank.
+    FastD2dCompact,
+    /// Explicitly armed fenced host-staged shrink (`FIFI_MOE_EVICT_LOW_VRAM_SHRINK=1`).
+    HostStagedLowVramShrink,
+}
+
+/// Exact physical/accounting reason a planned expert migration cannot safely execute.
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MigrationInfeasibility {
+    InvalidTargetSlots {
+        layer: usize,
+        kept: usize,
+        top_k: usize,
+    },
+    ActiveReaders {
+        layer: usize,
+        readers: u32,
+    },
+    InsufficientHostRamForStaging {
+        required_bytes: u64,
+    },
+    InsufficientVramForStaging {
+        available_bytes: u64,
+        required_bytes: u64,
+    },
+    InsufficientVramForRestore {
+        layer: usize,
+        available_bytes: u64,
+        full_required_bytes: u64,
+        delta_required_bytes: u64,
+    },
+    InsufficientVramForGrowth {
+        layer: usize,
+        available_bytes: u64,
+        required_bytes: u64,
+    },
+    LowVramShrinkDisabled {
+        layer: usize,
+        available_bytes: u64,
+        fast_d2d_required_bytes: u64,
+    },
+    InsufficientVramForLowVramShrink {
+        layer: usize,
+        available_bytes: u64,
+        old_bytes: u64,
+        required_bytes: u64,
+    },
+    InsufficientHostRamForMigration {
+        layer: usize,
+        required_bytes: u64,
+    },
+    InsufficientNetRecovery {
+        gross_freed_bytes: u64,
+        staging_bytes: u64,
+        net_recovery_bytes: i64,
+    },
+    MigrationCostExceedsBenefit {
+        expected_net_bytes: u64,
+        min_useful_bytes: u64,
+    },
+}
+
+impl MigrationInfeasibility {
+    /// Machine-readable reason code for bounded allowlisted tracing.
+    pub(crate) const fn reason_str(self) -> &'static str {
+        match self {
+            Self::InvalidTargetSlots { .. } => "invalid_target_slots",
+            Self::ActiveReaders { .. } => "active_readers",
+            Self::InsufficientHostRamForStaging { .. } => "insufficient_host_ram_staging",
+            Self::InsufficientVramForStaging { .. } => "insufficient_vram_staging",
+            Self::InsufficientVramForRestore { .. } => "insufficient_vram_restore",
+            Self::InsufficientVramForGrowth { .. } => "insufficient_vram_growth",
+            Self::LowVramShrinkDisabled { .. } => "low_vram_shrink_disabled",
+            Self::InsufficientVramForLowVramShrink { .. } => "insufficient_vram_low_vram_shrink",
+            Self::InsufficientHostRamForMigration { .. } => "insufficient_host_ram_migration",
+            Self::InsufficientNetRecovery { .. } => "insufficient_net_recovery",
+            Self::MigrationCostExceedsBenefit { .. } => "migration_cost_exceeds_benefit",
+        }
+    }
+
+    /// Converts an infeasible migration assessment into the exact runtime error expected by
+    /// callers (`BadRequest` for structural violations, `MemoryPlan` for resource deficits).
+    #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+    pub(crate) fn into_error(self) -> EngError {
+        match self {
+            Self::InvalidTargetSlots { layer, kept, top_k } => EngError::BadRequest(format!(
+                "expert_store: layer {layer} kept {kept} < top_k {top_k}"
+            )),
+            Self::ActiveReaders { layer, readers } => EngError::MemoryPlan(format!(
+                "expert_store: layer {layer} has {readers} active pinned reader(s)"
+            )),
+            Self::InsufficientHostRamForStaging { required_bytes } => {
+                EngError::MemoryPlan(format!(
+                    "expert_store: host memory unavailable ({required_bytes} B) for cold staging pinned ring"
+                ))
+            }
+            Self::InsufficientVramForStaging {
+                available_bytes,
+                required_bytes,
+            } => EngError::MemoryPlan(format!(
+                "expert_store: insufficient usable VRAM ({available_bytes} B) for cold staging ({required_bytes} B required)"
+            )),
+            Self::InsufficientVramForRestore {
+                layer,
+                available_bytes,
+                full_required_bytes,
+                delta_required_bytes,
+            } => EngError::MemoryPlan(format!(
+                "expert_store: insufficient usable VRAM ({available_bytes} B) for safe full restore of layer {layer} (fast_d2d {full_required_bytes} B, host-staged delta {delta_required_bytes} B)"
+            )),
+            Self::InsufficientVramForGrowth {
+                layer,
+                available_bytes,
+                required_bytes,
+            } => EngError::MemoryPlan(format!(
+                "expert_store: insufficient usable VRAM ({available_bytes} B) to grow compacted layer {layer} ({required_bytes} B)"
+            )),
+            Self::LowVramShrinkDisabled {
+                layer,
+                available_bytes,
+                fast_d2d_required_bytes,
+            } => EngError::MemoryPlan(format!(
+                "expert_store: insufficient usable VRAM ({available_bytes} B) to preserve existing backing while compacting layer {layer} ({fast_d2d_required_bytes} B needed); low-VRAM destructive shrink requires FIFI_MOE_EVICT_LOW_VRAM_SHRINK=1"
+            )),
+            Self::InsufficientVramForLowVramShrink {
+                layer,
+                available_bytes,
+                old_bytes,
+                required_bytes,
+            } => EngError::MemoryPlan(format!(
+                "expert_store: insufficient usable VRAM ({available_bytes} B + {old_bytes} B old < {required_bytes} B) to shrink layer {layer}"
+            )),
+            Self::InsufficientHostRamForMigration {
+                layer,
+                required_bytes,
+            } => EngError::MemoryPlan(format!(
+                "expert_store: host memory unavailable ({required_bytes} B) for pre-staged migration of layer {layer}"
+            )),
+            Self::InsufficientNetRecovery {
+                gross_freed_bytes,
+                staging_bytes,
+                net_recovery_bytes,
+            } => EngError::MemoryPlan(format!(
+                "expert_store: eviction net recovery non-positive (gross {gross_freed_bytes} B - staging {staging_bytes} B = {net_recovery_bytes} B)"
+            )),
+            Self::MigrationCostExceedsBenefit {
+                expected_net_bytes,
+                min_useful_bytes,
+            } => EngError::MemoryPlan(format!(
+                "expert_store: expected net recovery ({expected_net_bytes} B) below minimum useful migration threshold ({min_useful_bytes} B)"
+            )),
+        }
+    }
+}
+
+/// Authoritative layer geometry & residency inputs shared between pre-disruption feasibility
+/// checks and [`CompactedExpertStore::migrate_layer`].
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LayerMigrationCandidate {
+    pub(crate) layer: usize,
+    pub(crate) n_experts: usize,
+    pub(crate) top_k: usize,
+    pub(crate) already_full: bool,
+    pub(crate) target_slots: usize,
+    pub(crate) old_vram_bytes: u64,
+    pub(crate) expert_bytes: u64,
+    pub(crate) slot_row_bytes: u64,
+    pub(crate) active_readers: u32,
+}
+
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+impl LayerMigrationCandidate {
+    /// Destination device allocation bytes for this layer (`full_bytes` for Full, `new_bytes +
+    /// slot_row_bytes` for Compacted).
+    pub(crate) const fn destination_vram_bytes(self) -> u64 {
+        let bank = self.expert_bytes.saturating_mul(self.target_slots as u64);
+        if self.target_slots == self.n_experts {
+            bank
+        } else {
+            bank.saturating_add(self.slot_row_bytes)
+        }
+    }
+}
+
+/// Plan-level resource-accounting inputs for [`assess_migration_plan_feasibility`].
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlanFeasibilityInput {
+    pub(crate) free_vram_bytes: u64,
+    pub(crate) protected_commitment_bytes: u64,
+    pub(crate) additional_staging_vram_bytes: u64,
+    pub(crate) additional_staging_host_pinned_bytes: u64,
+    pub(crate) released_staging_vram_bytes: u64,
+    pub(crate) is_eviction_plan: bool,
+    pub(crate) low_vram_shrink: bool,
+    pub(crate) require_positive_net_recovery: bool,
+    pub(crate) min_useful_net_recovery_bytes: u64,
+}
+
+/// Verified resource and migration-cost summary for an executable migration plan.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlanFeasibilityReport {
+    pub(crate) executable_layers: usize,
+    pub(crate) expected_net_vram_delta_bytes: i64,
+    pub(crate) estimated_migration_bytes: u64,
+    pub(crate) additional_staging_vram_bytes: u64,
+    pub(crate) released_staging_vram_bytes: u64,
+    pub(crate) graph_invalidation_required: bool,
+}
+
+/// Machine-readable classification separating executable reclamation from policy-selected
+/// deferral, infeasible physical migration, and exhausted physical capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReclaimDisposition {
+    /// At least one migration layer is physically feasible and clears net-recovery/cost checks.
+    Feasible(PlanFeasibilityReport),
+    /// Controller policy intentionally declined migration (warmup, budget cap, dwell, no pressure).
+    PolicyDeferred { reason: EvictPlanReason },
+    /// Controller wanted to migrate, but physical VRAM/host/staging/reader/net checks refused it
+    /// before graph invalidation or staging allocation.
+    InfeasibleReclaim(MigrationInfeasibility),
+    /// No reclaimable experts or expert store exist to relieve the deficit.
+    ResourceConstrained { reason: &'static str },
+}
+
+impl ReclaimDisposition {
+    pub(crate) const fn is_feasible(self) -> bool {
+        matches!(self, Self::Feasible(_))
+    }
+
+    pub(crate) const fn outcome_str(self) -> &'static str {
+        match self {
+            Self::Feasible(_) => "feasible",
+            Self::PolicyDeferred { .. } => "policy_deferred",
+            Self::InfeasibleReclaim(_) => "infeasible_reclaim",
+            Self::ResourceConstrained { .. } => "resource_constrained",
+        }
+    }
+
+    pub(crate) const fn reason_str(self) -> &'static str {
+        match self {
+            Self::Feasible(_) => "feasible",
+            Self::PolicyDeferred { reason } => reason.as_str(),
+            Self::InfeasibleReclaim(infeas) => infeas.reason_str(),
+            Self::ResourceConstrained { reason } => reason,
+        }
+    }
+}
+
+/// Single authoritative per-layer migration feasibility & mode selector shared by both
+/// pre-disruption plan admission ([`assess_migration_plan_feasibility`]) and live execution
+/// (`CompactedExpertStore::migrate_layer`).
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+pub(crate) fn decide_layer_migration_mode(
+    cand: LayerMigrationCandidate,
+    avail_vram_bytes: u64,
+    low_vram_shrink: bool,
+    mut host_admit: impl FnMut(u64) -> bool,
+) -> Result<LayerMigrationMode, MigrationInfeasibility> {
+    if cand.target_slots < cand.top_k {
+        return Err(MigrationInfeasibility::InvalidTargetSlots {
+            layer: cand.layer,
+            kept: cand.target_slots,
+            top_k: cand.top_k,
+        });
+    }
+    if cand.active_readers > 0 {
+        return Err(MigrationInfeasibility::ActiveReaders {
+            layer: cand.layer,
+            readers: cand.active_readers,
+        });
+    }
+    if cand.target_slots == cand.n_experts {
+        if cand.already_full {
+            return Ok(LayerMigrationMode::Noop);
+        }
+        let full_bytes = cand.expert_bytes.saturating_mul(cand.n_experts as u64);
+        let fast_req = full_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
+        if avail_vram_bytes >= fast_req {
+            return Ok(LayerMigrationMode::FastD2dFull);
+        }
+        let delta_bytes = full_bytes.saturating_sub(cand.old_vram_bytes);
+        let delta_req = delta_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
+        if avail_vram_bytes < delta_req {
+            return Err(MigrationInfeasibility::InsufficientVramForRestore {
+                layer: cand.layer,
+                available_bytes: avail_vram_bytes,
+                full_required_bytes: fast_req,
+                delta_required_bytes: delta_req,
+            });
+        }
+        if !host_admit(full_bytes) {
+            return Err(MigrationInfeasibility::InsufficientHostRamForMigration {
+                layer: cand.layer,
+                required_bytes: full_bytes,
+            });
+        }
+        return Ok(LayerMigrationMode::HostStagedFullRestore);
+    }
+
+    let new_bytes = cand.expert_bytes.saturating_mul(cand.target_slots as u64);
+    let dest_bytes = cand.destination_vram_bytes();
+    let fast_req = dest_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
+    if avail_vram_bytes >= fast_req {
+        return Ok(LayerMigrationMode::FastD2dCompact);
+    }
+    if new_bytes >= cand.old_vram_bytes {
+        return Err(MigrationInfeasibility::InsufficientVramForGrowth {
+            layer: cand.layer,
+            available_bytes: avail_vram_bytes,
+            required_bytes: fast_req,
+        });
+    }
+    if !low_vram_shrink {
+        return Err(MigrationInfeasibility::LowVramShrinkDisabled {
+            layer: cand.layer,
+            available_bytes: avail_vram_bytes,
+            fast_d2d_required_bytes: fast_req,
+        });
+    }
+    let low_req = dest_bytes.saturating_add(LOW_VRAM_SHRINK_HEADROOM_BYTES);
+    if avail_vram_bytes.saturating_add(cand.old_vram_bytes) < low_req {
+        return Err(MigrationInfeasibility::InsufficientVramForLowVramShrink {
+            layer: cand.layer,
+            available_bytes: avail_vram_bytes,
+            old_bytes: cand.old_vram_bytes,
+            required_bytes: low_req,
+        });
+    }
+    if !host_admit(new_bytes) {
+        return Err(MigrationInfeasibility::InsufficientHostRamForMigration {
+            layer: cand.layer,
+            required_bytes: new_bytes,
+        });
+    }
+    Ok(LayerMigrationMode::HostStagedLowVramShrink)
+}
+
+/// Evaluates whether an ordered sequence of layer migrations can safely execute before graph
+/// invalidation or staging allocation, accounting for destination backing, compaction headroom,
+/// staging VRAM + host pinned admission, protected `ResourceLedger` commitments, active readers,
+/// expected net VRAM recovery, and minimum useful recovery threshold.
+///
+/// Mirrors `CompactedExpertStore::apply_plan`: full-restore plans release existing staging before
+/// layer 0, whereas compaction plans compact layers first (releasing `old_vram - dest_vram`
+/// headroom immediately) and allocate any missing cold staging banks afterward.
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+pub(crate) fn assess_migration_plan_feasibility(
+    ordered_candidates: &[LayerMigrationCandidate],
+    input: PlanFeasibilityInput,
+    mut host_admit: impl FnMut(u64) -> bool,
+) -> Result<PlanFeasibilityReport, MigrationInfeasibility> {
+    if input.additional_staging_host_pinned_bytes > 0
+        && !host_admit(input.additional_staging_host_pinned_bytes)
+    {
+        return Err(MigrationInfeasibility::InsufficientHostRamForStaging {
+            required_bytes: input.additional_staging_host_pinned_bytes,
+        });
+    }
+
+    let mut avail = input
+        .free_vram_bytes
+        .saturating_sub(input.protected_commitment_bytes)
+        .saturating_add(input.released_staging_vram_bytes);
+    let mut executable_layers = 0usize;
+    let mut gross_vram_delta: i64 = 0;
+    let mut estimated_migration_bytes = 0u64;
+
+    for &cand in ordered_candidates {
+        match decide_layer_migration_mode(cand, avail, input.low_vram_shrink, &mut host_admit) {
+            Ok(LayerMigrationMode::Noop) => {}
+            Ok(_) => {
+                executable_layers += 1;
+                let dest = cand.destination_vram_bytes();
+                estimated_migration_bytes = estimated_migration_bytes.saturating_add(dest);
+                let delta = i128::from(cand.old_vram_bytes) - i128::from(dest);
+                gross_vram_delta = (i128::from(gross_vram_delta) + delta)
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                    as i64;
+                avail = if delta >= 0 {
+                    avail.saturating_add(delta as u64)
+                } else {
+                    avail.saturating_sub(delta.unsigned_abs() as u64)
+                };
+            }
+            Err(err) => {
+                if executable_layers == 0 {
+                    return Err(err);
+                }
+                break;
+            }
+        }
+    }
+
+    if executable_layers == 0 {
+        return Err(MigrationInfeasibility::InsufficientNetRecovery {
+            gross_freed_bytes: 0,
+            staging_bytes: input.additional_staging_vram_bytes,
+            net_recovery_bytes: 0,
+        });
+    }
+
+    if input.additional_staging_vram_bytes > 0 {
+        let staging_req = input
+            .additional_staging_vram_bytes
+            .saturating_add(D2D_COMPACT_HEADROOM_BYTES);
+        if avail < staging_req {
+            return Err(MigrationInfeasibility::InsufficientVramForStaging {
+                available_bytes: avail,
+                required_bytes: staging_req,
+            });
+        }
+    }
+
+    let expected_net = (i128::from(gross_vram_delta)
+        + i128::from(input.released_staging_vram_bytes)
+        - i128::from(input.additional_staging_vram_bytes))
+    .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+
+    if input.is_eviction_plan && input.require_positive_net_recovery {
+        let gross_freed = gross_vram_delta.max(0) as u64;
+        if expected_net <= 0 {
+            return Err(MigrationInfeasibility::InsufficientNetRecovery {
+                gross_freed_bytes: gross_freed,
+                staging_bytes: input.additional_staging_vram_bytes,
+                net_recovery_bytes: expected_net,
+            });
+        }
+        let net_u64 = expected_net as u64;
+        if net_u64 < input.min_useful_net_recovery_bytes {
+            return Err(MigrationInfeasibility::MigrationCostExceedsBenefit {
+                expected_net_bytes: net_u64,
+                min_useful_bytes: input.min_useful_net_recovery_bytes,
+            });
+        }
+    }
+
+    Ok(PlanFeasibilityReport {
+        executable_layers,
+        expected_net_vram_delta_bytes: expected_net,
+        estimated_migration_bytes,
+        additional_staging_vram_bytes: input.additional_staging_vram_bytes,
+        released_staging_vram_bytes: input.released_staging_vram_bytes,
+        graph_invalidation_required: executable_layers > 0,
+    })
+}
+
+/// Upper bound on bounded feasibility replans when an initial `PressureEvict` stops early
+/// because configured `staging_reserve_bytes` underestimated the actual physical staging
+/// allocation (or a replan opened an additional quantization triple).
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+pub(crate) const MAX_FEASIBILITY_REPLANS: usize = 4;
+
+/// Static device and admission parameters supplied to [`plan_and_assess_eviction_demand`].
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DemandFeasibilityContext {
+    pub(crate) free_vram_bytes: u64,
+    pub(crate) protected_commitment_bytes: u64,
+    pub(crate) low_vram_shrink: bool,
+    pub(crate) require_positive_net_recovery: bool,
+    pub(crate) min_useful_net_recovery_bytes: u64,
+}
+
+/// Executor-derived physical migration candidates and cold-staging requirements for a concrete
+/// [`EvictPlan`], ensuring planner and executor consume identical geometry and staging semantics.
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlanStagingGeometry {
+    pub(crate) candidates: Vec<LayerMigrationCandidate>,
+    pub(crate) additional_staging_vram_bytes: u64,
+    pub(crate) additional_staging_host_pinned_bytes: u64,
+    pub(crate) released_staging_vram_bytes: u64,
+}
+
+/// Authoritative demand-planning and pre-disruption feasibility evaluator shared across
+/// `MoeEvictController` and `CompactedExpertStore`.
+///
+/// Revalidates every bounded replan against the final selected expert set, quantization geometry,
+/// executor staging capacity, metadata (accounted once inside `LayerMigrationCandidate`),
+/// transient migration peaks, protected admission credits, host RAM admission, and cancellation
+/// before any caller invalidates graphs, allocates staging, or mutates residency.
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+pub(crate) fn plan_and_assess_eviction_demand(
+    controller: &MoeEvictController,
+    heat: &MoeHeatEpochTracker,
+    demand: MemoryPressureDemand,
+    feasibility_ctx: DemandFeasibilityContext,
+    mut build_geometry: impl FnMut(&EvictPlan) -> Result<PlanStagingGeometry, MigrationInfeasibility>,
+    mut host_admit: impl FnMut(u64) -> bool,
+    mut is_cancelled: impl FnMut() -> bool,
+) -> (Option<EvictPlan>, ReclaimDisposition) {
+    let mut adjusted = demand;
+    let mut prev_evict_keys: Option<Vec<(usize, usize)>> = None;
+    let rep_before = controller.report();
+    let cfg_staging = controller.config().staging_reserve_bytes;
+
+    for iter in 0..MAX_FEASIBILITY_REPLANS {
+        if is_cancelled() {
+            return (
+                None,
+                ReclaimDisposition::ResourceConstrained {
+                    reason: "cancelled",
+                },
+            );
+        }
+        let plan = controller.plan(heat, adjusted);
+        if plan.is_noop() {
+            return (
+                None,
+                ReclaimDisposition::PolicyDeferred {
+                    reason: plan.reason,
+                },
+            );
+        }
+        let geom = match build_geometry(&plan) {
+            Ok(g) => g,
+            Err(infeas) => return (None, ReclaimDisposition::InfeasibleReclaim(infeas)),
+        };
+        let req_pos = feasibility_ctx.require_positive_net_recovery && !plan.to_evict.is_empty();
+        // Eviction plans must deliver enough net VRAM recovery to satisfy the requested admission
+        // deficit (never merely a positive byte count), preventing disruptive evictions that still
+        // fail to admit the triggering session or KV growth.
+        let required_net = if req_pos {
+            demand
+                .deficit_bytes
+                .max(feasibility_ctx.min_useful_net_recovery_bytes)
+                .max(1)
+        } else {
+            0
+        };
+        let input = PlanFeasibilityInput {
+            free_vram_bytes: feasibility_ctx.free_vram_bytes,
+            protected_commitment_bytes: feasibility_ctx.protected_commitment_bytes,
+            additional_staging_vram_bytes: geom.additional_staging_vram_bytes,
+            additional_staging_host_pinned_bytes: geom.additional_staging_host_pinned_bytes,
+            released_staging_vram_bytes: geom.released_staging_vram_bytes,
+            is_eviction_plan: !plan.to_evict.is_empty(),
+            low_vram_shrink: feasibility_ctx.low_vram_shrink,
+            require_positive_net_recovery: req_pos,
+            min_useful_net_recovery_bytes: required_net,
+        };
+        match assess_migration_plan_feasibility(&geom.candidates, input, &mut host_admit) {
+            Ok(report) => return (Some(plan), ReclaimDisposition::Feasible(report)),
+            Err(infeas) => {
+                let shortfall = match infeas {
+                    MigrationInfeasibility::InsufficientNetRecovery {
+                        net_recovery_bytes, ..
+                    } => Some(
+                        (i128::from(required_net) - i128::from(net_recovery_bytes))
+                            .clamp(1, i128::from(u64::MAX)) as u64,
+                    ),
+                    MigrationInfeasibility::MigrationCostExceedsBenefit {
+                        expected_net_bytes,
+                        min_useful_bytes,
+                    } => Some(min_useful_bytes.saturating_sub(expected_net_bytes).max(1)),
+                    _ => None,
+                };
+                let cur_keys: Vec<(usize, usize)> =
+                    plan.to_evict.iter().map(|m| (m.layer, m.expert)).collect();
+                let made_progress = prev_evict_keys.as_ref() != Some(&cur_keys);
+                prev_evict_keys = Some(cur_keys);
+                if let Some(shortfall) = shortfall
+                    && req_pos
+                    && plan.reason == EvictPlanReason::PressureEvict
+                    && demand.deficit_bytes > 0
+                    && made_progress
+                    && iter + 1 < MAX_FEASIBILITY_REPLANS
+                {
+                    // `net_recovery_bytes` / `expected_net_bytes` already deducts `slot_row_dev`
+                    // and `additional_staging_vram_bytes` exactly once inside
+                    // `assess_migration_plan_feasibility`. Solve for the exact `deficit_bytes`
+                    // that lifts `controller.plan`'s gross target by `shortfall`.
+                    let desired_total_gross = rep_before
+                        .gross_evicted_bytes
+                        .saturating_add(plan.gross_evict_bytes)
+                        .saturating_add(shortfall);
+                    let solved_deficit = desired_total_gross
+                        .saturating_sub(rep_before.net_reclaimed_bytes.saturating_add(cfg_staging));
+                    adjusted.deficit_bytes = adjusted
+                        .deficit_bytes
+                        .saturating_add(shortfall)
+                        .max(solved_deficit);
+                    continue;
+                }
+                return (None, ReclaimDisposition::InfeasibleReclaim(infeas));
+            }
+        }
+    }
+
+    (
+        None,
+        ReclaimDisposition::ResourceConstrained {
+            reason: "replan_limit_exhausted",
+        },
+    )
 }
 
 /// A single expert migration delta (`evict` or `restore`).
@@ -5820,5 +6451,492 @@ mod tests {
             "uniform high-entropy prefill (victim pre_chunk >= 0.75) must suppress negative-ROI swaps: {:?}",
             churn_plan.swaps
         );
+    }
+
+    #[test]
+    fn unified_migration_feasibility_covers_all_eight_accounting_factors() {
+        // Exact Qwen3.6-35B-A3B-Q4_K_M routed-layer geometry: 256 experts, top_k=8,
+        // 1,769,472 B/expert (432.0 MiB full, 324.0 MiB at 192 kept, 108.0 MiB gross freed,
+        // 1,024 B slot_row_dev, 60.75 MiB double-buffered cold staging).
+        let expert_bytes = 1_769_472u64;
+        let full_layer_bytes = expert_bytes * 256;
+        let cold_stage_vram = expert_bytes * 18 * 2; // 63,700,992 B (60.75 MiB)
+        let compact_layer = LayerMigrationCandidate {
+            layer: 0,
+            n_experts: 256,
+            top_k: 8,
+            already_full: false,
+            target_slots: 192,
+            old_vram_bytes: full_layer_bytes,
+            expert_bytes,
+            slot_row_bytes: 256 * 4,
+            active_readers: 0,
+        };
+        let base_in = PlanFeasibilityInput {
+            free_vram_bytes: 410 << 20, // Slice 2B tight-VRAM window: < 448.75 MiB, >= 388.0 MiB
+            protected_commitment_bytes: 0,
+            additional_staging_vram_bytes: cold_stage_vram,
+            additional_staging_host_pinned_bytes: 16 << 20,
+            released_staging_vram_bytes: 0,
+            is_eviction_plan: true,
+            low_vram_shrink: false,
+            require_positive_net_recovery: true,
+            min_useful_net_recovery_bytes: 10_880,
+        };
+
+        // 1. Compacting layer 0 before allocating cold staging lowers fast_d2d entry from
+        //    448.75 MiB to 388.0 MiB and still clears post-compaction staging + 64 MiB headroom
+        //    with +47.25 MiB net recovery.
+        let ok = assess_migration_plan_feasibility(&[compact_layer], base_in, |_| true)
+            .expect("410 MiB free must fit fast_d2d + post-compaction cold staging");
+        assert_eq!(ok.executable_layers, 1);
+        assert!(ok.graph_invalidation_required);
+        assert_eq!(
+            ok.expected_net_vram_delta_bytes,
+            (full_layer_bytes - (expert_bytes * 192 + 1024)) as i64 - cold_stage_vram as i64
+        );
+        assert_eq!(
+            decide_layer_migration_mode(compact_layer, 410 << 20, false, |_| true),
+            Ok(LayerMigrationMode::FastD2dCompact)
+        );
+
+        // 2. Below fast_d2d threshold (360 MiB < 324 MiB + 1 KiB + 64 MiB) with low_vram_shrink=false
+        //    refuses cleanly BEFORE graph invalidation or staging allocation.
+        let mut tight = base_in;
+        tight.free_vram_bytes = 360 << 20;
+        let err = assess_migration_plan_feasibility(&[compact_layer], tight, |_| true)
+            .expect_err("360 MiB free must fail fast_d2d when low_vram_shrink=false");
+        assert!(matches!(
+            err,
+            MigrationInfeasibility::LowVramShrinkDisabled { layer: 0, .. }
+        ));
+        assert_eq!(err.reason_str(), "low_vram_shrink_disabled");
+
+        // 3. Unrelated protected ResourceLedger commitments deduct from usable VRAM and refuse
+        //    compaction rather than borrowing VRAM promised to peer owners.
+        let mut peer_protected = base_in;
+        peer_protected.free_vram_bytes = 500 << 20;
+        peer_protected.protected_commitment_bytes = 200 << 20;
+        assert!(matches!(
+            assess_migration_plan_feasibility(&[compact_layer], peer_protected, |_| true),
+            Err(MigrationInfeasibility::LowVramShrinkDisabled { layer: 0, .. })
+        ));
+
+        // 4. Active pinned readers block migration before graph invalidation.
+        let mut pinned_layer = compact_layer;
+        pinned_layer.active_readers = 2;
+        assert_eq!(
+            assess_migration_plan_feasibility(&[pinned_layer], base_in, |_| true),
+            Err(MigrationInfeasibility::ActiveReaders {
+                layer: 0,
+                readers: 2,
+            })
+        );
+
+        // 5. Host pinned staging admission failure blocks before disruption.
+        assert_eq!(
+            assess_migration_plan_feasibility(&[compact_layer], base_in, |_| false),
+            Err(MigrationInfeasibility::InsufficientHostRamForStaging {
+                required_bytes: 16 << 20,
+            })
+        );
+
+        // 6. Negative or sub-threshold net VRAM recovery (e.g. evicting 30 experts = 50.6 MiB
+        //    when cold staging costs 60.75 MiB) is refused cleanly.
+        let mut negative_net = compact_layer;
+        negative_net.target_slots = 226;
+        let neg_in = PlanFeasibilityInput {
+            free_vram_bytes: 700 << 20,
+            ..base_in
+        };
+        assert!(matches!(
+            assess_migration_plan_feasibility(&[negative_net], neg_in, |_| true),
+            Err(MigrationInfeasibility::InsufficientNetRecovery { .. })
+        ));
+
+        let mut high_min = base_in;
+        high_min.min_useful_net_recovery_bytes = 64 << 20;
+        assert!(matches!(
+            assess_migration_plan_feasibility(&[compact_layer], high_min, |_| true),
+            Err(MigrationInfeasibility::MigrationCostExceedsBenefit { .. })
+        ));
+
+        // 7. Explicitly armed low_vram_shrink succeeds iff host pre-staging is admitted and
+        //    avail + old >= dest + 16 MiB.
+        let mut armed_low = tight;
+        armed_low.low_vram_shrink = true;
+        assert_eq!(
+            decide_layer_migration_mode(compact_layer, 360 << 20, true, |_| true),
+            Ok(LayerMigrationMode::HostStagedLowVramShrink)
+        );
+        assert!(assess_migration_plan_feasibility(&[compact_layer], armed_low, |_| true).is_ok());
+        assert!(matches!(
+            decide_layer_migration_mode(compact_layer, 360 << 20, true, |_| false),
+            Err(MigrationInfeasibility::InsufficientHostRamForMigration { layer: 0, .. })
+        ));
+
+        // 8. Full restore accounts for released cold staging VRAM and host-staged delta fallback.
+        let restore_layer = LayerMigrationCandidate {
+            layer: 0,
+            n_experts: 256,
+            top_k: 8,
+            already_full: false,
+            target_slots: 256,
+            old_vram_bytes: expert_bytes * 192,
+            expert_bytes,
+            slot_row_bytes: 256 * 4,
+            active_readers: 0,
+        };
+        let restore_in = PlanFeasibilityInput {
+            free_vram_bytes: 150 << 20, // + 60.75 MiB released staging = 210.75 MiB >= 108 + 64 MiB
+            protected_commitment_bytes: 0,
+            additional_staging_vram_bytes: 0,
+            additional_staging_host_pinned_bytes: 0,
+            released_staging_vram_bytes: cold_stage_vram,
+            is_eviction_plan: false,
+            low_vram_shrink: false,
+            require_positive_net_recovery: false,
+            min_useful_net_recovery_bytes: 0,
+        };
+        assert!(assess_migration_plan_feasibility(&[restore_layer], restore_in, |_| true).is_ok());
+        assert!(matches!(
+            assess_migration_plan_feasibility(&[restore_layer], restore_in, |_| false),
+            Err(MigrationInfeasibility::InsufficientHostRamForMigration { layer: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn bounded_replan_revalidates_staging_caps_failures_and_cancellation() {
+        // 4 layers, 32 experts/layer, 1 MiB/expert, granule = 4 experts.
+        // Layers 0..2 use quant A (staging 4 MiB); layers 2..4 use quant B (extra staging 4 MiB).
+        // Configured `staging_reserve_bytes = 1 MiB` intentionally underestimates actual staging
+        // to exercise single-quant and mixed-quant bounded replans.
+        let layers = 4usize;
+        let n_experts = 32usize;
+        let top_k = 4usize;
+        let expert_bytes = 1u64 << 20;
+        let slot_row_bytes = (n_experts as u64) * 4;
+        let geom =
+            MoeHeatGeometry::with_default_granule(layers, n_experts, top_k, expert_bytes, 10_880);
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            min_epochs_before_evict: 1,
+            min_evict_dwell_epochs: 0,
+            min_resident_dwell_epochs: 0,
+            max_evict_pct: 50, // 16 experts = 16 MiB max per layer
+            max_evicted_layers_pct: 100,
+            staging_reserve_bytes: 1 << 20,
+            decode_reload_budget_us_per_token: 10_000.0,
+            prefill_pcie_budget_bytes_per_k_tokens: 64 << 30,
+            ..MoeEvictConfig::default()
+        };
+        let ctrl = MoeEvictController::with_hardware_and_layer_bytes(
+            geom,
+            cfg,
+            vec![expert_bytes; layers],
+            HardwareClass::DiscreteCuda,
+        )
+        .expect("ctrl");
+        let mut heat = MoeHeatEpochTracker::new(
+            geom,
+            MoeHeatConfig {
+                mode: MoeHeatMode::Gpu,
+                staging_reserve_bytes: 0,
+                ..MoeHeatConfig::default()
+            },
+        )
+        .expect("heat");
+        // Keep experts 0..16 hot on every layer, 16..32 cold.
+        let mut dec = vec![0u32; layers * n_experts];
+        for l in 0..layers {
+            for e in 0..16 {
+                dec[l * n_experts + e] = 100;
+            }
+        }
+        heat.ingest_epoch_deltas(&dec, &vec![0u32; layers * n_experts]);
+
+        let build_geom = |plan: &EvictPlan,
+                          stage_a: u64,
+                          stage_b: u64,
+                          pinned_per_quant: u64|
+         -> Result<PlanStagingGeometry, MigrationInfeasibility> {
+            let mut by_layer = std::collections::BTreeMap::<usize, usize>::new();
+            for m in &plan.to_evict {
+                *by_layer.entry(m.layer).or_insert(0) += 1;
+            }
+            let mut has_a = false;
+            let mut has_b = false;
+            let mut candidates = Vec::new();
+            for (&layer, &evicted) in &by_layer {
+                if layer < 2 {
+                    has_a = true;
+                } else {
+                    has_b = true;
+                }
+                candidates.push(LayerMigrationCandidate {
+                    layer,
+                    n_experts,
+                    top_k,
+                    already_full: true,
+                    target_slots: n_experts - evicted,
+                    old_vram_bytes: expert_bytes * n_experts as u64,
+                    expert_bytes,
+                    slot_row_bytes,
+                    active_readers: 0,
+                });
+            }
+            let add_vram = (if has_a { stage_a } else { 0 }) + (if has_b { stage_b } else { 0 });
+            let add_pinned = (usize::from(has_a) + usize::from(has_b)) as u64 * pinned_per_quant;
+            Ok(PlanStagingGeometry {
+                candidates,
+                additional_staging_vram_bytes: add_vram,
+                additional_staging_host_pinned_bytes: add_pinned,
+                released_staging_vram_bytes: 0,
+            })
+        };
+
+        let base_ctx = DemandFeasibilityContext {
+            free_vram_bytes: 256 << 20,
+            protected_commitment_bytes: 0,
+            low_vram_shrink: false,
+            require_positive_net_recovery: true,
+            min_useful_net_recovery_bytes: 10_880,
+        };
+
+        // 1. Single-quant staging shortfall + exact 1x `slot_row_dev` accounting:
+        //    deficit = 3 MiB, cfg staging = 1 MiB, real quant-A staging = 4 MiB.
+        //    Pass 1 picks 4 MiB gross -> net = -128 B (< 3 MiB).
+        //    Pass 2 replans to 8 MiB gross -> net = 8 MiB - 128 B - 4 MiB = 4 MiB - 128 B >= 3 MiB.
+        let mut geom_calls = 0usize;
+        let (plan1, disp1) = plan_and_assess_eviction_demand(
+            &ctrl,
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 3 << 20,
+                ..Default::default()
+            },
+            base_ctx,
+            |p| {
+                geom_calls += 1;
+                build_geom(p, 4 << 20, 4 << 20, 2 << 20)
+            },
+            |_| true,
+            || false,
+        );
+        let plan1 = plan1.expect("bounded replan satisfies 3 MiB admission");
+        assert!(
+            geom_calls >= 2,
+            "must have replanned past net-negative Pass 1"
+        );
+        let ReclaimDisposition::Feasible(rep1) = disp1 else {
+            panic!("expected Feasible, got {disp1:?}");
+        };
+        assert_eq!(
+            rep1.expected_net_vram_delta_bytes as u64,
+            plan1.gross_evict_bytes - slot_row_bytes - (4 << 20),
+            "slot_row_dev must be deducted exactly once"
+        );
+        assert!(rep1.expected_net_vram_delta_bytes as u64 >= (3 << 20));
+
+        // 2. Replanned expert selection opens quant B (layer 2), raising staging from 4 -> 8 MiB:
+        //    deficit = 30 MiB (layers 0+1 cap at 32 MiB gross; Pass 1 picks 31..32 MiB on layers
+        //    0..2 with 4 MiB staging -> net ~28 MiB < 30 MiB; Pass 2 opens layer 2 (quant B)
+        //    raising staging to 8 MiB -> Pass 3 covers BOTH staging banks and reaches >= 30 MiB!).
+        let mut mixed_calls = 0usize;
+        let (plan2, disp2) = plan_and_assess_eviction_demand(
+            &ctrl,
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 30 << 20,
+                ..Default::default()
+            },
+            base_ctx,
+            |p| {
+                mixed_calls += 1;
+                build_geom(p, 4 << 20, 4 << 20, 2 << 20)
+            },
+            |_| true,
+            || false,
+        );
+        assert!(plan2.is_some(), "mixed-quant bounded replan must converge");
+        assert!(
+            mixed_calls >= 3,
+            "must revalidate after quant-B staging increase"
+        );
+        let ReclaimDisposition::Feasible(rep2) = disp2 else {
+            panic!("expected Feasible, got {disp2:?}");
+        };
+        assert_eq!(rep2.additional_staging_vram_bytes, 8 << 20);
+        assert!(rep2.expected_net_vram_delta_bytes as u64 >= (30 << 20));
+
+        // 3. Budget cap (`max_evict_pct` caps total gross at 64 MiB -> net <= 56 MiB) prevents
+        //    satisfying a 60 MiB admission even though net recovery is positive (56 MiB > 0):
+        //    MUST refuse cleanly before graph invalidation or migration.
+        let (plan3, disp3) = plan_and_assess_eviction_demand(
+            &ctrl,
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 60 << 20,
+                ..Default::default()
+            },
+            base_ctx,
+            |p| build_geom(p, 4 << 20, 4 << 20, 2 << 20),
+            |_| true,
+            || false,
+        );
+        assert!(plan3.is_none());
+        assert!(matches!(
+            disp3,
+            ReclaimDisposition::InfeasibleReclaim(
+                MigrationInfeasibility::MigrationCostExceedsBenefit {
+                    min_useful_bytes,
+                    ..
+                }
+            ) if min_useful_bytes == (60 << 20)
+        ));
+
+        // 4. Staging allocation failure (VRAM insufficient for staging + headroom AFTER layer
+        //    compaction, VRAM insufficient for layer compaction itself, AND host pinned RAM
+        //    admission refusal) refuses cleanly before disruption.
+        let stage_vram_short_ctx = DemandFeasibilityContext {
+            free_vram_bytes: 100 << 20, // >= 24 MiB dest + 64 MiB headroom (88 MiB), so layer fits
+            ..base_ctx
+        };
+        let (plan4_stage_vram, disp4_stage_vram) = plan_and_assess_eviction_demand(
+            &ctrl,
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 3 << 20,
+                ..Default::default()
+            },
+            stage_vram_short_ctx,
+            // Pass 1 opens layer 0 freeing 4 MiB (avail -> 104 MiB), but staging 48 MiB + 64 MiB
+            // headroom = 112 MiB > 104 MiB -> InsufficientVramForStaging!
+            |p| build_geom(p, 48 << 20, 48 << 20, 2 << 20),
+            |_| true,
+            || false,
+        );
+        assert!(plan4_stage_vram.is_none());
+        assert!(matches!(
+            disp4_stage_vram,
+            ReclaimDisposition::InfeasibleReclaim(
+                MigrationInfeasibility::InsufficientVramForStaging { .. }
+            )
+        ));
+
+        let tight_layer_ctx = DemandFeasibilityContext {
+            free_vram_bytes: 80 << 20, // < 28 MiB dest + 64 MiB headroom (92 MiB)
+            ..base_ctx
+        };
+        let (plan4a, disp4a) = plan_and_assess_eviction_demand(
+            &ctrl,
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 3 << 20,
+                ..Default::default()
+            },
+            tight_layer_ctx,
+            |p| build_geom(p, 4 << 20, 4 << 20, 2 << 20),
+            |_| true,
+            || false,
+        );
+        assert!(plan4a.is_none());
+        assert!(matches!(
+            disp4a,
+            ReclaimDisposition::InfeasibleReclaim(
+                MigrationInfeasibility::LowVramShrinkDisabled { .. }
+            )
+        ));
+
+        let (plan4b, disp4b) = plan_and_assess_eviction_demand(
+            &ctrl,
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 3 << 20,
+                ..Default::default()
+            },
+            base_ctx,
+            |p| build_geom(p, 4 << 20, 4 << 20, 2 << 20),
+            |_| false, // host RAM rejects pinned staging
+            || false,
+        );
+        assert!(plan4b.is_none());
+        assert!(matches!(
+            disp4b,
+            ReclaimDisposition::InfeasibleReclaim(
+                MigrationInfeasibility::InsufficientHostRamForStaging { required_bytes }
+            ) if required_bytes == (2 << 20)
+        ));
+
+        // 5. Cancellation (pre-plan and mid-replan) and concurrent protected commitments refuse
+        //    cleanly before graph invalidation or migration.
+        let (plan5a, disp5a) = plan_and_assess_eviction_demand(
+            &ctrl,
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 3 << 20,
+                ..Default::default()
+            },
+            base_ctx,
+            |p| build_geom(p, 4 << 20, 4 << 20, 2 << 20),
+            |_| true,
+            || true,
+        );
+        assert!(plan5a.is_none());
+        assert_eq!(
+            disp5a,
+            ReclaimDisposition::ResourceConstrained {
+                reason: "cancelled"
+            }
+        );
+
+        let mut cancel_after_pass1 = 0usize;
+        let (plan5b, disp5b) = plan_and_assess_eviction_demand(
+            &ctrl,
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 3 << 20,
+                ..Default::default()
+            },
+            base_ctx,
+            |p| build_geom(p, 4 << 20, 4 << 20, 2 << 20),
+            |_| true,
+            || {
+                cancel_after_pass1 += 1;
+                cancel_after_pass1 > 1
+            },
+        );
+        assert!(plan5b.is_none());
+        assert_eq!(
+            disp5b,
+            ReclaimDisposition::ResourceConstrained {
+                reason: "cancelled"
+            }
+        );
+
+        let protected_ctx = DemandFeasibilityContext {
+            free_vram_bytes: 256 << 20,
+            protected_commitment_bytes: 200 << 20, // only 56 MiB unprotected -> infeasible
+            ..base_ctx
+        };
+        let (plan5c, disp5c) = plan_and_assess_eviction_demand(
+            &ctrl,
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 3 << 20,
+                ..Default::default()
+            },
+            protected_ctx,
+            |p| build_geom(p, 4 << 20, 4 << 20, 2 << 20),
+            |_| true,
+            || false,
+        );
+        assert!(plan5c.is_none());
+        assert!(matches!(
+            disp5c,
+            ReclaimDisposition::InfeasibleReclaim(
+                MigrationInfeasibility::LowVramShrinkDisabled { .. }
+            )
+        ));
     }
 }

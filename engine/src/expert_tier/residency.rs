@@ -1365,6 +1365,18 @@ impl LayerBlockTable {
         Ok((desc.readers, None))
     }
 
+    /// Total active compute + copy-source reader leases currently pinned on resident or draining
+    /// slots of this layer (`0` on `FullDirect` layers).
+    pub fn total_active_readers(&self) -> u32 {
+        match &self.mode {
+            LayerBlockMode::FullDirect { .. } => 0,
+            LayerBlockMode::Indexed { slots, .. } => slots
+                .iter()
+                .flatten()
+                .fold(0u32, |acc, d| acc.saturating_add(d.readers)),
+        }
+    }
+
     /// Unpublishes a `Resident` block immediately (so stale lookups miss at once). If active
     /// readers remain, the slot enters `Draining` and stays accounted until the last reader calls
     /// [`Self::release_slot_reader`]; if zero readers remain, the slot frees immediately and

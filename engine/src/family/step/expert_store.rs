@@ -32,8 +32,12 @@ use crate::expert_tier::{
 use crate::family::mapped_file::MappedFile;
 use crate::family::mem::HostFacts;
 use crate::family::mem::moe_evict::{
-    D2D_COMPACT_HEADROOM_BYTES, EvictPlan, MemoryPressureDemand, MoeEvictConfig,
-    MoeEvictController, MoeEvictPolicy, MoeEvictReport, RebalanceContext, RebalancePlan,
+    DemandFeasibilityContext, EvictPlan, LayerMigrationCandidate, LayerMigrationMode,
+    MemoryPressureDemand, MigrationInfeasibility, MoeEvictConfig, MoeEvictController,
+    MoeEvictPolicy, MoeEvictReport, PlanFeasibilityInput, PlanFeasibilityReport,
+    PlanStagingGeometry, RebalanceContext, RebalancePlan, ReclaimDisposition,
+    assess_migration_plan_feasibility, decide_layer_migration_mode,
+    plan_and_assess_eviction_demand,
 };
 use crate::family::mem::moe_heat::{MoeHeatEpochTracker, MoeHeatGeometry};
 use crate::family::mem::residency_transition::WholeLayerPromotionOutcome;
@@ -302,19 +306,38 @@ struct ColdStageBank {
 }
 
 impl ColdStageBank {
-    fn new(ctx: &CudaContext, geometry: ExpertBankGeometry, cap: usize) -> Result<Self, EngError> {
-        let bank0 = ExpertBank::new(ctx, geometry, cap)?;
-        let bank1 = ExpertBank::new(ctx, geometry, cap)?;
-        let max_slice = bank0.slice_bytes()?.into_iter().max().unwrap_or(0);
+    /// Single authoritative byte-sizing helper for one double-buffered `ColdStageBank`
+    /// (`(device_vram_bytes, pinned_ring_slot_bytes, pinned_ring_total_bytes)`).
+    fn planned_bytes(
+        geometry: ExpertBankGeometry,
+        cap: usize,
+    ) -> Result<(u64, usize, u64), EngError> {
+        let [s0, s1, s2] = geometry.slice_bytes()?;
+        let expert_bytes = (s0 as u64)
+            .checked_add(s1 as u64)
+            .and_then(|v| v.checked_add(s2 as u64))
+            .ok_or_else(|| EngError::BadRequest("cold stage expert byte size overflows".into()))?;
+        let vram_bytes = expert_bytes
+            .checked_mul(cap as u64)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| EngError::BadRequest("cold stage VRAM byte size overflows".into()))?;
+        let max_slice = s0.max(s1).max(s2);
         let slot_bytes = max_slice
             .checked_mul(RING_BATCH)
             .ok_or_else(|| EngError::BadRequest("cold stage pinned ring size overflows".into()))?;
         let ring_total = (slot_bytes as u64)
             .checked_mul(RING_DEPTH as u64)
             .ok_or_else(|| EngError::BadRequest("cold stage pinned ring total overflows".into()))?;
+        Ok((vram_bytes, slot_bytes, ring_total))
+    }
+
+    fn new(ctx: &CudaContext, geometry: ExpertBankGeometry, cap: usize) -> Result<Self, EngError> {
+        let (_, slot_bytes, ring_total) = Self::planned_bytes(geometry, cap)?;
         if let Ok(facts) = HostFacts::read("cold stage bank", "ColdStageBank") {
             facts.admit_payload(ring_total, "cold stage pinned ring")?;
         }
+        let bank0 = ExpertBank::new(ctx, geometry, cap)?;
+        let bank1 = ExpertBank::new(ctx, geometry, cap)?;
         let mut ring = Vec::with_capacity(RING_DEPTH);
         for _ in 0..RING_DEPTH {
             ring.push(RingSlot {
@@ -616,12 +639,29 @@ impl LayerEntry {
         matches!(self.residency, LayerResidency::Compacted { .. })
     }
 
+    #[cfg(test)]
     fn resident_slots(&self) -> usize {
         match &self.residency {
             LayerResidency::Full(_) => self.n_experts,
             LayerResidency::Compacted { bank, .. } => bank.slots_of(),
             LayerResidency::Empty => 0,
         }
+    }
+
+    fn active_readers(&self) -> u32 {
+        match &self.residency {
+            LayerResidency::Compacted { block_table, .. } => {
+                block_table.borrow().total_active_readers()
+            }
+            LayerResidency::Full(_) | LayerResidency::Empty => 0,
+        }
+    }
+}
+
+fn host_ram_admits(bytes: u64, purpose: &'static str) -> bool {
+    match HostFacts::read(purpose, "CompactedExpertStore") {
+        Ok(facts) => facts.admit_payload(bytes, purpose).is_ok(),
+        Err(_) => true,
     }
 }
 
@@ -1876,26 +1916,32 @@ impl CompactedExpertStore {
         let ph = self
             .resource_ledger()
             .map(|l| l.pressure_headroom(live_free, 0, self.runtime_active_sessions.get().max(1)));
+        let outstanding = ph.as_ref().map_or(0, |p| p.outstanding_commitment_bytes);
         let demand = MemoryPressureDemand {
             deficit_bytes,
             prefill_active: true,
             kv_growth_bytes: deficit_bytes,
-            outstanding_commitment_bytes: ph.as_ref().map_or(0, |p| p.outstanding_commitment_bytes),
+            outstanding_commitment_bytes: outstanding,
             host_available_bytes: ph.as_ref().and_then(|p| p.host_available_bytes),
             host_pinned_bytes: ph.as_ref().map_or(0, |p| p.host_pinned_bytes),
             ..MemoryPressureDemand::default()
         };
-        let plan = self.controller.borrow().plan(heat, demand);
-        if plan.is_noop() {
-            return Ok(Vec::new());
-        }
+        let (plan, disposition) =
+            self.plan_and_assess_demand(Some(ctx), heat, demand, outstanding, true);
+        let Some(plan) = plan else {
+            return match disposition {
+                ReclaimDisposition::InfeasibleReclaim(infeas) => Err(infeas.into_error()),
+                _ => Ok(Vec::new()),
+            };
+        };
         invalidate();
         let before_full: Vec<bool> = self
             .layers
             .iter()
             .map(|l| matches!(l.residency, LayerResidency::Full(_)))
             .collect();
-        let (_mig, partial_err) = self.apply_plan(ctx, stream, heat, &plan)?;
+        let (_mig, partial_err) =
+            self.apply_plan_with_protected(ctx, stream, heat, &plan, outstanding)?;
         let changed: Vec<u32> = before_full
             .into_iter()
             .zip(self.layers.iter())
@@ -1946,7 +1992,11 @@ impl CompactedExpertStore {
             ..MemoryPressureDemand::default()
         };
         let plan = self.plan(heat, demand);
-        if plan.is_noop() || !self.can_fit_restore_plan_vram(ctx, &plan) {
+        if plan.is_noop()
+            || self
+                .assess_plan_feasibility(ctx, &plan, outstanding, false)
+                .is_err()
+        {
             return Ok(WholeLayerPromotionOutcome::default());
         }
         invalidate();
@@ -1956,7 +2006,7 @@ impl CompactedExpertStore {
             .map(LayerEntry::current_vram_bytes)
             .collect();
         let (mig, partial_err) = self
-            .apply_plan(ctx, stream, heat, &plan)
+            .apply_plan_with_protected(ctx, stream, heat, &plan, outstanding)
             .map_err(|err| (Vec::new(), err))?;
         let mut promoted_layers = Vec::new();
         let mut bytes_migrated = 0u64;
@@ -1999,9 +2049,17 @@ impl CompactedExpertStore {
         if plan.is_noop() {
             return 0;
         }
+        let free_now = ctx.memory_info().ok().map(|m| m.free as u64);
+        let outstanding = self.ledger_outstanding_commitments(free_now);
+        if self
+            .assess_plan_feasibility(ctx, &plan, outstanding, false)
+            .is_err()
+        {
+            return 0;
+        }
         invalidate();
         let before = self.total_vram_bytes();
-        let _ = self.apply_plan(ctx, stream, heat, &plan);
+        let _ = self.apply_plan_with_protected(ctx, stream, heat, &plan, outstanding);
         before.saturating_sub(self.total_vram_bytes())
     }
 
@@ -2017,25 +2075,100 @@ impl CompactedExpertStore {
         self.controller.borrow().plan(heat, demand)
     }
 
-    /// Evaluates `demand` against `store` and `heat`, returning a non-noop plan (and checking VRAM
-    /// feasibility against `fit_ctx` when restoring).
-    pub(crate) fn plan_demand(
+    /// Plans and validates a pressure-eviction or slack-restoration demand via the single
+    /// authoritative [`plan_and_assess_eviction_demand`] evaluator, sharing exact executor
+    /// migration geometry, quantization staging sizing, metadata accounting, and credit checks.
+    pub(crate) fn plan_and_assess_demand(
+        &self,
+        fit_ctx: Option<&CudaContext>,
+        heat: &MoeHeatEpochTracker,
+        demand: MemoryPressureDemand,
+        protected_commitments: u64,
+        require_positive_net_recovery: bool,
+    ) -> (Option<EvictPlan>, ReclaimDisposition) {
+        let Some(ctx) = fit_ctx else {
+            let plan = self.plan(heat, demand);
+            if plan.is_noop() {
+                return (
+                    None,
+                    ReclaimDisposition::PolicyDeferred {
+                        reason: plan.reason,
+                    },
+                );
+            }
+            let report = PlanFeasibilityReport {
+                executable_layers: self.ordered_plan_layers(&plan).len(),
+                expected_net_vram_delta_bytes: plan.gross_evict_bytes as i64
+                    - plan.restore_bytes as i64,
+                estimated_migration_bytes: 0,
+                additional_staging_vram_bytes: 0,
+                released_staging_vram_bytes: 0,
+                graph_invalidation_required: true,
+            };
+            return (Some(plan), ReclaimDisposition::Feasible(report));
+        };
+        let free_vram_bytes = ctx
+            .memory_info()
+            .ok()
+            .and_then(|info| u64::try_from(info.free).ok())
+            .unwrap_or(0);
+        let min_useful = self
+            .kv_bytes_per_cell()
+            .min(self.mean_expert_bytes())
+            .max(1);
+        let feasibility_ctx = DemandFeasibilityContext {
+            free_vram_bytes,
+            protected_commitment_bytes: protected_commitments,
+            low_vram_shrink: self.low_vram_shrink,
+            require_positive_net_recovery,
+            min_useful_net_recovery_bytes: min_useful,
+        };
+        let ctrl = self.controller.borrow();
+        plan_and_assess_eviction_demand(
+            &ctrl,
+            heat,
+            demand,
+            feasibility_ctx,
+            |plan| self.plan_staging_geometry(plan),
+            |bytes| host_ram_admits(bytes, "expert migration pre-staging"),
+            || false,
+        )
+    }
+
+    /// Evaluates `demand` against `store` and `heat`, returning both the executable [`EvictPlan`]
+    /// (if feasible) and a machine-readable [`ReclaimDisposition`] distinguishing policy deferral,
+    /// infeasible physical migration, and exhausted capacity before any disruptive state change.
+    pub(crate) fn assess_demand(
         store: Option<&Self>,
         heat: Option<&StepMoeHeat>,
         fit_ctx: Option<&CudaContext>,
         demand: MemoryPressureDemand,
-    ) -> Option<EvictPlan> {
-        let (store, heat) = (store?, heat?);
-        heat.with_epoch_tracker(|tracker| {
-            let plan = store.plan(tracker, demand);
-            (!plan.is_noop() && fit_ctx.is_none_or(|c| store.can_fit_restore_plan_vram(c, &plan)))
-                .then_some(plan)
-        })
-        .flatten()
+        protected_commitments: u64,
+    ) -> (Option<EvictPlan>, ReclaimDisposition) {
+        let (Some(store), Some(heat)) = (store, heat) else {
+            return (
+                None,
+                ReclaimDisposition::ResourceConstrained {
+                    reason: "no_expert_store",
+                },
+            );
+        };
+        let Some(res) = heat.with_epoch_tracker(|tracker| {
+            store.plan_and_assess_demand(fit_ctx, tracker, demand, protected_commitments, true)
+        }) else {
+            return (
+                None,
+                ReclaimDisposition::ResourceConstrained {
+                    reason: "heat_tracker_unavailable",
+                },
+            );
+        };
+        res
     }
 
     /// Commits a pre-validated eviction `plan` after caller-side graph invalidation and compute-
     /// stream sync, returning `((unlocked_kv_cells_delta, net_reclaimed_bytes_delta), partial_err)`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_reclaim(
         store: Option<&mut Self>,
         heat: Option<&StepMoeHeat>,
@@ -2044,14 +2177,15 @@ impl CompactedExpertStore {
         plan: &EvictPlan,
         family: &str,
         pool_free_cells: usize,
+        protected_commitments: u64,
     ) -> Result<((usize, u64), Option<EngError>), EngError> {
         let (Some(store), Some(heat)) = (store, heat) else {
             return Ok(((0, 0), None));
         };
         store.record_graph_invalidation();
-        let Some(applied) =
-            heat.with_epoch_tracker(|tracker| store.apply_plan(ctx, stream, tracker, plan))
-        else {
+        let Some(applied) = heat.with_epoch_tracker(|tracker| {
+            store.apply_plan_with_protected(ctx, stream, tracker, plan, protected_commitments)
+        }) else {
             return Ok(((0, 0), None));
         };
         let (mig, partial_err) = applied?;
@@ -2098,6 +2232,7 @@ impl CompactedExpertStore {
 
     /// Commits a pre-validated slack-restoration `plan` after caller-side graph invalidation and
     /// compute-stream sync, returning `((cells_to_shrink, restored_bytes), partial_err)`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_restore(
         store: Option<&mut Self>,
         heat: Option<&StepMoeHeat>,
@@ -2105,14 +2240,15 @@ impl CompactedExpertStore {
         stream: &DeviceStream,
         plan: &EvictPlan,
         family: &str,
+        protected_commitments: u64,
     ) -> Result<((usize, u64), Option<EngError>), EngError> {
         let (Some(store), Some(heat)) = (store, heat) else {
             return Ok(((0, 0), None));
         };
         store.record_graph_invalidation();
-        let Some(applied) =
-            heat.with_epoch_tracker(|tracker| store.apply_plan(ctx, stream, tracker, plan))
-        else {
+        let Some(applied) = heat.with_epoch_tracker(|tracker| {
+            store.apply_plan_with_protected(ctx, stream, tracker, plan, protected_commitments)
+        }) else {
             return Ok(((0, 0), None));
         };
         let (mig, partial_err) = applied?;
@@ -2704,6 +2840,63 @@ impl CompactedExpertStore {
         Ok(())
     }
 
+    fn build_raw_stage_pool_plan(&self) -> Result<RawStagePoolPlan, EngError> {
+        let reserve = self.controller.borrow().config().staging_reserve_bytes;
+        let triples: Vec<[usize; 3]> = self.layers.iter().map(|l| l.slice_bytes).collect();
+        RawStagePoolPlan::new(reserve, self.dims.used, RING_BATCH, RING_DEPTH, &triples)
+    }
+
+    fn missing_cold_quants(&self, target_quants: &[[GgufType; 3]]) -> Vec<[GgufType; 3]> {
+        let stages = self.cold_stages.borrow();
+        let mut missing = Vec::new();
+        for &quant in target_quants {
+            if !stages.iter().any(|s| s.quant == quant) && !missing.contains(&quant) {
+                missing.push(quant);
+            }
+        }
+        missing
+    }
+
+    /// Computes exact additional `(device_vram_bytes, host_pinned_bytes)` needed by
+    /// [`Self::ensure_cold_runtime`] for `target_quants` using the same sizing helpers as
+    /// runtime allocation (`RawStagePoolPlan::new` and `ColdStageBank::planned_bytes`).
+    fn plan_additional_cold_staging(
+        &self,
+        target_quants: &[[GgufType; 3]],
+    ) -> Result<(u64, u64), EngError> {
+        if target_quants.is_empty() {
+            return Ok((0, 0));
+        }
+        if self.raw_stage_pool {
+            if self.raw_pool.borrow().is_some() {
+                return Ok((0, 0));
+            }
+            let plan = self.build_raw_stage_pool_plan()?;
+            return Ok((plan.total_device_bytes, plan.pinned_ring_total_bytes));
+        }
+        let mut vram = 0u64;
+        let mut pinned = 0u64;
+        for quant in self.missing_cold_quants(target_quants) {
+            let geom = ExpertBankGeometry {
+                hidden: self.dims.hidden,
+                inter: self.dims.inner,
+                top_k: self.dims.used,
+                quant,
+            };
+            let (b_vram, _, b_pinned) = ColdStageBank::planned_bytes(geom, self.cold_cap)?;
+            vram = vram.saturating_add(b_vram);
+            pinned = pinned.saturating_add(b_pinned);
+        }
+        Ok((vram, pinned))
+    }
+
+    fn ledger_outstanding_commitments(&self, free_vram: Option<u64>) -> u64 {
+        self.resource_ledger().map_or(0, |l| {
+            l.pressure_headroom(free_vram, 0, self.runtime_active_sessions.get().max(1))
+                .outstanding_commitment_bytes
+        })
+    }
+
     /// Ensures cold-staging banks (one per distinct quant triple among compacted layers) and,
     /// when single-file mmap is available and routing geometry matches the mailbox protocol,
     /// the `Mailbox` + `LayerServer` are initialized.
@@ -2721,36 +2914,24 @@ impl CompactedExpertStore {
         if self.raw_stage_pool {
             let mut raw_opt = self.raw_pool.borrow_mut();
             if raw_opt.is_none() {
-                let reserve = self.controller.borrow().config().staging_reserve_bytes;
-                let triples: Vec<[usize; 3]> = self.layers.iter().map(|l| l.slice_bytes).collect();
-                let plan = RawStagePoolPlan::new(
-                    reserve,
-                    self.dims.used,
-                    RING_BATCH,
-                    RING_DEPTH,
-                    &triples,
-                )?;
+                let plan = self.build_raw_stage_pool_plan()?;
                 let copy_guard = self.copy_stream.borrow();
                 let cs = copy_guard.as_ref().expect("initialized above");
                 *raw_opt = Some(RawStagePool::new(ctx, cs, plan)?);
             }
         } else {
-            let mut stages = self.cold_stages.borrow_mut();
-            let mut new_banks = Vec::new();
-            for &quant in target_quants {
-                if !stages.iter().any(|s| s.quant == quant)
-                    && !new_banks.iter().any(|s: &ColdStageBank| s.quant == quant)
-                {
-                    let geom = ExpertBankGeometry {
-                        hidden: self.dims.hidden,
-                        inter: self.dims.inner,
-                        top_k: self.dims.used,
-                        quant,
-                    };
-                    new_banks.push(ColdStageBank::new(ctx, geom, self.cold_cap)?);
-                }
+            let missing = self.missing_cold_quants(target_quants);
+            let mut new_banks = Vec::with_capacity(missing.len());
+            for quant in missing {
+                let geom = ExpertBankGeometry {
+                    hidden: self.dims.hidden,
+                    inter: self.dims.inner,
+                    top_k: self.dims.used,
+                    quant,
+                };
+                new_banks.push(ColdStageBank::new(ctx, geom, self.cold_cap)?);
             }
-            stages.extend(new_banks);
+            self.cold_stages.borrow_mut().extend(new_banks);
         }
         let standard_block_indices: Option<Vec<usize>> = self
             .layers
@@ -3137,7 +3318,72 @@ impl CompactedExpertStore {
         Ok((copied, us.max(1)))
     }
 
-    /// Executes a planned physical migration on the device.
+    fn ordered_plan_layers(&self, plan: &EvictPlan) -> Vec<(usize, Vec<usize>, Vec<usize>)> {
+        let mut by_layer: BTreeMap<usize, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+        for m in &plan.to_evict {
+            if m.layer < self.layers.len() {
+                by_layer.entry(m.layer).or_default().0.push(m.expert);
+            }
+        }
+        for m in &plan.to_restore {
+            if m.layer < self.layers.len() {
+                by_layer.entry(m.layer).or_default().1.push(m.expert);
+            }
+        }
+        // Migrate layers that free the most VRAM first so freed headroom expands `free_now`
+        // immediately and enables zero-PCIe fast D2D compaction on all subsequent layers.
+        let mut ordered_layers: Vec<(usize, Vec<usize>, Vec<usize>)> = by_layer
+            .into_iter()
+            .map(|(l, (ev, re))| (l, ev, re))
+            .collect();
+        ordered_layers.sort_by_key(|(l, ev, re)| {
+            let net_bytes =
+                (ev.len() as i128 - re.len() as i128) * i128::from(self.layers[*l].expert_bytes());
+            (std::cmp::Reverse(net_bytes), *l)
+        });
+        ordered_layers
+    }
+
+    fn layer_migration_candidate(
+        &self,
+        layer_idx: usize,
+        evicts: &[usize],
+        restores: &[usize],
+    ) -> (LayerMigrationCandidate, Vec<u16>) {
+        let entry = &self.layers[layer_idx];
+        let n_experts = entry.n_experts;
+        let mut keep = self.controller.borrow().layer_keep_mask(layer_idx);
+        for &e in evicts {
+            if e < n_experts {
+                keep[e] = false;
+            }
+        }
+        for &e in restores {
+            if e < n_experts {
+                keep[e] = true;
+            }
+        }
+        let target_kept: Vec<u16> = keep
+            .iter()
+            .enumerate()
+            .filter_map(|(e, &k)| k.then_some(e as u16))
+            .collect();
+        let cand = LayerMigrationCandidate {
+            layer: layer_idx,
+            n_experts,
+            top_k: self.dims.used,
+            already_full: matches!(entry.residency, LayerResidency::Full(_)),
+            target_slots: target_kept.len(),
+            old_vram_bytes: entry.current_vram_bytes(),
+            expert_bytes: entry.expert_bytes(),
+            slot_row_bytes: (n_experts as u64).saturating_mul(std::mem::size_of::<i32>() as u64),
+            active_readers: entry.active_readers(),
+        };
+        (cand, target_kept)
+    }
+
+    /// Executes a planned physical migration on the device, protecting current `ResourceLedger`
+    /// commitments.
     ///
     /// CONTRACT: caller MUST have invalidated every CUDA Graph referencing this store (active step
     /// AND every inactive `LoopPart`) and synchronized `stream` before calling `apply_plan`.
@@ -3150,6 +3396,19 @@ impl CompactedExpertStore {
         stream: &DeviceStream,
         heat: &MoeHeatEpochTracker,
         plan: &EvictPlan,
+    ) -> Result<(AppliedMigration, Option<EngError>), EngError> {
+        let free_now = ctx.memory_info().ok().map(|m| m.free as u64);
+        let protected = self.ledger_outstanding_commitments(free_now);
+        self.apply_plan_with_protected(ctx, stream, heat, plan, protected)
+    }
+
+    pub(crate) fn apply_plan_with_protected(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        heat: &MoeHeatEpochTracker,
+        plan: &EvictPlan,
+        protected_commitments: u64,
     ) -> Result<(AppliedMigration, Option<EngError>), EngError> {
         if plan.is_noop() {
             let rep = self.controller.borrow().report();
@@ -3170,24 +3429,13 @@ impl CompactedExpertStore {
         self.finish_decode_after_sync(stream)?;
 
         let before = self.controller.borrow().report();
-        // Group plan deltas by layer so each layer is compacted/restored once and committed
-        // transactionally if a later layer encounters tight VRAM during restoration.
-        let mut by_layer: BTreeMap<usize, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
-        for m in &plan.to_evict {
-            if m.layer < self.layers.len() {
-                by_layer.entry(m.layer).or_default().0.push(m.expert);
-            }
-        }
-        for m in &plan.to_restore {
-            if m.layer < self.layers.len() {
-                by_layer.entry(m.layer).or_default().1.push(m.expert);
-            }
-        }
+        let ordered_layers = self.ordered_plan_layers(plan);
 
-        // Pre-allocate cold staging runtime before compacting the first layer so staging reserve
-        // VRAM is accounted honestly before any KV pool expansion.
-        // Conversely, on a full-restoration plan (`restore_bytes >= gross_evicted_bytes`), release
-        // `cold_stages` BEFORE migrating layers so its VRAM is available to `migrate_layer`!
+        // On a full-restoration plan (`restore_bytes >= gross_evicted_bytes`), release cold
+        // staging BEFORE migrating layers so its VRAM is available to `migrate_layer`.
+        // On compaction plans, compact layers FIRST (freeing `old - new` VRAM immediately before
+        // allocating any newly needed cold staging banks) so the first eviction avoids an
+        // unnecessary `staging_vram` temporary peak during `fast_d2d`.
         let full_restore_plan = plan.to_evict.is_empty()
             && !plan.to_restore.is_empty()
             && plan.restore_bytes >= before.gross_evicted_bytes;
@@ -3195,12 +3443,6 @@ impl CompactedExpertStore {
             self.drain_cold_stages();
             self.cold_stages.borrow_mut().clear();
             *self.raw_pool.borrow_mut() = None;
-        } else if !plan.to_evict.is_empty() {
-            let quants: Vec<[GgufType; 3]> = by_layer
-                .keys()
-                .map(|&l| self.layers[l].geometry.quant)
-                .collect();
-            self.ensure_cold_runtime(ctx, &quants)?;
         }
 
         let mut committed_evict = Vec::new();
@@ -3208,21 +3450,16 @@ impl CompactedExpertStore {
         let mut layers_changed = 0usize;
         let mut first_err: Option<EngError> = None;
 
-        // Migrate layers that free the most VRAM first so freed headroom expands `free_now`
-        // immediately and enables zero-PCIe fast D2D compaction on all subsequent layers.
-        let mut ordered_layers: Vec<(usize, Vec<usize>, Vec<usize>)> = by_layer
-            .into_iter()
-            .map(|(l, (ev, re))| (l, ev, re))
-            .collect();
-        ordered_layers.sort_by_key(|(l, ev, re)| {
-            let net_bytes =
-                (ev.len() as i128 - re.len() as i128) * i128::from(self.layers[*l].expert_bytes());
-            (std::cmp::Reverse(net_bytes), *l)
-        });
-
         for (layer_idx, evicts, restores) in &ordered_layers {
             let layer_idx = *layer_idx;
-            let res = self.migrate_layer(ctx, stream, layer_idx, evicts, restores);
+            let res = self.migrate_layer(
+                ctx,
+                stream,
+                layer_idx,
+                evicts,
+                restores,
+                protected_commitments,
+            );
             match res {
                 Ok(()) => {
                     layers_changed += 1;
@@ -3262,10 +3499,16 @@ impl CompactedExpertStore {
         }
 
         self.compacted_layers = self.layers.iter().filter(|l| l.is_compacted()).count();
+        let compacted_quants: Vec<[GgufType; 3]> = self
+            .layers
+            .iter()
+            .filter(|l| l.is_compacted())
+            .map(|l| l.geometry.quant)
+            .collect();
         let stage_missing = if self.raw_stage_pool {
             self.raw_pool.borrow().is_none()
         } else {
-            self.cold_stages.borrow().is_empty()
+            !self.missing_cold_quants(&compacted_quants).is_empty()
         };
         if self.compacted_layers == 0 {
             // All layers back to Full: drain and physically release cold staging banks too.
@@ -3274,19 +3517,13 @@ impl CompactedExpertStore {
             self.cold_stages.borrow_mut().clear();
             *self.raw_pool.borrow_mut() = None;
         } else if stage_missing {
-            // A full-restore plan partially failed and left some layers compacted: re-allocate
-            // their cold staging banks so compacted forward paths remain runnable.
-            let remaining_quants: Vec<[GgufType; 3]> = self
-                .layers
-                .iter()
-                .filter(|l| l.is_compacted())
-                .map(|l| l.geometry.quant)
-                .collect();
-            if let Err(err) = self.ensure_cold_runtime(ctx, &remaining_quants) {
+            // Ensure cold staging covers every compacted layer's quant triple (first compaction,
+            // new mixed-quant triple, or partial full-restore fallback).
+            if let Err(err) = self.ensure_cold_runtime(ctx, &compacted_quants) {
                 first_err = Some(EngError::Backend {
                     operation: "moe_evict_stage_restore",
                     message: format!(
-                        "failed to re-allocate cold staging bank after partial restore: {err:?}"
+                        "failed to allocate cold staging bank for compacted layers: {err:?}"
                     ),
                 });
             }
@@ -3308,64 +3545,88 @@ impl CompactedExpertStore {
         ))
     }
 
-    /// Pure VRAM feasibility pre-check for a restore-only [`EvictPlan`]: returns `true` only if
-    /// `migrate_layer` can actually allocate the first restored layer without immediately failing
-    /// with `EngError::MemoryPlan`, preventing idle CUDA Graph invalidation thrash loops.
-    pub(crate) fn can_fit_restore_plan_vram(&self, ctx: &CudaContext, plan: &EvictPlan) -> bool {
-        if plan.is_noop() || !plan.to_evict.is_empty() || plan.to_restore.is_empty() {
-            return !plan.is_noop();
-        }
-        let Ok(info) = ctx.memory_info() else {
-            return false;
-        };
+    /// Derives exact per-layer migration candidates and additional/released cold-staging bytes
+    /// for `plan` using the same sizing helpers consumed by [`Self::ensure_cold_runtime`] and
+    /// [`Self::migrate_layer`].
+    fn plan_staging_geometry(
+        &self,
+        plan: &EvictPlan,
+    ) -> Result<PlanStagingGeometry, MigrationInfeasibility> {
         let before = self.controller.borrow().report();
-        let full_restore_plan = plan.restore_bytes >= before.gross_evicted_bytes;
-        let avail = (info.free as u64).saturating_add(if full_restore_plan {
+        let ordered = self.ordered_plan_layers(plan);
+        let full_restore_plan = plan.to_evict.is_empty()
+            && !plan.to_restore.is_empty()
+            && plan.restore_bytes >= before.gross_evicted_bytes;
+        let released_staging_vram_bytes = if full_restore_plan {
             self.staging_vram_bytes()
         } else {
             0
-        });
-        let mut by_layer: BTreeMap<usize, usize> = BTreeMap::new();
-        for m in &plan.to_restore {
-            if m.layer < self.layers.len() {
-                *by_layer.entry(m.layer).or_default() += 1;
-            }
-        }
-        // Match `apply_plan`'s ordering: smallest restore bytes (largest net bytes freed) first.
-        let Some((layer_idx, restore_count)) = by_layer.into_iter().min_by_key(|&(l, cnt)| {
-            (
-                (cnt as u64).saturating_mul(self.layers[l].expert_bytes()),
-                l,
-            )
-        }) else {
-            return false;
         };
-        let entry = &self.layers[layer_idx];
-        let target_slots = entry
-            .resident_slots()
-            .saturating_add(restore_count)
-            .min(entry.n_experts);
-        let new_bytes = (target_slots as u64).saturating_mul(entry.expert_bytes());
-        if avail >= new_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES) {
-            return true;
-        }
-        // Tight-VRAM safe full-restore fallback: when restoring an entire compacted layer back to
-        // `Full` on a tight card (e.g. final 1-2 compacted layers on a 24 GiB GPU), `migrate_layer`
-        // can pre-stage all 3 full stacks into admitted host RAM before dropping `Compacted`,
-        // needing only the net delta VRAM (`new_bytes - old_bytes`) + headroom.
-        if target_slots == entry.n_experts {
-            let delta_bytes = new_bytes.saturating_sub(entry.current_vram_bytes());
-            if avail >= delta_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES) {
-                let host_ok = match HostFacts::read("expert full restore", "CompactedExpertStore") {
-                    Ok(facts) => facts
-                        .admit_payload(new_bytes, "expert full restore host buffer")
-                        .is_ok(),
-                    Err(_) => true,
-                };
-                return host_ok;
-            }
-        }
-        false
+        let target_quants: Vec<[GgufType; 3]> = if !plan.to_evict.is_empty() {
+            ordered
+                .iter()
+                .map(|(l, _, _)| self.layers[*l].geometry.quant)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (additional_staging_vram_bytes, additional_staging_host_pinned_bytes) =
+            if !target_quants.is_empty() {
+                self.plan_additional_cold_staging(&target_quants)
+                    .map_err(|_| MigrationInfeasibility::InsufficientVramForStaging {
+                        available_bytes: 0,
+                        required_bytes: u64::MAX,
+                    })?
+            } else {
+                (0, 0)
+            };
+        let candidates: Vec<LayerMigrationCandidate> = ordered
+            .iter()
+            .map(|(l, ev, re)| self.layer_migration_candidate(*l, ev, re).0)
+            .collect();
+        Ok(PlanStagingGeometry {
+            candidates,
+            additional_staging_vram_bytes,
+            additional_staging_host_pinned_bytes,
+            released_staging_vram_bytes,
+        })
+    }
+
+    /// Single authoritative pre-disruption feasibility evaluator for eviction, mixed, and restore
+    /// [`EvictPlan`]s. Shares [`Self::plan_staging_geometry`] and [`decide_layer_migration_mode`]
+    /// with [`Self::apply_plan_with_protected`] / [`Self::migrate_layer`] so planner and executor
+    /// never diverge.
+    pub(crate) fn assess_plan_feasibility(
+        &self,
+        ctx: &CudaContext,
+        plan: &EvictPlan,
+        protected_commitments: u64,
+        require_positive_net_recovery: bool,
+    ) -> Result<PlanFeasibilityReport, MigrationInfeasibility> {
+        let free_vram_bytes = ctx
+            .memory_info()
+            .ok()
+            .and_then(|info| u64::try_from(info.free).ok())
+            .unwrap_or(0);
+        let geom = self.plan_staging_geometry(plan)?;
+        let min_useful = self
+            .kv_bytes_per_cell()
+            .min(self.mean_expert_bytes())
+            .max(1);
+        let input = PlanFeasibilityInput {
+            free_vram_bytes,
+            protected_commitment_bytes: protected_commitments,
+            additional_staging_vram_bytes: geom.additional_staging_vram_bytes,
+            additional_staging_host_pinned_bytes: geom.additional_staging_host_pinned_bytes,
+            released_staging_vram_bytes: geom.released_staging_vram_bytes,
+            is_eviction_plan: !plan.to_evict.is_empty(),
+            low_vram_shrink: self.low_vram_shrink,
+            require_positive_net_recovery,
+            min_useful_net_recovery_bytes: min_useful,
+        };
+        assess_migration_plan_feasibility(&geom.candidates, input, |bytes| {
+            host_ram_admits(bytes, "expert migration pre-staging")
+        })
     }
 
     /// Startup-only rollback after a cold-boot eviction fails to unlock its target (e.g.
@@ -3473,59 +3734,27 @@ impl CompactedExpertStore {
         layer_idx: usize,
         evicts: &[usize],
         restores: &[usize],
+        protected_commitments: u64,
     ) -> Result<(), EngError> {
-        let n_experts = self.layers[layer_idx].n_experts;
-        let top_k = self.dims.used;
-        let mut keep = self.controller.borrow().layer_keep_mask(layer_idx);
-        for &e in evicts {
-            if e < n_experts {
-                keep[e] = false;
-            }
-        }
-        for &e in restores {
-            if e < n_experts {
-                keep[e] = true;
-            }
-        }
-        let target_kept: Vec<u16> = keep
-            .iter()
-            .enumerate()
-            .filter_map(|(e, &k)| k.then_some(e as u16))
-            .collect();
-        if target_kept.len() < top_k {
-            return Err(EngError::BadRequest(format!(
-                "expert_store: layer {layer_idx} kept {} < top_k {top_k}",
-                target_kept.len()
-            )));
-        }
-
+        let (cand, target_kept) = self.layer_migration_candidate(layer_idx, evicts, restores);
+        let n_experts = cand.n_experts;
         let free_now = ctx.memory_info().ok().map_or(0, |m| m.free as u64);
-        let old_bytes = self.layers[layer_idx].current_vram_bytes();
+        let avail_vram = free_now.saturating_sub(protected_commitments);
+        let mode = decide_layer_migration_mode(cand, avail_vram, self.low_vram_shrink, |bytes| {
+            host_ram_admits(bytes, "expert migration pre-staging")
+        })
+        .map_err(MigrationInfeasibility::into_error)?;
+
+        let old_bytes = cand.old_vram_bytes;
         let geometry = self.layers[layer_idx].geometry;
         let slice_bytes = self.layers[layer_idx].slice_bytes;
-        let expert_bytes = self.layers[layer_idx].expert_bytes();
+        let expert_bytes = cand.expert_bytes;
 
-        // Case 1: Restore layer completely back to `LayerResidency::Full`.
-        // Prefer fast zero-drop D2D restore when dual-bank headroom is available; on tight 24 GiB
-        // cards where free VRAM covers the net delta (`full_bytes - old_bytes + headroom`) but not
-        // both full and compacted banks simultaneously, pre-read the full layer into admitted host
-        // RAM BEFORE dropping `Compacted`, with best-effort recovery from RAM on allocation error.
-        if target_kept.len() == n_experts {
-            if matches!(self.layers[layer_idx].residency, LayerResidency::Full(_)) {
-                return Ok(());
-            }
-            let full_bytes = expert_bytes * n_experts as u64;
-            let fast_d2d_full = free_now >= full_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
-            if !fast_d2d_full {
+        match mode {
+            LayerMigrationMode::Noop => return Ok(()),
+            LayerMigrationMode::HostStagedFullRestore => {
+                let full_bytes = expert_bytes * n_experts as u64;
                 let delta_bytes = full_bytes.saturating_sub(old_bytes);
-                if free_now < delta_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES) {
-                    return Err(EngError::MemoryPlan(format!(
-                        "expert_store: insufficient free VRAM ({free_now} B) for safe full restore of layer {layer_idx} ({full_bytes} B, delta {delta_bytes} B)"
-                    )));
-                }
-                if let Ok(facts) = HostFacts::read("expert full restore", "CompactedExpertStore") {
-                    facts.admit_payload(full_bytes, "expert full restore host buffer")?;
-                }
                 let full_usize = usize::try_from(full_bytes).map_err(|_| {
                     EngError::BadRequest(
                         "expert_store: full restore byte length overflows usize".into(),
@@ -3679,85 +3908,89 @@ impl CompactedExpertStore {
                     }
                 }
             }
-            let ledger_opt = self.ledger.borrow().clone();
-            let _transient_guard = ledger_opt
-                .as_ref()
-                .map(|l| l.scoped_expert_transient_peak(full_bytes));
-            let bank = ExpertBank::new(ctx, geometry, n_experts)?;
-            let mut d2d_pairs = Vec::new();
-            let mut missing_uploads = Vec::new();
-            for e in 0..n_experts {
-                let old_slot = match &self.layers[layer_idx].residency {
-                    LayerResidency::Compacted { block_table, .. } => {
-                        block_table.borrow().block_to_slot().unwrap_or(&[])[e]
+            LayerMigrationMode::FastD2dFull => {
+                let full_bytes = expert_bytes * n_experts as u64;
+                let ledger_opt = self.ledger.borrow().clone();
+                let _transient_guard = ledger_opt
+                    .as_ref()
+                    .map(|l| l.scoped_expert_transient_peak(full_bytes));
+                let bank = ExpertBank::new(ctx, geometry, n_experts)?;
+                let mut d2d_pairs = Vec::new();
+                let mut missing_uploads = Vec::new();
+                for e in 0..n_experts {
+                    let old_slot = match &self.layers[layer_idx].residency {
+                        LayerResidency::Compacted { block_table, .. } => {
+                            block_table.borrow().block_to_slot().unwrap_or(&[])[e]
+                        }
+                        LayerResidency::Full(_) => e as i32,
+                        LayerResidency::Empty => -1,
+                    };
+                    if old_slot >= 0 {
+                        d2d_pairs.push((old_slot as usize, e));
+                    } else {
+                        missing_uploads.push((e, e));
                     }
-                    LayerResidency::Full(_) => e as i32,
-                    LayerResidency::Empty => -1,
-                };
-                if old_slot >= 0 {
-                    d2d_pairs.push((old_slot as usize, e));
-                } else {
-                    missing_uploads.push((e, e));
                 }
-            }
-            let d2d_queued = match &self.layers[layer_idx].residency {
-                LayerResidency::Compacted { bank: old_bank, .. } => copy_coalesced_d2d_buffers(
+                let d2d_queued = match &self.layers[layer_idx].residency {
+                    LayerResidency::Compacted { bank: old_bank, .. } => copy_coalesced_d2d_buffers(
+                        ctx,
+                        stream,
+                        &d2d_pairs,
+                        slice_bytes,
+                        [
+                            old_bank.gate().buffer(),
+                            old_bank.up().buffer(),
+                            old_bank.down().buffer(),
+                        ],
+                        [
+                            bank.gate().buffer(),
+                            bank.up().buffer(),
+                            bank.down().buffer(),
+                        ],
+                        COALESCED_TRANSFER_CHUNK_BYTES,
+                    )?,
+                    LayerResidency::Full(old_stacks) => copy_coalesced_d2d_buffers(
+                        ctx,
+                        stream,
+                        &d2d_pairs,
+                        slice_bytes,
+                        [
+                            old_stacks[0].buffer(),
+                            old_stacks[1].buffer(),
+                            old_stacks[2].buffer(),
+                        ],
+                        [
+                            bank.gate().buffer(),
+                            bank.up().buffer(),
+                            bank.down().buffer(),
+                        ],
+                        COALESCED_TRANSFER_CHUNK_BYTES,
+                    )?,
+                    LayerResidency::Empty => false,
+                };
+                if d2d_queued {
+                    stream.synchronize()?;
+                }
+                let (h2d_bytes, h2d_us) = self.upload_bank_slots(
                     ctx,
                     stream,
-                    &d2d_pairs,
-                    slice_bytes,
-                    [
-                        old_bank.gate().buffer(),
-                        old_bank.up().buffer(),
-                        old_bank.down().buffer(),
-                    ],
-                    [
-                        bank.gate().buffer(),
-                        bank.up().buffer(),
-                        bank.down().buffer(),
-                    ],
-                    COALESCED_TRANSFER_CHUNK_BYTES,
-                )?,
-                LayerResidency::Full(old_stacks) => copy_coalesced_d2d_buffers(
-                    ctx,
-                    stream,
-                    &d2d_pairs,
-                    slice_bytes,
-                    [
-                        old_stacks[0].buffer(),
-                        old_stacks[1].buffer(),
-                        old_stacks[2].buffer(),
-                    ],
-                    [
-                        bank.gate().buffer(),
-                        bank.up().buffer(),
-                        bank.down().buffer(),
-                    ],
-                    COALESCED_TRANSFER_CHUNK_BYTES,
-                )?,
-                LayerResidency::Empty => false,
-            };
-            if d2d_queued {
+                    &self.layers[layer_idx],
+                    &bank,
+                    &missing_uploads,
+                    None,
+                )?;
                 stream.synchronize()?;
+                if h2d_bytes > 0 {
+                    self.controller
+                        .borrow_mut()
+                        .record_physical_reload(h2d_bytes, h2d_us);
+                }
+                let new_full =
+                    bank_into_stacks(bank, ctx, stream, &self.layers[layer_idx], &self.gguf)?;
+                self.layers[layer_idx].residency = LayerResidency::Full(new_full);
+                return Ok(());
             }
-            let (h2d_bytes, h2d_us) = self.upload_bank_slots(
-                ctx,
-                stream,
-                &self.layers[layer_idx],
-                &bank,
-                &missing_uploads,
-                None,
-            )?;
-            stream.synchronize()?;
-            if h2d_bytes > 0 {
-                self.controller
-                    .borrow_mut()
-                    .record_physical_reload(h2d_bytes, h2d_us);
-            }
-            let new_full =
-                bank_into_stacks(bank, ctx, stream, &self.layers[layer_idx], &self.gguf)?;
-            self.layers[layer_idx].residency = LayerResidency::Full(new_full);
-            return Ok(());
+            LayerMigrationMode::FastD2dCompact | LayerMigrationMode::HostStagedLowVramShrink => {}
         }
 
         // Case 2: Compact or resize `LayerResidency::Compacted` to `target_kept.len()` slots.
@@ -3783,8 +4016,7 @@ impl CompactedExpertStore {
         )?;
         let slot_row_bytes = encode_i32s(new_table.block_to_slot().unwrap_or(&[]));
 
-        let fast_d2d = free_now >= new_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
-        if fast_d2d {
+        if mode == LayerMigrationMode::FastD2dCompact {
             let ledger_opt = self.ledger.borrow().clone();
             let _transient_guard = ledger_opt
                 .as_ref()
@@ -3868,23 +4100,8 @@ impl CompactedExpertStore {
                 block_table: Box::new(RefCell::new(new_table)),
             };
         } else {
-            // Preserve existing backing until replacement is ready unless the explicit low-VRAM
-            // shrink transition gate is armed AND capacity/host staging are verified beforehand.
-            if new_bytes >= old_bytes {
-                return Err(EngError::MemoryPlan(format!(
-                    "expert_store: insufficient free VRAM ({free_now} B) to grow layer {layer_idx} ({new_bytes} B)"
-                )));
-            }
-            if !self.low_vram_shrink {
-                return Err(EngError::MemoryPlan(format!(
-                    "expert_store: insufficient free VRAM ({free_now} B) to preserve existing backing while compacting layer {layer_idx} ({new_bytes} B); low-VRAM destructive shrink requires FIFI_MOE_EVICT_LOW_VRAM_SHRINK=1"
-                )));
-            }
-            if free_now.saturating_add(old_bytes) < new_bytes.saturating_add(16 << 20) {
-                return Err(EngError::MemoryPlan(format!(
-                    "expert_store: insufficient VRAM to shrink layer {layer_idx} ({new_bytes} B)"
-                )));
-            }
+            // `LayerMigrationMode::HostStagedLowVramShrink`: capacity, explicit opt-in gate, and
+            // `HostFacts` admission were already verified by `decide_layer_migration_mode`.
             // Pre-allocate index table, pinned staging, and pre-read EVERY kept expert from the
             // checkpoint into host RAM BEFORE releasing existing device backing so I/O or host errors
             // cannot destroy live residency.
@@ -8001,6 +8218,10 @@ mod tests {
         assert_eq!(invalidations, 1, "eviction must fence/invalidate readers");
         assert!(store.any_compacted());
         assert!(store.full_layer_count() < full_before);
+        assert!(
+            store.total_vram_bytes() < total_before,
+            "headroom eviction must yield strictly positive net VRAM recovery after cold staging"
+        );
         assert!(store.compacted_vram_bytes() > 0);
         let occ = store.indexed_occupancy_summary();
         assert_eq!(
