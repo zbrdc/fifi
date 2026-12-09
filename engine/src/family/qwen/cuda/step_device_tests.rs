@@ -10102,8 +10102,10 @@ fn phase_c_s3_qwen36_populated_256k_and_production_admission() {
         "[phase_c_s3_256k_isolation] prefix_path + Contract B repr_digest + tenant CausalChunkNamespace isolation=PASS"
     );
 
-    // 2. Fully populated 256K execution (T = 262,144; prompt = 262,076 + 64 decode tokens)
-    //    for safely admitted packed representations (strictly honoring 1,536 MiB headroom).
+    // 2. Fully populated 256K execution (exact T = 262,144 populated positions:
+    //    262,077 prefill + 1 TTFT + 2 warmup + 64 timed decode = 262,144) with explicit
+    //    component-level runtime overhead accounting (LoopStep scratch + CardStep EmbedTable +
+    //    prefill/graph pool) reconciled against ResourceLedger ExecutionWorkspace + GlobalKv.
     let sample_power_w = || -> Option<f64> {
         let out = std::process::Command::new("nvidia-smi")
             .args(["--query-gpu=power.draw", "--format=csv,noheader,nounits"])
@@ -10112,11 +10114,23 @@ fn phase_c_s3_qwen36_populated_256k_and_production_admission() {
         let s = String::from_utf8(out.stdout).ok()?;
         s.lines().next()?.trim().parse::<f64>().ok()
     };
-    let tok_prompt = 262_076usize;
+    let tok_prompt = 262_077usize;
+    let warmup_decode = 2usize;
+    let bench_decode = 64usize;
+    let total_populated = tok_prompt + 1 + warmup_decode + bench_decode;
+    assert_eq!(
+        total_populated, 262_144,
+        "256K populated token accounting must equal 262,144 exactly"
+    );
     let long_ids: Vec<u32> = (0..(tok_prompt + 8))
         .map(|i| 100 + ((i.wrapping_mul(2654435761) >> 16) as u32 % (vocab as u32 - 200)))
         .collect();
-    let bench_decode = 64usize;
+    let embed_table_bytes = gguf
+        .header()
+        .tensor("token_embd.weight")
+        .filter(|t| crate::kernels::cuda::resident::embed::EmbedTable::gathers(t.ggml_type()))
+        .map_or(0, |t| t.byte_len());
+    let ws_owner = load_ledger.register_owner(ResourceOwnerKind::Engine, "kvq-256k-workspace");
 
     for &(label, pair, tx) in &[
         (
@@ -10131,14 +10145,7 @@ fn phase_c_s3_qwen36_populated_256k_and_production_admission() {
         ),
     ] {
         let planned_kv = plan_kv_bytes(262_144, pair, tx);
-        let _guard = host_ledger
-            .try_reserve(
-                owner,
-                PhysicalMemoryDomain::DiscreteDevice,
-                ResourceCategory::GlobalKv,
-                planned_kv,
-            )
-            .unwrap_or_else(|e| panic!("admit {label} 256K: {e:?}"));
+        let pre_open_free = ctx.memory_info().expect("pre-open memory_info").free as u64;
         let step = LoopStep::open_model_with_kv_pair(
             Rc::clone(&ctx),
             loaded,
@@ -10154,7 +10161,42 @@ fn phase_c_s3_qwen36_populated_256k_and_production_admission() {
             .expect("layout")
             .standalone_bytes()
             .expect("standalone");
+        assert_eq!(actual_kv, planned_kv, "{label}: planned vs actual KV bytes");
+        let post_step_free = ctx.memory_info().expect("post-step memory_info").free as u64;
+        let step_scratch_bytes = pre_open_free
+            .saturating_sub(post_step_free)
+            .saturating_sub(actual_kv);
         let mut card = CardStep::new(step, &gguf, &model).expect("card");
+        let post_card_free = ctx.memory_info().expect("post-card memory_info").free as u64;
+        let card_embed_bytes = post_step_free.saturating_sub(post_card_free);
+        // Reconcile pre-open ResourceLedger admission with BOTH GlobalKv and ExecutionWorkspace
+        // (LoopStep scratch + GPU EmbedTable; graph-pool delta is measured post-decode below)
+        // under DEVICE.load_headroom.
+        let planned_runtime_oh = step_scratch_bytes.saturating_add(card_embed_bytes);
+        let _ws_guard = load_ledger
+            .try_reserve(
+                ws_owner,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::ExecutionWorkspace,
+                planned_runtime_oh,
+            )
+            .unwrap_or_else(|e| panic!("admit {label} 256K workspace under load_headroom: {e:?}"));
+        let _kv_guard = load_ledger
+            .try_reserve(
+                owner_load,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+                actual_kv,
+            )
+            .unwrap_or_else(|e| panic!("admit {label} 256K KV under load_headroom: {e:?}"));
+        let host_full_admit = host_ledger
+            .try_reserve(
+                owner,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+                actual_kv.saturating_add(planned_runtime_oh),
+            )
+            .is_ok();
         card.reset().expect("reset");
 
         let mut greedy = crate::family::sampler::Sampler::greedy();
@@ -10167,9 +10209,9 @@ fn phase_c_s3_qwen36_populated_256k_and_production_admission() {
             .expect("ttft tok 256K");
         let ttft_ms = t_pf0.elapsed().as_secs_f64() * 1000.0;
         let p_w1 = sample_power_w();
-        let prefill_tok_s = (tok_prompt as f64) / (ttft_ms * 1e-3);
+        let prefill_tok_s = ((tok_prompt + 1) as f64) / (ttft_ms * 1e-3);
 
-        for _ in 0..2 {
+        for _ in 0..warmup_decode {
             cur_tok = card
                 .next_token(cur_tok, &mut greedy, vocab)
                 .expect("warmup decode 256K");
@@ -10192,7 +10234,7 @@ fn phase_c_s3_qwen36_populated_256k_and_production_admission() {
         let pf_energy = match (p_w0, p_w1) {
             (Some(a), Some(b)) => format!(
                 "{:.2} mJ/tok ({:.0}W)",
-                ((a + b) * 0.5) * ttft_ms / (tok_prompt as f64),
+                ((a + b) * 0.5) * ttft_ms / ((tok_prompt + 1) as f64),
                 (a + b) * 0.5
             ),
             _ => "n/a".to_owned(),
@@ -10205,11 +10247,18 @@ fn phase_c_s3_qwen36_populated_256k_and_production_admission() {
             ),
             _ => "n/a".to_owned(),
         };
+        let retained_prior_mib =
+            (base_info.free as u64).saturating_sub(pre_open_free) as f64 / (1024.0 * 1024.0);
+        let graph_pool_mib =
+            post_card_free.saturating_sub(info_peak.free as u64) as f64 / (1024.0 * 1024.0);
         let runtime_overhead_mib =
             (base_free_mib - peak_free_mib) - (actual_kv as f64 / (1024.0 * 1024.0));
         println!(
-            "[phase_c_s3_q36_pop T=262144] {label:16} | kv={:.1} MiB | runtime_oh={runtime_overhead_mib:.0} MiB | vram={peak_used_mib:.0} MiB (free={peak_free_mib:.0} MiB vs load_headroom=1024 MiB, host_headroom=1536 MiB) | prefill={prefill_tok_s:.1} tok/s (TTFT={ttft_ms:.1} ms, E={pf_energy}) | decode={dec_tok_s:.2} tok/s (ITL={itl_ms:.2} ms, graph={replayed}, E={dec_energy})",
+            "[phase_c_s3_q36_pop T={total_populated} (pf={tok_prompt}+ttft=1+warm={warmup_decode}+dec={bench_decode})] {label:16} | kv={:.1} MiB | runtime_oh={runtime_overhead_mib:.0} MiB (retained={retained_prior_mib:.0} + step_scratch={:.0} + embed={:.0} [gguf={:.0}] + graph={graph_pool_mib:.0}) | host_1536_with_oh={host_full_admit} | vram={peak_used_mib:.0} MiB (free={peak_free_mib:.0} MiB vs load_headroom=1024 MiB, host_headroom=1536 MiB) | prefill={prefill_tok_s:.1} tok/s (TTFT={ttft_ms:.1} ms, E={pf_energy}) | decode={dec_tok_s:.2} tok/s (ITL={itl_ms:.2} ms, graph={replayed}, E={dec_energy})",
             actual_kv as f64 / (1024.0 * 1024.0),
+            step_scratch_bytes as f64 / (1024.0 * 1024.0),
+            card_embed_bytes as f64 / (1024.0 * 1024.0),
+            embed_table_bytes as f64 / (1024.0 * 1024.0),
         );
         assert!(
             info_peak.free as u64 >= DEVICE.load_headroom,

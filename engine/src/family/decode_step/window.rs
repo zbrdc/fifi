@@ -6,7 +6,6 @@
 //! and reuses the logits, draw, pointer-table and status buffers across every window without
 //! per-step allocations.
 
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
 use crate::EngError;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 use crate::family::decode_step::draw::DrawBuffers;
@@ -67,6 +66,26 @@ pub(crate) fn window_capacity(rows: usize) -> usize {
     rows.clamp(2, WINDOW_MAX_ROWS)
         .next_power_of_two()
         .clamp(4, WINDOW_MAX_ROWS)
+}
+
+/// Computes whether a lazily allocated packed KV slot-table buffer needs allocation or growth.
+/// Returns `Ok(None)` when `existing_bytes` already covers `attn_layers.max(1) * row_table_bytes`,
+/// or `Ok(Some(need))` when allocation/reallocation is required.
+pub(crate) fn packed_kv_table_needed_bytes(
+    existing_bytes: Option<usize>,
+    attn_layers: usize,
+    row_table_bytes: usize,
+) -> Result<Option<usize>, EngError> {
+    let need = attn_layers
+        .max(1)
+        .checked_mul(row_table_bytes)
+        .ok_or_else(|| {
+            EngError::MemoryPlan("window scratch: packed kv table size overflows".into())
+        })?;
+    if existing_bytes.is_some_and(|have| have >= need) {
+        return Ok(None);
+    }
+    Ok(Some(need))
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -132,7 +151,8 @@ impl WindowScratch {
         })
     }
 
-    /// Lazily allocates persistent packed KV slot-table storage (`attn_layers * cap * 80 B`).
+    /// Lazily allocates (or grows if reused across a larger `attn_layers` count) persistent packed
+    /// KV slot-table storage (`attn_layers * cap * 80 B`).
     /// Zero bytes allocated on uniform `F16` / `Int8G32` workloads.
     pub(crate) fn ensure_packed_kv_tables(
         &self,
@@ -140,19 +160,15 @@ impl WindowScratch {
         attn_layers: usize,
     ) -> Result<(), EngError> {
         let mut slot = self.packed_kv_tables.borrow_mut();
-        if slot.is_some() {
+        let row_table_bytes =
+            crate::kernels::cuda::resident::kv_packed_attn::kv_packed_slot_table_bytes(self.cap);
+        let existing = slot.as_ref().map(|b| b.bytes());
+        let Some(need) = packed_kv_table_needed_bytes(existing, attn_layers, row_table_bytes)?
+        else {
             return Ok(());
-        }
-        let need = attn_layers
-            .max(1)
-            .checked_mul(
-                crate::kernels::cuda::resident::kv_packed_attn::kv_packed_slot_table_bytes(
-                    self.cap,
-                ),
-            )
-            .ok_or_else(|| {
-                EngError::MemoryPlan("window scratch: packed kv table size overflows".into())
-            })?;
+        };
+        // Drop any undersized buffer first to avoid transient double allocation.
+        *slot = None;
         *slot = Some(ctx.allocate(need)?);
         Ok(())
     }
@@ -240,5 +256,33 @@ mod tests {
         assert_eq!(window_capacity(9), 16);
         assert_eq!(window_capacity(16), 16);
         assert_eq!(window_capacity(32), 16);
+    }
+
+    #[test]
+    fn packed_kv_table_grows_when_reused_for_more_layers_and_checks_overflow() {
+        let row_bytes = 80 * 4;
+        assert_eq!(
+            packed_kv_table_needed_bytes(None, 0, row_bytes).unwrap(),
+            Some(row_bytes)
+        );
+        assert_eq!(
+            packed_kv_table_needed_bytes(None, 10, row_bytes).unwrap(),
+            Some(10 * row_bytes)
+        );
+        // Reuse when existing allocation already covers the requested layer count.
+        assert_eq!(
+            packed_kv_table_needed_bytes(Some(10 * row_bytes), 10, row_bytes).unwrap(),
+            None
+        );
+        assert_eq!(
+            packed_kv_table_needed_bytes(Some(10 * row_bytes), 6, row_bytes).unwrap(),
+            None
+        );
+        // Reallocate when reused across a larger attn_layers count (NB2 guard).
+        assert_eq!(
+            packed_kv_table_needed_bytes(Some(10 * row_bytes), 16, row_bytes).unwrap(),
+            Some(16 * row_bytes)
+        );
+        assert!(packed_kv_table_needed_bytes(None, usize::MAX, row_bytes).is_err());
     }
 }

@@ -876,7 +876,8 @@ __global__ void __launch_bounds__(256, 2)
             for (int pass = 0; pass < n_pass; ++pass) {
                 const int j = pass * kPassKeys + warp * kKpW + k_sub;
                 if (j < nvalid) {
-                    const float p = (m_new_h > -INFINITY) ? expf(s_p[j][h] - m_new_h) : 0.0f;
+                    const float s_val = s_p[j][h];
+                    const float p = isfinite(s_val) ? expf(s_val - m_new_h) : NAN;
                     s_p[j][h] = p;
                     psum += p;
                 }
@@ -1056,6 +1057,16 @@ __global__ void __launch_bounds__(256, 2)
     }
 }
 
+__device__ __forceinline__ float safe_inv_l(float l, float m) {
+    if (l == 0.0f && (isfinite(m) || m == -INFINITY)) return 0.0f;
+    return (isfinite(l) && isfinite(m)) ? (1.0f / l) : NAN;
+}
+
+__device__ __forceinline__ float safe_div_al(float a, float l, float m) {
+    if (l == 0.0f && isfinite(a) && (isfinite(m) || m == -INFINITY)) return 0.0f;
+    return (isfinite(l) && isfinite(m)) ? (a / l) : NAN;
+}
+
 /* Shared split-KV FP32 combine using `attn_split_reduce.cuh`, with optional fused inverse FWHT
  * and optional fused Qwen/LoopStep SiLU output gate (`proj`, applied strictly after inverse R^T). */
 template <int D, int G>
@@ -1083,7 +1094,10 @@ __global__ void attn_packed_combine_k(inference_cuda_attn_packed_decode_args a) 
     const float M = inference::attn_split_max<D>(d, a.splits, ml, ml_step, s_l, s_red);
     if (d < a.splits) {
         const float ms = ml[d * ml_step];
-        s_w[d] = (ms == -INFINITY) ? 0.0f : expf(ms - M);
+        const float ls = s_l[d];
+        s_w[d] = (ms == -INFINITY && ls == 0.0f)
+                     ? 0.0f
+                     : ((isfinite(ms) && isfinite(ls)) ? expf(ms - M) : NAN);
     }
     __syncthreads();
 
@@ -1091,12 +1105,12 @@ __global__ void attn_packed_combine_k(inference_cuda_attn_packed_decode_args a) 
     float A = 0.0f;
     for (int s = 0; s < a.splits; ++s) {
         const float ws = s_w[s];
-        if (ws > 0.0f) {
+        if (ws != 0.0f) {
             L = fmaf(s_l[s], ws, L);
             A = fmaf(ac[s * ac_step], ws, A);
         }
     }
-    float val = (L > 0.0f) ? (A / L) : 0.0f;
+    float val = safe_div_al(A, L, M);
 
     if (a.apply_inverse_out != 0 && a.sign_seed != INFERENCE_CUDA_PACKED_HADAMARD_SKIP_SEED) {
         const float sgn = inference::hadamard_rademacher_sign(a.sign_seed, d);
@@ -1271,8 +1285,8 @@ __global__ void __launch_bounds__(256, 2)
         __syncthreads();
     }
 
-    const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
-    const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    const float inv0 = safe_inv_l(l0, m0);
+    const float inv1 = safe_inv_l(l1, m1);
     if (v0) {
 #pragma unroll
         for (int i = 0; i < kDpL; ++i) {
@@ -1820,8 +1834,8 @@ __global__ void __launch_bounds__(kFa2Threads, 1)
     }
 
     // Single-split direct writeout in two 64-row passes over dsmem (64*D*4 + D*4 <= smem).
-    const float inv0 = (l_run[0] > 0.0f) ? (1.0f / l_run[0]) : 0.0f;
-    const float inv1 = (l_run[1] > 0.0f) ? (1.0f / l_run[1]) : 0.0f;
+    const float inv0 = safe_inv_l(l_run[0], m_run[0]);
+    const float inv1 = safe_inv_l(l_run[1], m_run[1]);
     const bool inv_had =
         (a.apply_inverse_out != 0) && (a.sign_seed != INFERENCE_CUDA_PACKED_HADAMARD_SKIP_SEED);
     const float sgn =
@@ -1898,7 +1912,10 @@ __global__ void attn_packed_prefill_combine_k(inference_cuda_attn_packed_decode_
     const float M = inference::attn_split_max<D>(d, a.splits, ml, ml_step, s_l, s_red);
     if (d < a.splits) {
         const float ms = ml[d * ml_step];
-        s_w[d] = (ms == -INFINITY) ? 0.0f : expf(ms - M);
+        const float ls = s_l[d];
+        s_w[d] = (ms == -INFINITY && ls == 0.0f)
+                     ? 0.0f
+                     : ((isfinite(ms) && isfinite(ls)) ? expf(ms - M) : NAN);
     }
     __syncthreads();
 
@@ -1906,12 +1923,12 @@ __global__ void attn_packed_prefill_combine_k(inference_cuda_attn_packed_decode_
     float A = 0.0f;
     for (int s = 0; s < a.splits; ++s) {
         const float ws = s_w[s];
-        if (ws > 0.0f) {
+        if (ws != 0.0f) {
             L = fmaf(s_l[s], ws, L);
             A = fmaf(ac[s * ac_step], ws, A);
         }
     }
-    float val = (L > 0.0f) ? (A / L) : 0.0f;
+    float val = safe_div_al(A, L, M);
 
     if (a.apply_inverse_out != 0 && a.sign_seed != INFERENCE_CUDA_PACKED_HADAMARD_SKIP_SEED) {
         const float sgn = inference::hadamard_rademacher_sign(a.sign_seed, d);

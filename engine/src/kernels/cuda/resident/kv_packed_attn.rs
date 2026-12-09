@@ -3403,4 +3403,242 @@ mod tests {
         }
         testkit::record_gpu_passed("phase_c_packed_kv_decode_bandwidth_benchmark_vs_q8_peak");
     }
+
+    #[test]
+    fn nb1_active_split_non_finite_propagates_while_empty_splits_stay_finite() {
+        if !testkit::device_present(
+            "nb1_active_split_non_finite_propagates_while_empty_splits_stay_finite",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda context");
+        let stream = ctx.stream().expect("stream");
+        let n_head = 16usize;
+        let n_kv_head = 2usize;
+        let head_dim = 256usize;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let sign_seed = 0x51a7_beef_cafe_1234u64;
+        // kv_len=64 with splits=9 produces:
+        // - decode: chunk = ceil(64 / 9) = 8 -> splits 0..7 active [0..64), split 8 genuinely empty [64..64)
+        // - FA2 prefill: tile-aligned chunk = 32 -> splits 0..1 active [0..64), splits 2..8 genuinely empty
+        let kv_len = 64usize;
+        let cells = 64usize;
+        let splits = 9usize;
+        let mode = KvPackedPlaneMode::Int4SymG32;
+        let groups_per_row = head_dim / 32;
+
+        let q_dec_host = synth_vec(n_head * head_dim, 0x9101);
+        let q_pf_host = synth_vec(16 * n_head * head_dim, 0x9102);
+        let k_host = synth_vec(kv_len * n_kv_head * head_dim, 0x9103);
+        let v_host = synth_vec(kv_len * n_kv_head * head_dim, 0x9104);
+
+        let d_q_dec = ctx.upload(&f32_slice_to_bytes(&q_dec_host)).unwrap();
+        let d_q_pf = ctx.upload(&f32_slice_to_bytes(&q_pf_host)).unwrap();
+        let d_k = ctx.upload(&f32_slice_to_bytes(&k_host)).unwrap();
+        let d_v = ctx.upload(&f32_slice_to_bytes(&v_host)).unwrap();
+        let d_out_dec = ctx.allocate(n_head * head_dim * 4).unwrap();
+        let d_out_pf = ctx.allocate(16 * n_head * head_dim * 4).unwrap();
+        let d_part_dec = ctx
+            .allocate(attn_packed_part_bytes(n_head, splits, head_dim).unwrap())
+            .unwrap();
+        let d_part_pf = ctx
+            .allocate(
+                attn_packed_prefill_part_bytes(16, n_head, n_kv_head, splits, head_dim).unwrap(),
+            )
+            .unwrap();
+
+        let kb = PackedKvBuffers::allocate(&ctx, mode, n_kv_head, cells, head_dim).unwrap();
+        let vb = PackedKvBuffers::allocate(&ctx, mode, n_kv_head, cells, head_dim).unwrap();
+
+        let pack_clean = || {
+            ctx.kv_packed_pack(
+                &stream,
+                KvPackedPackCall {
+                    k: d_k.range(0, d_k.bytes()).unwrap(),
+                    v: d_v.range(0, d_v.bytes()).unwrap(),
+                    k_plane: kb.as_plane().unwrap(),
+                    v_plane: vb.as_plane().unwrap(),
+                    k_sink: None,
+                    v_sink: None,
+                    pos_ptr: None,
+                    status_ptr: None,
+                    sign_seed,
+                    pos0: 0,
+                    rows: kv_len,
+                    n_kv_head,
+                    head_dim,
+                    cells,
+                    sink_tokens: 0,
+                },
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+        };
+
+        let run_decode = || -> Vec<f32> {
+            ctx.attn_packed_decode(
+                &stream,
+                AttnPackedDecodeCall {
+                    q: d_q_dec.range(0, d_q_dec.bytes()).unwrap(),
+                    k_plane: kb.as_plane().unwrap(),
+                    v_plane: vb.as_plane().unwrap(),
+                    k_sink: None,
+                    v_sink: None,
+                    part: d_part_dec.range(0, d_part_dec.bytes()).unwrap(),
+                    out: d_out_dec.range(0, d_out_dec.bytes()).unwrap(),
+                    kv_len_ptr: None,
+                    proj: None,
+                    sign_seed,
+                    scale,
+                    m: 1,
+                    ld: 0,
+                    n_head,
+                    n_kv_head,
+                    head_dim,
+                    cells,
+                    kv_len,
+                    splits,
+                    sink_tokens: 0,
+                    apply_inverse_out: true,
+                },
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            let mut raw = vec![0u8; d_out_dec.bytes()];
+            ctx.download(&d_out_dec, &mut raw).unwrap();
+            bytes_to_f32(&raw)
+        };
+
+        let run_prefill = |pf_splits: usize| -> Vec<f32> {
+            ctx.attn_packed_prefill(
+                &stream,
+                AttnPackedPrefillCall {
+                    q: d_q_pf.range(0, d_q_pf.bytes()).unwrap(),
+                    k_plane: kb.as_plane().unwrap(),
+                    v_plane: vb.as_plane().unwrap(),
+                    k_sink: None,
+                    v_sink: None,
+                    part: (pf_splits > 1).then(|| d_part_pf.range(0, d_part_pf.bytes()).unwrap()),
+                    out: d_out_pf.range(0, d_out_pf.bytes()).unwrap(),
+                    proj: None,
+                    sign_seed,
+                    scale,
+                    m: 16,
+                    ld: 0,
+                    p0: 48,
+                    n_head,
+                    n_kv_head,
+                    head_dim,
+                    cells,
+                    kv_len,
+                    splits: pf_splits,
+                    sink_tokens: 0,
+                    apply_inverse_out: true,
+                    q_rotated: false,
+                },
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            let mut raw = vec![0u8; d_out_pf.bytes()];
+            ctx.download(&d_out_pf, &mut raw).unwrap();
+            bytes_to_f32(&raw)
+        };
+
+        // 1. Positive control: valid finite active splits + empty (-inf) splits stay finite.
+        pack_clean();
+        let clean_dec = run_decode();
+        assert!(
+            clean_dec.iter().all(|v| v.is_finite()),
+            "clean multi-split decode with empty splits must remain finite"
+        );
+        let clean_pf_multi = run_prefill(splits);
+        assert!(
+            clean_pf_multi.iter().all(|v| v.is_finite()),
+            "clean multi-split FA2 prefill must remain finite"
+        );
+        let clean_pf_single = run_prefill(1);
+        assert!(
+            clean_pf_single.iter().all(|v| v.is_finite()),
+            "clean single-split FA2 prefill must remain finite"
+        );
+
+        // 2a. Negative control A1: corrupt a single key (pos=35) inside one active split with
+        //     FP16 NaN scale while all other keys in that split and all other splits stay finite.
+        let mut sc_bytes = vec![0u8; kb.scales.bytes()];
+        ctx.download(&kb.scales, &mut sc_bytes).unwrap();
+        let clean_sc_bytes = sc_bytes.clone();
+        let fp16_nan = 0x7e00u16.to_le_bytes();
+        for kvh in 0..n_kv_head {
+            let row_off = ((kvh * cells + 35) * groups_per_row) * 2;
+            sc_bytes[row_off..row_off + 2].copy_from_slice(&fp16_nan);
+        }
+        ctx.upload_at(&kb.scales, 0, &sc_bytes).unwrap();
+
+        let single_key_dec = run_decode();
+        assert!(
+            single_key_dec.iter().all(|v| !v.is_finite()),
+            "NB1: single NaN key inside an active decode split must propagate non-finite"
+        );
+        let single_key_pf_multi = run_prefill(splits);
+        assert!(
+            single_key_pf_multi.iter().all(|v| !v.is_finite()),
+            "NB1: single NaN key inside an active FA2 prefill split must propagate non-finite"
+        );
+
+        // 2b. Negative control A2: corrupt an entire active split range (positions 32..64) with
+        //     FP16 NaN scales while positions 0..32 stay finite (and empty splits remain empty).
+        //     Exercises both all-NaN tile handling in attn_packed_peak_part_k and split-combine.
+        sc_bytes.copy_from_slice(&clean_sc_bytes);
+        for kvh in 0..n_kv_head {
+            for pos in 32..kv_len {
+                let row_off = ((kvh * cells + pos) * groups_per_row) * 2;
+                sc_bytes[row_off..row_off + 2].copy_from_slice(&fp16_nan);
+            }
+        }
+        ctx.upload_at(&kb.scales, 0, &sc_bytes).unwrap();
+
+        let bad_dec = run_decode();
+        assert!(
+            bad_dec.iter().all(|v| !v.is_finite()),
+            "NB1: NaN across an entire active decode split must propagate non-finite (not be treated as empty)"
+        );
+        let bad_pf_multi = run_prefill(splits);
+        assert!(
+            bad_pf_multi.iter().all(|v| !v.is_finite()),
+            "NB1: NaN across an active FA2 prefill split must propagate non-finite"
+        );
+        let bad_pf_single = run_prefill(1);
+        assert!(
+            bad_pf_single.iter().all(|v| !v.is_finite()),
+            "NB1: NaN in single-split FA2 prefill must propagate non-finite"
+        );
+
+        // 3. Negative control B: corrupt ALL active splits with FP16 +inf scales so every active
+        //    split has non-finite M/L; output must propagate non-finite (never map to 0.0).
+        let fp16_inf = 0x7c00u16.to_le_bytes();
+        for chunk in sc_bytes.as_chunks_mut::<2>().0 {
+            chunk.copy_from_slice(&fp16_inf);
+        }
+        ctx.upload_at(&kb.scales, 0, &sc_bytes).unwrap();
+
+        let inf_dec = run_decode();
+        assert!(
+            inf_dec.iter().all(|v| !v.is_finite()),
+            "NB1: +inf across all active decode splits must propagate non-finite (not 0.0)"
+        );
+        let inf_pf_multi = run_prefill(splits);
+        assert!(
+            inf_pf_multi.iter().all(|v| !v.is_finite()),
+            "NB1: +inf across all active FA2 prefill splits must propagate non-finite (not 0.0)"
+        );
+        let inf_pf_single = run_prefill(1);
+        assert!(
+            inf_pf_single.iter().all(|v| !v.is_finite()),
+            "NB1: +inf across single-split FA2 prefill must propagate non-finite (not 0.0)"
+        );
+
+        testkit::record_gpu_passed(
+            "nb1_active_split_non_finite_propagates_while_empty_splits_stay_finite",
+        );
+    }
 }

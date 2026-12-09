@@ -16,6 +16,7 @@
 
 #include "abi.h"
 #include "device.h"
+#include "resident/hadamard_fwht.cuh"
 #include "resident/hadamard_kv.h"
 
 namespace {
@@ -27,15 +28,6 @@ constexpr int kMaxRows = 65535;
 constexpr int kMaxCells = (1 << 30) - 1;
 constexpr int kMaxSplits = 128;
 constexpr int kStatusInvalidStepState = 4;
-
-__device__ __forceinline__ float rademacher_sign(uint64_t seed, int idx) {
-    if (seed == 0ULL) return 1.0f;
-    uint64_t z = seed + 0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(idx + 1);
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-    z = z ^ (z >> 31);
-    return (z & 1ULL) ? -1.0f : 1.0f;
-}
 
 __device__ __forceinline__ float fmax_nan(float a, float b) {
     const float m = fmaxf(a, b);
@@ -67,31 +59,6 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-/* Normalized orthogonal FWHT of length D (D in {128, 256}), one thread per channel d = threadIdx.x.
- * Stages 0..4 run inside each warp via __shfl_xor_sync; stages 5..(log2(D)-1) cross warps via smem. */
-template <int D>
-__device__ __forceinline__ float fwht_block(float v, float *smem) {
-    const int d = threadIdx.x;
-#pragma unroll
-    for (int stride = 1; stride < 32; stride <<= 1) {
-        const float other = __shfl_xor_sync(0xffffffffu, v, stride);
-        v = ((d & stride) == 0) ? (v + other) : (other - v);
-    }
-    smem[d] = v;
-    __syncthreads();
-#pragma unroll
-    for (int stride = 32; stride < D; stride <<= 1) {
-        const float other = smem[d ^ stride];
-        const float next = ((d & stride) == 0) ? (v + other) : (other - v);
-        __syncthreads();
-        smem[d] = next;
-        v = next;
-        __syncthreads();
-    }
-    constexpr float kNorm = (D == 256) ? 0.0625f : 0.08838834764831844f;  // 1/sqrt(D)
-    return v * kNorm;
-}
-
 template <int D>
 __global__ void hadamard_rows_k(float *x, const float *proj, uint64_t sign_seed, int n_head, int ld,
                                 int inverse) {
@@ -101,11 +68,11 @@ __global__ void hadamard_rows_k(float *x, const float *proj, uint64_t sign_seed,
     const int d = threadIdx.x;
     const size_t idx = ((size_t)t * n_head + h) * D + d;
     float v = x[idx];
-    const float sgn = rademacher_sign(sign_seed, d);
+    const float sgn = inference::hadamard_rademacher_sign(sign_seed, d);
     if (!inverse) {
-        v = fwht_block<D>(v * sgn, smem);
+        v = inference::fwht_block<D>(v * sgn, smem);
     } else {
-        v = fwht_block<D>(v, smem) * sgn;
+        v = inference::fwht_block<D>(v, smem) * sgn;
         if (proj != nullptr) {
             const float g = proj[(size_t)t * ld + (size_t)h * 2 * D + D + d];
             v *= 1.0f / (1.0f + expf(-g));
@@ -173,10 +140,10 @@ __global__ void kv_asym4_fp16_k(inference_cuda_kv_asym4_fp16_args a) {
     const size_t idx = (cell * (size_t)a.n_kv_head + (size_t)kvh) * D + d;
     __half *kc = (__half *)a.k_cache;
     __half *vc = (__half *)a.v_cache;
-    const float sgn = rademacher_sign(a.sign_seed, d);
+    const float sgn = inference::hadamard_rademacher_sign(a.sign_seed, d);
 
     auto roundtrip_asym4 = [&](float x) -> __half {
-        const float r = fwht_block<D>(x * sgn, smem);
+        const float r = inference::fwht_block<D>(x * sgn, smem);
         const float mn = warp_min_a(r);
         const float mx = warp_max_a(r);
         const __half hmin = __float2half_rn(mn);
@@ -207,10 +174,10 @@ __global__ void kv4_pack_k(inference_cuda_kv4_pack_args a) {
     float kx = ((const float *)a.k)[in_at];
     float vx = ((const float *)a.v)[in_at];
     if (a.sign_seed != INFERENCE_CUDA_HADAMARD_SKIP_SEED) {
-        const float sgn = rademacher_sign(a.sign_seed, d);
-        kx = fwht_block<D>(kx * sgn, smem);
+        const float sgn = inference::hadamard_rademacher_sign(a.sign_seed, d);
+        kx = inference::fwht_block<D>(kx * sgn, smem);
         __syncthreads();
-        vx = fwht_block<D>(vx * sgn, smem);
+        vx = inference::fwht_block<D>(vx * sgn, smem);
     }
 
     const float kmax = warp_max_a(fabsf(kx));
