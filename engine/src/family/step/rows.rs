@@ -2170,6 +2170,13 @@ impl Device for Cuda {
         state: DeviceRange<'_>,
         out: DeviceRange<'_>,
     ) -> Result<(), EngError> {
+        #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+        super::spec_host::test_stages::record_ranges(
+            ctx,
+            stream,
+            "conv.in".to_owned(),
+            &[("proj", channels * 4, proj), ("ring", 0, state)],
+        )?;
         let call = CudaGdnConvCall {
             shape: CudaGdnConvShape { m, channels, ld },
             proj,
@@ -2195,6 +2202,17 @@ impl Device for Cuda {
         state: DeviceRange<'_>,
         out: DeviceRange<'_>,
     ) -> Result<(), EngError> {
+        #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+        super::spec_host::test_stages::record_ranges(
+            io.ctx,
+            io.stream,
+            "delta.in".to_owned(),
+            &[
+                ("conv_out", shape.conv_ld * 4, conv),
+                ("proj", shape.ld * 4, proj),
+                ("record", 0, state),
+            ],
+        )?;
         // A few rows run the one-step rule row after row, so each has the bits of a step of its
         // own.
         if shape.m <= FEW_ROWS {
@@ -3051,6 +3069,13 @@ impl Device for Cuda {
         width: usize,
         n: usize,
     ) -> Result<(), EngError> {
+        #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+        super::spec_host::test_stages::record_ranges(
+            io.ctx,
+            io.stream,
+            "quant.in".to_owned(),
+            &[("rows", width * 4, x)],
+        )?;
         io.ctx.quantize_q8_1(
             io.stream,
             QuantizeCall {

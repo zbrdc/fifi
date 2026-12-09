@@ -380,6 +380,135 @@ fn check_embed_rows(embed_rows: &[f32], h: usize) -> Result<usize, EngError> {
     Ok(embed_rows.len() / h)
 }
 
+/// Test-only: the scratch of the step at one point of a walk, whole buffers by name.
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+pub(crate) struct TestStage {
+    pub(crate) point: String,
+    /// The plane of the residual pair that holds the residual.
+    pub(crate) cur: usize,
+    pub(crate) buffers: Vec<(&'static str, Vec<u8>)>,
+    /// Ranges a mixer's calls received: by name, the width of one of their rows in bytes (0 for
+    /// a whole range), and the bytes.
+    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+    pub(crate) ranges: Vec<(&'static str, usize, Vec<u8>)>,
+}
+
+/// Test-only: the stages of the walks on this thread, recorded while armed.
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+pub(crate) mod test_stages {
+    use super::{CudaContext, DeviceBuffer, DeviceStream, EngError, TestStage};
+    use crate::kernels::cuda::DeviceRange;
+    use crate::family::step::scratch::Core;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+        static STAGES: RefCell<Vec<TestStage>> = const { RefCell::new(Vec::new()) };
+        /// Ranges that changed between two reads around a second synchronize.
+        static UNSTABLE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Arms recording on this thread. A caller that records keeps the verify graphs off.
+    pub(crate) fn arm() {
+        ARMED.with(|armed| armed.set(true));
+    }
+
+    /// Records the step's scratch behind everything queued so far, when armed.
+    pub(crate) fn record(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        core: &Core,
+        window_logits: Option<&DeviceBuffer>,
+        point: String,
+    ) -> Result<(), EngError> {
+        if !ARMED.with(|armed| armed.get()) {
+            return Ok(());
+        }
+        stream.synchronize()?;
+        let mut buffers = Vec::new();
+        let mut keep = |name: &'static str, buffer: &DeviceBuffer| -> Result<(), EngError> {
+            let mut bytes = vec![0u8; buffer.bytes()];
+            ctx.download(buffer, &mut bytes)?;
+            buffers.push((name, bytes));
+            Ok(())
+        };
+        for (name, buffer) in [
+            ("resid0", &core.resid[0]),
+            ("resid1", &core.resid[1]),
+            ("normed", &core.normed),
+            ("normed_q8", &core.normed_q8),
+            ("mix_out", &core.mix_out),
+            ("forward_out", &core.forward_out),
+            ("proj", &core.proj),
+            ("conv_out", &core.conv_out),
+            ("read", &core.read),
+            ("read_q8", &core.read_q8),
+            ("product_q8", &core.product_q8),
+            ("logits", &core.logits),
+        ] {
+            keep(name, buffer)?;
+        }
+        if let Some(logits) = window_logits {
+            keep("window_logits", logits)?;
+        }
+        STAGES.with_borrow_mut(|stages| {
+            stages.push(TestStage {
+                point,
+                cur: core.cur.get(),
+                buffers,
+                ranges: Vec::new(),
+            })
+        });
+        Ok(())
+    }
+
+    /// Records ranges of the step behind everything queued so far, when armed: each as its bytes
+    /// and the width of one of its rows.
+    pub(crate) fn record_ranges(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        point: String,
+        ranges: &[(&'static str, usize, DeviceRange<'_>)],
+    ) -> Result<(), EngError> {
+        if !ARMED.with(|armed| armed.get()) {
+            return Ok(());
+        }
+        stream.synchronize()?;
+        let mut recorded = Vec::new();
+        for (name, row_bytes, range) in ranges {
+            let mut all = vec![0u8; range.offset() + range.bytes()];
+            ctx.download(range.buffer(), &mut all)?;
+            let mut again = vec![0u8; range.offset() + range.bytes()];
+            stream.synchronize()?;
+            ctx.download(range.buffer(), &mut again)?;
+            // A range that changes under a second read had work still landing.
+            if all != again {
+                UNSTABLE.with(|count| count.set(count.get() + 1));
+            }
+            recorded.push((*name, *row_bytes, all[range.offset()..].to_vec()));
+        }
+        STAGES.with_borrow_mut(|stages| {
+            stages.push(TestStage {
+                point,
+                cur: usize::MAX,
+                buffers: Vec::new(),
+                ranges: recorded,
+            })
+        });
+        Ok(())
+    }
+
+    /// Drains the recorded stages, oldest first.
+    pub(crate) fn take() -> Vec<TestStage> {
+        STAGES.with_borrow_mut(std::mem::take)
+    }
+
+    /// How many recorded ranges changed between their two reads.
+    pub(crate) fn unstable() -> usize {
+        UNSTABLE.with(|count| count.get())
+    }
+}
+
 fn walk_tapped_host<M: StepModelHost>(
     model: &mut M,
     embed_rows: &[f32],
@@ -395,11 +524,36 @@ fn walk_tapped_host<M: StepModelHost>(
     let walked = (|| -> Result<(), EngError> {
         model.host_feed(embed_rows, m, pos)?;
         taps.begin_chunk(m);
+        #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+        test_stages::record(
+            &model.host_ctx(),
+            model.host_stream(),
+            model.core(),
+            None,
+            "feed".to_owned(),
+        )?;
+        #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+        let model_ref: &M = &*model;
         crate::family::step::walk::visits(
             &mut crate::family::step::recipe::Walk(model),
             m,
             pos,
             |visit, half| {
+                #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+                test_stages::record(
+                    &model_ref.host_ctx(),
+                    model_ref.host_stream(),
+                    model_ref.core(),
+                    None,
+                    format!(
+                        "{visit}.{}",
+                        if half == crate::family::step::walk::Half::Mixer {
+                            "mixer"
+                        } else {
+                            "forward"
+                        }
+                    ),
+                )?;
                 if half == crate::family::step::walk::Half::Forward
                     && taps.spec().wants_visit(visit)
                 {
@@ -443,12 +597,35 @@ fn run_verify_spec_host<M: StepModelHost>(
         let model_ref: &M = &*model;
         let stream = model_ref.host_stream();
         model_ref.host_feed(embed_rows, m, pos)?;
+        #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+        test_stages::record(
+            &ctx,
+            stream,
+            model_ref.core(),
+            model_ref.host_verify_spec().map(|s| &s.logits),
+            "feed".to_owned(),
+        )?;
         let body = || -> Result<usize, EngError> {
             crate::family::step::walk::visits(
                 &mut crate::family::step::recipe::Walk(model_ref),
                 m,
                 pos,
                 |visit, half| {
+                    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+                    test_stages::record(
+                        &ctx,
+                        stream,
+                        model_ref.core(),
+                        model_ref.host_verify_spec().map(|s| &s.logits),
+                        format!(
+                            "{visit}.{}",
+                            if half == crate::family::step::walk::Half::Mixer {
+                                "mixer"
+                            } else {
+                                "forward"
+                            }
+                        ),
+                    )?;
                     if half == crate::family::step::walk::Half::Forward {
                         let core = model_ref.core();
                         let resid = &core.resid[core.cur.get()];
@@ -476,6 +653,14 @@ fn run_verify_spec_host<M: StepModelHost>(
                     m,
                     greedy_vocab,
                 )?;
+            #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+            test_stages::record(
+                &ctx,
+                stream,
+                model_ref.core(),
+                model_ref.host_verify_spec().map(|s| &s.logits),
+                "final".to_owned(),
+            )?;
             Ok(cur)
         };
         if graphs_enabled {
@@ -654,10 +839,26 @@ pub(crate) fn verify_rows_tapped_model<M: StepModelHost>(
         model.eps(),
         Some(taps),
     )?;
+    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+    test_stages::record(
+        &model.host_ctx(),
+        model.host_stream(),
+        model.core(),
+        None,
+        "final".to_owned(),
+    )?;
     let vocab = model.host_vocab();
     (0..m)
         .map(|r| {
             model.host_row_head(r)?;
+            #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+            test_stages::record(
+                &model.host_ctx(),
+                model.host_stream(),
+                model.core(),
+                None,
+                format!("head{r}"),
+            )?;
             read_f32_rows(model.host_stream(), &model.core().logits, vocab)
         })
         .collect()
@@ -968,6 +1169,34 @@ impl<S: TappedStep, E: TargetEmbedding> TappedSpecBackend<S, E> {
             taps,
             output,
             pending_window: None,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+impl<S: TappedStep + StepModelHost, E> TappedSpecBackend<S, E> {
+    /// Test-only: the step the backend drives.
+    pub(crate) fn test_step(&self) -> &S {
+        &self.step
+    }
+
+    /// Test-only: the stages of the walks recorded on this thread since the last drain, oldest
+    /// first.
+    pub(crate) fn take_test_stages(&self) -> Vec<TestStage> {
+        test_stages::take()
+    }
+
+    /// Test-only: how many recorded ranges changed between their two reads.
+    pub(crate) fn unstable_test_ranges(&self) -> usize {
+        test_stages::unstable()
+    }
+
+    /// Test-only: records the stages of the coming walks. The device spec path then runs eagerly,
+    /// since a recording synchronizes.
+    pub(crate) fn record_stages(&mut self) {
+        test_stages::arm();
+        if let Some(spec) = self.step.host_verify_spec_mut() {
+            spec.set_graphs_enabled(false);
         }
     }
 }
