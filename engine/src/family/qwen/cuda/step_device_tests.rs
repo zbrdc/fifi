@@ -8340,3 +8340,81 @@ fn d1_real_device_ngram_arm_passes_the_logit_checks_on_the_shared_step() {
         prompt.len()
     );
 }
+
+/// Diagnostic companion of the check-A test. Check A stops at the first differing row; this
+/// prints the whole map first: for every window length the step takes (2 to 8 rows) and every
+/// row, how many logits differ from the one-row step, the worst absolute difference and whether
+/// the greedy choice agrees. It then asserts bit-equality, so a window length that the one-row
+/// path and the window path compute differently is a failure with its map in the log.
+#[test]
+fn d1_real_device_maps_every_window_length_against_one_row_steps() {
+    use crate::family::speculate::d1_oracle::host_greedy;
+    if !device_present("d1_real_device_window_length_map") {
+        eprintln!("skipped: no CUDA device");
+        return;
+    }
+    let f: &'static SynthG4Fixture = Box::leak(Box::new(SynthG4Fixture::open()));
+    let step = LoopStep::open_model_with_kv(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+        false,
+    )
+    .expect("open LoopStep");
+    let taps = FeatureTapBuffer::new(
+        TargetTapSpec::new(
+            vec![FINAL_NORM_TAP_SENTINEL],
+            SYNTH_HIDDEN,
+            step.visit_count(),
+        )
+        .expect("tap spec"),
+    );
+    let backend = TappedSpecBackend::over(step, taps, FixtureEmbedding(f));
+    let mut subject = D1OnStep::new(StepWindowModel::over(backend), SYNTH_VOCAB);
+    let prompt: Vec<u32> = (0..36u32)
+        .map(|i| (i * 13 + 7) % SYNTH_VOCAB as u32)
+        .collect();
+    subject
+        .feed_rows(&prompt)
+        .expect("prefill through the window model");
+    let inputs = [3u32, 1, 4, 1, 5, 2, 6, 0];
+    let mut differing = Vec::new();
+    for n in 2..=inputs.len() {
+        let inputs = &inputs[..n];
+        let base = subject.snapshot().expect("snapshot");
+        let mut reference = Vec::with_capacity(n);
+        for &token in inputs {
+            reference.push(subject.logits(token).expect("one-row step"));
+        }
+        subject.restore(&base).expect("restore");
+        subject.run_window(inputs).expect("window");
+        let rows = subject.window_rows().expect("window rows");
+        subject.restore(&base).expect("restore");
+        assert_eq!(rows.len(), n, "the window keeps one row per input");
+        for (row, (got, want)) in rows.iter().zip(&reference).enumerate() {
+            let bits = got
+                .iter()
+                .zip(want)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count() as u32;
+            let worst = got
+                .iter()
+                .zip(want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let same_choice = host_greedy(got, SYNTH_VOCAB) == host_greedy(want, SYNTH_VOCAB);
+            eprintln!(
+                "D1 window map: n={n} row={row} differing={bits} worst_abs_diff={worst:.3e} same_greedy={same_choice}"
+            );
+            if bits != 0 {
+                differing.push((n, row));
+            }
+        }
+    }
+    assert!(
+        differing.is_empty(),
+        "window rows that differ from the one-row step as (window length, row): {differing:?}"
+    );
+}
