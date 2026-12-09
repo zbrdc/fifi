@@ -140,6 +140,10 @@ pub(crate) struct MarginCalibration {
 }
 
 impl MarginCalibration {
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the ARC signal consumer lands with qualification")
+    )]
     pub(crate) const IDENTITY: Self = Self {
         scale: 1.0,
         offset: 0.0,
