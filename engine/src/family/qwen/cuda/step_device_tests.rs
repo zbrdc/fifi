@@ -9800,3 +9800,419 @@ fn phase_c_s2_qwen36_served_packed_kv_qualification() {
         }
     }
 }
+
+/// Phase C Slice 3+ complete long-context evidence & production headroom reconciliation on live
+/// `Qwen3.6-35B-A3B-Q4_K_M.gguf` (RTX 3090):
+/// 1. Reconciles the 1,536 MiB host-coordinator VRAM headroom and `DEVICE.load_headroom` (1,024 MiB)
+///    using authoritative `ResourceLedger::discrete_with_device_snapshot`, proving that 256K `Int8G32`
+///    is refused under production headroom while 256K `Int4G32+DH+sink4` and `Int4G64+DH+sink4` are
+///    admitted with explicit reservations and clean rollback on drop.
+/// 2. Verifies concurrent 2x128K `ResourceLedger` admission and tenant/format isolation across
+///    `LoopPrefixPath` and `CausalNamespaceSpec`.
+/// 3. Executes fully populated 256K (`T = 262,144`, prompt `262,076` + 64 decode tokens) on safely
+///    admitted `Int4G32+DH+sink4` and `Int4G64+DH+sink4`, measuring TTFT, prefill/decode throughput,
+///    ITL, CUDA graph replay, peak VRAM, remaining free headroom, and full-workload NVML energy.
+#[test]
+#[ignore = "requires local Qwen3.6-35B-A3B GGUF; 256K populated execution + production admission"]
+fn phase_c_s3_qwen36_populated_256k_and_production_admission() {
+    use super::step::LoopStep;
+    use crate::family::kv_format::{
+        DEFAULT_PLANE_ALIGN, KvBlockReprDesc, KvPlanePair, KvRowShape, KvTransformMeta,
+    };
+    use crate::family::mem::DEVICE;
+    use crate::family::mem::resource_ledger::{
+        PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerKind,
+    };
+    use crate::family::step::chunk_identity::{CausalChunkNamespace, CausalNamespaceSpec};
+    use std::time::Instant;
+
+    if !device_present("phase_c_s3_qwen36_populated_256k_and_production_admission") {
+        return;
+    }
+    let Ok(target_path) = std::env::var("LINEAGE_STEP_GGUF") else {
+        eprintln!("skipped: set LINEAGE_STEP_GGUF to a Qwen3.6 GGUF checkpoint");
+        return;
+    };
+    if !std::path::Path::new(&target_path).exists() {
+        eprintln!("skip: {target_path} not present");
+        return;
+    }
+
+    let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+    let gguf = Arc::new(
+        GgufWeights::open_any_type(
+            std::path::Path::new(&target_path),
+            GgufLimits {
+                max_header_bytes: 32 << 20,
+                max_tensor_bytes: 8 << 30,
+            },
+            None,
+        )
+        .expect("open qwen36 gguf"),
+    );
+    let (model, routing) = super::serve::model_of(&gguf).expect("model_of");
+    let loaded = super::serve::load_model(&ctx, &gguf, &model).expect("load_model");
+    let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+    let vocab = model.shape.vocab;
+    let base_info = ctx.memory_info().expect("base memory_info");
+    let base_used_mib = (base_info.total - base_info.free) as f64 / (1024.0 * 1024.0);
+    let base_free_mib = base_info.free as f64 / (1024.0 * 1024.0);
+    println!(
+        "[phase_c_s3_256k_base] total={:.0} MiB used={base_used_mib:.0} MiB free={base_free_mib:.0} MiB",
+        base_info.total as f64 / (1024.0 * 1024.0),
+    );
+
+    // 1. Authoritative ResourceLedger production admission under BOTH 1,536 MiB host headroom and
+    //    DEVICE.load_headroom (1,024 MiB) + concurrent 2x128K admission comparison.
+    const HOST_HEADROOM_BYTES: u64 = 1536 * 1024 * 1024;
+    let base_used_bytes = (base_info.total - base_info.free) as u64;
+    let host_ledger = Arc::new(ResourceLedger::discrete(base_info.total as u64, 0));
+    host_ledger.set_domain_overhead(
+        PhysicalMemoryDomain::DiscreteDevice,
+        HOST_HEADROOM_BYTES,
+        base_used_bytes,
+    );
+    let load_ledger = Arc::new(ResourceLedger::discrete(base_info.total as u64, 0));
+    load_ledger.set_domain_overhead(
+        PhysicalMemoryDomain::DiscreteDevice,
+        DEVICE.load_headroom,
+        base_used_bytes,
+    );
+
+    let plan_kv_bytes = |cap: usize, pair: KvPlanePair, tx: KvTransformMeta| -> u64 {
+        let probe = LoopStep::open_model_with_kv_pair(
+            Rc::clone(&ctx),
+            loaded,
+            &model,
+            routing,
+            128,
+            pair,
+            tx,
+        )
+        .expect("probe open");
+        probe
+            .state_layout_for(cap)
+            .expect("layout")
+            .standalone_bytes()
+            .expect("standalone_bytes")
+    };
+
+    let kv256_q8 = plan_kv_bytes(
+        262_144,
+        KvPlanePair::INT8_G32,
+        KvTransformMeta::FWHT_Q8_D256,
+    );
+    let kv256_q4_32 = plan_kv_bytes(
+        262_144,
+        KvPlanePair::INT4_SYM_G32,
+        KvTransformMeta::FWHT_D256_SINK4_F16,
+    );
+    let kv256_q4_64 = plan_kv_bytes(
+        262_144,
+        KvPlanePair::INT4_SYM_G64,
+        KvTransformMeta::FWHT_D256_SINK4_F16,
+    );
+    let kv128_q8 = plan_kv_bytes(
+        131_072,
+        KvPlanePair::INT8_G32,
+        KvTransformMeta::FWHT_Q8_D256,
+    );
+    let kv128_q4_32 = plan_kv_bytes(
+        131_072,
+        KvPlanePair::INT4_SYM_G32,
+        KvTransformMeta::FWHT_D256_SINK4_F16,
+    );
+
+    let owner = host_ledger.register_owner(ResourceOwnerKind::PagedKv, "kvq-256k-host");
+    let owner_load = load_ledger.register_owner(ResourceOwnerKind::PagedKv, "kvq-256k-load");
+    let q8_host_res = host_ledger.try_reserve(
+        owner,
+        PhysicalMemoryDomain::DiscreteDevice,
+        ResourceCategory::GlobalKv,
+        kv256_q8,
+    );
+    let q8_load_res = load_ledger.try_reserve(
+        owner_load,
+        PhysicalMemoryDomain::DiscreteDevice,
+        ResourceCategory::GlobalKv,
+        kv256_q8,
+    );
+    println!(
+        "[phase_c_s3_256k_ledger] int8_g32_dh   256K ({:.1} MiB) | host_1536_admit={} (headroom={:.1} MiB) | load_1024_admit={} (headroom={:.1} MiB)",
+        kv256_q8 as f64 / (1024.0 * 1024.0),
+        q8_host_res.is_ok(),
+        host_ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice) as f64
+            / (1024.0 * 1024.0),
+        q8_load_res.is_ok(),
+        load_ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice) as f64
+            / (1024.0 * 1024.0),
+    );
+    // On a 24 GiB card with Qwen3.6 resident (~21.0 GiB), 256K Int8G32 (2,720 MiB) exceeds the
+    // 1,536 MiB host-coordinator headroom policy and must be refused rather than leaving 861 MiB.
+    assert!(
+        q8_host_res.is_err(),
+        "256K Int8G32 must be refused under 1,536 MiB host headroom policy"
+    );
+    assert!(
+        q8_load_res.is_err(),
+        "256K Int8G32 must be refused under 1,024 MiB DEVICE.load_headroom policy"
+    );
+
+    for (label, bytes) in [
+        ("int4_g32_dh_s4", kv256_q4_32),
+        ("int4_g64_dh_s4", kv256_q4_64),
+    ] {
+        let r_host = host_ledger
+            .try_reserve(
+                owner,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+                bytes,
+            )
+            .unwrap_or_else(|e| {
+                panic!("{label} 256K must be admitted under 1,536 MiB headroom: {e:?}")
+            });
+        let rem_host = host_ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice) as f64
+            / (1024.0 * 1024.0);
+        drop(r_host);
+        let r_load = load_ledger
+            .try_reserve(
+                owner_load,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+                bytes,
+            )
+            .unwrap_or_else(|e| {
+                panic!("{label} 256K must be admitted under 1,024 MiB headroom: {e:?}")
+            });
+        let rem_load = load_ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice) as f64
+            / (1024.0 * 1024.0);
+        drop(r_load);
+        println!(
+            "[phase_c_s3_256k_ledger] {label:14} 256K ({:.1} MiB) | host_1536_admit=true (rem={rem_host:.1} MiB) | load_1024_admit=true (rem={rem_load:.1} MiB)",
+            bytes as f64 / (1024.0 * 1024.0),
+        );
+    }
+
+    // Concurrent 2x128K ResourceLedger admission under 1,536 MiB host headroom:
+    // 2x128K Int4G32 (1,440 MiB total) admits both sessions simultaneously, whereas 2x128K Int8G32
+    // (2,720 MiB total) refuses the second concurrent session cleanly without leaking the first.
+    let o_q4_1 = host_ledger.register_owner(ResourceOwnerKind::PagedKv, "kvq-128k-q4-1");
+    let o_q4_2 = host_ledger.register_owner(ResourceOwnerKind::PagedKv, "kvq-128k-q4-2");
+    let o_q8_1 = host_ledger.register_owner(ResourceOwnerKind::PagedKv, "kvq-128k-q8-1");
+    let o_q8_2 = host_ledger.register_owner(ResourceOwnerKind::PagedKv, "kvq-128k-q8-2");
+    let s1_q4 = host_ledger
+        .try_reserve(
+            o_q4_1,
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+            kv128_q4_32,
+        )
+        .expect("1st 128K Int4G32 session admitted");
+    let s2_q4 = host_ledger
+        .try_reserve(
+            o_q4_2,
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+            kv128_q4_32,
+        )
+        .expect("2nd concurrent 128K Int4G32 session admitted");
+    drop((s1_q4, s2_q4));
+    let s1_q8 = host_ledger
+        .try_reserve(
+            o_q8_1,
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+            kv128_q8,
+        )
+        .expect("1st 128K Int8G32 session admitted");
+    let s2_q8 = host_ledger.try_reserve(
+        o_q8_2,
+        PhysicalMemoryDomain::DiscreteDevice,
+        ResourceCategory::GlobalKv,
+        kv128_q8,
+    );
+    assert!(
+        s2_q8.is_err(),
+        "2nd concurrent 128K Int8G32 session must be refused under 1,536 MiB headroom"
+    );
+    drop(s1_q8);
+    println!(
+        "[phase_c_s3_256k_concurrent] 2x128K under 1536MiB headroom: int4_g32_dh_s4=ADMITTED(2/2) int8_g32_dh=REFUSED_2ND(1/2)"
+    );
+
+    // Tenant + format isolation verification (LoopPrefixPath + Contract B repr_digest + CausalChunkNamespace).
+    let step_q4 = LoopStep::open_model_with_kv_pair(
+        Rc::clone(&ctx),
+        loaded,
+        &model,
+        routing,
+        128,
+        KvPlanePair::INT4_SYM_G32,
+        KvTransformMeta::FWHT_D256_SINK4_F16,
+    )
+    .expect("open q4 isolation probe");
+    let step_q6 = LoopStep::open_model_with_kv_pair(
+        Rc::clone(&ctx),
+        loaded,
+        &model,
+        routing,
+        128,
+        KvPlanePair::INT6_SYM_G32,
+        KvTransformMeta::FWHT_Q8_D256,
+    )
+    .expect("open q6 isolation probe");
+    assert_ne!(step_q4.prefix_path(), step_q6.prefix_path());
+    let row_q36 = KvRowShape {
+        heads_kv: 2,
+        head_dim: 256,
+    };
+    let repr_q4 = KvBlockReprDesc::derive(
+        KvPlanePair::INT4_SYM_G32,
+        row_q36,
+        10,
+        128,
+        DEFAULT_PLANE_ALIGN,
+    )
+    .expect("repr q4");
+    let repr_q6 = KvBlockReprDesc::derive(
+        KvPlanePair::INT6_SYM_G32,
+        row_q36,
+        10,
+        128,
+        DEFAULT_PLANE_ALIGN,
+    )
+    .expect("repr q6");
+    let base_ns = CausalNamespaceSpec {
+        model_digest: [0x11; 32],
+        tokenizer_digest: [0x22; 32],
+        adapter_digest: [0x33; 32],
+        rope_and_layout_digest: repr_q4.repr_digest(),
+        tenant_scope: [0u8; 32],
+    };
+    let ns_a_q4 = CausalChunkNamespace::from_spec(&base_ns.with_tenant_scope("tenant-alpha"));
+    let ns_b_q4 = CausalChunkNamespace::from_spec(&base_ns.with_tenant_scope("tenant-beta"));
+    let mut base_ns_q6 = base_ns;
+    base_ns_q6.rope_and_layout_digest = repr_q6.repr_digest();
+    let ns_a_q6 = CausalChunkNamespace::from_spec(&base_ns_q6.with_tenant_scope("tenant-alpha"));
+    assert_ne!(ns_a_q4, ns_b_q4);
+    assert_ne!(ns_a_q4, ns_a_q6);
+    drop((step_q4, step_q6));
+    println!(
+        "[phase_c_s3_256k_isolation] prefix_path + Contract B repr_digest + tenant CausalChunkNamespace isolation=PASS"
+    );
+
+    // 2. Fully populated 256K execution (T = 262,144; prompt = 262,076 + 64 decode tokens)
+    //    for safely admitted packed representations (strictly honoring 1,536 MiB headroom).
+    let sample_power_w = || -> Option<f64> {
+        let out = std::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=power.draw", "--format=csv,noheader,nounits"])
+            .output()
+            .ok()?;
+        let s = String::from_utf8(out.stdout).ok()?;
+        s.lines().next()?.trim().parse::<f64>().ok()
+    };
+    let tok_prompt = 262_076usize;
+    let long_ids: Vec<u32> = (0..(tok_prompt + 8))
+        .map(|i| 100 + ((i.wrapping_mul(2654435761) >> 16) as u32 % (vocab as u32 - 200)))
+        .collect();
+    let bench_decode = 64usize;
+
+    for &(label, pair, tx) in &[
+        (
+            "int4_g32_dh_s4",
+            KvPlanePair::INT4_SYM_G32,
+            KvTransformMeta::FWHT_D256_SINK4_F16,
+        ),
+        (
+            "int4_g64_dh_s4",
+            KvPlanePair::INT4_SYM_G64,
+            KvTransformMeta::FWHT_D256_SINK4_F16,
+        ),
+    ] {
+        let planned_kv = plan_kv_bytes(262_144, pair, tx);
+        let _guard = host_ledger
+            .try_reserve(
+                owner,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+                planned_kv,
+            )
+            .unwrap_or_else(|e| panic!("admit {label} 256K: {e:?}"));
+        let step = LoopStep::open_model_with_kv_pair(
+            Rc::clone(&ctx),
+            loaded,
+            &model,
+            routing,
+            262_144,
+            pair,
+            tx,
+        )
+        .unwrap_or_else(|e| panic!("open 256K {label}: {e:?}"));
+        let actual_kv = step
+            .state_layout_for(262_144)
+            .expect("layout")
+            .standalone_bytes()
+            .expect("standalone");
+        let mut card = CardStep::new(step, &gguf, &model).expect("card");
+        card.reset().expect("reset");
+
+        let mut greedy = crate::family::sampler::Sampler::greedy();
+        let p_w0 = sample_power_w();
+        let t_pf0 = Instant::now();
+        card.feed_rows(&long_ids[..tok_prompt])
+            .expect("prefill 256K");
+        let mut cur_tok = card
+            .next_token(long_ids[tok_prompt], &mut greedy, vocab)
+            .expect("ttft tok 256K");
+        let ttft_ms = t_pf0.elapsed().as_secs_f64() * 1000.0;
+        let p_w1 = sample_power_w();
+        let prefill_tok_s = (tok_prompt as f64) / (ttft_ms * 1e-3);
+
+        for _ in 0..2 {
+            cur_tok = card
+                .next_token(cur_tok, &mut greedy, vocab)
+                .expect("warmup decode 256K");
+        }
+        let replayed = card.token_step_replayed();
+        let d_w0 = sample_power_w();
+        let t_dec0 = Instant::now();
+        for _ in 0..bench_decode {
+            cur_tok = card
+                .next_token(cur_tok, &mut greedy, vocab)
+                .expect("decode 256K");
+        }
+        let dec_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
+        let d_w1 = sample_power_w();
+        let info_peak = ctx.memory_info().expect("peak memory_info");
+        let peak_used_mib = (info_peak.total - info_peak.free) as f64 / (1024.0 * 1024.0);
+        let peak_free_mib = info_peak.free as f64 / (1024.0 * 1024.0);
+        assert!(
+            info_peak.free as u64 >= HOST_HEADROOM_BYTES,
+            "{label}: populated 256K violated 1,536 MiB host headroom ({peak_free_mib:.0} MiB free)"
+        );
+
+        let dec_tok_s = (bench_decode as f64) / (dec_ms * 1e-3);
+        let itl_ms = dec_ms / (bench_decode as f64);
+        let pf_energy = match (p_w0, p_w1) {
+            (Some(a), Some(b)) => format!(
+                "{:.2} mJ/tok ({:.0}W)",
+                ((a + b) * 0.5) * ttft_ms / (tok_prompt as f64),
+                (a + b) * 0.5
+            ),
+            _ => "n/a".to_owned(),
+        };
+        let dec_energy = match (d_w0, d_w1) {
+            (Some(a), Some(b)) => format!(
+                "{:.1} mJ/tok ({:.0}W)",
+                ((a + b) * 0.5) * dec_ms / (bench_decode as f64),
+                (a + b) * 0.5
+            ),
+            _ => "n/a".to_owned(),
+        };
+        println!(
+            "[phase_c_s3_q36_pop T=262144] {label:16} | kv={:.1} MiB | vram={peak_used_mib:.0} MiB (free={peak_free_mib:.0} MiB >= 1536 MiB) | prefill={prefill_tok_s:.1} tok/s (TTFT={ttft_ms:.1} ms, E={pf_energy}) | decode={dec_tok_s:.2} tok/s (ITL={itl_ms:.2} ms, graph={replayed}, E={dec_energy})",
+            actual_kv as f64 / (1024.0 * 1024.0),
+        );
+    }
+}

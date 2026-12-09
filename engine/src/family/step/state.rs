@@ -5096,4 +5096,184 @@ mod tests {
         );
         assert_eq!(grown.epoch(), 3);
     }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn packed_kv_stale_async_import_backing_replacement_and_cancel_fail_closed() {
+        if !crate::kernels::cuda::device_present(
+            "packed_kv_stale_async_import_backing_replacement_and_cancel_fail_closed",
+        ) {
+            return;
+        }
+        use crate::family::kv_format::{KvFormat, KvTransformMeta};
+        use crate::family::step::layout::{AttentionSpec, standalone_plane_subregions};
+        use crate::family::step::scratch::Alloc as _;
+
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let copy = ctx.stream().expect("copy stream");
+        let mut stage = SnapshotStage::new(&ctx).expect("stage");
+        let zeroed =
+            crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx));
+
+        let row_shape = KvRowShape {
+            heads_kv: 2,
+            head_dim: 256,
+        };
+        let packed_layout = |fmt: KvFormat, tx: KvTransformMeta, rows: usize| {
+            let mut spec = AttentionSpec::uniform(fmt, row_shape, None);
+            spec.transform = tx;
+            StepStateLayout::builder(rows)
+                .recurrent(1, 16, 32)
+                .push_attention(spec)
+                .finalize()
+                .expect("packed layout")
+        };
+
+        for (label, fmt, tx) in [
+            (
+                "int4_g32_dh_s4",
+                KvFormat::INT4_G32,
+                KvTransformMeta::FWHT_D256_SINK4_F16,
+            ),
+            (
+                "int6_g32_dh",
+                KvFormat::INT6_G32,
+                KvTransformMeta::FWHT_Q8_D256,
+            ),
+        ] {
+            let src_layout = packed_layout(fmt, tx, 32);
+            let dst_layout = packed_layout(fmt, tx, 64);
+            let grown_layout = packed_layout(fmt, tx, 96);
+            let src = State::from_layout(&zeroed, &src_layout).expect("packed src");
+            let mut dst = State::from_layout(&zeroed, &dst_layout).expect("packed dst");
+
+            // Seed distinct non-zero bytes in lo, optional hi, scales, optional sink, and delta.
+            let sub_src = standalone_plane_subregions(fmt, tx, row_shape, 32).expect("sub src");
+            let mut k_seed = vec![0u8; sub_src.total_bytes];
+            for (i, b) in k_seed.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(13).wrapping_add(7)) & 0xff) as u8 | 1;
+            }
+            let mut v_seed = vec![0u8; sub_src.total_bytes];
+            for (i, b) in v_seed.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(17).wrapping_add(11)) & 0xff) as u8 | 1;
+            }
+            let cache = src.cache(0).expect("src cache");
+            cache
+                .k
+                .write_at_enqueue(&stream, 0, &k_seed)
+                .expect("seed src k");
+            cache
+                .v
+                .write_at_enqueue(&stream, 0, &v_seed)
+                .expect("seed src v");
+            let ring_seed: Vec<u8> = (0..64).map(|i| ((i * 5 + 9) & 0xff) as u8 | 1).collect();
+            src.delta_buffers()
+                .expect("src delta")
+                .0
+                .write_at_enqueue(&stream, 0, &ring_seed)
+                .expect("seed src delta");
+            stream.synchronize().expect("sync seed");
+
+            let snap = src
+                .export_cuda_snapshot(&stream, 24)
+                .expect("export packed");
+
+            // 1. Stale async import after grow_cuda fails closed with zero mutation.
+            let mut imp_grow = dst
+                .begin_cuda_snapshot_import_async(&snap)
+                .expect("begin before grow");
+            let grown = dst
+                .grow_cuda(&ctx, &stream, &grown_layout, 24)
+                .expect("grow packed");
+            assert_eq!(grown.backing_generation(), dst.backing_generation() + 1);
+            let refused = imp_grow.step(&grown, &ctx, &copy, &mut stage, 8, true);
+            assert!(
+                matches!(refused, Err(EngError::BadRequest(_))),
+                "{label}: stale packed async import after grow must fail closed: {refused:?}"
+            );
+
+            // 2. Wrong-size replace_attend_cache fails without advancing backing_generation;
+            //    valid packed replacement advances backing_generation and invalidates in-flight import.
+            let sub_wrong = standalone_plane_subregions(fmt, tx, row_shape, 32).expect("sub wrong");
+            let sub_dst = standalone_plane_subregions(fmt, tx, row_shape, 64).expect("sub dst");
+            let bg_before = dst.backing_generation();
+            assert!(
+                dst.replace_attend_cache(
+                    0,
+                    zeroed.zeroed(sub_wrong.total_bytes).expect("wrong k"),
+                    zeroed.zeroed(sub_wrong.total_bytes).expect("wrong v"),
+                    64,
+                )
+                .is_err(),
+                "{label}: wrong-size packed attend replacement must fail"
+            );
+            assert_eq!(dst.backing_generation(), bg_before);
+
+            let mut imp_rep = dst
+                .begin_cuda_snapshot_import_async(&snap)
+                .expect("begin before replace");
+            dst.replace_attend_cache(
+                0,
+                zeroed.zeroed(sub_dst.total_bytes).expect("new k"),
+                zeroed.zeroed(sub_dst.total_bytes).expect("new v"),
+                64,
+            )
+            .expect("replace packed attend");
+            assert_eq!(dst.backing_generation(), bg_before + 1);
+            let refused_rep = imp_rep.step(&dst, &ctx, &copy, &mut stage, 8, true);
+            assert!(
+                matches!(refused_rep, Err(EngError::BadRequest(_))),
+                "{label}: stale packed async import after replace must fail closed: {refused_rep:?}"
+            );
+
+            // 3. Cancellation mid-transfer followed by copy-stream fence allows a fresh async
+            //    import to reclaim staging and land exact lo/hi/scales/sink bytes.
+            let mut cancelled = dst
+                .begin_cuda_snapshot_import_async(&snap)
+                .expect("begin cancel");
+            let _ = cancelled
+                .step(&dst, &ctx, &copy, &mut stage, 1, false)
+                .expect("one chunk");
+            drop(cancelled);
+            copy.synchronize().expect("fence after cancel");
+
+            let mut fresh = dst
+                .begin_cuda_snapshot_import_async(&snap)
+                .expect("begin fresh");
+            while !fresh
+                .step(&dst, &ctx, &copy, &mut stage, 8, true)
+                .expect("fresh packed import")
+            {}
+            copy.synchronize().expect("sync fresh");
+
+            let reexported = dst
+                .export_cuda_snapshot(&stream, 24)
+                .expect("reexport packed");
+            assert_eq!(
+                reexported.data.as_slice(),
+                snap.data.as_slice(),
+                "{label}: packed async import after cancel must match source snapshot bit-for-bit"
+            );
+
+            // 4. Cross-format isolation: importing this packed snapshot into a different format fails closed.
+            let other_fmt = if fmt == KvFormat::INT4_G32 {
+                KvFormat::INT6_G32
+            } else {
+                KvFormat::INT4_G32
+            };
+            let other_tx = if fmt == KvFormat::INT4_G32 {
+                KvTransformMeta::FWHT_Q8_D256
+            } else {
+                KvTransformMeta::FWHT_D256_SINK4_F16
+            };
+            let other = State::from_layout(&zeroed, &packed_layout(other_fmt, other_tx, 64))
+                .expect("other");
+            assert!(
+                other.begin_cuda_snapshot_import_async(&snap).is_err(),
+                "{label}: cross-format packed snapshot import must fail closed"
+            );
+            assert_eq!(other.epoch(), 0);
+        }
+    }
 }

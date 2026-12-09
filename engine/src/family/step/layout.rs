@@ -9,7 +9,9 @@ use sha2::{Digest, Sha256};
 
 use crate::EngError;
 use crate::family::kv_disk::{ObjectRole, Run, SlabLayout};
-use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
+use crate::family::kv_format::{
+    KvFormat, KvPlaneLayout, KvRowShape, KvSinkSidecarLayout, KvTransformMeta,
+};
 #[cfg(test)]
 use crate::family::recipe::Recipe;
 use crate::family::session::Kept;
@@ -161,10 +163,11 @@ const CHECKSUM_DOMAIN: &[u8] = b"fifi-step-state-checksum-v1\0";
 const F32_BYTES: usize = size_of::<f32>();
 
 /// Byte offsets and extents of sub-regions packed inside a single standalone K or V plane buffer:
-/// `[lo (0..lo_bytes) | align16 | hi (optional, Int6/Int5) | align16 | scales | align16 | sink (optional FP16)]`.
+/// `[lo (0..lo_bytes) | align16 | hi (optional, Int6/Int5) | align16 | scales | align16 |
+///   block_global_scale (optional, NvFp4) | align16 | sink (optional PreserveF16 / PreserveInt8)]`.
 ///
-/// For `F16` and `Int8G32` with `sink_tokens == 0`, `hi_bytes == 0` and `sink_bytes == 0`, making
-/// this layout bit-for-bit identical to the historical `[codes | align16 | scales]` layout.
+/// For `F16` and `Int8G32` with `sink_tokens == 0`, `hi_bytes == 0`, `block_global_scale_bytes == 0`,
+/// and `sink_bytes == 0`, making this layout bit-for-bit identical to `[codes | align16 | scales]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StandalonePlaneSubregions {
     pub(crate) lo_bytes: usize,
@@ -172,61 +175,54 @@ pub(crate) struct StandalonePlaneSubregions {
     pub(crate) hi_bytes: usize,
     pub(crate) scales_offset: usize,
     pub(crate) scales_bytes: usize,
+    pub(crate) block_global_scale_offset: usize,
+    pub(crate) block_global_scale_bytes: usize,
     pub(crate) sink_offset: usize,
     pub(crate) sink_bytes: usize,
     pub(crate) total_bytes: usize,
 }
 
 /// Computes exact packed sub-region offsets and total device bytes for one standalone K or V plane
-/// buffer, accounting for split-plane `hi` bits (`Int6`/`Int5`), scales/zero-points, 16-byte
-/// sub-plane alignment padding, and optional leading FP16 attention-sink sidecar rows.
+/// buffer by delegating sub-plane geometry to authoritative [`KvPlaneLayout::build`] and sink
+/// sidecar sizing to [`KvSinkSidecarLayout::plane_bytes_for_policy`] (Contract B, supporting both
+/// `PreserveF16` and `PreserveInt8` sinks as well as `NvFp4` block-global scales).
 pub(crate) fn standalone_plane_subregions(
     format: KvFormat,
     transform: KvTransformMeta,
     row_shape: KvRowShape,
     physical_rows: usize,
 ) -> Result<StandalonePlaneSubregions, EngError> {
-    let (lo_per_row_u64, hi_per_row_u64) = format.split_plane_bytes(row_shape)?;
-    let lo_per_row =
-        usize::try_from(lo_per_row_u64).map_err(|_| mem_overflow("kv lo payload bytes per row"))?;
-    let hi_per_row =
-        usize::try_from(hi_per_row_u64).map_err(|_| mem_overflow("kv hi payload bytes per row"))?;
-    let scale_per_row = usize::try_from(format.scale_bytes(row_shape)?)
-        .map_err(|_| mem_overflow("kv scale bytes per row"))?;
-    let lo_bytes = checked_mul(physical_rows, lo_per_row, "kv plane lo bytes")?;
-    let hi_bytes = checked_mul(physical_rows, hi_per_row, "kv plane hi bytes")?;
-    let hi_offset = if hi_bytes == 0 {
-        lo_bytes
+    let (
+        lo_bytes,
+        hi_offset,
+        hi_bytes,
+        scales_offset,
+        scales_bytes,
+        block_global_scale_offset,
+        block_global_scale_bytes,
+        after_plane,
+    ) = if physical_rows == 0 {
+        format.split_plane_bytes(row_shape)?;
+        format.scale_bytes(row_shape)?;
+        (0, 0, 0, 0, 0, 0, 0, 0)
     } else {
-        align_up(lo_bytes, PLANE_SCALES_ALIGN)?
+        let plane = KvPlaneLayout::build(format, row_shape, physical_rows, PLANE_SCALES_ALIGN)?;
+        (
+            plane.primary_payload_bytes,
+            plane.secondary_offset,
+            plane.secondary_payload_bytes,
+            plane.scale_offset,
+            plane.scale_param_bytes,
+            plane.block_global_scale_offset,
+            plane.block_global_scale_bytes,
+            plane.unaligned_tail_bytes,
+        )
     };
-    let after_hi = checked_add(hi_offset, hi_bytes, "kv plane after hi")?;
-    let scales_bytes = checked_mul(physical_rows, scale_per_row, "kv plane scales bytes")?;
-    let scales_offset = if scales_bytes == 0 {
-        after_hi
-    } else {
-        align_up(after_hi, PLANE_SCALES_ALIGN)?
-    };
-    let after_scales = checked_add(scales_offset, scales_bytes, "kv plane after scales")?;
-    let sink_rows = if transform.preserves_f16_sinks() {
-        transform.sink_tokens()
-    } else {
-        0
-    };
-    let heads_kv =
-        usize::try_from(row_shape.heads_kv).map_err(|_| mem_overflow("kv sink heads_kv"))?;
-    let head_dim =
-        usize::try_from(row_shape.head_dim).map_err(|_| mem_overflow("kv sink head_dim"))?;
-    let sink_row_bytes = checked_mul(
-        checked_mul(heads_kv, head_dim, "kv sink elements")?,
-        2,
-        "kv sink row bytes",
-    )?;
-    let sink_bytes = checked_mul(sink_rows, sink_row_bytes, "kv sink plane bytes")?;
+    let sink_bytes = KvSinkSidecarLayout::plane_bytes_for_policy(transform.sink, row_shape)?;
     let sink_offset = if sink_bytes == 0 {
-        after_scales
+        after_plane
     } else {
-        align_up(after_scales, PLANE_SCALES_ALIGN)?
+        align_up(after_plane, PLANE_SCALES_ALIGN)?
     };
     let total_bytes = checked_add(sink_offset, sink_bytes, "standalone kv plane bytes")?;
     Ok(StandalonePlaneSubregions {
@@ -235,6 +231,8 @@ pub(crate) fn standalone_plane_subregions(
         hi_bytes,
         scales_offset,
         scales_bytes,
+        block_global_scale_offset,
+        block_global_scale_bytes,
         sink_offset,
         sink_bytes,
         total_bytes,

@@ -1,20 +1,41 @@
-//! Authoritative representation-to-physical-backing layout contract (`KvBlockReprDesc`) derived
-//! from [`KvFormat`], [`KvPlanePair`], and [`KvRowShape`].
+//! Authoritative representation-to-physical-backing layout contract (`KvBlockReprDesc`, Contract B)
+//! derived from [`KvFormat`], [`KvPlanePair`], [`KvTransformMeta`], and [`KvRowShape`].
 //!
 //! Coordinates Group C physical backing (`GpuKvBlockPool`, `StepProgressiveKvCoordinator`,
-//! `Honeycomb`, `TierPlan`, `ResourceLedger`, and CUDA VMM) without assuming fixed `Int8G32`
-//! plane strides or a fixed physical mapping granularity. Every physical byte count distinguishes:
-//! - `numerical_bytes`: unpadded mathematical payload + scales + zero-points + global scales +
-//!   residual bits.
-//! - `allocated_bytes`: aligned sub-plane allocations inside each logical block.
-//! - `physically_backed_bytes`: actual device/VMM backing rounded to the runtime driver
-//!   granularity (`cuMemGetAllocationGranularity`).
-//! - `occupied_bytes`: live token bytes currently populated plus any sink sidecar.
+//! `Honeycomb`, `TierPlan`, `ResourceLedger`, and landed C1 CUDA VMM in `kernels::vmm_core`)
+//! without assuming fixed `Int8G32` plane strides, symmetrical K/V planes, or a fixed physical
+//! mapping granularity.
+//!
+//! Strict ownership and identity boundaries:
+//! - `KvBlockReprDesc` owns pure deterministic numerical and sub-plane layout geometry, addressing
+//!   layout, alignment requirements, provenance, precision-pinning policy, and versioned SHA-256
+//!   identities ([`Self::numerical_repr_digest`] and [`Self::binary_layout_digest`]). Both digests
+//!   are strictly independent of transient VA addresses, `State::epoch()`, R2c
+//!   `State::backing_generation()`, `precision_pinned`, and qualification policy.
+//! - Planning estimates ([`KvStorageFootprintReport`]) are strictly distinct from measured runtime
+//!   physical commitments. Runtime `reserved_va_bytes`, `committed_physical_bytes`,
+//!   `quarantined_bytes`, `outstanding_credits`, and `reclaimable_bytes` remain owned exclusively
+//!   by `ResourceLedger` (Contract A) and the physical backing owner (and `reclaimable_bytes` is
+//!   never derived from `committed - occupied`).
+//! - Every footprint report separates mutually exclusive planning categories mapping 1:1 to
+//!   Contract A's `PooledKvVmmTelemetryInput`:
+//!   - `numerical_payload_bytes`: unpadded quantized/exact code payload (`primary + secondary`).
+//!   - `metadata_bytes`: group scales, zero-points, and block-global scales.
+//!   - `padding_bytes`: intra-block sub-plane alignment padding.
+//!   - `sidecar_bytes`: fixed per-sequence sink sidecar bytes.
+//!   - `block_table_bytes`: logical-to-physical block-table index entries.
+//!   - `allocated_bytes`: exact disjoint sum of the five categories above.
+//!   - `vmm_backed_bytes` & `estimated_vmm_stranded_bytes`: per-region VMM granularity rounding
+//!     over `independent_vmm_regions`, leaving fixed conventional allocations unrounded.
+//!   - `physically_backed_bytes`: `vmm_backed_bytes` plus unrounded fixed conventional allocations.
+//!   - `occupied_bytes`: strictly `0` when `live_tokens == 0`; scales active rows (including QSA
+//!     `ratio` pooling) and active sink occupancy (`live_tokens.min(sink_tokens)`).
 
 use sha2::{Digest, Sha256};
 
-use super::{KvFormat, KvPlanePair, KvRowShape, KvSinkPolicy};
+use super::{KvFormat, KvPlanePair, KvRowShape, KvSinkPolicy, KvTransformMeta};
 use crate::EngError;
+use crate::kernels::vmm_core::VmmDeviceCapabilities;
 
 /// Default intra-block sub-plane alignment (16 bytes for 128-bit coalesced vector loads).
 pub(crate) const DEFAULT_PLANE_ALIGN: usize = 16;
@@ -48,7 +69,270 @@ fn u64_to_usize(v: u64) -> Result<usize, EngError> {
         .map_err(|_| EngError::MemoryPlan("kv block repr: u64 byte count overflows usize".into()))
 }
 
-/// Physical sub-plane layout of one K or V plane for one logical KV block of `block_tokens`
+/// Logical state topology described by a [`KvBlockReprDesc`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum KvBlockKind {
+    /// Standard or asymmetric dual-plane attention K/V block (global, sliding-window, or relative).
+    AttentionKv,
+    /// Single-plane compressed latent state for Multi-Head Latent Attention (MLA; `v_plane = None`).
+    MlaLatent,
+    /// Single-plane sparse attention index keys (QSA `IndexKeys`; `v_plane = None`), storing one
+    /// pooled index row per `ratio` logical tokens (`ratio >= 1`).
+    QsaIndex { ratio: u32 },
+}
+
+impl KvBlockKind {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::AttentionKv => 1,
+            Self::MlaLatent => 2,
+            Self::QsaIndex { .. } => 3,
+        }
+    }
+
+    const fn qsa_ratio(self) -> u32 {
+        match self {
+            Self::QsaIndex { ratio } => ratio,
+            Self::AttentionKv | Self::MlaLatent => 1,
+        }
+    }
+}
+
+/// Semantic role of one contiguous sub-plane inside a logical KV/latent/index block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum KvPlaneRole {
+    KeyPayload,
+    KeySecondaryPayload,
+    KeyScaleOrMeta,
+    KeyBlockGlobalScale,
+    ValuePayload,
+    ValueSecondaryPayload,
+    ValueScaleOrMeta,
+    ValueBlockGlobalScale,
+    LatentPayload,
+    LatentSecondaryPayload,
+    LatentScaleOrMeta,
+    SparseIndexPayload,
+    SparseIndexScale,
+    AuxDerived,
+}
+
+/// Intra-plane tensor axis order of elements within a sub-plane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) enum KvAxisOrder {
+    /// Interleaved rows `[token][head][dim]`.
+    RowMajorInterleaved,
+    /// Head-major split `[head][token][dim]` (default for `LoopStep` / `GpuKvBlockPool`).
+    #[default]
+    HeadMajorSplit,
+    /// Position-major split `[token][head][dim]` with separate scale plane.
+    PositionMajorSplit,
+    /// Backend-defined packed contiguous block storage.
+    PackedContiguous,
+}
+
+impl KvAxisOrder {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::RowMajorInterleaved => 1,
+            Self::HeadMajorSplit => 2,
+            Self::PositionMajorSplit => 3,
+            Self::PackedContiguous => 4,
+        }
+    }
+}
+
+/// Outer addressing layout distinguishing fixed-VA head-major stride addressing from block-major
+/// slab addressing without mandating either for Group C C2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum KvAddressingLayout {
+    /// Fixed virtual-address stride `[n_kv_head][virtual_stride_rows][row_bytes]`.
+    HeadMajorFixedVaStride { virtual_stride_rows: usize },
+    /// Paged block-major slab `[block_idx][n_kv_head][block_tokens][row_bytes]`.
+    BlockMajorSlab { block_tokens: usize },
+}
+
+impl KvAddressingLayout {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::HeadMajorFixedVaStride { .. } => 1,
+            Self::BlockMajorSlab { .. } => 2,
+        }
+    }
+
+    /// Address stride in rows (`virtual_stride_rows` for fixed-VA, `block_tokens` for slabs).
+    pub(crate) const fn address_stride_rows(self) -> usize {
+        match self {
+            Self::HeadMajorFixedVaStride {
+                virtual_stride_rows,
+            } => virtual_stride_rows,
+            Self::BlockMajorSlab { block_tokens } => block_tokens,
+        }
+    }
+
+    fn validate(self) -> Result<(), EngError> {
+        if self.address_stride_rows() == 0 {
+            return Err(EngError::BadRequest(
+                "kv block repr: addressing stride rows must be positive".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Explicit separation of logical capacity, physical backing capacity, outer address stride,
+/// kernel-visible mapped row bounds, and occupied live cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KvCapacityBounds {
+    /// Logical context ceiling permitted for the session/state.
+    pub(crate) logical_capacity_tokens: usize,
+    /// Currently backed physical row capacity (`<= logical_capacity_tokens` for elastic backing).
+    pub(crate) physical_backing_tokens: usize,
+    /// Addressing stride (`virtual_stride_rows` for fixed-VA or `block_tokens` for slabs).
+    pub(crate) address_stride_rows: usize,
+    /// Kernel-visible mapped row bound (`<= physical_backing_tokens`).
+    pub(crate) mapped_rows: usize,
+    /// Live populated token positions (`<= mapped_rows`).
+    pub(crate) live_tokens: usize,
+}
+
+impl KvCapacityBounds {
+    /// Validates monotonic invariant `live_tokens <= mapped_rows <= physical_backing_tokens <= logical_capacity_tokens`
+    /// and `address_stride_rows > 0`.
+    pub(crate) fn validate(self) -> Result<(), EngError> {
+        if self.address_stride_rows == 0 {
+            return Err(EngError::BadRequest(
+                "kv capacity bounds: address_stride_rows must be positive".into(),
+            ));
+        }
+        if self.live_tokens > self.mapped_rows
+            || self.mapped_rows > self.physical_backing_tokens
+            || self.physical_backing_tokens > self.logical_capacity_tokens
+        {
+            return Err(EngError::BadRequest(format!(
+                "kv capacity bounds invariant violated: live={} mapped={} backed={} logical={}",
+                self.live_tokens,
+                self.mapped_rows,
+                self.physical_backing_tokens,
+                self.logical_capacity_tokens
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Physical placement of per-sequence high-precision attention-sink sidecars.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) enum KvSidecarPlacement {
+    /// Inline tail inside each standalone plane buffer (`StandalonePlaneSubregions`).
+    #[default]
+    InlineTail,
+    /// Separately backed fixed-size sidecar buffer outside VMM granularity rounding (matching
+    /// `inference_cuda_kv_packed_slot_row`'s separate `k_sink`/`v_sink` pointers).
+    SeparateFixedBuffer,
+}
+
+impl KvSidecarPlacement {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::InlineTail => 1,
+            Self::SeparateFixedBuffer => 2,
+        }
+    }
+}
+
+/// Provenance of a cached block's numerical representation, guarding against silent lossy
+/// conversion or treating up-casting of quantized blocks as information recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum KvReprProvenance {
+    /// Exact reference floating-point representation (`F16`, `BF16`, `F32`).
+    CanonicalExact,
+    /// Authoritative lossy quantized representation (`Int8`, `Int6`, `Int5`, `Int4`, `FP8`, `MXFP4`,
+    /// `NVFP4`, etc.). Up-casting does not recover lost precision.
+    CanonicalQuantized,
+    /// Regenerable auxiliary / derived side-representation backed by canonical state.
+    DerivedRegenerable,
+}
+
+impl KvReprProvenance {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::CanonicalExact => 1,
+            Self::CanonicalQuantized => 2,
+            Self::DerivedRegenerable => 3,
+        }
+    }
+
+    /// Derives default provenance from one authoritative [`KvFormat`].
+    pub(crate) const fn from_format(format: KvFormat) -> Self {
+        match format {
+            KvFormat::F16 | KvFormat::Bf16 | KvFormat::F32 => Self::CanonicalExact,
+            _ => Self::CanonicalQuantized,
+        }
+    }
+
+    /// Derives combined provenance for a K/V pair (`CanonicalExact` only when both planes are exact).
+    pub(crate) const fn from_pair(pair: KvPlanePair) -> Self {
+        match (Self::from_format(pair.k), Self::from_format(pair.v)) {
+            (Self::CanonicalExact, Self::CanonicalExact) => Self::CanonicalExact,
+            _ => Self::CanonicalQuantized,
+        }
+    }
+}
+
+/// Persisted representation-digest wire version for fail-closed Honeycomb / snapshot migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(crate) enum KvReprDigestVersion {
+    /// Legacy Phase C Slice 1–2 single-hash `"fifi-kv-block-repr-v1"` digest (attention K/V only).
+    V1 = 1,
+    /// Contract B versioned binary-layout digest `"fifi-kv-bin-layout-v2"` layered atop
+    /// `"fifi-kv-num-repr-v2"`.
+    V2 = 2,
+}
+
+impl KvReprDigestVersion {
+    /// Parses a persisted digest version byte, failing closed on any unknown tag.
+    pub(crate) fn from_u8(raw: u8) -> Result<Self, EngError> {
+        match raw {
+            1 => Ok(Self::V1),
+            2 => Ok(Self::V2),
+            _ => Err(EngError::Checkpoint(format!(
+                "kv block repr: unsupported persisted digest version {raw}"
+            ))),
+        }
+    }
+}
+
+/// Parses a `[version_byte, 32-byte digest]` record, failing closed on wrong length or unknown
+/// version.
+pub(crate) fn parse_versioned_repr_digest(
+    bytes: &[u8],
+) -> Result<(KvReprDigestVersion, [u8; 32]), EngError> {
+    if bytes.len() != 33 {
+        return Err(EngError::Checkpoint(format!(
+            "kv block repr: expected 33-byte versioned digest record, got {}",
+            bytes.len()
+        )));
+    }
+    let version = KvReprDigestVersion::from_u8(bytes[0])?;
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&bytes[1..33]);
+    Ok((version, digest))
+}
+
+/// One typed sub-plane entry emitted by [`KvBlockReprDesc::subplanes_per_visit`] for opaque
+/// consumption by Group C physical pools, CoW copies, VMM slabs, and Honeycomb NVMe extents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KvBlockSubplane {
+    pub(crate) role: KvPlaneRole,
+    pub(crate) byte_offset: u64,
+    pub(crate) byte_len: u64,
+    pub(crate) element_align: u32,
+    pub(crate) axis_order: KvAxisOrder,
+}
+
+/// Physical sub-plane layout of one K, V, latent, or sparse-index plane for `block_tokens`
 /// positions and one attention visit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KvPlaneLayout {
@@ -67,12 +351,18 @@ pub(crate) struct KvPlaneLayout {
     /// per row uses one FP32 scale per `(kv_head, block)` = `4 * heads_kv` bytes).
     pub(crate) block_global_scale_offset: usize,
     pub(crate) block_global_scale_bytes: usize,
-    /// Exact unpadded numerical bytes (`primary + secondary + scale_param + block_global_scale`).
-    pub(crate) numerical_bytes: usize,
-    /// Metadata bytes (`scale_param + block_global_scale`).
+    /// Unpadded code payload bytes (`primary_payload_bytes + secondary_payload_bytes`).
+    pub(crate) payload_bytes: usize,
+    /// Metadata bytes (`scale_param_bytes + block_global_scale_bytes`).
     pub(crate) metadata_bytes: usize,
+    /// Exact unpadded numerical bytes (`payload_bytes + metadata_bytes`).
+    pub(crate) numerical_bytes: usize,
+    /// End byte offset after the last non-empty sub-plane without trailing block-tail padding.
+    pub(crate) unaligned_tail_bytes: usize,
     /// Total aligned allocation bytes for this plane inside one block.
     pub(crate) aligned_bytes: usize,
+    /// Intra-plane alignment padding (`aligned_bytes - numerical_bytes`).
+    pub(crate) padding_bytes: usize,
 }
 
 impl KvPlaneLayout {
@@ -101,26 +391,31 @@ impl KvPlaneLayout {
         };
 
         let primary_offset = 0;
-        let secondary_offset = align_up(primary_payload_bytes, plane_align)?;
-        let scale_offset = if secondary_payload_bytes > 0 {
-            align_up(
-                checked_add(secondary_offset, secondary_payload_bytes)?,
-                plane_align,
-            )?
+        let secondary_offset = if secondary_payload_bytes == 0 {
+            primary_payload_bytes
         } else {
-            secondary_offset
+            align_up(primary_payload_bytes, plane_align)?
         };
-        let block_global_scale_offset = if scale_param_bytes > 0 {
-            align_up(checked_add(scale_offset, scale_param_bytes)?, plane_align)?
+        let after_secondary = checked_add(secondary_offset, secondary_payload_bytes)?;
+        let scale_offset = if scale_param_bytes == 0 {
+            after_secondary
         } else {
-            scale_offset
+            align_up(after_secondary, plane_align)?
         };
-        let tail_end = checked_add(block_global_scale_offset, block_global_scale_bytes)?;
-        let aligned_bytes = align_up(tail_end, plane_align)?;
+        let after_scales = checked_add(scale_offset, scale_param_bytes)?;
+        let block_global_scale_offset = if block_global_scale_bytes == 0 {
+            after_scales
+        } else {
+            align_up(after_scales, plane_align)?
+        };
+        let unaligned_tail_bytes =
+            checked_add(block_global_scale_offset, block_global_scale_bytes)?;
+        let aligned_bytes = align_up(unaligned_tail_bytes, plane_align)?;
 
-        let payload_total = checked_add(primary_payload_bytes, secondary_payload_bytes)?;
+        let payload_bytes = checked_add(primary_payload_bytes, secondary_payload_bytes)?;
         let metadata_bytes = checked_add(scale_param_bytes, block_global_scale_bytes)?;
-        let numerical_bytes = checked_add(payload_total, metadata_bytes)?;
+        let numerical_bytes = checked_add(payload_bytes, metadata_bytes)?;
+        let padding_bytes = aligned_bytes.saturating_sub(numerical_bytes);
 
         Ok(Self {
             format,
@@ -132,10 +427,60 @@ impl KvPlaneLayout {
             scale_param_bytes,
             block_global_scale_offset,
             block_global_scale_bytes,
-            numerical_bytes,
+            payload_bytes,
             metadata_bytes,
+            numerical_bytes,
+            unaligned_tail_bytes,
             aligned_bytes,
+            padding_bytes,
         })
+    }
+
+    fn append_subplanes(
+        &self,
+        base_offset: usize,
+        element_align: u32,
+        axis_order: KvAxisOrder,
+        roles: (KvPlaneRole, KvPlaneRole, KvPlaneRole, KvPlaneRole),
+        out: &mut Vec<KvBlockSubplane>,
+    ) {
+        let (r_pri, r_sec, r_scale, r_global) = roles;
+        if self.primary_payload_bytes > 0 {
+            out.push(KvBlockSubplane {
+                role: r_pri,
+                byte_offset: (base_offset + self.primary_offset) as u64,
+                byte_len: self.primary_payload_bytes as u64,
+                element_align,
+                axis_order,
+            });
+        }
+        if self.secondary_payload_bytes > 0 {
+            out.push(KvBlockSubplane {
+                role: r_sec,
+                byte_offset: (base_offset + self.secondary_offset) as u64,
+                byte_len: self.secondary_payload_bytes as u64,
+                element_align,
+                axis_order,
+            });
+        }
+        if self.scale_param_bytes > 0 {
+            out.push(KvBlockSubplane {
+                role: r_scale,
+                byte_offset: (base_offset + self.scale_offset) as u64,
+                byte_len: self.scale_param_bytes as u64,
+                element_align,
+                axis_order,
+            });
+        }
+        if self.block_global_scale_bytes > 0 {
+            out.push(KvBlockSubplane {
+                role: r_global,
+                byte_offset: (base_offset + self.block_global_scale_offset) as u64,
+                byte_len: self.block_global_scale_bytes as u64,
+                element_align,
+                axis_order,
+            });
+        }
     }
 }
 
@@ -145,17 +490,38 @@ impl KvPlaneLayout {
 pub(crate) struct KvSinkSidecarLayout {
     pub(crate) sink_tokens: usize,
     pub(crate) format: KvFormat,
+    pub(crate) placement: KvSidecarPlacement,
     pub(crate) k_bytes_per_visit: usize,
     pub(crate) v_bytes_per_visit: usize,
     pub(crate) total_aligned_bytes: usize,
 }
 
 impl KvSinkSidecarLayout {
+    /// Unaligned per-visit single-plane sink bytes for `policy` (supports both `PreserveF16` and
+    /// `PreserveInt8`), shared between [`KvSinkSidecarLayout`] and `StandalonePlaneSubregions`.
+    pub(crate) fn plane_bytes_for_policy(
+        policy: KvSinkPolicy,
+        row: KvRowShape,
+    ) -> Result<usize, EngError> {
+        let (tokens, format) = match policy {
+            KvSinkPolicy::None => return Ok(0),
+            KvSinkPolicy::PreserveF16 { tokens } => (usize::from(tokens), KvFormat::F16),
+            KvSinkPolicy::PreserveInt8 { tokens } => (usize::from(tokens), KvFormat::INT8_G32),
+        };
+        if tokens == 0 {
+            return Ok(0);
+        }
+        let plane_pos = u64_to_usize(format.plane_position_bytes(row)?)?;
+        checked_mul(plane_pos, tokens)
+    }
+
     pub(crate) fn from_policy(
         policy: KvSinkPolicy,
         row: KvRowShape,
         attend_slots: usize,
+        has_v_plane: bool,
         plane_align: usize,
+        placement: KvSidecarPlacement,
     ) -> Result<Option<Self>, EngError> {
         let (tokens, format) = match policy {
             KvSinkPolicy::None => return Ok(None),
@@ -165,59 +531,117 @@ impl KvSinkSidecarLayout {
         if tokens == 0 {
             return Ok(None);
         }
-        let plane_pos = u64_to_usize(format.plane_position_bytes(row)?)?;
-        let raw_plane = checked_mul(plane_pos, tokens)?;
+        let raw_plane = Self::plane_bytes_for_policy(policy, row)?;
         let k_bytes_per_visit = align_up(raw_plane, plane_align)?;
-        let v_bytes_per_visit = k_bytes_per_visit;
+        let v_bytes_per_visit = if has_v_plane { k_bytes_per_visit } else { 0 };
         let per_visit = checked_add(k_bytes_per_visit, v_bytes_per_visit)?;
         let total_aligned_bytes = checked_mul(per_visit, attend_slots)?;
         Ok(Some(Self {
             sink_tokens: tokens,
             format,
+            placement,
             k_bytes_per_visit,
             v_bytes_per_visit,
             total_aligned_bytes,
         }))
     }
+
+    /// Occupied sink sidecar bytes for `live_tokens` active positions (`0` when `live_tokens == 0`,
+    /// scaling linearly up to `sink_tokens`).
+    pub(crate) fn occupied_bytes(
+        &self,
+        row: KvRowShape,
+        attend_slots: usize,
+        live_tokens: usize,
+    ) -> Result<usize, EngError> {
+        let active_sinks = live_tokens.min(self.sink_tokens);
+        if active_sinks == 0 {
+            return Ok(0);
+        }
+        let plane_pos = u64_to_usize(self.format.plane_position_bytes(row)?)?;
+        let planes = if self.v_bytes_per_visit > 0 { 2 } else { 1 };
+        let per_visit = checked_mul(checked_mul(plane_pos, active_sinks)?, planes)?;
+        checked_mul(per_visit, attend_slots)
+    }
 }
 
-/// Four-category physical storage accounting report separating numerical bytes, allocated bytes,
-/// physically backed bytes (at runtime VMM/driver granularity), and occupied bytes.
+/// Mutually exclusive deterministic physical storage planning estimate derived from
+/// [`KvBlockReprDesc`], mapping 1:1 to Contract A's `PooledKvVmmTelemetryInput` (`occupied_bytes`,
+/// `sidecar_bytes`, `padding_bytes`).
+///
+/// Strictly a planning estimate: runtime `reserved_va_bytes`, `committed_physical_bytes`,
+/// `quarantined_bytes`, `outstanding_credits`, and `reclaimable_bytes` remain owned exclusively by
+/// `ResourceLedger` and the physical backing owner (never derived from `committed - occupied`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct KvStorageFootprintReport {
-    /// Exact unpadded mathematical bytes for the requested block count (payload + scales/params).
-    pub(crate) numerical_bytes: usize,
-    /// Metadata subset (group scales, zero-points, global scales, sink sidecar, block-table entries).
+    /// Unpadded code payload bytes across `allocated_blocks` (`primary + secondary`, disjoint).
+    pub(crate) numerical_payload_bytes: usize,
+    /// Unpadded metadata bytes across `allocated_blocks` (scales + zero-points + block-global
+    /// scales, disjoint from `numerical_payload_bytes`, `sidecar_bytes`, and `block_table_bytes`).
     pub(crate) metadata_bytes: usize,
-    /// Sink sidecar bytes (once per sequence across visits).
-    pub(crate) sink_sidecar_bytes: usize,
-    /// Total allocator bytes across `allocated_blocks` + sink sidecar + block table.
+    /// Intra-block sub-plane alignment padding bytes across `allocated_blocks` (disjoint).
+    pub(crate) padding_bytes: usize,
+    /// Fixed per-sequence sink sidecar bytes (once per sequence across visits, disjoint).
+    pub(crate) sidecar_bytes: usize,
+    /// Fixed logical-to-physical block-table index bytes (`allocated_blocks * 4`, disjoint).
+    pub(crate) block_table_bytes: usize,
+    /// Exact disjoint allocator total:
+    /// `numerical_payload_bytes + metadata_bytes + padding_bytes + sidecar_bytes + block_table_bytes`.
     pub(crate) allocated_bytes: usize,
-    /// Actual physical backing bytes rounded to runtime `backing_granularity` (e.g. CUDA VMM).
+    /// Number of independently mapped VMM backing regions used to compute `vmm_backed_bytes`.
+    pub(crate) independent_vmm_regions: usize,
+    /// Estimated VMM-backed physical bytes rounded per independent VMM region to runtime
+    /// `backing_granularity` (never rounding `SeparateFixedBuffer` sidecars or `block_table_bytes`).
+    pub(crate) vmm_backed_bytes: usize,
+    /// Estimated physical bytes stranded by per-region VMM granularity rounding.
+    pub(crate) estimated_vmm_stranded_bytes: usize,
+    /// Estimated total physical backing (`vmm_backed_bytes` + unrounded fixed conventional buffers).
     pub(crate) physically_backed_bytes: usize,
-    /// Occupied bytes for `live_tokens` active positions (plus sink sidecar).
+    /// Occupied bytes for `live_tokens` active positions (`0` when `live_tokens == 0`, honoring
+    /// QSA `ratio` row pooling and active sink occupancy `live_tokens.min(sink_tokens)`).
     pub(crate) occupied_bytes: usize,
-    /// Transient workspace bytes reserved for conversion/split-KV scratch.
+    /// Transient workspace bytes estimated for conversion or split-KV scratch.
     pub(crate) workspace_bytes: usize,
 }
 
-/// Authoritative physical block descriptor derived from [`KvPlanePair`] and geometry for Group C
-/// physical backing (`GpuKvBlockPool`, `StepProgressiveKvCoordinator`, CUDA VMM, and `Honeycomb`).
+impl KvStorageFootprintReport {
+    /// Exact unpadded numerical total (`numerical_payload_bytes + metadata_bytes`, excluding
+    /// padding, block tables, and separate sidecars).
+    pub(crate) const fn numerical_bytes(&self) -> usize {
+        self.numerical_payload_bytes
+            .saturating_add(self.metadata_bytes)
+    }
+}
+
+/// Authoritative physical block descriptor (Contract B) derived from [`KvFormat`] / [`KvPlanePair`]
+/// and geometry for Group C physical backing (`GpuKvBlockPool`, `StepProgressiveKvCoordinator`,
+/// CUDA VMM, and `Honeycomb`).
+///
+/// Covers dual-plane K/V (uniform and asymmetric), single-plane MLA latent state (`v_format = None`,
+/// `v_plane = None`), and single-plane QSA sparse index keys (`QsaIndex { ratio }`, `v_format = None`,
+/// `v_plane = None`) without fabricating dummy value formats or assuming fixed `Int8G32` layouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KvBlockReprDesc {
-    pub(crate) pair: KvPlanePair,
+    pub(crate) kind: KvBlockKind,
+    pub(crate) k_format: KvFormat,
+    pub(crate) v_format: Option<KvFormat>,
+    pub(crate) transform: KvTransformMeta,
     pub(crate) row: KvRowShape,
     pub(crate) attend_slots: usize,
     pub(crate) block_tokens: usize,
     pub(crate) plane_align: usize,
+    pub(crate) axis_order: KvAxisOrder,
+    pub(crate) addressing: KvAddressingLayout,
+    pub(crate) provenance: KvReprProvenance,
+    pub(crate) precision_pinned: bool,
     pub(crate) k_plane: KvPlaneLayout,
-    pub(crate) v_plane: KvPlaneLayout,
+    pub(crate) v_plane: Option<KvPlaneLayout>,
     pub(crate) sink_sidecar: Option<KvSinkSidecarLayout>,
 }
 
 impl KvBlockReprDesc {
-    /// Derives a checked physical block layout descriptor from authoritative [`KvPlanePair`]
-    /// semantics.
+    /// Derives a checked dual-plane K/V physical block layout descriptor from authoritative
+    /// [`KvPlanePair`] semantics.
     pub(crate) fn derive(
         pair: KvPlanePair,
         row: KvRowShape,
@@ -233,37 +657,274 @@ impl KvBlockReprDesc {
         pair.validate(row)?;
         let k_plane = KvPlaneLayout::build(pair.k, row, block_tokens, plane_align)?;
         let v_plane = KvPlaneLayout::build(pair.v, row, block_tokens, plane_align)?;
-        let sink_sidecar =
-            KvSinkSidecarLayout::from_policy(pair.transform.sink, row, attend_slots, plane_align)?;
+        let sink_sidecar = KvSinkSidecarLayout::from_policy(
+            pair.transform.sink,
+            row,
+            attend_slots,
+            true,
+            plane_align,
+            KvSidecarPlacement::InlineTail,
+        )?;
         Ok(Self {
-            pair,
+            kind: KvBlockKind::AttentionKv,
+            k_format: pair.k,
+            v_format: Some(pair.v),
+            transform: pair.transform,
             row,
             attend_slots,
             block_tokens,
             plane_align,
+            axis_order: KvAxisOrder::HeadMajorSplit,
+            addressing: KvAddressingLayout::BlockMajorSlab { block_tokens },
+            provenance: KvReprProvenance::from_pair(pair),
+            precision_pinned: false,
             k_plane,
-            v_plane,
+            v_plane: Some(v_plane),
             sink_sidecar,
         })
     }
 
-    /// Unpadded numerical bytes per logical block across all `attend_slots` (K + V).
+    /// Derives a checked single-plane MLA compressed latent block descriptor (`v_format = None`,
+    /// `v_plane = None`).
+    pub(crate) fn derive_mla_latent(
+        format: KvFormat,
+        transform: KvTransformMeta,
+        row: KvRowShape,
+        attend_slots: usize,
+        block_tokens: usize,
+        plane_align: usize,
+    ) -> Result<Self, EngError> {
+        if attend_slots == 0 {
+            return Err(EngError::BadRequest(
+                "kv block repr: attend_slots must be positive".into(),
+            ));
+        }
+        let _ = format.plane_position_bytes(row)?;
+        transform.validate_for_formats(format, None, row.head_dim)?;
+        let k_plane = KvPlaneLayout::build(format, row, block_tokens, plane_align)?;
+        let sink_sidecar = KvSinkSidecarLayout::from_policy(
+            transform.sink,
+            row,
+            attend_slots,
+            false,
+            plane_align,
+            KvSidecarPlacement::InlineTail,
+        )?;
+        Ok(Self {
+            kind: KvBlockKind::MlaLatent,
+            k_format: format,
+            v_format: None,
+            transform,
+            row,
+            attend_slots,
+            block_tokens,
+            plane_align,
+            axis_order: KvAxisOrder::HeadMajorSplit,
+            addressing: KvAddressingLayout::BlockMajorSlab { block_tokens },
+            provenance: KvReprProvenance::from_format(format),
+            precision_pinned: false,
+            k_plane,
+            v_plane: None,
+            sink_sidecar,
+        })
+    }
+
+    /// Derives a checked single-plane QSA sparse index key block descriptor (`v_format = None`,
+    /// `v_plane = None`) with explicit pooling `ratio >= 1` (`live_tokens.div_ceil(ratio)` rows).
+    pub(crate) fn derive_qsa_index(
+        format: KvFormat,
+        row: KvRowShape,
+        attend_slots: usize,
+        block_tokens: usize,
+        ratio: u32,
+        plane_align: usize,
+    ) -> Result<Self, EngError> {
+        if attend_slots == 0 {
+            return Err(EngError::BadRequest(
+                "kv block repr: attend_slots must be positive".into(),
+            ));
+        }
+        if ratio == 0 {
+            return Err(EngError::BadRequest(
+                "kv block repr: QSA index ratio must be positive".into(),
+            ));
+        }
+        let _ = format.plane_position_bytes(row)?;
+        KvTransformMeta::NONE.validate_for_formats(format, None, row.head_dim)?;
+        let k_plane = KvPlaneLayout::build(format, row, block_tokens, plane_align)?;
+        Ok(Self {
+            kind: KvBlockKind::QsaIndex { ratio },
+            k_format: format,
+            v_format: None,
+            transform: KvTransformMeta::NONE,
+            row,
+            attend_slots,
+            block_tokens,
+            plane_align,
+            axis_order: KvAxisOrder::RowMajorInterleaved,
+            addressing: KvAddressingLayout::BlockMajorSlab { block_tokens },
+            provenance: KvReprProvenance::from_format(format),
+            precision_pinned: false,
+            k_plane,
+            v_plane: None,
+            sink_sidecar: None,
+        })
+    }
+
+    /// Returns the dual-plane [`KvPlanePair`] for attention K/V descriptors (`None` for
+    /// single-plane MLA latent or QSA sparse index descriptors).
+    pub(crate) const fn plane_pair(&self) -> Option<KvPlanePair> {
+        match self.v_format {
+            Some(v) => Some(KvPlanePair {
+                k: self.k_format,
+                v,
+                transform: self.transform,
+            }),
+            None => None,
+        }
+    }
+
+    /// Marks whether user precision policy prohibits automatic lossy conversion on this block.
+    pub(crate) const fn with_precision_pinned(mut self, pinned: bool) -> Self {
+        self.precision_pinned = pinned;
+        self
+    }
+
+    /// Overrides intra-plane tensor axis ordering for backends using non-default plane layouts.
+    pub(crate) const fn with_axis_order(mut self, axis_order: KvAxisOrder) -> Self {
+        self.axis_order = axis_order;
+        self
+    }
+
+    /// Overrides the outer addressing layout (`HeadMajorFixedVaStride` vs `BlockMajorSlab`).
+    pub(crate) fn with_addressing(
+        mut self,
+        addressing: KvAddressingLayout,
+    ) -> Result<Self, EngError> {
+        addressing.validate()?;
+        self.addressing = addressing;
+        Ok(self)
+    }
+
+    /// Overrides sink sidecar placement (`InlineTail` vs `SeparateFixedBuffer`).
+    pub(crate) fn with_sidecar_placement(mut self, placement: KvSidecarPlacement) -> Self {
+        if let Some(sidecar) = &mut self.sink_sidecar {
+            sidecar.placement = placement;
+        }
+        self
+    }
+
+    /// Overrides representation provenance (e.g., marking a derived regenerable cache tier).
+    pub(crate) const fn with_provenance(mut self, provenance: KvReprProvenance) -> Self {
+        self.provenance = provenance;
+        self
+    }
+
+    /// True when policy permits transactional representation conversion (`!precision_pinned`).
+    pub(crate) const fn is_convertible(&self) -> bool {
+        !self.precision_pinned
+    }
+
+    /// True for single-plane state topologies (MLA latent, QSA sparse index keys).
+    pub(crate) const fn is_single_plane(&self) -> bool {
+        self.v_plane.is_none()
+    }
+
+    /// Device sub-plane alignment requirement in bytes.
+    pub(crate) fn gpu_align_bytes(&self) -> u32 {
+        u32::try_from(self.plane_align).unwrap_or(u32::MAX)
+    }
+
+    /// Effective stored rows for `live_tokens` (`0` when `live_tokens == 0`; `div_ceil(ratio)`
+    /// for `QsaIndex { ratio }`).
+    pub(crate) const fn effective_live_rows(&self, live_tokens: usize) -> usize {
+        if live_tokens == 0 {
+            return 0;
+        }
+        match self.kind {
+            KvBlockKind::QsaIndex { ratio } => live_tokens.div_ceil(ratio as usize),
+            KvBlockKind::AttentionKv | KvBlockKind::MlaLatent => live_tokens,
+        }
+    }
+
+    /// Flat deterministic list of non-empty sub-planes for one attention visit within a logical
+    /// block (1 sub-plane for MLA F16, 2 for standard F16 or QSA Int8G32, 4 for standard Int8G32,
+    /// up to 6–8 for split-plane Int6/Int5/NVFP4 dual-plane K/V).
+    pub(crate) fn subplanes_per_visit(&self) -> Vec<KvBlockSubplane> {
+        let mut out = Vec::with_capacity(8);
+        let align = self.gpu_align_bytes();
+        let primary_roles = match self.kind {
+            KvBlockKind::AttentionKv => (
+                KvPlaneRole::KeyPayload,
+                KvPlaneRole::KeySecondaryPayload,
+                KvPlaneRole::KeyScaleOrMeta,
+                KvPlaneRole::KeyBlockGlobalScale,
+            ),
+            KvBlockKind::MlaLatent => (
+                KvPlaneRole::LatentPayload,
+                KvPlaneRole::LatentSecondaryPayload,
+                KvPlaneRole::LatentScaleOrMeta,
+                KvPlaneRole::AuxDerived,
+            ),
+            KvBlockKind::QsaIndex { .. } => (
+                KvPlaneRole::SparseIndexPayload,
+                KvPlaneRole::AuxDerived,
+                KvPlaneRole::SparseIndexScale,
+                KvPlaneRole::AuxDerived,
+            ),
+        };
+        self.k_plane
+            .append_subplanes(0, align, self.axis_order, primary_roles, &mut out);
+        if let Some(v_plane) = self.v_plane {
+            v_plane.append_subplanes(
+                self.k_plane.aligned_bytes,
+                align,
+                self.axis_order,
+                (
+                    KvPlaneRole::ValuePayload,
+                    KvPlaneRole::ValueSecondaryPayload,
+                    KvPlaneRole::ValueScaleOrMeta,
+                    KvPlaneRole::ValueBlockGlobalScale,
+                ),
+                &mut out,
+            );
+        }
+        out
+    }
+
+    /// Unpadded code payload bytes per logical block across all `attend_slots`.
+    pub(crate) fn payload_bytes_per_block(&self) -> Result<usize, EngError> {
+        let v_pay = self.v_plane.map_or(0, |v| v.payload_bytes);
+        let per_visit = checked_add(self.k_plane.payload_bytes, v_pay)?;
+        checked_mul(per_visit, self.attend_slots)
+    }
+
+    /// Unpadded numerical bytes (`payload + metadata`) per logical block across all `attend_slots`.
     pub(crate) fn numerical_bytes_per_block(&self) -> Result<usize, EngError> {
-        let per_visit = checked_add(self.k_plane.numerical_bytes, self.v_plane.numerical_bytes)?;
+        let v_num = self.v_plane.map_or(0, |v| v.numerical_bytes);
+        let per_visit = checked_add(self.k_plane.numerical_bytes, v_num)?;
         checked_mul(per_visit, self.attend_slots)
     }
 
     /// Metadata bytes per logical block across all `attend_slots` (scales + zero-points +
-    /// block-amortized global scales + one 4-byte block-table entry).
+    /// block-amortized global scales; disjoint from block-table entries and sink sidecars).
     pub(crate) fn metadata_bytes_per_block(&self) -> Result<usize, EngError> {
-        let per_visit = checked_add(self.k_plane.metadata_bytes, self.v_plane.metadata_bytes)?;
-        let visit_meta = checked_mul(per_visit, self.attend_slots)?;
-        checked_add(visit_meta, BLOCK_TABLE_ENTRY_BYTES)
+        let v_meta = self.v_plane.map_or(0, |v| v.metadata_bytes);
+        let per_visit = checked_add(self.k_plane.metadata_bytes, v_meta)?;
+        checked_mul(per_visit, self.attend_slots)
     }
 
-    /// Allocated bytes per logical block across all `attend_slots` (aligned K + V sub-planes).
+    /// Intra-block alignment padding bytes per logical block across all `attend_slots`.
+    pub(crate) fn padding_bytes_per_block(&self) -> Result<usize, EngError> {
+        let v_pad = self.v_plane.map_or(0, |v| v.padding_bytes);
+        let per_visit = checked_add(self.k_plane.padding_bytes, v_pad)?;
+        checked_mul(per_visit, self.attend_slots)
+    }
+
+    /// Allocated bytes per logical block across all `attend_slots` (aligned sub-planes).
     pub(crate) fn allocated_bytes_per_block(&self) -> Result<usize, EngError> {
-        let per_visit = checked_add(self.k_plane.aligned_bytes, self.v_plane.aligned_bytes)?;
+        let v_alloc = self.v_plane.map_or(0, |v| v.aligned_bytes);
+        let per_visit = checked_add(self.k_plane.aligned_bytes, v_alloc)?;
         checked_mul(per_visit, self.attend_slots)
     }
 
@@ -273,7 +934,8 @@ impl KvBlockReprDesc {
             .map_or(0, |sidecar| sidecar.total_aligned_bytes)
     }
 
-    /// Storage pages required to persist one logical block at `page_bytes` alignment (e.g. 4096).
+    /// Storage pages required to persist one logical block at queried direct-I/O `page_bytes`
+    /// alignment (e.g. `4096`).
     pub(crate) fn storage_pages_per_block(&self, page_bytes: usize) -> Result<usize, EngError> {
         if page_bytes == 0 || !page_bytes.is_power_of_two() {
             return Err(EngError::BadRequest(format!(
@@ -284,9 +946,16 @@ impl KvBlockReprDesc {
         Ok(alloc.div_ceil(page_bytes))
     }
 
-    /// Computes a complete 4-category storage accounting report for a pool or sequence with
-    /// `allocated_blocks`, `live_tokens`, runtime `backing_granularity` (queried from CUDA VMM or
-    /// host allocator — never hardcoded), and `workspace_bytes`.
+    /// Persisted extent size in bytes for one logical block rounded up to queried direct-I/O
+    /// `page_bytes` alignment (e.g., `4096` for Honeycomb / `SessionParkStore` C3).
+    pub(crate) fn disk_extent_bytes(&self, page_bytes: usize) -> Result<usize, EngError> {
+        let pages = self.storage_pages_per_block(page_bytes)?;
+        checked_mul(pages, page_bytes)
+    }
+
+    /// Computes a mutually exclusive storage planning estimate assuming a single unified VMM
+    /// backing region (`independent_vmm_regions = 1`). See [`Self::footprint_report_with_regions`]
+    /// for multi-region (e.g., separate K/V or per-layer) VMM granularity rounding.
     pub(crate) fn footprint_report(
         &self,
         allocated_blocks: usize,
@@ -294,64 +963,284 @@ impl KvBlockReprDesc {
         backing_granularity: usize,
         workspace_bytes: usize,
     ) -> Result<KvStorageFootprintReport, EngError> {
+        self.footprint_report_with_regions(
+            allocated_blocks,
+            live_tokens,
+            backing_granularity,
+            1,
+            workspace_bytes,
+        )
+    }
+
+    /// Computes a mutually exclusive storage planning estimate with explicit per-region VMM
+    /// rounding across `independent_vmm_regions >= 1` regions, leaving fixed conventional
+    /// allocations (`block_table_bytes` and `SeparateFixedBuffer` `sidecar_bytes`) unrounded.
+    pub(crate) fn footprint_report_with_regions(
+        &self,
+        allocated_blocks: usize,
+        live_tokens: usize,
+        backing_granularity: usize,
+        independent_vmm_regions: usize,
+        workspace_bytes: usize,
+    ) -> Result<KvStorageFootprintReport, EngError> {
         if backing_granularity == 0 || !backing_granularity.is_power_of_two() {
             return Err(EngError::BadRequest(format!(
                 "kv block repr: backing_granularity {backing_granularity} must be a power of two"
             )));
         }
-        let num_per_block = self.numerical_bytes_per_block()?;
+        if independent_vmm_regions == 0 {
+            return Err(EngError::BadRequest(
+                "kv block repr: independent_vmm_regions must be positive".into(),
+            ));
+        }
+        let payload_per_block = self.payload_bytes_per_block()?;
         let meta_per_block = self.metadata_bytes_per_block()?;
+        let pad_per_block = self.padding_bytes_per_block()?;
         let alloc_per_block = self.allocated_bytes_per_block()?;
-        let sink_sidecar_bytes = self.sink_sidecar_bytes();
-        let table_bytes = checked_mul(allocated_blocks, BLOCK_TABLE_ENTRY_BYTES)?;
 
-        let numerical_bytes = checked_add(
-            checked_mul(num_per_block, allocated_blocks)?,
-            sink_sidecar_bytes,
+        let numerical_payload_bytes = checked_mul(payload_per_block, allocated_blocks)?;
+        let metadata_bytes = checked_mul(meta_per_block, allocated_blocks)?;
+        let padding_bytes = checked_mul(pad_per_block, allocated_blocks)?;
+        let block_alloc_total = checked_mul(alloc_per_block, allocated_blocks)?;
+        let sidecar_bytes = self.sink_sidecar_bytes();
+        let block_table_bytes = checked_mul(allocated_blocks, BLOCK_TABLE_ENTRY_BYTES)?;
+
+        let allocated_bytes = checked_add(
+            block_alloc_total,
+            checked_add(sidecar_bytes, block_table_bytes)?,
         )?;
-        let metadata_bytes = checked_add(
-            checked_mul(meta_per_block, allocated_blocks)?,
-            sink_sidecar_bytes,
-        )?;
-        let raw_alloc = checked_add(
-            checked_mul(alloc_per_block, allocated_blocks)?,
-            checked_add(sink_sidecar_bytes, table_bytes)?,
-        )?;
-        let physically_backed_bytes = if raw_alloc == 0 {
+
+        let sidecar_is_separate = self
+            .sink_sidecar
+            .is_some_and(|s| s.placement == KvSidecarPlacement::SeparateFixedBuffer);
+        let (vmm_region_alloc_total, fixed_conventional_bytes) = if sidecar_is_separate {
+            (
+                block_alloc_total,
+                checked_add(sidecar_bytes, block_table_bytes)?,
+            )
+        } else {
+            (
+                checked_add(block_alloc_total, sidecar_bytes)?,
+                block_table_bytes,
+            )
+        };
+
+        let vmm_backed_bytes = if vmm_region_alloc_total == 0 {
             0
         } else {
-            align_up(raw_alloc, backing_granularity)?
+            let base_per_region = vmm_region_alloc_total / independent_vmm_regions;
+            let rem_regions = vmm_region_alloc_total % independent_vmm_regions;
+            let mut sum = 0usize;
+            for r in 0..independent_vmm_regions {
+                let region_bytes = base_per_region + usize::from(r < rem_regions);
+                if region_bytes > 0 {
+                    sum = checked_add(sum, align_up(region_bytes, backing_granularity)?)?;
+                }
+            }
+            sum
         };
-        let pos_bytes = u64_to_usize(self.pair.layer_position_bytes(self.row)?)?;
-        let live_raw = checked_mul(checked_mul(pos_bytes, live_tokens)?, self.attend_slots)?;
-        let occupied_bytes = checked_add(live_raw, sink_sidecar_bytes)?;
+        let estimated_vmm_stranded_bytes = vmm_backed_bytes.saturating_sub(vmm_region_alloc_total);
+        let physically_backed_bytes = checked_add(vmm_backed_bytes, fixed_conventional_bytes)?;
+
+        // Zero-live-token invariant: occupied_bytes is strictly 0 when live_tokens == 0.
+        let occupied_bytes = if live_tokens == 0 {
+            0
+        } else {
+            let live_rows = self.effective_live_rows(live_tokens);
+            let pos_bytes = if let Some(pair) = self.plane_pair() {
+                u64_to_usize(pair.layer_position_bytes(self.row)?)?
+            } else {
+                u64_to_usize(self.k_format.plane_position_bytes(self.row)?)?
+            };
+            let live_raw = checked_mul(checked_mul(pos_bytes, live_rows)?, self.attend_slots)?;
+            let live_sink = match self.sink_sidecar {
+                Some(sidecar) => {
+                    sidecar.occupied_bytes(self.row, self.attend_slots, live_tokens)?
+                }
+                None => 0,
+            };
+            checked_add(live_raw, live_sink)?
+        };
 
         Ok(KvStorageFootprintReport {
-            numerical_bytes,
+            numerical_payload_bytes,
             metadata_bytes,
-            sink_sidecar_bytes,
-            allocated_bytes: raw_alloc,
+            padding_bytes,
+            sidecar_bytes,
+            block_table_bytes,
+            allocated_bytes,
+            independent_vmm_regions,
+            vmm_backed_bytes,
+            estimated_vmm_stranded_bytes,
             physically_backed_bytes,
             occupied_bytes,
             workspace_bytes,
         })
     }
 
-    /// Deterministic domain-separated SHA-256 identity of this physical block representation for
-    /// Group C backing-generation checks and Honeycomb prefix compatibility.
+    /// Computes a planning estimate using the live runtime granularity queried by Group C's C1
+    /// [`VmmDeviceCapabilities`] substrate (`cuMemGetAllocationGranularity`). Fails closed when
+    /// VMM is unsupported or reports an invalid granularity.
+    pub(crate) fn footprint_report_for_vmm(
+        &self,
+        allocated_blocks: usize,
+        live_tokens: usize,
+        vmm_caps: &VmmDeviceCapabilities,
+        workspace_bytes: usize,
+    ) -> Result<KvStorageFootprintReport, EngError> {
+        self.footprint_report_for_vmm_with_regions(
+            allocated_blocks,
+            live_tokens,
+            vmm_caps,
+            1,
+            workspace_bytes,
+        )
+    }
+
+    /// Multi-region variant of [`Self::footprint_report_for_vmm`].
+    pub(crate) fn footprint_report_for_vmm_with_regions(
+        &self,
+        allocated_blocks: usize,
+        live_tokens: usize,
+        vmm_caps: &VmmDeviceCapabilities,
+        independent_vmm_regions: usize,
+        workspace_bytes: usize,
+    ) -> Result<KvStorageFootprintReport, EngError> {
+        if !vmm_caps.supported || vmm_caps.recommended_granularity == 0 {
+            let reason = vmm_caps.refusal.map_or("vmm_unsupported", |r| r.as_str());
+            return Err(EngError::BadRequest(format!(
+                "kv block repr: cannot derive VMM physical backing estimate ({reason})"
+            )));
+        }
+        self.footprint_report_with_regions(
+            allocated_blocks,
+            live_tokens,
+            vmm_caps.recommended_granularity,
+            independent_vmm_regions,
+            workspace_bytes,
+        )
+    }
+
+    /// Pure numerical-representation SHA-256 identity (`"fifi-kv-num-repr-v2"`).
+    ///
+    /// Hashes topology (`kind` + QSA `ratio`), authoritative formats (`k_format`, `v_format`),
+    /// `transform`, `row` geometry, and `provenance`. Strictly independent of VA addresses,
+    /// `State::epoch()`, R2c `State::backing_generation()`, `precision_pinned`, qualification
+    /// policy, and slab layout/padding/stride.
+    pub(crate) fn numerical_repr_digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"fifi-kv-num-repr-v2");
+        h.update([self.kind.tag()]);
+        h.update(self.kind.qsa_ratio().to_le_bytes());
+        h.update(self.k_format.canonical_name().as_bytes());
+        h.update([0u8]);
+        if let Some(vf) = self.v_format {
+            h.update([1u8]);
+            h.update(vf.canonical_name().as_bytes());
+        } else {
+            h.update([0u8]);
+        }
+        h.update([0u8]);
+        h.update(self.transform.encode_bytes());
+        h.update(self.row.heads_kv.to_le_bytes());
+        h.update(self.row.head_dim.to_le_bytes());
+        h.update([self.provenance.tag()]);
+        h.finalize().into()
+    }
+
+    /// Binary physical-layout SHA-256 identity (`"fifi-kv-bin-layout-v2"`), layered atop
+    /// [`Self::numerical_repr_digest`] plus `attend_slots`, `block_tokens`, `plane_align`,
+    /// `axis_order`, `addressing`, and sidecar placement.
+    ///
+    /// Strictly independent of transient VA addresses, `State::epoch()`, R2c
+    /// `State::backing_generation()`, `backing_granularity`, `precision_pinned`, and qualification
+    /// policy.
+    pub(crate) fn binary_layout_digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"fifi-kv-bin-layout-v2");
+        h.update(self.numerical_repr_digest());
+        h.update((self.attend_slots as u64).to_le_bytes());
+        h.update((self.block_tokens as u64).to_le_bytes());
+        h.update((self.plane_align as u64).to_le_bytes());
+        h.update([self.axis_order.tag(), self.addressing.tag()]);
+        h.update((self.addressing.address_stride_rows() as u64).to_le_bytes());
+        let sidecar_tag = self.sink_sidecar.map_or(0u8, |s| s.placement.tag());
+        h.update([sidecar_tag]);
+        h.finalize().into()
+    }
+
+    /// Canonical v2 binary-layout digest alias (delegates to [`Self::binary_layout_digest`]).
     pub(crate) fn repr_digest(&self) -> [u8; 32] {
+        self.binary_layout_digest()
+    }
+
+    /// Encodes a 33-byte versioned persisted digest record (`[KvReprDigestVersion::V2, digest..]`).
+    pub(crate) fn encode_versioned_digest(&self) -> [u8; 33] {
+        let mut out = [0u8; 33];
+        out[0] = KvReprDigestVersion::V2 as u8;
+        out[1..33].copy_from_slice(&self.binary_layout_digest());
+        out
+    }
+
+    /// Computes the legacy `"fifi-kv-block-repr-v1"` digest when and only when this descriptor
+    /// maps unambiguously to the Slice 1–2 dual-plane `AttentionKv` block-slab layout.
+    pub(crate) fn legacy_v1_repr_digest(&self) -> Option<[u8; 32]> {
+        let pair = self.plane_pair()?;
+        if self.kind != KvBlockKind::AttentionKv
+            || self.axis_order != KvAxisOrder::HeadMajorSplit
+            || self.addressing
+                != (KvAddressingLayout::BlockMajorSlab {
+                    block_tokens: self.block_tokens,
+                })
+            || self.provenance != KvReprProvenance::from_pair(pair)
+            || self
+                .sink_sidecar
+                .is_some_and(|s| s.placement != KvSidecarPlacement::InlineTail)
+        {
+            return None;
+        }
         let mut h = Sha256::new();
         h.update(b"fifi-kv-block-repr-v1");
-        h.update(self.pair.k.canonical_name().as_bytes());
+        h.update(pair.k.canonical_name().as_bytes());
         h.update([0u8]);
-        h.update(self.pair.v.canonical_name().as_bytes());
+        h.update(pair.v.canonical_name().as_bytes());
         h.update([0u8]);
-        h.update(self.pair.transform.encode_bytes());
+        h.update(pair.transform.encode_bytes());
         h.update(self.row.heads_kv.to_le_bytes());
         h.update(self.row.head_dim.to_le_bytes());
         h.update((self.attend_slots as u64).to_le_bytes());
         h.update((self.block_tokens as u64).to_le_bytes());
         h.update((self.plane_align as u64).to_le_bytes());
-        h.finalize().into()
+        Some(h.finalize().into())
+    }
+
+    /// Verifies a persisted `(version, digest)` record against this descriptor, migrating
+    /// unambiguous `V1` records explicitly and failing closed on mismatch or unsupported layout.
+    pub(crate) fn verify_persisted_repr_digest(
+        &self,
+        version: KvReprDigestVersion,
+        expected: &[u8; 32],
+    ) -> Result<(), EngError> {
+        match version {
+            KvReprDigestVersion::V2 => {
+                if &self.binary_layout_digest() == expected {
+                    Ok(())
+                } else {
+                    Err(EngError::Checkpoint(
+                        "kv block repr: v2 binary layout digest mismatch".into(),
+                    ))
+                }
+            }
+            KvReprDigestVersion::V1 => match self.legacy_v1_repr_digest() {
+                Some(legacy) if &legacy == expected => Ok(()),
+                Some(_) => Err(EngError::Checkpoint(
+                    "kv block repr: v1 persisted digest mismatch".into(),
+                )),
+                None => Err(EngError::Checkpoint(
+                    "kv block repr: v1 persisted digest cannot migrate to non-legacy topology/layout"
+                        .into(),
+                )),
+            },
+        }
     }
 }

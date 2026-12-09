@@ -38,8 +38,10 @@ pub(crate) mod policy;
     reason = "re-exported shared precision contracts for Group C, LoopStep, and server callers"
 )]
 pub(crate) use block_repr::{
-    BLOCK_TABLE_ENTRY_BYTES, DEFAULT_PLANE_ALIGN, KvBlockReprDesc, KvPlaneLayout,
-    KvSinkSidecarLayout, KvStorageFootprintReport,
+    BLOCK_TABLE_ENTRY_BYTES, DEFAULT_PLANE_ALIGN, KvAddressingLayout, KvAxisOrder, KvBlockKind,
+    KvBlockReprDesc, KvBlockSubplane, KvCapacityBounds, KvPlaneLayout, KvPlaneRole,
+    KvReprDigestVersion, KvReprProvenance, KvSidecarPlacement, KvSinkSidecarLayout,
+    KvStorageFootprintReport, parse_versioned_repr_digest,
 };
 #[allow(
     unused_imports,
@@ -1579,21 +1581,336 @@ mod tests {
             737_280 + 10 * 2 * 8
         );
 
-        // Runtime VMM granularity (e.g. 2 MiB) rounds physically_backed_bytes cleanly without
-        // conflating it with numerical_bytes, allocated_bytes, or occupied_bytes.
+        // Runtime VMM granularity (e.g. 2 MiB) rounds vmm_backed_bytes cleanly while keeping
+        // payload, metadata, padding, sidecar, and block_table strictly mutually exclusive.
         let vmm_gran = 2 * 1024 * 1024;
         let rep = q4_s4.footprint_report(8, 900, vmm_gran, 262_144).unwrap();
-        assert_eq!(rep.numerical_bytes, 8 * 737_280 + 81_920);
+        assert_eq!(rep.numerical_bytes(), 8 * 737_280);
+        assert_eq!(
+            rep.numerical_payload_bytes
+                + rep.metadata_bytes
+                + rep.padding_bytes
+                + rep.sidecar_bytes
+                + rep.block_table_bytes,
+            rep.allocated_bytes
+        );
+        assert_eq!(rep.sidecar_bytes, 81_920);
+        assert_eq!(rep.block_table_bytes, 8 * 4);
         assert_eq!(rep.allocated_bytes, 8 * 737_280 + 81_920 + 8 * 4);
-        assert_eq!(rep.physically_backed_bytes % vmm_gran, 0);
+        assert_eq!(rep.vmm_backed_bytes % vmm_gran, 0);
+        assert_eq!(
+            rep.physically_backed_bytes,
+            rep.vmm_backed_bytes + rep.block_table_bytes
+        );
         assert!(rep.physically_backed_bytes >= rep.allocated_bytes);
         assert_eq!(rep.occupied_bytes, 10 * 900 * 2 * 288 + 81_920);
         assert_eq!(rep.workspace_bytes, 262_144);
         assert_eq!(q4_s4.storage_pages_per_block(4096).unwrap(), 180);
 
-        // Distinct physical representations produce distinct SHA-256 digests.
+        // Delta 4: zero-live-token invariant + partial sink occupancy scaling + per-region VMM
+        // rounding leaving SeparateFixedBuffer sidecars and block tables unrounded.
+        let rep_zero = q4_s4.footprint_report(8, 0, vmm_gran, 0).unwrap();
+        assert_eq!(rep_zero.occupied_bytes, 0);
+        assert_eq!(rep_zero.sidecar_bytes, 81_920);
+        let rep_sink2 = q4_s4.footprint_report(8, 2, vmm_gran, 0).unwrap();
+        assert_eq!(rep_sink2.occupied_bytes, 10 * 2 * 2 * 288 + (81_920 / 2));
+
+        let q4_sep = q4_s4.with_sidecar_placement(KvSidecarPlacement::SeparateFixedBuffer);
+        let rep_20reg = q4_sep
+            .footprint_report_with_regions(8, 900, vmm_gran, 20, 0)
+            .unwrap();
+        assert_eq!(rep_20reg.independent_vmm_regions, 20);
+        assert_eq!(rep_20reg.vmm_backed_bytes, 20 * vmm_gran);
+        assert_eq!(
+            rep_20reg.estimated_vmm_stranded_bytes,
+            20 * vmm_gran - 8 * 737_280
+        );
+        assert_eq!(
+            rep_20reg.physically_backed_bytes,
+            20 * vmm_gran + 81_920 + 8 * 4
+        );
+
+        // Delta 1 & Delta 5: numerical_repr_digest is invariant across addressing/stride/sidecar
+        // placement/pinning, whereas binary_layout_digest distinguishes physical layout changes.
         assert_ne!(q8.repr_digest(), q4_s4.repr_digest());
         assert_ne!(q6.repr_digest(), q4_s4.repr_digest());
+        assert_eq!(
+            q4_s4.numerical_repr_digest(),
+            q4_sep.numerical_repr_digest()
+        );
+        assert_ne!(q4_s4.binary_layout_digest(), q4_sep.binary_layout_digest());
+        let q4_va = q4_s4
+            .with_addressing(KvAddressingLayout::HeadMajorFixedVaStride {
+                virtual_stride_rows: 32_768,
+            })
+            .unwrap();
+        assert_eq!(q4_s4.numerical_repr_digest(), q4_va.numerical_repr_digest());
+        assert_ne!(q4_s4.binary_layout_digest(), q4_va.binary_layout_digest());
+        assert!(
+            q4_s4
+                .with_addressing(KvAddressingLayout::HeadMajorFixedVaStride {
+                    virtual_stride_rows: 0,
+                })
+                .is_err()
+        );
+        let bounds = KvCapacityBounds {
+            logical_capacity_tokens: 32_768,
+            physical_backing_tokens: 4_096,
+            address_stride_rows: 32_768,
+            mapped_rows: 4_096,
+            live_tokens: 900,
+        };
+        assert!(bounds.validate().is_ok());
+        assert!(
+            KvCapacityBounds {
+                live_tokens: 4_097,
+                ..bounds
+            }
+            .validate()
+            .is_err()
+        );
+
+        // Delta 5: precision_pinned is session policy (does not alter either digest), and
+        // versioned persisted digest checks migrate unambiguous V1 and fail closed otherwise.
+        let q4_pinned = q4_s4.with_precision_pinned(true);
+        assert_eq!(
+            q4_pinned.numerical_repr_digest(),
+            q4_s4.numerical_repr_digest()
+        );
+        assert_eq!(q4_pinned.repr_digest(), q4_s4.repr_digest());
+        assert!(!q4_pinned.is_convertible());
+        assert!(q4_s4.is_convertible());
+        assert_eq!(q4_s4.disk_extent_bytes(4096).unwrap(), 180 * 4096);
+        assert_eq!(q4_s4.gpu_align_bytes(), 16);
+
+        let wire_v2 = q4_s4.encode_versioned_digest();
+        let (ver, parsed) = parse_versioned_repr_digest(&wire_v2).unwrap();
+        assert_eq!(ver, KvReprDigestVersion::V2);
+        assert!(q4_s4.verify_persisted_repr_digest(ver, &parsed).is_ok());
+        assert!(q8.verify_persisted_repr_digest(ver, &parsed).is_err());
+        let legacy_v1 = q4_s4.legacy_v1_repr_digest().unwrap();
+        assert!(
+            q4_s4
+                .verify_persisted_repr_digest(KvReprDigestVersion::V1, &legacy_v1)
+                .is_ok()
+        );
+        // Non-legacy SeparateFixedBuffer layout refuses V1 migration fail-closed.
+        assert!(q4_sep.legacy_v1_repr_digest().is_none());
+        assert!(
+            q4_sep
+                .verify_persisted_repr_digest(KvReprDigestVersion::V1, &legacy_v1)
+                .is_err()
+        );
+        // Unknown version byte and wrong length fail closed.
+        let mut bad_ver = wire_v2;
+        bad_ver[0] = 99;
+        assert!(parse_versioned_repr_digest(&bad_ver).is_err());
+        assert!(parse_versioned_repr_digest(&wire_v2[..32]).is_err());
+
+        // Delta 2: asymmetric K8V4 and split-plane Int6 emit exact typed sub-planes.
+        let k8v4 = KvBlockReprDesc::derive(
+            KvPlanePair::asymmetric(
+                KvFormat::INT8_G32,
+                KvFormat::INT4_G32,
+                KvTransformMeta::FWHT_Q8_D256,
+            ),
+            row,
+            10,
+            128,
+            DEFAULT_PLANE_ALIGN,
+        )
+        .unwrap();
+        assert!(!k8v4.is_single_plane());
+        assert!(k8v4.plane_pair().is_some());
+        assert_ne!(
+            k8v4.k_plane.aligned_bytes,
+            k8v4.v_plane.unwrap().aligned_bytes
+        );
+        let k8v4_sub = k8v4.subplanes_per_visit();
+        assert_eq!(k8v4_sub.len(), 4);
+        assert_eq!(k8v4_sub[0].role, KvPlaneRole::KeyPayload);
+        assert_eq!(k8v4_sub[1].role, KvPlaneRole::KeyScaleOrMeta);
+        assert_eq!(k8v4_sub[2].role, KvPlaneRole::ValuePayload);
+        assert_eq!(k8v4_sub[3].role, KvPlaneRole::ValueScaleOrMeta);
+        assert_eq!(q6.subplanes_per_visit().len(), 6);
+        assert_eq!(nvfp4_blk.subplanes_per_visit().len(), 6);
+
+        // Delta 2: single-plane MLA latent state and QSA sparse index keys (v_format = None,
+        // v_plane = None, QSA ratio scaling and validation).
+        let mla = KvBlockReprDesc::derive_mla_latent(
+            KvFormat::F16,
+            KvTransformMeta::NONE,
+            KvRowShape {
+                heads_kv: 1,
+                head_dim: 576,
+            },
+            32,
+            128,
+            DEFAULT_PLANE_ALIGN,
+        )
+        .unwrap();
+        assert_eq!(mla.kind, KvBlockKind::MlaLatent);
+        assert!(mla.is_single_plane());
+        assert!(mla.v_format.is_none());
+        assert!(mla.plane_pair().is_none());
+        assert_eq!(mla.provenance, KvReprProvenance::CanonicalExact);
+        assert_eq!(mla.numerical_bytes_per_block().unwrap(), 32 * 128 * 576 * 2);
+        let mla_sub = mla.subplanes_per_visit();
+        assert_eq!(mla_sub.len(), 1);
+        assert_eq!(mla_sub[0].role, KvPlaneRole::LatentPayload);
+
+        assert!(
+            KvBlockReprDesc::derive_qsa_index(
+                KvFormat::INT8_G32,
+                KvRowShape {
+                    heads_kv: 1,
+                    head_dim: 128,
+                },
+                10,
+                32,
+                0,
+                DEFAULT_PLANE_ALIGN,
+            )
+            .is_err()
+        );
+        let qsa_r4 = KvBlockReprDesc::derive_qsa_index(
+            KvFormat::INT8_G32,
+            KvRowShape {
+                heads_kv: 1,
+                head_dim: 128,
+            },
+            10,
+            32,
+            4,
+            DEFAULT_PLANE_ALIGN,
+        )
+        .unwrap();
+        let qsa_r8 = KvBlockReprDesc::derive_qsa_index(
+            KvFormat::INT8_G32,
+            KvRowShape {
+                heads_kv: 1,
+                head_dim: 128,
+            },
+            10,
+            32,
+            8,
+            DEFAULT_PLANE_ALIGN,
+        )
+        .unwrap();
+        assert_eq!(qsa_r4.kind, KvBlockKind::QsaIndex { ratio: 4 });
+        assert!(qsa_r4.is_single_plane());
+        assert!(qsa_r4.v_format.is_none());
+        assert!(qsa_r4.plane_pair().is_none());
+        assert_eq!(qsa_r4.effective_live_rows(0), 0);
+        assert_eq!(qsa_r4.effective_live_rows(13), 4);
+        let qsa_rep = qsa_r4.footprint_report(2, 13, 4096, 0).unwrap();
+        // 10 visits * 4 pooled rows * (128 + 8) B = 5,440 B (not 13x over-counted!).
+        assert_eq!(qsa_rep.occupied_bytes, 10 * 4 * 136);
+        assert_ne!(
+            qsa_r4.numerical_repr_digest(),
+            qsa_r8.numerical_repr_digest()
+        );
+        assert_ne!(mla.repr_digest(), qsa_r4.repr_digest());
+        let qsa_sub = qsa_r4.subplanes_per_visit();
+        assert_eq!(qsa_sub.len(), 2);
+        assert_eq!(qsa_sub[0].role, KvPlaneRole::SparseIndexPayload);
+        assert_eq!(qsa_sub[1].role, KvPlaneRole::SparseIndexScale);
+
+        // Delta 3: StandalonePlaneSubregions parity across PreserveF16, PreserveInt8, and NvFp4.
+        let sub_f16_sink = crate::family::step::layout::standalone_plane_subregions(
+            KvFormat::INT4_G32,
+            KvTransformMeta::FWHT_D256_SINK4_F16,
+            row,
+            128,
+        )
+        .unwrap();
+        assert_eq!(sub_f16_sink.lo_bytes, q4_s4.k_plane.primary_payload_bytes);
+        assert_eq!(sub_f16_sink.scales_offset, q4_s4.k_plane.scale_offset);
+        assert_eq!(sub_f16_sink.sink_bytes, 4 * 2 * 256 * 2);
+        let tx_int8_sink = KvTransformMeta {
+            sink: KvSinkPolicy::PreserveInt8 { tokens: 4 },
+            ..KvTransformMeta::FWHT_Q8_D256
+        };
+        let sub_i8_sink = crate::family::step::layout::standalone_plane_subregions(
+            KvFormat::INT4_G32,
+            tx_int8_sink,
+            row,
+            128,
+        )
+        .unwrap();
+        assert_eq!(sub_i8_sink.sink_bytes, 4 * 544);
+        let sub_nvfp4 = crate::family::step::layout::standalone_plane_subregions(
+            KvFormat::NVFP4_G16_BLOCK,
+            KvTransformMeta::NONE,
+            row,
+            128,
+        )
+        .unwrap();
+        assert_eq!(sub_nvfp4.block_global_scale_bytes, 8);
+        assert_eq!(
+            sub_nvfp4.block_global_scale_offset,
+            nvfp4_blk.k_plane.block_global_scale_offset
+        );
+
+        // Delta 4 + C1 VMM substrate: footprint_report_for_vmm uses runtime driver granularity
+        // from VmmDeviceCapabilities (never hardcoded 2 MiB) and fails closed when unsupported.
+        let dev_ref = crate::kernels::vmm_core::unknown_device_ref();
+        let vmm_4m = crate::kernels::vmm_core::VmmDeviceCapabilities::evaluate(
+            0,
+            &dev_ref,
+            false,
+            crate::kernels::vmm_core::VmmProbeSnapshot {
+                supported: true,
+                min_granularity: 2 << 20,
+                recommended_granularity: 4 << 20,
+                refusal_hint: None,
+            },
+        );
+        let vmm_rep = q4_sep
+            .footprint_report_for_vmm_with_regions(8, 900, &vmm_4m, 2, 262_144)
+            .unwrap();
+        assert_eq!(vmm_rep.vmm_backed_bytes % (4 << 20), 0);
+        assert_eq!(vmm_rep.vmm_backed_bytes, 2 * (4 << 20));
+        assert_eq!(
+            vmm_rep.physically_backed_bytes,
+            2 * (4 << 20) + 81_920 + 8 * 4
+        );
+
+        let vmm_uma = crate::kernels::vmm_core::VmmDeviceCapabilities::evaluate(
+            0,
+            &dev_ref,
+            true,
+            crate::kernels::vmm_core::VmmProbeSnapshot {
+                supported: true,
+                min_granularity: 2 << 20,
+                recommended_granularity: 2 << 20,
+                refusal_hint: None,
+            },
+        );
+        assert!(q4_s4.footprint_report_for_vmm(8, 900, &vmm_uma, 0).is_err());
+        // Checked overflow and non-power-of-two alignment refusal.
+        assert!(q4_s4.footprint_report(usize::MAX, 0, vmm_gran, 0).is_err());
+        assert!(q4_s4.storage_pages_per_block(3000).is_err());
+
+        // Delta 6 + landed Contract A (5a306f5097): 1:1 mapping from mutually exclusive
+        // KvStorageFootprintReport fields into PooledKvVmmTelemetryInput.
+        let telemetry = crate::family::mem::resource_ledger::PooledKvVmmTelemetryInput {
+            domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+            owner: None,
+            logical_ceiling_bytes: rep_20reg.allocated_bytes as u64,
+            occupied_bytes: rep_20reg.occupied_bytes as u64,
+            sidecar_bytes: rep_20reg.sidecar_bytes as u64,
+            padding_bytes: rep_20reg.padding_bytes as u64,
+            shared_bytes: 0,
+            reclaimable_bytes: 0,
+            transient_peak_bytes: rep_20reg.workspace_bytes as u64,
+            recurrent_backed_bytes: 0,
+            recurrent_logical_bytes: 0,
+            recurrent_reclaimable_bytes: 0,
+        };
+        assert_eq!(telemetry.sidecar_bytes, 81_920);
+        assert_eq!(telemetry.padding_bytes, rep_20reg.padding_bytes as u64);
+        assert_eq!(telemetry.occupied_bytes, rep_20reg.occupied_bytes as u64);
     }
 
     #[test]
