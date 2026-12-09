@@ -923,63 +923,9 @@ impl<D: Device> Clone for Q8Attend<'_, D> {
 
 impl<D: Device> Copy for Q8Attend<'_, D> {}
 
-/// Pure geometry gate for `Int8G32` step attention: group 4 or 8 and head dimension 256.
-pub(crate) fn q8_kv_geometry_ok(heads: usize, kv_heads: usize, head_dim: usize) -> bool {
-    kv_heads > 0 && (heads == 8 * kv_heads || heads == 4 * kv_heads) && head_dim == 256
-}
-
-/// Parses an explicit `FIFI_STEP_KV_FORMAT` override: `Some(true)` for `q8`/`int8`/`1`/`on`/`true`,
-/// `Some(false)` for `f16`/`fp16`/`0`/`off`/`false`, or `None` when unset/unrecognized.
-fn parse_step_kv_format_override(raw: Option<&str>) -> Option<bool> {
-    let v = raw?.trim();
-    if v.eq_ignore_ascii_case("q8")
-        || v.eq_ignore_ascii_case("int8")
-        || v == "1"
-        || v.eq_ignore_ascii_case("on")
-        || v.eq_ignore_ascii_case("true")
-    {
-        Some(true)
-    } else if v.eq_ignore_ascii_case("f16")
-        || v.eq_ignore_ascii_case("fp16")
-        || v == "0"
-        || v.eq_ignore_ascii_case("off")
-        || v.eq_ignore_ascii_case("false")
-    {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-/// Resolves whether `Int8G32` KV caches are enabled given an optional env override and a
-/// model-specific `default_on` policy, subject to [`q8_kv_geometry_ok`].
-fn resolve_step_q8_kv(
-    heads: usize,
-    kv_heads: usize,
-    head_dim: usize,
-    env_override: Option<bool>,
-    default_on: bool,
-) -> bool {
-    env_override.unwrap_or(default_on) && q8_kv_geometry_ok(heads, kv_heads, head_dim)
-}
-
-/// Resolves `Int8G32` KV cache activation on compatible attention layers (`group` in `{4, 8}`,
-/// `head_dim = 256`) using `FIFI_STEP_KV_FORMAT` when explicitly set, otherwise `default_on`.
-pub(crate) fn step_q8_kv_enabled_with_default(
-    heads: usize,
-    kv_heads: usize,
-    head_dim: usize,
-    default_on: bool,
-) -> bool {
-    let raw = std::env::var("FIFI_STEP_KV_FORMAT").ok();
-    resolve_step_q8_kv(
-        heads,
-        kv_heads,
-        head_dim,
-        parse_step_kv_format_override(raw.as_deref()),
-        default_on,
-    )
-}
+#[cfg(test)]
+use super::{parse_step_kv_format_override, resolve_step_q8_kv};
+pub(crate) use super::{q8_kv_geometry_ok, step_q8_kv_enabled_with_default};
 
 /// Pinned-geometry guard for Loop step kernels, shared out of the family crate.
 #[cfg(feature = "native-cuda")]

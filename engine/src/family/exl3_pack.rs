@@ -91,10 +91,10 @@ pub(in crate::family) struct MoeBlock {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::family) struct PackReport {
+pub(crate) struct PackReport {
     /// Device bytes the load holds: trellises as stored, scales and plain vectors widened to
     /// F32, the embedding as stored.
-    pub(in crate::family) device_bytes: u64,
+    pub(crate) device_bytes: u64,
     /// Device bytes of the routed experts alone, the part that expert tiers place.
     pub(in crate::family) expert_bytes: u64,
     /// Quantized matrices (a routed expert counts one per projection).

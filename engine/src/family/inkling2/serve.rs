@@ -918,7 +918,7 @@ pub(crate) struct InklingDraft {
     pub(super) max_drafts: usize,
     pub(super) width: usize,
     pub(super) vocab: usize,
-    pub(super) workspace_bytes: u64,
+    pub(crate) workspace_bytes: u64,
     pub(super) draft_digest: String,
 }
 

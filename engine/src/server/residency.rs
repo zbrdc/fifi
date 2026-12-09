@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+use super::admission::RuntimeMemoryDemand;
 use super::config::{Config, EngineConfig, ResidencyOptions, StartupError};
 #[cfg(test)]
 use super::residency_staging::reclaim_model_file_page_cache;
@@ -32,8 +33,8 @@ use super::residency_staging::{
 use super::supervisor::WorkerView;
 use crate::family::mem::resource_cost::MemoryHeadroomInput;
 use crate::family::mem::resource_ledger::{
-    CommittedAllocation, PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerId,
-    ResourceOwnerKind,
+    CommittedAllocation, LedgerReservation, PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
+    ResourceOwnerId, ResourceOwnerKind,
 };
 use crate::family::mem::{HOST_LEDGER_STAGE_KEY_ENV, HostFacts, HostLedger, Provenance};
 use crate::weights::host_backing::{
@@ -42,17 +43,18 @@ use crate::weights::host_backing::{
 };
 
 static STAGE_KEY_SEQ: AtomicU64 = AtomicU64::new(0);
+static SPAWN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct StageGuard {
     key: Option<String>,
 }
 
 impl StageGuard {
-    fn acquire(model_dir: &Path) -> Result<Self, String> {
+    fn acquire(engine: &EngineConfig) -> Result<Self, String> {
         if !HostLedger::enabled() {
             return Ok(Self { key: None });
         }
-        let staged_bytes = path_regular_file_bytes(model_dir);
+        let staged_bytes = stage_bytes_for_engine(engine);
         if staged_bytes == 0 {
             return Ok(Self { key: None });
         }
@@ -60,14 +62,14 @@ impl StageGuard {
         let key = format!(
             "pid={}:seq={seq}:{}",
             std::process::id(),
-            model_dir.display()
+            engine.model_dir.display()
         );
         if HostLedger::try_stage(&key, staged_bytes) {
             Ok(Self { key: Some(key) })
         } else {
             Err(format!(
                 "host ledger failed to record {staged_bytes} B stage reservation for {}",
-                model_dir.display()
+                engine.model_dir.display()
             ))
         }
     }
@@ -75,6 +77,16 @@ impl StageGuard {
     fn key(&self) -> Option<&str> {
         self.key.as_deref()
     }
+}
+
+fn stage_bytes_for_engine(engine: &EngineConfig) -> u64 {
+    if let Ok(paths) = super::admission::resolved_checkpoint_files(engine)
+        && !paths.is_empty()
+        && let Ok(resolved) = crate::weights::resolve_referenced_files(&paths)
+    {
+        return resolved.unique_bytes;
+    }
+    path_regular_file_bytes(&engine.model_dir)
 }
 
 impl Drop for StageGuard {
@@ -264,6 +276,7 @@ pub(crate) struct ResidencySummary {
     pub(crate) vram_baseline_mib: Option<u64>,
     pub(crate) total_switches: u64,
     pub(crate) resident_engine: Option<String>,
+    pub(crate) resident_engines: Vec<String>,
     pub(crate) predictive_staging_enabled: bool,
     pub(crate) predictive_staging_selection_reason: &'static str,
     pub(crate) host_weight_backing_enabled: bool,
@@ -283,6 +296,7 @@ struct ManagedSpec {
     model_dir: PathBuf,
     context_limit: Option<u32>,
     worker_config_json: String,
+    engine: EngineConfig,
 }
 
 struct LiveWorker {
@@ -406,7 +420,7 @@ struct ManagedSlot {
     /// When the phase became `Failed`; the cooldown starts there.
     failed_at: Option<Instant>,
     owner_id: ResourceOwnerId,
-    resident_alloc: Option<CommittedAllocation>,
+    resident_allocs: Vec<CommittedAllocation>,
 }
 
 struct ResidencyInner {
@@ -474,8 +488,15 @@ impl Drop for ResidentLease {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhysicalBackendDomain {
+    DiscreteGpu,
+    UnifiedMemory,
+}
+
 pub(crate) struct ResidencyManager {
     policy: ResidencyOptions,
+    backend_domain: PhysicalBackendDomain,
     binary: Option<PathBuf>,
     vram_probe: VramProbeFn,
     vram_baseline_mib: Option<u64>,
@@ -489,7 +510,6 @@ pub(crate) struct ResidencyManager {
     ledger: Arc<ResourceLedger>,
     switch_lock: Arc<tokio::sync::Mutex<()>>,
     inflight_zero: Notify,
-    spawn_seq: AtomicU64,
 }
 
 impl ResidencyManager {
@@ -499,14 +519,38 @@ impl ResidencyManager {
             .clone()
             .ok_or_else(|| StartupError("residency policy is absent".into()))?;
         let probe: VramProbeFn = Arc::new(probe_gpu_vram_mib);
-        Self::from_config_with(config, policy, None, probe)
+        let backend_domain = if is_integrated_uma_host() {
+            PhysicalBackendDomain::UnifiedMemory
+        } else {
+            PhysicalBackendDomain::DiscreteGpu
+        };
+        Self::from_config_with_domain(config, policy, None, probe, backend_domain, None)
     }
 
+    #[cfg(test)]
     fn from_config_with(
         config: &Config,
         policy: ResidencyOptions,
         binary: Option<PathBuf>,
         vram_probe: VramProbeFn,
+    ) -> Result<Self, StartupError> {
+        Self::from_config_with_domain(
+            config,
+            policy,
+            binary,
+            vram_probe,
+            PhysicalBackendDomain::DiscreteGpu,
+            None,
+        )
+    }
+
+    fn from_config_with_domain(
+        config: &Config,
+        policy: ResidencyOptions,
+        binary: Option<PathBuf>,
+        vram_probe: VramProbeFn,
+        backend_domain: PhysicalBackendDomain,
+        ledger_override: Option<Arc<ResourceLedger>>,
     ) -> Result<Self, StartupError> {
         let initial_reading = vram_probe();
         let (dev_total, dev_free) = initial_reading.map_or((0, 0), |reading| {
@@ -514,7 +558,30 @@ impl ResidencyManager {
             let used = reading.used_mib.saturating_mul(MIB_BYTES);
             (total, total.saturating_sub(used))
         });
-        let ledger = Arc::new(ResourceLedger::from_current_host(dev_total, dev_free, 0));
+        let ledger = ledger_override.unwrap_or_else(|| {
+            if backend_domain == PhysicalBackendDomain::UnifiedMemory {
+                let phys = HostFacts::read("residency coordinator", "residency")
+                    .ok()
+                    .map_or(dev_total, |facts| facts.total());
+                let ceiling = (dev_total > 0).then(|| dev_total.min(phys));
+                Arc::new(ResourceLedger::unified(phys, ceiling))
+            } else {
+                match HostFacts::read("residency coordinator", "residency") {
+                    Ok(facts) if !matches!(facts.provenance(), Provenance::Unified) => Arc::new(
+                        ResourceLedger::from_host_facts(&facts, dev_total, dev_free, 0),
+                    ),
+                    Ok(facts) => Arc::new(ResourceLedger::discrete_with_device_snapshot(
+                        dev_total,
+                        dev_free,
+                        0,
+                        facts.total(),
+                    )),
+                    Err(_) => Arc::new(ResourceLedger::discrete_with_device_snapshot(
+                        dev_total, dev_free, 0, 0,
+                    )),
+                }
+            }
+        });
         let mut slots = Vec::with_capacity(config.engines.len());
         for (idx, engine) in config.engines.iter().enumerate() {
             let raw = config.raw_engines.get(idx);
@@ -528,6 +595,7 @@ impl ResidencyManager {
                     model_dir: engine.model_dir.clone(),
                     context_limit: engine.context_limit,
                     worker_config_json,
+                    engine: engine.clone(),
                 },
                 phase: SlotPhase::Dormant,
                 inflight: 0,
@@ -535,7 +603,7 @@ impl ResidencyManager {
                 failed_at: None,
                 last_used_seq: 0,
                 owner_id,
-                resident_alloc: None,
+                resident_allocs: Vec::new(),
             });
         }
         let vram_baseline_mib = initial_reading.map(|reading| reading.used_mib);
@@ -572,6 +640,7 @@ impl ResidencyManager {
         let host_weight_backing_enabled = host_weight_backing_enabled();
         Ok(Self {
             policy,
+            backend_domain,
             binary,
             vram_probe,
             vram_baseline_mib,
@@ -594,7 +663,6 @@ impl ResidencyManager {
             ledger,
             switch_lock: Arc::new(tokio::sync::Mutex::new(())),
             inflight_zero: Notify::new(),
-            spawn_seq: AtomicU64::new(0),
         })
     }
 
@@ -612,6 +680,17 @@ impl ResidencyManager {
     #[cfg(test)]
     pub(crate) fn resource_ledger_arc(&self) -> &Arc<ResourceLedger> {
         &self.ledger
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_owner_id(&self, engine_id: &str) -> Option<ResourceOwnerId> {
+        self.inner
+            .lock()
+            .unwrap_or_else(poison)
+            .slots
+            .iter()
+            .find(|s| s.spec.id == engine_id)
+            .map(|s| s.owner_id)
     }
 
     pub(crate) fn headroom_input(
@@ -789,7 +868,7 @@ impl ResidencyManager {
 
     pub(crate) fn snapshot(&self) -> (Vec<ManagedEngineRow>, ResidencySummary) {
         let inner = self.inner.lock().unwrap_or_else(poison);
-        let mut resident_engine = None;
+        let mut resident_engines = Vec::new();
         let rows = inner
             .slots
             .iter()
@@ -805,7 +884,7 @@ impl ResidencyManager {
                         ("busy", "draining", true, slot.spec.context_limit, None)
                     }
                     SlotPhase::Resident(worker) if worker.is_alive() => {
-                        resident_engine = Some(slot.spec.id.clone());
+                        resident_engines.push(slot.spec.id.clone());
                         let state = if slot.inflight > 0 { "busy" } else { "ready" };
                         (
                             state,
@@ -858,6 +937,7 @@ impl ResidencyManager {
             let store = self.retained_backings.lock().unwrap_or_else(poison);
             store.summary()
         };
+        let resident_engine = resident_engines.first().cloned();
         let summary = ResidencySummary {
             max_resident: self.policy.max_resident,
             drain_timeout_secs: self.policy.drain_timeout_secs,
@@ -866,6 +946,7 @@ impl ResidencyManager {
             vram_baseline_mib: self.vram_baseline_mib,
             total_switches: inner.switch_seq,
             resident_engine,
+            resident_engines,
             predictive_staging_enabled: self.predictive_staging_enabled,
             predictive_staging_selection_reason: self.predictive_staging_selection_reason,
             host_weight_backing_enabled: self.host_weight_backing_enabled,
@@ -990,26 +1071,63 @@ impl ResidencyManager {
         if let Some(failure) = in_cooldown {
             return Err(failure);
         }
-        // 1. Resolve target model directory, mark active switch target, and identify victim(s).
-        let (target_model_dir, victim) = {
+        // 1. Reap all crashed/exited resident slots first so their stale ledger allocations are
+        //    reclaimed immediately; then select one live LRU victim only if live slots still fill
+        //    `self.policy.max_resident`.
+        let (
+            target_model_dir,
+            target_owner_id,
+            target_engine,
+            dead_victims,
+            lru_victim,
+            live_count_after_dead,
+            remaining_live_residents,
+        ) = {
             let mut inner = self.inner.lock().unwrap_or_else(poison);
-            let Some(target_dir) = inner
+            let Some((target_dir, target_owner_id, target_engine)) = inner
                 .slots
                 .iter()
                 .find(|s| s.spec.id == target_id)
-                .map(|s| s.spec.model_dir.clone())
+                .map(|s| (s.spec.model_dir.clone(), s.owner_id, s.spec.engine.clone()))
             else {
                 return Err(format!("unknown managed engine {target_id}"));
             };
             inner.switching_target = Some(target_id.to_string());
-            let victim_idx = inner
+            let mut dead_victims = Vec::new();
+            for slot in &mut inner.slots {
+                if matches!(&slot.phase, SlotPhase::Resident(w) if !w.is_alive()) {
+                    let old_phase = std::mem::replace(&mut slot.phase, SlotPhase::Draining);
+                    let worker = match old_phase {
+                        SlotPhase::Resident(w) => w,
+                        _ => unreachable!("filtered on Resident"),
+                    };
+                    dead_victims.push((slot.spec.id.clone(), slot.spec.model_dir.clone(), worker));
+                }
+            }
+            let live_count = inner
                 .slots
                 .iter()
-                .enumerate()
-                .filter(|(_, s)| matches!(s.phase, SlotPhase::Resident(_)))
-                .min_by_key(|(_, s)| s.last_used_seq)
-                .map(|(i, _)| i);
-            let victim = victim_idx.map(|idx| {
+                .filter(|s| matches!(&s.phase, SlotPhase::Resident(w) if w.is_alive()))
+                .count();
+            let lru_idx = if live_count < self.policy.max_resident {
+                None
+            } else {
+                // Prefer evicting an idle LRU resident worker (`inflight == 0`) over an actively
+                // leased worker (`inflight > 0`) when co-resident slots are full.
+                inner
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| matches!(&s.phase, SlotPhase::Resident(w) if w.is_alive()))
+                    .min_by_key(|(_, s)| (s.inflight > 0, s.last_used_seq))
+                    .map(|(i, _)| i)
+            };
+            let remaining = if lru_idx.is_some() {
+                live_count.saturating_sub(1)
+            } else {
+                live_count
+            };
+            let lru_victim = lru_idx.map(|idx| {
                 let slot = &mut inner.slots[idx];
                 let old_phase = std::mem::replace(&mut slot.phase, SlotPhase::Draining);
                 let worker = match old_phase {
@@ -1018,11 +1136,19 @@ impl ResidencyManager {
                 };
                 (slot.spec.id.clone(), slot.spec.model_dir.clone(), worker)
             });
-            (target_dir, victim)
+            (
+                target_dir,
+                target_owner_id,
+                target_engine,
+                dead_victims,
+                lru_victim,
+                live_count,
+                remaining,
+            )
         };
         let _switching_guard = SwitchTargetGuard { inner: &self.inner };
         // Cancel and join any prior background PTE-promotion job off the Tokio worker thread
-        // before probing page cache, starting predictive staging, or draining/reclaiming the victim.
+        // before probing page cache, starting predictive staging, or draining/reclaiming victims.
         self.cancel_backing_promote_async().await;
 
         let probe_before_dir = target_model_dir.clone();
@@ -1033,7 +1159,7 @@ impl ResidencyManager {
                 .flatten();
 
         // Adopt any matching proactive staging job, or launch drain-overlapped advisory warming
-        // when predictive staging is opted in and a victim is about to drain.
+        // when predictive staging is opted in and at least one victim is about to drain.
         let taken_stage = self.active_stage.lock().unwrap_or_else(poison).take();
         let mut stage_job: Option<ActiveStageJob> = match taken_stage {
             Some(job) if job.target_id() == target_id => Some(job),
@@ -1044,7 +1170,10 @@ impl ResidencyManager {
             }
             None => None,
         };
-        if stage_job.is_none() && self.predictive_staging_enabled && victim.is_some() {
+        if stage_job.is_none()
+            && self.predictive_staging_enabled
+            && (lru_victim.is_some() || !dead_victims.is_empty())
+        {
             let stage_id = target_id.to_string();
             let stage_dir = target_model_dir.clone();
             let pre_probe = target_page_cache_before.clone();
@@ -1061,9 +1190,37 @@ impl ResidencyManager {
         }
         let overlap_began = Instant::now();
 
-        let victim_meta = victim
+        let victim_meta = lru_victim
             .as_ref()
+            .or_else(|| dead_victims.last())
             .map(|(id, dir, _)| (id.clone(), dir.clone()));
+        let mut last_dead_outcome: Option<VictimDrainOutcome> = None;
+        for dead in dead_victims {
+            let remaining_for_dead = if lru_victim.is_some() {
+                live_count_after_dead
+            } else {
+                remaining_live_residents
+            };
+            match self
+                .drain_victim_phase(
+                    target_id,
+                    &target_model_dir,
+                    target_page_cache_before.as_ref(),
+                    Some(dead),
+                    remaining_for_dead,
+                )
+                .await
+            {
+                Ok(outcome) => last_dead_outcome = Some(outcome),
+                Err(err) => {
+                    if let Some(job) = stage_job.take() {
+                        self.cancel_stage_job_async(job, "victim_drain_failed")
+                            .await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
         let VictimDrainOutcome {
             from_engine,
             wait_inflight_ms,
@@ -1075,23 +1232,27 @@ impl ResidencyManager {
             vram_within_baseline,
             drain_outcome,
             victim_page_cache,
-        } = match self
-            .drain_victim_phase(
-                target_id,
-                &target_model_dir,
-                target_page_cache_before.as_ref(),
-                victim,
-            )
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                if let Some(job) = stage_job.take() {
-                    self.cancel_stage_job_async(job, "victim_drain_failed")
-                        .await;
+        } = match (lru_victim, last_dead_outcome) {
+            (None, Some(dead_outcome)) => dead_outcome,
+            (maybe_lru, _) => match self
+                .drain_victim_phase(
+                    target_id,
+                    &target_model_dir,
+                    target_page_cache_before.as_ref(),
+                    maybe_lru,
+                    remaining_live_residents,
+                )
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    if let Some(job) = stage_job.take() {
+                        self.cancel_stage_job_async(job, "victim_drain_failed")
+                            .await;
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
+            },
         };
 
         let overlapped_with_drain_ms = if from_engine.is_some() {
@@ -1099,6 +1260,188 @@ impl ResidencyManager {
         } else {
             0.0
         };
+
+        // 1b. Pre-spawn aggregate physical-memory admission and authoritative ResourceLedger /
+        //     HostLedger reservation when adding a co-resident worker alongside live worker(s).
+        //     Refuses before spawn, keeping target Dormant and live residents undisturbed.
+        let mut dev_reservations: Vec<(ResourceCategory, LedgerReservation)> = Vec::new();
+        let mut host_staging_reservation: Option<LedgerReservation> = None;
+        let mut host_persistent_reservation: Option<LedgerReservation> = None;
+        let mut step1b_vram_used_mib: Option<u64> = None;
+        if remaining_live_residents > 0 {
+            let others_promised = match HostLedger::try_others_promised_bytes() {
+                Ok(promised) => promised,
+                Err(err) => {
+                    if let Some(job) = stage_job.take() {
+                        self.cancel_stage_job_async(job, "co_resident_host_ledger_failed")
+                            .await;
+                    }
+                    return Err(format!(
+                        "memory_plan: co-resident admission refused for {target_id}: HostLedger check failed: {err:?}"
+                    ));
+                }
+            };
+            self.ledger.record_host_ledger_promises(others_promised);
+
+            let backend_domain = self.backend_domain;
+            let host_domain = self.ledger.canonical_host_domain();
+            let host_cap = self.ledger.domain_capacity(host_domain);
+            let host_avail_mib = (backend_domain == PhysicalBackendDomain::DiscreteGpu
+                && host_cap > 0)
+                .then(|| self.ledger.domain_headroom(host_domain) / MIB_BYTES);
+            let probe = Arc::clone(&self.vram_probe);
+            let engine_for_plan = target_engine.clone();
+            let id_for_plan = target_id.to_string();
+            let admission = tokio::task::spawn_blocking(move || {
+                let reading = probe();
+                let demand = check_co_resident_physical_admission_for_domain(
+                    &id_for_plan,
+                    &engine_for_plan,
+                    reading,
+                    backend_domain,
+                    host_avail_mib,
+                )?;
+                Ok::<(RuntimeMemoryDemand, Option<u64>), String>((
+                    demand,
+                    reading.map(|r| r.used_mib),
+                ))
+            })
+            .await
+            .map_err(|e| format!("memory_plan: co-resident admission probe failed: {e}"))?;
+
+            let (demand, probed_used_mib) = match admission {
+                Ok(ok) => ok,
+                Err(err) => {
+                    if let Some(job) = stage_job.take() {
+                        self.cancel_stage_job_async(job, "co_resident_admission_refused")
+                            .await;
+                    }
+                    tracing::warn!(
+                        operation = "co_resident_admission",
+                        engine = target_id,
+                        family = target_engine.family.as_str(),
+                        slots = remaining_live_residents,
+                        outcome = "refused",
+                        reason = "physical_vram_or_plan_refused",
+                        "co-resident pre-spawn admission refused"
+                    );
+                    return Err(err);
+                }
+            };
+            step1b_vram_used_mib = probed_used_mib;
+
+            let dev_domain = self.ledger.canonical_device_domain();
+            let reserve_result: Result<(), String> = (|| {
+                if self.ledger.domain_capacity(dev_domain) > 0 {
+                    let weights_and_exp = demand
+                        .weights_device_bytes
+                        .saturating_add(demand.expansion_and_repack_bytes);
+                    let ws_and_headroom = demand
+                        .workspace_and_peak_bytes
+                        .saturating_add(demand.headroom_bytes);
+                    for (cat, bytes) in [
+                        (ResourceCategory::DenseWeights, weights_and_exp),
+                        (ResourceCategory::GlobalKv, demand.inference_state_bytes),
+                        (ResourceCategory::ExecutionWorkspace, ws_and_headroom),
+                        (
+                            ResourceCategory::StagingBuffers,
+                            demand.persistent_and_staging_bytes,
+                        ),
+                    ] {
+                        if bytes == 0 {
+                            continue;
+                        }
+                        let res = self
+                            .ledger
+                            .try_reserve(target_owner_id, dev_domain, cat, bytes)
+                            .map_err(|reserve_err| {
+                                format!(
+                                    "memory_plan: co-resident admission refused for {target_id}: {} ({} bytes requested in {cat:?}, {} bytes headroom available)",
+                                    reserve_err.reason,
+                                    reserve_err.requested_bytes,
+                                    reserve_err.available_bytes,
+                                )
+                            })?;
+                        dev_reservations.push((cat, res));
+                    }
+                }
+                if host_cap > 0 && backend_domain == PhysicalBackendDomain::DiscreteGpu {
+                    if demand.host_persistent_bytes > 0 {
+                        let res = self
+                            .ledger
+                            .try_reserve(
+                                target_owner_id,
+                                host_domain,
+                                ResourceCategory::ExpertWeights,
+                                demand.host_persistent_bytes,
+                            )
+                            .map_err(|reserve_err| {
+                                format!(
+                                    "memory_plan: co-resident host-RAM admission refused for {target_id}: {} ({} bytes persistent requested, {} bytes headroom available)",
+                                    reserve_err.reason,
+                                    reserve_err.requested_bytes,
+                                    reserve_err.available_bytes,
+                                )
+                            })?;
+                        host_persistent_reservation = Some(res);
+                    }
+                    let host_transient = demand
+                        .total_host_bytes()
+                        .saturating_sub(demand.host_persistent_bytes);
+                    if host_transient > 0 {
+                        let res = self
+                            .ledger
+                            .try_reserve(
+                                target_owner_id,
+                                host_domain,
+                                ResourceCategory::StagingBuffers,
+                                host_transient,
+                            )
+                            .map_err(|reserve_err| {
+                                format!(
+                                    "memory_plan: co-resident host-staging admission refused for {target_id}: {} ({} bytes staging requested, {} bytes headroom available)",
+                                    reserve_err.reason,
+                                    reserve_err.requested_bytes,
+                                    reserve_err.available_bytes,
+                                )
+                            })?;
+                        host_staging_reservation = Some(res);
+                    }
+                }
+                Ok(())
+            })();
+
+            if let Err(err) = reserve_result {
+                dev_reservations.clear();
+                drop(host_staging_reservation.take());
+                drop(host_persistent_reservation.take());
+                if let Some(job) = stage_job.take() {
+                    self.cancel_stage_job_async(job, "co_resident_ledger_refused")
+                        .await;
+                }
+                tracing::warn!(
+                    operation = "co_resident_admission",
+                    engine = target_id,
+                    family = target_engine.family.as_str(),
+                    slots = remaining_live_residents,
+                    bytes = demand.total_device_bytes(),
+                    outcome = "refused",
+                    reason = "ledger_headroom_exhausted",
+                    "co-resident ResourceLedger reservation refused"
+                );
+                return Err(err);
+            }
+            tracing::info!(
+                operation = "co_resident_admission",
+                engine = target_id,
+                family = target_engine.family.as_str(),
+                slots = remaining_live_residents,
+                bytes = demand.total_device_bytes(),
+                outcome = "admitted",
+                "co-resident pre-spawn admission succeeded"
+            );
+        }
+
         let predictive_stage = match stage_job {
             Some(job) => {
                 let selection_reason = self.predictive_staging_selection_reason;
@@ -1128,6 +1471,11 @@ impl ResidencyManager {
             None
         };
 
+        let before_load_mib = match step1b_vram_used_mib.or(vram_after_unload_mib) {
+            Some(used) => Some(used),
+            None => self.probe_used_vram_mib().await.or(self.vram_baseline_mib),
+        };
+
         // 2. Mark target as Loading and spawn its worker process.
         let spec = {
             let mut inner = self.inner.lock().unwrap_or_else(poison);
@@ -1149,9 +1497,12 @@ impl ResidencyManager {
                 dev_domain, headroom.capacity_bytes, headroom.committed_physical_bytes
             );
         }
-        let stage_guard = match StageGuard::acquire(&spec.model_dir) {
+        let stage_guard = match StageGuard::acquire(&spec.engine) {
             Ok(guard) => guard,
             Err(error) => {
+                dev_reservations.clear();
+                drop(host_staging_reservation.take());
+                drop(host_persistent_reservation.take());
                 let msg = format!("target {target_id}: {error}");
                 self.finish_failed_load(target_id, &msg, predictive_stage.as_ref());
                 return Err(msg);
@@ -1161,22 +1512,45 @@ impl ResidencyManager {
 
         let load_began = Instant::now();
         let binary = self.binary.clone();
-        let seq = self.spawn_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let seq = SPAWN_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         let load_timeout = Duration::from_secs(self.policy.load_timeout_secs);
         let spawn_result = tokio::task::spawn_blocking(move || {
             spawn_and_wait_ready(&spec, binary, seq, load_timeout, stage_key.as_deref())
         })
         .await;
         drop(stage_guard);
+        drop(host_staging_reservation.take());
         let (worker, worker_io, load_profile) = match spawn_result {
             Ok(Ok((worker, worker_io, load_profile))) => {
                 (Arc::new(worker), worker_io, load_profile)
             }
             Ok(Err(error)) => {
+                dev_reservations.clear();
+                drop(host_persistent_reservation.take());
+                tracing::warn!(
+                    operation = "residency_switch",
+                    engine = target_id,
+                    family = target_engine.family.as_str(),
+                    slots = remaining_live_residents,
+                    outcome = "spawn_failed",
+                    reason = "worker_startup_error",
+                    "residency worker failed before reporting ready"
+                );
                 self.finish_failed_load(target_id, &error, predictive_stage.as_ref());
                 return Err(error);
             }
             Err(join_err) => {
+                dev_reservations.clear();
+                drop(host_persistent_reservation.take());
+                tracing::warn!(
+                    operation = "residency_switch",
+                    engine = target_id,
+                    family = target_engine.family.as_str(),
+                    slots = remaining_live_residents,
+                    outcome = "spawn_failed",
+                    reason = "spawn_task_panicked",
+                    "residency spawn task failed"
+                );
                 let error = format!("target {target_id} spawn task failed: {join_err}");
                 self.finish_failed_load(target_id, &error, predictive_stage.as_ref());
                 return Err(error);
@@ -1184,10 +1558,7 @@ impl ResidencyManager {
         };
         let load_ms = load_began.elapsed().as_secs_f64() * 1000.0;
         let vram_after_load_mib = self.probe_used_vram_mib().await;
-        let vram_loaded_delta_mib = match (
-            vram_after_load_mib,
-            vram_after_unload_mib.or(self.vram_baseline_mib),
-        ) {
+        let vram_loaded_delta_mib = match (vram_after_load_mib, before_load_mib) {
             (Some(after), Some(base)) => Some(after as i64 - base as i64),
             _ => None,
         };
@@ -1198,7 +1569,6 @@ impl ResidencyManager {
                 .ok()
                 .flatten();
         let total_switch_ms = total_began.elapsed().as_secs_f64() * 1000.0;
-        let post_load_mib = self.probe_used_vram_mib().await;
 
         let promote_candidate = self.host_weight_backing_enabled
             && !is_integrated_uma_host()
@@ -1219,8 +1589,26 @@ impl ResidencyManager {
             false
         };
 
+        // Reconcile this worker's incremental VRAM delta and persistent host reservation with
+        // ResourceLedger before locking `inner` so `self.inner` and `self.ledger` never nest.
+        let baseline = before_load_mib.unwrap_or(0);
+        let measured_delta_bytes =
+            vram_after_load_mib.map(|used| used.saturating_sub(baseline).saturating_mul(MIB_BYTES));
+        let delta_bytes = measured_delta_bytes.unwrap_or(0);
+        let mut resident_allocs = reconcile_device_reservations(
+            &self.ledger,
+            target_owner_id,
+            dev_domain,
+            dev_reservations,
+            measured_delta_bytes,
+            target_id,
+        );
+        if let Some(res) = host_persistent_reservation.take() {
+            resident_allocs.push(res.commit());
+        }
+
         // 3. Install Resident worker, record receipt, and immediately acquire caller's lease.
-        let (receipt, lease) = {
+        let (receipt, lease, resident_count) = {
             let mut inner = self.inner.lock().unwrap_or_else(poison);
             inner.use_seq = inner.use_seq.saturating_add(1);
             let use_seq = inner.use_seq;
@@ -1235,19 +1623,12 @@ impl ResidencyManager {
             slot.load_count = slot.load_count.saturating_add(1);
             slot.inflight += 1;
             slot.last_used_seq = use_seq;
-            let baseline = self.vram_baseline_mib.unwrap_or(0);
-            let dev = self.ledger.canonical_device_domain();
-            slot.resident_alloc = post_load_mib.and_then(|used| {
-                let delta = used.saturating_sub(baseline).saturating_mul(MIB_BYTES);
-                (delta > 0 && self.ledger.domain_capacity(dev) > 0).then(|| {
-                    self.ledger.record_committed(
-                        slot.owner_id,
-                        dev,
-                        ResourceCategory::DenseWeights,
-                        delta,
-                    )
-                })
-            });
+            slot.resident_allocs = resident_allocs;
+            let resident_count = inner
+                .slots
+                .iter()
+                .filter(|s| matches!(s.phase, SlotPhase::Resident(_)))
+                .count();
             let receipt = SwitchReceipt {
                 switch_id,
                 from_engine,
@@ -1282,8 +1663,18 @@ impl ResidencyManager {
                 engine_id: target_id.to_string(),
                 worker,
             };
-            (receipt, lease)
+            (receipt, lease, resident_count)
         };
+        tracing::info!(
+            operation = "residency_switch",
+            engine = target_id,
+            family = target_engine.family.as_str(),
+            slots = resident_count,
+            bytes = delta_bytes,
+            outcome = "loaded",
+            elapsed_ms = round2(total_switch_ms),
+            "residency worker loaded"
+        );
         if promote_allowed {
             self.start_backing_promote(target_id).await;
         }
@@ -1297,6 +1688,7 @@ impl ResidencyManager {
         target_model_dir: &Path,
         target_page_cache_before: Option<&PageCacheResidency>,
         victim: Option<(String, PathBuf, Arc<LiveWorker>)>,
+        remaining_live_residents: usize,
     ) -> Result<VictimDrainOutcome, String> {
         let mut out = VictimDrainOutcome {
             from_engine: None,
@@ -1349,6 +1741,7 @@ impl ResidencyManager {
                 .ok()
                 .flatten();
 
+        let victim_was_alive = victim_worker.is_alive();
         let drain_timeout = Duration::from_secs(self.policy.drain_timeout_secs);
         let drain_began = Instant::now();
         let outcome =
@@ -1416,13 +1809,29 @@ impl ResidencyManager {
         }
         out.drain_outcome = Some(outcome);
 
+        // Verify GPU VRAM settled after unloading the victim. When `remaining_live_residents == 0`,
+        // compare against startup baseline; when co-resident workers remain alive, verify release
+        // relative to `vram_before_unload_mib`.
         let verify_began = Instant::now();
         let baseline = self.vram_baseline_mib;
         let tolerance = self.policy.vram_tolerance_mib;
+        let before_mib = out.vram_before_unload_mib;
         let probe = Arc::clone(&self.vram_probe);
         let (after_mib, within) = tokio::task::spawn_blocking(move || {
             let deadline = Instant::now() + VRAM_SETTLE_TIMEOUT;
             let mut last = probe().map(|r| r.used_mib);
+            if remaining_live_residents > 0 {
+                if victim_was_alive {
+                    while let (Some(used), Some(before)) = (last, before_mib) {
+                        if used < before || Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(VRAM_SETTLE_POLL);
+                        last = probe().map(|r| r.used_mib);
+                    }
+                }
+                return (last, None);
+            }
             while let (Some(used), Some(base)) = (last, baseline) {
                 if used <= base.saturating_add(tolerance) {
                     return (Some(used), Some(true));
@@ -1455,12 +1864,81 @@ impl ResidencyManager {
             );
         }
 
-        let mut inner = self.inner.lock().unwrap_or_else(poison);
-        if let Some(slot) = inner.slots.iter_mut().find(|s| s.spec.id == victim_id) {
-            slot.phase = SlotPhase::Dormant;
-            slot.resident_alloc = None;
-        }
+        let evicted_allocs = {
+            let mut inner = self.inner.lock().unwrap_or_else(poison);
+            if let Some(slot) = inner.slots.iter_mut().find(|s| s.spec.id == victim_id) {
+                slot.phase = SlotPhase::Dormant;
+                std::mem::take(&mut slot.resident_allocs)
+            } else {
+                Vec::new()
+            }
+        };
+        let released_alloc_bytes = evicted_allocs
+            .iter()
+            .map(CommittedAllocation::backed_bytes)
+            .fold(0u64, u64::saturating_add);
+        drop(evicted_allocs);
+        tracing::info!(
+            operation = "residency_evict",
+            engine = %victim_id,
+            slots = remaining_live_residents,
+            bytes = released_alloc_bytes,
+            outcome = if out.drain_outcome.as_ref().is_some_and(|d| d.forced_kill) {
+                "forced_kill"
+            } else {
+                "drained"
+            },
+            elapsed_ms = round2(out.drain_and_unload_ms),
+            "residency victim drained"
+        );
         Ok(out)
+    }
+
+    /// Explicitly drains and unloads one resident worker cleanly inside the serialized residency
+    /// lock, returning `Ok(true)` if a resident (or crashed) slot was unloaded.
+    #[cfg(test)]
+    pub(crate) async fn unload_engine(&self, target_id: &str) -> Result<bool, String> {
+        let _switch_guard = self.switch_lock.lock().await;
+        let (victim, remaining_live_residents) = {
+            let mut inner = self.inner.lock().unwrap_or_else(poison);
+            let Some(idx) = inner.slots.iter().position(|s| s.spec.id == target_id) else {
+                return Err(format!("unknown managed engine {target_id}"));
+            };
+            let live_count = inner
+                .slots
+                .iter()
+                .filter(|s| matches!(&s.phase, SlotPhase::Resident(w) if w.is_alive()))
+                .count();
+            if !matches!(inner.slots[idx].phase, SlotPhase::Resident(_)) {
+                return Ok(false);
+            }
+            let old_phase = std::mem::replace(&mut inner.slots[idx].phase, SlotPhase::Draining);
+            let worker = match old_phase {
+                SlotPhase::Resident(w) => w,
+                _ => unreachable!("checked Resident"),
+            };
+            let remaining = if worker.is_alive() {
+                live_count.saturating_sub(1)
+            } else {
+                live_count
+            };
+            let slot = &inner.slots[idx];
+            (
+                (slot.spec.id.clone(), slot.spec.model_dir.clone(), worker),
+                remaining,
+            )
+        };
+        let victim_id = victim.0.clone();
+        let victim_dir = victim.1.clone();
+        self.drain_victim_phase(
+            &victim_id,
+            &victim_dir,
+            None,
+            Some(victim),
+            remaining_live_residents,
+        )
+        .await?;
+        Ok(true)
     }
 
     fn finish_failed_load(
@@ -1480,12 +1958,17 @@ impl ResidencyManager {
         if let Some(backing) = failed_backing {
             let _ = backing.reclaim_under_pressure();
         }
-        let mut inner = self.inner.lock().unwrap_or_else(poison);
-        if let Some(slot) = inner.slots.iter_mut().find(|s| s.spec.id == target_id) {
-            slot.phase = SlotPhase::Failed(error.to_string());
-            slot.failed_at = Some(Instant::now());
-            slot.resident_alloc = None;
-        }
+        let released_allocs = {
+            let mut inner = self.inner.lock().unwrap_or_else(poison);
+            if let Some(slot) = inner.slots.iter_mut().find(|s| s.spec.id == target_id) {
+                slot.phase = SlotPhase::Failed(error.to_string());
+                slot.failed_at = Some(Instant::now());
+                std::mem::take(&mut slot.resident_allocs)
+            } else {
+                Vec::new()
+            }
+        };
+        drop(released_allocs);
     }
 
     /// Gracefully drains and stops every resident worker synchronously on coordinator shutdown.
@@ -1493,19 +1976,20 @@ impl ResidencyManager {
         self.cancel_predictive_stage();
         self.stop_backing_promote();
         let _ = reclaim_all_retained_backings(&self.retained_backings);
-        let residents: Vec<(String, Arc<LiveWorker>)> = {
+        let (residents, allocs): (Vec<(String, Arc<LiveWorker>)>, Vec<CommittedAllocation>) = {
             let mut inner = self.inner.lock().unwrap_or_else(poison);
             let mut list = Vec::new();
+            let mut allocs = Vec::new();
             for slot in &mut inner.slots {
+                allocs.extend(std::mem::take(&mut slot.resident_allocs));
                 if matches!(slot.phase, SlotPhase::Resident(_)) {
                     let old = std::mem::replace(&mut slot.phase, SlotPhase::Dormant);
-                    slot.resident_alloc = None;
                     if let SlotPhase::Resident(worker) = old {
                         list.push((slot.spec.id.clone(), worker));
                     }
                 }
             }
-            list
+            (list, allocs)
         };
         let timeout = Duration::from_secs(self.policy.drain_timeout_secs);
         for (id, worker) in residents {
@@ -1519,6 +2003,7 @@ impl ResidencyManager {
                 outcome.exit_code
             );
         }
+        drop(allocs);
     }
 
     async fn cancel_backing_promote_async(&self) {
@@ -2194,6 +2679,163 @@ fn parse_vram_csv_line(line: &str) -> Option<VramReading> {
         used_mib,
         total_mib,
     })
+}
+
+/// Strict domain-aware physical admission check before spawning an additional co-resident
+/// worker. Explicitly branches on [`PhysicalBackendDomain`], failing closed on unified-memory
+/// architectures (Apple Silicon / Jetson UMA) until unified co-resident probing is qualified, and
+/// checking loader-derived device + host demand on discrete GPUs.
+fn check_co_resident_physical_admission_for_domain(
+    target_id: &str,
+    engine: &EngineConfig,
+    reading: Option<VramReading>,
+    backend_domain: PhysicalBackendDomain,
+    host_avail_mib: Option<u64>,
+) -> Result<RuntimeMemoryDemand, String> {
+    if backend_domain == PhysicalBackendDomain::UnifiedMemory {
+        return Err(format!(
+            "memory_plan: co-resident admission refused for {target_id}: unified shared-memory co-resident probing and qualification are not yet supported (host RAM and accelerator share PhysicalMemoryDomain::UnifiedMemory; keep max_resident=1)"
+        ));
+    }
+    let Some(vram) = reading else {
+        return Err(format!(
+            "memory_plan: co-resident admission refused for {target_id}: physical GPU VRAM telemetry is unavailable"
+        ));
+    };
+    let demand = super::admission::plan_runtime_memory_demand(engine)?;
+    let free_mib = vram.total_mib.saturating_sub(vram.used_mib);
+    let required_mib = demand.required_mib();
+    if free_mib < required_mib {
+        return Err(format!(
+            "memory_plan: co-resident admission refused for {target_id}: requires at least {required_mib} MiB free VRAM ({}), GPU has {free_mib} MiB free ({}/{} MiB used)",
+            demand.describe_breakdown(),
+            vram.used_mib,
+            vram.total_mib
+        ));
+    }
+    let host_required_mib = demand.required_host_mib();
+    if let Some(avail_mib) = host_avail_mib
+        && host_required_mib > 0
+        && avail_mib < host_required_mib
+    {
+        return Err(format!(
+            "memory_plan: co-resident admission refused for {target_id}: requires {host_required_mib} MiB host RAM for pinned/spilled weights and staging ({}), only {avail_mib} MiB host headroom remains",
+            demand.describe_breakdown(),
+        ));
+    }
+    Ok(demand)
+}
+
+#[cfg(test)]
+fn check_co_resident_physical_admission(
+    target_id: &str,
+    engine: &EngineConfig,
+    reading: Option<VramReading>,
+) -> Result<RuntimeMemoryDemand, String> {
+    check_co_resident_physical_admission_for_domain(
+        target_id,
+        engine,
+        reading,
+        PhysicalBackendDomain::DiscreteGpu,
+        None,
+    )
+}
+
+/// Reconciles pre-spawn component [`LedgerReservation`] handles against the measured post-load
+/// child VRAM delta inside the serialized admission lock, preventing double-charging of already
+/// live slots while preserving category attribution.
+fn reconcile_device_reservations(
+    ledger: &Arc<ResourceLedger>,
+    owner: ResourceOwnerId,
+    dev_domain: PhysicalMemoryDomain,
+    mut reservations: Vec<(ResourceCategory, LedgerReservation)>,
+    measured_delta_bytes: Option<u64>,
+    target_id: &str,
+) -> Vec<CommittedAllocation> {
+    if ledger.domain_capacity(dev_domain) == 0 {
+        reservations.clear();
+        return Vec::new();
+    }
+    if reservations.is_empty() {
+        return match measured_delta_bytes {
+            Some(bytes) if bytes > 0 => vec![ledger.record_committed(
+                owner,
+                dev_domain,
+                ResourceCategory::DenseWeights,
+                bytes,
+            )],
+            _ => Vec::new(),
+        };
+    }
+    let Some(actual_delta) = measured_delta_bytes else {
+        // Post-load probe momentarily failed after admission succeeded: retain full planned
+        // commitments so live VRAM never drops below planned reservation.
+        return reservations
+            .into_iter()
+            .map(|(_, res)| res.commit())
+            .collect();
+    };
+    if actual_delta == 0 {
+        reservations.clear();
+        return Vec::new();
+    }
+
+    let planned_total: u64 = reservations
+        .iter()
+        .map(|(_, r)| r.reserved_bytes())
+        .fold(0u64, u64::saturating_add);
+    let commit_or_reconcile =
+        |cat: ResourceCategory,
+         res: LedgerReservation,
+         portion: u64,
+         committed: &mut Vec<CommittedAllocation>| {
+            match res.commit_bytes(portion, portion, portion) {
+                Ok(alloc) => committed.push(alloc),
+                Err((res, err)) => {
+                    tracing::warn!(
+                        operation = "co_resident_admission",
+                        engine = target_id,
+                        bytes = portion,
+                        reason = err.reason,
+                        outcome = "commit_fallback",
+                        "post-load VRAM reconciliation fallback applied directly to owner"
+                    );
+                    res.cancel();
+                    committed.push(ledger.record_committed(owner, dev_domain, cat, portion));
+                }
+            }
+        };
+
+    let mut committed = Vec::with_capacity(reservations.len());
+    if actual_delta <= planned_total {
+        let mut remaining = actual_delta;
+        for (cat, res) in reservations {
+            if remaining == 0 {
+                res.cancel();
+                continue;
+            }
+            let portion = remaining.min(res.reserved_bytes());
+            remaining = remaining.saturating_sub(portion);
+            commit_or_reconcile(cat, res, portion, &mut committed);
+        }
+        return committed;
+    }
+
+    let overshoot = actual_delta - planned_total;
+    let last_idx = reservations.len() - 1;
+    let weights_idx = reservations
+        .iter()
+        .position(|(cat, _)| *cat == ResourceCategory::DenseWeights)
+        .unwrap_or(last_idx);
+    for (idx, (cat, res)) in reservations.into_iter().enumerate() {
+        let portion = if idx == weights_idx {
+            res.reserved_bytes().saturating_add(overshoot)
+        } else {
+            res.reserved_bytes()
+        };
+        commit_or_reconcile(cat, res, portion, &mut committed);
+    }
+    committed
 }
 
 #[cfg(test)]
@@ -3555,6 +4197,99 @@ httpd.serve_forever()
         );
     }
 
+    fn make_test_engine_config(id: &str, family: &str, model_dir: PathBuf) -> EngineConfig {
+        EngineConfig {
+            id: id.to_string(),
+            model_dir,
+            tokenizer_dir: PathBuf::from("/tmp/tok"),
+            family: family.to_string(),
+            model: Some(id.to_string()),
+            context_limit: Some(4096),
+            fake: None,
+            flash_next: None,
+            qwen36: None,
+            nemotron: None,
+            gemma4: None,
+            think_replay: None,
+            notice_toolwrap: None,
+            spell_check: None,
+            spell_check_terms: None,
+            prefix_reuse: None,
+            kv_cache: None,
+            slo: None,
+        }
+    }
+
+    fn write_test_flint_gguf(path: &Path, full_layers: usize, dense_cols: usize) {
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&8u64.to_le_bytes());
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let push_kv_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+            push_str(buf, k);
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+        push_str(&mut out, "general.architecture");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut out, "flint");
+        push_kv_u32(&mut out, "general.alignment", 32);
+        push_kv_u32(&mut out, "flint.block_count", full_layers as u32);
+        push_kv_u32(&mut out, "flint.attention.head_count_kv", 4);
+        push_kv_u32(&mut out, "flint.attention.key_length", 128);
+        push_kv_u32(&mut out, "flint.attention.sliding_window", 512);
+        push_kv_u32(&mut out, "flint.context_length", 32_768);
+        push_str(&mut out, "flint.attention.sliding_window_pattern");
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&7u32.to_le_bytes());
+        out.extend_from_slice(&(full_layers as u64).to_le_bytes());
+        out.extend(std::iter::repeat_n(0u8, full_layers));
+
+        push_str(&mut out, "blk.0.attn_q.weight");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(dense_cols as u64).to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&crate::weights::GgufType::F16.id().to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        while !out.len().is_multiple_of(32) {
+            out.push(0);
+        }
+        let t0_bytes = (dense_cols * 2).next_multiple_of(32);
+        out.resize(out.len() + t0_bytes, 0);
+        std::fs::write(path, out).unwrap();
+    }
+
+    fn write_test_sensenova_gguf(path: &Path, payload_elems: usize) {
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&2u64.to_le_bytes());
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut out, "general.architecture");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut out, "sensenova_loop");
+        push_str(&mut out, "general.alignment");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&32u32.to_le_bytes());
+        push_str(&mut out, "token_embd.weight");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(payload_elems as u64).to_le_bytes());
+        out.extend_from_slice(&crate::weights::GgufType::F32.id().to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        while !out.len().is_multiple_of(32) {
+            out.push(0);
+        }
+        out.resize(out.len() + payload_elems * 4, 0);
+        std::fs::write(path, out).unwrap();
+    }
+
     #[test]
     fn stage_guard_measures_single_gguf_and_tracks_directory_bytes() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3563,8 +4298,873 @@ httpd.serve_forever()
         assert_eq!(path_regular_file_bytes(&gguf), 4096);
         assert_eq!(path_regular_file_bytes(dir.path()), 4096);
         assert_eq!(path_regular_file_bytes(&dir.path().join("missing")), 0);
+
+        let sense_dir = dir.path().join("sense");
+        std::fs::create_dir_all(&sense_dir).expect("sense_dir");
+        let valid_gguf = sense_dir.join("model.gguf");
+        write_test_sensenova_gguf(&valid_gguf, 1024);
+        let expected_len = std::fs::metadata(&valid_gguf).expect("len").len();
+        let engine = make_test_engine_config("sense", "sensenova", sense_dir);
+        assert_eq!(stage_bytes_for_engine(&engine), expected_len);
+
         // Without HOST_LEDGER enabled in test env, acquire returns an inactive guard cleanly.
-        let g = StageGuard::acquire(&gguf).expect("inactive guard when host ledger disabled");
+        let g = StageGuard::acquire(&engine).expect("inactive guard when host ledger disabled");
         assert!(g.key().is_none());
+    }
+
+    #[test]
+    fn co_resident_admission_enforces_opt_in_and_strict_physical_vram_bounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let corrupt_gguf = dir.path().join("corrupt.gguf");
+        std::fs::write(&corrupt_gguf, vec![0u8; 4 * 1024 * 1024]).expect("write zero gguf");
+        let corrupt_engine = make_test_engine_config("bolt", "gemma4", corrupt_gguf);
+
+        // 0. Corrupt / unresolvable checkpoint fails closed with memory_plan error.
+        let corrupt_err = check_co_resident_physical_admission(
+            "bolt",
+            &corrupt_engine,
+            Some(VramReading {
+                used_mib: 0,
+                total_mib: 24_576,
+            }),
+        )
+        .expect_err("corrupt checkpoint must fail closed");
+        assert!(corrupt_err.starts_with("memory_plan: "), "{corrupt_err}");
+
+        let valid_dir = tempfile::tempdir().expect("valid dir");
+        let valid_gguf = valid_dir.path().join("model.gguf");
+        write_test_sensenova_gguf(&valid_gguf, 262_144);
+        let valid_engine =
+            make_test_engine_config("sense", "sensenova", valid_dir.path().to_path_buf());
+
+        // 1. Missing physical VRAM probe refuses co-resident admission.
+        let no_probe = check_co_resident_physical_admission("sense", &valid_engine, None)
+            .expect_err("missing VRAM probe must refuse");
+        assert!(no_probe.starts_with("memory_plan: "), "{no_probe}");
+
+        // 2. Insufficient free VRAM refuses with full aggregate component breakdown.
+        let tight = check_co_resident_physical_admission(
+            "sense",
+            &valid_engine,
+            Some(VramReading {
+                used_mib: 24_176,
+                total_mib: 24_576,
+            }),
+        )
+        .expect_err("insufficient VRAM must refuse");
+        assert!(tight.contains("requires at least"), "{tight}");
+        assert!(tight.contains("device weights"), "{tight}");
+        assert!(tight.contains("kv/recurrent/qsa state"), "{tight}");
+        assert!(tight.contains("host pinned/spilled"), "{tight}");
+
+        // 2b. Unified-memory backend domain refuses explicitly instead of applying discrete
+        //     `nvidia-smi` formulas on Apple Silicon / Jetson UMA architectures.
+        let unified_err = check_co_resident_physical_admission_for_domain(
+            "sense",
+            &valid_engine,
+            Some(VramReading {
+                used_mib: 1_000,
+                total_mib: 24_576,
+            }),
+            PhysicalBackendDomain::UnifiedMemory,
+            None,
+        )
+        .expect_err("unified domain must fail closed when unimplemented");
+        assert!(
+            unified_err.starts_with("memory_plan: ") && unified_err.contains("unified"),
+            "{unified_err}"
+        );
+
+        // 2c. Tight host RAM headroom (after HostLedger promises) refuses before spawn.
+        let host_tight = check_co_resident_physical_admission_for_domain(
+            "sense",
+            &valid_engine,
+            Some(VramReading {
+                used_mib: 1_000,
+                total_mib: 24_576,
+            }),
+            PhysicalBackendDomain::DiscreteGpu,
+            Some(0),
+        )
+        .expect_err("zero host RAM headroom must refuse host staging demand");
+        assert!(
+            host_tight.starts_with("memory_plan: ") && host_tight.contains("host RAM"),
+            "{host_tight}"
+        );
+
+        // 2d. Recording HostLedger promises reduces HostRam domain headroom identically.
+        let discrete_ledger = Arc::new(ResourceLedger::discrete(
+            24_576 * MIB_BYTES,
+            4_096 * MIB_BYTES,
+        ));
+        let full_host_headroom = discrete_ledger.domain_headroom(PhysicalMemoryDomain::HostRam);
+        assert_eq!(full_host_headroom, 4_096 * MIB_BYTES);
+        discrete_ledger.record_host_ledger_promises(3_900 * MIB_BYTES);
+        assert_eq!(
+            discrete_ledger.domain_headroom(PhysicalMemoryDomain::HostRam),
+            196 * MIB_BYTES
+        );
+
+        // 3. Sufficient free VRAM passes for both valid real checkpoint and fake engine.
+        let demand = check_co_resident_physical_admission(
+            "sense",
+            &valid_engine,
+            Some(VramReading {
+                used_mib: 20_480,
+                total_mib: 24_576,
+            }),
+        )
+        .expect("sufficient VRAM admits valid checkpoint");
+        assert!(demand.required_mib() >= 1024);
+
+        let fake_engine = make_test_engine_config("mock", "fake", PathBuf::from("/tmp/fake"));
+        let fake_demand = check_co_resident_physical_admission(
+            "mock",
+            &fake_engine,
+            Some(VramReading {
+                used_mib: 24_064,
+                total_mib: 24_576,
+            }),
+        )
+        .expect("sufficient VRAM admits fake engine reserve");
+        assert_eq!(fake_demand.required_mib(), 512);
+
+        // 4. Opt-in tri-state matrix: `qualified_default = false`, explicit `1/true/on`,
+        //    `0/false/off/no` rollback, and invalid token error.
+        use crate::server::config::resolve_co_resident_admission_allowed;
+        assert_eq!(resolve_co_resident_admission_allowed(None, None), Ok(false));
+        assert_eq!(
+            resolve_co_resident_admission_allowed(Some(true), None),
+            Ok(true)
+        );
+        assert_eq!(
+            resolve_co_resident_admission_allowed(Some(true), Some("0")),
+            Ok(false)
+        );
+        assert_eq!(
+            resolve_co_resident_admission_allowed(Some(false), Some("1")),
+            Ok(true)
+        );
+        assert!(resolve_co_resident_admission_allowed(None, Some("maybe")).is_err());
+
+        // 5. Config accepts max_resident=2 when co_resident_admission=true, rejects unset or false.
+        let ok_cfg = dir.path().join("ok_max2.json");
+        std::fs::write(
+            &ok_cfg,
+            r#"{
+              "listen": "127.0.0.1:0",
+              "api_key_env": "ENGINESRV_KEY",
+              "residency": { "max_resident": 2, "co_resident_admission": true },
+              "engines": [
+                {"id": "a", "family": "fake", "model_dir": "/tmp/a", "tokenizer_dir": "/tmp/t"},
+                {"id": "b", "family": "fake", "model_dir": "/tmp/b", "tokenizer_dir": "/tmp/t"}
+              ]
+            }"#,
+        )
+        .expect("write ok_max2");
+        let parsed = Config::from_file(&ok_cfg).expect("max_resident=2 admitted when opted in");
+        assert_eq!(parsed.residency.unwrap().max_resident, 2);
+
+        let unset_cfg = dir.path().join("unset_max2.json");
+        std::fs::write(
+            &unset_cfg,
+            r#"{
+              "listen": "127.0.0.1:0",
+              "api_key_env": "ENGINESRV_KEY",
+              "residency": { "max_resident": 2 },
+              "engines": [
+                {"id": "a", "family": "fake", "model_dir": "/tmp/a", "tokenizer_dir": "/tmp/t"},
+                {"id": "b", "family": "fake", "model_dir": "/tmp/b", "tokenizer_dir": "/tmp/t"}
+              ]
+            }"#,
+        )
+        .expect("write unset_max2");
+        assert!(Config::from_file(&unset_cfg).is_err());
+
+        let rollback_cfg = dir.path().join("rollback_max2.json");
+        std::fs::write(
+            &rollback_cfg,
+            r#"{
+              "listen": "127.0.0.1:0",
+              "api_key_env": "ENGINESRV_KEY",
+              "residency": { "max_resident": 2, "co_resident_admission": false },
+              "engines": [
+                {"id": "a", "family": "fake", "model_dir": "/tmp/a", "tokenizer_dir": "/tmp/t"},
+                {"id": "b", "family": "fake", "model_dir": "/tmp/b", "tokenizer_dir": "/tmp/t"}
+              ]
+            }"#,
+        )
+        .expect("write rollback_max2");
+        assert!(Config::from_file(&rollback_cfg).is_err());
+    }
+
+    fn write_vram_tracked_mock_worker(
+        dir: &Path,
+        vram_dir: &Path,
+        weights_json: &str,
+        fail_id: Option<&str>,
+        delays_json: Option<&str>,
+    ) -> PathBuf {
+        std::fs::create_dir_all(vram_dir).expect("vram_dir");
+        let script = dir.join("mock-co-resident-worker.py");
+        let fail_literal = fail_id.map_or_else(|| "None".to_string(), |id| format!("{id:?}"));
+        let delays_literal = delays_json.unwrap_or("{}");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import http.server, json, os, pathlib, signal, socketserver, sys, threading, time
+
+cfg = json.load(open(sys.argv[3]))
+eid = cfg["engines"][0]["id"]
+model = cfg["engines"][0].get("model", eid)
+key = os.environ["ENGINESRV_API_KEY"]
+fail_id = {fail_literal}
+if fail_id is not None and eid == fail_id:
+    sys.stderr.write("simulated co-resident startup failure\n")
+    sys.stderr.flush()
+    sys.exit(2)
+
+delays = {delays_literal}
+if eid in delays:
+    time.sleep(delays[eid])
+
+vram_dir = pathlib.Path({vram_dir:?})
+weights = {weights_json}
+vram_file = vram_dir / eid
+vram_file.write_text(str(weights[eid]))
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        if self.headers.get("authorization") != f"Bearer {{key}}":
+            self.send_response(401); self.end_headers(); return
+        body = json.dumps({{"engines": [{{"id": eid, "model": model, "state": "ready", "context_limit": 1024}}]}}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        if self.headers.get("authorization") != f"Bearer {{key}}":
+            self.send_response(401); self.end_headers(); return
+        n = int(self.headers.get("content-length", "0"))
+        _ = self.rfile.read(n)
+        body = json.dumps({{"choices": [{{"message": {{"content": f"reply-from-{{eid}}"}}}}]}}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+port = httpd.server_address[1]
+
+def on_term(signum, frame):
+    if vram_file.exists():
+        vram_file.unlink()
+    threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+signal.signal(signal.SIGTERM, on_term)
+sys.stdout.write(f"enginesrv listening on 127.0.0.1:{{port}}\n")
+sys.stdout.flush()
+httpd.serve_forever()
+"#
+            ),
+        )
+        .expect("write mock co-resident worker");
+        assert!(
+            Command::new("chmod")
+                .arg("+x")
+                .arg(&script)
+                .status()
+                .expect("chmod")
+                .success()
+        );
+        script
+    }
+
+    fn make_vram_dir_probe(vram_dir: PathBuf, baseline_mib: u64, total_mib: u64) -> VramProbeFn {
+        Arc::new(move || {
+            let mut active = 0u64;
+            if let Ok(entries) = std::fs::read_dir(&vram_dir) {
+                for entry in entries.flatten() {
+                    if let Ok(text) = std::fs::read_to_string(entry.path())
+                        && let Ok(mib) = text.trim().parse::<u64>()
+                    {
+                        active = active.saturating_add(mib);
+                    }
+                }
+            }
+            Some(VramReading {
+                used_mib: baseline_mib.saturating_add(active),
+                total_mib,
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn co_resident_multi_worker_lifecycle_leases_lru_eviction_and_ledger_conservation() {
+        if !python3_available() {
+            eprintln!(
+                "SKIPPED co_resident_multi_worker_lifecycle_leases_lru_eviction_and_ledger_conservation: no python3 in PATH"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vram_dir = dir.path().join("vram-live");
+        let gamma_dir = dir.path().join("gamma-sense");
+        let omega_dir = dir.path().join("omega-flint");
+        std::fs::create_dir_all(&gamma_dir).expect("gamma_dir");
+        std::fs::create_dir_all(&omega_dir).expect("omega_dir");
+        write_test_sensenova_gguf(&gamma_dir.join("model.gguf"), 262_144);
+        // 16 full layers @ 32K ctx (~1024 MiB KV + ~1474 MiB runtime/headroom = ~2498 MiB demand).
+        write_test_flint_gguf(&omega_dir.join("model.gguf"), 16, 256);
+
+        let script = write_vram_tracked_mock_worker(
+            dir.path(),
+            &vram_dir,
+            r#"{"alpha": 21500, "beta": 500, "gamma": 1400, "omega": 2600}"#,
+            None,
+            None,
+        );
+
+        let cfg_path = dir.path().join("co-resident.json");
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "listen": "127.0.0.1:0",
+                "api_key_env": "ENGINESRV_KEY",
+                "residency": {
+                    "max_resident": 2,
+                    "co_resident_admission": true,
+                    "drain_timeout_secs": 10,
+                    "load_timeout_secs": 15,
+                    "vram_tolerance_mib": 128
+                },
+                "engines": [
+                    {"id": "alpha", "family": "fake", "model": "alpha", "model_dir": "/tmp/a", "tokenizer_dir": "/tmp/t"},
+                    {"id": "beta", "family": "fake", "model": "beta", "model_dir": "/tmp/b", "tokenizer_dir": "/tmp/t"},
+                    {"id": "gamma", "family": "sensenova", "model": "gamma", "model_dir": gamma_dir, "tokenizer_dir": gamma_dir},
+                    {
+                        "id": "omega",
+                        "family": "flint",
+                        "model": "omega",
+                        "model_dir": omega_dir,
+                        "tokenizer_dir": "/tmp/t",
+                        "context_limit": 32768
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write cfg");
+        let config = Config::from_file(&cfg_path).expect("parse co-resident config");
+        let policy = config.residency.clone().expect("policy");
+        let probe = make_vram_dir_probe(vram_dir, 1000, 24576);
+
+        let manager = Arc::new(
+            ResidencyManager::from_config_with(&config, policy, Some(script), probe)
+                .expect("manager"),
+        );
+        let state =
+            Arc::new(AppState::new(testkit::API_KEY, vec![]).with_residency(Arc::clone(&manager)));
+        let app = router(state);
+        let ledger = manager.resource_ledger_arc();
+        let dev = ledger.canonical_device_domain();
+        let baseline_dev_committed = ledger.snapshot().domain(dev).committed_physical_bytes();
+        let alpha_owner = manager.slot_owner_id("alpha").expect("alpha owner");
+        let beta_owner = manager.slot_owner_id("beta").expect("beta owner");
+        let gamma_owner = manager.slot_owner_id("gamma").expect("gamma owner");
+
+        // 1. Load alpha (21,500 MiB) via HTTP router: leaves 2,076 MiB free out of 24,576 MiB.
+        let (st, _, body) = testkit::send(
+            &app,
+            testkit::post_json(
+                "/v1/chat/completions",
+                &json!({"model": "alpha", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body).contains("reply-from-alpha"));
+        let (_, snap_after_a) = manager.snapshot();
+        assert_eq!(snap_after_a.resident_engines, vec!["alpha".to_string()]);
+        assert_eq!(
+            ledger.owner_snapshot(alpha_owner).unwrap().backed_bytes,
+            21_500 * MIB_BYTES
+        );
+
+        // 2. Request omega (~2,498 MiB flint demand > 2,076 MiB free) over HTTP router while
+        //    alpha is live: must return HTTP 409 (`error.code == "memory_plan"` with full
+        //    component details, no Retry-After), leave omega Dormant, and let alpha keep serving.
+        let (st, headers, bytes) = testkit::send(
+            &app,
+            testkit::post_json(
+                "/v1/chat/completions",
+                &json!({"model": "omega", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert!(!headers.contains_key("retry-after"));
+        let err_json: Value = serde_json::from_slice(&bytes).expect("409 json");
+        assert_eq!(err_json["error"]["code"], "memory_plan");
+        let err_msg = err_json["error"]["message"]
+            .as_str()
+            .expect("error message");
+        assert!(
+            err_msg.contains("requires at least") && err_msg.contains("kv/recurrent/qsa state"),
+            "{err_msg}"
+        );
+
+        // Alpha continues serving 200 OK cleanly after omega's 409 refusal.
+        let (st_a, _, body_a) = testkit::send(
+            &app,
+            testkit::post_json(
+                "/v1/chat/completions",
+                &json!({"model": "alpha", "messages": [{"role": "user", "content": "still up"}]}),
+            ),
+        )
+        .await;
+        assert_eq!(st_a, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body_a).contains("reply-from-alpha"));
+
+        let (rows_after_refusal, sum_after_refusal) = manager.snapshot();
+        assert_eq!(
+            sum_after_refusal.resident_engines,
+            vec!["alpha".to_string()]
+        );
+        let omega_row = rows_after_refusal
+            .iter()
+            .find(|r| r.id == "omega")
+            .expect("omega row");
+        assert_eq!(
+            (omega_row.state, omega_row.residency_state),
+            ("stopped", "dormant")
+        );
+        assert!(omega_row.error.is_none());
+        assert_eq!(ledger.snapshot().domain(dev).outstanding_credits, 0);
+
+        // 3. Load beta (fake: 512 MiB demand <= 2,076 MiB free, actual 500 MiB) concurrently while
+        //    holding an active lease on alpha. Both answer concurrently and ResourceLedger shows
+        //    zero double-counting across owners (leaving 1,576 MiB free).
+        let lease_a = manager.ensure_resident("alpha").await.expect("lease alpha");
+        let (st_b, _, body_b) = testkit::send(
+            &app,
+            testkit::post_json(
+                "/v1/chat/completions",
+                &json!({"model": "beta", "messages": [{"role": "user", "content": "co-reside"}]}),
+            ),
+        )
+        .await;
+        assert_eq!(st_b, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body_b).contains("reply-from-beta"));
+        let (_, sum_both) = manager.snapshot();
+        assert_eq!(
+            sum_both.resident_engines,
+            vec!["alpha".to_string(), "beta".to_string()]
+        );
+        let ledger_both = ledger.snapshot();
+        assert_eq!(ledger_both.domain(dev).outstanding_credits, 0);
+        assert_eq!(
+            ledger.owner_snapshot(alpha_owner).unwrap().backed_bytes,
+            21_500 * MIB_BYTES
+        );
+        assert_eq!(
+            ledger.owner_snapshot(beta_owner).unwrap().backed_bytes,
+            500 * MIB_BYTES
+        );
+        assert_eq!(
+            ledger_both.domain(dev).committed_physical_bytes(),
+            baseline_dev_committed + (21_500 + 500) * MIB_BYTES
+        );
+
+        // 4. With lease_a STILL active (`alpha.inflight == 1`, older seq) and beta idle
+        //    (`beta.inflight == 0`, newer seq), requesting gamma evicts idle beta instead of
+        //    actively leased alpha, restoring free VRAM to 2,076 MiB >= 1,347 MiB demand so gamma
+        //    (actual 1,400 MiB) loads cleanly beside alpha.
+        let lease_c = manager
+            .ensure_resident("gamma")
+            .await
+            .expect("evict idle beta while preserving actively-leased alpha");
+        let (_, sum_ac) = manager.snapshot();
+        assert_eq!(
+            sum_ac.resident_engines,
+            vec!["alpha".to_string(), "gamma".to_string()]
+        );
+        let gamma_sw = sum_ac.switches.last().expect("gamma switch receipt");
+        assert_eq!(gamma_sw.from_engine.as_deref(), Some("beta"));
+        assert_eq!(gamma_sw.vram_within_baseline, None);
+        assert_eq!(ledger.owner_snapshot(beta_owner).unwrap().backed_bytes, 0);
+        assert_eq!(
+            ledger.owner_snapshot(alpha_owner).unwrap().backed_bytes,
+            21_500 * MIB_BYTES
+        );
+        assert_eq!(
+            ledger.owner_snapshot(gamma_owner).unwrap().backed_bytes,
+            1_400 * MIB_BYTES
+        );
+        let ledger_ac = ledger.snapshot();
+        assert_eq!(ledger_ac.domain(dev).outstanding_credits, 0);
+        assert_eq!(
+            ledger_ac.domain(dev).committed_physical_bytes(),
+            baseline_dev_committed + (21_500 + 1_400) * MIB_BYTES
+        );
+
+        // 5. Explicit model removal (`unload_engine`) drains gamma and recovers its resources while
+        //    alpha remains resident and continues serving.
+        drop(lease_c);
+        assert!(manager.unload_engine("gamma").await.expect("unload gamma"));
+        assert!(
+            !manager
+                .unload_engine("gamma")
+                .await
+                .expect("idempotent unload")
+        );
+        assert_eq!(ledger.owner_snapshot(gamma_owner).unwrap().backed_bytes, 0);
+        assert_eq!(
+            ledger.snapshot().domain(dev).committed_physical_bytes(),
+            baseline_dev_committed + 21_500 * MIB_BYTES
+        );
+        let (_, sum_only_a) = manager.snapshot();
+        assert_eq!(sum_only_a.resident_engines, vec!["alpha".to_string()]);
+
+        // 6. Shutdown drains remaining workers cleanly to baseline.
+        drop(lease_a);
+        manager.stop_all();
+        let end_snap = ledger.snapshot();
+        assert_eq!(end_snap.domain(dev).backed_bytes, 0);
+        assert_eq!(
+            end_snap.domain(dev).committed_physical_bytes(),
+            baseline_dev_committed
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_admission_race_and_same_target_coalescing() {
+        if !python3_available() {
+            eprintln!(
+                "SKIPPED concurrent_admission_race_and_same_target_coalescing: no python3 in PATH"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vram_dir = dir.path().join("vram-race");
+        let beta_dir = dir.path().join("beta-sense");
+        let gamma_dir = dir.path().join("gamma-sense");
+        std::fs::create_dir_all(&beta_dir).expect("beta_dir");
+        std::fs::create_dir_all(&gamma_dir).expect("gamma_dir");
+        write_test_sensenova_gguf(&beta_dir.join("model.gguf"), 262_144);
+        write_test_sensenova_gguf(&gamma_dir.join("model.gguf"), 262_144);
+
+        let script = write_vram_tracked_mock_worker(
+            dir.path(),
+            &vram_dir,
+            r#"{"alpha": 21576, "beta": 1400, "gamma": 1400}"#,
+            None,
+            None,
+        );
+        let cfg_path = dir.path().join("race-co-res.json");
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "listen": "127.0.0.1:0",
+                "api_key_env": "ENGINESRV_KEY",
+                "residency": {
+                    "max_resident": 3,
+                    "co_resident_admission": true,
+                    "drain_timeout_secs": 10,
+                    "load_timeout_secs": 15,
+                    "vram_tolerance_mib": 128
+                },
+                "engines": [
+                    {"id": "alpha", "family": "fake", "model": "alpha", "model_dir": "/tmp/a", "tokenizer_dir": "/tmp/t"},
+                    {"id": "beta", "family": "sensenova", "model": "beta", "model_dir": beta_dir, "tokenizer_dir": beta_dir},
+                    {"id": "gamma", "family": "sensenova", "model": "gamma", "model_dir": gamma_dir, "tokenizer_dir": gamma_dir}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write race cfg");
+        let config = Config::from_file(&cfg_path).expect("parse race cfg");
+        let policy = config.residency.clone().expect("policy");
+        let probe = make_vram_dir_probe(vram_dir, 1000, 24576);
+        let manager = Arc::new(
+            ResidencyManager::from_config_with(&config, policy, Some(script), probe)
+                .expect("race manager"),
+        );
+        let ledger = manager.resource_ledger_arc();
+        let dev = ledger.canonical_device_domain();
+        let baseline_dev_committed = ledger.snapshot().domain(dev).committed_physical_bytes();
+
+        // Alpha uses 21,576 MiB out of 23,576 MiB available -> 2,000 MiB left (enough for AT MOST ONE
+        // of beta or gamma, each needing ~1,347 MiB and taking 1,400 MiB).
+        let lease_a = manager.ensure_resident("alpha").await.expect("load alpha");
+        let (res_b, res_c) = tokio::join!(
+            manager.ensure_resident("beta"),
+            manager.ensure_resident("gamma")
+        );
+        let (winner_id, winner_lease, loser_refusal) = match (res_b, res_c) {
+            (Ok(w), Err(l)) => ("beta", w, l),
+            (Err(l), Ok(w)) => ("gamma", w, l),
+            (Ok(_), Ok(_)) => panic!("racing admissions overcommitted remaining capacity!"),
+            (Err(e1), Err(e2)) => panic!("both failed unexpectedly: {e1:?} vs {e2:?}"),
+        };
+        assert!(loser_refusal.message.starts_with("memory_plan: "));
+        assert!(loser_refusal.retry_after_secs.is_none());
+        let loser_id = if winner_id == "beta" { "gamma" } else { "beta" };
+
+        let (rows, summary) = manager.snapshot();
+        assert_eq!(summary.resident_engines.len(), 2);
+        assert!(summary.resident_engines.contains(&"alpha".to_string()));
+        assert!(summary.resident_engines.contains(&winner_id.to_string()));
+        let loser_row = rows.iter().find(|r| r.id == loser_id).expect("loser row");
+        assert_eq!(loser_row.residency_state, "dormant");
+
+        // Same-target concurrent calls to the already-admitted winner coalesce cleanly (`load_count == 1`).
+        drop(winner_lease);
+        let (w1, w2) = tokio::join!(
+            manager.ensure_resident(winner_id),
+            manager.ensure_resident(winner_id)
+        );
+        drop(w1.expect("coalesced lease 1"));
+        drop(w2.expect("coalesced lease 2"));
+        let (rows_after, _) = manager.snapshot();
+        let winner_row = rows_after
+            .iter()
+            .find(|r| r.id == winner_id)
+            .expect("winner row");
+        assert_eq!(winner_row.load_count, 1);
+
+        let snap = ledger.snapshot();
+        assert_eq!(snap.domain(dev).outstanding_credits, 0);
+        assert_eq!(
+            snap.domain(dev).committed_physical_bytes(),
+            baseline_dev_committed + (21_576 + 1_400) * MIB_BYTES
+        );
+
+        drop(lease_a);
+        manager.stop_all();
+        assert_eq!(
+            ledger.snapshot().domain(dev).committed_physical_bytes(),
+            baseline_dev_committed
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_co_resident_spawn_and_mid_load_cancellation_and_crash_recovery() {
+        if !python3_available() {
+            eprintln!(
+                "SKIPPED failed_co_resident_spawn_and_mid_load_cancellation_and_crash_recovery: no python3 in PATH"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vram_dir = dir.path().join("vram-faults");
+        let script = write_vram_tracked_mock_worker(
+            dir.path(),
+            &vram_dir,
+            r#"{"alpha": 4000, "slow": 1000, "crasher": 2000}"#,
+            Some("broken"),
+            Some(r#"{"slow": 0.35}"#),
+        );
+
+        let cfg_path = dir.path().join("faults-co-res.json");
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "listen": "127.0.0.1:0",
+                "api_key_env": "ENGINESRV_KEY",
+                "residency": {
+                    "max_resident": 3,
+                    "co_resident_admission": true,
+                    "drain_timeout_secs": 10,
+                    "load_timeout_secs": 15,
+                    "vram_tolerance_mib": 128
+                },
+                "engines": [
+                    {"id": "alpha", "family": "fake", "model": "alpha", "model_dir": "/tmp/a", "tokenizer_dir": "/tmp/t"},
+                    {"id": "broken", "family": "fake", "model": "broken", "model_dir": "/tmp/b", "tokenizer_dir": "/tmp/t"},
+                    {"id": "slow", "family": "fake", "model": "slow", "model_dir": "/tmp/s", "tokenizer_dir": "/tmp/t"},
+                    {"id": "crasher", "family": "fake", "model": "crasher", "model_dir": "/tmp/c", "tokenizer_dir": "/tmp/t"}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write cfg");
+        let config = Config::from_file(&cfg_path).expect("parse cfg");
+        let policy = config.residency.clone().expect("policy");
+        let probe = make_vram_dir_probe(vram_dir.clone(), 1000, 24576);
+        let manager = Arc::new(
+            ResidencyManager::from_config_with(&config, policy, Some(script), probe)
+                .expect("manager"),
+        );
+        let state =
+            Arc::new(AppState::new(testkit::API_KEY, vec![]).with_residency(Arc::clone(&manager)));
+        let app = router(state);
+        let ledger = manager.resource_ledger_arc();
+        let dev = ledger.canonical_device_domain();
+        let baseline_dev_committed = ledger.snapshot().domain(dev).committed_physical_bytes();
+        let alpha_owner = manager.slot_owner_id("alpha").expect("alpha owner");
+        let broken_owner = manager.slot_owner_id("broken").expect("broken owner");
+        let slow_owner = manager.slot_owner_id("slow").expect("slow owner");
+        let crasher_owner = manager.slot_owner_id("crasher").expect("crasher owner");
+
+        // A. Failed second-model load releases reservation atomically and leaves alpha serving.
+        let lease_a = manager.ensure_resident("alpha").await.expect("load alpha");
+        let refusal = match manager.ensure_resident("broken").await {
+            Ok(_) => panic!("broken worker must fail startup"),
+            Err(err) => err,
+        };
+        assert!(!refusal.message.starts_with("memory_plan: "));
+        assert!(refusal.retry_after_secs.is_some());
+        assert_eq!(ledger.snapshot().domain(dev).outstanding_credits, 0);
+        assert_eq!(ledger.owner_snapshot(broken_owner).unwrap().backed_bytes, 0);
+        assert_eq!(
+            ledger.owner_snapshot(alpha_owner).unwrap().backed_bytes,
+            4000 * MIB_BYTES
+        );
+        let (st_a, _, _) = testkit::send(
+            &app,
+            testkit::post_json(
+                "/v1/chat/completions",
+                &json!({"model": "alpha", "messages": [{"role": "user", "content": "alive"}]}),
+            ),
+        )
+        .await;
+        assert_eq!(st_a, StatusCode::OK);
+
+        // B. Caller cancellation mid-load: detached load finishes safely without leaking inflight
+        //    leases or reservation credits.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), manager.ensure_resident("slow"))
+                .await
+                .is_err(),
+            "caller should cancel while slow worker is still sleeping"
+        );
+        let settle_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let settled = {
+                let inner = manager.inner.lock().unwrap_or_else(poison);
+                inner
+                    .slots
+                    .iter()
+                    .find(|s| s.spec.id == "slow")
+                    .is_some_and(|slow| {
+                        matches!(slow.phase, SlotPhase::Resident(_)) && slow.inflight == 0
+                    })
+            };
+            if settled {
+                break;
+            }
+            assert!(
+                Instant::now() < settle_deadline,
+                "detached slow worker load did not settle cleanly without leaked inflight lease"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(ledger.snapshot().domain(dev).outstanding_credits, 0);
+        assert_eq!(
+            ledger.owner_snapshot(slow_owner).unwrap().backed_bytes,
+            1000 * MIB_BYTES
+        );
+
+        // C. Unexpected crash (`SIGKILL`) of multiple resident co-resident workers is reported
+        //    failed on `/v1/engines` while alpha keeps serving; next request reaps ALL dead
+        //    workers in one pass, releases their old allocations cleanly without double counting,
+        //    and reloads the requested target cleanly.
+        drop(
+            manager
+                .ensure_resident("crasher")
+                .await
+                .expect("load crasher"),
+        );
+        assert_eq!(
+            ledger.owner_snapshot(crasher_owner).unwrap().backed_bytes,
+            2000 * MIB_BYTES
+        );
+        {
+            let inner = manager.inner.lock().unwrap_or_else(poison);
+            for dead_id in ["slow", "crasher"] {
+                let slot = inner.slots.iter().find(|s| s.spec.id == dead_id).unwrap();
+                if let SlotPhase::Resident(ref w) = slot.phase
+                    && let Some(mut child) = w.child.lock().unwrap_or_else(poison).take()
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let _ = std::fs::remove_file(vram_dir.join("slow"));
+        let _ = std::fs::remove_file(vram_dir.join("crasher"));
+        let (rows_crashed, _) = manager.snapshot();
+        for dead_id in ["slow", "crasher"] {
+            let row = rows_crashed.iter().find(|r| r.id == dead_id).unwrap();
+            assert_eq!((row.state, row.residency_state), ("error", "failed"));
+        }
+
+        let lease_reloaded = manager
+            .ensure_resident("crasher")
+            .await
+            .expect("all dead workers are reaped in one pass and target reloads");
+        let (rows_after_reap, _) = manager.snapshot();
+        let slow_after_reap = rows_after_reap.iter().find(|r| r.id == "slow").unwrap();
+        assert_eq!(
+            (slow_after_reap.state, slow_after_reap.residency_state),
+            ("stopped", "dormant")
+        );
+        assert_eq!(ledger.owner_snapshot(slow_owner).unwrap().backed_bytes, 0);
+        assert_eq!(
+            ledger.owner_snapshot(crasher_owner).unwrap().backed_bytes,
+            2000 * MIB_BYTES
+        );
+        assert_eq!(
+            ledger.snapshot().domain(dev).committed_physical_bytes(),
+            baseline_dev_committed + (4000 + 2000) * MIB_BYTES
+        );
+        drop(lease_reloaded);
+
+        // D. Unified-memory ResidencyManager fails closed on co-resident admission without touching
+        //    discrete VRAM probes.
+        let unified_mgr = Arc::new(
+            ResidencyManager::from_config_with_domain(
+                &config,
+                config.residency.clone().unwrap(),
+                Some(dir.path().join("mock-co-resident-worker.py")),
+                Arc::new(|| {
+                    Some(VramReading {
+                        used_mib: 1000,
+                        total_mib: 24576,
+                    })
+                }),
+                PhysicalBackendDomain::UnifiedMemory,
+                None,
+            )
+            .expect("unified test manager"),
+        );
+        let u_lease_a = unified_mgr
+            .ensure_resident("alpha")
+            .await
+            .expect("first slot loads on unified manager");
+        let u_err = match unified_mgr.ensure_resident("slow").await {
+            Ok(_) => panic!("second slot must fail closed on unified topology"),
+            Err(err) => err,
+        };
+        assert!(
+            u_err.message.starts_with("memory_plan: ") && u_err.message.contains("unified"),
+            "{:?}",
+            u_err.message
+        );
+        drop(u_lease_a);
+        unified_mgr.stop_all();
+
+        drop(lease_a);
+        manager.stop_all();
+        assert_eq!(
+            ledger.snapshot().domain(dev).committed_physical_bytes(),
+            baseline_dev_committed
+        );
     }
 }

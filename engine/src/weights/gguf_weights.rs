@@ -473,7 +473,6 @@ impl GgufWeights {
     }
 
     /// The shard files in order; one path for a single file.
-    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
     pub(crate) fn paths(&self) -> &[PathBuf] {
         &self.paths
     }

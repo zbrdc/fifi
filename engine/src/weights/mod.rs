@@ -47,6 +47,7 @@ pub mod nemotron_shards;
 mod pack_digest;
 pub(crate) use pack_digest::{Hidden, pack_digest};
 pub mod page_cache;
+mod resolve;
 // The CUDA projector and the Metal weights are the only callers, and a host-only build has
 // neither; the module's own unit tests still exercise the merge.
 #[cfg_attr(
@@ -101,6 +102,11 @@ pub(crate) use gguf_split::{ShardName, shard_name_of};
 pub(crate) use gguf_weights::TensorSpan;
 pub(crate) use gguf_weights::{GgufLimits, GgufWeights};
 pub use indexed::IndexedWeights;
+pub(crate) use resolve::{
+    IndexedSafetensorsPlan, ResolvedFileSet, gguf_q8_0_encoded_bytes, gguf_tensor_native_bytes,
+    resolve_indexed_safetensors, resolve_referenced_files, resolve_single_or_split_gguf,
+    resolve_single_or_split_gguf_any_type,
+};
 pub(crate) use shard::read_stored_header;
 pub use shard::{HeaderEntry, ShardHeader};
 pub use tiered::{LoadLimits, ShardIo, TieredWeights};

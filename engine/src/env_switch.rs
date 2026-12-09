@@ -59,6 +59,25 @@ pub fn parse_bool_word(raw: &str, accept_no: bool) -> Option<bool> {
     }
 }
 
+/// Resolves a tri-state boolean optimization switch through the capability hierarchy:
+/// 1. Non-empty environment override (`var_name`, parsed via [`parse_bool_word`]), returning a
+///    validation error naming `var_name` when an explicit value is unrecognized.
+/// 2. Optional config override (`config_override`).
+/// 3. Qualified automatic capability default (`qualified_default`).
+pub(crate) fn resolve_tri_state_override(
+    var_name: &str,
+    config_override: Option<bool>,
+    env_raw: Option<&str>,
+    qualified_default: bool,
+) -> Result<bool, String> {
+    match env_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(value) => parse_bool_word(value, true).ok_or_else(|| {
+            format!("{var_name} must be 0/false/off/no or 1/true/on, got {value:?}")
+        }),
+        None => Ok(config_override.unwrap_or(qualified_default)),
+    }
+}
+
 /// Parses a recognized boolean configuration token including both `"yes"` and `"no"` (trimmed,
 /// ASCII case-insensitive).
 ///
@@ -501,6 +520,33 @@ mod tests {
         );
         let err = parse_tri_state_bool("SW", Some("bogus"), true).unwrap_err();
         assert!(err.contains("SW") && err.contains("bogus"), "{err}");
+
+        assert_eq!(
+            resolve_tri_state_override("FIFI_X", None, None, true),
+            Ok(true)
+        );
+        assert_eq!(
+            resolve_tri_state_override("FIFI_X", None, Some("  "), false),
+            Ok(false)
+        );
+        assert_eq!(
+            resolve_tri_state_override("FIFI_X", Some(true), None, false),
+            Ok(true)
+        );
+        assert_eq!(
+            resolve_tri_state_override("FIFI_X", Some(false), None, true),
+            Ok(false)
+        );
+        assert_eq!(
+            resolve_tri_state_override("FIFI_X", Some(false), Some("1"), false),
+            Ok(true)
+        );
+        assert_eq!(
+            resolve_tri_state_override("FIFI_X", Some(true), Some("No"), true),
+            Ok(false)
+        );
+        let err = resolve_tri_state_override("FIFI_X", None, Some("yes"), true).unwrap_err();
+        assert!(err.contains("FIFI_X"), "{err}");
 
         // parse_auto_or_bool normalizes unset/blank/auto -> None, bool words -> Some(bool).
         assert_eq!(parse_auto_or_bool("SW", None), Ok(None));

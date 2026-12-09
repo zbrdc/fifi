@@ -196,12 +196,38 @@ const fn default_residency_vram_tolerance_mib() -> u64 {
     256
 }
 
+/// Opt-in tri-state resolver for `residency.co_resident_admission` and
+/// `FIFI_RESIDENCY_CO_RESIDENT` with strictly opt-in `qualified_default = false` until
+/// multi-model co-resident GPU campaigns qualify automatic activation:
+/// - `FIFI_RESIDENCY_CO_RESIDENT=1|true|on`: `Ok(true)` (explicit opt-in; pre-spawn
+///   `RuntimeMemoryDemand` + `ResourceLedger` admission still strictly enforced).
+/// - `FIFI_RESIDENCY_CO_RESIDENT=0|false|off|no`: `Ok(false)` (explicit rollback).
+/// - Unrecognized non-empty `FIFI_RESIDENCY_CO_RESIDENT`: `Err` startup validation message.
+/// - Unset / empty: `config_override.unwrap_or(false)`.
+pub(crate) fn resolve_co_resident_admission_allowed(
+    config_override: Option<bool>,
+    env_raw: Option<&str>,
+) -> Result<bool, String> {
+    crate::env_switch::resolve_tri_state_override(
+        "FIFI_RESIDENCY_CO_RESIDENT",
+        config_override,
+        env_raw,
+        false,
+    )
+}
+
 /// Opt-in single-GPU dynamic model residency policy.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ResidencyOptions {
-    /// Maximum models simultaneously resident on the GPU (first slice requires `1`).
+    /// Maximum models simultaneously resident on the GPU (`1` single-model swap; `2..=4`
+    /// requires explicit opt-in via `co_resident_admission: true` or `FIFI_RESIDENCY_CO_RESIDENT=1`).
     pub(crate) max_resident: usize,
+    /// Optional tri-state override for `max_resident > 1` co-resident admission (`None` stays
+    /// opt-in off `false`; `true` opts in with loader-derived VRAM + `ResourceLedger` admission;
+    /// `false` enforces single-resident mode).
+    #[serde(default)]
+    pub(crate) co_resident_admission: Option<bool>,
     /// Bounded wait for graceful durability drain and worker exit before forcing termination.
     #[serde(default = "default_residency_drain_timeout_secs")]
     pub(crate) drain_timeout_secs: u64,
@@ -216,7 +242,7 @@ pub(crate) struct ResidencyOptions {
     pub(crate) vram_tolerance_mib: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EngineConfig {
     pub(crate) id: String,
@@ -390,10 +416,6 @@ impl EngineConfig {
     /// The on-disk prefix cache object of this engine, whichever family's options carry it, and
     /// the subdirectory of the default location that family keeps its cache in. `None` for a
     /// family that has no such cache.
-    #[cfg_attr(
-        not(all(feature = "native-cuda", target_os = "linux")),
-        allow(dead_code, reason = "only the CUDA purge reads it")
-    )]
     pub(crate) fn kv_cache_options(
         &self,
     ) -> Option<(
@@ -424,6 +446,8 @@ impl EngineConfig {
             Some((self.kv_cache.as_ref(), "inkling2_mini"))
         } else if self.family == MELLUM_FAMILY {
             Some((self.kv_cache.as_ref(), "mellum2_1"))
+        } else if self.family == FLINT_FAMILY {
+            Some((self.kv_cache.as_ref(), "flint"))
         } else {
             None
         }
@@ -661,10 +685,41 @@ impl Config {
             errors.push("engines must list at least one engine".to_string());
         }
         if let Some(residency) = &self.residency {
-            if residency.max_resident != 1 {
-                errors.push(
-                    "residency.max_resident must be 1 for single-GPU dynamic residency".to_string(),
-                );
+            let env_raw = match std::env::var("FIFI_RESIDENCY_CO_RESIDENT") {
+                Ok(v) => Some(v),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => Some("\u{fffd}".to_string()),
+            };
+            match resolve_co_resident_admission_allowed(
+                residency.co_resident_admission,
+                env_raw.as_deref(),
+            ) {
+                Err(err) => errors.push(err),
+                Ok(true) => {
+                    if !(1..=4).contains(&residency.max_resident) {
+                        errors.push(
+                            "residency.max_resident must be between 1 and 4 when co_resident_admission is enabled"
+                                .to_string(),
+                        );
+                    }
+                }
+                Ok(false) => {
+                    if residency.max_resident != 1 {
+                        errors.push(
+                            "residency.max_resident must be 1 for single-GPU dynamic residency unless co_resident_admission is enabled"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            if residency.max_resident > 1 {
+                if self.engines.len() < 2 {
+                    errors.push(
+                        "residency.max_resident > 1 requires at least 2 configured engines"
+                            .to_string(),
+                    );
+                }
+                collect_shared_kv_cache_dir_errors(&self.engines, errors);
             }
             if !(1..=600).contains(&residency.drain_timeout_secs) {
                 errors.push("residency.drain_timeout_secs must be between 1 and 600".to_string());
@@ -841,6 +896,78 @@ impl Config {
             }
         }
         Ok(resolved)
+    }
+}
+
+/// Resolves symlinks when `path` (or its closest existing ancestor) exists on disk and normalizes
+/// lexical `.` components so distinct aliases pointing to the same physical directory are caught
+/// during shared `kv_cache.dir` uniqueness validation.
+fn normalize_kv_dir(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            other => normalized.push(other),
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
+        return canon;
+    }
+    if let (Some(parent), Some(file)) = (normalized.parent(), normalized.file_name())
+        && !parent.as_os_str().is_empty()
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(file);
+    }
+    normalized
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum KvCacheLockTarget {
+    ExplicitOrResolved(PathBuf),
+    DefaultFamily(&'static str),
+}
+
+impl KvCacheLockTarget {
+    fn describe(&self) -> String {
+        match self {
+            Self::ExplicitOrResolved(path) => path.display().to_string(),
+            Self::DefaultFamily(subdir) => format!("default family cache dir ({subdir})"),
+        }
+    }
+}
+
+fn collect_shared_kv_cache_dir_errors(engines: &[EngineConfig], errors: &mut Vec<String>) {
+    let xdg = std::env::var("XDG_CACHE_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    let default_root = crate::family::kv_disk::default_dir(xdg.as_deref(), home.as_deref());
+    let mut owners: Vec<(&str, KvCacheLockTarget)> = Vec::new();
+    for engine in engines {
+        let Some((opts, family_dir)) = engine.kv_cache_options() else {
+            continue;
+        };
+        if opts.is_some_and(|o| o.enabled == Some(false)) {
+            continue;
+        }
+        let target = match opts.and_then(|o| o.dir.as_ref()) {
+            Some(dir) => KvCacheLockTarget::ExplicitOrResolved(normalize_kv_dir(dir)),
+            None => match &default_root {
+                Some(root) => KvCacheLockTarget::ExplicitOrResolved(normalize_kv_dir(
+                    &crate::family::kv_disk::in_family(root.clone(), family_dir),
+                )),
+                None => KvCacheLockTarget::DefaultFamily(family_dir),
+            },
+        };
+        if let Some((first_id, _)) = owners.iter().find(|(_, existing)| *existing == target) {
+            errors.push(format!(
+                "residency.max_resident > 1 refuses shared kv_cache.dir between engines {} and {} ({}); configure distinct kv_cache.dir paths or disable one engine's kv_cache",
+                first_id,
+                engine.id,
+                target.describe()
+            ));
+        } else {
+            owners.push((engine.id.as_str(), target));
+        }
     }
 }
 
@@ -1062,7 +1189,9 @@ pub(crate) fn config_path(args: &[String]) -> Result<PathBuf, StartupError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, FakeOptions, StartupError, config_path};
+    use super::{
+        Config, FakeOptions, StartupError, config_path, resolve_co_resident_admission_allowed,
+    };
 
     /// A wrong invocation names what was wrong and points at `--help`.
     #[test]
@@ -2475,5 +2604,141 @@ mod tests {
         assert_eq!(opts.enabled, Some(true));
         assert_eq!(opts.dir.as_deref(), Some(cache_dir.as_path()));
         assert_eq!(opts.quota_bytes, Some(1_073_741_824u64));
+    }
+
+    #[test]
+    fn co_resident_admission_defaults_off_and_rejects_shared_kv_cache_dir() {
+        // Tri-state resolver stays strictly opt-in (`qualified_default = false`).
+        assert_eq!(resolve_co_resident_admission_allowed(None, None), Ok(false));
+        assert_eq!(
+            resolve_co_resident_admission_allowed(Some(true), None),
+            Ok(true)
+        );
+        assert_eq!(
+            resolve_co_resident_admission_allowed(Some(true), Some("0")),
+            Ok(false)
+        );
+        assert_eq!(
+            resolve_co_resident_admission_allowed(Some(false), Some("1")),
+            Ok(true)
+        );
+        assert!(resolve_co_resident_admission_allowed(None, Some("maybe")).is_err());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared = dir.path().join("shared-kv");
+
+        // Shared explicit kv_cache.dir across two distinct engines with max_resident > 1 refuses.
+        let shared_cfg = serde_json::json!({
+            "listen": "127.0.0.1:8100",
+            "api_key_env": "ENGINESRV_KEY",
+            "residency": { "max_resident": 2, "co_resident_admission": true },
+            "engines": [
+                {
+                    "id": "raon-a",
+                    "family": "raon1",
+                    "model_dir": "m1",
+                    "tokenizer_dir": "t1",
+                    "kv_cache": { "enabled": true, "dir": shared }
+                },
+                {
+                    "id": "mini-b",
+                    "family": "minicpm5",
+                    "model_dir": "m2",
+                    "tokenizer_dir": "t2",
+                    "kv_cache": { "enabled": true, "dir": format!("{}/.", shared.display()) }
+                }
+            ]
+        })
+        .to_string();
+        let err = message(load(&shared_cfg));
+        assert!(
+            err.contains("shared kv_cache.dir") && err.contains("raon-a") && err.contains("mini-b"),
+            "{err}"
+        );
+
+        #[cfg(unix)]
+        {
+            let real_dir = dir.path().join("kv-real");
+            let sym_dir = dir.path().join("kv-symlink");
+            std::fs::create_dir_all(&real_dir).expect("create real kv dir");
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).expect("create symlink kv dir");
+            let sym_cfg = serde_json::json!({
+                "listen": "127.0.0.1:8100",
+                "api_key_env": "ENGINESRV_KEY",
+                "residency": { "max_resident": 2, "co_resident_admission": true },
+                "engines": [
+                    {
+                        "id": "raon-a",
+                        "family": "raon1",
+                        "model_dir": "m1",
+                        "tokenizer_dir": "t1",
+                        "kv_cache": { "enabled": true, "dir": real_dir }
+                    },
+                    {
+                        "id": "mini-b",
+                        "family": "minicpm5",
+                        "model_dir": "m2",
+                        "tokenizer_dir": "t2",
+                        "kv_cache": { "enabled": true, "dir": sym_dir }
+                    }
+                ]
+            })
+            .to_string();
+            let sym_err = message(load(&sym_cfg));
+            assert!(sym_err.contains("shared kv_cache.dir"), "{sym_err}");
+        }
+
+        // Two same-family engines sharing default family kv_cache dir also refuse when max_resident > 1.
+        let same_default_cfg = serde_json::json!({
+            "listen": "127.0.0.1:8100",
+            "api_key_env": "ENGINESRV_KEY",
+            "residency": { "max_resident": 2, "co_resident_admission": true },
+            "engines": [
+                { "id": "flint-a", "family": "flint", "model_dir": "m1", "tokenizer_dir": "t1" },
+                { "id": "flint-b", "family": "flint", "model_dir": "m2", "tokenizer_dir": "t2" }
+            ]
+        })
+        .to_string();
+        assert!(message(load(&same_default_cfg)).contains("shared kv_cache.dir"));
+
+        // Distinct explicit kv_cache.dir paths (or disabling kv_cache on one engine) succeeds.
+        let dir_a = dir.path().join("kv-a");
+        let dir_b = dir.path().join("kv-b");
+        let distinct_cfg = serde_json::json!({
+            "listen": "127.0.0.1:8100",
+            "api_key_env": "ENGINESRV_KEY",
+            "residency": { "max_resident": 2, "co_resident_admission": true },
+            "engines": [
+                {
+                    "id": "flint-a",
+                    "family": "flint",
+                    "model_dir": "m1",
+                    "tokenizer_dir": "t1",
+                    "kv_cache": { "enabled": true, "dir": dir_a }
+                },
+                {
+                    "id": "flint-b",
+                    "family": "flint",
+                    "model_dir": "m2",
+                    "tokenizer_dir": "t2",
+                    "kv_cache": { "enabled": true, "dir": dir_b }
+                }
+            ]
+        })
+        .to_string();
+        let ok = load(&distinct_cfg).expect("distinct kv_cache dirs pass");
+        assert_eq!(ok.residency.unwrap().max_resident, 2);
+
+        // `max_resident` above 4 is still refused even when opted in.
+        let over4_cfg = serde_json::json!({
+            "listen": "127.0.0.1:8100",
+            "api_key_env": "ENGINESRV_KEY",
+            "residency": { "max_resident": 5, "co_resident_admission": true },
+            "engines": [
+                { "id": "a", "family": "fake", "model_dir": "m", "tokenizer_dir": "t" }
+            ]
+        })
+        .to_string();
+        assert!(message(load(&over4_cfg)).contains("between 1 and 4"));
     }
 }

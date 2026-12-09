@@ -958,8 +958,14 @@ fn worker_error(status: StatusCode, message: &str) -> Response {
 
 /// A managed engine that could not be made resident. A failed load leaves it not serviceable
 /// until a later request reloads it after the cooldown; that rest is the `Retry-After`.
+/// Pre-spawn co-resident admission refusals (`memory_plan: `) map to HTTP 409 Conflict with
+/// `"code": "memory_plan"` so callers distinguish admission capacity refusals from 503 worker faults.
 impl IntoResponse for ResidencyRefusal {
     fn into_response(self) -> Response {
+        if let Some(msg) = self.message.strip_prefix("memory_plan: ") {
+            let body = serde_json::json!({"error": {"message": msg, "code": "memory_plan"}});
+            return (StatusCode::CONFLICT, axum::Json(body)).into_response();
+        }
         let mut response = worker_error(StatusCode::SERVICE_UNAVAILABLE, &self.message);
         if let Some(secs) = self.retry_after_secs {
             response.headers_mut().insert(
@@ -1003,6 +1009,31 @@ mod residency_refusal_tests {
             "GPU relative attention is not admitted"
         );
         assert_eq!(body["error"]["code"], "worker_unavailable");
+    }
+
+    #[tokio::test]
+    async fn memory_plan_refusal_answers_409_with_memory_plan_code() {
+        let response = ResidencyRefusal {
+            message: "memory_plan: co-resident admission refused for beta".to_string(),
+            retry_after_secs: None,
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(
+            response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .is_none()
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["error"]["message"],
+            "co-resident admission refused for beta"
+        );
+        assert_eq!(body["error"]["code"], "memory_plan");
     }
 }
 

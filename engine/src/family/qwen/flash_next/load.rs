@@ -20,7 +20,7 @@ use crate::{
 };
 
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-pub(super) mod exl3_pack;
+pub(crate) mod exl3_pack;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(in crate::family::qwen) mod gguf;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]

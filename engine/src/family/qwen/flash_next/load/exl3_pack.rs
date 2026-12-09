@@ -38,7 +38,7 @@ fn refuse(detail: String) -> EngError {
 
 /// Walks the headers of the tensors the Flash-Next step reads from `source` against the model
 /// in `config` (`config.json` bytes). Reads no payload.
-pub(in crate::family) fn inspect_flash_pack(
+pub(crate) fn inspect_flash_pack(
     source: &StreamedCheckpoint,
     config: &[u8],
 ) -> Result<PackReport, EngError> {

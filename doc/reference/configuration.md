@@ -199,7 +199,8 @@ See [Share one GPU across multiple models](../how-to/single-gpu-residency.md) fo
 
 | Key | Required | Default | Meaning |
 | --- | --- | --- | --- |
-| `max_resident` | yes | | Maximum concurrently loaded workers (must be `1`). |
+| `max_resident` | yes | | Maximum concurrently loaded workers (`1` to `4`; values above `1` require `>= 2` engines, explicit `co_resident_admission: true` or `FIFI_RESIDENCY_CO_RESIDENT=1`, and distinct enabled `kv_cache.dir` paths). |
+| `co_resident_admission` | no | `false` | Opt-in switch for `max_resident` of `2` to `4` enforcing serialized `switch_lock` loader-derived pre-spawn checkpoint resolution, discrete VRAM + `ResourceLedger` + `HostLedger` aggregate admission (failing closed on unified-memory hosts), and HTTP `409` `memory_plan` refusal before spawning while keeping live residents intact. Stays default-off until RTX 3090 qualification passes; `false` or `FIFI_RESIDENCY_CO_RESIDENT=0` preserves single-resident rollback. |
 | `initial_engine` | no | unset | Optional engine `id` to preload at coordinator startup; when unset, all engines start dormant until requested. |
 | `drain_timeout_secs` | no | `120` | Maximum seconds to wait for a graceful worker shutdown and disk-cache durability drain before `SIGKILL` (`1` to `600`). |
 | `load_timeout_secs` | no | `300` | Maximum seconds to wait for a newly spawned worker to report `/ready` (`5` to `900`). |

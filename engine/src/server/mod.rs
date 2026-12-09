@@ -1,6 +1,7 @@
 //! Contract: `api/openapi.yaml`.
 //! The server keeps a fixed dependency set, hand-written wire types, and one error wrapper.
 
+pub(crate) mod admission;
 pub(crate) mod anthropic;
 mod auth;
 mod budget;
