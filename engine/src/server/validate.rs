@@ -38,6 +38,9 @@ pub(crate) struct RequestedSampling {
     pub(crate) top_k: Option<u64>,
     pub(crate) presence_penalty: Option<f64>,
     pub(crate) frequency_penalty: Option<f64>,
+    pub(crate) min_p: Option<f64>,
+    pub(crate) typical_p: Option<f64>,
+    pub(crate) repetition_penalty: Option<f64>,
     pub(crate) logit_bias: Vec<(u32, f32)>,
     pub(crate) seed: Option<u64>,
     pub(crate) logprobs_top_k: Option<u8>,
@@ -120,6 +123,9 @@ pub(super) fn requested_sampling(
         top_k: count(object, "top_k", 0)?,
         presence_penalty: penalty_field(object, "presence_penalty")?,
         frequency_penalty: penalty_field(object, "frequency_penalty")?,
+        min_p: number(object, "min_p")?,
+        typical_p: number(object, "typical_p")?,
+        repetition_penalty: number(object, "repetition_penalty")?,
         logit_bias: logit_bias_field(object)?,
         seed: seed_field(object.get("seed"))?,
         logprobs_top_k: None,
@@ -133,6 +139,11 @@ pub(super) fn requested_sampling(
     params = params.with_penalties(
         sampling.presence_penalty.unwrap_or(0.0),
         sampling.frequency_penalty.unwrap_or(0.0),
+    )?;
+    params = params.with_extensions(
+        sampling.min_p.unwrap_or(0.0),
+        sampling.typical_p.unwrap_or(1.0),
+        sampling.repetition_penalty.unwrap_or(1.0),
     )?;
     let _ = params;
     Ok(sampling)

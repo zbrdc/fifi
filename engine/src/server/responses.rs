@@ -137,6 +137,9 @@ pub(crate) fn parse_responses(body: &[u8]) -> Result<ChatInput, ServerError> {
         top_k: nullable_count(object, "top_k", 0)?,
         presence_penalty,
         frequency_penalty,
+        min_p: nullable_number(object, "min_p")?,
+        typical_p: nullable_number(object, "typical_p")?,
+        repetition_penalty: nullable_number(object, "repetition_penalty")?,
         logit_bias,
         seed,
         logprobs_top_k: None,
@@ -150,6 +153,11 @@ pub(crate) fn parse_responses(body: &[u8]) -> Result<ChatInput, ServerError> {
     .with_penalties(
         sampling.presence_penalty.unwrap_or(0.0),
         sampling.frequency_penalty.unwrap_or(0.0),
+    )?
+    .with_extensions(
+        sampling.min_p.unwrap_or(0.0),
+        sampling.typical_p.unwrap_or(1.0),
+        sampling.repetition_penalty.unwrap_or(1.0),
     )?;
     let thinking = parse_reasoning(object.get("reasoning"))?;
 

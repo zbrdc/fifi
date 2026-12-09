@@ -207,6 +207,11 @@ async fn submit(
         input.sampling.presence_penalty.unwrap_or(0.0),
         input.sampling.frequency_penalty.unwrap_or(0.0),
     )?;
+    sampling = sampling.with_extensions(
+        input.sampling.min_p.unwrap_or(0.0),
+        input.sampling.typical_p.unwrap_or(1.0),
+        input.sampling.repetition_penalty.unwrap_or(1.0),
+    )?;
     let bundle = Arc::clone(&entry.bundle);
     let text = input.prompt;
     let prompt = blocking(move || bundle.tokenizer().encode(&text)).await?;

@@ -50,6 +50,10 @@ pub(crate) const MAX_PENALTY: f64 = 2.0;
 pub(crate) const MIN_LOGIT_BIAS: f64 = -100.0;
 pub(crate) const MAX_LOGIT_BIAS: f64 = 100.0;
 
+/// Contract bounds for the multiplicative `repetition_penalty`.
+pub(crate) const MIN_REPETITION_PENALTY: f64 = 0.0;
+pub(crate) const MAX_REPETITION_PENALTY: f64 = 4.0;
+
 /// Maximum top-k alternatives returned for per-token `logprobs`.
 pub(crate) const MAX_CHAT_TOP_LOGPROBS: u8 = 20;
 pub(crate) const MAX_COMPLETION_LOGPROBS: u8 = 5;
@@ -282,8 +286,11 @@ pub(crate) struct SamplingParams {
     temperature: f64,
     top_p: f64,
     top_k: u32,
+    min_p: f64,
+    typical_p: f64,
     presence_penalty: f64,
     frequency_penalty: f64,
+    repetition_penalty: f64,
 }
 
 impl SamplingParams {
@@ -302,8 +309,11 @@ impl SamplingParams {
             temperature,
             top_p,
             top_k,
+            min_p: 0.0,
+            typical_p: 1.0,
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
         })
     }
 
@@ -312,8 +322,11 @@ impl SamplingParams {
             temperature: 0.0,
             top_p: 1.0,
             top_k: 0,
+            min_p: 0.0,
+            typical_p: 1.0,
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
         }
     }
 
@@ -349,8 +362,82 @@ impl SamplingParams {
         self.frequency_penalty
     }
 
+    /// Attaches `min_p` and `typical_p` (each finite in `[0.0, 1.0]`) and
+    /// `repetition_penalty` (finite in `(0.0, 4.0]`). All three are request-local
+    /// sampling extensions; absent fields take the neutral values (0, 1, 1).
+    pub(crate) fn with_extensions(
+        self,
+        min_p: f64,
+        typical_p: f64,
+        repetition_penalty: f64,
+    ) -> Result<Self, EngError> {
+        self.with_min_p(min_p)?
+            .with_typical_p(typical_p)?
+            .with_repetition_penalty(repetition_penalty)
+    }
+
+    pub(crate) fn with_min_p(mut self, min_p: f64) -> Result<Self, EngError> {
+        if !min_p.is_finite() || !(0.0..=1.0).contains(&min_p) {
+            return Err(EngError::BadRequest(format!(
+                "min_p must be between 0 and 1, got {min_p}"
+            )));
+        }
+        self.min_p = min_p;
+        Ok(self)
+    }
+
+    pub(crate) fn with_typical_p(mut self, typical_p: f64) -> Result<Self, EngError> {
+        if !typical_p.is_finite() || !(0.0..=1.0).contains(&typical_p) {
+            return Err(EngError::BadRequest(format!(
+                "typical_p must be between 0 and 1, got {typical_p}"
+            )));
+        }
+        self.typical_p = typical_p;
+        Ok(self)
+    }
+
+    pub(crate) fn with_repetition_penalty(
+        mut self,
+        repetition_penalty: f64,
+    ) -> Result<Self, EngError> {
+        if !repetition_penalty.is_finite()
+            || !(MIN_REPETITION_PENALTY..=MAX_REPETITION_PENALTY).contains(&repetition_penalty)
+            || repetition_penalty == MIN_REPETITION_PENALTY
+        {
+            return Err(EngError::BadRequest(format!(
+                "repetition_penalty must be greater than 0 and at most {MAX_REPETITION_PENALTY}, got {repetition_penalty}"
+            )));
+        }
+        self.repetition_penalty = repetition_penalty;
+        Ok(self)
+    }
+
+    pub(crate) fn min_p(&self) -> f64 {
+        self.min_p
+    }
+
+    pub(crate) fn typical_p(&self) -> f64 {
+        self.typical_p
+    }
+
+    pub(crate) fn repetition_penalty(&self) -> f64 {
+        self.repetition_penalty
+    }
+
     pub(crate) fn has_penalties(&self) -> bool {
-        self.presence_penalty != 0.0 || self.frequency_penalty != 0.0
+        self.presence_penalty != 0.0
+            || self.frequency_penalty != 0.0
+            || self.repetition_penalty != 1.0
+    }
+
+    /// Whether a draw must truncate the distribution beyond `top_p`.
+    pub(crate) fn has_distribution_truncation(&self) -> bool {
+        self.min_p > 0.0 || self.typical_p < 1.0
+    }
+
+    /// Whether the shared draw must filter the ranked weights before it draws.
+    pub(crate) fn needs_truncation(&self) -> bool {
+        self.top_p < 1.0 || self.has_distribution_truncation()
     }
 
     /// Builds the settings of a request. An absent field takes its default from `defaults`:
@@ -683,6 +770,7 @@ impl Sampler {
             || self.is_constrained()
             || self.has_logits_modifiers()
             || self.wants_logprobs()
+            || self.params.has_distribution_truncation()
     }
 
     /// Whether greedy device shortcuts without host readback are sound for this sampler.
@@ -841,23 +929,35 @@ impl Sampler {
     /// samplers, not a serialized form: a continuation restores the sampler through its own
     /// snapshot, never through this digest.
     pub(crate) fn state_digest(&self) -> String {
-        crate::family::execution_identity::digest_of(
-            "fifi-sampler-v1",
-            &(
-                self.params.temperature.to_bits(),
-                self.params.top_p.to_bits(),
-                self.params.top_k,
-                self.params.presence_penalty.to_bits(),
-                self.params.frequency_penalty.to_bits(),
-                self.seed,
-                self.rng_state(),
-                &self.token_counts,
-                self.logit_bias
-                    .iter()
-                    .map(|&(token, bias)| (token, bias.to_bits()))
-                    .collect::<Vec<_>>(),
-            ),
-        )
+        let bias: Vec<(u32, u32)> = self
+            .logit_bias
+            .iter()
+            .map(|&(token, bias)| (token, bias.to_bits()))
+            .collect();
+        let base = (
+            self.params.temperature.to_bits(),
+            self.params.top_p.to_bits(),
+            self.params.top_k,
+            self.params.presence_penalty.to_bits(),
+            self.params.frequency_penalty.to_bits(),
+            self.seed,
+            self.rng_state(),
+            &self.token_counts,
+            &bias,
+        );
+        if self.params.has_distribution_truncation() || self.params.repetition_penalty != 1.0 {
+            crate::family::execution_identity::digest_of(
+                "fifi-sampler-v2",
+                &(
+                    base,
+                    self.params.min_p.to_bits(),
+                    self.params.typical_p.to_bits(),
+                    self.params.repetition_penalty.to_bits(),
+                ),
+            )
+        } else {
+            crate::family::execution_identity::digest_of("fifi-sampler-v1", &base)
+        }
     }
 
     /// The digest that names the active grammar, its phase and its position, or `None` when this
@@ -954,6 +1054,22 @@ impl Sampler {
         for &(tok, bias) in &self.logit_bias {
             if let Some(slot) = logits.get_mut(tok as usize) {
                 *slot = (*slot + bias).clamp(-f32::MAX, f32::MAX);
+            }
+        }
+        if self.params.repetition_penalty != 1.0 {
+            let penalty = self.params.repetition_penalty as f32;
+            for (&tok, &count) in &self.token_counts {
+                if count == 0 {
+                    continue;
+                }
+                if let Some(slot) = logits.get_mut(tok as usize) {
+                    *slot = if *slot > 0.0 {
+                        *slot / penalty
+                    } else {
+                        *slot * penalty
+                    }
+                    .clamp(-f32::MAX, f32::MAX);
+                }
             }
         }
         if self.params.has_penalties() {
@@ -1203,6 +1319,7 @@ impl Sampler {
             && !self.wants_logprobs()
             && !self.params.is_greedy()
             && self.params.top_k == 0
+            && !self.params.has_distribution_truncation()
     }
 
     /// Draws one token of an open-vocabulary row from its device top-20 and the softmax mass of
@@ -1564,6 +1681,52 @@ fn draw_kept(
     draw: impl FnOnce() -> f64,
     mut obs: Option<&mut SampleObservation>,
 ) -> Result<(u32, usize), EngError> {
+    if !params.needs_truncation() {
+        return draw_kept_indexed(params, ranked, weights, total, draw, obs);
+    }
+    let keep = truncation_keep(params, weights);
+    if keep.iter().all(|&kept| kept) {
+        return draw_kept_indexed(params, ranked, weights, total, draw, obs);
+    }
+    let mut kept_ranked = Vec::with_capacity(keep.iter().filter(|&&kept| kept).count());
+    let mut kept_weights = Vec::with_capacity(kept_ranked.capacity());
+    for (index, (&entry, &weight)) in ranked.iter().zip(weights).enumerate() {
+        if keep[index] {
+            kept_ranked.push(entry);
+            kept_weights.push(weight);
+        }
+    }
+    let mass: f64 = kept_weights.iter().sum();
+    if kept_ranked.is_empty() || mass.partial_cmp(&0.0) != Some(Ordering::Greater) {
+        return Err(invalid_logits("no candidate token"));
+    }
+    let target = draw() * mass;
+    let mut cumulative = 0.0_f64;
+    for (rank, (entry, &weight)) in kept_ranked.iter().zip(&kept_weights).enumerate() {
+        cumulative += weight;
+        if cumulative > target {
+            if let Some(obs) = &mut obs {
+                obs.fill_sampled(&kept_ranked, &kept_weights, mass, kept_ranked.len(), rank);
+            }
+            return Ok((entry.0, kept_ranked.len()));
+        }
+    }
+    let last = kept_ranked.len() - 1;
+    if let Some(obs) = &mut obs {
+        obs.fill_sampled(&kept_ranked, &kept_weights, mass, kept_ranked.len(), last);
+    }
+    Ok((kept_ranked[last].0, kept_ranked.len()))
+}
+
+/// The existing nucleus-only walk, used when no `min_p` or `typical_p` truncation is active.
+fn draw_kept_indexed(
+    params: SamplingParams,
+    ranked: &[(u32, f32)],
+    weights: &[f64],
+    total: f64,
+    draw: impl FnOnce() -> f64,
+    mut obs: Option<&mut SampleObservation>,
+) -> Result<(u32, usize), EngError> {
     let threshold = params.top_p * total;
     let mut keep = 0_usize;
     let mut mass = 0.0_f64;
@@ -1594,6 +1757,119 @@ fn draw_kept(
         .get(last)
         .map(|entry| (entry.0, keep))
         .ok_or_else(|| invalid_logits("no candidate token"))
+}
+
+/// The keep mask of the ranked weights after `typical_p`, `top_p` and `min_p`, in that order.
+/// Shared with the exact speculative verifier so the target distribution it verifies against is
+/// the distribution the sampler draws from.
+pub(crate) fn truncation_keep(params: SamplingParams, weights: &[f64]) -> Vec<bool> {
+    let mut keep = vec![true; weights.len()];
+    if weights.is_empty() {
+        return keep;
+    }
+    let total: f64 = weights.iter().sum();
+    if total.partial_cmp(&0.0) != Some(Ordering::Greater) {
+        return keep;
+    }
+    if params.typical_p < 1.0 {
+        keep_typical(&mut keep, weights, total, params.typical_p);
+    }
+    if params.top_p < 1.0 {
+        keep_nucleus(&mut keep, weights, params.top_p);
+    }
+    if params.min_p > 0.0 {
+        keep_min_p(&mut keep, weights, params.min_p);
+    }
+    keep
+}
+
+/// Typical sampling: keep the tokens whose surprisal is closest to the distribution's entropy,
+/// accumulating probability until `typical_p` of the mass is kept. Original rank order is kept
+/// for the draw, so the token distribution is unchanged and the RNG walk stays deterministic.
+fn keep_typical(keep: &mut [bool], weights: &[f64], total: f64, typical_p: f64) {
+    let mut probabilities = Vec::new();
+    let mut entropy = 0.0_f64;
+    for (index, &weight) in weights.iter().enumerate() {
+        if !keep[index] || weight <= 0.0 {
+            continue;
+        }
+        let probability = weight / total;
+        entropy -= probability * probability.ln();
+        probabilities.push((index, probability));
+    }
+    if probabilities.len() <= 1 {
+        return;
+    }
+    let mut scored: Vec<(f64, usize, f64)> = probabilities
+        .into_iter()
+        .map(|(index, probability)| ((-probability.ln() - entropy).abs(), index, probability))
+        .collect();
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut selected = vec![false; weights.len()];
+    let mut mass = 0.0_f64;
+    for &(_, index, probability) in &scored {
+        selected[index] = true;
+        mass += probability;
+        if mass >= typical_p {
+            break;
+        }
+    }
+    for (keep, selected) in keep.iter_mut().zip(selected) {
+        *keep &= selected;
+    }
+}
+
+/// Nucleus sampling over the currently kept weights.
+fn keep_nucleus(keep: &mut [bool], weights: &[f64], top_p: f64) {
+    let mass: f64 = weights
+        .iter()
+        .zip(keep.iter())
+        .filter(|&(_, &kept)| kept)
+        .map(|(&weight, _)| weight)
+        .sum();
+    if mass.partial_cmp(&0.0) != Some(Ordering::Greater) {
+        return;
+    }
+    let threshold = top_p * mass;
+    let mut cumulative = 0.0_f64;
+    for index in 0..weights.len() {
+        if !keep[index] {
+            continue;
+        }
+        cumulative += weights[index];
+        if cumulative >= threshold {
+            for later in keep.iter_mut().skip(index + 1) {
+                *later = false;
+            }
+            return;
+        }
+    }
+}
+
+/// `min_p` sampling: keep tokens whose probability is at least `min_p` times the largest kept
+/// probability. The weights are unnormalised with the largest equal to one, so the threshold is
+/// `min_p` itself.
+fn keep_min_p(keep: &mut [bool], weights: &[f64], min_p: f64) {
+    let maximum = weights
+        .iter()
+        .zip(keep.iter())
+        .filter(|&(_, &kept)| kept)
+        .map(|(&weight, _)| weight)
+        .fold(0.0_f64, f64::max);
+    if maximum.partial_cmp(&0.0) != Some(Ordering::Greater) {
+        return;
+    }
+    let threshold = min_p * maximum;
+    for (index, &weight) in weights.iter().enumerate() {
+        if keep[index] && weight < threshold {
+            keep[index] = false;
+        }
+    }
+    if !keep.iter().any(|&kept| kept)
+        && let Some((index, _)) = weights.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))
+    {
+        keep[index] = true;
+    }
 }
 
 /// Whether `ranked` is a whole, valid top-`min(vocab, 20)` list of a vocabulary of `vocab` values:
@@ -3088,6 +3364,24 @@ mod tests {
         assert_eq!(sampler.seed(), 1_234_567);
         assert_eq!(sampler.params(), settings);
         assert_eq!(Sampler::greedy().seed(), 0);
+    }
+
+    #[test]
+    fn neutral_extensions_keep_the_v1_digest_and_active_ones_version_it() {
+        let base = params(0.7, 0.95, 20);
+        let plain = Sampler::new(base, 99);
+        let neutral = Sampler::new(base.with_extensions(0.0, 1.0, 1.0).unwrap(), 99);
+        assert_eq!(plain.state_digest(), neutral.state_digest());
+        for active in [
+            base.with_min_p(0.1).unwrap(),
+            base.with_typical_p(0.5).unwrap(),
+            base.with_repetition_penalty(1.1).unwrap(),
+        ] {
+            assert_ne!(
+                plain.state_digest(),
+                Sampler::new(active, 99).state_digest()
+            );
+        }
     }
 
     // Four equal logits and top_p 1: the unit 0.0 gives target 0 and the unit -0.0 gives target
@@ -4922,5 +5216,142 @@ mod open_draw_tests {
             assert!((lp.top_logprobs[0].1 - expected_top0).abs() < 1e-5);
         }
         assert!(Sampler::greedy().with_logprobs(Some(21)).is_err());
+    }
+
+    #[test]
+    fn min_p_keeps_only_the_relative_mass() {
+        let logits = [2.0f32, 1.0, 0.0];
+        let loose = SamplingParams::new(1.0, 1.0, 0)
+            .unwrap()
+            .with_min_p(0.3)
+            .unwrap();
+        assert_eq!(
+            Sampler::new(loose, 0).pick_with_unit(&logits, 0.0).unwrap(),
+            (0, 2)
+        );
+        let strict = SamplingParams::new(1.0, 1.0, 0)
+            .unwrap()
+            .with_min_p(0.9)
+            .unwrap();
+        assert_eq!(
+            Sampler::new(strict, 0)
+                .pick_with_unit(&logits, 0.0)
+                .unwrap(),
+            (0, 1)
+        );
+        let off = SamplingParams::new(1.0, 1.0, 0)
+            .unwrap()
+            .with_min_p(0.0)
+            .unwrap();
+        assert_eq!(
+            Sampler::new(off, 0).pick_with_unit(&logits, 0.0).unwrap(),
+            (0, 3)
+        );
+    }
+
+    #[test]
+    fn typical_p_keeps_tokens_near_the_distribution_entropy() {
+        let logits = [2.0f32, 1.0, 0.0];
+        let broad = SamplingParams::new(1.0, 1.0, 0)
+            .unwrap()
+            .with_typical_p(0.8)
+            .unwrap();
+        assert_eq!(
+            Sampler::new(broad, 0).pick_with_unit(&logits, 0.0).unwrap(),
+            (0, 2)
+        );
+        let narrow = SamplingParams::new(1.0, 1.0, 0)
+            .unwrap()
+            .with_typical_p(0.5)
+            .unwrap();
+        assert_eq!(
+            Sampler::new(narrow, 0)
+                .pick_with_unit(&logits, 0.0)
+                .unwrap(),
+            (0, 1)
+        );
+        let off = SamplingParams::new(1.0, 1.0, 0)
+            .unwrap()
+            .with_typical_p(1.0)
+            .unwrap();
+        assert_eq!(
+            Sampler::new(off, 0).pick_with_unit(&logits, 0.0).unwrap(),
+            (0, 3)
+        );
+    }
+
+    #[test]
+    fn repetition_penalty_shapes_the_next_draw_and_rolls_back() {
+        let params = SamplingParams::new(1.0, 1.0, 0)
+            .unwrap()
+            .with_repetition_penalty(2.0)
+            .unwrap();
+        let mut sampler = Sampler::new(params, 0);
+        assert!(sampler.has_logits_modifiers());
+        assert!(sampler.blocks_device_draw());
+        assert_eq!(sampler.sample(&[2.0, 1.5]).unwrap(), 0);
+        assert_eq!(sampler.sample(&[2.0, 1.5]).unwrap(), 1);
+        // Rolling back the second draw restores the frequency count and the generator.
+        sampler.checkpoint_state().unwrap();
+        assert_eq!(sampler.sample(&[2.0, 1.5]).unwrap(), 0);
+        sampler.rollback_state(1).unwrap();
+        assert_eq!(sampler.sample(&[2.0, 1.5]).unwrap(), 0);
+    }
+
+    #[test]
+    fn neutral_extensions_match_the_legacy_draw() {
+        let legacy = SamplingParams::new(0.9, 0.9, 5).unwrap();
+        let neutral = SamplingParams::new(0.9, 0.9, 5)
+            .unwrap()
+            .with_extensions(0.0, 1.0, 1.0)
+            .unwrap();
+        assert_eq!(legacy, neutral);
+        let mut a = Sampler::new(legacy, 99);
+        let mut b = Sampler::new(neutral, 99);
+        for row in [
+            [1.0f32, 2.0, 3.0, 4.0, 0.5],
+            [0.0, 0.0, 0.0, 0.0, 0.0],
+            [-2.0, -1.0, 0.5, 1.0, 1.0],
+        ] {
+            for _ in 0..8 {
+                assert_eq!(a.sample(&row).unwrap(), b.sample(&row).unwrap());
+            }
+        }
+        assert_eq!(a.rng_state(), b.rng_state());
+    }
+
+    #[test]
+    fn extension_bounds_are_checked() {
+        let params = SamplingParams::new(1.0, 1.0, 0).unwrap();
+        assert!(params.with_min_p(-0.1).is_err());
+        assert!(params.with_min_p(1.1).is_err());
+        assert!(params.with_typical_p(-0.1).is_err());
+        assert!(params.with_typical_p(1.1).is_err());
+        assert!(params.with_repetition_penalty(0.0).is_err());
+        assert!(params.with_repetition_penalty(-1.0).is_err());
+        assert!(params.with_repetition_penalty(4.1).is_err());
+        assert!(params.with_repetition_penalty(f64::NAN).is_err());
+        assert!(params.with_extensions(0.0, 1.0, 1.0).is_ok());
+    }
+
+    #[test]
+    fn truncation_keep_composes_typical_nucleus_and_min_p() {
+        let weights = [1.0, 0.5, 0.2, 0.05];
+        let params = SamplingParams::new(1.0, 0.7, 0)
+            .unwrap()
+            .with_min_p(0.3)
+            .unwrap();
+        assert_eq!(
+            super::truncation_keep(params, &weights),
+            vec![true, true, false, false]
+        );
+        let typical = SamplingParams::new(1.0, 1.0, 0)
+            .unwrap()
+            .with_typical_p(0.6)
+            .unwrap();
+        assert_eq!(
+            super::truncation_keep(typical, &weights),
+            vec![true, false, false, false]
+        );
     }
 }

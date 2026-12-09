@@ -223,6 +223,11 @@ pub(super) async fn submit_many_for_tenant(
         input.sampling.presence_penalty.unwrap_or(0.0),
         input.sampling.frequency_penalty.unwrap_or(0.0),
     )?;
+    sampling = sampling.with_extensions(
+        input.sampling.min_p.unwrap_or(0.0),
+        input.sampling.typical_p.unwrap_or(1.0),
+        input.sampling.repetition_penalty.unwrap_or(1.0),
+    )?;
     let bundle = Arc::clone(&entry.bundle);
     let (messages, thinking) = (input.messages, input.thinking);
     let template_tools = input.tools.clone();
@@ -1223,6 +1228,40 @@ mod tests {
             observed,
             Some(SamplingParams::new(1.0, 0.95, 0).expect("expected params"))
         );
+    }
+
+    #[tokio::test]
+    async fn extension_sampling_fields_reach_the_shared_sampler() {
+        let probes = testkit::probe_engine_with_sampling();
+        let body = request(json!({
+            "min_p": 0.2,
+            "typical_p": 0.9,
+            "repetition_penalty": 1.3,
+            "max_tokens": 1
+        }));
+        let (status, reply) = post(&app(&probes.engine, 4_096), &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let observed = *probes.sampling.lock().expect("sampling lock");
+        let expected = SamplingParams::new(0.7, 1.0, 0)
+            .expect("expected params")
+            .with_extensions(0.2, 0.9, 1.3)
+            .expect("extensions");
+        assert_eq!(observed, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn invalid_extension_sampling_fields_return_400() {
+        let (engine, _seen) = testkit::probe_engine();
+        for body in [
+            json!({"min_p": -0.1}),
+            json!({"min_p": 1.1}),
+            json!({"typical_p": 1.5}),
+            json!({"repetition_penalty": 0.0}),
+            json!({"repetition_penalty": 4.5}),
+        ] {
+            let (status, reply) = post(&app(&engine, 4_096), &request(body.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {reply}");
+        }
     }
 
     #[tokio::test]

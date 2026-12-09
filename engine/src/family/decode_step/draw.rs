@@ -47,6 +47,13 @@ pub(crate) fn kept_params(params: SamplingParams, vocab: usize) -> SamplingParam
         u32::try_from(top_k).unwrap_or(u32::MAX),
     )
     .and_then(|kept| kept.with_penalties(params.presence_penalty(), params.frequency_penalty()))
+    .and_then(|kept| {
+        kept.with_extensions(
+            params.min_p(),
+            params.typical_p(),
+            params.repetition_penalty(),
+        )
+    })
     .unwrap_or(params)
 }
 

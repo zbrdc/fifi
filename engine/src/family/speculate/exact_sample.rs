@@ -11,7 +11,10 @@
 //! remaining draft positions after an end-of-sequence token are zeroed out.
 
 use super::accept::Accepted;
-use crate::{EngError, family::sampler::SamplingParams};
+use crate::{
+    EngError,
+    family::sampler::{SamplingParams, truncation_keep},
+};
 
 /// Residual damping factor `exp(-5e-5)` preventing total cancellation when `q` and `p` match.
 const RESIDUAL_LOG_ALPHA: f64 = -5e-5;
@@ -126,32 +129,24 @@ pub(crate) fn probs_from_logits(
     let inv_temp = 1.0 / params.temperature();
     let max_logit = f64::from(ranked[0].1);
     let mut weights = Vec::with_capacity(ranked.len());
-    let mut total = 0.0;
     for &(_, logit) in &ranked {
         let w = ((f64::from(logit) - max_logit) * inv_temp).exp();
         weights.push(w);
-        total += w;
     }
 
-    let mut keep = weights.len();
-    if params.top_p() < 1.0 {
-        let cutoff = params.top_p() * total;
-        let mut cumulative = 0.0;
-        keep = 0;
-        for &w in &weights {
-            cumulative += w;
-            keep += 1;
-            if cumulative >= cutoff {
-                break;
-            }
-        }
-    }
-
-    let kept_mass: f64 = weights[..keep].iter().sum();
+    let keep = truncation_keep(params, &weights);
+    let kept_mass: f64 = weights
+        .iter()
+        .zip(&keep)
+        .filter(|&(_, &kept)| kept)
+        .map(|(&weight, _)| weight)
+        .sum();
     let mut probs = vec![0.0; logits.len()];
     if kept_mass > 0.0 {
-        for (&(id, _), &w) in ranked[..keep].iter().zip(&weights[..keep]) {
-            probs[id] = w / kept_mass;
+        for (&(id, _), (&w, &kept)) in ranked.iter().zip(weights.iter().zip(&keep)) {
+            if kept {
+                probs[id] = w / kept_mass;
+            }
         }
     } else {
         probs[ranked[0].0] = 1.0;
