@@ -8586,7 +8586,7 @@ fn d1_real_device_separates_the_full_window_from_a_zero_token() {
                         first_tap_identical[i] += 1;
                     }
                 }
-                diverging.push((token, same_choice));
+                diverging.push((token, *same_choice));
             }
         }
         eprintln!(
