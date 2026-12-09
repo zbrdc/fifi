@@ -69,6 +69,10 @@ pub(in crate::family) trait NgramRowSource: Sync {
     fn vocab(&self) -> &[i64];
     /// The first global row of every head.
     fn offsets(&self) -> &[i64];
+    /// Asks for `rows` to be in the page cache by the time they are read, so the reads that
+    /// follow wait together instead of one behind the other. A hint: it changes no value and
+    /// refuses nothing, and a source whose rows are not file pages does nothing.
+    fn read_ahead(&self, _rows: &[u64]) {}
     /// A pool that reads many rows at once, for the chunked prefill. A source without one
     /// refuses; the feed then reads row by row.
     fn reader(&self, _threads: usize) -> Result<RowReader, EngError> {

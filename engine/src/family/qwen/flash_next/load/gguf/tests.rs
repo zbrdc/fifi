@@ -3823,6 +3823,52 @@ fn the_feeds_of_a_synthetic_model_have_the_widths_the_driver_expects() {
     );
 }
 
+/// The feed the GGUF engine starts with, with and without its read-ahead hint: the start
+/// vectors, the PLE updates and the PLE state are the same values. The hint asks the kernel for
+/// the token's rows; it decides nothing about what they are.
+#[test]
+fn the_token_feed_reads_the_same_rows_with_and_without_the_read_ahead_hint() {
+    use super::token_feed::GgufTokenFeeds;
+    use crate::family::qwen::flash_next::cuda::driver::TokenFeeds;
+    let written = write_flash(&Spec::default());
+    let model: &'static GgufModel = Box::leak(Box::new(
+        GgufModel::open(&written.first)
+            .expect("open")
+            .expect("a qwen4exp model"),
+    ));
+    let ngram: &'static super::ngram::GgufNgramRows =
+        Box::leak(Box::new(model.ngram().expect("table")));
+    let mut hinted = GgufTokenFeeds::new(model, ngram, 2).expect("the feed");
+    let mut plain = GgufTokenFeeds::without_read_ahead(model, ngram, 2).expect("the feed");
+    let tokens = [5u32, 9, 5, 120, 77, 5, 3, 40];
+    for (at, &token) in tokens.iter().enumerate() {
+        let a = hinted.begin(token).expect("the hinted start");
+        let b = plain.begin(token).expect("the start without the hint");
+        assert_eq!(a.stream, b.stream, "the stream of token {at}");
+        assert_eq!(
+            a.ple_embedding, b.ple_embedding,
+            "the PLE embedding of token {at}"
+        );
+        assert!(a.ple_embedding.iter().all(|v| v.is_finite()));
+        // A stream that differs per token.
+        let stream: Vec<f32> = (0..a.stream.len())
+            .map(|i| ((i * 31 + at * 7) % 101) as f32 * 0.01 - 0.5)
+            .collect();
+        let a = hinted
+            .ple_update(token, &stream)
+            .expect("the hinted update");
+        let b = plain
+            .ple_update(token, &stream)
+            .expect("the update without the hint");
+        assert_eq!(a, b, "the update of token {at}");
+        assert!(a.iter().all(|v| v.is_finite()));
+    }
+    let (hinted_history, hinted_ring) = hinted.ple_state().expect("the hinted state");
+    let (plain_history, plain_ring) = plain.ple_state().expect("the state without the hint");
+    assert_eq!(hinted_history, plain_history);
+    assert_eq!(hinted_ring, plain_ring);
+}
+
 /// The GGUF feed against the host step: the same tokens through the feed (preloaded F32
 /// projections, gathered rows) and through `ple::step` over a projector that decodes from the
 /// file on every call. Needs FIFI_FLASH_GGUF.

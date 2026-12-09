@@ -1,4 +1,10 @@
 //! Staged GGUF token feed for the Flash-Next CUDA driver.
+//!
+//! A token's n-gram rows come from a table of hundreds of millions of rows on local NVMe, at
+//! places a hash picks, so the page cache holds few of them: read one behind the other, each
+//! costs a disk access. The feed plans the token's rows first and asks the kernel for them
+//! ([`NgramRowSource::read_ahead`]), then reads the embedding row while they arrive, then the
+//! rows themselves: one wait for the token instead of sixteen.
 
 use std::collections::VecDeque;
 
@@ -13,7 +19,10 @@ use crate::{
     family::{
         project::Projector,
         qwen::flash_next::{
-            cuda::driver::{StartVectors, TokenFeeds},
+            cuda::{
+                driver::{StartVectors, TokenFeeds},
+                ple_feed::NgramRowSource,
+            },
             ple::{self, PleState},
             step::ModelShape,
         },
@@ -67,6 +76,10 @@ impl Projector for CachedProjector<'_, '_> {
 pub(in super::super::super) struct GgufTokenFeeds<'a> {
     weights: GgufPleWeights,
     projector: HostProjector<'a>,
+    table: &'a GgufNgramRows,
+    /// Whether the feed asks for a token's rows ahead of reading them. Off only in a
+    /// measurement that times the reads without the hint.
+    read_ahead: bool,
     shape: ModelShape,
     state: PleState,
     pending: VecDeque<Pending>,
@@ -87,10 +100,25 @@ impl<'a> GgufTokenFeeds<'a> {
         Ok(Self {
             weights: GgufPleWeights::load(model)?,
             projector: HostProjector::new(&model.weights, ngram, threads),
+            table: ngram,
+            read_ahead: true,
             state: PleState::new(&shape.ple),
             shape,
             pending: VecDeque::new(),
         })
+    }
+
+    /// [`Self::new`] without the read-ahead hint: the feed's rows are read exactly as the hint
+    /// never asked for them. For a measurement of what the hint saves.
+    #[cfg(test)]
+    pub(in super::super::super) fn without_read_ahead(
+        model: &'a GgufModel,
+        ngram: &'a GgufNgramRows,
+        threads: usize,
+    ) -> Result<Self, EngError> {
+        let mut feed = Self::new(model, ngram, threads)?;
+        feed.read_ahead = false;
+        Ok(feed)
     }
 }
 
@@ -112,12 +140,17 @@ impl TokenFeeds for GgufTokenFeeds<'_> {
             if token as usize >= self.shape.vocab {
                 return Err(EngError::BadRequest("GGUF token outside vocabulary".into()));
             }
+            // The rows first, so the kernel reads them while the embedding row is read.
+            let plan = ple::plan_rows(&self.shape.ple, &w, &history, token)?;
+            if self.read_ahead {
+                let wanted: Vec<u64> = plan.rows.iter().map(|&(_, row)| row as u64).collect();
+                self.table.read_ahead(&wanted);
+            }
             let row = self.projector.rows(&self.weights.embed, &[token])?;
             if row.len() != self.shape.hyper.hidden() {
                 return Err(EngError::BadRequest("GGUF embedding width mismatch".into()));
             }
             let stream = row.repeat(self.shape.hyper.branches());
-            let plan = ple::plan_rows(&self.shape.ple, &w, &history, token)?;
             let mut rows = Vec::with_capacity(plan.rows.len());
             let mut embedding = Vec::new();
             for (table, local) in plan.rows {

@@ -9,8 +9,13 @@
 //! stored as plain values, with none of the per-head bias and per-row scale the EXL3 table
 //! folds into its decode.
 
+// The read-ahead hint. Only Linux has `posix_fadvise`, and this module is compiled by the test
+// build on every system (`load.rs`), so the import and the call exist here alone.
+#[cfg(target_os = "linux")]
+use rustix::fs::{Advice, fadvise};
 use std::{
     fs::File,
+    num::NonZeroU64,
     os::unix::fs::{FileExt, MetadataExt},
 };
 
@@ -150,6 +155,18 @@ impl GgufNgramRows {
         self.row_bytes
     }
 
+    /// Where the read of `row` starts and how long it is, for a hint to name: `None` for a row
+    /// outside this table and for an offset that does not fit, so a hint never names another byte.
+    fn hint_range(&self, row: u64) -> Option<(u64, NonZeroU64)> {
+        if row >= self.rows {
+            return None;
+        }
+        let offset = self
+            .base
+            .checked_add(row.checked_mul(self.row_bytes as u64)?)?;
+        Some((offset, NonZeroU64::new(self.row_bytes as u64)?))
+    }
+
     /// The hash constants that map n-grams to rows.
     pub(in crate::family::qwen::flash_next) fn hash(&self) -> &NgramHash {
         &self.hash
@@ -204,6 +221,20 @@ impl crate::family::qwen::flash_next::cuda::ple_feed::NgramRowSource for GgufNgr
     }
     fn offsets(&self) -> &[i64] {
         &self.hash.offsets
+    }
+    /// One `POSIX_FADV_WILLNEED` per row: the kernel starts reading every row of the token, so
+    /// the reads that follow find their pages together. A row outside the table gets no hint
+    /// (the read refuses it) and a failed hint is not a failed read. Where the system has no
+    /// `posix_fadvise`, macOS among them, nothing is asked for.
+    fn read_ahead(&self, rows: &[u64]) {
+        for &row in rows {
+            if let Some((offset, len)) = self.hint_range(row) {
+                #[cfg(target_os = "linux")]
+                let _ = fadvise(&self.file, offset, Some(len), Advice::WillNeed);
+                #[cfg(not(target_os = "linux"))]
+                let _ = (offset, len);
+            }
+        }
     }
 }
 
@@ -398,5 +429,74 @@ mod tests {
         let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
         let mantissa = (bits >> 13) & 0x3ff;
         ((exponent as u16) << 10) | mantissa as u16
+    }
+
+    /// The read-ahead hint decides nothing: after it, the rows read as they read without it, a
+    /// repeated row is no problem, and a row outside the table is not refused by the hint (the
+    /// read refuses it).
+    #[test]
+    fn a_hint_names_the_bytes_of_a_row_of_the_table_and_no_other() {
+        let fixture = tiny_table(GgufType::Iq4Nl, 9, vec![0; 9 * 90]);
+        let table = GgufNgramRows::open(&fixture.weights, &fixture.table, fixture.hash.clone())
+            .expect("open the table");
+        let row_bytes = table.row_bytes() as u64;
+        assert_eq!(row_bytes, 90);
+        let one_row = NonZeroU64::new(row_bytes).expect("a stored row is not empty");
+        assert_eq!(table.hint_range(0), Some((table.base, one_row)));
+        assert_eq!(
+            table.hint_range(8),
+            Some((table.base + 8 * row_bytes, one_row))
+        );
+        assert_eq!(table.hint_range(9), None, "a row past the end");
+        assert_eq!(
+            table.hint_range(u64::MAX),
+            None,
+            "a row whose offset would wrap into other bytes"
+        );
+
+        // A table near the end of the file's arithmetic: the second row's offset does not fit.
+        let far = GgufNgramRows {
+            file: table.file.try_clone().expect("a second handle"),
+            base: u64::MAX - 50,
+            rows: 4,
+            row_dim: table.row_dim,
+            row_bytes: table.row_bytes,
+            ty: table.ty,
+            hash: fixture.hash.clone(),
+        };
+        assert_eq!(far.hint_range(0), Some((far.base, one_row)));
+        assert_eq!(far.hint_range(1), None, "an offset that does not fit");
+    }
+
+    #[test]
+    fn the_read_ahead_hint_changes_no_row_and_refuses_nothing() {
+        let rows = 7u64;
+        let mut payload = Vec::new();
+        let mut want = Vec::new();
+        for r in 0..rows as usize {
+            for b in 0..5usize {
+                let nibbles: [u8; 32] = std::array::from_fn(|e| ((r + b + e) % 16) as u8);
+                payload.extend_from_slice(&block(nibbles));
+                want.extend(nibbles.iter().map(|&n| 0.5 * KVALUES[n as usize] as f32));
+            }
+        }
+        let fixture = tiny_table(GgufType::Iq4Nl, rows, payload);
+        let table = GgufNgramRows::open(&fixture.weights, &fixture.table, fixture.hash.clone())
+            .expect("open the table");
+        let before: Vec<Vec<f32>> = (0..rows).map(|r| table.row(r).expect("row")).collect();
+        crate::family::qwen::flash_next::cuda::ple_feed::NgramRowSource::read_ahead(
+            &table,
+            &[6, 0, 6, 3, rows, u64::MAX],
+        );
+        for r in 0..rows {
+            let got = table.row(r).expect("row after the hint");
+            assert_eq!(got, before[r as usize], "row {r}");
+            assert_eq!(
+                got,
+                want[r as usize * 160..(r as usize + 1) * 160],
+                "row {r}"
+            );
+        }
+        assert!(table.row(rows).is_err(), "a row outside the table");
     }
 }
