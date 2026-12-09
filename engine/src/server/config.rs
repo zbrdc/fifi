@@ -1181,8 +1181,8 @@ pub(crate) fn config_path(args: &[String]) -> Result<PathBuf, StartupError> {
         }
         [word, ..] => Err(StartupError(format!("unknown command {word:?}\n{HELP}"))),
         _ => Err(StartupError(format!(
-            "no command given: enginesrv --config <path> serves a configuration file, \
-             enginesrv serve --model <path> serves one model\n{HELP}"
+            "usage: enginesrv --config <path>\nno command given: enginesrv --config <path> \
+             serves a configuration file, enginesrv serve --model <path> serves one model\n{HELP}"
         ))),
     }
 }
