@@ -86,13 +86,18 @@ impl ScoreOutput {
             (None, None, None, None)
         } else {
             let nll: f64 = continuation.iter().map(|record| -record.logprob).sum();
-            let mean = nll / count as f64;
+            let mean_logprob = -nll / count as f64;
             let entropy = continuation
                 .iter()
                 .map(|record| record.entropy)
                 .sum::<f64>()
                 / count as f64;
-            (Some(nll), Some(mean), Some(mean.exp()), Some(entropy))
+            (
+                Some(nll),
+                Some(mean_logprob),
+                Some((-mean_logprob).exp()),
+                Some(entropy),
+            )
         };
         Self {
             prompt_tokens,
