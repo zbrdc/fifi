@@ -171,6 +171,11 @@ pub(crate) fn parse_responses(body: &[u8]) -> Result<ChatInput, ServerError> {
 
     let stream = nullable_flag(object, "stream")?;
     let stops = nullable_stops(object.get("stop"))?;
+    let min_tokens = nullable_count(object, "min_tokens", 0)?.unwrap_or(0);
+    let min_tokens = u32::try_from(min_tokens).unwrap_or(u32::MAX);
+    if min_tokens > max_tokens {
+        return Err(bad("min_tokens must not exceed max_output_tokens"));
+    }
 
     Ok(ChatInput {
         model,
@@ -182,6 +187,7 @@ pub(crate) fn parse_responses(body: &[u8]) -> Result<ChatInput, ServerError> {
         stops,
         sampling,
         max_tokens,
+        min_tokens,
         max_tokens_source,
         stream,
         stream_include_usage: true,
@@ -1524,6 +1530,25 @@ mod tests {
         expected.push(257);
         expected.extend(testkit::ids("assistant\n"));
         assert_eq!(*seen.lock().expect("prompt lock"), expected);
+    }
+
+    #[tokio::test]
+    async fn min_tokens_is_bounded_by_max_output_tokens() {
+        let engine = testkit::engine(Vec::new());
+        let app = app(&engine, 4_096);
+        let (status, body) = post(
+            &app,
+            &json!({
+                "model": "model-a",
+                "input": "hi",
+                "max_output_tokens": 4,
+                "min_tokens": 5
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let msg = body["error"]["message"].as_str().expect("message");
+        assert!(msg.contains("min_tokens"), "{msg}");
     }
 
     #[tokio::test]

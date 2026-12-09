@@ -129,19 +129,28 @@ impl<S: WeightSource> NemotronExecutor<S> {
                 finish: Some(DecodeFinish::Length),
             });
         }
-        let token = match st.stack.logits() {
-            Some(logits) => generation.sampler.sample(logits)?,
+        let banned = generation.min_tokens_remaining() > 0;
+        if banned {
+            generation.sampler.set_banned_tokens(&self.eos);
+        }
+        let sampled = match st.stack.logits() {
+            Some(logits) => generation.sampler.sample(logits),
             None => {
                 if !generation.sampler.allows_device_greedy() {
-                    return Err(bad(
+                    Err(bad(
                         "CUDA device sampling requires greedy decoding until the canonical device sampler is accepted",
-                    ));
+                    ))
+                } else {
+                    st.stack
+                        .last_prediction()
+                        .ok_or_else(|| bad("prefill prediction is missing"))
                 }
-                st.stack
-                    .last_prediction()
-                    .ok_or_else(|| bad("prefill prediction is missing"))?
             }
         };
+        if banned {
+            generation.sampler.set_banned_tokens(&[]);
+        }
+        let token = sampled?;
         st.history.try_reserve(1).map_err(|_| memory())?;
         let mut tokens = Vec::new();
         tokens.try_reserve_exact(1).map_err(|_| memory())?;

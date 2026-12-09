@@ -16,8 +16,8 @@ use super::sse::{self, SseStreamOptions};
 use super::state::AppState;
 use super::tokenize::blocking;
 use super::validate::{
-    RequestedSampling, completion_logprobs_field, flag, json_object, n_field, requested_max_tokens,
-    requested_sampling, stops, stream_include_usage_field,
+    RequestedSampling, completion_logprobs_field, count, flag, json_object, n_field,
+    requested_max_tokens, requested_sampling, stops, stream_include_usage_field,
 };
 use super::wire::{Completion, TextChoiceSpec, Usage, format_completion_logprobs};
 use crate::family::sampler::SamplingParams;
@@ -50,6 +50,7 @@ struct CompletionInput {
     stops: Vec<String>,
     sampling: RequestedSampling,
     max_tokens: u32,
+    min_tokens: u32,
     stream: bool,
     stream_include_usage: bool,
     n: u32,
@@ -137,6 +138,12 @@ fn parse_completion(body: &[u8]) -> Result<CompletionInput, ServerError> {
     check_supported(object)?;
     let mut sampling = requested_sampling(object)?;
     sampling.logprobs_top_k = completion_logprobs_field(object)?;
+    let max_tokens = requested_max_tokens(object)?;
+    let min_tokens = count(object, "min_tokens", 0)?.unwrap_or(0);
+    let min_tokens = u32::try_from(min_tokens).unwrap_or(u32::MAX);
+    if min_tokens > max_tokens {
+        return Err(bad("min_tokens must not exceed max_tokens"));
+    }
     Ok(CompletionInput {
         model: optional_string(object, "model", "")?,
         engine: optional_string(object, "x-engine", "")?,
@@ -144,7 +151,8 @@ fn parse_completion(body: &[u8]) -> Result<CompletionInput, ServerError> {
         prompt,
         stops: completion_stops(object)?,
         sampling,
-        max_tokens: requested_max_tokens(object)?,
+        max_tokens,
+        min_tokens,
         stream: flag(object, "stream")?,
         stream_include_usage: stream_include_usage_field(object)?,
         n: n_field(object)?,
@@ -226,6 +234,7 @@ async fn submit(
         logprobs_top_k: input.sampling.logprobs_top_k,
         stops: input.stops,
         max_tokens: input.max_tokens,
+        min_tokens: input.min_tokens,
         cap_source: "max_tokens",
         stream: input.stream,
         stream_include_usage: input.stream_include_usage,
@@ -555,6 +564,12 @@ mod tests {
             (request(json!({"temperature": 3})), "temperature"),
             (request(json!({"top_p": 2})), "top_p"),
             (request(json!({"top_k": -1})), "top_k"),
+            (request(json!({"min_tokens": -1})), "min_tokens"),
+            (request(json!({"min_tokens": 1.5})), "min_tokens"),
+            (
+                request(json!({"max_tokens": 4, "min_tokens": 5})),
+                "min_tokens must not exceed max_tokens",
+            ),
             (request(json!({"stream": "yes"})), "stream"),
             (request(json!({"stop": 5})), "stop"),
             (request(json!({"stop": ["a", 3]})), "stop[1]"),

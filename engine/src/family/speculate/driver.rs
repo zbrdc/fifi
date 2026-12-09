@@ -444,6 +444,11 @@ impl<D: Drafter> Speculator<D> {
         if let DecodePreparation::Finished(batch) = session.prepare_decode(model, generation)? {
             return Ok(batch);
         }
+        // The EOS floor is a one-row policy: drafting past it could propose EOS before the
+        // floor. The plain path sets the sampler's mask and takes one token.
+        if generation.min_tokens_remaining() > 0 {
+            return self.plain(StandDown::NoRoom, session, model, generation, limits);
+        }
         let draft_cap = if self.adaptive_drafts {
             if generation.draft_budget.suspended() {
                 return self.plain(StandDown::Adaptive, session, model, generation, limits);

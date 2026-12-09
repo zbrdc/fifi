@@ -58,6 +58,8 @@ pub(crate) struct GenerationState {
     /// Reset when the worker creates a generation, including on prefix hits.
     pub(crate) draft_budget: DraftBudget,
     max_tokens: Option<u32>,
+    /// The minimum number of non-EOS tokens before EOS may end the job. Zero disables the floor.
+    min_tokens: u32,
     generated: u32,
     logprobs_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<TokenLogprob>>>,
 }
@@ -74,6 +76,7 @@ impl GenerationState {
             sampler,
             draft_budget: DraftBudget::default(),
             max_tokens: None,
+            min_tokens: 0,
             generated: 0,
             logprobs_tx: None,
         }
@@ -101,6 +104,18 @@ impl GenerationState {
     pub(crate) fn with_max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = Some(max_tokens);
         self
+    }
+
+    /// Suppresses EOS until `min_tokens` non-EOS tokens have been generated. The admission path
+    /// clamps this to the effective `max_tokens`, so the floor never contradicts the cap.
+    pub(crate) fn with_min_tokens(mut self, min_tokens: u32) -> Self {
+        self.min_tokens = min_tokens;
+        self
+    }
+
+    /// The non-EOS tokens still needed before EOS may end the job.
+    pub(crate) fn min_tokens_remaining(&self) -> u32 {
+        self.min_tokens.saturating_sub(self.generated)
     }
 
     pub(crate) fn remaining_tokens(&self) -> Option<u32> {

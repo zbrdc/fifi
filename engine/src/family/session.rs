@@ -463,7 +463,15 @@ impl DecodeSession {
         // `logits`) keeps the token pending; a failure after it (a narrow row, an invalid row)
         // leaves no pending token, because a retry would feed the token twice.
         let fed_before = step.fed();
-        let token = match step.next_token(pending, &mut generation.sampler, limits.sampler_vocab) {
+        let banned = generation.min_tokens_remaining() > 0;
+        if banned {
+            generation.sampler.set_banned_tokens(limits.eos);
+        }
+        let sampled = step.next_token(pending, &mut generation.sampler, limits.sampler_vocab);
+        if banned {
+            generation.sampler.set_banned_tokens(&[]);
+        }
+        let token = match sampled {
             Ok(token) => token,
             Err(error) => {
                 self.record_feed(fed_before, step.fed());
@@ -2475,6 +2483,39 @@ mod tests {
         }
     }
 
+    /// A scripted model whose largest logit is always the EOS id, so only an active EOS mask
+    /// keeps a decode alive.
+    #[derive(Default)]
+    struct EosStep {
+        eos: u32,
+        fed: usize,
+    }
+
+    impl TokenStepper for EosStep {
+        const OPERATION: &'static str = "eos";
+
+        fn feed(&mut self, _token: u32) -> Result<()> {
+            self.fed += 1;
+            Ok(())
+        }
+
+        fn logits(&mut self, _token: u32) -> Result<Vec<f32>> {
+            self.fed += 1;
+            let mut row = vec![0.0; VOCAB];
+            row[self.eos as usize] = 1.0;
+            Ok(row)
+        }
+
+        fn fed(&self) -> usize {
+            self.fed
+        }
+
+        fn reset(&mut self) -> Result<()> {
+            self.fed = 0;
+            Ok(())
+        }
+    }
+
     const LIMIT: usize = 32_768;
     const EOS_NONE: [u32; 0] = [];
 
@@ -2525,7 +2566,7 @@ mod tests {
     /// Calls `decode` until a batch carries a finish reason, an error, or 100 calls.
     fn decode_all(
         session: &mut DecodeSession,
-        step: &mut Fake,
+        step: &mut impl TokenStepper,
         generation: &mut GenerationState,
         limits: &Limits<'_>,
     ) -> Run {
@@ -2906,6 +2947,24 @@ mod tests {
         assert_eq!(step.fed, vec![1, 2, 3, 4, 5], "fed tokens");
         assert_eq!(session.pending(), Some(6), "pending token");
         assert!(session.is_finished(), "finished");
+    }
+
+    #[test]
+    fn min_tokens_masks_eos_until_the_floor_is_reached() {
+        let mut step = EosStep { eos: 6, fed: 0 };
+        let mut session = DecodeSession::default();
+        let mut job = generation().with_max_tokens(10).with_min_tokens(3);
+        session.prefill(&mut step, &[1, 2, 3], LIMIT).unwrap();
+        let batches =
+            decode_all(&mut session, &mut step, &mut job, &limits(&[6])).finished_batches();
+        assert_eq!(tokens_of(&batches), vec![0, 0, 0, 6], "tokens");
+        assert_eq!(batches.last().unwrap().finish, Some(DecodeFinish::Stop));
+        assert_eq!(
+            job.remaining_tokens(),
+            Some(7),
+            "three non-EOS tokens count"
+        );
+        assert_eq!(session.history(), [1, 2, 3, 0, 0, 0, 6], "history");
     }
 
     #[test]

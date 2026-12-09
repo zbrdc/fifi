@@ -299,9 +299,21 @@ fn windowed(prompts: &[&[u32]], limit: u32) -> Vec<Vec<u32>> {
     windowed_with(Rows::new(8), prompts, limit)
 }
 
-fn windowed_with(mut family: Rows, prompts: &[&[u32]], limit: u32) -> Vec<Vec<u32>> {
+fn windowed_with(family: Rows, prompts: &[&[u32]], limit: u32) -> Vec<Vec<u32>> {
+    windowed_with_min(family, prompts, limit, 0)
+}
+
+fn windowed_with_min(
+    mut family: Rows,
+    prompts: &[&[u32]],
+    limit: u32,
+    min_tokens: u32,
+) -> Vec<Vec<u32>> {
     let mut sessions: Vec<RowSession> = prompts.iter().map(|p| session(&mut family, p)).collect();
-    let mut generations: Vec<GenerationState> = prompts.iter().map(|_| generation(limit)).collect();
+    let mut generations: Vec<GenerationState> = prompts
+        .iter()
+        .map(|_| generation(limit).with_min_tokens(min_tokens))
+        .collect();
     let mut tokens = vec![Vec::new(); prompts.len()];
     let mut live: Vec<usize> = (0..prompts.len()).collect();
     while !live.is_empty() {
@@ -416,6 +428,23 @@ fn an_eos_row_ends_alone() {
     assert_eq!(rows[0].last(), Some(&EOS), "{:?}", rows[0]);
     assert_eq!(rows[0], solo(&[4], 30));
     assert_eq!(rows[1], solo(&[0], 30));
+}
+
+#[test]
+fn min_tokens_delays_eos_in_a_window() {
+    // The solo run reaches EOS at token 9. A floor of 12 masks EOS there and keeps the row
+    // alive for at least 12 non-EOS tokens.
+    let without_floor = windowed(&[&[4]], 30);
+    assert_eq!(without_floor[0].last(), Some(&EOS));
+    assert_eq!(without_floor[0].len(), 9);
+    let with_floor = windowed_with_min(Rows::new(8), &[&[4]], 30, 12);
+    assert_eq!(with_floor[0].last(), Some(&EOS), "{:?}", with_floor[0]);
+    assert!(with_floor[0].len() > 12, "{:?}", with_floor[0]);
+    assert!(
+        !with_floor[0][..12].contains(&EOS),
+        "EOS before the floor: {:?}",
+        with_floor[0]
+    );
 }
 
 #[test]

@@ -74,6 +74,7 @@ Request fields on `POST /v1/chat/completions`:
 | `logit_bias` | none | Object mapping token ids to biases in `-100` to `100`. Token ids outside the vocabulary return `400`. |
 | `seed` | random | Non-negative integer. The same seed and request reproduce the same tokens, including each sibling of `n > 1`. |
 | `n` | `1` | `1` to `8` independent completions. Each sibling has its own deterministic RNG stream. |
+| `min_tokens` | `0` | Non-negative integer, at most the effective output cap. Suppresses EOS until this many non-EOS tokens have been generated. |
 | `logprobs` | `false` | `true` records generated-token log probabilities. |
 | `top_logprobs` | `0` | `0` to `20`; requires `logprobs: true`. |
 | `stream_options.include_usage` | `true` | When streaming, emit the final usage chunk. |
@@ -94,7 +95,7 @@ Reply messages include `content`, optional `tool_calls`, and optional `reasoning
 
 `POST /v1/responses` implements the stateless OpenAI Responses API over the same engine, tool, and prefix-reuse pipeline as chat completions:
 
-- **Accepted fields**: `model`, `input` (string or array of `message`, `reasoning`, `function_call`, and `function_call_output` items), `instructions`, `tools` (`function`, `custom`, and `namespace` tools), `tool_choice` (`"auto"`, `"none"`, `"required"`, or a named function), `reasoning` (`effort`, `summary`), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `typical_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `logit_bias`, `seed`, `stream`, `store` (`false` or omitted), `x-engine`, `x-session`, and `x-thinking`.
+- **Accepted fields**: `model`, `input` (string or array of `message`, `reasoning`, `function_call`, and `function_call_output` items), `instructions`, `tools` (`function`, `custom`, and `namespace` tools), `tool_choice` (`"auto"`, `"none"`, `"required"`, or a named function), `reasoning` (`effort`, `summary`), `max_output_tokens`, `min_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `typical_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `logit_bias`, `seed`, `stream`, `store` (`false` or omitted), `x-engine`, `x-session`, and `x-thinking`.
 - **Stateless contract**: `store: true`, `previous_response_id`, `conversation`, `background: true`, `include` and hosted built-in tools return `400`. `text.format` of `json_object` or `json_schema` is accepted, and cannot be combined with a forced `tool_choice`.
 - **Streaming & usage**: `stream: true` emits `response.created`, `response.in_progress`, output item and content delta events, and terminal `response.completed` / `response.incomplete` / `response.failed` events. `usage` reports `input_tokens`, `input_tokens_details.cached_tokens`, `output_tokens`, `output_tokens_details.reasoning_tokens`, and `total_tokens`.
 
@@ -102,7 +103,7 @@ Reply messages include `content`, optional `tool_calls`, and optional `reasoning
 
 `POST /v1/completions` continues one non-empty `prompt` string without applying a chat template or adding a BOS token. Special token strings (such as `<|im_end|>`) tokenize directly, and raw output text is returned unparsed. Prefix boundaries are not saved or restored on this route.
 
-Accepted fields: `model`, `prompt`, `stream`, `max_tokens` (default `2,048`), `temperature`, `top_p`, `top_k`, `min_p`, `typical_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `logit_bias`, `seed`, `n` (`1` to `8`), `logprobs` (`0` to `5`), `stream_options.include_usage`, `stop`, `x-engine`, and `x-session`. `echo: true` and non-null `best_of` or `suffix` return `400`. Request bodies over `16 MiB` return `400`.
+Accepted fields: `model`, `prompt`, `stream`, `max_tokens` (default `2,048`), `min_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `typical_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `logit_bias`, `seed`, `n` (`1` to `8`), `logprobs` (`0` to `5`), `stream_options.include_usage`, `stop`, `x-engine`, and `x-session`. `echo: true` and non-null `best_of` or `suffix` return `400`. Request bodies over `16 MiB` return `400`.
 
 ## Token, template and spell-check routes
 

@@ -1611,12 +1611,22 @@ impl ExecutorOps for Q36Executor {
                 let logits = row
                     .logits
                     .ok_or_else(|| window_output_error("the row returned no logits"))?;
-                let token = sample_logits(
+                let (_, limits) = self.split(&mut sessions[slot].state);
+                generations[slot].sampler.set_banned_tokens(
+                    if generations[slot].min_tokens_remaining() > 0 {
+                        limits.eos
+                    } else {
+                        &[]
+                    },
+                );
+                let sampled = sample_logits(
                     Q36Step::OPERATION,
                     &logits,
                     &mut generations[slot].sampler,
                     self.sampler_vocab,
-                )?;
+                );
+                generations[slot].sampler.set_banned_tokens(&[]);
+                let token = sampled?;
                 if usize::try_from(token).map_or(true, |token| token >= self.sampler_vocab) {
                     return Err(window_output_error(
                         "the row returned a token outside the sampler vocabulary",

@@ -271,6 +271,7 @@ mod tests {
             stops: Vec::new(),
             sampling: RequestedSampling::default(),
             max_tokens: 8_192,
+            min_tokens: 0,
             max_tokens_source: "default",
             stream,
             stream_include_usage: false,

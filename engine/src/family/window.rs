@@ -199,7 +199,14 @@ fn prepare_row<F: WindowRows>(
         family.check_row(&*session, token)?;
     }
     let prepared = {
-        let (core, mut step, _) = family.split(session);
+        let (core, mut step, limits) = family.split(session);
+        generation
+            .sampler
+            .set_banned_tokens(if generation.min_tokens_remaining() > 0 {
+                limits.eos
+            } else {
+                &[]
+            });
         core.prepare_decode(&mut step, generation)?
     };
     match prepared {
@@ -315,7 +322,9 @@ fn publish_row<F: WindowRows>(
     logits: &[f32],
     vocab: usize,
 ) -> Result<DecodeBatch> {
-    let token = sample_logits(F::OPERATION, logits, &mut generation.sampler, vocab)?;
+    let sampled = sample_logits(F::OPERATION, logits, &mut generation.sampler, vocab);
+    generation.sampler.set_banned_tokens(&[]);
+    let token = sampled?;
     if usize::try_from(token).map_or(true, |token| token >= vocab) {
         return Err(window_error(
             "a row returned a token outside the sampler vocabulary",

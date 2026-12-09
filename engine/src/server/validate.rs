@@ -57,6 +57,8 @@ pub(crate) struct ChatInput {
     pub(crate) stops: Vec<String>,
     pub(crate) sampling: RequestedSampling,
     pub(crate) max_tokens: u32,
+    /// The minimum number of non-EOS tokens before EOS may end the reply.
+    pub(crate) min_tokens: u32,
     /// Which request field set `max_tokens` (`max_completion_tokens`,
     /// `max_tokens`, or `default`), recorded on the request line.
     pub(crate) max_tokens_source: &'static str,
@@ -92,6 +94,11 @@ pub(crate) fn parse_chat(body: &[u8]) -> Result<ChatInput, ServerError> {
     let constraint = resolve_output_constraint(object, &tools, &choice)?;
     let sampling = requested_chat_sampling(object)?;
     let (max_tokens, max_tokens_source) = chat_output_cap(object)?;
+    let min_tokens = count(object, "min_tokens", 0)?.unwrap_or(0);
+    let min_tokens = u32::try_from(min_tokens).unwrap_or(u32::MAX);
+    if min_tokens > max_tokens {
+        return Err(bad("min_tokens must not exceed max_tokens"));
+    }
     Ok(ChatInput {
         model: optional_string(object, "model", "")?,
         engine: optional_string(object, "x-engine", "")?,
@@ -102,6 +109,7 @@ pub(crate) fn parse_chat(body: &[u8]) -> Result<ChatInput, ServerError> {
         stops: stops(object)?,
         sampling,
         max_tokens,
+        min_tokens,
         max_tokens_source,
         stream: flag(object, "stream")?,
         stream_include_usage: stream_include_usage_field(object)?,
@@ -454,7 +462,7 @@ fn number(object: &Map<String, Value>, field: &str) -> Result<Option<f64>, Serve
     }
 }
 
-fn count(
+pub(super) fn count(
     object: &Map<String, Value>,
     field: &str,
     minimum: u64,
@@ -596,6 +604,35 @@ mod tests {
     }
 
     #[test]
+    fn min_tokens_is_an_integer_at_most_the_output_cap() {
+        let ok = parse(&json!({
+            "model": "m", "messages": user("hi"), "max_tokens": 8, "min_tokens": 8
+        }))
+        .expect("valid");
+        assert_eq!(ok.min_tokens, 8);
+        for (body, message) in [
+            (
+                json!({"model": "m", "messages": user("hi"), "max_tokens": 8, "min_tokens": 9}),
+                "min_tokens must not exceed max_tokens",
+            ),
+            (
+                json!({"model": "m", "messages": user("hi"), "min_tokens": -1}),
+                "min_tokens must be an integer of at least 0",
+            ),
+            (
+                json!({"model": "m", "messages": user("hi"), "min_tokens": 1.5}),
+                "min_tokens must be an integer of at least 0",
+            ),
+        ] {
+            let error = parse(&body).expect_err("invalid");
+            assert!(
+                format!("{error:?}").contains(message),
+                "{error:?} does not contain {message}"
+            );
+        }
+    }
+
+    #[test]
     fn a_minimal_request_takes_the_contract_defaults() {
         let input = parse(&json!({"model": "m", "messages": user("hi")})).expect("valid");
         assert_eq!(input.model.as_deref(), Some("m"));
@@ -617,6 +654,7 @@ mod tests {
         let body = json!({
             "model": "m", "x-engine": "e2", "x-session": "s1",
             "messages": user("hi"), "stream": true, "max_tokens": 16,
+            "min_tokens": 4,
             "temperature": 0.25, "top_p": 0.5, "top_k": 40,
             "stop": ["END", "\n\n"], "x-thinking": "on",
             "tools": [{"type": "function", "function": {"name": "add"}}],
@@ -626,6 +664,7 @@ mod tests {
         assert_eq!(input.engine.as_deref(), Some("e2"));
         assert_eq!(input.session.as_deref(), Some("s1"));
         assert_eq!(input.max_tokens, 16);
+        assert_eq!(input.min_tokens, 4);
         assert!(input.stream);
         assert_eq!(input.stops, ["END", "\n\n"]);
         assert_eq!(input.thinking, ThinkingControl::ON);

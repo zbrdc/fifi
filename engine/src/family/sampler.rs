@@ -678,6 +678,9 @@ pub(crate) struct Sampler {
     grammar: Option<LazyGrammarController>,
     /// Sorted deduplicated `(token_id, bias)` pairs clamped to `[-100.0, 100.0]`.
     logit_bias: Vec<(u32, f32)>,
+    /// Ids masked to `-inf` for the next draw only. The session uses this to suppress EOS until
+    /// the request's minimum generation length is reached; an empty list is the default path.
+    banned_tokens: Vec<u32>,
     /// Per-request generated token counts (excluding prompt/cached prefix tokens).
     token_counts: BTreeMap<u32, u32>,
     /// `Some(top_k)` (`0..=20`) when per-token logprobs must be recorded.
@@ -704,6 +707,7 @@ impl Sampler {
             capture: None,
             grammar: None,
             logit_bias: Vec::new(),
+            banned_tokens: Vec::new(),
             token_counts: BTreeMap::new(),
             logprobs_top_k: None,
             pending_logprobs: Vec::new(),
@@ -743,6 +747,16 @@ impl Sampler {
         Ok(self)
     }
 
+    /// Masks `tokens` to `-inf` for the next draw, replacing any previous mask. The session
+    /// clears the mask immediately after the draw. An active mask blocks every device shortcut so
+    /// no executor can ignore it.
+    pub(crate) fn set_banned_tokens(&mut self, tokens: &[u32]) {
+        self.banned_tokens.clear();
+        self.banned_tokens.extend_from_slice(tokens);
+        self.banned_tokens.sort_unstable();
+        self.banned_tokens.dedup();
+    }
+
     /// Attaches an opt-in lazy grammar controller to this sampler.
     pub(crate) fn with_lazy_grammar(mut self, controller: LazyGrammarController) -> Self {
         self.grammar = Some(controller);
@@ -756,7 +770,7 @@ impl Sampler {
 
     /// Whether this request carries logit modifiers (penalties or `logit_bias`).
     pub(crate) fn has_logits_modifiers(&self) -> bool {
-        self.params.has_penalties() || !self.logit_bias.is_empty()
+        self.params.has_penalties() || !self.logit_bias.is_empty() || !self.banned_tokens.is_empty()
     }
 
     /// Whether this request captures per-token `logprobs`.
@@ -769,6 +783,7 @@ impl Sampler {
         self.capture.is_some()
             || self.is_constrained()
             || self.has_logits_modifiers()
+            || !self.banned_tokens.is_empty()
             || self.wants_logprobs()
             || self.params.has_distribution_truncation()
     }
@@ -997,6 +1012,7 @@ impl Sampler {
     pub(crate) fn sample(&mut self, logits: &[f32]) -> Result<u32, EngError> {
         check_logits(logits)?;
         let has_modifiers = self.has_logits_modifiers();
+        let has_bans = !self.banned_tokens.is_empty();
         let bitmask = match self.grammar.as_mut() {
             Some(ctrl) => ctrl.next_bitmask().map_err(grammar_err)?,
             None => None,
@@ -1022,6 +1038,7 @@ impl Sampler {
                     }
                     self.sample_masked(&working)?
                 }
+                None if has_bans => self.sample_masked(&working)?,
                 None => self.sample_unmasked(&working)?,
             };
             if let Some(top_k) = self.logprobs_top_k {
@@ -1082,6 +1099,11 @@ impl Sampler {
                         + self.params.presence_penalty) as f32;
                     *slot = (*slot - penalty).clamp(-f32::MAX, f32::MAX);
                 }
+            }
+        }
+        for &tok in &self.banned_tokens {
+            if let Some(slot) = logits.get_mut(tok as usize) {
+                *slot = f32::NEG_INFINITY;
             }
         }
     }
@@ -1559,7 +1581,7 @@ fn pick_row_masked(
         }
         let Some((best_index, _)) = best else {
             return Err(EngError::BadRequest(
-                "grammar constraint masked out all vocabulary tokens".to_owned(),
+                "the active mask removed every vocabulary token".to_owned(),
             ));
         };
         let token = best_index as u32;
@@ -1577,7 +1599,7 @@ fn pick_row_masked(
         .collect();
     if ranked.is_empty() {
         return Err(EngError::BadRequest(
-            "grammar constraint masked out all vocabulary tokens".to_owned(),
+            "the active mask removed every vocabulary token".to_owned(),
         ));
     }
     ranked.sort_unstable_by_key(ranked_key);
@@ -3364,6 +3386,18 @@ mod tests {
         assert_eq!(sampler.seed(), 1_234_567);
         assert_eq!(sampler.params(), settings);
         assert_eq!(Sampler::greedy().seed(), 0);
+    }
+
+    #[test]
+    fn banned_tokens_are_masked_for_one_draw_and_block_device_shortcuts() {
+        let mut sampler = Sampler::new(params(0.0, 1.0, 0), 0);
+        let row = [0.0_f32, 10.0, 0.0];
+        sampler.set_banned_tokens(&[1]);
+        assert!(sampler.blocks_device_draw());
+        assert_eq!(sampler.sample(&row).unwrap(), 0);
+        sampler.set_banned_tokens(&[]);
+        assert!(!sampler.blocks_device_draw());
+        assert_eq!(sampler.sample(&row).unwrap(), 1);
     }
 
     #[test]

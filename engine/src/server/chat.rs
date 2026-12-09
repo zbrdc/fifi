@@ -329,6 +329,7 @@ pub(super) async fn submit_many_for_tenant(
         logprobs_top_k: input.sampling.logprobs_top_k,
         stops: input.stops,
         max_tokens: input.max_tokens,
+        min_tokens: input.min_tokens,
         cap_source: input.max_tokens_source,
         stream,
         stream_include_usage: input.stream_include_usage,
@@ -373,6 +374,8 @@ pub(super) struct Admission {
     pub(super) logprobs_top_k: Option<u8>,
     pub(super) stops: Vec<String>,
     pub(super) max_tokens: u32,
+    /// The minimum number of non-EOS tokens before EOS may end the reply.
+    pub(super) min_tokens: u32,
     /// Which request field set `max_tokens`, for the request line.
     pub(super) cap_source: &'static str,
     pub(super) stream: bool,
@@ -406,6 +409,7 @@ pub(super) fn admit_many_for_tenant(
         logprobs_top_k,
         stops,
         max_tokens: requested_tokens,
+        min_tokens,
         cap_source,
         stream,
         stream_include_usage,
@@ -468,6 +472,7 @@ pub(super) fn admit_many_for_tenant(
         }
     }
     let max_tokens = requested_tokens.min(entry.context_limit - prompt_tokens);
+    let min_tokens = min_tokens.min(max_tokens);
     let budget = BudgetPlan::new(
         requested_tokens,
         max_tokens,
@@ -602,8 +607,9 @@ pub(super) fn admit_many_for_tenant(
                 buffer,
             ));
         }
-        let generation =
-            GenerationState::with_sampler(decoder, sampler).with_max_tokens(max_tokens);
+        let generation = GenerationState::with_sampler(decoder, sampler)
+            .with_max_tokens(max_tokens)
+            .with_min_tokens(min_tokens);
         let (mut job, handle) = match Job::new(prompt.clone(), generation) {
             Ok(pair) => pair,
             Err(error) => {
