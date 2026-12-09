@@ -284,9 +284,15 @@ impl Drop for RaisedAllocCache<'_> {
     }
 }
 
+enum BufferStorage {
+    Empty,
+    Device(RawDevice),
+    HostMapped(native::resident::mailbox::RawMapped),
+    Vmm(Box<vmm::DeviceVmmBuffer>),
+}
+
 pub(crate) struct DeviceBuffer {
-    raw: Option<RawDevice>,
-    mapped: Option<native::resident::mailbox::RawMapped>,
+    storage: BufferStorage,
     lease: Rc<Lease>,
     _thread_confined: PhantomData<*const ()>,
     alloc_cache: Option<Rc<alloc_cache::AllocCache>>,
@@ -676,7 +682,9 @@ impl CudaContext {
         let _dispatch = self.enter()?;
         if self.alloc_cache.is_some() {
             let buffer = self.alloc(bytes.len())?;
-            let raw = buffer.raw.as_ref().expect("newly owned buffer");
+            let BufferStorage::Device(raw) = &buffer.storage else {
+                unreachable!("newly owned cached buffer holds device backing");
+            };
             if let Some(cache) = &buffer.alloc_cache {
                 cache.copy(raw, bytes)?;
             } else {
@@ -1631,6 +1639,8 @@ pub(crate) enum BufferBacking {
     Device,
     /// Page-locked host RAM mapped into GPU address space (`cudaHostAllocMapped`).
     HostMapped,
+    /// Stock-driver virtual address reservation backed by discrete physical VMM handles.
+    Vmm,
     /// Freed, empty, or ambiguous buffer state.
     Unknown,
 }
@@ -1640,6 +1650,7 @@ impl BufferBacking {
         match self {
             Self::Device => "device",
             Self::HostMapped => "host-mapped",
+            Self::Vmm => "vmm",
             Self::Unknown => "unknown",
         }
     }
@@ -1648,7 +1659,12 @@ impl BufferBacking {
 impl DeviceBuffer {
     /// Physical backing domain of this GPU-addressable buffer.
     pub(crate) fn backing(&self) -> BufferBacking {
-        backing_of(self.raw.is_some(), self.mapped.is_some())
+        match &self.storage {
+            BufferStorage::Device(_) => BufferBacking::Device,
+            BufferStorage::HostMapped(_) => BufferBacking::HostMapped,
+            BufferStorage::Vmm(_) => BufferBacking::Vmm,
+            BufferStorage::Empty => BufferBacking::Unknown,
+        }
     }
 
     /// Allocation backing for internal diagnostics; unexpected combinations stay unknown.
@@ -1656,31 +1672,59 @@ impl DeviceBuffer {
         self.backing().label()
     }
 
-    /// Logical GPU-accessible byte length regardless of device or host-mapped physical backing.
+    /// Logical GPU-accessible byte length regardless of device, host-mapped, or VMM backing.
     pub(crate) fn bytes(&self) -> usize {
-        self.raw_view().map_or(0, RawDevice::bytes)
+        match &self.storage {
+            BufferStorage::Device(raw) => raw.bytes(),
+            BufferStorage::HostMapped(mapped) => mapped.device().bytes(),
+            BufferStorage::Vmm(vmm) => vmm.logical_bytes(),
+            BufferStorage::Empty => 0,
+        }
     }
 
-    /// Physical bytes allocated in device memory (`0` for host-mapped buffers).
+    /// Reserved virtual address bytes for VMM-backed buffers, or logical bytes for conventional
+    /// buffers.
+    #[allow(
+        dead_code,
+        reason = "queried by VMM substrate qualification and downstream elastic backing callers"
+    )]
+    pub(crate) fn reserved_va_bytes(&self) -> usize {
+        match &self.storage {
+            BufferStorage::Vmm(vmm) => {
+                usize::try_from(vmm.accounting().reserved_va_bytes).unwrap_or(usize::MAX)
+            }
+            _ => self.bytes(),
+        }
+    }
+
+    /// Physical bytes allocated in device memory (`0` for host-mapped buffers; actual committed
+    /// physical bytes for VMM-backed buffers, distinct from reserved virtual address space).
     pub(crate) fn physical_device_bytes(&self) -> usize {
-        match self.backing() {
-            BufferBacking::Device => self.bytes(),
-            BufferBacking::HostMapped | BufferBacking::Unknown => 0,
+        match &self.storage {
+            BufferStorage::Device(raw) => raw.bytes(),
+            BufferStorage::Vmm(vmm) => {
+                usize::try_from(vmm.accounting().committed_physical_bytes).unwrap_or(usize::MAX)
+            }
+            BufferStorage::HostMapped(_) | BufferStorage::Empty => 0,
         }
     }
 
     /// Physical bytes allocated in page-locked host memory mapped for device access.
     pub(crate) fn host_mapped_bytes(&self) -> usize {
-        match self.backing() {
-            BufferBacking::HostMapped => self.bytes(),
-            BufferBacking::Device | BufferBacking::Unknown => 0,
+        match &self.storage {
+            BufferStorage::HostMapped(mapped) => mapped.device().bytes(),
+            BufferStorage::Device(_) | BufferStorage::Vmm(_) | BufferStorage::Empty => 0,
         }
     }
 
     fn raw_view(&self) -> Option<&RawDevice> {
-        self.raw
-            .as_ref()
-            .or_else(|| self.mapped.as_ref().map(|m| m.device()))
+        // VMM-backed buffers intentionally return `None` here so callers cannot bypass
+        // authoritative backing lifetime leases (`DeviceVmmBuffer::acquire_lease`).
+        match &self.storage {
+            BufferStorage::Device(raw) => Some(raw),
+            BufferStorage::HostMapped(mapped) => Some(mapped.device()),
+            BufferStorage::Vmm(_) | BufferStorage::Empty => None,
+        }
     }
 
     /// A buffer with no allocation: the placeholder for a plane that carries
@@ -1689,8 +1733,7 @@ impl DeviceBuffer {
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(in crate::kernels::cuda) fn empty(lease: &Rc<Lease>) -> Self {
         Self {
-            raw: None,
-            mapped: None,
+            storage: BufferStorage::Empty,
             lease: Rc::clone(lease),
             _thread_confined: PhantomData,
             alloc_cache: None,
@@ -1709,7 +1752,10 @@ impl DeviceBuffer {
     }
 
     fn free_after_capture(mut self) {
-        let raw = self.raw.take().expect("deferred buffer owns backing");
+        let BufferStorage::Device(raw) = std::mem::replace(&mut self.storage, BufferStorage::Empty)
+        else {
+            unreachable!("deferred cached buffer owns device backing");
+        };
         let cache = self
             .alloc_cache
             .as_ref()
@@ -1720,8 +1766,7 @@ impl DeviceBuffer {
     fn from_raw(lease: &Rc<Lease>, raw: RawDevice) -> Self {
         LIVE_BYTES.fetch_add(raw.bytes(), Ordering::AcqRel);
         Self {
-            raw: Some(raw),
-            mapped: None,
+            storage: BufferStorage::Device(raw),
             lease: Rc::clone(lease),
             _thread_confined: PhantomData,
             alloc_cache: None,
@@ -1729,6 +1774,7 @@ impl DeviceBuffer {
     }
 }
 
+#[cfg(test)]
 fn backing_of(device: bool, mapped: bool) -> BufferBacking {
     match (device, mapped) {
         (true, false) => BufferBacking::Device,
@@ -1756,52 +1802,57 @@ mod backing_label_tests {
 
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
-        if let Some(mapped) = self.mapped.take() {
-            let bytes = mapped.device().bytes();
-            let lease = Rc::clone(&self.lease);
-            graph::run_or_defer(move || {
-                let device = lease.device();
-                let _lease = lease;
-                stream::release(
-                    mapped,
-                    native::resident::mailbox::mapped_free,
-                    &LIVE_PINNED,
-                    bytes,
-                    device,
-                );
-            });
-            return;
-        }
-        if let Some(raw) = self.raw.take() {
-            if TERMINAL.load(Ordering::Acquire) {
-                if let Some(cache) = &self.alloc_cache {
-                    cache.quarantine(raw);
-                }
-                return;
+        match std::mem::replace(&mut self.storage, BufferStorage::Empty) {
+            BufferStorage::Empty => {}
+            BufferStorage::HostMapped(mapped) => {
+                let bytes = mapped.device().bytes();
+                let lease = Rc::clone(&self.lease);
+                graph::run_or_defer(move || {
+                    let device = lease.device();
+                    let _lease = lease;
+                    stream::release(
+                        mapped,
+                        native::resident::mailbox::mapped_free,
+                        &LIVE_PINNED,
+                        bytes,
+                        device,
+                    );
+                });
             }
-            if let Some(cache) = self.alloc_cache.take() {
-                if graph::window_open() {
-                    // Abandoned closures must drop an owner that records quarantine.
-                    let deferred = Self {
-                        raw: Some(raw),
-                        mapped: None,
-                        lease: Rc::clone(&self.lease),
-                        _thread_confined: PhantomData,
-                        alloc_cache: Some(cache),
-                    };
-                    graph::run_or_defer(move || deferred.free_after_capture());
-                } else {
-                    cache.return_block(raw);
+            BufferStorage::Device(raw) => {
+                if TERMINAL.load(Ordering::Acquire) {
+                    if let Some(cache) = &self.alloc_cache {
+                        cache.quarantine(raw);
+                    }
+                    return;
                 }
-                return;
+                if let Some(cache) = self.alloc_cache.take() {
+                    if graph::window_open() {
+                        // Abandoned closures must drop an owner that records quarantine.
+                        let deferred = Self {
+                            storage: BufferStorage::Device(raw),
+                            lease: Rc::clone(&self.lease),
+                            _thread_confined: PhantomData,
+                            alloc_cache: Some(cache),
+                        };
+                        graph::run_or_defer(move || deferred.free_after_capture());
+                    } else {
+                        cache.return_block(raw);
+                    }
+                    return;
+                }
+                // Default-OFF backing also owns its lease until the deferred free completes.
+                let lease = Rc::clone(&self.lease);
+                graph::run_or_defer(move || {
+                    let device = lease.device();
+                    let _lease = lease;
+                    release_buffer(raw, device);
+                });
             }
-            // Default-OFF backing also owns its lease until the deferred free completes.
-            let lease = Rc::clone(&self.lease);
-            graph::run_or_defer(move || {
-                let device = lease.device();
-                let _lease = lease;
-                release_buffer(raw, device);
-            });
+            BufferStorage::Vmm(vmm) => {
+                // `DeviceVmmBuffer::drop` handles terminal containment and capture-window deferral.
+                drop(vmm);
+            }
         }
     }
 }
@@ -2263,6 +2314,7 @@ mod pinned_stage;
 mod range;
 mod stream;
 mod tile_q5_0;
+mod vmm;
 mod workspace;
 
 pub(crate) use device_arena::{ArenaHold, DeviceArena};
@@ -2298,6 +2350,7 @@ pub(crate) use pinned_buf::{PinnedBuf, PinnedUploader};
 pub(crate) use pinned_stage::PINNED_STAGE_LIMIT_BYTES;
 pub(crate) use range::DeviceRange;
 pub(crate) use stream::{DeviceEvent, DeviceStream, TimingEvent};
+pub(crate) use vmm::DeviceVmmBuffer;
 pub(crate) use workspace::{Admission, Growth, WorkspaceShape};
 
 #[cfg(test)]

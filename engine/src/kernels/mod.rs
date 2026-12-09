@@ -52,6 +52,7 @@ pub mod nvfp4_cpu;
 pub(crate) mod row_launches;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) mod single_row;
+pub(crate) mod vmm_core;
 
 /// Device arena placement alignment: every packed tensor region starts at a
 /// multiple of this. Defined here, above the backend trees, because

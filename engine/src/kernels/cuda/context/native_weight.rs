@@ -210,8 +210,9 @@ impl CudaContext {
             Ok::<(), EngError>(())
         })?;
         let buffer = DeviceBuffer {
-            raw: None,
-            mapped: Some(staging.raw.take().expect("mapping").publish()),
+            storage: super::BufferStorage::HostMapped(
+                staging.raw.take().expect("mapping").publish(),
+            ),
             lease: Rc::clone(&self.lease),
             _thread_confined: PhantomData,
             alloc_cache: None,

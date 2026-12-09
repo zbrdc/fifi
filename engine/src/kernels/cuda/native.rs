@@ -24,6 +24,7 @@ pub(super) mod peer_probe;
 pub(super) mod peer_ring;
 pub(super) mod prefill;
 pub(super) mod resident;
+pub(super) mod vmm;
 
 /// Matches `INFERENCE_CUDA_OK` in `native/abi.h`.
 pub(super) const STATUS_OK: c_int = 0;

@@ -72,6 +72,11 @@ pub(crate) mod set_pool;
 #[cfg(test)]
 mod testkit;
 
+#[allow(
+    unused_imports,
+    reason = "experimental default-off CUDA VMM substrate staged for downstream KV and expert callers"
+)]
+pub(crate) use context::DeviceVmmBuffer;
 pub(crate) use context::{
     Admission, BorrowedNativeWeight, CHUNK_LIMIT, CudaContext, DeviceBuffer, Growth, MemoryInfo,
     NativeBlocks, NativeWeight, Nvfp4WeightRange, PINNED_STAGE_LIMIT_BYTES, PinnedBuf,

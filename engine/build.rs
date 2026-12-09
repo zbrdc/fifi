@@ -312,6 +312,7 @@ const CUDA_SOURCES: &[&str] = &[
     "src/kernels/cuda/native/resident/dflash2_ops.cu",
     "src/kernels/cuda/native/resident/kv8_block_table.cu",
     "src/kernels/cuda/native/resident/relative_attention_h128.cu",
+    "src/kernels/cuda/native/vmm.cu",
 ];
 
 /// Sparse decode kernels compiled with `-use_fast_math --extended-lambda` and warnings as errors.
@@ -501,6 +502,7 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/quant_blocks.h",
     "src/kernels/cuda/native/iq4_nl_values.cuh",
     "src/kernels/cuda/native/resident/iq_tables.cuh",
+    "src/kernels/cuda/native/vmm.h",
 ];
 
 /// Compiles the CUDA adapter for the `native-cuda` feature on Linux.
