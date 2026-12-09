@@ -1494,7 +1494,7 @@ fn work_loop<E: ExecutorOps>(
             //   3. A capacity-deferred waiting job.
             //   4. A fresh incoming job from `jobs`.
             let (
-                job,
+                mut job,
                 ticket,
                 mut reserve,
                 fresh,
@@ -1617,6 +1617,24 @@ fn work_loop<E: ExecutorOps>(
                     unregister(shared, &job);
                 }
                 cancel_unstarted(job);
+                drop(ticket);
+                drop(reserve);
+                continue;
+            }
+            // Pooled executors have no score dispatch: a scoring job must fail closed before it
+            // takes a slot, mutates a session or prefix entry, or consumes GPU work. The route
+            // also checks the published capability; this gate covers a load transition and any
+            // pooled executor that advertises scoring through its wrapped host.
+            if let Some(score) = job.score.take() {
+                let error = EngError::BadRequest(
+                    "score: this pooled executor does not support token scoring".to_string(),
+                );
+                if !fresh {
+                    unregister(shared, &job);
+                }
+                shared.admission.record_rejected();
+                let _ = score.reply.send(Err(error.clone()));
+                send_terminal(&job.events, JobEvent::Error(error));
                 drop(ticket);
                 drop(reserve);
                 continue;

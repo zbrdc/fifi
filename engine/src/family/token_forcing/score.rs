@@ -99,6 +99,11 @@ impl TokenRecord {
                 "generated id {generated} at position {position} is outside the {vocab}-id vocabulary"
             ))
         })?;
+        if !generated_logit.is_finite() {
+            return Err(score_error(format!(
+                "generated id {generated} at position {position} is masked (-inf)"
+            )));
+        }
         let (argmax, runner_up) = top_two(visible);
         let top = f64::from(visible[argmax]);
         let sum: f64 = visible
@@ -370,6 +375,10 @@ mod tests {
         assert!(TokenRecord::from_logits(0, &[1.0, f32::NAN, 0.0], 0, 3).is_err());
         assert!(TokenRecord::from_logits(0, &[1.0, 2.0], 0, 3).is_err());
         assert!(TokenRecord::from_logits(0, &[1.0, 2.0, 3.0], 3, 3).is_err());
+        assert!(TokenRecord::from_logits(0, &[1.0, f32::NEG_INFINITY, 0.0], 1, 3).is_err());
+        let masked_other = TokenRecord::from_logits(0, &[1.0, f32::NEG_INFINITY, 0.0], 0, 3)
+            .expect("a mask on another token is legitimate");
+        assert_eq!(masked_other.argmax, 0);
         assert!(TokenRecord::from_logits(0, &[1.0], 0, 1).is_err());
     }
 }

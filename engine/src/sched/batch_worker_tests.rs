@@ -7,6 +7,7 @@ use crate::EngError;
 use crate::exec_fake::{FakeExecutor, FakeSession};
 use crate::family::executor::{ExecutorOps, GenerationState};
 use crate::family::sampler::{Sampler, SamplingParams};
+use crate::family::scoring::ScoreRequest;
 use crate::family::session::{SaveKind, StoreLimits};
 use crate::sched::job::{
     BudgetState, Job, JobEvent, JobHandle, JobState, KindState, PrefillBankReport, PrefixHit,
@@ -5382,4 +5383,40 @@ fn a_batch_job_cancelled_before_it_starts_reports_one_cancellation() {
             "{message} is reported for a job that never started: {lines:?}"
         );
     }
+}
+
+#[test]
+fn a_pooled_score_is_refused_before_admission_and_returns_the_score_error() {
+    let log = Log::default();
+    let (engine, release) = start(WindowFake::new(&log));
+    let (job, events, reply) = Job::new_score(
+        vec![0, 1],
+        generation(1),
+        ScoreRequest {
+            prompt: vec![0],
+            continuation: vec![1],
+            top_n: 1,
+            include_prompt_logprobs: false,
+        },
+    )
+    .expect("score job");
+    engine.handle().try_submit(job).expect("submit score");
+    release.send(()).expect("load");
+    let seen = collect(events);
+    assert!(
+        matches!(seen.last(), Some(JobEvent::Error(error))
+            if matches!(error, EngError::BadRequest(message) if message.contains("does not support token scoring"))),
+        "the pooled score must fail closed: {seen:?}"
+    );
+    let error = reply
+        .try_recv()
+        .expect("score reply")
+        .expect_err("score refused");
+    assert!(
+        matches!(&error, EngError::BadRequest(message) if message.contains("does not support token scoring")),
+        "{error:?}"
+    );
+    let trace = lock(&log);
+    assert!(trace.windows.is_empty(), "the score took a decode slot");
+    assert!(trace.fed.is_empty(), "the score mutated a session");
 }
