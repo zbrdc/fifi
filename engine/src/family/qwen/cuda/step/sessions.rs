@@ -658,6 +658,21 @@ impl LoopStep<'_> {
             return Ok(report.reclaimed_physical_bytes);
         }
         let mut reclaimed = 0u64;
+        if self.state.is_vmm_f16() {
+            let target = target_tokens.max(1);
+            if self.cache_rows > target {
+                self.stream.synchronize()?;
+                let report = self.state.resize_vmm_f16(target, 0, 1, &|| false)?;
+                self.forget_records();
+                self.state_backing_generation = self.state.backing_generation();
+                self.cache_rows = target;
+                reclaimed = reclaimed.saturating_add(
+                    report
+                        .old_physical_bytes
+                        .saturating_sub(report.new_physical_bytes),
+                );
+            }
+        }
         for part in parts.iter_mut() {
             if part.state.is_vmm_f16() {
                 let target = target_tokens.max(part.fed.max(1));

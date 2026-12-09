@@ -1660,6 +1660,9 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     fn contract_live_vmm_parts(&mut self, target_tokens: usize) -> Result<u64> {
+        // Deactivate any resident session first so its part joins `live_parts` with its exact
+        // `fed` watermark and `self.step.state` holds the idle part (`fed == 0`).
+        self.deactivate()?;
         let mut unique_slots: Vec<Rc<SeqSlot<E::Part>>> = Vec::new();
         for weak in self.live_slots.iter().chain(&self.idle_slots) {
             if let Some(slot) = weak.upgrade()

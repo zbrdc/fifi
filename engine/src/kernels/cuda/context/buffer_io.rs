@@ -549,6 +549,11 @@ impl DeviceBuffer {
                     "VMM-backed CUDA buffers require an active VmmBackingLease".to_owned(),
                 )
             })?;
+            if lease.is_strided() {
+                return Err(EngError::BadRequest(
+                    "linear CUDA transfer refused on strided VMM lease".to_owned(),
+                ));
+            }
             vmm.validate_submission_range(lease, offset, len)?;
             return RawRange::new_leased_vmm(vmm.va_base(), vmm.reserved_va_bytes(), offset, len)
                 .ok_or_else(|| {

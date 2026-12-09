@@ -449,39 +449,49 @@ impl<D: DeviceStep> DeviceStepper<D> {
 
     fn over_with_ledger_opt(device: D, ledger_override: Option<Arc<ResourceLedger>>) -> Self {
         let dev_key = device.device_ledger_key();
-        let (ledger, is_new_shared) = match ledger_override
-            .or_else(|| device.existing_resource_ledger())
-        {
-            Some(explicit) => (explicit, false),
-            None => {
-                let bounds = device.device_memory_bounds();
-                let build = || {
-                    let (total, free, reserve) = bounds.unwrap_or((0, 0, 0));
-                    match ResourceLedger::try_from_current_host_with_device_key(
-                        total,
-                        free,
-                        reserve,
-                        dev_key.clone(),
-                    ) {
-                        Ok(l) => Arc::new(l),
-                        Err(err) => {
-                            eprintln!(
-                                "resource_ledger: fail-closed DeviceStepper ledger error: {}",
-                                err.describe()
-                            );
-                            Arc::new(ResourceLedger::from_current_host(0, 0, 0))
+        let (ledger, is_new_shared, from_existing) = match ledger_override {
+            Some(explicit) => (explicit, false, false),
+            None => match device.existing_resource_ledger() {
+                Some(existing) => (existing, true, true),
+                None => {
+                    let bounds = device.device_memory_bounds();
+                    let build = || {
+                        let (total, free, reserve) = bounds.unwrap_or((0, 0, 0));
+                        match ResourceLedger::try_from_current_host_with_device_key(
+                            total,
+                            free,
+                            reserve,
+                            dev_key.clone(),
+                        ) {
+                            Ok(l) => Arc::new(l),
+                            Err(err) => {
+                                eprintln!(
+                                    "resource_ledger: fail-closed DeviceStepper ledger error: {}",
+                                    err.describe()
+                                );
+                                Arc::new(ResourceLedger::from_current_host(0, 0, 0))
+                            }
                         }
+                    };
+                    if let Some(ref key) = dev_key {
+                        let (l, is_new) = ResourceLedger::shared_or_insert_for_device(key, build);
+                        (l, is_new, false)
+                    } else {
+                        (build(), true, false)
                     }
-                };
-                if let Some(ref key) = dev_key {
-                    ResourceLedger::shared_or_insert_for_device(key, build)
-                } else {
-                    (build(), true)
                 }
-            }
+            },
         };
         let owner_id = ledger.register_owner(ResourceOwnerKind::Engine, D::OPERATION);
-        device.adopt_initial_ledger_for_owner(&ledger, owner_id, is_new_shared);
+        if from_existing {
+            device.adopt_initial_ledger(&ledger);
+            #[cfg(feature = "native-cuda")]
+            if let Some(store) = device.compacted_expert_store() {
+                store.bind_resource_ledger(&ledger, true);
+            }
+        } else {
+            device.adopt_initial_ledger_for_owner(&ledger, owner_id, is_new_shared);
+        }
         device.bind_resource_ledger(&ledger);
         Self {
             device,

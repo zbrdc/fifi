@@ -1034,6 +1034,8 @@ impl<'a> LoopStep<'a> {
             vmm_switch_cfg,
         )?;
         let cache_rows = state.rows();
+        let vmm_ledger = vmm_ledger
+            .filter(|_| cow_pool.as_ref().is_some_and(StepCowPool::is_vmm) || state.is_vmm_f16());
         let cow_backing_generation = cow_pool.as_ref().map_or(0, StepCowPool::backing_generation);
         let state_backing_generation = state.backing_generation();
         let dormant = dormant.map(Rc::new);
@@ -1240,15 +1242,7 @@ impl<'a> LoopStep<'a> {
         Ok(())
     }
 
-    fn exec_decode_step(
-        &mut self,
-        pos: usize,
-        use_tail: bool,
-        mut body: impl FnMut(&Self) -> Result<(), EngError>,
-    ) -> Result<(), EngError> {
-        if let Some(store) = &self.expert_store {
-            store.prepare_decode_step();
-        }
+    pub(super) fn sync_vmm_graph_generations(&mut self) {
         let cur_cow_gen = self
             .cow_pool
             .as_ref()
@@ -1263,6 +1257,26 @@ impl<'a> LoopStep<'a> {
             self.cow_backing_generation = cur_cow_gen;
             self.state_backing_generation = cur_state_gen;
         }
+    }
+
+    pub(super) fn record_vmm_graph_fences(&self) -> Result<(), EngError> {
+        if let Some(pool) = &self.cow_pool {
+            pool.record_graph_replay_fences(&self.ctx, &self.stream)?;
+        }
+        self.state
+            .record_vmm_f16_graph_replay_fences(&self.ctx, &self.stream)
+    }
+
+    fn exec_decode_step(
+        &mut self,
+        pos: usize,
+        use_tail: bool,
+        mut body: impl FnMut(&Self) -> Result<(), EngError>,
+    ) -> Result<(), EngError> {
+        if let Some(store) = &self.expert_store {
+            store.prepare_decode_step();
+        }
+        self.sync_vmm_graph_generations();
         let use_graph = !self.moe_heat_disables_graph()
             && self
                 .dormant
@@ -1290,14 +1304,12 @@ impl<'a> LoopStep<'a> {
                 &mut self.replay
             } = replay;
             self.rows.core.cur.set(left?);
-            if was_recorded && now_recorded {
-                // Replayed graph bypassed `body`: attach reusable per-stream VMM reader fences
-                // so any subsequent VMM unmap/shrink drains the replayed graph first.
-                if let Some(pool) = &self.cow_pool {
-                    pool.record_graph_replay_fences(&self.ctx, &self.stream)?;
-                }
-                self.state
-                    .record_vmm_f16_graph_replay_fences(&self.ctx, &self.stream)?;
+            if now_recorded {
+                // Both capture+first-launch (`Warm -> Recorded`, where capture skipped per-launch
+                // fences while `graph::window_open()` was true and `Replay::run` then launched
+                // the graph on hardware) and subsequent replays require reusable per-stream VMM
+                // reader fences so any subsequent unmap/shrink drains the launched graph first.
+                self.record_vmm_graph_fences()?;
             }
             if let Some(h) = &self.moe_heat {
                 h.record_graph_step(!was_recorded && now_recorded, was_recorded && now_recorded);
@@ -1598,7 +1610,7 @@ impl<'a> LoopStep<'a> {
             let fixed = recurrent_per_part.saturating_add(STEP_PARAMS_BYTES as u64);
             return Some(PooledKvVmmTelemetryInput {
                 domain: ledger.canonical_device_domain(),
-                owner: None,
+                owner: self.state.vmm_f16_owner(),
                 logical_ceiling_bytes: logical_ceiling,
                 occupied_bytes: dense_mapped.saturating_mul(total_parts as u64),
                 sidecar_bytes: 0,

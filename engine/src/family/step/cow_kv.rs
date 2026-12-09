@@ -1646,9 +1646,9 @@ mod cuda {
                 .saturating_add(cow.per_part_overhead_bytes())
                 .saturating_add(STEP_PARAMS_BYTES as u64);
             if cow.is_vmm() {
-                // VMM physical slab backing is already owned additively via `ResourceLedgerVmmHooks`;
-                // avoid double-counting GlobalKv into the pre-allocated snapshot bucket.
-                ledger.adopt_preallocated_categories(dom, 0, 0, fixed);
+                // Both VMM physical slab backing and initial `fixed` state were allocated AFTER
+                // `vmm_ledger` snapshotted `ctx.memory_info()`; publish telemetry directly without
+                // subtracting post-snapshot allocations from `snapshot_unattributed_external`.
                 if let Some(tel) = cow.vmm_telemetry_input(fixed, fixed, 0) {
                     ledger.record_pooled_kv_vmm_telemetry(tel);
                 }
@@ -1657,13 +1657,28 @@ mod cuda {
                 ledger.adopt_preallocated_categories(dom, slab, 0, fixed);
             }
         } else if state.is_vmm_f16() {
-            // VMM F16 global KV backing is already owned additively via `ResourceLedgerVmmHooks`.
-            ledger.adopt_preallocated_categories(
-                dom,
-                0,
-                swa_kv,
-                recurrent.saturating_add(STEP_PARAMS_BYTES as u64),
-            );
+            // VMM F16 global KV backing and initial recurrent state were allocated AFTER
+            // `vmm_ledger` snapshotted `ctx.memory_info()`; avoid deducting post-snapshot
+            // allocations from `snapshot_unattributed_external`.
+            let fixed = recurrent
+                .saturating_add(swa_kv)
+                .saturating_add(STEP_PARAMS_BYTES as u64);
+            let tel = crate::family::mem::resource_ledger::PooledKvVmmTelemetryInput {
+                domain: dom,
+                owner: state.vmm_f16_owner(),
+                logical_ceiling_bytes: (state.vmm_f16_max_rows() as u64)
+                    .saturating_mul(state.global_kv_bytes_per_position()),
+                occupied_bytes: global_kv,
+                sidecar_bytes: 0,
+                padding_bytes: 0,
+                shared_bytes: 0,
+                reclaimable_bytes: 0,
+                transient_peak_bytes: 0,
+                recurrent_backed_bytes: fixed,
+                recurrent_logical_bytes: fixed,
+                recurrent_reclaimable_bytes: 0,
+            };
+            ledger.record_pooled_kv_vmm_telemetry(tel);
         } else {
             ledger.adopt_preallocated_categories(
                 dom,

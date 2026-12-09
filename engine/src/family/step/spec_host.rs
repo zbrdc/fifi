@@ -348,6 +348,11 @@ pub(crate) trait StepModelHost: crate::family::step::recipe::Model {
             spec.set_graphs_enabled(enabled);
         }
     }
+    /// Hook run after a verify-window CUDA graph captures or replays so VMM-backed KV slabs
+    /// register reusable per-stream completion fences before any subsequent unmap/shrink.
+    fn host_record_vmm_graph_fences(&self) -> Result<(), EngError> {
+        Ok(())
+    }
     fn host_dormant_parts(&mut self) -> Option<DormantParts<'_>> {
         let _ = StepDormantExecutor::per_position_bytes;
         None
@@ -674,6 +679,9 @@ fn run_verify_spec_host<M: StepModelHost>(
     spec_mut.put_replay(replay);
     let (cur, kind) = run_res?;
     spec_mut.set_last_step_kind(kind);
+    if matches!(kind, VerifyStepKind::Capture | VerifyStepKind::Replay) {
+        model.host_record_vmm_graph_fences()?;
+    }
     #[cfg(test)]
     {
         use std::sync::atomic::Ordering;

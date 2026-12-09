@@ -106,6 +106,13 @@ struct StateVmmF16Meta {
     shrink_ops: u64,
 }
 
+#[cfg(feature = "native-cuda")]
+impl Drop for StateVmmF16Meta {
+    fn drop(&mut self) {
+        self.hooks.ledger().remove_owner_overlay(self.hooks.owner());
+    }
+}
+
 /// Receipt returned by [`State::resize_vmm_f16`] reporting exact physical delta, avoided D2D copy
 /// volume, granularity stranding, and advanced R2c `backing_generation` (with `epoch` intact).
 #[cfg(feature = "native-cuda")]
@@ -764,6 +771,14 @@ impl State<DefaultBuffer> {
         self.vmm_f16.as_ref().map_or(self.rows, |m| m.max_rows)
     }
 
+    /// Authoritative `ResourceOwnerId` bound to this state's VMM F16 hooks when VMM-backed.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn vmm_f16_owner(
+        &self,
+    ) -> Option<crate::family::mem::resource_ledger::ResourceOwnerId> {
+        self.vmm_f16.as_ref().map(|m| m.hooks.owner())
+    }
+
     /// Cumulative D2D bytes avoided via zero-copy VMM F16 tail growth.
     #[cfg(all(test, feature = "native-cuda"))]
     pub(crate) fn vmm_f16_avoided_copy_bytes(&self) -> u64 {
@@ -855,7 +870,8 @@ impl State<DefaultBuffer> {
             v.sliding.is_some()
                 || (v.k_format == KvFormat::F16
                     && v.v_format == Some(KvFormat::F16)
-                    && v.indexer.is_none())
+                    && v.indexer.is_none()
+                    && v.transform.sink_tokens() == 0)
         });
         let has_global_f16 = initial_layout
             .attention()
@@ -1243,10 +1259,26 @@ impl State<DefaultBuffer> {
             });
         }
 
-        // Contraction path (`new_rows < old_rows`, `fed <= new_rows`): commit logical contraction
-        // and advance `backing_generation` BEFORE irreversible multi-slot physical unmap/release,
-        // so any partial release failure leaves unresolved handles conservatively quarantined
-        // without exposing unmapped rows to subsequent readers.
+        // Contraction path (`new_rows < old_rows`, `fed <= new_rows`): pre-validate every target
+        // VMM plane before mutating logical rows/subregions so refusal under an active backing
+        // lease, capture window, poison, or terminal state leaves logical capacity intact (B3).
+        for &(slot, old_c, new_c) in &slot_deltas {
+            if old_c > new_c {
+                self.keys[slot]
+                    .vmm()
+                    .expect("VMM k plane")
+                    .check_unmap_ready()?;
+                self.values[slot]
+                    .as_ref()
+                    .expect("VMM v plane")
+                    .vmm()
+                    .expect("VMM v plane")
+                    .check_unmap_ready()?;
+            }
+        }
+        // Commit logical contraction and advance `backing_generation` BEFORE irreversible
+        // multi-slot physical unmap/release, so any partial release failure leaves unresolved
+        // handles conservatively quarantined without exposing unmapped rows to subsequent readers.
         let new_subs: Vec<Option<super::layout::StandalonePlaneSubregions>> = self
             .visit_meta
             .iter()
@@ -5953,6 +5985,11 @@ mod tests {
     #[cfg(feature = "native-cuda")]
     #[test]
     fn c2_vmm_f16_state_elastic_grow_shrink_parity_r2c_and_ledger() {
+        if !crate::kernels::cuda::device_present(
+            "c2_vmm_f16_state_elastic_grow_shrink_parity_r2c_and_ledger",
+        ) {
+            return;
+        }
         use std::sync::Arc;
 
         use crate::family::mem::resource_ledger::{
@@ -6112,6 +6149,123 @@ mod tests {
         let snap_after_grow = vmm_st.export_cuda_snapshot(&stream, fed).unwrap();
         let snap_conv_grown = conv_grown.export_cuda_snapshot(&stream, fed).unwrap();
         assert_eq!(snap_after_grow.buffer(), snap_conv_grown.buffer());
+
+        // B3 regression: an active VMM backing lease MUST cause contraction to fail BEFORE mutating
+        // logical rows or backing_generation, leaving subsequent contraction/growth cleanly usable.
+        let gen_before_refused = vmm_st.backing_generation();
+        {
+            let k0 = vmm_st.key_buffer(0).expect("k0");
+            let k0_vmm = k0.vmm().expect("k0 vmm");
+            let hold_lease = k0_vmm
+                .acquire_lease(0..row_bytes * fed, k0_vmm.backing_generation())
+                .expect("hold lease");
+            assert!(
+                vmm_st.resize_vmm_f16(512, fed, 1, &|| false).is_err(),
+                "B3: contraction must fail while a VMM backing lease is active"
+            );
+            assert_eq!(
+                vmm_st.rows(),
+                8192,
+                "B3: refused contraction must preserve logical rows"
+            );
+            assert_eq!(
+                vmm_st.backing_generation(),
+                gen_before_refused,
+                "B3: refused contraction must not advance backing_generation"
+            );
+            drop(hold_lease);
+        }
+
+        // B2 regression: PingPongStaging save (`read_into_chunked`) and async restore
+        // (`write_device_chunked_async` + `write_contiguous_blocks_async`) MUST work on VMM F16
+        // State buffers and arm VMM completion fences before returning.
+        {
+            let mut pp = crate::family::session_park::PingPongStaging::new(&ctx, 64 * 1024)
+                .expect("ping pong staging");
+            let cancel_off = std::sync::atomic::AtomicBool::new(false);
+            let k0 = vmm_st.key_buffer(0).expect("k0");
+            let probe_bytes = row_bytes * fed;
+            let mut saved = vec![0u8; probe_bytes];
+            assert!(
+                pp.read_into_chunked(&ctx, &stream, k0, 0, &mut saved, &cancel_off)
+                    .expect("B2: read_into_chunked on VMM F16 plane")
+            );
+            // Overwrite with mutated bytes via `write_device_chunked_async` and verify fence armed.
+            let mutated: Vec<u8> = saved.iter().map(|b| b ^ 0x5Au8).collect();
+            pp.write_device_chunked_async(&ctx, &stream, k0, 0, &mutated)
+                .expect("B2: write_device_chunked_async on VMM F16 plane");
+            assert!(
+                k0.vmm().expect("k0 vmm").pending_fence_count() > 0,
+                "B2: write_device_chunked_async must attach a VMM completion fence"
+            );
+            pp.drain_all(&stream).expect("drain mutated");
+            let mut check_mut = vec![0u8; probe_bytes];
+            assert!(
+                pp.read_into_chunked(&ctx, &stream, k0, 0, &mut check_mut, &cancel_off)
+                    .expect("read mutated")
+            );
+            assert_eq!(check_mut, mutated);
+            // Restore original bytes via `write_contiguous_blocks_async` and verify exact parity.
+            let blk = row_bytes * 8;
+            let slices: Vec<&[u8]> = saved.chunks_exact(blk).collect();
+            assert_eq!(slices.len() * blk, probe_bytes);
+            pp.write_contiguous_blocks_async(&ctx, &stream, k0, 0, blk, &slices)
+                .expect("B2: write_contiguous_blocks_async on VMM F16 plane");
+            assert!(
+                k0.vmm().expect("k0 vmm").pending_fence_count() > 0,
+                "B2: write_contiguous_blocks_async must attach a VMM completion fence"
+            );
+            pp.drain_all(&stream).expect("drain restored");
+            let mut check_orig = vec![0u8; probe_bytes];
+            assert!(
+                pp.read_into_chunked(&ctx, &stream, k0, 0, &mut check_orig, &cancel_off)
+                    .expect("read restored")
+            );
+            assert_eq!(check_orig, saved);
+        }
+
+        // B1 regression: on the CUDA Graph capture+first-launch transition (`Warm -> Recorded`),
+        // `now_recorded == true` MUST arm a VMM reader fence immediately (not only on replay).
+        {
+            let mut replay = super::super::replay::Replay::<usize>::default();
+            let k0 = vmm_st.key_buffer(0).expect("k0");
+            let k0_vmm = k0.vmm().expect("k0 vmm");
+            // Step 1 (`Cold -> Warm`): warm launch.
+            let _ = replay
+                .run(&ctx, &stream, || {
+                    let l =
+                        k0_vmm.acquire_lease(0..row_bytes * fed, k0_vmm.backing_generation())?;
+                    k0_vmm.record_lease_fence_if_not_capturing(&ctx, &l, &stream)?;
+                    Ok(0usize)
+                })
+                .expect("warm");
+            assert!(!replay.recorded());
+            stream.synchronize().unwrap();
+            // Step 2 (`Warm -> Recorded`): captures and immediately launches on hardware.
+            let was_recorded = replay.recorded();
+            let _ = replay
+                .run(&ctx, &stream, || {
+                    let l =
+                        k0_vmm.acquire_lease(0..row_bytes * fed, k0_vmm.backing_generation())?;
+                    // Inside capture window, `record_lease_fence_if_not_capturing` returns Ok(None).
+                    let fenced = k0_vmm.record_lease_fence_if_not_capturing(&ctx, &l, &stream)?;
+                    assert!(fenced.is_none());
+                    Ok(0usize)
+                })
+                .expect("capture+first-launch");
+            let now_recorded = replay.recorded();
+            assert!(!was_recorded && now_recorded);
+            if now_recorded {
+                vmm_st
+                    .record_vmm_f16_graph_replay_fences(&ctx, &stream)
+                    .expect("B1: post-capture-launch VMM fence");
+            }
+            assert!(
+                k0_vmm.pending_fence_count() > 0,
+                "B1: VMM stream fence MUST be armed immediately after Warm -> Recorded capture+launch"
+            );
+            stream.synchronize().unwrap();
+        }
 
         // Bidirectional physical tail contraction 8192 -> 512 rows reclaims physical VRAM while
         // preserving `0..fed` and `epoch()`, advancing `backing_generation()` to 2!

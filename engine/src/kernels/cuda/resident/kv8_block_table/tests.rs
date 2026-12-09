@@ -3223,6 +3223,9 @@ fn percentile_us(samples: &mut [f64], q: f64) -> f64 {
 
 #[test]
 fn c2_vmm_layout_head_to_head_parity_and_bench() {
+    if !testkit::device_present("c2_vmm_layout_head_to_head_parity_and_bench") {
+        return;
+    }
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -3964,6 +3967,9 @@ fn c2_vmm_layout_head_to_head_parity_and_bench() {
 
 #[test]
 fn c2_vmm_cow_pool_fault_cancel_isolation_and_ledger_conservation() {
+    if !testkit::device_present("c2_vmm_cow_pool_fault_cancel_isolation_and_ledger_conservation") {
+        return;
+    }
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -4154,6 +4160,33 @@ fn c2_vmm_cow_pool_fault_cancel_isolation_and_ledger_conservation() {
         "ResourceLedger GlobalKv backed_bytes must equal exact physical slab bytes without double-counting"
     );
 
+    // B3 regression: active VMM backing lease on a layer slab MUST refuse `shrink_blocks` BEFORE
+    // mutating logical block capacity or `backing_generation`, so subsequent shrink + regrow work.
+    {
+        let gen_before_refused = pool.backing_generation();
+        let blocks_before_refused = pool.total_blocks();
+        let slab_lease = pool
+            .acquire_layer_code_lease_for_test(0)
+            .expect("hold active layer VMM lease");
+        let mut live = [&mut ha, &mut hb, &mut fork.child];
+        assert!(
+            pool.shrink_blocks(&rig.ctx, &rig.stream, 64, &mut live, &|| false)
+                .is_err(),
+            "B3: shrink_blocks must fail while a layer VMM backing lease is active"
+        );
+        assert_eq!(
+            pool.total_blocks(),
+            blocks_before_refused,
+            "B3: refused shrink_blocks must not mutate logical total_blocks"
+        );
+        assert_eq!(
+            pool.backing_generation(),
+            gen_before_refused,
+            "B3: refused shrink_blocks must not advance backing_generation"
+        );
+        drop(slab_lease);
+    }
+
     // Shrink 128 -> 64 after fence completion reclaims physical tail chunks cleanly.
     {
         let mut live = [&mut ha, &mut hb, &mut fork.child];
@@ -4162,6 +4195,17 @@ fn c2_vmm_cow_pool_fault_cancel_isolation_and_ledger_conservation() {
             .unwrap();
         assert_eq!(rep.new_blocks, 64);
         assert!(rep.reclaimed_physical_bytes > 0);
+    }
+    // B3 follow-up: growing back 64 -> 96 after the earlier refused shrink must succeed cleanly.
+    {
+        let regrow = pool.grow_blocks(96, 1, &|| false).expect("regrow after B3");
+        assert_eq!(regrow, 32);
+        assert_eq!(pool.total_blocks(), 96);
+        let mut live = [&mut ha, &mut hb, &mut fork.child];
+        let reshrink = pool
+            .shrink_blocks(&rig.ctx, &rig.stream, 64, &mut live, &|| false)
+            .unwrap();
+        assert_eq!(reshrink.new_blocks, 64);
     }
 
     // Device-side VA-hole OOB guard: block id 80 (in unmapped VA hole 64..128) MUST be refused

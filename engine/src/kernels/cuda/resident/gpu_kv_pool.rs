@@ -1442,6 +1442,40 @@ impl GpuKvBlockPool {
                 backing_generation: self.backing_generation,
             });
         }
+        // Pre-validate VMM unmap readiness across every target plane BEFORE evicting prefix leaves,
+        // evacuating live blocks, or mutating logical pool capacity (B3: prevents logical-before-
+        // physical desync if an active backing lease, capture window, poison, or terminal state
+        // would refuse unmap cleanly).
+        let pre_code_chunks =
+            plan.delta_code_chunk_indices(self.shape, effective_target, old_blocks);
+        let pre_scale_chunks =
+            plan.delta_scale_chunk_indices(self.shape, effective_target, old_blocks);
+        for layer in &self.layers {
+            if !pre_code_chunks.is_empty() {
+                layer
+                    .k_codes
+                    .vmm()
+                    .expect("VMM k_codes")
+                    .check_unmap_ready()?;
+                layer
+                    .v_codes
+                    .vmm()
+                    .expect("VMM v_codes")
+                    .check_unmap_ready()?;
+            }
+            if !pre_scale_chunks.is_empty() {
+                layer
+                    .k_scales
+                    .vmm()
+                    .expect("VMM k_scales")
+                    .check_unmap_ready()?;
+                layer
+                    .v_scales
+                    .vmm()
+                    .expect("VMM v_scales")
+                    .check_unmap_ready()?;
+            }
+        }
 
         // Step 1: Evict idle cached prefix leaves strictly in the tail `[effective_target..old]`.
         let mut evicted_prefix_blocks = 0usize;
@@ -1625,6 +1659,32 @@ impl GpuKvBlockPool {
         // consistent at `effective_target` so no future allocation can address tail blocks.
         let code_chunks = plan.delta_code_chunk_indices(self.shape, effective_target, old_blocks);
         let scale_chunks = plan.delta_scale_chunk_indices(self.shape, effective_target, old_blocks);
+        for layer in &self.layers {
+            if !code_chunks.is_empty() {
+                layer
+                    .k_codes
+                    .vmm()
+                    .expect("VMM k_codes")
+                    .check_unmap_ready()?;
+                layer
+                    .v_codes
+                    .vmm()
+                    .expect("VMM v_codes")
+                    .check_unmap_ready()?;
+            }
+            if !scale_chunks.is_empty() {
+                layer
+                    .k_scales
+                    .vmm()
+                    .expect("VMM k_scales")
+                    .check_unmap_ready()?;
+                layer
+                    .v_scales
+                    .vmm()
+                    .expect("VMM v_scales")
+                    .check_unmap_ready()?;
+            }
+        }
         let before_phys = self.total_vram_bytes() as u64;
         let _ = self.pool.shrink_capacity(effective_target)?;
         self.shape.total_blocks = effective_target;
@@ -2562,6 +2622,11 @@ impl GpuKvBlockPool {
         }
         if self.vmm_plan.is_some() && self.shape.total_blocks < self.max_blocks() {
             let deficit = n.saturating_sub(self.pool.available_blocks());
+            let exact_target = self
+                .shape
+                .total_blocks
+                .saturating_add(deficit)
+                .min(self.max_blocks());
             let rung = self
                 .shape
                 .total_blocks
@@ -2570,6 +2635,12 @@ impl GpuKvBlockPool {
             if rung > self.shape.total_blocks {
                 match self.grow_blocks(rung, 1, &|| false) {
                     Ok(_) => {}
+                    Err(EngError::MemoryPlan(_)) if exact_target < rung => {
+                        match self.grow_blocks(exact_target, 1, &|| false) {
+                            Ok(_) | Err(EngError::MemoryPlan(_)) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
                     Err(EngError::MemoryPlan(_)) => {
                         // Physical headroom tight: fall through to idle prefix cache eviction.
                     }
@@ -2820,9 +2891,25 @@ impl GpuKvBlockPool {
         self.pool.complete_deferred_unpin(token)
     }
 
+    #[cfg(test)]
+    pub(crate) fn acquire_layer_code_lease_for_test(
+        &self,
+        layer_idx: usize,
+    ) -> Result<VmmBackingLease, EngError> {
+        let layer = &self.layers[layer_idx];
+        let plan = self
+            .vmm_plan
+            .ok_or_else(|| EngError::BadRequest("not a VMM pool".into()))?;
+        GpuKvLayerSlab::acquire_plane_lease(&layer.k_codes, layer.shape, plan, false)?
+            .ok_or_else(|| EngError::BadRequest("k_codes is not VMM-backed".into()))
+    }
+
     /// Releases all block pins held by `seq`. Private blocks return immediately to the free list;
     /// shared or prefix-cached blocks stay pinned until all remaining holders release or evict.
     pub(crate) fn release_sequence(&mut self, seq: GpuKvSequenceHandle) -> Result<(), EngError> {
+        self.reserved_private_blocks = self
+            .reserved_private_blocks
+            .saturating_sub(seq.reserved_private_blocks);
         self.pool.release_all(&seq.host_blocks)
     }
 }

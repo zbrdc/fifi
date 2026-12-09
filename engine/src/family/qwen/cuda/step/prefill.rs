@@ -646,6 +646,7 @@ impl StepModelHost for LoopStep<'static> {
         ensure_rows(pos, m, self.cache_rows)
     }
     fn host_prepare_walk(&mut self) {
+        self.sync_vmm_graph_generations();
         if self.dormant.is_some() {
             self.forget_records();
         }
@@ -664,6 +665,9 @@ impl StepModelHost for LoopStep<'static> {
     }
     fn host_set_verify_active(&self, active: bool) {
         self.verify_window_active.set(active);
+    }
+    fn host_record_vmm_graph_fences(&self) -> Result<(), EngError> {
+        self.record_vmm_graph_fences()
     }
     fn host_dormant_parts(
         &mut self,

@@ -228,9 +228,9 @@ impl CudaContext {
         for pin in plan.pins {
             if let Some(vmm) = pin.vmm() {
                 same_adapter(&self.lease, &pin.lease, "buffer")?;
-                if vmm.is_poisoned() {
+                if vmm.is_poisoned() || vmm.is_closed() {
                     return Err(EngError::BadRequest(
-                        "cannot pin a poisoned VMM buffer in a CUDA graph".to_owned(),
+                        "cannot pin a poisoned or closed VMM buffer in a CUDA graph".to_owned(),
                     ));
                 }
             } else {

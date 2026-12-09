@@ -430,6 +430,21 @@ impl DeviceVmmBuffer {
         self.core_mut()?.release_external_handle_ref(chunk_idx)
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.core.as_ref().is_none_or(|c| c.is_closed())
+    }
+
+    pub(crate) fn check_unmap_ready(&self) -> Result<(), EngError> {
+        ensure_usable(&TERMINAL)?;
+        ensure_closed("VMM unmap")?;
+        self.core()?.check_unmap_ready()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_fence_count(&self) -> usize {
+        self.core.as_ref().map_or(0, |c| c.pending_fence_count())
+    }
+
     pub(crate) fn unmap_chunks(
         &mut self,
         chunk_range: Range<usize>,
@@ -546,6 +561,11 @@ impl DeviceVmmBuffer {
         same_adapter(&self.lease, stream.lease(), "stream")?;
         let core = self.core()?;
         self.validate_submission_lease(core, lease)?;
+        if lease.is_strided() {
+            return Err(EngError::BadRequest(
+                "linear VMM fill refused on strided head-major lease".to_owned(),
+            ));
+        }
         let stream_raw = stream.raw()?;
         let _dispatch = enter_on(self.lease.device())?;
         raw_vmm::fill_u8_async(stream_raw, lease.va(), lease.bytes(), value)
@@ -566,6 +586,11 @@ impl DeviceVmmBuffer {
         same_adapter(&self.lease, stream.lease(), "stream")?;
         let core = self.core()?;
         self.validate_submission_lease(core, lease)?;
+        if lease.is_strided() {
+            return Err(EngError::BadRequest(
+                "linear VMM read refused on strided head-major lease".to_owned(),
+            ));
+        }
         if out.is_empty() || out.len() > lease.bytes() {
             return Err(EngError::BadRequest(format!(
                 "VMM read of {} bytes does not fit lease of {} bytes",
@@ -592,6 +617,11 @@ impl DeviceVmmBuffer {
         same_adapter(&self.lease, stream.lease(), "stream")?;
         let core = self.core()?;
         self.validate_submission_lease(core, lease)?;
+        if lease.is_strided() {
+            return Err(EngError::BadRequest(
+                "linear VMM add_u32 refused on strided head-major lease".to_owned(),
+            ));
+        }
         if !lease.va().is_multiple_of(4) || !lease.bytes().is_multiple_of(4) {
             return Err(EngError::BadRequest(
                 "VMM add_u32 requires 4-byte aligned virtual address and byte length".to_owned(),

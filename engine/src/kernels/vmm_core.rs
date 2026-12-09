@@ -793,6 +793,7 @@ impl VmmLeaseGate {
             generation: expected_generation,
             lease_id,
             active: true,
+            strided: false,
         })
     }
 
@@ -839,6 +840,7 @@ pub(crate) struct VmmBackingLease {
     generation: u64,
     lease_id: u64,
     active: bool,
+    strided: bool,
 }
 
 impl VmmBackingLease {
@@ -871,6 +873,13 @@ impl VmmBackingLease {
     /// True while this lease has not yet been explicitly released or dropped.
     pub(crate) fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// True iff this lease spans strided multi-head windows with unmapped inter-head VA holes.
+    /// Linear whole-span operations (`fill_u8_on`, `read_bytes_on`, `add_u32_on`, `io_range`)
+    /// refuse strided leases; only strided kernels consume them via `range_or_leased`.
+    pub(crate) fn is_strided(&self) -> bool {
+        self.strided
     }
 
     /// Records an asynchronous device completion fence (e.g. a recorded stream event ID) that
@@ -1340,8 +1349,51 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
                 self.range_is_published(&(start..start + mapped_bytes_per_head))
             });
         let span = if published { 0..total_va } else { 0..0 };
-        self.gate
-            .try_acquire_lease(self.va_base, span, expected_generation, published)
+        let mut lease =
+            self.gate
+                .try_acquire_lease(self.va_base, span, expected_generation, published)?;
+        lease.strided = true;
+        Ok(lease)
+    }
+
+    /// Pre-validates that an unmap mutation can legally enter before a multi-layer caller commits
+    /// logical contraction (preventing logical-before-physical desync when unmap would be refused).
+    pub(crate) fn check_unmap_ready(&self) -> Result<(), EngError> {
+        if self.driver.is_terminal() {
+            return Err(EngError::Backend {
+                operation: "cuda vmm unmap",
+                message: "CUDA backend is terminal".to_owned(),
+            });
+        }
+        if self.driver.capture_window_open() {
+            return Err(EngError::BadRequest(
+                "cuda capture: VMM unmap is not allowed inside a capture window".to_owned(),
+            ));
+        }
+        if self.gate.is_closed() {
+            return Err(EngError::BadRequest(
+                "VMM unmap refused: backing is closed".to_owned(),
+            ));
+        }
+        if self.gate.is_poisoned() {
+            return Err(EngError::Backend {
+                operation: "cuda vmm unmap",
+                message: "VMM backing is poisoned fail-closed".to_owned(),
+            });
+        }
+        if self.gate.is_mutating() || self.gate.active_leases() > 0 {
+            return Err(EngError::BadRequest(
+                "VMM unmap refused: active backing lease or concurrent mutation in progress"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Number of pending async reader fences attached to this backing's lease gate.
+    #[cfg(test)]
+    pub(crate) fn pending_fence_count(&self) -> usize {
+        self.gate.pending_fence_count()
     }
 
     /// Captures a strict generation-based graph binding for the current published layout.
@@ -3402,6 +3454,11 @@ mod tests {
             .expect("strided lease for 1 mapped chunk per head");
         assert_eq!(lease.offset(), 0);
         assert_eq!(lease.bytes(), 8 * g);
+        assert!(lease.is_strided(), "strided lease must be tagged strided");
+        assert!(
+            core.check_unmap_ready().is_err(),
+            "B3: active lease must fail check_unmap_ready pre-validation"
+        );
         assert!(
             core.acquire_strided_lease(2, 4 * g, 2 * g, backing_gen)
                 .is_err(),
@@ -3417,6 +3474,10 @@ mod tests {
             );
         }
         lease.release();
+        assert!(
+            core.check_unmap_ready().is_ok(),
+            "B3: releasing active lease restores check_unmap_ready"
+        );
         assert_eq!(hooks.snapshot().0, 0, "blocked grow returned credit");
 
         // Inject OOM on 2nd create during strided grow `[1, 5]`: rolls back chunk 1 completely.

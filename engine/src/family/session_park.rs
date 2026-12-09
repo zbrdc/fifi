@@ -4621,7 +4621,7 @@ impl PingPongStaging {
         })
     }
 
-    fn drain_all(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
+    pub(crate) fn drain_all(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
         for i in 0..2 {
             if self.slots[i].pending_stream().is_some() {
                 self.slots[i].synchronize(stream)?;
@@ -4723,16 +4723,36 @@ impl PingPongStaging {
         if src.is_empty() {
             return Ok(());
         }
+        let vmm_lease = if let Some(vmm) = buf.vmm() {
+            let end = offset.checked_add(src.len()).ok_or_else(|| {
+                bad_request("ping-pong VMM write offset + length overflows usize")
+            })?;
+            Some(vmm.acquire_lease(offset..end, vmm.backing_generation())?)
+        } else {
+            None
+        };
         let mut cursor = 0usize;
         while cursor < src.len() {
             let slot_idx = self.next;
             self.next = 1 - self.next;
-            if self.slots[slot_idx].pending_stream().is_some() {
-                self.slots[slot_idx].wait(&self.events[slot_idx])?;
+            if self.slots[slot_idx].pending_stream().is_some()
+                && let Err(e) = self.slots[slot_idx].wait(&self.events[slot_idx])
+            {
+                let _ = self.drain_all(stream);
+                return Err(e);
             }
             let chunk_len = self.slot_bytes.min(src.len() - cursor);
-            self.slots[slot_idx].write(0, &src[cursor..cursor + chunk_len])?;
-            let range = buf.range(offset + cursor, chunk_len)?;
+            if let Err(e) = self.slots[slot_idx].write(0, &src[cursor..cursor + chunk_len]) {
+                let _ = self.drain_all(stream);
+                return Err(e);
+            }
+            let range = match buf.range_or_leased(vmm_lease.as_ref(), offset + cursor, chunk_len) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = self.drain_all(stream);
+                    return Err(e);
+                }
+            };
             if let Err(e) = ctx.copy_from_pinned(stream, &mut self.slots[slot_idx], 0, range) {
                 let _ = self.drain_all(stream);
                 return Err(e);
@@ -4743,6 +4763,13 @@ impl PingPongStaging {
             }
             cursor += chunk_len;
         }
+        if let (Some(vmm), Some(lease)) = (buf.vmm(), vmm_lease.as_ref())
+            && let Err(e) = vmm.record_lease_fence(ctx, lease, stream)
+        {
+            let _ = self.drain_all(stream);
+            return Err(e);
+        }
+        drop(vmm_lease);
         Ok(())
     }
 
@@ -4772,25 +4799,49 @@ impl PingPongStaging {
             }
             return Ok(());
         }
+        let vmm_lease = if let Some(vmm) = buf.vmm() {
+            let total = blocks.len().checked_mul(block_bytes).ok_or_else(|| {
+                bad_request("ping-pong VMM contiguous blocks byte length overflows usize")
+            })?;
+            let end = start_offset.checked_add(total).ok_or_else(|| {
+                bad_request("ping-pong VMM contiguous blocks offset + length overflows usize")
+            })?;
+            Some(vmm.acquire_lease(start_offset..end, vmm.backing_generation())?)
+        } else {
+            None
+        };
         let max_per_slot = (self.slot_bytes / block_bytes).max(1);
         let mut blk_idx = 0usize;
         while blk_idx < blocks.len() {
             let slot_idx = self.next;
             self.next = 1 - self.next;
-            if self.slots[slot_idx].pending_stream().is_some() {
-                self.slots[slot_idx].wait(&self.events[slot_idx])?;
+            if self.slots[slot_idx].pending_stream().is_some()
+                && let Err(e) = self.slots[slot_idx].wait(&self.events[slot_idx])
+            {
+                let _ = self.drain_all(stream);
+                return Err(e);
             }
             let batch_count = max_per_slot.min(blocks.len() - blk_idx);
             let mut pin_off = 0usize;
             for blk in &blocks[blk_idx..blk_idx + batch_count] {
                 if blk.len() != block_bytes {
+                    let _ = self.drain_all(stream);
                     return Err(bad_request("contiguous block payload length mismatch"));
                 }
-                self.slots[slot_idx].write(pin_off, blk)?;
+                if let Err(e) = self.slots[slot_idx].write(pin_off, blk) {
+                    let _ = self.drain_all(stream);
+                    return Err(e);
+                }
                 pin_off += block_bytes;
             }
             let dev_off = start_offset + blk_idx * block_bytes;
-            let range = buf.range(dev_off, pin_off)?;
+            let range = match buf.range_or_leased(vmm_lease.as_ref(), dev_off, pin_off) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = self.drain_all(stream);
+                    return Err(e);
+                }
+            };
             if let Err(e) = ctx.copy_from_pinned(stream, &mut self.slots[slot_idx], 0, range) {
                 let _ = self.drain_all(stream);
                 return Err(e);
@@ -4801,6 +4852,13 @@ impl PingPongStaging {
             }
             blk_idx += batch_count;
         }
+        if let (Some(vmm), Some(lease)) = (buf.vmm(), vmm_lease.as_ref())
+            && let Err(e) = vmm.record_lease_fence(ctx, lease, stream)
+        {
+            let _ = self.drain_all(stream);
+            return Err(e);
+        }
+        drop(vmm_lease);
         Ok(())
     }
 
