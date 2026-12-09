@@ -939,6 +939,17 @@ impl<S: TappedStep, E: TargetEmbedding> TappedSpecBackend<S, E> {
         Ok(Self::over(step, taps, output))
     }
 
+    /// The tapped features per position, read by the device tests beside the logits.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "tapped features are inspected by the device tests"
+        )
+    )]
+    pub(crate) fn tapped_features(&self) -> &[std::sync::Arc<[f32]>] {
+        self.taps.features()
+    }
     /// The backend over a step whose GGUF identity is already bound, or that has none to bind.
     pub(crate) fn over(step: S, taps: FeatureTapBuffer, output: E) -> Self {
         Self {
@@ -951,17 +962,6 @@ impl<S: TappedStep, E: TargetEmbedding> TappedSpecBackend<S, E> {
 }
 
 impl<S: TappedStep> TappedSpecBackend<S, CudaHeadOutput> {
-    /// The tapped features per position, read by the device tests beside the logits.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "tapped features are inspected by the device tests"
-        )
-    )]
-    pub(crate) fn tapped_features(&self) -> &[std::sync::Arc<[f32]>] {
-        self.taps.features()
-    }
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "host embed cache telemetry inspected in tests")
