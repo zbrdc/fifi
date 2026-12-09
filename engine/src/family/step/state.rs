@@ -2017,7 +2017,11 @@ impl AsyncSnapshotImport {
                 }
             }
 
-            Ok(self.span_idx >= self.spans.len() && !self.in_flight[0] && !self.in_flight[1])
+            // Both staging slots are released only when no transfer at all is in flight, a dropped
+            // import's included: its chunk still reads a slot this caller may want to reuse.
+            Ok(self.span_idx >= self.spans.len()
+                && !Self::busy(stage, &self.in_flight, 0)
+                && !Self::busy(stage, &self.in_flight, 1))
         })();
 
         if res.is_err() {
