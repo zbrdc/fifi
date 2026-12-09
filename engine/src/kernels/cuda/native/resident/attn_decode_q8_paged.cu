@@ -10,8 +10,19 @@
 #include "abi.h"
 #include "device.h"
 #include "resident/attn_decode_q8.h"
+#include "resident/kv_decode_primitives.cuh"
 
 namespace {
+
+using kv_decode::CodeWordT;
+using kv_decode::h2f;
+using kv_decode::ld_cs_u16;
+using kv_decode::ld_cs_u2;
+using kv_decode::load_code;
+using kv_decode::reduce8;
+using kv_decode::unpack4_f32_exact;
+using kv_decode::warp_max_a;
+using kv_decode::warp_sum_a;
 
 constexpr int kGroup = 8;   // query heads per kv head; the lane layout of reduce8 assumes 8
 constexpr int kQuant = 32;  // values per fp16 scale: the frozen group of the KV8 format
@@ -57,43 +68,6 @@ __device__ inline void visible(const Args &a, int n_keys, int &first, int &count
 // Cache cell of the i-th visible key.
 __device__ inline int cache_cell(const Args &a, int first, int i) {
     return a.ring > 0 ? (first + i) % a.ring : first + i;
-}
-
-__device__ inline float warp_max_a(float v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    return v;
-}
-__device__ inline float warp_sum_a(float v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
-__device__ inline float h2f(unsigned short bits) { return __half2float(__ushort_as_half(bits)); }
-
-// Reduces eight per-lane partial sums (one per query head) over the 32 lanes with 9 shuffles,
-// as attn_decode.cu: lane l with (l & 3) == 0 holds the full sum of head
-// ((l >> 4) & 1) * 4 + ((l >> 3) & 1) * 2 + ((l >> 2) & 1); the order is fixed.
-__device__ inline float reduce8(const float (&a)[8], int lane, int &head) {
-    const unsigned full = 0xffffffffu;
-    const bool h16 = lane & 16, h8 = lane & 8, h4 = lane & 4;
-    float b[4], c[2];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float keep = h16 ? a[i + 4] : a[i], give = h16 ? a[i] : a[i + 4];
-        b[i] = keep + __shfl_xor_sync(full, give, 16);
-    }
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const float keep = h8 ? b[i + 2] : b[i], give = h8 ? b[i] : b[i + 2];
-        c[i] = keep + __shfl_xor_sync(full, give, 8);
-    }
-    const float keep = h4 ? c[1] : c[0], give = h4 ? c[0] : c[1];
-    float d = keep + __shfl_xor_sync(full, give, 4);
-    d += __shfl_xor_sync(full, d, 2);
-    d += __shfl_xor_sync(full, d, 1);
-    head = (h16 ? 4 : 0) + (h8 ? 2 : 0) + (h4 ? 1 : 0);
-    return d;
 }
 
 template <int D>
@@ -373,52 +347,35 @@ bool valid_combine(const inference_cuda_attn_decode_q8_args *a, int visible_keys
 }
 
 
-__device__ __forceinline__ void unpack4_f32_exact(unsigned u_raw, float (&out)[4]) {
-    const unsigned magic = 0x4B000000u;
-    const float neg_bias = -8388736.0f;
-    const unsigned u = u_raw ^ 0x80808080u;
-    out[0] = __uint_as_float(__byte_perm(u, magic, 0x7650)) + neg_bias;
-    out[1] = __uint_as_float(__byte_perm(u, magic, 0x7651)) + neg_bias;
-    out[2] = __uint_as_float(__byte_perm(u, magic, 0x7652)) + neg_bias;
-    out[3] = __uint_as_float(__byte_perm(u, magic, 0x7653)) + neg_bias;
-}
-
-__device__ __forceinline__ uint2 ld_cs_u2(const void *ptr) {
-    uint2 r;
-    asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(ptr));
-    return r;
-}
-
-__device__ __forceinline__ unsigned short ld_cs_u16(const unsigned short *ptr) {
-    unsigned short r;
-    asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(r) : "l"(ptr));
-    return r;
-}
-
-// Bitwise twin of attn_q8_peak_d256_part_k<256, false> for a single paged group so paged
-// D=256 attention gets the same zero-spill peak bandwidth and stays bit-exact with dense.
+// Bitwise twin of attn_q8_peak_part_k<D, false, false, 8> for a single paged group so paged
+// D=128 and D=256 attention get the same zero-spill peak bandwidth and stay bit-exact with dense.
 template <int D>
 __global__ void __launch_bounds__(256, 2)
-attn_q8_peak_d256_paged_part_k(Args a, int visible_keys, int output_group) {
+attn_q8_peak_paged_part_k(Args a, int visible_keys, int output_group) {
     constexpr int G = kGroup;
+    constexpr int kDpL = D / 32;
+    constexpr int kNq4 = kDpL / 4;
     constexpr int kGroups = D / kQuant;
+    constexpr int kScaleShift = (D == 256) ? 2 : 3;
     constexpr int kPeakTile = 1024;
     constexpr int kBatch = 8;
     constexpr int kBlkShift = 6;
     constexpr int kBlkMask = ~63;
     constexpr int kFoldH = 4;
-    static_assert(D == 256, "peak paged kernel is specialized for head_dim 256");
+    constexpr int kSaccBytes = G * D * 4;
+    static_assert(D == 128 || D == 256, "peak paged kernel supports head_dim 128 or 256");
 
-    __shared__ __align__(16) unsigned char smem[8192 + 160 + 256 + 256 + kPeakTile * G * 4];
+    __shared__ __align__(16) unsigned char smem[kSaccBytes + 160 + 256 + 256 + kPeakTile * G * 4];
     float (*s_acc)[D] = reinterpret_cast<float (*)[D]>(smem);
-    float *s_corr = reinterpret_cast<float *>(smem + 8192);
-    float *s_m_run = reinterpret_cast<float *>(smem + 8192 + 32);
-    float *s_l_run = reinterpret_cast<float *>(smem + 8192 + 64);
-    int *s_meta = reinterpret_cast<int *>(smem + 8192 + 96);
-    float (*s_wm_max)[G] = reinterpret_cast<float (*)[G]>(smem + 8192 + 160);
-    float (*s_wm_sum)[G] = reinterpret_cast<float (*)[G]>(smem + 8192 + 160 + 256);
-    float (*s_p)[G] = reinterpret_cast<float (*)[G]>(smem + 8192 + 160 + 256 + 256);
-    float (*s_vred)[8][D] = reinterpret_cast<float (*)[8][D]>(smem + 8192 + 160 + 256 + 256);
+    float *s_corr = reinterpret_cast<float *>(smem + kSaccBytes);
+    float *s_m_run = reinterpret_cast<float *>(smem + kSaccBytes + 32);
+    float *s_l_run = reinterpret_cast<float *>(smem + kSaccBytes + 64);
+    int *s_meta = reinterpret_cast<int *>(smem + kSaccBytes + 96);
+    float (*s_wm_max)[G] = reinterpret_cast<float (*)[G]>(smem + kSaccBytes + 160);
+    float (*s_wm_sum)[G] = reinterpret_cast<float (*)[G]>(smem + kSaccBytes + 160 + 256);
+    float (*s_p)[G] = reinterpret_cast<float (*)[G]>(smem + kSaccBytes + 160 + 256 + 256);
+    float (*s_vred)[8][D] =
+        reinterpret_cast<float (*)[8][D]>(smem + kSaccBytes + 160 + 256 + 256);
 
     const int s = blockIdx.x, kvh = blockIdx.y, t = blockIdx.z;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -455,31 +412,32 @@ attn_q8_peak_d256_paged_part_k(Args a, int visible_keys, int output_group) {
             const size_t code_stride = (size_t)rw_cells * D;
             const size_t scale_stride = (size_t)rw_cells * kGroups;
             const float *q_kvh =
-                a.q + ((size_t)t * a.n_head + (size_t)kvh * G) * D + 8 * lane;
-            const signed char *kp = a.k_codes + (size_t)kvh * code_stride + 8 * lane;
-            const unsigned short *ksp = a.k_scales + (size_t)kvh * scale_stride + (lane >> 2);
-            float4 qv[G][2];
+                a.q + ((size_t)t * a.n_head + (size_t)kvh * G) * D + kDpL * lane;
+            const signed char *kp = a.k_codes + (size_t)kvh * code_stride + kDpL * lane;
+            const unsigned short *ksp =
+                a.k_scales + (size_t)kvh * scale_stride + (lane >> kScaleShift);
+            float4 qv[G][kNq4];
 #pragma unroll
             for (int g = 0; g < G; ++g) {
                 const float *qh = q_kvh + (size_t)g * D;
-                float4 qa = __ldg(reinterpret_cast<const float4 *>(qh));
-                float4 qb = __ldg(reinterpret_cast<const float4 *>(qh + 4));
-                qa.x *= a.scale; qa.y *= a.scale; qa.z *= a.scale; qa.w *= a.scale;
-                qb.x *= a.scale; qb.y *= a.scale; qb.z *= a.scale; qb.w *= a.scale;
-                qv[g][0] = qa;
-                qv[g][1] = qb;
+#pragma unroll
+                for (int c = 0; c < kNq4; ++c) {
+                    float4 q4 = __ldg(reinterpret_cast<const float4 *>(qh + 4 * c));
+                    q4.x *= a.scale; q4.y *= a.scale; q4.z *= a.scale; q4.w *= a.scale;
+                    qv[g][c] = q4;
+                }
             }
             const int n_blk = nvalid >> kBlkShift;
 #pragma unroll 1
             for (int blk = 0; blk < n_blk; ++blk) {
-                uint2 kc[kBatch];
+                CodeWordT<D> kc[kBatch];
                 unsigned ks_p[kBatch / 2];
                 const size_t r0 = (size_t)(first + base + (blk << kBlkShift) + warp);
                 const signed char *kb = kp + r0 * D;
                 const unsigned short *ksb = ksp + r0 * kGroups;
 #pragma unroll
                 for (int b = 0; b < kBatch; ++b) {
-                    kc[b] = ld_cs_u2(kb + (size_t)(8 * b) * D);
+                    kc[b] = load_code<D>(kb + (size_t)(8 * b) * D, true);
                 }
 #pragma unroll
                 for (int b = 0; b < kBatch / 2; ++b) {
@@ -495,17 +453,21 @@ attn_q8_peak_d256_paged_part_k(Args a, int visible_keys, int output_group) {
                     float dots[G];
                     {
                         float kf0[4];
-                        unpack4_f32_exact(kc[b].x, kf0);
+                        if constexpr (D == 256) {
+                            unpack4_f32_exact(kc[b].x, kf0);
+                        } else {
+                            unpack4_f32_exact(kc[b], kf0);
+                        }
 #pragma unroll
                         for (int g = 0; g < G; ++g) {
                             float p = qv[g][0].x * kf0[0];
                             p = fmaf(qv[g][0].y, kf0[1], p);
                             p = fmaf(qv[g][0].z, kf0[2], p);
                             p = fmaf(qv[g][0].w, kf0[3], p);
-                            dots[g] = p;
+                            dots[g] = (D == 128) ? (p * ksf) : p;
                         }
                     }
-                    {
+                    if constexpr (kNq4 == 2) {
                         float kf1[4];
                         unpack4_f32_exact(kc[b].y, kf1);
 #pragma unroll
@@ -527,23 +489,27 @@ attn_q8_peak_d256_paged_part_k(Args a, int visible_keys, int output_group) {
 #pragma unroll 1
             for (int j = (nvalid & kBlkMask) + warp; j < nvalid; j += 8) {
                 const size_t row = (size_t)(first + base + j);
-                const uint2 cur_kc = ld_cs_u2(kp + row * D);
+                const CodeWordT<D> cur_kc = load_code<D>(kp + row * D, true);
                 const unsigned short cur_ks = ld_cs_u16(ksp + row * kGroups);
                 const float ksf = h2f(cur_ks);
                 float dots[G];
                 {
                     float kf0[4];
-                    unpack4_f32_exact(cur_kc.x, kf0);
+                    if constexpr (D == 256) {
+                        unpack4_f32_exact(cur_kc.x, kf0);
+                    } else {
+                        unpack4_f32_exact(cur_kc, kf0);
+                    }
 #pragma unroll
                     for (int g = 0; g < G; ++g) {
                         float p = qv[g][0].x * kf0[0];
                         p = fmaf(qv[g][0].y, kf0[1], p);
                         p = fmaf(qv[g][0].z, kf0[2], p);
                         p = fmaf(qv[g][0].w, kf0[3], p);
-                        dots[g] = p;
+                        dots[g] = (D == 128) ? (p * ksf) : p;
                     }
                 }
-                {
+                if constexpr (kNq4 == 2) {
                     float kf1[4];
                     unpack4_f32_exact(cur_kc.y, kf1);
 #pragma unroll
@@ -618,11 +584,11 @@ attn_q8_peak_d256_paged_part_k(Args a, int visible_keys, int output_group) {
         }
 
         {
-            float acc_t[G][8];
+            float acc_t[G][kDpL];
 #pragma unroll
             for (int g = 0; g < G; ++g) {
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
+                for (int i = 0; i < kDpL; ++i) {
                     acc_t[g][i] = 0.f;
                 }
             }
@@ -632,20 +598,20 @@ attn_q8_peak_d256_paged_part_k(Args a, int visible_keys, int output_group) {
                 const int rw_cells = s_meta[3];
                 const size_t code_stride = (size_t)rw_cells * D;
                 const size_t scale_stride = (size_t)rw_cells * kGroups;
-                const signed char *vp = a.v_codes + (size_t)kvh * code_stride + 8 * lane;
+                const signed char *vp = a.v_codes + (size_t)kvh * code_stride + kDpL * lane;
                 const unsigned short *vsp =
-                    a.v_scales + (size_t)kvh * scale_stride + (lane >> 2);
+                    a.v_scales + (size_t)kvh * scale_stride + (lane >> kScaleShift);
                 const int n_blk = nvalid >> kBlkShift;
 #pragma unroll 1
                 for (int blk = 0; blk < n_blk; ++blk) {
-                    uint2 vc[kBatch];
+                    CodeWordT<D> vc[kBatch];
                     unsigned vs_p[kBatch / 2];
                     const size_t r0 = (size_t)(first + base + (blk << kBlkShift) + warp);
                     const signed char *vb = vp + r0 * D;
                     const unsigned short *vsb = vsp + r0 * kGroups;
 #pragma unroll
                     for (int b = 0; b < kBatch; ++b) {
-                        vc[b] = ld_cs_u2(vb + (size_t)(8 * b) * D);
+                        vc[b] = load_code<D>(vb + (size_t)(8 * b) * D, true);
                     }
 #pragma unroll
                     for (int b = 0; b < kBatch / 2; ++b) {
@@ -662,58 +628,38 @@ attn_q8_peak_d256_paged_part_k(Args a, int visible_keys, int output_group) {
                         const float vsf = h2f(sb);
                         {
                             float vf0[4];
-                            unpack4_f32_exact(vc[b].x, vf0);
-                            {
-                                float4 pa = *reinterpret_cast<const float4 *>(&s_p[j][0]);
-                                pa.x *= vsf; pa.y *= vsf; pa.z *= vsf; pa.w *= vsf;
-#pragma unroll
-                                for (int i = 0; i < 4; ++i) acc_t[0][i] = fmaf(pa.x, vf0[i], acc_t[0][i]);
-#pragma unroll
-                                for (int i = 0; i < 4; ++i) acc_t[1][i] = fmaf(pa.y, vf0[i], acc_t[1][i]);
-#pragma unroll
-                                for (int i = 0; i < 4; ++i) acc_t[2][i] = fmaf(pa.z, vf0[i], acc_t[2][i]);
-#pragma unroll
-                                for (int i = 0; i < 4; ++i) acc_t[3][i] = fmaf(pa.w, vf0[i], acc_t[3][i]);
+                            if constexpr (D == 256) {
+                                unpack4_f32_exact(vc[b].x, vf0);
+                            } else {
+                                unpack4_f32_exact(vc[b], vf0);
                             }
-                            {
-                                float4 pb = *reinterpret_cast<const float4 *>(&s_p[j][4]);
-                                pb.x *= vsf; pb.y *= vsf; pb.z *= vsf; pb.w *= vsf;
 #pragma unroll
-                                for (int i = 0; i < 4; ++i) acc_t[4][i] = fmaf(pb.x, vf0[i], acc_t[4][i]);
+                            for (int g4 = 0; g4 < G; g4 += 4) {
+                                float4 p4 = *reinterpret_cast<const float4 *>(&s_p[j][g4]);
+                                p4.x *= vsf; p4.y *= vsf; p4.z *= vsf; p4.w *= vsf;
 #pragma unroll
-                                for (int i = 0; i < 4; ++i) acc_t[5][i] = fmaf(pb.y, vf0[i], acc_t[5][i]);
-#pragma unroll
-                                for (int i = 0; i < 4; ++i) acc_t[6][i] = fmaf(pb.z, vf0[i], acc_t[6][i]);
-#pragma unroll
-                                for (int i = 0; i < 4; ++i) acc_t[7][i] = fmaf(pb.w, vf0[i], acc_t[7][i]);
+                                for (int i = 0; i < 4; ++i) {
+                                    acc_t[g4 + 0][i] = fmaf(p4.x, vf0[i], acc_t[g4 + 0][i]);
+                                    acc_t[g4 + 1][i] = fmaf(p4.y, vf0[i], acc_t[g4 + 1][i]);
+                                    acc_t[g4 + 2][i] = fmaf(p4.z, vf0[i], acc_t[g4 + 2][i]);
+                                    acc_t[g4 + 3][i] = fmaf(p4.w, vf0[i], acc_t[g4 + 3][i]);
+                                }
                             }
                         }
-                        {
+                        if constexpr (kDpL == 8) {
                             float vf1[4];
                             unpack4_f32_exact(vc[b].y, vf1);
-                            {
-                                float4 pa = *reinterpret_cast<const float4 *>(&s_p[j][0]);
-                                pa.x *= vsf; pa.y *= vsf; pa.z *= vsf; pa.w *= vsf;
 #pragma unroll
-                                for (int i = 0; i < 4; ++i) acc_t[0][4 + i] = fmaf(pa.x, vf1[i], acc_t[0][4 + i]);
+                            for (int g4 = 0; g4 < G; g4 += 4) {
+                                float4 p4 = *reinterpret_cast<const float4 *>(&s_p[j][g4]);
+                                p4.x *= vsf; p4.y *= vsf; p4.z *= vsf; p4.w *= vsf;
 #pragma unroll
-                                for (int i = 0; i < 4; ++i) acc_t[1][4 + i] = fmaf(pa.y, vf1[i], acc_t[1][4 + i]);
-#pragma unroll
-                                for (int i = 0; i < 4; ++i) acc_t[2][4 + i] = fmaf(pa.z, vf1[i], acc_t[2][4 + i]);
-#pragma unroll
-                                for (int i = 0; i < 4; ++i) acc_t[3][4 + i] = fmaf(pa.w, vf1[i], acc_t[3][4 + i]);
-                            }
-                            {
-                                float4 pb = *reinterpret_cast<const float4 *>(&s_p[j][4]);
-                                pb.x *= vsf; pb.y *= vsf; pb.z *= vsf; pb.w *= vsf;
-#pragma unroll
-                                for (int i = 0; i < 4; ++i) acc_t[4][4 + i] = fmaf(pb.x, vf1[i], acc_t[4][4 + i]);
-#pragma unroll
-                                for (int i = 0; i < 4; ++i) acc_t[5][4 + i] = fmaf(pb.y, vf1[i], acc_t[5][4 + i]);
-#pragma unroll
-                                for (int i = 0; i < 4; ++i) acc_t[6][4 + i] = fmaf(pb.z, vf1[i], acc_t[6][4 + i]);
-#pragma unroll
-                                for (int i = 0; i < 4; ++i) acc_t[7][4 + i] = fmaf(pb.w, vf1[i], acc_t[7][4 + i]);
+                                for (int i = 0; i < 4; ++i) {
+                                    acc_t[g4 + 0][4 + i] = fmaf(p4.x, vf1[i], acc_t[g4 + 0][4 + i]);
+                                    acc_t[g4 + 1][4 + i] = fmaf(p4.y, vf1[i], acc_t[g4 + 1][4 + i]);
+                                    acc_t[g4 + 2][4 + i] = fmaf(p4.z, vf1[i], acc_t[g4 + 2][4 + i]);
+                                    acc_t[g4 + 3][4 + i] = fmaf(p4.w, vf1[i], acc_t[g4 + 3][4 + i]);
+                                }
                             }
                         }
                     }
@@ -721,32 +667,26 @@ attn_q8_peak_d256_paged_part_k(Args a, int visible_keys, int output_group) {
 #pragma unroll 1
                 for (int j = (nvalid & kBlkMask) + warp; j < nvalid; j += 8) {
                     const size_t row = (size_t)(first + base + j);
-                    const uint2 cur_vc = ld_cs_u2(vp + row * D);
+                    const CodeWordT<D> cur_vc = load_code<D>(vp + row * D, true);
                     const unsigned short cur_vs = ld_cs_u16(vsp + row * kGroups);
                     const float vsf = h2f(cur_vs);
-                    float vf[8];
-                    unpack4_f32_exact(cur_vc.x, reinterpret_cast<float (&)[4]>(vf[0]));
-                    unpack4_f32_exact(cur_vc.y, reinterpret_cast<float (&)[4]>(vf[4]));
-                    {
-                        float4 pa = *reinterpret_cast<const float4 *>(&s_p[j][0]);
-                        pa.x *= vsf; pa.y *= vsf; pa.z *= vsf; pa.w *= vsf;
-#pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            acc_t[0][i] = fmaf(pa.x, vf[i], acc_t[0][i]);
-                            acc_t[1][i] = fmaf(pa.y, vf[i], acc_t[1][i]);
-                            acc_t[2][i] = fmaf(pa.z, vf[i], acc_t[2][i]);
-                            acc_t[3][i] = fmaf(pa.w, vf[i], acc_t[3][i]);
-                        }
+                    float vf[kDpL];
+                    if constexpr (D == 256) {
+                        unpack4_f32_exact(cur_vc.x, reinterpret_cast<float (&)[4]>(vf[0]));
+                        unpack4_f32_exact(cur_vc.y, reinterpret_cast<float (&)[4]>(vf[4]));
+                    } else {
+                        unpack4_f32_exact(cur_vc, reinterpret_cast<float (&)[4]>(vf[0]));
                     }
-                    {
-                        float4 pb = *reinterpret_cast<const float4 *>(&s_p[j][4]);
-                        pb.x *= vsf; pb.y *= vsf; pb.z *= vsf; pb.w *= vsf;
 #pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            acc_t[4][i] = fmaf(pb.x, vf[i], acc_t[4][i]);
-                            acc_t[5][i] = fmaf(pb.y, vf[i], acc_t[5][i]);
-                            acc_t[6][i] = fmaf(pb.z, vf[i], acc_t[6][i]);
-                            acc_t[7][i] = fmaf(pb.w, vf[i], acc_t[7][i]);
+                    for (int g4 = 0; g4 < G; g4 += 4) {
+                        float4 p4 = *reinterpret_cast<const float4 *>(&s_p[j][g4]);
+                        p4.x *= vsf; p4.y *= vsf; p4.z *= vsf; p4.w *= vsf;
+#pragma unroll
+                        for (int i = 0; i < kDpL; ++i) {
+                            acc_t[g4 + 0][i] = fmaf(p4.x, vf[i], acc_t[g4 + 0][i]);
+                            acc_t[g4 + 1][i] = fmaf(p4.y, vf[i], acc_t[g4 + 1][i]);
+                            acc_t[g4 + 2][i] = fmaf(p4.z, vf[i], acc_t[g4 + 2][i]);
+                            acc_t[g4 + 3][i] = fmaf(p4.w, vf[i], acc_t[g4 + 3][i]);
                         }
                     }
                 }
@@ -760,26 +700,28 @@ attn_q8_peak_d256_paged_part_k(Args a, int visible_keys, int output_group) {
 #pragma unroll
                 for (int h = 0; h < kFoldH; ++h) {
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        s_vred[h][warp][8 * lane + i] = acc_t[g0 + h][i];
+                    for (int i = 0; i < kDpL; ++i) {
+                        s_vred[h][warp][kDpL * lane + i] = acc_t[g0 + h][i];
                     }
                 }
                 __syncthreads();
+                if (tid < D) {
 #pragma unroll
-                for (int h = 0; h < kFoldH; ++h) {
-                    const float sum =
-                        s_vred[h][0][tid] + s_vred[h][1][tid] + s_vred[h][2][tid] +
-                        s_vred[h][3][tid] + s_vred[h][4][tid] + s_vred[h][5][tid] +
-                        s_vred[h][6][tid] + s_vred[h][7][tid];
-                    const float val =
-                        is_first ? sum : fmaf(s_acc[g0 + h][tid], s_corr[g0 + h], sum);
-                    if (is_last) {
-                        const size_t cell = ((size_t)t * a.n_kv_head + kvh) * a.max_splits + output_group;
-                        const size_t n_cells = (size_t)a.m * a.n_kv_head * a.max_splits;
-                        float *ac = a.part + n_cells * G * 2 + cell * G * D;
-                        ac[(size_t)(g0 + h) * D + tid] = val;
-                    } else {
-                        s_acc[g0 + h][tid] = val;
+                    for (int h = 0; h < kFoldH; ++h) {
+                        const float sum =
+                            s_vred[h][0][tid] + s_vred[h][1][tid] + s_vred[h][2][tid] +
+                            s_vred[h][3][tid] + s_vred[h][4][tid] + s_vred[h][5][tid] +
+                            s_vred[h][6][tid] + s_vred[h][7][tid];
+                        const float val =
+                            is_first ? sum : fmaf(s_acc[g0 + h][tid], s_corr[g0 + h], sum);
+                        if (is_last) {
+                            const size_t cell = ((size_t)t * a.n_kv_head + kvh) * a.max_splits + output_group;
+                            const size_t n_cells = (size_t)a.m * a.n_kv_head * a.max_splits;
+                            float *ac = a.part + n_cells * G * 2 + cell * G * D;
+                            ac[(size_t)(g0 + h) * D + tid] = val;
+                        } else {
+                            s_acc[g0 + h][tid] = val;
+                        }
                     }
                 }
             }
@@ -826,20 +768,35 @@ extern "C" int inference_cuda_attn_decode_q8_partial_launch(
         }
         const Args a = arguments(in);
         const cudaStream_t s = (cudaStream_t)stream;
-        if (in->head_dim == 128) {
+        if (paged_peak_enabled() &&
+            (in->head_dim == 128 || (aligned_to(a.k_codes, 8) && aligned_to(a.v_codes, 8)))) {
+            if (in->head_dim == 128) {
+                static const bool carved_128 = [] {
+                    cudaFuncSetAttribute(
+                        reinterpret_cast<const void *>(attn_q8_peak_paged_part_k<128>),
+                        cudaFuncAttributePreferredSharedMemoryCarveout,
+                        cudaSharedmemCarveoutMaxShared);
+                    (void)cudaGetLastError();
+                    return true;
+                }();
+                (void)carved_128;
+                attn_q8_peak_paged_part_k<128><<<dim3(1, a.n_kv_head, 1), 256, 0, s>>>(
+                    a, visible_keys, group);
+            } else {
+                static const bool carved_256 = [] {
+                    cudaFuncSetAttribute(
+                        reinterpret_cast<const void *>(attn_q8_peak_paged_part_k<256>),
+                        cudaFuncAttributePreferredSharedMemoryCarveout,
+                        cudaSharedmemCarveoutMaxShared);
+                    (void)cudaGetLastError();
+                    return true;
+                }();
+                (void)carved_256;
+                attn_q8_peak_paged_part_k<256><<<dim3(1, a.n_kv_head, 1), 256, 0, s>>>(
+                    a, visible_keys, group);
+            }
+        } else if (in->head_dim == 128) {
             attn_q8_paged_part_k<128><<<dim3(1, a.n_kv_head, 1), 256, 0, s>>>(a, visible_keys, group);
-        } else if (paged_peak_enabled() && aligned_to(a.k_codes, 8) && aligned_to(a.v_codes, 8)) {
-            static const bool carved = [] {
-                cudaFuncSetAttribute(
-                    reinterpret_cast<const void *>(attn_q8_peak_d256_paged_part_k<256>),
-                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                    cudaSharedmemCarveoutMaxShared);
-                (void)cudaGetLastError();
-                return true;
-            }();
-            (void)carved;
-            attn_q8_peak_d256_paged_part_k<256><<<dim3(1, a.n_kv_head, 1), 256, 0, s>>>(
-                a, visible_keys, group);
         } else {
             attn_q8_paged_part_k<256><<<dim3(1, a.n_kv_head, 1), 256, 0, s>>>(a, visible_keys, group);
         }

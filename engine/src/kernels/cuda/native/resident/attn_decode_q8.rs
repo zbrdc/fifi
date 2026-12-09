@@ -277,7 +277,7 @@ fn needs(ints: &AttnQ8Ints, with_proj: bool) -> Result<Needs, DeviceFailure> {
         unsafe {
             attn_decode_q8_part_floats_raw(ints.m, ints.n_kv_head, ints.head_dim, ints.max_splits)
         }
-    } else if heads == 4 * kv_heads {
+    } else if heads == 4 * kv_heads || (dim == 128 && heads == 16 * kv_heads) {
         product(&[m, heads, size(ints.max_splits)?, 2 + dim])?
     } else {
         return Err(invalid_argument());

@@ -1604,7 +1604,7 @@ fn plan_minicpm5_from_parts(
     files: ResolvedFileSet,
 ) -> Result<RuntimeMemoryDemand, String> {
     // MiniCPM5 streams `token_embd.weight` from host storage via `FileEmbedding` and uploads all
-    // transformer layers + `output_norm.weight` + `output.weight` to CUDA (`minicpm5/step.rs`).
+    // transformer layers + `output_norm.weight` + `output.weight` to CUDA via the shared `LoopStep` loader.
     let (dense_bytes, expert_bytes, expansion_bytes, _, _) =
         account_gguf_split_tensors(header, None, &["token_embd.weight"], true)
             .map_err(|e| map_eng_err(engine, e))?;

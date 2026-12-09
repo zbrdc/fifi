@@ -208,6 +208,66 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[cfg(test)]
+    #[link_name = "inference_cuda_attn_prefill_d128_g16_probe"]
+    fn attn_prefill_d128_g16_probe_raw(
+        mode: c_int,
+        out_regs: *mut c_int,
+        out_local_bytes: *mut usize,
+        out_smem_bytes: *mut usize,
+        out_blocks_per_sm: *mut c_int,
+        out_supported: *mut c_int,
+    ) -> c_int;
+    #[cfg(test)]
+    #[link_name = "inference_cuda_attn_prefill_d128_g16_launch_mode"]
+    fn attn_prefill_d128_g16_launch_mode_raw(
+        args: *const AttnPrefillArgsRaw,
+        mode: c_int,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(in crate::kernels::cuda) struct D128G16Probe {
+    pub(in crate::kernels::cuda) regs: i32,
+    pub(in crate::kernels::cuda) local_bytes: usize,
+    pub(in crate::kernels::cuda) smem_bytes: usize,
+    pub(in crate::kernels::cuda) blocks_per_sm: i32,
+    pub(in crate::kernels::cuda) supported: bool,
+}
+
+#[cfg(test)]
+pub(in crate::kernels::cuda) fn attn_prefill_d128_g16_probe(
+    mode: i32,
+) -> Result<D128G16Probe, c_int> {
+    let mut regs: c_int = 0;
+    let mut local_bytes: usize = 0;
+    let mut smem_bytes: usize = 0;
+    let mut blocks_per_sm: c_int = 0;
+    let mut supported: c_int = 0;
+    // SAFETY: valid stack pointers for scalar out parameters; queries CUDA device attributes only.
+    let status = unsafe {
+        attn_prefill_d128_g16_probe_raw(
+            mode,
+            &mut regs,
+            &mut local_bytes,
+            &mut smem_bytes,
+            &mut blocks_per_sm,
+            &mut supported,
+        )
+    };
+    if status != 0 {
+        return Err(status);
+    }
+    Ok(D128G16Probe {
+        regs,
+        local_bytes,
+        smem_bytes,
+        blocks_per_sm,
+        supported: supported != 0,
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -241,6 +301,8 @@ pub(in crate::kernels::cuda) enum AttnPrefillLaunch {
     Q8TiledRoute {
         use_tiled: bool,
     },
+    #[cfg(test)]
+    D128G16Mode(c_int),
     Combine,
 }
 
@@ -752,6 +814,10 @@ pub(in crate::kernels::cuda) fn attn_prefill_launch(
                     Q8_TILED_FALLBACKS.fetch_add(1, Ordering::Relaxed);
                 }
                 status
+            }
+            #[cfg(test)]
+            AttnPrefillLaunch::D128G16Mode(mode) => {
+                attn_prefill_d128_g16_launch_mode_raw(&args, mode, stream.as_ptr(), &mut stage)
             }
         }
     };

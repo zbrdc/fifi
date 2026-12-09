@@ -1413,6 +1413,150 @@ fn decode_positions(
     );
 }
 
+#[derive(Debug, Clone, Copy)]
+struct VocabParityMetrics {
+    top1_ref: usize,
+    top1_cand: usize,
+    top1_eq: bool,
+    top5_hit: usize,
+    kld: f64,
+    cos: f64,
+    max_abs_diff: f64,
+}
+
+/// Fail-closed full-vocabulary logit comparison shared across `MiniCPM5` F16 vs Int8G32
+/// parity suites. Rejects any non-finite logit, softmax denominator, norm, or reduction
+/// (`NaN`/`±Inf`) before computing top-k agreement, KLD, or cosine similarity, delegating
+/// cosine similarity and max-abs error reductions to `crate::test_parity`.
+fn compare_vocab_logits_step(
+    ref_logits: &[f32],
+    cand_logits: &[f32],
+) -> Result<VocabParityMetrics, &'static str> {
+    if ref_logits.is_empty() || ref_logits.len() != cand_logits.len() {
+        return Err("mismatched or empty logit slice");
+    }
+    if ref_logits.iter().any(|v| !v.is_finite()) {
+        return Err("non-finite reference logit");
+    }
+    if cand_logits.iter().any(|v| !v.is_finite()) {
+        return Err("non-finite candidate logit");
+    }
+
+    let cos = crate::test_parity::strict_cosine(ref_logits, cand_logits, 1e-12);
+    if !cos.is_finite() {
+        return Err("zero or non-finite logit norm");
+    }
+    let max_abs_diff = f64::from(crate::test_parity::strict_max_abs_diff(
+        ref_logits,
+        cand_logits,
+    ));
+    if !max_abs_diff.is_finite() {
+        return Err("non-finite parity reduction");
+    }
+
+    let max_a = ref_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let max_b = cand_logits
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max_a.is_finite() || !max_b.is_finite() {
+        return Err("non-finite logit maximum");
+    }
+
+    let sum_a: f64 = ref_logits.iter().map(|&x| f64::from(x - max_a).exp()).sum();
+    let sum_b: f64 = cand_logits
+        .iter()
+        .map(|&x| f64::from(x - max_b).exp())
+        .sum();
+    if !sum_a.is_finite() || sum_a <= 0.0 || !sum_b.is_finite() || sum_b <= 0.0 {
+        return Err("non-finite or non-positive softmax denominator");
+    }
+
+    let mut kld = 0.0f64;
+    for (&va, &vb) in ref_logits.iter().zip(cand_logits.iter()) {
+        let pa = f64::from(va - max_a).exp() / sum_a;
+        let pb = f64::from(vb - max_b).exp() / sum_b;
+        if pa > 1e-30 {
+            kld += pa * (pa.ln() - pb.max(1e-30).ln());
+        }
+    }
+    if !kld.is_finite() {
+        return Err("non-finite parity reduction");
+    }
+
+    let mut oa: Vec<(usize, f32)> = ref_logits.iter().copied().enumerate().collect();
+    let mut ob: Vec<(usize, f32)> = cand_logits.iter().copied().enumerate().collect();
+    oa.sort_by(|x, y| y.1.total_cmp(&x.1));
+    ob.sort_by(|x, y| y.1.total_cmp(&x.1));
+    let top1_eq = oa[0].0 == ob[0].0;
+    let top5_b: std::collections::HashSet<usize> =
+        ob[..5.min(ob.len())].iter().map(|x| x.0).collect();
+    let top5_hit = oa[..5.min(oa.len())]
+        .iter()
+        .filter(|x| top5_b.contains(&x.0))
+        .count();
+
+    Ok(VocabParityMetrics {
+        top1_ref: oa[0].0,
+        top1_cand: ob[0].0,
+        top1_eq,
+        top5_hit,
+        kld,
+        cos,
+        max_abs_diff,
+    })
+}
+
+#[test]
+fn vocab_parity_rejects_non_finite_reference_or_candidate_logits() {
+    let valid_a = [3.0f32, 1.0, -0.5, 0.25, -2.0, 0.5];
+    let valid_b = [2.95f32, 1.02, -0.45, 0.20, -1.9, 0.48];
+    let ok = compare_vocab_logits_step(&valid_a, &valid_b).expect("finite logits pass");
+    assert_eq!(ok.top1_ref, 0);
+    assert_eq!(ok.top1_cand, 0);
+    assert!(ok.top1_eq);
+    assert_eq!(ok.top5_hit, 5);
+    assert!(ok.kld.is_finite() && ok.kld < 1e-2);
+    assert!(ok.cos.is_finite() && ok.cos > 0.99);
+    assert!(ok.max_abs_diff.is_finite() && ok.max_abs_diff < 0.2);
+
+    let mut nan_ref = valid_a;
+    nan_ref[3] = f32::NAN;
+    assert_eq!(
+        compare_vocab_logits_step(&nan_ref, &valid_b).unwrap_err(),
+        "non-finite reference logit"
+    );
+
+    let mut nan_cand = valid_b;
+    nan_cand[4] = f32::NAN;
+    assert_eq!(
+        compare_vocab_logits_step(&valid_a, &nan_cand).unwrap_err(),
+        "non-finite candidate logit"
+    );
+    // Identical NaNs in both buffers must still fail closed rather than canceling out.
+    assert!(compare_vocab_logits_step(&nan_ref, &nan_ref).is_err());
+
+    let mut pos_inf = valid_b;
+    pos_inf[0] = f32::INFINITY;
+    assert_eq!(
+        compare_vocab_logits_step(&valid_a, &pos_inf).unwrap_err(),
+        "non-finite candidate logit"
+    );
+
+    let mut neg_inf = valid_a;
+    neg_inf[5] = f32::NEG_INFINITY;
+    assert_eq!(
+        compare_vocab_logits_step(&neg_inf, &valid_b).unwrap_err(),
+        "non-finite reference logit"
+    );
+
+    let zeros = [0.0f32; 6];
+    assert_eq!(
+        compare_vocab_logits_step(&zeros, &valid_b).unwrap_err(),
+        "zero or non-finite logit norm"
+    );
+}
+
 /// The step on a CUDA device. Each test skips when no device is visible.
 #[cfg(feature = "native-cuda")]
 mod device {
@@ -1422,26 +1566,25 @@ mod device {
 
     use super::*;
     use crate::family::executor::GenerationState;
-    use crate::family::minicpm::minicpm5::step::{self, CHUNK, MiniCPM5Step};
+    use crate::family::project::cuda::CudaWeights;
+    use crate::family::qwen::cuda::step::LoopStep;
     use crate::family::session::{DecodeSession, Limits, TokenStepper};
-    use crate::family::step::device_step::{Embedding, FileEmbedding, RowsDeviceStep};
+    use crate::family::step::card_device::open_minicpm5_model;
     use crate::family::step::moe::scratch_word_error;
-    use crate::family::step::stepper::DeviceStepper;
+    use crate::family::step::recipe::Layer;
+    use crate::family::step::tail::f32_values;
     use crate::kernels::cuda::resident::step_params::StepStatus;
     use crate::kernels::cuda::{CudaContext, device_present};
     use crate::tokenizer::{DecodeBatch, DecodeFinish, IncrementalDecoder, Tokenizer};
     use crate::weights::GgufWeights;
 
-    /// A stage of the f32 routes may differ from the reference by this fraction of its range.
+    /// A logit row on exact f32 routes may differ from the reference by this fraction of its range.
     const EXACT_TOL: f32 = 1e-2;
-    /// The same for the quantized routes, on the chunk of one row: a quantized row errs by a
-    /// few percent of its own scale, and a norm or an expert amplifies that on the rows of a
-    /// multi-row chunk that are smaller than the chunk's largest, where the bound is the
-    /// chunk's range. Measured on the RTX 3090: that chunk's worst stage is at 1.5e-2.
+    /// Quantized q8_1 / F16 & Int8G32 tensor-core routes tolerance across multi-row chunks.
     const QUANTIZED_TOL: f32 = 5e-2;
 
-    /// The tiny member on a device: head size 128 with 16 query heads over one key head, the
-    /// geometry the row attention admits. The rest is [`tiny_spec`].
+    /// The tiny member on a device: head size 128 with 16 query heads over one key head
+    /// (GQA = 16, head_dim = 128).
     fn device_spec() -> MiniCPM5Spec {
         MiniCPM5Spec {
             head_dim: 128,
@@ -1451,12 +1594,8 @@ mod device {
         }
     }
 
-    /// The tiny member with mild weights: every quant block's scale is 1/8192 (a Q4_K block's
-    /// minimum is zero) and every plain float lies in -2..2, so no stage leaves f16 range.
-    /// The scale keeps the attention scores of order one, as a trained model's are. At 1/256
-    /// the query and key rows reach 100 and the scores thousands: the softmax is then a near
-    /// argmax, and a near tie turns the binary16 rounding of a key row into another winning
-    /// key, which no f32 reference can reproduce.
+    /// The tiny member with mild weights: every quant block's scale is 1/8192 and plain floats lie
+    /// in -2..2, keeping attention scores inside F16 / Int8G32 range.
     fn mild_file(spec: MiniCPM5Spec) -> Vec<u8> {
         let mut state = 0x2545_F491_4F6C_DD1Du64;
         let mut next = move || {
@@ -1476,7 +1615,6 @@ mod device {
             for byte in data.iter_mut() {
                 *byte = next();
             }
-            // Q4_K: `d` then `dmin` lead a 144-byte block. Q6_K: `d` ends a 210-byte block.
             let (block, scale_at) = match tensor.ty {
                 GgufType::Q4K => (144, 0),
                 GgufType::Q6K => (210, 208),
@@ -1499,49 +1637,42 @@ mod device {
         Some(Rc::new(CudaContext::new().expect("CUDA context")))
     }
 
-    /// The step's trace of `tokens`, chunk by chunk: full chunks, a short chunk, then the last
-    /// token alone, so the one-row route runs too. Each chunk holds its stages in the walk's
-    /// order; a layer stage holds that chunk's rows, the head's two stages the last row.
-    fn device_chunks(
+    fn load_device_weights(
         ctx: &Rc<CudaContext>,
-        path: &Path,
+        file: &GgufWeights,
         spec: MiniCPM5Spec,
-        tokens: &[u32],
-        embd: &[f32],
-        exact: bool,
-    ) -> Vec<(usize, step::Trace)> {
-        let file = GgufWeights::open(path, LIMITS, None).expect("the file opens");
-        let weights = step::load(ctx, &file, spec).expect("the device load");
-        let mut step = MiniCPM5Step::new(Rc::clone(ctx), weights, spec, tokens.len())
-            .expect("the step admits the member");
-        step.set_exact(exact);
-        let h = spec.hidden as usize;
-        let last = tokens.len() - 1;
-        let mut counts: Vec<usize> = vec![CHUNK; last / CHUNK];
-        if !last.is_multiple_of(CHUNK) {
-            counts.push(last % CHUNK);
-        }
-        counts.push(1);
-        let mut chunks = Vec::new();
-        let mut pos0 = 0;
-        for n in counts {
-            let rows: Vec<f32> = tokens[pos0..pos0 + n]
-                .iter()
-                .flat_map(|&t| embd[t as usize * h..(t as usize + 1) * h].iter().copied())
-                .collect();
-            step.trace_next();
-            step.run(&rows, pos0).expect("the chunk runs");
-            if pos0 + n == tokens.len() {
-                step.logits_row(n - 1).expect("the logits row");
-            }
-            chunks.push((pos0, step.take_trace().expect("the trace")));
-            pos0 += n;
-        }
-        chunks
+    ) -> CudaWeights {
+        let model_layers = crate::family::minicpm::minicpm5::recipe::layers(spec);
+        let mut names: Vec<String> = model_layers.iter().flat_map(Layer::tensors).collect();
+        names.extend(["output_norm.weight".to_owned(), "output.weight".to_owned()]);
+        let dense =
+            crate::family::step::recipe::dense_tensors(&model_layers, Some("output.weight"));
+        let fuses = crate::family::step::recipe::gate_fuses(&model_layers, spec.head_dim as usize);
+        crate::family::step::expert_store::load_planned_native_dense(
+            "minicpm5",
+            ctx,
+            file,
+            &model_layers,
+            &names,
+            &dense,
+            &fuses,
+            crate::family::mem::DEVICE.runtime_overhead_floor,
+            &["FIFI_HOST_EXPERT_BYTES"],
+        )
+        .expect("device load")
+        .0
     }
 
-    /// The worst difference between two equal-length stages over the reference's range, and
-    /// where it is.
+    fn read_logits(step: &LoopStep<'_>, vocab: usize) -> Vec<f32> {
+        step.stream().synchronize().expect("sync logits");
+        let mut bytes = vec![0u8; vocab * 4];
+        step.logits_row()
+            .read_at(step.stream(), 0, &mut bytes)
+            .expect("read logits");
+        f32_values(&bytes)
+    }
+
+    /// The worst difference between two equal-length rows over the reference's range.
     fn gap(mine: &[f32], theirs: &[f32]) -> (f32, usize) {
         assert_eq!(mine.len(), theirs.len());
         assert!(
@@ -1559,6 +1690,9 @@ mod device {
         (worst, at)
     }
 
+    /// Verifies shared `LoopStep` (multi-row tensor-core `attn_prefill` + 1-row `attn_decode` /
+    /// `attn_decode_q8`) on both F16 and Int8G32 KV formats and exact vs quantized GEMMs against
+    /// the host reference.
     #[test]
     fn the_step_matches_the_reference_on_a_tiny_member() {
         let Some(ctx) = context() else {
@@ -1571,80 +1705,55 @@ mod device {
         let tokens: Vec<u32> = (0..37u32).map(|i| i * 71 % spec.vocab as u32).collect();
         let embd = model.read_f32("token_embd.weight").expect("the embedding");
         let reference = run_reference(&model, &tokens, None);
-        let assert_values = std::env::var("MINICPM5_MEASURE").is_err();
-        let last = tokens.len() - 1;
+        let theirs_logits = reference_stage(&reference, "logits");
+        let h = spec.hidden as usize;
+        let v = spec.vocab as usize;
+        let prefill_n = tokens.len() - 1; // 36 rows (> 16) exercises FA2 d128_g16 chunk prefill
+        let embed_rows: Vec<f32> = tokens[..prefill_n]
+            .iter()
+            .flat_map(|&t| embd[t as usize * h..(t as usize + 1) * h].iter().copied())
+            .collect();
+        let decode_token = tokens[prefill_n];
+        let decode_row = &embd[decode_token as usize * h..(decode_token as usize + 1) * h];
 
-        for (exact, tol) in [(true, EXACT_TOL), (false, QUANTIZED_TOL)] {
-            let chunks = device_chunks(&ctx, &path, spec, &tokens, &embd, exact);
-            // The walk leaves no row for the stages inside its kernels.
-            const INSIDE: [&str; 5] = [
-                "router_logits",
-                "topk_ids",
-                "topk_weights",
-                "experts_out",
-                "shexp_out",
-            ];
-            // The head's two stages close the last chunk, the chunk of one row.
-            const HEAD: [&str; 2] = ["final_norm", "logits"];
-            let expected: Vec<String> = reference_stage_names(&spec)
-                .into_iter()
-                .filter(|name| {
-                    !HEAD.contains(&name.as_str())
-                        && !name
-                            .rsplit_once('.')
-                            .is_some_and(|(_, stage)| INSIDE.contains(&stage))
-                })
-                .collect();
-            let expected_last: Vec<String> = expected
-                .iter()
-                .cloned()
-                .chain(HEAD.iter().map(|stage| stage.to_string()))
-                .collect();
-            let mut worst = (0f32, "", 0usize);
-            for (ci, (pos0, stages)) in chunks.iter().enumerate() {
-                let names: Vec<String> = stages.iter().map(|(name, _)| name.clone()).collect();
-                let want = if ci + 1 == chunks.len() {
-                    &expected_last
-                } else {
-                    &expected
-                };
-                assert_eq!(
-                    &names, want,
-                    "exact = {exact}: chunk {ci} records the reference's stages"
-                );
-                for (name, mine) in stages {
-                    let width = reference_stage_width(name, &spec);
-                    assert_eq!(
-                        mine.len() % width,
-                        0,
-                        "exact = {exact}: {name} holds whole rows"
-                    );
-                    let rows = mine.len() / width;
-                    let base = if HEAD.contains(&name.as_str()) {
-                        last
-                    } else {
-                        *pos0
-                    };
-                    let theirs =
-                        &reference_stage(&reference, name)[base * width..(base + rows) * width];
-                    let (fraction, _) = gap(mine, theirs);
-                    if (exact || rows == 1) && fraction > worst.0 {
-                        worst = (fraction, name, ci);
+        let file = GgufWeights::open(&path, LIMITS, None).expect("the file opens");
+        let weights = load_device_weights(&ctx, &file, spec);
+
+        for (q8_kv, kv_label) in [(false, "f16"), (true, "int8-g32")] {
+            for (exact, tol) in [(true, EXACT_TOL), (false, QUANTIZED_TOL)] {
+                let mut step =
+                    open_minicpm5_model(Rc::clone(&ctx), &weights, spec, tokens.len(), q8_kv, 64)
+                        .expect("the step admits the member");
+                step.set_exact(exact);
+                // `set_exact(true)` routes through 16-row F32 attention pieces, so walk 16 rows
+                // at a time when reading per-chunk residuals; `exact=false` runs all 36 rows in
+                // one tensor-core `d128_g16` prefill piece.
+                let chunk_rows = if exact { 16 } else { prefill_n };
+                for (chunk_idx, chunk_embed) in embed_rows.chunks(chunk_rows * h).enumerate() {
+                    let chunk_p0 = chunk_idx * chunk_rows;
+                    let chunk_len = chunk_embed.len() / h;
+                    step.prefill(chunk_embed, chunk_p0).expect("prefill chunk");
+                    for row in [0, 15, 16, prefill_n - 1] {
+                        if (chunk_p0..chunk_p0 + chunk_len).contains(&row) {
+                            step.head_of_row(row - chunk_p0).expect("head of row");
+                            let got = read_logits(&step, v);
+                            let (fraction, at) = gap(&got, &theirs_logits[row * v..(row + 1) * v]);
+                            assert!(
+                                fraction <= tol,
+                                "kv={kv_label} exact={exact} prefill row {row}: diff {fraction:.3e} > {tol:.3e} at {at}"
+                            );
+                        }
                     }
                 }
-            }
-            if assert_values {
-                assert!(
-                    worst.0 <= tol,
-                    "exact = {exact}: chunk {} stage {} differs by {:.3e} of its range",
-                    worst.2,
-                    worst.1,
-                    worst.0
+                step.decode(decode_row, prefill_n).expect("decode row");
+                let got_decode = read_logits(&step, v);
+                let (fraction, at) = gap(
+                    &got_decode,
+                    &theirs_logits[prefill_n * v..(prefill_n + 1) * v],
                 );
-            } else {
-                eprintln!(
-                    "measure exact={exact}: worst/range {:.3e} at chunk {} stage {}",
-                    worst.0, worst.2, worst.1
+                assert!(
+                    fraction <= tol,
+                    "kv={kv_label} exact={exact} decode row {prefill_n}: diff {fraction:.3e} > {tol:.3e} at {at}"
                 );
             }
         }
@@ -1664,12 +1773,8 @@ mod device {
         }
     }
 
-    /// The production path: the loader opens the step in the shared stepper, the walk cuts a
-    /// prompt of 150 rows into chunks of 16, nine full and one of six, and reads every chunk's
-    /// status word (the walk's own test pins the read; the router-fault test pins one on a device),
-    /// and a row decoded alone over that chunked prefix lands on the reference's logits, within the
-    /// one-row bound. The exit leaks no stream, event, pinned buffer or graph to the context, and
-    /// the reset brings the step back to its pre-step counts.
+    /// Production executor parity via `MiniCPM5Model::device_step` (`LoopStep` + `CardStep`):
+    /// feeds a 150-token prompt and decodes at multi-chunk boundaries without leaking device owners.
     #[test]
     fn the_loader_s_step_feeds_through_the_shared_executor() {
         let Some(ctx) = context() else {
@@ -1689,11 +1794,10 @@ mod device {
             .device_step(Rc::clone(&ctx), cells)
             .expect("the device step");
         let owners = ctx.live_owners();
-        let before = stepper.device().counts();
         stepper.feed_rows(&tokens).expect("the prompt");
-        assert_eq!(stepper.fed(), 150, "ten chunks fed the whole prompt");
+        assert_eq!(stepper.fed(), 150, "fed the whole prompt");
         assert_eq!(ctx.live_owners(), owners, "after the success");
-        for p in [CHUNK - 1, CHUNK, 2 * CHUNK - 1, 2 * CHUNK, 149] {
+        for p in [15, 16, 31, 32, 149] {
             stepper.reset().expect("a new sequence");
             stepper.feed_rows(&tokens[..p]).expect("the prefix");
             let mine = stepper.logits(tokens[p]).expect("the logits row");
@@ -1704,35 +1808,12 @@ mod device {
             );
         }
         stepper.reset().expect("a new sequence");
-        assert_eq!(stepper.device().counts(), before, "after the reset");
+        assert_eq!(ctx.live_owners(), owners, "after the reset");
         let _ = std::fs::remove_file(&path);
     }
 
-    /// An embedding whose row of one token is not finite.
-    struct NotFiniteRow<E>(E, usize, u32);
-
-    impl<E: Embedding> Embedding for NotFiniteRow<E> {
-        fn vocab(&self) -> usize {
-            self.0.vocab()
-        }
-
-        fn extend_rows(&self, tokens: &[u32], rows: &mut Vec<f32>) -> Result<(), EngError> {
-            self.0.extend_rows(tokens, rows)?;
-            for (i, &token) in tokens.iter().enumerate() {
-                if token == self.2 {
-                    rows[i * self.1..(i + 1) * self.1].fill(f32::NAN);
-                }
-            }
-            Ok(())
-        }
-    }
-
-    /// A chunk whose router sees a non-finite row ends the feed: the routed block's kernels OR
-    /// the router fault into their own status word, the step's parameter block stays clean, the
-    /// walk reads the words after the chunk and the feed returns the mapped error. A clean chunk
-    /// records no fault; the exit leaks no stream, event, pinned
-    /// buffer or graph to the context, and the reset after the fault brings the step back to its
-    /// pre-step counts.
+    /// A chunk whose router sees a non-finite row flags a router fault on
+    /// `LoopStep::take_router_fault` and recovers cleanly across reset with zero leaked owners.
     #[test]
     fn a_non_finite_row_ends_the_feed_with_the_router_fault() {
         let Some(ctx) = context() else {
@@ -1741,24 +1822,29 @@ mod device {
         let spec = device_spec();
         let path = temp_path("step-fault");
         std::fs::write(&path, mild_file(spec)).unwrap();
+        let model = open_with_spec(&path, None, spec).expect("the tiny member opens");
+        let embd = model.read_f32("token_embd.weight").expect("the embedding");
         let file = GgufWeights::open(&path, LIMITS, None).expect("the file opens");
-        let weights = step::load(&ctx, &file, spec).expect("the device load");
-        let step = MiniCPM5Step::new(Rc::clone(&ctx), weights, spec, 8)
+        let weights = load_device_weights(&ctx, &file, spec);
+        let mut step = open_minicpm5_model(Rc::clone(&ctx), &weights, spec, 8, false, 16)
             .expect("the step admits the member");
         // The f32 routes: the quantized route turns a NaN row into zeros before the router.
         step.set_exact(true);
-        let (h, v) = (spec.hidden as usize, spec.vocab as usize);
-        let table = FileEmbedding::load(&file, "token_embd.weight", v, h).expect("the embedding");
-        let bad = 5;
-        let step = RowsDeviceStep::new(step, NotFiniteRow(table, h, bad)).expect("the rows step");
-        let mut stepper = DeviceStepper::over(step);
+        let h = spec.hidden as usize;
+        let clean: Vec<f32> = [1usize, 2, 3]
+            .into_iter()
+            .flat_map(|t| embd[t * h..(t + 1) * h].iter().copied())
+            .collect();
+        let mut bad_rows = embd[4 * h..6 * h].to_vec();
+        bad_rows[h..2 * h].fill(f32::NAN);
+
         let owners = ctx.live_owners();
-        let before = stepper.device().counts();
-        stepper
-            .feed_rows(&[1, 2, 3])
+        step.prefill(&clean, 0).expect("clean chunk enqueues");
+        step.take_router_fault()
             .expect("a clean chunk records no fault");
-        let error = stepper
-            .feed_rows(&[4, bad])
+        step.prefill(&bad_rows, 3).expect("faulting chunk enqueues");
+        let error = step
+            .take_router_fault()
             .expect_err("the fault is the feed's error");
         assert_eq!(
             error,
@@ -1772,8 +1858,8 @@ mod device {
             owners,
             "after the error, before any reset"
         );
-        stepper.reset().expect("the reset after the fault");
-        assert_eq!(stepper.device().counts(), before, "after the reset");
+        step.reset().expect("the reset after the fault");
+        assert_eq!(ctx.live_owners(), owners, "after the reset");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1792,15 +1878,6 @@ mod device {
         std::fs::write(path, bytes).unwrap();
     }
 
-    /// By construction, with no device needed, `StepStatus::error` maps each recorded mask to its
-    /// error. On a device this step samples from its logits row and runs no `argmax`, so a chunk
-    /// whose logits are not finite is refused by the shared sampler with the error the second mask
-    /// maps to. Only `argmax` would OR that mask into the parameter block, so on this path the
-    /// block's word carries the invalid step state alone. That third mask has no source in this
-    /// family's chunk: `step_begin` records it only after a refused advance, and the token-id
-    /// `embed` is not in the path. A bit no mask names in the routed block's word is refused too,
-    /// by construction. The exit leaks no stream, event, pinned buffer or graph to the
-    /// context, and the reset after the refusal brings the step back to its pre-step counts.
     #[test]
     fn non_finite_logits_are_refused_at_the_sampler() {
         for (mask, operation, message) in [
@@ -1820,8 +1897,6 @@ mod device {
                 })
             );
         }
-        // The routed block's own word: a mapped fault first, a bit no mask names refused as well
-        // since every read of that word clears it, and a clean word read clean.
         assert_eq!(
             scratch_word_error(StepStatus(4)),
             Err(EngError::Backend {
@@ -1844,18 +1919,12 @@ mod device {
         let path = temp_path("step-logits");
         std::fs::write(&path, mild_file(spec)).unwrap();
         poison_final_norm(&path, spec);
-        let file = GgufWeights::open(&path, LIMITS, None).expect("the file opens");
-        let weights = step::load(&ctx, &file, spec).expect("the device load");
-        let step = MiniCPM5Step::new(Rc::clone(&ctx), weights, spec, 16)
-            .expect("the step admits the member");
-        // The f32 route: the quantized route turns a NaN activation into zeros.
-        step.set_exact(true);
-        let (h, v) = (spec.hidden as usize, spec.vocab as usize);
-        let table = FileEmbedding::load(&file, "token_embd.weight", v, h).expect("the embedding");
-        let step = RowsDeviceStep::new(step, table).expect("the rows step");
-        let mut stepper = DeviceStepper::over(step);
+        let model = open_with_spec(&path, None, spec).expect("the tiny member opens");
+        let mut stepper = model
+            .device_step(Rc::clone(&ctx), 16)
+            .expect("the device step");
+        stepper.loop_step_mut().set_exact(true);
         let owners = ctx.live_owners();
-        let before = stepper.device().counts();
         let tokenizer = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).expect("the tokenizer");
         let mut job = GenerationState::new(IncrementalDecoder::new(&tokenizer)).with_max_tokens(8);
         let mut session = DecodeSession::default();
@@ -1878,27 +1947,10 @@ mod device {
             "after the error, before any reset"
         );
         stepper.reset().expect("the reset after the fault");
-        assert_eq!(stepper.device().counts(), before, "after the reset");
+        assert_eq!(ctx.live_owners(), owners, "after the reset");
         let _ = std::fs::remove_file(&path);
     }
 
-    /// An embedding that counts the chunks it gave rows for.
-    struct CountingRows<E>(E, Rc<std::cell::Cell<usize>>);
-
-    impl<E: Embedding> Embedding for CountingRows<E> {
-        fn vocab(&self) -> usize {
-            self.0.vocab()
-        }
-
-        fn extend_rows(&self, tokens: &[u32], rows: &mut Vec<f32>) -> Result<(), EngError> {
-            self.1.set(self.1.get() + 1);
-            self.0.extend_rows(tokens, rows)
-        }
-    }
-
-    /// A generation cancelled after one decoded chunk stops before the next: `decode` returns the
-    /// shared cancelled outcome and runs no chunk, its reset brings the step back to its pre-step
-    /// counts, and the exit leaks no stream, event, pinned buffer or graph to the context.
     #[test]
     fn a_cancelled_generation_stops_before_the_next_chunk() {
         let Some(ctx) = context() else {
@@ -1907,17 +1959,10 @@ mod device {
         let spec = device_spec();
         let path = temp_path("step-cancel");
         std::fs::write(&path, mild_file(spec)).unwrap();
-        let file = GgufWeights::open(&path, LIMITS, None).expect("the file opens");
-        let weights = step::load(&ctx, &file, spec).expect("the device load");
-        let step = MiniCPM5Step::new(Rc::clone(&ctx), weights, spec, 16)
-            .expect("the step admits the member");
-        let (h, v) = (spec.hidden as usize, spec.vocab as usize);
-        let table = FileEmbedding::load(&file, "token_embd.weight", v, h).expect("the embedding");
-        let chunks = Rc::new(std::cell::Cell::new(0));
-        let step = RowsDeviceStep::new(step, CountingRows(table, Rc::clone(&chunks)))
-            .expect("the rows step");
-        let mut stepper = DeviceStepper::over(step);
-        let before = stepper.device().counts();
+        let model = open_with_spec(&path, None, spec).expect("the tiny member opens");
+        let mut stepper = model
+            .device_step(Rc::clone(&ctx), 16)
+            .expect("the device step");
         let tokenizer = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).expect("the tokenizer");
         let mut job = GenerationState::new(IncrementalDecoder::new(&tokenizer)).with_max_tokens(8);
         let mut session = DecodeSession::default();
@@ -1933,7 +1978,6 @@ mod device {
             3,
             "the prompt's three rows; the decoded token is pending"
         );
-        let ran = chunks.get();
         let owners = ctx.live_owners();
         job.cancel.store(true, Ordering::SeqCst);
         let result = session.decode(&mut stepper, &mut job, &limits(16));
@@ -1945,10 +1989,190 @@ mod device {
                 finish: Some(DecodeFinish::Cancelled),
             })
         );
-        assert_eq!(chunks.get(), ran, "no chunk ran after the cancel");
         assert_eq!(stepper.fed(), 0, "the cancelled job reset the step");
         assert_eq!(ctx.live_owners(), owners, "after the cancellation");
-        assert_eq!(stepper.device().counts(), before, "after the cancellation");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Full-130,560-vocab F16 vs Int8G32 logit parity on the real `MiniCPM5-15B-A2.5B-Q4_K_M`
+    /// checkpoint across both short (`512` tok) and multi-chunk (`2048` tok) prompts + `16`
+    /// teacher-forced decode steps per span (`34` scored positions total). Requires `MINICPM5_Q4_KM`.
+    #[test]
+    #[ignore = "real 9.1 GB GGUF checkpoint test; run with MINICPM5_Q4_KM set"]
+    fn real_checkpoint_full_vocab_f16_vs_q8_parity() {
+        use crate::family::project::Projector;
+        use crate::family::project::gguf::{GgufMatrix, GgufProjector};
+        use crate::family::step::recipe::{Layer, dense_tensors, gate_fuses};
+        use std::sync::Arc;
+
+        let Some(ctx) = context() else {
+            return;
+        };
+        let path = PathBuf::from(
+            std::env::var("MINICPM5_Q4_KM").expect("MINICPM5_Q4_KM must point to MiniCPM5 GGUF"),
+        );
+        let spec = MINICPM5_15B_A2B5;
+        let gguf = Arc::new(GgufWeights::open_any_type(&path, LIMITS, None).expect("open gguf"));
+        let model_layers = crate::family::minicpm::minicpm5::recipe::layers(spec);
+        let mut names: Vec<String> = model_layers.iter().flat_map(Layer::tensors).collect();
+        names.extend(["output_norm.weight".to_owned(), "output.weight".to_owned()]);
+        let dense = dense_tensors(&model_layers, Some("output.weight"));
+        let fuses = gate_fuses(&model_layers, spec.head_dim as usize);
+        let (weights, _plan) = crate::family::step::expert_store::load_planned_native_dense(
+            "minicpm5",
+            &ctx,
+            &gguf,
+            &model_layers,
+            &names,
+            &dense,
+            &fuses,
+            512 << 20,
+            &["FIFI_HOST_EXPERT_BYTES"],
+        )
+        .expect("load MiniCPM5 CUDA weights");
+
+        let vocab = spec.vocab as usize;
+        let hidden = spec.hidden as usize;
+        let embd = GgufMatrix::new(gguf.header(), "token_embd.weight", vocab, hidden).unwrap();
+        let mut projector = GgufProjector::new(Arc::clone(&gguf));
+
+        let bundle = crate::tokenizer::gguf::bundle_from_gguf(&path).expect("gguf tokenizer");
+        let prose = "Large language model inference systems execute multi-head grouped-query attention over persistent key-value caches stored across hierarchical GPU, host, and storage tiers. During prompt processing, tiled FlashAttention kernels accumulate unnormalized matrix products and online softmax statistics inside shared memory, whereas autoregressive decoding reads compressed eight-bit key and value planes with per-block thirty-two-element half-precision scales through non-polluting streaming loads so device memory bandwidth sustains high token throughput across long contexts. ".repeat(36);
+        let full_prompt = bundle
+            .tokenizer()
+            .encode(&prose)
+            .expect("encode coherent prompt");
+        assert!(
+            full_prompt.len() >= 2048,
+            "expected >= 2048 prompt tokens, got {}",
+            full_prompt.len()
+        );
+
+        let read_logits = |step: &crate::family::qwen::cuda::step::LoopStep<'_>| -> Vec<f32> {
+            let buf = step.logits_row();
+            let mut bytes = vec![0u8; buf.bytes()];
+            buf.read_at(step.stream(), 0, &mut bytes).unwrap();
+            let logits: Vec<f32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            assert_eq!(logits.len(), vocab);
+            assert!(
+                logits.iter().all(|v| v.is_finite()),
+                "non-finite logits read back from device"
+            );
+            logits
+        };
+
+        let decode_steps = 16usize;
+        for &prompt_len in &[512usize, 2048usize] {
+            let prompt = &full_prompt[..prompt_len];
+            let mut f16_steps = Vec::with_capacity(decode_steps + 1);
+            let mut tf_tokens = Vec::with_capacity(decode_steps);
+            {
+                let mut step = open_minicpm5_model(
+                    Rc::clone(&ctx),
+                    &weights,
+                    spec,
+                    prompt.len() + decode_steps + 16,
+                    false,
+                    1024,
+                )
+                .expect("open f16 step");
+                let rows = projector.rows(&embd, prompt).unwrap();
+                step.prefill(&rows, 0).unwrap();
+                let logits = read_logits(&step);
+                let mut next_tok = logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap()
+                    .0 as u32;
+                f16_steps.push(logits);
+                for i in 0..decode_steps {
+                    tf_tokens.push(next_tok);
+                    let row = projector.rows(&embd, &[next_tok]).unwrap();
+                    step.decode(&row, prompt.len() + i).unwrap();
+                    let logits = read_logits(&step);
+                    next_tok = logits
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .unwrap()
+                        .0 as u32;
+                    f16_steps.push(logits);
+                }
+            }
+
+            let mut q8_steps = Vec::with_capacity(decode_steps + 1);
+            {
+                let mut step = open_minicpm5_model(
+                    Rc::clone(&ctx),
+                    &weights,
+                    spec,
+                    prompt.len() + decode_steps + 16,
+                    true,
+                    1024,
+                )
+                .expect("open q8 step");
+                let rows = projector.rows(&embd, prompt).unwrap();
+                step.prefill(&rows, 0).unwrap();
+                q8_steps.push(read_logits(&step));
+                for (i, &tok) in tf_tokens.iter().enumerate() {
+                    let row = projector.rows(&embd, &[tok]).unwrap();
+                    step.decode(&row, prompt.len() + i).unwrap();
+                    q8_steps.push(read_logits(&step));
+                }
+            }
+
+            let mut worst_kld = 0.0f64;
+            let mut sum_kld = 0.0f64;
+            let mut min_cos = 1.0f64;
+            let mut worst_max_abs = 0.0f64;
+            let mut top1_matches = 0usize;
+            let mut top5_overlaps = 0usize;
+            for (idx, (a, b)) in f16_steps.iter().zip(q8_steps.iter()).enumerate() {
+                let m = compare_vocab_logits_step(a, b)
+                    .unwrap_or_else(|e| panic!("span={prompt_len} step={idx} parity failed: {e}"));
+                top1_matches += usize::from(m.top1_eq);
+                top5_overlaps += m.top5_hit;
+                worst_kld = worst_kld.max(m.kld);
+                sum_kld += m.kld;
+                min_cos = min_cos.min(m.cos);
+                worst_max_abs = worst_max_abs.max(m.max_abs_diff);
+                eprintln!(
+                    "MINICPM5_VOCAB_PARITY span={prompt_len} step={idx} top1_f16={} top1_q8={} top1_eq={} top5_overlap={}/5 kld={:.6e} cos={:.6} max_abs={:.4e}",
+                    m.top1_ref, m.top1_cand, m.top1_eq, m.top5_hit, m.kld, m.cos, m.max_abs_diff
+                );
+            }
+            let mean_kld = sum_kld / f16_steps.len() as f64;
+            assert!(worst_kld.is_finite() && mean_kld.is_finite() && min_cos.is_finite());
+            eprintln!(
+                "MINICPM5_VOCAB_SUMMARY span={prompt_len} steps={} top1_matches={}/{} mean_kld={mean_kld:.6e} worst_kld={worst_kld:.6e} min_cos={min_cos:.6} worst_max_abs={worst_max_abs:.4e} mean_top5={:.2}/5",
+                f16_steps.len(),
+                top1_matches,
+                f16_steps.len(),
+                top5_overlaps as f64 / f16_steps.len() as f64
+            );
+            assert!(
+                worst_kld < 5e-2,
+                "span={prompt_len} worst KLD {worst_kld} too high"
+            );
+            assert!(
+                mean_kld < 2e-2,
+                "span={prompt_len} mean KLD {mean_kld} too high"
+            );
+            assert!(
+                min_cos > 0.99,
+                "span={prompt_len} min cosine {min_cos} too low"
+            );
+            assert!(
+                top1_matches * 10 >= f16_steps.len() * 8,
+                "span={prompt_len} top-1 tokens diverged too often: {top1_matches}/{}",
+                f16_steps.len()
+            );
+        }
     }
 }

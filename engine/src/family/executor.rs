@@ -1231,7 +1231,7 @@ macro_rules! impl_serial_score {
         }
     };
 }
-#[cfg(any(feature = "native-mlx", feature = "native-cuda"))]
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use impl_serial_score;
 
 /// Scores one prepared serial session through its existing [`TokenStepper`]. Validates the

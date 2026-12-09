@@ -420,12 +420,7 @@ impl LoopStep<'_> {
                 Mixer::Delta { names, .. }
                     if matches!(names.rule, DeltaRuleNames::Heads { .. }) => {}
                 Mixer::Attend {
-                    scoring:
-                        attend::Scoring::Rotary {
-                            norms: true,
-                            sinks: None,
-                            ..
-                        },
+                    scoring: attend::Scoring::Rotary { sinks: None, .. },
                     ..
                 } => {}
                 _ => {
@@ -963,8 +958,16 @@ impl LoopStep<'_> {
         } else {
             self.kv_transform.is_none() || self.kv_transform.uses_fused_kv8()
         };
+        let norms_ok = self.layers.iter().all(|l| match &l.mixer {
+            Mixer::Attend {
+                scoring: attend::Scoring::Rotary { norms, .. },
+                ..
+            } => *norms,
+            _ => true,
+        });
         self.batched_window
             && self.check_sessions().is_ok()
+            && norms_ok
             && self.layers.iter().all(|l| matches!(l.site, Site::Plain))
             && !self.dq
             && !self.exact_chunks

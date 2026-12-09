@@ -1012,12 +1012,16 @@ fn attn_prep_bounds_are_pinned() {
     narrow.head_dim = 128;
     assert!(check_shape(&narrow).is_ok(), "head 128 runs");
     assert!(
-        super::check_rows_shape(&narrow).is_err(),
-        "the rows entry stays at head 256"
+        super::check_rows_shape(&narrow).is_ok(),
+        "the rows entry also runs head 128"
     );
     for head_dim in [64, 0, 512] {
         narrow.head_dim = head_dim;
         assert!(check_shape(&narrow).is_err(), "head {head_dim} is refused");
+        assert!(
+            super::check_rows_shape(&narrow).is_err(),
+            "rows head {head_dim} is refused"
+        );
     }
     golden_rope();
     pinned_rounding();

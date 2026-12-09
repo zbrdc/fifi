@@ -1,0 +1,447 @@
+/* FlashAttention-2 warp-row-partitioned part kernels of attn_prefill for head_dim 128 (sm_80+).
+ * Included by attn_prefill.cu inside its anonymous namespace after attn_prefill_q8_d256.cuh so it
+ * reuses Args, Block, sees, cache_row, swz, d512_dequant8, q8_dequant8_signed_f16, ldmatrix,
+ * mma_16816, exp_score_delta, and normalizer_weight; it writes the exact same partial cells as
+ * attn_prefill_part_dsplit_k and shares the split plan and combine kernel.
+ *
+ * Geometry: each warp owns 16 query rows x all 128 head dims (no head-dim quarter split, zero
+ * bar_row_group barriers, zero exchange smem).
+ *   - kWarps = 8  (256 threads): 128 query rows/CTA (8 tokens x 16-head GQA or 16 tokens x 8-head GQA).
+ *     Smem = 32 KiB Q + 8 KiB K + 8 KiB V = 48 KiB (49,152 B), fitting 2 blocks/SM on sm_86+.
+ *   - kWarps = 16 (512 threads): 256 query rows/CTA (16 tokens x 16-head GQA).
+ *     Smem = 64 KiB Q + 8 KiB K + 8 KiB V = 80 KiB (81,920 B), 1 block/SM with 2x KV reuse.
+ * Covers both F16 KV (IsQ8 = false, cp.async overlapped) and Q8 affine KV (IsQ8 = true,
+ * non-blocking LDG + overlapped dequant into smem). */
+
+constexpr int kD128 = 128;
+constexpr int kD128PlaneBytes = kTile * kD128 * 2;  // 8,192 B per 32-key x 128-dim fp16 plane
+
+__device__ inline int d128_cache_row(const Args &a, int pos) {
+    if (a.mode == 1) return pos - a.key_origin;
+    return a.ring > 0 ? pos % a.ring : pos;
+}
+
+#if __CUDA_ARCH__ >= 800
+template <int kWarps, int kGroup>
+__device__ inline void d128_load_q_smem(const Args &a, int tile0, int kvh, unsigned char *q_smem) {
+    constexpr int kTotalRows = kWarps * 16;
+    constexpr int kRowStep = (kWarps * 32) / 16;  // 16 threads per 128-dim row (8-elem chunks)
+    const int chunk = threadIdx.x & 15;
+    const int t0 = tile0 * kQTile;
+#pragma unroll
+    for (int r = threadIdx.x >> 4; r < kTotalRows; r += kRowStep) {
+        const int t = t0 + r / kGroup;
+        const int hg = r % kGroup;
+        uint4 packed = make_uint4(0, 0, 0, 0);
+        if (t < a.m) {
+            const float *qp =
+                a.q + ((size_t)t * a.n_head + (size_t)kvh * kGroup + hg) * kD128 + 8 * chunk;
+            const float4 v0 = *reinterpret_cast<const float4 *>(qp);
+            const float4 v1 = *reinterpret_cast<const float4 *>(qp + 4);
+            const __half2 h0 = __floats2half2_rn(v0.x, v0.y);
+            const __half2 h1 = __floats2half2_rn(v0.z, v0.w);
+            const __half2 h2 = __floats2half2_rn(v1.x, v1.y);
+            const __half2 h3 = __floats2half2_rn(v1.z, v1.w);
+            packed = make_uint4(*reinterpret_cast<const unsigned *>(&h0),
+                                *reinterpret_cast<const unsigned *>(&h1),
+                                *reinterpret_cast<const unsigned *>(&h2),
+                                *reinterpret_cast<const unsigned *>(&h3));
+        }
+        *reinterpret_cast<uint4 *>(q_smem + swz<kD128>(r, chunk)) = packed;
+    }
+}
+
+template <int kWarps>
+__device__ inline void d128_issue_f16_plane(const Args &a, int kvh, int pos_base, int loop_pos_end,
+                                            int loop_max_p, bool is_v, unsigned plane_smem) {
+    const __half *src = is_v ? a.v_cache : a.k_cache;
+#pragma unroll
+    for (int i = threadIdx.x; i < kTile * (kD128 / 8); i += kWarps * 32) {
+        const int key = i >> 4, chunk = i & 15;
+        const int pos = pos_base + key;
+        const bool valid = pos < loop_pos_end && pos <= loop_max_p;
+        const size_t row = (size_t)d128_cache_row(a, valid ? pos : pos_base);
+        const size_t at = (row * a.n_kv_head + kvh) * kD128 + chunk * 8;
+        cp_async16(plane_smem + swz<kD128>(key, chunk), src + at, valid ? 16 : 0);
+    }
+    cp_async_commit();
+}
+
+template <int kSteps, bool FastSignedF16>
+struct D128Q8Raw {
+    uint2 codes[kSteps];
+    unsigned short scales_f16[kSteps];
+    float scales_f32[kSteps];
+};
+
+template <int kWarps, int kSteps, bool FastSignedF16>
+__device__ inline void d128_load_q8_plane(const Args &a, const inference_cuda_attn_kv_view &view,
+                                          int kvh, int pos_base, int loop_pos_end, int loop_max_p,
+                                          D128Q8Raw<kSteps, FastSignedF16> &r) {
+    const int j0 = threadIdx.x >> 4, chunk = threadIdx.x & 15, group = chunk >> 2;
+    const int key_stride = kWarps * 2;  // 16 keys for kWarps=8, 32 keys for kWarps=16
+    const unsigned char *p = (const unsigned char *)view.payload +
+                             (size_t)kvh * view.payload_head_stride_bytes + 8 * chunk;
+    const unsigned char *sp = (const unsigned char *)view.scales +
+                              (size_t)kvh * view.scale_head_stride_bytes +
+                              (size_t)group * view.scale_group_stride_bytes;
+    if (a.mode == 0 && a.ring == 0 && pos_base + kTile <= loop_pos_end &&
+        pos_base + kTile - 1 <= loop_max_p) {
+#pragma unroll
+        for (int t = 0; t < kSteps; ++t) {
+            const size_t row = (size_t)(pos_base + j0 + key_stride * t);
+            r.codes[t] = *reinterpret_cast<const uint2 *>(p + row * view.payload_time_stride_bytes);
+            if constexpr (FastSignedF16) {
+                r.scales_f16[t] = *reinterpret_cast<const unsigned short *>(
+                    sp + row * view.scale_time_stride_bytes);
+            } else {
+                r.scales_f32[t] = affine_scalar(view.scales, view.scale_dtype,
+                                                row * view.scale_time_stride_bytes +
+                                                    (size_t)kvh * view.scale_head_stride_bytes +
+                                                    (size_t)group * view.scale_group_stride_bytes);
+            }
+        }
+        return;
+    }
+#pragma unroll
+    for (int t = 0; t < kSteps; ++t) {
+        const int pos = pos_base + j0 + key_stride * t;
+        if (pos >= loop_pos_end || pos > loop_max_p) {
+            r.codes[t] = make_uint2(0, 0);
+            if constexpr (FastSignedF16)
+                r.scales_f16[t] = 0;
+            else
+                r.scales_f32[t] = 0.f;
+            continue;
+        }
+        const size_t row = (size_t)d128_cache_row(a, pos);
+        r.codes[t] = *reinterpret_cast<const uint2 *>(p + row * view.payload_time_stride_bytes);
+        if constexpr (FastSignedF16) {
+            r.scales_f16[t] = *reinterpret_cast<const unsigned short *>(
+                sp + row * view.scale_time_stride_bytes);
+        } else {
+            r.scales_f32[t] = affine_scalar(view.scales, view.scale_dtype,
+                                            row * view.scale_time_stride_bytes +
+                                                (size_t)kvh * view.scale_head_stride_bytes +
+                                                (size_t)group * view.scale_group_stride_bytes);
+        }
+    }
+}
+
+template <int kWarps, int kSteps, bool FastSignedF16>
+__device__ inline void d128_store_q8_plane_step(const D128Q8Raw<kSteps, FastSignedF16> &r,
+                                                bool is_signed, unsigned char *plane_smem, int t) {
+    const int j0 = threadIdx.x >> 4, chunk = threadIdx.x & 15;
+    const int key_stride = kWarps * 2;
+    const unsigned off = swz<kD128>(j0 + key_stride * t, chunk);
+    if constexpr (FastSignedF16) {
+        *reinterpret_cast<uint4 *>(plane_smem + off) =
+            q8_dequant8_signed_f16(r.codes[t], r.scales_f16[t]);
+    } else {
+        *reinterpret_cast<uint4 *>(plane_smem + off) =
+            d512_dequant8(r.codes[t], r.scales_f32[t], is_signed);
+    }
+}
+#endif
+
+template <int kWarps, int kGroup, bool IsQ8, bool FastSignedF16 = false>
+__global__ void __launch_bounds__(kWarps * 32, kWarps == 8 ? 2 : 1)
+    attn_prefill_part_fa2_d128_k(Args a, inference_cuda_attn_kv_pair views) {
+#if __CUDA_ARCH__ >= 800
+    static_assert(kWarps == 8 || kWarps == 16, "d128 fa2 supports 8 or 16 warps");
+    static_assert((kWarps * 16) % (kQTile * kGroup) == 0, "query rows fill whole partial cells");
+    constexpr int kTokensPerBlk = (kWarps * 16) / kGroup;
+    constexpr int kCellsPerBlk = kTokensPerBlk / kQTile;
+    constexpr int kQBytes = kWarps * 16 * kD128 * 2;
+    constexpr int kQ8Steps = 16 / kWarps;
+    static_assert(kCellsPerBlk == 1 || kCellsPerBlk == 2, "one or two q_tile cells per CTA");
+    if (!bounds_ok(a)) {
+        report_bound_violation(a);
+        return;
+    }
+    extern __shared__ __align__(16) unsigned char dsmem[];
+    const int q_tiles = (a.m + kQTile - 1) / kQTile;
+    const int blk_count = kCellsPerBlk == 1 ? q_tiles : (q_tiles + 1) / 2;
+    const int blk = blk_count - 1 - (int)blockIdx.x;
+    const int tile0 = kCellsPerBlk * blk;
+    const int kvh = blockIdx.y, s = blockIdx.z;
+
+    Block b0 = {}, b1 = {};
+    const bool act0 = block_of<kD128, kGroup>(a, s, kvh, tile0, b0);
+    const bool act1 = (kCellsPerBlk == 2) && (tile0 + 1 < q_tiles) &&
+                      block_of<kD128, kGroup>(a, s, kvh, tile0 + 1, b1);
+    if (!act0 && !act1) return;
+
+    const int p0_lo = b0.first + b0.k_begin, p0_hi = b0.first + b0.k_end;
+    const int p1_lo = b1.first + b1.k_begin, p1_hi = b1.first + b1.k_end;
+    const int loop_pos_begin = (act0 && act1) ? min(p0_lo, p1_lo) : (act0 ? p0_lo : p1_lo);
+    const int loop_pos_end = (act0 && act1) ? max(p0_hi, p1_hi) : (act0 ? p0_hi : p1_hi);
+    const int loop_max_p = act1 ? b1.max_p : b0.max_p;
+
+    unsigned char *const q_smem = dsmem;
+    unsigned char *const k_smem = dsmem + kQBytes;
+    unsigned char *const v_smem = k_smem + kD128PlaneBytes;
+    const unsigned q_smem_addr = smem_addr(q_smem);
+    const unsigned k_smem_addr = smem_addr(k_smem);
+    const unsigned v_smem_addr = smem_addr(v_smem);
+
+    d128_load_q_smem<kWarps, kGroup>(a, tile0, kvh, q_smem);
+
+    D128Q8Raw<kQ8Steps, FastSignedF16> raw_plane;
+    const bool k_signed = IsQ8 ? (views.k.q8_signed != 0) : false;
+    const bool v_signed = IsQ8 ? (views.v.q8_signed != 0) : false;
+    const bool has_tile = loop_pos_begin < loop_pos_end && loop_pos_begin <= loop_max_p;
+    if (has_tile) {
+        if constexpr (IsQ8) {
+            d128_load_q8_plane<kWarps, kQ8Steps, FastSignedF16>(
+                a, views.k, kvh, loop_pos_begin, loop_pos_end, loop_max_p, raw_plane);
+#pragma unroll
+            for (int st = 0; st < kQ8Steps; ++st)
+                d128_store_q8_plane_step<kWarps, kQ8Steps, FastSignedF16>(
+                    raw_plane, k_signed, k_smem, st);
+        } else {
+            d128_issue_f16_plane<kWarps>(a, kvh, loop_pos_begin, loop_pos_end, loop_max_p, false,
+                                         k_smem_addr);
+            cp_async_wait_all();
+        }
+    }
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int g = lane >> 2, c = (lane & 3) * 2;
+    const int r0_in_blk = 16 * warp + g, r1_in_blk = r0_in_blk + 8;
+    const int t0_rel = r0_in_blk / kGroup, t1_rel = r1_in_blk / kGroup;
+    const int cell_idx = (kCellsPerBlk == 1) ? 0 : (t0_rel / kQTile);
+    const bool my_act = (cell_idx == 0) ? act0 : act1;
+    const int my_pos_begin = (cell_idx == 0) ? p0_lo : p1_lo;
+    const int my_pos_end = (cell_idx == 0) ? p0_hi : p1_hi;
+    const int p_row0 = a.p0 + tile0 * kQTile + t0_rel;
+    const int p_row1 = a.p0 + tile0 * kQTile + t1_rel;
+    const float score_scale = a.scale;
+
+    const int mi = lane >> 3, rr = lane & 7;
+    const int q_row = 16 * warp + 8 * (mi & 1) + rr;
+    const int q_c_off = mi >> 1;
+    const int k_key = 8 * (mi >> 1) + rr, k_c_off = mi & 1;
+    const int v_key = 8 * (mi & 1) + rr, v_c_off = mi >> 1;
+
+    float o[16][4];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        o[j][0] = 0.f;
+        o[j][1] = 0.f;
+        o[j][2] = 0.f;
+        o[j][3] = 0.f;
+    }
+    float m_run[2] = {-INFINITY, -INFINITY}, l_run[2] = {0.f, 0.f};
+
+    for (int pos_base = loop_pos_begin; pos_base < loop_pos_end && pos_base <= loop_max_p;
+         pos_base += kTile) {
+        if constexpr (IsQ8) {
+            d128_load_q8_plane<kWarps, kQ8Steps, FastSignedF16>(
+                a, views.v, kvh, pos_base, loop_pos_end, loop_max_p, raw_plane);
+        } else {
+            d128_issue_f16_plane<kWarps>(a, kvh, pos_base, loop_pos_end, loop_max_p, true,
+                                         v_smem_addr);
+        }
+
+        float sq[4][4];
+#pragma unroll
+        for (int nb = 0; nb < 4; ++nb) {
+            sq[nb][0] = 0.f;
+            sq[nb][1] = 0.f;
+            sq[nb][2] = 0.f;
+            sq[nb][3] = 0.f;
+        }
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            unsigned qf[4];
+            ldsm_x4(q_smem_addr + swz<kD128>(q_row, 2 * ks + q_c_off), qf);
+#pragma unroll
+            for (int np = 0; np < 2; ++np) {
+                unsigned kb[4];
+                ldsm_x4(k_smem_addr + swz<kD128>(16 * np + k_key, 2 * ks + k_c_off), kb);
+                mma_16816(sq[2 * np], qf, kb[0], kb[1]);
+                mma_16816(sq[2 * np + 1], qf, kb[2], kb[3]);
+            }
+            if constexpr (IsQ8) {
+                if (ks >= 4 && ((ks - 4) & 1) == 0) {
+                    const int st = (ks - 4) >> 1;
+                    if (st < kQ8Steps) {
+                        d128_store_q8_plane_step<kWarps, kQ8Steps, FastSignedF16>(
+                            raw_plane, v_signed, v_smem, st);
+                    }
+                }
+            }
+        }
+
+        const bool full = my_act && pos_base >= my_pos_begin && pos_base + kTile <= my_pos_end &&
+                          pos_base + kTile - 1 <= p_row0 &&
+                          (a.window == 0 || pos_base > p_row1 - a.window);
+        unsigned vis_mask = 0u;
+        float bm0 = -INFINITY, bm1 = -INFINITY;
+        if (full) {
+            vis_mask = 0xffffu;
+#pragma unroll
+            for (int nb = 0; nb < 4; ++nb) {
+                sq[nb][0] = __fmul_rn(sq[nb][0], score_scale);
+                sq[nb][1] = __fmul_rn(sq[nb][1], score_scale);
+                sq[nb][2] = __fmul_rn(sq[nb][2], score_scale);
+                sq[nb][3] = __fmul_rn(sq[nb][3], score_scale);
+                bm0 = fmaxf(bm0, fmaxf(sq[nb][0], sq[nb][1]));
+                bm1 = fmaxf(bm1, fmaxf(sq[nb][2], sq[nb][3]));
+            }
+        } else {
+#pragma unroll
+            for (int nb = 0; nb < 4; ++nb) {
+                const int key0 = pos_base + 8 * nb + c;
+                const int key1 = key0 + 1;
+                const bool in0 = my_act && key0 >= my_pos_begin && key0 < my_pos_end;
+                const bool in1 = my_act && key1 >= my_pos_begin && key1 < my_pos_end;
+                const bool v0 = in0 && sees(a, key0, p_row0);
+                const bool v1 = in1 && sees(a, key1, p_row0);
+                const bool v2 = in0 && sees(a, key0, p_row1);
+                const bool v3 = in1 && sees(a, key1, p_row1);
+                vis_mask |= ((unsigned)v0 << (4 * nb)) | ((unsigned)v1 << (4 * nb + 1)) |
+                            ((unsigned)v2 << (4 * nb + 2)) | ((unsigned)v3 << (4 * nb + 3));
+                sq[nb][0] = v0 ? __fmul_rn(sq[nb][0], score_scale) : -INFINITY;
+                sq[nb][1] = v1 ? __fmul_rn(sq[nb][1], score_scale) : -INFINITY;
+                sq[nb][2] = v2 ? __fmul_rn(sq[nb][2], score_scale) : -INFINITY;
+                sq[nb][3] = v3 ? __fmul_rn(sq[nb][3], score_scale) : -INFINITY;
+                bm0 = fmaxf(bm0, fmaxf(sq[nb][0], sq[nb][1]));
+                bm1 = fmaxf(bm1, fmaxf(sq[nb][2], sq[nb][3]));
+            }
+        }
+#pragma unroll
+        for (int o2 = 1; o2 <= 2; o2 <<= 1) {
+            bm0 = fmaxf(bm0, __shfl_xor_sync(0xffffffffu, bm0, o2));
+            bm1 = fmaxf(bm1, __shfl_xor_sync(0xffffffffu, bm1, o2));
+        }
+
+        const float m_new0 = fmaxf(m_run[0], bm0);
+        const float m_new1 = fmaxf(m_run[1], bm1);
+        const float m_ref0 = m_new0 == -INFINITY ? 0.f : m_new0;
+        const float m_ref1 = m_new1 == -INFINITY ? 0.f : m_new1;
+
+        float ps0 = 0.f, ps1 = 0.f;
+        unsigned pa[2][4];
+#pragma unroll
+        for (int nb = 0; nb < 4; ++nb) {
+            const float p0 = exp_score_delta(sq[nb][0] - m_ref0);
+            const float p1 = exp_score_delta(sq[nb][1] - m_ref0);
+            const float p2 = exp_score_delta(sq[nb][2] - m_ref1);
+            const float p3 = exp_score_delta(sq[nb][3] - m_ref1);
+            if (full) {
+                ps0 += normalizer_weight(true, sq[nb][0], p0) +
+                       normalizer_weight(true, sq[nb][1], p1);
+                ps1 += normalizer_weight(true, sq[nb][2], p2) +
+                       normalizer_weight(true, sq[nb][3], p3);
+            } else {
+                ps0 += normalizer_weight((vis_mask >> (4 * nb)) & 1u, sq[nb][0], p0) +
+                       normalizer_weight((vis_mask >> (4 * nb + 1)) & 1u, sq[nb][1], p1);
+                ps1 += normalizer_weight((vis_mask >> (4 * nb + 2)) & 1u, sq[nb][2], p2) +
+                       normalizer_weight((vis_mask >> (4 * nb + 3)) & 1u, sq[nb][3], p3);
+            }
+            const __half2 h01 = __floats2half2_rn(p0, p1);
+            const __half2 h23 = __floats2half2_rn(p2, p3);
+            const int ks_p = nb >> 1;
+            const int hi_p = (nb & 1) << 1;
+            pa[ks_p][hi_p] = *reinterpret_cast<const unsigned *>(&h01);
+            pa[ks_p][hi_p + 1] = *reinterpret_cast<const unsigned *>(&h23);
+        }
+#pragma unroll
+        for (int o2 = 1; o2 <= 2; o2 <<= 1) {
+            ps0 += __shfl_xor_sync(0xffffffffu, ps0, o2);
+            ps1 += __shfl_xor_sync(0xffffffffu, ps1, o2);
+        }
+
+        const bool keep0 = (m_run[0] == m_new0) && (m_new0 != INFINITY);
+        const bool keep1 = (m_run[1] == m_new1) && (m_new1 != INFINITY);
+        const float corr0 = keep0 ? 1.f : exp_score_delta(m_run[0] - m_ref0);
+        const float corr1 = keep1 ? 1.f : exp_score_delta(m_run[1] - m_ref1);
+        l_run[0] = l_run[0] * corr0 + ps0;
+        l_run[1] = l_run[1] * corr1 + ps1;
+        m_run[0] = m_new0;
+        m_run[1] = m_new1;
+
+        if (__any_sync(0xffffffffu, !keep0)) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                o[j][0] *= corr0;
+                o[j][1] *= corr0;
+            }
+        }
+        if (__any_sync(0xffffffffu, !keep1)) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                o[j][2] *= corr1;
+                o[j][3] *= corr1;
+            }
+        }
+
+        if constexpr (!IsQ8) cp_async_wait_all();
+        __syncthreads();
+
+        const int next = pos_base + kTile;
+        const bool more = next < loop_pos_end && next <= loop_max_p;
+        if (more) {
+            if constexpr (IsQ8) {
+                d128_load_q8_plane<kWarps, kQ8Steps, FastSignedF16>(
+                    a, views.k, kvh, next, loop_pos_end, loop_max_p, raw_plane);
+            } else {
+                d128_issue_f16_plane<kWarps>(a, kvh, next, loop_pos_end, loop_max_p, false,
+                                             k_smem_addr);
+            }
+        }
+
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+            for (int jp = 0; jp < 8; ++jp) {
+                unsigned vb[4];
+                ldsm_x4_trans(v_smem_addr + swz<kD128>(16 * ks + v_key, 2 * jp + v_c_off), vb);
+                mma_16816(o[2 * jp], pa[ks], vb[0], vb[1]);
+                mma_16816(o[2 * jp + 1], pa[ks], vb[2], vb[3]);
+                if constexpr (IsQ8) {
+                    if (more && ks == 1 && (jp & 3) == 0) {
+                        const int st = jp >> 2;
+                        if (st < kQ8Steps) {
+                            d128_store_q8_plane_step<kWarps, kQ8Steps, FastSignedF16>(
+                                raw_plane, k_signed, k_smem, st);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (more) {
+            if constexpr (!IsQ8) cp_async_wait_all();
+            __syncthreads();
+        }
+    }
+
+    if (!my_act) return;
+    float *const mb_stats = (cell_idx == 0) ? b0.stats : b1.stats;
+    float *const mb_accs = (cell_idx == 0) ? b0.accs : b1.accs;
+    const int rr0 = (t0_rel % kQTile) * kGroup + (r0_in_blk % kGroup);
+    const int rr1 = (t1_rel % kQTile) * kGroup + (r1_in_blk % kGroup);
+    if ((lane & 3) == 0) {
+        mb_stats[rr0 * 2] = m_run[0];
+        mb_stats[rr0 * 2 + 1] = l_run[0];
+        mb_stats[rr1 * 2] = m_run[1];
+        mb_stats[rr1 * 2 + 1] = l_run[1];
+    }
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int dim = 8 * j + c;
+        *reinterpret_cast<float2 *>(mb_accs + (size_t)rr0 * kD128 + dim) =
+            make_float2(o[j][0], o[j][1]);
+        *reinterpret_cast<float2 *>(mb_accs + (size_t)rr1 * kD128 + dim) =
+            make_float2(o[j][2], o[j][3]);
+    }
+#else
+    (void)a;
+    (void)views;
+    __trap();
+#endif
+}

@@ -131,12 +131,20 @@ static_assert(d512_available(86, 101376, 0, 98304, 1024, 512), "q8 d256 on the 3
 static_assert(!d512_available(75, 65536, 0, 98304, 1024, 512), "q8 d256 on sm_75 falls back");
 static_assert(!d512_available(86, 98303, 0, 98304, 1024, 512), "q8 d256 below 96 KB opt-in");
 
-/* FA2 warp-row-partitioned Q8 D256 part kernel: 256 threads, 64 KB Q + 16 KB K + 16 KB V = 96 KB. */
+/* FA2 warp-row-partitioned part kernel check: requires sm_80+ PTX, zero local spills, thread
+ * fit for the requested block size (256 or 512), and opt-in dynamic shared memory fit. */
+constexpr bool fa2_available(int ptx, size_t optin_limit, size_t static_bytes,
+                             size_t dynamic_bytes, size_t local_bytes, int device_threads,
+                             int kernel_threads, int requested_threads = 256) {
+    return ptx >= 80 && local_bytes == 0 &&
+           fits_threads(device_threads, kernel_threads, requested_threads) &&
+           fits(optin_limit, static_bytes, dynamic_bytes);
+}
 constexpr bool q8_fa2_available(int ptx, size_t optin_limit, size_t static_bytes,
                                 size_t dynamic_bytes, size_t local_bytes, int device_threads,
                                 int kernel_threads) {
-    return ptx >= 80 && local_bytes == 0 && fits_threads(device_threads, kernel_threads, 256) &&
-           fits(optin_limit, static_bytes, dynamic_bytes);
+    return fa2_available(ptx, optin_limit, static_bytes, dynamic_bytes, local_bytes, device_threads,
+                         kernel_threads, 256);
 }
 
 /* Policy for the Q8 D256 GQA=8 FA2 part kernel:

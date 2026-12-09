@@ -12,6 +12,7 @@
 
 #include <math.h>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <stdint.h>
@@ -191,12 +192,13 @@ using inference::mma::smem_addr;
 /* The Q tile in shared memory, rounded to fp16 once (128 threads): rows past the chunk's end
  * (m not a multiple of 8) hold zeros; their partials are written but never read. */
 template <int kHeadDim, int kGroup>
-__device__ inline void load_q_tile(const Args &a, const Block &b, int kvh, __half *sq) {
+__device__ inline void load_q_tile(const Args &a, const Block &b, int kvh, int hg, __half *sq) {
     for (int i = threadIdx.x; i < kRows * kHeadDim; i += 128) {
         const int r = i / kHeadDim, d = i % kHeadDim;
         const int t = b.t0 + (r >> 3), g = r & 7;
-        sq[i] = t < b.tile_end && g < kGroup
-                    ? __float2half(a.q[((size_t)t * a.n_head + kvh * kGroup + g) * kHeadDim + d])
+        const int qg = hg * 8 + g;
+        sq[i] = t < b.tile_end && qg < kGroup
+                    ? __float2half(a.q[((size_t)t * a.n_head + kvh * kGroup + qg) * kHeadDim + d])
                     : __half(0);
     }
 }
@@ -238,10 +240,14 @@ __global__ void __launch_bounds__(128) attn_prefill_part_simt_k(Args a) {
     extern __shared__ __half smem[];
     __half *sq = smem;  // Q rows followed by one K tile and one V tile, with no unused stage.
     __half *sk = smem + kRows * kHeadDim, *sv = sk + kTile * kHeadDim;
-    const int s = blockIdx.x, kvh = blockIdx.y, tile = blockIdx.z;
+    constexpr int kSub = kGroup > 8 ? kGroup / 8 : 1;
+    constexpr int kTileHeads = kGroup > 8 ? 8 : kGroup;
+    const int s = blockIdx.x, sub_y = blockIdx.y, tile = blockIdx.z;
+    const int kvh = kSub == 1 ? sub_y : sub_y / kSub;
+    const int hg = kSub == 1 ? 0 : sub_y % kSub;
     Block b;
     if (!block_of<kHeadDim, kGroup>(a, s, kvh, tile, b)) return;
-    load_q_tile<kHeadDim, kGroup>(a, b, kvh, sq);
+    load_q_tile<kHeadDim, kGroup>(a, b, kvh, hg, sq);
     const int row = threadIdx.x >> 1, half = threadIdx.x & 1;
     const int p_row = a.p0 + b.t0 + (row >> 3);
     float o_acc[kHeadDim / 2];
@@ -276,8 +282,8 @@ __global__ void __launch_bounds__(128) attn_prefill_part_simt_k(Args a) {
         }
         __syncthreads();
     }
-    if ((row & 7) >= kGroup) return;
-    const int out_row = (row >> 3) * kGroup + (row & 7);
+    if ((row & 7) >= kTileHeads) return;
+    const int out_row = (row >> 3) * kGroup + hg * 8 + (row & 7);
     if (half == 0) {
         b.stats[out_row * 2] = m_run;
         b.stats[out_row * 2 + 1] = l_run;
@@ -329,8 +335,9 @@ __device__ inline void issue_kv_tile(const Args &a, const Block &b, int kvh, int
  * token at or past tile_end loads zeros and reads no q. */
 template <int kHeadDim, int kGroup>
 __device__ inline void load_q_frags(const Args &a, const Block &b, int kvh, int rg, int dq,
-                                    unsigned (&qf)[4][4]) {
+                                    unsigned (&qf)[4][4], int hg = 0) {
     const int lane = threadIdx.x & 31, g = lane >> 2, c = (lane & 3) * 2;
+    const int qg = hg * 8 + g;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int t = b.t0 + 2 * rg + i;
@@ -339,8 +346,8 @@ __device__ inline void load_q_frags(const Args &a, const Block &b, int kvh, int 
 #pragma unroll
             for (int hi = 0; hi < 2; ++hi) {
                 float2 v = make_float2(0.f, 0.f);
-                if (t < b.tile_end && g < kGroup) {
-                    const float *q = a.q + ((size_t)t * a.n_head + kvh * kGroup + g) * kHeadDim +
+                if (t < b.tile_end && qg < kGroup) {
+                    const float *q = a.q + ((size_t)t * a.n_head + kvh * kGroup + qg) * kHeadDim +
                                      (kHeadDim / 4) * dq + c;
                     v = *reinterpret_cast<const float2 *>(q + 16 * ks + 8 * hi);
                 }
@@ -375,8 +382,11 @@ __global__ void __launch_bounds__(kThreadsD, 1) attn_prefill_part_dsplit_k(Args 
         return;  // no partial
     }
     extern __shared__ __align__(16) unsigned char dsmem[];
+    constexpr int kSub = kGroup > 8 ? kGroup / 8 : 1;
     const int q_tiles = (a.m + kQTile - 1) / kQTile;
-    const int tile = q_tiles - 1 - (int)blockIdx.x, kvh = blockIdx.y, s = blockIdx.z;
+    const int tile = q_tiles - 1 - (int)blockIdx.x, sub_y = blockIdx.y, s = blockIdx.z;
+    const int kvh = kSub == 1 ? sub_y : sub_y / kSub;
+    const int hg = kSub == 1 ? 0 : sub_y % kSub;
     Block b;
     if (!block_of<kHeadDim, kGroup>(a, s, kvh, tile, b)) return;
     const unsigned stages = smem_addr(dsmem);
@@ -389,7 +399,7 @@ __global__ void __launch_bounds__(kThreadsD, 1) attn_prefill_part_dsplit_k(Args 
     const int rg = warp >> 2, dq = warp & 3;
     const int g = lane >> 2, c = (lane & 3) * 2;
     unsigned qf[4][4];
-    load_q_frags<kHeadDim, kGroup>(a, b, kvh, rg, dq, qf);
+    load_q_frags<kHeadDim, kGroup>(a, b, kvh, rg, dq, qf, hg);
     const int p_row0 = a.p0 + b.t0 + 2 * rg, p_row1 = p_row0 + 1;  // rows r0, r1
     /* Raw sinks and real-key maxima share natural units; convert only normalized deltas.
      * Keep score products explicitly rounded in both mask paths. */
@@ -561,8 +571,8 @@ __global__ void __launch_bounds__(kThreadsD, 1) attn_prefill_part_dsplit_k(Args 
         }
     }
     // shortcut: GQA1 pads eight head lanes; retile when a measured GQA1 workload needs it.
-    if (g >= kGroup) return;
-    const int r0 = 2 * rg * kGroup + g, r1 = r0 + kGroup;
+    if (hg * 8 + g >= kGroup) return;
+    const int r0 = 2 * rg * kGroup + hg * 8 + g, r1 = r0 + kGroup;
     /* Maxima already share the raw sink's natural units; no lossy log2 round-trip. */
     if (dq == 0 && (lane & 3) == 0) {
         b.stats[r0 * 2] = m_run[0];
@@ -621,6 +631,7 @@ __device__ inline float f16_value(const inference_cuda_attn_kv_view &v, int row,
 
 #include "prefill/attn_prefill_d512.cuh"
 #include "prefill/attn_prefill_q8_d256.cuh"
+#include "prefill/attn_prefill_d128.cuh"
 
 // A launch covers every query row; decode only visible keys, without an F16 cache copy.
 // VIsF16 is the mixed profile ("q8k"): K dequantizes as q8 while V reads f16
@@ -860,11 +871,12 @@ bool valid(const inference_cuda_attn_prefill_args *a, bool segmented = false,
         return false;
     if (!tagged)
         /* The fp16 linear cache path is compiled for groups 1 and 8 at head dims 128 and 256,
-         * and for group 4 at 256 only. */
+         * for group 4 at 256 only, and for group 16 at head dim 128 only. */
         return a->head_dim != 64 &&
                (a->n_head == a->n_kv_head ||
                 (a->n_head == 4 * a->n_kv_head && a->head_dim == kHeadDim) ||
-                a->n_head == kGroup * a->n_kv_head) &&
+                a->n_head == kGroup * a->n_kv_head ||
+                (a->n_head == 16 * a->n_kv_head && a->head_dim == kD128)) &&
                aligned_to(a->k_cache, 16) && aligned_to(a->v_cache, 16);
     const inference_cuda_attn_kv_pair &views = *a->kv_views;
     const size_t floats = inference_cuda_attn_prefill_part_floats(
@@ -1119,10 +1131,11 @@ Failure enqueue_typed(const Args &k, void *stream) {
         if (failure.ok() && kGroup == 4 && !arm.dsplit)
             failure.record(cudaErrorInvalidConfiguration, INFERENCE_CUDA_STAGE_LAUNCH);
         if (failure.ok()) {
+            constexpr int kSub = kGroup > 8 ? kGroup / 8 : 1;
             const int q_tiles = (k.m + kQTile - 1) / kQTile;
             const int splits = k.mode == 1 ? 1 : k.max_splits;
-            const dim3 grid = arm.dsplit ? dim3(q_tiles, k.n_kv_head, splits)
-                                         : dim3(splits, k.n_kv_head, q_tiles);
+            const dim3 grid = arm.dsplit ? dim3(q_tiles, k.n_kv_head * kSub, splits)
+                                         : dim3(splits, k.n_kv_head * kSub, q_tiles);
             arm.kernel<<<grid, arm.threads, arm.bytes, (cudaStream_t)stream>>>(k);
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         }
@@ -1670,11 +1683,176 @@ static Failure enqueue_q8_d256_dsplit(const Args &k, inference_cuda_attn_kv_pair
     return failure;
 }
 
+template <int kWarps, int kG, bool IsQ8, bool FastSignedF16>
+D512Arm d128_fa2_arm(int device) {
+    static std::mutex arms_mutex;
+    static std::map<int, D512Arm> arms;
+    std::lock_guard<std::mutex> lock(arms_mutex);
+    const auto it = arms.find(device);
+    if (it != arms.end()) return it->second;
+    D512Arm arm = {false, cudaSuccess};
+    int limit = 0, device_threads = 0;
+    arm.err = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    if (arm.err == cudaSuccess)
+        arm.err = cudaDeviceGetAttribute(&device_threads, cudaDevAttrMaxThreadsPerBlock, device);
+    cudaFuncAttributes attr = {};
+    const auto fn = attn_prefill_part_fa2_d128_k<kWarps, kG, IsQ8, FastSignedF16>;
+    if (arm.err == cudaSuccess) arm.err = cudaFuncGetAttributes(&attr, fn);
+    if (arm.err != cudaSuccess) return arm;
+    constexpr int kSmem = kWarps * 16 * kD128 * 2 + 2 * kD128PlaneBytes;
+    arm.ok = attn_prefill_plan::fa2_available(
+        attr.ptxVersion, limit > 0 ? size_t(limit) : 0, attr.sharedSizeBytes, kSmem,
+        attr.localSizeBytes, device_threads, attr.maxThreadsPerBlock, kWarps * 32);
+    if (arm.ok)
+        arm.err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+    if (arm.err == cudaSuccess) arms.emplace(device, arm);
+    return arm;
+}
+
+template <int kWarps, int kG, bool IsQ8, bool FastSignedF16>
+static Failure launch_d128_fa2_part(const Args &k, const inference_cuda_attn_kv_pair &views,
+                                    void *stream, bool &launched) {
+    Failure failure;
+    launched = false;
+    int device = -1;
+    failure.record(cudaGetDevice(&device), INFERENCE_CUDA_STAGE_LAUNCH);
+    if (!failure.ok()) return failure;
+    const D512Arm arm = d128_fa2_arm<kWarps, kG, IsQ8, FastSignedF16>(device);
+    if (arm.err != cudaSuccess) {
+        failure.record(arm.err, INFERENCE_CUDA_STAGE_LAUNCH);
+        if (cudaPeekAtLastError() == arm.err) (void)cudaGetLastError();
+        return failure;
+    }
+    if (!arm.ok) return failure;
+    const int q_tiles = (k.m + kQTile - 1) / kQTile;
+    constexpr int kCells = ((kWarps * 16) / kG) / kQTile;
+    const int blk_x = kCells == 1 ? q_tiles : (q_tiles + 1) / 2;
+    constexpr int kSmem = kWarps * 16 * kD128 * 2 + 2 * kD128PlaneBytes;
+    attn_prefill_part_fa2_d128_k<kWarps, kG, IsQ8, FastSignedF16>
+        <<<dim3(blk_x, k.n_kv_head, k.mode == 1 ? 1 : k.max_splits), kWarps * 32, kSmem,
+           (cudaStream_t)stream>>>(k, views);
+    failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    launched = failure.ok();
+    return failure;
+}
+
+enum class D128G16Mode { Auto, Sub8, Fa2_8W, Fa2_16W };
+
+static bool ascii_ieq(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a + ('a' - 'A')) : *a;
+        const char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<char>(*b + ('a' - 'A')) : *b;
+        if (ca != cb) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static D128G16Mode parse_d128_g16_mode(const char *v) {
+    if (!v || !*v) return D128G16Mode::Auto;
+    if (ascii_ieq(v, "0") || ascii_ieq(v, "false") || ascii_ieq(v, "off") ||
+        ascii_ieq(v, "no") || ascii_ieq(v, "sub8")) {
+        return D128G16Mode::Sub8;
+    }
+    if (ascii_ieq(v, "fa2_8w")) return D128G16Mode::Fa2_8W;
+    if (ascii_ieq(v, "fa2_16w")) return D128G16Mode::Fa2_16W;
+    return D128G16Mode::Auto;
+}
+
+static D128G16Mode d128_g16_mode() {
+    static const D128G16Mode mode =
+        parse_d128_g16_mode(std::getenv("FIFI_CUDA_ATTN_PREFILL_D128_G16"));
+    return mode;
+}
+
+static bool q8_d128_fa2_views(const inference_cuda_attn_kv_pair &views, const Args &k) {
+    if (k.head_dim != kD128 || !(k.n_head == 16 * k.n_kv_head || k.n_head == 8 * k.n_kv_head))
+        return false;
+    for (const inference_cuda_attn_kv_view *v : {&views.k, &views.v}) {
+        if (v->storage != INFERENCE_CUDA_ATTN_STORAGE_Q8_AFFINE || v->group_size != 32 ||
+            v->bias != NULL || !aligned_to(v->payload, 8) ||
+            (k.cache_rows > 1 && v->payload_time_stride_bytes % 8 != 0) ||
+            (k.n_kv_head > 1 && v->payload_head_stride_bytes % 8 != 0))
+            return false;
+    }
+    return true;
+}
+
+static Failure enqueue_f16_d128_g16(const Args &k, void *stream) {
+    const D128G16Mode mode = d128_g16_mode();
+    if (mode == D128G16Mode::Sub8) return enqueue_typed<128, 16>(k, stream);
+    Failure failure;
+    bool launched = false;
+    const inference_cuda_attn_kv_pair empty_views = {};
+    if (k.mode != 2) {
+        if (mode == D128G16Mode::Fa2_8W || mode == D128G16Mode::Auto) {
+            failure = launch_d128_fa2_part<8, 16, false, false>(k, empty_views, stream, launched);
+            if (!failure.ok()) return failure;
+        }
+        if (!launched && (mode == D128G16Mode::Fa2_16W || mode == D128G16Mode::Auto)) {
+            failure = launch_d128_fa2_part<16, 16, false, false>(k, empty_views, stream, launched);
+            if (!failure.ok()) return failure;
+        }
+        if (!launched) return enqueue_typed<128, 16>(k, stream);
+    }
+    if (failure.ok() && k.mode != 1) {
+        attn_prefill_combine_k<128, 16>
+            <<<dim3(k.n_head, k.m), 128, 0, (cudaStream_t)stream>>>(k);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    }
+    return failure;
+}
+
+template <int kG>
+static Failure enqueue_q8_d128_fa2(const Args &k, inference_cuda_attn_kv_pair views,
+                                   void *stream) {
+    const D128G16Mode mode = d128_g16_mode();
+    if (mode == D128G16Mode::Sub8) return enqueue_q8<128>(k, views, stream);
+    Failure failure;
+    bool launched = false;
+    const bool fast_f16 = views.k.q8_signed == 1 && views.v.q8_signed == 1 &&
+                          views.k.scale_dtype == 0 && views.v.scale_dtype == 0;
+    if (k.mode != 2) {
+        if constexpr (kG == 16) {
+            if (mode == D128G16Mode::Fa2_8W || mode == D128G16Mode::Auto) {
+                failure = fast_f16
+                              ? launch_d128_fa2_part<8, 16, true, true>(k, views, stream, launched)
+                              : launch_d128_fa2_part<8, 16, true, false>(k, views, stream, launched);
+                if (!failure.ok()) return failure;
+            }
+            if (!launched && (mode == D128G16Mode::Fa2_16W || mode == D128G16Mode::Auto)) {
+                failure = fast_f16
+                              ? launch_d128_fa2_part<16, 16, true, true>(k, views, stream, launched)
+                              : launch_d128_fa2_part<16, 16, true, false>(k, views, stream, launched);
+                if (!failure.ok()) return failure;
+            }
+        } else {
+            failure = fast_f16
+                          ? launch_d128_fa2_part<8, 8, true, true>(k, views, stream, launched)
+                          : launch_d128_fa2_part<8, 8, true, false>(k, views, stream, launched);
+            if (!failure.ok()) return failure;
+        }
+        if (!launched) return enqueue_q8<128>(k, views, stream);
+    }
+    if (failure.ok() && k.mode != 1) {
+        attn_prefill_combine_k<128, kG>
+            <<<dim3(k.n_head, k.m), 128, 0, (cudaStream_t)stream>>>(k);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    }
+    return failure;
+}
+
 Failure enqueue(const Args &k, void *stream, const inference_cuda_attn_kv_pair *views) {
     if (views != NULL) {
         if (k.head_dim == kD512) return enqueue_q8_d512(k, *views, stream);
         if (k.head_dim == 64) return enqueue_q8<64>(k, *views, stream);
-        if (k.head_dim == 128) return enqueue_q8<128>(k, *views, stream);
+        if (k.head_dim == 128) {
+            if (k.n_head == 16 * k.n_kv_head && q8_d128_fa2_views(*views, k))
+                return enqueue_q8_d128_fa2<16>(k, *views, stream);
+            return enqueue_q8<128>(k, *views, stream);
+        }
         if (q8_d256_dsplit_views(*views, k)) {
             return k.n_head == 4 * k.n_kv_head ? enqueue_q8_d256_dsplit<4>(k, *views, stream)
                                                : enqueue_q8_d256_dsplit<kGroup>(k, *views, stream);
@@ -1682,8 +1860,9 @@ Failure enqueue(const Args &k, void *stream, const inference_cuda_attn_kv_pair *
         return enqueue_q8<256>(k, *views, stream);
     }
     if (k.head_dim == 128) {
-        return k.n_head == k.n_kv_head ? enqueue_typed<128, 1>(k, stream)
-                                       : enqueue_typed<128, 8>(k, stream);
+        if (k.n_head == k.n_kv_head) return enqueue_typed<128, 1>(k, stream);
+        if (k.n_head == 16 * k.n_kv_head) return enqueue_f16_d128_g16(k, stream);
+        return enqueue_typed<128, 8>(k, stream);
     }
     if (k.n_head == k.n_kv_head) return enqueue_typed<256, 1>(k, stream);
     return k.n_head == 4 * k.n_kv_head ? enqueue_typed<256, 4>(k, stream)
@@ -1967,6 +2146,170 @@ extern "C" int inference_cuda_attn_prefill_q8_tiled_route(
             (void)logged;
         }
         const Failure failure = enqueue(k, stream, a->kv_views);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_attn_prefill_d128_g16_probe(
+    int mode, int *out_regs, size_t *out_local_bytes, size_t *out_smem_bytes,
+    int *out_blocks_per_sm, int *out_supported) {
+    try {
+        if (!out_regs || !out_local_bytes || !out_smem_bytes || !out_blocks_per_sm ||
+            !out_supported)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        int device = -1, limit = 0, dev_threads = 0;
+        cudaError_t err = cudaGetDevice(&device);
+        if (err == cudaSuccess)
+            err = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+        if (err == cudaSuccess)
+            err = cudaDeviceGetAttribute(&dev_threads, cudaDevAttrMaxThreadsPerBlock, device);
+        if (err != cudaSuccess) return (int)err;
+
+        cudaFuncAttributes attr = {};
+        int threads = 0, smem = 0, blocks = 0;
+        bool ok = false;
+        auto probe_fn = [&](auto fn, int req_threads, int req_smem, bool check_local) {
+            cudaError_t e = cudaFuncGetAttributes(&attr, fn);
+            if (e != cudaSuccess) return e;
+            ok = attn_prefill_plan::fits_threads(dev_threads, attr.maxThreadsPerBlock, req_threads) &&
+                 attn_prefill_plan::fits(limit > 0 ? size_t(limit) : 0, attr.sharedSizeBytes,
+                                         size_t(req_smem)) &&
+                 attr.ptxVersion >= 80 && (!check_local || attr.localSizeBytes == 0);
+            if (ok) {
+                e = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, req_smem);
+                if (e != cudaSuccess) return e;
+                e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, req_threads,
+                                                                  size_t(req_smem));
+                if (e != cudaSuccess) return e;
+            }
+            threads = req_threads;
+            smem = req_smem;
+            return cudaSuccess;
+        };
+
+        switch (mode) {
+            case 0: {
+                const PartArm arm = arm_part<128, 16>(device);
+                if (arm.err != cudaSuccess) return (int)arm.err;
+                err = cudaFuncGetAttributes(&attr, arm.kernel);
+                if (err != cudaSuccess) return (int)err;
+                threads = arm.threads;
+                smem = arm.bytes;
+                ok = arm.dsplit;
+                err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, arm.kernel, threads,
+                                                                    size_t(smem));
+                break;
+            }
+            case 1:
+                err = probe_fn(attn_prefill_part_fa2_d128_k<8, 16, false, false>, 256,
+                               8 * 16 * kD128 * 2 + 2 * kD128PlaneBytes, true);
+                break;
+            case 2:
+                err = probe_fn(attn_prefill_part_fa2_d128_k<16, 16, false, false>, 512,
+                               16 * 16 * kD128 * 2 + 2 * kD128PlaneBytes, true);
+                break;
+            case 3:
+                err = probe_fn(attn_prefill_part_fa2_d128_k<8, 16, true, true>, 256,
+                               8 * 16 * kD128 * 2 + 2 * kD128PlaneBytes, true);
+                break;
+            case 4:
+                err = probe_fn(attn_prefill_part_fa2_d128_k<16, 16, true, true>, 512,
+                               16 * 16 * kD128 * 2 + 2 * kD128PlaneBytes, true);
+                break;
+            default:
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        if (err != cudaSuccess) return (int)err;
+        (void)threads;
+        *out_regs = attr.numRegs;
+        *out_local_bytes = attr.localSizeBytes;
+        *out_smem_bytes = size_t(smem);
+        *out_blocks_per_sm = blocks;
+        *out_supported = ok ? 1 : 0;
+        return 0;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_attn_prefill_d128_g16_launch_mode(
+    const inference_cuda_attn_prefill_args *a, int mode, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (!valid(a)) return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const Args k = to_args(a);
+        if (k.head_dim != kD128 || k.n_head != 16 * k.n_kv_head)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        Failure failure;
+        if (a->kv_views != NULL) {
+            const inference_cuda_attn_kv_pair &views = *a->kv_views;
+            if (!q8_d128_fa2_views(views, k)) return INFERENCE_CUDA_INVALID_ARGUMENT;
+            const bool fast_f16 = views.k.q8_signed == 1 && views.v.q8_signed == 1 &&
+                                  views.k.scale_dtype == 0 && views.v.scale_dtype == 0;
+            bool launched = false;
+            if (mode == 0) {
+                failure = enqueue_q8<128>(k, views, stream);
+            } else {
+                if (k.mode != 2) {
+                    if (mode == 1) {
+                        failure = fast_f16
+                                      ? launch_d128_fa2_part<8, 16, true, true>(k, views, stream,
+                                                                                launched)
+                                      : launch_d128_fa2_part<8, 16, true, false>(k, views, stream,
+                                                                                 launched);
+                    } else if (mode == 2) {
+                        failure = fast_f16
+                                      ? launch_d128_fa2_part<16, 16, true, true>(k, views, stream,
+                                                                                 launched)
+                                      : launch_d128_fa2_part<16, 16, true, false>(k, views, stream,
+                                                                                  launched);
+                    } else {
+                        return INFERENCE_CUDA_INVALID_ARGUMENT;
+                    }
+                    if (!failure.ok()) {
+                        report_stage(out_stage, failure.stage);
+                        return (int)failure.err;
+                    }
+                    if (!launched) return (int)cudaErrorInvalidConfiguration;
+                }
+                if (failure.ok() && k.mode != 1) {
+                    attn_prefill_combine_k<128, 16>
+                        <<<dim3(k.n_head, k.m), 128, 0, (cudaStream_t)stream>>>(k);
+                    failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+                }
+            }
+        } else {
+            const inference_cuda_attn_kv_pair empty_views = {};
+            bool launched = false;
+            if (mode == 0) {
+                failure = enqueue_typed<128, 16>(k, stream);
+            } else {
+                if (k.mode != 2) {
+                    if (mode == 1) {
+                        failure = launch_d128_fa2_part<8, 16, false, false>(k, empty_views, stream,
+                                                                            launched);
+                    } else if (mode == 2) {
+                        failure = launch_d128_fa2_part<16, 16, false, false>(k, empty_views, stream,
+                                                                             launched);
+                    } else {
+                        return INFERENCE_CUDA_INVALID_ARGUMENT;
+                    }
+                    if (!failure.ok()) {
+                        report_stage(out_stage, failure.stage);
+                        return (int)failure.err;
+                    }
+                    if (!launched) return (int)cudaErrorInvalidConfiguration;
+                }
+                if (failure.ok() && k.mode != 1) {
+                    attn_prefill_combine_k<128, 16>
+                        <<<dim3(k.n_head, k.m), 128, 0, (cudaStream_t)stream>>>(k);
+                    failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+                }
+            }
+        }
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {

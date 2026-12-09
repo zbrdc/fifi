@@ -162,13 +162,15 @@ fn check_geometry(call: &AttnDecodeQ8Call<'_>) -> Result<(), EngError> {
         return Err(rule("tokens", &format!("m is {}, not 1 to 16", shape.m)));
     }
     let kv_heads = (1..=MAX_KV_HEADS).contains(&shape.n_kv_head);
-    let group_ok = shape.n_head == GROUP * shape.n_kv_head || shape.n_head == 4 * shape.n_kv_head;
+    let group_ok = shape.n_head == GROUP * shape.n_kv_head
+        || shape.n_head == 4 * shape.n_kv_head
+        || (shape.head_dim == 128 && shape.n_head == 16 * shape.n_kv_head);
     if !kv_heads || !group_ok {
         return Err(rule(
             "heads",
             &format!(
-                "n_head {} and n_kv_head {} are not 4 or 8 query heads per kv head, 1 to 64 kv heads",
-                shape.n_head, shape.n_kv_head
+                "n_head {} and n_kv_head {} at head_dim {} are not a supported KV8 GQA geometry, 1 to 64 kv heads",
+                shape.n_head, shape.n_kv_head, shape.head_dim
             ),
         ));
     }
@@ -490,7 +492,7 @@ fn partial_ranges(call: &AttnQ8PartialCall<'_>) -> Result<(), EngError> {
     let codes = product(&[shape.n_kv_head, shape.cells, shape.head_dim])?;
     let scales = product(&[shape.n_kv_head, shape.cells, shape.head_dim / 32, 2])?;
     let q = product(&[shape.n_head, shape.head_dim, 4])?;
-    let part = attn_q8_part_bytes(1, shape.n_kv_head, shape.head_dim, PAGED_SPLITS)?;
+    let part = attn_q8_part_bytes_for(1, shape.n_head, shape.head_dim, PAGED_SPLITS)?;
     require_fit("part", &call.part, part, 16)?;
     let written = Claim::of("part", &call.part, part);
     for (name, range, bytes, alignment) in [
@@ -509,7 +511,7 @@ fn partial_ranges(call: &AttnQ8PartialCall<'_>) -> Result<(), EngError> {
 fn combine_ranges(call: &AttnQ8CombineCall<'_>) -> Result<(), EngError> {
     let shape = &call.shape;
     let out = product(&[shape.n_head, shape.head_dim, 4])?;
-    let part = attn_q8_part_bytes(1, shape.n_kv_head, shape.head_dim, PAGED_SPLITS)?;
+    let part = attn_q8_part_bytes_for(1, shape.n_head, shape.head_dim, PAGED_SPLITS)?;
     require_fit("part", &call.part, part, 16)?;
     require_fit("out", &call.out, out, 4)?;
     let output = Claim::of("out", &call.out, out);

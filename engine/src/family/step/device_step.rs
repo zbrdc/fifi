@@ -18,85 +18,14 @@ use crate::family::step::stepper::{DeviceStep, ShortlistIo};
 use crate::family::step::tail::read_logits_row;
 use crate::family::step::walk::{self, ChunkStep, HeadRows};
 use crate::kernels::cuda::{CudaContext, DeviceStream};
-use crate::weights::{GgufType, GgufWeights, dequantize};
 
 /// The embedding rows a step feeds.
 pub(crate) trait Embedding {
     /// The token ids the table holds.
+    #[cfg(test)]
     fn vocab(&self) -> usize;
     /// Appends the rows of `tokens`, `hidden` values each, or refuses an id outside the table.
     fn extend_rows(&self, tokens: &[u32], rows: &mut Vec<f32>) -> Result<(), EngError>;
-}
-
-/// An embedding table of a weights file in its stored type; a row dequantizes as it is read.
-/// shortcut: the table stays in host memory and feeds the walk row by row; upgrade to a
-/// resident device table, with greedy picks on the device, when the serving starter lands.
-pub(crate) struct FileEmbedding {
-    ty: GgufType,
-    /// Bytes of one row: whole blocks of the type.
-    row_bytes: usize,
-    vocab: usize,
-    bytes: Vec<u8>,
-}
-
-impl FileEmbedding {
-    /// The tensor `name` of `weights`: `[vocab, hidden]`, every row whole blocks of its type.
-    pub(crate) fn load(
-        weights: &GgufWeights,
-        name: &str,
-        vocab: usize,
-        hidden: usize,
-    ) -> Result<Self, EngError> {
-        let dims_ok = weights
-            .header()
-            .tensor(name)
-            .is_some_and(|tensor| tensor.dims() == [hidden as u64, vocab as u64]);
-        if !dims_ok {
-            return Err(EngError::BadRequest(format!(
-                "the embedding tensor {name} is not [{hidden}, {vocab}]"
-            )));
-        }
-        let (ty, bytes) = weights.read_tensor(name)?;
-        let (elems, block) = (ty.block_elems() as usize, ty.block_bytes() as usize);
-        let mismatch = || {
-            EngError::BadRequest(format!(
-                "{name}: {vocab} rows of {hidden} {ty:?} values do not match the tensor's {} bytes",
-                bytes.len()
-            ))
-        };
-        let row_bytes =
-            (elems != 0 && hidden.is_multiple_of(elems)).then(|| hidden / elems * block);
-        if !row_bytes
-            .and_then(|row| vocab.checked_mul(row))
-            .is_some_and(|len| len == bytes.len())
-        {
-            return Err(mismatch());
-        }
-        let row_bytes = row_bytes.ok_or_else(mismatch)?;
-        Ok(Self {
-            ty,
-            row_bytes,
-            vocab,
-            bytes,
-        })
-    }
-}
-
-impl Embedding for FileEmbedding {
-    fn vocab(&self) -> usize {
-        self.vocab
-    }
-
-    fn extend_rows(&self, tokens: &[u32], rows: &mut Vec<f32>) -> Result<(), EngError> {
-        for token in tokens {
-            let at = *token as usize * self.row_bytes;
-            let row = self.bytes.get(at..at + self.row_bytes).ok_or_else(|| {
-                EngError::BadRequest(format!("token {token} is outside the embedding table"))
-            })?;
-            rows.extend(dequantize(self.ty, row)?);
-        }
-        Ok(())
-    }
 }
 
 /// A step over f32 embedding rows.
@@ -136,6 +65,7 @@ pub(crate) struct RowsDeviceStep<S, E> {
 }
 
 impl<S: RowsStep, E: Embedding> RowsDeviceStep<S, E> {
+    #[cfg(test)]
     pub(crate) fn new(step: S, embedding: E) -> Result<Self, EngError> {
         if embedding.vocab() != step.vocab() {
             return Err(EngError::BadRequest(format!(
@@ -150,14 +80,6 @@ impl<S: RowsStep, E: Embedding> RowsDeviceStep<S, E> {
             embedding,
             rows: Cell::new(0),
         })
-    }
-
-    /// The kept-prefix bytes of the state and the residual plane in use. A reset brings both
-    /// back to what they were before the step; a member without a kept-prefix buffer always
-    /// reads 0 bytes.
-    #[cfg(test)]
-    pub(crate) fn counts(&self) -> (u64, usize) {
-        (keep::bytes(self.step.state()), self.step.core().cur.get())
     }
 
     fn embedding_rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngError> {

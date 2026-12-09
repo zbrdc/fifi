@@ -1235,8 +1235,8 @@ pub(in crate::kernels::cuda) fn matmul_launch(
 // proofs are the child `attn_prep`'s, mirrored here on the rows extents; the safe wrapper of
 // `kernels::cuda::resident::attn_prep` is its only caller.
 
-/// The head size of the rows entry (the vendored kernel's only one).
-const ROWS_HEAD_DIM: usize = 256;
+/// Supported head dimensions of the rows entry (`128` and `256`).
+const ROWS_HEAD_DIMS: [usize; 2] = [128, 256];
 
 /// Mirror of `inference_cuda_attn_prep_rows_args` in `attn_prep.h`, field for field.
 #[repr(C)]
@@ -1304,15 +1304,20 @@ fn check_attn_prep_rows(io: &AttnPrepRowsRaw<'_>) -> Result<(), DeviceFailure> {
     let cvt = |n: c_int| usize::try_from(n).map_err(|_| invalid_argument());
     let (m, ld) = (cvt(io.ints.m)?, cvt(io.ints.ld)?);
     let (heads, kv) = (cvt(io.ints.n_head)?, cvt(io.ints.n_kv_head)?);
+    let head_dim = cvt(io.ints.head_dim)?;
+    if !ROWS_HEAD_DIMS.contains(&head_dim) {
+        return Err(invalid_argument());
+    }
+    let q_mul = if io.ints.has_gate != 0 { 2 } else { 1 };
     let mul = |a: usize, b: usize| a.checked_mul(b).ok_or_else(invalid_argument);
-    let row_w = mul(heads * 2 + kv * 2, ROWS_HEAD_DIM)?;
+    let row_w = mul(heads * q_mul + kv * 2, head_dim)?;
     let proj = mul(
         m.saturating_sub(1).saturating_mul(ld).saturating_add(row_w),
         4,
     )?;
-    let norm = ROWS_HEAD_DIM * 4;
-    let q = mul(mul(mul(m, heads)?, ROWS_HEAD_DIM)?, 4)?;
-    let rows = mul(mul(mul(m, kv)?, ROWS_HEAD_DIM)?, 4)?;
+    let norm = head_dim * 4;
+    let q = mul(mul(mul(m, heads)?, head_dim)?, 4)?;
+    let rows = mul(mul(mul(m, kv)?, head_dim)?, 4)?;
     let inv_freq = mul(cvt(io.ints.n_rot)? / 2, 4)?;
     let fits = |range: &RawRange<'_>, bytes: usize, align: usize| {
         range.bytes >= bytes && range.offset.is_multiple_of(align)
@@ -1382,10 +1387,10 @@ pub(in crate::kernels::cuda) fn attn_prep_rows_launch(
         m: ints.m,
         n_head: ints.n_head,
         n_kv_head: ints.n_kv_head,
-        head_dim: 256,
+        head_dim: ints.head_dim,
         n_rot: ints.n_rot,
         cells: ints.rows,
-        has_gate: 1,
+        has_gate: ints.has_gate,
         slot_mode: 0, // INFERENCE_CUDA_SLOT_POSITION
         slot_ring: 0,
         eps: call.eps,

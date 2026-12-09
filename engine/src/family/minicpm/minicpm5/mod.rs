@@ -24,10 +24,9 @@ use crate::{
     EngError,
     weights::{GgufHeader, GgufLimits, GgufType, GgufWeights, MetaValue, dequantize},
 };
-#[cfg(feature = "native-cuda")]
+#[cfg(all(test, feature = "native-cuda"))]
 use crate::{
-    family::step::device_step::{FileEmbedding, RowsDeviceStep},
-    family::step::stepper::DeviceStepper,
+    family::step::card_device::{CardStep, open_minicpm5_device_step},
     kernels::cuda::CudaContext,
 };
 
@@ -244,24 +243,15 @@ impl MiniCPM5Model {
         self.weights.read_tensor(name)
     }
 
-    /// The CUDA step of this file over `cells` positions, in the shared stepper: the walk cuts
-    /// the chunks and reads every chunk's status word, the stepper keeps the prefix state, and
-    /// the embedding rows come from `token_embd.weight` as read.
-    #[cfg(feature = "native-cuda")]
+    /// The CUDA step of this file over `cells` positions, in the shared `LoopStep` + `CardStep`
+    /// stepper.
+    #[cfg(all(test, feature = "native-cuda"))]
     pub(crate) fn device_step(
         &self,
         ctx: std::rc::Rc<CudaContext>,
         cells: usize,
-    ) -> Result<DeviceStepper<RowsDeviceStep<step::MiniCPM5Step, FileEmbedding>>, EngError> {
-        let weights = step::load(&ctx, &self.weights, self.spec)?;
-        let step = step::MiniCPM5Step::new(std::rc::Rc::clone(&ctx), weights, self.spec, cells)?;
-        let embedding = FileEmbedding::load(
-            &self.weights,
-            "token_embd.weight",
-            self.spec.vocab as usize,
-            self.spec.hidden as usize,
-        )?;
-        Ok(DeviceStepper::over(RowsDeviceStep::new(step, embedding)?))
+    ) -> Result<CardStep, EngError> {
+        open_minicpm5_device_step(ctx, &self.path, &self.weights, self.spec, cells)
     }
 }
 
@@ -453,15 +443,11 @@ fn check_tensors(header: &GgufHeader, spec: MiniCPM5Spec) -> Result<(), EngError
 ))]
 #[allow(
     dead_code,
-    reason = "on builds without the native CUDA step only the tests read this list"
+    reason = "shared recipe read by CUDA LoopStep and Metal/test callers"
 )]
-mod recipe;
+pub(crate) mod recipe;
 #[cfg(test)]
 pub mod reference;
-#[cfg(feature = "native-cuda")]
-mod step;
-#[cfg(feature = "native-cuda")]
-pub(crate) use step::CHUNK;
 pub(crate) mod serve;
 #[cfg(test)]
 mod tests;

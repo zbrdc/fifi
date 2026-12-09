@@ -36,11 +36,18 @@
 
 #include "abi.h"
 #include "resident/attn_decode.h"
+#include "resident/kv_decode_primitives.cuh"
 #include "resident/multi_row.h"
 #include "device.h"
 
 
 namespace {
+
+using kv_decode::h2f;
+using kv_decode::reduce16;
+using kv_decode::reduce8;
+using kv_decode::warp_max_a;
+using kv_decode::warp_sum_a;
 
 constexpr int kTile = 32;        // keys per tile; also the granule of a key range
 constexpr int kMaxM = 16;
@@ -114,74 +121,6 @@ __device__ inline void visible(const Args &a, int n_keys, int &first, int &count
 // Cache row of the i-th visible key.
 __device__ inline int cache_row(const Args &a, int first, int i) {
     return a.ring > 0 ? (first + i) % a.ring : first + i;
-}
-
-__device__ inline float warp_max_a(float v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    return v;
-}
-__device__ inline float warp_sum_a(float v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
-__device__ inline float h2f(unsigned short bits) { return __half2float(__ushort_as_half(bits)); }
-
-// Reduces eight per-lane partial sums (one per query head) over the 32 lanes with 9 shuffles
-// instead of 40: each level halves the number of values a lane keeps and doubles the lanes that
-// share a head. On return, lane l with (l & 3) == 0 holds the full sum of head
-// ((l >> 4) & 1) * 4 + ((l >> 3) & 1) * 2 + ((l >> 2) & 1); the order is fixed.
-__device__ inline float reduce8(const float (&a)[8], int lane, int &head) {
-    const unsigned full = 0xffffffffu;
-    const bool h16 = lane & 16, h8 = lane & 8, h4 = lane & 4;
-    float b[4], c[2];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float keep = h16 ? a[i + 4] : a[i], give = h16 ? a[i] : a[i + 4];
-        b[i] = keep + __shfl_xor_sync(full, give, 16);
-    }
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const float keep = h8 ? b[i + 2] : b[i], give = h8 ? b[i] : b[i + 2];
-        c[i] = keep + __shfl_xor_sync(full, give, 8);
-    }
-    const float keep = h4 ? c[1] : c[0], give = h4 ? c[0] : c[1];
-    float d = keep + __shfl_xor_sync(full, give, 4);
-    d += __shfl_xor_sync(full, d, 2);
-    d += __shfl_xor_sync(full, d, 1);
-    head = (h16 ? 4 : 0) + (h8 ? 2 : 0) + (h4 ? 1 : 0);
-    return d;
-}
-
-// Reduces sixteen per-lane partial sums (one per query head) over the 32 lanes with 16 shuffles
-// instead of 80: each level halves the number of values a lane keeps and doubles the lanes that
-// share a head. On return, lane l with (l & 1) == 0 holds the full sum of head
-// ((l >> 4) & 1) * 8 + ((l >> 3) & 1) * 4 + ((l >> 2) & 1) * 2 + ((l >> 1) & 1); the order is fixed.
-__device__ inline float reduce16(const float (&a)[16], int lane, int &head) {
-    const unsigned full = 0xffffffffu;
-    const bool h16 = lane & 16, h8 = lane & 8, h4 = lane & 4, h2 = lane & 2;
-    float b[8], c[4], d[2];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const float keep = h16 ? a[i + 8] : a[i], give = h16 ? a[i] : a[i + 8];
-        b[i] = keep + __shfl_xor_sync(full, give, 16);
-    }
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float keep = h8 ? b[i + 4] : b[i], give = h8 ? b[i] : b[i + 4];
-        c[i] = keep + __shfl_xor_sync(full, give, 8);
-    }
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const float keep = h4 ? c[i + 2] : c[i], give = h4 ? c[i] : c[i + 2];
-        d[i] = keep + __shfl_xor_sync(full, give, 4);
-    }
-    const float keep = h2 ? d[1] : d[0], give = h2 ? d[0] : d[1];
-    float e = keep + __shfl_xor_sync(full, give, 2);
-    e += __shfl_xor_sync(full, e, 1);
-    head = (h16 ? 8 : 0) + (h8 ? 4 : 0) + (h4 ? 2 : 0) + (h2 ? 1 : 0);
-    return e;
 }
 
 // 128 registers (launch bound 2 blocks per SM) measured faster than 155 with one block per SM.

@@ -244,6 +244,18 @@ int inference_cuda_attn_prefill_q8_tiled_route(
     const inference_cuda_attn_prefill_args *args, void *stream, int *out_stage,
     int use_tiled, int *out_route);
 
+/* Probe/diagnostic metadata for head_dim 128, GQA 16 kernels on the current device:
+ * mode 0 = sub8 dsplit F16, 1 = FA2 8-warp F16, 2 = FA2 16-warp F16,
+ *      3 = FA2 8-warp Q8 (fast signed f16), 4 = FA2 16-warp Q8 (fast signed f16). */
+int inference_cuda_attn_prefill_d128_g16_probe(
+    int mode, int *out_regs, size_t *out_local_bytes, size_t *out_smem_bytes,
+    int *out_blocks_per_sm, int *out_supported);
+
+/* Explicit-mode launch for head_dim 128, GQA 16 parity and kernel A/B comparison:
+ * mode 0 = sub8 dsplit (F16) / scalar (Q8), 1 = FA2 8-warp, 2 = FA2 16-warp. */
+int inference_cuda_attn_prefill_d128_g16_launch_mode(
+    const inference_cuda_attn_prefill_args *args, int mode, void *stream, int *out_stage);
+
 #ifdef __cplusplus
 }
 #endif

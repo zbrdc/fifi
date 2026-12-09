@@ -171,6 +171,7 @@ pub(crate) fn row_width_for(
 
 /// Floats in one gated projection row: per q head `[q | gate]` of `head_dim` each, then the k
 /// heads, then the v heads. Saturates instead of overflowing, so it is total.
+#[cfg(test)]
 pub(crate) fn row_width(n_head: usize, n_kv_head: usize, head_dim: usize) -> usize {
     row_width_for(n_head, n_kv_head, head_dim, true)
 }
@@ -404,16 +405,10 @@ fn rows_ranged(tag: &str, value: usize, low: usize, high: usize) -> Result<c_int
 /// rules are [`check_shape`]'s, `m` is bounded by the decode bound [`MAX_DECODE_ROWS`] and `rows`
 /// is the plane cell count.
 fn check_rows_shape(shape: &AttnPrepShape) -> Result<AttnInts, EngError> {
-    if shape.head_dim != HEAD_DIM {
+    if !HEAD_DIMS.contains(&shape.head_dim) {
         return Err(rows_rule(
             "head_dim",
-            &format!("head_dim is {}, only 256 runs", shape.head_dim),
-        ));
-    }
-    if !shape.has_gate {
-        return Err(rows_rule(
-            "gate",
-            "only a projection with an output gate runs",
+            &format!("head_dim is {}, not one of {HEAD_DIMS:?}", shape.head_dim),
         ));
     }
     if shape.slot != SlotMode::Position {
@@ -425,15 +420,24 @@ fn check_rows_shape(shape: &AttnPrepShape) -> Result<AttnInts, EngError> {
     let n_head = rows_ranged("n_head", shape.n_head, 1, MAX_N_HEAD)?;
     let n_kv_head = rows_ranged("n_kv_head", shape.n_kv_head, 1, MAX_N_KV_HEAD)?;
     let m = rows_ranged("m", shape.m, 1, MAX_DECODE_ROWS)?;
-    let n_rot = rows_ranged("n_rot", shape.n_rot, 2, HEAD_DIM)?;
-    if !shape.n_rot.is_power_of_two() {
-        return Err(rows_rule(
-            "n_rot",
-            &format!("n_rot is {}, not a power of two", shape.n_rot),
-        ));
-    }
+    let n_rot = if shape.n_rot == 0 {
+        0
+    } else {
+        if !shape.n_rot.is_power_of_two() {
+            return Err(rows_rule(
+                "n_rot",
+                &format!("n_rot is {}, not 0 or a power of two", shape.n_rot),
+            ));
+        }
+        rows_ranged("n_rot", shape.n_rot, 2, shape.head_dim)?
+    };
     let rows = rows_ranged("rows", shape.rows, shape.m, MAX_ROWS)?;
-    let row_w = row_width(shape.n_head, shape.n_kv_head, HEAD_DIM);
+    let row_w = row_width_for(
+        shape.n_head,
+        shape.n_kv_head,
+        shape.head_dim,
+        shape.has_gate,
+    );
     if shape.ld < row_w {
         return Err(rows_rule(
             "ld",
@@ -441,7 +445,7 @@ fn check_rows_shape(shape: &AttnPrepShape) -> Result<AttnInts, EngError> {
         ));
     }
     let ld = rows_to_int("ld", shape.ld)?;
-    let head_dim = rows_to_int("head_dim", HEAD_DIM)?;
+    let head_dim = rows_to_int("head_dim", shape.head_dim)?;
     Ok(AttnInts {
         m,
         n_head,
@@ -450,7 +454,7 @@ fn check_rows_shape(shape: &AttnPrepShape) -> Result<AttnInts, EngError> {
         n_rot,
         rows,
         ld,
-        has_gate: 1,
+        has_gate: c_int::from(shape.has_gate),
         slot_mode: 0,
         slot_ring: 0,
     })
@@ -458,23 +462,33 @@ fn check_rows_shape(shape: &AttnPrepShape) -> Result<AttnInts, EngError> {
 
 fn check_rows_fit(call: &AttnPrepRowsCall<'_>) -> Result<(), EngError> {
     let shape = &call.shape;
-    let row_w = row_width(shape.n_head, shape.n_kv_head, HEAD_DIM);
+    let row_w = row_width_for(
+        shape.n_head,
+        shape.n_kv_head,
+        shape.head_dim,
+        shape.has_gate,
+    );
     require_fit("proj", &call.proj, proj_bytes(shape.m, shape.ld, row_w), 4)?;
     if let Some((q_norm, k_norm)) = &call.norms {
-        require_fit("q_norm", q_norm, norm_bytes(HEAD_DIM), 4)?;
-        require_fit("k_norm", k_norm, norm_bytes(HEAD_DIM), 4)?;
+        require_fit("q_norm", q_norm, norm_bytes(shape.head_dim), 4)?;
+        require_fit("k_norm", k_norm, norm_bytes(shape.head_dim), 4)?;
     }
-    require_fit("q", &call.q, q_bytes(shape.m, shape.n_head, HEAD_DIM), 16)?;
+    require_fit(
+        "q",
+        &call.q,
+        q_bytes(shape.m, shape.n_head, shape.head_dim),
+        16,
+    )?;
     require_fit(
         "k_rows",
         &call.k_rows,
-        rows_bytes(shape.m, shape.n_kv_head, HEAD_DIM),
+        rows_bytes(shape.m, shape.n_kv_head, shape.head_dim),
         16,
     )?;
     require_fit(
         "v_rows",
         &call.v_rows,
-        rows_bytes(shape.m, shape.n_kv_head, HEAD_DIM),
+        rows_bytes(shape.m, shape.n_kv_head, shape.head_dim),
         16,
     )?;
     require_fit("pos", &call.pos, 4, 4)?;
@@ -487,10 +501,15 @@ fn check_rows_fit(call: &AttnPrepRowsCall<'_>) -> Result<(), EngError> {
 
 fn check_rows_apart(call: &AttnPrepRowsCall<'_>) -> Result<(), EngError> {
     let shape = &call.shape;
-    let row_w = row_width(shape.n_head, shape.n_kv_head, HEAD_DIM);
-    let rows = rows_bytes(shape.m, shape.n_kv_head, HEAD_DIM);
+    let row_w = row_width_for(
+        shape.n_head,
+        shape.n_kv_head,
+        shape.head_dim,
+        shape.has_gate,
+    );
+    let rows = rows_bytes(shape.m, shape.n_kv_head, shape.head_dim);
     let written = [
-        Claim::of("q", &call.q, q_bytes(shape.m, shape.n_head, HEAD_DIM)),
+        Claim::of("q", &call.q, q_bytes(shape.m, shape.n_head, shape.head_dim)),
         Claim::of("k_rows", &call.k_rows, rows),
         Claim::of("v_rows", &call.v_rows, rows),
         Claim::of("status", &call.status, 4),
@@ -500,8 +519,8 @@ fn check_rows_apart(call: &AttnPrepRowsCall<'_>) -> Result<(), EngError> {
         Claim::of("pos", &call.pos, 4),
     ];
     if let Some((q_norm, k_norm)) = &call.norms {
-        read.push(Claim::of("q_norm", q_norm, norm_bytes(HEAD_DIM)));
-        read.push(Claim::of("k_norm", k_norm, norm_bytes(HEAD_DIM)));
+        read.push(Claim::of("q_norm", q_norm, norm_bytes(shape.head_dim)));
+        read.push(Claim::of("k_norm", k_norm, norm_bytes(shape.head_dim)));
     }
     for (i, claim) in written.iter().enumerate() {
         for other in written[i + 1..].iter().chain(read.iter()) {

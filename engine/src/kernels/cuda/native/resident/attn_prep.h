@@ -78,11 +78,11 @@ int inference_cuda_attn_prep_launch(const inference_cuda_attn_prep_args *args, v
 
 /* The f32 rows entry of the same vendored kernel (the Int8G32 KV handoff). Every rule of
  * inference_cuda_attn_prep_args holds, with k_rows/v_rows in place of the caches and cells (the
- * Int8G32 plane cells per head) in place of rows: k_rows and v_rows are f32 [m][n_kv_head][256],
- * 16-byte aligned, and token t goes to [t] of both, indexed by the token, not the position; the
- * poison rule is the same with cells in place of rows; and m is 1..16, the decode bound of
- * kv8_append (chunked prefill uses the chunk entry of attn_prep_chunk). This entry stays head_dim
- * 256: the Int8G32 handoff behind it is a head-256 path. */
+ * Int8G32 plane cells per head) in place of rows: k_rows and v_rows are f32
+ * [m][n_kv_head][head_dim], 16-byte aligned, and token t goes to [t] of both, indexed by the
+ * token, not the position; the poison rule is the same with cells in place of rows; and m is
+ * 1..16, the decode bound of kv8_append (chunked prefill uses the chunk entry of attn_prep_chunk).
+ * Supports head_dim 128 or 256, has_gate 0 or 1, and n_rot 0 or power-of-two 2..=head_dim. */
 typedef struct inference_cuda_attn_prep_rows_args {
     const void *proj;
     const void *q_norm;
@@ -96,10 +96,10 @@ typedef struct inference_cuda_attn_prep_rows_args {
     int m;          /* tokens, 1..16 */
     int n_head;     /* 1..256 */
     int n_kv_head;  /* 1..64 */
-    int head_dim;   /* 256 */
-    int n_rot;      /* a power of two, 2..256 */
+    int head_dim;   /* 128 or 256 */
+    int n_rot;      /* 0 (NoPE) or a power of two, 2..head_dim */
     int cells;      /* Int8G32 plane cells per head, m..2^30 - 1 */
-    int has_gate;   /* 1 */
+    int has_gate;   /* 0 or 1 */
     int slot_mode;  /* INFERENCE_CUDA_SLOT_POSITION */
     int slot_ring;  /* 0 */
     float eps;      /* finite, > 0 */
@@ -112,7 +112,7 @@ static_assert(sizeof(inference_cuda_attn_prep_rows_args) == 120 && offsetof(infe
               "inference_cuda_attn_prep_rows_args layout");
 #endif
 
-/* One launch of the f32 rows instance (grid n_head + 2 * n_kv_head by m, 256 threads). */
+/* One launch of the f32 rows instance (grid n_head + 2 * n_kv_head by m, head_dim threads). */
 int inference_cuda_attn_prep_rows_launch(const inference_cuda_attn_prep_rows_args *args,
                                          void *stream, int *out_stage);
 

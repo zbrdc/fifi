@@ -77,8 +77,7 @@ pub(crate) use prefill::PREFILL_ROWS;
 pub(crate) use sessions::{LoopPart, LoopPrefixPath, step_pooled_sessions_from_env};
 
 const F32: usize = size_of::<f32>();
-const ATTN_SCALE: f32 = 0.0625; // 1/sqrt(256)
-const MAX_SPLITS: usize = 128;
+pub(crate) const MAX_SPLITS: usize = 128;
 
 /// A piece of the trunk's carried state, for the parity rigs; the visit index is what
 /// names a row of their tables, through the derived `Debug` alone.
@@ -286,21 +285,21 @@ pub(crate) fn looped(shape: &LoopShape, plan: &LoopPlan, rope: &RopePlan) -> Mod
 
 /// Shared model description consumed by [`LoopStep`] for both Qwen/SenseNova and Flint.
 pub(crate) struct StepSpec {
-    family: &'static str,
-    shape: LoopShape,
-    routing: Routing,
-    layers: Vec<Layer>,
-    experts: Option<(usize, usize)>,
-    gated_shared: bool,
-    dense_ff: usize,
-    shared_ff: usize,
-    has_gate: bool,
-    delta_dims: delta::Dims,
-    attn_dims: attend::Dims,
-    attn_slot_dims: Vec<attend::Dims>,
-    attn_slot_window: Vec<Option<usize>>,
-    inv_freq: Vec<f32>,
-    plan_spec: StepPlanSpec,
+    pub(crate) family: &'static str,
+    pub(crate) shape: LoopShape,
+    pub(crate) routing: Routing,
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) experts: Option<(usize, usize)>,
+    pub(crate) gated_shared: bool,
+    pub(crate) dense_ff: usize,
+    pub(crate) shared_ff: usize,
+    pub(crate) has_gate: bool,
+    pub(crate) delta_dims: delta::Dims,
+    pub(crate) attn_dims: attend::Dims,
+    pub(crate) attn_slot_dims: Vec<attend::Dims>,
+    pub(crate) attn_slot_window: Vec<Option<usize>>,
+    pub(crate) inv_freq: Vec<f32>,
+    pub(crate) plan_spec: StepPlanSpec,
 }
 
 impl StepSpec {
@@ -316,7 +315,7 @@ impl StepSpec {
             heads: shape.heads_q,
             kv_heads: shape.heads_kv,
             head_dim: shape.head_dim,
-            scale: ATTN_SCALE,
+            scale: 1.0 / (shape.head_dim as f32).sqrt(),
             eps: shape.eps,
             rot_dims: rope.dims,
             freq_base: rope.freq_base,
@@ -640,7 +639,7 @@ impl<'a> LoopStep<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_spec_planned(
+    pub(crate) fn open_spec_planned(
         ctx: Rc<CudaContext>,
         weights: &'a CudaWeights,
         plan_spec: StepPlanSpec,
@@ -655,8 +654,11 @@ impl<'a> LoopStep<'a> {
     ) -> Result<Self, EngError> {
         let has_external_routed = expert_store.is_some();
         let max_ceiling = requested.map_or(trained, |req| req.min(trained));
-        let (_prog_active, plan_trained, plan_requested) =
-            prog_kv::initial_budget_for_progressive_kv(requested, trained)?;
+        let (_prog_active, plan_trained, plan_requested) = if exact_sessions && sessions == 1 {
+            (false, trained, requested)
+        } else {
+            prog_kv::initial_budget_for_progressive_kv(requested, trained)?
+        };
         let floor = plan_requested.unwrap_or(plan_trained).min(prefill_rows);
         let planned = plan_step_rows(
             &ctx,
@@ -704,6 +706,7 @@ impl<'a> LoopStep<'a> {
             (planned.funded_sessions, keep_free),
         )?;
         step.funded_sessions = Some(planned.funded_sessions);
+        step.emit_fallback_telemetry();
         Ok(step)
     }
 
@@ -931,7 +934,7 @@ impl<'a> LoopStep<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_spec_with(
+    pub(crate) fn open_spec_with(
         ctx: Rc<CudaContext>,
         weights: &'a CudaWeights,
         desc: StepSpec,
@@ -1461,6 +1464,92 @@ impl<'a> LoopStep<'a> {
         let picked = picked_res?;
         post?;
         Ok(picked)
+    }
+
+    /// Machine-readable fallback reasons classifying any active production fallback on this
+    /// `LoopStep` (`operation`, `reason`, `source`), aligned with bounded tracing fields.
+    pub(crate) fn fallback_reasons(&self) -> Vec<(&'static str, &'static str, &'static str)> {
+        let mut out = Vec::new();
+        if !self.q8_kv {
+            let raw = std::env::var("FIFI_STEP_KV_FORMAT").ok();
+            let reason = if !attend::q8_kv_geometry_ok(
+                self.shape.heads_q,
+                self.shape.heads_kv,
+                self.shape.head_dim,
+            ) {
+                "unsupported_geometry"
+            } else if crate::family::step::parse_step_kv_format_override(raw.as_deref())
+                == Some(false)
+            {
+                "operator_override"
+            } else {
+                "missing_qualification"
+            };
+            out.push(("kv_format", reason, "FIFI_STEP_KV_FORMAT"));
+        } else if self.kv_transform.is_none() {
+            let reason = if std::env::var_os(attend::KV_HADAMARD_VAR).is_some() {
+                "operator_override"
+            } else if self.dormant.is_some() {
+                "resource_constraint"
+            } else if self.shape.head_dim != 256 || self.shape.heads_q != 8 * self.shape.heads_kv {
+                "unsupported_geometry"
+            } else {
+                "missing_qualification"
+            };
+            out.push(("kv_transform", reason, attend::KV_HADAMARD_VAR));
+        }
+        if self.exact_chunks {
+            out.push((
+                "prefill_gemm",
+                "operator_override",
+                "FIFI_SENSENOVA_PREFILL_GEMM",
+            ));
+        }
+        if self.dq {
+            out.push((
+                "decode_gemm",
+                "operator_override",
+                "FIFI_SENSENOVA_DECODE_GEMM",
+            ));
+        }
+        if self.moe_heat_disables_graph() {
+            out.push(("decode_cuda_graph", "resource_constraint", "FIFI_MOE_EVICT"));
+        }
+        if self.funded_sessions.unwrap_or(1) > 1 && !self.can_batch_window() {
+            let reason = if !self.batched_window {
+                "operator_override"
+            } else {
+                "unsupported_geometry"
+            };
+            out.push((
+                "batched_decode_window",
+                reason,
+                sessions::STEP_BATCHED_WINDOW_VAR,
+            ));
+        }
+        out
+    }
+
+    fn emit_fallback_telemetry(&self) {
+        for (operation, reason, switch) in self.fallback_reasons() {
+            tracing::info!(
+                target: "family::step",
+                family = self.family,
+                operation = operation,
+                reason = reason,
+                switch = switch,
+                mode = "fallback",
+                "step fallback selection"
+            );
+        }
+    }
+
+    /// Reads and clears any pending GPU router fault word recorded by the routed MoE kernel.
+    #[cfg(test)]
+    pub(crate) fn take_router_fault(&self) -> Result<(), EngError> {
+        self.moe.as_ref().map_or(Ok(()), |(_, scratch)| {
+            scratch.take_router_fault(&self.stream)
+        })
     }
 
     /// Whether the last step from a token id replayed its recorded step.

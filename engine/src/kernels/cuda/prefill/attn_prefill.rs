@@ -815,16 +815,16 @@ fn check_shape_mode(
         ));
     }
     let n_kv_head = shape.n_kv_head;
-    // The fp16 linear path is compiled for groups 1 and 8 at both head sizes, and for group 4
-    // at 256 only: the 128-wide entry has no group-4 instantiation. The launch method refuses
-    // group 4 where the device's arm is the SIMT kernel.
+    // The fp16 linear path is compiled for groups 1 and 8 at both head sizes, group 4 at 256
+    // only, and group 16 at 128 only.
     if !(1..=MAX_KV_HEADS).contains(&n_kv_head)
         || !(1..=MAX_TOKENS).contains(&shape.n_head)
         || !shape.n_head.is_multiple_of(n_kv_head)
         || (!q8
             && !(shape.n_head == n_kv_head
                 || (shape.n_head == 4 * n_kv_head && shape.head_dim == HEAD_DIM)
-                || shape.n_head == GROUP * n_kv_head))
+                || shape.n_head == GROUP * n_kv_head
+                || (shape.n_head == 16 * n_kv_head && shape.head_dim == 128)))
     {
         return Err(rule(
             "group",
@@ -1256,6 +1256,31 @@ impl CudaContext {
         self.attn_prefill_enqueue(stream, call, AttnPrefillLaunch::Full)
     }
 
+    #[cfg(test)]
+    pub(in crate::kernels::cuda) fn attn_prefill_d128_g16_mode(
+        &self,
+        stream: &DeviceStream,
+        call: AttnPrefillCall<'_>,
+        mode: i32,
+    ) -> Result<(), EngError> {
+        self.attn_prefill_enqueue(stream, call, AttnPrefillLaunch::D128G16Mode(mode))
+    }
+
+    #[cfg(test)]
+    pub(in crate::kernels::cuda) fn attn_prefill_d128_g16_probe(
+        &self,
+        mode: i32,
+    ) -> Result<crate::kernels::cuda::native::prefill::attn_prefill::D128G16Probe, EngError> {
+        let _dispatch = self.enter()?;
+        crate::kernels::cuda::native::prefill::attn_prefill::attn_prefill_d128_g16_probe(mode)
+            .map_err(|status| {
+                crate::kernels::cuda::diagnostic_backend_error(
+                    "attn_prefill D128 G16 device probe",
+                    status,
+                )
+            })
+    }
+
     /// Queues paged `head_dim = 512` chunked-prefill attention over 128-token KV8 slab blocks
     /// indexed by `paged.block_table`, sharing the `sm_80+` MMA part and combine kernels with
     /// [`Self::attn_prefill`].
@@ -1590,12 +1615,15 @@ impl CudaContext {
                 | AttnPrefillLaunch::Q8Reference
                 | AttnPrefillLaunch::Q8Tiled
                 | AttnPrefillLaunch::Q8TiledRoute { .. }
+                | AttnPrefillLaunch::D128G16Mode(_)
         );
         #[cfg(not(all(test, feature = "cuda-q8-reference")))]
         let full = matches!(
             launch,
             AttnPrefillLaunch::Full | AttnPrefillLaunch::Q8TiledRoute { .. }
         );
+        #[cfg(all(test, not(feature = "cuda-q8-reference")))]
+        let full = full || matches!(launch, AttnPrefillLaunch::D128G16Mode(_));
         let mut ints = if full {
             check_full_shape(&call.shape, call.q_tile, &call.span, call.storage)?
         } else {

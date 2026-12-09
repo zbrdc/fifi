@@ -12,38 +12,27 @@
 //! load, so the load is `Box::leak`ed once per engine. ONE card engine is built per process: a
 //! guard takes the flag before the first leak, and a retry in the same process is refused.
 
-use std::{
-    path::PathBuf,
-    rc::Rc,
-    sync::{Arc, atomic::AtomicBool},
-    time::Instant,
-};
+use std::{path::PathBuf, rc::Rc, sync::Arc, time::Instant};
 
-use super::step::{
-    LoopPart, LoopPrefixPath, LoopStep, Routing, looped, step_pooled_sessions_from_env,
-};
+use super::step::{LoopStep, Routing, looped};
 use crate::EngError;
+pub(crate) use crate::family::step::card_device::CardStep;
 use crate::family::{
     engine_announce::{bounded_context, spawn_planned_engine},
     executor::{EitherExecutor, SerialDecode},
     flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec},
     mem::moe_evict::{MoeEvictQualificationEnvelope, MoeEvictStructuralProfile},
-    mem::resource_ledger::{PooledKvBackingSummary, ResourceLedger},
-    project::Projector,
     project::cuda::{BorrowedLoader, CudaWeights, served_admission},
     qwen::recipe::{Model, ROUTED_EXPERTS, layers, routed_experts, tensors},
-    qwen::sensenova::RopePlan,
-    sampler::Sampler,
-    session::{DecodeSession, Kept, StoreLimits},
+    session::{DecodeSession, StoreLimits},
     session_park::SingleEngineGuard,
+    step::card_device::{CardDevice, acquire_card_guard, embed_table_keep_free, open_card_disk},
     step::expert_store,
     step::pooled_host::{PooledDeviceStep, finish_pooled_step_host},
     step::prefill_geometry::PrefillGeometry,
-    step::progressive_kv::StepProgressiveKvCoordinator,
     step::recipe::{dense_tensors, gate_fuses},
-    step::state::{SnapshotShape, StateSnapshot},
     step::state_disk::{DiskPlan, TIER_LABEL},
-    step::stepper::{DeviceStep, DeviceStepper, ShortlistIo},
+    step::stepper::DeviceStepper,
 };
 use crate::kernels::cuda::CudaContext;
 use crate::sched::worker::{Engine, ReadyNote};
@@ -300,7 +289,10 @@ pub(crate) fn start(
 /// session, `FIFI_STEP_POOLED_SESSIONS` not off, and no DFlash2 speculation, which runs the
 /// single-session executor.
 pub(crate) fn pools_sessions(max_seqs: Option<usize>, dflash2: bool) -> bool {
-    !dflash2 && step_pooled_sessions_from_env() && max_seqs.is_some_and(|n| n > 1)
+    if !dflash2 && super::step::step_pooled_sessions_from_env() && max_seqs.is_some_and(|n| n > 1) {
+        return true;
+    }
+    false
 }
 
 /// Like [`start`], optionally hosting up to `max_seqs` concurrent sessions through
@@ -661,75 +653,6 @@ pub(crate) fn start_flint(
     })
 }
 
-fn embed_table_keep_free(gguf: &GgufWeights, include_table: bool) -> (u64, u64) {
-    let dev = crate::family::mem::DEVICE;
-    let table = include_table
-        .then(|| gguf.header().tensor("token_embd.weight"))
-        .flatten()
-        .filter(|t| crate::kernels::cuda::resident::embed::EmbedTable::gathers(t.ggml_type()))
-        .map_or(0, |t| t.byte_len());
-    (
-        dev.runtime_overhead_floor
-            .max(dev.embedding_table_reserve)
-            .saturating_add(table),
-        table,
-    )
-}
-
-fn open_card_disk(
-    step: &LoopStep<'static>,
-    prefix_limits: StoreLimits,
-    plan: &DiskPlan,
-    shared: Option<&(
-        crate::family::kv_disk::Resolved,
-        std::sync::Arc<crate::family::kv_disk::SharedDiskBudget>,
-    )>,
-    rope: &RopePlan,
-    shape: &SnapshotShape,
-) -> Option<crate::family::kv_disk::HostStoreDisk> {
-    crate::family::session_park::open_card_disk(
-        prefix_limits,
-        &plan.identity,
-        step.dormant_recall(),
-        shape,
-        &plan.resolved,
-        shared,
-        plan.origin,
-        &step.numeric_path(),
-        step.can_batch_window(),
-        &crate::family::step::layout::PositionEncoding::rotary(
-            rope.dims,
-            rope.freq_base,
-            rope.factor,
-            rope.original_context,
-            [
-                rope.sections[0] as u32,
-                rope.sections[1] as u32,
-                rope.sections[2] as u32,
-            ],
-            None,
-        ),
-    )
-}
-
-macro_rules! fwd_field {
-    ($field:ident => $(fn $name:ident(&mut self $(, $arg:ident : $ty:ty)*) -> $ret:ty;)*) => {
-        $(fn $name(&mut self $(, $arg: $ty)*) -> $ret { self.$field.$name($($arg),*) })*
-    };
-    (ref $field:ident => $(fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty;)*) => {
-        $(fn $name(&self $(, $arg: $ty)*) -> $ret { self.$field.$name($($arg),*) })*
-    };
-}
-
-/// The model side of one session: the card step over the leaked load and the file's embedding
-/// table (it feeds the rows from the host when no device table is resident).
-pub(crate) struct CardDevice {
-    step: LoopStep<'static>,
-    gguf: Arc<GgufWeights>,
-    embd: crate::family::project::gguf::GgufMatrix,
-    projector: crate::family::project::gguf::GgufProjector,
-}
-
 impl CardDevice {
     fn new_with_reserve(
         step: LoopStep<'static>,
@@ -745,42 +668,7 @@ impl CardDevice {
             extra_reserve,
         )
     }
-
-    fn new_for_shape(
-        mut step: LoopStep<'static>,
-        file: &Arc<GgufWeights>,
-        vocab: usize,
-        hidden: usize,
-        extra_reserve: u64,
-    ) -> Result<Self, EngError> {
-        // With the table on the device a greedy step picks its token there and the host reads
-        // eight bytes; without it the host gathers the row and reads the logits.
-        if let Some(table) = crate::family::step::tail::device_table_with_reserve(
-            step.context(),
-            file,
-            "token_embd.weight",
-            (vocab, hidden),
-            extra_reserve,
-        )? {
-            step.set_embedding(table)?;
-        }
-        Ok(Self {
-            step,
-            gguf: Arc::clone(file),
-            embd: crate::family::project::gguf::GgufMatrix::new(
-                file.header(),
-                "token_embd.weight",
-                vocab,
-                hidden,
-            )?,
-            projector: crate::family::project::gguf::GgufProjector::new(Arc::clone(file)),
-        })
-    }
 }
-
-/// The served stepper of the Qwen lineage: shared position/generation/failure tracking over
-/// [`CardDevice`].
-pub(crate) type CardStep = DeviceStepper<CardDevice>;
 
 impl CardStep {
     pub(crate) fn new(
@@ -792,379 +680,10 @@ impl CardStep {
             step, file, model, 0,
         )?))
     }
-
-    /// The logits row the last step left on the device.
-    #[cfg(test)]
-    pub(crate) fn last_logits(&self) -> Result<Vec<u8>, EngError> {
-        let logits = self.device().step.logits_row();
-        let mut bytes = vec![0u8; logits.bytes()];
-        logits.read_at(self.device().step.stream(), 0, &mut bytes)?;
-        Ok(bytes)
-    }
-
-    /// Whether a greedy token of this stepper is picked on the device.
-    #[cfg(test)]
-    pub(crate) fn picks_on_device(&self) -> bool {
-        self.device().step.takes_tokens()
-    }
-
-    /// Whether the on-device greedy token step replayed its CUDA graph.
-    #[cfg(test)]
-    pub(crate) fn token_step_replayed(&self) -> bool {
-        self.device().step.token_step_replayed()
-    }
-
-    /// Underlying [`LoopStep`] for CUDA device tests exercising snapshot/part APIs directly.
-    #[cfg(test)]
-    pub(crate) fn loop_step(&self) -> &LoopStep<'static> {
-        &self.device().step
-    }
-
-    /// Mutable underlying [`LoopStep`] for CUDA device tests exercising snapshot/part APIs directly.
-    #[cfg(test)]
-    pub(crate) fn loop_step_mut(&mut self) -> &mut LoopStep<'static> {
-        &mut self.device_mut().step
-    }
-}
-
-impl PooledDeviceStep for CardDevice {
-    type Part = LoopPart;
-    type PrefixPath = LoopPrefixPath;
-    const LABEL: &'static str = "qwen cuda";
-
-    fn prefix_path(&self) -> LoopPrefixPath {
-        self.step.prefix_path()
-    }
-
-    fn check_sessions(&self) -> Result<(), EngError> {
-        self.step.check_sessions()
-    }
-
-    fn funded_sessions(&self) -> Option<usize> {
-        self.step.funded_sessions()
-    }
-
-    fn context_cells(&self) -> usize {
-        self.step.cache_rows()
-    }
-
-    fn ceiling_cells(&self) -> usize {
-        self.step.ceiling_cells()
-    }
-
-    fn trained_ceiling_cells(&self) -> usize {
-        self.step.trained_ceiling_cells()
-    }
-
-    fn invalidate_part_graphs(part: &mut LoopPart) {
-        part.invalidate_graphs();
-    }
-
-    fn assess_reclaim_for_demand(
-        &self,
-        deficit_bytes: u64,
-        protected_commitments: u64,
-        prefill_active: bool,
-    ) -> crate::family::mem::moe_evict::ReclaimDisposition {
-        self.step
-            .assess_reclaim_for_demand(deficit_bytes, protected_commitments, prefill_active)
-    }
-
-    fn would_restore_on_slack(&self, slack_bytes: u64, prefill_active: bool) -> bool {
-        self.step
-            .would_restore_on_slack(slack_bytes, prefill_active)
-    }
-
-    fn open_progressive_kv_from_env(
-        &self,
-    ) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
-        self.step.open_progressive_kv_from_env(self.gguf.header())
-    }
-
-    fn set_progressive_kv_ceiling(&mut self, target_tokens: usize) -> Result<(), EngError> {
-        self.step.set_progressive_kv_ceiling(target_tokens)
-    }
-
-    fn vocab_rows(&self) -> usize {
-        self.step.vocab()
-    }
-
-    fn new_part(&mut self, cells: usize) -> Result<LoopPart, EngError> {
-        self.step.new_part(cells)
-    }
-
-    fn swap_part(&mut self, part: &mut LoopPart) {
-        self.step.swap_part(part);
-    }
-
-    fn grow_part(&mut self, part: &mut LoopPart, cells: usize) -> Result<(), EngError> {
-        self.step.grow_part(part, cells)
-    }
-
-    fn part_cells(part: &LoopPart) -> usize {
-        part.cells()
-    }
-
-    fn part_fed(part: &LoopPart) -> usize {
-        part.fed()
-    }
-
-    fn part_cursor_mut(part: &mut LoopPart) -> (&mut usize, &mut bool) {
-        (&mut part.fed, &mut part.failed)
-    }
-
-    fn part_bytes_at(&self, cells: usize) -> u64 {
-        self.step.part_bytes_at(cells)
-    }
-
-    fn free_device_bytes(&self) -> Option<u64> {
-        self.step.free_device_bytes()
-    }
-
-    fn total_device_bytes(&self) -> Option<u64> {
-        self.step.total_device_bytes()
-    }
-
-    fn kv_backing_summary(&self) -> Option<PooledKvBackingSummary> {
-        Some(self.step.kv_backing_summary())
-    }
-
-    fn vmm_kv_telemetry_input(
-        &self,
-        total_parts: usize,
-        reclaimable_parts: usize,
-        logical_parts_ceiling: usize,
-    ) -> Option<crate::family::mem::resource_ledger::PooledKvVmmTelemetryInput> {
-        self.step
-            .vmm_kv_telemetry_input(total_parts, reclaimable_parts, logical_parts_ceiling)
-    }
-
-    fn contract_vmm_backing(
-        &mut self,
-        target_tokens: usize,
-        live_parts: &mut [&mut Self::Part],
-    ) -> Result<u64, EngError> {
-        self.step.contract_vmm_backing(target_tokens, live_parts)
-    }
-
-    fn expert_residency_vram(&self) -> (u64, u64, usize) {
-        self.step.expert_residency_vram()
-    }
-
-    fn run_expert_residency_op(
-        &mut self,
-        op: crate::family::step::progressive_kv::ExpertResidencyOp<'_>,
-    ) -> Result<crate::family::step::progressive_kv::ExpertResidencyOpResult, (Vec<u32>, EngError)>
-    {
-        self.step.run_expert_residency_op(op)
-    }
-
-    fn sync_for_reclaim(&mut self) -> Result<(), EngError> {
-        self.step.sync_for_reclaim()
-    }
-
-    fn snapshot_shape(&self) -> SnapshotShape {
-        self.step.snapshot_shape()
-    }
-
-    fn snapshot_bytes(&self, fed: usize) -> Result<usize, EngError> {
-        self.step.snapshot_bytes(fed)
-    }
-
-    fn ensure_async_h2d_ready(&self) -> Result<bool, EngError> {
-        self.step.ensure_async_h2d_ready()
-    }
-
-    fn begin_part_h2d_restore(
-        &self,
-        part: &LoopPart,
-        snap: &StateSnapshot,
-    ) -> Result<crate::family::step::state::AsyncSnapshotImport, EngError> {
-        self.step.begin_part_h2d_restore(part, snap)
-    }
-
-    fn step_part_h2d_restore(
-        &self,
-        part: &mut LoopPart,
-        imp: &mut crate::family::step::state::AsyncSnapshotImport,
-        max_chunks: usize,
-        blocking: bool,
-    ) -> Result<bool, EngError> {
-        self.step
-            .step_part_h2d_restore(part, imp, max_chunks, blocking)
-    }
-
-    fn abort_part_h2d_restore(
-        &self,
-        part: &mut LoopPart,
-        imp: &mut crate::family::step::state::AsyncSnapshotImport,
-    ) {
-        self.step.abort_part_h2d_restore(part, imp);
-    }
-
-    fn batched(&self) -> bool {
-        self.step.can_batch_window()
-    }
-
-    fn has_hot_resident_state(&self) -> bool {
-        self.step.has_hot_resident_state()
-    }
-
-    fn publish_prefix_tokens(&mut self, tokens: &[u32]) {
-        self.step.publish_cow_prefix(tokens);
-    }
-
-    fn set_cow_tenant_scope(&mut self, scope: Option<&str>) {
-        self.step.set_cow_tenant_scope(scope);
-    }
-
-    fn save_mixed_semantic_anchor(
-        &mut self,
-        park: &mut crate::family::session_park::SessionParkStore,
-        key: &[u32],
-        kind: crate::family::session_park::AnchorKind,
-        cancel: &std::sync::atomic::AtomicBool,
-    ) -> Result<bool, EngError> {
-        self.step.save_cow_park_anchor(park, key, kind, cancel)
-    }
-
-    fn restore_mixed_semantic_anchor(
-        &mut self,
-        park: &mut crate::family::session_park::SessionParkStore,
-        prompt: &[u32],
-        limit: usize,
-    ) -> Result<usize, EngError> {
-        self.step.restore_cow_park_anchor(park, prompt, limit)
-    }
-
-    fn step_parts_drawn(
-        &mut self,
-        parts: &mut [&mut LoopPart],
-        tokens: &[u32],
-        samplers: &[&Sampler],
-        sampler_vocab: usize,
-    ) -> Result<Vec<u32>, EngError> {
-        let (embd, proj) = (&self.embd, &mut self.projector);
-        self.step
-            .step_parts_drawn(parts, tokens, samplers, sampler_vocab, |toks| {
-                proj.rows(embd, toks)
-            })
-    }
-}
-
-impl DeviceStep for CardDevice {
-    const OPERATION: &'static str = "lineage_logits";
-
-    fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
-        let mut cursor = pos;
-        for chunk in tokens.chunks(self.step.prefill_rows()) {
-            let rows = self.projector.rows(&self.embd, chunk)?;
-            self.step.note_dormant_tokens(cursor, chunk)?;
-            self.step.prefill(&rows, cursor)?;
-            cursor = cursor.saturating_add(chunk.len());
-        }
-        Ok(())
-    }
-
-    fn decode_to_logits(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
-        let row = self.projector.rows(&self.embd, &[token])?;
-        self.step.note_dormant_tokens(pos, &[token])?;
-        self.step.decode(&row, pos)
-    }
-
-    fn shortlist_io(&self) -> Option<ShortlistIo<'_>> {
-        Some(self.step.shortlist_io())
-    }
-    fn step_state(
-        &self,
-    ) -> Option<(
-        &crate::family::step::state::State,
-        &crate::kernels::cuda::DeviceStream,
-    )> {
-        self.step.step_state_if_hot()
-    }
-    fn after_state_import(&mut self) {
-        self.step.clear_cursor();
-    }
-    fn export_snapshot(&self, rows: usize) -> Result<Option<StateSnapshot>, EngError> {
-        self.step.export_snapshot(rows).map(Some)
-    }
-    fn import_snapshot(&mut self, snap: &StateSnapshot) -> Result<(), EngError> {
-        self.step.import_snapshot(snap, None)
-    }
-    fn import_snapshot_with_tokens(
-        &mut self,
-        snap: &StateSnapshot,
-        tokens: Option<&[u32]>,
-    ) -> Result<(), EngError> {
-        self.step.import_snapshot(snap, tokens)
-    }
-    fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
-        self.step.dormant_production_report()
-    }
-    fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
-        self.step.moe_heat_report()
-    }
-    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
-        self.step.moe_evict_report()
-    }
-    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
-        self.step.kv_transform()
-    }
-    fn after_decode_sync(&self) -> Result<(), EngError> {
-        self.step.finish_moe_evict_mailbox_if_armed()
-    }
-    fwd_field!(step =>
-        fn decode_token(&mut self, token: u32, pos: usize, sampler_vocab: usize) -> Result<u32, EngError>;
-        fn reset(&mut self) -> Result<(), EngError>;
-        fn reset_running(&mut self) -> Result<(), EngError>;
-        fn put_back(&mut self, kept: &Kept) -> Result<(), EngError>;
-    );
-    fwd_field!(ref step =>
-        fn takes_tokens(&self) -> bool;
-        fn kept_bytes(&self) -> u64;
-        fn keep(&self, rows: usize) -> Result<Kept, EngError>;
-        fn existing_resource_ledger(&self) -> Option<Arc<ResourceLedger>>;
-        fn adopt_initial_ledger(&self, ledger: &Arc<ResourceLedger>) -> ();
-        fn compacted_expert_store(&self) -> Option<&crate::family::step::expert_store::CompactedExpertStore>;
-    );
-}
-
-static CARD_ENGINE_BUILT: AtomicBool = AtomicBool::new(false);
-
-fn acquire_card_guard() -> Result<SingleEngineGuard, EngError> {
-    SingleEngineGuard::acquire(
-        &CARD_ENGINE_BUILT,
-        "engine config: the card step of this lineage builds one engine per process: its weights are leaked for the process lifetime; configure a single entry served by it and restart the process to reload",
-    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    /// The flag belongs to this test alone: the other tests of the crate do not start the card
-    /// engine, and the store puts it back for the rest of the run.
-    #[test]
-    fn a_committed_guard_keeps_the_flag_and_an_uncommitted_one_releases_it() {
-        use std::sync::atomic::Ordering;
-        assert!(!CARD_ENGINE_BUILT.load(Ordering::Acquire));
-        let uncommitted = acquire_card_guard().expect("the first build takes the flag");
-        let refused = acquire_card_guard().expect_err("a second build in one process");
-        assert!(
-            refused.describe().contains("one engine per process"),
-            "{refused:?}"
-        );
-        drop(uncommitted);
-        assert!(!CARD_ENGINE_BUILT.load(Ordering::Acquire));
-
-        let mut committed = acquire_card_guard().expect("the flag was released");
-        committed.commit();
-        drop(committed);
-        assert!(CARD_ENGINE_BUILT.load(Ordering::Acquire));
-        CARD_ENGINE_BUILT.store(false, Ordering::Release);
-    }
-
     #[test]
     fn shared_spill_planner_sizes_routed_qwen_and_flint_recipes_uniformly() {
         use crate::family::step::expert_placement::{

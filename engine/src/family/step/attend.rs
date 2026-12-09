@@ -711,7 +711,7 @@ pub(crate) fn admit_step_kv_transform(
             tx.tag()
         )));
     }
-    if !q8_kv_geometry_ok(heads, kv_heads, head_dim) {
+    if !step_kv_transform_geometry_ok(heads, kv_heads, head_dim) {
         return Err(EngError::BadRequest(format!(
             "{KV_HADAMARD_VAR}={} requires GQA group 4 or 8 and head_dim 256 (got heads={heads}, kv_heads={kv_heads}, head_dim={head_dim})",
             tx.tag()
@@ -1127,6 +1127,12 @@ impl<D: Device> Copy for Q8Attend<'_, D> {}
 #[cfg(test)]
 use super::{parse_step_kv_format_override, resolve_step_q8_kv};
 pub(crate) use super::{q8_kv_geometry_ok, step_q8_kv_enabled_with_default};
+
+/// Geometry gate for fused `FWHT_Q8_D256` KV transform on shared `LoopStep`: group 4 or 8 at
+/// `head_dim = 256`.
+fn step_kv_transform_geometry_ok(heads: usize, kv_heads: usize, head_dim: usize) -> bool {
+    kv_heads > 0 && head_dim == 256 && (heads == 8 * kv_heads || heads == 4 * kv_heads)
+}
 
 /// Pinned-geometry guard for Loop step kernels, shared out of the family crate.
 #[cfg(feature = "native-cuda")]
@@ -1657,8 +1663,11 @@ mod tests {
         assert!(q8_kv_geometry_ok(16, 2, 256));
         assert!(q8_kv_geometry_ok(32, 4, 256));
         assert!(q8_kv_geometry_ok(16, 4, 256));
+        assert!(q8_kv_geometry_ok(32, 2, 128));
+        assert!(q8_kv_geometry_ok(16, 2, 128));
         assert!(!q8_kv_geometry_ok(16, 8, 256));
-        assert!(!q8_kv_geometry_ok(16, 2, 128));
+        assert!(!q8_kv_geometry_ok(16, 8, 128));
+        assert!(!q8_kv_geometry_ok(16, 2, 64));
         assert!(!q8_kv_geometry_ok(0, 0, 256));
 
         let off1 = plane_scales_offset(1, 2, 256);
@@ -1689,7 +1698,7 @@ mod tests {
         assert!(resolve_step_q8_kv(16, 4, 256, Some(true), false));
         // Incompatible geometry stays F16 regardless of default or override.
         assert!(!resolve_step_q8_kv(16, 8, 256, Some(true), true));
-        assert!(!resolve_step_q8_kv(16, 2, 128, None, true));
+        assert!(!resolve_step_q8_kv(16, 2, 64, None, true));
     }
 
     #[cfg(feature = "native-cuda")]

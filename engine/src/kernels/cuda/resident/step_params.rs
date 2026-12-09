@@ -24,7 +24,7 @@ use std::ffi::c_int;
 use crate::EngError;
 use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
 use crate::kernels::cuda::native::resident::step_params as raw;
-use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
+use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
 /// Status mask 1: a router fault (OR-ed in by the router kernel).
 pub(crate) const STATUS_ROUTER_FAULT: i32 = 1;
@@ -206,20 +206,6 @@ impl StepStatus {
             message: message.to_owned(),
         })
     }
-}
-
-/// The status word of the parameter block `params`, once `stream` drained. A step that returns
-/// its logits to the host reads it after every chunk: the kernels OR their faults into the word
-/// and nothing else brings it back. [`StepStatus::error`] maps the router fault, the non-finite
-/// logits and the invalid step state; a step with an EXL3 projection reads that flag itself.
-pub(crate) fn read_status(
-    stream: &DeviceStream,
-    params: &DeviceBuffer,
-) -> Result<StepStatus, EngError> {
-    stream.synchronize()?;
-    let mut bytes = [0_u8; 4];
-    params.read_at(stream, OFFSET_STATUS, &mut bytes)?;
-    Ok(StepStatus(i32::from_le_bytes(bytes)))
 }
 
 /// The two words one 8-byte device-to-host copy gives the host after `argmax`.

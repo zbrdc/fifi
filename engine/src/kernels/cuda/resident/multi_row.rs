@@ -775,8 +775,9 @@ impl CudaContext {
         same_rows("decode", shape.m, n)?;
         // Each row's planes hold its own cells; the call's `shape.cells` is not read.
         let cells = call.rows.min_cells();
-        let group_ok =
-            shape.n_head == shape.n_kv_head * GROUP || shape.n_head == shape.n_kv_head * 4;
+        let group_ok = shape.n_head == shape.n_kv_head * GROUP
+            || shape.n_head == shape.n_kv_head * 4
+            || (shape.head_dim == 128 && shape.n_head == shape.n_kv_head * 16);
         let shape_ok = group_ok
             && (1..=64).contains(&shape.n_kv_head)
             && (shape.head_dim == 128 || shape.head_dim == 256)

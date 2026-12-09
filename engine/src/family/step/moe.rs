@@ -36,7 +36,7 @@ use crate::kernels::cuda::resident::dense_gemv::{
 use crate::kernels::cuda::resident::router::{
     RouterLogitsCall, RouterShape, RouterSigmoidBias, RouterSigmoidCall,
 };
-#[cfg(feature = "native-cuda")]
+#[cfg(all(test, feature = "native-cuda"))]
 use crate::kernels::cuda::resident::step_params::StepStatus;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream, NativeWeight};
@@ -1046,7 +1046,7 @@ impl<B> Scratch<B> {
 /// The router faults of the chunks run since the last read, mapped through the status masks.
 /// Every read clears the word for the next chunk, so a fault is read once: a step that resumes
 /// after one is not refused for it again. The read waits for the chunk's kernels.
-#[cfg(feature = "native-cuda")]
+#[cfg(all(test, feature = "native-cuda"))]
 impl Scratch {
     pub(crate) fn take_router_fault(&self, stream: &DeviceStream) -> Result<(), EngError> {
         let mut bytes = [0_u8; 4];
@@ -1059,7 +1059,7 @@ impl Scratch {
 /// The fault a routed block's own status word carries: a mapped one, or else a bit no mask
 /// names, which is a fault too because the read of that word clears it: an unread bit would
 /// read as clean on every later chunk.
-#[cfg(feature = "native-cuda")]
+#[cfg(all(test, feature = "native-cuda"))]
 pub(crate) fn scratch_word_error(status: StepStatus) -> Result<(), EngError> {
     if let Some(error) = status.error() {
         return Err(error);

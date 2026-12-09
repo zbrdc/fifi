@@ -54,6 +54,8 @@ pub(crate) mod async_pipe;
     )
 )]
 pub(crate) mod attend;
+#[cfg(feature = "native-cuda")]
+pub(crate) mod card_device;
 #[allow(
     dead_code,
     reason = "host builds compile and test the certified quantized greedy head; CUDA families adopt it incrementally"
@@ -378,7 +380,8 @@ pub(crate) mod verify;
 )]
 pub(crate) mod walk;
 
-/// Pure geometry gate for `Int8G32` step attention: group 4 or 8 and head dimension 256.
+/// Pure geometry gate for `Int8G32` step attention: group 4 or 8 at head dimension 256,
+/// or group 8 or 16 at head dimension 128.
 #[cfg_attr(
     not(any(
         feature = "native-cuda",
@@ -387,7 +390,9 @@ pub(crate) mod walk;
     allow(dead_code, reason = "called by device attend modules and unit tests")
 )]
 pub(crate) fn q8_kv_geometry_ok(heads: usize, kv_heads: usize, head_dim: usize) -> bool {
-    kv_heads > 0 && (heads == 8 * kv_heads || heads == 4 * kv_heads) && head_dim == 256
+    kv_heads > 0
+        && ((head_dim == 256 && (heads == 8 * kv_heads || heads == 4 * kv_heads))
+            || (head_dim == 128 && (heads == 8 * kv_heads || heads == 16 * kv_heads)))
 }
 
 /// Pure geometry gate for genuine packed step attention (`kv_packed_attn.cu`):
@@ -555,8 +560,8 @@ pub(crate) fn resolve_step_q8_kv(
     env_override.unwrap_or(default_on) && q8_kv_geometry_ok(heads, kv_heads, head_dim)
 }
 
-/// Resolves `Int8G32` KV cache activation on compatible attention layers (`group` in `{4, 8}`,
-/// `head_dim = 256`) using `FIFI_STEP_KV_FORMAT` when explicitly set, otherwise `default_on`.
+/// Resolves `Int8G32` KV cache activation on compatible attention layers (`(D=256, group in {4, 8})`
+/// or `(D=128, group in {8, 16})`) using `FIFI_STEP_KV_FORMAT` when explicitly set, otherwise `default_on`.
 pub(crate) fn step_q8_kv_enabled_with_default(
     heads: usize,
     kv_heads: usize,

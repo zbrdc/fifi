@@ -3014,3 +3014,182 @@ fn attn_decode_q8_group4_parity_boundaries_ring_and_graph_replay() {
         cases.len()
     );
 }
+
+#[test]
+fn attn_decode_q8_d128_group16_parity_ring_and_graph_replay() {
+    use super::attn_q8_part_bytes_for;
+    use crate::kernels::cuda::CapturePlan;
+
+    if !testkit::device_present("attn_decode_q8_d128_group16_parity_ring_and_graph_replay") {
+        return;
+    }
+    let rig = Rig::new().expect("cuda rig");
+    let q8_split = AttnSplit {
+        max_splits: 64,
+        min_keys: 64,
+    };
+    let run_q8 = |p: &Problem| -> Result<Vec<f32>, EngError> {
+        let (ctx, s) = (&rig.ctx, &p.spec);
+        let part_len = attn_q8_part_bytes_for(s.m, s.n_head, s.head_dim, s.split.max_splits)?;
+        let out_len = s.m * s.n_head * s.head_dim * 4;
+        let q = upload_f32(ctx, &p.q)?;
+        let proj = s.gate.then(|| upload_f32(ctx, &p.proj)).transpose()?;
+        let k_codes = upload_bytes(ctx, &le_i8(&p.k_codes))?;
+        let k_scales = upload_bytes(ctx, &le16(&p.k_scales))?;
+        let v_codes = upload_bytes(ctx, &le_i8(&p.v_codes))?;
+        let v_scales = upload_bytes(ctx, &le16(&p.v_scales))?;
+        let kv_len = upload_bytes(ctx, &s.kv_len.to_le_bytes())?;
+        let part = upload_filled(ctx, 0xFF, part_len)?;
+        let out = upload_filled(ctx, 0xFF, out_len)?;
+        ctx.attn_decode_q8(
+            &rig.stream,
+            AttnDecodeQ8Call {
+                shape: s.shape(),
+                span: s.span(),
+                split: s.split,
+                scale: s.scale(),
+                q: q.range(0, q.bytes())?,
+                proj: proj.as_ref().map(|b| b.range(0, b.bytes())).transpose()?,
+                k_codes: k_codes.range(0, k_codes.bytes())?,
+                k_scales: k_scales.range(0, k_scales.bytes())?,
+                v_codes: v_codes.range(0, v_codes.bytes())?,
+                v_scales: v_scales.range(0, v_scales.bytes())?,
+                kv_len: kv_len.range(0, 4)?,
+                part: part.range(0, part_len)?,
+                out: out.range(0, out_len)?,
+            },
+        )?;
+        rig.stream.synchronize()?;
+        Ok(testkit::floats(&read_bytes(ctx, &out, out_len)?))
+    };
+
+    let cases = [
+        ("g16 d128 m1 kv1", 2, 32, 128, 1, 1, 64, 0, 0, true),
+        ("g16 d128 m1 kv64", 2, 32, 128, 1, 64, 128, 0, 0, true),
+        ("g16 d128 m4 kv65", 2, 32, 128, 4, 65, 128, 0, 0, true),
+        ("g16 d128 m7 kv191", 2, 32, 128, 7, 191, 256, 0, 0, false),
+        ("g16 d128 split 4097", 2, 32, 128, 1, 4097, 4200, 0, 0, true),
+        ("g16 d128 ring wrap", 2, 32, 128, 3, 210, 128, 80, 128, true),
+    ];
+    let mut worst_all = 0.0f64;
+    for &(label, n_kv, n_h, hd, m, kv_len, cells, window, ring, gate) in &cases {
+        let spec = Spec {
+            m,
+            n_head: n_h,
+            n_kv_head: n_kv,
+            head_dim: hd,
+            cells,
+            kv_len,
+            window,
+            ring,
+            split: q8_split,
+            gate,
+            qsd: 0.7,
+        };
+        let p = problem(&spec, false);
+        let out = run_q8(&p).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let heads: Vec<usize> = (0..n_h).collect();
+        let (err, nf) = worst_error(&p, &out, &heads);
+        assert!(nf.is_none(), "{label}: non-finite output at {nf:?}");
+        assert!(err <= E3, "{label}: rel err {err:e} > E3 ({E3:e})");
+        worst_all = worst_all.max(err);
+    }
+
+    // Refuse G=16 at D=256 cleanly before launch.
+    let bad = problem(
+        &Spec {
+            m: 1,
+            n_head: 32,
+            n_kv_head: 2,
+            head_dim: 256,
+            cells: 64,
+            kv_len: 16,
+            window: 0,
+            ring: 0,
+            split: q8_split,
+            gate: true,
+            qsd: 0.7,
+        },
+        false,
+    );
+    assert!(matches!(run_q8(&bad), Err(EngError::BadRequest(_))));
+
+    // CUDA Graph capture + replay across dynamic kv_len change.
+    let s = Spec {
+        m: 1,
+        n_head: 32,
+        n_kv_head: 2,
+        head_dim: 128,
+        cells: 512,
+        kv_len: 120,
+        window: 0,
+        ring: 0,
+        split: q8_split,
+        gate: true,
+        qsd: 0.7,
+    };
+    let p = problem(&s, true);
+    let ctx = &rig.ctx;
+    let part_len = attn_q8_part_bytes_for(s.m, s.n_head, s.head_dim, s.split.max_splits).unwrap();
+    let out_len = s.m * s.n_head * s.head_dim * 4;
+    let q = upload_f32(ctx, &p.q).unwrap();
+    let proj = upload_f32(ctx, &p.proj).unwrap();
+    let k_codes = upload_bytes(ctx, &le_i8(&p.k_codes)).unwrap();
+    let k_scales = upload_bytes(ctx, &le16(&p.k_scales)).unwrap();
+    let v_codes = upload_bytes(ctx, &le_i8(&p.v_codes)).unwrap();
+    let v_scales = upload_bytes(ctx, &le16(&p.v_scales)).unwrap();
+    let kv_len = upload_bytes(ctx, &120i32.to_le_bytes()).unwrap();
+    let part = upload_filled(ctx, 0xFF, part_len).unwrap();
+    let out = upload_filled(ctx, 0xFF, out_len).unwrap();
+    let run_once = || -> Result<(), EngError> {
+        ctx.attn_decode_q8(
+            &rig.stream,
+            AttnDecodeQ8Call {
+                shape: s.shape(),
+                span: s.span(),
+                split: s.split,
+                scale: s.scale(),
+                q: whole(&q)?,
+                proj: Some(whole(&proj)?),
+                k_codes: whole(&k_codes)?,
+                k_scales: whole(&k_scales)?,
+                v_codes: whole(&v_codes)?,
+                v_scales: whole(&v_scales)?,
+                kv_len: kv_len.range(0, 4)?,
+                part: part.range(0, part_len)?,
+                out: out.range(0, out_len)?,
+            },
+        )
+    };
+    let (graph, ()) = ctx
+        .capture(
+            &rig.stream,
+            CapturePlan {
+                pins: &[],
+                holds: Vec::new(),
+            },
+            run_once,
+        )
+        .expect("capture attn_decode_q8 g16");
+    for &klen in &[120i32, 310i32] {
+        kv_len
+            .write_at(&rig.stream, 0, &klen.to_le_bytes())
+            .expect("update kv_len");
+        out.write_at(&rig.stream, 0, &vec![0xFFu8; out_len])
+            .expect("poison out");
+        graph.launch(&rig.stream).expect("replay graph");
+        rig.stream.synchronize().expect("sync replay");
+        let graph_out = testkit::floats(&read_bytes(ctx, &out, out_len).unwrap());
+        out.write_at(&rig.stream, 0, &vec![0xFFu8; out_len])
+            .expect("poison out");
+        run_once().expect("eager call");
+        rig.stream.synchronize().expect("sync eager");
+        let eager_out = testkit::floats(&read_bytes(ctx, &out, out_len).unwrap());
+        assert_eq!(
+            graph_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            eager_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "g16 d128 graph replay mismatch kv_len={klen}"
+        );
+    }
+    eprintln!("attn_decode_q8_d128_group16 passed (worst rel err={worst_all:e})");
+}

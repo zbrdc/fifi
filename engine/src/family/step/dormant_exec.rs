@@ -37,7 +37,7 @@ use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
 use crate::kernels::cuda::prefill::gemm_q::{gemm_q_act_bytes, gemm_q_fixup_bytes_for_sm};
 use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
 use crate::kernels::cuda::resident::attn_decode_q8::{
-    AttnDecodeQ8Call, AttnQ8Shape, attn_q8_part_bytes,
+    AttnDecodeQ8Call, AttnQ8Shape, attn_q8_part_bytes_for,
 };
 use crate::kernels::cuda::resident::attn_prep::{
     AttnPrepRowsCall, AttnPrepShape, RopeParams, SlotMode,
@@ -1593,7 +1593,7 @@ impl StepDormantExecutor {
                 v_codes: cache.v.range(0, code_bytes)?,
                 v_scales: cache.v.range(scales_offset, scale_bytes)?,
                 kv_len: kv_len_word,
-                part: part.range(0, attn_q8_part_bytes(n, hkv, hd, dims.row_splits)?)?,
+                part: part.range(0, attn_q8_part_bytes_for(n, hq, hd, dims.row_splits)?)?,
                 out: attended,
             },
         )

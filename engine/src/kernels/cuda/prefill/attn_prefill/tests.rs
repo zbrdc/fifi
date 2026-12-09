@@ -9,6 +9,7 @@
 //! tested: the kv8 mode/NULL consistency guard of the C entry (the wrapper has no KV8 ranges
 //! yet, so only C can reach it).
 
+mod d128_g16;
 mod d512;
 mod q8;
 mod q8_d256;
@@ -31,9 +32,10 @@ use crate::kernels::cuda::{CapturePlan, CudaContext, DeviceBuffer, DeviceStream}
 
 #[test]
 fn cpf_attn_row_block_accepts_first_shared_head_geometry_cells() {
-    // Every cell the fp16 linear path is compiled for; group 4 exists at 256 only.
+    // Every cell the fp16 linear path is compiled for; group 4 exists at 256 only,
+    // and group 16 exists at 128 only.
     let mut refused = Vec::new();
-    for (head_dim, group) in [(128, 1), (128, 8), (256, 1), (256, 4), (256, 8)] {
+    for (head_dim, group) in [(128, 1), (128, 8), (128, 16), (256, 1), (256, 4), (256, 8)] {
         let shape = AttnPrefillShape {
             m: 17,
             n_head: 2 * group,

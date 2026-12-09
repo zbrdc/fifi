@@ -2422,9 +2422,9 @@ impl Device for Cuda {
                 status,
             } => {
                 if let Some(q8_cfg) = q8 {
-                    if hq != 8 * hkv && hq != 4 * hkv {
+                    if hq != 8 * hkv && hq != 4 * hkv && !(hd == 128 && hq == 16 * hkv) {
                         return Err(EngError::BadRequest(format!(
-                            "{}: no one-row q8 attention for {hq} query heads per {hkv} kv heads",
+                            "{}: no one-row q8 attention for {hq} query heads per {hkv} kv heads (head_dim={hd})",
                             io.family
                         )));
                     }
