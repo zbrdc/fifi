@@ -20,9 +20,10 @@ use crate::kernels::cuda::context::{
 };
 use crate::kernels::cuda::native::resident::kv8_block_table::{
     BLOCK_TOKENS, BT_ROW_BYTES, Kv8BtAppendMultiRaw, Kv8BtChunkRaw, Kv8BtCopyBlockRaw,
-    Kv8BtDecodeMultiRaw, Kv8BtPrefillRaw, Kv8BtRowRaw, MAX_ROWS, STEP_BYTES,
-    kv8_bt_append_multi_launch, kv8_bt_cascade_decode_multi_launch, kv8_bt_chunk_launch,
-    kv8_bt_copy_block_launch, kv8_bt_decode_multi_launch, kv8_bt_prefill_launch,
+    Kv8BtDecodeMultiRaw, Kv8BtPrefillRaw, Kv8BtRowRaw, LAYOUT_BLOCK_MAJOR, LAYOUT_HEAD_MAJOR,
+    MAX_ROWS, STEP_BYTES, kv8_bt_append_multi_launch, kv8_bt_cascade_decode_multi_launch,
+    kv8_bt_chunk_launch, kv8_bt_copy_block_launch, kv8_bt_decode_multi_launch,
+    kv8_bt_prefill_launch,
 };
 use crate::kernels::cuda::resident::attn_decode::AttnSplit;
 use crate::kernels::cuda::resident::attn_decode_q8::attn_q8_part_bytes_for;
@@ -41,31 +42,182 @@ fn rule(tag: &str, detail: &str) -> EngError {
     EngError::BadRequest(format!("kv8_block_table: {tag}: {detail}"))
 }
 
+/// Physical memory axis order of a shared KV8 layer slab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kv8BtSlabLayout {
+    /// Head-major `[n_kv_head][stride_blocks * 128][elem]` (conventional or VMM fixed-VA stride).
+    HeadMajor,
+    /// Block-major `[total_blocks][n_kv_head][128][elem]` (single contiguous VA tail for VMM).
+    BlockMajor,
+}
+
+impl Kv8BtSlabLayout {
+    pub(crate) const fn raw_mode(self) -> u32 {
+        match self {
+            Self::HeadMajor => LAYOUT_HEAD_MAJOR,
+            Self::BlockMajor => LAYOUT_BLOCK_MAJOR,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::HeadMajor => "head_major",
+            Self::BlockMajor => "block_major",
+        }
+    }
+}
+
 /// Geometry of a shared physical KV8 layer slab.
+///
+/// Explicitly separates currently mapped block bounds (`total_blocks`, enforced on device so
+/// `pb == 0 || pb >= total_blocks` is refused/poisoned) from virtual head strides
+/// (`code_stride_blocks`, `scale_stride_blocks`) and axis order (`layout`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Kv8BtSlabShape {
     pub(crate) n_kv_head: usize,
     pub(crate) head_dim: usize,
-    /// Total physical blocks including permanently reserved `NULL_BLOCK = 0` (`>= 2`).
+    /// Mapped physical blocks including permanently reserved `NULL_BLOCK = 0` (`>= 2`).
     pub(crate) total_blocks: usize,
+    /// Physical axis order (`HeadMajor` or `BlockMajor`).
+    pub(crate) layout: Kv8BtSlabLayout,
+    /// Virtual head stride in blocks for `k_codes`/`v_codes` (`>= total_blocks` for `HeadMajor`,
+    /// `== total_blocks` for `BlockMajor`).
+    pub(crate) code_stride_blocks: usize,
+    /// Virtual head stride in blocks for `k_scales`/`v_scales` (`>= total_blocks` for `HeadMajor`,
+    /// `== total_blocks` for `BlockMajor`).
+    pub(crate) scale_stride_blocks: usize,
 }
 
 impl Kv8BtSlabShape {
+    /// Conventional dense head-major slab where `code_stride_blocks == scale_stride_blocks == total_blocks`.
+    pub(crate) const fn conventional(
+        n_kv_head: usize,
+        head_dim: usize,
+        total_blocks: usize,
+    ) -> Self {
+        Self {
+            n_kv_head,
+            head_dim,
+            total_blocks,
+            layout: Kv8BtSlabLayout::HeadMajor,
+            code_stride_blocks: total_blocks,
+            scale_stride_blocks: total_blocks,
+        }
+    }
+
+    /// Head-major fixed-VA strided slab for elastic VMM backing.
+    pub(crate) const fn head_major_strided(
+        n_kv_head: usize,
+        head_dim: usize,
+        total_blocks: usize,
+        code_stride_blocks: usize,
+        scale_stride_blocks: usize,
+    ) -> Self {
+        Self {
+            n_kv_head,
+            head_dim,
+            total_blocks,
+            layout: Kv8BtSlabLayout::HeadMajor,
+            code_stride_blocks,
+            scale_stride_blocks,
+        }
+    }
+
+    /// Block-major `[pb][kvh][128][elem]` slab for elastic VMM backing with a single contiguous tail.
+    pub(crate) const fn block_major(
+        n_kv_head: usize,
+        head_dim: usize,
+        total_blocks: usize,
+    ) -> Self {
+        Self {
+            n_kv_head,
+            head_dim,
+            total_blocks,
+            layout: Kv8BtSlabLayout::BlockMajor,
+            code_stride_blocks: total_blocks,
+            scale_stride_blocks: total_blocks,
+        }
+    }
+
     pub(crate) fn cells(&self) -> usize {
         self.total_blocks.saturating_mul(KV8_BT_BLOCK_TOKENS)
     }
 
+    /// Dense payload bytes of one mapped code plane (`k_codes` or `v_codes`), excluding VA holes.
     pub(crate) fn code_bytes(&self) -> usize {
         self.n_kv_head
             .saturating_mul(self.cells())
             .saturating_mul(self.head_dim)
     }
 
+    /// Dense payload bytes of one mapped scale plane (`k_scales` or `v_scales`), excluding VA holes.
     pub(crate) fn scale_bytes(&self) -> usize {
         self.n_kv_head
             .saturating_mul(self.cells())
             .saturating_mul(self.head_dim / QUANT_GROUP)
             .saturating_mul(2)
+    }
+
+    /// Virtual byte span covering the highest accessed address in a code plane.
+    pub(crate) fn code_span_bytes(&self) -> usize {
+        match self.layout {
+            Kv8BtSlabLayout::HeadMajor => self
+                .n_kv_head
+                .saturating_sub(1)
+                .saturating_mul(self.code_stride_blocks)
+                .saturating_add(self.total_blocks)
+                .saturating_mul(KV8_BT_BLOCK_TOKENS)
+                .saturating_mul(self.head_dim),
+            Kv8BtSlabLayout::BlockMajor => self.code_bytes(),
+        }
+    }
+
+    /// Virtual byte span covering the highest accessed address in a scale plane.
+    pub(crate) fn scale_span_bytes(&self) -> usize {
+        match self.layout {
+            Kv8BtSlabLayout::HeadMajor => self
+                .n_kv_head
+                .saturating_sub(1)
+                .saturating_mul(self.scale_stride_blocks)
+                .saturating_add(self.total_blocks)
+                .saturating_mul(KV8_BT_BLOCK_TOKENS)
+                .saturating_mul(self.head_dim / QUANT_GROUP)
+                .saturating_mul(2),
+            Kv8BtSlabLayout::BlockMajor => self.scale_bytes(),
+        }
+    }
+
+    /// Byte offset of physical block `phys_block`, head `kv_head`, token `0` inside a code or scale
+    /// plane.
+    pub(crate) fn plane_block_byte_offset(
+        &self,
+        is_scale: bool,
+        kv_head: usize,
+        phys_block: usize,
+    ) -> usize {
+        let unit = if is_scale {
+            (self.head_dim / QUANT_GROUP) * 2
+        } else {
+            self.head_dim
+        };
+        let cell = match self.layout {
+            Kv8BtSlabLayout::HeadMajor => {
+                let stride = if is_scale {
+                    self.scale_stride_blocks
+                } else {
+                    self.code_stride_blocks
+                };
+                kv_head
+                    .saturating_mul(stride)
+                    .saturating_add(phys_block)
+                    .saturating_mul(KV8_BT_BLOCK_TOKENS)
+            }
+            Kv8BtSlabLayout::BlockMajor => phys_block
+                .saturating_mul(self.n_kv_head)
+                .saturating_add(kv_head)
+                .saturating_mul(KV8_BT_BLOCK_TOKENS),
+        };
+        cell.saturating_mul(unit)
     }
 
     pub(crate) fn total_slab_bytes(&self) -> usize {
@@ -86,6 +238,30 @@ impl Kv8BtSlabShape {
         if !(2..=KV8_BT_MAX_BLOCKS).contains(&self.total_blocks) {
             return Err(rule(tag, "total_blocks outside 2..=KV8_BT_MAX_BLOCKS"));
         }
+        match self.layout {
+            Kv8BtSlabLayout::HeadMajor => {
+                if self.code_stride_blocks < self.total_blocks
+                    || self.code_stride_blocks > KV8_BT_MAX_BLOCKS
+                    || self.scale_stride_blocks < self.total_blocks
+                    || self.scale_stride_blocks > KV8_BT_MAX_BLOCKS
+                {
+                    return Err(rule(
+                        tag,
+                        "HeadMajor stride_blocks must be in total_blocks..=KV8_BT_MAX_BLOCKS",
+                    ));
+                }
+            }
+            Kv8BtSlabLayout::BlockMajor => {
+                if self.code_stride_blocks != self.total_blocks
+                    || self.scale_stride_blocks != self.total_blocks
+                {
+                    return Err(rule(
+                        tag,
+                        "BlockMajor stride_blocks must equal total_blocks",
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -102,8 +278,8 @@ pub(crate) struct Kv8BtSlab<'b> {
 
 impl<'b> Kv8BtSlab<'b> {
     fn check_fit(&self) -> Result<(), EngError> {
-        let codes = self.shape.code_bytes();
-        let scales = self.shape.scale_bytes();
+        let codes = self.shape.code_span_bytes();
+        let scales = self.shape.scale_span_bytes();
         require_fit("k_codes", &self.k_codes, codes, 4)?;
         require_fit("k_scales", &self.k_scales, scales, 4)?;
         require_fit("v_codes", &self.v_codes, codes, 4)?;
@@ -111,8 +287,8 @@ impl<'b> Kv8BtSlab<'b> {
     }
 
     fn claims(&self) -> [Claim<'b>; 4] {
-        let codes = self.shape.code_bytes();
-        let scales = self.shape.scale_bytes();
+        let codes = self.shape.code_span_bytes();
+        let scales = self.shape.scale_span_bytes();
         [
             Claim::of("k_codes", &self.k_codes, codes),
             Claim::of("k_scales", &self.k_scales, scales),
@@ -376,6 +552,9 @@ impl CudaContext {
             total_blocks: call.slab.shape.total_blocks,
             max_blocks: call.max_blocks,
             code_scale: call.code_scale as u32,
+            layout_mode: call.slab.shape.layout.raw_mode(),
+            code_stride_blocks: call.slab.shape.code_stride_blocks,
+            scale_stride_blocks: call.slab.shape.scale_stride_blocks,
         };
         self.launch_on(stream, move |raw_stream| {
             kv8_bt_chunk_launch(raw_stream, raw)
@@ -426,6 +605,9 @@ impl CudaContext {
             head_dim: call.slab.shape.head_dim,
             total_blocks: call.slab.shape.total_blocks,
             code_scale: call.code_scale as u32,
+            layout_mode: call.slab.shape.layout.raw_mode(),
+            code_stride_blocks: call.slab.shape.code_stride_blocks,
+            scale_stride_blocks: call.slab.shape.scale_stride_blocks,
         };
         self.launch_on(stream, move |raw_stream| {
             kv8_bt_append_multi_launch(raw_stream, raw)
@@ -514,6 +696,9 @@ impl CudaContext {
             min_keys: call.split.min_keys,
             window: call.window,
             scale: call.scale,
+            layout_mode: shape.layout.raw_mode(),
+            code_stride_blocks: shape.code_stride_blocks,
+            scale_stride_blocks: shape.scale_stride_blocks,
         };
         self.launch_on(stream, move |raw_stream| {
             kv8_bt_decode_multi_launch(raw_stream, raw)
@@ -622,6 +807,9 @@ impl CudaContext {
             min_keys: call.split.min_keys,
             window: 0,
             scale: call.scale,
+            layout_mode: shape.layout.raw_mode(),
+            code_stride_blocks: shape.code_stride_blocks,
+            scale_stride_blocks: shape.scale_stride_blocks,
         };
         self.launch_on(stream, move |raw_stream| {
             kv8_bt_cascade_decode_multi_launch(raw_stream, raw, shared_prefix_tokens)
@@ -668,6 +856,9 @@ impl CudaContext {
             src_block: call.src_block,
             dst_block: call.dst_block,
             valid_tokens: call.valid_tokens,
+            layout_mode: call.slab.shape.layout.raw_mode(),
+            code_stride_blocks: call.slab.shape.code_stride_blocks,
+            scale_stride_blocks: call.slab.shape.scale_stride_blocks,
         };
         self.launch_on(stream, move |raw_stream| {
             kv8_bt_copy_block_launch(raw_stream, raw)
@@ -758,6 +949,9 @@ impl CudaContext {
             max_blocks: call.max_blocks,
             window: call.window,
             scale: call.scale,
+            layout_mode: shape.layout.raw_mode(),
+            code_stride_blocks: shape.code_stride_blocks,
+            scale_stride_blocks: shape.scale_stride_blocks,
         };
         self.launch_on(stream, move |raw_stream| {
             kv8_bt_prefill_launch(raw_stream, raw)

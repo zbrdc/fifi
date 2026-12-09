@@ -123,11 +123,7 @@ fn check_dense(call: &MatmulRaw<'_>) -> Result<Dims, DeviceFailure> {
     let aligned = call.weight.offset.is_multiple_of(16)
         && call.xf.offset.is_multiple_of(16)
         && call.y.offset.is_multiple_of(4);
-    let weight = Span {
-        device: call.weight.device,
-        start: call.weight.offset,
-        len: tile_bytes,
-    };
+    let weight = Span::of_device(call.weight.device, call.weight.offset, tile_bytes);
     let y = Span::of(&call.y, need.y);
     let apart = y.apart(&Span::of(&call.xf, need.xf)) && y.apart(&weight);
     if !(weight_inside && sized && aligned && apart) {

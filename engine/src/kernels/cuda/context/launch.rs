@@ -146,6 +146,28 @@ impl CudaContext {
         &self,
         range: &DeviceRange<'b>,
     ) -> Result<RawRange<'b>, EngError> {
+        if let Some(vmm) = range.buffer().vmm() {
+            if !std::rc::Rc::ptr_eq(&self.lease, &range.buffer().lease) {
+                return Err(EngError::BadRequest(
+                    "the CUDA buffer belongs to another adapter".to_owned(),
+                ));
+            }
+            let Some(lease) = range.vmm_lease() else {
+                return Err(EngError::BadRequest(
+                    "VMM-backed CUDA buffers require an active VmmBackingLease".to_owned(),
+                ));
+            };
+            vmm.validate_submission_range(lease, range.offset(), range.bytes())?;
+            return RawRange::new_leased_vmm(
+                vmm.va_base(),
+                vmm.reserved_va_bytes(),
+                range.offset(),
+                range.bytes(),
+            )
+            .ok_or_else(|| {
+                EngError::BadRequest("the CUDA VMM launch range is not valid".to_owned())
+            });
+        }
         let device = self.owned(range.buffer())?;
         RawRange::new(device, range.offset(), range.bytes())
             .ok_or_else(|| EngError::BadRequest("the CUDA launch range is not valid".to_owned()))

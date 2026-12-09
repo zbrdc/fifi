@@ -579,7 +579,7 @@ impl AttnKvView<'_> {
         };
         let check_plane = |name: &'static str, range: &DeviceRange<'_>, need, align| {
             require_fit(name, range, need, if need == 0 { 1 } else { align })?;
-            ctx.owned(range.buffer())?;
+            ctx.raw_range(range)?;
             if need != 0 {
                 for write in writes {
                     require_apart(&Claim::of(name, range, need), write)?;

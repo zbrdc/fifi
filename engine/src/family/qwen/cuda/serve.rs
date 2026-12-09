@@ -929,6 +929,24 @@ impl PooledDeviceStep for CardDevice {
         Some(self.step.kv_backing_summary())
     }
 
+    fn vmm_kv_telemetry_input(
+        &self,
+        total_parts: usize,
+        reclaimable_parts: usize,
+        logical_parts_ceiling: usize,
+    ) -> Option<crate::family::mem::resource_ledger::PooledKvVmmTelemetryInput> {
+        self.step
+            .vmm_kv_telemetry_input(total_parts, reclaimable_parts, logical_parts_ceiling)
+    }
+
+    fn contract_vmm_backing(
+        &mut self,
+        target_tokens: usize,
+        live_parts: &mut [&mut Self::Part],
+    ) -> Result<u64, EngError> {
+        self.step.contract_vmm_backing(target_tokens, live_parts)
+    }
+
     fn expert_residency_vram(&self) -> (u64, u64, usize) {
         self.step.expert_residency_vram()
     }
@@ -1106,6 +1124,7 @@ impl DeviceStep for CardDevice {
         fn takes_tokens(&self) -> bool;
         fn kept_bytes(&self) -> u64;
         fn keep(&self, rows: usize) -> Result<Kept, EngError>;
+        fn existing_resource_ledger(&self) -> Option<Arc<ResourceLedger>>;
         fn adopt_initial_ledger(&self, ledger: &Arc<ResourceLedger>) -> ();
         fn compacted_expert_store(&self) -> Option<&crate::family::step::expert_store::CompactedExpertStore>;
     );

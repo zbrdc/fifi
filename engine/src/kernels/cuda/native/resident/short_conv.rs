@@ -61,7 +61,7 @@ fn sized(range: &RawRange<'_>, bytes: usize) -> bool {
 /// `out` is exactly `input` (the same allocation at the same offset, hence the same bytes) or
 /// shares no byte with it.
 fn out_is_input_or_apart(out: &Span<'_>, input: &Span<'_>) -> bool {
-    (std::ptr::eq(out.device, input.device) && out.start == input.start) || out.apart(input)
+    (out.same_allocation(input) && out.start == input.start) || out.apart(input)
 }
 
 /// `out[c] = (acc + input[c]) * (1 / sqrt(taps + 1))` with `acc` the host's ordered tap sum of

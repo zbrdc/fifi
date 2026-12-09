@@ -122,7 +122,7 @@ fn fits_if_given(range: Option<&RawRange<'_>>, need: usize, align: usize) -> boo
 
 fn out_apart(call: &CombineRaw<'_>, need: &Need) -> bool {
     let out = Span::of(&call.out, need.rows);
-    let in_place = ptr::eq(call.out.device, call.res.device) && call.out.offset == call.res.offset;
+    let in_place = call.out.same_allocation(&call.res) && call.out.offset == call.res.offset;
     let mut inputs = vec![
         Span::of(&call.down, need.down),
         Span::of(&call.weights, need.weights),

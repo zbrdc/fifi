@@ -628,6 +628,25 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn ledger_owner_id(&self) -> Option<crate::family::mem::resource_ledger::ResourceOwnerId> {
         None
     }
+    /// Non-physical-slab VMM telemetry when global KV physical backing is already owned additively
+    /// via `ResourceLedgerVmmHooks` (prevents double-counting `GlobalKv::backed_bytes`).
+    fn vmm_kv_telemetry_input(
+        &self,
+        _total_parts: usize,
+        _reclaimable_parts: usize,
+        _logical_parts_ceiling: usize,
+    ) -> Option<crate::family::mem::resource_ledger::PooledKvVmmTelemetryInput> {
+        None
+    }
+    /// Contracts elastic VMM physical KV backing down to the chunk-aligned boundary covering
+    /// `target_tokens` across all live inactive parts, returning reclaimed physical bytes.
+    fn contract_vmm_backing(
+        &mut self,
+        _target_tokens: usize,
+        _live_parts: &mut [&mut Self::Part],
+    ) -> Result<u64> {
+        Ok(0)
+    }
     /// Binds an authoritative shared [`ResourceLedger`] into part-host state when created later.
     fn bind_resource_ledger(
         &mut self,
@@ -1378,6 +1397,26 @@ impl<E: PartHost> PooledSessions<E> {
                 eprintln!("{}: progressive KV contraction failed: {err:?}", E::LABEL);
                 return;
             }
+            let vmm_reclaimed = self.contract_live_vmm_parts(step.new_physical_tokens);
+            let reclaimed_bytes = match vmm_reclaimed {
+                Ok(b) if b > 0 => b,
+                Ok(_) => step.freed_kv_bytes,
+                Err(err) => {
+                    tracing::warn!(
+                        operation = "progressive_kv_contract",
+                        family = E::LABEL,
+                        resource = "kv_cache",
+                        cells = step.new_physical_tokens,
+                        outcome = "vmm_contract_deferred",
+                        "elastic VMM physical contraction deferred after error"
+                    );
+                    eprintln!(
+                        "{}: elastic VMM physical contraction error: {err:?}",
+                        E::LABEL
+                    );
+                    step.freed_kv_bytes
+                }
+            };
             self.kv_contraction_backoff_until.set(None);
             let target_pool = step.new_physical_tokens.max(self.base_pool_total);
             if self.pool.total() > target_pool {
@@ -1394,7 +1433,7 @@ impl<E: PartHost> PooledSessions<E> {
                 family = E::LABEL,
                 resource = "kv_cache",
                 cells = step.new_physical_tokens,
-                bytes = step.freed_kv_bytes,
+                bytes = reclaimed_bytes,
                 outcome = "contracted",
                 "progressive KV physical backing contracted"
             );
@@ -1618,6 +1657,33 @@ impl<E: PartHost> PooledSessions<E> {
                 E::invalidate_part_graphs(part);
             }
         }
+    }
+
+    fn contract_live_vmm_parts(&mut self, target_tokens: usize) -> Result<u64> {
+        let mut unique_slots: Vec<Rc<SeqSlot<E::Part>>> = Vec::new();
+        for weak in self.live_slots.iter().chain(&self.idle_slots) {
+            if let Some(slot) = weak.upgrade()
+                && !unique_slots.iter().any(|s| Rc::ptr_eq(s, &slot))
+            {
+                unique_slots.push(slot);
+            }
+        }
+        let mut slot_guards: Vec<_> = unique_slots.iter().map(|s| s.inner.borrow_mut()).collect();
+        let mut live_parts: Vec<&mut E::Part> =
+            Vec::with_capacity(1 + self.warm_idle.len() + slot_guards.len());
+        if let Some(idle) = self.idle.as_mut() {
+            live_parts.push(idle);
+        }
+        for entry in &mut self.warm_idle {
+            live_parts.push(&mut entry.part);
+        }
+        for guard in &mut slot_guards {
+            if let Some(part) = guard.part.as_mut() {
+                live_parts.push(part);
+            }
+        }
+        self.step
+            .contract_vmm_backing(target_tokens, &mut live_parts)
     }
 
     #[cfg(test)]
@@ -2371,24 +2437,35 @@ impl<E: PartHost> PooledSessions<E> {
                 warm_idle_kv_bytes,
                 pending_credit_cells,
             ) = self.collect_pooled_kv_ledger_stats(dom, summary);
-            self.ledger.record_pooled_kv_for_owner(
-                self.step.ledger_owner_id(),
-                crate::family::mem::resource_ledger::PooledKvLedgerInput {
-                    domain: dom,
-                    pool: &self.pool,
-                    summary,
-                    total_parts,
-                    reclaimable_parts,
-                    logical_parts_ceiling,
-                    backed_linear_kv_bytes,
-                    logical_kv_bytes,
-                    active_occupied_tokens,
-                    warm_idle_kv_bytes,
-                    pending_credit_cells,
-                    logical_ceiling_cells: self.max_pool_ceiling,
-                    transient_resize_bytes: 0,
-                },
-            );
+            if let Some(mut vmm_input) = self.step.vmm_kv_telemetry_input(
+                total_parts,
+                reclaimable_parts,
+                logical_parts_ceiling,
+            ) {
+                if vmm_input.owner.is_none() {
+                    vmm_input.owner = self.step.ledger_owner_id();
+                }
+                self.ledger.record_pooled_kv_vmm_telemetry(vmm_input);
+            } else {
+                self.ledger.record_pooled_kv_for_owner(
+                    self.step.ledger_owner_id(),
+                    crate::family::mem::resource_ledger::PooledKvLedgerInput {
+                        domain: dom,
+                        pool: &self.pool,
+                        summary,
+                        total_parts,
+                        reclaimable_parts,
+                        logical_parts_ceiling,
+                        backed_linear_kv_bytes,
+                        logical_kv_bytes,
+                        active_occupied_tokens,
+                        warm_idle_kv_bytes,
+                        pending_credit_cells,
+                        logical_ceiling_cells: self.max_pool_ceiling,
+                        transient_resize_bytes: 0,
+                    },
+                );
+            }
         }
     }
 

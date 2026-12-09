@@ -28,11 +28,14 @@
 
 use super::graph::ensure_closed;
 use super::stream::{DeviceStream, same_adapter};
-use super::{CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceRange, device_error, enter_on};
+use super::{
+    BufferStorage, CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceRange, device_error, enter_on,
+};
 use crate::EngError;
 use crate::kernels::cuda::native::resident::{self, RawRange, RawStream};
 use crate::kernels::cuda::native::{self, DeviceFailure};
 use crate::kernels::cuda::{TERMINAL, ensure_usable};
+use crate::kernels::vmm_core::VmmBackingLease;
 
 /// Successful public allocation and ranged copy requests, not physical CUDA calls.
 /// Uploads and other copy paths are outside this test-only observer.
@@ -336,7 +339,8 @@ impl DeviceBuffer {
         offset: usize,
         out: &mut [u8],
     ) -> Result<(), EngError> {
-        self.io_range(stream, "read", offset, out.len())?;
+        let vmm_lease = self.acquire_sync_vmm_lease(stream, "read", offset, out.len())?;
+        self.io_range_with_lease(stream, "read", offset, out.len(), vmm_lease.as_ref())?;
         #[cfg(test)]
         if out.len() == 4
             && let Some((_, status)) =
@@ -347,12 +351,19 @@ impl DeviceBuffer {
         let mut staging = pageable_staging(out.len())?;
         for (index, chunk) in out.chunks_mut(CHUNK_LIMIT).enumerate() {
             staging.resize(chunk.len(), 0);
-            let range = self.io_range(stream, "read", offset + index * CHUNK_LIMIT, chunk.len())?;
+            let range = self.io_range_with_lease(
+                stream,
+                "read",
+                offset + index * CHUNK_LIMIT,
+                chunk.len(),
+                vmm_lease.as_ref(),
+            )?;
             staging = run_ordered(stream, |raw| {
                 resident::copy_d2h_pageable(range, staging, raw)
             })?;
             chunk.copy_from_slice(&staging);
         }
+        drop(vmm_lease);
         #[cfg(test)]
         BUFFER_REQUESTS.with_borrow_mut(|counts| {
             *counts
@@ -383,17 +394,24 @@ impl DeviceBuffer {
         offset: usize,
         bytes: &[u8],
     ) -> Result<(), EngError> {
-        self.io_range(stream, "write", offset, bytes.len())?;
+        let vmm_lease = self.acquire_sync_vmm_lease(stream, "write", offset, bytes.len())?;
+        self.io_range_with_lease(stream, "write", offset, bytes.len(), vmm_lease.as_ref())?;
         let mut staging = pageable_staging(bytes.len())?;
         for (index, chunk) in bytes.chunks(CHUNK_LIMIT).enumerate() {
             staging.clear();
             staging.extend_from_slice(chunk);
-            let range =
-                self.io_range(stream, "write", offset + index * CHUNK_LIMIT, chunk.len())?;
+            let range = self.io_range_with_lease(
+                stream,
+                "write",
+                offset + index * CHUNK_LIMIT,
+                chunk.len(),
+                vmm_lease.as_ref(),
+            )?;
             staging = run_ordered(stream, |raw| {
                 resident::copy_h2d_pageable(range, staging, raw)
             })?;
         }
+        drop(vmm_lease);
         #[cfg(test)]
         record_ranged_h2d(std::rc::Rc::as_ptr(&self.lease) as usize, bytes.len());
         Ok(())
@@ -452,6 +470,52 @@ impl DeviceBuffer {
         Ok(())
     }
 
+    /// Enqueues a device-side zero fill over a leased VMM range (or conventional buffer when
+    /// `lease` is `None`). Caller MUST record a completion fence onto `lease` before releasing it.
+    pub(crate) fn zero_at_leased(
+        &self,
+        stream: &DeviceStream,
+        offset: usize,
+        bytes: usize,
+        lease: Option<&VmmBackingLease>,
+    ) -> Result<(), EngError> {
+        let range = self.io_range_with_lease(stream, "write", offset, bytes, lease)?;
+        let raw = stream.raw()?;
+        let _dispatch = enter_on(stream.lease().device())?;
+        resident::memset_async(range, 0, raw).map_err(device_error)?;
+        stream.note_enqueue();
+        #[cfg(test)]
+        record_memset(std::rc::Rc::as_ptr(&self.lease) as usize, bytes);
+        Ok(())
+    }
+
+    fn acquire_sync_vmm_lease(
+        &self,
+        stream: &DeviceStream,
+        what: &str,
+        offset: usize,
+        len: usize,
+    ) -> Result<Option<VmmBackingLease>, EngError> {
+        let BufferStorage::Vmm(vmm) = &self.storage else {
+            return Ok(None);
+        };
+        ensure_usable(&TERMINAL)?;
+        ensure_closed("a ranged copy")?;
+        same_adapter(&self.lease, stream.lease(), "stream")?;
+        if len == 0 {
+            return Err(EngError::BadRequest(format!(
+                "the CUDA {what} of an empty slice"
+            )));
+        }
+        let end = offset.checked_add(len).ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "the CUDA {what} of {len} bytes at offset {offset} overflows usize"
+            ))
+        })?;
+        vmm.acquire_lease(offset..end, vmm.backing_generation())
+            .map(Some)
+    }
+
     /// The checks both calls share, then the native view of the range.
     fn io_range(
         &self,
@@ -460,17 +524,43 @@ impl DeviceBuffer {
         offset: usize,
         len: usize,
     ) -> Result<RawRange<'_>, EngError> {
+        self.io_range_with_lease(stream, what, offset, len, None)
+    }
+
+    fn io_range_with_lease<'b>(
+        &'b self,
+        stream: &DeviceStream,
+        what: &str,
+        offset: usize,
+        len: usize,
+        lease: Option<&'b VmmBackingLease>,
+    ) -> Result<RawRange<'b>, EngError> {
         ensure_usable(&TERMINAL)?;
         ensure_closed("a ranged copy")?;
         same_adapter(&self.lease, stream.lease(), "stream")?;
-        let device = self
-            .raw_view()
-            .ok_or_else(|| EngError::BadRequest("the CUDA buffer was already freed".to_owned()))?;
         if len == 0 {
             return Err(EngError::BadRequest(format!(
                 "the CUDA {what} of an empty slice"
             )));
         }
+        if let BufferStorage::Vmm(vmm) = &self.storage {
+            let lease = lease.ok_or_else(|| {
+                EngError::BadRequest(
+                    "VMM-backed CUDA buffers require an active VmmBackingLease".to_owned(),
+                )
+            })?;
+            vmm.validate_submission_range(lease, offset, len)?;
+            return RawRange::new_leased_vmm(vmm.va_base(), vmm.reserved_va_bytes(), offset, len)
+                .ok_or_else(|| {
+                    EngError::BadRequest(format!(
+                        "the CUDA {what} of {len} bytes at offset {offset} lies outside a VMM buffer of {} bytes",
+                        vmm.reserved_va_bytes()
+                    ))
+                });
+        }
+        let device = self
+            .raw_view()
+            .ok_or_else(|| EngError::BadRequest("the CUDA buffer was already freed".to_owned()))?;
         // `RawRange::new` refuses a range past the end, including an offset sum
         // that overflows; `len` is not 0 here, so `None` means "outside".
         RawRange::new(device, offset, len).ok_or_else(|| {

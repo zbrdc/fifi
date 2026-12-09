@@ -20,15 +20,489 @@
 use std::collections::BTreeMap;
 
 use crate::EngError;
+use crate::family::kv_format::{
+    KvAddressingLayout, KvBlockReprDesc, KvCapacityBounds, KvFormat, KvPlanePair, KvRowShape,
+    KvTransformMeta,
+};
+use crate::family::mem::resource_ledger::{
+    CommittedAllocation, PooledKvVmmTelemetryInput, ResourceLedgerVmmHooks,
+};
 use crate::kernels::cuda::resident::kv8_block_table::{
-    KV8_BT_BLOCK_TOKENS, Kv8BtCopyBlockCall, Kv8BtSlab, Kv8BtSlabShape,
+    KV8_BT_BLOCK_TOKENS, KV8_BT_MAX_BLOCKS, Kv8BtCopyBlockCall, Kv8BtSlab, Kv8BtSlabLayout,
+    Kv8BtSlabShape,
 };
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream};
+use crate::kernels::vmm_core::{
+    VmmAccountingHooks, VmmBackingLease, VmmCreditSubdivider, VmmFallbackDecision, VmmSwitchConfig,
+    decide_vmm_or_conventional, vmm_cancelled_error,
+};
 use crate::sched::paged_pool::{DeferredUnpin, NULL_BLOCK, PagedBlockPool, PrefixBlockCache};
 
-/// Pre-allocated GPU KV8 slab for one full-attention layer.
+const fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn lcm_usize(a: usize, b: usize) -> Result<usize, EngError> {
+    if a == 0 || b == 0 {
+        return Err(EngError::BadRequest(
+            "gpu_kv_pool: non-positive alignment operand".into(),
+        ));
+    }
+    let g = gcd_usize(a, b);
+    (a / g).checked_mul(b).ok_or_else(|| {
+        EngError::BadRequest("gpu_kv_pool: VMM stride alignment overflows usize".into())
+    })
+}
+
+/// Physical backing mode for a [`GpuKvBlockPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GpuKvSlabBackingMode {
+    /// Conventional fixed-size `cudaMalloc` head-major slabs (`[n_kv_head][total_blocks*128][elem]`).
+    Conventional,
+    /// Stock-driver CUDA VMM head-major slabs with fixed per-head virtual stride aligned to
+    /// runtime-queried VMM granularity. `scale_vmm == false` keeps the smaller `k_scales`/`v_scales`
+    /// planes conventionally allocated (and `ResourceLedger`-committed) to avoid scale-plane VMM
+    /// granularity stranding; `scale_vmm == true` backs scales with VMM as well.
+    VmmHeadMajorFixedVaStride { scale_vmm: bool },
+    /// Stock-driver CUDA VMM block-major slabs (`[total_blocks][n_kv_head][128][elem]`) providing
+    /// a single contiguous VA tail across all KV heads with half the minimum growth rung of
+    /// head-major slabs when `n_kv_head >= 2`.
+    VmmBlockMajorSlab { scale_vmm: bool },
+}
+
+impl GpuKvSlabBackingMode {
+    pub(crate) const fn is_vmm(self) -> bool {
+        !matches!(self, Self::Conventional)
+    }
+
+    pub(crate) const fn scale_vmm(self) -> bool {
+        match self {
+            Self::Conventional => false,
+            Self::VmmHeadMajorFixedVaStride { scale_vmm }
+            | Self::VmmBlockMajorSlab { scale_vmm } => scale_vmm,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Conventional => "conventional",
+            Self::VmmHeadMajorFixedVaStride { scale_vmm: false } => "vmm_head_major_fixed_va",
+            Self::VmmHeadMajorFixedVaStride { scale_vmm: true } => {
+                "vmm_head_major_fixed_va_scale_vmm"
+            }
+            Self::VmmBlockMajorSlab { scale_vmm: false } => "vmm_block_major_slab",
+            Self::VmmBlockMajorSlab { scale_vmm: true } => "vmm_block_major_slab_scale_vmm",
+        }
+    }
+}
+
+/// Configuration for creating an elastic VMM-capable [`GpuKvBlockPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GpuKvVmmConfig {
+    pub(crate) mode: GpuKvSlabBackingMode,
+    /// Logical ceiling in physical blocks (including reserved `NULL_BLOCK = 0`).
+    pub(crate) max_blocks: usize,
+    /// Resolved `FIFI_CUDA_VMM` tri-state switch policy (default-off until promoted).
+    pub(crate) switch_cfg: VmmSwitchConfig,
+    /// Tenant / session epoch stamped onto initial mapped VMM chunks for cross-tenant isolation.
+    pub(crate) tenant_epoch: u64,
+}
+
+/// Exact separation of logical, virtual, committed, mapped, occupied, stranded, quarantined, and
+/// safely reclaimable physical backing quantities for an elastic [`GpuKvBlockPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GpuKvElasticTelemetry {
+    pub(crate) mode: GpuKvSlabBackingMode,
+    pub(crate) layout: Kv8BtSlabLayout,
+    pub(crate) chunk_bytes: usize,
+    pub(crate) mapped_blocks: usize,
+    pub(crate) max_blocks: usize,
+    pub(crate) logical_capacity_bytes: u64,
+    pub(crate) reserved_va_bytes: u64,
+    pub(crate) vmm_committed_physical_bytes: u64,
+    pub(crate) conventional_sidecar_bytes: u64,
+    pub(crate) total_physical_bytes: u64,
+    pub(crate) mapped_payload_bytes: u64,
+    pub(crate) occupied_bytes: u64,
+    pub(crate) stranded_bytes: u64,
+    pub(crate) quarantined_bytes: u64,
+    pub(crate) reclaimable_physical_bytes: u64,
+    pub(crate) avoided_copy_bytes: u64,
+    pub(crate) grow_ops: u64,
+    pub(crate) shrink_ops: u64,
+    pub(crate) evacuation_copies: u64,
+    pub(crate) backing_generation: u64,
+    pub(crate) fallback_decision: Option<VmmFallbackDecision>,
+}
+
+/// Outcome of an elastic tail contraction attempt on [`GpuKvBlockPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GpuKvShrinkReport {
+    pub(crate) old_blocks: usize,
+    pub(crate) new_blocks: usize,
+    pub(crate) evicted_prefix_blocks: usize,
+    pub(crate) evacuated_live_blocks: usize,
+    pub(crate) reclaimed_physical_bytes: u64,
+    pub(crate) backing_generation: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VmmSlabPlan {
+    mode: GpuKvSlabBackingMode,
+    chunk_bytes: usize,
+    max_blocks: usize,
+    code_head_va_bytes: usize,
+    scale_head_va_bytes: usize,
+    code_chunks_per_head: usize,
+    scale_chunks_per_head: usize,
+}
+
+impl VmmSlabPlan {
+    fn compute(
+        mode: GpuKvSlabBackingMode,
+        n_kv_head: usize,
+        head_dim: usize,
+        initial_blocks: usize,
+        max_blocks: usize,
+        chunk_bytes: usize,
+    ) -> Result<(Self, Kv8BtSlabShape), EngError> {
+        if !mode.is_vmm() {
+            return Err(EngError::BadRequest(
+                "gpu_kv_pool: VmmSlabPlan requires a VMM backing mode".into(),
+            ));
+        }
+        if chunk_bytes == 0 || n_kv_head == 0 || head_dim == 0 || !head_dim.is_multiple_of(32) {
+            return Err(EngError::BadRequest(
+                "gpu_kv_pool: invalid VMM slab geometry or granularity".into(),
+            ));
+        }
+        if !(2..=KV8_BT_MAX_BLOCKS).contains(&max_blocks)
+            || !(2..=max_blocks).contains(&initial_blocks)
+        {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: invalid VMM block bounds initial={initial_blocks}, max={max_blocks}"
+            )));
+        }
+        let code_block_per_head = KV8_BT_BLOCK_TOKENS
+            .checked_mul(head_dim)
+            .ok_or_else(|| EngError::BadRequest("gpu_kv_pool: code block byte overflow".into()))?;
+        let scale_block_per_head = KV8_BT_BLOCK_TOKENS
+            .checked_mul((head_dim / 32) * 2)
+            .ok_or_else(|| EngError::BadRequest("gpu_kv_pool: scale block byte overflow".into()))?;
+        match mode {
+            GpuKvSlabBackingMode::Conventional => unreachable!(),
+            GpuKvSlabBackingMode::VmmBlockMajorSlab { .. } => {
+                let code_block_all =
+                    n_kv_head.checked_mul(code_block_per_head).ok_or_else(|| {
+                        EngError::BadRequest("gpu_kv_pool: code stride overflow".into())
+                    })?;
+                let scale_block_all =
+                    n_kv_head.checked_mul(scale_block_per_head).ok_or_else(|| {
+                        EngError::BadRequest("gpu_kv_pool: scale stride overflow".into())
+                    })?;
+                let code_va = max_blocks
+                    .checked_mul(code_block_all)
+                    .and_then(|b| b.checked_next_multiple_of(chunk_bytes))
+                    .ok_or_else(|| EngError::BadRequest("gpu_kv_pool: code VA overflow".into()))?;
+                let scale_va = max_blocks
+                    .checked_mul(scale_block_all)
+                    .and_then(|b| b.checked_next_multiple_of(chunk_bytes))
+                    .ok_or_else(|| EngError::BadRequest("gpu_kv_pool: scale VA overflow".into()))?;
+                let plan = Self {
+                    mode,
+                    chunk_bytes,
+                    max_blocks,
+                    code_head_va_bytes: code_va,
+                    scale_head_va_bytes: scale_va,
+                    code_chunks_per_head: code_va / chunk_bytes,
+                    scale_chunks_per_head: scale_va / chunk_bytes,
+                };
+                let shape = Kv8BtSlabShape::block_major(n_kv_head, head_dim, initial_blocks);
+                Ok((plan, shape))
+            }
+            GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { scale_vmm } => {
+                let code_align = lcm_usize(chunk_bytes, code_block_per_head)?;
+                let code_head_va = max_blocks
+                    .checked_mul(code_block_per_head)
+                    .and_then(|b| b.checked_next_multiple_of(code_align))
+                    .ok_or_else(|| {
+                        EngError::BadRequest("gpu_kv_pool: head-major code VA overflow".into())
+                    })?;
+                let code_stride_blocks = code_head_va / code_block_per_head;
+                if code_stride_blocks > KV8_BT_MAX_BLOCKS {
+                    return Err(EngError::BadRequest(format!(
+                        "gpu_kv_pool: head-major code stride {code_stride_blocks} exceeds KV8_BT_MAX_BLOCKS"
+                    )));
+                }
+                let (scale_head_va, scale_stride_blocks) = if scale_vmm {
+                    let scale_align = lcm_usize(chunk_bytes, scale_block_per_head)?;
+                    let va = max_blocks
+                        .checked_mul(scale_block_per_head)
+                        .and_then(|b| b.checked_next_multiple_of(scale_align))
+                        .ok_or_else(|| {
+                            EngError::BadRequest("gpu_kv_pool: head-major scale VA overflow".into())
+                        })?;
+                    let sb = va / scale_block_per_head;
+                    if sb > KV8_BT_MAX_BLOCKS {
+                        return Err(EngError::BadRequest(format!(
+                            "gpu_kv_pool: head-major scale stride {sb} exceeds KV8_BT_MAX_BLOCKS"
+                        )));
+                    }
+                    (va, sb)
+                } else {
+                    let va = max_blocks
+                        .checked_mul(scale_block_per_head)
+                        .ok_or_else(|| {
+                            EngError::BadRequest("gpu_kv_pool: fixed scale byte overflow".into())
+                        })?;
+                    (va, max_blocks)
+                };
+                let plan = Self {
+                    mode,
+                    chunk_bytes,
+                    max_blocks,
+                    code_head_va_bytes: code_head_va,
+                    scale_head_va_bytes: scale_head_va,
+                    code_chunks_per_head: code_head_va / chunk_bytes,
+                    scale_chunks_per_head: if scale_vmm {
+                        scale_head_va / chunk_bytes
+                    } else {
+                        0
+                    },
+                };
+                let shape = Kv8BtSlabShape::head_major_strided(
+                    n_kv_head,
+                    head_dim,
+                    initial_blocks,
+                    code_stride_blocks,
+                    scale_stride_blocks,
+                );
+                Ok((plan, shape))
+            }
+        }
+    }
+
+    fn code_reserve_bytes(&self, n_kv_head: usize) -> Result<usize, EngError> {
+        match self.mode {
+            GpuKvSlabBackingMode::VmmBlockMajorSlab { .. } => Ok(self.code_head_va_bytes),
+            GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { .. } => n_kv_head
+                .checked_mul(self.code_head_va_bytes)
+                .ok_or_else(|| EngError::BadRequest("gpu_kv_pool: code VA total overflow".into())),
+            GpuKvSlabBackingMode::Conventional => Ok(0),
+        }
+    }
+
+    fn scale_reserve_bytes(&self, n_kv_head: usize) -> Result<usize, EngError> {
+        match self.mode {
+            GpuKvSlabBackingMode::VmmBlockMajorSlab { .. } => Ok(self.scale_head_va_bytes),
+            GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { .. } => n_kv_head
+                .checked_mul(self.scale_head_va_bytes)
+                .ok_or_else(|| EngError::BadRequest("gpu_kv_pool: scale VA total overflow".into())),
+            GpuKvSlabBackingMode::Conventional => Ok(0),
+        }
+    }
+
+    fn conventional_scale_bytes_per_plane(&self, shape: Kv8BtSlabShape) -> usize {
+        if self.mode.scale_vmm() {
+            return 0;
+        }
+        let scale_block_per_head = KV8_BT_BLOCK_TOKENS * (shape.head_dim / 32) * 2;
+        shape.n_kv_head * self.max_blocks * scale_block_per_head
+    }
+
+    fn code_chunks_for_blocks(&self, shape: Kv8BtSlabShape, blocks: usize) -> usize {
+        match self.mode {
+            GpuKvSlabBackingMode::VmmBlockMajorSlab { .. } => {
+                let bytes = blocks * shape.n_kv_head * KV8_BT_BLOCK_TOKENS * shape.head_dim;
+                bytes.div_ceil(self.chunk_bytes)
+            }
+            GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { .. } => {
+                let per_head_bytes = blocks * KV8_BT_BLOCK_TOKENS * shape.head_dim;
+                per_head_bytes.div_ceil(self.chunk_bytes)
+            }
+            GpuKvSlabBackingMode::Conventional => 0,
+        }
+    }
+
+    fn scale_chunks_for_blocks(&self, shape: Kv8BtSlabShape, blocks: usize) -> usize {
+        if !self.mode.scale_vmm() {
+            return 0;
+        }
+        let scale_unit = (shape.head_dim / 32) * 2;
+        match self.mode {
+            GpuKvSlabBackingMode::VmmBlockMajorSlab { .. } => {
+                let bytes = blocks * shape.n_kv_head * KV8_BT_BLOCK_TOKENS * scale_unit;
+                bytes.div_ceil(self.chunk_bytes)
+            }
+            GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { .. } => {
+                let per_head_bytes = blocks * KV8_BT_BLOCK_TOKENS * scale_unit;
+                per_head_bytes.div_ceil(self.chunk_bytes)
+            }
+            GpuKvSlabBackingMode::Conventional => 0,
+        }
+    }
+
+    fn delta_code_chunk_indices(
+        &self,
+        shape: Kv8BtSlabShape,
+        lo_blocks: usize,
+        hi_blocks: usize,
+    ) -> Vec<usize> {
+        let lo = self.code_chunks_for_blocks(shape, lo_blocks);
+        let hi = self.code_chunks_for_blocks(shape, hi_blocks);
+        if hi <= lo {
+            return Vec::new();
+        }
+        match self.mode {
+            GpuKvSlabBackingMode::VmmBlockMajorSlab { .. } => (lo..hi).collect(),
+            GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { .. } => {
+                let mut out = Vec::with_capacity(shape.n_kv_head * (hi - lo));
+                for h in 0..shape.n_kv_head {
+                    let base = h * self.code_chunks_per_head;
+                    for c in lo..hi {
+                        out.push(base + c);
+                    }
+                }
+                out
+            }
+            GpuKvSlabBackingMode::Conventional => Vec::new(),
+        }
+    }
+
+    fn delta_scale_chunk_indices(
+        &self,
+        shape: Kv8BtSlabShape,
+        lo_blocks: usize,
+        hi_blocks: usize,
+    ) -> Vec<usize> {
+        if !self.mode.scale_vmm() {
+            return Vec::new();
+        }
+        let lo = self.scale_chunks_for_blocks(shape, lo_blocks);
+        let hi = self.scale_chunks_for_blocks(shape, hi_blocks);
+        if hi <= lo {
+            return Vec::new();
+        }
+        match self.mode {
+            GpuKvSlabBackingMode::VmmBlockMajorSlab { .. } => (lo..hi).collect(),
+            GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { .. } => {
+                let mut out = Vec::with_capacity(shape.n_kv_head * (hi - lo));
+                for h in 0..shape.n_kv_head {
+                    let base = h * self.scale_chunks_per_head;
+                    for c in lo..hi {
+                        out.push(base + c);
+                    }
+                }
+                out
+            }
+            GpuKvSlabBackingMode::Conventional => Vec::new(),
+        }
+    }
+
+    /// Rounds `target_blocks` upward to the largest block boundary that still fits inside the
+    /// exact same set of retained physical code chunks (never evacuating live blocks out of a
+    /// chunk that must remain physically mapped anyway).
+    fn aligned_shrink_boundary(&self, shape: Kv8BtSlabShape, target_blocks: usize) -> usize {
+        let clamped = target_blocks.clamp(2, shape.total_blocks);
+        let keep_chunks = self.code_chunks_for_blocks(shape, clamped);
+        let block_bytes = match self.mode {
+            GpuKvSlabBackingMode::VmmBlockMajorSlab { .. } => {
+                shape.n_kv_head * KV8_BT_BLOCK_TOKENS * shape.head_dim
+            }
+            GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { .. } => {
+                KV8_BT_BLOCK_TOKENS * shape.head_dim
+            }
+            GpuKvSlabBackingMode::Conventional => return shape.total_blocks,
+        };
+        let max_in_kept = keep_chunks
+            .saturating_mul(self.chunk_bytes)
+            .checked_div(block_bytes)
+            .unwrap_or(clamped);
+        max_in_kept.max(clamped).min(shape.total_blocks)
+    }
+}
+
+/// Active backing-lifetime lease guard for one [`GpuKvLayerSlab`].
+///
+/// For conventional slabs this holds zero locks and performs zero syscalls. For VMM slabs this
+/// holds authoritative [`VmmBackingLease`] guards across kernel submission and records reusable
+/// per-stream [`DeviceEvent`] completion fences via [`Self::finish_on`] before releasing them.
+#[must_use = "call finish_on(ctx, stream) after enqueuing work on a leased layer slab"]
+pub(crate) struct LeasedLayerSlab<'a> {
+    slab: &'a GpuKvLayerSlab,
+    k_codes_lease: Option<VmmBackingLease>,
+    k_scales_lease: Option<VmmBackingLease>,
+    v_codes_lease: Option<VmmBackingLease>,
+    v_scales_lease: Option<VmmBackingLease>,
+}
+
+impl<'a> LeasedLayerSlab<'a> {
+    pub(crate) fn slab(&self) -> Result<Kv8BtSlab<'_>, EngError> {
+        let shape = self.slab.shape;
+        let code_span = shape.code_span_bytes();
+        let scale_span = shape.scale_span_bytes();
+        Ok(Kv8BtSlab {
+            shape,
+            k_codes: self.slab.k_codes.range_or_leased(
+                self.k_codes_lease.as_ref(),
+                0,
+                code_span,
+            )?,
+            k_scales: self.slab.k_scales.range_or_leased(
+                self.k_scales_lease.as_ref(),
+                0,
+                scale_span,
+            )?,
+            v_codes: self.slab.v_codes.range_or_leased(
+                self.v_codes_lease.as_ref(),
+                0,
+                code_span,
+            )?,
+            v_scales: self.slab.v_scales.range_or_leased(
+                self.v_scales_lease.as_ref(),
+                0,
+                scale_span,
+            )?,
+        })
+    }
+
+    /// Records capture-aware per-stream completion fences for every active VMM lease, then
+    /// releases all leases.
+    pub(crate) fn finish_on(
+        self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+    ) -> Result<(), EngError> {
+        let mut first_err: Option<EngError> = None;
+        let mut record = |buf: &DeviceBuffer, lease: &Option<VmmBackingLease>| {
+            if let (Some(vmm), Some(l)) = (buf.vmm(), lease.as_ref())
+                && let Err(err) = vmm.record_lease_fence_if_not_capturing(ctx, l, stream)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        };
+        record(&self.slab.k_codes, &self.k_codes_lease);
+        record(&self.slab.k_scales, &self.k_scales_lease);
+        record(&self.slab.v_codes, &self.v_codes_lease);
+        record(&self.slab.v_scales, &self.v_scales_lease);
+        drop(self);
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+/// GPU KV8 slab for one full-attention layer (conventional or elastic CUDA VMM).
 pub(crate) struct GpuKvLayerSlab {
     shape: Kv8BtSlabShape,
+    vmm_plan: Option<VmmSlabPlan>,
     k_codes: DeviceBuffer,
     k_scales: DeviceBuffer,
     v_codes: DeviceBuffer,
@@ -37,14 +511,15 @@ pub(crate) struct GpuKvLayerSlab {
 
 impl GpuKvLayerSlab {
     pub(crate) fn allocate(ctx: &CudaContext, shape: Kv8BtSlabShape) -> Result<Self, EngError> {
-        let code_bytes = shape.code_bytes();
-        let scale_bytes = shape.scale_bytes();
+        let code_bytes = shape.code_span_bytes();
+        let scale_bytes = shape.scale_span_bytes();
         let k_codes = ctx.allocate(code_bytes)?;
         let k_scales = ctx.allocate(scale_bytes)?;
         let v_codes = ctx.allocate(code_bytes)?;
         let v_scales = ctx.allocate(scale_bytes)?;
         Ok(Self {
             shape,
+            vmm_plan: None,
             k_codes,
             k_scales,
             v_codes,
@@ -52,27 +527,169 @@ impl GpuKvLayerSlab {
         })
     }
 
+    fn reserve_vmm(
+        ctx: &CudaContext,
+        hooks: &ResourceLedgerVmmHooks,
+        shape: Kv8BtSlabShape,
+        plan: VmmSlabPlan,
+    ) -> Result<Self, EngError> {
+        let code_va = plan.code_reserve_bytes(shape.n_kv_head)?;
+        let k_codes = ctx.allocate_vmm_reserved(hooks.clone(), code_va, Some(plan.chunk_bytes))?;
+        let v_codes = ctx.allocate_vmm_reserved(hooks.clone(), code_va, Some(plan.chunk_bytes))?;
+        let (k_scales, v_scales) = if plan.mode.scale_vmm() {
+            let scale_va = plan.scale_reserve_bytes(shape.n_kv_head)?;
+            (
+                ctx.allocate_vmm_reserved(hooks.clone(), scale_va, Some(plan.chunk_bytes))?,
+                ctx.allocate_vmm_reserved(hooks.clone(), scale_va, Some(plan.chunk_bytes))?,
+            )
+        } else {
+            let conv_bytes = plan.conventional_scale_bytes_per_plane(shape);
+            (ctx.allocate(conv_bytes)?, ctx.allocate(conv_bytes)?)
+        };
+        Ok(Self {
+            shape,
+            vmm_plan: Some(plan),
+            k_codes,
+            k_scales,
+            v_codes,
+            v_scales,
+        })
+    }
+
+    fn acquire_plane_lease(
+        buf: &DeviceBuffer,
+        shape: Kv8BtSlabShape,
+        plan: VmmSlabPlan,
+        is_scale: bool,
+    ) -> Result<Option<VmmBackingLease>, EngError> {
+        let Some(vmm) = buf.vmm() else {
+            return Ok(None);
+        };
+        let backing_gen = vmm.backing_generation();
+        let lease = match plan.mode {
+            GpuKvSlabBackingMode::VmmBlockMajorSlab { .. } => {
+                let span = if is_scale {
+                    shape.scale_span_bytes()
+                } else {
+                    shape.code_span_bytes()
+                };
+                vmm.acquire_lease(0..span, backing_gen)?
+            }
+            GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { .. } => {
+                let (head_stride_bytes, unit) = if is_scale {
+                    (plan.scale_head_va_bytes, (shape.head_dim / 32) * 2)
+                } else {
+                    (plan.code_head_va_bytes, shape.head_dim)
+                };
+                let mapped_per_head = shape.total_blocks * KV8_BT_BLOCK_TOKENS * unit;
+                vmm.acquire_strided_lease(
+                    shape.n_kv_head,
+                    head_stride_bytes,
+                    mapped_per_head,
+                    backing_gen,
+                )?
+            }
+            GpuKvSlabBackingMode::Conventional => return Ok(None),
+        };
+        Ok(Some(lease))
+    }
+
+    pub(crate) fn acquire_leased(&self) -> Result<LeasedLayerSlab<'_>, EngError> {
+        let Some(plan) = self.vmm_plan else {
+            return Ok(LeasedLayerSlab {
+                slab: self,
+                k_codes_lease: None,
+                k_scales_lease: None,
+                v_codes_lease: None,
+                v_scales_lease: None,
+            });
+        };
+        let k_codes_lease = Self::acquire_plane_lease(&self.k_codes, self.shape, plan, false)?;
+        let k_scales_lease = Self::acquire_plane_lease(&self.k_scales, self.shape, plan, true)?;
+        let v_codes_lease = Self::acquire_plane_lease(&self.v_codes, self.shape, plan, false)?;
+        let v_scales_lease = Self::acquire_plane_lease(&self.v_scales, self.shape, plan, true)?;
+        Ok(LeasedLayerSlab {
+            slab: self,
+            k_codes_lease,
+            k_scales_lease,
+            v_codes_lease,
+            v_scales_lease,
+        })
+    }
+
     pub(crate) fn as_slab(&self) -> Result<Kv8BtSlab<'_>, EngError> {
+        if self.vmm_plan.is_some() {
+            return Err(EngError::BadRequest(
+                "gpu_kv_pool: VMM-backed slab requires acquire_layer_slab / with_leased_layer_slab"
+                    .into(),
+            ));
+        }
         Ok(Kv8BtSlab {
             shape: self.shape,
-            k_codes: self.k_codes.range(0, self.shape.code_bytes())?,
-            k_scales: self.k_scales.range(0, self.shape.scale_bytes())?,
-            v_codes: self.v_codes.range(0, self.shape.code_bytes())?,
-            v_scales: self.v_scales.range(0, self.shape.scale_bytes())?,
+            k_codes: self.k_codes.range(0, self.shape.code_span_bytes())?,
+            k_scales: self.k_scales.range(0, self.shape.scale_span_bytes())?,
+            v_codes: self.v_codes.range(0, self.shape.code_span_bytes())?,
+            v_scales: self.v_scales.range(0, self.shape.scale_span_bytes())?,
         })
     }
 
     pub(crate) fn vram_bytes(&self) -> usize {
-        self.shape.total_slab_bytes()
+        self.k_codes.physical_device_bytes()
+            + self.k_scales.physical_device_bytes()
+            + self.v_codes.physical_device_bytes()
+            + self.v_scales.physical_device_bytes()
     }
 
-    fn plane_buffers(&self) -> [(&DeviceBuffer, usize); 4] {
+    pub(crate) fn reserved_va_bytes(&self) -> usize {
+        self.k_codes.reserved_va_bytes()
+            + self.k_scales.reserved_va_bytes()
+            + self.v_codes.reserved_va_bytes()
+            + self.v_scales.reserved_va_bytes()
+    }
+
+    fn vmm_committed_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for b in [&self.k_codes, &self.k_scales, &self.v_codes, &self.v_scales] {
+            if let Some(vmm) = b.vmm() {
+                total = total.saturating_add(vmm.accounting().committed_physical_bytes);
+            }
+        }
+        total
+    }
+
+    fn conventional_sidecar_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for b in [&self.k_codes, &self.k_scales, &self.v_codes, &self.v_scales] {
+            if b.vmm().is_none() {
+                total = total.saturating_add(b.physical_device_bytes() as u64);
+            }
+        }
+        total
+    }
+
+    fn quarantined_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for b in [&self.k_codes, &self.k_scales, &self.v_codes, &self.v_scales] {
+            if let Some(vmm) = b.vmm() {
+                total = total.saturating_add(vmm.accounting().quarantined_bytes);
+            }
+        }
+        total
+    }
+
+    fn is_poisoned(&self) -> bool {
+        [&self.k_codes, &self.k_scales, &self.v_codes, &self.v_scales]
+            .into_iter()
+            .any(|b| b.vmm().is_some_and(|v| v.is_poisoned()))
+    }
+
+    fn plane_buffers_with_kind(&self) -> [(&DeviceBuffer, bool, usize); 4] {
         let head = self.shape.head_dim;
         [
-            (&self.k_codes, head),
-            (&self.k_scales, (head / 32) * 2),
-            (&self.v_codes, head),
-            (&self.v_scales, (head / 32) * 2),
+            (&self.k_codes, false, head),
+            (&self.k_scales, true, (head / 32) * 2),
+            (&self.v_codes, false, head),
+            (&self.v_scales, true, (head / 32) * 2),
         ]
     }
 }
@@ -193,6 +810,18 @@ pub(crate) struct GpuKvFork {
 /// Multi-layer, multi-tenant GPU Copy-on-Write KV8 block pool.
 pub(crate) struct GpuKvBlockPool {
     shape: Kv8BtSlabShape,
+    backing_mode: GpuKvSlabBackingMode,
+    vmm_plan: Option<VmmSlabPlan>,
+    vmm_hooks: Option<ResourceLedgerVmmHooks>,
+    /// Authoritative [`ResourceLedger`] commitment for fixed conventional scale planes when VMM
+    /// backing uses `scale_vmm == false`. Released automatically on drop.
+    _fixed_scale_commitment: Option<CommittedAllocation>,
+    fallback_decision: Option<VmmFallbackDecision>,
+    backing_generation: u64,
+    avoided_copy_bytes: u64,
+    grow_ops: u64,
+    shrink_ops: u64,
+    evacuation_copies: u64,
     layers: Vec<GpuKvLayerSlab>,
     pool: PagedBlockPool,
     caches: BTreeMap<[u8; 32], PrefixBlockCache>,
@@ -226,11 +855,7 @@ impl GpuKvBlockPool {
                 "gpu_kv_pool: num_layers must be >= 1".into(),
             ));
         }
-        let shape = Kv8BtSlabShape {
-            n_kv_head,
-            head_dim,
-            total_blocks,
-        };
+        let shape = Kv8BtSlabShape::conventional(n_kv_head, head_dim, total_blocks);
         let pool = PagedBlockPool::new(total_blocks)?;
         let mut layers = Vec::with_capacity(num_layers);
         for _ in 0..num_layers {
@@ -238,6 +863,16 @@ impl GpuKvBlockPool {
         }
         Ok(Self {
             shape,
+            backing_mode: GpuKvSlabBackingMode::Conventional,
+            vmm_plan: None,
+            vmm_hooks: None,
+            _fixed_scale_commitment: None,
+            fallback_decision: None,
+            backing_generation: 0,
+            avoided_copy_bytes: 0,
+            grow_ops: 0,
+            shrink_ops: 0,
+            evacuation_copies: 0,
             layers,
             pool,
             caches: BTreeMap::new(),
@@ -253,6 +888,1038 @@ impl GpuKvBlockPool {
             reserved_private_blocks: 0,
             #[cfg(test)]
             injected_fault: None,
+        })
+    }
+
+    /// Creates an elastic VMM-capable [`GpuKvBlockPool`] bound to authoritative
+    /// [`ResourceLedgerVmmHooks`].
+    ///
+    /// Probes runtime VMM capability and allocation granularity, evaluates `cfg.switch_cfg` via
+    /// [`decide_vmm_or_conventional`], and falls back cleanly to conventional allocation (recording
+    /// the structured [`VmmFallbackDecision`]) whenever `FIFI_CUDA_VMM` is off, rolled back with
+    /// `=0`, or unsupported on the active device.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_elastic_vmm(
+        ctx: &CudaContext,
+        hooks: ResourceLedgerVmmHooks,
+        num_layers: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+        initial_blocks: usize,
+        cfg: GpuKvVmmConfig,
+    ) -> Result<Self, EngError> {
+        if num_layers == 0 {
+            return Err(EngError::BadRequest(
+                "gpu_kv_pool: num_layers must be >= 1".into(),
+            ));
+        }
+        let caps = ctx.probe_vmm();
+        let probe_logical = cfg
+            .max_blocks
+            .max(initial_blocks)
+            .saturating_mul(n_kv_head)
+            .saturating_mul(KV8_BT_BLOCK_TOKENS)
+            .saturating_mul(head_dim)
+            .max(1);
+        let decision = decide_vmm_or_conventional(cfg.switch_cfg, &caps, probe_logical, None);
+        if !cfg.mode.is_vmm() || !decision.is_vmm() {
+            let mut conv = Self::new(ctx, num_layers, n_kv_head, head_dim, initial_blocks)?;
+            conv.fallback_decision = Some(decision);
+            return Ok(conv);
+        }
+        let chunk_bytes = caps.recommended_granularity;
+        let (plan, shape) = VmmSlabPlan::compute(
+            cfg.mode,
+            n_kv_head,
+            head_dim,
+            initial_blocks,
+            cfg.max_blocks,
+            chunk_bytes,
+        )?;
+        let pool = PagedBlockPool::new(initial_blocks)?;
+
+        // If scale planes remain conventional fixed allocations (`scale_vmm == false`), admit
+        // and commit their physical bytes through the same authoritative `ResourceLedger` before
+        // touching GPU memory so physical accounting stays exact.
+        let fixed_scale_res = if !plan.mode.scale_vmm() {
+            let per_plane = plan.conventional_scale_bytes_per_plane(shape) as u64;
+            let total_scale_bytes = per_plane
+                .checked_mul(2)
+                .and_then(|v| v.checked_mul(num_layers as u64))
+                .ok_or_else(|| {
+                    EngError::BadRequest("gpu_kv_pool: fixed scale ledger byte overflow".into())
+                })?;
+            Some(
+                hooks
+                    .ledger()
+                    .try_reserve(
+                        hooks.owner(),
+                        hooks.domain(),
+                        hooks.category(),
+                        total_scale_bytes,
+                    )
+                    .map_err(|err| EngError::MemoryPlan(err.to_string()))?,
+            )
+        } else {
+            None
+        };
+
+        let mut layers = Vec::with_capacity(num_layers);
+        for _ in 0..num_layers {
+            layers.push(GpuKvLayerSlab::reserve_vmm(ctx, &hooks, shape, plan)?);
+        }
+        let fixed_scale_commitment = fixed_scale_res.map(|res| res.commit());
+        if !plan.mode.scale_vmm() {
+            // Zero-initialize conventional fixed scale sidecars before publication so
+            // cross-tenant hygiene matches VMM code planes and full-block tail evacuation
+            // (`valid_tokens = KV8_BT_BLOCK_TOKENS`) never reads uninitialized tail slots.
+            let conv_bytes = plan.conventional_scale_bytes_per_plane(shape);
+            if conv_bytes > 0 {
+                let zero_stream = ctx.stream()?;
+                for layer in &layers {
+                    layer.k_scales.zero_at(&zero_stream, 0, conv_bytes)?;
+                    layer.v_scales.zero_at(&zero_stream, 0, conv_bytes)?;
+                }
+                zero_stream.synchronize()?;
+            }
+        }
+
+        // Pre-reserve ONE aggregate VMM credit for all initial code (and optional scale) chunks
+        // across all layers and subdivide without double-reservation.
+        let code_chunks = plan.delta_code_chunk_indices(shape, 0, initial_blocks);
+        let scale_chunks = plan.delta_scale_chunk_indices(shape, 0, initial_blocks);
+        let chunks_per_layer = code_chunks
+            .len()
+            .saturating_mul(2)
+            .saturating_add(scale_chunks.len().saturating_mul(2));
+        let total_initial_bytes = (chunks_per_layer as u64)
+            .checked_mul(num_layers as u64)
+            .and_then(|c| c.checked_mul(chunk_bytes as u64))
+            .ok_or_else(|| {
+                EngError::MemoryPlan("gpu_kv_pool: initial VMM mapping byte count overflow".into())
+            })?;
+        let aggregate_credit = hooks.reserve_physical(total_initial_bytes)?;
+        let mut subdivider = VmmCreditSubdivider::from_pre_reserved(&hooks, aggregate_credit);
+
+        let never_cancel = || false;
+        let mut mapped_ok: Vec<(usize, bool, bool, bool, bool)> = Vec::with_capacity(num_layers);
+        for (layer_idx, layer) in layers.iter_mut().enumerate() {
+            let mut flags = (false, false, false, false);
+            let res: Result<(), EngError> = (|| {
+                if !code_chunks.is_empty() {
+                    layer
+                        .k_codes
+                        .vmm_mut()
+                        .expect("VMM k_codes")
+                        .map_chunk_list_pre_reserved(
+                            &code_chunks,
+                            cfg.tenant_epoch,
+                            &mut subdivider,
+                            &never_cancel,
+                        )?;
+                    flags.0 = true;
+                    layer
+                        .v_codes
+                        .vmm_mut()
+                        .expect("VMM v_codes")
+                        .map_chunk_list_pre_reserved(
+                            &code_chunks,
+                            cfg.tenant_epoch,
+                            &mut subdivider,
+                            &never_cancel,
+                        )?;
+                    flags.1 = true;
+                }
+                if !scale_chunks.is_empty() {
+                    layer
+                        .k_scales
+                        .vmm_mut()
+                        .expect("VMM k_scales")
+                        .map_chunk_list_pre_reserved(
+                            &scale_chunks,
+                            cfg.tenant_epoch,
+                            &mut subdivider,
+                            &never_cancel,
+                        )?;
+                    flags.2 = true;
+                    layer
+                        .v_scales
+                        .vmm_mut()
+                        .expect("VMM v_scales")
+                        .map_chunk_list_pre_reserved(
+                            &scale_chunks,
+                            cfg.tenant_epoch,
+                            &mut subdivider,
+                            &never_cancel,
+                        )?;
+                    flags.3 = true;
+                }
+                Ok(())
+            })();
+            if let Err(err) = res {
+                // Roll back partial layer flags and all prior layers before returning error;
+                // dropping `subdivider` and `layers` releases remaining credits/VA cleanly.
+                Self::rollback_layer_chunk_maps(
+                    &mut layers,
+                    layer_idx,
+                    flags,
+                    &mapped_ok,
+                    &code_chunks,
+                    &scale_chunks,
+                );
+                return Err(err);
+            }
+            mapped_ok.push((layer_idx, flags.0, flags.1, flags.2, flags.3));
+        }
+        drop(subdivider);
+
+        let created = Self {
+            shape,
+            backing_mode: cfg.mode,
+            vmm_plan: Some(plan),
+            vmm_hooks: Some(hooks),
+            _fixed_scale_commitment: fixed_scale_commitment,
+            fallback_decision: Some(decision),
+            backing_generation: 1,
+            avoided_copy_bytes: 0,
+            grow_ops: 0,
+            shrink_ops: 0,
+            evacuation_copies: 0,
+            layers,
+            pool,
+            caches: BTreeMap::new(),
+            attach_hits: 0,
+            attach_misses: 0,
+            shared_blocks_pinned_total: 0,
+            h2d_bytes_saved_total: 0,
+            cow_copies_total: 0,
+            cow_bytes_copied_total: 0,
+            alloc_failures_total: 0,
+            rollbacks_total: 0,
+            evictions_total: 0,
+            reserved_private_blocks: 0,
+            #[cfg(test)]
+            injected_fault: None,
+        };
+        let repr = created.repr_desc(KvTransformMeta::NONE)?;
+        let repr_bytes = repr.allocated_bytes_per_block()?;
+        let pool_bytes = created.bytes_per_block();
+        if repr_bytes != pool_bytes {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: Contract B KvBlockReprDesc bytes/block ({repr_bytes}) != pool ({pool_bytes})"
+            )));
+        }
+        created.capacity_bounds(0).validate()?;
+        Ok(created)
+    }
+
+    fn rollback_layer_chunk_maps(
+        layers: &mut [GpuKvLayerSlab],
+        failing_layer: usize,
+        failing_flags: (bool, bool, bool, bool),
+        prior_layers: &[(usize, bool, bool, bool, bool)],
+        code_chunks: &[usize],
+        scale_chunks: &[usize],
+    ) {
+        let never_cancel = || false;
+        let unmap_one = |layer: &mut GpuKvLayerSlab, (kc, vc, ks, vs): (bool, bool, bool, bool)| {
+            if vs && let Some(vmm) = layer.v_scales.vmm_mut() {
+                let _ = vmm.unmap_chunk_list(scale_chunks, &never_cancel);
+            }
+            if ks && let Some(vmm) = layer.k_scales.vmm_mut() {
+                let _ = vmm.unmap_chunk_list(scale_chunks, &never_cancel);
+            }
+            if vc && let Some(vmm) = layer.v_codes.vmm_mut() {
+                let _ = vmm.unmap_chunk_list(code_chunks, &never_cancel);
+            }
+            if kc && let Some(vmm) = layer.k_codes.vmm_mut() {
+                let _ = vmm.unmap_chunk_list(code_chunks, &never_cancel);
+            }
+        };
+        if let Some(layer) = layers.get_mut(failing_layer) {
+            unmap_one(layer, failing_flags);
+        }
+        for &(idx, kc, vc, ks, vs) in prior_layers.iter().rev() {
+            if let Some(layer) = layers.get_mut(idx) {
+                unmap_one(layer, (kc, vc, ks, vs));
+            }
+        }
+    }
+
+    pub(crate) fn backing_mode(&self) -> GpuKvSlabBackingMode {
+        self.backing_mode
+    }
+
+    pub(crate) fn is_vmm(&self) -> bool {
+        self.vmm_plan.is_some()
+    }
+
+    pub(crate) fn max_blocks(&self) -> usize {
+        self.vmm_plan
+            .map_or(self.shape.total_blocks, |p| p.max_blocks)
+    }
+
+    pub(crate) fn backing_generation(&self) -> u64 {
+        self.backing_generation
+    }
+
+    pub(crate) fn fallback_decision(&self) -> Option<VmmFallbackDecision> {
+        self.fallback_decision
+    }
+
+    /// Acquires authoritative backing-lifetime leases for `layer`. Callers MUST invoke
+    /// [`LeasedLayerSlab::finish_on`] after enqueuing device work.
+    pub(crate) fn acquire_layer_slab(&self, layer: usize) -> Result<LeasedLayerSlab<'_>, EngError> {
+        self.layers
+            .get(layer)
+            .ok_or_else(|| {
+                EngError::BadRequest(format!("gpu_kv_pool: layer {layer} out of range"))
+            })?
+            .acquire_leased()
+    }
+
+    /// Executes `f` with a leased [`Kv8BtSlab`] for `layer`, guaranteeing that completion fences
+    /// are recorded on `stream` even if `f` returns an error after partially enqueueing work.
+    pub(crate) fn with_leased_layer_slab<T>(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        layer: usize,
+        f: impl FnOnce(Kv8BtSlab<'_>) -> Result<T, EngError>,
+    ) -> Result<T, EngError> {
+        let leased = self.acquire_layer_slab(layer)?;
+        let res = match leased.slab() {
+            Ok(slab) => f(slab),
+            Err(err) => Err(err),
+        };
+        let fence_res = leased.finish_on(ctx, stream);
+        let value = res?;
+        fence_res?;
+        Ok(value)
+    }
+
+    /// Acquires all layer VMM leases and records reusable per-stream completion fences after a
+    /// CUDA Graph replay on `stream` (no-op for conventional slabs).
+    pub(crate) fn record_graph_replay_fences(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+    ) -> Result<(), EngError> {
+        if !self.is_vmm() {
+            return Ok(());
+        }
+        for layer in &self.layers {
+            let leased = layer.acquire_leased()?;
+            leased.finish_on(ctx, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Atomically grows mapped physical VMM capacity up to `new_mapped_blocks` across all layers
+    /// with zero D2D copying of existing KV payloads and single aggregate credit pre-reservation.
+    ///
+    /// Leaves the pool, block tables, and `ResourceLedger` physical accounting unchanged on OOM,
+    /// cancellation, or partial mapping failure (retaining conservative quarantine accounting if a
+    /// rollback handle release itself fails).
+    pub(crate) fn grow_blocks(
+        &mut self,
+        new_mapped_blocks: usize,
+        tenant_epoch: u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<usize, EngError> {
+        let (Some(plan), Some(hooks)) = (self.vmm_plan, self.vmm_hooks.as_ref()) else {
+            return Err(EngError::BadRequest(
+                "gpu_kv_pool::grow_blocks requires an elastic VMM-backed pool".into(),
+            ));
+        };
+        if new_mapped_blocks <= self.shape.total_blocks {
+            return Ok(0);
+        }
+        if new_mapped_blocks > plan.max_blocks {
+            return Err(EngError::MemoryPlan(format!(
+                "gpu_kv_pool::grow_blocks target {new_mapped_blocks} exceeds reserved ceiling {}",
+                plan.max_blocks
+            )));
+        }
+        if cancelled() {
+            return Err(vmm_cancelled_error());
+        }
+        let old_blocks = self.shape.total_blocks;
+        let code_chunks = plan.delta_code_chunk_indices(self.shape, old_blocks, new_mapped_blocks);
+        let scale_chunks =
+            plan.delta_scale_chunk_indices(self.shape, old_blocks, new_mapped_blocks);
+        let chunks_per_layer = code_chunks
+            .len()
+            .saturating_mul(2)
+            .saturating_add(scale_chunks.len().saturating_mul(2));
+        let total_new_bytes = (chunks_per_layer as u64)
+            .checked_mul(self.layers.len() as u64)
+            .and_then(|c| c.checked_mul(plan.chunk_bytes as u64))
+            .ok_or_else(|| {
+                EngError::MemoryPlan("gpu_kv_pool::grow_blocks byte count overflow".into())
+            })?;
+
+        if total_new_bytes > 0 {
+            let aggregate_credit = hooks.reserve_physical(total_new_bytes)?;
+            let mut subdivider = VmmCreditSubdivider::from_pre_reserved(hooks, aggregate_credit);
+            let mut mapped_ok: Vec<(usize, bool, bool, bool, bool)> =
+                Vec::with_capacity(self.layers.len());
+            for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
+                if cancelled() {
+                    Self::rollback_layer_chunk_maps(
+                        &mut self.layers,
+                        layer_idx,
+                        (false, false, false, false),
+                        &mapped_ok,
+                        &code_chunks,
+                        &scale_chunks,
+                    );
+                    self.rollbacks_total = self.rollbacks_total.saturating_add(1);
+                    self.backing_generation = self.backing_generation.saturating_add(1);
+                    return Err(vmm_cancelled_error());
+                }
+                let mut flags = (false, false, false, false);
+                let res: Result<(), EngError> = (|| {
+                    if !code_chunks.is_empty() {
+                        layer
+                            .k_codes
+                            .vmm_mut()
+                            .expect("VMM k_codes")
+                            .map_chunk_list_pre_reserved(
+                                &code_chunks,
+                                tenant_epoch,
+                                &mut subdivider,
+                                cancelled,
+                            )?;
+                        flags.0 = true;
+                        layer
+                            .v_codes
+                            .vmm_mut()
+                            .expect("VMM v_codes")
+                            .map_chunk_list_pre_reserved(
+                                &code_chunks,
+                                tenant_epoch,
+                                &mut subdivider,
+                                cancelled,
+                            )?;
+                        flags.1 = true;
+                    }
+                    if !scale_chunks.is_empty() {
+                        layer
+                            .k_scales
+                            .vmm_mut()
+                            .expect("VMM k_scales")
+                            .map_chunk_list_pre_reserved(
+                                &scale_chunks,
+                                tenant_epoch,
+                                &mut subdivider,
+                                cancelled,
+                            )?;
+                        flags.2 = true;
+                        layer
+                            .v_scales
+                            .vmm_mut()
+                            .expect("VMM v_scales")
+                            .map_chunk_list_pre_reserved(
+                                &scale_chunks,
+                                tenant_epoch,
+                                &mut subdivider,
+                                cancelled,
+                            )?;
+                        flags.3 = true;
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = res {
+                    Self::rollback_layer_chunk_maps(
+                        &mut self.layers,
+                        layer_idx,
+                        flags,
+                        &mapped_ok,
+                        &code_chunks,
+                        &scale_chunks,
+                    );
+                    self.rollbacks_total = self.rollbacks_total.saturating_add(1);
+                    self.backing_generation = self.backing_generation.saturating_add(1);
+                    return Err(err);
+                }
+                mapped_ok.push((layer_idx, flags.0, flags.1, flags.2, flags.3));
+            }
+        }
+
+        let added = self.pool.grow_capacity(new_mapped_blocks)?;
+        self.shape.total_blocks = new_mapped_blocks;
+        if self.shape.layout == Kv8BtSlabLayout::BlockMajor {
+            self.shape.code_stride_blocks = new_mapped_blocks;
+            self.shape.scale_stride_blocks = new_mapped_blocks;
+        }
+        for layer in &mut self.layers {
+            layer.shape = self.shape;
+        }
+        // Conventional reallocation would have copied every existing occupied block across all
+        // layers to a freshly allocated whole slab; VMM tail growth avoids that D2D copy.
+        let occupied_blocks_preserved = self.pool.in_use_blocks();
+        let avoided =
+            (occupied_blocks_preserved as u64).saturating_mul(self.bytes_per_block() as u64);
+        self.avoided_copy_bytes = self.avoided_copy_bytes.saturating_add(avoided);
+        self.grow_ops = self.grow_ops.saturating_add(1);
+        self.backing_generation = self.backing_generation.saturating_add(1);
+        Ok(added)
+    }
+
+    /// Contracts mapped physical VMM capacity down to the chunk-aligned boundary covering
+    /// `target_mapped_blocks`, preserving all live sequence blocks, shared-prefix radix-trie
+    /// identities, CoW refcounts, and asynchronous reader fences.
+    ///
+    /// Steps:
+    /// 1. Align `target_mapped_blocks` up to the retained physical chunk boundary (no wasted
+    ///    evacuation inside a chunk that must remain mapped anyway).
+    /// 2. Refuse/defer if any `DeferredUnpin` async fork fence is active.
+    /// 3. Evict idle (`refcount == 1`) cached prefix leaves strictly `>= aligned_target`.
+    /// 4. For any remaining live/shared blocks `>= aligned_target`, verify enough free low blocks
+    ///    `< aligned_target` exist (evicting idle low prefix leaves only if needed); copy each
+    ///    block into a low slot via `kv8_bt_copy_block` under leased slabs, synchronize `stream`,
+    ///    and atomically remap `PagedBlockPool`, `PrefixBlockCache`, and every affected
+    ///    `GpuKvSequenceHandle` (`host_blocks` + `device_table` upload + sync).
+    /// 5. Drain VMM reader fences and unmap/release tail VMM chunks across all layers, then shrink
+    ///    `PagedBlockPool` and advance `backing_generation` (forcing CUDA Graph recapture).
+    pub(crate) fn shrink_blocks(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        target_mapped_blocks: usize,
+        live_handles: &mut [&mut GpuKvSequenceHandle],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<GpuKvShrinkReport, EngError> {
+        let Some(plan) = self.vmm_plan else {
+            return Err(EngError::BadRequest(
+                "gpu_kv_pool::shrink_blocks requires an elastic VMM-backed pool".into(),
+            ));
+        };
+        let old_blocks = self.shape.total_blocks;
+        let aligned_target = plan.aligned_shrink_boundary(self.shape, target_mapped_blocks);
+        if aligned_target >= old_blocks {
+            return Ok(GpuKvShrinkReport {
+                old_blocks,
+                new_blocks: old_blocks,
+                evicted_prefix_blocks: 0,
+                evacuated_live_blocks: 0,
+                reclaimed_physical_bytes: 0,
+                backing_generation: self.backing_generation,
+            });
+        }
+        if self.pool.pending_unpins() > 0 {
+            // Active async fork fence may pin high blocks; defer contraction cleanly without
+            // disrupting live sequences.
+            return Ok(GpuKvShrinkReport {
+                old_blocks,
+                new_blocks: old_blocks,
+                evicted_prefix_blocks: 0,
+                evacuated_live_blocks: 0,
+                reclaimed_physical_bytes: 0,
+                backing_generation: self.backing_generation,
+            });
+        }
+        if cancelled() {
+            return Err(vmm_cancelled_error());
+        }
+
+        // Respect committed private admission reservations so contraction never undercuts
+        // admitted requests.
+        let min_for_commitments = self
+            .reserved_private_blocks
+            .saturating_add(self.active_shared_unique_blocks())
+            .saturating_add(1);
+        let effective_target =
+            plan.aligned_shrink_boundary(self.shape, aligned_target.max(min_for_commitments));
+        if effective_target >= old_blocks {
+            return Ok(GpuKvShrinkReport {
+                old_blocks,
+                new_blocks: old_blocks,
+                evicted_prefix_blocks: 0,
+                evacuated_live_blocks: 0,
+                reclaimed_physical_bytes: 0,
+                backing_generation: self.backing_generation,
+            });
+        }
+
+        // Step 1: Evict idle cached prefix leaves strictly in the tail `[effective_target..old]`.
+        let mut evicted_prefix_blocks = 0usize;
+        for cache in self.caches.values_mut() {
+            evicted_prefix_blocks +=
+                cache.evict_lru_above(&mut self.pool, effective_target as u32)?;
+        }
+        self.evictions_total = self
+            .evictions_total
+            .saturating_add(evicted_prefix_blocks as u64);
+
+        // Step 2: Identify remaining live blocks in the tail and evacuate them into free low slots.
+        let live_tail = self.pool.live_blocks_above(effective_target);
+        let mut evacuated_live_blocks = 0usize;
+        if !live_tail.is_empty() {
+            // Check that every live tail block is accounted for by either `live_handles` or
+            // `caches`; if there are unattached/unknown live pins we cannot safely rewrite their
+            // block tables, so refuse contraction cleanly.
+            for &old_pb in &live_tail {
+                let handle_refs: u32 = live_handles
+                    .iter()
+                    .map(|h| h.host_blocks.iter().filter(|&&b| b == old_pb).count() as u32)
+                    .sum();
+                let cache_refs: u32 = self
+                    .caches
+                    .values()
+                    .filter(|c| c.contains_physical_block(old_pb))
+                    .count() as u32;
+                let actual_rc = self.pool.refcount(old_pb).unwrap_or(0);
+                if actual_rc > handle_refs.saturating_add(cache_refs) {
+                    return Ok(GpuKvShrinkReport {
+                        old_blocks,
+                        new_blocks: old_blocks,
+                        evicted_prefix_blocks,
+                        evacuated_live_blocks: 0,
+                        reclaimed_physical_bytes: 0,
+                        backing_generation: self.backing_generation,
+                    });
+                }
+            }
+
+            // Ensure enough free low blocks `< effective_target` exist (evicting idle low leaves
+            // only when strictly required to relocate active tail blocks).
+            let mut remaining_tail = live_tail;
+            let dst_blocks = match self
+                .pool
+                .allocate_below(remaining_tail.len(), effective_target as u32)
+            {
+                Ok(b) => b,
+                Err(_) => {
+                    // Evict idle prefix leaves across caches to free low slots.
+                    let need_total = self.pool.available_blocks() + remaining_tail.len();
+                    let extra_evicted = self.evict_lru(need_total)?;
+                    evicted_prefix_blocks += extra_evicted;
+                    remaining_tail = self.pool.live_blocks_above(effective_target);
+                    match self
+                        .pool
+                        .allocate_below(remaining_tail.len(), effective_target as u32)
+                    {
+                        Ok(b) => b,
+                        Err(_) => {
+                            // Not enough free low blocks to evacuate; leave capacity unchanged.
+                            return Ok(GpuKvShrinkReport {
+                                old_blocks,
+                                new_blocks: old_blocks,
+                                evicted_prefix_blocks,
+                                evacuated_live_blocks: 0,
+                                reclaimed_physical_bytes: 0,
+                                backing_generation: self.backing_generation,
+                            });
+                        }
+                    }
+                }
+            };
+
+            if cancelled() {
+                let _ = self.pool.release_all(&dst_blocks);
+                return Err(vmm_cancelled_error());
+            }
+
+            // Queue full-block D2D copies across all layers under active VMM leases.
+            for (&src_pb, &dst_pb) in remaining_tail.iter().zip(dst_blocks.iter()) {
+                for layer_idx in 0..self.layers.len() {
+                    if let Err(err) = self.with_leased_layer_slab(ctx, stream, layer_idx, |slab| {
+                        ctx.kv8_bt_copy_block(
+                            stream,
+                            Kv8BtCopyBlockCall {
+                                slab,
+                                src_block: src_pb,
+                                dst_block: dst_pb,
+                                valid_tokens: KV8_BT_BLOCK_TOKENS,
+                            },
+                        )
+                    }) {
+                        let _ = self.pool.release_all(&dst_blocks);
+                        self.rollbacks_total = self.rollbacks_total.saturating_add(1);
+                        return Err(err);
+                    }
+                }
+            }
+            if !remaining_tail.is_empty()
+                && let Err(err) = stream.synchronize()
+            {
+                let _ = self.pool.release_all(&dst_blocks);
+                self.rollbacks_total = self.rollbacks_total.saturating_add(1);
+                return Err(err);
+            }
+
+            // Atomically update every live sequence's host + device block tables BEFORE releasing
+            // old tail blocks, rolling back cleanly if any H2D table upload fails.
+            let remap_map: BTreeMap<u32, u32> = remaining_tail
+                .iter()
+                .copied()
+                .zip(dst_blocks.iter().copied())
+                .collect();
+            let mut touched_handles: Vec<(usize, Vec<u32>)> = Vec::new();
+            for (idx, handle) in live_handles.iter_mut().enumerate() {
+                if handle.host_blocks.iter().any(|b| remap_map.contains_key(b)) {
+                    let prev = handle.host_blocks.clone();
+                    for b in &mut handle.host_blocks {
+                        if let Some(&new_pb) = remap_map.get(b) {
+                            *b = new_pb;
+                        }
+                    }
+                    if let Err(err) = handle.upload_table(stream) {
+                        handle.host_blocks = prev;
+                        for (t_idx, old_vec) in touched_handles.into_iter().rev() {
+                            live_handles[t_idx].host_blocks = old_vec;
+                            let _ = live_handles[t_idx].upload_table(stream);
+                        }
+                        let _ = stream.synchronize();
+                        let _ = self.pool.release_all(&dst_blocks);
+                        self.rollbacks_total = self.rollbacks_total.saturating_add(1);
+                        return Err(err);
+                    }
+                    touched_handles.push((idx, prev));
+                }
+            }
+            if !touched_handles.is_empty()
+                && let Err(err) = stream.synchronize()
+            {
+                for (t_idx, old_vec) in touched_handles.into_iter().rev() {
+                    live_handles[t_idx].host_blocks = old_vec;
+                    let _ = live_handles[t_idx].upload_table(stream);
+                }
+                let _ = stream.synchronize();
+                let _ = self.pool.release_all(&dst_blocks);
+                self.rollbacks_total = self.rollbacks_total.saturating_add(1);
+                return Err(err);
+            }
+
+            // Commit trie remaps and refcount transfers (now guaranteed consistent with device
+            // block tables).
+            for (&src_pb, &dst_pb) in remaining_tail.iter().zip(dst_blocks.iter()) {
+                for cache in self.caches.values_mut() {
+                    let _ = cache.remap_physical_block(src_pb, dst_pb)?;
+                }
+                self.pool.remap_live_block(src_pb, dst_pb)?;
+            }
+            evacuated_live_blocks = remaining_tail.len();
+            self.evacuation_copies = self
+                .evacuation_copies
+                .saturating_add(evacuated_live_blocks as u64);
+        }
+
+        if !self.pool.can_shrink_to(effective_target) {
+            return Ok(GpuKvShrinkReport {
+                old_blocks,
+                new_blocks: old_blocks,
+                evicted_prefix_blocks,
+                evacuated_live_blocks,
+                reclaimed_physical_bytes: 0,
+                backing_generation: self.backing_generation,
+            });
+        }
+
+        // Step 3: Commit logical contraction before irreversible multi-layer physical unmap/release
+        // (guaranteed zero live tail blocks and zero pending unpins above). If any layer encounters
+        // a driver unmap/release failure, VmmBackingCore quarantines unresolved handles with
+        // conservative physical accounting while `self.pool` and every `layer.shape` remain
+        // consistent at `effective_target` so no future allocation can address tail blocks.
+        let code_chunks = plan.delta_code_chunk_indices(self.shape, effective_target, old_blocks);
+        let scale_chunks = plan.delta_scale_chunk_indices(self.shape, effective_target, old_blocks);
+        let before_phys = self.total_vram_bytes() as u64;
+        let _ = self.pool.shrink_capacity(effective_target)?;
+        self.shape.total_blocks = effective_target;
+        if self.shape.layout == Kv8BtSlabLayout::BlockMajor {
+            self.shape.code_stride_blocks = effective_target;
+            self.shape.scale_stride_blocks = effective_target;
+        }
+        for layer in &mut self.layers {
+            layer.shape = self.shape;
+        }
+        self.backing_generation = self.backing_generation.saturating_add(1);
+
+        let never_cancel = || false;
+        let mut first_err: Option<EngError> = None;
+        for layer in &mut self.layers {
+            if !code_chunks.is_empty() {
+                if let Err(err) = layer
+                    .k_codes
+                    .vmm_mut()
+                    .expect("VMM k_codes")
+                    .unmap_chunk_list(&code_chunks, &never_cancel)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+                if let Err(err) = layer
+                    .v_codes
+                    .vmm_mut()
+                    .expect("VMM v_codes")
+                    .unmap_chunk_list(&code_chunks, &never_cancel)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            if !scale_chunks.is_empty() {
+                if let Err(err) = layer
+                    .k_scales
+                    .vmm_mut()
+                    .expect("VMM k_scales")
+                    .unmap_chunk_list(&scale_chunks, &never_cancel)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+                if let Err(err) = layer
+                    .v_scales
+                    .vmm_mut()
+                    .expect("VMM v_scales")
+                    .unmap_chunk_list(&scale_chunks, &never_cancel)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if !plan.mode.scale_vmm() && effective_target < old_blocks {
+            // Sanitize reclaimed tail slots in conventional fixed scale sidecars so evicted
+            // tenant metadata cannot linger across subsequent elastic regrow.
+            let scale_block_per_head = KV8_BT_BLOCK_TOKENS * (self.shape.head_dim / 32) * 2;
+            let tail_blocks = old_blocks - effective_target;
+            match self.shape.layout {
+                Kv8BtSlabLayout::BlockMajor => {
+                    let block_bytes = self.shape.n_kv_head * scale_block_per_head;
+                    let off = effective_target * block_bytes;
+                    let len = tail_blocks * block_bytes;
+                    if len > 0 {
+                        for layer in &self.layers {
+                            layer.k_scales.zero_at(stream, off, len)?;
+                            layer.v_scales.zero_at(stream, off, len)?;
+                        }
+                        stream.synchronize()?;
+                    }
+                }
+                Kv8BtSlabLayout::HeadMajor => {
+                    let len = tail_blocks * scale_block_per_head;
+                    if len > 0 {
+                        for layer in &self.layers {
+                            for h in 0..self.shape.n_kv_head {
+                                let off = h * plan.scale_head_va_bytes
+                                    + effective_target * scale_block_per_head;
+                                layer.k_scales.zero_at(stream, off, len)?;
+                                layer.v_scales.zero_at(stream, off, len)?;
+                            }
+                        }
+                        stream.synchronize()?;
+                    }
+                }
+            }
+        }
+        let after_phys = self.total_vram_bytes() as u64;
+        self.shrink_ops = self.shrink_ops.saturating_add(1);
+        Ok(GpuKvShrinkReport {
+            old_blocks,
+            new_blocks: effective_target,
+            evicted_prefix_blocks,
+            evacuated_live_blocks,
+            reclaimed_physical_bytes: before_phys.saturating_sub(after_phys),
+            backing_generation: self.backing_generation,
+        })
+    }
+
+    /// Computes safely reclaimable physical tail bytes strictly respecting live sequence pins,
+    /// committed private reservations, active `DeferredUnpin` fences, poisoned VMM states, and
+    /// runtime-queried VMM chunk granularity (never equating `backed - occupied` with reclaimable).
+    pub(crate) fn safely_reclaimable_physical_bytes(&self) -> u64 {
+        let Some(plan) = self.vmm_plan else {
+            return 0;
+        };
+        if self.pool.pending_unpins() > 0 || self.layers.iter().any(GpuKvLayerSlab::is_poisoned) {
+            return 0;
+        }
+        let evictable_blocks: usize = self
+            .caches
+            .values()
+            .map(|c| c.evictable_blocks(&self.pool))
+            .sum();
+        let active_in_use = self.pool.in_use_blocks().saturating_sub(evictable_blocks);
+        let min_keep_blocks = active_in_use
+            .saturating_add(self.reserved_private_blocks)
+            .saturating_add(1)
+            .max(2);
+        let aligned_keep = plan.aligned_shrink_boundary(self.shape, min_keep_blocks);
+        if aligned_keep >= self.shape.total_blocks {
+            return 0;
+        }
+        let code_chunks =
+            plan.delta_code_chunk_indices(self.shape, aligned_keep, self.shape.total_blocks);
+        let scale_chunks =
+            plan.delta_scale_chunk_indices(self.shape, aligned_keep, self.shape.total_blocks);
+        let chunks_per_layer = code_chunks
+            .len()
+            .saturating_mul(2)
+            .saturating_add(scale_chunks.len().saturating_mul(2));
+        (chunks_per_layer as u64)
+            .saturating_mul(self.layers.len() as u64)
+            .saturating_mul(plan.chunk_bytes as u64)
+    }
+
+    /// Returns a complete elastic backing telemetry snapshot separating logical capacity, VA
+    /// reservation, committed physical backing, conventional sidecars, occupied bytes, granularity
+    /// stranding, quarantined allocations, and safely reclaimable physical tail capacity.
+    pub(crate) fn elastic_telemetry(&self) -> GpuKvElasticTelemetry {
+        let max_blocks = self.max_blocks();
+        let bytes_per_block = self.bytes_per_block() as u64;
+        let logical_capacity_bytes = (max_blocks as u64).saturating_mul(bytes_per_block);
+        let reserved_va_bytes: u64 = self
+            .layers
+            .iter()
+            .map(|l| l.reserved_va_bytes() as u64)
+            .sum();
+        let vmm_committed_physical_bytes: u64 = self
+            .layers
+            .iter()
+            .map(GpuKvLayerSlab::vmm_committed_bytes)
+            .sum();
+        let conventional_sidecar_bytes: u64 = self
+            .layers
+            .iter()
+            .map(GpuKvLayerSlab::conventional_sidecar_bytes)
+            .sum();
+        let total_physical_bytes =
+            vmm_committed_physical_bytes.saturating_add(conventional_sidecar_bytes);
+        let mapped_payload_bytes = (self.shape.total_blocks as u64).saturating_mul(bytes_per_block);
+        let occupied_bytes = (self.pool.in_use_blocks() as u64).saturating_mul(bytes_per_block);
+        let quarantined_bytes: u64 = self
+            .layers
+            .iter()
+            .map(GpuKvLayerSlab::quarantined_bytes)
+            .sum();
+        let healthy_physical = total_physical_bytes.saturating_sub(quarantined_bytes);
+        // Stranded bytes represent physical granularity rounding + pre-allocated fixed-scale
+        // overhang beyond the exact dense mapped payload for `shape.total_blocks`.
+        let stranded_bytes = healthy_physical.saturating_sub(mapped_payload_bytes);
+        GpuKvElasticTelemetry {
+            mode: self.backing_mode,
+            layout: self.shape.layout,
+            chunk_bytes: self.vmm_plan.map_or(0, |p| p.chunk_bytes),
+            mapped_blocks: self.shape.total_blocks,
+            max_blocks,
+            logical_capacity_bytes,
+            reserved_va_bytes,
+            vmm_committed_physical_bytes,
+            conventional_sidecar_bytes,
+            total_physical_bytes,
+            mapped_payload_bytes,
+            occupied_bytes,
+            stranded_bytes,
+            quarantined_bytes,
+            reclaimable_physical_bytes: self.safely_reclaimable_physical_bytes(),
+            avoided_copy_bytes: self.avoided_copy_bytes,
+            grow_ops: self.grow_ops,
+            shrink_ops: self.shrink_ops,
+            evacuation_copies: self.evacuation_copies,
+            backing_generation: self.backing_generation,
+            fallback_decision: self.fallback_decision,
+        }
+    }
+
+    /// Derives the authoritative Contract B [`KvBlockReprDesc`] describing this pool's physical
+    /// representation (`Int8G32`, `KV8_BT_BLOCK_TOKENS`, `HeadMajorFixedVaStride` vs
+    /// `BlockMajorSlab`), consuming shared layout math rather than duplicating representation
+    /// descriptors.
+    pub(crate) fn repr_desc(
+        &self,
+        transform: KvTransformMeta,
+    ) -> Result<KvBlockReprDesc, EngError> {
+        let pair = KvPlanePair::uniform(
+            KvFormat::Int8 {
+                group: 32,
+                scale_bytes: 2,
+            },
+            transform,
+        );
+        let row = KvRowShape {
+            heads_kv: u64::try_from(self.shape.n_kv_head).map_err(|_| {
+                EngError::BadRequest("gpu_kv_pool: n_kv_head exceeds u64".to_owned())
+            })?,
+            head_dim: u64::try_from(self.shape.head_dim).map_err(|_| {
+                EngError::BadRequest("gpu_kv_pool: head_dim exceeds u64".to_owned())
+            })?,
+        };
+        let desc = KvBlockReprDesc::derive(pair, row, self.layers.len(), KV8_BT_BLOCK_TOKENS, 1)?;
+        let addressing = match self.shape.layout {
+            Kv8BtSlabLayout::HeadMajor => KvAddressingLayout::HeadMajorFixedVaStride {
+                virtual_stride_rows: self
+                    .shape
+                    .code_stride_blocks
+                    .saturating_mul(KV8_BT_BLOCK_TOKENS),
+            },
+            Kv8BtSlabLayout::BlockMajor => KvAddressingLayout::BlockMajorSlab {
+                block_tokens: KV8_BT_BLOCK_TOKENS,
+            },
+        };
+        desc.with_addressing(addressing)
+    }
+
+    /// Returns Contract B's authoritative five-field [`KvCapacityBounds`] separating logical
+    /// capacity, physical backing capacity, addressing stride, kernel-visible mapped rows, and
+    /// live occupied tokens.
+    pub(crate) fn capacity_bounds(&self, live_tokens: usize) -> KvCapacityBounds {
+        let logical_capacity_tokens = self
+            .max_blocks()
+            .saturating_sub(1)
+            .saturating_mul(KV8_BT_BLOCK_TOKENS);
+        let mapped_rows = self
+            .shape
+            .total_blocks
+            .saturating_sub(1)
+            .saturating_mul(KV8_BT_BLOCK_TOKENS);
+        let address_stride_rows = match self.shape.layout {
+            Kv8BtSlabLayout::HeadMajor => self
+                .shape
+                .code_stride_blocks
+                .saturating_mul(KV8_BT_BLOCK_TOKENS),
+            Kv8BtSlabLayout::BlockMajor => KV8_BT_BLOCK_TOKENS,
+        };
+        KvCapacityBounds {
+            logical_capacity_tokens,
+            physical_backing_tokens: mapped_rows,
+            address_stride_rows,
+            mapped_rows,
+            live_tokens: live_tokens.min(mapped_rows),
+        }
+    }
+
+    /// Builds a [`PooledKvVmmTelemetryInput`] ready for [`ResourceLedger::record_pooled_kv_vmm_telemetry`].
+    pub(crate) fn vmm_telemetry_input(
+        &self,
+        recurrent_backed_bytes: u64,
+        recurrent_logical_bytes: u64,
+        recurrent_reclaimable_bytes: u64,
+    ) -> Option<PooledKvVmmTelemetryInput> {
+        let hooks = self.vmm_hooks.as_ref()?;
+        let tel = self.elastic_telemetry();
+        let shared_bytes = (self.active_shared_unique_blocks() as u64)
+            .saturating_mul(self.bytes_per_block() as u64);
+        let transient_peak_bytes = (self.pool.pending_unpin_block_count() as u64)
+            .saturating_mul(self.bytes_per_block() as u64);
+        Some(PooledKvVmmTelemetryInput {
+            domain: hooks.domain(),
+            owner: Some(hooks.owner()),
+            logical_ceiling_bytes: tel.logical_capacity_bytes,
+            occupied_bytes: tel.occupied_bytes,
+            sidecar_bytes: tel.conventional_sidecar_bytes,
+            padding_bytes: tel.stranded_bytes,
+            shared_bytes,
+            reclaimable_bytes: tel.reclaimable_physical_bytes,
+            transient_peak_bytes,
+            recurrent_backed_bytes,
+            recurrent_logical_bytes,
+            recurrent_reclaimable_bytes,
         })
     }
 
@@ -699,17 +2366,18 @@ impl GpuKvBlockPool {
         for (&(_, old_phys, preserve_tokens), &dst_phys) in cow_targets.iter().zip(fresh_cow.iter())
         {
             if preserve_tokens > 0 {
-                for layer in &self.layers {
-                    let slab = layer.as_slab()?;
-                    if let Err(err) = ctx.kv8_bt_copy_block(
-                        stream,
-                        Kv8BtCopyBlockCall {
-                            slab,
-                            src_block: old_phys,
-                            dst_block: dst_phys,
-                            valid_tokens: preserve_tokens,
-                        },
-                    ) {
+                for layer_idx in 0..self.layers.len() {
+                    if let Err(err) = self.with_leased_layer_slab(ctx, stream, layer_idx, |slab| {
+                        ctx.kv8_bt_copy_block(
+                            stream,
+                            Kv8BtCopyBlockCall {
+                                slab,
+                                src_block: old_phys,
+                                dst_block: dst_phys,
+                                valid_tokens: preserve_tokens,
+                            },
+                        )
+                    }) {
                         let _ = self.pool.release_all(&fresh_all);
                         self.rollbacks_total = self.rollbacks_total.saturating_add(1);
                         return Err(err);
@@ -809,15 +2477,15 @@ impl GpuKvBlockPool {
                 seq.host_blocks.len()
             )));
         }
-        let total_cells = self.shape.cells();
         let mut at = 0usize;
-        for (buf, unit) in slab.plane_buffers() {
+        for (buf, is_scale, unit) in slab.plane_buffers_with_kind() {
             for kv_head in 0..self.shape.n_kv_head {
-                let head_base = kv_head * total_cells * unit;
                 for (b, &phys) in seq.host_blocks.iter().take(need_blocks).enumerate() {
                     let len = (fed - b * KV8_BT_BLOCK_TOKENS).min(KV8_BT_BLOCK_TOKENS);
                     let bytes = len * unit;
-                    let src_off = head_base + (phys as usize) * KV8_BT_BLOCK_TOKENS * unit;
+                    let src_off =
+                        self.shape
+                            .plane_block_byte_offset(is_scale, kv_head, phys as usize);
                     buf.read_at(stream, src_off, &mut out[at..at + bytes])?;
                     at += bytes;
                 }
@@ -857,13 +2525,11 @@ impl GpuKvBlockPool {
                 seq.host_blocks.len()
             )));
         }
-        let total_cells = self.shape.cells();
         let skip_blocks = skip_tokens / KV8_BT_BLOCK_TOKENS;
         let mut at = 0usize;
-        for (buf, unit) in slab.plane_buffers() {
+        for (buf, is_scale, unit) in slab.plane_buffers_with_kind() {
             let head_slice_bytes = fed * unit;
             for kv_head in 0..self.shape.n_kv_head {
-                let head_base = kv_head * total_cells * unit;
                 let mut pos_at = at + skip_tokens * unit;
                 for (b, &phys) in seq
                     .host_blocks
@@ -874,7 +2540,9 @@ impl GpuKvBlockPool {
                 {
                     let len = (fed - b * KV8_BT_BLOCK_TOKENS).min(KV8_BT_BLOCK_TOKENS);
                     let bytes = len * unit;
-                    let dst_off = head_base + (phys as usize) * KV8_BT_BLOCK_TOKENS * unit;
+                    let dst_off =
+                        self.shape
+                            .plane_block_byte_offset(is_scale, kv_head, phys as usize);
                     buf.write_at(stream, dst_off, &data[pos_at..pos_at + bytes])?;
                     pos_at += bytes;
                 }
@@ -884,13 +2552,42 @@ impl GpuKvBlockPool {
         Ok(at)
     }
 
-    fn allocate_blocks(&mut self, n: usize) -> Result<Vec<u32>, EngError> {
-        if n == 0 {
-            return Ok(Vec::new());
+    /// Ensures at least `n` free blocks exist in the pool: on elastic VMM pools below
+    /// `max_blocks()`, expands mapped physical chunks lazily on demand (amortized to >= 32 blocks)
+    /// before falling back to LRU eviction of idle cached prefix leaves when physical admission
+    /// hits capacity.
+    fn ensure_available_blocks(&mut self, n: usize) -> Result<(), EngError> {
+        if n == 0 || self.pool.available_blocks() >= n {
+            return Ok(());
+        }
+        if self.vmm_plan.is_some() && self.shape.total_blocks < self.max_blocks() {
+            let deficit = n.saturating_sub(self.pool.available_blocks());
+            let rung = self
+                .shape
+                .total_blocks
+                .saturating_add(32.max(deficit))
+                .min(self.max_blocks());
+            if rung > self.shape.total_blocks {
+                match self.grow_blocks(rung, 1, &|| false) {
+                    Ok(_) => {}
+                    Err(EngError::MemoryPlan(_)) => {
+                        // Physical headroom tight: fall through to idle prefix cache eviction.
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
         }
         if self.pool.available_blocks() < n {
             let _ = self.evict_lru(n)?;
         }
+        Ok(())
+    }
+
+    fn allocate_blocks(&mut self, n: usize) -> Result<Vec<u32>, EngError> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        self.ensure_available_blocks(n)?;
         self.pool.allocate(n)
     }
 
@@ -1044,24 +2741,31 @@ impl GpuKvBlockPool {
         if !parent.token_len.is_multiple_of(KV8_BT_BLOCK_TOKENS)
             && self.pool.available_blocks() == 0
         {
-            let _ = self.evict_lru(1)?;
+            self.ensure_available_blocks(1)?;
         }
         let active_parent_blocks = &parent.host_blocks[..needed_blocks];
         let fork =
             self.pool
                 .fork_sequence(active_parent_blocks, parent.token_len, KV8_BT_BLOCK_TOKENS)?;
         let copy_done = if let Some(tail) = fork.tail_copy {
-            for layer in &self.layers {
-                let slab = layer.as_slab()?;
-                ctx.kv8_bt_copy_block(
-                    stream,
-                    Kv8BtCopyBlockCall {
-                        slab,
-                        src_block: tail.src_block,
-                        dst_block: tail.dst_block,
-                        valid_tokens: tail.tokens,
-                    },
-                )?;
+            for layer_idx in 0..self.layers.len() {
+                if let Err(err) = self.with_leased_layer_slab(ctx, stream, layer_idx, |slab| {
+                    ctx.kv8_bt_copy_block(
+                        stream,
+                        Kv8BtCopyBlockCall {
+                            slab,
+                            src_block: tail.src_block,
+                            dst_block: tail.dst_block,
+                            valid_tokens: tail.tokens,
+                        },
+                    )
+                }) {
+                    let _ = self.pool.release_all(&fork.child_blocks);
+                    if let Some(tok) = fork.deferred_unpin {
+                        let _ = self.pool.complete_deferred_unpin(tok);
+                    }
+                    return Err(err);
+                }
             }
             let event = ctx.event()?;
             stream.record(&event)?;

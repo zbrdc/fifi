@@ -341,6 +341,13 @@ pub(crate) trait DeviceStep {
         None
     }
 
+    /// Returns an existing authoritative [`ResourceLedger`] already bound by this device (e.g.
+    /// when VMM backing allocated against it during open), so [`DeviceStepper::over`] reuses it
+    /// instead of constructing a second ledger.
+    fn existing_resource_ledger(&self) -> Option<Arc<ResourceLedger>> {
+        None
+    }
+
     /// Reclassifies initial pre-allocated device KV, recurrent, and expert-store buffers onto
     /// `ledger` after the startup snapshot so [`DeviceStepper`] and [`PooledSessions`] conserve
     /// physical memory.
@@ -442,7 +449,9 @@ impl<D: DeviceStep> DeviceStepper<D> {
 
     fn over_with_ledger_opt(device: D, ledger_override: Option<Arc<ResourceLedger>>) -> Self {
         let dev_key = device.device_ledger_key();
-        let (ledger, is_new_shared) = match ledger_override {
+        let (ledger, is_new_shared) = match ledger_override
+            .or_else(|| device.existing_resource_ledger())
+        {
             Some(explicit) => (explicit, false),
             None => {
                 let bounds = device.device_memory_bounds();

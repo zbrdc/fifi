@@ -189,6 +189,7 @@ pub(crate) fn plan_cow_pool_blocks(
 mod cuda {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+    use std::sync::Arc;
 
     use super::{
         CASCADE_ATTN_VAR, COW_KV_BLOCK_TOKENS, CowBlockAccounting, CowKvGeometry,
@@ -200,6 +201,9 @@ mod cuda {
     use crate::family::decode_step::hadamard;
     use crate::family::decode_step::window::WindowScratch;
     use crate::family::kv_format::KvTransformMeta;
+    use crate::family::mem::resource_ledger::{
+        PooledKvVmmTelemetryInput, ResourceCategory, ResourceLedger, ResourceOwnerKind,
+    };
     use crate::family::sampler::Sampler;
     use crate::family::session_park::{
         AnchorKind, GPU_COW_VAR, SessionParkStore, gpu_cow_plan_decision,
@@ -214,6 +218,7 @@ mod cuda {
         open_step_state_and_dormant,
     };
     use crate::family::step::layout::StepStateLayout;
+    use crate::family::step::progressive_kv::DEFAULT_INITIAL_PHYSICAL_TOKENS;
     use crate::family::step::rows::{Cuda, StepIo};
     use crate::family::step::scratch::{OnDevice, Zeroed};
     use crate::family::step::snapshot::StateSnapshot;
@@ -227,7 +232,10 @@ mod cuda {
     use crate::kernels::cuda::resident::attn_prep::{
         AttnPrepRowsCall, AttnPrepShape, RopeParams, SlotMode,
     };
-    use crate::kernels::cuda::resident::gpu_kv_pool::{GpuKvBlockPool, GpuKvSequenceHandle};
+    use crate::kernels::cuda::resident::gpu_kv_pool::{
+        GpuKvBlockPool, GpuKvSequenceHandle, GpuKvShrinkReport, GpuKvSlabBackingMode,
+        GpuKvVmmConfig,
+    };
     use crate::kernels::cuda::resident::kv8_append::Kv8CodeScale;
     use crate::kernels::cuda::resident::kv8_block_table::{
         KV8_BT_BLOCK_TOKENS, KV8_BT_ROW_BYTES, Kv8BtAppendMultiCall, Kv8BtChunkCall,
@@ -242,6 +250,7 @@ mod cuda {
     use crate::kernels::cuda::{
         CudaContext, DeviceBuffer, DeviceRange, DeviceStream, NativeWeight,
     };
+    use crate::kernels::vmm_core::{VmmBackingLease, VmmSwitchConfig};
     use crate::tokenizer::TokenizerIdentity;
     use crate::weights::GgufHeader;
 
@@ -288,6 +297,8 @@ mod cuda {
             keep_free: u64,
             delta_per_session: u64,
             dormant_on: bool,
+            vmm_ledger: Option<&Arc<ResourceLedger>>,
+            vmm_switch_cfg: VmmSwitchConfig,
         ) -> Result<Option<Self>, EngError> {
             let env_set = std::env::var_os(GPU_COW_VAR).is_some();
             let wanted = gpu_cow_wanted_with_default(false)?;
@@ -318,7 +329,7 @@ mod cuda {
                 keep_free,
                 delta_per_session,
                 sessions,
-                ceiling_cells,
+                trained_ceiling_cells.max(ceiling_cells),
                 bytes_per_block,
             );
             if total_blocks < 2 {
@@ -332,13 +343,52 @@ mod cuda {
                         / (1024.0 * 1024.0),
                 )));
             }
-            let gpu_pool = GpuKvBlockPool::new(
-                ctx,
-                geom.attend_slots,
-                geom.heads_kv,
-                geom.head_dim,
-                total_blocks,
-            )?;
+            let gpu_pool = if let Some(ledger) = vmm_ledger
+                && vmm_switch_cfg.enabled
+            {
+                let owner_label = format!("{family}.step_cow_pool");
+                let owner = ledger.register_owner(ResourceOwnerKind::PagedKv, &owner_label);
+                let hooks = ledger.device_vmm_hooks(owner, ResourceCategory::GlobalKv);
+                let max_va_blocks = trained_ceiling_cells
+                    .max(ceiling_cells)
+                    .div_ceil(KV8_BT_BLOCK_TOKENS)
+                    .saturating_add(1)
+                    .max(total_blocks);
+                let initial_blocks = ceiling_cells
+                    .min(DEFAULT_INITIAL_PHYSICAL_TOKENS)
+                    .div_ceil(KV8_BT_BLOCK_TOKENS)
+                    .saturating_add(1)
+                    .clamp(2, max_va_blocks);
+                GpuKvBlockPool::new_elastic_vmm(
+                    ctx,
+                    hooks,
+                    geom.attend_slots,
+                    geom.heads_kv,
+                    geom.head_dim,
+                    initial_blocks,
+                    GpuKvVmmConfig {
+                        mode: GpuKvSlabBackingMode::VmmBlockMajorSlab { scale_vmm: false },
+                        max_blocks: max_va_blocks,
+                        switch_cfg: vmm_switch_cfg,
+                        tenant_epoch: 1,
+                    },
+                )?
+            } else {
+                GpuKvBlockPool::new(
+                    ctx,
+                    geom.attend_slots,
+                    geom.heads_kv,
+                    geom.head_dim,
+                    total_blocks,
+                )?
+            };
+            let repr = gpu_pool.repr_desc(geom.kv_transform)?;
+            let repr_bytes = repr.allocated_bytes_per_block()?;
+            if repr_bytes != bytes_per_block {
+                return Err(EngError::BadRequest(format!(
+                    "{family}: StepCowPool Contract B KvBlockReprDesc bytes/block ({repr_bytes}) != geometry ({bytes_per_block})"
+                )));
+            }
             let cc = ctx
                 .device_attributes()
                 .map(|a| a.compute_capability)
@@ -347,12 +397,14 @@ mod cuda {
             let decision =
                 gpu_cow_plan_decision(cc, env_set.then_some(true), false, Some(vram_bytes));
             eprintln!(
-                "{family} cuda: {} = {} (layers={}, usable_blocks={}/{}, block_tokens={}, slab={:.1} MiB, tx={})",
+                "{family} cuda: {} = {} (layers={}, usable_blocks={}/{}, max_blocks={}, backing={}, block_tokens={}, slab={:.1} MiB, tx={})",
                 decision.name,
                 decision.chosen,
                 geom.attend_slots,
                 gpu_pool.usable_blocks(),
-                total_blocks,
+                gpu_pool.total_blocks(),
+                gpu_pool.max_blocks(),
+                gpu_pool.backing_mode().label(),
                 KV8_BT_BLOCK_TOKENS,
                 vram_bytes as f64 / (1024.0 * 1024.0),
                 geom.kv_transform.tag(),
@@ -360,7 +412,7 @@ mod cuda {
             let max_blocks_per_seq = trained_ceiling_cells
                 .max(ceiling_cells)
                 .div_ceil(KV8_BT_BLOCK_TOKENS)
-                .min(gpu_pool.usable_blocks())
+                .min(gpu_pool.max_blocks().saturating_sub(1))
                 .max(1);
             let domain = format!("{family}.loop_step:{}", geom.kv_transform.tag());
             let ns = gpu_cow_scoped_namespace(
@@ -442,11 +494,76 @@ mod cuda {
             self.ns.borrow().digest()
         }
 
-        pub(crate) fn usable_cells(&self) -> usize {
-            self.pool
-                .borrow()
-                .usable_blocks()
+        /// Maximum logical cells reachable through elastic VMM growth (or current usable cells
+        /// for conventional fixed slabs).
+        pub(crate) fn max_usable_cells(&self) -> usize {
+            let p = self.pool.borrow();
+            p.max_blocks()
+                .saturating_sub(1)
                 .saturating_mul(KV8_BT_BLOCK_TOKENS)
+        }
+
+        pub(crate) fn is_vmm(&self) -> bool {
+            self.pool.borrow().is_vmm()
+        }
+
+        pub(crate) fn backing_generation(&self) -> u64 {
+            self.pool.borrow().backing_generation()
+        }
+
+        /// Elastically maps additional VMM chunks when the pool is VMM-backed and `target_blocks`
+        /// exceeds currently mapped `total_blocks`. Returns `Ok(true)` if the pool grew.
+        pub(crate) fn ensure_mapped_for_blocks(
+            &self,
+            target_blocks: usize,
+        ) -> Result<bool, EngError> {
+            let mut pool = self.pool.borrow_mut();
+            if !pool.is_vmm() {
+                return Ok(false);
+            }
+            let capped = target_blocks.min(pool.max_blocks());
+            if capped <= pool.total_blocks() {
+                return Ok(false);
+            }
+            let added = pool.grow_blocks(capped, 1, &|| false)?;
+            Ok(added > 0)
+        }
+
+        /// Elastically contracts VMM tail chunks down to the aligned boundary covering
+        /// `target_blocks`, evacuating any live/shared blocks while preserving prefix cache
+        /// identities and updating every live sequence's device block table.
+        pub(crate) fn shrink_vmm_blocks(
+            &self,
+            ctx: &CudaContext,
+            stream: &DeviceStream,
+            target_blocks: usize,
+            live_parts: &mut [&mut StepCowPart],
+        ) -> Result<GpuKvShrinkReport, EngError> {
+            let mut pool = self.pool.borrow_mut();
+            let mut handles: Vec<&mut GpuKvSequenceHandle> =
+                live_parts.iter_mut().map(|p| &mut p.handle).collect();
+            pool.shrink_blocks(ctx, stream, target_blocks, &mut handles, &|| false)
+        }
+
+        pub(crate) fn record_graph_replay_fences(
+            &self,
+            ctx: &CudaContext,
+            stream: &DeviceStream,
+        ) -> Result<(), EngError> {
+            self.pool.borrow().record_graph_replay_fences(ctx, stream)
+        }
+
+        pub(crate) fn vmm_telemetry_input(
+            &self,
+            recurrent_backed_bytes: u64,
+            recurrent_logical_bytes: u64,
+            recurrent_reclaimable_bytes: u64,
+        ) -> Option<PooledKvVmmTelemetryInput> {
+            self.pool.borrow().vmm_telemetry_input(
+                recurrent_backed_bytes,
+                recurrent_logical_bytes,
+                recurrent_reclaimable_bytes,
+            )
         }
 
         pub(crate) fn per_part_overhead_bytes(&self) -> u64 {
@@ -942,81 +1059,83 @@ mod cuda {
                 io.ctx, io.stream, tx, cache_slot, n, hq, hkv, hd, query, k_rows, v_rows,
             )?;
             let pool = self.pool.borrow();
-            let slab = pool.layer_slab(cache_slot)?;
             let gated_proj = (!tx.uses_hadamard()).then_some(proj);
-            if n == 1 {
-                let bt_rows = io.ctx.kv8_bt_rows_prepopulated(
-                    self.row_buf.range(0, KV8_BT_ROW_BYTES)?,
-                    &[Kv8BtRow {
-                        block_table: self.handle.device_table_range()?,
-                        step: self.params.range(0, STEP_PARAMS_BYTES)?,
-                        max_blocks: self.handle.max_blocks(),
-                    }],
-                )?;
-                io.ctx.kv8_bt_append_multi(
-                    io.stream,
-                    Kv8BtAppendMultiCall {
-                        slab,
-                        k: k_rows,
-                        v: v_rows,
-                        rows: &bt_rows,
-                        code_scale: Kv8CodeScale::StoredHalf,
-                    },
-                )?;
-                let split = AttnSplit {
-                    max_splits: dims.row_splits,
-                    min_keys: AttnSplit::Q8.min_keys,
-                };
-                io.ctx.kv8_bt_decode_multi(
-                    io.stream,
-                    Kv8BtDecodeMultiCall {
-                        slab,
-                        n_head: hq,
-                        ld: if gated_proj.is_some() { ld } else { 0 },
-                        split,
-                        window: 0,
-                        scale: dims.scale,
-                        q: query,
-                        proj: gated_proj,
-                        rows: &bt_rows,
-                        part: part.range(0, attn_q8_part_bytes_for(1, hq, hd, dims.row_splits)?)?,
-                        out: attended,
-                    },
-                )?;
-            } else {
-                let bt = self.handle.device_table_range()?;
-                io.ctx.kv8_bt_chunk(
-                    io.stream,
-                    Kv8BtChunkCall {
-                        slab,
-                        k: k_rows,
-                        v: v_rows,
-                        block_table: bt,
-                        status,
-                        pos0: self.p0,
-                        rows: n,
-                        max_blocks: self.handle.max_blocks(),
-                        code_scale: Kv8CodeScale::StoredHalf,
-                    },
-                )?;
-                io.ctx.kv8_bt_prefill(
-                    io.stream,
-                    Kv8BtPrefillCall {
-                        slab,
-                        n_head: hq,
-                        ld: if gated_proj.is_some() { ld } else { 0 },
-                        pos0: self.p0,
-                        rows: n,
-                        max_blocks: self.handle.max_blocks(),
-                        window: 0,
-                        scale: dims.scale,
-                        q: query,
-                        proj: gated_proj,
-                        block_table: bt,
-                        out: attended,
-                    },
-                )?;
-            }
+            pool.with_leased_layer_slab(io.ctx, io.stream, cache_slot, |slab| {
+                if n == 1 {
+                    let bt_rows = io.ctx.kv8_bt_rows_prepopulated(
+                        self.row_buf.range(0, KV8_BT_ROW_BYTES)?,
+                        &[Kv8BtRow {
+                            block_table: self.handle.device_table_range()?,
+                            step: self.params.range(0, STEP_PARAMS_BYTES)?,
+                            max_blocks: self.handle.max_blocks(),
+                        }],
+                    )?;
+                    io.ctx.kv8_bt_append_multi(
+                        io.stream,
+                        Kv8BtAppendMultiCall {
+                            slab,
+                            k: k_rows,
+                            v: v_rows,
+                            rows: &bt_rows,
+                            code_scale: Kv8CodeScale::StoredHalf,
+                        },
+                    )?;
+                    let split = AttnSplit {
+                        max_splits: dims.row_splits,
+                        min_keys: AttnSplit::Q8.min_keys,
+                    };
+                    io.ctx.kv8_bt_decode_multi(
+                        io.stream,
+                        Kv8BtDecodeMultiCall {
+                            slab,
+                            n_head: hq,
+                            ld: if gated_proj.is_some() { ld } else { 0 },
+                            split,
+                            window: 0,
+                            scale: dims.scale,
+                            q: query,
+                            proj: gated_proj,
+                            rows: &bt_rows,
+                            part: part
+                                .range(0, attn_q8_part_bytes_for(1, hq, hd, dims.row_splits)?)?,
+                            out: attended,
+                        },
+                    )
+                } else {
+                    let bt = self.handle.device_table_range()?;
+                    io.ctx.kv8_bt_chunk(
+                        io.stream,
+                        Kv8BtChunkCall {
+                            slab,
+                            k: k_rows,
+                            v: v_rows,
+                            block_table: bt,
+                            status,
+                            pos0: self.p0,
+                            rows: n,
+                            max_blocks: self.handle.max_blocks(),
+                            code_scale: Kv8CodeScale::StoredHalf,
+                        },
+                    )?;
+                    io.ctx.kv8_bt_prefill(
+                        io.stream,
+                        Kv8BtPrefillCall {
+                            slab,
+                            n_head: hq,
+                            ld: if gated_proj.is_some() { ld } else { 0 },
+                            pos0: self.p0,
+                            rows: n,
+                            max_blocks: self.handle.max_blocks(),
+                            window: 0,
+                            scale: dims.scale,
+                            q: query,
+                            proj: gated_proj,
+                            block_table: bt,
+                            out: attended,
+                        },
+                    )
+                }
+            })?;
             hadamard::finish_attn_out(
                 io.ctx, io.stream, tx, cache_slot, n, hq, hd, ld, attended, proj,
             )
@@ -1075,41 +1194,42 @@ mod cuda {
                 io.ctx, io.stream, tx, cache_slot, n, hq, hkv, hd, query, k_rows, v_rows,
             )?;
             let pool = self.pool.borrow();
-            let slab = pool.layer_slab(cache_slot)?;
             let bt = self.handle.device_table_range()?;
             let status = self.params.range(OFFSET_STATUS, 4)?;
-            io.ctx.kv8_bt_chunk(
-                io.stream,
-                Kv8BtChunkCall {
-                    slab,
-                    k: k_rows,
-                    v: v_rows,
-                    block_table: bt,
-                    status,
-                    pos0: p0,
-                    rows: n,
-                    max_blocks: self.handle.max_blocks(),
-                    code_scale: Kv8CodeScale::StoredHalf,
-                },
-            )?;
             let gated_proj = (!tx.uses_hadamard()).then_some(proj);
-            io.ctx.kv8_bt_prefill(
-                io.stream,
-                Kv8BtPrefillCall {
-                    slab,
-                    n_head: hq,
-                    ld: if gated_proj.is_some() { ld } else { 0 },
-                    pos0: p0,
-                    rows: n,
-                    max_blocks: self.handle.max_blocks(),
-                    window: 0,
-                    scale: dims.scale,
-                    q: query,
-                    proj: gated_proj,
-                    block_table: bt,
-                    out: attended,
-                },
-            )?;
+            pool.with_leased_layer_slab(io.ctx, io.stream, cache_slot, |slab| {
+                io.ctx.kv8_bt_chunk(
+                    io.stream,
+                    Kv8BtChunkCall {
+                        slab,
+                        k: k_rows,
+                        v: v_rows,
+                        block_table: bt,
+                        status,
+                        pos0: p0,
+                        rows: n,
+                        max_blocks: self.handle.max_blocks(),
+                        code_scale: Kv8CodeScale::StoredHalf,
+                    },
+                )?;
+                io.ctx.kv8_bt_prefill(
+                    io.stream,
+                    Kv8BtPrefillCall {
+                        slab,
+                        n_head: hq,
+                        ld: if gated_proj.is_some() { ld } else { 0 },
+                        pos0: p0,
+                        rows: n,
+                        max_blocks: self.handle.max_blocks(),
+                        window: 0,
+                        scale: dims.scale,
+                        q: query,
+                        proj: gated_proj,
+                        block_table: bt,
+                        out: attended,
+                    },
+                )
+            })?;
             hadamard::finish_attn_out(
                 io.ctx, io.stream, tx, cache_slot, n, hq, hd, ld, attended, proj,
             )
@@ -1139,43 +1259,48 @@ mod cuda {
         hadamard::rotate_qkv_rows(ctx, stream, tx, slot, n, hq, hkv, hd, query, k_rows, v_rows)?;
         let pool_rc = cow_pool.pool_rc();
         let pool_guard = pool_rc.borrow();
-        let slab = pool_guard.layer_slab(slot)?;
-        ctx.kv8_bt_append_multi(
-            stream,
-            Kv8BtAppendMultiCall {
-                slab,
-                k: k_rows,
-                v: v_rows,
-                rows: bt_rows,
-                code_scale: Kv8CodeScale::StoredHalf,
-            },
-        )?;
         let gated_proj = (!tx.uses_hadamard()).then_some(proj);
-        let call = Kv8BtDecodeMultiCall {
-            slab,
-            n_head: hq,
-            ld: if gated_proj.is_some() { ld } else { 0 },
-            split: AttnSplit {
-                max_splits: row_splits,
-                min_keys: AttnSplit::Q8.min_keys,
-            },
-            window: 0,
-            scale,
-            q: query,
-            proj: gated_proj,
-            rows: bt_rows,
-            part: part.range(0, attn_q8_part_bytes_for(n, hq, hd, row_splits)?)?,
-            out: attended,
-        };
-        if cow_pool.cascade_enabled()
-            && n >= 2
-            && row_splits >= 2
-            && cascade_shared_prefix >= KV8_BT_BLOCK_TOKENS
-        {
-            ctx.kv8_bt_cascade_decode_multi(stream, call, cascade_shared_prefix)?;
+        let used_cascade = pool_guard.with_leased_layer_slab(ctx, stream, slot, |slab| {
+            ctx.kv8_bt_append_multi(
+                stream,
+                Kv8BtAppendMultiCall {
+                    slab,
+                    k: k_rows,
+                    v: v_rows,
+                    rows: bt_rows,
+                    code_scale: Kv8CodeScale::StoredHalf,
+                },
+            )?;
+            let call = Kv8BtDecodeMultiCall {
+                slab,
+                n_head: hq,
+                ld: if gated_proj.is_some() { ld } else { 0 },
+                split: AttnSplit {
+                    max_splits: row_splits,
+                    min_keys: AttnSplit::Q8.min_keys,
+                },
+                window: 0,
+                scale,
+                q: query,
+                proj: gated_proj,
+                rows: bt_rows,
+                part: part.range(0, attn_q8_part_bytes_for(n, hq, hd, row_splits)?)?,
+                out: attended,
+            };
+            if cow_pool.cascade_enabled()
+                && n >= 2
+                && row_splits >= 2
+                && cascade_shared_prefix >= KV8_BT_BLOCK_TOKENS
+            {
+                ctx.kv8_bt_cascade_decode_multi(stream, call, cascade_shared_prefix)?;
+                Ok(true)
+            } else {
+                ctx.kv8_bt_decode_multi(stream, call)?;
+                Ok(false)
+            }
+        })?;
+        if used_cascade {
             cow_pool.record_cascade_dispatch(n, cascade_shared_prefix);
-        } else {
-            ctx.kv8_bt_decode_multi(stream, call)?;
         }
         hadamard::finish_attn_out(ctx, stream, tx, slot, n, hq, hd, ld, attended, proj)
     }
@@ -1312,20 +1437,31 @@ mod cuda {
         }
     }
 
-    /// Allocates one sequence part's [`State`] (external-KV when `cow_pool` is active, owned
-    /// planes otherwise) paired with its optional [`StepCowPart`].
+    /// Allocates one sequence part's [`State`] (external-KV when `cow_pool` is active, elastic
+    /// VMM F16 when `vmm_f16` is provided, or owned conventional planes otherwise) paired with its
+    /// optional [`StepCowPart`].
     pub(crate) fn alloc_step_part_state(
         cow_pool: Option<&StepCowPool>,
         ctx: &CudaContext,
         stream: &DeviceStream,
         layout: &StepStateLayout,
         params: &DeviceBuffer,
+        vmm_f16: Option<(&Arc<ResourceLedger>, &'static str, usize, VmmSwitchConfig)>,
     ) -> Result<(State, Option<StepCowPart>), EngError> {
         if let Some(pool) = cow_pool {
             Ok((
                 State::from_layout_external_kv(&Zeroed(OnDevice(ctx)), layout)?,
                 Some(pool.new_part(ctx, stream, params)?),
             ))
+        } else if let Some((ledger, family, max_rows, switch_cfg)) = vmm_f16
+            && switch_cfg.enabled
+        {
+            let owner_label = format!("{family}.vmm_f16_part");
+            let owner = ledger.register_owner(ResourceOwnerKind::ProgressiveKv, &owner_label);
+            let hooks = ledger.device_vmm_hooks(owner, ResourceCategory::GlobalKv);
+            let (state, _decision) =
+                State::from_layout_vmm_f16(ctx, hooks, layout, max_rows, switch_cfg, 1)?;
+            Ok((state, None))
         } else {
             Ok((State::from_layout(&Zeroed(OnDevice(ctx)), layout)?, None))
         }
@@ -1506,11 +1642,28 @@ mod cuda {
         let (global_kv, swa_kv, recurrent) = state.category_backed_bytes();
         let dom = ledger.canonical_device_domain();
         if let Some(cow) = cow_pool {
-            let slab = cow.pool_rc().borrow().total_vram_bytes() as u64;
             let fixed = recurrent
                 .saturating_add(cow.per_part_overhead_bytes())
                 .saturating_add(STEP_PARAMS_BYTES as u64);
-            ledger.adopt_preallocated_categories(dom, slab, 0, fixed);
+            if cow.is_vmm() {
+                // VMM physical slab backing is already owned additively via `ResourceLedgerVmmHooks`;
+                // avoid double-counting GlobalKv into the pre-allocated snapshot bucket.
+                ledger.adopt_preallocated_categories(dom, 0, 0, fixed);
+                if let Some(tel) = cow.vmm_telemetry_input(fixed, fixed, 0) {
+                    ledger.record_pooled_kv_vmm_telemetry(tel);
+                }
+            } else {
+                let slab = cow.pool_rc().borrow().total_vram_bytes() as u64;
+                ledger.adopt_preallocated_categories(dom, slab, 0, fixed);
+            }
+        } else if state.is_vmm_f16() {
+            // VMM F16 global KV backing is already owned additively via `ResourceLedgerVmmHooks`.
+            ledger.adopt_preallocated_categories(
+                dom,
+                0,
+                swa_kv,
+                recurrent.saturating_add(STEP_PARAMS_BYTES as u64),
+            );
         } else {
             ledger.adopt_preallocated_categories(
                 dom,
@@ -1518,6 +1671,90 @@ mod cuda {
                 swa_kv,
                 recurrent.saturating_add(STEP_PARAMS_BYTES as u64),
             );
+        }
+    }
+
+    /// Scoped VMM backing lifetime leases acquired across all VMM-backed F16 parts participating
+    /// in one batched multi-sequence decode window. Empty (zero overhead) for conventional and
+    /// CoW pools.
+    #[must_use = "call finish_on(ctx, stream) after the batched decode window completes"]
+    pub(crate) struct StepWindowVmmLeases<'a> {
+        entries: Vec<(&'a DeviceBuffer, VmmBackingLease)>,
+        /// Maps `(slot, part_idx)` -> `(k_entry_idx, v_entry_idx)` into `entries`.
+        lookup: std::collections::BTreeMap<(usize, usize), (usize, usize)>,
+    }
+
+    impl<'a> StepWindowVmmLeases<'a> {
+        pub(crate) fn acquire(
+            spec: &StepPlanSpec,
+            q8_kv: bool,
+            parts: &[(&'a State, &'a DeviceBuffer, Option<&'a StepCowPart>)],
+        ) -> Result<Self, EngError> {
+            let mut entries = Vec::new();
+            let mut lookup = std::collections::BTreeMap::new();
+            if q8_kv {
+                return Ok(Self { entries, lookup });
+            }
+            for slot in 0..spec.attend_slots {
+                for (part_idx, &(state, _, _)) in parts.iter().enumerate() {
+                    if state.is_external_kv() {
+                        continue;
+                    }
+                    let cache = state.cache(slot)?;
+                    let vspec = state.visit_spec(slot)?;
+                    if let (Some(k_vmm), Some(v_vmm)) = (cache.k.vmm(), cache.v.vmm()) {
+                        let f16_bytes = vspec
+                            .physical_rows
+                            .checked_mul(spec.heads_kv)
+                            .and_then(|v| v.checked_mul(spec.head_dim))
+                            .and_then(|v| v.checked_mul(2))
+                            .ok_or_else(|| {
+                                EngError::BadRequest(format!(
+                                    "{}: window f16 VMM byte size overflow",
+                                    spec.family
+                                ))
+                            })?;
+                        let kl = k_vmm.acquire_lease(0..f16_bytes, k_vmm.backing_generation())?;
+                        let vl = v_vmm.acquire_lease(0..f16_bytes, v_vmm.backing_generation())?;
+                        let k_idx = entries.len();
+                        entries.push((cache.k, kl));
+                        let v_idx = entries.len();
+                        entries.push((cache.v, vl));
+                        lookup.insert((slot, part_idx), (k_idx, v_idx));
+                    }
+                }
+            }
+            Ok(Self { entries, lookup })
+        }
+
+        fn leases_for(
+            &self,
+            slot: usize,
+            part_idx: usize,
+        ) -> Option<(&VmmBackingLease, &VmmBackingLease)> {
+            let &(ki, vi) = self.lookup.get(&(slot, part_idx))?;
+            Some((&self.entries[ki].1, &self.entries[vi].1))
+        }
+
+        pub(crate) fn finish_on(
+            self,
+            ctx: &CudaContext,
+            stream: &DeviceStream,
+        ) -> Result<(), EngError> {
+            let mut first_err = None;
+            for (buf, lease) in &self.entries {
+                if let Some(vmm) = buf.vmm()
+                    && let Err(err) = vmm.record_lease_fence_if_not_capturing(ctx, lease, stream)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            drop(self);
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            Ok(())
         }
     }
 
@@ -1623,6 +1860,7 @@ mod cuda {
         spec: &StepPlanSpec,
         q8_kv: bool,
         parts: &[(&'b State, &'b DeviceBuffer, Option<&'b StepCowPart>)],
+        window_leases: &'b StepWindowVmmLeases<'b>,
         positions: &[usize],
         cow_pool: Option<&StepCowPool>,
         cow_buf: Option<&'b DeviceBuffer>,
@@ -1662,7 +1900,7 @@ mod cuda {
         let mut kv_layers = Vec::with_capacity(attend_slots);
         for slot in 0..attend_slots {
             let mut rows = Vec::with_capacity(m);
-            for &(state, params, _) in parts {
+            for (part_idx, &(state, params, _)) in parts.iter().enumerate() {
                 let cache = state.cache(slot)?;
                 let vspec = state.visit_spec(slot)?;
                 let (k_codes, k_scales, v_codes, v_scales) = if q8_kv && !state.is_external_kv() {
@@ -1674,6 +1912,11 @@ mod cuda {
                         cache.v.range(0, v_so)?,
                         cache.v.range(v_so, cache.v.bytes() - v_so)?,
                     )
+                } else if let Some((kl, vl)) = window_leases.leases_for(slot, part_idx) {
+                    let f16_bytes = vspec.physical_rows * spec.heads_kv * spec.head_dim * 2;
+                    let k = cache.k.leased_range(kl, 0, f16_bytes)?;
+                    let v = cache.v.leased_range(vl, 0, f16_bytes)?;
+                    (k, k, v, v)
                 } else {
                     let k = cache.k.range(0, cache.k.bytes())?;
                     let v = cache.v.range(0, cache.v.bytes())?;
@@ -1919,13 +2162,16 @@ mod cuda {
         Ok(drawn)
     }
 
-    /// Caps a trained context ceiling against an active GPU CoW slab's usable cells.
+    /// Caps a trained context ceiling against an active GPU CoW slab's reachable usable cells.
     pub(crate) fn cow_cap_ceiling(cow_pool: Option<&StepCowPool>, trained_ceiling: usize) -> usize {
-        cow_pool.map_or(trained_ceiling, |p| trained_ceiling.min(p.usable_cells()))
+        cow_pool.map_or(trained_ceiling, |p| {
+            trained_ceiling.min(p.max_usable_cells())
+        })
     }
 
     /// Opens either a GPU-CoW-backed external-KV [`State`] + [`StepCowPool`] + [`StepCowPart`]
-    /// (when `FIFI_HONEYCOMB_GPU_COW=1` and `cache_rows > 1`) or the standard contiguous/dormant
+    /// (when `FIFI_HONEYCOMB_GPU_COW=1` and `cache_rows > 1`), an elastic VMM F16 [`State`]
+    /// (when `FIFI_CUDA_VMM=1` and `!q8_kv` without dormant KV), or the standard contiguous/dormant
     /// [`State`] via [`open_step_state_and_dormant`].
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn open_step_state_cow_or_dormant(
@@ -1939,6 +2185,8 @@ mod cuda {
         dormant_cfg: Option<DormantExecConfig>,
         (sessions, keep_free): (usize, u64),
         cow_eligible: bool,
+        vmm_ledger: Option<&Arc<ResourceLedger>>,
+        vmm_switch_cfg: VmmSwitchConfig,
     ) -> Result<
         (
             State,
@@ -1970,16 +2218,45 @@ mod cuda {
                 keep_free,
                 delta_per_session,
                 dormant_cfg.is_some(),
+                vmm_ledger,
+                vmm_switch_cfg,
             )?
         } else {
             None
         };
         if let Some(pool) = cow_pool {
-            let eff_rows = cache_rows.min(pool.usable_cells());
+            let eff_rows = cache_rows.min(pool.max_usable_cells());
             let layout = spec.state_layout(eff_rows, q8_kv)?;
             let state = State::from_layout_external_kv(&Zeroed(OnDevice(ctx)), &layout)?;
             let part = pool.new_part(ctx, stream, params)?;
             return Ok((state, None, Some(pool), Some(part)));
+        }
+        if !q8_kv
+            && dormant_cfg.is_none()
+            && cache_rows > 1
+            && let Some(ledger) = vmm_ledger
+            && vmm_switch_cfg.enabled
+        {
+            let layout = spec.state_layout(cache_rows, false)?;
+            let max_rows = trained_ceiling_cells.max(cache_rows);
+            let owner_label = format!("{}.vmm_f16_state", spec.family);
+            let owner = ledger.register_owner(ResourceOwnerKind::ProgressiveKv, &owner_label);
+            let hooks = ledger.device_vmm_hooks(owner, ResourceCategory::GlobalKv);
+            let (state, decision) =
+                State::from_layout_vmm_f16(ctx, hooks, &layout, max_rows, vmm_switch_cfg, 1)?;
+            eprintln!(
+                "{} cuda: f16 kv backing = {} (initial_rows={}, max_rows={}, reason={})",
+                spec.family,
+                if state.is_vmm_f16() {
+                    "vmm"
+                } else {
+                    "conventional"
+                },
+                cache_rows,
+                max_rows,
+                decision.reason_str(),
+            );
+            return Ok((state, None, None, None));
         }
         let (state, dormant) =
             open_step_state_and_dormant(ctx, spec, dg, cache_rows, q8_kv, dormant_cfg)?;
@@ -1989,12 +2266,12 @@ mod cuda {
 
 #[cfg(feature = "native-cuda")]
 pub(crate) use cuda::{
-    StepCowAttend, StepCowPart, StepCowPool, StepWindowTables, adopt_step_initial_ledger,
-    alloc_step_part_state, build_step_window_tables, cow_cap_ceiling, dormant_window_after_step,
-    dormant_window_before_step, export_step_snapshot, finish_window_draw_and_status,
-    import_step_snapshot, multi_row_attend_dispatch, open_step_state_cow_or_dormant,
-    prepare_window_cow, prepare_window_step_params, restore_cow_park_anchor_opt,
-    save_cow_park_anchor_opt, step_kv_backing_summary,
+    StepCowAttend, StepCowPart, StepCowPool, StepWindowTables, StepWindowVmmLeases,
+    adopt_step_initial_ledger, alloc_step_part_state, build_step_window_tables, cow_cap_ceiling,
+    dormant_window_after_step, dormant_window_before_step, export_step_snapshot,
+    finish_window_draw_and_status, import_step_snapshot, multi_row_attend_dispatch,
+    open_step_state_cow_or_dormant, prepare_window_cow, prepare_window_step_params,
+    restore_cow_park_anchor_opt, save_cow_park_anchor_opt, step_kv_backing_summary,
 };
 
 #[cfg(test)]

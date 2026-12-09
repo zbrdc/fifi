@@ -90,6 +90,34 @@ pub(crate) struct State<B = DefaultBuffer> {
     raw_rings: Option<B>,
     /// 16-byte sentinel buffer when attention KV planes live in an external shared [`GpuKvBlockPool`].
     external_kv: Option<B>,
+    /// Reserved logical row ceiling and authoritative `ResourceLedgerVmmHooks` when global F16 KV
+    /// planes use elastic stock-driver CUDA VMM backing.
+    #[cfg(feature = "native-cuda")]
+    vmm_f16: Option<StateVmmF16Meta>,
+}
+
+#[cfg(feature = "native-cuda")]
+struct StateVmmF16Meta {
+    max_rows: usize,
+    chunk_bytes: usize,
+    hooks: crate::family::mem::resource_ledger::ResourceLedgerVmmHooks,
+    avoided_copy_bytes: u64,
+    grow_ops: u64,
+    shrink_ops: u64,
+}
+
+/// Receipt returned by [`State::resize_vmm_f16`] reporting exact physical delta, avoided D2D copy
+/// volume, granularity stranding, and advanced R2c `backing_generation` (with `epoch` intact).
+#[cfg(feature = "native-cuda")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VmmF16ResizeReport {
+    pub(crate) old_rows: usize,
+    pub(crate) new_rows: usize,
+    pub(crate) old_physical_bytes: u64,
+    pub(crate) new_physical_bytes: u64,
+    pub(crate) avoided_copy_bytes: u64,
+    pub(crate) stranded_bytes: u64,
+    pub(crate) backing_generation: u64,
 }
 
 impl<B> State<B> {
@@ -178,6 +206,8 @@ impl<B> State<B> {
             index_keys,
             raw_rings,
             external_kv: None,
+            #[cfg(feature = "native-cuda")]
+            vmm_f16: None,
         })
     }
 
@@ -252,6 +282,8 @@ impl<B> State<B> {
             index_keys,
             raw_rings,
             external_kv: Some(a.zeroed(16)?),
+            #[cfg(feature = "native-cuda")]
+            vmm_f16: None,
         })
     }
 
@@ -686,23 +718,30 @@ impl State<DefaultBuffer> {
     pub(crate) fn category_backed_bytes(&self) -> (u64, u64, u64) {
         let recurrent: u64 = self
             .running()
-            .map(|b| b.bytes() as u64)
+            .map(|b| b.physical_device_bytes() as u64)
             .sum::<u64>()
-            .saturating_add(self.external_kv.as_ref().map_or(0, |b| b.bytes() as u64));
+            .saturating_add(
+                self.external_kv
+                    .as_ref()
+                    .map_or(0, |b| b.physical_device_bytes() as u64),
+            );
         let mut global_kv = 0u64;
         let mut swa_kv = 0u64;
         for (slot, spec) in self.visit_meta.iter().enumerate() {
-            let k = self.keys.get(slot).map_or(0, |b| b.bytes() as u64);
+            let k = self
+                .keys
+                .get(slot)
+                .map_or(0, |b| b.physical_device_bytes() as u64);
             let v = self
                 .values
                 .get(slot)
                 .and_then(Option::as_ref)
-                .map_or(0, |b| b.bytes() as u64);
+                .map_or(0, |b| b.physical_device_bytes() as u64);
             let idx = self
                 .index_keys
                 .get(slot)
                 .and_then(Option::as_ref)
-                .map_or(0, |b| b.bytes() as u64);
+                .map_or(0, |b| b.physical_device_bytes() as u64);
             let total = k.saturating_add(v).saturating_add(idx);
             if spec.sliding.is_some() {
                 swa_kv = swa_kv.saturating_add(total);
@@ -711,6 +750,574 @@ impl State<DefaultBuffer> {
             }
         }
         (global_kv, swa_kv, recurrent)
+    }
+
+    /// True when this state's global F16 attention KV planes use elastic CUDA VMM backing.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn is_vmm_f16(&self) -> bool {
+        self.vmm_f16.is_some()
+    }
+
+    /// Reserved logical row ceiling for elastic VMM F16 backing (or current `rows` otherwise).
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn vmm_f16_max_rows(&self) -> usize {
+        self.vmm_f16.as_ref().map_or(self.rows, |m| m.max_rows)
+    }
+
+    /// Cumulative D2D bytes avoided via zero-copy VMM F16 tail growth.
+    #[cfg(all(test, feature = "native-cuda"))]
+    pub(crate) fn vmm_f16_avoided_copy_bytes(&self) -> u64 {
+        self.vmm_f16.as_ref().map_or(0, |m| m.avoided_copy_bytes)
+    }
+
+    /// Records reusable per-stream completion fences across all VMM-backed global F16 KV planes
+    /// after a CUDA Graph replay on `stream` (no-op for conventional states).
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn record_vmm_f16_graph_replay_fences(
+        &self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+    ) -> Result<(), EngError> {
+        if !self.is_vmm_f16() {
+            return Ok(());
+        }
+        for (slot, spec) in self.visit_meta.iter().enumerate() {
+            if spec.sliding.is_some() {
+                continue;
+            }
+            let plane_bytes = standalone_plane_subregions(
+                KvFormat::F16,
+                spec.transform,
+                spec.row_shape,
+                spec.physical_rows,
+            )?
+            .total_bytes;
+            if let Some(k_vmm) = self.keys[slot].vmm() {
+                let lease = k_vmm.acquire_lease(0..plane_bytes, k_vmm.backing_generation())?;
+                let res = k_vmm.record_lease_fence_if_not_capturing(ctx, &lease, stream);
+                drop(lease);
+                res?;
+            }
+            if let Some(v_vmm) = self.values[slot].as_ref().and_then(|b| b.vmm()) {
+                let lease = v_vmm.acquire_lease(0..plane_bytes, v_vmm.backing_generation())?;
+                let res = v_vmm.record_lease_fence_if_not_capturing(ctx, &lease, stream);
+                drop(lease);
+                res?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Allocates a CUDA [`State`] whose global `F16` attention KV planes (`[pos][n_kv_head][D]`)
+    /// use elastic stock-driver CUDA VMM backing bound to mandatory [`ResourceLedgerVmmHooks`].
+    ///
+    /// Probes runtime VMM capability and granularity and falls back cleanly to conventional
+    /// `State::from_layout` (recording the structured [`VmmFallbackDecision`]) whenever
+    /// `FIFI_CUDA_VMM` is off, rolled back with `=0`, or unsupported on the active device.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn from_layout_vmm_f16(
+        ctx: &crate::kernels::cuda::CudaContext,
+        hooks: crate::family::mem::resource_ledger::ResourceLedgerVmmHooks,
+        initial_layout: &StepStateLayout,
+        max_rows: usize,
+        switch_cfg: crate::kernels::vmm_core::VmmSwitchConfig,
+        tenant_epoch: u64,
+    ) -> Result<(Self, crate::kernels::vmm_core::VmmFallbackDecision), EngError> {
+        use crate::kernels::vmm_core::{
+            VmmAccountingHooks, VmmCreditSubdivider, decide_vmm_or_conventional,
+        };
+
+        initial_layout.verify_layout()?;
+        if initial_layout.extra_fixed().bytes > 0 {
+            return Err(EngError::BadRequest(
+                "standalone step::State does not allocate auxiliary fixed rings".to_owned(),
+            ));
+        }
+        if max_rows < initial_layout.rows() || initial_layout.rows() == 0 {
+            return Err(EngError::BadRequest(format!(
+                "vmm f16 state requires 1 <= initial_rows ({}) <= max_rows ({max_rows})",
+                initial_layout.rows()
+            )));
+        }
+        let caps = ctx.probe_vmm();
+        let probe_logical = initial_layout
+            .attention()
+            .iter()
+            .filter(|v| v.sliding.is_none())
+            .filter_map(|v| {
+                standalone_plane_subregions(KvFormat::F16, v.transform, v.row_shape, max_rows).ok()
+            })
+            .map(|sub| sub.total_bytes)
+            .max()
+            .unwrap_or(1);
+        let decision = decide_vmm_or_conventional(switch_cfg, &caps, probe_logical, None);
+        let eligible_visits = initial_layout.attention().iter().all(|v| {
+            v.sliding.is_some()
+                || (v.k_format == KvFormat::F16
+                    && v.v_format == Some(KvFormat::F16)
+                    && v.indexer.is_none())
+        });
+        let has_global_f16 = initial_layout
+            .attention()
+            .iter()
+            .any(|v| v.sliding.is_none());
+        if !decision.is_vmm() || !eligible_visits || !has_global_f16 {
+            let conv = Self::from_layout(
+                &super::scratch::Zeroed(super::scratch::OnDevice(ctx)),
+                initial_layout,
+            )?;
+            return Ok((conv, decision));
+        }
+
+        let chunk_bytes = caps.recommended_granularity;
+        let alloc = super::scratch::Zeroed(super::scratch::OnDevice(ctx));
+        let raw_rings = if initial_layout.qsa_raw_rings_bytes() == 0 {
+            None
+        } else {
+            Some(alloc.zeroed(initial_layout.qsa_raw_rings_bytes())?)
+        };
+        let rec = initial_layout.recurrent();
+        let recurrent_kind = (rec.slots > 0).then_some(rec.kind);
+        let ring = if rec.slots == 0 {
+            None
+        } else {
+            Some(alloc.zeroed(rec.rings.bytes)?)
+        };
+        let record = if rec.slots == 0 {
+            None
+        } else {
+            Some(alloc.zeroed(rec.records.bytes)?)
+        };
+
+        let attention = initial_layout.attention();
+        let mut visit_meta = Vec::with_capacity(attention.len());
+        let mut keys = Vec::with_capacity(attention.len());
+        let mut values = Vec::with_capacity(attention.len());
+        let mut index_keys = Vec::with_capacity(attention.len());
+        let mut initial_map_plan: Vec<(usize, usize)> = Vec::new();
+        let mut total_initial_vmm_bytes = 0u64;
+
+        for (slot, visit) in attention.iter().enumerate() {
+            visit_meta.push(VisitStateSpec {
+                row_shape: visit.row_shape,
+                physical_rows: visit.physical_rows,
+                k_format: visit.k_format,
+                v_format: visit.v_format,
+                k_hi_offset: visit.k_plane_hi_offset,
+                k_scales_offset: visit.k_plane_scales_offset,
+                k_sink_offset: visit.k_plane_sink_offset,
+                v_hi_offset: visit.v_plane_hi_offset,
+                v_scales_offset: visit.v_plane_scales_offset,
+                v_sink_offset: visit.v_plane_sink_offset,
+                sliding: visit.sliding,
+                indexer: visit.indexer,
+                transform: visit.transform,
+            });
+            if visit.sliding.is_some() {
+                keys.push(alloc.zeroed(visit.k_plane_bytes)?);
+                let value = if visit.v_format.is_some() {
+                    Some(alloc.zeroed(visit.v_plane_bytes)?)
+                } else {
+                    None
+                };
+                values.push(value);
+                let index_key = match visit.indexer {
+                    Some(indexer) => {
+                        Some(alloc.zeroed(indexer.index_key_bytes(visit.physical_rows)?)?)
+                    }
+                    None => None,
+                };
+                index_keys.push(index_key);
+                continue;
+            }
+            let max_plane_bytes = standalone_plane_subregions(
+                KvFormat::F16,
+                visit.transform,
+                visit.row_shape,
+                max_rows,
+            )?
+            .total_bytes;
+            let va_bytes = max_plane_bytes
+                .checked_next_multiple_of(chunk_bytes)
+                .ok_or_else(|| {
+                    EngError::BadRequest("vmm f16 state VA reservation overflow".into())
+                })?;
+            let init_chunks = visit.k_plane_bytes.div_ceil(chunk_bytes);
+            let plane_init_bytes = (init_chunks as u64)
+                .checked_mul(chunk_bytes as u64)
+                .and_then(|b| b.checked_mul(2))
+                .ok_or_else(|| {
+                    EngError::MemoryPlan("vmm f16 initial byte count overflow".into())
+                })?;
+            total_initial_vmm_bytes = total_initial_vmm_bytes
+                .checked_add(plane_init_bytes)
+                .ok_or_else(|| {
+                    EngError::MemoryPlan("vmm f16 total initial byte count overflow".into())
+                })?;
+            keys.push(ctx.allocate_vmm_reserved(hooks.clone(), va_bytes, Some(chunk_bytes))?);
+            values.push(Some(ctx.allocate_vmm_reserved(
+                hooks.clone(),
+                va_bytes,
+                Some(chunk_bytes),
+            )?));
+            index_keys.push(None);
+            initial_map_plan.push((slot, init_chunks));
+        }
+
+        let aggregate_credit = hooks.reserve_physical(total_initial_vmm_bytes)?;
+        let mut subdivider = VmmCreditSubdivider::from_pre_reserved(&hooks, aggregate_credit);
+        let never_cancel = || false;
+        let mut mapped_ok: Vec<(usize, usize, bool, bool)> =
+            Vec::with_capacity(initial_map_plan.len());
+        for &(slot, init_chunks) in &initial_map_plan {
+            let mut k_ok = false;
+            let mut v_ok = false;
+            let res: Result<(), EngError> = (|| {
+                if init_chunks > 0 {
+                    keys[slot]
+                        .vmm_mut()
+                        .expect("VMM k plane")
+                        .map_chunks_pre_reserved(
+                            0..init_chunks,
+                            tenant_epoch,
+                            &mut subdivider,
+                            &never_cancel,
+                        )?;
+                    k_ok = true;
+                    values[slot]
+                        .as_mut()
+                        .expect("VMM v plane")
+                        .vmm_mut()
+                        .expect("VMM v plane")
+                        .map_chunks_pre_reserved(
+                            0..init_chunks,
+                            tenant_epoch,
+                            &mut subdivider,
+                            &never_cancel,
+                        )?;
+                    v_ok = true;
+                }
+                Ok(())
+            })();
+            if let Err(err) = res {
+                if v_ok && let Some(vmm) = values[slot].as_mut().and_then(|b| b.vmm_mut()) {
+                    let _ = vmm.unmap_chunks(0..init_chunks, &never_cancel);
+                }
+                if k_ok && let Some(vmm) = keys[slot].vmm_mut() {
+                    let _ = vmm.unmap_chunks(0..init_chunks, &never_cancel);
+                }
+                for &(prev_slot, prev_chunks, pk, pv) in mapped_ok.iter().rev() {
+                    if pv && let Some(vmm) = values[prev_slot].as_mut().and_then(|b| b.vmm_mut()) {
+                        let _ = vmm.unmap_chunks(0..prev_chunks, &never_cancel);
+                    }
+                    if pk && let Some(vmm) = keys[prev_slot].vmm_mut() {
+                        let _ = vmm.unmap_chunks(0..prev_chunks, &never_cancel);
+                    }
+                }
+                return Err(err);
+            }
+            mapped_ok.push((slot, init_chunks, k_ok, v_ok));
+        }
+        drop(subdivider);
+
+        Ok((
+            Self {
+                rows: initial_layout.rows(),
+                epoch: std::sync::atomic::AtomicU64::new(0),
+                last_transition: std::sync::atomic::AtomicU8::new(0),
+                backing: std::sync::atomic::AtomicU64::new(0),
+                recurrent_slots: rec.slots,
+                recurrent_kind,
+                position_encoding: initial_layout.position_encoding().cloned(),
+                visit_meta,
+                ring,
+                record,
+                keys,
+                values,
+                index_keys,
+                raw_rings,
+                external_kv: None,
+                vmm_f16: Some(StateVmmF16Meta {
+                    max_rows,
+                    chunk_bytes,
+                    hooks,
+                    avoided_copy_bytes: 0,
+                    grow_ops: 0,
+                    shrink_ops: 0,
+                }),
+            },
+            decision,
+        ))
+    }
+
+    /// Elastically grows (zero-copy tail mapping) or contracts (physical tail unmap+release)
+    /// VMM-backed global `F16` KV planes to `new_rows`, preserving all `0..fed` positions and
+    /// `State::epoch()` while advancing `State::backing_generation()` (R2c Contract 4).
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn resize_vmm_f16(
+        &mut self,
+        new_rows: usize,
+        fed: usize,
+        tenant_epoch: u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<VmmF16ResizeReport, EngError> {
+        use crate::kernels::vmm_core::{VmmAccountingHooks, VmmCreditSubdivider};
+
+        let Some(meta) = self.vmm_f16.as_ref() else {
+            return Err(EngError::BadRequest(
+                "step state resize_vmm_f16 requires VMM-backed F16 state".into(),
+            ));
+        };
+        let max_rows = meta.max_rows;
+        let chunk_bytes = meta.chunk_bytes;
+        let hooks = meta.hooks.clone();
+        let old_rows = self.rows;
+        if new_rows == 0 || new_rows > max_rows || fed > old_rows || fed > new_rows {
+            return Err(EngError::BadRequest(format!(
+                "vmm f16 resize invalid bounds: old_rows={old_rows}, new_rows={new_rows}, fed={fed}, max_rows={max_rows}"
+            )));
+        }
+        if cancelled() {
+            return Err(crate::kernels::vmm_core::vmm_cancelled_error());
+        }
+        let (old_phys, _, _) = self.category_backed_bytes();
+        if new_rows == old_rows {
+            let dense = (old_rows as u64).saturating_mul(self.global_kv_bytes_per_position());
+            return Ok(VmmF16ResizeReport {
+                old_rows,
+                new_rows,
+                old_physical_bytes: old_phys,
+                new_physical_bytes: old_phys,
+                avoided_copy_bytes: 0,
+                stranded_bytes: old_phys.saturating_sub(dense),
+                backing_generation: self.backing_generation(),
+            });
+        }
+
+        let mut slot_deltas: Vec<(usize, usize, usize)> = Vec::new();
+        for (slot, spec) in self.visit_meta.iter().enumerate() {
+            if spec.sliding.is_some() {
+                continue;
+            }
+            let old_bytes = standalone_plane_subregions(
+                KvFormat::F16,
+                spec.transform,
+                spec.row_shape,
+                spec.physical_rows,
+            )?
+            .total_bytes;
+            let new_bytes = standalone_plane_subregions(
+                KvFormat::F16,
+                spec.transform,
+                spec.row_shape,
+                new_rows,
+            )?
+            .total_bytes;
+            let old_chunks = old_bytes.div_ceil(chunk_bytes);
+            let new_chunks = new_bytes.div_ceil(chunk_bytes);
+            slot_deltas.push((slot, old_chunks, new_chunks));
+        }
+
+        if new_rows > old_rows {
+            let total_add_bytes: u64 = slot_deltas
+                .iter()
+                .map(|&(_, old_c, new_c)| {
+                    (new_c.saturating_sub(old_c) as u64)
+                        .saturating_mul(chunk_bytes as u64)
+                        .saturating_mul(2)
+                })
+                .sum();
+            if total_add_bytes > 0 {
+                let aggregate_credit = hooks.reserve_physical(total_add_bytes)?;
+                let mut subdivider =
+                    VmmCreditSubdivider::from_pre_reserved(&hooks, aggregate_credit);
+                let mut mapped_ok: Vec<(usize, usize, usize, bool, bool)> =
+                    Vec::with_capacity(slot_deltas.len());
+                let never_cancel = || false;
+                for &(slot, old_c, new_c) in &slot_deltas {
+                    if new_c <= old_c {
+                        continue;
+                    }
+                    if cancelled() {
+                        for &(ps, po, pn, pk, pv) in mapped_ok.iter().rev() {
+                            if pv
+                                && let Some(vmm) =
+                                    self.values[ps].as_mut().and_then(|b| b.vmm_mut())
+                            {
+                                let _ = vmm.unmap_chunks(po..pn, &never_cancel);
+                            }
+                            if pk && let Some(vmm) = self.keys[ps].vmm_mut() {
+                                let _ = vmm.unmap_chunks(po..pn, &never_cancel);
+                            }
+                        }
+                        self.rebacked();
+                        return Err(crate::kernels::vmm_core::vmm_cancelled_error());
+                    }
+                    let mut k_ok = false;
+                    let mut v_ok = false;
+                    let res: Result<(), EngError> = (|| {
+                        self.keys[slot]
+                            .vmm_mut()
+                            .expect("VMM k plane")
+                            .map_chunks_pre_reserved(
+                                old_c..new_c,
+                                tenant_epoch,
+                                &mut subdivider,
+                                cancelled,
+                            )?;
+                        k_ok = true;
+                        self.values[slot]
+                            .as_mut()
+                            .expect("VMM v plane")
+                            .vmm_mut()
+                            .expect("VMM v plane")
+                            .map_chunks_pre_reserved(
+                                old_c..new_c,
+                                tenant_epoch,
+                                &mut subdivider,
+                                cancelled,
+                            )?;
+                        v_ok = true;
+                        Ok(())
+                    })();
+                    if let Err(err) = res {
+                        if v_ok
+                            && let Some(vmm) = self.values[slot].as_mut().and_then(|b| b.vmm_mut())
+                        {
+                            let _ = vmm.unmap_chunks(old_c..new_c, &never_cancel);
+                        }
+                        if k_ok && let Some(vmm) = self.keys[slot].vmm_mut() {
+                            let _ = vmm.unmap_chunks(old_c..new_c, &never_cancel);
+                        }
+                        for &(ps, po, pn, pk, pv) in mapped_ok.iter().rev() {
+                            if pv
+                                && let Some(vmm) =
+                                    self.values[ps].as_mut().and_then(|b| b.vmm_mut())
+                            {
+                                let _ = vmm.unmap_chunks(po..pn, &never_cancel);
+                            }
+                            if pk && let Some(vmm) = self.keys[ps].vmm_mut() {
+                                let _ = vmm.unmap_chunks(po..pn, &never_cancel);
+                            }
+                        }
+                        self.rebacked();
+                        return Err(err);
+                    }
+                    mapped_ok.push((slot, old_c, new_c, k_ok, v_ok));
+                }
+            }
+            self.rows = new_rows;
+            for spec in &mut self.visit_meta {
+                if spec.sliding.is_none() {
+                    let sub = standalone_plane_subregions(
+                        KvFormat::F16,
+                        spec.transform,
+                        spec.row_shape,
+                        new_rows,
+                    )?;
+                    spec.physical_rows = new_rows;
+                    spec.k_hi_offset = sub.hi_offset;
+                    spec.k_scales_offset = sub.scales_offset;
+                    spec.k_sink_offset = sub.sink_offset;
+                    spec.v_hi_offset = sub.hi_offset;
+                    spec.v_scales_offset = sub.scales_offset;
+                    spec.v_sink_offset = sub.sink_offset;
+                }
+            }
+            let avoided = (fed as u64).saturating_mul(self.global_kv_bytes_per_position());
+            if let Some(m) = self.vmm_f16.as_mut() {
+                m.avoided_copy_bytes = m.avoided_copy_bytes.saturating_add(avoided);
+                m.grow_ops = m.grow_ops.saturating_add(1);
+            }
+            self.rebacked();
+            let (new_phys, _, _) = self.category_backed_bytes();
+            let dense = (new_rows as u64).saturating_mul(self.global_kv_bytes_per_position());
+            return Ok(VmmF16ResizeReport {
+                old_rows,
+                new_rows,
+                old_physical_bytes: old_phys,
+                new_physical_bytes: new_phys,
+                avoided_copy_bytes: avoided,
+                stranded_bytes: new_phys.saturating_sub(dense),
+                backing_generation: self.backing_generation(),
+            });
+        }
+
+        // Contraction path (`new_rows < old_rows`, `fed <= new_rows`): commit logical contraction
+        // and advance `backing_generation` BEFORE irreversible multi-slot physical unmap/release,
+        // so any partial release failure leaves unresolved handles conservatively quarantined
+        // without exposing unmapped rows to subsequent readers.
+        let new_subs: Vec<Option<super::layout::StandalonePlaneSubregions>> = self
+            .visit_meta
+            .iter()
+            .map(|spec| {
+                if spec.sliding.is_none() {
+                    Ok(Some(standalone_plane_subregions(
+                        KvFormat::F16,
+                        spec.transform,
+                        spec.row_shape,
+                        new_rows,
+                    )?))
+                } else {
+                    Ok(None)
+                }
+            })
+            .collect::<Result<_, EngError>>()?;
+        self.rows = new_rows;
+        for (spec, maybe_sub) in self.visit_meta.iter_mut().zip(new_subs) {
+            if let Some(sub) = maybe_sub {
+                spec.physical_rows = new_rows;
+                spec.k_hi_offset = sub.hi_offset;
+                spec.k_scales_offset = sub.scales_offset;
+                spec.k_sink_offset = sub.sink_offset;
+                spec.v_hi_offset = sub.hi_offset;
+                spec.v_scales_offset = sub.scales_offset;
+                spec.v_sink_offset = sub.sink_offset;
+            }
+        }
+        self.rebacked();
+
+        let never_cancel = || false;
+        let mut first_err: Option<EngError> = None;
+        for &(slot, old_c, new_c) in &slot_deltas {
+            if old_c > new_c {
+                if let Err(err) = self.keys[slot]
+                    .vmm_mut()
+                    .expect("VMM k plane")
+                    .unmap_chunks(new_c..old_c, &never_cancel)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+                if let Err(err) = self.values[slot]
+                    .as_mut()
+                    .expect("VMM v plane")
+                    .vmm_mut()
+                    .expect("VMM v plane")
+                    .unmap_chunks(new_c..old_c, &never_cancel)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if let Some(m) = self.vmm_f16.as_mut() {
+            m.shrink_ops = m.shrink_ops.saturating_add(1);
+        }
+        let (new_phys, _, _) = self.category_backed_bytes();
+        let dense = (new_rows as u64).saturating_mul(self.global_kv_bytes_per_position());
+        Ok(VmmF16ResizeReport {
+            old_rows,
+            new_rows,
+            old_physical_bytes: old_phys,
+            new_physical_bytes: new_phys,
+            avoided_copy_bytes: 0,
+            stranded_bytes: new_phys.saturating_sub(dense),
+            backing_generation: self.backing_generation(),
+        })
     }
 
     /// Returns exact global-attention KV plus QSA indexer key bytes per logical cell.
@@ -994,10 +1601,16 @@ impl State<DefaultBuffer> {
                 spec.row_shape,
                 spec.physical_rows,
             )?;
+            let k_size_ok = if k_buf.vmm().is_some() {
+                k_buf.bytes() >= k_sub.total_bytes
+                    && k_buf.physical_device_bytes() >= k_sub.total_bytes
+            } else {
+                k_buf.bytes() == k_sub.total_bytes
+            };
             if spec.k_hi_offset != k_sub.hi_offset
                 || spec.k_scales_offset != k_sub.scales_offset
                 || spec.k_sink_offset != k_sub.sink_offset
-                || k_buf.bytes() != k_sub.total_bytes
+                || !k_size_ok
             {
                 return Err(EngError::BadRequest(format!(
                     "step state snapshot: visit {slot} key plane layout drift"
@@ -1012,10 +1625,16 @@ impl State<DefaultBuffer> {
                         spec.row_shape,
                         spec.physical_rows,
                     )?;
+                    let v_size_ok = if vb.vmm().is_some() {
+                        vb.bytes() >= v_sub.total_bytes
+                            && vb.physical_device_bytes() >= v_sub.total_bytes
+                    } else {
+                        vb.bytes() == v_sub.total_bytes
+                    };
                     if spec.v_hi_offset != v_sub.hi_offset
                         || spec.v_scales_offset != v_sub.scales_offset
                         || spec.v_sink_offset != v_sub.sink_offset
-                        || vb.bytes() != v_sub.total_bytes
+                        || !v_size_ok
                     {
                         return Err(EngError::BadRequest(format!(
                             "step state snapshot: visit {slot} value plane layout drift"
@@ -1729,8 +2348,26 @@ impl State {
                         drain_slot(cur, stage, &mut pending, &mut data)?;
                     }
                     let take = (span.len - pos).min(chunk_cap - chunk_off);
-                    let range = span.buf.range(span.dev_off + pos, take)?;
-                    ctx.copy_to_pinned(stream, range, &mut stage.slots[cur], chunk_off)?;
+                    let dev_off = span.dev_off + pos;
+                    let vmm_lease = span
+                        .buf
+                        .vmm()
+                        .map(|vmm| {
+                            vmm.acquire_lease(dev_off..dev_off + take, vmm.backing_generation())
+                        })
+                        .transpose()?;
+                    let range = span
+                        .buf
+                        .range_or_leased(vmm_lease.as_ref(), dev_off, take)?;
+                    let copy_res =
+                        ctx.copy_to_pinned(stream, range, &mut stage.slots[cur], chunk_off);
+                    let fence_res = match (span.buf.vmm(), vmm_lease.as_ref()) {
+                        (Some(vmm), Some(l)) => vmm.record_lease_fence(ctx, l, stream).map(|_| ()),
+                        _ => Ok(()),
+                    };
+                    drop(vmm_lease);
+                    copy_res?;
+                    fence_res?;
                     pending[cur].push((chunk_off, span.host_off + pos, take));
                     chunk_off += take;
                     pos += take;
@@ -1817,8 +2454,22 @@ impl State {
                 })?;
                 let mut off = 0usize;
                 for &(buf, dev_off, _, len) in batch.iter() {
-                    let range = buf.range(dev_off, len)?;
-                    ctx.copy_from_pinned(stream, &mut stage.slots[slot_idx], off, range)?;
+                    let vmm_lease = buf
+                        .vmm()
+                        .map(|vmm| {
+                            vmm.acquire_lease(dev_off..dev_off + len, vmm.backing_generation())
+                        })
+                        .transpose()?;
+                    let range = buf.range_or_leased(vmm_lease.as_ref(), dev_off, len)?;
+                    let copy_res =
+                        ctx.copy_from_pinned(stream, &mut stage.slots[slot_idx], off, range);
+                    let fence_res = match (buf.vmm(), vmm_lease.as_ref()) {
+                        (Some(vmm), Some(l)) => vmm.record_lease_fence(ctx, l, stream).map(|_| ()),
+                        _ => Ok(()),
+                    };
+                    drop(vmm_lease);
+                    copy_res?;
+                    fence_res?;
                     off += len;
                 }
                 stream.record(&stage.done[slot_idx])?;
@@ -2070,8 +2721,24 @@ impl AsyncSnapshotImport {
                 let mut off = 0usize;
                 for &(target, dev_off, _, len) in &batch {
                     let buf = state.span_buffer(target)?;
-                    let range = buf.range(dev_off, len)?;
-                    ctx.copy_from_pinned(copy_stream, &mut stage.slots[slot_idx], off, range)?;
+                    let vmm_lease = buf
+                        .vmm()
+                        .map(|vmm| {
+                            vmm.acquire_lease(dev_off..dev_off + len, vmm.backing_generation())
+                        })
+                        .transpose()?;
+                    let range = buf.range_or_leased(vmm_lease.as_ref(), dev_off, len)?;
+                    let copy_res =
+                        ctx.copy_from_pinned(copy_stream, &mut stage.slots[slot_idx], off, range);
+                    let fence_res = match (buf.vmm(), vmm_lease.as_ref()) {
+                        (Some(vmm), Some(l)) => {
+                            vmm.record_lease_fence(ctx, l, copy_stream).map(|_| ())
+                        }
+                        _ => Ok(()),
+                    };
+                    drop(vmm_lease);
+                    copy_res?;
+                    fence_res?;
                     off += len;
                 }
                 copy_stream.record(&stage.done[slot_idx])?;
@@ -5281,5 +5948,222 @@ mod tests {
             );
             assert_eq!(other.epoch(), 0);
         }
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn c2_vmm_f16_state_elastic_grow_shrink_parity_r2c_and_ledger() {
+        use std::sync::Arc;
+
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerKind,
+        };
+        use crate::family::step::layout::StepStateLayout;
+        use crate::kernels::cuda::CudaContext;
+        use crate::kernels::vmm_core::{
+            VmmFallbackDecision, VmmFallbackReason, VmmRefusalReason, VmmSwitchConfig,
+            is_vmm_cancelled,
+        };
+
+        let ctx = CudaContext::new().expect("cuda context");
+        let caps = ctx.probe_vmm();
+        if !caps.supported {
+            return;
+        }
+        let stream = ctx.stream().expect("stream");
+        let live_start = crate::kernels::cuda::live_device_bytes();
+
+        let make_layout = |rows: usize| {
+            let row_shape = KvRowShape {
+                heads_kv: 2,
+                head_dim: 256,
+            };
+            StepStateLayout::builder(rows)
+                .attention_uniform(2, KvFormat::F16, row_shape, None)
+                .finalize()
+                .expect("f16 layout")
+        };
+
+        // 1. Default-off switch falls back cleanly to conventional F16 State.
+        let ledger_off = Arc::new(ResourceLedger::discrete(4u64 << 30, 0));
+        let owner_off = ledger_off.register_owner(ResourceOwnerKind::ProgressiveKv, "c2_f16_off");
+        let hooks_off = ledger_off.vmm_hooks(
+            owner_off,
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+        );
+        let (st_off, dec_off) = State::from_layout_vmm_f16(
+            &ctx,
+            hooks_off,
+            &make_layout(256),
+            4096,
+            VmmSwitchConfig::disabled(),
+            1,
+        )
+        .expect("fallback f16");
+        assert!(!st_off.is_vmm_f16());
+        assert_eq!(
+            dec_off,
+            VmmFallbackDecision::UseConventional {
+                reason: VmmFallbackReason::CapabilityRefused(VmmRefusalReason::SwitchDisabled),
+            }
+        );
+        drop(st_off);
+
+        // 2. Elastic VMM F16 State: zero-copy grow 256 -> 2048 -> 8192 and shrink 8192 -> 512.
+        // 1 row of F16 (2 heads * 256 dim * 2 B) = 1024 B/plane; 2048 rows = 2 MiB = 1 VMM chunk!
+        let ledger = Arc::new(ResourceLedger::discrete(4u64 << 30, 0));
+        let owner = ledger.register_owner(ResourceOwnerKind::ProgressiveKv, "c2_f16_vmm");
+        let hooks = ledger.vmm_hooks(
+            owner,
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+        );
+        let switch_on = VmmSwitchConfig::explicit_enabled();
+        let (mut vmm_st, dec_on) =
+            State::from_layout_vmm_f16(&ctx, hooks, &make_layout(256), 8192, switch_on, 1)
+                .expect("vmm f16 state");
+        assert!(dec_on.is_vmm());
+        assert!(vmm_st.is_vmm_f16());
+        assert_eq!(vmm_st.epoch(), 0);
+        assert_eq!(vmm_st.backing_generation(), 0);
+
+        let conv_st = State::from_layout(
+            &super::super::scratch::Zeroed(super::super::scratch::OnDevice(&ctx)),
+            &make_layout(256),
+        )
+        .expect("conv f16");
+
+        // Write identical non-zero pattern into first `fed = 200` rows of both VMM and Conv states.
+        let fed = 200usize;
+        let row_bytes = 2 * 256 * 2;
+        let pattern: Vec<u8> = (0..(fed * row_bytes))
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+        for slot in 0..2 {
+            vmm_st.keys[slot].write_at(&stream, 0, &pattern).unwrap();
+            vmm_st.values[slot]
+                .as_ref()
+                .unwrap()
+                .write_at(&stream, 0, &pattern)
+                .unwrap();
+            conv_st.keys[slot].write_at(&stream, 0, &pattern).unwrap();
+            conv_st.values[slot]
+                .as_ref()
+                .unwrap()
+                .write_at(&stream, 0, &pattern)
+                .unwrap();
+        }
+
+        // Export direct + staged snapshots BEFORE growth and verify exact parity vs conventional.
+        let mut stage = SnapshotStage::new(&ctx).expect("stage");
+        let snap_conv = conv_st.export_cuda_snapshot(&stream, fed).unwrap();
+        let snap_vmm_direct = vmm_st.export_cuda_snapshot(&stream, fed).unwrap();
+        let snap_vmm_staged = vmm_st
+            .export_cuda_snapshot_staged(&ctx, &stream, &mut stage, fed)
+            .unwrap();
+        assert_eq!(snap_vmm_direct.buffer(), snap_conv.buffer());
+        assert_eq!(snap_vmm_staged.buffer(), snap_conv.buffer());
+
+        // Start an R2c async snapshot import BEFORE resize; resize must advance backing_generation
+        // (preserving epoch) and cause the stale import to fail closed cleanly!
+        let mut stale_imp = vmm_st
+            .begin_cuda_snapshot_import_async(&snap_conv)
+            .expect("begin async import");
+        let epoch_before_grow = vmm_st.epoch();
+        let copy_stream = ctx.stream().expect("copy stream");
+
+        // Pre-cancelled resize leaves state and physical bytes completely unchanged.
+        let cancel_err = vmm_st
+            .resize_vmm_f16(8192, fed, 1, &|| true)
+            .expect_err("pre-cancelled resize must fail");
+        assert!(is_vmm_cancelled(&cancel_err));
+        assert_eq!(vmm_st.rows(), 256);
+
+        // Zero-copy grow 256 -> 8192 rows (maps 3 more 2 MiB chunks per plane * 4 planes = +24 MiB).
+        let grow_rep = vmm_st
+            .resize_vmm_f16(8192, fed, 1, &|| false)
+            .expect("vmm f16 grow");
+        assert_eq!(vmm_st.rows(), 8192);
+        assert_eq!(
+            vmm_st.epoch(),
+            epoch_before_grow,
+            "R2c Contract 4: VMM grow must preserve lifecycle epoch"
+        );
+        assert_eq!(vmm_st.backing_generation(), 1);
+        assert_eq!(grow_rep.avoided_copy_bytes, (fed * row_bytes * 4) as u64);
+        assert_eq!(
+            vmm_st.vmm_f16_avoided_copy_bytes(),
+            grow_rep.avoided_copy_bytes
+        );
+        assert!(grow_rep.new_physical_bytes > grow_rep.old_physical_bytes);
+
+        // Stale R2c async import begun before grow MUST fail closed!
+        assert!(matches!(
+            stale_imp.step(&vmm_st, &ctx, &copy_stream, &mut stage, 4, true),
+            Err(EngError::BadRequest(_))
+        ));
+        drop(stale_imp);
+
+        // Compare bit-exact parity of grown VMM state vs conventional `grow_cuda`!
+        let conv_grown = conv_st
+            .grow_cuda(&ctx, &stream, &make_layout(8192), fed)
+            .expect("conv grow_cuda");
+        let snap_after_grow = vmm_st.export_cuda_snapshot(&stream, fed).unwrap();
+        let snap_conv_grown = conv_grown.export_cuda_snapshot(&stream, fed).unwrap();
+        assert_eq!(snap_after_grow.buffer(), snap_conv_grown.buffer());
+
+        // Bidirectional physical tail contraction 8192 -> 512 rows reclaims physical VRAM while
+        // preserving `0..fed` and `epoch()`, advancing `backing_generation()` to 2!
+        let shrink_rep = vmm_st
+            .resize_vmm_f16(512, fed, 1, &|| false)
+            .expect("vmm f16 shrink");
+        assert_eq!(vmm_st.rows(), 512);
+        assert_eq!(vmm_st.epoch(), epoch_before_grow);
+        assert_eq!(vmm_st.backing_generation(), 2);
+        assert!(
+            shrink_rep.new_physical_bytes < shrink_rep.old_physical_bytes,
+            "shrink 8192->512 must release physical tail chunks"
+        );
+        let snap_after_shrink = vmm_st.export_cuda_snapshot(&stream, fed).unwrap();
+        assert_eq!(snap_after_shrink.buffer(), snap_conv.buffer());
+
+        // Fresh staged import after shrink succeeds cleanly.
+        vmm_st
+            .import_cuda_snapshot_staged(&ctx, &stream, &mut stage, &snap_conv)
+            .expect("staged import into VMM f16");
+        let snap_reimported = vmm_st.export_cuda_snapshot(&stream, fed).unwrap();
+        assert_eq!(snap_reimported.buffer(), snap_conv.buffer());
+
+        // Verify ResourceLedger GlobalKv backed_bytes matches exact physical device bytes.
+        let (phys_kv, _, _) = vmm_st.category_backed_bytes();
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv
+                )
+                .backed_bytes,
+            phys_kv
+        );
+
+        drop(stage);
+        drop(copy_stream);
+        drop(conv_grown);
+        drop(conv_st);
+        drop(vmm_st);
+        stream.synchronize().unwrap();
+        assert_eq!(crate::kernels::cuda::live_device_bytes(), live_start);
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv
+                )
+                .backed_bytes,
+            0
+        );
     }
 }

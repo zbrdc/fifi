@@ -49,8 +49,14 @@ pub(crate) struct LiveVmmDriver {
     sanitize_stream: DeviceStream,
     handle_sizes: RefCell<BTreeMap<u64, usize>>,
     fences: RefCell<BTreeMap<u64, DeviceEvent>>,
+    /// Reusable per-stream fence slot (`stream.id() -> (fence_id, armed_in_pending_fences)`),
+    /// eliminating per-launch `cudaEventCreate` churn and unbounded `pending_fences` growth on
+    /// hot-path decode while preserving FIFO multi-stream quiescence.
+    stream_fences: RefCell<BTreeMap<u64, (u64, bool)>>,
     next_fence_id: RefCell<u64>,
 }
+
+const MAX_REUSABLE_STREAM_FENCES: usize = 8;
 
 impl LiveVmmDriver {
     fn new(ctx: &CudaContext) -> Result<Self, EngError> {
@@ -60,16 +66,48 @@ impl LiveVmmDriver {
             sanitize_stream,
             handle_sizes: RefCell::new(BTreeMap::new()),
             fences: RefCell::new(BTreeMap::new()),
+            stream_fences: RefCell::new(BTreeMap::new()),
             next_fence_id: RefCell::new(0),
         })
     }
 
-    fn register_fence(&self, event: DeviceEvent) -> u64 {
+    fn record_stream_fence(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+    ) -> Result<(u64, bool), EngError> {
+        let sid = stream.id();
+        let cached = self.stream_fences.borrow().get(&sid).copied();
+        if let Some((fence_id, armed)) = cached {
+            let recorded = {
+                let fences = self.fences.borrow();
+                if let Some(event) = fences.get(&fence_id) {
+                    stream.record(event)?;
+                    true
+                } else {
+                    false
+                }
+            };
+            if recorded {
+                if !armed {
+                    self.stream_fences
+                        .borrow_mut()
+                        .insert(sid, (fence_id, true));
+                    return Ok((fence_id, true));
+                }
+                return Ok((fence_id, false));
+            }
+        }
+        let event = ctx.host_sync_event()?;
+        stream.record(&event)?;
         let mut next = self.next_fence_id.borrow_mut();
         *next = next.saturating_add(1);
-        let id = *next;
-        self.fences.borrow_mut().insert(id, event);
-        id
+        let fence_id = *next;
+        self.fences.borrow_mut().insert(fence_id, event);
+        self.stream_fences
+            .borrow_mut()
+            .insert(sid, (fence_id, true));
+        Ok((fence_id, true))
     }
 
     fn map_raw_status(status: c_int) -> VmmDriverError {
@@ -190,8 +228,23 @@ impl VmmDriverOps for LiveVmmDriver {
         };
         match sync_res {
             Ok(()) => {
-                // Remove and destroy the event ONLY after hardware completion is confirmed.
-                let _ = self.fences.borrow_mut().remove(&fence_id);
+                // Disarm ONLY after hardware completion is confirmed; retain up to
+                // MAX_REUSABLE_STREAM_FENCES completed events per buffer for zero-alloc reuse.
+                let mut stream_fences = self.stream_fences.borrow_mut();
+                let evict = self.fences.borrow().len() > MAX_REUSABLE_STREAM_FENCES;
+                let owner_sid = stream_fences
+                    .iter()
+                    .find_map(|(&sid, &(fid, _))| (fid == fence_id).then_some(sid));
+                if evict {
+                    if let Some(sid) = owner_sid {
+                        stream_fences.remove(&sid);
+                    }
+                    let _ = self.fences.borrow_mut().remove(&fence_id);
+                } else if let Some(sid) = owner_sid {
+                    stream_fences.insert(sid, (fence_id, false));
+                } else {
+                    let _ = self.fences.borrow_mut().remove(&fence_id);
+                }
                 Ok(())
             }
             Err(err) => Err(Self::map_eng_err(err)),
@@ -279,6 +332,12 @@ impl DeviceVmmBuffer {
         self.core.as_ref().map_or(0, VmmBackingCore::logical_bytes)
     }
 
+    pub(crate) fn reserved_va_bytes(&self) -> usize {
+        self.core
+            .as_ref()
+            .map_or(0, VmmBackingCore::reserved_va_bytes)
+    }
+
     pub(crate) fn chunk_bytes(&self) -> usize {
         self.core.as_ref().map_or(0, VmmBackingCore::chunk_bytes)
     }
@@ -330,6 +389,22 @@ impl DeviceVmmBuffer {
             .map_chunks_pre_reserved(chunk_range, tenant_epoch, subdivider, cancelled)
     }
 
+    pub(crate) fn map_chunk_list_pre_reserved(
+        &mut self,
+        chunk_indices: &[usize],
+        tenant_epoch: u64,
+        subdivider: &mut VmmCreditSubdivider<'_, ResourceLedgerVmmHooks>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64, EngError> {
+        ensure_usable(&TERMINAL)?;
+        self.core_mut()?.map_chunk_list_pre_reserved(
+            chunk_indices,
+            tenant_epoch,
+            subdivider,
+            cancelled,
+        )
+    }
+
     pub(crate) fn set_chunk_occupied_bytes(
         &mut self,
         chunk_idx: usize,
@@ -364,6 +439,15 @@ impl DeviceVmmBuffer {
         self.core_mut()?.unmap_chunks(chunk_range, cancelled)
     }
 
+    pub(crate) fn unmap_chunk_list(
+        &mut self,
+        chunk_indices: &[usize],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64, EngError> {
+        ensure_usable(&TERMINAL)?;
+        self.core_mut()?.unmap_chunk_list(chunk_indices, cancelled)
+    }
+
     pub(crate) fn acquire_lease(
         &self,
         byte_range: Range<usize>,
@@ -371,6 +455,22 @@ impl DeviceVmmBuffer {
     ) -> Result<VmmBackingLease, EngError> {
         ensure_usable(&TERMINAL)?;
         self.core()?.acquire_lease(byte_range, expected_generation)
+    }
+
+    pub(crate) fn acquire_strided_lease(
+        &self,
+        head_count: usize,
+        head_stride_bytes: usize,
+        mapped_bytes_per_head: usize,
+        expected_generation: u64,
+    ) -> Result<VmmBackingLease, EngError> {
+        ensure_usable(&TERMINAL)?;
+        self.core()?.acquire_strided_lease(
+            head_count,
+            head_stride_bytes,
+            mapped_bytes_per_head,
+            expected_generation,
+        )
     }
 
     pub(crate) fn graph_binding(&self) -> Result<VmmGraphBinding, EngError> {
@@ -404,11 +504,35 @@ impl DeviceVmmBuffer {
         same_adapter(&self.lease, stream.lease(), "stream")?;
         let core = self.core()?;
         self.validate_active_lease(core, lease)?;
-        let event = ctx.host_sync_event()?;
-        stream.record(&event)?;
-        let fence_id = core.driver().register_fence(event);
-        lease.attach_async_fence(fence_id);
+        let (fence_id, newly_armed) = core.driver().record_stream_fence(ctx, stream)?;
+        if newly_armed {
+            lease.attach_async_fence(fence_id);
+        }
         Ok(fence_id)
+    }
+
+    /// Capture-aware variant of [`Self::record_lease_fence`]: during CUDA Graph capture no kernels
+    /// execute on hardware (the graph binding is verified and fenced on replay instead), so this
+    /// validates adapter and lease ownership and returns `Ok(None)`; outside capture it records
+    /// the reusable per-stream [`DeviceEvent`] fence.
+    pub(crate) fn record_lease_fence_if_not_capturing(
+        &self,
+        ctx: &CudaContext,
+        lease: &VmmBackingLease,
+        stream: &DeviceStream,
+    ) -> Result<Option<u64>, EngError> {
+        ensure_usable(&TERMINAL)?;
+        same_adapter(&self.lease, stream.lease(), "stream")?;
+        let core = self.core()?;
+        self.validate_active_lease(core, lease)?;
+        if graph::window_open() {
+            return Ok(None);
+        }
+        let (fence_id, newly_armed) = core.driver().record_stream_fence(ctx, stream)?;
+        if newly_armed {
+            lease.attach_async_fence(fence_id);
+        }
+        Ok(Some(fence_id))
     }
 
     /// Stream-ordered byte fill over a leased published range (capture-legal launch-only).
@@ -556,6 +680,32 @@ impl DeviceVmmBuffer {
                 "stale VMM backing lease generation {} (current {})",
                 lease.generation(),
                 core.backing_generation()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validates that `lease` is active, belongs to this buffer's gate, matches the current
+    /// `backing_generation`, and completely covers `[offset .. offset + bytes)` (`bytes > 0`).
+    pub(crate) fn validate_submission_range(
+        &self,
+        lease: &VmmBackingLease,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<(), EngError> {
+        let core = self.core()?;
+        self.validate_submission_lease(core, lease)?;
+        let end = offset
+            .checked_add(bytes)
+            .ok_or_else(|| EngError::BadRequest("VMM leased range overflow".to_owned()))?;
+        let lease_end = lease
+            .offset()
+            .checked_add(lease.bytes())
+            .ok_or_else(|| EngError::BadRequest("VMM lease span overflow".to_owned()))?;
+        if bytes == 0 || offset < lease.offset() || end > lease_end {
+            return Err(EngError::BadRequest(format!(
+                "VMM leased range [{offset}..{end}) lies outside lease [{}..{lease_end})",
+                lease.offset()
             )));
         }
         Ok(())
@@ -756,6 +906,18 @@ impl CudaContext {
         requested_chunk_bytes: Option<usize>,
     ) -> Result<DeviceVmmBuffer, EngError> {
         DeviceVmmBuffer::reserve(self, hooks, logical_bytes, requested_chunk_bytes)
+    }
+
+    /// Reserves a VMM-backed [`DeviceBuffer`] with zero initial physical backing (callers map
+    /// chunks explicitly via `buf.vmm_mut()`).
+    pub(crate) fn allocate_vmm_reserved(
+        &self,
+        hooks: ResourceLedgerVmmHooks,
+        logical_bytes: usize,
+        requested_chunk_bytes: Option<usize>,
+    ) -> Result<DeviceBuffer, EngError> {
+        let vmm = DeviceVmmBuffer::reserve(self, hooks, logical_bytes, requested_chunk_bytes)?;
+        Ok(DeviceBuffer::from_vmm(vmm))
     }
 
     /// Allocates a VMM-backed [`DeviceBuffer`] bound to [`ResourceLedgerVmmHooks`] when

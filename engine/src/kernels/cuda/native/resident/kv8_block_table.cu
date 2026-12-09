@@ -134,6 +134,9 @@ struct ChunkArgs {
     unsigned short *v_scales;
     const uint32_t *block_table;
     int *status;
+    size_t code_head_cells;
+    size_t scale_head_cells;
+    size_t block_stride_cells;
     int pos0, t, n_kv_head, head_dim, total_blocks, max_blocks, code_scale;
 };
 
@@ -150,12 +153,11 @@ __global__ void kv8_bt_chunk_k(ChunkArgs a) {
         }
         return;
     }
-    const size_t cells = (size_t)a.total_blocks * kBlockTokens;
-    const size_t cell = ((size_t)pb << kBlockShift) | (size_t)(pos & kBlockMask);
+    const size_t cell = (size_t)pb * a.block_stride_cells + (size_t)(pos & kBlockMask);
     const int groups = a.head_dim / kQuant;
     const size_t in_at = ((size_t)row * a.n_kv_head + kvh) * a.head_dim + d;
-    const size_t code_at = (size_t)kvh * cells * a.head_dim + cell * a.head_dim + d;
-    const size_t scale_at = (size_t)kvh * cells * groups + cell * groups + d / kQuant;
+    const size_t code_at = (size_t)kvh * a.code_head_cells * a.head_dim + cell * a.head_dim + d;
+    const size_t scale_at = (size_t)kvh * a.scale_head_cells * groups + cell * groups + d / kQuant;
     const float kx = a.k[in_at], vx = a.v[in_at];
     const float kmax = warp_max_nan(fabsf(kx));
     const float vmax = warp_max_nan(fabsf(vx));
@@ -181,6 +183,9 @@ struct AppendMultiArgs {
     signed char *v_codes;
     unsigned short *v_scales;
     const inference_cuda_kv8_bt_row *rows;
+    size_t code_head_cells;
+    size_t scale_head_cells;
+    size_t block_stride_cells;
     int n, n_kv_head, head_dim, total_blocks, code_scale;
 };
 
@@ -202,12 +207,11 @@ __global__ void kv8_bt_append_multi_k(AppendMultiArgs a) {
         }
         return;
     }
-    const size_t cells = (size_t)a.total_blocks * kBlockTokens;
-    const size_t cell = ((size_t)pb << kBlockShift) | (size_t)(pos & kBlockMask);
+    const size_t cell = (size_t)pb * a.block_stride_cells + (size_t)(pos & kBlockMask);
     const int groups = a.head_dim / kQuant;
     const size_t in_at = ((size_t)r * a.n_kv_head + kvh) * a.head_dim + d;
-    const size_t code_at = (size_t)kvh * cells * a.head_dim + cell * a.head_dim + d;
-    const size_t scale_at = (size_t)kvh * cells * groups + cell * groups + d / kQuant;
+    const size_t code_at = (size_t)kvh * a.code_head_cells * a.head_dim + cell * a.head_dim + d;
+    const size_t scale_at = (size_t)kvh * a.scale_head_cells * groups + cell * groups + d / kQuant;
     const float kx = a.k[in_at], vx = a.v[in_at];
     const float kmax = warp_max_nan(fabsf(kx));
     const float vmax = warp_max_nan(fabsf(vx));
@@ -232,20 +236,22 @@ struct CopyBlockArgs {
     unsigned short *k_scales;
     signed char *v_codes;
     unsigned short *v_scales;
+    size_t code_head_cells;
+    size_t scale_head_cells;
+    size_t block_stride_cells;
     int n_kv_head, head_dim, total_blocks, src_block, dst_block, valid_tokens;
 };
 
 __global__ void kv8_bt_copy_block_k(CopyBlockArgs a) {
     const int kvh = blockIdx.x, tok = blockIdx.y, d = threadIdx.x;
-    const size_t cells = (size_t)a.total_blocks * kBlockTokens;
-    const size_t src_cell = ((size_t)a.src_block << kBlockShift) + tok;
-    const size_t dst_cell = ((size_t)a.dst_block << kBlockShift) + tok;
-    const size_t code_base = (size_t)kvh * cells * a.head_dim + d;
+    const size_t src_cell = (size_t)a.src_block * a.block_stride_cells + tok;
+    const size_t dst_cell = (size_t)a.dst_block * a.block_stride_cells + tok;
+    const size_t code_base = (size_t)kvh * a.code_head_cells * a.head_dim + d;
     a.k_codes[code_base + dst_cell * a.head_dim] = a.k_codes[code_base + src_cell * a.head_dim];
     a.v_codes[code_base + dst_cell * a.head_dim] = a.v_codes[code_base + src_cell * a.head_dim];
     if ((d & (kQuant - 1)) == 0) {
         const int groups = a.head_dim / kQuant;
-        const size_t scale_base = (size_t)kvh * cells * groups + (d / kQuant);
+        const size_t scale_base = (size_t)kvh * a.scale_head_cells * groups + (d / kQuant);
         a.k_scales[scale_base + dst_cell * groups] = a.k_scales[scale_base + src_cell * groups];
         a.v_scales[scale_base + dst_cell * groups] = a.v_scales[scale_base + src_cell * groups];
     }
@@ -263,6 +269,9 @@ struct DecodeMultiArgs {
     const inference_cuda_kv8_bt_row *rows;
     float *part;
     float *out;
+    size_t code_head_cells;
+    size_t scale_head_cells;
+    size_t block_stride_cells;
     int n, ld, n_head, n_kv_head, total_blocks, max_splits, min_keys, window;
     float scale;
 };
@@ -296,9 +305,8 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
     }
     const int k_begin = s * chunk, k_end = min(count, k_begin + chunk);
     const int groups = D / kQuant;
-    const size_t cells = (size_t)a.total_blocks * kBlockTokens;
-    const size_t code_stride = cells * D;
-    const size_t scale_stride = cells * groups;
+    const size_t code_stride = a.code_head_cells * D;
+    const size_t scale_stride = a.scale_head_cells * groups;
 
     float4 qv[G][NCH];
 #pragma unroll
@@ -340,8 +348,8 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
             poisoned = true;
             break;
         }
-        const size_t phys0 = ((size_t)pb0 << kBlockShift) + off0;
-        const size_t phys1 = ((size_t)pb1 << kBlockShift);
+        const size_t phys0 = (size_t)pb0 * a.block_stride_cells + off0;
+        const size_t phys1 = (size_t)pb1 * a.block_stride_cells;
         const int split_j = kBlockTokens - off0;
 
         // Phase 1: scores. Each warp scores 8 keys of the tile.
@@ -518,6 +526,32 @@ bool valid_append_geom(int n_kv_head, int head_dim, int total_blocks, int code_s
            (code_scale == kStoredHalf || code_scale == kUnroundedF32);
 }
 
+bool valid_layout_strides(int layout_mode, int total_blocks, int code_stride_blocks,
+                          int scale_stride_blocks) {
+    if (layout_mode == INFERENCE_CUDA_KV8_BT_LAYOUT_HEAD_MAJOR) {
+        return code_stride_blocks >= total_blocks && code_stride_blocks <= kMaxBlocks &&
+               scale_stride_blocks >= total_blocks && scale_stride_blocks <= kMaxBlocks;
+    }
+    if (layout_mode == INFERENCE_CUDA_KV8_BT_LAYOUT_BLOCK_MAJOR) {
+        return code_stride_blocks == total_blocks && scale_stride_blocks == total_blocks;
+    }
+    return false;
+}
+
+void compute_layout_strides(int layout_mode, int n_kv_head, int code_stride_blocks,
+                            int scale_stride_blocks, size_t &code_head_cells,
+                            size_t &scale_head_cells, size_t &block_stride_cells) {
+    if (layout_mode == INFERENCE_CUDA_KV8_BT_LAYOUT_HEAD_MAJOR) {
+        code_head_cells = (size_t)code_stride_blocks * kBlockTokens;
+        scale_head_cells = (size_t)scale_stride_blocks * kBlockTokens;
+        block_stride_cells = (size_t)kBlockTokens;
+    } else {
+        code_head_cells = (size_t)kBlockTokens;
+        scale_head_cells = (size_t)kBlockTokens;
+        block_stride_cells = (size_t)n_kv_head * kBlockTokens;
+    }
+}
+
 template <int D, int G>
 Failure launch_decode_spec(const DecodeMultiArgs &a, cudaStream_t s) {
     Failure failure;
@@ -568,9 +602,8 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
     const uint32_t *bt0 = (const uint32_t *)rw0.block_table;
     const int shared_blocks = a.shared_prefix_tokens >> kBlockShift;
 
-    const size_t cells = (size_t)a.base.total_blocks * kBlockTokens;
-    const size_t code_stride = cells * D;
-    const size_t scale_stride = cells * kGroups;
+    const size_t code_stride = a.base.code_head_cells * D;
+    const size_t scale_stride = a.base.scale_head_cells * kGroups;
 
     float acc[kCascadeM][VDIMS][G];
     float m_run[kCascadeM];
@@ -602,8 +635,8 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
             poisoned = true;
             break;
         }
-        const size_t phys0 = ((size_t)pb0 << kBlockShift) + off0;
-        const size_t phys1 = ((size_t)pb1 << kBlockShift);
+        const size_t phys0 = (size_t)pb0 * a.base.block_stride_cells + off0;
+        const size_t phys1 = (size_t)pb1 * a.base.block_stride_cells;
         const int split_j = kBlockTokens - off0;
 
         // Cooperative HBM load of K tile ONCE for all m_seq sequences in this CTA group.
@@ -836,9 +869,8 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
     }
     const int k_begin = s * chunk, k_end = min(count, k_begin + chunk);
     const int groups = D / kQuant;
-    const size_t cells = (size_t)a.base.total_blocks * kBlockTokens;
-    const size_t code_stride = cells * D;
-    const size_t scale_stride = cells * groups;
+    const size_t code_stride = a.base.code_head_cells * D;
+    const size_t scale_stride = a.base.scale_head_cells * groups;
 
     float4 qv[G][NCH];
 #pragma unroll
@@ -879,8 +911,8 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
             poisoned = true;
             break;
         }
-        const size_t phys0 = ((size_t)pb0 << kBlockShift) + off0;
-        const size_t phys1 = ((size_t)pb1 << kBlockShift);
+        const size_t phys0 = (size_t)pb0 * a.base.block_stride_cells + off0;
+        const size_t phys1 = (size_t)pb1 * a.base.block_stride_cells;
         const int split_j = kBlockTokens - off0;
 
 #pragma unroll
@@ -1074,6 +1106,9 @@ struct PrefillArgs {
     const unsigned short *v_scales;
     const uint32_t *block_table;
     float *out;
+    size_t code_head_cells;
+    size_t scale_head_cells;
+    size_t block_stride_cells;
     int pos0, m, ld, n_head, n_kv_head, total_blocks, max_blocks, window;
     float scale;
 };
@@ -1111,9 +1146,8 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
     const int count = a.window > 0 ? min(kv_len, a.window) : kv_len;
     const int first = kv_len - count;
     const int groups = D / kQuant;
-    const size_t cells = (size_t)a.total_blocks * kBlockTokens;
-    const size_t code_stride = cells * D;
-    const size_t scale_stride = cells * groups;
+    const size_t code_stride = a.code_head_cells * D;
+    const size_t scale_stride = a.scale_head_cells * groups;
 
     float4 qv[G][NCH];
 #pragma unroll
@@ -1154,8 +1188,8 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
             poisoned = true;
             break;
         }
-        const size_t phys0 = ((size_t)pb0 << kBlockShift) + off0;
-        const size_t phys1 = ((size_t)pb1 << kBlockShift);
+        const size_t phys0 = (size_t)pb0 * a.block_stride_cells + off0;
+        const size_t phys1 = (size_t)pb1 * a.block_stride_cells;
         const int split_j = kBlockTokens - off0;
 
 #pragma unroll
@@ -1302,8 +1336,9 @@ extern "C" int inference_cuda_kv8_bt_chunk_launch(const inference_cuda_kv8_bt_ch
             !aligned_to(in->status, 4) ||
             !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales) ||
             in->pos0 < 0 || in->t < 1 || in->t > kMaxChunk || in->max_blocks < 1 ||
-            in->reserved != 0 ||
-            !valid_append_geom(in->n_kv_head, in->head_dim, in->total_blocks, in->code_scale)) {
+            !valid_append_geom(in->n_kv_head, in->head_dim, in->total_blocks, in->code_scale) ||
+            !valid_layout_strides(in->layout_mode, in->total_blocks, in->code_stride_blocks,
+                                  in->scale_stride_blocks)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         ChunkArgs a = {};
@@ -1315,6 +1350,9 @@ extern "C" int inference_cuda_kv8_bt_chunk_launch(const inference_cuda_kv8_bt_ch
         a.v_scales = (unsigned short *)in->v_scales;
         a.block_table = (const uint32_t *)in->block_table;
         a.status = (int *)in->status;
+        compute_layout_strides(in->layout_mode, in->n_kv_head, in->code_stride_blocks,
+                               in->scale_stride_blocks, a.code_head_cells, a.scale_head_cells,
+                               a.block_stride_cells);
         a.pos0 = in->pos0;
         a.t = in->t;
         a.n_kv_head = in->n_kv_head;
@@ -1340,8 +1378,10 @@ extern "C" int inference_cuda_kv8_bt_append_multi_launch(
             in->rows == nullptr || !aligned_to(in->k, 4) || !aligned_to(in->v, 4) ||
             !aligned_to(in->rows, 8) ||
             !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales) || in->n < 1 ||
-            in->n > INFERENCE_CUDA_KV8_BT_MAX_ROWS || in->reserved != 0 ||
-            !valid_append_geom(in->n_kv_head, in->head_dim, in->total_blocks, in->code_scale)) {
+            in->n > INFERENCE_CUDA_KV8_BT_MAX_ROWS ||
+            !valid_append_geom(in->n_kv_head, in->head_dim, in->total_blocks, in->code_scale) ||
+            !valid_layout_strides(in->layout_mode, in->total_blocks, in->code_stride_blocks,
+                                  in->scale_stride_blocks)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         AppendMultiArgs a = {};
@@ -1352,6 +1392,9 @@ extern "C" int inference_cuda_kv8_bt_append_multi_launch(
         a.v_codes = (signed char *)in->v_codes;
         a.v_scales = (unsigned short *)in->v_scales;
         a.rows = in->rows;
+        compute_layout_strides(in->layout_mode, in->n_kv_head, in->code_stride_blocks,
+                               in->scale_stride_blocks, a.code_head_cells, a.scale_head_cells,
+                               a.block_stride_cells);
         a.n = in->n;
         a.n_kv_head = in->n_kv_head;
         a.head_dim = in->head_dim;
@@ -1389,7 +1432,10 @@ extern "C" int inference_cuda_kv8_bt_decode_multi_launch(
             in->n > INFERENCE_CUDA_KV8_BT_MAX_ROWS || in->n_kv_head < 1 ||
             in->n_kv_head > kMaxKvHeads || in->total_blocks < 2 || in->total_blocks > kMaxBlocks ||
             in->max_splits < 1 || in->max_splits > kMaxSplits || in->min_keys < kTile ||
-            in->min_keys % kTile != 0 || in->min_keys > (1 << 20) || in->window < 0) {
+            in->min_keys % kTile != 0 || in->min_keys > (1 << 20) || in->window < 0 ||
+            in->reserved != 0 ||
+            !valid_layout_strides(in->layout_mode, in->total_blocks, in->code_stride_blocks,
+                                  in->scale_stride_blocks)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         DecodeMultiArgs a = {};
@@ -1402,6 +1448,9 @@ extern "C" int inference_cuda_kv8_bt_decode_multi_launch(
         a.rows = in->rows;
         a.part = (float *)in->part;
         a.out = (float *)in->out;
+        compute_layout_strides(in->layout_mode, in->n_kv_head, in->code_stride_blocks,
+                               in->scale_stride_blocks, a.code_head_cells, a.scale_head_cells,
+                               a.block_stride_cells);
         a.n = in->n;
         a.ld = in->ld;
         a.n_head = in->n_head;
@@ -1459,7 +1508,10 @@ extern "C" int inference_cuda_kv8_bt_cascade_decode_multi_launch(
             in->n > INFERENCE_CUDA_KV8_BT_MAX_ROWS || in->n_kv_head < 1 ||
             in->n_kv_head > kMaxKvHeads || in->total_blocks < 2 || in->total_blocks > kMaxBlocks ||
             in->max_splits < 2 || in->max_splits > kMaxSplits || in->min_keys < kTile ||
-            in->min_keys % kTile != 0 || in->min_keys > (1 << 20) || in->window != 0) {
+            in->min_keys % kTile != 0 || in->min_keys > (1 << 20) || in->window != 0 ||
+            in->reserved != 0 ||
+            !valid_layout_strides(in->layout_mode, in->total_blocks, in->code_stride_blocks,
+                                  in->scale_stride_blocks)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         CascadeDecodeArgs ca = {};
@@ -1472,6 +1524,9 @@ extern "C" int inference_cuda_kv8_bt_cascade_decode_multi_launch(
         ca.base.rows = in->rows;
         ca.base.part = (float *)in->part;
         ca.base.out = (float *)in->out;
+        compute_layout_strides(in->layout_mode, in->n_kv_head, in->code_stride_blocks,
+                               in->scale_stride_blocks, ca.base.code_head_cells,
+                               ca.base.scale_head_cells, ca.base.block_stride_cells);
         ca.base.n = in->n;
         ca.base.ld = in->ld;
         ca.base.n_head = in->n_head;
@@ -1515,7 +1570,9 @@ extern "C" int inference_cuda_kv8_bt_copy_block_launch(
             in->total_blocks > kMaxBlocks || in->src_block < 1 ||
             in->src_block >= in->total_blocks || in->dst_block < 1 ||
             in->dst_block >= in->total_blocks || in->src_block == in->dst_block ||
-            in->valid_tokens < 1 || in->valid_tokens > kBlockTokens) {
+            in->valid_tokens < 1 || in->valid_tokens > kBlockTokens || in->reserved != 0 ||
+            !valid_layout_strides(in->layout_mode, in->total_blocks, in->code_stride_blocks,
+                                  in->scale_stride_blocks)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         CopyBlockArgs a = {};
@@ -1523,6 +1580,9 @@ extern "C" int inference_cuda_kv8_bt_copy_block_launch(
         a.k_scales = (unsigned short *)in->k_scales;
         a.v_codes = (signed char *)in->v_codes;
         a.v_scales = (unsigned short *)in->v_scales;
+        compute_layout_strides(in->layout_mode, in->n_kv_head, in->code_stride_blocks,
+                               in->scale_stride_blocks, a.code_head_cells, a.scale_head_cells,
+                               a.block_stride_cells);
         a.n_kv_head = in->n_kv_head;
         a.head_dim = in->head_dim;
         a.total_blocks = in->total_blocks;
@@ -1559,7 +1619,10 @@ extern "C" int inference_cuda_kv8_bt_prefill_launch(
         const bool gate_ok = in->proj == nullptr || in->ld >= in->n_head * 2 * in->head_dim;
         if (!dim_ok || !scale_ok || !gate_ok || in->pos0 < 0 || in->m < 1 || in->m > kMaxChunk ||
             in->n_kv_head < 1 || in->n_kv_head > kMaxKvHeads || in->total_blocks < 2 ||
-            in->total_blocks > kMaxBlocks || in->max_blocks < 1 || in->window < 0) {
+            in->total_blocks > kMaxBlocks || in->max_blocks < 1 || in->window < 0 ||
+            in->reserved != 0 ||
+            !valid_layout_strides(in->layout_mode, in->total_blocks, in->code_stride_blocks,
+                                  in->scale_stride_blocks)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         PrefillArgs a = {};
@@ -1571,6 +1634,9 @@ extern "C" int inference_cuda_kv8_bt_prefill_launch(
         a.v_scales = (const unsigned short *)in->v_scales;
         a.block_table = (const uint32_t *)in->block_table;
         a.out = (float *)in->out;
+        compute_layout_strides(in->layout_mode, in->n_kv_head, in->code_stride_blocks,
+                               in->scale_stride_blocks, a.code_head_cells, a.scale_head_cells,
+                               a.block_stride_cells);
         a.pos0 = in->pos0;
         a.m = in->m;
         a.ld = in->ld;

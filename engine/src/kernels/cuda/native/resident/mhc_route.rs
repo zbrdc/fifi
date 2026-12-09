@@ -261,7 +261,7 @@ pub(in crate::kernels::cuda) fn mhc_merge_launch(
         // one row's halves are two apart ranges, and a chunk's halves interleave inside their
         // [a || b] rows.
         || !streams_apart(
-            std::ptr::eq(io.a.device, io.b.device),
+            io.a.same_allocation(&io.b),
             io.a.offset,
             io.b.offset,
             io.rows,

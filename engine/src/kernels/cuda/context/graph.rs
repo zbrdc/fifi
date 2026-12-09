@@ -226,7 +226,16 @@ impl CudaContext {
         same_adapter(&self.lease, stream.lease(), "stream")?;
         ensure_closed("a nested capture")?;
         for pin in plan.pins {
-            self.owned(pin)?;
+            if let Some(vmm) = pin.vmm() {
+                same_adapter(&self.lease, &pin.lease, "buffer")?;
+                if vmm.is_poisoned() {
+                    return Err(EngError::BadRequest(
+                        "cannot pin a poisoned VMM buffer in a CUDA graph".to_owned(),
+                    ));
+                }
+            } else {
+                self.owned(pin)?;
+            }
         }
         let stream_raw = stream.raw()?;
         let _dispatch = self.enter()?;

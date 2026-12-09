@@ -24,7 +24,7 @@ use super::stream::{DeviceEvent, DeviceStream, release, same_adapter};
 use super::{CudaContext, DeviceRange, LIVE_PINNED, device_error};
 use crate::EngError;
 use crate::kernels::cuda::guard::Lease;
-use crate::kernels::cuda::native::resident::{self, RawPinned, RawRange};
+use crate::kernels::cuda::native::resident::{self, RawPinned};
 use crate::kernels::cuda::{TERMINAL, ensure_usable};
 
 /// Bytes of the word: a little-endian `i32` token, then an `i32` status.
@@ -78,7 +78,6 @@ impl CudaContext {
         ensure_closed("a word copy")?;
         same_adapter(&self.lease, &word.lease, "pinned word")?;
         same_adapter(&self.lease, stream.lease(), "stream")?;
-        let device = self.owned(src.buffer())?;
         if src.bytes() < WORD_BYTES || !src.offset().is_multiple_of(4) {
             return Err(EngError::BadRequest(format!(
                 "the CUDA word copy needs 8 bytes at a 4-byte aligned offset, got {} bytes at offset {}",
@@ -91,8 +90,7 @@ impl CudaContext {
                 "the CUDA pinned word still holds a copy that was not read".to_owned(),
             ));
         }
-        let range = RawRange::new(device, src.offset(), WORD_BYTES)
-            .ok_or_else(|| EngError::BadRequest("the CUDA word range is not valid".to_owned()))?;
+        let range = self.raw_range(&src.slice(0, WORD_BYTES)?)?;
         let (stream_raw, word_raw) = (stream.raw()?, word.raw()?);
         let _dispatch = self.enter()?;
         resident::copy_d2h_async(word_raw, range, stream_raw).map_err(device_error)?;

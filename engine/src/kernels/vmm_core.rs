@@ -65,6 +65,32 @@ pub(crate) struct VmmSwitchConfig {
 }
 
 impl VmmSwitchConfig {
+    /// Default-off configuration (unset / `auto` with `qualified_default == false`).
+    pub(crate) const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            explicit_override: None,
+        }
+    }
+
+    /// Explicit opt-in (`FIFI_CUDA_VMM=1`).
+    #[cfg(test)]
+    pub(crate) const fn explicit_enabled() -> Self {
+        Self {
+            enabled: true,
+            explicit_override: Some(true),
+        }
+    }
+
+    /// Explicit rollback (`FIFI_CUDA_VMM=0`).
+    #[cfg(test)]
+    pub(crate) const fn explicit_disabled() -> Self {
+        Self {
+            enabled: false,
+            explicit_override: Some(false),
+        }
+    }
+
     /// Qualified automatic default for the VMM substrate: remains `false` until independent
     /// combined-stack production qualification promotes a specific operating envelope.
     pub(crate) const fn qualified_default() -> bool {
@@ -244,6 +270,19 @@ pub(crate) enum VmmFallbackDecision {
     UseConventional {
         reason: VmmFallbackReason,
     },
+}
+
+impl VmmFallbackDecision {
+    pub(crate) const fn is_vmm(&self) -> bool {
+        matches!(self, Self::UseVmm { .. })
+    }
+
+    pub(crate) const fn reason_str(&self) -> &'static str {
+        match self {
+            Self::UseVmm { .. } => "vmm_enabled",
+            Self::UseConventional { reason } => reason.as_str(),
+        }
+    }
 }
 
 /// Evaluates whether an allocation request should use VMM or fall back to conventional backing.
@@ -1280,6 +1319,31 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
             .try_acquire_lease(self.va_base, byte_range, expected_generation, published)
     }
 
+    /// Acquires an authoritative [`VmmBackingLease`] covering `head_count` strided head windows
+    /// `[h * head_stride_bytes .. h * head_stride_bytes + mapped_bytes_per_head)` inside one
+    /// fixed-VA `HeadMajorFixedVaStride` reservation. Every active head window must be fully
+    /// `Published`; unmapped inter-head holes remain unmapped (`PROT_NONE` defense-in-depth).
+    pub(crate) fn acquire_strided_lease(
+        &self,
+        head_count: usize,
+        head_stride_bytes: usize,
+        mapped_bytes_per_head: usize,
+        expected_generation: u64,
+    ) -> Result<VmmBackingLease, EngError> {
+        let total_va = head_count.saturating_mul(head_stride_bytes);
+        let published = head_count > 0
+            && mapped_bytes_per_head > 0
+            && mapped_bytes_per_head <= head_stride_bytes
+            && total_va <= self.reserved_va_bytes
+            && (0..head_count).all(|h| {
+                let start = h * head_stride_bytes;
+                self.range_is_published(&(start..start + mapped_bytes_per_head))
+            });
+        let span = if published { 0..total_va } else { 0..0 };
+        self.gate
+            .try_acquire_lease(self.va_base, span, expected_generation, published)
+    }
+
     /// Captures a strict generation-based graph binding for the current published layout.
     pub(crate) fn graph_binding(&self) -> Result<VmmGraphBinding, EngError> {
         if self.gate.is_closed() || self.gate.is_poisoned() || self.gate.is_mutating() {
@@ -1324,11 +1388,24 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
         tenant_epoch: u64,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<u64, EngError> {
-        self.validate_map_range(&chunk_range)?;
+        let indices: Vec<usize> = chunk_range.collect();
+        self.map_chunk_list(&indices, tenant_epoch, cancelled)
+    }
+
+    /// Maps, grants access, sanitizes, and publishes a distinct set of `chunk_indices` (used by
+    /// both contiguous `BlockMajorSlab` and strided `HeadMajorFixedVaStride` growth) atomically
+    /// using standalone admission via `self.hooks`.
+    pub(crate) fn map_chunk_list(
+        &mut self,
+        chunk_indices: &[usize],
+        tenant_epoch: u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64, EngError> {
+        self.validate_map_indices(chunk_indices)?;
         if cancelled() {
             return Err(vmm_cancelled_error());
         }
-        let total_bytes = (chunk_range.len() as u64)
+        let total_bytes = (chunk_indices.len() as u64)
             .checked_mul(self.chunk_bytes as u64)
             .ok_or_else(|| EngError::MemoryPlan("VMM chunk byte count overflow".to_owned()))?;
         let credit = self.hooks.reserve_physical(total_bytes)?;
@@ -1337,7 +1414,8 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
             base_id: credit.id,
             remaining_bytes: total_bytes,
         };
-        let res = self.map_chunks_with_source(chunk_range, tenant_epoch, cancelled, &mut pool);
+        let res =
+            self.map_chunk_indices_with_source(chunk_indices, tenant_epoch, cancelled, &mut pool);
         if pool.remaining_bytes > 0 {
             self.hooks.cancel_credit(VmmCreditToken {
                 id: credit.id,
@@ -1357,14 +1435,27 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
         subdivider: &mut VmmCreditSubdivider<'_, A>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<u64, EngError> {
-        self.validate_map_range(&chunk_range)?;
+        let indices: Vec<usize> = chunk_range.collect();
+        self.map_chunk_list_pre_reserved(&indices, tenant_epoch, subdivider, cancelled)
+    }
+
+    /// Maps, sanitizes, and publishes a distinct set of `chunk_indices` atomically using
+    /// pre-admitted credit slices from an outer [`VmmCreditSubdivider`] — zero double reservation.
+    pub(crate) fn map_chunk_list_pre_reserved(
+        &mut self,
+        chunk_indices: &[usize],
+        tenant_epoch: u64,
+        subdivider: &mut VmmCreditSubdivider<'_, A>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64, EngError> {
+        self.validate_map_indices(chunk_indices)?;
         if cancelled() {
             return Err(vmm_cancelled_error());
         }
-        self.map_chunks_with_source(chunk_range, tenant_epoch, cancelled, subdivider)
+        self.map_chunk_indices_with_source(chunk_indices, tenant_epoch, cancelled, subdivider)
     }
 
-    fn validate_map_range(&self, chunk_range: &Range<usize>) -> Result<(), EngError> {
+    fn validate_map_indices(&self, chunk_indices: &[usize]) -> Result<(), EngError> {
         if self.driver.is_terminal() {
             return Err(EngError::Backend {
                 operation: "cuda vmm map",
@@ -1376,14 +1467,26 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
                 "cuda capture: VMM map is not allowed inside a capture window".to_owned(),
             ));
         }
-        if chunk_range.is_empty() || chunk_range.end > self.chunks.len() {
+        if chunk_indices.is_empty() {
             return Err(EngError::BadRequest(format!(
-                "invalid VMM map chunk range {:?} for {} chunks",
-                chunk_range,
+                "invalid empty VMM map chunk list for {} chunks",
                 self.chunks.len()
             )));
         }
-        for idx in chunk_range.clone() {
+        let mut seen = vec![false; self.chunks.len()];
+        for &idx in chunk_indices {
+            if idx >= self.chunks.len() {
+                return Err(EngError::BadRequest(format!(
+                    "invalid VMM map chunk index {idx} for {} chunks",
+                    self.chunks.len()
+                )));
+            }
+            if seen[idx] {
+                return Err(EngError::BadRequest(format!(
+                    "duplicate VMM map chunk index {idx}"
+                )));
+            }
+            seen[idx] = true;
             if self.chunks[idx].state != VmmChunkState::Unallocated {
                 return Err(EngError::BadRequest(format!(
                     "VMM map refused: chunk {idx} is in state {:?}, expected Unallocated",
@@ -1394,9 +1497,9 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
         Ok(())
     }
 
-    fn map_chunks_with_source<S: CreditSliceSource>(
+    fn map_chunk_indices_with_source<S: CreditSliceSource>(
         &mut self,
-        chunk_range: Range<usize>,
+        chunk_indices: &[usize],
         tenant_epoch: u64,
         cancelled: &dyn Fn() -> bool,
         credit_source: &mut S,
@@ -1404,8 +1507,8 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
         let exclusion = self.gate.begin_exclusion()?;
         exclusion.verify_drained_and_wait_fences(&self.driver)?;
 
-        let mut touched: Vec<usize> = Vec::with_capacity(chunk_range.len());
-        for idx in chunk_range.clone() {
+        let mut touched: Vec<usize> = Vec::with_capacity(chunk_indices.len());
+        for &idx in chunk_indices {
             if cancelled() {
                 let rollback_err = self.rollback_partial_map(&touched);
                 return Err(rollback_err.unwrap_or_else(vmm_cancelled_error));
@@ -1467,7 +1570,7 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
         }
 
         // All chunks succeeded sanitization: publish atomically.
-        for idx in chunk_range {
+        for &idx in chunk_indices {
             self.chunks[idx].state = VmmChunkState::Published;
         }
         Ok(exclusion.new_generation())
@@ -1570,6 +1673,17 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
         chunk_range: Range<usize>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<u64, EngError> {
+        let indices: Vec<usize> = chunk_range.collect();
+        self.unmap_chunk_list(&indices, cancelled)
+    }
+
+    /// Two-phase transactional unmap and release for a distinct list of `chunk_indices` (used by
+    /// both contiguous `BlockMajorSlab` and strided `HeadMajorFixedVaStride` contraction).
+    pub(crate) fn unmap_chunk_list(
+        &mut self,
+        chunk_indices: &[usize],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64, EngError> {
         if self.driver.is_terminal() {
             return Err(EngError::Backend {
                 operation: "cuda vmm unmap",
@@ -1581,17 +1695,29 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
                 "cuda capture: VMM unmap is not allowed inside a capture window".to_owned(),
             ));
         }
-        if chunk_range.is_empty() || chunk_range.end > self.chunks.len() {
+        if chunk_indices.is_empty() {
             return Err(EngError::BadRequest(format!(
-                "invalid VMM unmap chunk range {:?} for {} chunks",
-                chunk_range,
+                "invalid empty VMM unmap chunk list for {} chunks",
                 self.chunks.len()
             )));
         }
         if cancelled() {
             return Err(vmm_cancelled_error());
         }
-        for idx in chunk_range.clone() {
+        let mut seen = vec![false; self.chunks.len()];
+        for &idx in chunk_indices {
+            if idx >= self.chunks.len() {
+                return Err(EngError::BadRequest(format!(
+                    "invalid VMM unmap chunk index {idx} for {} chunks",
+                    self.chunks.len()
+                )));
+            }
+            if seen[idx] {
+                return Err(EngError::BadRequest(format!(
+                    "duplicate VMM unmap chunk index {idx}"
+                )));
+            }
+            seen[idx] = true;
             let chunk = &self.chunks[idx];
             if chunk.state != VmmChunkState::Published {
                 return Err(EngError::BadRequest(format!(
@@ -1611,8 +1737,8 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
         exclusion.verify_drained_and_wait_fences(&self.driver)?;
 
         // Phase A: reversible unmap (handles and physical commitments RETAINED).
-        let mut unmapped: Vec<usize> = Vec::with_capacity(chunk_range.len());
-        for idx in chunk_range.clone() {
+        let mut unmapped: Vec<usize> = Vec::with_capacity(chunk_indices.len());
+        for &idx in chunk_indices {
             if cancelled() {
                 let rb = self.rollback_phase_a_unmap(&unmapped);
                 return Err(rb.unwrap_or_else(vmm_cancelled_error));
@@ -3246,5 +3372,107 @@ mod tests {
         assert_eq!(hooks.snapshot().4, calls_before_ok);
         assert_eq!(hooks.snapshot().0, 0);
         assert_eq!(hooks.snapshot().1, (6 * g) as u64);
+    }
+
+    #[test]
+    fn fault_18_strided_head_major_chunk_list_lease_rollback_and_quarantine() {
+        let g = 2 << 20;
+        let caps = discrete_caps(g, g);
+        let driver = MockVmmDriver::new();
+        let hooks = VerifierAccountingHooks::with_capacity((12 * g) as u64);
+        // 2 KV heads, each stride = 4 chunks (8 MiB), total VA = 8 chunks (16 MiB).
+        let mut core =
+            VmmBackingCore::reserve(driver.clone(), hooks.clone(), &caps, 8 * g, None).unwrap();
+
+        // Map chunk 0 of head 0 and head 1 (`[0, 4]`) via pre-reserved credit.
+        let tok = hooks.reserve_physical((2 * g) as u64).unwrap();
+        {
+            let mut sub = VmmCreditSubdivider::from_pre_reserved(&hooks, tok);
+            core.map_chunk_list_pre_reserved(&[0, 4], 7, &mut sub, &|| false)
+                .expect("map strided initial");
+            assert_eq!(sub.remaining_bytes(), 0);
+        }
+        assert_eq!(core.accounting().committed_physical_bytes, (2 * g) as u64);
+        assert_eq!(core.accounting().reserved_va_bytes, (8 * g) as u64);
+
+        // Strided lease covering 1 chunk per head across 2 heads succeeds; covering 2 chunks fails.
+        let backing_gen = core.backing_generation();
+        let lease = core
+            .acquire_strided_lease(2, 4 * g, g, backing_gen)
+            .expect("strided lease for 1 mapped chunk per head");
+        assert_eq!(lease.offset(), 0);
+        assert_eq!(lease.bytes(), 8 * g);
+        assert!(
+            core.acquire_strided_lease(2, 4 * g, 2 * g, backing_gen)
+                .is_err(),
+            "strided lease must fail when chunk 1 per head is unmapped"
+        );
+        // Active strided lease blocks structural growth.
+        let blocked_tok = hooks.reserve_physical((2 * g) as u64).unwrap();
+        {
+            let mut sub = VmmCreditSubdivider::from_pre_reserved(&hooks, blocked_tok);
+            assert!(
+                core.map_chunk_list_pre_reserved(&[1, 5], 7, &mut sub, &|| false)
+                    .is_err()
+            );
+        }
+        lease.release();
+        assert_eq!(hooks.snapshot().0, 0, "blocked grow returned credit");
+
+        // Inject OOM on 2nd create during strided grow `[1, 5]`: rolls back chunk 1 completely.
+        let creates_before = driver.count_op("create");
+        driver.inject_fault_on(
+            OpKind::Create,
+            creates_before + 2,
+            VmmDriverError::OutOfMemory {
+                message: "head 1 OOM".to_owned(),
+            },
+        );
+        let tok2 = hooks.reserve_physical((2 * g) as u64).unwrap();
+        {
+            let mut sub = VmmCreditSubdivider::from_pre_reserved(&hooks, tok2);
+            let err = core
+                .map_chunk_list_pre_reserved(&[1, 5], 7, &mut sub, &|| false)
+                .unwrap_err();
+            assert!(matches!(err, EngError::MemoryPlan(_)));
+        }
+        assert_eq!(core.accounting().committed_physical_bytes, (2 * g) as u64);
+        assert_eq!(core.chunk_state(1), Some(VmmChunkState::Unallocated));
+        assert_eq!(core.chunk_state(5), Some(VmmChunkState::Unallocated));
+        assert_eq!(hooks.snapshot().0, 0);
+
+        // Retry strided grow `[1, 5]` succeeds -> strided lease over 2 chunks/head succeeds.
+        let tok3 = hooks.reserve_physical((2 * g) as u64).unwrap();
+        {
+            let mut sub = VmmCreditSubdivider::from_pre_reserved(&hooks, tok3);
+            core.map_chunk_list_pre_reserved(&[1, 5], 7, &mut sub, &|| false)
+                .expect("strided grow retry");
+        }
+        assert_eq!(core.accounting().committed_physical_bytes, (4 * g) as u64);
+        let gen2 = core.backing_generation();
+        let lease2 = core
+            .acquire_strided_lease(2, 4 * g, 2 * g, gen2)
+            .expect("2-chunk strided lease");
+        lease2.release();
+
+        // Strided shrink `[1, 5]` with release failure on chunk 5 quarantines chunk 5 conservatively.
+        let rels_before = driver.count_op("release");
+        driver.inject_fault_on(
+            OpKind::Release,
+            rels_before + 2,
+            VmmDriverError::DeviceFailure {
+                status: 999,
+                message: "release fail".to_owned(),
+            },
+        );
+        assert!(core.unmap_chunk_list(&[1, 5], &|| false).is_err());
+        assert_eq!(core.chunk_state(1), Some(VmmChunkState::Unallocated));
+        assert_eq!(core.chunk_state(5), Some(VmmChunkState::Quarantined));
+        assert_eq!(core.accounting().quarantined_bytes, g as u64);
+        assert_eq!(
+            core.accounting().committed_physical_bytes,
+            (3 * g) as u64,
+            "quarantined chunk 5 stays conservatively committed"
+        );
     }
 }

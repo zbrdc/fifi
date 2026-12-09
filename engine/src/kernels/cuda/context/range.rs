@@ -6,19 +6,22 @@
 
 use super::DeviceBuffer;
 use crate::EngError;
+use crate::kernels::vmm_core::VmmBackingLease;
 
 #[derive(Clone, Copy)]
 pub(crate) struct DeviceRange<'b> {
     buffer: &'b DeviceBuffer,
     offset: usize,
     bytes: usize,
+    vmm_lease: Option<&'b VmmBackingLease>,
 }
 
 impl DeviceBuffer {
     /// The `bytes` bytes of this allocation from `offset` on.
     ///
     /// Returns `BadRequest` for an empty range, a range past the end of the
-    /// allocation, or a buffer that was already freed.
+    /// allocation, a VMM-backed buffer (which requires [`Self::leased_range`]),
+    /// or a buffer that was already freed.
     pub(crate) fn range(&self, offset: usize, bytes: usize) -> Result<DeviceRange<'_>, EngError> {
         if self.backing() == super::BufferBacking::Vmm {
             return Err(EngError::BadRequest(
@@ -43,7 +46,45 @@ impl DeviceBuffer {
             buffer: self,
             offset,
             bytes,
+            vmm_lease: None,
         })
+    }
+
+    /// A compile-time lifetime-bound range into a VMM-backed [`DeviceBuffer`] validated against
+    /// an active [`VmmBackingLease`]. Refuses non-VMM buffers, inactive/foreign/stale leases, and
+    /// out-of-lease offsets fail-closed.
+    pub(crate) fn leased_range<'b>(
+        &'b self,
+        lease: &'b VmmBackingLease,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<DeviceRange<'b>, EngError> {
+        let Some(vmm) = self.vmm() else {
+            return Err(EngError::BadRequest(
+                "leased_range requires a VMM-backed CUDA buffer".to_owned(),
+            ));
+        };
+        vmm.validate_submission_range(lease, offset, bytes)?;
+        Ok(DeviceRange {
+            buffer: self,
+            offset,
+            bytes,
+            vmm_lease: Some(lease),
+        })
+    }
+
+    /// Convenience adapter for callers polymorphic over conventional and VMM-backed buffers:
+    /// requires `Some(lease)` when `self` is VMM-backed and `None` when conventional.
+    pub(crate) fn range_or_leased<'b>(
+        &'b self,
+        lease: Option<&'b VmmBackingLease>,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<DeviceRange<'b>, EngError> {
+        match lease {
+            Some(lease) => self.leased_range(lease, offset, bytes),
+            None => self.range(offset, bytes),
+        }
     }
 }
 
@@ -55,7 +96,10 @@ impl<'b> DeviceRange<'b> {
                 "CUDA slice exceeds its parent range".into(),
             ));
         }
-        self.buffer.range(self.offset + offset, bytes)
+        match self.vmm_lease {
+            Some(lease) => self.buffer.leased_range(lease, self.offset + offset, bytes),
+            None => self.buffer.range(self.offset + offset, bytes),
+        }
     }
 
     pub(crate) fn offset(&self) -> usize {
@@ -68,5 +112,9 @@ impl<'b> DeviceRange<'b> {
 
     pub(crate) fn buffer(&self) -> &'b DeviceBuffer {
         self.buffer
+    }
+
+    pub(in crate::kernels::cuda) fn vmm_lease(&self) -> Option<&'b VmmBackingLease> {
+        self.vmm_lease
     }
 }

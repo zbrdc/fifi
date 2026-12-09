@@ -25,11 +25,11 @@ use crate::family::kv_format::KvTransformMeta;
 use crate::family::mem::resource_ledger::{PooledKvBackingSummary, ResourceLedger};
 use crate::family::sampler::Sampler;
 use crate::family::step::cow_kv::{
-    StepWindowTables, adopt_step_initial_ledger, alloc_step_part_state, build_step_window_tables,
-    dormant_window_after_step, dormant_window_before_step, export_step_snapshot,
-    finish_window_draw_and_status, import_step_snapshot, multi_row_attend_dispatch,
-    prepare_window_cow, prepare_window_step_params, restore_cow_park_anchor_opt,
-    save_cow_park_anchor_opt, step_kv_backing_summary,
+    StepWindowTables, StepWindowVmmLeases, adopt_step_initial_ledger, alloc_step_part_state,
+    build_step_window_tables, dormant_window_after_step, dormant_window_before_step,
+    export_step_snapshot, finish_window_draw_and_status, import_step_snapshot,
+    multi_row_attend_dispatch, prepare_window_cow, prepare_window_step_params,
+    restore_cow_park_anchor_opt, save_cow_park_anchor_opt, step_kv_backing_summary,
 };
 use crate::family::step::delta::{DeltaNames, Rule as DeltaRule, RuleNames as DeltaRuleNames};
 use crate::family::step::layout::StepStateLayout;
@@ -42,6 +42,7 @@ use crate::kernels::cuda::resident::attn_decode_q8::GROUP;
 use crate::kernels::cuda::resident::attn_prep::{HEAD_DIM, RopeParams};
 use crate::kernels::cuda::resident::gdn_conv::ConvShape;
 use crate::kernels::cuda::resident::gdn_delta::{DeltaShape, DeltaWeights};
+use crate::kernels::cuda::resident::kv8_block_table::KV8_BT_BLOCK_TOKENS;
 use crate::kernels::cuda::resident::multi_row::{ConvMultiCall, DeltaMultiCall, PrepMultiCall};
 
 /// Opt-out switch for batched multi-sequence decode windows in shared [`LoopStep`]
@@ -92,6 +93,8 @@ pub(crate) struct LoopPart {
     dormant_session: Option<DormantSessionGuard>,
     cow: Option<StepCowPart>,
     expert_generation: u64,
+    cow_backing_generation: u64,
+    state_backing_generation: u64,
     cache_rows: usize,
     pub(crate) fed: usize,
     pub(crate) failed: bool,
@@ -446,18 +449,36 @@ impl LoopStep<'_> {
         self.check_sessions()?;
         let layout = self.state_layout_for(cells)?;
         let params = self.ctx.upload(&[0u8; STEP_PARAMS_BYTES])?;
+        let vmm_f16 = (!self.q8_kv && self.dormant.is_none())
+            .then(|| {
+                self.vmm_ledger.as_ref().map(|ledger| {
+                    (
+                        ledger,
+                        self.family,
+                        self.trained_ceiling_cells.max(cells),
+                        self.vmm_switch_cfg,
+                    )
+                })
+            })
+            .flatten();
         let (state, cow) = alloc_step_part_state(
             self.cow_pool.as_ref(),
             &self.ctx,
             &self.stream,
             &layout,
             &params,
+            vmm_f16,
         )?;
         let dormant_session = self
             .dormant
             .as_ref()
             .map(StepDormantExecutor::new_session_guard)
             .transpose()?;
+        let cow_backing_generation = self
+            .cow_pool
+            .as_ref()
+            .map_or(0, StepCowPool::backing_generation);
+        let state_backing_generation = state.backing_generation();
         Ok(LoopPart {
             replay: Replay::default(),
             tail_replay: Replay::default(),
@@ -466,6 +487,8 @@ impl LoopStep<'_> {
             dormant_session,
             cow,
             expert_generation: self.expert_generation,
+            cow_backing_generation,
+            state_backing_generation,
             cache_rows: cells,
             fed: 0,
             failed: false,
@@ -474,9 +497,18 @@ impl LoopStep<'_> {
 
     /// Exchanges the step's active sequence state and recorded graphs with `part` (zero device work).
     pub(crate) fn swap_part(&mut self, part: &mut LoopPart) {
-        if part.expert_generation != self.expert_generation {
+        let cur_cow_gen = self
+            .cow_pool
+            .as_ref()
+            .map_or(0, StepCowPool::backing_generation);
+        if part.expert_generation != self.expert_generation
+            || part.cow_backing_generation != cur_cow_gen
+            || part.state_backing_generation != part.state.backing_generation()
+        {
             part.invalidate_graphs();
             part.expert_generation = self.expert_generation;
+            part.cow_backing_generation = cur_cow_gen;
+            part.state_backing_generation = part.state.backing_generation();
         }
         std::mem::swap(&mut self.replay, &mut part.replay);
         std::mem::swap(&mut self.tail_replay, &mut part.tail_replay);
@@ -485,6 +517,14 @@ impl LoopStep<'_> {
         std::mem::swap(&mut self.active_dormant_session, &mut part.dormant_session);
         std::mem::swap(&mut self.active_cow, &mut part.cow);
         std::mem::swap(&mut self.cache_rows, &mut part.cache_rows);
+        std::mem::swap(
+            &mut self.cow_backing_generation,
+            &mut part.cow_backing_generation,
+        );
+        std::mem::swap(
+            &mut self.state_backing_generation,
+            &mut part.state_backing_generation,
+        );
         if let Some(d) = &self.dormant {
             let sid = self
                 .active_dormant_session
@@ -503,7 +543,24 @@ impl LoopStep<'_> {
     pub(crate) fn grow_part(&mut self, part: &mut LoopPart, cells: usize) -> Result<(), EngError> {
         self.check_sessions()?;
         if part.cow.is_some() {
+            if let Some(pool) = &self.cow_pool
+                && pool.is_vmm()
+            {
+                let target_blocks = cells.div_ceil(KV8_BT_BLOCK_TOKENS).saturating_add(1);
+                if pool.ensure_mapped_for_blocks(target_blocks)? {
+                    part.invalidate_graphs();
+                    part.cow_backing_generation = pool.backing_generation();
+                }
+            }
             part.state.set_external_kv_rows(cells);
+            part.cache_rows = cells;
+            return Ok(());
+        }
+        if part.state.is_vmm_f16() {
+            self.stream.synchronize()?;
+            let _ = part.state.resize_vmm_f16(cells, part.fed, 1, &|| false)?;
+            part.invalidate_graphs();
+            part.state_backing_generation = part.state.backing_generation();
             part.cache_rows = cells;
             return Ok(());
         }
@@ -529,8 +586,92 @@ impl LoopStep<'_> {
         part.replay = Replay::default();
         part.tail_replay = Replay::default();
         part.state = grown;
+        part.state_backing_generation = part.state.backing_generation();
         part.cache_rows = cells;
         Ok(())
+    }
+
+    /// Contracts an inactive VMM-backed F16 `part` down to `cells` (`>= part.fed.max(1)`),
+    /// unmapping and releasing physical tail chunks and strictly invalidating recorded graphs.
+    pub(crate) fn shrink_part(
+        &mut self,
+        part: &mut LoopPart,
+        cells: usize,
+    ) -> Result<crate::family::step::state::VmmF16ResizeReport, EngError> {
+        self.check_sessions()?;
+        self.stream.synchronize()?;
+        let report = part.state.resize_vmm_f16(cells, part.fed, 1, &|| false)?;
+        part.invalidate_graphs();
+        part.state_backing_generation = part.state.backing_generation();
+        part.cache_rows = cells;
+        Ok(report)
+    }
+
+    /// Contracts the shared VMM-backed GPU CoW KV8 block pool down to the chunk-aligned boundary
+    /// covering `target_blocks`, evacuating any live tail blocks across `self.active_cow` and
+    /// `parts` while preserving shared prefixes and strictly invalidating stale CUDA Graphs.
+    pub(crate) fn shrink_cow_pool(
+        &mut self,
+        target_blocks: usize,
+        parts: &mut [&mut LoopPart],
+    ) -> Result<crate::kernels::cuda::resident::gpu_kv_pool::GpuKvShrinkReport, EngError> {
+        let Some(pool) = &self.cow_pool else {
+            return Err(EngError::BadRequest(
+                "shrink_cow_pool requires an active StepCowPool".into(),
+            ));
+        };
+        let mut live_cows: Vec<&mut StepCowPart> = Vec::with_capacity(parts.len() + 1);
+        if let Some(active) = self.active_cow.as_mut() {
+            live_cows.push(active);
+        }
+        for part in parts.iter_mut() {
+            if let Some(cow) = part.cow.as_mut() {
+                live_cows.push(cow);
+            }
+        }
+        let report =
+            pool.shrink_vmm_blocks(&self.ctx, &self.stream, target_blocks, &mut live_cows)?;
+        if report.new_blocks < report.old_blocks {
+            self.forget_records();
+            self.cow_backing_generation = report.backing_generation;
+            for part in parts.iter_mut() {
+                part.invalidate_graphs();
+                part.cow_backing_generation = report.backing_generation;
+            }
+        }
+        Ok(report)
+    }
+
+    /// Contracts elastic VMM physical KV backing across either the shared CoW KV8 pool or idle
+    /// oversized F16 `LoopPart`s during progressive KV contraction, returning reclaimed physical
+    /// bytes.
+    pub(crate) fn contract_vmm_backing(
+        &mut self,
+        target_tokens: usize,
+        parts: &mut [&mut LoopPart],
+    ) -> Result<u64, EngError> {
+        if self.cow_pool.as_ref().is_some_and(StepCowPool::is_vmm) {
+            let target_blocks = target_tokens
+                .div_ceil(crate::kernels::cuda::resident::kv8_block_table::KV8_BT_BLOCK_TOKENS)
+                .saturating_add(1);
+            let report = self.shrink_cow_pool(target_blocks, parts)?;
+            return Ok(report.reclaimed_physical_bytes);
+        }
+        let mut reclaimed = 0u64;
+        for part in parts.iter_mut() {
+            if part.state.is_vmm_f16() {
+                let target = target_tokens.max(part.fed.max(1));
+                if part.cache_rows > target {
+                    let report = self.shrink_part(part, target)?;
+                    reclaimed = reclaimed.saturating_add(
+                        report
+                            .old_physical_bytes
+                            .saturating_sub(report.new_physical_bytes),
+                    );
+                }
+            }
+        }
+        Ok(reclaimed)
     }
 
     /// Device bytes occupied by one sequence part holding `cells` KV positions.
@@ -939,27 +1080,32 @@ impl LoopStep<'_> {
             .iter()
             .map(|p| (&p.state, &p.params, p.cow.as_ref()))
             .collect();
-        let tables = build_step_window_tables(
-            &self.ctx,
-            &self.stream,
-            window,
-            packed_kv_guard.as_ref(),
-            &self.spec,
-            self.q8_kv,
-            &part_refs,
-            positions,
-            self.cow_pool.as_ref(),
-            cow_buf_guard.as_ref().and_then(|g| g.as_ref()),
-            k_buf,
-            v_buf,
-        )?;
+        let window_leases = StepWindowVmmLeases::acquire(&self.spec, self.q8_kv, &part_refs)?;
+        let walk_res = (|| -> Result<(), EngError> {
+            let tables = build_step_window_tables(
+                &self.ctx,
+                &self.stream,
+                window,
+                packed_kv_guard.as_ref(),
+                &self.spec,
+                self.q8_kv,
+                &part_refs,
+                &window_leases,
+                positions,
+                self.cow_pool.as_ref(),
+                cow_buf_guard.as_ref().and_then(|g| g.as_ref()),
+                k_buf,
+                v_buf,
+            )?;
 
-        self.rows.core.cur.set(0);
-        self.rows.core.resid[0].write_at_enqueue(&self.stream, 0, &le_f32(embeds))?;
-        {
+            self.rows.core.cur.set(0);
+            self.rows.core.resid[0].write_at_enqueue(&self.stream, 0, &le_f32(embeds))?;
             let _guard = self.decode_heat_guard();
-            walk::visits(&mut WindowWalk(self, &tables), m, 0, |_, _| Ok(()))?;
-        }
+            walk::visits(&mut WindowWalk(self, &tables), m, 0, |_, _| Ok(()))
+        })();
+        let fence_res = window_leases.finish_on(&self.ctx, &self.stream);
+        walk_res?;
+        fence_res?;
         if let Some(store) = &self.expert_store {
             store.note_window_sessions(m);
         }

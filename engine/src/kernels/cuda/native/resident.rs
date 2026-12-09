@@ -175,13 +175,39 @@ pub(in crate::kernels::cuda) struct RawPinned {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum RawRangeBase<'a> {
+    Device(&'a RawDevice),
+    LeasedVmm {
+        va_base: NonNull<c_void>,
+        _lifetime: std::marker::PhantomData<&'a ()>,
+    },
+}
+
+impl RawRangeBase<'_> {
+    fn same_base(&self, other: &RawRangeBase<'_>) -> bool {
+        match (self, other) {
+            (RawRangeBase::Device(a), RawRangeBase::Device(b)) => std::ptr::eq(*a, *b),
+            (
+                RawRangeBase::LeasedVmm { va_base: a, .. },
+                RawRangeBase::LeasedVmm { va_base: b, .. },
+            ) => a == b,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(in crate::kernels::cuda) struct RawRange<'a> {
-    device: &'a RawDevice,
+    base: RawRangeBase<'a>,
     offset: usize,
     bytes: usize,
 }
 
 impl<'a> RawRange<'a> {
+    pub(in crate::kernels::cuda) fn same_allocation(&self, other: &RawRange<'_>) -> bool {
+        self.base.same_base(&other.base)
+    }
+
     pub(in crate::kernels::cuda) fn new(
         device: &'a RawDevice,
         offset: usize,
@@ -189,7 +215,29 @@ impl<'a> RawRange<'a> {
     ) -> Option<Self> {
         let end = offset.checked_add(bytes)?;
         (bytes > 0 && end <= device.bytes).then_some(Self {
-            device,
+            base: RawRangeBase::Device(device),
+            offset,
+            bytes,
+        })
+    }
+
+    /// Constructs a raw byte range backed by a lease-validated CUDA VMM virtual reservation.
+    /// Callers (`CudaContext::raw_range`) must have validated an active [`VmmBackingLease`]
+    /// bound to lifetime `'a` before calling this constructor.
+    pub(in crate::kernels::cuda) fn new_leased_vmm(
+        va_base: u64,
+        alloc_bytes: usize,
+        offset: usize,
+        bytes: usize,
+    ) -> Option<Self> {
+        let end = offset.checked_add(bytes)?;
+        let ptr = usize::try_from(va_base).ok()?;
+        let va_base = NonNull::new(ptr as *mut c_void)?;
+        (bytes > 0 && end <= alloc_bytes).then_some(Self {
+            base: RawRangeBase::LeasedVmm {
+                va_base,
+                _lifetime: std::marker::PhantomData,
+            },
             offset,
             bytes,
         })
@@ -198,11 +246,14 @@ impl<'a> RawRange<'a> {
 
 impl RawRange<'_> {
     pub(super) fn uses(&self, device: &RawDevice) -> bool {
-        self.device.ptr == device.ptr
+        match self.base {
+            RawRangeBase::Device(d) => d.ptr == device.ptr,
+            RawRangeBase::LeasedVmm { va_base, .. } => va_base == device.ptr,
+        }
     }
 
     /// The byte offset of the range inside its allocation. Read-only: `address` relies on
-    /// `RawRange::new`'s bound proof, so the fields stay private.
+    /// `RawRange::new` / `RawRange::new_leased_vmm`'s bound proof, so the fields stay private.
     pub(in crate::kernels::cuda) fn offset(&self) -> usize {
         self.offset
     }
@@ -212,16 +263,13 @@ impl RawRange<'_> {
     }
 
     pub(in crate::kernels::cuda) fn address(&self) -> *mut c_void {
-        // SAFETY: `RawRange::new` proved `offset + bytes <= device.bytes` with
-        // `bytes > 0`, so the offset is inside the live allocation.
-        unsafe {
-            self.device
-                .ptr
-                .as_ptr()
-                .cast::<u8>()
-                .add(self.offset)
-                .cast()
-        }
+        // SAFETY: `RawRange::new` / `RawRange::new_leased_vmm` proved `offset + bytes <= alloc`
+        // with `bytes > 0`, so the offset is inside the live allocation or leased VA reservation.
+        let base_ptr = match self.base {
+            RawRangeBase::Device(d) => d.ptr.as_ptr(),
+            RawRangeBase::LeasedVmm { va_base, .. } => va_base.as_ptr(),
+        };
+        unsafe { base_ptr.cast::<u8>().add(self.offset).cast() }
     }
 }
 
@@ -712,7 +760,7 @@ pub(in crate::kernels::cuda) fn copy_d2d_async(
     destination: RawRange<'_>,
     stream: &RawStream,
 ) -> Result<(), DeviceFailure> {
-    if source.bytes != destination.bytes || std::ptr::eq(source.device, destination.device) {
+    if source.bytes != destination.bytes || source.same_allocation(&destination) {
         return Err(invalid_argument());
     }
     let mut stage = STAGE_NONE;
@@ -1027,7 +1075,7 @@ pub(in crate::kernels::cuda) struct MatmulRaw<'a> {
 /// `len` bytes of one allocation from `start` on. The allocation is named by its
 /// handle: two live handles are two allocations, which never overlap.
 pub(in crate::kernels::cuda) struct Span<'a> {
-    device: &'a RawDevice,
+    base: RawRangeBase<'a>,
     start: usize,
     len: usize,
 }
@@ -1035,16 +1083,32 @@ pub(in crate::kernels::cuda) struct Span<'a> {
 impl<'a> Span<'a> {
     pub(in crate::kernels::cuda) fn of(range: &RawRange<'a>, len: usize) -> Self {
         Self {
-            device: range.device,
+            base: range.base,
             start: range.offset,
             len,
         }
     }
 
+    pub(in crate::kernels::cuda) fn of_device(
+        device: &'a RawDevice,
+        start: usize,
+        len: usize,
+    ) -> Self {
+        Self {
+            base: RawRangeBase::Device(device),
+            start,
+            len,
+        }
+    }
+
+    pub(in crate::kernels::cuda) fn same_allocation(&self, other: &Self) -> bool {
+        self.base.same_base(&other.base)
+    }
+
     /// True when the two spans share no byte. Every span lies inside its
     /// allocation, so the sums cannot overflow; a saturated sum would only refuse.
     pub(in crate::kernels::cuda) fn apart(&self, other: &Self) -> bool {
-        !std::ptr::eq(self.device, other.device)
+        !self.same_allocation(other)
             || self.start.saturating_add(self.len) <= other.start
             || other.start.saturating_add(other.len) <= self.start
     }
@@ -1090,11 +1154,7 @@ fn check_matmul(call: &MatmulRaw<'_>) -> Result<(c_int, c_int, c_int), DeviceFai
     let aligned = call.weight.offset.is_multiple_of(16)
         && call.xf.offset.is_multiple_of(16)
         && call.y.offset.is_multiple_of(4);
-    let weight = Span {
-        device: call.weight.device,
-        start: call.weight.offset,
-        len: tile_bytes,
-    };
+    let weight = Span::of_device(call.weight.device, call.weight.offset, tile_bytes);
     let (xf, y) = (Span::of(&call.xf, need.xf), Span::of(&call.y, need.y));
     let apart = y.apart(&xf) && y.apart(&weight) && xf.apart(&weight);
     if !(weight_inside && sized && aligned && apart) {

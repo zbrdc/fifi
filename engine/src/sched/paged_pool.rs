@@ -68,6 +68,11 @@ impl PrefixBlockCache {
         self.cached_set.len()
     }
 
+    /// True iff physical block `phys_block` currently holds a cache pin inside this trie.
+    pub fn contains_physical_block(&self, phys_block: u32) -> bool {
+        self.cached_set.contains_key(&phys_block)
+    }
+
     /// Number of cached nodes whose physical block has `refcount == 1` (owned solely by cache)
     /// and which have no children, making them immediately evictable idle leaf nodes.
     pub fn evictable_blocks(&self, pool: &PagedBlockPool) -> usize {
@@ -297,6 +302,74 @@ impl PrefixBlockCache {
         Ok(evicted_count)
     }
 
+    /// Evicts idle leaf nodes (`refcount == 1` and `children.is_empty()`) whose physical block id
+    /// is `>= threshold_block`, in oldest-`last_access_tick` order, until none remain above
+    /// `threshold_block`. Preserves cached prefixes stored below `threshold_block`.
+    pub fn evict_lru_above(
+        &mut self,
+        pool: &mut PagedBlockPool,
+        threshold_block: u32,
+    ) -> Result<usize, EngError> {
+        let mut evicted_count = 0;
+
+        while let Some((path, phys_block)) =
+            Self::find_oldest_evictable_leaf_above(&self.root, pool, threshold_block)
+        {
+            Self::remove_node_path(&mut self.root, &path);
+            self.cached_set.remove(&phys_block);
+            pool.release(phys_block)?;
+            evicted_count += 1;
+        }
+
+        Ok(evicted_count)
+    }
+
+    /// Atomically updates the cached trie node referencing `old_block` to point to `new_block`,
+    /// preserving shared-prefix identity across physical tail evacuation. Returns `Ok(true)` if
+    /// `old_block` was present in this cache, `Ok(false)` if not, and `Err` if `new_block` would
+    /// collide with an existing cached block.
+    pub fn remap_physical_block(
+        &mut self,
+        old_block: u32,
+        new_block: u32,
+    ) -> Result<bool, EngError> {
+        if !self.cached_set.contains_key(&old_block) {
+            return Ok(false);
+        }
+        if old_block == new_block {
+            return Ok(true);
+        }
+        if self.cached_set.contains_key(&new_block) {
+            return Err(EngError::BadRequest(format!(
+                "PrefixBlockCache remap target block {new_block} is already cached"
+            )));
+        }
+        fn replace_in(
+            nodes: &mut BTreeMap<Vec<u32>, TrieNode>,
+            old_block: u32,
+            new_block: u32,
+        ) -> bool {
+            for node in nodes.values_mut() {
+                if node.physical_block == old_block {
+                    node.physical_block = new_block;
+                    return true;
+                }
+                if replace_in(&mut node.children, old_block, new_block) {
+                    return true;
+                }
+            }
+            false
+        }
+        if !replace_in(&mut self.root, old_block, new_block) {
+            return Err(EngError::BadRequest(format!(
+                "PrefixBlockCache index inconsistency: block {old_block} missing from trie"
+            )));
+        }
+        self.cached_set.remove(&old_block);
+        self.cached_set.insert(new_block, 1);
+        Ok(true)
+    }
+
     /// Allocates `n` blocks, evicting cached idle prefix blocks in LRU order until at least
     /// `n` free blocks are available in `pool`.
     pub fn allocate_with_eviction(
@@ -308,6 +381,58 @@ impl PrefixBlockCache {
             let _ = self.evict_lru(pool, n)?;
         }
         pool.allocate(n)
+    }
+
+    fn find_oldest_evictable_leaf_above(
+        nodes: &BTreeMap<Vec<u32>, TrieNode>,
+        pool: &PagedBlockPool,
+        threshold_block: u32,
+    ) -> Option<(Vec<Vec<u32>>, u32)> {
+        let mut oldest_tick: Option<u64> = None;
+        let mut best_path: Option<(Vec<Vec<u32>>, u32)> = None;
+
+        fn walk(
+            nodes: &BTreeMap<Vec<u32>, TrieNode>,
+            pool: &PagedBlockPool,
+            threshold_block: u32,
+            prefix: &mut Vec<Vec<u32>>,
+            oldest_tick: &mut Option<u64>,
+            best_path: &mut Option<(Vec<Vec<u32>>, u32)>,
+        ) {
+            for (chunk, node) in nodes {
+                prefix.push(chunk.clone());
+                if node.children.is_empty() {
+                    if node.physical_block >= threshold_block
+                        && pool.refcount(node.physical_block) == Some(1)
+                        && oldest_tick.is_none_or(|t| node.last_access_tick < t)
+                    {
+                        *oldest_tick = Some(node.last_access_tick);
+                        *best_path = Some((prefix.clone(), node.physical_block));
+                    }
+                } else {
+                    walk(
+                        &node.children,
+                        pool,
+                        threshold_block,
+                        prefix,
+                        oldest_tick,
+                        best_path,
+                    );
+                }
+                prefix.pop();
+            }
+        }
+
+        let mut prefix = Vec::new();
+        walk(
+            nodes,
+            pool,
+            threshold_block,
+            &mut prefix,
+            &mut oldest_tick,
+            &mut best_path,
+        );
+        best_path
     }
 
     fn find_oldest_evictable_leaf(
@@ -649,6 +774,159 @@ impl PagedBlockPool {
             let _ = self.release(block)?;
         }
         Ok(count)
+    }
+
+    /// Returns true if `block` is currently pinned by any in-flight [`DeferredUnpin`] fence.
+    pub fn has_pending_unpin_for(&self, block: u32) -> bool {
+        self.pending_unpins
+            .values()
+            .any(|blocks| blocks.contains(&block))
+    }
+
+    /// Extends physical slot capacity to `new_total_blocks` without disturbing existing pins or
+    /// refcounts. Newly added high-index slots are placed underneath existing low-index free slots
+    /// so normal O(1) allocations continue favoring low indices.
+    pub fn grow_capacity(&mut self, new_total_blocks: usize) -> Result<usize, EngError> {
+        if new_total_blocks < self.total_blocks {
+            return Err(EngError::BadRequest(format!(
+                "paged block pool grow_capacity target {new_total_blocks} < current {}",
+                self.total_blocks
+            )));
+        }
+        if new_total_blocks > u32::MAX as usize {
+            return Err(EngError::BadRequest(
+                "paged block pool new_total_blocks exceeds u32::MAX".to_string(),
+            ));
+        }
+        let added = new_total_blocks - self.total_blocks;
+        if added == 0 {
+            return Ok(0);
+        }
+        let old_total = self.total_blocks;
+        self.refcounts.resize(new_total_blocks, 0);
+        let mut new_free = Vec::with_capacity(self.free.len() + added);
+        for block in (old_total..new_total_blocks).rev() {
+            new_free.push(block as u32);
+        }
+        new_free.extend_from_slice(&self.free);
+        self.free = new_free;
+        self.total_blocks = new_total_blocks;
+        Ok(added)
+    }
+
+    /// Returns all currently live (`refcount > 0`) physical block indices `>= target_total_blocks`.
+    pub fn live_blocks_above(&self, target_total_blocks: usize) -> Vec<u32> {
+        if target_total_blocks >= self.total_blocks {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for b in target_total_blocks..self.total_blocks {
+            if self.refcounts[b] > 0 {
+                out.push(b as u32);
+            }
+        }
+        out
+    }
+
+    /// Returns true iff every physical block `>= target_total_blocks` has `refcount == 0` and is
+    /// not held by any pending [`DeferredUnpin`] fence.
+    pub fn can_shrink_to(&self, target_total_blocks: usize) -> bool {
+        if target_total_blocks < 2 || target_total_blocks > self.total_blocks {
+            return false;
+        }
+        for b in target_total_blocks..self.total_blocks {
+            if self.refcounts[b] != 0 || self.has_pending_unpin_for(b as u32) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Atomically allocates `n` free blocks with physical index strictly `< limit_block` (preferring
+    /// lowest free indices). Leaves the pool untouched if fewer than `n` low blocks are free.
+    pub fn allocate_below(&mut self, n: usize, limit_block: u32) -> Result<Vec<u32>, EngError> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut chosen_positions = Vec::with_capacity(n);
+        for (idx, &block) in self.free.iter().enumerate().rev() {
+            if block < limit_block {
+                chosen_positions.push(idx);
+                if chosen_positions.len() == n {
+                    break;
+                }
+            }
+        }
+        if chosen_positions.len() < n {
+            return Err(EngError::MemoryPlan(format!(
+                "paged block pool cannot allocate {n} blocks below {limit_block} (found {})",
+                chosen_positions.len()
+            )));
+        }
+        // `chosen_positions` is strictly descending in `self.free`, so `remove` preserves the
+        // remaining indices cleanly.
+        let mut out = Vec::with_capacity(n);
+        for pos in chosen_positions {
+            let block = self.free.remove(pos);
+            debug_assert_ne!(block, NULL_BLOCK);
+            debug_assert_eq!(self.refcounts[block as usize], 0);
+            self.refcounts[block as usize] = 1;
+            out.push(block);
+        }
+        Ok(out)
+    }
+
+    /// Transfers all reference counts from live `old_block` onto a freshly allocated exclusive
+    /// destination `new_block` (`refcount == 1`), returning `old_block` to the free list.
+    /// Refuses blocks held by any in-flight [`DeferredUnpin`] fence.
+    pub fn remap_live_block(&mut self, old_block: u32, new_block: u32) -> Result<(), EngError> {
+        self.validate_live_block(old_block)?;
+        self.validate_live_block(new_block)?;
+        if old_block == new_block {
+            return Err(EngError::BadRequest(format!(
+                "remap_live_block requires distinct src/dst blocks (got {old_block})"
+            )));
+        }
+        if self.refcounts[new_block as usize] != 1 {
+            return Err(EngError::BadRequest(format!(
+                "remap_live_block destination block {new_block} must have refcount 1 (got {})",
+                self.refcounts[new_block as usize]
+            )));
+        }
+        if self.has_pending_unpin_for(old_block) || self.has_pending_unpin_for(new_block) {
+            return Err(EngError::BadRequest(format!(
+                "remap_live_block refused while deferred unpin fence pins block {old_block} or {new_block}"
+            )));
+        }
+        let rc = self.refcounts[old_block as usize];
+        self.refcounts[new_block as usize] = rc;
+        self.refcounts[old_block as usize] = 0;
+        self.free.push(old_block);
+        Ok(())
+    }
+
+    /// Contracts physical slot capacity down to `target_total_blocks` after verifying zero live
+    /// references and zero pending deferred-unpin fences remain in `target_total_blocks..total_blocks`.
+    pub fn shrink_capacity(&mut self, target_total_blocks: usize) -> Result<usize, EngError> {
+        if target_total_blocks < 2 || target_total_blocks > self.total_blocks {
+            return Err(EngError::BadRequest(format!(
+                "paged block pool shrink_capacity target {target_total_blocks} outside 2..={}",
+                self.total_blocks
+            )));
+        }
+        let removed = self.total_blocks - target_total_blocks;
+        if removed == 0 {
+            return Ok(0);
+        }
+        if !self.can_shrink_to(target_total_blocks) {
+            return Err(EngError::BadRequest(format!(
+                "paged block pool cannot shrink to {target_total_blocks}: live refs or pending unpins remain"
+            )));
+        }
+        self.free.retain(|&b| (b as usize) < target_total_blocks);
+        self.refcounts.truncate(target_total_blocks);
+        self.total_blocks = target_total_blocks;
+        Ok(removed)
     }
 
     fn validate_live_block(&self, block: u32) -> Result<(), EngError> {
@@ -1810,5 +2088,82 @@ mod tests {
         pool.release_handle(ckpt_high).unwrap();
         pool.release_handle(main_h).unwrap();
         pool.assert_no_leaks().expect("zero leaks");
+    }
+
+    #[test]
+    fn paged_pool_elastic_grow_shrink_and_cow_tail_evacuation() {
+        let mut pool = PagedBlockPool::new(5).expect("initial 5 slots (1..=4)");
+        let mut cache = PrefixBlockCache::new(16, [0x42; 32]).expect("cache");
+
+        // Grow capacity 5 -> 9; low free indices must still allocate before newly grown 5..=8.
+        assert_eq!(pool.grow_capacity(9).expect("grow"), 4);
+        assert_eq!(pool.total_blocks(), 9);
+        assert_eq!(pool.usable_blocks(), 8);
+        let first_four = pool.allocate(4).expect("alloc low 1..=4");
+        assert_eq!(first_four, vec![1, 2, 3, 4]);
+        let high_four = pool.allocate(4).expect("alloc high 5..=8");
+        assert_eq!(high_four, vec![5, 6, 7, 8]);
+
+        // Publish high blocks 5, 6 as a cached prefix, share block 5 with a second reader,
+        // and leave block 6 idle (refcount == 1) in cache. Release low blocks 2, 3 to create
+        // free low slots for evacuation.
+        let tok_hi: Vec<u32> = (0..32).collect();
+        cache
+            .insert_prefix(&mut pool, &tok_hi, &high_four[..2])
+            .expect("insert hi prefix");
+        assert!(cache.contains_physical_block(5));
+        assert!(cache.contains_physical_block(6));
+        // Release session pin on 6 (leaving cache-only refcount 1), keep pin on 5 (refcount 2),
+        // release 7, 8 completely, and release low blocks 2, 3.
+        pool.release_all(&[6, 7, 8, 2, 3]).expect("release");
+        assert_eq!(pool.refcount(5), Some(2));
+        assert_eq!(pool.refcount(6), Some(1));
+
+        // Evict idle cached leaves strictly >= 5 (evicts block 6 without touching block 5).
+        assert_eq!(cache.evict_lru_above(&mut pool, 5).expect("evict above"), 1);
+        assert!(!cache.contains_physical_block(6));
+        assert_eq!(pool.refcount(6), Some(0));
+        assert!(cache.contains_physical_block(5));
+        assert_eq!(pool.live_blocks_above(5), vec![5]);
+        assert!(!pool.can_shrink_to(5));
+
+        // Active DeferredUnpin fence blocks remap_live_block and shrink_capacity.
+        let fork = pool.fork_sequence(&[5], 10, 16).expect("fork partial tail");
+        let dst_temp = fork.child_blocks[0];
+        let tok = fork.deferred_unpin.expect("pending fence");
+        assert!(pool.has_pending_unpin_for(5));
+        let low = pool.allocate_below(1, 5).expect("alloc below 5");
+        assert!(low[0] < 5);
+        assert!(
+            pool.remap_live_block(5, low[0]).is_err(),
+            "remap must refuse block pinned by pending DeferredUnpin fence"
+        );
+        pool.complete_deferred_unpin(tok).expect("complete fence");
+        pool.release(dst_temp).expect("release fork child");
+        assert!(!pool.has_pending_unpin_for(5));
+
+        // Evacuate live shared block 5 -> low[0]: preserves refcount 2 AND prefix cache trie!
+        assert!(cache.remap_physical_block(5, low[0]).expect("remap cache"));
+        pool.remap_live_block(5, low[0]).expect("remap live");
+        assert_eq!(pool.refcount(low[0]), Some(2));
+        assert_eq!(pool.refcount(5), Some(0));
+        assert!(!cache.contains_physical_block(5));
+        assert!(cache.contains_physical_block(low[0]));
+
+        // Prefix match now resolves the evacuated low physical block!
+        let m = cache
+            .match_prefix(&mut pool, &(0..20).collect::<Vec<u32>>(), 1)
+            .expect("match evacuated");
+        assert_eq!(m.shared_blocks, vec![low[0]]);
+        assert_eq!(pool.refcount(low[0]), Some(3));
+        pool.release(low[0]).expect("release match pin");
+
+        // Now shrink 9 -> 5 succeeds cleanly and removes high slots 5..=8.
+        assert!(pool.can_shrink_to(5));
+        assert_eq!(pool.shrink_capacity(5).expect("shrink"), 4);
+        assert_eq!(pool.total_blocks(), 5);
+        assert_eq!(pool.usable_blocks(), 4);
+        assert_eq!(pool.refcount(5), None);
+        assert_eq!(pool.refcount(low[0]), Some(2));
     }
 }

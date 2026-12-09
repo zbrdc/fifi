@@ -27,6 +27,10 @@ pub(in crate::kernels::cuda) const MAX_ROWS: usize = 256;
 pub(in crate::kernels::cuda) const BT_ROW_BYTES: usize = 24;
 /// Bytes per `StepParams` block.
 pub(in crate::kernels::cuda) const STEP_BYTES: usize = 32;
+/// Head-major slab layout (`[n_kv_head][stride_blocks * 128][elem]`, `INFERENCE_CUDA_KV8_BT_LAYOUT_HEAD_MAJOR`).
+pub(in crate::kernels::cuda) const LAYOUT_HEAD_MAJOR: u32 = 0;
+/// Block-major slab layout (`[total_blocks][n_kv_head][128][elem]`, `INFERENCE_CUDA_KV8_BT_LAYOUT_BLOCK_MAJOR`).
+pub(in crate::kernels::cuda) const LAYOUT_BLOCK_MAJOR: u32 = 1;
 
 /// Mirror of `inference_cuda_kv8_bt_row`.
 #[repr(C)]
@@ -55,7 +59,9 @@ struct ChunkArgsRaw {
     total_blocks: c_int,
     max_blocks: c_int,
     code_scale: c_int,
-    reserved: c_int,
+    layout_mode: c_int,
+    code_stride_blocks: c_int,
+    scale_stride_blocks: c_int,
 }
 
 #[repr(C)]
@@ -72,7 +78,9 @@ struct AppendMultiArgsRaw {
     head_dim: c_int,
     total_blocks: c_int,
     code_scale: c_int,
-    reserved: c_int,
+    layout_mode: c_int,
+    code_stride_blocks: c_int,
+    scale_stride_blocks: c_int,
 }
 
 #[repr(C)]
@@ -96,6 +104,10 @@ struct DecodeMultiArgsRaw {
     min_keys: c_int,
     window: c_int,
     scale: f32,
+    layout_mode: c_int,
+    code_stride_blocks: c_int,
+    scale_stride_blocks: c_int,
+    reserved: c_int,
 }
 
 #[repr(C)]
@@ -117,6 +129,10 @@ struct CopyBlockArgsRaw {
     src_block: c_int,
     dst_block: c_int,
     valid_tokens: c_int,
+    layout_mode: c_int,
+    code_stride_blocks: c_int,
+    scale_stride_blocks: c_int,
+    reserved: c_int,
 }
 
 #[repr(C)]
@@ -139,31 +155,40 @@ struct PrefillArgsRaw {
     max_blocks: c_int,
     window: c_int,
     scale: f32,
+    layout_mode: c_int,
+    code_stride_blocks: c_int,
+    scale_stride_blocks: c_int,
+    reserved: c_int,
 }
 
 const _: () = assert!(
     size_of::<Kv8BtRowRaw>() == BT_ROW_BYTES
         && offset_of!(Kv8BtRowRaw, step) == 8
         && offset_of!(Kv8BtRowRaw, max_blocks) == 16
-        && size_of::<ChunkArgsRaw>() == 96
+        && size_of::<ChunkArgsRaw>() == 104
         && offset_of!(ChunkArgsRaw, block_table) == 48
         && offset_of!(ChunkArgsRaw, pos0) == 64
-        && size_of::<AppendMultiArgsRaw>() == 80
+        && offset_of!(ChunkArgsRaw, layout_mode) == 92
+        && size_of::<AppendMultiArgsRaw>() == 88
         && offset_of!(AppendMultiArgsRaw, rows) == 48
         && offset_of!(AppendMultiArgsRaw, n) == 56
-        && size_of::<DecodeMultiArgsRaw>() == 112
+        && offset_of!(AppendMultiArgsRaw, layout_mode) == 76
+        && size_of::<DecodeMultiArgsRaw>() == 128
         && offset_of!(DecodeMultiArgsRaw, rows) == 48
         && offset_of!(DecodeMultiArgsRaw, n) == 72
         && offset_of!(DecodeMultiArgsRaw, scale) == 108
-        && size_of::<CascadeDecodeMultiArgsRaw>() == 120
-        && offset_of!(CascadeDecodeMultiArgsRaw, shared_prefix_tokens) == 112
-        && size_of::<CopyBlockArgsRaw>() == 56
+        && offset_of!(DecodeMultiArgsRaw, layout_mode) == 112
+        && size_of::<CascadeDecodeMultiArgsRaw>() == 136
+        && offset_of!(CascadeDecodeMultiArgsRaw, shared_prefix_tokens) == 128
+        && size_of::<CopyBlockArgsRaw>() == 72
         && offset_of!(CopyBlockArgsRaw, n_kv_head) == 32
         && offset_of!(CopyBlockArgsRaw, valid_tokens) == 52
-        && size_of::<PrefillArgsRaw>() == 104
+        && offset_of!(CopyBlockArgsRaw, layout_mode) == 56
+        && size_of::<PrefillArgsRaw>() == 120
         && offset_of!(PrefillArgsRaw, block_table) == 48
         && offset_of!(PrefillArgsRaw, pos0) == 64
         && offset_of!(PrefillArgsRaw, scale) == 100
+        && offset_of!(PrefillArgsRaw, layout_mode) == 104
 );
 
 unsafe extern "C" {
@@ -217,14 +242,44 @@ fn product(factors: &[usize]) -> Result<usize, DeviceFailure> {
 }
 
 fn slab_bytes(
+    layout_mode: u32,
     n_kv_head: usize,
     head_dim: usize,
     total_blocks: usize,
+    code_stride_blocks: usize,
+    scale_stride_blocks: usize,
 ) -> Result<(usize, usize), DeviceFailure> {
-    let cells = product(&[total_blocks, BLOCK_TOKENS])?;
-    let codes = product(&[n_kv_head, cells, head_dim])?;
-    let scales = product(&[n_kv_head, cells, head_dim / 32, 2])?;
-    Ok((codes, scales))
+    if n_kv_head == 0 || total_blocks < 2 {
+        return Err(invalid_argument());
+    }
+    match layout_mode {
+        LAYOUT_HEAD_MAJOR => {
+            if code_stride_blocks < total_blocks || scale_stride_blocks < total_blocks {
+                return Err(invalid_argument());
+            }
+            let code_span_blocks = (n_kv_head - 1)
+                .checked_mul(code_stride_blocks)
+                .and_then(|v| v.checked_add(total_blocks))
+                .ok_or_else(invalid_argument)?;
+            let scale_span_blocks = (n_kv_head - 1)
+                .checked_mul(scale_stride_blocks)
+                .and_then(|v| v.checked_add(total_blocks))
+                .ok_or_else(invalid_argument)?;
+            let codes = product(&[code_span_blocks, BLOCK_TOKENS, head_dim])?;
+            let scales = product(&[scale_span_blocks, BLOCK_TOKENS, head_dim / 32, 2])?;
+            Ok((codes, scales))
+        }
+        LAYOUT_BLOCK_MAJOR => {
+            if code_stride_blocks != total_blocks || scale_stride_blocks != total_blocks {
+                return Err(invalid_argument());
+            }
+            let cells = product(&[total_blocks, n_kv_head, BLOCK_TOKENS])?;
+            let codes = product(&[cells, head_dim])?;
+            let scales = product(&[cells, head_dim / 32, 2])?;
+            Ok((codes, scales))
+        }
+        _ => Err(invalid_argument()),
+    }
 }
 
 fn check_slab_apart(
@@ -267,6 +322,9 @@ pub(in crate::kernels::cuda) struct Kv8BtChunkRaw<'a> {
     pub(in crate::kernels::cuda) total_blocks: usize,
     pub(in crate::kernels::cuda) max_blocks: usize,
     pub(in crate::kernels::cuda) code_scale: u32,
+    pub(in crate::kernels::cuda) layout_mode: u32,
+    pub(in crate::kernels::cuda) code_stride_blocks: usize,
+    pub(in crate::kernels::cuda) scale_stride_blocks: usize,
 }
 
 pub(in crate::kernels::cuda) fn kv8_bt_chunk_launch(
@@ -274,7 +332,14 @@ pub(in crate::kernels::cuda) fn kv8_bt_chunk_launch(
     call: Kv8BtChunkRaw<'_>,
 ) -> Result<(), DeviceFailure> {
     let row_bytes = product(&[call.t, call.n_kv_head, call.head_dim, 4])?;
-    let (codes, scales) = slab_bytes(call.n_kv_head, call.head_dim, call.total_blocks)?;
+    let (codes, scales) = slab_bytes(
+        call.layout_mode,
+        call.n_kv_head,
+        call.head_dim,
+        call.total_blocks,
+        call.code_stride_blocks,
+        call.scale_stride_blocks,
+    )?;
     let bt_bytes = product(&[call.max_blocks, 4])?;
     if !(fits(&call.k, row_bytes, 4)
         && fits(&call.v, row_bytes, 4)
@@ -328,7 +393,9 @@ pub(in crate::kernels::cuda) fn kv8_bt_chunk_launch(
         total_blocks: int(call.total_blocks)?,
         max_blocks: int(call.max_blocks)?,
         code_scale: c_int::try_from(call.code_scale).map_err(|_| invalid_argument())?,
-        reserved: 0,
+        layout_mode: c_int::try_from(call.layout_mode).map_err(|_| invalid_argument())?,
+        code_stride_blocks: int(call.code_stride_blocks)?,
+        scale_stride_blocks: int(call.scale_stride_blocks)?,
     };
     let mut stage = STAGE_NONE;
     // SAFETY: all ranges proved live, sized, aligned, and written ranges pairwise disjoint and
@@ -351,6 +418,9 @@ pub(in crate::kernels::cuda) struct Kv8BtAppendMultiRaw<'a> {
     pub(in crate::kernels::cuda) head_dim: usize,
     pub(in crate::kernels::cuda) total_blocks: usize,
     pub(in crate::kernels::cuda) code_scale: u32,
+    pub(in crate::kernels::cuda) layout_mode: u32,
+    pub(in crate::kernels::cuda) code_stride_blocks: usize,
+    pub(in crate::kernels::cuda) scale_stride_blocks: usize,
 }
 
 pub(in crate::kernels::cuda) fn kv8_bt_append_multi_launch(
@@ -361,7 +431,14 @@ pub(in crate::kernels::cuda) fn kv8_bt_append_multi_launch(
         return Err(invalid_argument());
     }
     let row_bytes = product(&[call.n, call.n_kv_head, call.head_dim, 4])?;
-    let (codes, scales) = slab_bytes(call.n_kv_head, call.head_dim, call.total_blocks)?;
+    let (codes, scales) = slab_bytes(
+        call.layout_mode,
+        call.n_kv_head,
+        call.head_dim,
+        call.total_blocks,
+        call.code_stride_blocks,
+        call.scale_stride_blocks,
+    )?;
     let table_bytes = product(&[call.n, BT_ROW_BYTES])?;
     if !(fits(&call.k, row_bytes, 4)
         && fits(&call.v, row_bytes, 4)
@@ -410,7 +487,9 @@ pub(in crate::kernels::cuda) fn kv8_bt_append_multi_launch(
         head_dim: int(call.head_dim)?,
         total_blocks: int(call.total_blocks)?,
         code_scale: c_int::try_from(call.code_scale).map_err(|_| invalid_argument())?,
-        reserved: 0,
+        layout_mode: c_int::try_from(call.layout_mode).map_err(|_| invalid_argument())?,
+        code_stride_blocks: int(call.code_stride_blocks)?,
+        scale_stride_blocks: int(call.scale_stride_blocks)?,
     };
     let mut stage = STAGE_NONE;
     // SAFETY: slab planes, k/v inputs, and row descriptor table are proved live, sized, aligned,
@@ -440,6 +519,9 @@ pub(in crate::kernels::cuda) struct Kv8BtDecodeMultiRaw<'a> {
     pub(in crate::kernels::cuda) min_keys: usize,
     pub(in crate::kernels::cuda) window: usize,
     pub(in crate::kernels::cuda) scale: f32,
+    pub(in crate::kernels::cuda) layout_mode: u32,
+    pub(in crate::kernels::cuda) code_stride_blocks: usize,
+    pub(in crate::kernels::cuda) scale_stride_blocks: usize,
 }
 
 pub(in crate::kernels::cuda) fn kv8_bt_decode_multi_launch(
@@ -451,7 +533,14 @@ pub(in crate::kernels::cuda) fn kv8_bt_decode_multi_launch(
     }
     let q_need = product(&[call.n, call.n_head, call.head_dim, 4])?;
     let part_need = product(&[call.n, call.n_head, call.max_splits, 2 + call.head_dim, 4])?;
-    let (codes, scales) = slab_bytes(call.n_kv_head, call.head_dim, call.total_blocks)?;
+    let (codes, scales) = slab_bytes(
+        call.layout_mode,
+        call.n_kv_head,
+        call.head_dim,
+        call.total_blocks,
+        call.code_stride_blocks,
+        call.scale_stride_blocks,
+    )?;
     let table_need = product(&[call.n, BT_ROW_BYTES])?;
     let proj_need = if call.proj.is_some() {
         let last = product(&[call.n - 1, call.ld, 4])?;
@@ -515,6 +604,10 @@ pub(in crate::kernels::cuda) fn kv8_bt_decode_multi_launch(
         min_keys: int(call.min_keys)?,
         window: int(call.window)?,
         scale: call.scale,
+        layout_mode: c_int::try_from(call.layout_mode).map_err(|_| invalid_argument())?,
+        code_stride_blocks: int(call.code_stride_blocks)?,
+        scale_stride_blocks: int(call.scale_stride_blocks)?,
+        reserved: 0,
     };
     let mut stage = STAGE_NONE;
     // SAFETY: all input/output/scratch/table ranges proved live, sized, aligned, and `out`/`part`
@@ -538,7 +631,14 @@ pub(in crate::kernels::cuda) fn kv8_bt_cascade_decode_multi_launch(
     }
     let q_need = product(&[call.n, call.n_head, call.head_dim, 4])?;
     let part_need = product(&[call.n, call.n_head, call.max_splits, 2 + call.head_dim, 4])?;
-    let (codes, scales) = slab_bytes(call.n_kv_head, call.head_dim, call.total_blocks)?;
+    let (codes, scales) = slab_bytes(
+        call.layout_mode,
+        call.n_kv_head,
+        call.head_dim,
+        call.total_blocks,
+        call.code_stride_blocks,
+        call.scale_stride_blocks,
+    )?;
     let table_need = product(&[call.n, BT_ROW_BYTES])?;
     let proj_need = if call.proj.is_some() {
         let last = product(&[call.n - 1, call.ld, 4])?;
@@ -603,6 +703,10 @@ pub(in crate::kernels::cuda) fn kv8_bt_cascade_decode_multi_launch(
             min_keys: int(call.min_keys)?,
             window: 0,
             scale: call.scale,
+            layout_mode: c_int::try_from(call.layout_mode).map_err(|_| invalid_argument())?,
+            code_stride_blocks: int(call.code_stride_blocks)?,
+            scale_stride_blocks: int(call.scale_stride_blocks)?,
+            reserved: 0,
         },
         shared_prefix_tokens: int(shared_prefix_tokens)?,
         reserved: 0,
@@ -625,13 +729,23 @@ pub(in crate::kernels::cuda) struct Kv8BtCopyBlockRaw<'a> {
     pub(in crate::kernels::cuda) src_block: u32,
     pub(in crate::kernels::cuda) dst_block: u32,
     pub(in crate::kernels::cuda) valid_tokens: usize,
+    pub(in crate::kernels::cuda) layout_mode: u32,
+    pub(in crate::kernels::cuda) code_stride_blocks: usize,
+    pub(in crate::kernels::cuda) scale_stride_blocks: usize,
 }
 
 pub(in crate::kernels::cuda) fn kv8_bt_copy_block_launch(
     stream: &RawStream,
     call: Kv8BtCopyBlockRaw<'_>,
 ) -> Result<(), DeviceFailure> {
-    let (codes, scales) = slab_bytes(call.n_kv_head, call.head_dim, call.total_blocks)?;
+    let (codes, scales) = slab_bytes(
+        call.layout_mode,
+        call.n_kv_head,
+        call.head_dim,
+        call.total_blocks,
+        call.code_stride_blocks,
+        call.scale_stride_blocks,
+    )?;
     if !(fits(&call.k_codes, codes, 4)
         && fits(&call.k_scales, scales, 4)
         && fits(&call.v_codes, codes, 4)
@@ -658,6 +772,10 @@ pub(in crate::kernels::cuda) fn kv8_bt_copy_block_launch(
         src_block: int(call.src_block as usize)?,
         dst_block: int(call.dst_block as usize)?,
         valid_tokens: int(call.valid_tokens)?,
+        layout_mode: c_int::try_from(call.layout_mode).map_err(|_| invalid_argument())?,
+        code_stride_blocks: int(call.code_stride_blocks)?,
+        scale_stride_blocks: int(call.scale_stride_blocks)?,
+        reserved: 0,
     };
     let mut stage = STAGE_NONE;
     // SAFETY: all 4 slab planes are proved live, sized, 4-aligned, and pairwise disjoint; C entry
@@ -686,6 +804,9 @@ pub(in crate::kernels::cuda) struct Kv8BtPrefillRaw<'a> {
     pub(in crate::kernels::cuda) max_blocks: usize,
     pub(in crate::kernels::cuda) window: usize,
     pub(in crate::kernels::cuda) scale: f32,
+    pub(in crate::kernels::cuda) layout_mode: u32,
+    pub(in crate::kernels::cuda) code_stride_blocks: usize,
+    pub(in crate::kernels::cuda) scale_stride_blocks: usize,
 }
 
 pub(in crate::kernels::cuda) fn kv8_bt_prefill_launch(
@@ -696,7 +817,14 @@ pub(in crate::kernels::cuda) fn kv8_bt_prefill_launch(
         return Err(invalid_argument());
     }
     let q_need = product(&[call.m, call.n_head, call.head_dim, 4])?;
-    let (codes, scales) = slab_bytes(call.n_kv_head, call.head_dim, call.total_blocks)?;
+    let (codes, scales) = slab_bytes(
+        call.layout_mode,
+        call.n_kv_head,
+        call.head_dim,
+        call.total_blocks,
+        call.code_stride_blocks,
+        call.scale_stride_blocks,
+    )?;
     let bt_need = product(&[call.max_blocks, 4])?;
     let proj_need = if call.proj.is_some() {
         let min_ld = product(&[call.n_head, 2, call.head_dim])?;
@@ -755,6 +883,10 @@ pub(in crate::kernels::cuda) fn kv8_bt_prefill_launch(
         max_blocks: int(call.max_blocks)?,
         window: int(call.window)?,
         scale: call.scale,
+        layout_mode: c_int::try_from(call.layout_mode).map_err(|_| invalid_argument())?,
+        code_stride_blocks: int(call.code_stride_blocks)?,
+        scale_stride_blocks: int(call.scale_stride_blocks)?,
+        reserved: 0,
     };
     let mut stage = STAGE_NONE;
     // SAFETY: all input/output/slab/block_table ranges proved live, sized, aligned, and `out`

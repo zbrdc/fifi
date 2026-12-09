@@ -2760,7 +2760,6 @@ impl Bolt {
                 {
                     rotate(0, m, seq.pos.range(0, 4)?)?;
                     let pool = cow.pool.borrow();
-                    let slab = pool.layer_slab(g_idx)?;
                     let handle = seq_cow.handle.borrow();
                     if m == 1 {
                         let single = ctx.kv8_bt_rows_prepopulated(
@@ -2771,96 +2770,104 @@ impl Bolt {
                                 max_blocks: seq_cow.max_blocks,
                             }],
                         )?;
-                        if physical {
-                            ctx.kv8_bt_append_multi(
+                        let part_bytes = attn_q8_part_bytes_for(1, HEADS, head, self.attn_splits)?;
+                        return pool.with_leased_layer_slab(ctx, stream, g_idx, |slab| {
+                            if physical {
+                                ctx.kv8_bt_append_multi(
+                                    stream,
+                                    Kv8BtAppendMultiCall {
+                                        slab,
+                                        k: sc.k_normed.buf.range(0, kv_rows * 4)?,
+                                        v: sc.v_normed.buf.range(0, kv_rows * 4)?,
+                                        rows: &single,
+                                        code_scale: Kv8CodeScale::StoredHalf,
+                                    },
+                                )?;
+                            }
+                            self.trace(*pos, &format!("L{index}_v"), &sc.v_normed, kv_rows * 4);
+                            ctx.kv8_bt_decode_multi(
                                 stream,
-                                Kv8BtAppendMultiCall {
+                                Kv8BtDecodeMultiCall {
                                     slab,
-                                    k: sc.k_normed.buf.range(0, kv_rows * 4)?,
-                                    v: sc.v_normed.buf.range(0, kv_rows * 4)?,
+                                    n_head: HEADS,
+                                    ld: 0,
+                                    split: AttnSplit {
+                                        max_splits: self.attn_splits,
+                                        min_keys: ATTN_SPLIT_MIN_KEYS,
+                                    },
+                                    window: 0,
+                                    scale: 1.0,
+                                    q: sc.q_normed.buf.range(0, q_rows * 4)?,
+                                    proj: None,
                                     rows: &single,
+                                    part: cow.part.range(0, part_bytes)?,
+                                    out: sc.ctx_out.buf.range(0, q_rows * 4)?,
+                                },
+                            )
+                        });
+                    }
+                    if physical {
+                        pool.with_leased_layer_slab(ctx, stream, g_idx, |slab| {
+                            ctx.kv8_bt_chunk(
+                                stream,
+                                Kv8BtChunkCall {
+                                    slab,
+                                    k: sc.k_normed.buf.range(0, m * kv_rows * 4)?,
+                                    v: sc.v_normed.buf.range(0, m * kv_rows * 4)?,
+                                    block_table: handle.device_table_range()?,
+                                    status: sc.status.range(0, 4)?,
+                                    pos0: *pos,
+                                    rows: m,
+                                    max_blocks: seq_cow.max_blocks,
                                     code_scale: Kv8CodeScale::StoredHalf,
                                 },
-                            )?;
-                        }
-                        self.trace(*pos, &format!("L{index}_v"), &sc.v_normed, kv_rows * 4);
-                        let part_bytes = attn_q8_part_bytes_for(1, HEADS, head, self.attn_splits)?;
-                        return ctx.kv8_bt_decode_multi(
+                            )
+                        })?;
+                    }
+                    self.trace(*pos, &format!("L{index}_v"), &sc.v_normed, m * kv_rows * 4);
+                    if !pool.is_vmm() {
+                        let wide_call = WideCall::new(
+                            pool.layer_plane_buffers(g_idx)?,
+                            sc.q_normed.buf.range(0, m * q_rows * 4)?,
+                            sc.ctx_out.buf.range(0, m * q_rows * 4)?,
+                            m,
+                            *pos,
+                        )
+                        .with_cells(pool.shape().cells())
+                        .with_block_table(WideBlockTable {
+                            block_table: handle.device_table_range()?,
+                            max_blocks: seq_cow.max_blocks,
+                            status: Some(sc.status.range(0, 4)?),
+                        });
+                        if WideAttention::try_attend(
+                            self.wide_prefill.as_ref(),
+                            m > 1,
+                            ctx,
                             stream,
-                            Kv8BtDecodeMultiCall {
+                            wide_call,
+                        )? {
+                            return Ok(());
+                        }
+                    }
+                    return pool.with_leased_layer_slab(ctx, stream, g_idx, |slab| {
+                        ctx.kv8_bt_prefill(
+                            stream,
+                            Kv8BtPrefillCall {
                                 slab,
                                 n_head: HEADS,
                                 ld: 0,
-                                split: AttnSplit {
-                                    max_splits: self.attn_splits,
-                                    min_keys: ATTN_SPLIT_MIN_KEYS,
-                                },
-                                window: 0,
-                                scale: 1.0,
-                                q: sc.q_normed.buf.range(0, q_rows * 4)?,
-                                proj: None,
-                                rows: &single,
-                                part: cow.part.range(0, part_bytes)?,
-                                out: sc.ctx_out.buf.range(0, q_rows * 4)?,
-                            },
-                        );
-                    }
-                    if physical {
-                        ctx.kv8_bt_chunk(
-                            stream,
-                            Kv8BtChunkCall {
-                                slab,
-                                k: sc.k_normed.buf.range(0, m * kv_rows * 4)?,
-                                v: sc.v_normed.buf.range(0, m * kv_rows * 4)?,
-                                block_table: handle.device_table_range()?,
-                                status: sc.status.range(0, 4)?,
                                 pos0: *pos,
                                 rows: m,
                                 max_blocks: seq_cow.max_blocks,
-                                code_scale: Kv8CodeScale::StoredHalf,
+                                window: 0,
+                                scale: 1.0,
+                                q: sc.q_normed.buf.range(0, m * q_rows * 4)?,
+                                proj: None,
+                                block_table: handle.device_table_range()?,
+                                out: sc.ctx_out.buf.range(0, m * q_rows * 4)?,
                             },
-                        )?;
-                    }
-                    self.trace(*pos, &format!("L{index}_v"), &sc.v_normed, m * kv_rows * 4);
-                    let wide_call = WideCall::new(
-                        pool.layer_plane_buffers(g_idx)?,
-                        sc.q_normed.buf.range(0, m * q_rows * 4)?,
-                        sc.ctx_out.buf.range(0, m * q_rows * 4)?,
-                        m,
-                        *pos,
-                    )
-                    .with_cells(pool.shape().cells())
-                    .with_block_table(WideBlockTable {
-                        block_table: handle.device_table_range()?,
-                        max_blocks: seq_cow.max_blocks,
-                        status: Some(sc.status.range(0, 4)?),
+                        )
                     });
-                    if WideAttention::try_attend(
-                        self.wide_prefill.as_ref(),
-                        m > 1,
-                        ctx,
-                        stream,
-                        wide_call,
-                    )? {
-                        return Ok(());
-                    }
-                    return ctx.kv8_bt_prefill(
-                        stream,
-                        Kv8BtPrefillCall {
-                            slab,
-                            n_head: HEADS,
-                            ld: 0,
-                            pos0: *pos,
-                            rows: m,
-                            max_blocks: seq_cow.max_blocks,
-                            window: 0,
-                            scale: 1.0,
-                            q: sc.q_normed.buf.range(0, m * q_rows * 4)?,
-                            proj: None,
-                            block_table: handle.device_table_range()?,
-                            out: sc.ctx_out.buf.range(0, m * q_rows * 4)?,
-                        },
-                    );
                 }
                 group(seq, 0, m, *pos)
             }
@@ -2880,39 +2887,40 @@ impl Bolt {
                     (&self.cow, self.global_cow_index[index], cow_rows)
                 {
                     let pool = cow.pool.borrow();
-                    let slab = pool.layer_slab(g_idx)?;
-                    if physical {
-                        ctx.kv8_bt_append_multi(
-                            stream,
-                            Kv8BtAppendMultiCall {
-                                slab,
-                                k: sc.k_normed.buf.range(0, rows * kv_rows * 4)?,
-                                v: sc.v_normed.buf.range(0, rows * kv_rows * 4)?,
-                                rows: bt_rows,
-                                code_scale: Kv8CodeScale::StoredHalf,
-                            },
-                        )?;
-                    }
                     let part_bytes = attn_q8_part_bytes_for(rows, HEADS, head, self.attn_splits)?;
-                    return ctx.kv8_bt_decode_multi(
-                        stream,
-                        Kv8BtDecodeMultiCall {
-                            slab,
-                            n_head: HEADS,
-                            ld: 0,
-                            split: AttnSplit {
-                                max_splits: self.attn_splits,
-                                min_keys: ATTN_SPLIT_MIN_KEYS,
+                    return pool.with_leased_layer_slab(ctx, stream, g_idx, |slab| {
+                        if physical {
+                            ctx.kv8_bt_append_multi(
+                                stream,
+                                Kv8BtAppendMultiCall {
+                                    slab,
+                                    k: sc.k_normed.buf.range(0, rows * kv_rows * 4)?,
+                                    v: sc.v_normed.buf.range(0, rows * kv_rows * 4)?,
+                                    rows: bt_rows,
+                                    code_scale: Kv8CodeScale::StoredHalf,
+                                },
+                            )?;
+                        }
+                        ctx.kv8_bt_decode_multi(
+                            stream,
+                            Kv8BtDecodeMultiCall {
+                                slab,
+                                n_head: HEADS,
+                                ld: 0,
+                                split: AttnSplit {
+                                    max_splits: self.attn_splits,
+                                    min_keys: ATTN_SPLIT_MIN_KEYS,
+                                },
+                                window: 0,
+                                scale: 1.0,
+                                q: sc.q_normed.buf.range(0, rows * q_rows * 4)?,
+                                proj: None,
+                                rows: bt_rows,
+                                part: cow.part.range(0, part_bytes)?,
+                                out: sc.ctx_out.buf.range(0, rows * q_rows * 4)?,
                             },
-                            window: 0,
-                            scale: 1.0,
-                            q: sc.q_normed.buf.range(0, rows * q_rows * 4)?,
-                            proj: None,
-                            rows: bt_rows,
-                            part: cow.part.range(0, part_bytes)?,
-                            out: sc.ctx_out.buf.range(0, rows * q_rows * 4)?,
-                        },
-                    );
+                        )
+                    });
                 }
                 let table = tables[source]
                     .as_ref()

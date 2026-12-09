@@ -274,6 +274,24 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     ) -> Option<crate::family::mem::resource_ledger::PooledKvBackingSummary> {
         None
     }
+    /// Non-physical-slab VMM KV telemetry when global KV physical backing is already owned
+    /// additively by [`crate::family::mem::resource_ledger::ResourceLedgerVmmHooks`].
+    fn vmm_kv_telemetry_input(
+        &self,
+        _total_parts: usize,
+        _reclaimable_parts: usize,
+        _logical_parts_ceiling: usize,
+    ) -> Option<crate::family::mem::resource_ledger::PooledKvVmmTelemetryInput> {
+        None
+    }
+    /// Contracts elastic VMM physical KV backing across all live inactive parts.
+    fn contract_vmm_backing(
+        &mut self,
+        _target_tokens: usize,
+        _live_parts: &mut [&mut Self::Part],
+    ) -> Result<u64, EngError> {
+        Ok(0)
+    }
     /// Routed expert VRAM snapshot: `(total_vram_bytes, compacted_vram_bytes, full_layer_count)`.
     fn expert_residency_vram(&self) -> (u64, u64, usize) {
         (0, 0, 0)
@@ -1238,6 +1256,29 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
                     self.stepper.device().part_bytes_at(c)
                 })
             })
+    }
+
+    fn vmm_kv_telemetry_input(
+        &self,
+        total_parts: usize,
+        reclaimable_parts: usize,
+        logical_parts_ceiling: usize,
+    ) -> Option<crate::family::mem::resource_ledger::PooledKvVmmTelemetryInput> {
+        self.stepper.device().vmm_kv_telemetry_input(
+            total_parts,
+            reclaimable_parts,
+            logical_parts_ceiling,
+        )
+    }
+
+    fn contract_vmm_backing(
+        &mut self,
+        target_tokens: usize,
+        live_parts: &mut [&mut Self::Part],
+    ) -> Result<u64, EngError> {
+        self.stepper
+            .device_mut()
+            .contract_vmm_backing(target_tokens, live_parts)
     }
 
     fn resident_fed(&self) -> Option<usize> {

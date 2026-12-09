@@ -1520,11 +1520,7 @@ fn kv8_bt_prefill_matches_decode_and_scrambled_blocks() {
         let chunk_m = 37; // spans block 1 (135..172)
         let total_len = prefix_len + chunk_m;
 
-        let shape = Kv8BtSlabShape {
-            n_kv_head,
-            head_dim,
-            total_blocks,
-        };
+        let shape = Kv8BtSlabShape::conventional(n_kv_head, head_dim, total_blocks);
         let slab_a = GpuKvLayerSlab::allocate(&rig.ctx, shape).unwrap();
         let slab_b = GpuKvLayerSlab::allocate(&rig.ctx, shape).unwrap();
         let bt_id = rig.up_u32(&[1, 2, 3, 4]);
@@ -1734,11 +1730,7 @@ fn kv8_bt_cascade_matches_decode_multi_and_measures_hbm_bandwidth() {
         let max_blocks = shared_blocks + 4;
         // Scrambled physical block IDs: 16 shared + 4*3 private + block 0 NULL.
         let total_blocks = 1 + shared_blocks + n_seq * 4;
-        let shape = Kv8BtSlabShape {
-            n_kv_head,
-            head_dim,
-            total_blocks,
-        };
+        let shape = Kv8BtSlabShape::conventional(n_kv_head, head_dim, total_blocks);
         let slab = GpuKvLayerSlab::allocate(&rig.ctx, shape).expect("cascade parity slab");
         let status = rig.ctx.upload(&0i32.to_le_bytes()).expect("status");
 
@@ -1898,11 +1890,7 @@ fn kv8_bt_cascade_matches_decode_multi_and_measures_hbm_bandwidth() {
         let suf_blocks = suf_len.div_ceil(KV8_BT_BLOCK_TOKENS);
         let max_blocks = shared_blocks + suf_blocks;
         let total_blocks = 1 + shared_blocks + n_seq * suf_blocks;
-        let shape = Kv8BtSlabShape {
-            n_kv_head,
-            head_dim,
-            total_blocks,
-        };
+        let shape = Kv8BtSlabShape::conventional(n_kv_head, head_dim, total_blocks);
         let slab = GpuKvLayerSlab::allocate(&rig.ctx, shape).expect("bench slab");
         let shared_phys: Vec<u32> = (1..=shared_blocks as u32).collect();
         let mut next_phys = (shared_blocks + 1) as u32;
@@ -3222,4 +3210,1061 @@ fn cuda_gpu_kv_pool_ledger_conservation_cow_divergence_fault_rollback_and_fencin
     let end_m = sync_ledger(&pool);
     assert_eq!(end_m.occupied_bytes, 0);
     assert_eq!(end_m.shared_bytes, 0);
+}
+
+fn percentile_us(samples: &mut [f64], q: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((samples.len() - 1) as f64 * q).round() as usize;
+    samples[idx.min(samples.len() - 1)]
+}
+
+#[test]
+fn c2_vmm_layout_head_to_head_parity_and_bench() {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use crate::family::mem::resource_ledger::{
+        PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerKind,
+    };
+    use crate::kernels::cuda::resident::gpu_kv_pool::{GpuKvSlabBackingMode, GpuKvVmmConfig};
+    use crate::kernels::vmm_core::VmmSwitchConfig;
+
+    let rig = Rig::new();
+    let caps = rig.ctx.probe_vmm();
+    if !caps.supported {
+        eprintln!(
+            "c2_vmm_layout_head_to_head_parity_and_bench: skipping (VMM unsupported: {:?})",
+            caps.refusal
+        );
+        return;
+    }
+
+    // Qwen3.6 global-attention geometry: 10 layers, G=8 (n_head=16, n_kv_head=2), D=256.
+    let num_layers = 10usize;
+    let n_head = 16usize;
+    let n_kv_head = 2usize;
+    let head_dim = 256usize;
+    let initial_blocks = 32usize; // 4,096 tokens
+    let max_blocks = 128usize; // 16,384 tokens
+    let seq_max_blocks = max_blocks;
+    let scale = (head_dim as f32).sqrt().recip();
+    let split = AttnSplit {
+        max_splits: 16,
+        min_keys: 256,
+    };
+
+    // Deterministic prefill + multi-sequence decode workload across shared prefix + private suffix.
+    let shared_len = 512usize; // 4 full blocks
+    let suffix_lens = [192usize, 260, 325, 384];
+    let n_seq = suffix_lens.len();
+    let max_prompt = shared_len + suffix_lens.iter().copied().max().unwrap();
+
+    let mut rng = Rng::new(0xC2_0001);
+    let shared_k = rand_f32(&mut rng, shared_len * n_kv_head * head_dim, 0.5);
+    let shared_v = rand_f32(&mut rng, shared_len * n_kv_head * head_dim, 0.5);
+    let shared_q = rand_f32(&mut rng, 128 * n_head * head_dim, 0.5);
+    let suffix_ks: Vec<Vec<f32>> = suffix_lens
+        .iter()
+        .map(|&l| rand_f32(&mut rng, l * n_kv_head * head_dim, 0.5))
+        .collect();
+    let suffix_vs: Vec<Vec<f32>> = suffix_lens
+        .iter()
+        .map(|&l| rand_f32(&mut rng, l * n_kv_head * head_dim, 0.5))
+        .collect();
+    let dec_k = rand_f32(&mut rng, n_seq * n_kv_head * head_dim, 0.5);
+    let dec_v = rand_f32(&mut rng, n_seq * n_kv_head * head_dim, 0.5);
+    let dec_q = rand_f32(&mut rng, n_seq * n_head * head_dim, 0.5);
+
+    let d_shared_k = rig.up_f32(&shared_k);
+    let d_shared_v = rig.up_f32(&shared_v);
+    let d_shared_q = rig.up_f32(&shared_q);
+    let d_suf_k: Vec<_> = suffix_ks.iter().map(|v| rig.up_f32(v)).collect();
+    let d_suf_v: Vec<_> = suffix_vs.iter().map(|v| rig.up_f32(v)).collect();
+    let d_dec_k = rig.up_f32(&dec_k);
+    let d_dec_v = rig.up_f32(&dec_v);
+    let d_dec_q = rig.up_f32(&dec_q);
+    let d_status = rig.up_u32(&[0u32]);
+    let part_bytes = attn_q8_part_bytes_for(n_seq, n_head, head_dim, split.max_splits).unwrap();
+    let d_part = rig.ctx.allocate(part_bytes).unwrap();
+    let d_prefill_out = rig.ctx.allocate(128 * n_head * head_dim * 4).unwrap();
+    let d_dec_out = rig.ctx.allocate(n_seq * n_head * head_dim * 4).unwrap();
+    let d_cascade_out = rig.ctx.allocate(n_seq * n_head * head_dim * 4).unwrap();
+    let d_row_table = rig.ctx.allocate(n_seq * 24).unwrap();
+
+    let modes = [
+        GpuKvSlabBackingMode::Conventional,
+        GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { scale_vmm: false },
+        GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { scale_vmm: true },
+        GpuKvSlabBackingMode::VmmBlockMajorSlab { scale_vmm: false },
+        GpuKvSlabBackingMode::VmmBlockMajorSlab { scale_vmm: true },
+    ];
+
+    let mut ref_prefill: Option<Vec<f32>> = None;
+    let mut ref_decode: Option<Vec<f32>> = None;
+    let mut ref_cascade: Option<Vec<f32>> = None;
+    let mut ref_fork_decode: Option<Vec<f32>> = None;
+    let mut ref_snap: Option<Vec<u8>> = None;
+    let mut ref_num_digest: Option<[u8; 32]> = None;
+    let mut head_major_bin_digest: Option<[u8; 32]> = None;
+    let mut block_major_bin_digest: Option<[u8; 32]> = None;
+    let mut receipt_rows = Vec::new();
+    let switch_on = VmmSwitchConfig::explicit_enabled();
+    let ns = [0xC2u8; 32];
+    let shared_tokens: Vec<u32> = (1000..1000 + shared_len as u32).collect();
+
+    for mode in modes {
+        let live_before = crate::kernels::cuda::live_device_bytes();
+        let ledger = Arc::new(ResourceLedger::discrete(16u64 << 30, 0));
+        let owner_label = format!("c2_{}", mode.label());
+        let owner = ledger.register_owner(ResourceOwnerKind::PagedKv, &owner_label);
+        let hooks = ledger.vmm_hooks(
+            owner,
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+        );
+
+        let mut pool = if mode.is_vmm() {
+            GpuKvBlockPool::new_elastic_vmm(
+                &rig.ctx,
+                hooks,
+                num_layers,
+                n_kv_head,
+                head_dim,
+                initial_blocks,
+                GpuKvVmmConfig {
+                    mode,
+                    max_blocks,
+                    switch_cfg: switch_on,
+                    tenant_epoch: 1,
+                },
+            )
+            .expect("elastic VMM pool")
+        } else {
+            GpuKvBlockPool::new(&rig.ctx, num_layers, n_kv_head, head_dim, max_blocks)
+                .expect("conventional pool")
+        };
+
+        let init_tel = pool.elastic_telemetry();
+        let init_repr = pool
+            .repr_desc(crate::family::kv_format::KvTransformMeta::NONE)
+            .expect("Contract B repr_desc");
+        assert_eq!(
+            init_repr.allocated_bytes_per_block().unwrap(),
+            pool.bytes_per_block()
+        );
+        if let Some(expected_num) = ref_num_digest {
+            assert_eq!(
+                init_repr.numerical_repr_digest(),
+                expected_num,
+                "{}: Contract B numerical_repr_digest must stay layout-invariant",
+                mode.label()
+            );
+        } else {
+            ref_num_digest = Some(init_repr.numerical_repr_digest());
+        }
+        match init_tel.layout {
+            super::Kv8BtSlabLayout::HeadMajor => {
+                head_major_bin_digest = Some(init_repr.binary_layout_digest());
+            }
+            super::Kv8BtSlabLayout::BlockMajor => {
+                block_major_bin_digest = Some(init_repr.binary_layout_digest());
+            }
+        }
+        pool.capacity_bounds(0)
+            .validate()
+            .expect("init capacity_bounds");
+        let vmm_footprint = init_repr
+            .footprint_report_for_vmm_with_regions(
+                init_tel.mapped_blocks,
+                0,
+                &caps,
+                num_layers * 2,
+                0,
+            )
+            .expect("Contract B VMM footprint estimate");
+        assert_eq!(
+            vmm_footprint.occupied_bytes, 0,
+            "Contract B zero live tokens must report 0 occupied bytes"
+        );
+
+        // Populate sequence 0 BEFORE elastic growth so VMM tail expansion preserves live populated
+        // KV blocks with zero D2D copies (non-zero `avoided_copy_bytes`).
+        let mut handles = Vec::with_capacity(n_seq);
+        let mut prompt0 = shared_tokens.clone();
+        prompt0.extend(5000..5000 + suffix_lens[0] as u32);
+        let (mut h0, m0) = pool
+            .attach_sequence(&rig.ctx, &rig.stream, ns, &prompt0, seq_max_blocks)
+            .unwrap();
+        assert_eq!(m0, 0);
+        h0.set_token_len(shared_len + suffix_lens[0]).unwrap();
+        // Append shared prefix into all layers.
+        for layer in 0..num_layers {
+            pool.with_leased_layer_slab(&rig.ctx, &rig.stream, layer, |slab| {
+                rig.ctx.kv8_bt_chunk(
+                    &rig.stream,
+                    Kv8BtChunkCall {
+                        slab,
+                        k: d_shared_k.range(0, d_shared_k.bytes())?,
+                        v: d_shared_v.range(0, d_shared_v.bytes())?,
+                        block_table: h0.device_table_range()?,
+                        status: d_status.range(0, 4)?,
+                        pos0: 0,
+                        rows: shared_len,
+                        max_blocks: seq_max_blocks,
+                        code_scale: Kv8CodeScale::StoredHalf,
+                    },
+                )?;
+                rig.ctx.kv8_bt_chunk(
+                    &rig.stream,
+                    Kv8BtChunkCall {
+                        slab,
+                        k: d_suf_k[0].range(0, d_suf_k[0].bytes())?,
+                        v: d_suf_v[0].range(0, d_suf_v[0].bytes())?,
+                        block_table: h0.device_table_range()?,
+                        status: d_status.range(0, 4)?,
+                        pos0: shared_len,
+                        rows: suffix_lens[0],
+                        max_blocks: seq_max_blocks,
+                        code_scale: Kv8CodeScale::StoredHalf,
+                    },
+                )
+            })
+            .unwrap();
+        }
+        assert_eq!(pool.publish_full_blocks(&h0, &shared_tokens).unwrap(), 4);
+        handles.push(h0);
+
+        let mut grow_us_total = 0.0_f64;
+        if mode.is_vmm() {
+            for target in [64usize, 96, max_blocks] {
+                let t0 = Instant::now();
+                let added = pool.grow_blocks(target, 1, &|| false).expect("grow_blocks");
+                grow_us_total += t0.elapsed().as_secs_f64() * 1e6;
+                assert!(added > 0);
+            }
+        }
+        let grown_tel = pool.elastic_telemetry();
+        let grown_repr = pool
+            .repr_desc(crate::family::kv_format::KvTransformMeta::NONE)
+            .expect("Contract B grown repr_desc");
+        assert_eq!(
+            Some(grown_repr.numerical_repr_digest()),
+            ref_num_digest,
+            "{}: Contract B numerical_repr_digest must survive elastic growth",
+            mode.label()
+        );
+        pool.capacity_bounds(shared_len + suffix_lens[0])
+            .validate()
+            .expect("grown capacity_bounds");
+        if mode.is_vmm() {
+            assert!(
+                grown_tel.avoided_copy_bytes > 0,
+                "{}: expected positive avoided_copy_bytes during live VMM growth",
+                mode.label()
+            );
+        }
+
+        // Attach sequences 1..n_seq; place sequence `n_seq - 1`'s private suffix blocks in the
+        // `[64..128)` tail via a temporary spacer so `shrink_blocks(64)` exercises live CoW tail
+        // evacuation + block-table remap on every VMM mode.
+        let mut tail_spacer = None;
+        for s in 1..n_seq {
+            if mode.is_vmm() && s == n_seq - 1 {
+                let spacer_tokens: Vec<u32> = (900_000..900_000 + (60 * 128) as u32).collect();
+                let (h_sp, _) = pool
+                    .attach_sequence(&rig.ctx, &rig.stream, [0xEEu8; 32], &spacer_tokens, 64)
+                    .unwrap();
+                tail_spacer = Some(h_sp);
+            }
+            let mut pr = shared_tokens.clone();
+            pr.extend((6000 + s as u32 * 1000)..(6000 + s as u32 * 1000 + suffix_lens[s] as u32));
+            let (mut hs, ms) = pool
+                .attach_sequence(&rig.ctx, &rig.stream, ns, &pr, seq_max_blocks)
+                .unwrap();
+            assert_eq!(ms, shared_len, "must pin 4 shared prefix blocks");
+            hs.set_token_len(shared_len + suffix_lens[s]).unwrap();
+            for layer in 0..num_layers {
+                pool.with_leased_layer_slab(&rig.ctx, &rig.stream, layer, |slab| {
+                    rig.ctx.kv8_bt_chunk(
+                        &rig.stream,
+                        Kv8BtChunkCall {
+                            slab,
+                            k: d_suf_k[s].range(0, d_suf_k[s].bytes())?,
+                            v: d_suf_v[s].range(0, d_suf_v[s].bytes())?,
+                            block_table: hs.device_table_range()?,
+                            status: d_status.range(0, 4)?,
+                            pos0: shared_len,
+                            rows: suffix_lens[s],
+                            max_blocks: seq_max_blocks,
+                            code_scale: Kv8CodeScale::StoredHalf,
+                        },
+                    )
+                })
+                .unwrap();
+            }
+            handles.push(hs);
+        }
+        if let Some(sp) = tail_spacer {
+            pool.release_sequence(sp).unwrap();
+        }
+
+        // Prefill attention parity + timed benchmark on layer 0.
+        let run_prefill =
+            |pool: &GpuKvBlockPool, h: &super::super::gpu_kv_pool::GpuKvSequenceHandle| {
+                pool.with_leased_layer_slab(&rig.ctx, &rig.stream, 0, |slab| {
+                    rig.ctx.kv8_bt_prefill(
+                        &rig.stream,
+                        Kv8BtPrefillCall {
+                            slab,
+                            n_head,
+                            ld: 0,
+                            pos0: shared_len,
+                            rows: 128,
+                            max_blocks: seq_max_blocks,
+                            window: 0,
+                            scale,
+                            q: d_shared_q.range(0, d_shared_q.bytes())?,
+                            proj: None,
+                            block_table: h.device_table_range()?,
+                            out: d_prefill_out.range(0, d_prefill_out.bytes())?,
+                        },
+                    )
+                })
+                .unwrap();
+            };
+        run_prefill(&pool, &handles[0]);
+        let prefill_out = rig.read_f32(&d_prefill_out, 128 * n_head * head_dim);
+        if let Some(rp) = &ref_prefill {
+            assert_bits_eq(&prefill_out, rp, &format!("prefill {}", mode.label()));
+        } else {
+            ref_prefill = Some(prefill_out);
+        }
+        let mut prefill_samples = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            run_prefill(&pool, &handles[0]);
+            rig.stream.synchronize().unwrap();
+            prefill_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+
+        // Batched decode append + split-KV decode + cascade decode parity + timed benchmark.
+        let mut step_bufs = Vec::with_capacity(n_seq);
+        for (s, h) in handles.iter_mut().enumerate() {
+            let pos = shared_len + suffix_lens[s];
+            pool.ensure_capacity_for_token(&rig.stream, h, pos).unwrap();
+            h.set_token_len(pos + 1).unwrap();
+            step_bufs.push(rig.up_step(pos as i32, (pos + 1) as i32));
+        }
+        let rows_vec: Vec<_> = handles
+            .iter()
+            .zip(&step_bufs)
+            .map(|(h, st)| Kv8BtRow {
+                block_table: h.device_table_range().unwrap(),
+                step: st.range(0, 32).unwrap(),
+                max_blocks: seq_max_blocks,
+            })
+            .collect();
+        let bt_rows = rig
+            .ctx
+            .kv8_bt_rows_in(&rig.stream, &d_row_table, &rows_vec)
+            .unwrap();
+        for layer in 0..num_layers {
+            pool.with_leased_layer_slab(&rig.ctx, &rig.stream, layer, |slab| {
+                rig.ctx.kv8_bt_append_multi(
+                    &rig.stream,
+                    Kv8BtAppendMultiCall {
+                        slab,
+                        k: d_dec_k.range(0, d_dec_k.bytes())?,
+                        v: d_dec_v.range(0, d_dec_v.bytes())?,
+                        rows: &bt_rows,
+                        code_scale: Kv8CodeScale::StoredHalf,
+                    },
+                )
+            })
+            .unwrap();
+        }
+        let run_decode = |pool: &GpuKvBlockPool, cascade: bool, out_buf: &DeviceBuffer| {
+            pool.with_leased_layer_slab(&rig.ctx, &rig.stream, 0, |slab| {
+                let call = Kv8BtDecodeMultiCall {
+                    slab,
+                    n_head,
+                    ld: 0,
+                    split,
+                    window: 0,
+                    scale,
+                    q: d_dec_q.range(0, d_dec_q.bytes())?,
+                    proj: None,
+                    rows: &bt_rows,
+                    part: d_part.range(0, part_bytes)?,
+                    out: out_buf.range(0, out_buf.bytes())?,
+                };
+                if cascade {
+                    rig.ctx
+                        .kv8_bt_cascade_decode_multi(&rig.stream, call, shared_len)
+                } else {
+                    rig.ctx.kv8_bt_decode_multi(&rig.stream, call)
+                }
+            })
+            .unwrap();
+        };
+        run_decode(&pool, false, &d_dec_out);
+        let dec_out = rig.read_f32(&d_dec_out, n_seq * n_head * head_dim);
+        run_decode(&pool, true, &d_cascade_out);
+        let cas_out = rig.read_f32(&d_cascade_out, n_seq * n_head * head_dim);
+        if let Some(rd) = &ref_decode {
+            assert_bits_eq(&dec_out, rd, &format!("decode {}", mode.label()));
+        } else {
+            ref_decode = Some(dec_out.clone());
+        }
+        if let Some(rc) = &ref_cascade {
+            assert_bits_eq(&cas_out, rc, &format!("cascade {}", mode.label()));
+        } else {
+            ref_cascade = Some(cas_out);
+        }
+
+        let mut decode_samples = Vec::with_capacity(30);
+        for _ in 0..30 {
+            let t0 = Instant::now();
+            run_decode(&pool, false, &d_dec_out);
+            rig.stream.synchronize().unwrap();
+            decode_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+
+        // Cross-layout snapshot parity (Conventional -> VMM layouts bit-identical).
+        let snap_fed = shared_len + suffix_lens[0] + 1;
+        let per_pos = n_kv_head * 2 * (head_dim + (head_dim / 32) * 2);
+        let mut snap = vec![0u8; snap_fed * per_pos];
+        let written = pool
+            .read_layer_snapshot(&rig.stream, 0, &handles[0], snap_fed, &mut snap)
+            .unwrap();
+        assert_eq!(written, snap.len());
+        if let Some(rs) = &ref_snap {
+            assert_eq!(
+                &snap,
+                rs,
+                "snapshot bytes must be bit-identical for {}",
+                mode.label()
+            );
+        } else {
+            ref_snap = Some(snap);
+        }
+
+        // CoW partial-tail fork parity (`kv8_bt_copy_block`).
+        let mut fork = pool
+            .fork_sequence(&rig.ctx, &rig.stream, &handles[1], seq_max_blocks)
+            .unwrap();
+        if let Some(tok) = fork.deferred_unpin.take() {
+            pool.complete_fork_unpin(fork.copy_done.as_ref(), tok)
+                .unwrap();
+        }
+        let f_pos = fork.child.token_len() - 1;
+        let f_step = rig.up_step(f_pos as i32, (f_pos + 1) as i32);
+        let f_rows_buf = rig.ctx.allocate(24).unwrap();
+        let f_rows = rig
+            .ctx
+            .kv8_bt_rows_in(
+                &rig.stream,
+                &f_rows_buf,
+                &[Kv8BtRow {
+                    block_table: fork.child.device_table_range().unwrap(),
+                    step: f_step.range(0, 32).unwrap(),
+                    max_blocks: seq_max_blocks,
+                }],
+            )
+            .unwrap();
+        let f_out_buf = rig.ctx.allocate(n_head * head_dim * 4).unwrap();
+        pool.with_leased_layer_slab(&rig.ctx, &rig.stream, 0, |slab| {
+            rig.ctx.kv8_bt_decode_multi(
+                &rig.stream,
+                Kv8BtDecodeMultiCall {
+                    slab,
+                    n_head,
+                    ld: 0,
+                    split,
+                    window: 0,
+                    scale,
+                    q: d_dec_q.range(0, n_head * head_dim * 4)?,
+                    proj: None,
+                    rows: &f_rows,
+                    part: d_part.range(
+                        0,
+                        attn_q8_part_bytes_for(1, n_head, head_dim, split.max_splits)?,
+                    )?,
+                    out: f_out_buf.range(0, f_out_buf.bytes())?,
+                },
+            )
+        })
+        .unwrap();
+        let f_out = rig.read_f32(&f_out_buf, n_head * head_dim);
+        if let Some(rf) = &ref_fork_decode {
+            assert_bits_eq(&f_out, rf, &format!("fork decode {}", mode.label()));
+        } else {
+            ref_fork_decode = Some(f_out);
+        }
+        drop(f_rows);
+        pool.release_sequence(fork.child).unwrap();
+
+        // CUDA Graph capture + replay benchmark (cold + warm recapture distributions).
+        let mut recapture_samples = Vec::with_capacity(8);
+        let mut replay_samples = Vec::with_capacity(20);
+        for iter in 0..8 {
+            let t0 = Instant::now();
+            let (graph, ()) = rig
+                .ctx
+                .capture(
+                    &rig.stream,
+                    CapturePlan {
+                        pins: &[],
+                        holds: Vec::new(),
+                    },
+                    || {
+                        pool.with_leased_layer_slab(&rig.ctx, &rig.stream, 0, |slab| {
+                            rig.ctx.kv8_bt_decode_multi(
+                                &rig.stream,
+                                Kv8BtDecodeMultiCall {
+                                    slab,
+                                    n_head,
+                                    ld: 0,
+                                    split,
+                                    window: 0,
+                                    scale,
+                                    q: d_dec_q.range(0, d_dec_q.bytes())?,
+                                    proj: None,
+                                    rows: &bt_rows,
+                                    part: d_part.range(0, part_bytes)?,
+                                    out: d_dec_out.range(0, d_dec_out.bytes())?,
+                                },
+                            )
+                        })
+                    },
+                )
+                .expect("capture kv8_bt_decode_multi");
+            recapture_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+            if iter == 7 {
+                for _ in 0..20 {
+                    let tr = Instant::now();
+                    graph.launch(&rig.stream).unwrap();
+                    pool.record_graph_replay_fences(&rig.ctx, &rig.stream)
+                        .unwrap();
+                    rig.stream.synchronize().unwrap();
+                    replay_samples.push(tr.elapsed().as_secs_f64() * 1e6);
+                }
+                let g_out = rig.read_f32(&d_dec_out, n_seq * n_head * head_dim);
+                assert_bits_eq(&g_out, &dec_out, &format!("graph replay {}", mode.label()));
+            }
+            drop(graph);
+        }
+        drop(bt_rows);
+        drop(rows_vec);
+
+        // Elastic tail shrink + post-shrink decode parity for VMM modes!
+        let mut shrink_us = 0.0_f64;
+        let mut shrink_reclaimed = 0u64;
+        let mut evacuated_blocks = 0usize;
+        if mode.is_vmm() {
+            let mut h_refs: Vec<&mut super::super::gpu_kv_pool::GpuKvSequenceHandle> =
+                handles.iter_mut().collect();
+            let t0 = Instant::now();
+            let rep = pool
+                .shrink_blocks(&rig.ctx, &rig.stream, 64, &mut h_refs, &|| false)
+                .expect("shrink_blocks");
+            shrink_us = t0.elapsed().as_secs_f64() * 1e6;
+            shrink_reclaimed = rep.reclaimed_physical_bytes;
+            evacuated_blocks = rep.evacuated_live_blocks;
+            assert!(
+                rep.new_blocks < max_blocks && shrink_reclaimed > 0 && evacuated_blocks > 0,
+                "{}: expected physical reclamation and live tail evacuation on shrink 128->64 (got {:?})",
+                mode.label(),
+                rep
+            );
+            // Verify bit-exact decode AFTER contraction + recapture!
+            let post_rows_vec: Vec<_> = handles
+                .iter()
+                .zip(&step_bufs)
+                .map(|(h, st)| Kv8BtRow {
+                    block_table: h.device_table_range().unwrap(),
+                    step: st.range(0, 32).unwrap(),
+                    max_blocks: seq_max_blocks,
+                })
+                .collect();
+            let post_bt_rows = rig
+                .ctx
+                .kv8_bt_rows_in(&rig.stream, &d_row_table, &post_rows_vec)
+                .unwrap();
+            pool.with_leased_layer_slab(&rig.ctx, &rig.stream, 0, |slab| {
+                rig.ctx.kv8_bt_decode_multi(
+                    &rig.stream,
+                    Kv8BtDecodeMultiCall {
+                        slab,
+                        n_head,
+                        ld: 0,
+                        split,
+                        window: 0,
+                        scale,
+                        q: d_dec_q.range(0, d_dec_q.bytes())?,
+                        proj: None,
+                        rows: &post_bt_rows,
+                        part: d_part.range(0, part_bytes)?,
+                        out: d_dec_out.range(0, d_dec_out.bytes())?,
+                    },
+                )
+            })
+            .unwrap();
+            let post_out = rig.read_f32(&d_dec_out, n_seq * n_head * head_dim);
+            assert_bits_eq(
+                &post_out,
+                &dec_out,
+                &format!("post-shrink decode {}", mode.label()),
+            );
+        }
+
+        let final_tel = pool.elastic_telemetry();
+        let final_repr = pool
+            .repr_desc(crate::family::kv_format::KvTransformMeta::NONE)
+            .expect("Contract B final repr_desc");
+        assert_eq!(
+            Some(final_repr.numerical_repr_digest()),
+            ref_num_digest,
+            "{}: Contract B numerical_repr_digest must survive elastic shrink",
+            mode.label()
+        );
+        pool.capacity_bounds(shared_len + suffix_lens[0])
+            .validate()
+            .expect("post-shrink capacity_bounds");
+        let prefill_p50 = percentile_us(&mut prefill_samples, 0.50);
+        let prefill_p95 = percentile_us(&mut prefill_samples, 0.95);
+        let decode_p50 = percentile_us(&mut decode_samples, 0.50);
+        let decode_p95 = percentile_us(&mut decode_samples, 0.95);
+        let recap_cold = recapture_samples[0];
+        let mut warm = recapture_samples[1..].to_vec();
+        let recap_warm_p50 = percentile_us(&mut warm, 0.50);
+        let replay_p50 = percentile_us(&mut replay_samples, 0.50);
+
+        for h in handles {
+            pool.release_sequence(h).unwrap();
+        }
+        drop(f_rows_buf);
+        drop(f_step);
+        drop(f_out_buf);
+        drop(step_bufs);
+        drop(pool);
+        rig.stream.synchronize().unwrap();
+        let live_after = crate::kernels::cuda::live_device_bytes();
+        assert_eq!(
+            live_after,
+            live_before,
+            "{}: LIVE_BYTES conservation drift ({live_before} -> {live_after})",
+            mode.label()
+        );
+        let snap_ledger = ledger.snapshot();
+        assert_eq!(
+            snap_ledger
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv
+                )
+                .backed_bytes,
+            0,
+            "{}: ResourceLedger backed_bytes must return to 0 on pool drop",
+            mode.label()
+        );
+
+        let row = format!(
+            concat!(
+                "    {{\n",
+                "      \"mode\": \"{}\",\n",
+                "      \"layout\": \"{}\",\n",
+                "      \"chunk_bytes\": {},\n",
+                "      \"initial_physical_bytes\": {},\n",
+                "      \"initial_stranded_bytes\": {},\n",
+                "      \"initial_conventional_sidecar_bytes\": {},\n",
+                "      \"grown_reserved_va_bytes\": {},\n",
+                "      \"grown_physical_bytes\": {},\n",
+                "      \"grown_stranded_bytes\": {},\n",
+                "      \"avoided_copy_bytes\": {},\n",
+                "      \"grow_total_us\": {:.2},\n",
+                "      \"shrink_us\": {:.2},\n",
+                "      \"shrink_reclaimed_bytes\": {},\n",
+                "      \"shrink_evacuated_blocks\": {},\n",
+                "      \"post_shrink_physical_bytes\": {},\n",
+                "      \"prefill_p50_us\": {:.2},\n",
+                "      \"prefill_p95_us\": {:.2},\n",
+                "      \"decode_p50_us\": {:.2},\n",
+                "      \"decode_p95_us\": {:.2},\n",
+                "      \"graph_recapture_cold_us\": {:.2},\n",
+                "      \"graph_recapture_warm_p50_us\": {:.2},\n",
+                "      \"graph_replay_p50_us\": {:.2}\n",
+                "    }}"
+            ),
+            mode.label(),
+            init_tel.layout.label(),
+            init_tel.chunk_bytes,
+            init_tel.total_physical_bytes,
+            init_tel.stranded_bytes,
+            init_tel.conventional_sidecar_bytes,
+            grown_tel.reserved_va_bytes,
+            grown_tel.total_physical_bytes,
+            grown_tel.stranded_bytes,
+            final_tel.avoided_copy_bytes,
+            grow_us_total,
+            shrink_us,
+            shrink_reclaimed,
+            evacuated_blocks,
+            final_tel.total_physical_bytes,
+            prefill_p50,
+            prefill_p95,
+            decode_p50,
+            decode_p95,
+            recap_cold,
+            recap_warm_p50,
+            replay_p50,
+        );
+        eprintln!(
+            "c2_layout mode={} init_phys={:.2}MiB init_strand={:.2}MiB grown_phys={:.2}MiB shrink_reclaim={:.2}MiB prefill_p50={:.1}us decode_p50={:.1}us recap_cold={:.1}us recap_warm={:.1}us replay={:.1}us",
+            mode.label(),
+            init_tel.total_physical_bytes as f64 / (1024.0 * 1024.0),
+            init_tel.stranded_bytes as f64 / (1024.0 * 1024.0),
+            grown_tel.total_physical_bytes as f64 / (1024.0 * 1024.0),
+            shrink_reclaimed as f64 / (1024.0 * 1024.0),
+            prefill_p50,
+            decode_p50,
+            recap_cold,
+            recap_warm_p50,
+            replay_p50,
+        );
+        receipt_rows.push(row);
+    }
+    assert_ne!(
+        head_major_bin_digest.expect("head_major binary digest"),
+        block_major_bin_digest.expect("block_major binary digest"),
+        "Contract B binary_layout_digest must distinguish HeadMajorFixedVaStride vs BlockMajorSlab"
+    );
+
+    if let Ok(path) = std::env::var("FIFI_C2_LAYOUT_RECEIPT_PATH")
+        && !path.trim().is_empty()
+    {
+        let json = format!(
+            "{{\n  \"layers\": {},\n  \"n_head\": {},\n  \"n_kv_head\": {},\n  \"head_dim\": {},\n  \"initial_blocks\": {},\n  \"max_blocks\": {},\n  \"max_prompt_tokens\": {},\n  \"recommended_granularity_bytes\": {},\n  \"modes\": [\n{}\n  ]\n}}\n",
+            num_layers,
+            n_head,
+            n_kv_head,
+            head_dim,
+            initial_blocks,
+            max_blocks,
+            max_prompt,
+            caps.recommended_granularity,
+            receipt_rows.join(",\n"),
+        );
+        std::fs::write(&path, json).expect("write C2 layout receipt");
+    }
+}
+
+#[test]
+fn c2_vmm_cow_pool_fault_cancel_isolation_and_ledger_conservation() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::family::mem::resource_ledger::{
+        PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerKind,
+    };
+    use crate::kernels::cuda::resident::gpu_kv_pool::{GpuKvSlabBackingMode, GpuKvVmmConfig};
+    use crate::kernels::vmm_core::{
+        VmmFallbackDecision, VmmFallbackReason, VmmRefusalReason, VmmSwitchConfig, is_vmm_cancelled,
+    };
+
+    let rig = Rig::new();
+    let caps = rig.ctx.probe_vmm();
+    if !caps.supported {
+        return;
+    }
+
+    let n_head = 16usize;
+    let n_kv_head = 2usize;
+    let head_dim = 256usize;
+    let num_layers = 2usize;
+    let live_start = crate::kernels::cuda::live_device_bytes();
+
+    // 1. Default-off (unset) and explicit `=0` rollback fall back cleanly to Conventional.
+    let expected_disabled = VmmFallbackDecision::UseConventional {
+        reason: VmmFallbackReason::CapabilityRefused(VmmRefusalReason::SwitchDisabled),
+    };
+    for cfg in [
+        VmmSwitchConfig::disabled(),
+        VmmSwitchConfig::explicit_disabled(),
+    ] {
+        let ledger = Arc::new(ResourceLedger::discrete(4u64 << 30, 0));
+        let owner = ledger.register_owner(ResourceOwnerKind::PagedKv, "c2_fallback");
+        let hooks = ledger.vmm_hooks(
+            owner,
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+        );
+        let pool = GpuKvBlockPool::new_elastic_vmm(
+            &rig.ctx,
+            hooks,
+            num_layers,
+            n_kv_head,
+            head_dim,
+            8,
+            GpuKvVmmConfig {
+                mode: GpuKvSlabBackingMode::VmmBlockMajorSlab { scale_vmm: false },
+                max_blocks: 64,
+                switch_cfg: cfg,
+                tenant_epoch: 1,
+            },
+        )
+        .expect("fallback pool");
+        assert!(!pool.is_vmm());
+        assert_eq!(pool.backing_mode(), GpuKvSlabBackingMode::Conventional);
+        assert_eq!(pool.fallback_decision(), Some(expected_disabled));
+    }
+
+    // 2. Budget-capped ResourceLedger forces clean rollback on grow_blocks with 0 leaked bytes.
+    // 2 layers * 2 code planes (k/v) * 2 MiB chunk = 8 MiB per 32-block rung + 2*2*64*4KiB = 1 MiB fixed scales.
+    let g = caps.recommended_granularity as u64;
+    let scale_fixed = (num_layers * 2 * 64 * n_kv_head * 128 * (head_dim / 32) * 2) as u64;
+    let tight_budget = 4 * g + scale_fixed + g; // fits 1st rung (4*g), rejects 2nd rung (+4*g)!
+    let ledger = Arc::new(ResourceLedger::discrete(tight_budget, 0));
+    let owner = ledger.register_owner(ResourceOwnerKind::PagedKv, "c2_tight");
+    let hooks = ledger.vmm_hooks(
+        owner,
+        PhysicalMemoryDomain::DiscreteDevice,
+        ResourceCategory::GlobalKv,
+    );
+    let mut pool = GpuKvBlockPool::new_elastic_vmm(
+        &rig.ctx,
+        hooks,
+        num_layers,
+        n_kv_head,
+        head_dim,
+        32,
+        GpuKvVmmConfig {
+            mode: GpuKvSlabBackingMode::VmmBlockMajorSlab { scale_vmm: false },
+            max_blocks: 64,
+            switch_cfg: VmmSwitchConfig::explicit_enabled(),
+            tenant_epoch: 1,
+        },
+    )
+    .expect("tight VMM pool");
+    assert!(pool.is_vmm());
+    // Unleased layer_slab MUST fail closed on VMM pool!
+    assert!(pool.layer_slab(0).is_err());
+
+    let before_oom_phys = pool.total_vram_bytes();
+    let oom_err = pool.grow_blocks(64, 1, &|| false).unwrap_err();
+    assert!(matches!(oom_err, crate::EngError::MemoryPlan(_)));
+    assert_eq!(pool.total_blocks(), 32);
+    assert_eq!(pool.total_vram_bytes(), before_oom_phys);
+    drop(pool);
+    assert_eq!(
+        ledger
+            .snapshot()
+            .category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv
+            )
+            .backed_bytes,
+        0
+    );
+
+    // 3. Cancellation, tenant isolation, DeferredUnpin shrink deferral, OOB VA-hole guard,
+    //    and non-double-counted `record_pooled_kv_vmm_telemetry`.
+    let ledger2 = Arc::new(ResourceLedger::discrete(8u64 << 30, 0));
+    let owner2 = ledger2.register_owner(ResourceOwnerKind::PagedKv, "c2_iso");
+    let hooks2 = ledger2.vmm_hooks(
+        owner2,
+        PhysicalMemoryDomain::DiscreteDevice,
+        ResourceCategory::GlobalKv,
+    );
+    let mut pool = GpuKvBlockPool::new_elastic_vmm(
+        &rig.ctx,
+        hooks2,
+        num_layers,
+        n_kv_head,
+        head_dim,
+        32,
+        GpuKvVmmConfig {
+            mode: GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { scale_vmm: false },
+            max_blocks: 128,
+            switch_cfg: VmmSwitchConfig::explicit_enabled(),
+            tenant_epoch: 10,
+        },
+    )
+    .expect("head-major VMM pool");
+
+    // Pre-cancelled grow returns Cancelled without changing blocks or physical bytes.
+    let pre_cancel = AtomicBool::new(true);
+    let grow_cancel_err = pool
+        .grow_blocks(96, 10, &|| pre_cancel.load(Ordering::Relaxed))
+        .expect_err("pre-cancelled grow must fail");
+    assert!(is_vmm_cancelled(&grow_cancel_err));
+    assert_eq!(pool.total_blocks(), 32);
+
+    // Grow 32 -> 128 blocks.
+    pool.grow_blocks(128, 10, &|| false).unwrap();
+    assert_eq!(pool.total_blocks(), 128);
+
+    // Tenant A publishes a prefix; Tenant B with identical tokens gets 0 matched blocks!
+    let ns_a = [0xAAu8; 32];
+    let ns_b = [0xBBu8; 32];
+    let prompt: Vec<u32> = (1..=300).collect();
+    let (mut ha, ma) = pool
+        .attach_sequence(&rig.ctx, &rig.stream, ns_a, &prompt, 128)
+        .unwrap();
+    assert_eq!(ma, 0);
+    ha.set_token_len(300).unwrap();
+    assert_eq!(pool.publish_full_blocks(&ha, &prompt).unwrap(), 2);
+    let (mut hb, mb) = pool
+        .attach_sequence(&rig.ctx, &rig.stream, ns_b, &prompt, 128)
+        .unwrap();
+    assert_eq!(mb, 0, "tenant B must never share tenant A's prefix blocks");
+    hb.set_token_len(300).unwrap();
+
+    // Active DeferredUnpin fork fence forces reclaimable_physical_bytes == 0 and defers shrink.
+    let mut fork = pool.fork_sequence(&rig.ctx, &rig.stream, &ha, 128).unwrap();
+    let tok = fork
+        .deferred_unpin
+        .take()
+        .expect("partial tail deferred unpin");
+    assert_eq!(pool.safely_reclaimable_physical_bytes(), 0);
+    {
+        let mut live = [&mut ha, &mut hb, &mut fork.child];
+        let deferred = pool
+            .shrink_blocks(&rig.ctx, &rig.stream, 64, &mut live, &|| false)
+            .unwrap();
+        assert_eq!(deferred.reclaimed_physical_bytes, 0);
+        assert_eq!(deferred.new_blocks, 128);
+    }
+    pool.complete_fork_unpin(fork.copy_done.as_ref(), tok)
+        .unwrap();
+
+    // Publish VMM telemetry onto ResourceLedger and verify ZERO double-counting of backed_bytes.
+    let vmm_in = pool.vmm_telemetry_input(0, 0, 0).expect("vmm telemetry");
+    ledger2.record_pooled_kv_vmm_telemetry(vmm_in);
+    let snap2 = ledger2.snapshot().category(
+        PhysicalMemoryDomain::DiscreteDevice,
+        ResourceCategory::GlobalKv,
+    );
+    assert_eq!(
+        snap2.backed_bytes,
+        pool.total_vram_bytes() as u64,
+        "ResourceLedger GlobalKv backed_bytes must equal exact physical slab bytes without double-counting"
+    );
+
+    // Shrink 128 -> 64 after fence completion reclaims physical tail chunks cleanly.
+    {
+        let mut live = [&mut ha, &mut hb, &mut fork.child];
+        let rep = pool
+            .shrink_blocks(&rig.ctx, &rig.stream, 64, &mut live, &|| false)
+            .unwrap();
+        assert_eq!(rep.new_blocks, 64);
+        assert!(rep.reclaimed_physical_bytes > 0);
+    }
+
+    // Device-side VA-hole OOB guard: block id 80 (in unmapped VA hole 64..128) MUST be refused
+    // cleanly on device (status mask 4 / NaN) without triggering an illegal GPU memory access!
+    let bad_bt = rig.up_u32(&[80u32]);
+    let status_buf = rig.up_u32(&[0u32]);
+    let zero_kv = rig.up_f32(&vec![0.1f32; n_kv_head * head_dim]);
+    pool.with_leased_layer_slab(&rig.ctx, &rig.stream, 0, |slab| {
+        rig.ctx.kv8_bt_chunk(
+            &rig.stream,
+            Kv8BtChunkCall {
+                slab,
+                k: zero_kv.range(0, zero_kv.bytes())?,
+                v: zero_kv.range(0, zero_kv.bytes())?,
+                block_table: bad_bt.range(0, 4)?,
+                status: status_buf.range(0, 4)?,
+                pos0: 0,
+                rows: 1,
+                max_blocks: 1,
+                code_scale: Kv8CodeScale::StoredHalf,
+            },
+        )
+    })
+    .unwrap();
+    let status_word = rig.read_i32_word(&status_buf, 0);
+    assert_eq!(
+        status_word & 4,
+        4,
+        "VA-hole OOB block must set status mask 4"
+    );
+
+    // Also test OOB decode into the VA hole produces NaN safely.
+    let bad_step = rig.up_step(0, 1);
+    let bad_rows_buf = rig.ctx.allocate(24).unwrap();
+    let bad_rows = rig
+        .ctx
+        .kv8_bt_rows_in(
+            &rig.stream,
+            &bad_rows_buf,
+            &[Kv8BtRow {
+                block_table: bad_bt.range(0, 4).unwrap(),
+                step: bad_step.range(0, 32).unwrap(),
+                max_blocks: 1,
+            }],
+        )
+        .unwrap();
+    let q_one = rig.up_f32(&vec![0.1f32; n_head * head_dim]);
+    let part_one = rig
+        .ctx
+        .allocate(attn_q8_part_bytes_for(1, n_head, head_dim, 4).unwrap())
+        .unwrap();
+    let out_one = rig.ctx.allocate(n_head * head_dim * 4).unwrap();
+    pool.with_leased_layer_slab(&rig.ctx, &rig.stream, 0, |slab| {
+        rig.ctx.kv8_bt_decode_multi(
+            &rig.stream,
+            Kv8BtDecodeMultiCall {
+                slab,
+                n_head,
+                ld: 0,
+                split: AttnSplit {
+                    max_splits: 4,
+                    min_keys: 64,
+                },
+                window: 0,
+                scale: 1.0,
+                q: q_one.range(0, q_one.bytes())?,
+                proj: None,
+                rows: &bad_rows,
+                part: part_one.range(0, part_one.bytes())?,
+                out: out_one.range(0, out_one.bytes())?,
+            },
+        )
+    })
+    .unwrap();
+    let oob_out = rig.read_f32(&out_one, n_head * head_dim);
+    assert!(
+        oob_out.iter().all(|v| v.is_nan()),
+        "VA-hole OOB decode must poison output with NaN cleanly"
+    );
+
+    pool.release_sequence(ha).unwrap();
+    pool.release_sequence(hb).unwrap();
+    pool.release_sequence(fork.child).unwrap();
+    drop(bad_rows);
+    drop(bad_rows_buf);
+    drop(bad_step);
+    drop(bad_bt);
+    drop(status_buf);
+    drop(zero_kv);
+    drop(q_one);
+    drop(part_one);
+    drop(out_one);
+    drop(pool);
+    rig.stream.synchronize().unwrap();
+    assert_eq!(crate::kernels::cuda::live_device_bytes(), live_start);
+    assert_eq!(
+        ledger2
+            .snapshot()
+            .category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv
+            )
+            .backed_bytes,
+        0
+    );
 }

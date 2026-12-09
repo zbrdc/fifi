@@ -4665,6 +4665,14 @@ impl PingPongStaging {
             return Ok(true);
         }
         let total = dst.len();
+        let vmm_lease = if let Some(vmm) = buf.vmm() {
+            let end = offset
+                .checked_add(total)
+                .ok_or_else(|| bad_request("ping-pong VMM read offset + length overflows usize"))?;
+            Some(vmm.acquire_lease(offset..end, vmm.backing_generation())?)
+        } else {
+            None
+        };
         let mut cursor = 0usize;
         let mut pending: [Option<(usize, usize)>; 2] = [None, None];
         while cursor < total || pending[0].is_some() || pending[1].is_some() {
@@ -4684,7 +4692,7 @@ impl PingPongStaging {
             }
             if cursor < total {
                 let chunk_len = self.slot_bytes.min(total - cursor);
-                let range = buf.range(offset + cursor, chunk_len)?;
+                let range = buf.range_or_leased(vmm_lease.as_ref(), offset + cursor, chunk_len)?;
                 if let Err(e) = ctx.copy_to_pinned(stream, range, &mut self.slots[slot_idx], 0) {
                     let _ = self.drain_all(stream);
                     return Err(e);
@@ -4697,6 +4705,7 @@ impl PingPongStaging {
                 cursor += chunk_len;
             }
         }
+        drop(vmm_lease);
         Ok(true)
     }
 
@@ -6576,6 +6585,58 @@ fn q8_block_layout_with_planes(
 
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
+fn read_q8_cow_slices_chunked(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    staging: &mut PingPongStaging,
+    layout: &BlockPlaneLayout,
+    shape: crate::kernels::cuda::resident::kv8_block_table::Kv8BtSlabShape,
+    planes: [&DeviceBuffer; 4],
+    phys_block: usize,
+    valid_tokens: usize,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<u8>>, EngError> {
+    let slices = layout.slice_ranges(phys_block, valid_tokens)?;
+    let total = layout.block_payload_bytes(valid_tokens)?;
+    let mut out = host_zeroed(total)?;
+    let mut cursor = 0usize;
+    for slice in slices {
+        let buf = planes[slice.plane_idx];
+        let is_scale = slice.plane_idx == 1 || slice.plane_idx == 3;
+        let off = shape.plane_block_byte_offset(is_scale, slice.head_idx, phys_block);
+        let dst = &mut out[cursor..cursor + slice.byte_len];
+        if !staging.read_into_chunked(ctx, stream, buf, off, dst, cancel)? {
+            return Ok(None);
+        }
+        cursor += slice.byte_len;
+    }
+    Ok(Some(out))
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn write_q8_cow_slices_sync(
+    stream: &DeviceStream,
+    layout: &BlockPlaneLayout,
+    shape: crate::kernels::cuda::resident::kv8_block_table::Kv8BtSlabShape,
+    planes: [&DeviceBuffer; 4],
+    phys_block: usize,
+    valid_tokens: usize,
+    payload: &[u8],
+) -> Result<(), EngError> {
+    let slices = layout.slice_ranges(phys_block, valid_tokens)?;
+    let unpacked = layout.unpack_block_slices(valid_tokens, payload)?;
+    for (slice, (_, _, src)) in slices.into_iter().zip(unpacked) {
+        let buf = planes[slice.plane_idx];
+        let is_scale = slice.plane_idx == 1 || slice.plane_idx == 3;
+        let off = shape.plane_block_byte_offset(is_scale, slice.head_idx, phys_block);
+        buf.write_at(stream, off, src)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
 fn read_q8_slices_chunked(
     ctx: &CudaContext,
     stream: &DeviceStream,
@@ -8368,7 +8429,8 @@ impl SessionParkStore {
         if full_blocks > 0 && cow_handle.token_len() >= full_blocks * block_tokens {
             let _ = cow_pool.publish_full_blocks(cow_handle, &key[..full_blocks * block_tokens]);
         }
-        let slab_cells = cow_pool.shape().cells();
+        let slab_shape = cow_pool.shape();
+        let slab_cells = slab_shape.cells();
         let slab_layout = q8_block_layout_with_planes(
             self.heads_kv,
             self.head_dim,
@@ -8409,14 +8471,15 @@ impl SessionParkStore {
                     .get(b)
                     .ok_or_else(|| bad_request("loop step cow anchor block out of range"))?
                     as usize;
-                let [kc, ks, vc, vs] = cow_pool.layer_plane_buffers(slot)?;
+                let planes = cow_pool.layer_plane_buffers(slot)?;
                 let mut stg = staging.borrow_mut();
-                read_q8_slices_chunked(
+                read_q8_cow_slices_chunked(
                     ctx,
                     d2h_stream,
                     &mut stg,
                     &slab_layout,
-                    &[(kc, 0), (ks, 0), (vc, 0), (vs, 0)],
+                    slab_shape,
+                    planes,
                     phys,
                     block_tokens,
                     cancel,
@@ -8431,13 +8494,14 @@ impl SessionParkStore {
                         .ok_or_else(|| bad_request("loop step cow tail block out of range"))?
                         as usize;
                     for slot in 0..attend_slots {
-                        let [kc, ks, vc, vs] = cow_pool.layer_plane_buffers(slot)?;
-                        let Some(bytes) = read_q8_slices_chunked(
+                        let planes = cow_pool.layer_plane_buffers(slot)?;
+                        let Some(bytes) = read_q8_cow_slices_chunked(
                             ctx,
                             d2h_stream,
                             &mut stg,
                             &slab_layout,
-                            &[(kc, 0), (ks, 0), (vc, 0), (vs, 0)],
+                            slab_shape,
+                            planes,
                             phys,
                             tail_rows,
                             cancel,
@@ -8564,10 +8628,11 @@ impl SessionParkStore {
         let gdn_h2d_ns = u64::try_from(gdn_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         let kv_t0 = Instant::now();
+        let slab_shape = cow_pool.shape();
         let slab_layout = q8_block_layout_with_planes(
             self.heads_kv,
             self.head_dim,
-            cow_pool.shape().cells(),
+            slab_shape.cells(),
             block_tokens,
             false,
         )?;
@@ -8585,11 +8650,12 @@ impl SessionParkStore {
                     .get(b)
                     .ok_or_else(|| bad_request("loop step cow restore block out of range"))?
                     as usize;
-                let [kc, ks, vc, vs] = cow_pool.layer_plane_buffers(slot)?;
-                write_q8_slices_sync(
+                let planes = cow_pool.layer_plane_buffers(slot)?;
+                write_q8_cow_slices_sync(
                     stream,
                     &slab_layout,
-                    &[(kc, 0), (ks, 0), (vc, 0), (vs, 0)],
+                    slab_shape,
+                    planes,
                     phys,
                     block_tokens,
                     bytes,
@@ -8605,11 +8671,12 @@ impl SessionParkStore {
                 .ok_or_else(|| bad_request("loop step cow restore tail block out of range"))?
                 as usize;
             for (slot, tail_bytes) in anchor.tail_kv.iter().enumerate() {
-                let [kc, ks, vc, vs] = cow_pool.layer_plane_buffers(slot)?;
-                write_q8_slices_sync(
+                let planes = cow_pool.layer_plane_buffers(slot)?;
+                write_q8_cow_slices_sync(
                     stream,
                     &slab_layout,
-                    &[(kc, 0), (ks, 0), (vc, 0), (vs, 0)],
+                    slab_shape,
+                    planes,
                     phys,
                     anchor.tail_rows,
                     tail_bytes,

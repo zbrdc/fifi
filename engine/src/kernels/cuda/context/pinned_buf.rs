@@ -25,7 +25,9 @@ use super::stream::{DeviceEvent, DeviceStream, release, same_adapter};
 use super::{CudaContext, DeviceRange, LIVE_PINNED, device_error};
 use crate::EngError;
 use crate::kernels::cuda::guard::Lease;
-use crate::kernels::cuda::native::resident::{self, RawPinned, RawRange};
+#[cfg(test)]
+use crate::kernels::cuda::native::resident::RawRange;
+use crate::kernels::cuda::native::resident::{self, RawPinned};
 use crate::kernels::cuda::{TERMINAL, ensure_usable, terminal_refusal};
 
 /// Page-locked host memory of `bytes` bytes owned by a [`CudaContext`].
@@ -86,7 +88,6 @@ impl CudaContext {
         ensure_closed("a pinned copy")?;
         same_adapter(&self.lease, &dst.lease, "pinned buffer")?;
         same_adapter(&self.lease, stream.lease(), "stream")?;
-        let device = self.owned(src.buffer())?;
         let fits = dst_offset
             .checked_add(src.bytes())
             .is_some_and(|end| end <= dst.bytes);
@@ -102,9 +103,8 @@ impl CudaContext {
                 "the CUDA pinned buffer has a copy outstanding on another stream",
             ));
         }
+        let range = self.raw_range(&src)?;
         stream.next_enqueue()?;
-        let range = RawRange::new(device, src.offset(), src.bytes())
-            .ok_or_else(|| refuse("the CUDA pinned copy range is not valid"))?;
         let (stream_raw, dst_raw) = (stream.raw()?, dst.raw()?);
         let _dispatch = self.enter()?;
         resident::copy_d2h_async_at(dst_raw, dst_offset, range, stream_raw)
@@ -126,7 +126,6 @@ impl CudaContext {
         ensure_closed("a pinned copy")?;
         same_adapter(&self.lease, &src.lease, "pinned buffer")?;
         same_adapter(&self.lease, stream.lease(), "stream")?;
-        let device = self.owned(dst.buffer())?;
         let fits = src_offset
             .checked_add(dst.bytes())
             .is_some_and(|end| end <= src.bytes);
@@ -140,9 +139,8 @@ impl CudaContext {
                 "the CUDA pinned buffer has a copy outstanding on another stream",
             ));
         }
+        let range = self.raw_range(&dst)?;
         stream.next_enqueue()?;
-        let range = RawRange::new(device, dst.offset(), dst.bytes())
-            .ok_or_else(|| refuse("the CUDA pinned import device range is not valid"))?;
         let _dispatch = self.enter()?;
         resident::copy_h2d_async_at(range, src.raw()?, src_offset, stream.raw()?)
             .map_err(device_error)?;

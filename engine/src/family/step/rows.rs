@@ -1171,6 +1171,22 @@ impl Device for Cuda {
     }
 
     fn zero_buffer(buffer: &DeviceBuffer, stream: &DeviceStream) -> Result<(), EngError> {
+        if let Some(vmm) = buffer.vmm() {
+            let mapped = usize::try_from(vmm.accounting().mapped_physical_bytes).unwrap_or(0);
+            if mapped == 0 {
+                return Ok(());
+            }
+            let lease = vmm.acquire_lease(0..mapped, vmm.backing_generation())?;
+            let res = buffer.zero_at_leased(stream, 0, mapped, Some(&lease));
+            // `zero_buffer` has no `&CudaContext` to attach a reusable event fence, so drain the
+            // reset stream synchronously before releasing the VMM lease (reset runs once per
+            // request outside the decode hot path).
+            let sync_res = stream.synchronize();
+            drop(lease);
+            res?;
+            sync_res?;
+            return Ok(());
+        }
         buffer.zero_at(stream, 0, buffer.bytes())
     }
 
@@ -2716,182 +2732,376 @@ impl Device for Cuda {
                         None => io.ctx.attn_decode_q8(io.stream, call),
                     };
                 }
-                let (k_cache, v_cache) = (
-                    cache.k.range(0, cache.k.bytes())?,
-                    cache.v.range(0, cache.v.bytes())?,
-                );
-                io.ctx.attn_prep(
-                    io.stream,
-                    CudaAttnPrepCall {
-                        shape: CudaAttnPrepShape {
-                            m: n,
-                            n_head: hq,
-                            n_kv_head: hkv,
-                            head_dim: hd,
-                            n_rot: dims.rot_dims,
-                            has_gate,
-                            slot,
-                            rows: cache_rows,
-                            ld,
-                        },
-                        rope,
-                        admit_pos: 0,
-                        proj,
-                        norms,
-                        k_cache,
-                        v_cache,
-                        q: query,
-                        pos,
-                        status,
-                        inv_freq,
-                    },
-                )?;
-                // The kernel is chosen by the query heads that share a kv head.
-                let split = AttnSplit {
-                    max_splits: dims.row_splits,
-                    min_keys: AttnSplit::STAGE1.min_keys,
+                let f16_bytes = cache_rows
+                    .checked_mul(hkv)
+                    .and_then(|v| v.checked_mul(hd))
+                    .and_then(|v| v.checked_mul(2))
+                    .ok_or_else(|| {
+                        EngError::BadRequest(format!("{}: f16 cache byte size overflow", io.family))
+                    })?;
+                let k_len = if cache.k.vmm().is_some() {
+                    f16_bytes
+                } else {
+                    cache.k.bytes()
                 };
-                match hq / hkv {
-                    4 if hd == 256 => {
-                        if !has_gate || sinks.is_some() || cache.ring > 0 || cache.window.is_some()
-                        {
-                            return Err(EngError::BadRequest(format!(
-                                "{}: attn_decode_loop requires gated linear caches without sinks or sliding window",
-                                io.family
-                            )));
-                        }
-                        io.ctx.attn_decode_loop(
-                            io.stream,
-                            AttnDecodeLoopCall {
-                                shape: AttnLoopShape {
-                                    m: n,
-                                    n_head: hq,
-                                    n_kv_head: hkv,
-                                    cache_rows,
-                                    ld,
-                                },
-                                split,
-                                scale: dims.scale,
-                                q: query,
-                                proj: Some(proj),
-                                k_cache,
-                                v_cache,
-                                kv_len,
-                                part: part
-                                    .range(0, attn_loop_part_bytes(n, hkv, dims.row_splits)?)?,
-                                out: attended,
-                            },
-                        )
-                    }
-                    group @ (8 | 16) => {
-                        let call = CudaAttnDecodeCall {
-                            shape: CudaAttnShape {
+                let v_len = if cache.v.vmm().is_some() {
+                    f16_bytes
+                } else {
+                    cache.v.bytes()
+                };
+                let k_lease = cache
+                    .k
+                    .vmm()
+                    .map(|vmm| vmm.acquire_lease(0..k_len, vmm.backing_generation()))
+                    .transpose()?;
+                let v_lease = cache
+                    .v
+                    .vmm()
+                    .map(|vmm| vmm.acquire_lease(0..v_len, vmm.backing_generation()))
+                    .transpose()?;
+                let run_res = (|| -> Result<(), EngError> {
+                    let (k_cache, v_cache) = (
+                        cache.k.range_or_leased(k_lease.as_ref(), 0, k_len)?,
+                        cache.v.range_or_leased(v_lease.as_ref(), 0, v_len)?,
+                    );
+                    io.ctx.attn_prep(
+                        io.stream,
+                        CudaAttnPrepCall {
+                            shape: CudaAttnPrepShape {
                                 m: n,
                                 n_head: hq,
                                 n_kv_head: hkv,
                                 head_dim: hd,
-                                cache_rows,
+                                n_rot: dims.rot_dims,
+                                has_gate,
+                                slot,
+                                rows: cache_rows,
                                 ld,
                             },
-                            span,
-                            split,
-                            scale: dims.scale,
-                            q: query,
-                            proj: has_gate.then_some(proj),
+                            rope,
+                            admit_pos: 0,
+                            proj,
+                            norms,
                             k_cache,
                             v_cache,
-                            kv_len,
-                            part: part
-                                .range(0, attn_part_bytes(n, hkv, hd, dims.row_splits, group)?)?,
-                            out: attended,
-                        };
-                        match sinks {
-                            Some(sinks) => io.ctx.attn_decode_sinks(io.stream, call, sinks),
-                            None => io.ctx.attn_decode(io.stream, call),
-                        }
-                    }
-                    group => Err(EngError::BadRequest(format!(
-                        "{}: no one-row attention for {group} query heads per kv head of {hd} dims",
-                        io.family
-                    ))),
-                }
-            }
-            attend::At::Chunk { p0, sm_count } => {
-                let (storage, kv_views, k_cache, v_cache) = match q8 {
-                    Some(q8_cfg) => {
-                        if let Some(cow) = q8_cfg.cow {
-                            return cow.rotary_chunk(
-                                io, dims, cache.slot, cache_rows, q8_cfg, ld, n, p0, proj, norms,
-                                inv_freq, query, attended,
-                            );
-                        }
-                        if let Some((exec, _)) = q8_cfg.dormant {
-                            exec.prepare_chunk(
-                                io.ctx, io.stream, cache.slot, cache.k, cache.v, cache_rows, p0, n,
-                            )?;
-                        }
-                        let use_packed = super::is_packed_kv_pair(
-                            crate::family::kv_format::KvPlanePair::asymmetric(
-                                q8_cfg.k_format,
-                                q8_cfg.v_format,
-                                q8_cfg.kv_transform,
-                            ),
-                        );
-                        if use_packed {
-                            if sinks.is_some() || cache.ring > 0 || cache.window.is_some() {
-                                return Err(EngError::BadRequest(format!(
-                                    "{}: packed KV chunk prefill requires linear caches without learned attention sinks",
-                                    io.family
-                                )));
-                            }
-                            if q8_cfg.kv_transform.sink_tokens() > 0
-                                && !q8_cfg.kv_transform.preserves_f16_sinks()
+                            q: query,
+                            pos,
+                            status,
+                            inv_freq,
+                        },
+                    )?;
+                    // The kernel is chosen by the query heads that share a kv head.
+                    let split = AttnSplit {
+                        max_splits: dims.row_splits,
+                        min_keys: AttnSplit::STAGE1.min_keys,
+                    };
+                    match hq / hkv {
+                        4 if hd == 256 => {
+                            if !has_gate
+                                || sinks.is_some()
+                                || cache.ring > 0
+                                || cache.window.is_some()
                             {
                                 return Err(EngError::BadRequest(format!(
-                                    "{}: packed KV chunk prefill currently supports PreserveF16 sink sidecars only",
+                                    "{}: attn_decode_loop requires gated linear caches without sinks or sliding window",
                                     io.family
                                 )));
                             }
-                            let k_mode = KvPackedPlaneMode::from_kv_format(q8_cfg.k_format)?;
-                            let v_mode = KvPackedPlaneMode::from_kv_format(q8_cfg.v_format)?;
-                            let (k_lo_b, k_hi_b, k_sc_b) =
-                                k_mode.plane_buffer_bytes(hkv, cache_rows, hd)?;
-                            let (v_lo_b, v_hi_b, v_sc_b) =
-                                v_mode.plane_buffer_bytes(hkv, cache_rows, hd)?;
+                            io.ctx.attn_decode_loop(
+                                io.stream,
+                                AttnDecodeLoopCall {
+                                    shape: AttnLoopShape {
+                                        m: n,
+                                        n_head: hq,
+                                        n_kv_head: hkv,
+                                        cache_rows,
+                                        ld,
+                                    },
+                                    split,
+                                    scale: dims.scale,
+                                    q: query,
+                                    proj: Some(proj),
+                                    k_cache,
+                                    v_cache,
+                                    kv_len,
+                                    part: part
+                                        .range(0, attn_loop_part_bytes(n, hkv, dims.row_splits)?)?,
+                                    out: attended,
+                                },
+                            )
+                        }
+                        group @ (8 | 16) => {
+                            let call = CudaAttnDecodeCall {
+                                shape: CudaAttnShape {
+                                    m: n,
+                                    n_head: hq,
+                                    n_kv_head: hkv,
+                                    head_dim: hd,
+                                    cache_rows,
+                                    ld,
+                                },
+                                span,
+                                split,
+                                scale: dims.scale,
+                                q: query,
+                                proj: has_gate.then_some(proj),
+                                k_cache,
+                                v_cache,
+                                kv_len,
+                                part: part.range(
+                                    0,
+                                    attn_part_bytes(n, hkv, hd, dims.row_splits, group)?,
+                                )?,
+                                out: attended,
+                            };
+                            match sinks {
+                                Some(sinks) => io.ctx.attn_decode_sinks(io.stream, call, sinks),
+                                None => io.ctx.attn_decode(io.stream, call),
+                            }
+                        }
+                        group => Err(EngError::BadRequest(format!(
+                            "{}: no one-row attention for {group} query heads per kv head of {hd} dims",
+                            io.family
+                        ))),
+                    }
+                })();
+                let k_fence = match (cache.k.vmm(), k_lease.as_ref()) {
+                    (Some(vmm), Some(l)) => {
+                        vmm.record_lease_fence_if_not_capturing(io.ctx, l, io.stream)
+                    }
+                    _ => Ok(None),
+                };
+                let v_fence = match (cache.v.vmm(), v_lease.as_ref()) {
+                    (Some(vmm), Some(l)) => {
+                        vmm.record_lease_fence_if_not_capturing(io.ctx, l, io.stream)
+                    }
+                    _ => Ok(None),
+                };
+                drop(v_lease);
+                drop(k_lease);
+                run_res?;
+                k_fence?;
+                v_fence?;
+                Ok(())
+            }
+            attend::At::Chunk { p0, sm_count } => {
+                let (f16_k_lease, f16_v_lease) = if q8.is_none() {
+                    let f16_bytes = cache_rows
+                        .checked_mul(hkv)
+                        .and_then(|v| v.checked_mul(hd))
+                        .and_then(|v| v.checked_mul(2))
+                        .ok_or_else(|| {
+                            EngError::BadRequest(format!(
+                                "{}: f16 cache byte size overflow",
+                                io.family
+                            ))
+                        })?;
+                    let kl = cache
+                        .k
+                        .vmm()
+                        .map(|vmm| vmm.acquire_lease(0..f16_bytes, vmm.backing_generation()))
+                        .transpose()?;
+                    let vl = cache
+                        .v
+                        .vmm()
+                        .map(|vmm| vmm.acquire_lease(0..f16_bytes, vmm.backing_generation()))
+                        .transpose()?;
+                    (kl, vl)
+                } else {
+                    (None, None)
+                };
+                let run_res = (|| -> Result<(), EngError> {
+                    let (storage, kv_views, k_cache, v_cache) = match q8 {
+                        Some(q8_cfg) => {
+                            if let Some(cow) = q8_cfg.cow {
+                                return cow.rotary_chunk(
+                                    io, dims, cache.slot, cache_rows, q8_cfg, ld, n, p0, proj,
+                                    norms, inv_freq, query, attended,
+                                );
+                            }
+                            if let Some((exec, _)) = q8_cfg.dormant {
+                                exec.prepare_chunk(
+                                    io.ctx, io.stream, cache.slot, cache.k, cache.v, cache_rows,
+                                    p0, n,
+                                )?;
+                            }
+                            let use_packed = super::is_packed_kv_pair(
+                                crate::family::kv_format::KvPlanePair::asymmetric(
+                                    q8_cfg.k_format,
+                                    q8_cfg.v_format,
+                                    q8_cfg.kv_transform,
+                                ),
+                            );
+                            if use_packed {
+                                if sinks.is_some() || cache.ring > 0 || cache.window.is_some() {
+                                    return Err(EngError::BadRequest(format!(
+                                        "{}: packed KV chunk prefill requires linear caches without learned attention sinks",
+                                        io.family
+                                    )));
+                                }
+                                if q8_cfg.kv_transform.sink_tokens() > 0
+                                    && !q8_cfg.kv_transform.preserves_f16_sinks()
+                                {
+                                    return Err(EngError::BadRequest(format!(
+                                        "{}: packed KV chunk prefill currently supports PreserveF16 sink sidecars only",
+                                        io.family
+                                    )));
+                                }
+                                let k_mode = KvPackedPlaneMode::from_kv_format(q8_cfg.k_format)?;
+                                let v_mode = KvPackedPlaneMode::from_kv_format(q8_cfg.v_format)?;
+                                let (k_lo_b, k_hi_b, k_sc_b) =
+                                    k_mode.plane_buffer_bytes(hkv, cache_rows, hd)?;
+                                let (v_lo_b, v_hi_b, v_sc_b) =
+                                    v_mode.plane_buffer_bytes(hkv, cache_rows, hd)?;
+                                let k_rows = q8_cfg.k_rows.range(0, n * hkv * hd * 4)?;
+                                let v_rows = q8_cfg.v_rows.range(0, n * hkv * hd * 4)?;
+                                let k_plane = KvPackedPlane {
+                                    mode: k_mode,
+                                    lo: cache.k.range(0, k_lo_b)?,
+                                    hi: (k_hi_b > 0)
+                                        .then(|| cache.k.range(q8_cfg.k_hi_offset, k_hi_b))
+                                        .transpose()?,
+                                    scales: cache.k.range(q8_cfg.scales_offset, k_sc_b)?,
+                                };
+                                let v_plane = KvPackedPlane {
+                                    mode: v_mode,
+                                    lo: cache.v.range(0, v_lo_b)?,
+                                    hi: (v_hi_b > 0)
+                                        .then(|| cache.v.range(q8_cfg.v_hi_offset, v_hi_b))
+                                        .transpose()?,
+                                    scales: cache.v.range(q8_cfg.v_scales_offset, v_sc_b)?,
+                                };
+                                let tx = q8_cfg.kv_transform;
+                                let sink_tokens = tx.sink_tokens();
+                                let (k_sink, v_sink) = if sink_tokens > 0 {
+                                    let sb = sink_sidecar_plane_bytes(hkv, sink_tokens, hd)?;
+                                    (
+                                        Some(cache.k.range(q8_cfg.k_sink_offset, sb)?),
+                                        Some(cache.v.range(q8_cfg.v_sink_offset, sb)?),
+                                    )
+                                } else {
+                                    (None, None)
+                                };
+                                let sign_seed = if tx.uses_hadamard() {
+                                    tx.layer_seed(cache.slot)
+                                } else {
+                                    HADAMARD_SKIP_SEED
+                                };
+                                io.ctx.attn_prep_chunk(
+                                    io.stream,
+                                    AttnPrepChunkCall {
+                                        shape: AttnPrepChunkShape {
+                                            m: n,
+                                            n_head: hq,
+                                            n_kv_head: hkv,
+                                            head_dim: hd,
+                                            n_rot: dims.rot_dims,
+                                            has_gate,
+                                            slot,
+                                            rows: cache_rows,
+                                            ld,
+                                            p0: p0 as i64,
+                                        },
+                                        rope,
+                                        proj,
+                                        norms,
+                                        q: query,
+                                        mode: PrepChunkMode::RowsOut { k_rows, v_rows },
+                                        status: None,
+                                        inv_freq,
+                                    },
+                                )?;
+                                io.ctx.kv_packed_pack(
+                                    io.stream,
+                                    KvPackedPackCall {
+                                        k: k_rows,
+                                        v: v_rows,
+                                        k_plane: KvPackedPlane {
+                                            mode: k_plane.mode,
+                                            lo: k_plane.lo,
+                                            hi: k_plane.hi,
+                                            scales: k_plane.scales,
+                                        },
+                                        v_plane: KvPackedPlane {
+                                            mode: v_plane.mode,
+                                            lo: v_plane.lo,
+                                            hi: v_plane.hi,
+                                            scales: v_plane.scales,
+                                        },
+                                        k_sink,
+                                        v_sink,
+                                        pos_ptr: None,
+                                        status_ptr: None,
+                                        sign_seed,
+                                        pos0: p0,
+                                        rows: n,
+                                        n_kv_head: hkv,
+                                        head_dim: hd,
+                                        cells: cache_rows,
+                                        sink_tokens,
+                                    },
+                                )?;
+                                if q8_cfg.kv_transform.uses_hadamard() {
+                                    crate::family::decode_step::hadamard::rotate_q_rows(
+                                        io.ctx,
+                                        io.stream,
+                                        q8_cfg.kv_transform,
+                                        cache.slot,
+                                        n,
+                                        hq,
+                                        hd,
+                                        query,
+                                    )?;
+                                }
+                                let prefill_splits =
+                                    crate::kernels::cuda::resident::kv_packed_attn::attn_packed_prefill_splits_for(
+                                        part.bytes(),
+                                        n,
+                                        hq,
+                                        hkv,
+                                        hd,
+                                        p0 + n,
+                                        sm_count,
+                                    );
+                                let prefill_part = (prefill_splits > 1)
+                                    .then(|| part.range(0, part.bytes()))
+                                    .transpose()?;
+                                return io.ctx.attn_packed_prefill(
+                                    io.stream,
+                                    AttnPackedPrefillCall {
+                                        q: query,
+                                        k_plane,
+                                        v_plane,
+                                        k_sink,
+                                        v_sink,
+                                        part: prefill_part,
+                                        out: attended,
+                                        proj: has_gate.then_some(proj),
+                                        sign_seed,
+                                        scale: dims.scale,
+                                        m: n,
+                                        ld: if has_gate { ld } else { 0 },
+                                        p0,
+                                        n_head: hq,
+                                        n_kv_head: hkv,
+                                        head_dim: hd,
+                                        cells: cache_rows,
+                                        kv_len: p0 + n,
+                                        splits: prefill_splits,
+                                        sink_tokens,
+                                        apply_inverse_out: true,
+                                        q_rotated: q8_cfg.kv_transform.uses_hadamard(),
+                                    },
+                                );
+                            }
+                            let code_bytes = cache_rows * hkv * hd;
+                            let scale_bytes = cache_rows * hkv * (hd / 32) * 2;
                             let k_rows = q8_cfg.k_rows.range(0, n * hkv * hd * 4)?;
                             let v_rows = q8_cfg.v_rows.range(0, n * hkv * hd * 4)?;
-                            let k_plane = KvPackedPlane {
-                                mode: k_mode,
-                                lo: cache.k.range(0, k_lo_b)?,
-                                hi: (k_hi_b > 0)
-                                    .then(|| cache.k.range(q8_cfg.k_hi_offset, k_hi_b))
-                                    .transpose()?,
-                                scales: cache.k.range(q8_cfg.scales_offset, k_sc_b)?,
-                            };
-                            let v_plane = KvPackedPlane {
-                                mode: v_mode,
-                                lo: cache.v.range(0, v_lo_b)?,
-                                hi: (v_hi_b > 0)
-                                    .then(|| cache.v.range(q8_cfg.v_hi_offset, v_hi_b))
-                                    .transpose()?,
-                                scales: cache.v.range(q8_cfg.v_scales_offset, v_sc_b)?,
-                            };
-                            let tx = q8_cfg.kv_transform;
-                            let sink_tokens = tx.sink_tokens();
-                            let (k_sink, v_sink) = if sink_tokens > 0 {
-                                let sb = sink_sidecar_plane_bytes(hkv, sink_tokens, hd)?;
-                                (
-                                    Some(cache.k.range(q8_cfg.k_sink_offset, sb)?),
-                                    Some(cache.v.range(q8_cfg.v_sink_offset, sb)?),
-                                )
-                            } else {
-                                (None, None)
-                            };
-                            let sign_seed = if tx.uses_hadamard() {
-                                tx.layer_seed(cache.slot)
-                            } else {
-                                HADAMARD_SKIP_SEED
-                            };
+                            let k_codes = cache.k.range(0, code_bytes)?;
+                            let k_scales = cache.k.range(q8_cfg.scales_offset, scale_bytes)?;
+                            let v_codes = cache.v.range(0, code_bytes)?;
+                            let v_scales = cache.v.range(q8_cfg.scales_offset, scale_bytes)?;
                             io.ctx.attn_prep_chunk(
                                 io.stream,
                                 AttnPrepChunkCall {
@@ -2916,262 +3126,190 @@ impl Device for Cuda {
                                     inv_freq,
                                 },
                             )?;
-                            io.ctx.kv_packed_pack(
-                                io.stream,
-                                KvPackedPackCall {
-                                    k: k_rows,
-                                    v: v_rows,
-                                    k_plane: KvPackedPlane {
-                                        mode: k_plane.mode,
-                                        lo: k_plane.lo,
-                                        hi: k_plane.hi,
-                                        scales: k_plane.scales,
-                                    },
-                                    v_plane: KvPackedPlane {
-                                        mode: v_plane.mode,
-                                        lo: v_plane.lo,
-                                        hi: v_plane.hi,
-                                        scales: v_plane.scales,
-                                    },
-                                    k_sink,
-                                    v_sink,
-                                    pos_ptr: None,
-                                    status_ptr: None,
-                                    sign_seed,
-                                    pos0: p0,
-                                    rows: n,
-                                    n_kv_head: hkv,
-                                    head_dim: hd,
-                                    cells: cache_rows,
-                                    sink_tokens,
-                                },
-                            )?;
-                            if q8_cfg.kv_transform.uses_hadamard() {
-                                crate::family::decode_step::hadamard::rotate_q_rows(
-                                    io.ctx,
+                            let tx = q8_cfg.kv_transform;
+                            if tx.is_none() {
+                                io.ctx.kv8_chunk(
                                     io.stream,
-                                    q8_cfg.kv_transform,
-                                    cache.slot,
-                                    n,
-                                    hq,
-                                    hd,
-                                    query,
-                                )?;
-                            }
-                            let prefill_splits =
-                                crate::kernels::cuda::resident::kv_packed_attn::attn_packed_prefill_splits_for(
-                                    part.bytes(),
-                                    n,
-                                    hq,
-                                    hkv,
-                                    hd,
-                                    p0 + n,
-                                    sm_count,
-                                );
-                            let prefill_part = (prefill_splits > 1)
-                                .then(|| part.range(0, part.bytes()))
-                                .transpose()?;
-                            return io.ctx.attn_packed_prefill(
-                                io.stream,
-                                AttnPackedPrefillCall {
-                                    q: query,
-                                    k_plane,
-                                    v_plane,
-                                    k_sink,
-                                    v_sink,
-                                    part: prefill_part,
-                                    out: attended,
-                                    proj: has_gate.then_some(proj),
-                                    sign_seed,
-                                    scale: dims.scale,
-                                    m: n,
-                                    ld: if has_gate { ld } else { 0 },
+                                    Kv8Shape::linear(
+                                        n,
+                                        hkv,
+                                        hd,
+                                        cache_rows,
+                                        Kv8CodeScale::StoredHalf,
+                                    ),
+                                    Kv8Data {
+                                        k: k_rows,
+                                        v: v_rows,
+                                        k_codes,
+                                        k_scales,
+                                        v_codes,
+                                        v_scales,
+                                    },
                                     p0,
-                                    n_head: hq,
-                                    n_kv_head: hkv,
-                                    head_dim: hd,
-                                    cells: cache_rows,
-                                    kv_len: p0 + n,
-                                    splits: prefill_splits,
-                                    sink_tokens,
-                                    apply_inverse_out: true,
-                                    q_rotated: q8_cfg.kv_transform.uses_hadamard(),
+                                )?;
+                            } else if tx.uses_fused_kv8() {
+                                crate::family::decode_step::hadamard::rotate_q_rows(
+                                    io.ctx, io.stream, tx, cache.slot, n, hq, hd, query,
+                                )?;
+                                io.ctx.kv8_chunk_hadamard(
+                                    io.stream,
+                                    Kv8Shape::linear(
+                                        n,
+                                        hkv,
+                                        hd,
+                                        cache_rows,
+                                        Kv8CodeScale::StoredHalf,
+                                    ),
+                                    Kv8Data {
+                                        k: k_rows,
+                                        v: v_rows,
+                                        k_codes,
+                                        k_scales,
+                                        v_codes,
+                                        v_scales,
+                                    },
+                                    p0,
+                                    tx.layer_seed(cache.slot),
+                                )?;
+                            } else {
+                                return Err(EngError::BadRequest(format!(
+                                    "loop step prefill does not support KV transform {}",
+                                    tx.tag()
+                                )));
+                            }
+                            if let Some((exec, _)) = q8_cfg.dormant {
+                                exec.sketch_chunk(io.ctx, io.stream, cache.slot, k_rows, p0, n)?;
+                            }
+                            (
+                                AttnKvStorage::Q8Affine {
+                                    group_size: 32,
+                                    signed: true,
                                 },
+                                Some([
+                                    kv8_plane_view(k_codes, k_scales, cache_rows, hd),
+                                    kv8_plane_view(v_codes, v_scales, cache_rows, hd),
+                                ]),
+                                k_codes,
+                                v_codes,
+                            )
+                        }
+                        None => {
+                            let f16_bytes = cache_rows * hkv * hd * 2;
+                            let k_len = if cache.k.vmm().is_some() {
+                                f16_bytes
+                            } else {
+                                cache.k.bytes()
+                            };
+                            let v_len = if cache.v.vmm().is_some() {
+                                f16_bytes
+                            } else {
+                                cache.v.bytes()
+                            };
+                            let (k_cache, v_cache) = (
+                                cache.k.range_or_leased(f16_k_lease.as_ref(), 0, k_len)?,
+                                cache.v.range_or_leased(f16_v_lease.as_ref(), 0, v_len)?,
                             );
-                        }
-                        let code_bytes = cache_rows * hkv * hd;
-                        let scale_bytes = cache_rows * hkv * (hd / 32) * 2;
-                        let k_rows = q8_cfg.k_rows.range(0, n * hkv * hd * 4)?;
-                        let v_rows = q8_cfg.v_rows.range(0, n * hkv * hd * 4)?;
-                        let k_codes = cache.k.range(0, code_bytes)?;
-                        let k_scales = cache.k.range(q8_cfg.scales_offset, scale_bytes)?;
-                        let v_codes = cache.v.range(0, code_bytes)?;
-                        let v_scales = cache.v.range(q8_cfg.scales_offset, scale_bytes)?;
-                        io.ctx.attn_prep_chunk(
-                            io.stream,
-                            AttnPrepChunkCall {
-                                shape: AttnPrepChunkShape {
-                                    m: n,
-                                    n_head: hq,
-                                    n_kv_head: hkv,
-                                    head_dim: hd,
-                                    n_rot: dims.rot_dims,
-                                    has_gate,
-                                    slot,
-                                    rows: cache_rows,
-                                    ld,
-                                    p0: p0 as i64,
-                                },
-                                rope,
-                                proj,
-                                norms,
-                                q: query,
-                                mode: PrepChunkMode::RowsOut { k_rows, v_rows },
-                                status: None,
-                                inv_freq,
-                            },
-                        )?;
-                        let tx = q8_cfg.kv_transform;
-                        if tx.is_none() {
-                            io.ctx.kv8_chunk(
+                            io.ctx.attn_prep_chunk(
                                 io.stream,
-                                Kv8Shape::linear(n, hkv, hd, cache_rows, Kv8CodeScale::StoredHalf),
-                                Kv8Data {
-                                    k: k_rows,
-                                    v: v_rows,
-                                    k_codes,
-                                    k_scales,
-                                    v_codes,
-                                    v_scales,
+                                AttnPrepChunkCall {
+                                    shape: AttnPrepChunkShape {
+                                        m: n,
+                                        n_head: hq,
+                                        n_kv_head: hkv,
+                                        head_dim: hd,
+                                        n_rot: dims.rot_dims,
+                                        has_gate,
+                                        slot,
+                                        rows: cache_rows,
+                                        ld,
+                                        p0: p0 as i64,
+                                    },
+                                    rope,
+                                    proj,
+                                    norms,
+                                    q: query,
+                                    mode: PrepChunkMode::AppendFp16 { k_cache, v_cache },
+                                    status: None,
+                                    inv_freq,
                                 },
-                                p0,
                             )?;
-                        } else if tx.uses_fused_kv8() {
-                            crate::family::decode_step::hadamard::rotate_q_rows(
-                                io.ctx, io.stream, tx, cache.slot, n, hq, hd, query,
-                            )?;
-                            io.ctx.kv8_chunk_hadamard(
-                                io.stream,
-                                Kv8Shape::linear(n, hkv, hd, cache_rows, Kv8CodeScale::StoredHalf),
-                                Kv8Data {
-                                    k: k_rows,
-                                    v: v_rows,
-                                    k_codes,
-                                    k_scales,
-                                    v_codes,
-                                    v_scales,
-                                },
-                                p0,
-                                tx.layer_seed(cache.slot),
-                            )?;
-                        } else {
-                            return Err(EngError::BadRequest(format!(
-                                "loop step prefill does not support KV transform {}",
-                                tx.tag()
-                            )));
+                            (AttnKvStorage::F16, None, k_cache, v_cache)
                         }
-                        if let Some((exec, _)) = q8_cfg.dormant {
-                            exec.sketch_chunk(io.ctx, io.stream, cache.slot, k_rows, p0, n)?;
-                        }
-                        (
-                            AttnKvStorage::Q8Affine {
-                                group_size: 32,
-                                signed: true,
-                            },
-                            Some([
-                                kv8_plane_view(k_codes, k_scales, cache_rows, hd),
-                                kv8_plane_view(v_codes, v_scales, cache_rows, hd),
-                            ]),
-                            k_codes,
-                            v_codes,
-                        )
+                    };
+                    let chunk_tx = q8
+                        .map_or(crate::family::kv_format::KvTransformMeta::NONE, |q| {
+                            q.kv_transform
+                        });
+                    if !chunk_tx.is_none() && (q8.is_none() || !chunk_tx.uses_fused_kv8()) {
+                        return Err(EngError::BadRequest(format!(
+                            "loop step chunk attention does not support KV transform {}",
+                            chunk_tx.tag()
+                        )));
                     }
-                    None => {
-                        let (k_cache, v_cache) = (
-                            cache.k.range(0, cache.k.bytes())?,
-                            cache.v.range(0, cache.v.bytes())?,
-                        );
-                        io.ctx.attn_prep_chunk(
-                            io.stream,
-                            AttnPrepChunkCall {
-                                shape: AttnPrepChunkShape {
-                                    m: n,
-                                    n_head: hq,
-                                    n_kv_head: hkv,
-                                    head_dim: hd,
-                                    n_rot: dims.rot_dims,
-                                    has_gate,
-                                    slot,
-                                    rows: cache_rows,
-                                    ld,
-                                    p0: p0 as i64,
-                                },
-                                rope,
-                                proj,
-                                norms,
-                                q: query,
-                                mode: PrepChunkMode::AppendFp16 { k_cache, v_cache },
-                                status: None,
-                                inv_freq,
-                            },
-                        )?;
-                        (AttnKvStorage::F16, None, k_cache, v_cache)
-                    }
-                };
-                let chunk_tx = q8.map_or(crate::family::kv_format::KvTransformMeta::NONE, |q| {
-                    q.kv_transform
-                });
-                if !chunk_tx.is_none() && (q8.is_none() || !chunk_tx.uses_fused_kv8()) {
-                    return Err(EngError::BadRequest(format!(
-                        "loop step chunk attention does not support KV transform {}",
-                        chunk_tx.tag()
-                    )));
-                }
-                let plan = cpf_attn_launch_plan(
-                    CpfAttnGeometry {
-                        m: n,
-                        n_head: hq,
-                        n_kv_head: hkv,
-                        head_dim: hd,
-                    },
-                    p0 + n,
-                    usize::try_from(span.window).unwrap_or(0),
-                    sm_count,
-                )?;
-                io.ctx.attn_prefill(
-                    io.stream,
-                    AttnPrefillCall {
-                        storage,
-                        kv_views,
-                        shape: AttnPrefillShape {
+                    let plan = cpf_attn_launch_plan(
+                        CpfAttnGeometry {
                             m: n,
                             n_head: hq,
                             n_kv_head: hkv,
                             head_dim: hd,
-                            cache_rows,
-                            ld,
-                            p0: p0 as i64,
                         },
-                        span,
-                        split: CpfAttnSplit {
-                            max_splits: plan.max_splits,
-                            min_keys: plan.min_keys,
+                        p0 + n,
+                        usize::try_from(span.window).unwrap_or(0),
+                        sm_count,
+                    )?;
+                    io.ctx.attn_prefill(
+                        io.stream,
+                        AttnPrefillCall {
+                            storage,
+                            kv_views,
+                            shape: AttnPrefillShape {
+                                m: n,
+                                n_head: hq,
+                                n_kv_head: hkv,
+                                head_dim: hd,
+                                cache_rows,
+                                ld,
+                                p0: p0 as i64,
+                            },
+                            span,
+                            split: CpfAttnSplit {
+                                max_splits: plan.max_splits,
+                                min_keys: plan.min_keys,
+                            },
+                            q_tile: CPF_ATTN_Q_TILE,
+                            scale: dims.scale,
+                            q: query,
+                            proj: (has_gate && !chunk_tx.uses_hadamard()).then_some(proj),
+                            sinks,
+                            k_cache,
+                            v_cache,
+                            part: part.range(0, part.bytes())?,
+                            out: attended,
+                            status: None,
                         },
-                        q_tile: CPF_ATTN_Q_TILE,
-                        scale: dims.scale,
-                        q: query,
-                        proj: (has_gate && !chunk_tx.uses_hadamard()).then_some(proj),
-                        sinks,
-                        k_cache,
-                        v_cache,
-                        part: part.range(0, part.bytes())?,
-                        out: attended,
-                        status: None,
-                    },
-                )?;
-                crate::family::decode_step::hadamard::finish_attn_out(
-                    io.ctx, io.stream, chunk_tx, cache.slot, n, hq, hd, ld, attended, proj,
-                )
+                    )?;
+                    crate::family::decode_step::hadamard::finish_attn_out(
+                        io.ctx, io.stream, chunk_tx, cache.slot, n, hq, hd, ld, attended, proj,
+                    )
+                })();
+                let k_fence = match (cache.k.vmm(), f16_k_lease.as_ref()) {
+                    (Some(vmm), Some(l)) => {
+                        vmm.record_lease_fence_if_not_capturing(io.ctx, l, io.stream)
+                    }
+                    _ => Ok(None),
+                };
+                let v_fence = match (cache.v.vmm(), f16_v_lease.as_ref()) {
+                    (Some(vmm), Some(l)) => {
+                        vmm.record_lease_fence_if_not_capturing(io.ctx, l, io.stream)
+                    }
+                    _ => Ok(None),
+                };
+                drop(f16_v_lease);
+                drop(f16_k_lease);
+                run_res?;
+                k_fence?;
+                v_fence?;
+                Ok(())
             }
         }
     }

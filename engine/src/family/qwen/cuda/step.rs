@@ -24,10 +24,12 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::EngError;
 use crate::family::mem::moe_evict::MoeEvictReport;
 use crate::family::mem::moe_heat::{MoeHeatGeometry, MoeHeatReport};
+use crate::family::mem::resource_ledger::{PooledKvVmmTelemetryInput, ResourceLedger};
 use crate::family::project::cuda::CudaWeights;
 use crate::family::session::Kept;
 use crate::family::step::expert_store::CompactedExpertStore;
@@ -48,6 +50,7 @@ use crate::kernels::cuda::resident::step_params::{
     OFFSET_KV_LEN, OFFSET_POS, OFFSET_STATUS, STEP_PARAMS_BYTES, StepParams, ensure_rows,
 };
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream, NativeWeight};
+use crate::kernels::vmm_core::VmmSwitchConfig;
 
 use crate::family::flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec};
 use crate::family::qwen::recipe::{Blocks, Model};
@@ -139,6 +142,15 @@ pub(crate) struct LoopStep<'a> {
     /// Monotonic generation bumped whenever `expert_store` reallocates or compacts any bank,
     /// forcing stale graphs on inactive [`LoopPart`]s to invalidate on swap.
     expert_generation: u64,
+    /// Last observed `StepCowPool::backing_generation()` for strict CUDA Graph invalidation.
+    cow_backing_generation: u64,
+    /// Last observed `State::backing_generation()` for strict CUDA Graph invalidation.
+    state_backing_generation: u64,
+    /// Shared authoritative [`ResourceLedger`] created at open when `FIFI_CUDA_VMM=1` is opted in,
+    /// reused by [`DeviceStepper`] and [`PooledSessions`] so VMM hooks never split accounting.
+    vmm_ledger: Option<Arc<ResourceLedger>>,
+    /// Resolved `FIFI_CUDA_VMM` tri-state configuration (strictly default-off until qualified).
+    vmm_switch_cfg: VmmSwitchConfig,
     /// Whether attention layers carry `Int8G32` KV caches (`FIFI_STEP_KV_FORMAT=q8`).
     q8_kv: bool,
     /// Authoritative KV basis, sign diagonal, sink policy, and stored representation.
@@ -996,6 +1008,17 @@ impl<'a> LoopStep<'a> {
             && has_gate
             && !is_packed
             && !attn_slot_window.iter().any(Option::is_some);
+        let vmm_switch_cfg = VmmSwitchConfig::from_env()?;
+        let vmm_ledger = if vmm_switch_cfg.enabled && cache_rows > 1 {
+            let info = ctx.memory_info()?;
+            Some(Arc::new(ResourceLedger::from_current_host(
+                u64::try_from(info.total).unwrap_or(0),
+                u64::try_from(info.free).unwrap_or(0),
+                crate::family::mem::DEVICE.runtime_overhead_floor,
+            )))
+        } else {
+            None
+        };
         let (state, dormant, cow_pool, active_cow) = open_step_state_cow_or_dormant(
             &ctx,
             &stream,
@@ -1007,8 +1030,12 @@ impl<'a> LoopStep<'a> {
             dormant_cfg,
             (cow_sessions, cow_keep_free),
             cow_eligible,
+            vmm_ledger.as_ref(),
+            vmm_switch_cfg,
         )?;
         let cache_rows = state.rows();
+        let cow_backing_generation = cow_pool.as_ref().map_or(0, StepCowPool::backing_generation);
+        let state_backing_generation = state.backing_generation();
         let dormant = dormant.map(Rc::new);
         let active_dormant_session = dormant
             .as_ref()
@@ -1111,6 +1138,10 @@ impl<'a> LoopStep<'a> {
             trained_ceiling_cells: trained_ceiling_cells.max(cache_rows),
             funded_sessions: None,
             expert_generation: 0,
+            cow_backing_generation,
+            state_backing_generation,
+            vmm_ledger,
+            vmm_switch_cfg,
             q8_kv,
             kv_transform,
             batched_window: sessions::step_batched_window_from_env(),
@@ -1218,6 +1249,20 @@ impl<'a> LoopStep<'a> {
         if let Some(store) = &self.expert_store {
             store.prepare_decode_step();
         }
+        let cur_cow_gen = self
+            .cow_pool
+            .as_ref()
+            .map_or(0, StepCowPool::backing_generation);
+        let cur_state_gen = self.state.backing_generation();
+        if cur_cow_gen != self.cow_backing_generation
+            || cur_state_gen != self.state_backing_generation
+        {
+            // Strict generation-based CUDA Graph invalidation: stable virtual addresses alone
+            // never establish safe graph replay across VMM backing changes.
+            self.forget_records();
+            self.cow_backing_generation = cur_cow_gen;
+            self.state_backing_generation = cur_state_gen;
+        }
         let use_graph = !self.moe_heat_disables_graph()
             && self
                 .dormant
@@ -1245,6 +1290,15 @@ impl<'a> LoopStep<'a> {
                 &mut self.replay
             } = replay;
             self.rows.core.cur.set(left?);
+            if was_recorded && now_recorded {
+                // Replayed graph bypassed `body`: attach reusable per-stream VMM reader fences
+                // so any subsequent VMM unmap/shrink drains the replayed graph first.
+                if let Some(pool) = &self.cow_pool {
+                    pool.record_graph_replay_fences(&self.ctx, &self.stream)?;
+                }
+                self.state
+                    .record_vmm_f16_graph_replay_fences(&self.ctx, &self.stream)?;
+            }
             if let Some(h) = &self.moe_heat {
                 h.record_graph_step(!was_recorded && now_recorded, was_recorded && now_recorded);
             }
@@ -1502,8 +1556,63 @@ impl<'a> LoopStep<'a> {
         &mut self,
         target_tokens: usize,
     ) -> Result<(), EngError> {
+        // Strictly lazy ceiling update: physical VMM chunks map on demand in
+        // `GpuKvBlockPool::ensure_available_blocks` and contract via `contract_vmm_backing`.
         self.ceiling_cells = target_tokens.min(self.trained_ceiling_cells);
         Ok(())
+    }
+
+    pub(crate) fn existing_resource_ledger(&self) -> Option<Arc<ResourceLedger>> {
+        self.vmm_ledger.as_ref().map(Arc::clone)
+    }
+
+    pub(crate) fn vmm_kv_telemetry_input(
+        &self,
+        total_parts: usize,
+        reclaimable_parts: usize,
+        logical_parts_ceiling: usize,
+    ) -> Option<PooledKvVmmTelemetryInput> {
+        let (_, _, recurrent_per_part) = self.state.category_backed_bytes();
+        if let Some(cow) = &self.cow_pool
+            && cow.is_vmm()
+        {
+            let fixed = recurrent_per_part
+                .saturating_add(cow.per_part_overhead_bytes())
+                .saturating_add(STEP_PARAMS_BYTES as u64);
+            return cow.vmm_telemetry_input(
+                fixed.saturating_mul(total_parts as u64),
+                fixed.saturating_mul(logical_parts_ceiling.max(total_parts) as u64),
+                fixed.saturating_mul(reclaimable_parts as u64),
+            );
+        }
+        if self.state.is_vmm_f16()
+            && let Some(ledger) = &self.vmm_ledger
+        {
+            let (global_phys, _, _) = self.state.category_backed_bytes();
+            let bpc = self.state.global_kv_bytes_per_position();
+            let logical_ceiling = (self.state.vmm_f16_max_rows() as u64)
+                .saturating_mul(bpc)
+                .saturating_mul(logical_parts_ceiling.max(total_parts) as u64);
+            let dense_mapped = (self.state.rows() as u64).saturating_mul(bpc);
+            let stranded = global_phys.saturating_sub(dense_mapped);
+            let fixed = recurrent_per_part.saturating_add(STEP_PARAMS_BYTES as u64);
+            return Some(PooledKvVmmTelemetryInput {
+                domain: ledger.canonical_device_domain(),
+                owner: None,
+                logical_ceiling_bytes: logical_ceiling,
+                occupied_bytes: dense_mapped.saturating_mul(total_parts as u64),
+                sidecar_bytes: 0,
+                padding_bytes: stranded.saturating_mul(total_parts as u64),
+                shared_bytes: 0,
+                reclaimable_bytes: 0,
+                transient_peak_bytes: 0,
+                recurrent_backed_bytes: fixed.saturating_mul(total_parts as u64),
+                recurrent_logical_bytes: fixed
+                    .saturating_mul(logical_parts_ceiling.max(total_parts) as u64),
+                recurrent_reclaimable_bytes: fixed.saturating_mul(reclaimable_parts as u64),
+            });
+        }
+        None
     }
 
     pub(crate) fn assess_reclaim_for_demand(
