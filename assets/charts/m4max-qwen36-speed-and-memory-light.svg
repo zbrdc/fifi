@@ -90,7 +90,7 @@
 <text x="871.5" y="381.0" text-anchor="middle" class="cat">MLX-LM</text>
 <text x="823.0" y="404.0" text-anchor="middle" class="axis-title">engine</text>
 <rect x="745.5" y="309.2" width="58.0" height="54.8" rx="3" fill="#0F766E"/>
-<text x="774.5" y="303.2" text-anchor="middle" class="value">1.88–6.43</text>
+<text x="774.5" y="303.2" text-anchor="middle" class="value">6.43</text>
 <rect x="842.5" y="193.6" width="58.0" height="170.4" rx="3" fill="#64748B"/>
 <text x="871.5" y="187.6" text-anchor="middle" class="value">about 20</text>
 <text x="26" y="434" class="footnote">Apple M4 Max (36 GB) · Qwen3.6-35B-A3B · reported 2 December 2026 · figures: scripts/charts/measurements.json</text>
