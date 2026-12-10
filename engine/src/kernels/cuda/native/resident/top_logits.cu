@@ -50,55 +50,161 @@ extern "C" int inference_cuda_top_logits_launch(const inference_cuda_top_logits_
 
 namespace {
 /* Compact scoring reduction: selected log-probability, full-row entropy, argmax/runner-up,
- * and a bounded top-five report. `-inf` is an intentional mask; NaN/+inf are refused. */
+ * and a bounded top-five report. `-inf` is an intentional mask; NaN/+inf are refused.
+ * One block scans the row in parallel; the merge keeps host ordering: value descending,
+ * ties to the lower id. The selected value is read only after the block establishes `max`. */
+constexpr int kRowScoreThreads = 512;
+constexpr int kRowScoreTop = 5;
+
+__device__ __forceinline__ bool ranks_before(float value, unsigned id, float other,
+                                             unsigned other_id) {
+    return value > other || (value == other && id < other_id);
+}
+
 __global__ void row_score_kernel(const float *x, int n, unsigned selected,
                                  unsigned *ids, float *lp, float *summary,
                                  unsigned *count, unsigned *status) {
-    *status = 0;
-    float best[5] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
-    unsigned best_id[5] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    __shared__ float local_best[kRowScoreThreads][kRowScoreTop];
+    __shared__ unsigned local_id[kRowScoreThreads][kRowScoreTop];
+    __shared__ int local_unmasked[kRowScoreThreads];
+    __shared__ double partial[kRowScoreThreads];
+    __shared__ float block_max;
+    __shared__ unsigned block_id[kRowScoreTop];
+    __shared__ double block_normalizer;
+    __shared__ int block_unmasked;
+    __shared__ int block_status;
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
+
+    if (tid == 0) block_status = 0;
+    __syncthreads();
+    float best[kRowScoreTop];
+    unsigned best_id[kRowScoreTop];
     int unmasked = 0;
-    for (int i = 0; i < n; ++i) {
+    bool bad = false;
+#pragma unroll
+    for (int k = 0; k < kRowScoreTop; ++k) {
+        best[k] = -INFINITY;
+        best_id[k] = UINT32_MAX;
+    }
+    for (int i = tid; i < n; i += stride) {
         const float value = x[i];
-        if (isnan(value) || value == INFINITY) { *status = 1; return; }
+        if (isnan(value) || value == INFINITY) { bad = true; break; }
         if (!isfinite(value)) continue;
         ++unmasked;
-        for (int k = 0; k < 5; ++k) {
-            if (value > best[k]) {
-                for (int j = 4; j > k; --j) { best[j] = best[j-1]; best_id[j] = best_id[j-1]; }
-                best[k] = value; best_id[k] = (unsigned)i; break;
+#pragma unroll
+        for (int k = 0; k < kRowScoreTop; ++k) {
+            if (ranks_before(value, (unsigned)i, best[k], best_id[k])) {
+                for (int j = kRowScoreTop - 1; j > k; --j) {
+                    best[j] = best[j - 1];
+                    best_id[j] = best_id[j - 1];
+                }
+                best[k] = value;
+                best_id[k] = (unsigned)i;
+                break;
             }
         }
     }
-    if (unmasked < 2) { *status = 2; return; }
-    if (selected >= (unsigned)n) { *status = 3; return; }
-    if (!isfinite(x[selected])) { *status = 4; return; }
-    double sum = 0.0;
-    for (int i = 0; i < n; ++i) {
-        const float value = x[i];
-        if (isfinite(value)) sum += exp((double)value - (double)best[0]);
+    if (bad) atomicExch(&block_status, 1);
+#pragma unroll
+    for (int k = 0; k < kRowScoreTop; ++k) {
+        local_best[tid][k] = best[k];
+        local_id[tid][k] = best_id[k];
     }
-    const double normalizer = log(sum);
+    local_unmasked[tid] = unmasked;
+    __syncthreads();
+
+    if (tid == 0) {
+        float merged[kRowScoreTop];
+        unsigned merged_id[kRowScoreTop];
+#pragma unroll
+        for (int k = 0; k < kRowScoreTop; ++k) {
+            merged[k] = -INFINITY;
+            merged_id[k] = UINT32_MAX;
+        }
+        int total = 0;
+        for (int t = 0; t < blockDim.x; ++t) {
+            total += local_unmasked[t];
+#pragma unroll
+            for (int k = 0; k < kRowScoreTop; ++k) {
+                const float value = local_best[t][k];
+                const unsigned id = local_id[t][k];
+                if (id == UINT32_MAX) continue;
+#pragma unroll
+                for (int j = 0; j < kRowScoreTop; ++j) {
+                    if (ranks_before(value, id, merged[j], merged_id[j])) {
+                        for (int m = kRowScoreTop - 1; m > j; --m) {
+                            merged[m] = merged[m - 1];
+                            merged_id[m] = merged_id[m - 1];
+                        }
+                        merged[j] = value;
+                        merged_id[j] = id;
+                        break;
+                    }
+                }
+            }
+        }
+        block_unmasked = total;
+        block_max = merged[0];
+        for (int k = 0; k < kRowScoreTop; ++k) block_id[k] = merged_id[k];
+        if (block_status != 0) {
+            *status = 1;
+        } else if (total < 2) {
+            *status = 2;
+        } else if (selected >= (unsigned)n) {
+            *status = 3;
+        } else if (!isfinite(x[selected])) {
+            *status = 4;
+        } else {
+            *status = 0;
+        }
+    }
+    __syncthreads();
+    if (*status != 0) return;
+
+    const float max = block_max;
+    double sum = 0.0;
+    for (int i = tid; i < n; i += stride) {
+        const float value = x[i];
+        if (isfinite(value)) sum += exp((double)value - (double)max);
+    }
+    partial[tid] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        double total = 0.0;
+        for (int t = 0; t < blockDim.x; ++t) total += partial[t];
+        block_normalizer = log(total);
+    }
+    __syncthreads();
+
     double entropy = 0.0;
-    for (int i = 0; i < n; ++i) {
+    const double normalizer = block_normalizer;
+    for (int i = tid; i < n; i += stride) {
         const float value = x[i];
         if (!isfinite(value)) continue;
-        const double lp_i = (double)value - (double)best[0] - normalizer;
+        const double lp_i = (double)value - (double)max - normalizer;
         entropy -= exp(lp_i) * lp_i;
     }
-    const int top_count = unmasked < 5 ? unmasked : 5;
-    *count = (unsigned)top_count;
-    for (int k = 0; k < top_count; ++k) {
-        ids[k] = best_id[k];
-        lp[k] = (float)((double)best[k] - (double)best[0] - normalizer);
+    partial[tid] = entropy;
+    __syncthreads();
+    if (tid == 0) {
+        double total = 0.0;
+        for (int t = 0; t < blockDim.x; ++t) total += partial[t];
+        const int top_count = block_unmasked < kRowScoreTop ? block_unmasked : kRowScoreTop;
+        *count = (unsigned)top_count;
+        summary[0] = (float)((double)x[selected] - (double)max - normalizer);
+        summary[1] = (float)total;
+        summary[2] = (float)((double)max - (double)x[selected]);
+        for (int k = 0; k < top_count; ++k) {
+            ids[k] = block_id[k];
+            const int index = (int)block_id[k];
+            lp[k] = (float)((double)x[index] - (double)max - normalizer);
+        }
+        for (int k = top_count; k < kRowScoreTop; ++k) {
+            ids[k] = 0;
+            lp[k] = 0.0f;
+        }
     }
-    for (int k = top_count; k < 5; ++k) {
-        ids[k] = 0;
-        lp[k] = 0.0f;
-    }
-    summary[0] = (float)((double)x[selected] - (double)best[0] - normalizer);
-    summary[1] = (float)entropy;
-    summary[2] = (float)((double)best[0] - (double)x[selected]);
 }
 }
 
@@ -116,7 +222,7 @@ extern "C" int inference_cuda_row_score_launch(const inference_cuda_row_score_ar
         if (!(out <= x ? 60 <= x - out : bytes <= out - x))
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         Failure failure;
-        row_score_kernel<<<1, 1, 0, (cudaStream_t)stream>>>(
+        row_score_kernel<<<1, kRowScoreThreads, 0, (cudaStream_t)stream>>>(
             (const float *)a->x, a->n, (unsigned)a->selected, (unsigned *)a->out,
             (float *)a->out + 5, (float *)a->out + 10, (unsigned *)a->out + 13,
             (unsigned *)a->out + 14);

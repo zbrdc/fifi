@@ -1231,6 +1231,10 @@ macro_rules! impl_serial_score {
         }
     };
 }
+#[cfg(any(
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "native-cuda", target_os = "linux")
+))]
 #[allow(unused_imports)]
 pub(crate) use impl_serial_score;
 
@@ -5592,6 +5596,18 @@ mod tests {
             .unwrap();
         assert_eq!(out.continuation.len(), 2);
         assert_eq!(executor.step.host_calls, 0);
+
+        let mut five = CompactStep {
+            fed: Vec::new(),
+            host_calls: 0,
+            enabled: true,
+        };
+        let out = score_serial_rows(&mut five, &request(5, false), &cancel, 4).unwrap();
+        assert_eq!(
+            five.host_calls, 0,
+            "top_n=5 is the inclusive compact boundary"
+        );
+        assert_eq!(out.continuation.len(), 2);
 
         let mut full = CompactStep {
             fed: Vec::new(),

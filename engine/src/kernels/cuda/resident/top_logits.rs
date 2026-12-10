@@ -379,6 +379,52 @@ mod tests {
     }
 
     #[test]
+    fn compact_row_score_matches_host_on_a_full_vocabulary_row() {
+        if !testkit::device_present("compact row score full-vocabulary qualification") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let n = 262_144usize;
+        let mut values: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.001).sin() * 3.0).collect();
+        values[7] = f32::NEG_INFINITY;
+        values[9] = f32::NEG_INFINITY;
+        values[1_000] = 9.0;
+        values[2_000] = 8.0;
+        values[3_000] = 8.0;
+        values[4_000] = 7.0;
+        values[5_000] = 6.0;
+        let selected = 12_345u32;
+        let got = assert_row_score_parity(&ctx, &stream, &values, selected, "full_vocabulary");
+        assert_eq!(got.top_len, 5);
+        assert_eq!(
+            got.top.map(|entry| entry.0),
+            [1_000, 2_000, 3_000, 4_000, 5_000]
+        );
+    }
+
+    #[test]
+    fn compact_row_score_refuses_unsupported_geometries() {
+        if !testkit::device_present("compact row score geometry qualification") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let one = testkit::upload_f32(&ctx, &[1.0]);
+        assert!(
+            ctx.row_score(&stream, one.range(0, 4).expect("one"), 1, 0)
+                .is_err()
+        );
+        let four = testkit::upload_f32(&ctx, &[1.0, 2.0, 3.0, 4.0]);
+        let range = four.range(0, 16).expect("four");
+        assert!(ctx.row_score(&stream, range, 0, 0).is_err());
+        assert!(
+            ctx.row_score(&stream, range, 4_194_305, 0).is_err(),
+            "rows above the documented maximum must be refused before launch"
+        );
+    }
+
+    #[test]
     fn compact_row_score_breaks_ties_by_id_and_is_repeatable() {
         if !testkit::device_present("compact row score tie qualification") {
             return;
