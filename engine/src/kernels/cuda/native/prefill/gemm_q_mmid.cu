@@ -78,25 +78,44 @@ size_t grouped_act_bytes_unchecked(int k, int total_cols) {
 
 __global__ void gemm_q_ids_guard_kernel(
         const int * __restrict__ ids,
+        const float * __restrict__ weights,
         int * __restrict__ ids_g,
+        int * __restrict__ ids_src1,
         int * __restrict__ status,
         int n_experts, int m, int top_k) {
     const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (row >= m) return;
-    const int *in = ids + static_cast<size_t>(row) * static_cast<size_t>(top_k);
+    const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(top_k);
+    const int *in = ids + row_off;
+    const float *w_row = (weights != nullptr) ? (weights + row_off) : nullptr;
     bool fault_form = true;
     bool flagged = false;
     for (int s = 0; s < top_k; ++s) {
         const int id = in[s];
-        fault_form = fault_form && (id == -1);
+        const bool inactive = (w_row != nullptr) && (w_row[s] == 0.0f);
+        fault_form = fault_form && !inactive && (id == -1);
+        if (inactive) {
+            continue;
+        }
         flagged = flagged || (id < 0) || (id >= n_experts);
         for (int p = 0; p < s; ++p) {
-            flagged = flagged || (in[p] == id);
+            const bool p_inactive = (w_row != nullptr) && (w_row[p] == 0.0f);
+            if (!p_inactive) {
+                flagged = flagged || (in[p] == id);
+            }
         }
     }
-    int *out = ids_g + static_cast<size_t>(row) * static_cast<size_t>(top_k);
+    int *out = ids_g + row_off;
     for (int s = 0; s < top_k; ++s) {
-        out[s] = flagged ? s : in[s];
+        const bool inactive = (w_row != nullptr) && (w_row[s] == 0.0f);
+        if (flagged) {
+            out[s] = s;
+        } else if (inactive) {
+            out[s] = -1;
+            ids_src1[row_off + static_cast<size_t>(s)] = -1;
+        } else {
+            out[s] = in[s];
+        }
     }
     if (flagged && status != nullptr) {
         atomicOr(status, fault_form ? INFERENCE_CUDA_GEMM_Q_IDS_ROUTER_FAULT
@@ -105,8 +124,9 @@ __global__ void gemm_q_ids_guard_kernel(
 }
 
 /* One warp per expert: scans guarded ids_g in token-ascending order, compacts matching
- * token slots into dynamic SMEM (m * 4 bytes <= 16 KiB), sums lower-expert counts to
- * determine expert_bounds[e], and scatters ids_dst and inverse ids_src1. */
+ * active (>= 0) token slots into dynamic SMEM (m * 4 bytes <= 16 KiB), sums lower-expert
+ * counts to determine expert_bounds[e], scatters ids_dst and inverse ids_src1, and fills
+ * any inactive tail entries ids_dst[active_cols..m*top_k) with -1. */
 __global__ void __launch_bounds__(32)
 gemm_q_build_ids_kernel(
         const int * __restrict__ ids_g,
@@ -129,9 +149,11 @@ gemm_q_build_ids_kernel(
             const int *row = ids_g + static_cast<size_t>(t) * static_cast<size_t>(top_k);
             for (int r = 0; r < top_k; ++r) {
                 const int ex = row[r];
-                prev_count += (ex < expert) ? 1 : 0;
-                if (ex == expert) {
-                    hit_r = r;
+                if (ex >= 0) {
+                    prev_count += (ex < expert) ? 1 : 0;
+                    if (ex == expert) {
+                        hit_r = r;
+                    }
                 }
             }
         }
@@ -160,9 +182,33 @@ gemm_q_build_ids_kernel(
     }
     if (lane == 0) {
         expert_bounds[expert] = base;
-        if (expert == n_experts - 1) {
-            expert_bounds[n_experts] = base + count;
+    }
+    if (expert == n_experts - 1) {
+        const int active_cols = base + count;
+        if (lane == 0) {
+            expert_bounds[n_experts] = active_cols;
         }
+        const int total_cols = m * top_k;
+        for (int c = active_cols + lane; c < total_cols; c += 32) {
+            ids_dst[c] = -1;
+        }
+    }
+}
+
+/* Zeroes rows of dst for inactive slots (ids_g[slot] < 0) so downstream weighted combine
+ * never multiplies 0.0f by stale NaN/Inf in scratch memory. Active slots exit immediately. */
+__global__ void __launch_bounds__(256)
+gemm_q_zero_inactive_kernel(
+        const int * __restrict__ ids_g,
+        float * __restrict__ dst,
+        int total_cols, int rows, int ld) {
+    const int slot = static_cast<int>(blockIdx.x);
+    if (slot >= total_cols || ids_g[slot] >= 0) {
+        return;
+    }
+    float *row = dst + static_cast<size_t>(slot) * static_cast<size_t>(ld);
+    for (int r = static_cast<int>(threadIdx.x); r < rows; r += static_cast<int>(blockDim.x)) {
+        row[r] = 0.0f;
     }
 }
 
@@ -185,7 +231,8 @@ __global__ void gemm_q_quantize_gather_kernel(
     const int k128 = k_base >> 7;
     const int in128 = k_base & 127;
 
-    if (col >= total_cols) {
+    const int slot = (col < total_cols) ? ids_dst[col] : -1;
+    if (slot < 0) {
         if ((threadIdx.x & 7u) == 0u) {
             const int g = in128 >> 5;
             const size_t ds_base = static_cast<size_t>(k128) * 8u * static_cast<size_t>(total_cols_pad);
@@ -194,9 +241,6 @@ __global__ void gemm_q_quantize_gather_kernel(
         }
         return;
     }
-
-    const int slot = ids_dst[col];
-    if (slot < 0) return;
     const int src_row = slot / x_div;
     if (src_row >= src_rows) return;
 
@@ -221,6 +265,9 @@ bool valid_build_ids(const inference_cuda_gemm_q_build_ids_args *a) {
         a->top_k > a->n_experts) {
         return false;
     }
+    if (a->weights != nullptr && !aligned_to(a->weights, 4u)) {
+        return false;
+    }
     const size_t rows = static_cast<size_t>(a->m) * static_cast<size_t>(a->top_k) * sizeof(int);
     const size_t bounds = (static_cast<size_t>(a->n_experts) + 1u) * sizeof(int);
     const void *const out[5] = {a->ids_g, a->ids_src1, a->ids_dst, a->expert_bounds, a->status};
@@ -233,6 +280,9 @@ bool valid_build_ids(const inference_cuda_gemm_q_build_ids_args *a) {
         if (!aligned_to(out[i], 4u) || !apart(out[i], bytes[i], a->ids, rows)) {
             return false;
         }
+        if (a->weights != nullptr && !apart(out[i], bytes[i], a->weights, rows)) {
+            return false;
+        }
         for (int j = 0; j < i; ++j) {
             if (out[j] != nullptr && !apart(out[i], bytes[i], out[j], bytes[j])) {
                 return false;
@@ -240,6 +290,26 @@ bool valid_build_ids(const inference_cuda_gemm_q_build_ids_args *a) {
         }
     }
     return true;
+}
+
+bool valid_zero_inactive(const inference_cuda_gemm_q_zero_inactive_args *a) {
+    if (a == nullptr || a->pad_ != 0 || a->ids_g == nullptr || a->dst == nullptr) {
+        return false;
+    }
+    if (a->total_cols < 1 || a->total_cols > kColsMax || a->rows < 1 || a->ld < a->rows) {
+        return false;
+    }
+    if (static_cast<long long>(a->total_cols - 1) * a->ld + a->rows > INT_MAX) {
+        return false;
+    }
+    if (!aligned_to(a->ids_g, 4u) || !aligned_to(a->dst, 4u)) {
+        return false;
+    }
+    const size_t ids_bytes = static_cast<size_t>(a->total_cols) * sizeof(int);
+    const size_t dst_bytes =
+        (static_cast<size_t>(a->total_cols - 1) * static_cast<size_t>(a->ld) +
+         static_cast<size_t>(a->rows)) * sizeof(float);
+    return apart(a->dst, dst_bytes, a->ids_g, ids_bytes);
 }
 
 bool valid_quantize_gather(const inference_cuda_gemm_q_quantize_gather_args *a) {
@@ -391,7 +461,8 @@ extern "C" int inference_cuda_gemm_q_build_ids(const inference_cuda_gemm_q_build
         const unsigned guard_blocks =
             static_cast<unsigned>((args->m + kGuardThreads - 1) / kGuardThreads);
         gemm_q_ids_guard_kernel<<<guard_blocks, static_cast<unsigned>(kGuardThreads), 0, s>>>(
-            args->ids, args->ids_g, args->status, args->n_experts, args->m, args->top_k);
+            args->ids, args->weights, args->ids_g, args->ids_src1, args->status,
+            args->n_experts, args->m, args->top_k);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         if (failure.ok()) {
             const size_t smem = static_cast<size_t>(args->m) * sizeof(uint32_t);
@@ -400,6 +471,26 @@ extern "C" int inference_cuda_gemm_q_build_ids(const inference_cuda_gemm_q_build
                 args->n_experts, args->m, args->top_k);
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         }
+        report_stage(out_stage, failure.stage);
+        return static_cast<int>(failure.err);
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_gemm_q_zero_inactive(
+        const inference_cuda_gemm_q_zero_inactive_args *args, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (!valid_zero_inactive(args)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        Failure failure;
+        gemm_q_zero_inactive_kernel<<<static_cast<unsigned>(args->total_cols), 256u, 0,
+                                      static_cast<cudaStream_t>(stream)>>>(
+            args->ids_g, reinterpret_cast<float *>(args->dst),
+            args->total_cols, args->rows, args->ld);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
         return static_cast<int>(failure.err);
     } catch (...) {

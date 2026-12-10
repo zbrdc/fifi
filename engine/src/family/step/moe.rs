@@ -656,8 +656,9 @@ impl GroupedPolicy {
     /// Evaluates grouped-vs-loop dispatch for `(gate, up)` and `down` stacks.
     pub(crate) fn decide(&self, q: &MoeDispatchQuery) -> MoeDispatchDecision {
         let has_work = q.m > 0 && q.used > 0 && q.hidden > 0 && q.inner > 0 && q.n_experts > 0;
-        let gu_ok = has_work && !q.exact && q.gate.grouped_supported && q.up.grouped_supported;
-        let dn_ok = has_work && !q.exact && q.down.grouped_supported;
+        let grouped_shape_ok = has_work && !q.exact && q.n_experts >= q.used;
+        let gu_ok = grouped_shape_ok && q.gate.grouped_supported && q.up.grouped_supported;
+        let dn_ok = grouped_shape_ok && q.down.grouped_supported;
         let u = expected_unique_experts(q.m, q.used, q.n_experts, q.spread);
         let slots_per_exp = if u > 0.0 {
             ((q.m as f64) * (q.used as f64)) / u
@@ -1569,8 +1570,9 @@ pub(super) fn fused_swiglu_serves_weights(
 
 /// Runs the routed gate/up/activation/down expert projections into `sc.down` without calling
 /// `moe_combine`. Shared by [`run_stacks_cuda_with_policy`] (full-resident and Mailbox) and
-/// [`super::expert_store::CompactedExpertStore`] (so small-`n` cold-staged passes can overwrite
-/// missed slots in `sc.down` and run `moe_combine` once in exact original pick order).
+/// [`super::expert_store::CompactedExpertStore`] (so small-`n` / partial-grouped cold-staged
+/// passes can mask cold misses with zero weight, overwrite missed slots in `sc.down`, and run
+/// `moe_combine` once in exact original pick order).
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_stacks_down_cuda_with_policy(
@@ -1580,13 +1582,63 @@ pub(super) fn run_stacks_down_cuda_with_policy(
     (d, join): (Dims, ffn::Join),
     sc: &Scratch,
     ids_buf: &crate::kernels::cuda::DeviceBuffer,
+    weights_buf: Option<&crate::kernels::cuda::DeviceBuffer>,
     x: Rows<'_>,
     n: usize,
     policy: GroupedPolicy,
     spread: RoutingSpread,
 ) -> Result<(), EngError> {
+    let [gate, up, down] = stacks;
+    let decision = policy.decide(&MoeDispatchQuery {
+        exact: io.exact,
+        m: n,
+        hidden: d.hidden,
+        inner: d.inner,
+        n_experts: n_expert,
+        used: d.used,
+        fused_swiglu_join: matches!(join, ffn::Join::Swiglu),
+        gate: cuda_stack_profile(io.ctx, gate),
+        up: cuda_stack_profile(io.ctx, up),
+        down: cuda_stack_profile(io.ctx, down),
+        spread,
+        residency: ExpertResidency::Resident,
+        workspace_preallocated: true,
+    });
+    run_stacks_down_cuda_with_decision(
+        io,
+        stacks,
+        n_expert,
+        (d, join),
+        sc,
+        ids_buf,
+        weights_buf,
+        x,
+        n,
+        decision,
+    )
+}
+
+/// Runs routed gate/up/activation/down projections using a pre-resolved [`MoeDispatchDecision`].
+/// When `weights_buf` is `Some`, zero-weight dummy/duplicate slots are excluded from grouped
+/// expert-bounds dispatch and their corresponding `sc.gate_up` / `sc.down` rows are zeroed so
+/// downstream `ffn::joined` / `moe_combine` never multiplies `0.0` by stale `NaN`/`Inf`.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_stacks_down_cuda_with_decision(
+    io: &StepIo<'_>,
+    stacks: [&crate::kernels::cuda::NativeWeight; 3],
+    n_expert: usize,
+    (d, join): (Dims, ffn::Join),
+    sc: &Scratch,
+    ids_buf: &crate::kernels::cuda::DeviceBuffer,
+    weights_buf: Option<&crate::kernels::cuda::DeviceBuffer>,
+    x: Rows<'_>,
+    n: usize,
+    decision: MoeDispatchDecision,
+) -> Result<(), EngError> {
     use super::experts::{self, Picks};
     use super::rows::Cuda as CudaDev;
+    use crate::kernels::cuda::prefill::gemm_q::GemmQZeroInactiveCall;
     use crate::kernels::cuda::prefill::grouped::routed_gemm;
 
     let (hidden, inner, used) = (d.hidden, d.inner, d.used);
@@ -1599,23 +1651,9 @@ pub(super) fn run_stacks_down_cuda_with_policy(
     let [gate, up, down] = stacks;
     let gu_row = used * 2 * inner * 4;
     let stride = 2 * inner;
-    let decision = policy.decide(&MoeDispatchQuery {
-        exact: io.exact,
-        m: n,
-        hidden,
-        inner,
-        n_experts: n_expert,
-        used,
-        fused_swiglu_join: matches!(join, ffn::Join::Swiglu),
-        gate: cuda_stack_profile(io.ctx, gate),
-        up: cuda_stack_profile(io.ctx, up),
-        down: cuda_stack_profile(io.ctx, down),
-        spread,
-        residency: ExpertResidency::Resident,
-        workspace_preallocated: true,
-    });
-    let gate_up = decision.gate_up;
-    let down_grouped = decision.down;
+    let grouped_shape_ok = !io.exact && n_expert >= used;
+    let gate_up = grouped_shape_ok && decision.gate_up;
+    let down_grouped = grouped_shape_ok && decision.down;
     tracing::trace!(
         operation = "moe_grouped_dispatch",
         resource = "moe_ffn",
@@ -1641,7 +1679,7 @@ pub(super) fn run_stacks_down_cuda_with_policy(
                 ids_dst: &sc.ids_dst,
                 expert_bounds: &sc.expert_bounds,
             }
-            .ids(io, n)?,
+            .ids_with_weights(io, n, weights_buf)?,
         )
     } else {
         None
@@ -1715,6 +1753,18 @@ pub(super) fn run_stacks_down_cuda_with_policy(
                 stride,
                 sc.gate_up.range(inner * 4, gu_bytes - inner * 4)?,
             )?;
+            if let Some(ids_g) = ids.inactive_ids_g() {
+                io.ctx.gemm_q_zero_inactive(
+                    io.stream,
+                    GemmQZeroInactiveCall {
+                        total_cols: slots,
+                        rows: stride,
+                        ld: stride,
+                        ids_g,
+                        dst: sc.gate_up.range(0, gu_bytes)?,
+                    },
+                )?;
+            }
         } else {
             let gu_span = ((used - 1) * stride + inner) * 4;
             let x_stride = q8(hidden, 1);
@@ -1781,15 +1831,20 @@ pub(super) fn run_stacks_down_cuda_with_policy(
             inner,
             sc.act_product_q8.range(0, q8_bytes)?,
         );
-        routed_gemm(
-            io.ctx,
-            io.stream,
-            down,
-            ids,
-            &x_routed,
-            hidden,
-            sc.down.range(0, slots * hidden * 4)?,
-        )?;
+        let down_dst = sc.down.range(0, slots * hidden * 4)?;
+        routed_gemm(io.ctx, io.stream, down, ids, &x_routed, hidden, down_dst)?;
+        if let Some(ids_g) = ids.inactive_ids_g() {
+            io.ctx.gemm_q_zero_inactive(
+                io.stream,
+                GemmQZeroInactiveCall {
+                    total_cols: slots,
+                    rows: hidden,
+                    ld: hidden,
+                    ids_g,
+                    dst: down_dst,
+                },
+            )?;
+        }
     } else {
         for t in 0..n {
             let input = if expert_f32 {
@@ -1908,6 +1963,7 @@ pub(super) fn run_stacks_cuda_with_policy(
         (d, join),
         sc,
         ids_buf,
+        Some(weights_buf),
         x,
         n,
         policy,
@@ -2478,6 +2534,237 @@ mod tests {
                 .all_grouped()
         );
     }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct HostGroupedCompaction {
+        ids_g: Vec<i32>,
+        ids_src1: Vec<i32>,
+        ids_dst: Vec<i32>,
+        expert_bounds: Vec<i32>,
+        active_cols: usize,
+        bad_rows: usize,
+        fault_rows: usize,
+    }
+
+    fn compact_host_routes(
+        n_experts: usize,
+        m: usize,
+        top_k: usize,
+        ids: &[i32],
+        weights: &[f32],
+    ) -> HostGroupedCompaction {
+        let tc = m * top_k;
+        assert_eq!(ids.len(), tc);
+        assert_eq!(weights.len(), tc);
+        let ne = n_experts as i32;
+        let mut ids_g = Vec::with_capacity(tc);
+        let mut bad_rows = 0usize;
+        let mut fault_rows = 0usize;
+        for (row, w_row) in ids.chunks_exact(top_k).zip(weights.chunks_exact(top_k)) {
+            let mut fault_form = true;
+            let mut flagged = false;
+            for s in 0..top_k {
+                let id = row[s];
+                let inactive = w_row[s] == 0.0;
+                fault_form = fault_form && !inactive && id == -1;
+                if inactive {
+                    continue;
+                }
+                if !(0..ne).contains(&id) {
+                    flagged = true;
+                }
+                for p in 0..s {
+                    if w_row[p] != 0.0 && row[p] == id {
+                        flagged = true;
+                    }
+                }
+            }
+            if flagged {
+                if fault_form {
+                    fault_rows += 1;
+                } else {
+                    bad_rows += 1;
+                }
+                ids_g.extend(0..top_k as i32);
+            } else {
+                for s in 0..top_k {
+                    ids_g.push(if w_row[s] == 0.0 { -1 } else { row[s] });
+                }
+            }
+        }
+        let mut ids_dst = Vec::with_capacity(tc);
+        let mut expert_bounds = Vec::with_capacity(n_experts + 1);
+        for e in 0..ne {
+            expert_bounds.push(ids_dst.len() as i32);
+            for (slot, &id) in ids_g.iter().enumerate() {
+                if id == e {
+                    ids_dst.push(slot as i32);
+                }
+            }
+        }
+        let active_cols = ids_dst.len();
+        expert_bounds.push(active_cols as i32);
+        let mut ids_src1 = vec![-1i32; tc];
+        for (col, &slot) in ids_dst.iter().enumerate() {
+            ids_src1[slot as usize] = col as i32;
+        }
+        ids_dst.resize(tc, -1);
+        HostGroupedCompaction {
+            ids_g,
+            ids_src1,
+            ids_dst,
+            expert_bounds,
+            active_cols,
+            bad_rows,
+            fault_rows,
+        }
+    }
+
+    #[test]
+    fn policy_stays_loop_when_n_experts_below_used() {
+        let mut q = qwen36_query(16, GgufType::Q4K);
+        q.n_experts = 4;
+        q.used = 8;
+        for pol in [
+            GroupedPolicy::AlwaysGrouped,
+            GroupedPolicy::Fixed { grouped_from: 1 },
+            default_adaptive(),
+        ] {
+            let d = pol.decide(&q);
+            assert!(
+                !d.gate_up && !d.down,
+                "pol={pol:?} must not group when E < top_k"
+            );
+            assert_eq!(d.reason, MoeDispatchReason::UnsupportedWeights);
+        }
+    }
+
+    #[test]
+    fn host_grouped_route_compaction_handles_dummy_zero_weight_and_mixed_rows() {
+        // 1. Mixed batch: full active, duplicate dummy slot 0, active-0 + dummy-0 collision,
+        //    zero-weight padded -1 & -0.0, and all-dummy row.
+        let (n_experts, m, top_k, hidden) = (8usize, 5usize, 4usize, 4usize);
+        let ids: Vec<i32> = vec![
+            1, 3, 5, 7, // row 0: all active
+            5, 0, 0, 7, // row 1: duplicate dummy slot 0
+            0, 0, 4, 0, // row 2: active slot 0 + duplicate dummy slot 0
+            2, -1, 6, -1, // row 3: zero-weight padded -1 and -0.0
+            0, 0, 0, 0, // row 4: all dummy
+        ];
+        let weights: Vec<f32> = vec![
+            0.4, 0.3, 0.2, 0.1, 0.6, 0.0, 0.0, 0.4, 0.5, 0.0, 0.5, -0.0, 0.7, 0.0, 0.3, -0.0, 0.0,
+            0.0, 0.0, 0.0,
+        ];
+        let c = compact_host_routes(n_experts, m, top_k, &ids, &weights);
+        assert_eq!(c.bad_rows, 0);
+        assert_eq!(c.fault_rows, 0);
+        assert_eq!(c.active_cols, 10);
+        assert_eq!(
+            c.ids_g,
+            vec![
+                1, 3, 5, 7, 5, -1, -1, 7, 0, -1, 4, -1, 2, -1, 6, -1, -1, -1, -1, -1,
+            ]
+        );
+        assert_eq!(c.expert_bounds, vec![0, 1, 2, 3, 4, 5, 7, 8, 10]);
+        assert!(c.ids_dst[10..].iter().all(|&s| s == -1));
+        for (slot, &g) in c.ids_g.iter().enumerate() {
+            if g < 0 {
+                assert_eq!(c.ids_src1[slot], -1);
+            } else {
+                let col = c.ids_src1[slot] as usize;
+                assert_eq!(c.ids_dst[col], slot as i32);
+            }
+        }
+
+        // Simulate grouped scatter + zero_inactive into NaN-poisoned scratch vs AlwaysLoop combine.
+        let expert_vec = |t: usize, e: i32, h: usize| -> f32 {
+            (t as f32 + 1.0) * 0.25 + (e as f32 + 1.0) * 0.5 - (h as f32) * 0.125
+        };
+        let shared: Vec<f32> = (0..m * hidden).map(|i| 0.1 * (i as f32 + 1.0)).collect();
+
+        // AlwaysLoop reference (mapping -1 dummy ids to valid slot 0 as Loop requires).
+        let mut loop_out = vec![0.0f32; m * hidden];
+        for t in 0..m {
+            for h in 0..hidden {
+                let mut acc = 0.0f32;
+                for s in 0..top_k {
+                    let flat = t * top_k + s;
+                    let e = if ids[flat] < 0 { 0 } else { ids[flat] };
+                    acc += weights[flat] * expert_vec(t, e, h);
+                }
+                loop_out[t * hidden + h] = shared[t * hidden + h] + acc;
+            }
+        }
+
+        // Grouped path starting from NaN-poisoned `down`, scattering only active `ids_dst` columns
+        // and zeroing inactive slots where `ids_g < 0`.
+        let mut down_grouped = vec![f32::NAN; m * top_k * hidden];
+        for e in 0..n_experts {
+            let lo = c.expert_bounds[e] as usize;
+            let hi = c.expert_bounds[e + 1] as usize;
+            for &slot in &c.ids_dst[lo..hi] {
+                let s = slot as usize;
+                let t = s / top_k;
+                for h in 0..hidden {
+                    down_grouped[s * hidden + h] = expert_vec(t, e as i32, h);
+                }
+            }
+        }
+        for (slot, &g) in c.ids_g.iter().enumerate() {
+            if g < 0 {
+                down_grouped[slot * hidden..(slot + 1) * hidden].fill(0.0);
+            }
+        }
+        let mut grp_out = vec![0.0f32; m * hidden];
+        for t in 0..m {
+            for h in 0..hidden {
+                let mut acc = 0.0f32;
+                for s in 0..top_k {
+                    let flat = t * top_k + s;
+                    acc += weights[flat] * down_grouped[flat * hidden + h];
+                }
+                grp_out[t * hidden + h] = shared[t * hidden + h] + acc;
+            }
+        }
+        crate::test_parity::assert_bits_eq_finite(
+            "host_grouped_vs_loop_mixed_dummy",
+            &grp_out,
+            &loop_out,
+        );
+
+        // 2. All-dummy batch: 0 active columns, zero faults.
+        let all_dummy = compact_host_routes(8, 3, 4, &[0; 12], &[0.0; 12]);
+        assert_eq!(all_dummy.active_cols, 0);
+        assert_eq!(all_dummy.bad_rows, 0);
+        assert_eq!(all_dummy.fault_rows, 0);
+        assert_eq!(all_dummy.expert_bounds, vec![0; 9]);
+        assert_eq!(all_dummy.ids_dst, vec![-1; 12]);
+        assert_eq!(all_dummy.ids_src1, vec![-1; 12]);
+
+        // 3. Non-zero duplicate, NaN weight, and all-(-1) non-zero fault must still flag.
+        let faults = compact_host_routes(
+            8,
+            3,
+            4,
+            &[2, 2, 3, 4, 1, 9, 2, 3, -1, -1, -1, -1],
+            &[
+                0.5,
+                0.5,
+                0.0,
+                0.0,
+                0.5,
+                f32::NAN,
+                0.0,
+                0.5,
+                0.25,
+                0.25,
+                0.25,
+                0.25,
+            ],
+        );
+        assert_eq!(faults.bad_rows, 2);
+        assert_eq!(faults.fault_rows, 1);
+    }
 }
 
 #[cfg(all(test, feature = "native-cuda"))]
@@ -2783,6 +3070,7 @@ mod cuda_tests {
                             (d, ffn::Join::Swiglu),
                             &sc,
                             &sc.ids,
+                            None,
                             Rows::both(&x_q8, &x_f32),
                             m,
                             pol,
@@ -2817,6 +3105,532 @@ mod cuda_tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Permanent CUDA regression covering duplicate dummy slots, active+dummy slot-0 collisions,
+    /// zero-weight padded routes (including `-1` and `-0.0`), mixed active/inactive rows,
+    /// all-dummy rows, NaN-poisoned scratch safety, and numerical parity against `AlwaysLoop`
+    /// across both Ampere INT8 `gemm_q_mmid` (`Q4_K`) and FP16 `gemm_dq_mmid` (`Q3_K`) paths.
+    #[test]
+    fn cuda_moe_grouped_dummy_slots_match_always_loop_parity() {
+        use crate::test_parity::{
+            CrossPrecisionBounds, assert_bits_eq_finite, assert_cross_precision_parity,
+        };
+
+        if !device_present("cuda_moe_grouped_dummy_slots_match_always_loop_parity") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda context");
+        let stream = ctx.stream().expect("stream");
+        let alloc = OnDevice(&ctx);
+        let weights = CudaWeights::from_weights(Vec::new()).expect("empty weights");
+
+        let d = Dims {
+            hidden: 256,
+            inner: 256,
+            experts: 8,
+            used: 4,
+            gated_shared: false,
+        };
+        let max_m = 6usize;
+        let sc = Scratch::new(&alloc, d, max_m).expect("scratch");
+        let product_q8 = alloc
+            .zeroed(product_q8_bytes(d.hidden.max(d.inner), max_m * d.used).expect("pq8"))
+            .expect("product_q8");
+        let fixup = alloc
+            .zeroed(ctx.gemm_q_fixup_bytes().expect("fixup bytes"))
+            .expect("fixup");
+        let io = StepIo {
+            family: "moe_dummy_parity",
+            ctx: &ctx,
+            stream: &stream,
+            weights: &weights,
+            derived: None,
+            product_q8: &product_q8,
+            fixup: &fixup,
+            exact: false,
+        };
+
+        let mut x_host = vec![0.0f32; max_m * d.hidden];
+        for (i, v) in x_host.iter_mut().enumerate() {
+            *v = ((i % 23) as f32 - 11.0) * 0.04;
+        }
+        let x_f32 = ctx
+            .upload(&encode_le(&x_host, f32::to_le_bytes))
+            .expect("x_f32");
+        let x_q8 = alloc.zeroed(q8(d.hidden, max_m)).expect("x_q8");
+        CudaDev::quantize_rows(
+            &io,
+            x_f32.range(0, max_m * d.hidden * 4).expect("x_f32 range"),
+            x_q8.range(0, q8(d.hidden, max_m)).expect("x_q8 range"),
+            d.hidden,
+            max_m,
+        )
+        .expect("quantize x");
+
+        let shared_host: Vec<f32> = (0..max_m * d.hidden)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.03)
+            .collect();
+        let shared_bytes = encode_le(&shared_host, f32::to_le_bytes);
+        let out_buf = alloc.zeroed(max_m * d.hidden * 4).expect("out");
+
+        let nan_gu = encode_le(
+            &vec![f32::NAN; max_m * d.used * 2 * d.inner],
+            f32::to_le_bytes,
+        );
+        let nan_act = encode_le(&vec![f32::NAN; max_m * d.used * d.inner], f32::to_le_bytes);
+        let nan_down = encode_le(&vec![f32::NAN; max_m * d.used * d.hidden], f32::to_le_bytes);
+        let nan_out = encode_le(&vec![f32::NAN; max_m * d.hidden], f32::to_le_bytes);
+
+        let poison_scratch = || {
+            sc.gate_up
+                .write_at_enqueue(&stream, 0, &nan_gu)
+                .expect("poison gu");
+            sc.act
+                .write_at_enqueue(&stream, 0, &nan_act)
+                .expect("poison act");
+            sc.down
+                .write_at_enqueue(&stream, 0, &nan_down)
+                .expect("poison down");
+            sc.shared
+                .write_at_enqueue(&stream, 0, &shared_bytes)
+                .expect("shared");
+            out_buf
+                .write_at_enqueue(&stream, 0, &nan_out)
+                .expect("poison out");
+        };
+
+        let bounds = CrossPrecisionBounds {
+            min_ref_max_abs: 1e-3,
+            min_cosine: 0.999,
+            max_rms_rel_abs: 0.10,
+            floor_rms_fraction: 0.05,
+            min_floor: 1e-3,
+            max_mean_rel_err: 0.03,
+            max_rel_err: 0.15,
+        };
+
+        struct Case<'a> {
+            name: &'a str,
+            m: usize,
+            loop_ids: Vec<i32>,
+            grouped_ids: Vec<i32>,
+            weights: Vec<f32>,
+            all_dummy: bool,
+        }
+
+        let cases = [
+            Case {
+                name: "mailbox_m1_duplicate_dummy_slot0",
+                m: 1,
+                loop_ids: vec![0, 0, 5, 0],
+                grouped_ids: vec![0, 0, 5, 0],
+                weights: vec![0.45, 0.0, 0.55, 0.0],
+                all_dummy: false,
+            },
+            Case {
+                name: "duplicate_dummy_slots_m4",
+                m: 4,
+                loop_ids: vec![5, 0, 0, 7, 0, 0, 3, 0, 2, 4, 0, 0, 0, 6, 0, 1],
+                grouped_ids: vec![5, 0, 0, 7, 0, 0, 3, 0, 2, 4, 0, 0, 0, 6, 0, 1],
+                weights: vec![
+                    0.6, 0.0, 0.0, 0.4, 0.5, 0.0, 0.5, -0.0, 0.3, 0.7, 0.0, 0.0, 0.0, 0.8, 0.0, 0.2,
+                ],
+                all_dummy: false,
+            },
+            Case {
+                name: "zero_weight_padded_routes_with_negative_dummy_ids",
+                m: 4,
+                loop_ids: vec![1, 2, 3, 4, 5, 0, 6, 0, 7, 0, 0, 0, 0, 3, 0, 2],
+                grouped_ids: vec![1, 2, 3, 4, 5, -1, 6, -1, 7, -1, -1, -1, -1, 3, -1, 2],
+                weights: vec![
+                    0.5, 0.0, 0.5, -0.0, 0.4, 0.0, 0.6, 0.0, 1.0, 0.0, 0.0, -0.0, 0.0, 0.35, 0.0,
+                    0.65,
+                ],
+                all_dummy: false,
+            },
+            Case {
+                name: "mixed_active_partial_and_all_dummy_rows_m6",
+                m: 6,
+                loop_ids: vec![
+                    1, 2, 3, 4, // full active
+                    5, 0, 0, 7, // partial duplicate dummy
+                    0, 0, 0, 0, // all dummy
+                    0, 6, 0, 0, // active slot 0 + duplicate dummy
+                    2, 3, 4, 5, // zero-weight padded
+                    0, 0, 0, 0, // trailing all dummy
+                ],
+                grouped_ids: vec![
+                    1, 2, 3, 4, 5, 0, 0, 7, 0, 0, 0, 0, 0, 6, 0, 0, 2, 3, 4, 5, -1, -1, -1, -1,
+                ],
+                weights: vec![
+                    0.25, 0.25, 0.25, 0.25, 0.6, 0.0, 0.0, 0.4, 0.0, 0.0, 0.0, 0.0, 0.3, 0.7, 0.0,
+                    -0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                ],
+                all_dummy: false,
+            },
+            Case {
+                name: "all_dummy_rows_m4",
+                m: 4,
+                loop_ids: vec![0; 16],
+                grouped_ids: vec![0; 16],
+                weights: vec![0.0; 16],
+                all_dummy: true,
+            },
+        ];
+
+        let mut rng = Lcg(0x51a7_c0de_1234_5678);
+        for (fmt_label, ty) in [("Q4_K", GgufType::Q4K), ("Q3_K", GgufType::Q3K)] {
+            let gu_bytes = make_blocks(ty, d.experts * d.inner, d.hidden, &mut rng);
+            let up_bytes = make_blocks(ty, d.experts * d.inner, d.hidden, &mut rng);
+            let dn_bytes = make_blocks(ty, d.experts * d.hidden, d.inner, &mut rng);
+            let gate = upload_stack(&ctx, ty, &gu_bytes, d.experts, d.inner, d.hidden);
+            let up = upload_stack(&ctx, ty, &up_bytes, d.experts, d.inner, d.hidden);
+            let down = upload_stack(&ctx, ty, &dn_bytes, d.experts, d.hidden, d.inner);
+
+            let io_loop = StepIo {
+                family: io.family,
+                ctx: io.ctx,
+                stream: io.stream,
+                weights: io.weights,
+                derived: io.derived,
+                product_q8: io.product_q8,
+                fixup: io.fixup,
+                exact: ty == GgufType::Q3K,
+            };
+
+            for case in &cases {
+                let w_bytes = encode_le(&case.weights, f32::to_le_bytes);
+                sc.weights
+                    .write_at_enqueue(&stream, 0, &w_bytes)
+                    .expect("upload weights");
+
+                // 1. AlwaysLoop reference (F32 activations for Q3_K to match gemm_dq_mmid FP16/F32
+                //    activations without spurious Q8_1 quantization noise in the reference).
+                poison_scratch();
+                sc.ids
+                    .write_at_enqueue(&stream, 0, &encode_le(&case.loop_ids, i32::to_le_bytes))
+                    .expect("upload loop ids");
+                run_stacks_cuda_with_policy(
+                    &io_loop,
+                    [&gate, &up, &down],
+                    d.experts,
+                    (d, ffn::Join::Swiglu),
+                    &sc,
+                    &sc.ids,
+                    &sc.weights,
+                    None,
+                    Rows::both(&x_q8, &x_f32),
+                    case.m,
+                    &out_buf,
+                    GroupedPolicy::AlwaysLoop,
+                    RoutingSpread::ExpectedUniform,
+                )
+                .expect("run AlwaysLoop");
+                stream.synchronize().expect("sync loop");
+                let out_loop = read_f32s(&stream, &out_buf, case.m * d.hidden);
+
+                // 2. AlwaysGrouped candidate (from NaN-poisoned scratch!).
+                poison_scratch();
+                sc.ids
+                    .write_at_enqueue(&stream, 0, &encode_le(&case.grouped_ids, i32::to_le_bytes))
+                    .expect("upload grouped ids");
+                run_stacks_cuda_with_policy(
+                    &io,
+                    [&gate, &up, &down],
+                    d.experts,
+                    (d, ffn::Join::Swiglu),
+                    &sc,
+                    &sc.ids,
+                    &sc.weights,
+                    None,
+                    Rows::both(&x_q8, &x_f32),
+                    case.m,
+                    &out_buf,
+                    GroupedPolicy::AlwaysGrouped,
+                    RoutingSpread::ExpectedUniform,
+                )
+                .expect("run AlwaysGrouped");
+                stream.synchronize().expect("sync grouped");
+                let out_grp = read_f32s(&stream, &out_buf, case.m * d.hidden);
+
+                let tag = format!("{fmt_label}/{}", case.name);
+                if case.all_dummy {
+                    assert_bits_eq_finite(&tag, &out_grp, &shared_host[..case.m * d.hidden]);
+                    assert_bits_eq_finite(
+                        &format!("{tag}/loop"),
+                        &out_loop,
+                        &shared_host[..case.m * d.hidden],
+                    );
+                } else {
+                    assert_cross_precision_parity(&tag, &out_grp, &out_loop, bounds);
+                }
+            }
+        }
+    }
+
+    /// Permanent CUDA regression verifying that active slots carrying non-finite weights (`NaN`)
+    /// or non-finite input activations (`NaN`) propagate non-finite values explicitly rather than
+    /// being silently filtered or zeroed by dummy-slot compaction, while sibling finite rows in
+    /// the same batch remain finite and match `AlwaysLoop`.
+    #[test]
+    fn cuda_moe_grouped_active_non_finite_propagates() {
+        use crate::test_parity::{CrossPrecisionBounds, assert_cross_precision_parity};
+
+        if !device_present("cuda_moe_grouped_active_non_finite_propagates") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda context");
+        let stream = ctx.stream().expect("stream");
+        let alloc = OnDevice(&ctx);
+        let weights = CudaWeights::from_weights(Vec::new()).expect("empty weights");
+
+        let d = Dims {
+            hidden: 256,
+            inner: 256,
+            experts: 8,
+            used: 4,
+            gated_shared: false,
+        };
+        let m = 2usize;
+        let sc = Scratch::new(&alloc, d, m).expect("scratch");
+        let product_q8 = alloc
+            .zeroed(product_q8_bytes(d.hidden.max(d.inner), m * d.used).expect("pq8"))
+            .expect("product_q8");
+        let fixup = alloc
+            .zeroed(ctx.gemm_q_fixup_bytes().expect("fixup bytes"))
+            .expect("fixup");
+        let io = StepIo {
+            family: "moe_active_nan_prop",
+            ctx: &ctx,
+            stream: &stream,
+            weights: &weights,
+            derived: None,
+            product_q8: &product_q8,
+            fixup: &fixup,
+            exact: false,
+        };
+
+        let mut x_finite_host = vec![0.0f32; m * d.hidden];
+        for (i, v) in x_finite_host.iter_mut().enumerate() {
+            *v = ((i % 23) as f32 - 11.0) * 0.04;
+        }
+        let mut x_row0_nan_host = x_finite_host.clone();
+        x_row0_nan_host[..d.hidden].fill(f32::NAN);
+
+        let x_finite_f32 = ctx
+            .upload(&encode_le(&x_finite_host, f32::to_le_bytes))
+            .expect("x_finite_f32");
+        let x_finite_q8 = alloc.zeroed(q8(d.hidden, m)).expect("x_finite_q8");
+        CudaDev::quantize_rows(
+            &io,
+            x_finite_f32
+                .range(0, m * d.hidden * 4)
+                .expect("x_finite_f32 range"),
+            x_finite_q8
+                .range(0, q8(d.hidden, m))
+                .expect("x_finite_q8 range"),
+            d.hidden,
+            m,
+        )
+        .expect("quantize finite x");
+
+        let x_nan_f32 = ctx
+            .upload(&encode_le(&x_row0_nan_host, f32::to_le_bytes))
+            .expect("x_nan_f32");
+        let x_nan_q8 = alloc.zeroed(q8(d.hidden, m)).expect("x_nan_q8");
+        CudaDev::quantize_rows(
+            &io,
+            x_nan_f32
+                .range(0, m * d.hidden * 4)
+                .expect("x_nan_f32 range"),
+            x_nan_q8.range(0, q8(d.hidden, m)).expect("x_nan_q8 range"),
+            d.hidden,
+            m,
+        )
+        .expect("quantize nan x");
+
+        let mut shared_host = vec![0.0f32; m * d.hidden];
+        for (i, v) in shared_host.iter_mut().enumerate() {
+            *v = ((i % 19) as f32 - 9.0) * 0.025;
+        }
+        let shared_bytes = encode_le(&shared_host, f32::to_le_bytes);
+        let out_buf = alloc.zeroed(m * d.hidden * 4).expect("out");
+        let zero_gu = vec![0u8; m * d.used * 2 * d.inner * 4];
+        let zero_act = vec![0u8; m * d.used * d.inner * 4];
+        let zero_down = vec![0u8; m * d.used * d.hidden * 4];
+        let reset_scratch = || {
+            sc.gate_up
+                .write_at_enqueue(&stream, 0, &zero_gu)
+                .expect("zero gu");
+            sc.act
+                .write_at_enqueue(&stream, 0, &zero_act)
+                .expect("zero act");
+            sc.down
+                .write_at_enqueue(&stream, 0, &zero_down)
+                .expect("zero down");
+            sc.shared
+                .write_at_enqueue(&stream, 0, &shared_bytes)
+                .expect("shared");
+        };
+
+        let bounds = CrossPrecisionBounds {
+            min_ref_max_abs: 1e-3,
+            min_cosine: 0.999,
+            max_rms_rel_abs: 0.10,
+            floor_rms_fraction: 0.05,
+            min_floor: 1e-3,
+            max_mean_rel_err: 0.03,
+            max_rel_err: 0.15,
+        };
+        // Row 0: active slots 1 & 2 with zero-weight duplicate dummy slots 0, 0.
+        // Row 1: sibling finite active slots 3 & 5 with zero-weight duplicate dummy slots 0, 0.
+        let ids: Vec<i32> = vec![1, 2, 0, 0, 3, 5, 0, 0];
+        let ids_bytes = encode_le(&ids, i32::to_le_bytes);
+
+        let mut rng = Lcg(0x7a90_b312_9911_4401);
+        for (fmt_label, ty) in [("Q4_K", GgufType::Q4K), ("Q3_K", GgufType::Q3K)] {
+            let gu_bytes = make_blocks(ty, d.experts * d.inner, d.hidden, &mut rng);
+            let up_bytes = make_blocks(ty, d.experts * d.inner, d.hidden, &mut rng);
+            let dn_bytes = make_blocks(ty, d.experts * d.hidden, d.inner, &mut rng);
+            let gate = upload_stack(&ctx, ty, &gu_bytes, d.experts, d.inner, d.hidden);
+            let up = upload_stack(&ctx, ty, &up_bytes, d.experts, d.inner, d.hidden);
+            let down = upload_stack(&ctx, ty, &dn_bytes, d.experts, d.hidden, d.inner);
+
+            let io_loop = StepIo {
+                family: io.family,
+                ctx: io.ctx,
+                stream: io.stream,
+                weights: io.weights,
+                derived: io.derived,
+                product_q8: io.product_q8,
+                fixup: io.fixup,
+                exact: ty == GgufType::Q3K,
+            };
+
+            // Case 1: active slot carries NaN weight -> must stay active and propagate NaN to
+            // row 0, while row 1 remains finite and matches AlwaysLoop.
+            let nan_w: Vec<f32> = vec![f32::NAN, 0.5, 0.0, 0.0, 0.6, 0.4, 0.0, -0.0];
+            sc.ids
+                .write_at_enqueue(&stream, 0, &ids_bytes)
+                .expect("upload ids");
+            sc.weights
+                .write_at_enqueue(&stream, 0, &encode_le(&nan_w, f32::to_le_bytes))
+                .expect("upload nan_w");
+
+            reset_scratch();
+            run_stacks_cuda_with_policy(
+                &io_loop,
+                [&gate, &up, &down],
+                d.experts,
+                (d, ffn::Join::Swiglu),
+                &sc,
+                &sc.ids,
+                &sc.weights,
+                None,
+                Rows::both(&x_finite_q8, &x_finite_f32),
+                m,
+                &out_buf,
+                GroupedPolicy::AlwaysLoop,
+                RoutingSpread::ExpectedUniform,
+            )
+            .expect("AlwaysLoop nan weight");
+            stream.synchronize().expect("sync loop nan weight");
+            let loop_nan_w = read_f32s(&stream, &out_buf, m * d.hidden);
+
+            reset_scratch();
+            run_stacks_cuda_with_policy(
+                &io,
+                [&gate, &up, &down],
+                d.experts,
+                (d, ffn::Join::Swiglu),
+                &sc,
+                &sc.ids,
+                &sc.weights,
+                None,
+                Rows::both(&x_finite_q8, &x_finite_f32),
+                m,
+                &out_buf,
+                GroupedPolicy::AlwaysGrouped,
+                RoutingSpread::ExpectedUniform,
+            )
+            .expect("AlwaysGrouped nan weight");
+            stream.synchronize().expect("sync grp nan weight");
+            let grp_nan_w = read_f32s(&stream, &out_buf, m * d.hidden);
+
+            assert!(
+                grp_nan_w[..d.hidden].iter().all(|v| v.is_nan()),
+                "{fmt_label}: active NaN weight must propagate NaN to row 0 (not silently zero)"
+            );
+            assert!(
+                loop_nan_w[..d.hidden].iter().all(|v| v.is_nan()),
+                "{fmt_label}: AlwaysLoop reference must propagate NaN weight to row 0"
+            );
+            assert_cross_precision_parity(
+                &format!("{fmt_label}/active_nan_weight_sibling_row1"),
+                &grp_nan_w[d.hidden..],
+                &loop_nan_w[d.hidden..],
+                bounds,
+            );
+
+            // Case 2: active row carries non-finite (NaN) input activations with finite positive
+            // weights -> must propagate non-finite to row 0 while row 1 remains finite and matches.
+            let finite_w: Vec<f32> = vec![0.5, 0.5, 0.0, 0.0, 0.6, 0.4, 0.0, -0.0];
+            sc.weights
+                .write_at_enqueue(&stream, 0, &encode_le(&finite_w, f32::to_le_bytes))
+                .expect("upload finite_w");
+
+            reset_scratch();
+            run_stacks_cuda_with_policy(
+                &io_loop,
+                [&gate, &up, &down],
+                d.experts,
+                (d, ffn::Join::Swiglu),
+                &sc,
+                &sc.ids,
+                &sc.weights,
+                None,
+                Rows::both(&x_nan_q8, &x_nan_f32),
+                m,
+                &out_buf,
+                GroupedPolicy::AlwaysLoop,
+                RoutingSpread::ExpectedUniform,
+            )
+            .expect("AlwaysLoop nan input");
+            stream.synchronize().expect("sync loop nan input");
+            let loop_nan_x = read_f32s(&stream, &out_buf, m * d.hidden);
+
+            reset_scratch();
+            run_stacks_cuda_with_policy(
+                &io,
+                [&gate, &up, &down],
+                d.experts,
+                (d, ffn::Join::Swiglu),
+                &sc,
+                &sc.ids,
+                &sc.weights,
+                None,
+                Rows::both(&x_nan_q8, &x_nan_f32),
+                m,
+                &out_buf,
+                GroupedPolicy::AlwaysGrouped,
+                RoutingSpread::ExpectedUniform,
+            )
+            .expect("AlwaysGrouped nan input");
+            stream.synchronize().expect("sync grp nan input");
+            let grp_nan_x = read_f32s(&stream, &out_buf, m * d.hidden);
+
+            assert!(
+                grp_nan_x[..d.hidden].iter().all(|v| !v.is_finite()),
+                "{fmt_label}: active NaN input must propagate non-finite to row 0 (not silently zero)"
+            );
+            assert_cross_precision_parity(
+                &format!("{fmt_label}/active_nan_input_sibling_row1"),
+                &grp_nan_x[d.hidden..],
+                &loop_nan_x[d.hidden..],
+                bounds,
+            );
         }
     }
 }

@@ -86,9 +86,21 @@ struct GemmQBuildIdsArgsRaw {
     ids_dst: *mut c_void,
     expert_bounds: *mut c_void,
     status: *mut c_void,
+    weights: *const f32,
     n_experts: c_int,
     m: c_int,
     top_k: c_int,
+    pad_: c_int,
+}
+
+/// Mirror of `inference_cuda_gemm_q_zero_inactive_args` (`gemm_q.h`), field for field.
+#[repr(C)]
+struct GemmQZeroInactiveArgsRaw {
+    ids_g: *const c_void,
+    dst: *mut c_void,
+    total_cols: c_int,
+    rows: c_int,
+    ld: c_int,
     pad_: c_int,
 }
 
@@ -129,17 +141,28 @@ struct GemmQMmidArgsRaw {
 }
 
 const _: () = assert!(
-    size_of::<GemmQBuildIdsArgsRaw>() == 64
+    size_of::<GemmQBuildIdsArgsRaw>() == 72
         && offset_of!(GemmQBuildIdsArgsRaw, ids) == 0
         && offset_of!(GemmQBuildIdsArgsRaw, ids_g) == 8
         && offset_of!(GemmQBuildIdsArgsRaw, ids_src1) == 16
         && offset_of!(GemmQBuildIdsArgsRaw, ids_dst) == 24
         && offset_of!(GemmQBuildIdsArgsRaw, expert_bounds) == 32
         && offset_of!(GemmQBuildIdsArgsRaw, status) == 40
-        && offset_of!(GemmQBuildIdsArgsRaw, n_experts) == 48
-        && offset_of!(GemmQBuildIdsArgsRaw, m) == 52
-        && offset_of!(GemmQBuildIdsArgsRaw, top_k) == 56
-        && offset_of!(GemmQBuildIdsArgsRaw, pad_) == 60
+        && offset_of!(GemmQBuildIdsArgsRaw, weights) == 48
+        && offset_of!(GemmQBuildIdsArgsRaw, n_experts) == 56
+        && offset_of!(GemmQBuildIdsArgsRaw, m) == 60
+        && offset_of!(GemmQBuildIdsArgsRaw, top_k) == 64
+        && offset_of!(GemmQBuildIdsArgsRaw, pad_) == 68
+);
+
+const _: () = assert!(
+    size_of::<GemmQZeroInactiveArgsRaw>() == 32
+        && offset_of!(GemmQZeroInactiveArgsRaw, ids_g) == 0
+        && offset_of!(GemmQZeroInactiveArgsRaw, dst) == 8
+        && offset_of!(GemmQZeroInactiveArgsRaw, total_cols) == 16
+        && offset_of!(GemmQZeroInactiveArgsRaw, rows) == 20
+        && offset_of!(GemmQZeroInactiveArgsRaw, ld) == 24
+        && offset_of!(GemmQZeroInactiveArgsRaw, pad_) == 28
 );
 
 const _: () = assert!(
@@ -201,6 +224,12 @@ unsafe extern "C" {
     #[link_name = "inference_cuda_gemm_q_build_ids"]
     fn gemm_q_build_ids_raw(
         args: *const GemmQBuildIdsArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_gemm_q_zero_inactive"]
+    fn gemm_q_zero_inactive_raw(
+        args: *const GemmQZeroInactiveArgsRaw,
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
@@ -478,7 +507,21 @@ pub(in crate::kernels::cuda) struct GemmQBuildIdsRaw<'a> {
     pub(in crate::kernels::cuda) ids_dst: RawRange<'a>,
     pub(in crate::kernels::cuda) expert_bounds: RawRange<'a>,
     pub(in crate::kernels::cuda) status: Option<RawRange<'a>>,
+    pub(in crate::kernels::cuda) weights: Option<RawRange<'a>>,
     pub(in crate::kernels::cuda) ints: GemmQBuildIdsInts,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::kernels::cuda) struct GemmQZeroInactiveInts {
+    pub(in crate::kernels::cuda) total_cols: c_int,
+    pub(in crate::kernels::cuda) rows: c_int,
+    pub(in crate::kernels::cuda) ld: c_int,
+}
+
+pub(in crate::kernels::cuda) struct GemmQZeroInactiveRaw<'a> {
+    pub(in crate::kernels::cuda) ids_g: RawRange<'a>,
+    pub(in crate::kernels::cuda) dst: RawRange<'a>,
+    pub(in crate::kernels::cuda) ints: GemmQZeroInactiveInts,
 }
 
 pub(in crate::kernels::cuda) struct GemmQQuantizeGatherRaw<'a> {
@@ -524,7 +567,8 @@ fn check_build_ids(io: &GemmQBuildIdsRaw<'_>) -> Result<(), DeviceFailure> {
         && io.ids_src1.bytes() >= rows
         && io.ids_dst.bytes() >= rows
         && io.expert_bounds.bytes() >= bounds
-        && io.status.as_ref().is_none_or(|s| s.bytes() >= 4);
+        && io.status.as_ref().is_none_or(|s| s.bytes() >= 4)
+        && io.weights.as_ref().is_none_or(|w| w.bytes() >= rows);
     let aligned = io.ids.offset().is_multiple_of(4)
         && io.ids_g.offset().is_multiple_of(4)
         && io.ids_src1.offset().is_multiple_of(4)
@@ -533,7 +577,11 @@ fn check_build_ids(io: &GemmQBuildIdsRaw<'_>) -> Result<(), DeviceFailure> {
         && io
             .status
             .as_ref()
-            .is_none_or(|s| s.offset().is_multiple_of(4));
+            .is_none_or(|s| s.offset().is_multiple_of(4))
+        && io
+            .weights
+            .as_ref()
+            .is_none_or(|w| w.offset().is_multiple_of(4));
     let mut written = vec![
         Span::of(&io.ids_g, rows),
         Span::of(&io.ids_src1, rows),
@@ -543,7 +591,35 @@ fn check_build_ids(io: &GemmQBuildIdsRaw<'_>) -> Result<(), DeviceFailure> {
     if let Some(status) = &io.status {
         written.push(Span::of(status, 4));
     }
-    if !(sized && aligned && written_apart(&written, &[Span::of(&io.ids, rows)])) {
+    let mut read = vec![Span::of(&io.ids, rows)];
+    if let Some(weights) = &io.weights {
+        read.push(Span::of(weights, rows));
+    }
+    if !(sized && aligned && written_apart(&written, &read)) {
+        return Err(invalid_argument());
+    }
+    Ok(())
+}
+
+fn check_zero_inactive(io: &GemmQZeroInactiveRaw<'_>) -> Result<(), DeviceFailure> {
+    let (total_cols, rows, ld) = (
+        size(io.ints.total_cols)?,
+        size(io.ints.rows)?,
+        size(io.ints.ld)?,
+    );
+    if total_cols == 0 || rows == 0 || ld < rows {
+        return Err(invalid_argument());
+    }
+    let ids_need = total_cols.checked_mul(4).ok_or_else(invalid_argument)?;
+    let dst_need = (total_cols - 1)
+        .checked_mul(ld)
+        .and_then(|v| v.checked_add(rows))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(invalid_argument)?;
+    let sized = io.ids_g.bytes() >= ids_need && io.dst.bytes() >= dst_need;
+    let aligned = io.ids_g.offset().is_multiple_of(4) && io.dst.offset().is_multiple_of(4);
+    let apart = Span::of(&io.dst, dst_need).apart(&Span::of(&io.ids_g, ids_need));
+    if !(sized && aligned && apart) {
         return Err(invalid_argument());
     }
     Ok(())
@@ -670,6 +746,10 @@ pub(in crate::kernels::cuda) fn gemm_q_build_ids_launch(
             .status
             .as_ref()
             .map_or(std::ptr::null_mut(), RawRange::address),
+        weights: io
+            .weights
+            .as_ref()
+            .map_or(std::ptr::null(), |w| w.address().cast::<f32>().cast_const()),
         n_experts: io.ints.n_experts,
         m: io.ints.m,
         top_k: io.ints.top_k,
@@ -677,9 +757,29 @@ pub(in crate::kernels::cuda) fn gemm_q_build_ids_launch(
     };
     let mut stage = STAGE_NONE;
     // SAFETY: `check_build_ids` proved every range inside its live allocation, sized, 4-byte
-    // aligned, and every written output disjoint from `ids` and from each other. `args` and
-    // `stream` remain live across the call.
+    // aligned, and every written output disjoint from `ids`, optional `weights`, and each other.
+    // `args` and `stream` remain live across the call.
     let status = unsafe { gemm_q_build_ids_raw(&args, stream.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) fn gemm_q_zero_inactive_launch(
+    stream: &RawStream,
+    io: GemmQZeroInactiveRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    check_zero_inactive(&io)?;
+    let args = GemmQZeroInactiveArgsRaw {
+        ids_g: io.ids_g.address().cast_const(),
+        dst: io.dst.address(),
+        total_cols: io.ints.total_cols,
+        rows: io.ints.rows,
+        ld: io.ints.ld,
+        pad_: 0,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: `check_zero_inactive` proved `ids_g` and `dst` inside live allocations, sized,
+    // 4-byte aligned, and disjoint. `args` and `stream` remain live across the call.
+    let status = unsafe { gemm_q_zero_inactive_raw(&args, stream.as_ptr(), &mut stage) };
     checked(status, stage)
 }
 

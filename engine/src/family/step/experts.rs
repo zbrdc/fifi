@@ -38,9 +38,22 @@ impl<'a> Picks<'a> {
     }
 
     /// The id tables of `n` token rows, regrouped by expert.
+    #[allow(dead_code)]
     pub(crate) fn ids(&self, io: &StepIo<'_>, n: usize) -> Result<GemmQIds<'a>, EngError> {
+        self.ids_with_weights(io, n, None)
+    }
+
+    /// The id tables of `n` token rows, regrouped by expert; when `weights` is `Some`, slots with
+    /// zero weight are excluded as inactive dummy routes before range/duplicate checks and
+    /// expert-bounds compaction.
+    pub(crate) fn ids_with_weights(
+        &self,
+        io: &StepIo<'_>,
+        n: usize,
+        weights: Option<&'a DeviceBuffer>,
+    ) -> Result<GemmQIds<'a>, EngError> {
         let picks = n * self.used * 4;
-        io.ctx.gemm_q_build_ids(
+        io.ctx.gemm_q_build_ids_weighted(
             io.stream,
             GemmQBuildIdsCall {
                 shape: GemmQIdsShape {
@@ -57,6 +70,7 @@ impl<'a> Picks<'a> {
                     .range(0, expert_bounds_ints(self.experts)? * 4)?,
                 status: None,
             },
+            weights.map(|w| w.range(0, picks)).transpose()?,
         )
     }
 }

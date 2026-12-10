@@ -4,10 +4,10 @@
 use super::{
     GROUPED_COLS_MAX, GemmQBuildIdsCall, GemmQDenseCall, GemmQDenseNeeds, GemmQIdsShape,
     GemmQMmidCall, GemmQMmidNeeds, GemmQQuantizeCall, GemmQQuantizeGatherCall, GemmQType,
-    IDS_BAD_ROW, IDS_ROUTER_FAULT, K_ACT_GRID, K_MAX, M_MAX, MAX_EXPERTS, MAX_TOP_K,
-    check_build_ids_rules, check_dense_rules, check_mmid_rules, check_quantize_gather_rules,
-    check_quantize_rules, gemm_q_act_bytes, gemm_q_dense_needs, gemm_q_fixup_bytes_for_sm,
-    gemm_q_grouped_act_bytes, gemm_q_mmid_needs,
+    GemmQZeroInactiveCall, IDS_BAD_ROW, IDS_ROUTER_FAULT, K_ACT_GRID, K_MAX, M_MAX, MAX_EXPERTS,
+    MAX_TOP_K, check_build_ids_rules, check_dense_rules, check_mmid_rules,
+    check_quantize_gather_rules, check_quantize_rules, gemm_q_act_bytes, gemm_q_dense_needs,
+    gemm_q_fixup_bytes_for_sm, gemm_q_grouped_act_bytes, gemm_q_mmid_needs,
 };
 use crate::EngError;
 use crate::kernels::cuda::native::prefill::gemm_q::{
@@ -1409,6 +1409,241 @@ fn gemm_q_build_ids_handles_skewed_and_faulted_router_rows() {
         let tail = testkit::read_bytes(&ctx, buf, len + CANARY * 4).split_off(len);
         assert!(tail.iter().all(|&b| b == 0xA5), "{name} canary corrupted");
     }
+}
+
+fn host_guard_and_sort_weighted(
+    shape: GemmQIdsShape,
+    ids: &[i32],
+    weights: &[f32],
+) -> (Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>, i32) {
+    let ne = shape.n_experts as i32;
+    let tc = shape.total_cols();
+    let mut guarded = Vec::with_capacity(tc);
+    let mut bits = 0i32;
+    for (row, w_row) in ids
+        .chunks_exact(shape.top_k)
+        .zip(weights.chunks_exact(shape.top_k))
+    {
+        let mut fault_form = true;
+        let mut flagged = false;
+        for s in 0..shape.top_k {
+            let id = row[s];
+            let inactive = w_row[s] == 0.0;
+            fault_form = fault_form && !inactive && id == -1;
+            if inactive {
+                continue;
+            }
+            if !(0..ne).contains(&id) {
+                flagged = true;
+            }
+            for p in 0..s {
+                if w_row[p] != 0.0 && row[p] == id {
+                    flagged = true;
+                }
+            }
+        }
+        if flagged {
+            bits |= if fault_form {
+                IDS_ROUTER_FAULT
+            } else {
+                IDS_BAD_ROW
+            };
+            guarded.extend(0..shape.top_k as i32);
+        } else {
+            for s in 0..shape.top_k {
+                guarded.push(if w_row[s] == 0.0 { -1 } else { row[s] });
+            }
+        }
+    }
+    let mut ids_dst = Vec::with_capacity(tc);
+    let mut bounds = Vec::with_capacity(shape.n_experts + 1);
+    for e in 0..ne {
+        bounds.push(ids_dst.len() as i32);
+        for (slot, &id) in guarded.iter().enumerate() {
+            if id == e {
+                ids_dst.push(slot as i32);
+            }
+        }
+    }
+    bounds.push(ids_dst.len() as i32);
+    let mut ids_src1 = vec![-1i32; tc];
+    for (c, &slot) in ids_dst.iter().enumerate() {
+        ids_src1[slot as usize] = c as i32;
+    }
+    ids_dst.resize(tc, -1);
+    (guarded, ids_src1, ids_dst, bounds, bits)
+}
+
+#[test]
+fn gemm_q_build_ids_with_weights_filters_dummy_and_duplicate_zero_weight_slots() {
+    let Some((ctx, stream)) = open_volta_plus(
+        "gemm_q_build_ids_with_weights_filters_dummy_and_duplicate_zero_weight_slots",
+    ) else {
+        return;
+    };
+    let shape = GemmQIdsShape {
+        n_experts: 8,
+        m: 7,
+        top_k: 4,
+    };
+    // Row 0: standard distinct active route.
+    // Row 1: duplicate dummy slot 0 (inactive) alongside distinct active experts 5 and 7.
+    // Row 2: active expert 0 colliding with duplicate dummy slot 0 (inactive).
+    // Row 3: zero-weight padded negative -1 and -0.0 weights.
+    // Row 4: all-dummy row (all weights 0.0, duplicate slot 0).
+    // Row 5: genuine non-zero duplicate (must flag IDS_BAD_ROW).
+    // Row 6: genuine non-zero all-(-1) router fault (must flag IDS_ROUTER_FAULT).
+    let raw_ids: Vec<i32> = vec![
+        1, 3, 5, 7, 5, 0, 0, 7, 0, 0, 4, 0, 2, -1, 6, -1, 0, 0, 0, 0, 2, 2, 3, 4, -1, -1, -1, -1,
+    ];
+    let raw_weights: Vec<f32> = vec![
+        0.4, 0.3, 0.2, 0.1, 0.6, 0.0, 0.0, 0.4, 0.5, 0.0, 0.5, -0.0, 0.7, 0.0, 0.3, -0.0, 0.0, 0.0,
+        0.0, 0.0, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25,
+    ];
+    let (want_g, want_src1, want_dst, want_bounds, want_bits) =
+        host_guard_and_sort_weighted(shape, &raw_ids, &raw_weights);
+    assert_eq!(want_bits, IDS_ROUTER_FAULT | IDS_BAD_ROW);
+
+    let tc = shape.total_cols();
+    let ids_buf = testkit::upload_bytes(&ctx, &le_i32(&raw_ids));
+    let w_bytes: Vec<u8> = raw_weights.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let weights_buf = testkit::upload_bytes(&ctx, &w_bytes);
+    let ids_g_buf = testkit::upload_filled(&ctx, 0xA5, (tc + CANARY) * 4);
+    let ids_src1_buf = testkit::upload_filled(&ctx, 0xA5, (tc + CANARY) * 4);
+    let ids_dst_buf = testkit::upload_filled(&ctx, 0xA5, (tc + CANARY) * 4);
+    let bounds_buf = testkit::upload_filled(&ctx, 0xA5, (shape.n_experts + 1 + CANARY) * 4);
+    let status_buf = testkit::upload_bytes(&ctx, &le_i32(&[0]));
+
+    let built = ctx
+        .gemm_q_build_ids_weighted(
+            &stream,
+            GemmQBuildIdsCall {
+                shape,
+                ids: ids_buf.range(0, tc * 4).expect("ids"),
+                ids_g: ids_g_buf.range(0, tc * 4).expect("ids_g"),
+                ids_src1: ids_src1_buf.range(0, tc * 4).expect("ids_src1"),
+                ids_dst: ids_dst_buf.range(0, tc * 4).expect("ids_dst"),
+                expert_bounds: bounds_buf
+                    .range(0, (shape.n_experts + 1) * 4)
+                    .expect("bounds"),
+                status: Some(status_buf.range(0, 4).expect("status")),
+            },
+            Some(weights_buf.range(0, tc * 4).expect("weights")),
+        )
+        .expect("weighted gemm_q_build_ids");
+    assert!(built.inactive_ids_g().is_some());
+
+    // Also verify `gemm_q_zero_inactive` zeroes ONLY inactive (`ids_g < 0`) slots out of a
+    // NaN-poisoned destination while leaving active slots bit-identical.
+    let rows = 16usize;
+    let ld = 20usize;
+    let mut dst_init = vec![f32::NAN; tc * ld];
+    for slot in 0..tc {
+        if want_g[slot] >= 0 {
+            for r in 0..rows {
+                dst_init[slot * ld + r] = (slot as f32) * 1.5 - (r as f32) * 0.25;
+            }
+        }
+    }
+    let dst_bytes: Vec<u8> = dst_init.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let dst_buf = testkit::upload_bytes(&ctx, &dst_bytes);
+    ctx.gemm_q_zero_inactive(
+        &stream,
+        GemmQZeroInactiveCall {
+            total_cols: tc,
+            rows,
+            ld,
+            ids_g: built.inactive_ids_g().expect("ids_g"),
+            dst: dst_buf.range(0, tc * ld * 4).expect("dst"),
+        },
+    )
+    .expect("gemm_q_zero_inactive");
+    stream.synchronize().expect("sync");
+
+    assert_eq!(read_i32s(&ctx, &ids_g_buf, tc), want_g, "weighted ids_g");
+    assert_eq!(
+        read_i32s(&ctx, &ids_src1_buf, tc),
+        want_src1,
+        "weighted ids_src1"
+    );
+    assert_eq!(
+        read_i32s(&ctx, &ids_dst_buf, tc),
+        want_dst,
+        "weighted ids_dst"
+    );
+    assert_eq!(
+        read_i32s(&ctx, &bounds_buf, shape.n_experts + 1),
+        want_bounds,
+        "weighted expert_bounds"
+    );
+    assert_eq!(
+        read_i32s(&ctx, &status_buf, 1)[0],
+        want_bits,
+        "weighted status bits"
+    );
+    let got_dst: Vec<f32> = testkit::read_bytes(&ctx, &dst_buf, tc * ld * 4)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    for slot in 0..tc {
+        let got_row = &got_dst[slot * ld..slot * ld + rows];
+        if want_g[slot] < 0 {
+            crate::test_parity::assert_bits_eq_finite(
+                &format!("inactive slot {slot}"),
+                got_row,
+                &vec![0.0f32; rows],
+            );
+        } else {
+            let want_row = &dst_init[slot * ld..slot * ld + rows];
+            crate::test_parity::assert_bits_eq_finite(
+                &format!("active slot {slot}"),
+                got_row,
+                want_row,
+            );
+        }
+    }
+
+    // All-dummy batch: every weight is 0.0 -> zero active columns, zero status faults.
+    let all_dummy_shape = GemmQIdsShape {
+        n_experts: 8,
+        m: 3,
+        top_k: 4,
+    };
+    let dc = all_dummy_shape.total_cols();
+    let d_ids = testkit::upload_bytes(&ctx, &le_i32(&vec![0i32; dc]));
+    let d_w = testkit::upload_bytes(&ctx, &vec![0u8; dc * 4]);
+    let d_g = testkit::upload_filled(&ctx, 0xA5, dc * 4);
+    let d_src1 = testkit::upload_filled(&ctx, 0xA5, dc * 4);
+    let d_dst = testkit::upload_filled(&ctx, 0xA5, dc * 4);
+    let d_bounds = testkit::upload_filled(&ctx, 0xA5, (all_dummy_shape.n_experts + 1) * 4);
+    let d_status = testkit::upload_bytes(&ctx, &le_i32(&[0]));
+    ctx.gemm_q_build_ids_weighted(
+        &stream,
+        GemmQBuildIdsCall {
+            shape: all_dummy_shape,
+            ids: d_ids.range(0, dc * 4).expect("ids"),
+            ids_g: d_g.range(0, dc * 4).expect("g"),
+            ids_src1: d_src1.range(0, dc * 4).expect("src1"),
+            ids_dst: d_dst.range(0, dc * 4).expect("dst"),
+            expert_bounds: d_bounds
+                .range(0, (all_dummy_shape.n_experts + 1) * 4)
+                .expect("bounds"),
+            status: Some(d_status.range(0, 4).expect("status")),
+        },
+        Some(d_w.range(0, dc * 4).expect("w")),
+    )
+    .expect("all-dummy build_ids");
+    stream.synchronize().expect("sync all-dummy");
+    assert_eq!(read_i32s(&ctx, &d_g, dc), vec![-1i32; dc]);
+    assert_eq!(read_i32s(&ctx, &d_src1, dc), vec![-1i32; dc]);
+    assert_eq!(read_i32s(&ctx, &d_dst, dc), vec![-1i32; dc]);
+    assert_eq!(
+        read_i32s(&ctx, &d_bounds, all_dummy_shape.n_experts + 1),
+        vec![0i32; all_dummy_shape.n_experts + 1]
+    );
+    assert_eq!(read_i32s(&ctx, &d_status, 1)[0], 0);
 }
 
 fn open_volta_plus(test_name: &str) -> Option<(CudaContext, DeviceStream)> {

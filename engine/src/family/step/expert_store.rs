@@ -47,10 +47,9 @@ use crate::family::qwen::qwen36::tiered::locator::ExpertLocator;
 use crate::family::qwen::qwen36::tiered::server::{LayerServer, RequestPort, ServerRequest};
 use crate::family::step::ffn;
 use crate::family::step::moe::{
-    self, CombineDims, ExpertInput, ExpertResidency, ExpertStep, GroupedPolicy, MoeDispatchQuery,
-    Names, RoutingSpread, Scratch, cuda_stack_profile, grouped_policy, product_q8_bytes,
-    run_router_cuda, run_shared_cuda, run_stacks_cuda, run_stacks_cuda_observed,
-    run_stacks_cuda_with_policy, run_stacks_down_cuda_with_policy,
+    self, CombineDims, ExpertInput, ExpertResidency, ExpertStep, MoeDispatchQuery, Names,
+    RoutingSpread, Scratch, cuda_stack_profile, grouped_policy, product_q8_bytes, run_router_cuda,
+    run_shared_cuda, run_stacks_cuda, run_stacks_cuda_observed, run_stacks_down_cuda_with_decision,
 };
 use crate::family::step::moe_heat_gpu::StepMoeHeat;
 use crate::family::step::recipe::{Forward, Layer};
@@ -852,7 +851,6 @@ fn encode_i32s(ints: &[i32]) -> Vec<u8> {
     bytes
 }
 
-#[cfg(test)]
 fn encode_f32s(vals: &[f32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(vals.len() * 4);
     for &v in vals {
@@ -861,36 +859,22 @@ fn encode_f32s(vals: &[f32]) -> Vec<u8> {
     bytes
 }
 
-/// Assigns distinct unused bank slots (`0..slots`) to missed picks (`-1`) so every row has `top_k`
-/// distinct valid slot indices (required by `matvec_expert` / `gemm_q_ids_guard`); the missed
-/// slots in `sc.down` are overwritten by the cold-staged GPU passes before the single `moe_combine`.
-fn fill_unused_slots_for_row(row_slot_ids: &mut [i32], slots: usize) -> Result<(), EngError> {
-    let mut used = Vec::with_capacity(row_slot_ids.len());
-    for &s in row_slot_ids.iter() {
-        if s >= 0 {
-            used.push(s);
+/// Maps resident hits (`slot >= 0`) to `(slot, 1.0)` and missed/absent slots (`slot < 0`) to
+/// `(0, 0.0)` so both loop `matvec_expert` and grouped `gemm_q_build_ids` execute cleanly even
+/// when `bank_slots < top_k` or multiple misses collide on dummy slot `0`.
+fn mask_absent_slots_with_zero_weight(slot_ids: &[i32]) -> (Vec<i32>, Vec<f32>) {
+    let mut masked_ids = Vec::with_capacity(slot_ids.len());
+    let mut masked_weights = Vec::with_capacity(slot_ids.len());
+    for &slot in slot_ids {
+        if slot >= 0 {
+            masked_ids.push(slot);
+            masked_weights.push(1.0);
+        } else {
+            masked_ids.push(0);
+            masked_weights.push(0.0);
         }
     }
-    let mut next_dummy = 0i32;
-    let slots_i32 = i32::try_from(slots)
-        .map_err(|_| EngError::BadRequest("expert_store: slots overflow i32".into()))?;
-    for slot_id in row_slot_ids.iter_mut() {
-        if *slot_id < 0 {
-            while next_dummy < slots_i32 && used.contains(&next_dummy) {
-                next_dummy += 1;
-            }
-            if next_dummy >= slots_i32 {
-                return Err(EngError::BadRequest(format!(
-                    "expert_store: no unused bank slot among {slots} for top_k {}",
-                    used.len()
-                )));
-            }
-            *slot_id = next_dummy;
-            used.push(next_dummy);
-            next_dummy += 1;
-        }
-    }
-    Ok(())
+    (masked_ids, masked_weights)
 }
 
 /// Routed visits grouped by expert-stack names: `visit_to_entry[v]` indexes `entries` for
@@ -4271,9 +4255,9 @@ impl CompactedExpertStore {
                         },
                         mailbox,
                     )?;
-                    // Mailbox cold misses share fallback slot 0 with weight 0; always use per-slot
-                    // loop matvec inside the captured n=1 graph so grouped ID uniqueness is never violated.
-                    run_stacks_cuda_with_policy(
+                    // Mailbox cold misses share fallback slot 0 with weight 0; grouped dispatch
+                    // filters zero-weight dummy slots cleanly on device inside the captured graph.
+                    run_stacks_cuda(
                         io,
                         [bank.gate(), bank.up(), bank.down()],
                         bank.slots_of(),
@@ -4285,8 +4269,6 @@ impl CompactedExpertStore {
                         x,
                         1,
                         out,
-                        GroupedPolicy::AlwaysLoop,
-                        RoutingSpread::ExpectedUniform,
                     )?;
                     io.ctx.tiered_wait_add(
                         io.stream,
@@ -4488,26 +4470,28 @@ impl CompactedExpertStore {
         let has_any_hit = stats.resident_hits > 0;
         let has_any_fault = stats.fault_picks > 0;
         if (has_any_hit || has_any_fault) && bank_slots > 0 {
-            let mut hit_slot_ids = coalescer.slot_ids.clone();
-            for t in 0..n {
-                let r = t * d.used..(t + 1) * d.used;
-                fill_unused_slots_for_row(&mut hit_slot_ids[r], bank_slots)?;
-            }
+            let (hit_slot_ids, hit_weights) =
+                mask_absent_slots_with_zero_weight(&coalescer.slot_ids);
             self.scratch
                 .slot_ids
                 .write_at_enqueue(io.stream, 0, &encode_i32s(&hit_slot_ids))?;
-            // Small-n cold-miss fallback slots and partial `!all_grouped()` fallbacks stay on loop.
-            run_stacks_down_cuda_with_policy(
+            self.scratch
+                .weights
+                .write_at_enqueue(io.stream, 0, &encode_f32s(&hit_weights))?;
+            // Honor the resolved `CompactedStaged` decision: grouped-capable sides filter the
+            // zero-weight absent slots cleanly, while loop sides and `bank_slots < d.used` run
+            // per-slot matvec and cold staging overwrites every missed slot before `moe_combine`.
+            run_stacks_down_cuda_with_decision(
                 io,
                 [bank.gate(), bank.up(), bank.down()],
                 bank_slots,
                 (d, join),
                 sc,
                 &self.scratch.slot_ids,
+                Some(&self.scratch.weights),
                 x,
                 n,
-                GroupedPolicy::AlwaysLoop,
-                RoutingSpread::Observed { unique_experts },
+                decision,
             )?;
         }
 
@@ -9677,5 +9661,22 @@ mod tests {
         );
         let _ = std::fs::remove_file(&tmp);
         crate::kernels::cuda::record_device_test_passed(test_name);
+    }
+
+    #[test]
+    fn mask_absent_slots_with_zero_weight_handles_small_bank_and_duplicates() {
+        // Simulates bank_slots < top_k (e.g. only 2 resident slots 0 & 1 for top_k = 4) and
+        // rows where active slot 0 coexists with multiple absent (-1) misses.
+        let slot_ids = vec![
+            0, -1, 1, -1, // active slot 0 + active slot 1 + two absent misses
+            -1, -1, -1, -1, // all misses
+            1, 0, -1, -1, // active slot 1 & 0 + two misses
+        ];
+        let (ids, weights) = mask_absent_slots_with_zero_weight(&slot_ids);
+        assert_eq!(ids, vec![0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(
+            weights,
+            vec![1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+        );
     }
 }

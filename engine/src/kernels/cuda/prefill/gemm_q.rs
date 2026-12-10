@@ -24,8 +24,9 @@ use crate::kernels::cuda::context::{
 use crate::kernels::cuda::native::prefill::gemm_q::{
     GemmQBuildIdsInts, GemmQBuildIdsRaw, GemmQDenseInts, GemmQDenseRaw, GemmQMmidInts,
     GemmQMmidRaw, GemmQQuantizeGatherInts, GemmQQuantizeGatherRaw, GemmQQuantizeInts,
-    GemmQQuantizeRaw, gemm_q_build_ids_launch, gemm_q_dense_launch, gemm_q_mmid_launch,
-    gemm_q_quantize_gather_launch, gemm_q_quantize_launch,
+    GemmQQuantizeRaw, GemmQZeroInactiveInts, GemmQZeroInactiveRaw, gemm_q_build_ids_launch,
+    gemm_q_dense_launch, gemm_q_mmid_launch, gemm_q_quantize_gather_launch, gemm_q_quantize_launch,
+    gemm_q_zero_inactive_launch,
 };
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::cuda::{NativeBlocks, NativeWeight};
@@ -1064,6 +1065,15 @@ pub(crate) struct GemmQBuildIdsCall<'b> {
     pub(crate) status: Option<DeviceRange<'b>>,
 }
 
+/// Arguments for [`CudaContext::gemm_q_zero_inactive`].
+pub(crate) struct GemmQZeroInactiveCall<'b> {
+    pub(crate) total_cols: usize,
+    pub(crate) rows: usize,
+    pub(crate) ld: usize,
+    pub(crate) ids_g: DeviceRange<'b>,
+    pub(crate) dst: DeviceRange<'b>,
+}
+
 /// Device output ranges for host-built or wrapped [`GemmQIds`].
 pub(crate) struct GemmQIdsOut<'b> {
     pub(crate) ids_src1: DeviceRange<'b>,
@@ -1086,6 +1096,7 @@ pub(crate) struct GemmQIds<'b> {
     ids_src1: DeviceRange<'b>,
     ids_dst: DeviceRange<'b>,
     expert_bounds: DeviceRange<'b>,
+    inactive_ids_g: Option<DeviceRange<'b>>,
 }
 
 fn check_bounds_span(
@@ -1250,6 +1261,7 @@ impl<'b> GemmQIds<'b> {
             ids_src1: out.ids_src1,
             ids_dst: out.ids_dst,
             expert_bounds: out.expert_bounds,
+            inactive_ids_g: None,
         })
     }
 
@@ -1269,6 +1281,7 @@ impl<'b> GemmQIds<'b> {
             ids_src1: out.ids_src1,
             ids_dst: out.ids_dst,
             expert_bounds: out.expert_bounds,
+            inactive_ids_g: None,
         })
     }
 
@@ -1287,6 +1300,11 @@ impl<'b> GemmQIds<'b> {
 
     pub(crate) fn expert_bounds(&self) -> &DeviceRange<'b> {
         &self.expert_bounds
+    }
+
+    /// Guarded `ids_g` buffer when built with zero-weight dummy-slot filtering (`weights: Some`).
+    pub(crate) fn inactive_ids_g(&self) -> Option<DeviceRange<'b>> {
+        self.inactive_ids_g
     }
 }
 
@@ -1332,6 +1350,19 @@ impl CudaContext {
         stream: &DeviceStream,
         call: GemmQBuildIdsCall<'b>,
     ) -> Result<GemmQIds<'b>, EngError> {
+        self.gemm_q_build_ids_weighted(stream, call, None)
+    }
+
+    /// Guards router ids into `ids_g` with optional router `weights` (`[m][top_k] f32`). When
+    /// `weights` is `Some`, slots with weight `0.0` are filtered out as inactive (`-1`) before
+    /// range/duplicate validation and expert-bounds compaction, allowing duplicate or padded
+    /// zero-weight dummy slots without faulting.
+    pub(crate) fn gemm_q_build_ids_weighted<'b>(
+        &self,
+        stream: &DeviceStream,
+        call: GemmQBuildIdsCall<'b>,
+        weights_range: Option<DeviceRange<'b>>,
+    ) -> Result<GemmQIds<'b>, EngError> {
         self.ensure_usable()?;
         let ints = check_build_ids_rules(call.shape)?;
         let rows_bytes = call.shape.total_cols() * 4;
@@ -1351,9 +1382,18 @@ impl CudaContext {
             require_fit("status", status, 4, 4)?;
             written.push(Claim::of("status", status, 4));
         }
-        require_written_apart(&written, &[Claim::of("ids", &call.ids, rows_bytes)])?;
+        let mut read = vec![Claim::of("ids", &call.ids, rows_bytes)];
+        if let Some(weights) = &weights_range {
+            require_fit("weights", weights, rows_bytes, 4)?;
+            read.push(Claim::of("weights", weights, rows_bytes));
+        }
+        require_written_apart(&written, &read)?;
         let status = match &call.status {
             Some(s) => Some(self.raw_range(s)?),
+            None => None,
+        };
+        let weights = match &weights_range {
+            Some(w) => Some(self.raw_range(w)?),
             None => None,
         };
         let raw = GemmQBuildIdsRaw {
@@ -1363,6 +1403,7 @@ impl CudaContext {
             ids_dst: self.raw_range(&call.ids_dst)?,
             expert_bounds: self.raw_range(&call.expert_bounds)?,
             status,
+            weights,
             ints,
         };
         self.launch_on(stream, move |stream| gemm_q_build_ids_launch(stream, raw))?;
@@ -1371,6 +1412,68 @@ impl CudaContext {
             ids_src1: call.ids_src1,
             ids_dst: call.ids_dst,
             expert_bounds: call.expert_bounds,
+            inactive_ids_g: weights_range.map(|_| call.ids_g),
+        })
+    }
+
+    /// Zeroes destination slot rows whose guarded id in `call.ids_g` is negative (inactive
+    /// zero-weight dummy slots) so downstream weighted combine never multiplies `0.0` by stale
+    /// `NaN`/`Inf` scratch values.
+    pub(crate) fn gemm_q_zero_inactive(
+        &self,
+        stream: &DeviceStream,
+        call: GemmQZeroInactiveCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        if call.total_cols == 0 || call.total_cols > GROUPED_COLS_MAX {
+            return Err(rule(
+                "total_cols",
+                &format!(
+                    "total_cols is {}, outside 1..={GROUPED_COLS_MAX}",
+                    call.total_cols
+                ),
+            ));
+        }
+        if call.rows == 0 {
+            return Err(rule("rows", "rows must be positive"));
+        }
+        if call.ld < call.rows {
+            return Err(rule(
+                "ld",
+                &format!("ld is {}, smaller than rows ({})", call.ld, call.rows),
+            ));
+        }
+        let reach = (call.total_cols - 1)
+            .checked_mul(call.ld)
+            .and_then(|lead| lead.checked_add(call.rows))
+            .ok_or_else(|| rule("dst reach", "destination reach overflows"))?;
+        if reach > i32::MAX as usize {
+            return Err(rule(
+                "dst reach",
+                &format!("destination reach {reach} exceeds i32::MAX"),
+            ));
+        }
+        let ids_need = call.total_cols * 4;
+        let dst_need = reach
+            .checked_mul(4)
+            .ok_or_else(|| rule("size overflow", "destination bytes overflow"))?;
+        require_fit("ids_g", &call.ids_g, ids_need, 4)?;
+        require_fit("dst", &call.dst, dst_need, 4)?;
+        require_apart(
+            &Claim::of("dst", &call.dst, dst_need),
+            &Claim::of("ids_g", &call.ids_g, ids_need),
+        )?;
+        let raw = GemmQZeroInactiveRaw {
+            ids_g: self.raw_range(&call.ids_g)?,
+            dst: self.raw_range(&call.dst)?,
+            ints: GemmQZeroInactiveInts {
+                total_cols: to_int("total_cols", call.total_cols)?,
+                rows: to_int("rows", call.rows)?,
+                ld: to_int("ld", call.ld)?,
+            },
+        };
+        self.launch_on(stream, move |stream| {
+            gemm_q_zero_inactive_launch(stream, raw)
         })
     }
 

@@ -2044,7 +2044,7 @@ impl Device for Cuda {
             ids_dst: &sc.ids_dst,
             expert_bounds: &sc.expert_bounds,
         };
-        picks.ids(io, n)
+        picks.ids_with_weights(io, n, Some(&sc.weights))
     }
 
     fn moe_grouped_gate_up(
@@ -2069,6 +2069,18 @@ impl Device for Cuda {
             let dst = sc.gate_up.range(offset, n * gu_row - offset)?;
             experts::grouped(io, name, picks, &rows, stride, dst)?;
         }
+        if let Some(ids_g) = picks.inactive_ids_g() {
+            io.ctx.gemm_q_zero_inactive(
+                io.stream,
+                crate::kernels::cuda::prefill::gemm_q::GemmQZeroInactiveCall {
+                    total_cols: n * d.used,
+                    rows: stride,
+                    ld: stride,
+                    ids_g,
+                    dst: sc.gate_up.range(0, n * gu_row)?,
+                },
+            )?;
+        }
         Ok(())
     }
 
@@ -2088,7 +2100,20 @@ impl Device for Cuda {
                 .range(0, moe::product_q8_bytes(d.inner, n * d.used)?)?,
         );
         let dst = sc.down.range(0, n * d.used * d.hidden * 4)?;
-        experts::grouped(io, name, picks, &rows, d.hidden, dst)
+        experts::grouped(io, name, picks, &rows, d.hidden, dst)?;
+        if let Some(ids_g) = picks.inactive_ids_g() {
+            io.ctx.gemm_q_zero_inactive(
+                io.stream,
+                crate::kernels::cuda::prefill::gemm_q::GemmQZeroInactiveCall {
+                    total_cols: n * d.used,
+                    rows: d.hidden,
+                    ld: d.hidden,
+                    ids_g,
+                    dst,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     fn relative_query_heads(shape: CudaRelativeAttentionShape) -> usize {
