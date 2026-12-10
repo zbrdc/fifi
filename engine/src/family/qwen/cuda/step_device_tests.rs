@@ -10744,12 +10744,13 @@ fn flint_v1_1_residency_and_stage1_packed_kv_screening() {
         mib((pre_load.free as u64).saturating_sub(post_load.free as u64)),
     );
 
-    // Build deterministic prompt exceeding sliding_window=513 (`544` prefix + `32` scored decode
-    // tokens -> total 576 > 513 + 16 = 529 ring capacity!) to guarantee real SWA ring wraparound
-    // alongside global packed attention + learned sinks.
-    let prompt_tokens = 544usize;
+    // Build deterministic prompt exceeding the full production SWA ring (`sliding_window + slack`,
+    // e.g. `513 + 1024 = 1537`) so `fed` genuinely wraps the SWA ring alongside global packed
+    // attention + learned sinks, while staying within `init_rows` (2048 -> 4096 on grow_cuda).
+    let ring_cells = flint.sliding_window + slack;
+    let prompt_tokens = (ring_cells + 63).max(544);
     let score_tokens = 32usize;
-    let init_rows = 1024usize;
+    let init_rows = (prompt_tokens + score_tokens + 64).next_power_of_two();
     let tok_mod = vocab.clamp(256, 32_000) as u32;
     let mut seq = Vec::with_capacity(prompt_tokens + score_tokens + 1);
     let mut s = 0xF11A_7011_CAFE_BEEFu64;
@@ -10940,8 +10941,9 @@ fn flint_v1_1_residency_and_stage1_packed_kv_screening() {
                 "Flint hybrid populated grow_cuda 1024->2048 must be bit-exact after ring wraparound"
             );
             println!(
-                "[flint_v1_1_lifecycle] {label}: SWA wraparound (fed={fed_now} > ring={}), keep/put_back=BIT_EXACT, export/import_snapshot=BIT_EXACT, populated_grow_cuda 1024->2048 (gen {gen_before}->{gen_after})=BIT_EXACT, graph={graphed}",
-                flint.sliding_window + slack
+                "[flint_v1_1_lifecycle] {label}: SWA wraparound (fed={fed_now} > ring={}), keep/put_back=BIT_EXACT, export/import_snapshot=BIT_EXACT, populated_grow_cuda {init_rows}->{} (gen {gen_before}->{gen_after})=BIT_EXACT, graph={graphed}",
+                flint.sliding_window + slack,
+                init_rows * 2,
             );
         }
 
