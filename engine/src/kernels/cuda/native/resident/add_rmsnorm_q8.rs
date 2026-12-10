@@ -86,7 +86,7 @@ pub(in crate::kernels::cuda) struct AddNormQ8Raw<'a> {
     pub(in crate::kernels::cuda) rows: usize,
     /// f32 elements between rows of `h`; 0 is `n` (dense).
     pub(in crate::kernels::cuda) h_stride: usize,
-    /// Threads per row block: 0 or 256 is add_rmsnorm_pack_k's summation order; 1024 another.
+    /// Threads per row block: 0 or 256 is add_rmsnorm_pack_k's summation order; 128 or 1024 another.
     pub(in crate::kernels::cuda) threads: usize,
 }
 
@@ -130,7 +130,7 @@ fn check_add_norm_q8(call: &AddNormQ8Raw<'_>) -> Result<(), DeviceFailure> {
         || !call.eps.is_finite()
         || call.eps <= 0.0
         || !(1..=262_144).contains(&rows)
-        || !matches!(call.threads, 0 | 256 | 1024)
+        || !matches!(call.threads, 0 | 128 | 256 | 1024)
     {
         return Err(invalid_argument());
     }

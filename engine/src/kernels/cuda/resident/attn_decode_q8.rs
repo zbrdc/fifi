@@ -33,7 +33,7 @@ use crate::kernels::cuda::context::{
 };
 use crate::kernels::cuda::native::resident::attn_decode_q8::{
     self, AttnDecodeQ8Raw, AttnQ8Ints, attn_decode_q8_hadamard_launch, attn_decode_q8_launch,
-    attn_decode_q8_sinks_launch,
+    attn_decode_q8_sinks_launch, attn_decode_q8_with_q8_launch,
 };
 use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
 
@@ -329,7 +329,20 @@ impl CudaContext {
         stream: &DeviceStream,
         call: AttnDecodeQ8Call<'_>,
     ) -> Result<(), EngError> {
-        self.attn_decode_q8_inner(stream, call, None, None)
+        self.attn_decode_q8_inner(stream, call, None, None, None)
+    }
+
+    /// Queues KV8 decode attention and optionally packs normalized `block_q8_1` output rows into
+    /// `out_q8` in the same combine / direct kernel launch (`width % 512 == 0`).
+    pub(crate) fn attn_decode_q8_with_q8(
+        &self,
+        stream: &DeviceStream,
+        call: AttnDecodeQ8Call<'_>,
+        out_q8: Option<DeviceRange<'_>>,
+        sinks: Option<DeviceRange<'_>>,
+        hadamard_seed: Option<u64>,
+    ) -> Result<(), EngError> {
+        self.attn_decode_q8_inner(stream, call, out_q8, sinks, hadamard_seed)
     }
 
     /// Adds one raw F32 zero-value softmax logit per query head, without QK scaling.
@@ -341,7 +354,7 @@ impl CudaContext {
         call: AttnDecodeQ8Call<'_>,
         sinks: DeviceRange<'_>,
     ) -> Result<(), EngError> {
-        self.attn_decode_q8_inner(stream, call, Some(sinks), None)
+        self.attn_decode_q8_inner(stream, call, None, Some(sinks), None)
     }
 
     /// Fused Walsh-Hadamard (`D_l * H_D`, `head_dim` in `{128, 256}`) KV8 decode attention:
@@ -353,13 +366,14 @@ impl CudaContext {
         call: AttnDecodeQ8Call<'_>,
         sign_seed: u64,
     ) -> Result<(), EngError> {
-        self.attn_decode_q8_inner(stream, call, None, Some(sign_seed))
+        self.attn_decode_q8_inner(stream, call, None, None, Some(sign_seed))
     }
 
     fn attn_decode_q8_inner(
         &self,
         stream: &DeviceStream,
         call: AttnDecodeQ8Call<'_>,
+        out_q8: Option<DeviceRange<'_>>,
         sinks: Option<DeviceRange<'_>>,
         hadamard_seed: Option<u64>,
     ) -> Result<(), EngError> {
@@ -371,12 +385,43 @@ impl CudaContext {
         let need = needs(&call)?;
         check_fit(&call, &need)?;
         check_apart(&call, &need)?;
+        if let Some(q8) = &out_q8 {
+            let width = call.shape.n_head * call.shape.head_dim;
+            if !width.is_multiple_of(512) {
+                return Err(rule("out_q8", "width is not a multiple of 512"));
+            }
+            let q8_need = product(&[call.shape.m, width / 32, 36])?;
+            require_fit("out_q8", q8, q8_need, 4)?;
+            let q8_claim = Claim::of("out_q8", q8, q8_need);
+            require_apart(&q8_claim, &Claim::of("out", &call.out, need.out))?;
+            require_apart(&q8_claim, &Claim::of("part", &call.part, need.part))?;
+            require_apart(&q8_claim, &Claim::of("q", &call.q, need.q))?;
+            require_apart(&q8_claim, &Claim::of("k_codes", &call.k_codes, need.codes))?;
+            require_apart(
+                &q8_claim,
+                &Claim::of("k_scales", &call.k_scales, need.scales),
+            )?;
+            require_apart(&q8_claim, &Claim::of("v_codes", &call.v_codes, need.codes))?;
+            require_apart(
+                &q8_claim,
+                &Claim::of("v_scales", &call.v_scales, need.scales),
+            )?;
+            require_apart(&q8_claim, &Claim::of("kv_len", &call.kv_len, 4))?;
+            if let Some(proj) = &call.proj {
+                require_apart(&q8_claim, &Claim::of("proj", proj, need.proj))?;
+            }
+        }
         if let Some(sinks) = &sinks {
             let bytes = product(&[call.shape.n_head, 4])?;
             require_fit("decode sinks", sinks, bytes, 4)?;
             let read = Claim::of("decode sinks", sinks, bytes);
             require_apart(&Claim::of("out", &call.out, need.out), &read)?;
             require_apart(&Claim::of("part", &call.part, need.part), &read)?;
+            if let Some(q8) = &out_q8 {
+                let width = call.shape.n_head * call.shape.head_dim;
+                let q8_need = product(&[call.shape.m, width / 32, 36])?;
+                require_apart(&Claim::of("out_q8", q8, q8_need), &read)?;
+            }
         }
         let q = self.raw_range(&call.q)?;
         let proj = call.proj.as_ref().map(|r| self.raw_range(r)).transpose()?;
@@ -387,6 +432,7 @@ impl CudaContext {
         let kv_len = self.raw_range(&call.kv_len)?;
         let part = self.raw_range(&call.part)?;
         let out = self.raw_range(&call.out)?;
+        let out_q8 = out_q8.as_ref().map(|r| self.raw_range(r)).transpose()?;
         let sinks = sinks.as_ref().map(|r| self.raw_range(r)).transpose()?;
         let scale = call.scale;
         self.launch_on(stream, move |raw| {
@@ -403,10 +449,14 @@ impl CudaContext {
                 ints,
                 scale,
             };
-            match (hadamard_seed, sinks) {
-                (Some(seed), sinks) => attn_decode_q8_hadamard_launch(raw, io, sinks, seed),
-                (None, Some(sinks)) => attn_decode_q8_sinks_launch(raw, io, sinks),
-                (None, None) => attn_decode_q8_launch(raw, io),
+            if let Some(q8) = out_q8 {
+                attn_decode_q8_with_q8_launch(raw, io, q8, sinks, hadamard_seed)
+            } else {
+                match (hadamard_seed, sinks) {
+                    (Some(seed), sinks) => attn_decode_q8_hadamard_launch(raw, io, sinks, seed),
+                    (None, Some(sinks)) => attn_decode_q8_sinks_launch(raw, io, sinks),
+                    (None, None) => attn_decode_q8_launch(raw, io),
+                }
             }
         })
     }

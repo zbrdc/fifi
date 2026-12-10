@@ -874,6 +874,102 @@ fn router_sigmoid_select_ranks_by_bias_under_both_profiles() -> Result<(), EngEr
     Ok(())
 }
 
+/// Multi-warp fast biased sigmoid selectors (32 < n_expert <= 256, MaxPer 1..=4 covering
+/// 40/4, 128/16, 160/16 MiniCPM5, and 256/16) match host top-k ranking (including ties and
+/// extreme -200.0 underflow) and weight normalization under both KernelRounded and HostRounded.
+#[test]
+fn router_sigmoid_biased_fast_multiwarp_matches_host() -> Result<(), EngError> {
+    if !testkit::device_present("router_sigmoid_biased_fast_multiwarp_matches_host") {
+        return Ok(());
+    }
+    let ctx = CudaContext::new()?;
+    let stream = ctx.stream()?;
+    for (n_expert, top_k) in [(40usize, 4usize), (128, 16), (160, 16), (256, 16)] {
+        let m = 2;
+        let mut logits = vec![0.0f32; m * n_expert];
+        let mut bias = vec![0.0f32; n_expert];
+        for e in 0..n_expert {
+            bias[e] = (((e * 17 + 5) % n_expert) as f32 / n_expert as f32 - 0.5) * 0.25;
+            // Deliberate equal ranks at e=10 and e=20 on row 0 to test lower-index tie break.
+            logits[e] = ((e * 29 + 3) % n_expert) as f32 / 32.0 - 2.0;
+            logits[n_expert + e] = -200.0;
+        }
+        logits[10] = 0.0;
+        logits[20] = 0.0;
+        bias[10] = 5.0;
+        bias[20] = 5.0;
+        bias[11] = 4.5;
+        let bias_dev = testkit::upload_bytes(&ctx, &bytes_of(&bias));
+        let bias_range = whole_range(&bias_dev)?;
+        let shape = RouterShape {
+            m,
+            hidden: 4,
+            n_expert,
+            top_k,
+        };
+        let mut host_scores: Vec<(f32, usize, f32)> = (0..n_expert)
+            .map(|e| {
+                let p = 1.0f32 / (1.0f32 + (-logits[e]).exp());
+                (p + bias[e], e, p)
+            })
+            .collect();
+        host_scores.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let want_ids: Vec<i32> = host_scores[..top_k].iter().map(|x| x.1 as i32).collect();
+        let want_sum: f32 = host_scores[..top_k].iter().map(|x| x.2).sum();
+
+        let (ids, weights, status) = select_on_device(
+            &ctx,
+            &stream,
+            RouterShape { m: 1, ..shape },
+            &logits[..n_expert],
+            Some(RouterSigmoidBias::KernelRounded(bias_range)),
+        )?;
+        assert_eq!(status, 0, "n={n_expert}: kernel status");
+        assert_eq!(ids, want_ids, "n={n_expert}: kernel ids");
+        for (got, item) in weights.iter().zip(&host_scores[..top_k]) {
+            let want = item.2 / want_sum;
+            let err = (f64::from(*got) - f64::from(want)).abs() / f64::from(want);
+            assert!(
+                err <= R1_WEIGHT,
+                "n={n_expert}: kernel weight {got} vs {want}"
+            );
+        }
+
+        let (floor, scale) = (1.0f32 / 16384.0, 2.5f32);
+        let bias_range = whole_range(&bias_dev)?;
+        let (ids, weights, status) = select_on_device(
+            &ctx,
+            &stream,
+            RouterShape { m, ..shape },
+            &logits,
+            Some(RouterSigmoidBias::HostRounded {
+                values: bias_range,
+                floor,
+                scale,
+            }),
+        )?;
+        assert_eq!(status, 0, "n={n_expert}: host status");
+        assert_eq!(ids[..top_k], want_ids, "n={n_expert}: host row 0 ids");
+        assert_eq!(
+            ids[top_k..].len(),
+            top_k,
+            "n={n_expert}: host row 1 underflow id count"
+        );
+        for &w in &weights[top_k..] {
+            assert_eq!(w, 0.0, "n={n_expert}: host underflow weight");
+        }
+        for (got, item) in weights[..top_k].iter().zip(&host_scores[..top_k]) {
+            let want = scale * item.2 / want_sum.max(floor);
+            let err = (f64::from(*got) - f64::from(want)).abs() / f64::from(want);
+            assert!(
+                err <= R1_WEIGHT,
+                "n={n_expert}: host weight {got} vs {want}"
+            );
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- T3
 
 fn assert_faulty_row(rig: &Rig<'_>, row: usize, label: &str) {

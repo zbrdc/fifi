@@ -811,3 +811,17 @@ fn the_multiprocessor_count_is_the_records_figure_or_a_refusal() {
         assert_eq!(after, 1);
     }
 }
+
+#[test]
+fn aux_stream_policy_is_capability_driven_with_rollback_and_opt_in() {
+    assert!(CudaContext::aux_stream_enabled_with(false, Some((8, 6)), None).unwrap());
+    assert!(CudaContext::aux_stream_enabled_with(false, Some((8, 9)), None).unwrap());
+    assert!(!CudaContext::aux_stream_enabled_with(false, Some((7, 5)), None).unwrap());
+    assert!(!CudaContext::aux_stream_enabled_with(true, Some((8, 6)), None).unwrap());
+    assert!(!CudaContext::aux_stream_enabled_with(true, Some((7, 2)), None).unwrap());
+    assert!(!CudaContext::aux_stream_enabled_with(false, Some((8, 6)), Some("0")).unwrap());
+    assert!(!CudaContext::aux_stream_enabled_with(false, Some((8, 6)), Some("off")).unwrap());
+    assert!(CudaContext::aux_stream_enabled_with(true, Some((7, 2)), Some("1")).unwrap());
+    assert!(CudaContext::aux_stream_enabled_with(false, Some((7, 5)), Some("on")).unwrap());
+    assert!(CudaContext::aux_stream_enabled_with(false, Some((8, 6)), Some("maybe")).is_err());
+}

@@ -95,22 +95,46 @@ pub(crate) enum Carried {
     Ring(usize),
 }
 
+/// Per-context-bucket CUDA graph replay cache: separates short/medium/long decode grids
+/// (e.g. `max_splits = 1` direct single-pass below 256, `16` below 512, `32` below 2048,
+/// full `82` above) without allocating unused graphs until a bucket is reached.
+#[derive(Default)]
+pub(super) struct DecodeReplayBuckets {
+    buckets: [Replay<usize>; 4],
+    last_bucket: usize,
+}
+
+impl DecodeReplayBuckets {
+    fn bucket_mut(&mut self, bucket: usize) -> &mut Replay<usize> {
+        self.last_bucket = bucket;
+        &mut self.buckets[bucket]
+    }
+
+    #[cfg(test)]
+    fn recorded(&self) -> bool {
+        self.buckets[self.last_bucket].recorded()
+    }
+}
+
 /// The trunk executor: the resolved weights, the per-visit state and the scratch rows.
 /// Built once per engine; [`Self::reset`] starts a new session on the same buffers, and `decode`
 /// runs one token.
 pub(crate) struct LoopStep<'a> {
     /// The recorded decode step; first, so it drops before the buffers and the stream it uses.
-    replay: Replay<usize>,
+    replay: DecodeReplayBuckets,
     /// The token tail, when the embedding table is on the device, and the record of the step
     /// that uses it: another list of launches than the step from an embedding row records.
     tail: Option<Tail>,
-    tail_replay: Replay<usize>,
+    tail_replay: DecodeReplayBuckets,
+    /// Active single-token decode position during capture/execution for bucketed split-KV sizing.
+    decode_pos_override: Cell<Option<usize>>,
     /// The ids the recorded pick ranges over: a pick over another count records again.
     tail_vocab: usize,
     /// Opt-in multi-layout CUDA graph cache, per-row recurrent checkpoints, device-staged taps,
     /// and GPU argmax state for speculative verification (dropped before buffers).
     verify_spec: Option<VerifySpecState>,
     verify_window_active: Cell<bool>,
+    trace_active: Cell<bool>,
     ctx: Rc<CudaContext>,
     stream: DeviceStream,
     weights: &'a CudaWeights,
@@ -1139,6 +1163,9 @@ impl<'a> LoopStep<'a> {
             prefill::indexer_scratch(&layers, cache_rows),
         )?;
         let kv_transform = spec.kv_transform;
+        let _ = ctx.is_integrated();
+        let _ = ctx.device_attributes_cached();
+        ctx.ensure_aux_lane()?;
         Ok(Self {
             stream,
             layers,
@@ -1155,12 +1182,14 @@ impl<'a> LoopStep<'a> {
             params,
             ones_router,
             inv_freq,
-            replay: Replay::default(),
+            replay: DecodeReplayBuckets::default(),
             tail: None,
-            tail_replay: Replay::default(),
+            tail_replay: DecodeReplayBuckets::default(),
+            decode_pos_override: Cell::new(None),
             tail_vocab: 0,
             verify_spec: None,
             verify_window_active: Cell::new(false),
+            trace_active: Cell::new(false),
             rows,
             shape,
             family,
@@ -1296,6 +1325,68 @@ impl<'a> LoopStep<'a> {
         CompactedExpertStore::fence_step_vmm(&self.ctx, &self.stream, cow, exp, &self.state)
     }
 
+    fn short_direct_q8_eligible(&self) -> bool {
+        if !self.q8_kv
+            || !self.kv_transform.is_none()
+            || self.verify_window_active.get()
+            || self.dormant.is_some()
+            || self.attn_dims.row_splits <= 16
+        {
+            return false;
+        }
+        let hd = self.attn_dims.head_dim;
+        if hd != 128 && hd != 256 {
+            return false;
+        }
+        let integrated = self.ctx.is_integrated().unwrap_or(true);
+        let cc = self
+            .ctx
+            .device_attributes_cached()
+            .ok()
+            .map(|attrs| attrs.compute_capability);
+        !integrated && cc.is_some_and(|(major, _)| major >= 8)
+    }
+
+    fn decode_bucket_for(&self, pos: usize) -> usize {
+        if self.short_direct_q8_eligible() {
+            if pos < 256 {
+                0
+            } else if pos < 512 {
+                1
+            } else if pos < 2048 {
+                2
+            } else {
+                3
+            }
+        } else {
+            3
+        }
+    }
+
+    pub(super) fn decode_row_splits(&self, base_splits: usize, slot: usize) -> usize {
+        if !self.short_direct_q8_eligible() || base_splits <= 16 {
+            return base_splits;
+        }
+        let Some(pos) = self.decode_pos_override.get() else {
+            return base_splits;
+        };
+        let effective_pos = self
+            .attn_slot_window
+            .get(slot)
+            .copied()
+            .flatten()
+            .map_or(pos, |w| pos.min(w));
+        if effective_pos < 256 {
+            1.min(base_splits)
+        } else if effective_pos < 512 {
+            16.min(base_splits)
+        } else if effective_pos < 2048 {
+            32.min(base_splits)
+        } else {
+            base_splits
+        }
+    }
+
     fn exec_decode_step(
         &mut self,
         pos: usize,
@@ -1306,6 +1397,8 @@ impl<'a> LoopStep<'a> {
             store.prepare_decode_step();
         }
         self.sync_vmm_graph_generations();
+        let bucket = self.decode_bucket_for(pos);
+        self.decode_pos_override.set(Some(pos));
         let use_graph = !self.moe_heat_disables_graph()
             && self
                 .dormant
@@ -1317,7 +1410,7 @@ impl<'a> LoopStep<'a> {
             } else {
                 &mut self.replay
             };
-            let mut replay = std::mem::take(slot);
+            let mut replay = std::mem::take(slot.bucket_mut(bucket));
             let was_recorded = replay.recorded();
             let left = {
                 let _guard = self.decode_heat_guard();
@@ -1328,10 +1421,11 @@ impl<'a> LoopStep<'a> {
             };
             let now_recorded = replay.recorded();
             *if use_tail {
-                &mut self.tail_replay
+                self.tail_replay.bucket_mut(bucket)
             } else {
-                &mut self.replay
+                self.replay.bucket_mut(bucket)
             } = replay;
+            self.decode_pos_override.set(None);
             self.rows.core.cur.set(left?);
             if now_recorded {
                 // Both capture+first-launch (`Warm -> Recorded`, where capture skipped per-launch
@@ -1346,7 +1440,9 @@ impl<'a> LoopStep<'a> {
         } else {
             self.forget_records();
             let _guard = self.decode_heat_guard();
-            body(self)?;
+            let res = body(self);
+            self.decode_pos_override.set(None);
+            res?;
         }
         self.finish_moe_heat_step(false)?;
         if let Some(d) = &self.dormant {
@@ -1387,8 +1483,8 @@ impl<'a> LoopStep<'a> {
 
     /// Drops the recorded steps: the next steps record again.
     pub(super) fn forget_records(&mut self) {
-        self.replay = Replay::default();
-        self.tail_replay = Replay::default();
+        self.replay = DecodeReplayBuckets::default();
+        self.tail_replay = DecodeReplayBuckets::default();
         if let Some(spec) = self.verify_spec.as_mut() {
             spec.clear_graphs();
         }
@@ -1398,7 +1494,7 @@ impl<'a> LoopStep<'a> {
     /// take a token id and leave the id of the largest logit.
     pub(crate) fn set_embedding(&mut self, table: EmbedTable) -> Result<(), EngError> {
         self.tail = Some(Tail::new(&self.ctx, table)?);
-        self.tail_replay = Replay::default();
+        self.tail_replay = DecodeReplayBuckets::default();
         Ok(())
     }
 
@@ -1460,7 +1556,7 @@ impl<'a> LoopStep<'a> {
         self.params
             .write_at_enqueue(&self.stream, 0, &params.to_bytes())?;
         if self.tail_vocab != vocab {
-            (self.tail_replay, self.tail_vocab) = (Replay::default(), vocab);
+            (self.tail_replay, self.tail_vocab) = (DecodeReplayBuckets::default(), vocab);
         }
         self.record_tok(pos, Some(token), &[])?;
         let exec_res = self.exec_decode_step(pos, true, |s| {
@@ -1805,8 +1901,8 @@ impl<'a> LoopStep<'a> {
             true,
             op,
             || {
-                *r = Replay::default();
-                *tr = Replay::default();
+                *r = DecodeReplayBuckets::default();
+                *tr = DecodeReplayBuckets::default();
                 if let Some(spec) = vs.as_mut() {
                     spec.clear_graphs();
                 }
@@ -2101,8 +2197,8 @@ impl<'a> LoopStep<'a> {
         let grown = self
             .state
             .grow_cuda(&self.ctx, &self.stream, &layout, fed)?;
-        self.replay = Replay::default();
-        self.tail_replay = Replay::default();
+        self.replay = DecodeReplayBuckets::default();
+        self.tail_replay = DecodeReplayBuckets::default();
         self.state = grown;
         self.cache_rows = cells;
         Ok(())

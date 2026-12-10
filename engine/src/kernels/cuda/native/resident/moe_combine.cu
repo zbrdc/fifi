@@ -107,6 +107,29 @@ bool valid(const inference_cuda_moe_combine_args *a, void *stream) {
     return a != NULL && stream != NULL && shapes_ok(a) && pointers_ok(a) && overlaps_ok(a);
 }
 
+/* Scalar-lane variant for small m (decode): 32 threads/CTA (1 warp = 32 cols = 128B coalesced),
+ * spreading hidden width across 64 CTAs on RTX 3090 instead of 4 CTAs. Bit-identical per element. */
+__global__ void __launch_bounds__(32)
+    moe_combine_small_k(const float *res, const float *__restrict__ down,
+                        const float *__restrict__ weights, const float *__restrict__ shared_gate,
+                        const float *__restrict__ shared, float *out, int n, int top_k,
+                        int ld_down) {
+    const int col = blockIdx.x * 32 + threadIdx.x;
+    if (col >= n) return;
+    const size_t t = blockIdx.y;
+    const float *w = weights + t * top_k;
+    const float *pick = down + t * top_k * (size_t)ld_down + col;
+    float s = __fmul_rn(w[0], pick[0]);
+#pragma unroll 8
+    for (int i = 1; i < top_k; ++i) {
+        s = __fadd_rn(s, __fmul_rn(w[i], pick[(size_t)i * ld_down]));
+    }
+    if (shared != NULL) {
+        s = __fadd_rn(s, __fmul_rn(shared_gate[t], shared[t * n + col]));
+    }
+    out[t * n + col] = __fadd_rn(res[t * n + col], s);
+}
+
 }  // namespace
 
 extern "C" int inference_cuda_moe_combine_launch(const inference_cuda_moe_combine_args *a, void *stream,
@@ -116,9 +139,17 @@ extern "C" int inference_cuda_moe_combine_launch(const inference_cuda_moe_combin
         if (!valid(a, stream)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
-        const dim3 grid((a->n / 4 + kThreads - 1) / kThreads, a->m);
-        moe_combine_k<<<grid, kThreads, 0, (cudaStream_t)stream>>>(a->res, a->down, a->weights, a->shared_gate,
-                                                                    a->shared, a->out, a->n, a->top_k, a->ld_down);
+        if (a->m <= 4 && a->n >= 256 && (a->n % 32) == 0) {
+            const dim3 grid(a->n / 32, a->m);
+            moe_combine_small_k<<<grid, 32, 0, (cudaStream_t)stream>>>(
+                a->res, a->down, a->weights, a->shared_gate, a->shared, a->out, a->n, a->top_k,
+                a->ld_down);
+        } else {
+            const dim3 grid((a->n / 4 + kThreads - 1) / kThreads, a->m);
+            moe_combine_k<<<grid, kThreads, 0, (cudaStream_t)stream>>>(
+                a->res, a->down, a->weights, a->shared_gate, a->shared, a->out, a->n, a->top_k,
+                a->ld_down);
+        }
         Failure failure;
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);

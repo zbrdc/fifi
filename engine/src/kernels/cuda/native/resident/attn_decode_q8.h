@@ -75,6 +75,13 @@ int inference_cuda_attn_decode_q8_hadamard_launch(const inference_cuda_attn_deco
     const float *sinks, uint64_t sign_seed, void *stream, int *out_stage);
 
 
+/* Variant of KV8 decode attention that optionally emits packed block_q8_1 output (`out_q8` !=
+ * NULL, padded to 512 cols per row) alongside `out` in a single pass, avoiding a separate
+ * quantize_q8_1 launch before the output projection. */
+int inference_cuda_attn_decode_q8_with_q8_launch(const inference_cuda_attn_decode_q8_args *args,
+    void *out_q8, int rounded_q8, const float *sinks, uint64_t sign_seed, void *stream,
+    int *out_stage);
+
 // Paged m1 linear entries use the same struct. Both take a positive visible count.
 // Partial uses q/KV/part only; combine uses part/proj/out only. Unused fields may be NULL.
 // Let N be the global visible count, C the page capacity, and L the logical capacity:

@@ -39,11 +39,13 @@
 
 #include "abi.h"
 #include "device.h"
+#include "quant_blocks.h"
 #include "resident/attn_decode_q8.h"
 #include "resident/multi_row.h"
 #include "resident/attn_split_reduce.cuh"
 #include "resident/hadamard_fwht.cuh"
 #include "resident/kv_decode_primitives.cuh"
+#include "resident/q8_1_store.cuh"
 
 namespace {
 
@@ -85,7 +87,24 @@ struct Args {
     // rows[t] holds that sequence's planes and its step block. Null for every other launch.
     const inference_cuda_kv_row *rows = nullptr;
     uint64_t sign_seed = inference::kHadamardSkipSeed;
+    void *out_q8 = nullptr;
+    bool rounded_q8 = true;
 };
+
+__device__ __forceinline__ void store_out_q8_warp(void *out_q8, bool rounded_q8, int t, int n_head,
+                                                  int D, int h, int warp_d, float val) {
+    if (out_q8 != nullptr) {
+        const int width = n_head * D;
+        const int blocks_per_row = (((width + 511) / 512) * 512) / 32;
+        block_q8_1 *q8_row = reinterpret_cast<block_q8_1 *>(out_q8) + (size_t)t * blocks_per_row;
+        block_q8_1 *dst = &q8_row[(h * D) / 32 + warp_d];
+        if (rounded_q8) {
+            store_q8_1_block_mode<true>(dst, val);
+        } else {
+            store_q8_1_block_mode<false>(dst, val);
+        }
+    }
+}
 
 // The planes and the visible-key word of one grid row: the launch's own for a single sequence
 // (token t sees kv_len + t keys), the row table's for the many-rows entry (row t sees the kv_len
@@ -1337,7 +1356,9 @@ __global__ void __launch_bounds__(D) attn_q8_combine_k(Args a) {
     const float sig = a.proj == NULL
                           ? 1.f
                           : 1.f / (1.f + expf(-a.proj[(size_t)t * a.ld + (size_t)h * 2 * D + D + d]));
-    *o = y * sig;
+    const float out_val = y * sig;
+    *o = out_val;
+    store_out_q8_warp(a.out_q8, a.rounded_q8, t, a.n_head, D, h, d >> 5, out_val);
 }
 
 // Dedicated GQA group=4 split-KV Int8G32 kernels (leaves every group=8 kernel untouched).
@@ -1919,7 +1940,9 @@ __global__ void __launch_bounds__(D) attn_q8_g4_combine_k(Args a) {
     const float sig = a.proj == NULL
                           ? 1.f
                           : 1.f / (1.f + expf(-a.proj[(size_t)t * a.ld + (size_t)h * 2 * D + D + d]));
-    *o = y * sig;
+    const float out_val = y * sig;
+    *o = out_val;
+    store_out_q8_warp(a.out_q8, a.rounded_q8, t, a.n_head, D, h, d >> 5, out_val);
 }
 
 bool aligned_to(const void *p, size_t n) { return ((uintptr_t)p % n) == 0; }
@@ -2053,6 +2076,183 @@ bool peak_arm_receipt() {
     return ok;
 }
 #endif
+
+/* Single-pass short-context KV8 decode kernel: launches (n_head, m) CTAs of 256 threads
+ * (8 warps, 8 threads/key -> 4 keys/warp -> 32 keys/iter), accumulating per-key-lane online
+ * softmax in registers, reducing once via 8-warp SMEM, applying optional gate/sinks, and writing
+ * both `out` and packed `out_q8` in a single pass with zero `part` scratch or `attn_q8_combine_k`.
+ * Geometry-generic over head_dim {128, 256} and every GQA group (n_head / n_kv_head). */
+template <int D>
+__global__ void __launch_bounds__(256) attn_q8_short_k(Args a) {
+    static_assert(D == 128 || D == 256, "head_dim 128 or 256");
+    constexpr int kDpT = D / 8;       // 16 (D=128) or 32 (D=256)
+    constexpr int kWords = kDpT / 4;  // 4 or 8 int32 words per thread
+    constexpr int kGroups = D / kQuant;
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    __shared__ float s_o[8][D];
+
+    const int h = (int)blockIdx.x;
+    const int t = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group = a.n_head / a.n_kv_head;
+    const int kvh = h / group;
+
+    const int kv_len = *a.kv_len;
+    if (!kv_ok<false>(a, kv_len, a.cells)) {
+        if (tid < D) {
+            a.out[((size_t)t * a.n_head + h) * D + tid] = __int_as_float(0x7fc00000);
+        }
+        return;
+    }
+    const int n_keys = kv_len + t;
+    int first, count;
+    visible(a, n_keys, first, count);
+
+    const int sub = lane & 7;
+    const int kid_w = lane >> 3;
+    const int grp = (D == 128) ? (sub >> 1) : sub;
+
+    float qv[kDpT];
+    {
+        const float *qh = a.q + ((size_t)t * a.n_head + h) * D + sub * kDpT;
+#pragma unroll
+        for (int c = 0; c < kWords; ++c) {
+            const float4 q4 = __ldg(reinterpret_cast<const float4 *>(qh) + c);
+            qv[c * 4 + 0] = q4.x * a.scale;
+            qv[c * 4 + 1] = q4.y * a.scale;
+            qv[c * 4 + 2] = q4.z * a.scale;
+            qv[c * 4 + 3] = q4.w * a.scale;
+        }
+    }
+
+    const bool linear = (a.ring == 0);
+    const size_t code_stride = (size_t)a.cells * D;
+    const size_t scale_stride = (size_t)a.cells * kGroups;
+    const signed char *k_base = a.k_codes + (size_t)kvh * code_stride + sub * kDpT;
+    const unsigned short *ks_base = a.k_scales + (size_t)kvh * scale_stride + grp;
+    const signed char *v_base = a.v_codes + (size_t)kvh * code_stride + sub * kDpT;
+    const unsigned short *vs_base = a.v_scales + (size_t)kvh * scale_stride + grp;
+
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+    float vo[kDpT];
+#pragma unroll
+    for (int i = 0; i < kDpT; ++i) {
+        vo[i] = 0.0f;
+    }
+
+    for (int base = 0; base < count; base += 32) {
+        const int key_rel = base + warp * 4 + kid_w;
+        float score = -INFINITY;
+        size_t cell = 0;
+        if (key_rel < count) {
+            cell = (size_t)(linear ? (first + key_rel) : cache_cell(a, first, key_rel));
+            const float ks = h2f(ld_cs_u16(ks_base + cell * kGroups));
+            const int *kc = reinterpret_cast<const int *>(k_base + cell * D);
+            float dot = 0.0f;
+#pragma unroll
+            for (int c = 0; c < kWords; ++c) {
+                float kf[4];
+                unpack4_f32_exact(kc[c], kf);
+                dot = fmaf(qv[c * 4 + 0], kf[0], dot);
+                dot = fmaf(qv[c * 4 + 1], kf[1], dot);
+                dot = fmaf(qv[c * 4 + 2], kf[2], dot);
+                dot = fmaf(qv[c * 4 + 3], kf[3], dot);
+            }
+            score = dot * ks;
+        }
+        score += __shfl_xor_sync(0xffffffffu, score, 1);
+        score += __shfl_xor_sync(0xffffffffu, score, 2);
+        score += __shfl_xor_sync(0xffffffffu, score, 4);
+        if (key_rel < count) {
+            const float m_new =
+                isfinite(score) ? fmaxf(m_run, score) : (m_run + score);
+            const float corr = (m_run == -INFINITY && !isnan(m_new)) ? 0.0f : expf(m_run - m_new);
+            const float p = expf(score - m_new);
+            m_run = m_new;
+            l_run = l_run * corr + p;
+            const float vs = h2f(ld_cs_u16(vs_base + cell * kGroups));
+            const float wv = p * vs;
+            const int *vc = reinterpret_cast<const int *>(v_base + cell * D);
+#pragma unroll
+            for (int c = 0; c < kWords; ++c) {
+                float vf[4];
+                unpack4_f32_exact(vc[c], vf);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    vo[c * 4 + k] = fmaf(wv, vf[k], vo[c * 4 + k] * corr);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int off = 8; off <= 16; off <<= 1) {
+        const float m_other = __shfl_xor_sync(0xffffffffu, m_run, off);
+        const float l_other = __shfl_xor_sync(0xffffffffu, l_run, off);
+        const float m_comb =
+            (isnan(m_run) || isnan(m_other)) ? (m_run + m_other) : fmaxf(m_run, m_other);
+        const float c_self =
+            (m_run == -INFINITY && !isnan(m_comb)) ? 0.0f : expf(m_run - m_comb);
+        const float c_other =
+            (m_other == -INFINITY && !isnan(m_comb)) ? 0.0f : expf(m_other - m_comb);
+        m_run = m_comb;
+        l_run = l_run * c_self + l_other * c_other;
+#pragma unroll
+        for (int i = 0; i < kDpT; ++i) {
+            const float vo_other = __shfl_xor_sync(0xffffffffu, vo[i], off);
+            vo[i] = vo[i] * c_self + vo_other * c_other;
+        }
+    }
+
+    if (kid_w == 0) {
+        if (sub == 0) {
+            s_m[warp] = m_run;
+            s_l[warp] = l_run;
+        }
+#pragma unroll
+        for (int i = 0; i < kDpT; ++i) {
+            s_o[warp][sub * kDpT + i] = vo[i];
+        }
+    }
+    __syncthreads();
+
+    if (tid < D) {
+        float M = s_m[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float mw = s_m[w];
+            M = (isnan(M) || isnan(mw)) ? (M + mw) : fmaxf(M, mw);
+        }
+        if (a.sinks != nullptr) {
+            const float ms = a.sinks[h];
+            M = (isnan(M) || isnan(ms)) ? (M + ms) : fmaxf(M, ms);
+        }
+        float w_warp[8];
+        float L = (a.sinks == nullptr) ? 0.0f : expf(a.sinks[h] - M);
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            w_warp[w] = (s_m[w] == -INFINITY && !isnan(M)) ? 0.0f : expf(s_m[w] - M);
+            L += s_l[w] * w_warp[w];
+        }
+        const int d = tid;
+        float sum_o = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            sum_o += s_o[w][d] * w_warp[w];
+        }
+        const float y = sum_o / L;
+        const float sig = a.proj == NULL
+                              ? 1.0f
+                              : 1.0f / (1.0f + expf(-a.proj[(size_t)t * a.ld + (size_t)h * 2 * D + D + d]));
+        const float out_val = y * sig;
+        a.out[((size_t)t * a.n_head + h) * D + d] = out_val;
+        store_out_q8_warp(a.out_q8, a.rounded_q8, t, a.n_head, D, h, d >> 5, out_val);
+    }
+}
 
 template <int D, bool kMany = false, int G = kGroup>
 Failure enqueue(const Args &a, cudaStream_t s) {
@@ -2224,44 +2424,79 @@ extern "C" size_t inference_cuda_attn_decode_q8_part_floats(int m, int n_kv_head
     return (size_t)m * n_kv_head * max_splits * kGroup * (2 + head_dim);
 }
 
-static int launch_decode(const inference_cuda_attn_decode_q8_args *in,
-    const float *sinks, void *stream, int *out_stage) {
+static Args make_decode_args(const inference_cuda_attn_decode_q8_args *in, const float *sinks,
+                             uint64_t sign_seed, void *out_q8, bool rounded_q8) {
+    return {(const float *)in->q,
+            (const float *)in->proj,
+            (const signed char *)in->k_codes,
+            (const unsigned short *)in->k_scales,
+            (const signed char *)in->v_codes,
+            (const unsigned short *)in->v_scales,
+            (const int *)in->kv_len,
+            (float *)in->part,
+            (float *)in->out,
+            in->ld,
+            in->m,
+            in->n_head,
+            in->n_kv_head,
+            in->cells,
+            in->max_splits,
+            in->min_keys,
+            in->window,
+            in->ring,
+            in->scale,
+            sinks,
+            nullptr,
+            sign_seed,
+            out_q8,
+            rounded_q8};
+}
+
+static int launch_decode_opts(const inference_cuda_attn_decode_q8_args *in, void *out_q8,
+                              bool rounded_q8, const float *sinks, uint64_t sign_seed, void *stream,
+                              int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
-        if (!valid(in) || (sinks != nullptr && !aligned_to(sinks, sizeof(float)))) {
+        if (!valid(in) || (sinks != nullptr && !aligned_to(sinks, sizeof(float))) ||
+            (out_q8 != nullptr && (!aligned_to(out_q8, 4) || ((in->n_head * in->head_dim) % 512 != 0)))) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
-        const Args a = {(const float *)in->q,
-                        (const float *)in->proj,
-                        (const signed char *)in->k_codes,
-                        (const unsigned short *)in->k_scales,
-                        (const signed char *)in->v_codes,
-                        (const unsigned short *)in->v_scales,
-                        (const int *)in->kv_len,
-                        (float *)in->part,
-                        (float *)in->out,
-                        in->ld,
-                        in->m,
-                        in->n_head,
-                        in->n_kv_head,
-                        in->cells,
-                        in->max_splits,
-                        in->min_keys,
-                        in->window,
-                        in->ring,
-                        in->scale, sinks};
+        const Args a = make_decode_args(in, sinks, sign_seed, out_q8, rounded_q8);
         const cudaStream_t s = (cudaStream_t)stream;
         const bool g4 = in->n_head == 4 * in->n_kv_head;
         const bool g16 = in->head_dim == 128 && in->n_head == 16 * in->n_kv_head;
-        const Failure failure = g4
-            ? (in->head_dim == 128 ? enqueue_g4<128>(a, s) : enqueue_g4<256>(a, s))
-            : (g16 ? enqueue<128, false, 16>(a, s)
-                   : (in->head_dim == 128 ? enqueue<128>(a, s) : enqueue<256>(a, s)));
+        const bool hadamard = sign_seed != inference::kHadamardSkipSeed;
+        if (!hadamard && a.max_splits == 1 && out_q8 != nullptr) {
+            if (in->head_dim == 128) {
+                attn_q8_short_k<128><<<dim3(a.n_head, a.m), 256, 0, s>>>(a);
+            } else {
+                attn_q8_short_k<256><<<dim3(a.n_head, a.m), 256, 0, s>>>(a);
+            }
+            Failure failure;
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+            report_stage(out_stage, failure.stage);
+            return (int)failure.err;
+        }
+        const Failure failure = hadamard
+            ? (g4 ? (in->head_dim == 128 ? enqueue_g4_hadamard<128>(a, s)
+                                         : enqueue_g4_hadamard<256>(a, s))
+                  : (g16 ? enqueue_hadamard<128, 16>(a, s)
+                         : (in->head_dim == 128 ? enqueue_hadamard<128>(a, s)
+                                                : enqueue_hadamard<256>(a, s))))
+            : (g4 ? (in->head_dim == 128 ? enqueue_g4<128>(a, s) : enqueue_g4<256>(a, s))
+                  : (g16 ? enqueue<128, false, 16>(a, s)
+                         : (in->head_dim == 128 ? enqueue<128>(a, s) : enqueue<256>(a, s))));
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
+}
+
+static int launch_decode(const inference_cuda_attn_decode_q8_args *in,
+    const float *sinks, void *stream, int *out_stage) {
+    return launch_decode_opts(in, nullptr, true, sinks, inference::kHadamardSkipSeed, stream,
+                              out_stage);
 }
 
 
@@ -2273,48 +2508,13 @@ extern "C" int inference_cuda_attn_decode_q8_launch(const inference_cuda_attn_de
 extern "C" int inference_cuda_attn_decode_q8_hadamard_launch(
     const inference_cuda_attn_decode_q8_args *in, const float *sinks, uint64_t sign_seed,
     void *stream, int *out_stage) {
-    if (sign_seed == inference::kHadamardSkipSeed) {
-        return launch_decode(in, sinks, stream, out_stage);
-    }
-    try {
-        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
-        if (!valid(in) || (sinks != nullptr && !aligned_to(sinks, sizeof(float)))) {
-            return INFERENCE_CUDA_INVALID_ARGUMENT;
-        }
-        Args a = {(const float *)in->q,
-                  (const float *)in->proj,
-                  (const signed char *)in->k_codes,
-                  (const unsigned short *)in->k_scales,
-                  (const signed char *)in->v_codes,
-                  (const unsigned short *)in->v_scales,
-                  (const int *)in->kv_len,
-                  (float *)in->part,
-                  (float *)in->out,
-                  in->ld,
-                  in->m,
-                  in->n_head,
-                  in->n_kv_head,
-                  in->cells,
-                  in->max_splits,
-                  in->min_keys,
-                  in->window,
-                  in->ring,
-                  in->scale,
-                  sinks};
-        a.sign_seed = sign_seed;
-        const cudaStream_t s = (cudaStream_t)stream;
-        const bool g4 = in->n_head == 4 * in->n_kv_head;
-        const bool g16 = in->head_dim == 128 && in->n_head == 16 * in->n_kv_head;
-        const Failure failure = g4
-            ? (in->head_dim == 128 ? enqueue_g4_hadamard<128>(a, s) : enqueue_g4_hadamard<256>(a, s))
-            : (g16 ? enqueue_hadamard<128, 16>(a, s)
-                   : (in->head_dim == 128 ? enqueue_hadamard<128>(a, s)
-                                          : enqueue_hadamard<256>(a, s)));
-        report_stage(out_stage, failure.stage);
-        return (int)failure.err;
-    } catch (...) {
-        return INFERENCE_CUDA_NATIVE_EXCEPTION;
-    }
+    return launch_decode_opts(in, nullptr, true, sinks, sign_seed, stream, out_stage);
+}
+
+extern "C" int inference_cuda_attn_decode_q8_with_q8_launch(
+    const inference_cuda_attn_decode_q8_args *in, void *out_q8, int rounded_q8, const float *sinks,
+    uint64_t sign_seed, void *stream, int *out_stage) {
+    return launch_decode_opts(in, out_q8, rounded_q8 != 0, sinks, sign_seed, stream, out_stage);
 }
 
 // The many-rows entry: n rows, each the single token of a sequence of its own (multi_row.h). The

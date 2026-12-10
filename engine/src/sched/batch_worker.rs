@@ -1085,12 +1085,29 @@ fn work_loop<E: ExecutorOps>(
     // the budget is never below the piece: a smaller one only slows every cold prompt, while a
     // stream waits at most one piece per tick.
     let iteration_rows = iteration_rows.max(prefill_chunk);
+    const CAPACITY_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
     shared.sync_session_capacity(executor.session_capacity_bounds());
+    let mut capacity_dirty = false;
+    let mut last_capacity_sync = Instant::now();
+    let mut prev_pool_free = pool.free.len();
+    let mut prev_slots_len = slots.len();
     loop {
         if shared.stop.load(Ordering::SeqCst) {
             break;
         }
-        shared.sync_session_capacity(executor.session_capacity_bounds());
+        let now_tick = Instant::now();
+        if slots.is_empty()
+            || capacity_dirty
+            || slots.len() != prev_slots_len
+            || pool.free.len() != prev_pool_free
+            || now_tick.duration_since(last_capacity_sync) >= CAPACITY_REFRESH_INTERVAL
+        {
+            shared.sync_session_capacity(executor.session_capacity_bounds());
+            capacity_dirty = false;
+            last_capacity_sync = now_tick;
+        }
+        prev_pool_free = pool.free.len();
+        prev_slots_len = slots.len();
         let async_in_flight = !disk_promoting.is_empty()
             || !disk_wait_queue.is_empty()
             || !promoted_ready.is_empty()
@@ -1284,6 +1301,7 @@ fn work_loop<E: ExecutorOps>(
                 crate::family::executor::BackgroundPhase::Prefill
             };
             executor.background_step_phase(phase);
+            capacity_dirty = true;
             if !executor.background_pending() {
                 sync_prefix_catalog(shared, executor);
             }
@@ -1576,6 +1594,7 @@ fn work_loop<E: ExecutorOps>(
                             Err(RecvTimeoutError::Timeout) => {
                                 if background || executor.background_pending() {
                                     executor.background_step();
+                                    capacity_dirty = true;
                                     shared.update_moe_heat(executor.moe_heat_report());
                                     shared.update_moe_evict(executor.moe_evict_report());
                                     if !executor.background_pending() {

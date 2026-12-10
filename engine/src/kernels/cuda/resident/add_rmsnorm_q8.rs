@@ -132,6 +132,17 @@ impl CudaContext {
         self.add_rmsnorm_q8_sized(stream, call, 0, 1024, true)
     }
 
+    /// [`Self::add_rmsnorm_q8`] with 128 threads in each row's block: enables 16-byte `float4`
+    /// loads and 2-thread `block_q8_1` packing at `n == 2048`, adding in another float order for
+    /// tolerance-gated lanes.
+    pub(crate) fn add_rmsnorm_q8_vec128(
+        &self,
+        stream: &DeviceStream,
+        call: AddNormQ8Call<'_>,
+    ) -> Result<(), EngError> {
+        self.add_rmsnorm_q8_sized(stream, call, 0, 128, true)
+    }
+
     fn add_rmsnorm_q8_sized(
         &self,
         stream: &DeviceStream,
@@ -185,9 +196,9 @@ impl CudaContext {
                 call.rows
             )));
         }
-        if !matches!(threads, 0 | 256 | 1024) {
+        if !matches!(threads, 0 | 128 | 256 | 1024) {
             return Err(EngError::BadRequest(format!(
-                "the CUDA add_rmsnorm_q8 takes 0, 256 or 1024 threads per block, got {threads}"
+                "the CUDA add_rmsnorm_q8 takes 0, 128, 256 or 1024 threads per block, got {threads}"
             )));
         }
         let need = add_rmsnorm_q8_needs(call.n, call.rows).ok_or_else(|| {

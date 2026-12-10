@@ -334,13 +334,16 @@ impl LoopStep<'_> {
         p0: usize,
         mut trace: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<(), EngError> {
-        walk::visits(&mut Walk(self), m, p0, |_, half| {
+        self.trace_active.set(trace.is_some());
+        let res = walk::visits(&mut Walk(self), m, p0, |_, half| {
             let rows = match half {
                 Half::Mixer => &self.rows.core.mix_out,
                 Half::Forward => &self.rows.core.resid[self.rows.core.cur.get()],
             };
             self.snap(&mut trace, rows)
-        })
+        });
+        self.trace_active.set(false);
+        res
     }
 
     /// What the shared projections of this step need. `exact` puts them on the decoding
@@ -369,6 +372,15 @@ impl LoopStep<'_> {
 impl Model for LoopStep<'_> {
     fn family(&self) -> &'static str {
         self.family
+    }
+
+    fn can_defer_forward_delta(&self, visit: usize) -> bool {
+        if self.trace_active.get() {
+            return false;
+        }
+        self.layers.get(visit + 1).is_some_and(|next| {
+            matches!(next.site, crate::family::step::recipe::Site::Plain) && next.norms[0].is_some()
+        })
     }
 
     fn layers(&self) -> &[Layer] {
@@ -515,11 +527,14 @@ impl Model for LoopStep<'_> {
                 sm_count: rows.nsm,
             }
         };
-        let dims = self
+        let mut dims = self
             .attn_slot_dims
             .get(slot)
             .copied()
             .unwrap_or(self.attn_dims);
+        if self.at_step_position(n) {
+            dims.row_splits = self.decode_row_splits(dims.row_splits, slot);
+        }
         let spec_opt = self.state.visit_spec(slot).ok();
         let visit_quantized = spec_opt.map_or(self.q8_kv, |s| s.is_quantized());
         let fallback_scales = if visit_quantized {

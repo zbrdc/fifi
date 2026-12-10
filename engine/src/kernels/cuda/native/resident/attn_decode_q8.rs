@@ -118,6 +118,16 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[link_name = "inference_cuda_attn_decode_q8_with_q8_launch"]
+    fn attn_decode_q8_with_q8_launch_raw(
+        args: *const AttnDecodeQ8ArgsRaw,
+        out_q8: *mut c_void,
+        rounded_q8: c_int,
+        sinks: *const f32,
+        sign_seed: u64,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
 }
 
 /// Zero the device-written kernel identity before a fixture leg.
@@ -349,7 +359,7 @@ pub(in crate::kernels::cuda) fn attn_decode_q8_launch(
     stream: &RawStream,
     io: AttnDecodeQ8Raw<'_>,
 ) -> Result<(), DeviceFailure> {
-    launch_inner(stream, io, None, None)
+    launch_inner(stream, io, None, None, None)
 }
 
 pub(in crate::kernels::cuda) fn attn_decode_q8_sinks_launch(
@@ -357,7 +367,7 @@ pub(in crate::kernels::cuda) fn attn_decode_q8_sinks_launch(
     io: AttnDecodeQ8Raw<'_>,
     sinks: RawRange<'_>,
 ) -> Result<(), DeviceFailure> {
-    launch_inner(stream, io, Some(sinks), None)
+    launch_inner(stream, io, None, Some(sinks), None)
 }
 
 pub(in crate::kernels::cuda) fn attn_decode_q8_hadamard_launch(
@@ -366,24 +376,66 @@ pub(in crate::kernels::cuda) fn attn_decode_q8_hadamard_launch(
     sinks: Option<RawRange<'_>>,
     sign_seed: u64,
 ) -> Result<(), DeviceFailure> {
-    launch_inner(stream, io, sinks, Some(sign_seed))
+    launch_inner(stream, io, None, sinks, Some(sign_seed))
+}
+
+pub(in crate::kernels::cuda) fn attn_decode_q8_with_q8_launch(
+    stream: &RawStream,
+    io: AttnDecodeQ8Raw<'_>,
+    out_q8: RawRange<'_>,
+    sinks: Option<RawRange<'_>>,
+    hadamard_seed: Option<u64>,
+) -> Result<(), DeviceFailure> {
+    launch_inner(stream, io, Some(out_q8), sinks, hadamard_seed)
 }
 
 fn launch_inner(
     stream: &RawStream,
     io: AttnDecodeQ8Raw<'_>,
+    out_q8: Option<RawRange<'_>>,
     sinks: Option<RawRange<'_>>,
     hadamard_seed: Option<u64>,
 ) -> Result<(), DeviceFailure> {
     check_attn(&io)?;
+    let need = needs(&io.ints, io.proj.is_some())?;
+    if let Some(q8) = &out_q8 {
+        let width = product(&[size(io.ints.n_head)?, size(io.ints.head_dim)?])?;
+        if !width.is_multiple_of(512) {
+            return Err(invalid_argument());
+        }
+        let q8_need = product(&[size(io.ints.m)?, width / 32, 36])?;
+        let q8_span = Span::of(q8, q8_need);
+        let apart_reads = Span::of(&io.q, need.q).apart(&q8_span)
+            && Span::of(&io.k_codes, need.codes).apart(&q8_span)
+            && Span::of(&io.k_scales, need.scales).apart(&q8_span)
+            && Span::of(&io.v_codes, need.codes).apart(&q8_span)
+            && Span::of(&io.v_scales, need.scales).apart(&q8_span)
+            && Span::of(&io.kv_len, 4).apart(&q8_span)
+            && io
+                .proj
+                .as_ref()
+                .is_none_or(|p| Span::of(p, need.proj).apart(&q8_span));
+        if q8.bytes < q8_need
+            || !q8.offset.is_multiple_of(4)
+            || !Span::of(&io.out, need.out).apart(&q8_span)
+            || !Span::of(&io.part, need.part).apart(&q8_span)
+            || !apart_reads
+        {
+            return Err(invalid_argument());
+        }
+    }
     if let Some(sinks) = &sinks {
         let bytes = product(&[size(io.ints.n_head)?, 4])?;
-        let need = needs(&io.ints, io.proj.is_some())?;
         let read = Span::of(sinks, bytes);
         if sinks.bytes < bytes
             || !sinks.offset.is_multiple_of(4)
             || !Span::of(&io.out, need.out).apart(&read)
             || !Span::of(&io.part, need.part).apart(&read)
+            || out_q8.as_ref().is_some_and(|q8| {
+                let w = io.ints.n_head as usize * io.ints.head_dim as usize;
+                let q8_need = (io.ints.m as usize) * (w / 32) * 36;
+                !Span::of(q8, q8_need).apart(&read)
+            })
         {
             return Err(invalid_argument());
         }
@@ -423,22 +475,34 @@ fn launch_inner(
     // `inference_cuda_free` synchronizes the device first. `args` lives across the call and the
     // entry copies it before returning. `stream` is live for the call.
     let status = unsafe {
-        match (hadamard_seed, sinks) {
-            (Some(seed), sinks) => attn_decode_q8_hadamard_launch_raw(
+        if let Some(q8) = out_q8 {
+            attn_decode_q8_with_q8_launch_raw(
                 &raw const args,
+                q8.address(),
+                c_int::from(super::rounded_q8_1()),
                 sinks.map_or(std::ptr::null(), |r| r.address().cast::<f32>().cast_const()),
-                seed,
+                hadamard_seed.unwrap_or(u64::MAX),
                 stream.0.as_ptr(),
                 &mut stage,
-            ),
-            (None, Some(sinks)) => attn_decode_q8_sinks_launch_raw(
-                &raw const args,
-                sinks.address().cast::<f32>().cast_const(),
-                stream.0.as_ptr(),
-                &mut stage,
-            ),
-            (None, None) => {
-                attn_decode_q8_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage)
+            )
+        } else {
+            match (hadamard_seed, sinks) {
+                (Some(seed), sinks) => attn_decode_q8_hadamard_launch_raw(
+                    &raw const args,
+                    sinks.map_or(std::ptr::null(), |r| r.address().cast::<f32>().cast_const()),
+                    seed,
+                    stream.0.as_ptr(),
+                    &mut stage,
+                ),
+                (None, Some(sinks)) => attn_decode_q8_sinks_launch_raw(
+                    &raw const args,
+                    sinks.address().cast::<f32>().cast_const(),
+                    stream.0.as_ptr(),
+                    &mut stage,
+                ),
+                (None, None) => {
+                    attn_decode_q8_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage)
+                }
             }
         }
     };

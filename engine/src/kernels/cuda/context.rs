@@ -232,6 +232,9 @@ pub(crate) struct CudaContext {
     /// Read-only IQ lookup table buffer uploaded once on first use of an in-house IQ1_S/IQ2_*
     /// routed-expert kernel.
     iq_expert_tables: RefCell<Option<DeviceBuffer>>,
+    /// Optional auxiliary stream + fork/done events initialized lazily outside graph capture for
+    /// independent multi-stream kernel overlap (`FIFI_CUDA_AUX_STREAM=0` disables).
+    aux_lane: OnceCell<(DeviceStream, DeviceEvent, DeviceEvent)>,
     /// Workspace allocations made, the first one included; tests compare it.
     #[cfg(test)]
     workspace_allocations: std::cell::Cell<usize>,
@@ -502,6 +505,7 @@ impl CudaContext {
             argmax_scratch: RefCell::new(None),
             exl3_table_regions: RefCell::new(Vec::new()),
             iq_expert_tables: RefCell::new(None),
+            aux_lane: OnceCell::new(),
             pinned_stage: RefCell::new(None),
             upload_ring: RefCell::new(None),
             #[cfg(test)]
@@ -528,6 +532,86 @@ impl CudaContext {
 
     pub(crate) fn ensure_usable(&self) -> Result<(), EngError> {
         super::ensure_usable(&TERMINAL)
+    }
+
+    /// Qualified default for `FIFI_CUDA_AUX_STREAM`: enabled automatically on discrete Ampere+
+    /// (`sm_80+`) CUDA devices where multi-stream graph forks overlap without integrated-SM
+    /// starvation; pre-Ampere and integrated UMA contexts remain opt-in.
+    pub(crate) fn aux_stream_qualified_default(integrated: bool, cc: Option<(u32, u32)>) -> bool {
+        !integrated && cc.is_some_and(|(major, _)| major >= 8)
+    }
+
+    /// Resolves `FIFI_CUDA_AUX_STREAM` (`env_override.unwrap_or(qualified_default)`), retaining
+    /// `0`/`off`/`false`/`no` rollback and `1`/`on`/`true`/`yes` opt-in while failing closed on
+    /// unrecognized values.
+    pub(crate) fn aux_stream_enabled_with(
+        integrated: bool,
+        cc: Option<(u32, u32)>,
+        raw_env: Option<&str>,
+    ) -> Result<bool, EngError> {
+        let default_on = Self::aux_stream_qualified_default(integrated, cc);
+        let Some(raw) = raw_env.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(default_on);
+        };
+        match raw.to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Ok(false),
+            "1" | "on" | "true" | "yes" => Ok(true),
+            other => Err(EngError::BadRequest(format!(
+                "FIFI_CUDA_AUX_STREAM={other:?} must be one of 0/off/false/no or 1/on/true/yes"
+            ))),
+        }
+    }
+
+    /// Initializes the optional auxiliary stream and fork/done events outside capture when
+    /// `FIFI_CUDA_AUX_STREAM` resolves enabled (`qualified_default` on discrete `sm_80+` CUDA).
+    pub(crate) fn ensure_aux_lane(&self) -> Result<(), EngError> {
+        if self.aux_lane.get().is_some() {
+            return Ok(());
+        }
+        static OVERRIDE: std::sync::OnceLock<Result<Option<bool>, String>> =
+            std::sync::OnceLock::new();
+        let env_override = *OVERRIDE
+            .get_or_init(|| match std::env::var("FIFI_CUDA_AUX_STREAM") {
+                Ok(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        Ok(None)
+                    } else {
+                        Self::aux_stream_enabled_with(false, Some((8, 0)), Some(trimmed))
+                            .map(Some)
+                            .map_err(|e| match e {
+                                EngError::BadRequest(msg) => msg,
+                                other => format!("{other:?}"),
+                            })
+                    }
+                }
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(e) => Err(format!("FIFI_CUDA_AUX_STREAM: {e}")),
+            })
+            .as_ref()
+            .map_err(|msg| EngError::BadRequest(msg.clone()))?;
+        let integrated = self.is_integrated().unwrap_or(true);
+        let cc = self
+            .device_attributes_cached()
+            .ok()
+            .map(|attrs| attrs.compute_capability);
+        let on = env_override.unwrap_or_else(|| Self::aux_stream_qualified_default(integrated, cc));
+        if !on {
+            return Ok(());
+        }
+        graph::ensure_closed("auxiliary stream setup")?;
+        if self.aux_lane.get().is_none() {
+            let s = self.stream()?;
+            let fork = self.event()?;
+            let done = self.event()?;
+            let _ = self.aux_lane.set((s, fork, done));
+        }
+        Ok(())
+    }
+
+    /// Returns the initialized auxiliary `(stream, fork_event, done_event)` when active.
+    pub(crate) fn aux_lane(&self) -> Option<&(DeviceStream, DeviceEvent, DeviceEvent)> {
+        self.aux_lane.get()
     }
 
     pub(crate) fn memory_info(&self) -> Result<MemoryInfo, EngError> {

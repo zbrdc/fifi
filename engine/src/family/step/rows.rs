@@ -307,6 +307,17 @@ pub(crate) trait Device: Copy + 'static {
         false
     }
 
+    /// Runs `aux_work` and `main_work` concurrently across a fork/done event pair when the
+    /// backend carries an auxiliary stream; falls back sequentially on single-stream backends.
+    fn fork_join<R>(
+        io: &StepIo<'_, Self>,
+        aux_work: impl FnOnce(&StepIo<'_, Self>) -> Result<(), EngError>,
+        main_work: impl FnOnce(&StepIo<'_, Self>) -> Result<R, EngError>,
+    ) -> Result<R, EngError> {
+        aux_work(io)?;
+        main_work(io)
+    }
+
     fn row_add(
         io: &StepIo<'_, Self>,
         out: Self::Range<'_>,
@@ -678,6 +689,35 @@ pub(crate) trait Device: Copy + 'static {
         part: &Self::Buffer,
         attended: Self::Range<'_>,
     ) -> Result<(), EngError>;
+
+    /// Like [`Self::rotary_attend`], optionally packing normalized `q8_1` activations into
+    /// `attended_q8` in the same launch (`Ok(true)` when packed so callers skip standalone
+    /// quantization).
+    #[allow(clippy::too_many_arguments)]
+    fn rotary_attend_q8(
+        io: &StepIo<'_, Self>,
+        dims: attend::Dims,
+        cache: attend::Cache<'_, Self>,
+        q8: Option<attend::Q8Attend<'_, Self>>,
+        ld: usize,
+        n: usize,
+        at: attend::At<'_, Self>,
+        has_gate: bool,
+        proj: Self::Range<'_>,
+        norms: Option<(Self::Range<'_>, Self::Range<'_>)>,
+        inv_freq: Option<Self::Range<'_>>,
+        sinks: Option<Self::Range<'_>>,
+        query: Self::Range<'_>,
+        part: &Self::Buffer,
+        attended: Self::Range<'_>,
+        _attended_q8: Option<&Self::Buffer>,
+    ) -> Result<bool, EngError> {
+        Self::rotary_attend(
+            io, dims, cache, q8, ld, n, at, has_gate, proj, norms, inv_freq, sinks, query, part,
+            attended,
+        )?;
+        Ok(false)
+    }
 
     /// One indexer-scored attention visit over `n` rows: the rotary read's append of the keys
     /// and values, then the indexer's queries, block scores and selection, and the attention
@@ -1151,6 +1191,37 @@ impl Device for Cuda {
 
     const SPARSE_ATTEND: bool = true;
 
+    fn fork_join<R>(
+        io: &StepIo<'_, Self>,
+        aux_work: impl FnOnce(&StepIo<'_, Self>) -> Result<(), EngError>,
+        main_work: impl FnOnce(&StepIo<'_, Self>) -> Result<R, EngError>,
+    ) -> Result<R, EngError> {
+        let Some((aux_stream, fork_ev, done_ev)) = io.ctx.aux_lane() else {
+            aux_work(io)?;
+            return main_work(io);
+        };
+        if io.stream.id() == aux_stream.id() {
+            aux_work(io)?;
+            return main_work(io);
+        }
+        io.stream.record(fork_ev)?;
+        aux_stream.wait(fork_ev)?;
+        let aux_io = StepIo {
+            stream: aux_stream,
+            ..*io
+        };
+        let aux_res = aux_work(&aux_io);
+        let main_res = if aux_res.is_ok() {
+            Some(main_work(io))
+        } else {
+            None
+        };
+        aux_stream.record(done_ev)?;
+        io.stream.wait(done_ev)?;
+        aux_res?;
+        main_res.expect("checked ok")
+    }
+
     fn buffer_bytes(buffer: &DeviceBuffer) -> usize {
         buffer.bytes()
     }
@@ -1244,6 +1315,9 @@ impl Device for Cuda {
         };
         if wide {
             return io.ctx.add_rmsnorm_q8_wide(io.stream, call);
+        }
+        if n <= WIDE_ROWS && norm.d == 2048 {
+            return io.ctx.add_rmsnorm_q8_vec128(io.stream, call);
         }
         io.ctx.add_rmsnorm_q8(io.stream, call)
     }
@@ -2430,6 +2504,31 @@ impl Device for Cuda {
         part: &DeviceBuffer,
         attended: DeviceRange<'_>,
     ) -> Result<(), EngError> {
+        Self::rotary_attend_q8(
+            io, dims, cache, q8, ld, n, at, has_gate, proj, norms, inv_freq, sinks, query, part,
+            attended, None,
+        )?;
+        Ok(())
+    }
+
+    fn rotary_attend_q8(
+        io: &StepIo<'_, Cuda>,
+        dims: attend::Dims,
+        cache: attend::Cache<'_, Cuda>,
+        q8: Option<attend::Q8Attend<'_, Cuda>>,
+        ld: usize,
+        n: usize,
+        at: attend::At<'_, Cuda>,
+        has_gate: bool,
+        proj: DeviceRange<'_>,
+        norms: Option<(DeviceRange<'_>, DeviceRange<'_>)>,
+        inv_freq: Option<DeviceRange<'_>>,
+        sinks: Option<DeviceRange<'_>>,
+        query: DeviceRange<'_>,
+        part: &DeviceBuffer,
+        attended: DeviceRange<'_>,
+        attended_q8: Option<&DeviceBuffer>,
+    ) -> Result<bool, EngError> {
         let cache_rows = cache.rows;
         let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
         let rope = CudaRopeParams {
@@ -2487,30 +2586,34 @@ impl Device for Cuda {
                                 io.family
                             )));
                         };
-                        return exec.rotary_row(
-                            io,
-                            dims,
-                            cache,
-                            q8_cfg,
-                            ld,
-                            n,
-                            p0,
-                            proj,
-                            norms,
-                            Some(inv_freq),
-                            query,
-                            part,
-                            attended,
-                            pos,
-                            kv_len,
-                            status,
-                        );
+                        return exec
+                            .rotary_row(
+                                io,
+                                dims,
+                                cache,
+                                q8_cfg,
+                                ld,
+                                n,
+                                p0,
+                                proj,
+                                norms,
+                                Some(inv_freq),
+                                query,
+                                part,
+                                attended,
+                                pos,
+                                kv_len,
+                                status,
+                            )
+                            .map(|()| false);
                     }
                     if let Some(cow) = q8_cfg.cow {
-                        return cow.rotary_row(
-                            io, dims, cache.slot, cache_rows, q8_cfg, ld, n, proj, norms, inv_freq,
-                            query, part, attended, pos, status,
-                        );
+                        return cow
+                            .rotary_row(
+                                io, dims, cache.slot, cache_rows, q8_cfg, ld, n, proj, norms,
+                                inv_freq, query, part, attended, pos, status,
+                            )
+                            .map(|()| false);
                     }
                     let use_packed = super::is_packed_kv_pair(
                         crate::family::kv_format::KvPlanePair::asymmetric(
@@ -2631,34 +2734,37 @@ impl Device for Cuda {
                             },
                         )?;
                         let splits = dims.row_splits.clamp(1, 128);
-                        return io.ctx.attn_packed_decode(
-                            io.stream,
-                            AttnPackedDecodeCall {
-                                q: query,
-                                k_plane,
-                                v_plane,
-                                k_sink,
-                                v_sink,
-                                part: part
-                                    .range(0, attn_packed_part_bytes_for(n, hq, splits, hd)?)?,
-                                out: attended,
-                                kv_len_ptr: Some(kv_len),
-                                proj: has_gate.then_some(proj),
-                                learned_sinks: sinks,
-                                sign_seed,
-                                scale: dims.scale,
-                                m: n,
-                                ld: if has_gate { ld } else { 0 },
-                                n_head: hq,
-                                n_kv_head: hkv,
-                                head_dim: hd,
-                                cells: cache_rows,
-                                kv_len: 0,
-                                splits,
-                                sink_tokens,
-                                apply_inverse_out: true,
-                            },
-                        );
+                        return io
+                            .ctx
+                            .attn_packed_decode(
+                                io.stream,
+                                AttnPackedDecodeCall {
+                                    q: query,
+                                    k_plane,
+                                    v_plane,
+                                    k_sink,
+                                    v_sink,
+                                    part: part
+                                        .range(0, attn_packed_part_bytes_for(n, hq, splits, hd)?)?,
+                                    out: attended,
+                                    kv_len_ptr: Some(kv_len),
+                                    proj: has_gate.then_some(proj),
+                                    learned_sinks: sinks,
+                                    sign_seed,
+                                    scale: dims.scale,
+                                    m: n,
+                                    ld: if has_gate { ld } else { 0 },
+                                    n_head: hq,
+                                    n_kv_head: hkv,
+                                    head_dim: hd,
+                                    cells: cache_rows,
+                                    kv_len: 0,
+                                    splits,
+                                    sink_tokens,
+                                    apply_inverse_out: true,
+                                },
+                            )
+                            .map(|()| false);
                     }
                     if cache.ring > 0 || cache.window.is_some() {
                         return Err(EngError::BadRequest(format!(
@@ -2764,7 +2870,7 @@ impl Device for Cuda {
                         part: part.range(0, attn_q8_part_bytes_for(n, hq, hd, dims.row_splits)?)?,
                         out: attended,
                     };
-                    if !tx.is_none() {
+                    let hadamard_seed = if !tx.is_none() {
                         if sinks.is_some() {
                             return Err(EngError::Backend {
                                 operation: "attn_decode_q8_hadamard",
@@ -2773,16 +2879,40 @@ impl Device for Cuda {
                                         .to_owned(),
                             });
                         }
-                        return io.ctx.attn_decode_q8_hadamard(
+                        Some(tx.layer_seed(cache.slot))
+                    } else {
+                        None
+                    };
+                    let width = hq * hd;
+                    let q8_out = if width.is_multiple_of(512)
+                        && let Some(buf) = attended_q8
+                    {
+                        let need = q8_1_bytes(width, n).ok_or_else(|| {
+                            EngError::BadRequest("q8_1 attended row size overflow".into())
+                        })?;
+                        Some(buf.range(0, need)?)
+                    } else {
+                        None
+                    };
+                    if let Some(out_q8) = q8_out {
+                        io.ctx.attn_decode_q8_with_q8(
                             io.stream,
                             call,
-                            tx.layer_seed(cache.slot),
-                        );
+                            Some(out_q8),
+                            sinks,
+                            hadamard_seed,
+                        )?;
+                        return Ok(true);
+                    }
+                    if let Some(seed) = hadamard_seed {
+                        io.ctx.attn_decode_q8_hadamard(io.stream, call, seed)?;
+                        return Ok(false);
                     }
                     return match sinks {
                         Some(sinks) => io.ctx.attn_decode_q8_sinks(io.stream, call, sinks),
                         None => io.ctx.attn_decode_q8(io.stream, call),
-                    };
+                    }
+                    .map(|()| false);
                 }
                 let f16_bytes = cache_rows
                     .checked_mul(hkv)
@@ -2934,7 +3064,7 @@ impl Device for Cuda {
                 run_res?;
                 k_fence?;
                 v_fence?;
-                Ok(())
+                Ok(false)
             }
             attend::At::Chunk { p0, sm_count } => {
                 let (f16_k_lease, f16_v_lease) = if q8.is_none() {
@@ -3368,7 +3498,7 @@ impl Device for Cuda {
                 run_res?;
                 k_fence?;
                 v_fence?;
-                Ok(())
+                Ok(false)
             }
         }
     }

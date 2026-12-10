@@ -25,6 +25,7 @@
 namespace {
 
 constexpr int kThreads = 256;  // add_rmsnorm_pack_k's block size (ops.cu)
+constexpr int kVec128Threads = 128;  // vectorized 16B-aligned 2048-wide block (another float order)
 // The opt-in block: a quarter of the strided rounds per row, another float order.
 constexpr int kWideThreads = 1024;
 constexpr int kMaxWidth = 32768;
@@ -49,6 +50,113 @@ __device__ __forceinline__ float block_sum(float v) {
   __syncthreads();
   v = lane < (int)blockDim.x / 32 ? red[lane] : 0.f;
   return warp_sum(v);
+}
+
+  /* Vectorized float4 path for 16B-aligned n == 2048 at 128 threads (16 contiguous floats per
+   * thread, 2 threads cooperating per 32-element block_q8_1 via 1 lane^1 shuffle and 4-byte
+   * qs stores). Adds in another float order than 256-thread strided accumulation. */
+template <bool RoundedQ8, bool WriteQ8 = true>
+__global__ void add_rmsnorm_q8_2048_f4_128_k(float * __restrict__ base_h,
+                                             const float *base_delta,
+                                             const float *w,
+                                             float eps,
+                                             float * __restrict__ base_norm_out,
+                                             block_q8_1 * __restrict__ base_y,
+                                             int64_t h_stride) {
+  const int64_t r = blockIdx.x;
+  const int tid = (int)threadIdx.x;
+  const int base = tid * 16;
+  float * __restrict__ h = base_h + r * h_stride + base;
+  const float *delta = base_delta != NULL ? base_delta + r * 2048 + base : NULL;
+  float * __restrict__ norm_out = base_norm_out + r * 2048 + base;
+  const float *wp = w + base;
+
+  float4 hv[4];
+  float4 wv[4];
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    hv[j] = reinterpret_cast<const float4 *>(h)[j];
+    wv[j] = __ldg(&reinterpret_cast<const float4 *>(wp)[j]);
+    if (delta != NULL) {
+      const float4 dv = __ldg(&reinterpret_cast<const float4 *>(delta)[j]);
+      hv[j].x += dv.x;
+      hv[j].y += dv.y;
+      hv[j].z += dv.z;
+      hv[j].w += dv.w;
+      reinterpret_cast<float4 *>(h)[j] = hv[j];
+    }
+    ss += hv[j].x * hv[j].x + hv[j].y * hv[j].y + hv[j].z * hv[j].z + hv[j].w * hv[j].w;
+  }
+
+  const float rstd = rsqrtf(block_sum(ss) / 2048.0f + eps);
+
+  float x[16];
+  float4 ov[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    ov[j].x = (hv[j].x * rstd) * wv[j].x;
+    ov[j].y = (hv[j].y * rstd) * wv[j].y;
+    ov[j].z = (hv[j].z * rstd) * wv[j].z;
+    ov[j].w = (hv[j].w * rstd) * wv[j].w;
+    reinterpret_cast<float4 *>(norm_out)[j] = ov[j];
+    x[j * 4 + 0] = ov[j].x;
+    x[j * 4 + 1] = ov[j].y;
+    x[j * 4 + 2] = ov[j].z;
+    x[j * 4 + 3] = ov[j].w;
+  }
+
+  if constexpr (WriteQ8) {
+    float amax = 0.f;
+    float sum = 0.f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      amax = fmaxf(amax, fabsf(x[i]));
+      sum += x[i];
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    block_q8_1 *blk = base_y + r * (2048 / kQk8_1) + (tid >> 1);
+    uint32_t *qs32 = reinterpret_cast<uint32_t *>(blk->qs) + (tid & 1) * 4;
+    if constexpr (RoundedQ8) {
+      const __half d_half = __float2half(amax / 127.0f);
+      const float d = __half2float(d_half);
+      const float id = d != 0.0f ? (1.0f / d) : 0.0f;
+      int qsum = 0;
+#pragma unroll
+      for (int widx = 0; widx < 4; ++widx) {
+        uint32_t packed = 0;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+          const int q_raw = __float2int_rn(x[widx * 4 + b] * id);
+          const int q_clamped = q_raw < -127 ? -127 : (q_raw > 127 ? 127 : q_raw);
+          qsum += q_clamped;
+          packed |= ((uint32_t)(uint8_t)(int8_t)q_clamped) << (b * 8);
+        }
+        qs32[widx] = packed;
+      }
+      qsum += __shfl_xor_sync(0xffffffffu, qsum, 1);
+      if ((tid & 1) == 0) {
+        blk->ds = __halves2half2(d_half, __float2half(d * (float)qsum));
+      }
+    } else {
+      sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+      const float d = amax / 127.0f;
+      const bool zero_scale = (amax == 0.0f || d == 0.0f);
+#pragma unroll
+      for (int widx = 0; widx < 4; ++widx) {
+        uint32_t packed = 0;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+          const int8_t q = zero_scale ? 0 : (int8_t)roundf(x[widx * 4 + b] / d);
+          packed |= ((uint32_t)(uint8_t)q) << (b * 8);
+        }
+        qs32[widx] = packed;
+      }
+      if ((tid & 1) == 0) {
+        blk->ds = make_half2(d, sum);
+      }
+    }
+  }
 }
 
 /* The fused producer: h += delta in place (when given), the f32 normalized row into norm_out
@@ -112,8 +220,8 @@ __global__ void add_rmsnorm_q8_k(float *base_h, const float *base_delta, const f
     return;
   }
 
-  /* General register-cached path for n <= 4096 (at most 16 iterations at 256 threads). */
-  if (n <= 4096) {
+  /* General register-cached path for n <= 16 * blockDim.x (at most 16 iterations per thread). */
+  if (n <= 16 * (int)blockDim.x) {
     float v_reg[16];
     float w_reg[16];
     float ss = 0.f;
@@ -199,7 +307,8 @@ int launch_add_rmsnorm_q8(const inference_cuda_add_rmsnorm_q8_args *args, void *
             !aligned(args->w, 4) || !aligned(args->norm_out, 16) ||
             (WriteQ8 && !aligned(args->q8, 4)) || args->h_stride < 0 ||
             (args->h_stride != 0 && args->h_stride < n) ||
-            (args->threads != 0 && args->threads != kThreads && args->threads != kWideThreads)) {
+            (args->threads != 0 && args->threads != kVec128Threads &&
+             args->threads != kThreads && args->threads != kWideThreads)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         // The kernel writes h, norm_out and (when WriteQ8) q8 (row-strided over `rows` blocks)
@@ -227,9 +336,17 @@ int launch_add_rmsnorm_q8(const inference_cuda_add_rmsnorm_q8_args *args, void *
                 }
             }
         }
-        add_rmsnorm_q8_k<RoundedQ8, WriteQ8><<<dim3((unsigned)rows), dim3((unsigned)(args->threads ? args->threads : kThreads)), 0, (cudaStream_t)stream>>>(
-            (float *)args->h, (const float *)args->delta, (const float *)args->w, n, args->eps,
-            (float *)args->norm_out, (block_q8_1 *)args->q8, h_stride);
+        if (args->threads == kVec128Threads && n == 2048 && (h_stride & 3) == 0 &&
+            aligned(args->h, 16) && (args->delta == NULL || aligned(args->delta, 16)) &&
+            aligned(args->w, 16)) {
+            add_rmsnorm_q8_2048_f4_128_k<RoundedQ8, WriteQ8><<<dim3((unsigned)rows), dim3(kVec128Threads), 0, (cudaStream_t)stream>>>(
+                (float *)args->h, (const float *)args->delta, (const float *)args->w, args->eps,
+                (float *)args->norm_out, (block_q8_1 *)args->q8, h_stride);
+        } else {
+            add_rmsnorm_q8_k<RoundedQ8, WriteQ8><<<dim3((unsigned)rows), dim3((unsigned)(args->threads ? args->threads : kThreads)), 0, (cudaStream_t)stream>>>(
+                (float *)args->h, (const float *)args->delta, (const float *)args->w, n, args->eps,
+                (float *)args->norm_out, (block_q8_1 *)args->q8, h_stride);
+        }
         Failure failure;
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);

@@ -86,8 +86,8 @@ pub(crate) struct LoopPrefixPath {
 pub(crate) struct LoopPart {
     // Declaration order is drop order: recorded graphs drop before the state and params buffers
     // whose device addresses they bake in.
-    replay: Replay<usize>,
-    tail_replay: Replay<usize>,
+    replay: super::DecodeReplayBuckets,
+    tail_replay: super::DecodeReplayBuckets,
     state: State,
     params: DeviceBuffer,
     dormant_session: Option<DormantSessionGuard>,
@@ -113,8 +113,8 @@ impl LoopPart {
 
     /// Drops any recorded single-token CUDA graphs held by this sequence part.
     pub(crate) fn invalidate_graphs(&mut self) {
-        self.replay = Replay::default();
-        self.tail_replay = Replay::default();
+        self.replay = super::DecodeReplayBuckets::default();
+        self.tail_replay = super::DecodeReplayBuckets::default();
     }
 
     #[cfg(test)]
@@ -475,8 +475,8 @@ impl LoopStep<'_> {
             .map_or(0, StepCowPool::backing_generation);
         let state_backing_generation = state.backing_generation();
         Ok(LoopPart {
-            replay: Replay::default(),
-            tail_replay: Replay::default(),
+            replay: super::DecodeReplayBuckets::default(),
+            tail_replay: super::DecodeReplayBuckets::default(),
             state,
             params,
             dormant_session,
@@ -578,8 +578,8 @@ impl LoopStep<'_> {
         let grown = part
             .state
             .grow_cuda(&self.ctx, &self.stream, &layout, part.fed)?;
-        part.replay = Replay::default();
-        part.tail_replay = Replay::default();
+        part.replay = super::DecodeReplayBuckets::default();
+        part.tail_replay = super::DecodeReplayBuckets::default();
         part.state = grown;
         part.state_backing_generation = part.state.backing_generation();
         part.cache_rows = cells;
@@ -1119,6 +1119,7 @@ impl LoopStep<'_> {
             )?;
 
             self.rows.core.cur.set(0);
+            self.rows.core.pending_forward_delta.set(false);
             self.rows.core.resid[0].write_at_enqueue(&self.stream, 0, &le_f32(embeds))?;
             let _guard = self.decode_heat_guard();
             walk::visits(&mut WindowWalk(self, &tables), m, 0, |_, _| Ok(()))

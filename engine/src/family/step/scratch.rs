@@ -186,6 +186,9 @@ pub(crate) struct Core<B = DefaultBuffer> {
     pub(crate) resid: [B; 2],
     /// Which plane of the pair holds the residual.
     pub(crate) cur: Cell<usize>,
+    /// True when a plain forward branch in `forward_out` is deferred to fold into the next layer's
+    /// mixer RMSNorm (`add_rmsnorm`), skipping a standalone `row_add_kernel` launch.
+    pub(crate) pending_forward_delta: Cell<bool>,
     pub(crate) normed: B,
     pub(crate) normed_q8: B,
     /// The mixer output rows and the feed-forward output rows, hidden wide.
@@ -210,6 +213,7 @@ impl<B> Core<B> {
         Ok(Self {
             resid: [a.floats(stream_rows)?, a.floats(stream_rows)?],
             cur: Cell::new(0),
+            pending_forward_delta: Cell::new(false),
             normed: a.floats(n * w.hidden)?,
             normed_q8: a.q8(w.hidden, n)?,
             mix_out: a.floats(n * w.hidden)?,
@@ -239,6 +243,7 @@ impl<B> Core<B> {
         Ok(Self {
             resid: [a.bytes(word)?, a.bytes(word)?],
             cur: Cell::new(0),
+            pending_forward_delta: Cell::new(false),
             normed: a.bytes(word)?,
             normed_q8: a.bytes(word)?,
             mix_out: a.floats(branch)?,

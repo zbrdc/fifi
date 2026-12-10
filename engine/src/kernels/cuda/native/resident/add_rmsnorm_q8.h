@@ -43,7 +43,7 @@ typedef struct inference_cuda_add_rmsnorm_q8_args {
     float eps;          /* finite, > 0 */
     int rows;           /* row count, 1..262144; one block per row */
     int h_stride;       /* f32 elements between rows of h: 0 = n, else >= n; delta, norm_out and q8 stay dense */
-    int threads;        /* threads per block: 0 or 256 = add_rmsnorm_pack_k's summation order; 1024 = another order */
+    int threads;        /* threads per block: 0 or 256 = add_rmsnorm_pack_k's summation order; 128 or 1024 = another order */
 } inference_cuda_add_rmsnorm_q8_args;
 
 #ifdef __cplusplus

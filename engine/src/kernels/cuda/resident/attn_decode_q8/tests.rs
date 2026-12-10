@@ -18,10 +18,13 @@
 //! Each refusal is checked by the text of its error, so a test fails when another check refuses
 //! the call instead of the one under test.
 
-use super::{AttnDecodeQ8Call, AttnQ8Shape, AttnSpan, AttnSplit, attn_q8_part_bytes};
+use super::{
+    AttnDecodeQ8Call, AttnQ8Shape, AttnSpan, AttnSplit, attn_q8_part_bytes, attn_q8_part_bytes_for,
+};
 use crate::EngError;
+use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
 use crate::kernels::cuda::testkit::{self, Rng, f16_bits, f16_to_f32};
-use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
+use crate::kernels::cuda::{CapturePlan, CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 
 /// The fallible upload of `bytes` for the Result-only device phases of this file: the shared
 /// `testkit` uploads panic, which must not happen while a device owner is alive.
@@ -3192,4 +3195,216 @@ fn attn_decode_q8_d128_group16_parity_ring_and_graph_replay() {
         );
     }
     eprintln!("attn_decode_q8_d128_group16 passed (worst rel err={worst_all:e})");
+}
+
+/// Direct single-pass `attn_decode_q8_with_q8(..., max_splits=1)` (`attn_q8_short_k`) matches split
+/// `attn_decode_q8` on both `out` and `out_q8` across `(D=128, G=8/16)` and `(D=256, G=4/8)`,
+/// `m=1` and `m=3`, `ring+window`, invalid `kv_len` NaN propagation, and CUDA Graph replay.
+#[test]
+fn attn_decode_q8_with_q8_direct_short_matches_split_across_geometries() {
+    if !testkit::device_present(
+        "attn_decode_q8_with_q8_direct_short_matches_split_across_geometries",
+    ) {
+        return;
+    }
+    let rig = Rig::new().expect("rig");
+    let ctx = &rig.ctx;
+    for (n_head, n_kv_head, head_dim, m, kv_len, window, ring) in [
+        (32usize, 2usize, 128usize, 1usize, 150i32, 0usize, 0usize),
+        (32, 2, 128, 3, 410, 256, 300),
+        (32, 4, 128, 1, 95, 0, 0),
+        (16, 2, 256, 1, 180, 0, 0),
+        (16, 4, 256, 2, 220, 0, 0),
+    ] {
+        let cells = if ring > 0 {
+            ring
+        } else {
+            (kv_len as usize).max(410) + m + 16
+        };
+        let spec = Spec {
+            split: AttnSplit {
+                max_splits: 1,
+                min_keys: 64,
+            },
+            ..Spec::other(head_dim, window as i64, ring as i64, cells, true)
+        };
+        let mut s = Spec {
+            m,
+            n_head,
+            n_kv_head,
+            kv_len,
+            cells,
+            ..spec
+        };
+        if !(s.n_head * s.head_dim).is_multiple_of(512) {
+            continue;
+        }
+        let p = problem(&s, true);
+        let q = upload_f32(ctx, &p.q).unwrap();
+        let proj = upload_f32(ctx, &p.proj).unwrap();
+        let k_codes = upload_bytes(ctx, &le_i8(&p.k_codes)).unwrap();
+        let k_scales = upload_bytes(ctx, &le16(&p.k_scales)).unwrap();
+        let v_codes = upload_bytes(ctx, &le_i8(&p.v_codes)).unwrap();
+        let v_scales = upload_bytes(ctx, &le16(&p.v_scales)).unwrap();
+        let kv_buf = upload_bytes(ctx, &kv_len.to_le_bytes()).unwrap();
+        let ref_split = AttnSplit {
+            max_splits: 16,
+            min_keys: 64,
+        };
+        let part_len = attn_q8_part_bytes_for(m, n_head, head_dim, ref_split.max_splits).unwrap();
+        let out_len = m * n_head * head_dim * 4;
+        let q8_len = q8_1_bytes(n_head * head_dim, m).unwrap();
+        let part = upload_filled(ctx, 0xFF, part_len).unwrap();
+        let out_ref = upload_filled(ctx, 0xAA, out_len).unwrap();
+        let out_dir = upload_filled(ctx, 0xBB, out_len).unwrap();
+        let q8_dir = upload_filled(ctx, 0xCC, q8_len).unwrap();
+        let q8_ref = upload_filled(ctx, 0xDD, q8_len).unwrap();
+
+        s.split = ref_split;
+        ctx.attn_decode_q8(
+            &rig.stream,
+            AttnDecodeQ8Call {
+                shape: s.shape(),
+                span: s.span(),
+                split: ref_split,
+                scale: s.scale(),
+                q: whole(&q).unwrap(),
+                proj: Some(whole(&proj).unwrap()),
+                k_codes: whole(&k_codes).unwrap(),
+                k_scales: whole(&k_scales).unwrap(),
+                v_codes: whole(&v_codes).unwrap(),
+                v_scales: whole(&v_scales).unwrap(),
+                kv_len: kv_buf.range(0, 4).unwrap(),
+                part: part.range(0, part_len).unwrap(),
+                out: out_ref.range(0, out_len).unwrap(),
+            },
+        )
+        .unwrap();
+        ctx.quantize_q8_1(
+            &rig.stream,
+            QuantizeCall {
+                x: whole(&out_ref).unwrap(),
+                y: whole(&q8_ref).unwrap(),
+                k: n_head * head_dim,
+                ncols: m,
+            },
+        )
+        .unwrap();
+
+        let dir_split = AttnSplit {
+            max_splits: 1,
+            min_keys: 64,
+        };
+        s.split = dir_split;
+        ctx.attn_decode_q8_with_q8(
+            &rig.stream,
+            AttnDecodeQ8Call {
+                shape: s.shape(),
+                span: s.span(),
+                split: dir_split,
+                scale: s.scale(),
+                q: whole(&q).unwrap(),
+                proj: Some(whole(&proj).unwrap()),
+                k_codes: whole(&k_codes).unwrap(),
+                k_scales: whole(&k_scales).unwrap(),
+                v_codes: whole(&v_codes).unwrap(),
+                v_scales: whole(&v_scales).unwrap(),
+                kv_len: kv_buf.range(0, 4).unwrap(),
+                part: part.range(0, part_len).unwrap(),
+                out: out_dir.range(0, out_len).unwrap(),
+            },
+            Some(whole(&q8_dir).unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        rig.stream.synchronize().unwrap();
+
+        let a = testkit::floats(&read_bytes(ctx, &out_ref, out_len).unwrap());
+        let b = testkit::floats(&read_bytes(ctx, &out_dir, out_len).unwrap());
+        let max_err = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-5,
+            "short_k mismatch for h={n_head} kvh={n_kv_head} d={head_dim} m={m} kv={kv_len}: {max_err:e}"
+        );
+        let q8_a = read_bytes(ctx, &q8_ref, q8_len).unwrap();
+        let q8_b = read_bytes(ctx, &q8_dir, q8_len).unwrap();
+        let max_q_diff = q8_a
+            .as_chunks::<36>()
+            .0
+            .iter()
+            .zip(q8_b.as_chunks::<36>().0.iter())
+            .flat_map(|(ba, bb)| {
+                ba[4..]
+                    .iter()
+                    .zip(&bb[4..])
+                    .map(|(&xa, &xb)| (xa as i8 as i32 - xb as i8 as i32).abs())
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_q_diff <= 1,
+            "short_k q8_1 max code diff {max_q_diff} for h={n_head} kvh={n_kv_head} d={head_dim} m={m}"
+        );
+
+        // CUDA Graph replay + invalid kv_len NaN check on MiniCPM5 geometry.
+        if n_head == 32 && n_kv_head == 2 && head_dim == 128 && m == 1 {
+            let run_dir = || -> Result<(), EngError> {
+                ctx.attn_decode_q8_with_q8(
+                    &rig.stream,
+                    AttnDecodeQ8Call {
+                        shape: s.shape(),
+                        span: s.span(),
+                        split: dir_split,
+                        scale: s.scale(),
+                        q: whole(&q)?,
+                        proj: Some(whole(&proj)?),
+                        k_codes: whole(&k_codes)?,
+                        k_scales: whole(&k_scales)?,
+                        v_codes: whole(&v_codes)?,
+                        v_scales: whole(&v_scales)?,
+                        kv_len: kv_buf.range(0, 4)?,
+                        part: part.range(0, part_len)?,
+                        out: out_dir.range(0, out_len)?,
+                    },
+                    Some(whole(&q8_dir)?),
+                    None,
+                    None,
+                )
+            };
+            let (graph, ()) = ctx
+                .capture(
+                    &rig.stream,
+                    CapturePlan {
+                        pins: &[],
+                        holds: Vec::new(),
+                    },
+                    run_dir,
+                )
+                .expect("capture short_k");
+            for &klen in &[1i32, 120, 410] {
+                kv_buf
+                    .write_at(&rig.stream, 0, &klen.to_le_bytes())
+                    .unwrap();
+                graph.launch(&rig.stream).unwrap();
+                rig.stream.synchronize().unwrap();
+                let g_out = testkit::floats(&read_bytes(ctx, &out_dir, out_len).unwrap());
+                assert!(g_out.iter().all(|v| v.is_finite()), "kv={klen} non-finite");
+            }
+            kv_buf
+                .write_at(&rig.stream, 0, &0i32.to_le_bytes())
+                .unwrap();
+            graph.launch(&rig.stream).unwrap();
+            rig.stream.synchronize().unwrap();
+            let nan_out = testkit::floats(&read_bytes(ctx, &out_dir, out_len).unwrap());
+            assert!(
+                nan_out.iter().all(|v| v.is_nan()),
+                "short_k invalid kv_len=0 must produce NaN"
+            );
+        }
+    }
 }

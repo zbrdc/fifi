@@ -96,6 +96,7 @@ __device__ inline float warp_max_r(float v) {
 // One warp per row of w; row n_expert is w_shared. Lane l sums the float4 columns l, l + 32, ...
 // with four running sums in column order, then the 32 lanes combine by an xor tree.
 // logits is [m][n_expert + 1]; the last column is the shared-gate dot.
+template <int Chunk = kLogitChunk>
 __global__ void __launch_bounds__(kLogitWarps * 32)
 router_logits_k(const float *x, const float *w, const float *w_shared, float *logits, int hidden,
                 int n_expert, int logit_stride) {
@@ -111,17 +112,17 @@ router_logits_k(const float *x, const float *w, const float *w_shared, float *lo
     const float4 *xr = reinterpret_cast<const float4 *>(x + (size_t)t * hidden);
     const int n4 = hidden / 4;
     float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
-    for (int base = 0; base < n4; base += 32 * kLogitChunk) {
-        float4 wv[kLogitChunk], xv[kLogitChunk];
+    for (int base = 0; base < n4; base += 32 * Chunk) {
+        float4 wv[Chunk], xv[Chunk];
 #pragma unroll
-        for (int j = 0; j < kLogitChunk; ++j) {
+        for (int j = 0; j < Chunk; ++j) {
             const int i = base + j * 32 + lane;
             const bool in = i < n4;
             wv[j] = in ? __ldg(wr + i) : make_float4(0.f, 0.f, 0.f, 0.f);
             xv[j] = in ? __ldg(xr + i) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
 #pragma unroll
-        for (int j = 0; j < kLogitChunk; ++j) {
+        for (int j = 0; j < Chunk; ++j) {
             acc.x = fmaf(wv[j].x, xv[j].x, acc.x);
             acc.y = fmaf(wv[j].y, xv[j].y, acc.y);
             acc.z = fmaf(wv[j].z, xv[j].z, acc.z);
@@ -131,6 +132,20 @@ router_logits_k(const float *x, const float *w, const float *w_shared, float *lo
     const float s = warp_sum_r((acc.x + acc.y) + (acc.z + acc.w));
     if (lane == 0) {
         logits[(size_t)t * logit_stride + e] = s;
+    }
+}
+
+void launch_router_logits(dim3 grid, cudaStream_t s, const float *x, const float *w,
+                          const float *w_shared, float *logits, int hidden, int n_expert,
+                          int logit_stride) {
+    if ((hidden % (4 * 32 * kLogitChunk)) == 0) {
+        // Hidden divides 512 float4 columns cleanly (0 trailing pad cols): Chunk=4 quarters
+        // register pressure (~48 regs vs 150) while preserving exact sequential fmaf order.
+        router_logits_k<4><<<grid, kLogitWarps * 32, 0, s>>>(
+            x, w, w_shared, logits, hidden, n_expert, logit_stride);
+    } else {
+        router_logits_k<kLogitChunk><<<grid, kLogitWarps * 32, 0, s>>>(
+            x, w, w_shared, logits, hidden, n_expert, logit_stride);
     }
 }
 
@@ -408,9 +423,498 @@ struct SelectArgs {
     int bias_profile = INFERENCE_CUDA_ROUTER_BIAS_KERNEL_ROUNDED;
 };
 
-/* Launches router_select_k with 8 experts per lane up to 256 experts, else 16. */
+/* Multi-warp biased-sigmoid selector: computes sigmoid(logit) (including 1:64 f64 exp under
+ * HostRounded) and logit+bias in parallel across all active threads (1 expert/thread up to 256),
+ * then runs exact warp-0 top_k selection in registers over MaxPer*32 slots. */
+__device__ __forceinline__ bool router_ranks_before(bool host_rounded, float a, int ia, float b, int ib) {
+    if (host_rounded && a == b && signbit(a) != signbit(b)) {
+        return !signbit(a);
+    }
+    return before(a, ia, b, ib);
+}
+
+/* Parallel multi-warp selector for Sigmoid+Biased with 32 < n_expert <= 256 and nwarps * top_k
+ * <= 128: evaluates sigmoid+bias in 1 expert/thread (using IEEE f32 expf inside l > -89 where
+ * exp(-double(l)) would otherwise overflow FLT_MAX anyway), bitonic-sorts each 32-expert warp in
+ * registers, writes top_k candidates per warp via a single __syncthreads_or barrier, and extracts
+ * the global top_k in warp 0 using per-lane pre-sorted MaxPer stacks and 5-step butterfly
+ * reductions (1 barrier total per token, 0 SMEM merge passes). */
+template <bool HostRounded, int MaxPer>
+__global__ void __launch_bounds__(256)
+router_select_sigmoid_biased_fast_k(const float *logits, int *ids, float *weights, float *shared_gate,
+                                    int *status, int n_expert, int top_k, int logit_stride,
+                                    const float *bias, float floor, float scale) {
+    static_assert(MaxPer >= 1 && MaxPer <= 4, "MaxPer must be 1..4 (up to 128 candidates)");
+    __shared__ float s_p[32 * MaxPer];
+    __shared__ float s_rank[32 * MaxPer];
+    __shared__ int s_idx[32 * MaxPer];
+    __shared__ float s_wsum[8];
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int nwarps = (int)blockDim.x >> 5;
+    const float *lg = logits + (size_t)t * logit_stride;
+    bool bad = false;
+    float my_p = 0.f;
+    float my_r = -INFINITY;
+    float zsum = 0.f;
+    if (tid < n_expert) {
+        const float l = lg[tid];
+        bad = !isfinite(l);
+        if constexpr (HostRounded) {
+            my_p = (l > -89.f) ? __fdiv_rn(1.f, __fadd_rn(1.f, expf(-l))) : 0.f;
+            my_r = __fadd_rn(my_p, bias[tid]);
+            bad |= !isfinite(my_r);
+        } else {
+            my_p = __fdiv_rn(1.f, __fadd_rn(1.f, expf(-l)));
+            my_r = __fadd_rn(my_p, bias[tid]);
+        }
+        zsum = my_p;
+    }
+    int my_i = tid;
+    if constexpr (!HostRounded) {
+        const float ws = warp_sum_r(zsum);
+        if (lane == 0) {
+            s_wsum[warp] = ws;
+        }
+    }
+#pragma unroll
+    for (int k = 2; k <= 32; k <<= 1) {
+        const bool asc = (k == 32) ? true : ((lane & k) == 0);
+#pragma unroll
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const float or_v = __shfl_xor_sync(0xffffffffu, my_r, j);
+            const float op_v = __shfl_xor_sync(0xffffffffu, my_p, j);
+            const int oi_v = __shfl_xor_sync(0xffffffffu, my_i, j);
+            const bool partner_hi = ((lane & j) != 0);
+            const bool swap_needed = partner_hi
+                ? (asc ? router_ranks_before(HostRounded, my_r, my_i, or_v, oi_v)
+                       : router_ranks_before(HostRounded, or_v, oi_v, my_r, my_i))
+                : (asc ? router_ranks_before(HostRounded, or_v, oi_v, my_r, my_i)
+                       : router_ranks_before(HostRounded, my_r, my_i, or_v, oi_v));
+            if (swap_needed) {
+                my_r = or_v;
+                my_p = op_v;
+                my_i = oi_v;
+            }
+        }
+    }
+    if (lane < top_k) {
+        const int dst = warp * top_k + lane;
+        s_rank[dst] = my_r;
+        s_p[dst] = my_p;
+        s_idx[dst] = my_i;
+    }
+    const bool any_bad = __syncthreads_or(bad);
+    if (tid >= 32) {
+        return;
+    }
+
+    const int total = nwarps * top_k;
+    float cr[MaxPer];
+    float cp[MaxPer];
+    int ci[MaxPer];
+#pragma unroll
+    for (int s = 0; s < MaxPer; ++s) {
+        const int pos = lane + s * 32;
+        if (pos < total) {
+            cr[s] = s_rank[pos];
+            cp[s] = s_p[pos];
+            ci[s] = s_idx[pos];
+        } else {
+            cr[s] = -INFINITY;
+            cp[s] = 0.f;
+            ci[s] = 0x7fffffff;
+        }
+    }
+    if constexpr (MaxPer >= 2) {
+        auto swap_cand = [&](int a, int b) {
+            if (router_ranks_before(HostRounded, cr[b], ci[b], cr[a], ci[a])) {
+                const float tr = cr[a];
+                const float tp = cp[a];
+                const int ti = ci[a];
+                cr[a] = cr[b];
+                cp[a] = cp[b];
+                ci[a] = ci[b];
+                cr[b] = tr;
+                cp[b] = tp;
+                ci[b] = ti;
+            }
+        };
+        if constexpr (MaxPer == 2) {
+            swap_cand(0, 1);
+        } else if constexpr (MaxPer == 3) {
+            swap_cand(0, 1);
+            swap_cand(1, 2);
+            swap_cand(0, 1);
+        } else if constexpr (MaxPer == 4) {
+            swap_cand(0, 1);
+            swap_cand(2, 3);
+            swap_cand(0, 2);
+            swap_cand(1, 3);
+            swap_cand(1, 2);
+        }
+    }
+
+    float out_p = 0.f;
+    int out_i = 0;
+    for (int k = 0; k < top_k; ++k) {
+        float br = cr[0];
+        int bi = ci[0];
+        int blane = lane;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float or_v = __shfl_xor_sync(0xffffffffu, br, off);
+            const int oi_v = __shfl_xor_sync(0xffffffffu, bi, off);
+            const int olane = __shfl_xor_sync(0xffffffffu, blane, off);
+            if (router_ranks_before(HostRounded, or_v, oi_v, br, bi)) {
+                br = or_v;
+                bi = oi_v;
+                blane = olane;
+            }
+        }
+        const float win_p = __shfl_sync(0xffffffffu, cp[0], blane);
+        if (lane == k) {
+            out_p = win_p;
+            out_i = bi;
+        }
+        if (lane == blane) {
+            if constexpr (MaxPer > 1) {
+#pragma unroll
+                for (int s = 0; s < MaxPer - 1; ++s) {
+                    cr[s] = cr[s + 1];
+                    cp[s] = cp[s + 1];
+                    ci[s] = ci[s + 1];
+                }
+            }
+            cr[MaxPer - 1] = -INFINITY;
+            cp[MaxPer - 1] = 0.f;
+            ci[MaxPer - 1] = 0x7fffffff;
+        }
+    }
+
+    float z = 0.f;
+    if constexpr (!HostRounded) {
+        z = warp_sum_r(lane < nwarps ? s_wsum[lane] : 0.f);
+    }
+    const float sum = warp_sum_r(lane < top_k ? out_p : 0.f);
+    const float g = shared_gate != NULL ? lg[n_expert] : 0.f;
+    const bool fault = any_bad || !isfinite(sum) || !isfinite(g) ||
+                       (!HostRounded && (!isfinite(z) || z <= 0.f || sum <= 0.f));
+    const float denominator = fmaxf(sum, floor);
+    if (lane < top_k) {
+        ids[(size_t)t * top_k + lane] = fault ? -1 : out_i;
+        const float weight = __fmul_rn(scale, __fdiv_rn(out_p, denominator));
+        weights[(size_t)t * top_k + lane] = fault ? 0.f : weight;
+    }
+    if (lane == 0) {
+        if (shared_gate != NULL) {
+            shared_gate[t] = fault ? 0.f : 1.f / (1.f + expf(-g));
+        }
+        if (fault) {
+            atomicOr(status, kRouterStatusBit);
+        }
+    }
+}
+
+/* Parallel 256-thread selector for Sigmoid+Biased with n_expert <= 256 and top_k <= 32:
+ * evaluates sigmoid+bias in 1 expert/thread (using fast f32 expf inside the non-overflowing
+ * domain, falling back to host_rounded_sigmoid only when -l >= 88 where expf(-l) hits +inf),
+ * then sorts all 256 padded entries via intra-warp register bitonic sort + 3 inter-warp SMEM
+ * stages, matching the sequential selector bit-for-bit on tie breaking. */
+template <bool HostRounded>
+__global__ void __launch_bounds__(256)
+router_select_sigmoid_biased_256_k(const float *logits, int *ids, float *weights, float *shared_gate,
+                                   int *status, int n_expert, int top_k, int logit_stride,
+                                   const float *bias, float floor, float scale) {
+    __shared__ float s_p[256];
+    __shared__ float s_rank[256];
+    __shared__ int s_idx[256];
+    __shared__ float s_wsum[8];
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const float *lg = logits + (size_t)t * logit_stride;
+    bool bad = false;
+    float my_p = 0.f;
+    float my_r = -INFINITY;
+    float zsum = 0.f;
+    if (tid < n_expert) {
+        const float l = lg[tid];
+        bad = !isfinite(l);
+        if constexpr (HostRounded) {
+            my_p = (l > -88.f) ? (1.f / (1.f + expf(-l))) : host_rounded_sigmoid(l);
+            my_r = __fadd_rn(my_p, bias[tid]);
+            bad |= !isfinite(my_r);
+        } else {
+            my_p = 1.f / (1.f + expf(-l));
+            my_r = __fadd_rn(my_p, bias[tid]);
+        }
+        zsum = my_p;
+    }
+    int my_i = tid;
+    if constexpr (!HostRounded) {
+        const float ws = warp_sum_r(zsum);
+        if ((tid & 31) == 0) {
+            s_wsum[tid >> 5] = ws;
+        }
+    }
+    const auto ranks_before = [](float a, int ia, float b, int ib) {
+        if constexpr (HostRounded) {
+            if (a == b && signbit(a) != signbit(b)) return !signbit(a);
+        }
+        return before(a, ia, b, ib);
+    };
+#pragma unroll
+    for (int k = 2; k <= 32; k <<= 1) {
+        const bool asc = ((tid & k) == 0);
+#pragma unroll
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const float or_v = __shfl_xor_sync(0xffffffffu, my_r, j);
+            const float op_v = __shfl_xor_sync(0xffffffffu, my_p, j);
+            const int oi_v = __shfl_xor_sync(0xffffffffu, my_i, j);
+            const bool partner_hi = ((tid & j) != 0);
+            const bool swap_needed = partner_hi
+                ? (asc ? ranks_before(my_r, my_i, or_v, oi_v)
+                       : ranks_before(or_v, oi_v, my_r, my_i))
+                : (asc ? ranks_before(or_v, oi_v, my_r, my_i)
+                       : ranks_before(my_r, my_i, or_v, oi_v));
+            if (swap_needed) {
+                my_r = or_v;
+                my_p = op_v;
+                my_i = oi_v;
+            }
+        }
+    }
+    s_rank[tid] = my_r;
+    s_p[tid] = my_p;
+    s_idx[tid] = my_i;
+    const bool any_bad = __syncthreads_or(bad);
+#pragma unroll
+    for (int k = 64; k <= 256; k <<= 1) {
+        const bool asc = ((tid & k) == 0);
+#pragma unroll
+        for (int j = k >> 1; j >= 32; j >>= 1) {
+            const int ixj = tid ^ j;
+            const float or_v = s_rank[ixj];
+            const float op_v = s_p[ixj];
+            const int oi_v = s_idx[ixj];
+            const bool partner_hi = ((tid & j) != 0);
+            const bool swap_needed = partner_hi
+                ? (asc ? ranks_before(my_r, my_i, or_v, oi_v)
+                       : ranks_before(or_v, oi_v, my_r, my_i))
+                : (asc ? ranks_before(or_v, oi_v, my_r, my_i)
+                       : ranks_before(my_r, my_i, or_v, oi_v));
+            if (swap_needed) {
+                my_r = or_v;
+                my_p = op_v;
+                my_i = oi_v;
+            }
+            __syncthreads();
+            s_rank[tid] = my_r;
+            s_p[tid] = my_p;
+            s_idx[tid] = my_i;
+            __syncthreads();
+        }
+#pragma unroll
+        for (int j = 16; j > 0; j >>= 1) {
+            const float or_v = __shfl_xor_sync(0xffffffffu, my_r, j);
+            const float op_v = __shfl_xor_sync(0xffffffffu, my_p, j);
+            const int oi_v = __shfl_xor_sync(0xffffffffu, my_i, j);
+            const bool partner_hi = ((tid & j) != 0);
+            const bool swap_needed = partner_hi
+                ? (asc ? ranks_before(my_r, my_i, or_v, oi_v)
+                       : ranks_before(or_v, oi_v, my_r, my_i))
+                : (asc ? ranks_before(or_v, oi_v, my_r, my_i)
+                       : ranks_before(my_r, my_i, or_v, oi_v));
+            if (swap_needed) {
+                my_r = or_v;
+                my_p = op_v;
+                my_i = oi_v;
+            }
+        }
+        if (k < 256) {
+            s_rank[tid] = my_r;
+            s_p[tid] = my_p;
+            s_idx[tid] = my_i;
+            __syncthreads();
+        }
+    }
+    if (tid >= 32) {
+        return;
+    }
+    const int lane = tid;
+    float z = 0.f;
+    if constexpr (!HostRounded) {
+        z = warp_sum_r(lane < 8 ? s_wsum[lane] : 0.f);
+    }
+    const float sum = warp_sum_r(lane < top_k ? my_p : 0.f);
+    const float g = shared_gate != NULL ? lg[n_expert] : 0.f;
+    const bool fault = any_bad || !isfinite(sum) || !isfinite(g) ||
+                       (!HostRounded && (!isfinite(z) || z <= 0.f || sum <= 0.f));
+    const float denominator = fmaxf(sum, floor);
+    if (lane < top_k) {
+        ids[(size_t)t * top_k + lane] = fault ? -1 : my_i;
+        const float weight = __fmul_rn(scale, __fdiv_rn(my_p, denominator));
+        weights[(size_t)t * top_k + lane] = fault ? 0.f : weight;
+    }
+    if (lane == 0) {
+        if (shared_gate != NULL) {
+            shared_gate[t] = fault ? 0.f : 1.f / (1.f + expf(-g));
+        }
+        if (fault) {
+            atomicOr(status, kRouterStatusBit);
+        }
+    }
+}
+
+template <bool HostRounded, int MaxPer>
+__global__ void __launch_bounds__(256)
+router_select_sigmoid_biased_k(const float *logits, int *ids, float *weights, float *shared_gate,
+                               int *status, int n_expert, int top_k, int logit_stride,
+                               const float *bias, float floor, float scale) {
+    __shared__ float s_p[kRouterMaxExperts];
+    __shared__ float s_rank[kRouterMaxExperts];
+    __shared__ float s_wsum[16];
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const float *lg = logits + (size_t)t * logit_stride;
+    bool bad = false;
+    float zsum = 0.f;
+    for (int e = tid; e < n_expert; e += (int)blockDim.x) {
+        const float l = lg[e];
+        bad |= !isfinite(l);
+        const float p = HostRounded ? host_rounded_sigmoid(l) : (1.f / (1.f + expf(-l)));
+        const float r = __fadd_rn(p, bias[e]);
+        if constexpr (HostRounded) {
+            bad |= !isfinite(r);
+        }
+        s_p[e] = p;
+        s_rank[e] = r;
+        zsum += p;
+    }
+    if constexpr (!HostRounded) {
+        const int lane = tid & 31, warp = tid >> 5;
+        const float ws = warp_sum_r(zsum);
+        if (lane == 0) {
+            s_wsum[warp] = ws;
+        }
+    }
+    const bool any_bad = __syncthreads_or(bad);
+    if (tid >= 32) {
+        return;
+    }
+    const int lane = tid;
+    float z = 0.f;
+    if constexpr (!HostRounded) {
+        const int nwarps = (int)blockDim.x >> 5;
+        z = warp_sum_r(lane < nwarps ? s_wsum[lane] : 0.f);
+    }
+    float p[MaxPer];
+    float rank[MaxPer];
+#pragma unroll
+    for (int k = 0; k < MaxPer; ++k) {
+        const int expert = k * 32 + lane;
+        p[k] = expert < n_expert ? s_p[expert] : -1.f;
+        rank[k] = expert < n_expert ? s_rank[expert] : -INFINITY;
+    }
+    const auto ranks_before = [](float a, int ia, float b, int ib) {
+        if constexpr (HostRounded) {
+            if (a == b && signbit(a) != signbit(b)) return !signbit(a);
+        }
+        return before(a, ia, b, ib);
+    };
+    float my_p = 0.f, sum = 0.f;
+    int my_i = -1;
+    for (int r = 0; r < top_k; ++r) {
+        float bp = -INFINITY;
+        int bi = 0x7fffffff;
+#pragma unroll
+        for (int k = 0; k < MaxPer; ++k) {
+            const float candidate = rank[k];
+            if (ranks_before(candidate, k * 32 + lane, bp, bi)) {
+                bp = candidate;
+                bi = k * 32 + lane;
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float op = __shfl_xor_sync(0xffffffffu, bp, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ranks_before(op, oi, bp, bi)) {
+                bp = op;
+                bi = oi;
+            }
+        }
+        float selected = 0.f;
+#pragma unroll
+        for (int k = 0; k < MaxPer; ++k) {
+            if (bi == k * 32 + lane) {
+                rank[k] = -INFINITY;
+                selected = p[k];
+            }
+        }
+        selected = __shfl_sync(0xffffffffu, selected, bi % 32);
+        sum = __fadd_rn(sum, selected);
+        if (lane == r) {
+            my_p = selected;
+            my_i = bi;
+        }
+    }
+    const float g = shared_gate != NULL ? lg[n_expert] : 0.f;
+    const bool fault = any_bad || !isfinite(sum) || !isfinite(g) ||
+                       (!HostRounded && (!isfinite(z) || z <= 0.f || sum <= 0.f));
+    const float denominator = fmaxf(sum, floor);
+    if (lane < top_k) {
+        ids[(size_t)t * top_k + lane] = fault ? -1 : my_i;
+        const float weight = __fmul_rn(scale, __fdiv_rn(my_p, denominator));
+        weights[(size_t)t * top_k + lane] = fault ? 0.f : weight;
+    }
+    if (lane == 0) {
+        if (shared_gate != NULL) {
+            shared_gate[t] = fault ? 0.f : 1.f / (1.f + expf(-g));
+        }
+        if (fault) {
+            atomicOr(status, kRouterStatusBit);
+        }
+    }
+}
+
+/* Launches router_select_k (or parallel multi-warp selector for Sigmoid+Biased) with up to 1
+ * expert per thread during sigmoid evaluation, matching single-warp ranking bit-for-bit. */
 template <bool Sigmoid, bool Biased = false, bool HostRounded = false>
 void launch_select(const SelectArgs &k, cudaStream_t s) {
+    if constexpr (Sigmoid && Biased) {
+        if (k.n_expert > 32 && k.n_expert <= 256 && k.top_k <= 32) {
+            const int nwarps = (k.n_expert + 31) / 32;
+            const int total = nwarps * k.top_k;
+            if (total <= 32) {
+                router_select_sigmoid_biased_fast_k<HostRounded, 1><<<k.m, nwarps * 32, 0, s>>>(
+                    k.logits, k.ids, k.weights, k.shared_gate, k.status, k.n_expert, k.top_k,
+                    k.logit_stride, k.bias, k.floor, k.scale);
+            } else if (total <= 64) {
+                router_select_sigmoid_biased_fast_k<HostRounded, 2><<<k.m, nwarps * 32, 0, s>>>(
+                    k.logits, k.ids, k.weights, k.shared_gate, k.status, k.n_expert, k.top_k,
+                    k.logit_stride, k.bias, k.floor, k.scale);
+            } else if (total <= 96) {
+                router_select_sigmoid_biased_fast_k<HostRounded, 3><<<k.m, nwarps * 32, 0, s>>>(
+                    k.logits, k.ids, k.weights, k.shared_gate, k.status, k.n_expert, k.top_k,
+                    k.logit_stride, k.bias, k.floor, k.scale);
+            } else if (total <= 128) {
+                router_select_sigmoid_biased_fast_k<HostRounded, 4><<<k.m, nwarps * 32, 0, s>>>(
+                    k.logits, k.ids, k.weights, k.shared_gate, k.status, k.n_expert, k.top_k,
+                    k.logit_stride, k.bias, k.floor, k.scale);
+            } else {
+                router_select_sigmoid_biased_256_k<HostRounded><<<k.m, 256, 0, s>>>(
+                    k.logits, k.ids, k.weights, k.shared_gate, k.status, k.n_expert, k.top_k,
+                    k.logit_stride, k.bias, k.floor, k.scale);
+            }
+            return;
+        }
+        if (k.n_expert > 256) {
+            router_select_sigmoid_biased_k<HostRounded, kRouterMaxExperts / 32>
+                <<<k.m, 256, 0, s>>>(k.logits, k.ids, k.weights, k.shared_gate, k.status,
+                                         k.n_expert, k.top_k, k.logit_stride, k.bias, k.floor,
+                                         k.scale);
+            return;
+        }
+    }
     if (k.n_expert <= kNarrowExperts) {
         router_select_k<Sigmoid, Biased, kNarrowExperts / 32, HostRounded><<<k.m, 32, 0, s>>>(
             k.logits, k.ids, k.weights, k.shared_gate, k.status, k.n_expert, k.top_k,
@@ -530,9 +1034,9 @@ extern "C" int inference_cuda_router_launch(const inference_cuda_router_args *a,
                 (float *)a->logits, a->hidden, a->n_expert, a->m, a->n_expert + 1);
         } else {
             const dim3 grid((rows + kLogitWarps - 1) / kLogitWarps, a->m);
-            router_logits_k<<<grid, kLogitWarps * 32, 0, s>>>(
-                (const float *)a->x, (const float *)a->w, (const float *)a->w_shared,
-                (float *)a->logits, a->hidden, a->n_expert, a->n_expert + 1);
+            launch_router_logits(grid, s, (const float *)a->x, (const float *)a->w,
+                                 (const float *)a->w_shared, (float *)a->logits, a->hidden,
+                                 a->n_expert, a->n_expert + 1);
         }
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         if (failure.ok()) {
@@ -562,8 +1066,8 @@ extern "C" int inference_cuda_router_logits_launch(const inference_cuda_router_l
                 a->x, a->w, NULL, a->logits, a->hidden, a->n_expert, a->m, a->n_expert);
         } else {
             const dim3 grid((a->n_expert + kLogitWarps - 1) / kLogitWarps, a->m);
-            router_logits_k<<<grid, kLogitWarps * 32, 0, s>>>(
-                a->x, a->w, NULL, a->logits, a->hidden, a->n_expert, a->n_expert);
+            launch_router_logits(grid, s, a->x, a->w, NULL, a->logits, a->hidden, a->n_expert,
+                                 a->n_expert);
         }
         Failure failure;
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
@@ -581,8 +1085,8 @@ extern "C" int inference_cuda_router_logits_strided_launch(const inference_cuda_
         if (!stream || !valid_strided_logits(a)) return INFERENCE_CUDA_INVALID_ARGUMENT;
         const cudaStream_t s = (cudaStream_t)stream;
         const dim3 grid((a->n_expert + kLogitWarps - 1) / kLogitWarps, a->m);
-        router_logits_k<<<grid, kLogitWarps * 32, 0, s>>>(
-            a->x, a->w, NULL, a->logits, a->hidden, a->n_expert, a->logit_stride);
+        launch_router_logits(grid, s, a->x, a->w, NULL, a->logits, a->hidden, a->n_expert,
+                             a->logit_stride);
         Failure failure;
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);

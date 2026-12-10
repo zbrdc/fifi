@@ -246,7 +246,7 @@ expert_q4k(const unsigned char *__restrict__ w_stack,
 
     float acc = 0.0f;
     float gate_acc = 0.0f;
-    constexpr int kUnroll = HasGate ? 1 : 2;
+    constexpr int kUnroll = 2;
 #pragma unroll kUnroll
     for (int sb = sb0; sb < n_sb; sb += kSbStep) {
         const unsigned char *act = x_base + static_cast<size_t>(sb * 8 + sub8) * kXBlock;
@@ -333,7 +333,7 @@ expert_q50(const unsigned char *__restrict__ w_stack,
 
     float acc = 0.0f;
     float gate_acc = 0.0f;
-    constexpr int kUnroll = HasGate ? 1 : 2;
+    constexpr int kUnroll = 2;
 #pragma unroll kUnroll
     for (int b = sub; b < n_blocks; b += LanesPerRow) {
         const unsigned char *act = x_base + static_cast<size_t>(b) * kXBlock;
@@ -529,7 +529,7 @@ expert_q80(const unsigned char *__restrict__ w_stack,
 
     float acc = 0.0f;
     float gate_acc = 0.0f;
-    constexpr int kUnroll = HasGate ? 1 : 2;
+    constexpr int kUnroll = 2;
 #pragma unroll kUnroll
     for (int b = sub; b < n_blocks; b += LanesPerRow) {
         const unsigned char *act = x_base + static_cast<size_t>(b) * kXBlock;
@@ -1276,7 +1276,8 @@ void launch_standard(int type, const unsigned char *w, const unsigned char *g,
     case kTypeQ4K: {
         const int n_sb = k / 256;
         const bool a16 = aligned(w, 16u) && (!HasGate || aligned(g, 16u));
-        const bool wide32 = total_rows <= 4096 && n_sb >= 8 && ((n_sb & 3) == 0);
+        const bool wide32 = total_rows <= 16384 && n_sb >= 8 && ((n_sb & 3) == 0);
+        const bool wide16 = (n_sb & 1) == 0;
         if (wide32) {
             const dim3 grid = grid_for(32);
             if (a16) {
@@ -1284,6 +1285,15 @@ void launch_standard(int type, const unsigned char *w, const unsigned char *g,
                     w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
             } else {
                 expert_q4k<HasGate, false, 32><<<grid, 128, 0, st>>>(
+                    w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
+            }
+        } else if (wide16) {
+            const dim3 grid = grid_for(16);
+            if (a16) {
+                expert_q4k<HasGate, true, 16><<<grid, 128, 0, st>>>(
+                    w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
+            } else {
+                expert_q4k<HasGate, false, 16><<<grid, 128, 0, st>>>(
                     w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
             }
         } else {
@@ -1317,7 +1327,7 @@ void launch_standard(int type, const unsigned char *w, const unsigned char *g,
         if (total_rows <= 4096 && n_sb >= 8 && ((n_sb & 3) == 0)) {
             expert_q6k<HasGate, 32><<<grid_for(32), 128, 0, st>>>(
                 w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
-        } else if (total_rows <= 8192 && n_sb >= 4 && ((n_sb & 1) == 0)) {
+        } else if (n_sb >= 2 && ((n_sb & 1) == 0)) {
             expert_q6k<HasGate, 16><<<grid_for(16), 128, 0, st>>>(
                 w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
         } else {

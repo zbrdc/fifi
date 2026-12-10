@@ -850,6 +850,12 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn tap(&self, _visit: usize, _half: Half, _stage: Stage) -> Result<(), EngError> {
         Ok(())
     }
+    /// True when a plain forward half at `visit` may defer its residual add into the next layer's
+    /// mixer RMSNorm. Callers that trace intermediate residuals or lack a plain next mixer norm must
+    /// keep `false`.
+    fn can_defer_forward_delta(&self, _visit: usize) -> bool {
+        false
+    }
 }
 
 /// The walk of a model over its layers on the build's [`DefaultDevice`].
@@ -932,6 +938,7 @@ impl<M: Model> Visits for Walk<'_, M> {
     fn begin(&mut self, n: usize) -> Result<(), EngError> {
         let (core, scale) = (self.0.core(), self.0.embed_scale());
         core.cur.set(0);
+        core.pending_forward_delta.set(false);
         self.0.begin(n)?;
         if scale == 1.0 {
             return Ok(());
@@ -974,19 +981,43 @@ impl<M: Model> Visits for Walk<'_, M> {
     fn read(&mut self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
         let (m, layer) = (self.0, DeviceWalk::new(self.0).layer(visit)?);
         let (core, io, h) = (m.core(), m.io(false), m.hidden());
-        let cur = &core.resid[core.cur.get()];
+        let cur_idx = core.cur.get();
+        let cur = &core.resid[cur_idx];
+        let pending_delta = core.pending_forward_delta.replace(false);
         let (x, delta) = match &layer.site {
             Site::Plain | Site::PostNorm { .. } => {
                 // A plain site adds the mixer rows at the feed-forward's apply; a post-norm
-                // site added them at the mixer's.
-                let branch = match half {
-                    Half::Mixer => None,
-                    Half::Forward if matches!(layer.site, Site::Plain) => {
-                        Some(core.mix_out.range(0, n * h * 4)?)
+                // site added them at the mixer's. When a plain forward half deferred its residual
+                // add across layers, fold it into the mixer RMSNorm (`forward_out`) here.
+                let (x_buf, branch) = match half {
+                    Half::Mixer if pending_delta => {
+                        if layer.norms[0].is_some() {
+                            (
+                                &core.resid[cur_idx],
+                                Some(core.forward_out.range(0, n * h * 4)?),
+                            )
+                        } else {
+                            let len = n * h;
+                            let next = 1 - cur_idx;
+                            site::add(
+                                &io,
+                                core.resid[next].range(0, len * 4)?,
+                                core.resid[cur_idx].range(0, len * 4)?,
+                                core.forward_out.range(0, len * 4)?,
+                                len,
+                            )?;
+                            core.cur.set(next);
+                            (&core.resid[next], None)
+                        }
                     }
-                    Half::Forward => None,
+                    Half::Mixer => (&core.resid[cur_idx], None),
+                    Half::Forward if matches!(layer.site, Site::Plain) => (
+                        &core.resid[cur_idx],
+                        Some(core.mix_out.range(0, n * h * 4)?),
+                    ),
+                    Half::Forward => (&core.resid[cur_idx], None),
                 };
-                (cur.range(0, n * h * 4)?, branch)
+                (x_buf.range(0, n * h * 4)?, branch)
             }
             Site::Routed { routers, fork } => {
                 let routed = m.routed_site()?;
@@ -1206,6 +1237,9 @@ impl<M: Model> Visits for Walk<'_, M> {
         let branch = walk.branch_rows(half);
         match &layer.site {
             Site::Plain if half == Half::Mixer => {}
+            Site::Plain if self.0.can_defer_forward_delta(visit) => {
+                core.pending_forward_delta.set(true);
+            }
             Site::Plain => {
                 let len = n * h;
                 let out = core.resid[next].range(0, len * 4)?;
@@ -1285,7 +1319,9 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
     }
 
     fn begin(&mut self, n: usize) -> Result<(), EngError> {
-        self.0.core().cur.set(0);
+        let core = self.0.core();
+        core.cur.set(0);
+        core.pending_forward_delta.set(false);
         self.0.begin(n)
     }
 

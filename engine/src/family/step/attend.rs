@@ -1297,17 +1297,46 @@ pub(crate) fn mix<D: Device>(
         )));
     };
     let proj = floats::<D>(rows.proj, n * ld)?;
-    for (role, weight, col_off) in [
-        ("attn_q", layer.q, 0),
-        ("attn_k", layer.k, q_rows),
-        ("attn_v", layer.v, q_rows + kv_rows),
-    ] {
-        let out = Out {
-            dst: proj,
-            ld,
-            col_off,
-        };
-        io.project_role_into(role, weight, rows.input, n, out)?;
+    // Only single-row decode guarantees disjoint column writes without shared `product_q8`/`fixup`.
+    if n == 1 && !io.exact {
+        D::fork_join(
+            io,
+            |aux_io| {
+                for (role, weight, col_off) in [
+                    ("attn_k", layer.k, q_rows),
+                    ("attn_v", layer.v, q_rows + kv_rows),
+                ] {
+                    let out = Out {
+                        dst: proj,
+                        ld,
+                        col_off,
+                    };
+                    aux_io.project_role_into(role, weight, rows.input, n, out)?;
+                }
+                Ok(())
+            },
+            |main_io| {
+                let out = Out {
+                    dst: proj,
+                    ld,
+                    col_off: 0,
+                };
+                main_io.project_role_into("attn_q", layer.q, rows.input, n, out)
+            },
+        )?;
+    } else {
+        for (role, weight, col_off) in [
+            ("attn_q", layer.q, 0),
+            ("attn_k", layer.k, q_rows),
+            ("attn_v", layer.v, q_rows + kv_rows),
+        ] {
+            let out = Out {
+                dst: proj,
+                ld,
+                col_off,
+            };
+            io.project_role_into(role, weight, rows.input, n, out)?;
+        }
     }
     let norms = match layer.norms {
         Some((q_norm, k_norm)) => Some((
@@ -1328,7 +1357,8 @@ pub(crate) fn mix<D: Device>(
         floats::<D>(rows.query, n * width)?,
         floats::<D>(attended_f32, n * width)?,
     );
-    D::rotary_attend(
+    let want_q8 = io.reads_q8(layer.o, rows.attended, n);
+    let fused_q8 = D::rotary_attend_q8(
         io,
         layer.dims(),
         cache,
@@ -1344,8 +1374,9 @@ pub(crate) fn mix<D: Device>(
         query,
         rows.part,
         attended,
+        want_q8.then_some(rows.attended.q8),
     )?;
-    if io.reads_q8(layer.o, rows.attended, n) {
+    if want_q8 && !fused_q8 {
         D::quantize_q8_1_rows(io, attended, rows.attended.q8, width, n)?;
     }
     io.project_role_into(

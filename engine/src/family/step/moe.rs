@@ -1146,269 +1146,288 @@ pub(super) fn forward_on_with_policy<D: Device>(
         None
     };
     let status = D::buffer_range(&sc.status, 0, D::buffer_bytes(&sc.status))?;
-    let gated = match (&names.rule, &sc.gated) {
-        (Router::Sigmoid { bias, rule }, _) => {
-            D::router_sigmoid(
-                io,
-                shape,
-                D::buffer_range(x_f32, 0, n * hidden * 4)?,
-                io.raw(&names.router)?,
-                bias.as_deref().map(|b| io.raw(b)).transpose()?,
-                *rule,
-                D::buffer_range(&sc.logits, 0, n * d.experts * 4)?,
-                D::buffer_range(&sc.ids, 0, n * used * 4)?,
-                D::buffer_range(&sc.weights, 0, n * used * 4)?,
-                status,
-            )?;
-            None
-        }
-        (Router::Softmax { shared_gate }, Some((gate, zero))) => {
-            let gate = D::buffer_range(gate, 0, n * 4)?;
-            D::router_softmax(
-                io,
-                shape,
-                D::buffer_range(x_f32, 0, n * hidden * 4)?,
-                io.raw(&names.router)?,
-                Some(io.raw(shared_gate)?),
-                D::buffer_range(&sc.logits, 0, n * (d.experts + 1) * 4)?,
-                D::buffer_range(&sc.ids, 0, n * used * 4)?,
-                D::buffer_range(&sc.weights, 0, n * used * 4)?,
-                Some(gate),
-                status,
-            )?;
-            Some((gate, D::buffer_range(zero, 0, n * hidden * 4)?))
-        }
-        (Router::Softmax { .. }, None) => {
-            return Err(EngError::BadRequest(format!(
-                "{}: the routed block has no rows for the shared expert's gate",
-                io.family
-            )));
-        }
-        (Router::SoftmaxOnly, _) => {
-            D::router_softmax(
-                io,
-                shape,
-                D::buffer_range(x_f32, 0, n * hidden * 4)?,
-                io.raw(&names.router)?,
-                None,
-                D::buffer_range(&sc.logits, 0, n * (d.experts + 1) * 4)?,
-                D::buffer_range(&sc.ids, 0, n * used * 4)?,
-                D::buffer_range(&sc.weights, 0, n * used * 4)?,
-                None,
-                status,
-            )?;
-            None
-        }
-    };
-    // The shared expert first when present (unless already executing concurrently on ANE): its
-    // output is the base the kept experts are summed onto; under Router::SoftmaxOnly, sc.shared
-    // remains all zeros.
-    if names.rule.has_shared() && ane_pending.is_none() {
-        let Some(shared) = shared else {
-            return Err(EngError::BadRequest(format!(
-                "{}: the routed block requires shared expert scratch",
-                io.family
-            )));
-        };
-        let [shared_gate, shared_up, shared_down] = &names.shared;
-        ffn::gated(
-            io,
-            ffn::Weights::named(io, shared_gate, shared_up, shared_down)?,
-            join,
-            x,
-            n,
-            shared,
-            &sc.shared,
-        )?;
-    }
-    let [gate, up, down] = &names.stacks;
-    let gu_row = used * 2 * inner * 4;
-    let stride = 2 * inner;
-    let decision = policy.decide(&MoeDispatchQuery {
-        exact: io.exact,
-        m: n,
-        hidden,
-        inner,
-        n_experts: d.experts,
-        used,
-        fused_swiglu_join: matches!(join, ffn::Join::Swiglu),
-        gate: D::moe_stack_profile(io, gate),
-        up: D::moe_stack_profile(io, up),
-        down: D::moe_stack_profile(io, down),
-        spread: RoutingSpread::ExpectedUniform,
-        residency: ExpertResidency::Resident,
-        workspace_preallocated: true,
-    });
-    let gate_up = decision.gate_up;
-    let down_grouped = decision.down;
-    tracing::trace!(
-        operation = "moe_grouped_dispatch",
-        resource = "moe_ffn",
-        mode = if gate_up && down_grouped {
-            "grouped"
-        } else if gate_up || down_grouped {
-            "mixed"
-        } else {
-            "loop"
-        },
-        reason = decision.reason.as_str(),
-        rows = n,
-        "resolved MoE chunk dispatch"
-    );
-    let ids = if gate_up || down_grouped {
-        Some(D::moe_grouped_picks(io, d, sc, n)?)
-    } else {
-        None
-    };
-    let expert_f32 = io.exact || D::EXPERT_READS_F32;
-    let fused_swiglu = !gate_up
+    let can_overlap = names.rule.has_shared()
+        && ane_pending.is_none()
+        && n <= 16
         && !io.exact
-        && matches!(join, ffn::Join::Swiglu)
-        && (expert_f32
-            || (!down_grouped && n * used <= 64 && inner >= 32 && inner.is_multiple_of(32)))
-        && D::moe_fused_swiglu_serves(io, gate, up);
-    if fused_swiglu {
-        let act_row = used * inner * 4;
-        let x_stride = q8(hidden, 1);
-        for t in 0..n {
-            let slot_ids = D::buffer_range(&sc.ids, t * used * 4, used * 4)?;
-            let x_row = if expert_f32 {
-                D::buffer_range(x_f32, t * hidden * 4, hidden * 4)?
+        && shared.is_some();
+    let mut shared = shared;
+    let [gate, up, down] = &names.stacks;
+    type SoftmaxGate<'a, D> = Option<(<D as Device>::Range<'a>, <D as Device>::Range<'a>)>;
+    let run_routed = |exec_io: &StepIo<'_, D>| -> Result<SoftmaxGate<'_, D>, EngError> {
+        let gated = match (&names.rule, &sc.gated) {
+            (Router::Sigmoid { bias, rule }, _) => {
+                D::router_sigmoid(
+                    exec_io,
+                    shape,
+                    D::buffer_range(x_f32, 0, n * hidden * 4)?,
+                    exec_io.raw(&names.router)?,
+                    bias.as_deref().map(|b| exec_io.raw(b)).transpose()?,
+                    *rule,
+                    D::buffer_range(&sc.logits, 0, n * d.experts * 4)?,
+                    D::buffer_range(&sc.ids, 0, n * used * 4)?,
+                    D::buffer_range(&sc.weights, 0, n * used * 4)?,
+                    status,
+                )?;
+                None
+            }
+            (Router::Softmax { shared_gate }, Some((gate, zero))) => {
+                let gate = D::buffer_range(gate, 0, n * 4)?;
+                D::router_softmax(
+                    exec_io,
+                    shape,
+                    D::buffer_range(x_f32, 0, n * hidden * 4)?,
+                    exec_io.raw(&names.router)?,
+                    Some(exec_io.raw(shared_gate)?),
+                    D::buffer_range(&sc.logits, 0, n * (d.experts + 1) * 4)?,
+                    D::buffer_range(&sc.ids, 0, n * used * 4)?,
+                    D::buffer_range(&sc.weights, 0, n * used * 4)?,
+                    Some(gate),
+                    status,
+                )?;
+                Some((gate, D::buffer_range(zero, 0, n * hidden * 4)?))
+            }
+            (Router::Softmax { .. }, None) => {
+                return Err(EngError::BadRequest(format!(
+                    "{}: the routed block has no rows for the shared expert's gate",
+                    exec_io.family
+                )));
+            }
+            (Router::SoftmaxOnly, _) => {
+                D::router_softmax(
+                    exec_io,
+                    shape,
+                    D::buffer_range(x_f32, 0, n * hidden * 4)?,
+                    exec_io.raw(&names.router)?,
+                    None,
+                    D::buffer_range(&sc.logits, 0, n * (d.experts + 1) * 4)?,
+                    D::buffer_range(&sc.ids, 0, n * used * 4)?,
+                    D::buffer_range(&sc.weights, 0, n * used * 4)?,
+                    None,
+                    status,
+                )?;
+                None
+            }
+        };
+        let gu_row = used * 2 * inner * 4;
+        let stride = 2 * inner;
+        let decision = policy.decide(&MoeDispatchQuery {
+            exact: exec_io.exact,
+            m: n,
+            hidden,
+            inner,
+            n_experts: d.experts,
+            used,
+            fused_swiglu_join: matches!(join, ffn::Join::Swiglu),
+            gate: D::moe_stack_profile(exec_io, gate),
+            up: D::moe_stack_profile(exec_io, up),
+            down: D::moe_stack_profile(exec_io, down),
+            spread: RoutingSpread::ExpectedUniform,
+            residency: ExpertResidency::Resident,
+            workspace_preallocated: true,
+        });
+        let gate_up = decision.gate_up;
+        let down_grouped = decision.down;
+        tracing::trace!(
+            operation = "moe_grouped_dispatch",
+            resource = "moe_ffn",
+            mode = if gate_up && down_grouped {
+                "grouped"
+            } else if gate_up || down_grouped {
+                "mixed"
             } else {
-                D::buffer_range(x.q8, t * x_stride, x_stride)?
-            };
-            let act_out = D::buffer_range(&sc.act, t * act_row, act_row)?;
-            D::matvec_expert_swiglu(
-                io,
-                io.native(gate)?,
-                io.native(up)?,
-                x_row,
-                slot_ids,
-                act_out,
-                ExpertStep {
-                    x_per_slot: false,
-                    y_slot_stride: inner,
-                    rows: inner,
-                    k: hidden,
-                    n_expert: d.experts,
-                    n_used: used,
-                },
-            )?;
-        }
-        if !expert_f32 && !down_grouped {
-            D::quantize_rows(
-                io,
-                D::buffer_range(&sc.act, 0, n * act_row)?,
-                D::buffer_range(&sc.act_q8, 0, q8(inner, n * used))?,
-                inner,
-                n * used,
-            )?;
-        }
-    } else {
-        if let Some(ids) = ids.as_ref().filter(|_| gate_up) {
-            D::moe_grouped_gate_up(
-                io,
-                [gate.as_str(), up.as_str()],
-                d,
-                ids,
-                D::buffer_range(x_f32, 0, n * hidden * 4)?,
-                sc,
-                n,
-            )?;
+                "loop"
+            },
+            reason = decision.reason.as_str(),
+            rows = n,
+            "resolved MoE chunk dispatch"
+        );
+        let ids = if gate_up || down_grouped {
+            Some(D::moe_grouped_picks(exec_io, d, sc, n)?)
         } else {
-            let gu_span = ((used - 1) * stride + inner) * 4;
+            None
+        };
+        let expert_f32 = exec_io.exact || D::EXPERT_READS_F32;
+        let fused_swiglu = !gate_up
+            && !exec_io.exact
+            && matches!(join, ffn::Join::Swiglu)
+            && (expert_f32
+                || (!down_grouped && n * used <= 64 && inner >= 32 && inner.is_multiple_of(32)))
+            && D::moe_fused_swiglu_serves(exec_io, gate, up);
+        if fused_swiglu {
+            let act_row = used * inner * 4;
             let x_stride = q8(hidden, 1);
             for t in 0..n {
                 let slot_ids = D::buffer_range(&sc.ids, t * used * 4, used * 4)?;
-                let row = if expert_f32 {
-                    ExpertInput::F32(D::buffer_range(x_f32, t * hidden * 4, hidden * 4)?)
+                let x_row = if expert_f32 {
+                    D::buffer_range(x_f32, t * hidden * 4, hidden * 4)?
                 } else {
-                    ExpertInput::Q8(D::buffer_range(x.q8, t * x_stride, x_stride)?)
+                    D::buffer_range(x.q8, t * x_stride, x_stride)?
                 };
-                for (name, offset) in [(gate, 0), (up, inner * 4)] {
-                    let y = D::buffer_range(&sc.gate_up, t * gu_row + offset, gu_span)?;
-                    D::matvec_expert(
-                        io,
-                        io.native(name)?,
-                        row,
-                        slot_ids,
-                        y,
-                        ExpertStep {
-                            x_per_slot: false,
-                            y_slot_stride: stride,
-                            rows: inner,
-                            k: hidden,
-                            n_expert: d.experts,
-                            n_used: used,
-                        },
-                    )?;
+                let act_out = D::buffer_range(&sc.act, t * act_row, act_row)?;
+                D::matvec_expert_swiglu(
+                    exec_io,
+                    exec_io.native(gate)?,
+                    exec_io.native(up)?,
+                    x_row,
+                    slot_ids,
+                    act_out,
+                    ExpertStep {
+                        x_per_slot: false,
+                        y_slot_stride: inner,
+                        rows: inner,
+                        k: hidden,
+                        n_expert: d.experts,
+                        n_used: used,
+                    },
+                )?;
+            }
+            if !expert_f32 && !down_grouped {
+                D::quantize_rows(
+                    exec_io,
+                    D::buffer_range(&sc.act, 0, n * act_row)?,
+                    D::buffer_range(&sc.act_q8, 0, q8(inner, n * used))?,
+                    inner,
+                    n * used,
+                )?;
+            }
+        } else {
+            if let Some(ids) = ids.as_ref().filter(|_| gate_up) {
+                D::moe_grouped_gate_up(
+                    exec_io,
+                    [gate.as_str(), up.as_str()],
+                    d,
+                    ids,
+                    D::buffer_range(x_f32, 0, n * hidden * 4)?,
+                    sc,
+                    n,
+                )?;
+            } else {
+                let gu_span = ((used - 1) * stride + inner) * 4;
+                let x_stride = q8(hidden, 1);
+                for t in 0..n {
+                    let slot_ids = D::buffer_range(&sc.ids, t * used * 4, used * 4)?;
+                    let row = if expert_f32 {
+                        ExpertInput::F32(D::buffer_range(x_f32, t * hidden * 4, hidden * 4)?)
+                    } else {
+                        ExpertInput::Q8(D::buffer_range(x.q8, t * x_stride, x_stride)?)
+                    };
+                    for (name, offset) in [(gate, 0), (up, inner * 4)] {
+                        let y = D::buffer_range(&sc.gate_up, t * gu_row + offset, gu_span)?;
+                        D::matvec_expert(
+                            exec_io,
+                            exec_io.native(name)?,
+                            row,
+                            slot_ids,
+                            y,
+                            ExpertStep {
+                                x_per_slot: false,
+                                y_slot_stride: stride,
+                                rows: inner,
+                                k: hidden,
+                                n_expert: d.experts,
+                                n_used: used,
+                            },
+                        )?;
+                    }
                 }
             }
-        }
-        let gu = D::buffer_range(&sc.gate_up, 0, n * gu_row)?;
-        let scratch = ffn::Scratch {
-            gate: Out {
-                dst: gu,
-                ld: stride,
-                col_off: 0,
-            },
-            up: Out {
-                dst: gu,
-                ld: stride,
-                col_off: inner,
-            },
-            // A swiglu writes its f32 rows first; the grouped down product, the exact route and
-            // f32-input backends read them too.
-            act: if down_grouped || expert_f32 || matches!(join, ffn::Join::Swiglu) {
-                Rows::both(&sc.act_q8, &sc.act)
-            } else {
-                Rows::q8(&sc.act_q8)
-            },
-        };
-        // Only the per-token q8_1 route needs quantized expert activations.
-        ffn::joined(
-            io,
-            join,
-            (n * used, inner),
-            scratch,
-            !down_grouped && !expert_f32,
-        )?;
-    }
-    let e_stride = q8(inner, 1);
-    if let Some(ids) = ids.as_ref().filter(|_| down_grouped) {
-        D::moe_grouped_down(io, down, d, ids, sc, n)?;
-    } else {
-        for t in 0..n {
-            let input = if expert_f32 {
-                ExpertInput::F32(D::buffer_range(
-                    &sc.act,
-                    t * used * inner * 4,
-                    used * inner * 4,
-                )?)
-            } else {
-                ExpertInput::Q8(D::buffer_range(
-                    &sc.act_q8,
-                    t * used * e_stride,
-                    used * e_stride,
-                )?)
-            };
-            D::matvec_expert(
-                io,
-                io.native(down)?,
-                input,
-                D::buffer_range(&sc.ids, t * used * 4, used * 4)?,
-                D::buffer_range(&sc.down, t * used * hidden * 4, used * hidden * 4)?,
-                ExpertStep {
-                    x_per_slot: true,
-                    y_slot_stride: hidden,
-                    rows: hidden,
-                    k: inner,
-                    n_expert: d.experts,
-                    n_used: used,
+            let gu = D::buffer_range(&sc.gate_up, 0, n * gu_row)?;
+            let scratch = ffn::Scratch {
+                gate: Out {
+                    dst: gu,
+                    ld: stride,
+                    col_off: 0,
                 },
+                up: Out {
+                    dst: gu,
+                    ld: stride,
+                    col_off: inner,
+                },
+                // A swiglu writes its f32 rows first; the grouped down product, the exact route and
+                // f32-input backends read them too.
+                act: if down_grouped || expert_f32 || matches!(join, ffn::Join::Swiglu) {
+                    Rows::both(&sc.act_q8, &sc.act)
+                } else {
+                    Rows::q8(&sc.act_q8)
+                },
+            };
+            // Only the per-token q8_1 route needs quantized expert activations.
+            ffn::joined(
+                exec_io,
+                join,
+                (n * used, inner),
+                scratch,
+                !down_grouped && !expert_f32,
             )?;
         }
-    }
+        let e_stride = q8(inner, 1);
+        if let Some(ids) = ids.as_ref().filter(|_| down_grouped) {
+            D::moe_grouped_down(exec_io, down, d, ids, sc, n)?;
+        } else {
+            for t in 0..n {
+                let input = if expert_f32 {
+                    ExpertInput::F32(D::buffer_range(
+                        &sc.act,
+                        t * used * inner * 4,
+                        used * inner * 4,
+                    )?)
+                } else {
+                    ExpertInput::Q8(D::buffer_range(
+                        &sc.act_q8,
+                        t * used * e_stride,
+                        used * e_stride,
+                    )?)
+                };
+                D::matvec_expert(
+                    exec_io,
+                    exec_io.native(down)?,
+                    input,
+                    D::buffer_range(&sc.ids, t * used * 4, used * 4)?,
+                    D::buffer_range(&sc.down, t * used * hidden * 4, used * hidden * 4)?,
+                    ExpertStep {
+                        x_per_slot: true,
+                        y_slot_stride: hidden,
+                        rows: hidden,
+                        k: inner,
+                        n_expert: d.experts,
+                        n_used: used,
+                    },
+                )?;
+            }
+        }
+        Ok(gated)
+    };
+    let gated = if can_overlap {
+        let shared_sc = shared.take().expect("checked");
+        let [shared_gate, shared_up, shared_down] = &names.shared;
+        let shared_weights = ffn::Weights::named(io, shared_gate, shared_up, shared_down)?;
+        D::fork_join(
+            io,
+            |aux_io| ffn::gated(aux_io, shared_weights, join, x, n, shared_sc, &sc.shared),
+            run_routed,
+        )?
+    } else {
+        if names.rule.has_shared() && ane_pending.is_none() {
+            let Some(shared_sc) = shared.take() else {
+                return Err(EngError::BadRequest(format!(
+                    "{}: the routed block requires shared expert scratch",
+                    io.family
+                )));
+            };
+            let [shared_gate, shared_up, shared_down] = &names.shared;
+            ffn::gated(
+                io,
+                ffn::Weights::named(io, shared_gate, shared_up, shared_down)?,
+                join,
+                x,
+                n,
+                shared_sc,
+                &sc.shared,
+            )?;
+        }
+        run_routed(io)?
+    };
     let shared_rows = D::buffer_range(&sc.shared, 0, n * hidden * 4)?;
     if let Some(pending) = ane_pending {
         D::ane_shared_finish(io, sc, pending, shared_rows)?;

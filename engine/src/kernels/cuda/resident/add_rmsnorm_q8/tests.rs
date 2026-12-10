@@ -239,6 +239,99 @@ fn add_rmsnorm_q8_wide_matches_the_256_thread_form() {
     }
 }
 
+/// The 128-thread vectorized `float4` path for 2048-wide rows matches the 256-thread form on
+/// both `norm_out` and `block_q8_1` (for both single-row and multi-row launches).
+#[test]
+fn add_rmsnorm_q8_vec128_matches_the_256_thread_form() {
+    if !testkit::device_present("add_rmsnorm_q8_vec128_matches_the_256_thread_form") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let (n, rows, eps) = (2048, 4, 1e-6);
+    let value = |i: usize, salt: u32| {
+        let mixed = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(salt) >> 8;
+        mixed as f32 / 16_777_216.0
+    };
+    let h: Vec<f32> = (0..n * rows).map(|i| value(i, 13) * 8.0 - 4.0).collect();
+    let delta: Vec<f32> = (0..n * rows).map(|i| value(i, 19) * 2.0 - 1.0).collect();
+    let weight: Vec<f32> = (0..n).map(|i| 0.5 + value(i, 23)).collect();
+
+    let need = add_rmsnorm_q8_needs(n, rows).expect("sizes");
+    let h_256 = testkit::upload_f32(&ctx, &h);
+    let d_dev = testkit::upload_f32(&ctx, &delta);
+    let w_dev = testkit::upload_f32(&ctx, &weight);
+    let norm_256 = testkit::upload_filled(&ctx, 0xAB, need.row);
+    let q8_256 = testkit::upload_filled(&ctx, 0xA5, need.q8);
+    ctx.add_rmsnorm_q8(
+        &stream,
+        AddNormQ8Call {
+            n,
+            eps,
+            h: h_256.range(0, need.row).expect("h range"),
+            delta: Some(d_dev.range(0, need.row).expect("d range")),
+            weight: w_dev.range(0, need.weight).expect("w range"),
+            norm_out: norm_256.range(0, need.row).expect("norm range"),
+            q8: q8_256.range(0, need.q8).expect("q8 range"),
+            rows,
+        },
+    )
+    .expect("queue add_rmsnorm_q8");
+
+    let h_128 = testkit::upload_f32(&ctx, &h);
+    let norm_128 = testkit::upload_filled(&ctx, 0xAB, need.row);
+    let q8_128 = testkit::upload_filled(&ctx, 0xA5, need.q8);
+    ctx.add_rmsnorm_q8_vec128(
+        &stream,
+        AddNormQ8Call {
+            n,
+            eps,
+            h: h_128.range(0, need.row).expect("h range"),
+            delta: Some(d_dev.range(0, need.row).expect("d range")),
+            weight: w_dev.range(0, need.weight).expect("w range"),
+            norm_out: norm_128.range(0, need.row).expect("norm range"),
+            q8: q8_128.range(0, need.q8).expect("q8 range"),
+            rows,
+        },
+    )
+    .expect("queue add_rmsnorm_q8_vec128");
+    stream.synchronize().expect("drain");
+
+    let h_256_bytes = testkit::read_bytes(&ctx, &h_256, need.row);
+    let h_128_bytes = testkit::read_bytes(&ctx, &h_128, need.row);
+    assert_eq!(h_128_bytes, h_256_bytes, "residual h differs");
+
+    let norm_a = as_f32(&testkit::read_bytes(&ctx, &norm_256, need.row));
+    let norm_b = as_f32(&testkit::read_bytes(&ctx, &norm_128, need.row));
+    let worst = norm_a
+        .iter()
+        .zip(&norm_b)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(worst < 1e-4, "norm_out differs by {worst:e}");
+
+    let q8_a = testkit::read_bytes(&ctx, &q8_256, need.q8);
+    let q8_b = testkit::read_bytes(&ctx, &q8_128, need.q8);
+    for block in 0..(rows * (n / 32)) {
+        let (d_a, s_a, q_a) = parse_block(&q8_a, block * 36);
+        let (d_b, s_b, q_b) = parse_block(&q8_b, block * 36);
+        assert!(
+            (d_a - d_b).abs() <= 1e-4 * d_a.max(1.0),
+            "block {block}: scales {d_a:e} {d_b:e}"
+        );
+        assert!(
+            (s_a - s_b).abs() <= 1e-2 * s_a.abs().max(1.0),
+            "block {block}: sums {s_a:e} {s_b:e}"
+        );
+        assert!(
+            q_a.iter()
+                .zip(q_b)
+                .all(|(x, y)| (x - y).unsigned_abs() <= 1),
+            "block {block}: counts {q_a:?} vs {q_b:?}"
+        );
+    }
+}
+
 fn launch_mine(
     ctx: &CudaContext,
     stream: &DeviceStream,
