@@ -4070,6 +4070,12 @@ impl<E: PartHost> PooledSessions<E> {
 impl<E: PartHost> ExecutorOps for PooledSessions<E> {
     type Session = PooledSession<E::Part>;
 
+    /// Scoring needs an exclusive lease over one session and a reset that cannot disturb peers.
+    /// The pool has neither, so it refuses explicitly rather than inheriting an accidental default.
+    fn supports_score(&self) -> bool {
+        false
+    }
+
     /// The wrapper adds pooling, not constraint enforcement: report the wrapped host's own answer.
     fn enforces_output_constraints(&self) -> bool {
         self.step.enforces_output_constraints()
@@ -5145,6 +5151,33 @@ mod tests {
             PooledSessions::new(Fake::new(false), DecodeSession::default(), 2, false)
                 .expect("engine");
         assert!(pooled.enforces_output_constraints());
+    }
+
+    /// Scoring is refused before the pool touches a session: the pooled step has no
+    /// exclusive scoring lease and must not advertise a capability it cannot serve.
+    #[test]
+    fn pooled_sessions_refuse_scoring_without_mutating_the_session() {
+        use crate::family::scoring::ScoreRequest;
+        use std::sync::atomic::AtomicBool;
+
+        let (mut pooled, mut session) =
+            PooledSessions::new(Fake::new(false), DecodeSession::default(), 2, false)
+                .expect("engine");
+        assert!(!pooled.supports_score());
+        let before = pooled.history(&session).to_vec();
+        let request = ScoreRequest {
+            prompt: vec![1],
+            continuation: vec![2],
+            top_n: 0,
+            include_prompt_logprobs: false,
+        };
+        let cancel = AtomicBool::new(false);
+        let error = pooled.score(&mut session, &request, &cancel).unwrap_err();
+        assert!(
+            matches!(&error, EngError::BadRequest(message) if message.contains("does not support token scoring")),
+            "{error:?}"
+        );
+        assert_eq!(pooled.history(&session), before);
     }
 
     use crate::tokenizer::{DecodeFinish, IncrementalDecoder, Tokenizer};

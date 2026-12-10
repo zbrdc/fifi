@@ -1231,7 +1231,7 @@ macro_rules! impl_serial_score {
         }
     };
 }
-#[cfg(feature = "native-mlx")]
+#[cfg(any(feature = "native-mlx", feature = "native-cuda"))]
 pub(crate) use impl_serial_score;
 
 /// Scores one prepared serial session through its existing [`TokenStepper`]. Validates the
@@ -1925,6 +1925,12 @@ impl<S: WindowModel, D: Drafter> SpeculativeDecode<S, D> {
 
 impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
     type Session = DecodeSession;
+
+    /// The speculative arm has no independent target logits row: scoring through it would
+    /// fabricate a target score. Refuse explicitly until a plain scoring arm is selected.
+    fn supports_score(&self) -> bool {
+        false
+    }
 
     fn check_prompt(&self, prompt_tokens: usize) -> Result<()> {
         session::check_prompt(prompt_tokens, self.context_limit)
@@ -5241,6 +5247,31 @@ mod tests {
             matches!(&error, EngError::BadRequest(message) if message.contains("does not support token scoring")),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn speculative_decode_refuses_scoring_without_mutating_the_session() {
+        use crate::family::speculate::driver::{RepeatDrafter, Speculator};
+        use std::sync::atomic::AtomicBool;
+
+        let mut spec = super::SpeculativeDecode::new(
+            Degraded,
+            Speculator::new(RepeatDrafter::new((1, 1), (2, 2)), 2),
+            vec![],
+            4,
+            8,
+        );
+        assert!(!spec.supports_score());
+        let mut session = DecodeSession::default();
+        let before = spec.history(&session).to_vec();
+        let request = score_request(vec![0], vec![1], false);
+        let cancel = AtomicBool::new(false);
+        let error = spec.score(&mut session, &request, &cancel).unwrap_err();
+        assert!(
+            matches!(&error, EngError::BadRequest(message) if message.contains("does not support token scoring")),
+            "{error:?}"
+        );
+        assert_eq!(spec.history(&session), before);
     }
 
     #[test]
