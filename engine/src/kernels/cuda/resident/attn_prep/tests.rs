@@ -1894,8 +1894,8 @@ fn attn_prep_rows_supports_d128_ungated_and_nope() {
             k_rows: d_kr.range(0, d_kr.bytes()).unwrap(),
             v_rows: d_vr.range(0, d_vr.bytes()).unwrap(),
             q: d_q.range(0, d_q.bytes()).unwrap(),
-            pos: d_params.range(0, 4).unwrap(),
-            status: d_params.range(8, 4).unwrap(),
+            pos: d_params.range(OFFSET_POS, 4).unwrap(),
+            status: d_params.range(OFFSET_STATUS, 4).unwrap(),
             inv_freq: None,
         },
     )
@@ -1905,7 +1905,10 @@ fn attn_prep_rows_supports_d128_ungated_and_nope() {
     let mut qb = vec![0u8; d_q.bytes()];
     ctx.download(&d_params, &mut pb).unwrap();
     ctx.download(&d_q, &mut qb).unwrap();
-    assert_eq!(i32::from_le_bytes([pb[8], pb[9], pb[10], pb[11]]) & 4, 4);
+    assert_eq!(
+        i32::from_le_bytes(pb[OFFSET_STATUS..OFFSET_STATUS + 4].try_into().unwrap()) & 4,
+        4
+    );
     assert!(from_bytes(&qb).iter().all(|v| v.is_nan()));
     testkit::record_gpu_passed("attn_prep_rows_supports_d128_ungated_and_nope");
 }
