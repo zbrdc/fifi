@@ -2098,7 +2098,9 @@ impl<'a> LoopStep<'a> {
     ) -> Result<(), EngError> {
         self.stream.synchronize()?;
         let layout = self.state_layout_for(cells)?;
-        let grown = self.state.grow_cuda(&self.ctx, &self.stream, &layout, fed)?;
+        let grown = self
+            .state
+            .grow_cuda(&self.ctx, &self.stream, &layout, fed)?;
         self.replay = Replay::default();
         self.tail_replay = Replay::default();
         self.state = grown;
