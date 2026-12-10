@@ -967,3 +967,178 @@ fn window_answer_phase_transition_preserves_request_local_isolation_and_cancella
         "cancelled slot 2 resets cleanly"
     );
 }
+
+#[test]
+fn window_device_draw_stands_down_for_grammar_and_min_tokens_with_solo_parity() {
+    use crate::tokenizer::{AllowedTokenSet, LazyGrammarConfig, LazyGrammarController};
+
+    let tok = tokenizer();
+    let grammar_ctrl = || {
+        LazyGrammarController::new(
+            LazyGrammarConfig::new(VOCAB, 32, vec![]),
+            AllowedTokenSet::new(vec![1, 2], vec![]),
+        )
+        .into_boxed()
+    };
+
+    // Prompt 12 -> next_of(12) = 15 (EOS), so min_tokens=4 must suppress EOS on step 0 & stand down
+    // device draws cleanly even though slot 2 is greedy unconstrained.
+    let solo_of = |prompt: &[u32],
+                   make_gen: &dyn Fn() -> GenerationState|
+     -> (Vec<u32>, String, Option<String>) {
+        let mut f = Rows::new(1);
+        let mut s = RowSession::default();
+        f.prefill(&mut s, prompt).unwrap();
+        let mut g = make_gen();
+        let mut out = Vec::new();
+        loop {
+            let b = f.decode(&mut s, &mut g).unwrap();
+            out.extend_from_slice(&b.tokens);
+            if b.finish.is_some() {
+                break;
+            }
+        }
+        (
+            out,
+            g.sampler.state_digest(),
+            g.sampler.grammar_state_digest(),
+        )
+    };
+
+    let make_g0 = || {
+        GenerationState::with_sampler(
+            IncrementalDecoder::new(&tok),
+            Sampler::greedy().with_lazy_grammar(grammar_ctrl()),
+        )
+        .with_max_tokens(4)
+    };
+    let make_g1 = || {
+        GenerationState::new(IncrementalDecoder::new(&tok))
+            .with_min_tokens(4)
+            .with_max_tokens(5)
+    };
+    let make_g2 = || GenerationState::new(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+
+    let solo0 = solo_of(&[1, 3], &make_g0);
+    let solo1 = solo_of(&[1, 12], &make_g1);
+    let solo2 = solo_of(&[1, 2], &make_g2);
+
+    let mut family = Rows::new(3);
+    family.device_draw = true;
+    let mut s0 = RowSession::default();
+    let mut s1 = RowSession::default();
+    let mut s2 = RowSession::default();
+    family.prefill(&mut s0, &[1, 3]).unwrap();
+    family.prefill(&mut s1, &[1, 12]).unwrap();
+    family.prefill(&mut s2, &[1, 2]).unwrap();
+    let mut g0 = make_g0();
+    let mut g1 = make_g1();
+    let mut g2 = make_g2();
+
+    let mut out = [Vec::new(), Vec::new(), Vec::new()];
+    let mut done = [false; 3];
+    while done != [true, true, true] {
+        let mut s_refs = Vec::new();
+        let mut g_refs = Vec::new();
+        let mut map = Vec::new();
+        for (i, (s, g)) in [&mut s0, &mut s1, &mut s2]
+            .into_iter()
+            .zip([&mut g0, &mut g1, &mut g2])
+            .enumerate()
+        {
+            if !done[i] {
+                map.push(i);
+                s_refs.push(s);
+                g_refs.push(g);
+            }
+        }
+        let batch = decode_window(&mut family, &mut s_refs, &mut g_refs).unwrap();
+        for (pos, res) in batch.into_iter().enumerate() {
+            let b = res.unwrap();
+            let slot = map[pos];
+            out[slot].extend_from_slice(&b.tokens);
+            if b.finish.is_some() {
+                done[slot] = true;
+            }
+        }
+    }
+    assert_eq!(
+        family.drawn_calls, 0,
+        "mixed grammar / min_tokens window must stand down device_draw"
+    );
+    assert!(family.step_calls > 0);
+    assert!(out[0].iter().all(|t| [1, 2].contains(t)));
+    assert!(out[1].iter().take(4).all(|t| *t != EOS));
+    assert_eq!(
+        (
+            out[0].clone(),
+            g0.sampler.state_digest(),
+            g0.sampler.grammar_state_digest()
+        ),
+        solo0
+    );
+    assert_eq!(
+        (
+            out[1].clone(),
+            g1.sampler.state_digest(),
+            g1.sampler.grammar_state_digest()
+        ),
+        solo1
+    );
+    assert_eq!(
+        (
+            out[2].clone(),
+            g2.sampler.state_digest(),
+            g2.sampler.grammar_state_digest()
+        ),
+        solo2
+    );
+}
+
+#[test]
+fn window_never_leaks_banned_tokens_on_early_done_growth_refusal_or_step_error() {
+    let tok = tokenizer();
+    let mut family = Rows::new(4);
+    let mut s0 = RowSession::default();
+    let mut s1 = RowSession::default();
+    let mut s2 = RowSession::default();
+    let mut s3 = RowSession::default();
+    family.prefill(&mut s0, &[1, 2]).unwrap();
+    family.prefill(&mut s1, &[1, 3]).unwrap();
+    family.prefill(&mut s2, &[1, 4]).unwrap();
+    family.prefill(&mut s3, &[1, 5]).unwrap();
+    family.growth_error_on = Some(3);
+    family.fail_after_step = Some(EngError::Backend {
+        operation: "window",
+        message: "injected step error".into(),
+    });
+
+    let mut g0 = GenerationState::new(IncrementalDecoder::new(&tok))
+        .with_min_tokens(5)
+        .with_max_tokens(5);
+    g0.cancel.store(true, Ordering::SeqCst); // Done in prepare_row
+    let mut g1 = GenerationState::new(IncrementalDecoder::new(&tok))
+        .with_min_tokens(5)
+        .with_max_tokens(5); // Fails row_growth before admission
+    let mut g2 = GenerationState::new(IncrementalDecoder::new(&tok))
+        .with_min_tokens(5)
+        .with_max_tokens(5); // Admitted, fails inside step_window
+    let mut g3 = GenerationState::new(IncrementalDecoder::new(&tok))
+        .with_min_tokens(5)
+        .with_max_tokens(5); // Admitted, fails inside step_window
+
+    let err = decode_window(
+        &mut family,
+        &mut [&mut s0, &mut s1, &mut s2, &mut s3],
+        &mut [&mut g0, &mut g1, &mut g2, &mut g3],
+    )
+    .expect_err("step_rows error surfaces");
+    assert!(matches!(err, EngError::Backend { .. }), "{err:?}");
+
+    for (idx, g) in [&g0, &g1, &g2, &g3].into_iter().enumerate() {
+        assert!(
+            !g.sampler.has_banned_tokens(),
+            "slot {idx} leaked banned_tokens after failed/early-exit decode_window"
+        );
+    }
+}

@@ -1568,6 +1568,11 @@ impl MetalTokenStepper {
 impl TokenStepper for MetalTokenStepper {
     const OPERATION: &'static str = "metal step";
 
+    /// Apple Metal paths await verified Mac runtime qualification for output constraints.
+    fn enforces_output_constraints(&self) -> bool {
+        false
+    }
+
     fn feed(&mut self, token: u32) -> Result<(), EngError> {
         self.feed_rows(&[token])
     }

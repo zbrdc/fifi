@@ -464,6 +464,12 @@ impl CpuForward {
 impl TokenStepper for CpuForward {
     const OPERATION: &'static str = "inkling2_text";
 
+    /// Apple Metal Inkling paths await verified Mac runtime qualification for output constraints.
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    fn enforces_output_constraints(&self) -> bool {
+        !self.has_metal()
+    }
+
     fn feed(&mut self, token: u32) -> Result<(), EngError> {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         self.maybe_probe_decode_vram_pressure()?;

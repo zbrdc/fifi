@@ -662,6 +662,10 @@ impl<D: PooledDeviceStep> TokenStepper for PooledStepHost<D> {
         self.stepper.fed()
     }
 
+    fn enforces_output_constraints(&self) -> bool {
+        self.stepper.enforces_output_constraints()
+    }
+
     fn reset(&mut self) -> Result<(), EngError> {
         self.stepper.reset()
     }
@@ -689,6 +693,10 @@ impl<D: PooledDeviceStep> TokenStepper for PooledStepHost<D> {
 
 impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
     type Session = DecodeSession;
+
+    fn enforces_output_constraints(&self) -> bool {
+        TokenStepper::enforces_output_constraints(&self.stepper)
+    }
 
     fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
         self.stepper.stepper_layer_visit_report()
@@ -6454,5 +6462,150 @@ mod tests {
             shared.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
             10 * GIB
         );
+    }
+
+    #[test]
+    fn pooled_step_host_delegates_enforces_output_constraints_to_device_step() {
+        use crate::family::mem::resource_ledger::ResourceLedger;
+        use crate::family::pooled_sessions::PooledSessions;
+        use crate::family::session::{StoreLimits, TokenStepper};
+
+        struct CapMock {
+            enforces: bool,
+        }
+
+        struct CapPart {
+            cells: usize,
+            fed: usize,
+            failed: bool,
+        }
+
+        impl DeviceStep for CapMock {
+            const OPERATION: &'static str = "cap_mock";
+            fn enforces_output_constraints(&self) -> bool {
+                self.enforces
+            }
+            fn feed_rows(&mut self, _tokens: &[u32], _pos: usize) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn takes_tokens(&self) -> bool {
+                false
+            }
+            fn decode_token(
+                &mut self,
+                _token: u32,
+                _pos: usize,
+                _sampler_vocab: usize,
+            ) -> Result<u32, EngError> {
+                Ok(0)
+            }
+            fn reset(&mut self) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn reset_running(&mut self) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn kept_bytes(&self) -> u64 {
+                0
+            }
+            fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+                Ok(Kept {
+                    rows,
+                    parts: Vec::new(),
+                })
+            }
+            fn put_back(&mut self, _kept: &Kept) -> Result<(), EngError> {
+                Ok(())
+            }
+        }
+
+        impl PooledDeviceStep for CapMock {
+            type Part = CapPart;
+            type PrefixPath = u64;
+            const LABEL: &'static str = "cap_mock";
+            fn prefix_path(&self) -> u64 {
+                1
+            }
+            fn context_cells(&self) -> usize {
+                64
+            }
+            fn ceiling_cells(&self) -> usize {
+                64
+            }
+            fn vocab_rows(&self) -> usize {
+                16
+            }
+            fn new_part(&mut self, cells: usize) -> Result<CapPart, EngError> {
+                Ok(CapPart {
+                    cells,
+                    fed: 0,
+                    failed: false,
+                })
+            }
+            fn swap_part(&mut self, _part: &mut CapPart) {}
+            fn grow_part(&mut self, part: &mut CapPart, cells: usize) -> Result<(), EngError> {
+                part.cells = cells;
+                Ok(())
+            }
+            fn part_cells(part: &CapPart) -> usize {
+                part.cells
+            }
+            fn part_fed(part: &CapPart) -> usize {
+                part.fed
+            }
+            fn part_cursor_mut(part: &mut CapPart) -> (&mut usize, &mut bool) {
+                (&mut part.fed, &mut part.failed)
+            }
+            fn part_bytes_at(&self, _cells: usize) -> u64 {
+                0
+            }
+            fn free_device_bytes(&self) -> Option<u64> {
+                None
+            }
+            fn snapshot_shape(&self) -> SnapshotShape {
+                SnapshotShape::for_test(None, None, vec![true], 2, 64, false)
+            }
+            fn snapshot_bytes(&self, _fed: usize) -> Result<usize, EngError> {
+                Ok(0)
+            }
+            fn sync_for_reclaim(&mut self) -> Result<(), EngError> {
+                Ok(())
+            }
+        }
+
+        let no_prefix = StoreLimits {
+            roots: 0,
+            entries: 0,
+        };
+        for expected in [false, true] {
+            let shared = Arc::new(ResourceLedger::discrete(1 << 30, 1 << 30));
+            let (exec, _s) = finish_pooled_step_host_with_ledger(
+                CapMock { enforces: expected },
+                vec![1],
+                16,
+                16,
+                1,
+                true,
+                SnapshotShape::for_test(None, None, vec![true], 2, 64, false),
+                no_prefix,
+                None,
+                None,
+                shared,
+            )
+            .expect("pooled host");
+            assert_eq!(<PooledSessions<PooledStepHost<CapMock>> as ExecutorOps>::enforces_output_constraints(&exec), expected);
+            assert_eq!(
+                <PooledStepHost<CapMock> as ExecutorOps>::enforces_output_constraints(
+                    exec.step_ref()
+                ),
+                expected
+            );
+            assert_eq!(
+                <PooledStepHost<CapMock> as TokenStepper>::enforces_output_constraints(
+                    exec.step_ref()
+                ),
+                expected
+            );
+        }
     }
 }

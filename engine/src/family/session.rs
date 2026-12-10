@@ -73,6 +73,11 @@ pub(crate) trait TokenStepper {
         let logits = self.logits(token)?;
         sample_logits(Self::OPERATION, &logits, sampler, sampler_vocab)
     }
+    /// Whether every constrained token this stepper picks goes through `sampler` with verified
+    /// device-shortcut stand-down on its active backend.
+    fn enforces_output_constraints(&self) -> bool {
+        true
+    }
     fn fed(&self) -> usize;
     fn reset(&mut self) -> Result<()>;
     /// The bytes of one [`Kept`] of this model, or `None` when it keeps none: prompt reuse

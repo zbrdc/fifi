@@ -703,6 +703,11 @@ fn request_span_admits_a_wider_piece_at_the_same_budget() {
 impl ExecutorOps for FlintExecutor {
     type Session = FlintSession;
 
+    /// Apple MLX output-constraint qualification awaits verified Mac runtime coverage.
+    fn enforces_output_constraints(&self) -> bool {
+        false
+    }
+
     fn check_prompt(&self, tokens: usize) -> Result<()> {
         check_prompt(tokens, self.context_limit as usize)
     }

@@ -689,6 +689,11 @@ impl FlashExecutor {
 impl ExecutorOps for FlashExecutor {
     type Session = FlashSession;
 
+    /// Apple MLX output-constraint qualification awaits verified Mac runtime coverage.
+    fn enforces_output_constraints(&self) -> bool {
+        false
+    }
+
     fn mlx_execution_plan(&self) -> Option<&MlxExecutionPlan> {
         self.mlx_plan.as_ref()
     }

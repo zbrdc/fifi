@@ -492,9 +492,9 @@ pub(crate) trait ExecutorOps {
     /// emits tokens without consulting the sampler says `false`: the workers then refuse a
     /// constrained request instead of answering it with unconstrained text.
     ///
-    /// The default is `true` because the production executors share that contract: they either
-    /// call `Sampler::sample` or gate their device pick on the sampler's own stand-down. The one
-    /// executor that scripts its tokens - the `fake` test engine - overrides it.
+    /// The default is `true` for host-verified executors whose sampler enforces the constraint;
+    /// executors that script tokens without the sampler (`fake`, `GemmaExecutor`) or backends not yet
+    /// qualified on hardware (Apple Metal / MLX) override this to `false`.
     fn enforces_output_constraints(&self) -> bool {
         true
     }
@@ -1303,6 +1303,10 @@ pub(crate) fn score_serial_rows(
 impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     type Session = DecodeSession;
 
+    fn enforces_output_constraints(&self) -> bool {
+        self.step.enforces_output_constraints()
+    }
+
     fn expert_placement(&self) -> Option<&super::expert_placement::ExpertPlacement> {
         self.expert_placement.as_ref()
     }
@@ -1930,6 +1934,10 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
     /// fabricate a target score. Refuse explicitly until a plain scoring arm is selected.
     fn supports_score(&self) -> bool {
         false
+    }
+
+    fn enforces_output_constraints(&self) -> bool {
+        self.model.enforces_output_constraints()
     }
 
     fn check_prompt(&self, prompt_tokens: usize) -> Result<()> {
@@ -5579,5 +5587,61 @@ mod tests {
             "{step_err:?}"
         );
         assert_eq!(exec.boundaries, 3);
+    }
+
+    #[test]
+    fn serial_and_speculative_executors_delegate_enforces_output_constraints() {
+        use crate::family::speculate::driver::{RepeatDrafter, Speculator, WindowModel};
+        use crate::family::speculate::window::Commit;
+
+        struct CapabilityStepper {
+            enforces: bool,
+        }
+
+        impl TokenStepper for CapabilityStepper {
+            const OPERATION: &'static str = "cap_stepper";
+            fn enforces_output_constraints(&self) -> bool {
+                self.enforces
+            }
+            fn feed(&mut self, _token: u32) -> Result<()> {
+                Ok(())
+            }
+            fn logits(&mut self, _token: u32) -> Result<Vec<f32>> {
+                Ok(vec![0.0; 4])
+            }
+            fn fed(&self) -> usize {
+                0
+            }
+            fn reset(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        impl WindowModel for CapabilityStepper {
+            fn run_window(&mut self, _inputs: &[u32]) -> Result<()> {
+                Ok(())
+            }
+            fn draw(&mut self, _row: usize, _sampler: &mut Sampler, _vocab: usize) -> Result<u32> {
+                Ok(0)
+            }
+            fn commit_window(&mut self, _commit: &Commit) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        for expected in [false, true] {
+            let serial =
+                SerialDecode::new(CapabilityStepper { enforces: expected }, vec![0], 4, 32);
+            assert_eq!(serial.enforces_output_constraints(), expected);
+
+            let spec = super::SpeculativeDecode::new(
+                CapabilityStepper { enforces: expected },
+                Speculator::new(RepeatDrafter::new((2, 0), (4, 0)), 2),
+                vec![0],
+                4,
+                32,
+            );
+            assert_eq!(spec.enforces_output_constraints(), expected);
+        }
     }
 }

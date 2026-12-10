@@ -567,36 +567,50 @@ impl<D: Drafter> Speculator<D> {
         let base_pos = model.fed();
         let window = Window::new(base_pos, proposal.tokens, proposal.scores);
         let inputs = window.input(pending);
-        if let Some(ring) = &mut self.rollback_ring {
-            ring.begin_verify_rows(base_pos, &inputs)?;
+        generation.sampler.checkpoint_state()?;
+        if let Some(ring) = &mut self.rollback_ring
+            && let Err(err) = ring.begin_verify_rows(base_pos, &inputs)
+        {
+            let _ = generation.sampler.rollback_state(1);
+            return Err(err);
         }
         let verify_start = Instant::now();
         let greedy_fast = generation.sampler.allows_device_greedy() && !self.exact_rejection;
-        let run_res = if greedy_fast {
-            model.run_window_greedy(&inputs, limits.sampler_vocab)
-        } else {
-            model.run_window(&inputs)
-        };
-        if let Err(err) = run_res {
-            if let Some(ring) = &mut self.rollback_ring {
-                ring.abort_verify();
+        let run_and_commit = || -> Result<(VerifyStepKind, Accepted)> {
+            if greedy_fast {
+                model.run_window_greedy(&inputs, limits.sampler_vocab)?;
+            } else {
+                model.run_window(&inputs)?;
             }
-            return Err(err);
-        }
-        let step_kind = model.last_verify_step_kind();
-        let accepted = self.verify_window(
-            &window,
-            base_pos,
-            remaining_tokens,
-            model,
-            generation,
-            limits,
-        )?;
-        if let Some(ring) = &mut self.rollback_ring {
-            let plan = ring.commit(accepted.rows_kept(), window.rows())?;
-            model.apply_replay_plan(&plan)?;
-        }
-        model.commit_window(&window.commit(&accepted)?)?;
+            let step_kind = model.last_verify_step_kind();
+            let accepted = self.verify_window(
+                &window,
+                base_pos,
+                remaining_tokens,
+                model,
+                generation,
+                limits,
+            )?;
+            if let Some(ring) = &mut self.rollback_ring {
+                let plan = ring.commit(accepted.rows_kept(), window.rows())?;
+                model.apply_replay_plan(&plan)?;
+            }
+            model.commit_window(&window.commit(&accepted)?)?;
+            Ok((step_kind, accepted))
+        };
+        let (step_kind, accepted) = match run_and_commit() {
+            Ok(outcome) => {
+                generation.sampler.clear_grammar_checkpoints();
+                outcome
+            }
+            Err(err) => {
+                if let Some(ring) = &mut self.rollback_ring {
+                    ring.abort_verify();
+                }
+                let _ = generation.sampler.rollback_state(1);
+                return Err(err);
+            }
+        };
         let verify_ms = verify_start.elapsed().as_secs_f64() * 1000.0;
         self.timing.verify_ms += verify_ms;
         self.timing.verify_calls += 1;
@@ -858,6 +872,10 @@ mod tests {
         fed: Vec<u32>,
         window: Vec<u32>,
         replays: Vec<ReplayPlan>,
+        fail_draw_row: Option<usize>,
+        fail_commit: bool,
+        greedy_windows: usize,
+        logits_windows: usize,
     }
 
     impl Lm {
@@ -867,6 +885,10 @@ mod tests {
                 fed: Vec::new(),
                 window: Vec::new(),
                 replays: Vec::new(),
+                fail_draw_row: None,
+                fail_commit: false,
+                greedy_windows: 0,
+                logits_windows: 0,
             }
         }
 
@@ -921,11 +943,24 @@ mod tests {
 
     impl WindowModel for Lm {
         fn run_window(&mut self, inputs: &[u32]) -> Result<()> {
+            self.logits_windows += 1;
+            self.window = inputs.to_vec();
+            Ok(())
+        }
+
+        fn run_window_greedy(&mut self, inputs: &[u32], _sampler_vocab: usize) -> Result<()> {
+            self.greedy_windows += 1;
             self.window = inputs.to_vec();
             Ok(())
         }
 
         fn draw(&mut self, row: usize, sampler: &mut Sampler, vocab: usize) -> Result<u32> {
+            if self.fail_draw_row == Some(row) {
+                return Err(EngError::Backend {
+                    operation: "fake_window",
+                    message: format!("injected draw error on row {row}"),
+                });
+            }
             let mut seq = self.fed.clone();
             seq.extend_from_slice(&self.window[..=row]);
             sampler.sample(&self.row(&seq)[..vocab])
@@ -943,6 +978,12 @@ mod tests {
         }
 
         fn commit_window(&mut self, commit: &Commit) -> Result<()> {
+            if self.fail_commit {
+                return Err(EngError::Backend {
+                    operation: "fake_window",
+                    message: "injected commit error".into(),
+                });
+            }
             self.fed.extend_from_slice(&self.window[..commit.kept_rows]);
             self.window.clear();
             Ok(())
@@ -1780,5 +1821,260 @@ mod tests {
             gen_spec.sampler.state_digest(),
             gen_solo.sampler.state_digest()
         );
+    }
+
+    #[test]
+    fn speculator_enforces_lazy_grammar_and_sampling_modifiers_with_exact_solo_parity() {
+        use crate::tokenizer::{
+            AllowedTokenSet, GrammarPhase, LazyGrammarConfig, LazyGrammarController,
+        };
+
+        // Trigger [4, 5], force trigger [4] when close, then restrict to [0, 6] until finished.
+        let make_ctrl = || {
+            LazyGrammarController::new(
+                LazyGrammarConfig::new(VOCAB, 3, vec![4, 5])
+                    .with_close_trigger(3)
+                    .with_eos_tokens(vec![7]),
+                AllowedTokenSet::new(vec![0, 6], vec![]),
+            )
+            .with_scripted_mask_for_tests(vec![
+                AllowedTokenSet::new(vec![0, 6], vec![]),
+                AllowedTokenSet::new(vec![7], vec![]),
+            ])
+            .into_boxed()
+        };
+
+        let limits = Limits {
+            eos: &[7],
+            sampler_vocab: VOCAB,
+            context_limit: CONTEXT,
+        };
+
+        // Greedy exact-rejection + constrained speculator must stand down from device greedy &
+        // exact rejection and produce bit-exact tokens, grammar state, and logprobs vs solo.
+        let make_greedy = || {
+            Sampler::greedy()
+                .with_logprobs(Some(2))
+                .expect("logprobs")
+                .with_lazy_grammar(make_ctrl())
+        };
+        let mut lm_spec = Lm::new(Shape::Sharp);
+        let mut sess_spec = DecodeSession::default();
+        sess_spec
+            .prefill(&mut lm_spec, &PROMPT, CONTEXT)
+            .expect("prefill");
+        let mut gen_spec = generation(make_greedy(), 10);
+        let mut spec = Speculator::new(ScriptedDraft::new([4, 5, 0, 7]), 3).with_exact_rejection();
+        let mut spec_tokens = Vec::new();
+        loop {
+            let batch = spec
+                .decode(&mut sess_spec, &mut lm_spec, &mut gen_spec, &limits)
+                .expect("spec decode");
+            spec_tokens.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            lm_spec.greedy_windows, 0,
+            "constrained speculative windows must bypass run_window_greedy"
+        );
+        assert!(lm_spec.logits_windows > 0);
+
+        let mut lm_solo = Lm::new(Shape::Sharp);
+        let mut sess_solo = DecodeSession::default();
+        sess_solo
+            .prefill(&mut lm_solo, &PROMPT, CONTEXT)
+            .expect("prefill");
+        let mut gen_solo = generation(make_greedy(), 10);
+        let mut solo_tokens = Vec::new();
+        loop {
+            let batch = sess_solo
+                .decode(&mut lm_solo, &mut gen_solo, &limits)
+                .expect("solo decode");
+            solo_tokens.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(spec_tokens, solo_tokens);
+        assert_eq!(sess_spec.history(), sess_solo.history());
+        assert_eq!(gen_spec.sampler.rng_state(), gen_solo.sampler.rng_state());
+        assert_eq!(
+            gen_spec.sampler.state_digest(),
+            gen_solo.sampler.state_digest()
+        );
+        assert_eq!(
+            gen_spec.sampler.grammar_state_digest(),
+            gen_solo.sampler.grammar_state_digest()
+        );
+        assert_eq!(
+            gen_spec.sampler.grammar_phase(),
+            Some(&GrammarPhase::Finished)
+        );
+        assert_eq!(
+            gen_spec.sampler.take_logprobs(),
+            gen_solo.sampler.take_logprobs()
+        );
+
+        // Sampled + penalties + logit_bias + logprobs under lazy grammar on Soft logits.
+        let make_sampled = || {
+            let params = SamplingParams::new(0.85, 0.9, 4)
+                .expect("params")
+                .with_penalties(0.25, 0.35)
+                .expect("penalties")
+                .with_repetition_penalty(1.15)
+                .expect("rep penalty");
+            Sampler::new(params, 99)
+                .with_logit_bias(vec![(6, 1.5)])
+                .expect("bias")
+                .with_logprobs(Some(3))
+                .expect("logprobs")
+                .with_lazy_grammar(make_ctrl())
+        };
+        let mut lm_s_spec = Lm::new(Shape::Soft);
+        let mut sess_s_spec = DecodeSession::default();
+        sess_s_spec
+            .prefill(&mut lm_s_spec, &PROMPT, CONTEXT)
+            .expect("prefill");
+        let mut gen_s_spec = generation(make_sampled(), 10);
+        let mut spec_s = Speculator::new(RepeatDrafter::new((2, 0), (4, 0)), 3);
+        let mut s_spec_tokens = Vec::new();
+        loop {
+            let batch = spec_s
+                .decode(&mut sess_s_spec, &mut lm_s_spec, &mut gen_s_spec, &limits)
+                .expect("spec sampled decode");
+            s_spec_tokens.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        let mut lm_s_solo = Lm::new(Shape::Soft);
+        let mut sess_s_solo = DecodeSession::default();
+        sess_s_solo
+            .prefill(&mut lm_s_solo, &PROMPT, CONTEXT)
+            .expect("prefill");
+        let mut gen_s_solo = generation(make_sampled(), 10);
+        let mut s_solo_tokens = Vec::new();
+        loop {
+            let batch = sess_s_solo
+                .decode(&mut lm_s_solo, &mut gen_s_solo, &limits)
+                .expect("solo sampled decode");
+            s_solo_tokens.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(s_spec_tokens, s_solo_tokens);
+        assert_eq!(sess_s_spec.history(), sess_s_solo.history());
+        assert_eq!(
+            gen_s_spec.sampler.rng_state(),
+            gen_s_solo.sampler.rng_state()
+        );
+        assert_eq!(
+            gen_s_spec.sampler.state_digest(),
+            gen_s_solo.sampler.state_digest()
+        );
+        assert_eq!(
+            gen_s_spec.sampler.grammar_state_digest(),
+            gen_s_solo.sampler.grammar_state_digest()
+        );
+        assert_eq!(
+            gen_s_spec.sampler.take_logprobs(),
+            gen_s_solo.sampler.take_logprobs()
+        );
+    }
+
+    #[test]
+    fn speculator_rolls_back_sampler_and_ring_on_draw_or_commit_error_and_bounds_checkpoints() {
+        use crate::tokenizer::{AllowedTokenSet, LazyGrammarConfig, LazyGrammarController};
+
+        let make_ctrl = || {
+            LazyGrammarController::new(
+                LazyGrammarConfig::new(VOCAB, 32, vec![4]),
+                AllowedTokenSet::new(vec![5, 6, 7], vec![]),
+            )
+            .with_scripted_mask_for_tests(vec![AllowedTokenSet::new(
+                vec![0, 1, 2, 3, 4, 5, 6],
+                vec![],
+            )])
+            .into_boxed()
+        };
+        let make_sampler = || {
+            let params = SamplingParams::new(0.8, 0.95, 4)
+                .expect("params")
+                .with_penalties(0.3, 0.2)
+                .expect("penalties");
+            Sampler::new(params, 777)
+                .with_logprobs(Some(2))
+                .expect("logprobs")
+                .with_lazy_grammar(make_ctrl())
+        };
+        let limits = Limits {
+            eos: &[7],
+            sampler_vocab: VOCAB,
+            context_limit: CONTEXT,
+        };
+
+        // 1. Run 24 consecutive windows under active grammar + logprobs (> MAX_GRAMMAR_CHECKPOINTS
+        // = 16) to prove checkpoints clear cleanly on commit without exhausting capacity.
+        let mut lm_many = Lm::new(Shape::Sharp);
+        let mut sess_many = DecodeSession::default();
+        sess_many
+            .prefill(&mut lm_many, &PROMPT, CONTEXT)
+            .expect("prefill");
+        let mut gen_many = generation(make_sampler(), 24);
+        let mut spec_many = Speculator::new(ScriptedDraft::new([5, 6]), 2)
+            .with_rollback_ring(RecurrentRollbackRing::new(8).expect("ring"));
+        let mut emitted = Vec::new();
+        for _ in 0..24 {
+            let b = spec_many
+                .decode(&mut sess_many, &mut lm_many, &mut gen_many, &limits)
+                .expect("unbounded window sequence must clear checkpoints");
+            emitted.extend(b.tokens);
+            if b.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(emitted.len(), 24);
+
+        // 2. Mid-window draw error on row 1 (after row 0 already mutated RNG, grammar, counts,
+        // and logprobs) and commit_window error must both restore pre-window sampler & ring state.
+        for inject_commit in [false, true] {
+            let mut lm = Lm::new(Shape::Sharp);
+            if inject_commit {
+                lm.fail_commit = true;
+            } else {
+                lm.fail_draw_row = Some(1);
+            }
+            let mut session = DecodeSession::default();
+            session.prefill(&mut lm, &PROMPT, CONTEXT).expect("prefill");
+            // Pending token is 3 -> sharp model draws 4, firing trigger [4] on row 0, and draft
+            // matches 4 -> row 1 runs and hits failure before commit.
+            let mut gen_state = generation(make_sampler(), 8);
+            let pre_rng = gen_state.sampler.rng_state();
+            let pre_digest = gen_state.sampler.state_digest();
+            let pre_grammar = gen_state.sampler.grammar_state_digest();
+            let pre_phase = gen_state.sampler.grammar_phase().cloned();
+            let mut spec = Speculator::new(ScriptedDraft::new([4, 5]), 2)
+                .with_rollback_ring(RecurrentRollbackRing::new(8).expect("ring"));
+            let err = spec
+                .decode(&mut session, &mut lm, &mut gen_state, &limits)
+                .expect_err("injected mid-window failure");
+            assert!(matches!(err, EngError::Backend { .. }), "{err:?}");
+            assert_eq!(gen_state.sampler.rng_state(), pre_rng);
+            assert_eq!(gen_state.sampler.state_digest(), pre_digest);
+            assert_eq!(gen_state.sampler.grammar_state_digest(), pre_grammar);
+            assert_eq!(gen_state.sampler.grammar_phase(), pre_phase.as_ref());
+            assert!(gen_state.sampler.take_logprobs().is_empty());
+            assert_eq!(
+                spec.rollback_ring()
+                    .expect("ring")
+                    .begin_verify_rows(12, &[3, 4])
+                    .is_ok(),
+                true,
+                "aborted verification must release active_verify_rows"
+            );
+        }
     }
 }

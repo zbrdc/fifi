@@ -251,16 +251,12 @@ mod cuda {
                 return Ok(next);
             }
             let logits = <CpuForward as TokenStepper>::logits(&mut self.forward, token)?;
-            let slice = logits.get(..sampler_vocab).unwrap_or(&logits);
-            let mut best_id = 0usize;
-            let mut best_val = f32::NEG_INFINITY;
-            for (idx, &v) in slice.iter().enumerate() {
-                if v > best_val {
-                    best_val = v;
-                    best_id = idx;
-                }
-            }
-            Ok(best_id as u32)
+            crate::family::session::sample_logits(
+                Self::OPERATION,
+                &logits,
+                &mut crate::family::sampler::Sampler::greedy(),
+                sampler_vocab,
+            )
         }
 
         fn reset(&mut self) -> Result<(), EngError> {

@@ -190,6 +190,12 @@ pub(crate) trait DeviceStep {
         Ok(row)
     }
 
+    /// Whether this device step has verified constraint-respecting sampling/readback on its
+    /// backend.
+    fn enforces_output_constraints(&self) -> bool {
+        true
+    }
+
     /// Whether [`Self::decode_token`] is available for on-device greedy picks.
     fn takes_tokens(&self) -> bool;
 
@@ -593,10 +599,8 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
         sampler: &mut Sampler,
         sampler_vocab: usize,
     ) -> Result<u32, EngError> {
-        let greedy_on_device = self.device.takes_tokens()
-            && sampler.can_take_device_greedy(true, false)
-            && !sampler.has_logits_modifiers()
-            && !sampler.wants_logprobs();
+        let greedy_on_device =
+            self.device.takes_tokens() && sampler.can_take_device_greedy(true, false);
         if greedy_on_device {
             self.begin();
             let picked = self.device.decode_token(token, self.pos, sampler_vocab);
@@ -634,6 +638,10 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
 
     fn fed(&self) -> usize {
         self.pos
+    }
+
+    fn enforces_output_constraints(&self) -> bool {
+        self.device.enforces_output_constraints()
     }
 
     /// A new sequence: the running state returns to zeros and the cache rows stay, for a later
@@ -754,6 +762,7 @@ mod tests {
     struct FakeDevice {
         takes_tokens: bool,
         takes_shortlist: bool,
+        disable_output_constraints: bool,
         full_resets: usize,
         running_resets: usize,
         device_picks: usize,
@@ -769,6 +778,10 @@ mod tests {
 
     impl DeviceStep for FakeDevice {
         const OPERATION: &'static str = "fake_device";
+
+        fn enforces_output_constraints(&self) -> bool {
+            !self.disable_output_constraints
+        }
 
         fn feed_rows(&mut self, _tokens: &[u32], _pos: usize) -> Result<(), EngError> {
             if self.fail_feed {
@@ -1237,5 +1250,32 @@ mod tests {
         );
         drop(step1);
         drop(step2);
+    }
+
+    #[test]
+    fn device_stepper_delegates_enforces_output_constraints_and_honors_modifiers() {
+        let mut step = DeviceStepper::over(FakeDevice {
+            takes_tokens: true,
+            disable_output_constraints: true,
+            ..FakeDevice::default()
+        });
+        assert!(!step.enforces_output_constraints());
+        step.device_mut().disable_output_constraints = false;
+        assert!(step.enforces_output_constraints());
+
+        // Latch margin on a greedy host step, then confirm modifiers and logprobs stand down
+        // from device greedy picks so FakeDevice::logits runs instead of decode_token.
+        let mut biased = Sampler::greedy().with_logit_bias(vec![(0, 10.0)]).unwrap();
+        biased.sample(&[0.0, 2.0, 1.0]).unwrap();
+        assert_eq!(step.next_token(0, &mut biased, 3).unwrap(), 0);
+        assert_eq!(step.device().host_logits, 1);
+        assert_eq!(step.device().device_picks, 0);
+
+        let mut with_lp = Sampler::greedy().with_logprobs(Some(1)).unwrap();
+        with_lp.sample(&[0.0, 2.0, 1.0]).unwrap();
+        assert_eq!(step.next_token(0, &mut with_lp, 3).unwrap(), 1);
+        assert_eq!(step.device().host_logits, 2);
+        assert_eq!(step.device().device_picks, 0);
+        assert_eq!(with_lp.take_logprobs().len(), 1);
     }
 }

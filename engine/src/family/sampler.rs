@@ -768,9 +768,15 @@ impl Sampler {
         self.grammar = controller;
     }
 
-    /// Whether this request carries logit modifiers (penalties or `logit_bias`).
+    /// Whether this request carries logit modifiers (penalties, `logit_bias`, or temporary bans).
     pub(crate) fn has_logits_modifiers(&self) -> bool {
         self.params.has_penalties() || !self.logit_bias.is_empty() || !self.banned_tokens.is_empty()
+    }
+
+    /// Whether a temporary token ban list (such as `min_tokens` EOS masking) is armed.
+    #[cfg(test)]
+    pub(crate) fn has_banned_tokens(&self) -> bool {
+        !self.banned_tokens.is_empty()
     }
 
     /// Whether this request captures per-token `logprobs`.
@@ -1200,8 +1206,8 @@ impl Sampler {
     }
 
     /// Whether an accelerator greedy path may select the next token directly on the device
-    /// while preserving active grammar bitmasks, first-token margin latching, and sample-trace
-    /// capture.
+    /// while preserving active grammar bitmasks, logit modifiers (`min_tokens`, penalties,
+    /// `logit_bias`), per-token `logprobs`, first-token margin latching, and sample-trace capture.
     pub(crate) fn can_take_device_greedy(
         &self,
         require_latched_margin: bool,
@@ -1209,6 +1215,8 @@ impl Sampler {
     ) -> bool {
         self.is_greedy()
             && !self.is_grammar_mask_active()
+            && !self.has_logits_modifiers()
+            && !self.wants_logprobs()
             && (!require_latched_margin || self.first_top2_margin().is_some())
             && (allow_capture || !self.capture_armed())
     }
@@ -4872,6 +4880,49 @@ mod tests {
             .expect("advance trigger");
         assert!(constrained.is_grammar_mask_active());
         assert!(!constrained.can_take_device_greedy(false, true));
+
+        // Logit modifiers (logit_bias, penalties, min_tokens EOS ban) and logprobs capture must
+        // force host sampling even when greedy and pre-trigger with a latched margin.
+        let mut biased = Sampler::greedy()
+            .with_logit_bias(vec![(1, 5.0)])
+            .expect("logit bias");
+        biased.sample(&[0.0, 3.0, 1.0]).expect("latch margin");
+        assert!(!biased.can_take_device_greedy(false, true));
+        assert!(!biased.can_take_device_greedy_vocab(3, 3));
+
+        let mut penalized = Sampler::new(
+            SamplingParams::greedy()
+                .with_penalties(0.5, 0.0)
+                .expect("penalties"),
+            0,
+        );
+        penalized.sample(&[0.0, 3.0, 1.0]).expect("latch margin");
+        assert!(!penalized.can_take_device_greedy(false, true));
+        assert!(!penalized.can_take_device_greedy_vocab(3, 3));
+
+        let mut rep_penalized = Sampler::new(
+            SamplingParams::greedy()
+                .with_repetition_penalty(1.2)
+                .expect("rep penalty"),
+            0,
+        );
+        rep_penalized
+            .sample(&[0.0, 3.0, 1.0])
+            .expect("latch margin");
+        assert!(!rep_penalized.can_take_device_greedy(false, true));
+
+        let mut min_tok = Sampler::greedy();
+        min_tok.sample(&[0.0, 3.0, 1.0]).expect("latch margin");
+        min_tok.set_banned_tokens(&[2]);
+        assert!(!min_tok.can_take_device_greedy(true, true));
+        assert!(!min_tok.can_take_device_greedy_vocab(3, 3));
+        min_tok.set_banned_tokens(&[]);
+        assert!(min_tok.can_take_device_greedy(true, true));
+
+        let mut with_lp = Sampler::greedy().with_logprobs(Some(1)).expect("logprobs");
+        with_lp.sample(&[0.0, 3.0, 1.0]).expect("latch margin");
+        assert!(!with_lp.can_take_device_greedy(false, true));
+        assert!(!with_lp.can_take_device_greedy_vocab(3, 3));
     }
 
     #[test]

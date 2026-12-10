@@ -332,6 +332,11 @@ mod executor {
     impl ExecutorOps for Executor {
         type Session = DecodeSession;
 
+        /// Apple MLX output-constraint qualification awaits verified Mac runtime coverage.
+        fn enforces_output_constraints(&self) -> bool {
+            false
+        }
+
         fn check_prompt(&self, prompt_tokens: usize) -> Result<(), EngError> {
             check_prompt(prompt_tokens, self.context)
         }

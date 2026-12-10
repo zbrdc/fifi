@@ -203,14 +203,7 @@ fn prepare_row<F: WindowRows>(
         family.check_row(&*session, token)?;
     }
     let prepared = {
-        let (core, mut step, limits) = family.split(session);
-        generation
-            .sampler
-            .set_banned_tokens(if generation.min_tokens_remaining() > 0 {
-                limits.eos
-            } else {
-                &[]
-            });
+        let (core, mut step, _limits) = family.split(session);
         core.prepare_decode(&mut step, generation)?
     };
     match prepared {
@@ -237,6 +230,38 @@ fn step_window<F: WindowRows>(
         .iter()
         .map(|&slot| fed_of(family, &mut *sessions[slot]))
         .collect::<Result<_>>()?;
+    for &slot in admitted {
+        if generations[slot].min_tokens_remaining() > 0 {
+            let (_, _, limits) = family.split(&mut *sessions[slot]);
+            generations[slot].sampler.set_banned_tokens(limits.eos);
+        } else {
+            generations[slot].sampler.set_banned_tokens(&[]);
+        }
+    }
+    let res = step_window_armed(
+        family,
+        sessions,
+        generations,
+        admitted,
+        &tokens,
+        &fed_before,
+        results,
+    );
+    for &slot in admitted {
+        generations[slot].sampler.set_banned_tokens(&[]);
+    }
+    res
+}
+
+fn step_window_armed<F: WindowRows>(
+    family: &mut F,
+    sessions: &mut [&mut F::Session],
+    generations: &mut [&mut GenerationState],
+    admitted: &[usize],
+    tokens: &[u32],
+    fed_before: &[usize],
+    results: &mut [Option<Result<DecodeBatch>>],
+) -> Result<()> {
     // A request that records its draw needs the host walk, so its window takes the logits rows.
     let drawn_on_device = family.draws_on_device()
         && !admitted
@@ -254,14 +279,14 @@ fn step_window<F: WindowRows>(
                 .iter()
                 .map(|&slot| &generations[slot].sampler)
                 .collect();
-            drawn = family.step_rows_drawn(&mut rows, &tokens, &samplers);
+            drawn = family.step_rows_drawn(&mut rows, tokens, &samplers);
             Ok(Vec::new())
         } else {
-            family.step_rows(&mut rows, &tokens)
+            family.step_rows(&mut rows, tokens)
         }
     };
     // Record every consumed input before any result check or sampler can fail.
-    for (&slot, &before) in admitted.iter().zip(&fed_before) {
+    for (&slot, &before) in admitted.iter().zip(fed_before) {
         let after = fed_of(family, &mut *sessions[slot])?;
         let (core, _, _) = family.split(&mut *sessions[slot]);
         core.record_feed(before, after);

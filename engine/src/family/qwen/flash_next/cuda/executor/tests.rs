@@ -537,3 +537,36 @@ fn byte_limited_tip_advances_only_when_its_replacement_fits() {
         cold.decode(&mut cold_session, &mut generation(1)).unwrap()
     );
 }
+
+#[test]
+fn flash_next_cuda_executor_enforces_output_constraints_and_masks_logits() {
+    use crate::family::sampler::Sampler;
+    use crate::tokenizer::{AllowedTokenSet, LazyGrammarConfig, LazyGrammarController};
+
+    let (mut executor, mut session) = build(&[7]);
+    assert!(executor.enforces_output_constraints());
+    executor.reset(&mut session).unwrap();
+    executor.prefill(&mut session, &[1, 2]).unwrap();
+
+    // FakeDevice logits increase monotonically up to HEAD_VOCAB, so unconstrained decoding
+    // picks SAMPLER_VOCAB - 1 (5). Restrict allowed set to [1, 3] and confirm enforcement.
+    let ctrl = LazyGrammarController::new(
+        LazyGrammarConfig::new(SAMPLER_VOCAB, 16, vec![]),
+        AllowedTokenSet::new(vec![1, 3], vec![]),
+    )
+    .into_boxed();
+    let tok = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).unwrap();
+    let mut state = GenerationState::with_sampler(
+        IncrementalDecoder::new(&tok),
+        Sampler::greedy().with_lazy_grammar(ctrl),
+    )
+    .with_max_tokens(3);
+
+    let mut emitted = Vec::new();
+    for _ in 0..3 {
+        let batch = executor.decode(&mut session, &mut state).unwrap();
+        emitted.extend(batch.tokens);
+    }
+    assert_eq!(emitted, [3, 3, 3]);
+    assert_eq!(executor.history(&session), [1, 2, 3, 3, 3]);
+}

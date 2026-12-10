@@ -10266,3 +10266,385 @@ fn phase_c_s3_qwen36_populated_256k_and_production_admission() {
         );
     }
 }
+
+#[test]
+fn loopstep_pooled_window_and_stepper_honor_grammar_and_modifiers_on_device() {
+    use super::step::sessions::LoopPart;
+    use super::step::{LoopPrefixPath, LoopStep};
+    use crate::family::executor::{ExecutorOps, GenerationState, SerialDecode};
+    use crate::family::mem::resource_ledger::ResourceLedger;
+    use crate::family::pooled_sessions::PooledSessions;
+    use crate::family::sampler::{Sampler, SamplingParams};
+    use crate::family::session::{DecodeSession, StoreLimits, TokenStepper};
+    use crate::family::step::pooled_host::{PooledDeviceStep, finish_pooled_step_host_with_ledger};
+    use crate::family::step::snapshot::SnapshotShape;
+    use crate::family::step::stepper::{DeviceStep, DeviceStepper, ShortlistIo};
+    use crate::tokenizer::{
+        AllowedTokenSet, GrammarPhase, IncrementalDecoder, LazyGrammarConfig,
+        LazyGrammarController, Tokenizer,
+    };
+
+    if !device_present("loopstep_pooled_window_and_stepper_honor_grammar_and_modifiers_on_device") {
+        return;
+    }
+
+    let f: &'static SynthG4Fixture = Box::leak(Box::new(SynthG4Fixture::open()));
+    struct SynthPooledStep {
+        step: LoopStep<'static>,
+        fix: &'static SynthG4Fixture,
+        device_greedy_picks: usize,
+    }
+    impl DeviceStep for SynthPooledStep {
+        const OPERATION: &'static str = "synth_pooled_loop";
+        fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
+            let emb = self.fix.gather(tokens);
+            self.step.prefill(&emb, pos)
+        }
+        fn decode_to_logits(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
+            let emb = self.fix.gather(&[token]);
+            self.step.decode(&emb, pos)
+        }
+        fn shortlist_io(&self) -> Option<ShortlistIo<'_>> {
+            Some(self.step.shortlist_io())
+        }
+        fn takes_tokens(&self) -> bool {
+            self.step.takes_tokens()
+        }
+        fn decode_token(
+            &mut self,
+            token: u32,
+            pos: usize,
+            sampler_vocab: usize,
+        ) -> Result<u32, EngError> {
+            self.device_greedy_picks += 1;
+            self.step.decode_token(token, pos, sampler_vocab)
+        }
+        fn reset(&mut self) -> Result<(), EngError> {
+            self.step.reset()
+        }
+        fn reset_running(&mut self) -> Result<(), EngError> {
+            self.step.reset_running()
+        }
+        fn kept_bytes(&self) -> u64 {
+            self.step.kept_bytes()
+        }
+        fn keep(&self, rows: usize) -> Result<crate::family::session::Kept, EngError> {
+            self.step.keep(rows)
+        }
+        fn put_back(&mut self, kept: &crate::family::session::Kept) -> Result<(), EngError> {
+            self.step.put_back(kept)
+        }
+    }
+    impl PooledDeviceStep for SynthPooledStep {
+        type Part = LoopPart;
+        type PrefixPath = LoopPrefixPath;
+        const LABEL: &'static str = "synth_pooled_loop";
+        fn prefix_path(&self) -> LoopPrefixPath {
+            self.step.prefix_path()
+        }
+        fn context_cells(&self) -> usize {
+            self.step.cache_rows()
+        }
+        fn ceiling_cells(&self) -> usize {
+            self.step.ceiling_cells()
+        }
+        fn vocab_rows(&self) -> usize {
+            SYNTH_VOCAB
+        }
+        fn new_part(&mut self, cells: usize) -> Result<LoopPart, EngError> {
+            self.step.new_part(cells)
+        }
+        fn swap_part(&mut self, part: &mut LoopPart) {
+            self.step.swap_part(part);
+        }
+        fn grow_part(&mut self, part: &mut LoopPart, cells: usize) -> Result<(), EngError> {
+            self.step.grow_part(part, cells)
+        }
+        fn part_cells(part: &LoopPart) -> usize {
+            part.cells()
+        }
+        fn part_fed(part: &LoopPart) -> usize {
+            part.fed
+        }
+        fn part_cursor_mut(part: &mut LoopPart) -> (&mut usize, &mut bool) {
+            (&mut part.fed, &mut part.failed)
+        }
+        fn part_bytes_at(&self, cells: usize) -> u64 {
+            self.step.part_bytes_at(cells)
+        }
+        fn free_device_bytes(&self) -> Option<u64> {
+            self.step.free_device_bytes()
+        }
+        fn snapshot_shape(&self) -> SnapshotShape {
+            self.step.snapshot_shape()
+        }
+        fn snapshot_bytes(&self, fed: usize) -> Result<usize, EngError> {
+            self.step.snapshot_bytes(fed)
+        }
+        fn sync_for_reclaim(&mut self) -> Result<(), EngError> {
+            self.step.sync_for_reclaim()
+        }
+        fn batched(&self) -> bool {
+            self.step.can_batch_window()
+        }
+        fn step_parts_drawn(
+            &mut self,
+            parts: &mut [&mut LoopPart],
+            tokens: &[u32],
+            samplers: &[&Sampler],
+            sampler_vocab: usize,
+        ) -> Result<Vec<u32>, EngError> {
+            let fix = self.fix;
+            self.step.step_parts_drawn(
+                parts,
+                tokens,
+                samplers,
+                sampler_vocab,
+                |t| Ok(fix.gather(t)),
+            )
+        }
+    }
+
+    let vocab_entries: Vec<String> = (0..SYNTH_VOCAB).map(|i| format!("\"t{i}\":{i}")).collect();
+    let tok_json = format!(
+        r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}},"post_processor":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}},"decoder":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}},"model":{{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{{{}}},"merges":[]}}}}"#,
+        vocab_entries.join(",")
+    );
+    let tok = Tokenizer::from_bytes(tok_json.as_bytes()).expect("synth tokenizer");
+
+    let open_serial = || {
+        let step = LoopStep::open_model(
+            f.ctx.clone(),
+            &f.loaded,
+            &f.model,
+            f.routing,
+            SYNTH_CEILING_ROWS,
+        )
+        .expect("open serial LoopStep");
+        let stepper = DeviceStepper::over(SynthPooledStep {
+            step,
+            fix: f,
+            device_greedy_picks: 0,
+        });
+        assert!(stepper.enforces_output_constraints());
+        SerialDecode::new(
+            stepper,
+            vec![SYNTH_VOCAB as u32 - 1],
+            SYNTH_VOCAB,
+            SYNTH_CEILING_ROWS,
+        )
+    };
+
+    // 1. Single-row DeviceStepper: verify grammar trigger + logit_bias + logprobs + min_tokens.
+    let mut probe_exec = open_serial();
+    let mut probe_sess = DecodeSession::default();
+    probe_exec.prefill(&mut probe_sess, &[1, 2, 3]).unwrap();
+    let mut probe_sampler = Sampler::greedy();
+    let base_tok = probe_exec
+        .step_mut()
+        .next_token(3, &mut probe_sampler, SYNTH_VOCAB)
+        .unwrap();
+    assert_eq!(probe_exec.step().device().device_greedy_picks, 0);
+    let forced_tok = if base_tok == 7 { 8 } else { 7 };
+
+    let mut biased = Sampler::greedy()
+        .with_logit_bias(vec![(forced_tok, 100.0)])
+        .unwrap();
+    biased.sample(&[0.0; SYNTH_VOCAB]).unwrap();
+    assert_eq!(
+        probe_exec
+            .step_mut()
+            .next_token(base_tok, &mut biased, SYNTH_VOCAB)
+            .unwrap(),
+        forced_tok
+    );
+    assert_eq!(probe_exec.step().device().device_greedy_picks, 0);
+
+    let mut with_lp = Sampler::greedy().with_logprobs(Some(1)).unwrap();
+    with_lp.sample(&[0.0; SYNTH_VOCAB]).unwrap();
+    let _ = probe_exec
+        .step_mut()
+        .next_token(forced_tok, &mut with_lp, SYNTH_VOCAB)
+        .unwrap();
+    assert_eq!(probe_exec.step().device().device_greedy_picks, 0);
+    assert_eq!(with_lp.take_logprobs().len(), 1);
+
+    let mut banned = Sampler::greedy();
+    banned.sample(&[0.0; SYNTH_VOCAB]).unwrap();
+    banned.set_banned_tokens(&[base_tok]);
+    let picked = probe_exec
+        .step_mut()
+        .next_token(base_tok, &mut banned, SYNTH_VOCAB)
+        .unwrap();
+    assert_ne!(picked, base_tok);
+    assert_eq!(probe_exec.step().device().device_greedy_picks, 0);
+
+    // 2. Build PooledSessions (batched WindowWalk) and compare 3-slot window vs solo SerialDecode.
+    let make_grammar_gen = || {
+        let ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(SYNTH_VOCAB, 32, vec![base_tok]).with_bound_token(base_tok),
+            AllowedTokenSet::new(vec![forced_tok, 9], vec![]),
+        )
+        .into_boxed();
+        GenerationState::with_sampler(
+            IncrementalDecoder::new(&tok),
+            Sampler::greedy().with_lazy_grammar(ctrl),
+        )
+        .with_max_tokens(5)
+    };
+    let make_mod_gen = || {
+        let params = SamplingParams::new(0.8, 0.9, 4)
+            .unwrap()
+            .with_penalties(0.2, 0.3)
+            .unwrap();
+        GenerationState::with_sampler(
+            IncrementalDecoder::new(&tok),
+            Sampler::new(params, 123)
+                .with_logit_bias(vec![(11, 2.5)])
+                .unwrap()
+                .with_logprobs(Some(2))
+                .unwrap(),
+        )
+        .with_min_tokens(4)
+        .with_max_tokens(5)
+    };
+    let make_plain_gen = || {
+        GenerationState::with_sampler(
+            IncrementalDecoder::new(&tok),
+            Sampler::new(SamplingParams::new(0.7, 0.95, 0).unwrap(), 555),
+        )
+        .with_max_tokens(5)
+    };
+
+    let prompts = [vec![1u32, 2, 3], vec![4, 5, 6], vec![7, 8, 9]];
+    let mut solo_outs = Vec::new();
+    for (idx, p) in prompts.iter().enumerate() {
+        let mut ex = open_serial();
+        assert!(ex.enforces_output_constraints());
+        let mut sess = DecodeSession::default();
+        ex.prefill(&mut sess, p).unwrap();
+        let mut gen_state = match idx {
+            0 => make_grammar_gen(),
+            1 => make_mod_gen(),
+            _ => make_plain_gen(),
+        };
+        let mut toks = Vec::new();
+        loop {
+            let b = ex.decode(&mut sess, &mut gen_state).unwrap();
+            toks.extend_from_slice(&b.tokens);
+            if b.finish.is_some() {
+                break;
+            }
+        }
+        solo_outs.push((
+            toks,
+            gen_state.sampler.state_digest(),
+            gen_state.sampler.grammar_state_digest(),
+            gen_state.sampler.take_logprobs(),
+        ));
+    }
+
+    let step_pool = LoopStep::open_model(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+    )
+    .expect("open pooled LoopStep");
+    assert!(step_pool.can_batch_window());
+    let shape = step_pool.snapshot_shape();
+    let ledger = Arc::new(ResourceLedger::discrete(8 << 30, 8 << 30));
+    let (mut pooled, _first_sess): (PooledSessions<_>, _) = finish_pooled_step_host_with_ledger(
+        SynthPooledStep {
+            step: step_pool,
+            fix: f,
+            device_greedy_picks: 0,
+        },
+        vec![SYNTH_VOCAB as u32 - 1],
+        SYNTH_VOCAB,
+        16,
+        3,
+        true,
+        shape,
+        StoreLimits {
+            roots: 0,
+            entries: 0,
+        },
+        None,
+        None,
+        ledger,
+    )
+    .expect("pooled host");
+    assert!(pooled.enforces_output_constraints());
+
+    let mut s0 = pooled.new_session().unwrap();
+    let mut s1 = pooled.new_session().unwrap();
+    let mut s2 = pooled.new_session().unwrap();
+    pooled.prefill(&mut s0, &prompts[0]).unwrap();
+    pooled.prefill(&mut s1, &prompts[1]).unwrap();
+    pooled.prefill(&mut s2, &prompts[2]).unwrap();
+    let mut g0 = make_grammar_gen();
+    let mut g1 = make_mod_gen();
+    let mut g2 = make_plain_gen();
+
+    let mut pooled_toks = [Vec::new(), Vec::new(), Vec::new()];
+    let mut done = [false; 3];
+    while done != [true, true, true] {
+        let mut s_refs = Vec::new();
+        let mut g_refs = Vec::new();
+        let mut map = Vec::new();
+        for (idx, (s, g)) in [&mut s0, &mut s1, &mut s2]
+            .into_iter()
+            .zip([&mut g0, &mut g1, &mut g2])
+            .enumerate()
+        {
+            if !done[idx] {
+                map.push(idx);
+                s_refs.push(s);
+                g_refs.push(g);
+            }
+        }
+        let batch = pooled.decode_window(&mut s_refs, &mut g_refs).unwrap();
+        for (pos, res) in batch.into_iter().enumerate() {
+            let b = res.unwrap();
+            let slot = map[pos];
+            pooled_toks[slot].extend_from_slice(&b.tokens);
+            if b.finish.is_some() {
+                done[slot] = true;
+            }
+        }
+    }
+
+    assert_eq!(g0.sampler.grammar_phase(), Some(&GrammarPhase::Constrained));
+    assert!(
+        pooled_toks[0][1..]
+            .iter()
+            .all(|t| *t == forced_tok || *t == 9)
+    );
+    for (slot, g) in [&mut g0, &mut g1, &mut g2].into_iter().enumerate() {
+        assert!(
+            !g.sampler.has_banned_tokens(),
+            "slot {slot} leaked banned_tokens"
+        );
+        if slot != 1 {
+            assert!(
+                !g.sampler.has_logits_modifiers(),
+                "slot {slot} unexpectedly gained permanent logit modifiers"
+            );
+        }
+        assert_eq!(
+            (
+                pooled_toks[slot].clone(),
+                g.sampler.state_digest(),
+                g.sampler.grammar_state_digest(),
+                g.sampler.take_logprobs()
+            ),
+            solo_outs[slot],
+            "pooled window slot {slot} diverged from solo SerialDecode on RTX 3090"
+        );
+    }
+    eprintln!(
+        "loopstep_pooled_window_and_stepper_honor_grammar_and_modifiers_on_device: 3-slot mixed grammar+modifiers+logprobs window matched solo bit-for-bit on CUDA"
+    );
+}

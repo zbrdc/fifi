@@ -570,6 +570,76 @@ fn run_session_rig(
     assert_eq!(draws(false)?, draws(true)?);
     session.set_compact_greedy_for_test(false);
 
+    // Compact device-greedy must stand down when grammar masking, logit_bias, min_tokens EOS ban,
+    // or logprobs capture is armed, matching full host sampling bit-for-bit on two cards.
+    {
+        use crate::family::sampler::Sampler;
+        use crate::tokenizer::{AllowedTokenSet, LazyGrammarConfig, LazyGrammarController};
+
+        let sample_sequence = |enabled: bool,
+                               make_sampler: &dyn Fn() -> Sampler|
+         -> Result<(Vec<u32>, usize), EngError> {
+            TokenStepper::reset(&mut session)?;
+            session.set_compact_greedy_for_test(enabled);
+            let mut s = make_sampler();
+            let before = session.compact_draws;
+            let mut token = 0u32;
+            let mut out = Vec::with_capacity(4);
+            for _ in 0..4 {
+                token = session.next_token(token, &mut s, vocab)?;
+                out.push(token);
+            }
+            Ok((out, session.compact_draws - before))
+        };
+
+        // 1. Pre-trigger lazy grammar -> device greedy -> trigger activates mask -> host forced.
+        let base = draws(false)?.0;
+        let allowed_forced = if base[2] == 0 { 1 } else { 0 };
+        let make_grammar_sampler = || {
+            let ctrl = LazyGrammarController::new(
+                LazyGrammarConfig::new(vocab, 16, vec![base[0], base[1]]),
+                AllowedTokenSet::new(vec![allowed_forced], vec![]),
+            )
+            .into_boxed();
+            Sampler::greedy().with_lazy_grammar(ctrl)
+        };
+        let (host_g, h_compact_g) = sample_sequence(false, &make_grammar_sampler)?;
+        let (comp_g, c_compact_g) = sample_sequence(true, &make_grammar_sampler)?;
+        assert_eq!(host_g, comp_g, "{name}: grammar peer sequence");
+        assert_eq!(h_compact_g, 0);
+        // Step 0 latches margin (KMP 0 -> 1), step 1 picks pre-trigger on device (KMP 1 -> 2),
+        // and steps 2-3 stand down under the active grammar mask.
+        assert_eq!(c_compact_g, 1);
+        assert_eq!(host_g[2], allowed_forced);
+
+        // 2. logit_bias + logprobs + min_tokens (banned_tokens) all bypass compact_greedy (0 compact draws).
+        let make_biased = || Sampler::greedy().with_logit_bias(vec![(3, 100.0)]).unwrap();
+        let (hb, _) = sample_sequence(false, &make_biased)?;
+        let (cb, c_biased) = sample_sequence(true, &make_biased)?;
+        assert_eq!(hb, cb);
+        assert_eq!(c_biased, 0, "{name}: logit_bias must bypass compact_greedy");
+
+        let make_lp = || Sampler::greedy().with_logprobs(Some(1)).unwrap();
+        let (hl, _) = sample_sequence(false, &make_lp)?;
+        let (cl, c_lp) = sample_sequence(true, &make_lp)?;
+        assert_eq!(hl, cl);
+        assert_eq!(c_lp, 0, "{name}: logprobs must bypass compact_greedy");
+
+        let make_banned = || {
+            let mut s = Sampler::greedy();
+            s.set_banned_tokens(&[base[0]]);
+            s
+        };
+        let (hban, _) = sample_sequence(false, &make_banned)?;
+        let (cban, c_banned) = sample_sequence(true, &make_banned)?;
+        assert_eq!(hban, cban);
+        assert_eq!(
+            c_banned, 0,
+            "{name}: banned_tokens must bypass compact_greedy"
+        );
+    }
+    session.set_compact_greedy_for_test(false);
+
     // A corrupt head makes a logits-producing step fail. A prompt-only feed
     // must still succeed with that head, proving that it was not launched.
     let head = match loaded[0].get(&names.head) {

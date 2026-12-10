@@ -1489,6 +1489,11 @@ fn device_reserve(
 impl ExecutorOps for Q36Executor {
     type Session = Q36Session;
 
+    /// Apple MLX output-constraint qualification awaits verified Mac runtime coverage.
+    fn enforces_output_constraints(&self) -> bool {
+        false
+    }
+
     fn max_seqs(&self) -> usize {
         self.max_seqs
     }
