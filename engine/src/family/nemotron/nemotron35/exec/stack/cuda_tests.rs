@@ -400,3 +400,547 @@ fn cuda_stack_matches_cpu_across_prefill_and_decode() {
         assert_cuda_state(&cpu, &cuda);
     }
 }
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn cuda_stack() -> NemotronStack<NonzeroMixedSource> {
+    let spec = cuda_fixture_spec();
+    let mut source = NonzeroMixedSource::new();
+    let state = NemotronState::new(&spec, 12).unwrap();
+    let admission = fixture_admission(&mut source, &spec);
+    NemotronStack::new_cuda(spec, source, state, admission).unwrap()
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn cpu_stack() -> NemotronStack<NonzeroMixedSource> {
+    let spec = cuda_fixture_spec();
+    let state = NemotronState::new(&spec, 12).unwrap();
+    NemotronStack::new(spec, NonzeroMixedSource::new(), state).unwrap()
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn test_generation() -> crate::family::executor::GenerationState {
+    use crate::{
+        family::executor::GenerationState,
+        tokenizer::{IncrementalDecoder, Tokenizer},
+    };
+    let tokenizer = Tokenizer::from_bytes(
+        br#"{"version":"1.0","added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"a":0,"b":1,"c":2},"unk_token":"a"}}"#,
+    )
+    .unwrap();
+    GenerationState::new(IncrementalDecoder::new(&tokenizer))
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn test_generation_with_sampler(
+    sampler: crate::family::sampler::Sampler,
+) -> crate::family::executor::GenerationState {
+    crate::family::executor::GenerationState::with_sampler(test_generation().decoder, sampler)
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn assert_cuda_logits_parity(label: &str, actual: &[f32], expected: &[f32]) {
+    crate::test_parity::assert_non_trivial_finite(label, actual, 1e-4);
+    let abs_diff = crate::test_parity::strict_max_abs_diff(actual, expected);
+    assert!(abs_diff <= 1e-4, "{label}: max abs diff {abs_diff}");
+    let rel_err = crate::test_parity::strict_max_rel_err(actual, expected, 1e-4);
+    assert!(rel_err <= 1e-4, "{label}: max rel err {rel_err}");
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn cuda_executor_preserves_device_greedy_fast_path_and_matches_cpu() {
+    use crate::family::executor::ExecutorOps;
+    use crate::family::nemotron::nemotron35::executor::NemotronExecutor;
+
+    let _gpu = super::gpu_test_lock();
+    if !cuda_device_present() {
+        return;
+    }
+
+    let (mut cpu_exec, mut cpu_st) = NemotronExecutor::new(cpu_stack(), vec![2]).unwrap();
+    cpu_exec.prefill(&mut cpu_st, &[0, 1]).unwrap();
+    let mut cpu_job = test_generation().with_max_tokens(3);
+    let mut expected_batches = Vec::new();
+    for _ in 0..3 {
+        let batch = cpu_exec.decode(&mut cpu_st, &mut cpu_job).unwrap();
+        let done = batch.finish.is_some();
+        expected_batches.push(batch);
+        if done {
+            break;
+        }
+    }
+    let expected_first = expected_batches[0].tokens[0];
+
+    let (mut cuda_exec, mut cuda_st) = NemotronExecutor::new(cuda_stack(), vec![2]).unwrap();
+    assert!(cuda_exec.enforces_output_constraints());
+    cuda_exec.prefill(&mut cuda_st, &[0, 1]).unwrap();
+    assert!(
+        cuda_st.stack().logits().is_none(),
+        "CUDA greedy prefill must keep full logits uncopied"
+    );
+    assert!(cuda_st.stack().has_head_hidden());
+    assert_eq!(cuda_st.stack().last_prediction(), Some(expected_first));
+
+    let mut cuda_job = test_generation().with_max_tokens(3);
+    assert!(cuda_job.sampler.allows_device_greedy());
+    for expected in &expected_batches {
+        let batch = cuda_exec.decode(&mut cuda_st, &mut cuda_job).unwrap();
+        assert_eq!(&batch, expected);
+        assert!(
+            cuda_st.stack().logits().is_none(),
+            "unconstrained device-greedy decode must avoid copying logits"
+        );
+        assert_eq!(cuda_job.sampler.first_top2_margin(), None);
+    }
+    assert_cuda_state(cpu_st.stack(), cuda_st.stack());
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn cuda_executor_seeded_sampling_penalties_logprobs_capture_and_logit_parity() {
+    use crate::family::executor::ExecutorOps;
+    use crate::family::nemotron::nemotron35::executor::NemotronExecutor;
+    use crate::family::sampler::{Sampler, SamplingParams};
+
+    let _gpu = super::gpu_test_lock();
+    if !cuda_device_present() {
+        return;
+    }
+
+    // Raw logits parity across deferred prefill readback (`ensure_logits`) and decode (`step_for_decode(..., true)`).
+    {
+        let mut cpu = cpu_stack();
+        let mut cuda = cuda_stack();
+        cpu.prefill(&[0, 1]).unwrap();
+        cuda.prefill(&[0, 1]).unwrap();
+        assert!(cuda.logits().is_none());
+        let cuda_l0 = cuda.ensure_logits().unwrap().to_vec();
+        let cpu_l0 = cpu.logits().unwrap().to_vec();
+        assert_cuda_logits_parity("prefill ensure_logits", &cuda_l0, &cpu_l0);
+        let t0 = cuda.last_prediction().unwrap();
+        assert_eq!(t0, cpu.last_prediction().unwrap());
+        let p_cuda = cuda.step_for_decode(t0, true).unwrap();
+        let p_cpu = cpu.step_for_decode(t0, true).unwrap();
+        assert_eq!(p_cuda, p_cpu);
+        assert_cuda_logits_parity(
+            "decode step_for_decode logits",
+            cuda.logits().unwrap(),
+            cpu.logits().unwrap(),
+        );
+    }
+
+    let params = SamplingParams::new(0.8, 0.9, 2)
+        .unwrap()
+        .with_penalties(0.25, 0.25)
+        .unwrap()
+        .with_extensions(0.05, 0.9, 1.15)
+        .unwrap();
+    let make_sampler = || {
+        let mut s = Sampler::new(params, 42)
+            .with_logit_bias(vec![(0, 1.5), (1, -0.5)])
+            .unwrap()
+            .with_logprobs(Some(2))
+            .unwrap();
+        let cap = s.arm_capture(8);
+        (s, cap)
+    };
+
+    let (mut cpu_exec, mut cpu_st) = NemotronExecutor::new(cpu_stack(), vec![2]).unwrap();
+    cpu_exec.prefill(&mut cpu_st, &[0, 1]).unwrap();
+    let (cpu_s, cpu_cap) = make_sampler();
+    let mut cpu_job = test_generation_with_sampler(cpu_s).with_max_tokens(3);
+    let mut cpu_batches = Vec::new();
+    for _ in 0..3 {
+        let batch = cpu_exec.decode(&mut cpu_st, &mut cpu_job).unwrap();
+        let done = batch.finish.is_some();
+        cpu_batches.push(batch);
+        if done {
+            break;
+        }
+    }
+
+    let (mut cuda_exec, mut cuda_st) = NemotronExecutor::new(cuda_stack(), vec![2]).unwrap();
+    cuda_exec.prefill(&mut cuda_st, &[0, 1]).unwrap();
+    let (cuda_s, cuda_cap) = make_sampler();
+    let mut cuda_job = test_generation_with_sampler(cuda_s).with_max_tokens(3);
+    for (idx, expected) in cpu_batches.iter().enumerate() {
+        let batch = cuda_exec.decode(&mut cuda_st, &mut cuda_job).unwrap();
+        assert_eq!(&batch, expected, "sampled decode step {idx}");
+    }
+
+    assert_eq!(cuda_job.sampler.rng_state(), cpu_job.sampler.rng_state());
+    let cuda_margin = cuda_job.sampler.first_top2_margin().unwrap();
+    let cpu_margin = cpu_job.sampler.first_top2_margin().unwrap();
+    assert_cuda_logits_parity("first_top2_margin", &[cuda_margin], &[cpu_margin]);
+
+    let cuda_lp = cuda_job.sampler.take_logprobs();
+    let cpu_lp = cpu_job.sampler.take_logprobs();
+    assert_eq!(cuda_lp.len(), cpu_lp.len());
+    for (c, r) in cuda_lp.iter().zip(&cpu_lp) {
+        assert_eq!(c.token_id, r.token_id);
+        assert_cuda_logits_parity("token logprob", &[c.logprob], &[r.logprob]);
+    }
+    let cuda_pos = &cuda_cap.lock().unwrap().positions;
+    let cpu_pos = &cpu_cap.lock().unwrap().positions;
+    assert_eq!(cuda_pos.len(), cpu_pos.len());
+    for (c, r) in cuda_pos.iter().zip(cpu_pos) {
+        assert_eq!(c.token, r.token);
+        assert_eq!(c.rank, r.rank);
+        assert_eq!(c.kept, r.kept);
+        assert_eq!(c.greedy, r.greedy);
+    }
+
+    // Identical seed replays deterministically on reset session.
+    cuda_exec.reset(&mut cuda_st).unwrap();
+    cuda_exec.prefill(&mut cuda_st, &[0, 1]).unwrap();
+    let (replay_s, _) = make_sampler();
+    let mut replay_job = test_generation_with_sampler(replay_s).with_max_tokens(3);
+    let mut replay_batches = Vec::new();
+    for _ in 0..cpu_batches.len() {
+        replay_batches.push(cuda_exec.decode(&mut cuda_st, &mut replay_job).unwrap());
+    }
+    assert_eq!(replay_batches, cpu_batches);
+    assert_eq!(replay_job.sampler.rng_state(), cpu_job.sampler.rng_state());
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn cuda_executor_enforces_lazy_grammar_min_tokens_and_negative_controls() {
+    use crate::family::executor::ExecutorOps;
+    use crate::family::nemotron::nemotron35::executor::NemotronExecutor;
+    use crate::family::sampler::Sampler;
+    use crate::tokenizer::{
+        AllowedTokenSet, DecodeFinish, GrammarPhase, LazyGrammarConfig, LazyGrammarController,
+    };
+
+    let _gpu = super::gpu_test_lock();
+    if !cuda_device_present() {
+        return;
+    }
+
+    let g0 = {
+        let mut cpu = cpu_stack();
+        cpu.prefill(&[0, 1]).unwrap();
+        cpu.last_prediction().unwrap()
+    };
+    let alt0 = (g0 + 1) % 3;
+    let alt1 = (g0 + 2) % 3;
+
+    // Cases (a), (b), (d) with eos = [alt1].
+    {
+        let (mut cpu_exec, mut cpu_st) = NemotronExecutor::new(cpu_stack(), vec![alt1]).unwrap();
+        let (mut cuda_exec, mut cuda_st) = NemotronExecutor::new(cuda_stack(), vec![alt1]).unwrap();
+
+        // (a) Immediate Constrained mask overrides unconstrained argmax g0 at step 0.
+        cuda_exec.prefill(&mut cuda_st, &[0, 1]).unwrap();
+        assert!(cuda_st.stack().logits().is_none());
+        let imm_ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(3, alt1, vec![]).with_reenter(false),
+            AllowedTokenSet::new(vec![alt0], vec![]),
+        )
+        .into_boxed();
+        let mut imm_job =
+            test_generation_with_sampler(Sampler::greedy().with_lazy_grammar(imm_ctrl));
+        let b0 = cuda_exec.decode(&mut cuda_st, &mut imm_job).unwrap();
+        assert_eq!(b0.tokens, [alt0]);
+        assert!(cuda_st.stack().logits().is_some());
+        assert!(imm_job.sampler.first_top2_margin().is_some());
+
+        // (b) Pre-trigger greedy -> Constrained -> re-enter Unconstrained device greedy.
+        cuda_exec.reset(&mut cuda_st).unwrap();
+        cuda_exec.prefill(&mut cuda_st, &[0, 1]).unwrap();
+        cpu_exec.prefill(&mut cpu_st, &[0, 1]).unwrap();
+        let make_trig = || {
+            let ctrl = LazyGrammarController::new(
+                LazyGrammarConfig::new(3, alt1, vec![g0]).with_reenter(true),
+                AllowedTokenSet::new(vec![alt0], vec![alt0]),
+            )
+            .into_boxed();
+            test_generation_with_sampler(Sampler::greedy().with_lazy_grammar(ctrl))
+                .with_max_tokens(3)
+        };
+        let mut cuda_trig = make_trig();
+        let mut cpu_trig = make_trig();
+
+        let s0 = cuda_exec.decode(&mut cuda_st, &mut cuda_trig).unwrap();
+        assert_eq!(s0, cpu_exec.decode(&mut cpu_st, &mut cpu_trig).unwrap());
+        assert_eq!(s0.tokens, [g0]);
+        assert_eq!(
+            cuda_trig.sampler.grammar_phase(),
+            Some(&GrammarPhase::Constrained)
+        );
+        assert!(cuda_st.stack().logits().is_some());
+
+        let s1 = cuda_exec.decode(&mut cuda_st, &mut cuda_trig).unwrap();
+        assert_eq!(s1, cpu_exec.decode(&mut cpu_st, &mut cpu_trig).unwrap());
+        assert_eq!(s1.tokens, [alt0]);
+        assert_eq!(
+            cuda_trig.sampler.grammar_phase(),
+            Some(&GrammarPhase::Unconstrained)
+        );
+        assert!(
+            cuda_st.stack().logits().is_none(),
+            "reenter_after_span must restore device-greedy fast path"
+        );
+        assert!(cuda_st.stack().has_head_hidden());
+
+        let s2 = cuda_exec.decode(&mut cuda_st, &mut cuda_trig).unwrap();
+        assert_eq!(s2, cpu_exec.decode(&mut cpu_st, &mut cpu_trig).unwrap());
+
+        // (d) Negative control: empty allowed set returns BadRequest, clears EOS ban, and resets cleanly.
+        cuda_exec.reset(&mut cuda_st).unwrap();
+        cuda_exec.prefill(&mut cuda_st, &[0, 1]).unwrap();
+        let empty_ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(3, alt1, vec![]).with_reenter(false),
+            AllowedTokenSet::new(vec![], vec![]),
+        )
+        .into_boxed();
+        let mut bad_job =
+            test_generation_with_sampler(Sampler::greedy().with_lazy_grammar(empty_ctrl))
+                .with_min_tokens(1);
+        let err = cuda_exec.decode(&mut cuda_st, &mut bad_job).unwrap_err();
+        assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
+        assert!(!bad_job.sampler.has_logits_modifiers());
+        assert!(cuda_exec.history(&cuda_st).is_empty());
+        assert_eq!(cuda_st.stack().state().position(), 0);
+        assert!(cuda_st.stack().logits().is_none());
+        assert!(!cuda_st.stack().has_head_hidden());
+        assert_eq!(cuda_st.stack().last_prediction(), None);
+
+        // Subsequent valid request runs cleanly on the reset CUDA session.
+        cuda_exec.prefill(&mut cuda_st, &[0, 1]).unwrap();
+        assert_eq!(
+            cuda_exec
+                .decode(&mut cuda_st, &mut test_generation())
+                .unwrap()
+                .tokens,
+            [g0]
+        );
+    }
+
+    // (c) min_tokens bans EOS g0 on step 0, then releases back to device greedy once met.
+    {
+        let (mut cpu_exec, mut cpu_st) = NemotronExecutor::new(cpu_stack(), vec![g0]).unwrap();
+        let (mut cuda_exec, mut cuda_st) = NemotronExecutor::new(cuda_stack(), vec![g0]).unwrap();
+        cpu_exec.prefill(&mut cpu_st, &[0, 1]).unwrap();
+        cuda_exec.prefill(&mut cuda_st, &[0, 1]).unwrap();
+        let mut cpu_job = test_generation().with_min_tokens(1).with_max_tokens(2);
+        let mut cuda_job = test_generation().with_min_tokens(1).with_max_tokens(2);
+        let c0 = cuda_exec.decode(&mut cuda_st, &mut cuda_job).unwrap();
+        let r0 = cpu_exec.decode(&mut cpu_st, &mut cpu_job).unwrap();
+        assert_eq!(c0, r0);
+        assert_ne!(c0.tokens[0], g0, "min_tokens must ban EOS on step 0");
+        assert!(
+            cuda_st.stack().logits().is_none(),
+            "next step no longer bans EOS"
+        );
+        assert!(!cuda_job.sampler.has_logits_modifiers());
+        let c1 = cuda_exec.decode(&mut cuda_st, &mut cuda_job).unwrap();
+        let r1 = cpu_exec.decode(&mut cpu_st, &mut cpu_job).unwrap();
+        assert_eq!(c1, r1);
+        if c1.tokens[0] == g0 {
+            assert_eq!(c1.finish, Some(DecodeFinish::Stop));
+        }
+    }
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn cuda_executor_cancellation_and_sampler_rollback_preserve_parity() {
+    use crate::family::executor::ExecutorOps;
+    use crate::family::nemotron::nemotron35::executor::NemotronExecutor;
+    use crate::family::sampler::{Sampler, SamplingParams};
+    use crate::tokenizer::{
+        AllowedTokenSet, DecodeBatch, DecodeFinish, LazyGrammarConfig, LazyGrammarController,
+    };
+    use std::sync::atomic::Ordering;
+
+    let _gpu = super::gpu_test_lock();
+    if !cuda_device_present() {
+        return;
+    }
+
+    let g0 = {
+        let mut cpu = cpu_stack();
+        cpu.prefill(&[0, 1]).unwrap();
+        cpu.last_prediction().unwrap()
+    };
+    let alt0 = (g0 + 1) % 3;
+    let eos_tok = (g0 + 2) % 3;
+
+    let (mut cuda_exec, mut cuda_st) = NemotronExecutor::new(cuda_stack(), vec![eos_tok]).unwrap();
+    cuda_exec.prefill(&mut cuda_st, &[0, 1]).unwrap();
+    let mut cancelled_job =
+        test_generation_with_sampler(Sampler::new(SamplingParams::new(0.8, 0.9, 2).unwrap(), 7))
+            .with_min_tokens(1)
+            .with_max_tokens(2);
+    cancelled_job.cancel.store(true, Ordering::SeqCst);
+    let cancelled = cuda_exec.decode(&mut cuda_st, &mut cancelled_job).unwrap();
+    assert_eq!(
+        cancelled,
+        DecodeBatch {
+            tokens: vec![],
+            text: String::new(),
+            finish: Some(DecodeFinish::Cancelled),
+        }
+    );
+    assert!(cuda_exec.history(&cuda_st).is_empty());
+    assert_eq!(cuda_st.stack().state().position(), 0);
+    assert!(cuda_st.stack().logits().is_none());
+    assert!(!cuda_st.stack().has_head_hidden());
+    assert_eq!(cuda_st.stack().last_prediction(), None);
+    assert_eq!(cancelled_job.remaining_tokens(), Some(2));
+
+    // Sampler checkpoint/rollback + snapshot restore + replay parity against fresh CPU oracle.
+    let (mut cpu_exec, mut cpu_st) = NemotronExecutor::new(cpu_stack(), vec![eos_tok]).unwrap();
+    cpu_exec.prefill(&mut cpu_st, &[0, 1]).unwrap();
+    cuda_exec.prefill(&mut cuda_st, &[0, 1]).unwrap();
+
+    let make_ctrl = || {
+        LazyGrammarController::new(
+            LazyGrammarConfig::new(3, eos_tok, vec![g0]).with_reenter(true),
+            AllowedTokenSet::new(vec![alt0, eos_tok], vec![alt0]),
+        )
+        .into_boxed()
+    };
+    let mut sampler =
+        Sampler::new(SamplingParams::new(0.8, 0.9, 2).unwrap(), 99).with_lazy_grammar(make_ctrl());
+    let ckpt = sampler.checkpoint_state().unwrap();
+    assert_eq!(ckpt, 1);
+    let snap = cuda_st.stack_mut().export_state_snapshot().unwrap();
+    let spec_logits = cuda_st.stack_mut().ensure_logits().unwrap().to_vec();
+    let _spec_pick = sampler.sample(&spec_logits).unwrap();
+    cuda_st.stack_mut().step(g0).unwrap();
+    assert_eq!(cuda_st.stack().state().position(), 3);
+    sampler.rollback_state(1).unwrap();
+    cuda_st.stack_mut().import_state_snapshot(&snap).unwrap();
+    assert_eq!(cuda_st.stack().state().position(), 2);
+    assert!(!cuda_st.stack().has_head_hidden());
+    assert!(cuda_st.stack().logits().is_none());
+    assert_cuda_state(cpu_st.stack(), cuda_st.stack());
+
+    cuda_exec.reset(&mut cuda_st).unwrap();
+    cuda_exec.prefill(&mut cuda_st, &[0, 1]).unwrap();
+    let mut cuda_job = test_generation_with_sampler(sampler).with_max_tokens(2);
+    let mut cpu_job = test_generation_with_sampler(
+        Sampler::new(SamplingParams::new(0.8, 0.9, 2).unwrap(), 99).with_lazy_grammar(make_ctrl()),
+    )
+    .with_max_tokens(2);
+    for step_idx in 0..2 {
+        assert_eq!(
+            cuda_exec.decode(&mut cuda_st, &mut cuda_job).unwrap(),
+            cpu_exec.decode(&mut cpu_st, &mut cpu_job).unwrap(),
+            "post-rollback replay parity step {step_idx}"
+        );
+    }
+    assert_eq!(cuda_job.sampler.rng_state(), cpu_job.sampler.rng_state());
+    assert_eq!(
+        cuda_job.sampler.grammar_state_digest(),
+        cpu_job.sampler.grammar_state_digest()
+    );
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn cuda_worker_production_path_enforces_constraints_and_sampling() {
+    use crate::family::nemotron::nemotron35::executor::NemotronExecutor;
+    use crate::family::sampler::{Sampler, SamplingParams};
+    use crate::sched::job::{Job, JobEvent};
+    use crate::sched::worker::spawn_engine;
+    use crate::tokenizer::{AllowedTokenSet, LazyGrammarConfig, LazyGrammarController};
+
+    let _gpu = super::gpu_test_lock();
+    if !cuda_device_present() {
+        return;
+    }
+
+    let g0 = {
+        let mut cpu = cpu_stack();
+        cpu.prefill(&[0, 1]).unwrap();
+        cpu.last_prediction().unwrap()
+    };
+    let alt0 = (g0 + 1) % 3;
+    let eos_tok = (g0 + 2) % 3;
+
+    let run_engine =
+        |use_cuda: bool, make_gen: &dyn Fn() -> crate::family::executor::GenerationState| {
+            let engine = spawn_engine(1, move |_| {
+                let stack = if use_cuda { cuda_stack() } else { cpu_stack() };
+                NemotronExecutor::new(stack, vec![eos_tok])
+            })
+            .unwrap();
+            let (job, mut handle) = Job::new(vec![0, 1], make_gen()).unwrap();
+            engine.handle().try_submit(job).unwrap();
+            let mut tokens = Vec::new();
+            let mut text = String::new();
+            let mut usage = None;
+            let mut started = false;
+            while let Some(event) = handle.events.blocking_recv() {
+                match event {
+                    JobEvent::Started => {
+                        started = true;
+                        assert!(engine.handle().enforces_output_constraints());
+                        assert_eq!(engine.handle().published_output_constraints(), Some(true));
+                    }
+                    JobEvent::Batch(batch) => {
+                        tokens.extend(batch.tokens);
+                        text.push_str(&batch.text);
+                    }
+                    JobEvent::Finished(value) => usage = Some(value),
+                    JobEvent::Error(error) => panic!("job failed: {error:?}"),
+                    JobEvent::Overloaded { message, .. } => panic!("job overloaded: {message}"),
+                }
+            }
+            assert!(started);
+            engine.shutdown();
+            (tokens, text, usage.unwrap())
+        };
+
+    // (1) Unconstrained greedy through worker.
+    let greedy_gen = || test_generation().with_max_tokens(2);
+    let (cuda_tok, cuda_txt, cuda_usage) = run_engine(true, &greedy_gen);
+    let (cpu_tok, cpu_txt, _) = run_engine(false, &greedy_gen);
+    assert_eq!(cuda_tok, cpu_tok);
+    assert_eq!(cuda_txt, cpu_txt);
+    assert_eq!(cuda_usage.first_token_margin, None);
+
+    // (2) Seeded sampling + penalties + logit_bias + extensions through worker.
+    let sampled_gen = || {
+        let params = SamplingParams::new(0.8, 0.9, 2)
+            .unwrap()
+            .with_penalties(0.25, 0.25)
+            .unwrap()
+            .with_extensions(0.05, 0.9, 1.15)
+            .unwrap();
+        let sampler = Sampler::new(params, 13)
+            .with_logit_bias(vec![(0, 1.5), (1, -0.5)])
+            .unwrap();
+        test_generation_with_sampler(sampler).with_max_tokens(2)
+    };
+    let (cuda_tok, cuda_txt, cuda_usage) = run_engine(true, &sampled_gen);
+    let (cpu_tok, cpu_txt, cpu_usage) = run_engine(false, &sampled_gen);
+    assert_eq!(cuda_tok, cpu_tok);
+    assert_eq!(cuda_txt, cpu_txt);
+    assert!(cuda_usage.first_token_margin.is_some());
+    assert_cuda_logits_parity(
+        "worker sampled first_token_margin",
+        &[cuda_usage.first_token_margin.unwrap()],
+        &[cpu_usage.first_token_margin.unwrap()],
+    );
+
+    // (3) Immediate LazyGrammar constrained job through worker.
+    let grammar_gen = || {
+        let ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(3, eos_tok, vec![]).with_reenter(false),
+            AllowedTokenSet::new(vec![alt0, eos_tok], vec![alt0]),
+        )
+        .into_boxed();
+        test_generation_with_sampler(Sampler::greedy().with_lazy_grammar(ctrl)).with_max_tokens(2)
+    };
+    let (cuda_tok, cuda_txt, cuda_usage) = run_engine(true, &grammar_gen);
+    let (cpu_tok, cpu_txt, _) = run_engine(false, &grammar_gen);
+    assert_eq!(cuda_tok[0], alt0);
+    assert_eq!(cuda_tok, cpu_tok);
+    assert_eq!(cuda_txt, cpu_txt);
+    assert!(cuda_usage.first_token_margin.is_some());
+}

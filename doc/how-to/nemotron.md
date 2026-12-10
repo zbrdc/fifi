@@ -60,7 +60,7 @@ You need Linux with the CUDA 12 toolkit and about 76 GB of free disk space.
 
    Startup checks host and GPU memory and refuses the load if either is short. The log names the part that does not fit. On CUDA, the optional device weight cache requests 12 GiB. When the loader fits the cache count, admission trims that request to what the card holds free.
 
-5. In another terminal, wait for `curl --fail http://127.0.0.1:18791/ready` to return ready, then send requests with `"temperature": 0`:
+5. In another terminal, wait for `curl --fail http://127.0.0.1:18791/ready` to return ready, then send requests:
 
    ```sh
    curl http://127.0.0.1:18791/v1/chat/completions \
@@ -69,12 +69,12 @@ You need Linux with the CUDA 12 toolkit and about 76 GB of free disk space.
      -d '{"model": "nemotron35", "temperature": 0, "messages": [{"role": "user", "content": "Hello!"}]}'
    ```
 
-   On CUDA the engine accepts greedy decoding only. The checkpoint's default temperature is 1.0, so a request without `"temperature": 0` fails.
+   On CUDA, unconstrained greedy requests (`"temperature": 0` without penalties, `logit_bias`, `logprobs`, or active constraints) stay on the device argmax fast path without reading back vocabulary logits; non-greedy sampling, logit modifiers, `logprobs`, and active constraints read back the logits row into the shared host sampler (`"backend": "cuda"` supports the full request contract).
 
 ## Check results on the CPU
 
 `"backend": "cpu_reference"` runs the whole model on the CPU.
-It is slower and exists to check CUDA results. It needs no CUDA build and accepts any sampling settings.
+It is slower and exists to check CUDA results across both greedy and sampled requests without a GPU build.
 
 On Apple Silicon, `FIFI_NEM35_CPU_NEON=1` selects the Arm NEON NVFP4 dot product in the mapped CPU expert pool instead of the scalar default.
 

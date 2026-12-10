@@ -1227,13 +1227,6 @@ impl Sampler {
 
     /// Records a token chosen by an accelerator greedy path and advances any attached
     /// pre-trigger lazy grammar controller.
-    #[cfg_attr(
-        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
-        allow(
-            dead_code,
-            reason = "called by DeviceStepper, QwenResidentStep, and CardSession"
-        )
-    )]
     pub(crate) fn accept_device_greedy(&mut self, token: u32) -> Result<(), EngError> {
         self.record_device_greedy(token);
         if self.is_constrained() {
@@ -1246,10 +1239,6 @@ impl Sampler {
     /// Like host greedy sampling, this records one kept token and no probabilities. The
     /// device argmax returns only the selected token, not the runner-up logit, so the
     /// first-decode top-two margin stays `None` on this path (the shortlist path latches it).
-    #[cfg_attr(
-        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
-        expect(dead_code, reason = "used by the CUDA device argmax")
-    )]
     pub(crate) fn record_device_greedy(&self, token: u32) {
         debug_assert!(self.is_greedy());
         if self.capture.is_some() {

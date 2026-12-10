@@ -24,6 +24,16 @@ impl<S: WeightSource> NemotronSession<S> {
         self.history.clear();
         self.finished = false;
     }
+
+    #[cfg(test)]
+    pub(super) fn stack(&self) -> &NemotronStack<S> {
+        &self.stack
+    }
+
+    #[cfg(test)]
+    pub(super) fn stack_mut(&mut self) -> &mut NemotronStack<S> {
+        &mut self.stack
+    }
 }
 
 pub(crate) struct NemotronExecutor<S> {
@@ -32,9 +42,6 @@ pub(crate) struct NemotronExecutor<S> {
     context_limit: usize,
     ledger: std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     source: PhantomData<fn() -> S>,
-    /// Whether a decode step returns host logits, and therefore whether a constrained request can
-    /// be honoured. Recorded at construction from the stack's projector.
-    host_logits: bool,
 }
 
 impl<S: WeightSource> NemotronExecutor<S> {
@@ -43,13 +50,15 @@ impl<S: WeightSource> NemotronExecutor<S> {
         eos: Vec<u32>,
     ) -> Result<(Self, NemotronSession<S>), EngError> {
         let vocab_size = stack.vocab_size();
-        let host_logits = stack.produces_host_logits();
         let context_limit = usize::try_from(stack.context_capacity())
             .map_err(|_| bad("context capacity exceeds host limits"))?;
         if eos.is_empty() || eos.iter().any(|&id| id >= vocab_size) {
             return Err(bad("EOS ids must be non-empty and within vocabulary"));
         }
-        if stack.state().position() != 0 || stack.logits().is_some() {
+        if stack.state().position() != 0
+            || stack.logits().is_some()
+            || stack.last_prediction().is_some()
+        {
             return Err(bad("executor requires a pristine stack"));
         }
         let ledger = crate::family::mem::resource_ledger::ResourceLedger::host_arc();
@@ -61,7 +70,6 @@ impl<S: WeightSource> NemotronExecutor<S> {
                 context_limit,
                 ledger,
                 source: PhantomData,
-                host_logits,
             },
             NemotronSession {
                 stack,
@@ -133,31 +141,37 @@ impl<S: WeightSource> NemotronExecutor<S> {
         if banned {
             generation.sampler.set_banned_tokens(&self.eos);
         }
-        let sampled = match st.stack.logits() {
-            Some(logits) => generation.sampler.sample(logits),
-            None => {
-                if !generation.sampler.allows_device_greedy() {
-                    Err(bad(
-                        "CUDA device sampling requires greedy decoding until the canonical device sampler is accepted",
-                    ))
-                } else {
-                    st.stack
-                        .last_prediction()
-                        .ok_or_else(|| bad("prefill prediction is missing"))
-                }
+        let sampled = if let Some(logits) = st.stack.logits() {
+            generation.sampler.sample(logits)
+        } else if can_use_device_greedy(&generation.sampler) {
+            match st.stack.last_prediction() {
+                Some(token) => generation
+                    .sampler
+                    .accept_device_greedy(token)
+                    .map(|()| token),
+                None => Err(bad("prefill prediction is missing")),
             }
+        } else {
+            st.stack
+                .ensure_logits()
+                .and_then(|logits| generation.sampler.sample(logits))
         };
         if banned {
             generation.sampler.set_banned_tokens(&[]);
         }
         let token = sampled?;
+        if token >= self.vocab_size {
+            return Err(EngError::Backend {
+                operation: "nemotron35_sample",
+                message: format!(
+                    "sampled token {token} exceeds vocabulary size {}",
+                    self.vocab_size
+                ),
+            });
+        }
         st.history.try_reserve(1).map_err(|_| memory())?;
         let mut tokens = Vec::new();
         tokens.try_reserve_exact(1).map_err(|_| memory())?;
-        st.stack.step(token)?;
-        if generation.cancel.load(Ordering::SeqCst) {
-            return Self::cancel(st, generation);
-        }
         let eos = self.eos.contains(&token);
         let finish = if eos {
             Some(DecodeFinish::Stop)
@@ -168,6 +182,13 @@ impl<S: WeightSource> NemotronExecutor<S> {
         } else {
             None
         };
+        let eos_banned_next = !eos && generation.min_tokens_remaining() > 1;
+        let next_needs_logits =
+            finish.is_none() && (eos_banned_next || !can_use_device_greedy(&generation.sampler));
+        st.stack.step_for_decode(token, next_needs_logits)?;
+        if generation.cancel.load(Ordering::SeqCst) {
+            return Self::cancel(st, generation);
+        }
         let mut text = if eos {
             String::new()
         } else {
@@ -193,10 +214,11 @@ impl<S: WeightSource> NemotronExecutor<S> {
 impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
     type Session = NemotronSession<S>;
 
-    /// Only the host projector returns logits a constrained sampler can read; the CUDA
-    /// projector decides on the device and refuses constrained requests mid-decode.
+    /// Both host and CUDA backends honour output constraints: unconstrained and pre-trigger
+    /// greedy steps use the device prediction directly while non-greedy sampling, logit modifiers,
+    /// logprobs, sample capture, and active grammar masks draw through `Sampler::sample`.
     fn enforces_output_constraints(&self) -> bool {
-        self.host_logits
+        true
     }
 
     fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32] {
@@ -241,6 +263,13 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
     ) -> Option<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
         Some(std::sync::Arc::clone(&self.ledger))
     }
+}
+
+fn can_use_device_greedy(sampler: &crate::family::sampler::Sampler) -> bool {
+    sampler.can_take_device_greedy(false, false)
+        && !sampler.has_logits_modifiers()
+        && !sampler.wants_logprobs()
+        && !sampler.params().has_distribution_truncation()
 }
 
 fn bad(message: &str) -> EngError {
@@ -416,21 +445,276 @@ mod tests {
         (exec, st, control)
     }
 
-    /// A `cpu_reference` stack returns host logits, so its executor can honour a constrained
-    /// request and says so.
     #[test]
-    fn a_cpu_reference_executor_reports_that_it_enforces_output_constraints() {
-        let (executor, _session, _control) = adapter(8, &[2], false);
-        assert!(executor.enforces_output_constraints());
+    fn executor_enforces_output_constraints_and_preserves_device_greedy_fast_path() {
+        let (mut host_exec, mut host_st, _) = adapter(8, &[3], false);
+        assert!(host_exec.enforces_output_constraints());
+
+        let mut dev_stack = stack(8, Arc::new(Mutex::new(Control::default())), false);
+        dev_stack.set_greedy_head_only(true);
+        let (mut dev_exec, mut dev_st) = NemotronExecutor::new(dev_stack, vec![3]).unwrap();
+        assert!(dev_exec.enforces_output_constraints());
+
+        host_exec.prefill(&mut host_st, &[0]).unwrap();
+        dev_exec.prefill(&mut dev_st, &[0]).unwrap();
+        assert!(
+            dev_st.stack.logits().is_none(),
+            "device-greedy prefill must avoid retaining a vocabulary row"
+        );
+        assert!(dev_st.stack.has_head_hidden());
+
+        let mut host_job = generation();
+        let mut dev_job = generation();
+        assert!(dev_job.sampler.allows_device_greedy());
+        for _ in 0..2 {
+            let h = host_exec.decode(&mut host_st, &mut host_job).unwrap();
+            let d = dev_exec.decode(&mut dev_st, &mut dev_job).unwrap();
+            assert_eq!(d, h);
+            assert!(
+                dev_st.stack.logits().is_none(),
+                "unconstrained device-greedy decode must keep logits uncopied"
+            );
+            assert_eq!(dev_job.sampler.first_top2_margin(), None);
+        }
     }
 
-    /// The CUDA projector decides the token on the device and returns no host row, so an executor
-    /// built from such a stack must not advertise a constrained request it cannot honour.
     #[test]
-    fn an_executor_without_host_logits_does_not_claim_to_enforce_constraints() {
-        let (mut executor, _session, _control) = adapter(8, &[2], false);
-        executor.host_logits = false;
-        assert!(!executor.enforces_output_constraints());
+    fn deferred_head_supports_sampling_modifiers_logprobs_and_lazy_grammar() {
+        use crate::tokenizer::{
+            AllowedTokenSet, GrammarPhase, LazyGrammarConfig, LazyGrammarController,
+        };
+
+        // Case 1: non-greedy with extensions (min_p, typical_p, repetition_penalty), penalties,
+        // logit_bias, logprobs, and capture armed on token 0 right after device-greedy prefill.
+        let mut dev_stack = stack(8, Arc::new(Mutex::new(Control::default())), false);
+        dev_stack.set_greedy_head_only(true);
+        let (mut dev_exec, mut dev_st) = NemotronExecutor::new(dev_stack, vec![3]).unwrap();
+        let (mut ref_exec, mut ref_st, _) = adapter(8, &[3], false);
+        dev_exec.prefill(&mut dev_st, &[0]).unwrap();
+        ref_exec.prefill(&mut ref_st, &[0]).unwrap();
+
+        let sampled_params = SamplingParams::new(0.8, 0.9, 3)
+            .unwrap()
+            .with_penalties(0.25, 0.25)
+            .unwrap()
+            .with_extensions(0.05, 0.9, 1.15)
+            .unwrap();
+        let make_sampled_job = || {
+            let mut s = Sampler::new(sampled_params, 17)
+                .with_logit_bias(vec![(0, 1.5)])
+                .unwrap()
+                .with_logprobs(Some(2))
+                .unwrap();
+            let cap = s.arm_capture(8);
+            let state = GenerationState::with_sampler(generation().decoder, s).with_max_tokens(3);
+            (state, cap)
+        };
+        let (mut dev_job, dev_cap) = make_sampled_job();
+        let (mut ref_job, ref_cap) = make_sampled_job();
+        for step_idx in 0..3 {
+            let d = dev_exec.decode(&mut dev_st, &mut dev_job).unwrap();
+            let r = ref_exec.decode(&mut ref_st, &mut ref_job).unwrap();
+            assert_eq!(d, r, "step {step_idx}");
+            if d.finish.is_none() {
+                crate::test_parity::assert_all_finite(
+                    "deferred head logits",
+                    dev_st.stack.logits().unwrap(),
+                );
+                assert_eq!(
+                    crate::test_parity::strict_max_abs_diff(
+                        dev_st.stack.logits().unwrap(),
+                        ref_st.stack.logits().unwrap()
+                    ),
+                    0.0
+                );
+            } else {
+                assert!(dev_st.stack.logits().is_none());
+                assert!(dev_st.stack.has_head_hidden());
+                break;
+            }
+        }
+        assert_eq!(
+            dev_job.sampler.rng_state(),
+            ref_job.sampler.rng_state(),
+            "RNG progression must stay bit-exact across device/host path"
+        );
+        assert_eq!(
+            dev_job.sampler.first_top2_margin(),
+            ref_job.sampler.first_top2_margin()
+        );
+        assert_eq!(
+            dev_job.sampler.take_logprobs(),
+            ref_job.sampler.take_logprobs()
+        );
+        assert_eq!(
+            dev_cap.lock().unwrap().positions,
+            ref_cap.lock().unwrap().positions
+        );
+
+        // Case 2: immediate active LazyGrammar overriding unconstrained argmax (token 1) at step 0.
+        let mut imm_stack = stack(8, Arc::new(Mutex::new(Control::default())), false);
+        imm_stack.set_greedy_head_only(true);
+        let (mut imm_exec, mut imm_st) = NemotronExecutor::new(imm_stack, vec![3]).unwrap();
+        imm_exec.prefill(&mut imm_st, &[0]).unwrap();
+        assert!(imm_st.stack.logits().is_none());
+        let imm_ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(4, 3, vec![]).with_reenter(false),
+            AllowedTokenSet::new(vec![0, 2], vec![]),
+        )
+        .into_boxed();
+        let mut imm_job = GenerationState::with_sampler(
+            generation().decoder,
+            Sampler::greedy().with_lazy_grammar(imm_ctrl),
+        );
+        let first = imm_exec.decode(&mut imm_st, &mut imm_job).unwrap();
+        assert_eq!(
+            first.tokens,
+            [0],
+            "grammar must override unconstrained argmax 1"
+        );
+        assert!(imm_st.stack.logits().is_some());
+
+        // Case 3: pre-trigger greedy LazyGrammar runs head-only pre-trigger, switches to host
+        // masking on trigger, and returns to device greedy when reenter_after_span finishes.
+        let mut trig_stack = stack(8, Arc::new(Mutex::new(Control::default())), false);
+        trig_stack.set_greedy_head_only(true);
+        let (mut trig_exec, mut trig_st) = NemotronExecutor::new(trig_stack, vec![3]).unwrap();
+        trig_exec.prefill(&mut trig_st, &[0]).unwrap();
+        let trig_ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(4, 3, vec![1]).with_reenter(true),
+            AllowedTokenSet::new(vec![0], vec![0]),
+        )
+        .into_boxed();
+        let mut trig_job = GenerationState::with_sampler(
+            generation().decoder,
+            Sampler::greedy().with_lazy_grammar(trig_ctrl),
+        )
+        .with_max_tokens(3);
+        // Step 0: pre-trigger greedy consumes argmax 1 without host logits readback before decode,
+        // triggers Constrained on 1, and step_for_decode computes host logits for step 1.
+        let b0 = trig_exec.decode(&mut trig_st, &mut trig_job).unwrap();
+        assert_eq!(b0.tokens, [1]);
+        assert_eq!(
+            trig_job.sampler.grammar_phase(),
+            Some(&GrammarPhase::Constrained)
+        );
+        assert!(trig_st.stack.logits().is_some());
+        // Step 1: Constrained picks allowed closing token 0, re-entering Unconstrained and leaving
+        // logits uncopied for step 2.
+        let b1 = trig_exec.decode(&mut trig_st, &mut trig_job).unwrap();
+        assert_eq!(b1.tokens, [0]);
+        assert_eq!(
+            trig_job.sampler.grammar_phase(),
+            Some(&GrammarPhase::Unconstrained)
+        );
+        assert!(trig_st.stack.logits().is_none());
+        // Step 2: back on device greedy path (logits uncopied).
+        let b2 = trig_exec.decode(&mut trig_st, &mut trig_job).unwrap();
+        assert_eq!(b2.tokens, [1]);
+
+        // Case 4: min_tokens forces host logits to ban EOS, then releases back to device greedy.
+        let mut min_stack = stack(8, Arc::new(Mutex::new(Control::default())), false);
+        min_stack.set_greedy_head_only(true);
+        let (mut min_exec, mut min_st) = NemotronExecutor::new(min_stack, vec![1]).unwrap();
+        min_exec.prefill(&mut min_st, &[0]).unwrap();
+        let mut min_job = generation().with_min_tokens(1).with_max_tokens(2);
+        let m0 = min_exec.decode(&mut min_st, &mut min_job).unwrap();
+        assert_eq!(
+            m0.tokens,
+            [0],
+            "EOS 1 must be banned when min_tokens_remaining > 0"
+        );
+        assert!(
+            min_st.stack.logits().is_none(),
+            "next step no longer bans EOS"
+        );
+        assert!(
+            !min_job.sampler.has_logits_modifiers(),
+            "temporary EOS ban must clear"
+        );
+        let m1 = min_exec.decode(&mut min_st, &mut min_job).unwrap();
+        assert_eq!(m1.tokens, [1]);
+        assert_eq!(m1.finish, Some(DecodeFinish::Stop));
+    }
+
+    #[test]
+    fn grammar_negative_controls_and_rollback_preserve_state_and_parity() {
+        use crate::tokenizer::{AllowedTokenSet, LazyGrammarConfig, LazyGrammarController};
+
+        // Negative control: empty allowed mask refuses cleanly, clears EOS ban, and resets session.
+        let mut neg_stack = stack(8, Arc::new(Mutex::new(Control::default())), false);
+        neg_stack.set_greedy_head_only(true);
+        let (mut exec, mut st) = NemotronExecutor::new(neg_stack, vec![3]).unwrap();
+        exec.prefill(&mut st, &[0]).unwrap();
+        let empty_ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(4, 3, vec![]).with_reenter(false),
+            AllowedTokenSet::new(vec![], vec![]),
+        )
+        .into_boxed();
+        let mut bad_job = GenerationState::with_sampler(
+            generation().decoder,
+            Sampler::greedy().with_lazy_grammar(empty_ctrl),
+        )
+        .with_min_tokens(1);
+        let err = exec.decode(&mut st, &mut bad_job).unwrap_err();
+        assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
+        assert!(!bad_job.sampler.has_logits_modifiers());
+        empty(&st, &exec);
+        assert!(!st.stack.has_head_hidden());
+
+        // Subsequent valid job succeeds cleanly on the reset session.
+        exec.prefill(&mut st, &[0]).unwrap();
+        assert_eq!(exec.decode(&mut st, &mut generation()).unwrap().tokens, [1]);
+
+        // Speculative checkpoint + rollback parity across pre-trigger + constrained grammar steps.
+        let (mut oracle_exec, mut oracle_st, _) = adapter(8, &[3], false);
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &[0]).unwrap();
+        oracle_exec.prefill(&mut oracle_st, &[0]).unwrap();
+        let ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(4, 3, vec![1]).with_reenter(true),
+            AllowedTokenSet::new(vec![0, 2], vec![2]),
+        )
+        .into_boxed();
+        let mut sampler =
+            Sampler::new(SamplingParams::new(0.8, 0.9, 2).unwrap(), 99).with_lazy_grammar(ctrl);
+        let ckpt = sampler.checkpoint_state().unwrap();
+        assert_eq!(ckpt, 1);
+        let snap = st.stack.export_state_snapshot().unwrap();
+        let logits_spec = st.stack.ensure_logits().unwrap().to_vec();
+        let _speculative_tok = sampler.sample(&logits_spec).unwrap();
+        sampler.rollback_state(1).unwrap();
+        st.stack.import_state_snapshot(&snap).unwrap();
+        assert!(!st.stack.has_head_hidden());
+        assert_eq!(st.stack.logits(), None);
+
+        // Re-prefill to base position 1 and compare against fresh oracle decoding identically.
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &[0]).unwrap();
+        let mut job =
+            GenerationState::with_sampler(generation().decoder, sampler).with_max_tokens(2);
+        let mut oracle_job = GenerationState::with_sampler(
+            generation().decoder,
+            Sampler::new(SamplingParams::new(0.8, 0.9, 2).unwrap(), 99).with_lazy_grammar(
+                LazyGrammarController::new(
+                    LazyGrammarConfig::new(4, 3, vec![1]).with_reenter(true),
+                    AllowedTokenSet::new(vec![0, 2], vec![2]),
+                )
+                .into_boxed(),
+            ),
+        )
+        .with_max_tokens(2);
+        for _ in 0..2 {
+            assert_eq!(
+                exec.decode(&mut st, &mut job).unwrap(),
+                oracle_exec.decode(&mut oracle_st, &mut oracle_job).unwrap()
+            );
+        }
+        assert_eq!(job.sampler.rng_state(), oracle_job.sampler.rng_state());
+        assert_eq!(
+            job.sampler.grammar_state_digest(),
+            oracle_job.sampler.grammar_state_digest()
+        );
     }
 
     fn generation() -> GenerationState {
@@ -442,6 +726,7 @@ mod tests {
         assert!(exec.history(st).is_empty());
         assert_eq!(st.stack.state().position(), 0);
         assert!(st.stack.logits().is_none());
+        assert!(!st.stack.has_head_hidden());
         assert_eq!(st.stack.last_prediction(), None);
     }
 
@@ -728,5 +1013,93 @@ mod tests {
             weights = current;
         }
         engine.shutdown();
+    }
+
+    #[test]
+    fn worker_deferred_head_enforces_constraints_and_sampling() {
+        use crate::tokenizer::{AllowedTokenSet, LazyGrammarConfig, LazyGrammarController};
+
+        let run_worker_case = |make_gen: &dyn Fn() -> GenerationState, greedy_only: bool| {
+            let control = Arc::new(Mutex::new(Control::default()));
+            let engine = spawn_engine(1, move |_| {
+                let mut dev_stack = stack(8, control, false);
+                dev_stack.set_greedy_head_only(greedy_only);
+                NemotronExecutor::new(dev_stack, vec![3])
+            })
+            .unwrap();
+            let (job, mut handle) = Job::new(vec![0], make_gen()).unwrap();
+            engine.handle().try_submit(job).unwrap();
+            let mut tokens = Vec::new();
+            let mut text = String::new();
+            let mut usage = None;
+            let mut started = false;
+            while let Some(event) = handle.events.blocking_recv() {
+                match event {
+                    JobEvent::Started => {
+                        started = true;
+                        assert!(engine.handle().enforces_output_constraints());
+                        assert_eq!(engine.handle().published_output_constraints(), Some(true));
+                    }
+                    JobEvent::Batch(batch) => {
+                        tokens.extend(batch.tokens);
+                        text.push_str(&batch.text);
+                    }
+                    JobEvent::Finished(value) => usage = Some(value),
+                    JobEvent::Error(error) => panic!("job failed: {error:?}"),
+                    JobEvent::Overloaded { message, .. } => panic!("job overloaded: {message}"),
+                }
+            }
+            assert!(started);
+            engine.shutdown();
+            (tokens, text, usage.unwrap())
+        };
+
+        // Case 1: unconstrained greedy keeps first_token_margin unset on deferred head path.
+        let greedy_gen = || generation().with_max_tokens(2);
+        let (dev_tokens, dev_text, dev_usage) = run_worker_case(&greedy_gen, true);
+        let (host_tokens, host_text, _) = run_worker_case(&greedy_gen, false);
+        assert_eq!(dev_tokens, host_tokens);
+        assert_eq!(dev_text, host_text);
+        assert_eq!(dev_usage.first_token_margin, None);
+
+        // Case 2: seeded sampling + penalties + logit_bias + extensions match host oracle identically.
+        let sampled_gen = || {
+            let params = SamplingParams::new(0.8, 0.9, 3)
+                .unwrap()
+                .with_penalties(0.25, 0.25)
+                .unwrap()
+                .with_extensions(0.05, 0.9, 1.15)
+                .unwrap();
+            let sampler = Sampler::new(params, 23)
+                .with_logit_bias(vec![(0, 1.5), (2, -0.5)])
+                .unwrap();
+            GenerationState::with_sampler(generation().decoder, sampler).with_max_tokens(3)
+        };
+        let (dev_tokens, dev_text, dev_usage) = run_worker_case(&sampled_gen, true);
+        let (host_tokens, host_text, host_usage) = run_worker_case(&sampled_gen, false);
+        assert_eq!(dev_tokens, host_tokens);
+        assert_eq!(dev_text, host_text);
+        assert!(dev_usage.first_token_margin.is_some());
+        assert_eq!(dev_usage.first_token_margin, host_usage.first_token_margin);
+
+        // Case 3: immediate LazyGrammar overrides argmax 1 and preserves margin + parity.
+        let grammar_gen = || {
+            let ctrl = LazyGrammarController::new(
+                LazyGrammarConfig::new(4, 3, vec![]).with_reenter(false),
+                AllowedTokenSet::new(vec![0, 2], vec![]),
+            )
+            .into_boxed();
+            GenerationState::with_sampler(
+                generation().decoder,
+                Sampler::greedy().with_lazy_grammar(ctrl),
+            )
+            .with_max_tokens(2)
+        };
+        let (dev_tokens, dev_text, dev_usage) = run_worker_case(&grammar_gen, true);
+        let (host_tokens, host_text, host_usage) = run_worker_case(&grammar_gen, false);
+        assert_eq!(dev_tokens[0], 0);
+        assert_eq!(dev_tokens, host_tokens);
+        assert_eq!(dev_text, host_text);
+        assert_eq!(dev_usage.first_token_margin, host_usage.first_token_margin);
     }
 }

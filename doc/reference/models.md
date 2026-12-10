@@ -9,7 +9,7 @@
 | `gemma4` | Nemotron Bolt E4B | no | **yes** (Bolt E4B only) | Bolt E4B `Q8_0` GGUF or a K-quant conversion of it (`general.architecture` = `gemma4`). Other Gemma 4 checkpoints do not serve yet. |
 | `mellum2_1` | JetBrains Mellum 2.1, 12B total, 2.5B active | **yes** (native Metal GGUF default-on on M4 Max `<= 32K`) | no | `Mellum-2.1-12B-A2.5B-Thinking-Q8_0.gguf` (`general.architecture` = `mellum`) via `--config` on `--features native-metal`. |
 | `flint` | Flint, 39.8B total, 2.5B active | **yes** (MLX; native Metal GGUF default-on on M4 Max `<= 128K`) | **yes** (GGUF via shared `LoopStep` + automatic spillover) | MLX: `RecursiveSI/flint-int4` (revision `3b93f905`). GGUF (`general.architecture` = `flint`): e.g. `flint-v1.1-UD-Q4_K_XL.gguf` on CUDA or `--features native-metal`. |
-| `nemotron35` | Nemotron 3.5 Super, 120B total, 12B active | CPU reference | **yes, greedy only** | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` (revision `8a115b9d`). |
+| `nemotron35` | Nemotron 3.5 Super, 120B total, 12B active | CPU reference | **yes** (device argmax fast path for greedy; shared `Sampler` + `LazyGrammar` on CUDA) | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` (revision `8a115b9d`). |
 | `qwen3_8_flash_next` | Qwen3.8-Flash-Next (80B-A3B) | experimental (MLX) | experimental (EXL3; GGUF opt-in) | EXL3 pack (`cuda_decode: true` default on Linux CUDA) or opt-in GGUF (`FIFI_FLASH_NEXT_GGUF=1`). |
 | `sensenova` | SenseNova-Loop-9B (text) | CPU (`<= 4,096` ctx) | opt-in (`FIFI_SENSENOVA_CUDA=1`) | `sensenova/SenseNova-Loop-9B-GGUF` (`--family sensenova`). |
 | `qwen3_8_27b_dense` | Qwen3.8-27B (dense) | in source tree (MLX) | no | Not qualified end to end; single-sequence MLX only. |

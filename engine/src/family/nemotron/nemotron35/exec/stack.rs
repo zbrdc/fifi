@@ -153,28 +153,31 @@ impl StackProjector {
         }
     }
 
-    /// Greedy head step. The host arm keeps its row; the device arm returns the
-    /// winning index only, so no vocabulary row reaches the host.
+    /// Head projection step. In greedy mode the host arm keeps its row while the device arm returns
+    /// only the winning index without a vocabulary copy; when `want_logits` is true both arms
+    /// return the full logits row.
     fn head(
         &mut self,
         weight: &Tensor,
         input: &[f32],
         vocab_size: u32,
         hidden: u32,
+        want_logits: bool,
     ) -> Result<(u32, Option<Vec<f32>>), EngError> {
         match self {
             Self::Host(projector) => {
-                let logits = lm_head_logits(projector, input, weight, vocab_size, hidden)?;
-                let mut best = 0;
-                for id in 1..logits.len() {
-                    if logits[id] > logits[best] {
-                        best = id;
-                    }
-                }
-                Ok((best as u32, Some(logits)))
+                let _ = want_logits;
+                let (best, logits) =
+                    head_logits_with(projector, input, weight, vocab_size, hidden)?;
+                Ok((best, Some(logits)))
             }
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(projector) => {
+                if want_logits {
+                    let (best, logits) =
+                        head_logits_with(projector, input, weight, vocab_size, hidden)?;
+                    return Ok((best, Some(logits)));
+                }
                 let (token, _) = projector.head_argmax(weight, input)?;
                 if diag_top2() {
                     // Qualification diagnostic: the head row recomputed on the host with the
@@ -191,6 +194,37 @@ impl StackProjector {
                 Ok((token, None))
             }
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum HeadMode {
+    Skip,
+    Greedy,
+    Logits,
+}
+
+#[cfg(not(test))]
+struct GreedyHeadControl;
+#[cfg(not(test))]
+impl GreedyHeadControl {
+    const fn new() -> Self {
+        Self
+    }
+    const fn suppresses(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+struct GreedyHeadControl(bool);
+#[cfg(test)]
+impl GreedyHeadControl {
+    const fn new() -> Self {
+        Self(false)
+    }
+    const fn suppresses(&self) -> bool {
+        self.0
     }
 }
 
@@ -293,7 +327,12 @@ pub struct NemotronStack<S> {
     /// per-token mmap re-read that cost 242.5ms/layer (cpu_routed split).
     expert_cache: HashMap<(u32, ExpertIndex, ExpertProjection), Tensor>,
     logits: Option<Vec<f32>>,
+    /// Post-`norm_f` hidden row saved when CUDA greedy argmax runs without downloading logits,
+    /// allowing exact on-demand `lm_head` projection if the job transitions to host sampling or
+    /// grammar masking before the next forward pass.
+    head_hidden: Option<Vec<f32>>,
     next_id: Option<u32>,
+    greedy_head_control: GreedyHeadControl,
     resident_guard_fired: bool,
     projector: StackProjector,
     hybrid: Option<HybridRuntime>,
@@ -390,7 +429,9 @@ impl<S: WeightSource> NemotronStack<S> {
             trusted_experts: HashSet::new(),
             expert_cache: HashMap::new(),
             logits: None,
+            head_hidden: None,
             next_id: None,
+            greedy_head_control: GreedyHeadControl::new(),
             resident_guard_fired: false,
             projector,
             hybrid: None,
@@ -415,7 +456,20 @@ impl<S: WeightSource> NemotronStack<S> {
     pub fn reset(&mut self) {
         self.working = None;
         self.logits = None;
+        self.head_hidden = None;
         self.next_id = None;
+    }
+
+    /// Test seam: simulates a device-greedy head run (retaining only `head_hidden` and `next_id`)
+    /// so host tests cover `ensure_logits()` and mode transitions identically to CUDA.
+    #[cfg(test)]
+    pub(in super::super) fn set_greedy_head_only(&mut self, enabled: bool) {
+        self.greedy_head_control.0 = enabled;
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn has_head_hidden(&self) -> bool {
+        self.head_hidden.is_some()
     }
 
     /// Test seam: the expert weight cache otherwise makes a warm decode skip
@@ -438,11 +492,46 @@ impl<S: WeightSource> NemotronStack<S> {
         self.logits.as_deref()
     }
 
-    /// Whether a decode step can return host logits for constrained sampling. The CUDA projector
-    /// decides the token on the device and returns no host row, so a constrained request cannot
-    /// be honoured there.
-    pub(crate) fn produces_host_logits(&self) -> bool {
-        matches!(self.projector, StackProjector::Host(_))
+    /// Materializes full vocabulary logits from the saved post-`norm_f` hidden row when the last
+    /// head pass only fetched a device argmax token. Preserves `head_hidden` if projection fails.
+    pub(in super::super) fn ensure_logits(&mut self) -> Result<&[f32], EngError> {
+        if self.logits.is_none() {
+            let hidden_row = self.head_hidden.take().ok_or_else(|| {
+                invalid("logits are unavailable before prefill or a decoding step")
+            })?;
+            let (pick, row) = match self.run_head_projection(&hidden_row, true) {
+                Ok((pick, Some(row))) => (pick, row),
+                Ok((_, None)) => {
+                    self.head_hidden = Some(hidden_row);
+                    return Err(invalid("lm_head projection produced no logits"));
+                }
+                Err(err) => {
+                    self.head_hidden = Some(hidden_row);
+                    return Err(err);
+                }
+            };
+            self.next_id = Some(pick);
+            self.logits = Some(row);
+        }
+        Ok(self.logits.as_deref().expect("logits just populated"))
+    }
+
+    fn run_head_projection(
+        &mut self,
+        hidden_row: &[f32],
+        want_logits: bool,
+    ) -> Result<(u32, Option<Vec<f32>>), EngError> {
+        let g = self.spec.geometry;
+        let head_start = std::time::Instant::now();
+        let head = self.dense_weight(
+            "language_model.lm_head.weight",
+            &[g.vocab_size, g.hidden_size],
+        )?;
+        let out =
+            self.projector
+                .head(&head, hidden_row, g.vocab_size, g.hidden_size, want_logits)?;
+        phase_record(3, head_start.elapsed());
+        Ok(out)
     }
 
     /// The greedy prediction following the tokens consumed so far, without consuming it.
@@ -473,7 +562,12 @@ impl<S: WeightSource> NemotronStack<S> {
             return Ok(());
         };
         for (index, &token) in tokens.iter().enumerate() {
-            self.step_inner(token, index == last)?;
+            let mode = if index == last {
+                HeadMode::Greedy
+            } else {
+                HeadMode::Skip
+            };
+            self.step_inner(token, mode)?;
         }
         Ok(())
     }
@@ -489,11 +583,26 @@ impl<S: WeightSource> NemotronStack<S> {
 
     /// Consume one input token and return the next prediction, breaking ties by lowest id.
     pub fn step(&mut self, token: u32) -> Result<u32, EngError> {
-        self.step_inner(token, true)?
+        self.step_for_decode(token, false)
+    }
+
+    /// Consume one input token for serving decode, selecting device argmax (`need_logits = false`)
+    /// or full host logits (`need_logits = true`) for the subsequent step.
+    pub(in super::super) fn step_for_decode(
+        &mut self,
+        token: u32,
+        need_logits: bool,
+    ) -> Result<u32, EngError> {
+        let mode = if need_logits {
+            HeadMode::Logits
+        } else {
+            HeadMode::Greedy
+        };
+        self.step_inner(token, mode)?
             .ok_or_else(|| invalid("head was skipped for a decoding step"))
     }
 
-    fn step_inner(&mut self, token: u32, want_head: bool) -> Result<Option<u32>, EngError> {
+    fn step_inner(&mut self, token: u32, head_mode: HeadMode) -> Result<Option<u32>, EngError> {
         // Disk I/O measurement: read_bytes per token.
         let io_before = std::fs::read_to_string("/proc/self/io")
             .ok()
@@ -507,14 +616,14 @@ impl<S: WeightSource> NemotronStack<S> {
                     })
             });
         if self.hybrid.is_none() {
-            let result = self.step_one(token, want_head);
+            let result = self.step_one(token, head_mode);
             self.resident_guard();
             self.report_io(io_before);
             return result;
         }
         let started = std::time::Instant::now();
         let device_before = self.projector.device_snapshot();
-        let result = self.step_one(token, want_head);
+        let result = self.step_one(token, head_mode);
         self.resident_guard();
         self.finish_token_split(started.elapsed(), device_before);
         self.report_io(io_before);
@@ -621,7 +730,7 @@ impl<S: WeightSource> NemotronStack<S> {
         let _ = &mut self.resident_guard_fired;
     }
 
-    fn step_one(&mut self, token: u32, want_head: bool) -> Result<Option<u32>, EngError> {
+    fn step_one(&mut self, token: u32, head_mode: HeadMode) -> Result<Option<u32>, EngError> {
         let g = self.spec.geometry;
         if self.state().position >= self.state().capacity {
             return Err(invalid("context capacity exceeded"));
@@ -656,7 +765,7 @@ impl<S: WeightSource> NemotronStack<S> {
         // Tensor clones share immutable storage; replacement publishes only after the whole step succeeds.
         let mut next_state = self.state().clone();
         let hidden = self.run_blocks(hidden, &mut next_state)?;
-        self.publish_last_row(hidden, next_state, 1, want_head)
+        self.publish_last_row(hidden, next_state, 1, head_mode)
     }
 
     fn run_blocks(
@@ -852,28 +961,28 @@ impl<S: WeightSource> NemotronStack<S> {
         hidden: Tensor,
         mut next_state: NemotronState,
         consumed: u32,
-        want_head: bool,
+        head_mode: HeadMode,
     ) -> Result<Option<u32>, EngError> {
         let g = self.spec.geometry;
         let mut best = None;
         let mut logits = None;
-        if want_head {
+        let mut head_hidden = None;
+        if !matches!(head_mode, HeadMode::Skip) {
             let final_norm =
                 self.dense_weight(&format!("{ROOT}norm_f.weight"), &[g.hidden_size])?;
             let hidden =
                 rms_norm(&hidden, &final_norm, g.layer_norm_epsilon as f32).map_err(block_error)?;
-            let head_start = std::time::Instant::now();
-            let head = self.dense_weight(
-                "language_model.lm_head.weight",
-                &[g.vocab_size, g.hidden_size],
-            )?;
             // shortcut: dequantized F32 lm_head without e4m3 activation quantization; upgrade when backend quantized projection parity is available.
             let hidden_row = read(&hidden, &[1, g.hidden_size])?;
-            let (pick, row) =
-                self.projector
-                    .head(&head, &hidden_row, g.vocab_size, g.hidden_size)?;
-            phase_record(3, head_start.elapsed());
+            let want_logits = matches!(head_mode, HeadMode::Logits);
+            let (pick, mut row) = self.run_head_projection(&hidden_row, want_logits)?;
+            if !want_logits && self.greedy_head_control.suppresses() {
+                row = None;
+            }
             best = Some(pick);
+            if row.is_none() {
+                head_hidden = Some(hidden_row);
+            }
             logits = row;
         }
         next_state.position = next_state
@@ -881,12 +990,9 @@ impl<S: WeightSource> NemotronStack<S> {
             .checked_add(consumed)
             .ok_or_else(|| invalid("position overflow"))?;
         self.working = Some(next_state);
-        if logits.is_some() {
-            self.logits = logits;
-        }
-        if let Some(pick) = best {
-            self.next_id = Some(pick);
-        }
+        self.logits = logits;
+        self.head_hidden = head_hidden;
+        self.next_id = best;
         Ok(best)
     }
 
@@ -922,6 +1028,7 @@ impl<S: WeightSource> NemotronStack<S> {
         restored.load_mamba_from(&self.kv_state)?;
         self.working = (restored.position > 0).then_some(restored);
         self.logits = None;
+        self.head_hidden = None;
         self.next_id = None;
         Ok(())
     }
@@ -1443,6 +1550,30 @@ fn packed_cache_key(layer: u32, index: ExpertIndex, which: ExpertProjection) -> 
         ExpertIndex::Shared => 0,
     };
     (u64::from(layer) << 40) | (expert << 1) | u64::from(which == ExpertProjection::Down)
+}
+
+fn head_logits_with<P: Projector<Weight = Tensor>>(
+    projector: &mut P,
+    input: &[f32],
+    weight: &Tensor,
+    rows: u32,
+    width: u32,
+) -> Result<(u32, Vec<f32>), EngError> {
+    let logits = lm_head_logits(projector, input, weight, rows, width)?;
+    let best = argmax_lowest(&logits)?;
+    Ok((best, logits))
+}
+
+fn argmax_lowest(logits: &[f32]) -> Result<u32, EngError> {
+    let mut iter = logits.iter().copied().enumerate();
+    let (mut best, mut best_value) = iter.next().ok_or_else(|| invalid("empty logits row"))?;
+    for (id, value) in iter {
+        if value > best_value {
+            best = id;
+            best_value = value;
+        }
+    }
+    Ok(best as u32)
 }
 
 fn lm_head_logits<P: Projector<Weight = Tensor>>(

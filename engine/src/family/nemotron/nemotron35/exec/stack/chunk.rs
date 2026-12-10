@@ -64,7 +64,7 @@ impl<S: WeightSource> NemotronStack<S> {
             // Every committed chunk leaves a usable prediction (the
             // failure-atomicity contract); with large rows the intermediate
             // heads are a ~1% cost.
-            self.publish_last_row(last, next_state, count, true)?;
+            self.publish_last_row(last, next_state, count, HeadMode::Greedy)?;
         }
         Ok(())
     }
