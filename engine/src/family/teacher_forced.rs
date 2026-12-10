@@ -243,12 +243,7 @@ pub(crate) fn log_sum_exp(row: &[f32]) -> f64 {
 /// The log-probability of `true_id` under the row: `logit - lse`. A `true_id`
 /// outside the row is a layout bug, refused loudly.
 pub(crate) fn logprob_true(row: &[f32], true_id: u32) -> Result<f64, &'static str> {
-    let logit = f64::from(
-        row.get(true_id as usize)
-            .copied()
-            .ok_or("the true token id is outside the logits row")?,
-    );
-    Ok(logit - log_sum_exp(row))
+    crate::family::scoring::logprob_true(row, true_id)
 }
 
 /// The greedy argmax, ties to the lower id, NaN never ranks. An empty row or
@@ -259,7 +254,7 @@ pub(crate) fn argmax_low_id(row: &[f32]) -> Result<u32, &'static str> {
 
 /// The `TOP_ROWS` largest entries of `row`, as ids (ties to the lower id) and their
 /// log-probabilities under `lse`.
-fn top_rows(row: &[f32], lse: f64) -> (Vec<u32>, Vec<f32>) {
+fn top_rows(row: &[f32], max: f64, log_normalizer: f64) -> (Vec<u32>, Vec<f32>) {
     let order = crate::family::scoring::top_k(row, TOP_ROWS);
     assert_eq!(
         order.len(),
@@ -268,7 +263,7 @@ fn top_rows(row: &[f32], lse: f64) -> (Vec<u32>, Vec<f32>) {
     );
     let logprobs = order
         .iter()
-        .map(|&i| (f64::from(row[i as usize]) - lse) as f32)
+        .map(|&i| ((f64::from(row[i as usize]) - max) - log_normalizer) as f32)
         .collect();
     (order, logprobs)
 }
@@ -341,10 +336,10 @@ impl Sidecar {
                 "window {w} position {index}: a non-finite logit"
             )));
         }
-        let lse = log_sum_exp(row);
+        let (max, log_normalizer) = crate::family::scoring::max_and_log_normalizer(row);
         let true_logprob = logprob_true(row, true_id).map_err(bad)? as f32;
         let argmax = argmax_low_id(row).map_err(bad)?;
-        let (top_ids, top_logprobs) = top_rows(row, lse);
+        let (top_ids, top_logprobs) = top_rows(row, max, log_normalizer);
         let (divergence, tail) = match &self.reference {
             Some(bytes) => {
                 let at = HEADER_BYTES + index * RECORD_BYTES;
@@ -360,9 +355,10 @@ impl Sidecar {
                     let id = u32::from_le_bytes(word(3 + i)) as usize;
                     let lp = f64::from(f32::from_le_bytes(word(3 + TOP_ROWS + i)));
                     let p_ref = lp.exp();
-                    let q_lp = f64::from(*row.get(id).ok_or_else(|| {
+                    let q_lp = (f64::from(*row.get(id).ok_or_else(|| {
                         bad(format!("window {w}: a reference id is outside the row"))
-                    })?) - lse;
+                    })?) - max)
+                        - log_normalizer;
                     kl += p_ref * (lp - q_lp);
                     mass += p_ref;
                 }

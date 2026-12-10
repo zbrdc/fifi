@@ -282,25 +282,47 @@ pub(crate) fn visible_row(logits: &[f32], vocab: usize) -> std::result::Result<&
     Ok(visible)
 }
 
-/// `ln(sum(exp(row)))` in f64, stable at the maximum. A row with a NaN returns NaN and an
-/// all-`-inf` row returns `-inf`; callers that require finite values use [`visible_row`] first.
-pub(crate) fn log_sum_exp(row: &[f32]) -> f64 {
+/// The maximum logit and `ln(sum(exp(row - max)))`, kept separate so a caller can form
+/// `(logit - max) - log_normalizer`. Adding the normalizer to a very large maximum first loses
+/// small but real mass (for example, two tied `1e30` logits would report zero entropy).
+pub(crate) fn max_and_log_normalizer(row: &[f32]) -> (f64, f64) {
     let max = row
         .iter()
         .copied()
         .fold(f32::NEG_INFINITY, |a, b| if b > a { b } else { a });
     if row.iter().any(|value| value.is_nan()) {
-        return f64::NAN;
+        return (f64::NAN, f64::NAN);
     }
     if !max.is_finite() {
-        return f64::from(max);
+        return (f64::from(max), 0.0);
     }
     let max = f64::from(max);
-    max + row
+    let log_normalizer = row
         .iter()
         .map(|&value| (f64::from(value) - max).exp())
         .sum::<f64>()
-        .ln()
+        .ln();
+    (max, log_normalizer)
+}
+
+/// `ln(sum(exp(row)))` in f64, stable at the maximum. A row with a NaN returns NaN and an
+/// all-`-inf` row returns `-inf`; callers that require finite values use [`visible_row`] first.
+/// Callers that subtract the result from a logit should prefer [`max_and_log_normalizer`], which
+/// keeps the small normalizer separate from a very large maximum.
+pub(crate) fn log_sum_exp(row: &[f32]) -> f64 {
+    let (max, log_normalizer) = max_and_log_normalizer(row);
+    max + log_normalizer
+}
+
+/// The log-probability of `true_id` under the row, using the separated maximum and normalizer.
+pub(crate) fn logprob_true(row: &[f32], true_id: u32) -> std::result::Result<f64, &'static str> {
+    let logit = f64::from(
+        row.get(true_id as usize)
+            .copied()
+            .ok_or("the true token id is outside the logits row")?,
+    );
+    let (max, log_normalizer) = max_and_log_normalizer(row);
+    Ok((logit - max) - log_normalizer)
 }
 
 /// The greedy argmax, ties to the lower id, NaN never ranks. An empty or all-NaN row is refused.
@@ -397,10 +419,10 @@ pub(crate) fn score_row(
             "token {token} at position {position} is masked by negative infinity"
         )));
     }
-    let lse = log_sum_exp(visible);
+    let (max, log_normalizer) = max_and_log_normalizer(visible);
     let (argmax, runner_up) = top_two(visible);
-    let logprob = f64::from(token_logit) - lse;
-    let argmax_logprob = f64::from(visible[argmax]) - lse;
+    let logprob = (f64::from(token_logit) - max) - log_normalizer;
+    let argmax_logprob = (f64::from(visible[argmax]) - max) - log_normalizer;
     if !logprob.is_finite() || !argmax_logprob.is_finite() {
         return Err(score_error(
             "the row did not produce a finite log-probability".to_string(),
@@ -410,7 +432,7 @@ pub(crate) fn score_row(
         .iter()
         .filter(|logit| logit.is_finite())
         .map(|&logit| {
-            let logprob = f64::from(logit) - lse;
+            let logprob = (f64::from(logit) - max) - log_normalizer;
             -logprob.exp() * logprob
         })
         .sum();
@@ -419,7 +441,7 @@ pub(crate) fn score_row(
         .into_iter()
         .map(|token| TopLogprob {
             token,
-            logprob: f64::from(visible[token as usize]) - lse,
+            logprob: (f64::from(visible[token as usize]) - max) - log_normalizer,
         })
         .collect();
     Ok(TokenScore {
@@ -555,6 +577,16 @@ mod tests {
             })
             .sum();
         assert!((score.entropy - want).abs() < 1e-12);
+    }
+
+    #[test]
+    fn extreme_logits_keep_the_normalizer_separate_from_the_maximum() {
+        let row = [1.0e30_f32, 0.0, -1.0e30, 1.0e30, -1.0e30, 0.0, 0.0, 0.0];
+        let score = score_row(0, &row, row.len(), 0, 5).expect("score");
+        assert!((score.logprob + 2.0f64.ln()).abs() < 1e-12);
+        assert!((score.entropy - 2.0f64.ln()).abs() < 1e-12);
+        assert_eq!(score.top_logprobs[0].token, 0);
+        assert_eq!(score.top_logprobs[1].token, 3);
     }
 
     #[test]

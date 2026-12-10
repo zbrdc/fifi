@@ -106,18 +106,18 @@ impl TokenRecord {
         }
         let (argmax, runner_up) = top_two(visible);
         let top = f64::from(visible[argmax]);
-        let sum: f64 = visible
+        let log_normaliser = visible
             .iter()
             .map(|&logit| (f64::from(logit) - top).exp())
-            .sum();
-        let log_normaliser = top + sum.ln();
+            .sum::<f64>()
+            .ln();
         Ok(Self {
             position,
             generated,
             argmax: argmax as u32,
             runner_up: runner_up as u32,
-            logprob: f64::from(generated_logit) - log_normaliser,
-            argmax_logprob: top - log_normaliser,
+            logprob: (f64::from(generated_logit) - top) - log_normaliser,
+            argmax_logprob: -log_normaliser,
             top2_gap: top - f64::from(visible[runner_up]),
         })
     }
