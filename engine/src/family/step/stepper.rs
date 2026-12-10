@@ -1421,6 +1421,9 @@ mod compact_device_tests {
 
     #[test]
     fn device_stepper_compact_row_matches_the_host_reduction() {
+        if !crate::kernels::cuda::device_present("compact stepper adapter") {
+            return;
+        }
         let values: Vec<f32> = (0..32)
             .map(|i| ((i as f32) * 0.37 - 4.0).sin() * 2.0 + i as f32 * 0.03)
             .collect();
