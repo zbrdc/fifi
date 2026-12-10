@@ -1790,6 +1790,16 @@ mod tests {
             .unwrap_or(0);
         let dir =
             std::env::temp_dir().join(format!("fifi-raon-r4-{tag}-{}-{nanos}", std::process::id()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&dir)
+                .expect("create owner-only temp spill dir");
+        }
+        #[cfg(not(unix))]
         std::fs::create_dir_all(&dir).expect("create temp spill dir");
         dir
     }

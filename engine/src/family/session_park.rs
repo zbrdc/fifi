@@ -18,8 +18,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(unix)]
 use std::fs::File;
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -2909,35 +2907,14 @@ fn try_set_nocow(path: &Path) {
 }
 
 #[cfg(unix)]
-fn write_exact_at(file: &File, mut offset: u64, mut bytes: &[u8]) -> std::io::Result<()> {
-    while !bytes.is_empty() {
-        let n = file.write_at(bytes, offset)?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "zero-byte write_at to session park NVMe spill file",
-            ));
-        }
-        offset += n as u64;
-        bytes = &bytes[n..];
-    }
-    Ok(())
+fn write_exact_at(file: &File, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
+    crate::family::expert_bank::host_tier::write_all_at_retry(file, offset, bytes)
 }
 
 #[cfg(unix)]
-fn read_exact_at(file: &File, mut offset: u64, mut bytes: &mut [u8]) -> std::io::Result<()> {
-    while !bytes.is_empty() {
-        let n = file.read_at(bytes, offset)?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "unexpected EOF reading session park NVMe spill file",
-            ));
-        }
-        offset += n as u64;
-        bytes = &mut bytes[n..];
-    }
-    Ok(())
+fn read_exact_at(file: &File, offset: u64, bytes: &mut [u8]) -> std::io::Result<()> {
+    crate::family::expert_bank::host_tier::read_at_least_retry(file, offset, bytes, bytes.len())
+        .map(|_| ())
 }
 
 #[cfg(unix)]
@@ -2977,8 +2954,18 @@ fn write_spill_direct_or_buffered(
     if let Some(df) = direct_worker_file
         && direct_report.active
     {
-        let walign = direct_report.alignment.write_offset_align_bytes.max(1);
-        let aligned_len = align_up_checked_usize(payload.len(), walign).ok_or_else(|| {
+        // Pad direct writes to `stride_align_bytes` (LCM of read & write alignment) so any
+        // subsequent aligned direct read on this slot stays strictly within EOF.
+        let salign = direct_report
+            .alignment
+            .stride_align_bytes()
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "session_park: direct-I/O stride alignment overflow",
+                )
+            })?;
+        let aligned_len = align_up_checked_usize(payload.len(), salign).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "session_park: direct-I/O aligned write length overflow",
@@ -3053,7 +3040,14 @@ fn run_spill_writer(
                 let res = if partial_fail {
                     // Simulate partial write that extended the slab before returning I/O error.
                     let prefix_len = job.bytes.len().clamp(1, 16);
-                    let _ = write_exact_at(&worker_file, job.offset, &job.bytes[..prefix_len]);
+                    let _ = write_spill_direct_or_buffered(
+                        &worker_file,
+                        direct_worker_file.as_ref(),
+                        &mut aligned_buf,
+                        &direct_report,
+                        job.offset,
+                        &job.bytes[..prefix_len],
+                    );
                     Err(std::io::Error::other("injected partial NVMe write failure"))
                 } else {
                     write_spill_direct_or_buffered(
@@ -3211,10 +3205,11 @@ impl FreelistSpillStore {
             try_set_nocow(&path);
             let (mut direct_file, mut report) = open_slab_direct_rw(&path, &file, direct_io_req);
             let aligned_stride = if direct_file.is_some() && report.active {
-                match align_up_checked_usize(
-                    slot_stride_bytes,
-                    report.alignment.stride_align_bytes(),
-                ) {
+                match report
+                    .alignment
+                    .stride_align_bytes()
+                    .and_then(|salign| align_up_checked_usize(slot_stride_bytes, salign))
+                {
                     Some(aligned) => aligned,
                     None => {
                         direct_file = None;
@@ -3317,6 +3312,12 @@ impl FreelistSpillStore {
         };
         #[cfg(not(unix))]
         let shared = Arc::new(Mutex::new(SpillShared::default()));
+        direct_io_report.emit_open_trace(
+            "session_park_nvme",
+            direct_io_req,
+            slot_stride_bytes,
+            aligned_slot_stride_bytes,
+        );
         Ok(Self {
             #[cfg(unix)]
             file,
@@ -3357,11 +3358,13 @@ impl FreelistSpillStore {
         &self.direct_io_report
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn aligned_slot_stride_bytes(&self) -> usize {
         self.aligned_slot_stride_bytes
     }
 
     /// Mutually distinct physical storage accounting for this spill slab.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn physical_accounting(&self) -> SlabPhysicalAccounting {
         let stride = self.aligned_slot_stride_bytes as u64;
         let logical_payload_bytes: u64 = self.slots.values().map(|m| m.len as u64).sum();
@@ -4075,7 +4078,10 @@ impl FreelistSpillStore {
                     self.direct_io_report.alignment.mem_align_bytes,
                 );
                 let window = abuf.window_mut(aligned_len);
-                read_exact_at(df, offset, window).map_err(|e| {
+                crate::family::expert_bank::host_tier::read_at_least_retry(
+                    df, offset, window, meta.len,
+                )
+                .map_err(|e| {
                     EngError::Checkpoint(format!(
                         "session_park: NVMe direct spill read failed: {e}"
                     ))
@@ -4310,7 +4316,18 @@ impl FreelistSpillStore {
                     )
                 })?;
                 let file_off = (first_slot as u64).saturating_mul(stride as u64);
-                if let Err(e) = read_exact_at(file, file_off, &mut buf[head..head + read_bytes]) {
+                let read_res = if use_direct {
+                    crate::family::expert_bank::host_tier::read_at_least_retry(
+                        file,
+                        file_off,
+                        &mut buf[head..head + read_bytes],
+                        run_bytes,
+                    )
+                    .map(|_| ())
+                } else {
+                    read_exact_at(file, file_off, &mut buf[head..head + read_bytes])
+                };
+                if let Err(e) = read_res {
                     return Err((
                         bad,
                         EngError::Checkpoint(format!("session_park: NVMe spill read failed: {e}")),
@@ -4500,11 +4517,37 @@ impl FreelistSpillStore {
         };
         #[cfg(unix)]
         {
+            let offset =
+                (meta.slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
+            if let Some(df) = self.direct_file.as_ref()
+                && self.direct_io_report.active
+            {
+                let Some(salign) = self.direct_io_report.alignment.stride_align_bytes() else {
+                    return false;
+                };
+                let Some(aligned_len) = align_up_checked_usize(meta.len.max(1), salign) else {
+                    return false;
+                };
+                let mut abuf = AlignedIoBuffer::with_alignment(
+                    self.direct_io_report.alignment.mem_align_bytes,
+                );
+                let window = abuf.window_mut(aligned_len);
+                if crate::family::expert_bank::host_tier::read_at_least_retry(
+                    df,
+                    offset,
+                    window,
+                    meta.len.max(1),
+                )
+                .is_err()
+                {
+                    return false;
+                }
+                window[0] ^= 0xFF;
+                return write_exact_at(df, offset, window).is_ok();
+            }
             let Some(file) = self.file.as_ref() else {
                 return false;
             };
-            let offset =
-                (meta.slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
             let mut byte = [0u8; 1];
             if read_exact_at(file, offset, &mut byte).is_err() {
                 return false;
@@ -6898,10 +6941,11 @@ impl SessionParkStore {
             if let Some(nvme) = self.nvme.as_mut() {
                 nvme.cap_max_bytes(budget.honeycomb_quota_bytes())?;
             } else if let Some(dir) = &self.config.nvme_dir {
-                self.nvme = Some(FreelistSpillStore::open(
+                self.nvme = Some(FreelistSpillStore::open_with_direct_io(
                     dir,
                     self.full_block_bytes.max(1),
                     self.config.nvme_max_bytes,
+                    self.config.nvme_direct_io,
                 )?);
             }
             self.attach_shared_disk_budget(Arc::clone(budget));
@@ -11033,6 +11077,16 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&dir)
+                .expect("create owner-only test nvme dir");
+        }
+        #[cfg(not(unix))]
         std::fs::create_dir_all(&dir).expect("create test nvme dir");
         dir
     }
@@ -11761,7 +11815,7 @@ mod tests {
             max_entries: 4,
             gdn_budget_bytes: 4096,
             park_budget_bytes: (blk_bytes * 2) as u64,
-            nvme_dir: Some(dir.path().to_path_buf()),
+            nvme_dir: Some(dir.path().join("spill")),
             nvme_max_bytes: Some(65_536),
             block_tokens: 128,
             ..SessionParkConfig::default()
@@ -12427,7 +12481,7 @@ mod tests {
             gdn_budget_bytes: 16 * 1024 * 1024,
             // Tight RAM budget so materialized + second anchor spills cold blocks via SpillWriter!
             park_budget_bytes: 2 * (blk_bytes as u64 + 512),
-            nvme_dir: Some(spill_dir.path().to_path_buf()),
+            nvme_dir: Some(spill_dir.path().join("spill")),
             nvme_max_bytes: Some(16 * 1024 * 1024),
             ..SessionParkConfig::default()
         };
@@ -12717,7 +12771,7 @@ mod tests {
         //    PostDecode subsumption: Tenant B must never restore or evict Tenant A's anchor.
         let tenant_spill_dir = tempfile::tempdir().unwrap();
         let tenant_cfg = SessionParkConfig {
-            nvme_dir: Some(tenant_spill_dir.path().to_path_buf()),
+            nvme_dir: Some(tenant_spill_dir.path().join("spill")),
             ..cfg
         };
         let tenant_base = CausalNamespaceSpec {
@@ -15880,6 +15934,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let kv_dir = root.join("kv-cache");
         let hc_dir = kv_dir.join(HONEYCOMB_PARK_SUBDIR);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&hc_dir)
+                .unwrap();
+        }
+        #[cfg(not(unix))]
         std::fs::create_dir_all(&hc_dir).unwrap();
 
         // Seed an unlocked orphan slab to verify startup crash recovery reclaims it cleanly.
@@ -17836,6 +17900,7 @@ mod tests {
         use crate::family::kv_disk::SharedDiskBudget;
 
         let dir = tempfile::tempdir().expect("tempdir");
+        let spill_root = dir.path().join("spill");
         // Non-4KiB stride exercises alignment rounding, padding overhead, and coalesced direct
         // reads through the recycled Vec<u8> pool.
         let logical_stride = 5_197usize;
@@ -17852,7 +17917,7 @@ mod tests {
             ),
         ] {
             let store =
-                FreelistSpillStore::open_with_direct_io(dir.path(), logical_stride, None, req)
+                FreelistSpillStore::open_with_direct_io(&spill_root, logical_stride, None, req)
                     .expect("open buffered");
             assert!(!store.direct_io_report().active);
             assert_eq!(store.direct_io_report().fallback_reason, Some(want_reason));
@@ -17862,7 +17927,7 @@ mod tests {
         // 2. OptIn probes kernel alignment, writes & coalesces reads across 8 chunks with a
         // recycled buffer pool, checks reader fences, corrupt purge, and SharedDiskBudget balance.
         let mut store = FreelistSpillStore::open_with_direct_io(
-            dir.path(),
+            &spill_root,
             logical_stride,
             None,
             DirectIoRequest::OptIn,
@@ -17872,7 +17937,11 @@ mod tests {
         assert!(aligned_stride >= logical_stride);
         assert!(store.direct_io_report().direct_io_is_not_durable);
         if store.direct_io_report().active {
-            let salign = store.direct_io_report().alignment.stride_align_bytes() as usize;
+            let salign = store
+                .direct_io_report()
+                .alignment
+                .stride_align_bytes()
+                .expect("active direct I/O stride alignment") as usize;
             assert_eq!(aligned_stride % salign, 0);
         }
 
@@ -17940,11 +18009,14 @@ mod tests {
             assert!(seen.into_iter().all(|ok| ok));
         }
 
-        // Active reader fence blocks eviction of chunk 0; dropping fence allows eviction & shrink.
+        // Active reader fence blocks eviction of chunk 0; dropping fence allows reclaiming chunk 0
+        // and trailing shrink once chunk 7 is also removed.
         let fence = store.acquire_reader_fences(&[expected[0].0]);
         assert!(store.is_reader_fenced(&expected[0].0));
         assert!(!store.remove(&expected[0].0));
         drop(fence);
+        assert!(store.remove(&expected[0].0));
+        assert!(!store.contains(&expected[0].0));
         assert!(store.remove(&expected[7].0));
         assert_eq!(
             budget.snapshot().honeycomb_used_bytes,
@@ -17962,5 +18034,40 @@ mod tests {
 
         drop(store);
         assert_eq!(budget.snapshot().honeycomb_used_bytes, 0);
+
+        // 3. Verify late-bound `attach_kv_cache_nvme_default` propagates `nvme_direct_io` (B3).
+        let kv_tmp = tempfile::tempdir().expect("kv tempdir");
+        let kv_root = kv_tmp.path().join("late-kv-cache");
+        let kv_resolved = crate::family::kv_disk::Resolved {
+            dir: kv_root,
+            quota_bytes: 64 << 20,
+            host_bytes: None,
+        };
+        let mut late_cfg = SessionParkConfig::from_raw_with_options(
+            (SessionParkMode::Auto, true),
+            None,
+            None,
+            None,
+            None,
+            Some("32"),
+            None,
+            None,
+            None,
+        )
+        .expect("late cfg");
+        late_cfg.nvme_direct_io = DirectIoRequest::ForceBuffered;
+        let (ns, ident) = test_ns_and_ident();
+        let mut late_store = SessionParkStore::new_host(late_cfg, ns, ident, 1, 0, 2, 128, true)
+            .expect("late store");
+        let attached = late_store
+            .attach_kv_cache_nvme_default(&kv_resolved)
+            .expect("attach late kv_cache");
+        assert!(attached.is_some());
+        let late_nvme = late_store.nvme.as_ref().expect("late nvme opened");
+        assert_eq!(
+            late_nvme.direct_io_report().fallback_reason,
+            Some(DirectIoFallbackReason::DisabledByOperator),
+            "attach_kv_cache_nvme_default must propagate config.nvme_direct_io rather than defaulting off"
+        );
     }
 }

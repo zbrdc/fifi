@@ -3086,7 +3086,7 @@ fn dormant_loopstep_arm_d_exactness_cancellation_and_graph_replay() {
         zero_evicted: true,
         compact_vram: false,
         park_budget_bytes: 256 * 1024,
-        nvme_dir: Some(spill_dir_d.path().to_path_buf()),
+        nvme_dir: Some(spill_dir_d.path().join("spill")),
         nvme_max_bytes: None,
         peer: None,
     };
@@ -3209,7 +3209,7 @@ fn dormant_loopstep_arm_d_exactness_cancellation_and_graph_replay() {
     let cfg_sparse = DormantExecConfig {
         mode: DormantMode::Sparse,
         compact_vram: true,
-        nvme_dir: Some(spill_dir_c.path().to_path_buf()),
+        nvme_dir: Some(spill_dir_c.path().join("spill")),
         ..cfg_exact
     };
     let mut arm_c = LoopStep::open_model_with_dormant(
@@ -4699,7 +4699,7 @@ fn loop_step_multi_session_exact_dormant_parity_grow_snapshot_and_drop_cleanup()
         zero_evicted: true,
         compact_vram: false,
         park_budget_bytes: 256 * 1024,
-        nvme_dir: Some(spill_dir.path().to_path_buf()),
+        nvme_dir: Some(spill_dir.path().join("spill")),
         nvme_max_bytes: None,
         peer: None,
     };
@@ -6715,7 +6715,7 @@ fn loop_step_q8_hadamard_end_to_end() {
             block_tokens: 128,
             max_entries: 4,
             park_budget_bytes: 128 * 1024 * 1024,
-            nvme_dir: Some(park_dir.path().to_path_buf()),
+            nvme_dir: Some(park_dir.path().join("spill")),
             nvme_max_bytes: Some(256 * 1024 * 1024),
             ..SessionParkConfig::default()
         };

@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::collections::{BTreeMap, HashMap};
 #[cfg(unix)]
 use std::fs::{File, OpenOptions};
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "native-cuda")]
@@ -26,10 +26,13 @@ use super::peer_tier::PeerTierConfig;
 #[cfg(feature = "native-cuda")]
 use super::peer_tier::{PeerKvTier, PeerTierTelemetry, SpilledPeerBlock};
 use crate::EngError;
+#[cfg(all(unix, feature = "native-cuda"))]
+use crate::family::expert_bank::host_tier::direct_io_request_from_env;
 #[cfg(unix)]
 use crate::family::expert_bank::host_tier::{
     AlignedIoBuffer, DirectIoFallbackReason, DirectIoProbeReport, DirectIoRequest,
     SlabPhysicalAccounting, align_up_checked_usize, open_slab_direct_rw, query_file_footprint,
+    read_at_least_retry, write_all_at_retry,
 };
 #[cfg(unix)]
 use crate::family::kv_disk::{
@@ -806,67 +809,61 @@ pub(crate) struct NvmeSpillFile {
 }
 
 #[cfg(unix)]
+fn verify_owner_only_dir(dir: &Path, what: &str) -> Result<(), EngError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| {
+        EngError::Checkpoint(format!(
+            "{what}: failed to stat directory {}: {e}",
+            dir.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(EngError::Checkpoint(format!(
+            "{what}: refused non-directory or symlink path {}",
+            dir.display()
+        )));
+    }
+    let uid = rustix::process::geteuid().as_raw();
+    if meta.uid() != uid {
+        return Err(EngError::Checkpoint(format!(
+            "{what}: refused directory {} owned by another user",
+            dir.display()
+        )));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err(EngError::Checkpoint(format!(
+            "{what}: refused directory {} with non-owner permissions {mode:04o} (expected 0700)",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn ensure_owner_only_spill_dir(dir: &Path, what: &str) -> Result<(), EngError> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::DirBuilderExt;
 
     match std::fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(EngError::Checkpoint(format!(
-                    "{what}: refused non-directory or symlink path {}",
-                    dir.display()
-                )));
-            }
-            #[cfg(target_os = "linux")]
-            {
-                let uid = crate::family::expert_bank::disk_store::effective_uid();
-                if meta.uid() != uid {
+        Ok(_) => verify_owner_only_dir(dir, what),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Create every missing component with owner-only `0o700` permissions so initializing
+            // `<kv_cache.dir>/honeycomb-park` before `KvDisk::open` never leaves `<kv_cache.dir>`
+            // group/world-accessible under default Linux `umask 0002` / `0022`. Existing ancestor
+            // directories are never mutated. Always re-verify `dir` afterwards to close races.
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700).recursive(true);
+            match builder.create(dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
                     return Err(EngError::Checkpoint(format!(
-                        "{what}: refused directory {} owned by another user",
+                        "{what}: failed to create directory {}: {err}",
                         dir.display()
                     )));
                 }
             }
-            if (meta.permissions().mode() & 0o077) != 0 {
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(
-                    |e| {
-                        EngError::Checkpoint(format!(
-                            "{what}: failed to tighten directory {} permissions to 0700: {e}",
-                            dir.display()
-                        ))
-                    },
-                )?;
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Create every missing component with owner-only `0o700` permissions so initializing
-            // `<kv_cache.dir>/honeycomb-park` before `KvDisk::open` never leaves `<kv_cache.dir>`
-            // group/world-accessible under default Linux `umask 0002` / `0022`.
-            let mut builder = std::fs::DirBuilder::new();
-            builder.mode(0o700).recursive(true);
-            match builder.create(dir) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let meta = std::fs::symlink_metadata(dir).map_err(|se| {
-                        EngError::Checkpoint(format!(
-                            "{what}: failed to stat directory {}: {se}",
-                            dir.display()
-                        ))
-                    })?;
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
-                        return Err(EngError::Checkpoint(format!(
-                            "{what}: refused non-directory or symlink path {}",
-                            dir.display()
-                        )));
-                    }
-                    Ok(())
-                }
-                Err(err) => Err(EngError::Checkpoint(format!(
-                    "{what}: failed to create directory {}: {err}",
-                    dir.display()
-                ))),
-            }
+            verify_owner_only_dir(dir, what)
         }
         Err(e) => Err(EngError::Checkpoint(format!(
             "{what}: failed to stat directory {}: {e}",
@@ -883,7 +880,7 @@ const SLAB_SWEEP_LOCK_FILE: &str = ".fifi-slab-sweep.lock";
 
 #[cfg(unix)]
 fn acquire_dir_sweep_lock(dir: &Path, what: &str) -> Result<File, EngError> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let lock_path = dir.join(SLAB_SWEEP_LOCK_FILE);
     let lock_file = OpenOptions::new()
         .read(true)
@@ -891,6 +888,7 @@ fn acquire_dir_sweep_lock(dir: &Path, what: &str) -> Result<File, EngError> {
         .create(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(&lock_path)
         .map_err(|e| {
             EngError::Checkpoint(format!(
@@ -898,6 +896,19 @@ fn acquire_dir_sweep_lock(dir: &Path, what: &str) -> Result<File, EngError> {
                 lock_path.display()
             ))
         })?;
+    let meta = lock_file.metadata().map_err(|e| {
+        EngError::Checkpoint(format!(
+            "{what}: failed to stat slab sweep lock {}: {e}",
+            lock_path.display()
+        ))
+    })?;
+    let uid = rustix::process::geteuid().as_raw();
+    if !meta.is_file() || meta.uid() != uid || (meta.permissions().mode() & 0o077) != 0 {
+        return Err(EngError::Checkpoint(format!(
+            "{what}: refused unsafe slab sweep lock {}",
+            lock_path.display()
+        )));
+    }
     loop {
         match rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive) {
             Ok(()) => return Ok(lock_file),
@@ -926,12 +937,13 @@ pub(crate) fn open_locked_slab(
     mut next_name: impl FnMut() -> String,
     what: &str,
 ) -> Result<(File, PathBuf), EngError> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     crate::storage_guard::require_local(dir, what)?;
     ensure_owner_only_spill_dir(dir, what)?;
     crate::storage_guard::require_local(dir, what)?;
     let _dir_lock = acquire_dir_sweep_lock(dir, what)?;
+    let uid = rustix::process::geteuid().as_raw();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let file_name = entry.file_name();
@@ -942,9 +954,21 @@ pub(crate) fn open_locked_slab(
                 continue;
             }
             let candidate = entry.path();
-            let Ok(cand_file) = OpenOptions::new().read(true).open(&candidate) else {
+            let Ok(cand_file) = OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+                )
+                .open(&candidate)
+            else {
                 continue;
             };
+            let Ok(cand_meta) = cand_file.metadata() else {
+                continue;
+            };
+            if !cand_meta.is_file() || cand_meta.uid() != uid {
+                continue;
+            }
             if rustix::fs::flock(
                 &cand_file,
                 rustix::fs::FlockOperation::NonBlockingLockExclusive,
@@ -991,35 +1015,13 @@ pub(crate) fn open_locked_slab(
 }
 
 #[cfg(unix)]
-fn write_exact_at(file: &File, mut offset: u64, mut bytes: &[u8]) -> std::io::Result<()> {
-    while !bytes.is_empty() {
-        let n = file.write_at(bytes, offset)?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "zero-byte write_at to dormant NVMe spill file",
-            ));
-        }
-        offset += n as u64;
-        bytes = &bytes[n..];
-    }
-    Ok(())
+fn write_exact_at(file: &File, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
+    write_all_at_retry(file, offset, bytes)
 }
 
 #[cfg(unix)]
-fn read_exact_at(file: &File, mut offset: u64, mut bytes: &mut [u8]) -> std::io::Result<()> {
-    while !bytes.is_empty() {
-        let n = file.read_at(bytes, offset)?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "unexpected EOF reading dormant NVMe spill file",
-            ));
-        }
-        offset += n as u64;
-        bytes = &mut bytes[n..];
-    }
-    Ok(())
+fn read_exact_at(file: &File, offset: u64, bytes: &mut [u8]) -> std::io::Result<()> {
+    read_at_least_retry(file, offset, bytes, bytes.len()).map(|_| ())
 }
 
 #[cfg(unix)]
@@ -1034,8 +1036,15 @@ fn write_slot_bytes(
     if let Some(df) = direct
         && report.active
     {
-        let walign = report.alignment.write_offset_align_bytes.max(1);
-        let aligned_len = align_up_checked_usize(payload.len(), walign).ok_or_else(|| {
+        // Pad direct writes to `stride_align_bytes` (LCM of read & write alignment) so any
+        // subsequent aligned direct read on this slot stays strictly within EOF.
+        let salign = report.alignment.stride_align_bytes().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "direct-I/O stride alignment overflow",
+            )
+        })?;
+        let aligned_len = align_up_checked_usize(payload.len(), salign).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "direct-I/O aligned write length overflow",
@@ -1045,7 +1054,7 @@ fn write_slot_bytes(
         window[..payload.len()].copy_from_slice(payload);
         // Zero trailing padding bytes so no stale staging memory ever touches disk.
         window[payload.len()..aligned_len].fill(0);
-        write_exact_at(df, offset, window)?;
+        write_all_at_retry(df, offset, window)?;
         return Ok((aligned_len - payload.len()) as u64);
     }
     write_exact_at(buffered, offset, payload)?;
@@ -1072,9 +1081,9 @@ fn read_slot_bytes(
             )
         })?;
         let window = io_buf.window_mut(aligned_len);
-        read_exact_at(df, offset, window)?;
+        let got = read_at_least_retry(df, offset, window, out.len())?;
         out.copy_from_slice(&window[..out.len()]);
-        return Ok((aligned_len - out.len()) as u64);
+        return Ok(got.saturating_sub(out.len()) as u64);
     }
     read_exact_at(buffered, offset, out)?;
     Ok(0)
@@ -1147,10 +1156,11 @@ impl NvmeSpillFile {
         let (mut direct_file, mut direct_io_report) =
             open_slab_direct_rw(&path, &file, direct_io_req);
         let aligned_slot_stride_bytes = if direct_file.is_some() && direct_io_report.active {
-            match align_up_checked_usize(
-                slot_stride_bytes,
-                direct_io_report.alignment.stride_align_bytes(),
-            ) {
+            match direct_io_report
+                .alignment
+                .stride_align_bytes()
+                .and_then(|salign| align_up_checked_usize(slot_stride_bytes, salign))
+            {
                 Some(aligned) => aligned,
                 None => {
                     direct_file = None;
@@ -1187,6 +1197,12 @@ impl NvmeSpillFile {
             }
         };
         let io_buf = AlignedIoBuffer::with_alignment(direct_io_report.alignment.mem_align_bytes);
+        direct_io_report.emit_open_trace(
+            "dormant_stage_nvme",
+            direct_io_req,
+            slot_stride_bytes,
+            aligned_slot_stride_bytes,
+        );
         Ok(Self {
             file: Some(file),
             direct_file,
@@ -1775,8 +1791,25 @@ impl NvmeSpillFile {
 
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn remaining_free_slots(&self) -> Option<usize> {
-        self.max_slots
-            .map(|max| max.saturating_sub(self.slots.len()))
+        let local_rem = self
+            .max_slots
+            .map(|max| max.saturating_sub(self.slots.len()));
+        let shared_rem = self.budget.as_ref().map(|budget| {
+            let stride = (self.aligned_slot_stride_bytes as u64).max(1);
+            let snap = budget.snapshot();
+            let avail_bytes = snap
+                .honeycomb_quota_bytes
+                .saturating_sub(snap.honeycomb_used_bytes)
+                .saturating_sub(snap.honeycomb_in_flight_bytes);
+            let avail_new = usize::try_from(avail_bytes / stride).unwrap_or(usize::MAX);
+            self.free_slots.len().saturating_add(avail_new)
+        });
+        match (local_rem, shared_rem) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     pub(crate) fn write_bytes(&self) -> u64 {
@@ -1807,10 +1840,26 @@ impl NvmeSpillFile {
         let Some(slot) = self.slots.get(&(block_idx, chunk_id)).cloned() else {
             return false;
         };
+        let offset = (slot.slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
+        if let Some(df) = self.direct_file.as_ref()
+            && self.direct_io_report.active
+        {
+            let Some(salign) = self.direct_io_report.alignment.stride_align_bytes() else {
+                return false;
+            };
+            let Some(aligned_len) = align_up_checked_usize(slot.len.max(1), salign) else {
+                return false;
+            };
+            let window = self.io_buf.window_mut(aligned_len);
+            if read_at_least_retry(df, offset, window, slot.len.max(1)).is_err() {
+                return false;
+            }
+            window[0] ^= 0xFF;
+            return write_all_at_retry(df, offset, window).is_ok();
+        }
         let Some(file) = self.file.as_ref() else {
             return false;
         };
-        let offset = (slot.slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
         let mut byte = [0u8; 1];
         if read_exact_at(file, offset, &mut byte).is_err() {
             return false;
@@ -4037,9 +4086,10 @@ mod tests {
     #[test]
     fn nvme_spill_file_round_trip_corruption_detection_and_cleanup() {
         let dir = tempfile::tempdir().unwrap();
+        let spill_root = dir.path().join("spill");
         let spill_path;
         {
-            let mut spill = NvmeSpillFile::open(dir.path(), 7, 4_096).unwrap();
+            let mut spill = NvmeSpillFile::open(&spill_root, 7, 4_096).unwrap();
             spill_path = spill.path().to_path_buf();
             assert!(spill_path.exists());
 
@@ -4090,18 +4140,19 @@ mod tests {
     #[test]
     fn nvme_spill_file_50_cycle_freelist_bounded_and_max_bytes_transactional() {
         let dir = tempfile::tempdir().unwrap();
+        let spill_root = dir.path().join("spill");
         let stride = 4_096usize;
         assert!(matches!(
-            NvmeSpillFile::open_with_limit(dir.path(), 1, stride, Some(0)),
+            NvmeSpillFile::open_with_limit(&spill_root, 1, stride, Some(0)),
             Err(EngError::BadRequest(_))
         ));
         assert!(matches!(
-            NvmeSpillFile::open_with_limit(dir.path(), 1, stride, Some((stride - 1) as u64)),
+            NvmeSpillFile::open_with_limit(&spill_root, 1, stride, Some((stride - 1) as u64)),
             Err(EngError::MemoryPlan(_))
         ));
 
         let mut spill =
-            NvmeSpillFile::open_with_limit(dir.path(), 2, stride, Some((4 * stride) as u64))
+            NvmeSpillFile::open_with_limit(&spill_root, 2, stride, Some((4 * stride) as u64))
                 .unwrap();
         assert_eq!(spill.remaining_free_slots(), Some(4));
         assert_eq!(spill.physical_file_bytes(), 0);
@@ -4259,10 +4310,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn nvme_spill_file_sweeps_unlocked_orphans_and_preserves_locked_live_and_kv_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let orphan = dir.path().join("fifi-dormant-999999-1-0.slab");
-        let locked_other = dir.path().join("fifi-dormant-888888-2-0.slab");
-        let kv_meta = dir.path().join("CACHE.json");
+        use std::os::unix::fs::DirBuilderExt;
+        let base = tempfile::tempdir().unwrap();
+        let spill_root = base.path().join("spill");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&spill_root)
+            .unwrap();
+        let orphan = spill_root.join("fifi-dormant-999999-1-0.slab");
+        let locked_other = spill_root.join("fifi-dormant-888888-2-0.slab");
+        let kv_meta = spill_root.join("CACHE.json");
         std::fs::write(&orphan, b"orphan-dormant").unwrap();
         std::fs::write(&kv_meta, b"{}").unwrap();
 
@@ -4278,7 +4335,7 @@ mod tests {
         )
         .expect("lock simulated live sibling dormant slab");
 
-        let spill_1 = NvmeSpillFile::open(dir.path(), 1, 4_096).unwrap();
+        let spill_1 = NvmeSpillFile::open(&spill_root, 1, 4_096).unwrap();
         assert!(
             !orphan.exists(),
             "unlocked dormant orphan .slab must be swept"
@@ -4290,7 +4347,7 @@ mod tests {
         assert!(kv_meta.exists(), "persistent CACHE.json must survive");
         assert!(spill_1.path().exists());
 
-        let spill_2 = NvmeSpillFile::open(dir.path(), 2, 4_096).unwrap();
+        let spill_2 = NvmeSpillFile::open(&spill_root, 2, 4_096).unwrap();
         assert!(
             spill_1.path().exists(),
             "first live dormant slab must remain"
@@ -4386,19 +4443,87 @@ mod tests {
         drop(opened);
         drop(slab_file);
         let _ = std::fs::remove_file(&slab_path);
+
+        // Negative security controls (fail-closed, zero permission mutation):
+        // 1. Existing group/world-accessible directory (0o775) is refused AND its mode is NOT mutated.
+        let loose_dir = base.path().join("loose-0775");
+        std::fs::create_dir(&loose_dir).expect("create loose dir");
+        std::fs::set_permissions(&loose_dir, std::fs::Permissions::from_mode(0o775))
+            .expect("chmod 0775");
+        assert!(
+            open_locked_slab(&loose_dir, &["fifi-test-"], || "a.slab".to_owned(), "test").is_err(),
+            "existing group-writable spill dir must fail closed"
+        );
+        let loose_mode_after = std::fs::symlink_metadata(&loose_dir)
+            .expect("stat loose")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            loose_mode_after, 0o775,
+            "refused directory permissions must never be silently mutated"
+        );
+
+        // 2. Symlink pointing to a valid 0o700 directory must still fail closed.
+        let symlink_path = base.path().join("symlink-park");
+        std::os::unix::fs::symlink(&park_dir, &symlink_path).expect("symlink");
+        assert!(
+            open_locked_slab(
+                &symlink_path,
+                &["fifi-test-"],
+                || "b.slab".to_owned(),
+                "test"
+            )
+            .is_err(),
+            "symlink spill dir must fail closed"
+        );
+
+        // 3. Creating a nested missing spill dir preserves existing 0o755 ancestor permissions.
+        let ancestor_0755 = base.path().join("ancestor-0755");
+        std::fs::create_dir(&ancestor_0755).expect("create ancestor");
+        std::fs::set_permissions(&ancestor_0755, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755");
+        let nested_park = ancestor_0755.join("nested-kv").join("honeycomb-park");
+        let (nested_file, nested_slab) = open_locked_slab(
+            &nested_park,
+            &["fifi-test-"],
+            || "c.slab".to_owned(),
+            "test",
+        )
+        .expect("nested create under 0755 ancestor");
+        assert_eq!(
+            std::fs::symlink_metadata(&ancestor_0755)
+                .expect("stat ancestor")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "existing ancestor permissions must remain untouched"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&nested_park)
+                .expect("stat nested")
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+        drop(nested_file);
+        let _ = std::fs::remove_file(&nested_slab);
     }
 
     #[cfg(unix)]
     #[test]
     fn c3_nvme_spill_file_shared_disk_budget_trailing_shrink_corrupt_purge_and_direct_io() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let spill_root = dir.path().join("spill");
         // Non-4KiB stride exercises alignment rounding, padding accounting, and extent amplification
         // when direct I/O activates on a direct-capable local filesystem.
         let logical_stride = 5_000usize;
         for req in [DirectIoRequest::DefaultOff, DirectIoRequest::OptIn] {
             let probe_budget = SharedDiskBudget::partition(64 << 20, None, false);
             let probe = NvmeSpillFile::open_with_budget(
-                dir.path(),
+                &spill_root,
                 100,
                 logical_stride,
                 None,
@@ -4409,7 +4534,12 @@ mod tests {
             let aligned_stride = probe.aligned_slot_stride_bytes();
             assert!(aligned_stride >= logical_stride);
             if probe.direct_io_report().active {
-                let salign = probe.direct_io_report().alignment.stride_align_bytes() as usize;
+                let salign = probe
+                    .direct_io_report()
+                    .alignment
+                    .stride_align_bytes()
+                    .expect("active direct I/O stride alignment")
+                    as usize;
                 assert_eq!(aligned_stride % salign, 0);
             } else {
                 assert_eq!(aligned_stride, logical_stride);
@@ -4421,7 +4551,7 @@ mod tests {
             let shared_cap = (aligned_stride as u64) * 3;
             let budget = SharedDiskBudget::partition(shared_cap, None, false);
             let mut layer0 = NvmeSpillFile::open_with_budget(
-                dir.path(),
+                &spill_root,
                 1,
                 logical_stride,
                 None,
@@ -4430,7 +4560,7 @@ mod tests {
             )
             .expect("open layer0");
             let mut layer1 = NvmeSpillFile::open_with_budget(
-                dir.path(),
+                &spill_root,
                 2,
                 logical_stride,
                 None,
@@ -5819,7 +5949,7 @@ mod cuda_tests {
         let storage = HoneycombStorageConfig {
             block_tokens: 128,
             park_budget_bytes: entry_charge,
-            nvme_dir: Some(nvme_dir.path().to_path_buf()),
+            nvme_dir: Some(nvme_dir.path().join("spill")),
             nvme_max_bytes: Some(block_bytes as u64),
             peer: None,
         };
@@ -6166,7 +6296,7 @@ mod cuda_tests {
         let storage = HoneycombStorageConfig {
             block_tokens: 128,
             park_budget_bytes: entry_charge,
-            nvme_dir: Some(nvme_dir.path().to_path_buf()),
+            nvme_dir: Some(nvme_dir.path().join("spill")),
             nvme_max_bytes: Some(block_bytes as u64),
             peer: None,
         };

@@ -484,6 +484,7 @@ pub(crate) struct StepDormantExecutor {
     delta_slots: usize,
     _peer_pool: Option<Rc<SharedPeerPool>>,
     #[cfg(unix)]
+    #[cfg_attr(not(test), allow(dead_code))]
     shared_disk_budget: Option<Arc<SharedDiskBudget>>,
     explicit_token_range: Cell<(usize, usize)>,
     pending_running_reset: Cell<bool>,

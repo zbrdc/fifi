@@ -596,7 +596,7 @@ fn cuda_session_parking_exact_resume_think_strip_vram_reclaim_dedup_and_nvme_fal
         gdn_budget_bytes: 512 * 1024 * 1024,
         // Small RAM cap so older blocks cascade to NVMe freelist.
         park_budget_bytes: 4 * (blk_bytes as u64 + 512),
-        nvme_dir: Some(spill_dir.path().to_path_buf()),
+        nvme_dir: Some(spill_dir.path().join("spill")),
         nvme_max_bytes: Some(32 * 1024 * 1024),
         ..SessionParkConfig::default()
     };

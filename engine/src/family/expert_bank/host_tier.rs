@@ -120,8 +120,9 @@ impl DirectIoAlignment {
     }
 
     /// Least common multiple of read and write offset alignments so fixed-stride slab offsets
-    /// satisfy both direct-read and direct-write alignment simultaneously.
-    pub(crate) fn stride_align_bytes(&self) -> u64 {
+    /// satisfy both direct-read and direct-write alignment simultaneously. Returns `None` on
+    /// `u64` overflow so callers fail closed to buffered fallback rather than using a non-multiple.
+    pub(crate) fn stride_align_bytes(&self) -> Option<u64> {
         fn gcd(mut a: u64, mut b: u64) -> u64 {
             while b != 0 {
                 let r = a % b;
@@ -133,7 +134,7 @@ impl DirectIoAlignment {
         let r = self.read_offset_align_bytes.max(1);
         let w = self.write_offset_align_bytes.max(1);
         let g = gcd(r, w);
-        (r / g).checked_mul(w).unwrap_or_else(|| r.max(w))
+        (r / g).checked_mul(w)
     }
 }
 
@@ -155,6 +156,7 @@ pub(crate) fn align_up_checked_usize(n: usize, align: u64) -> Option<usize> {
 }
 
 /// Provenance of the active direct-I/O alignment geometry.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DirectIoAlignSource {
     /// Reported directly by Linux `statx(STATX_DIOALIGN)` (and `STATX_DIO_READ_ALIGN` when set).
@@ -167,8 +169,20 @@ pub(crate) enum DirectIoAlignSource {
     FallbackBuffered,
 }
 
+impl DirectIoAlignSource {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::StatxDioAlign => "statx_dioalign",
+            Self::ProbeVerified => "probe_verified",
+            Self::AppleNoCache => "apple_nocache",
+            Self::FallbackBuffered => "fallback_buffered",
+        }
+    }
+}
+
 /// Discoverable, machine-readable reason why a spill slab is using buffered I/O instead of direct
 /// I/O.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DirectIoFallbackReason {
     /// Unset or `auto` while `FIFI_HONEYCOMB_NVME_DIRECT_IO` remains default-off experimental.
@@ -202,6 +216,7 @@ impl DirectIoFallbackReason {
 ///
 /// `O_DIRECT` / `F_NOCACHE` bypasses the OS page cache only and **never** establishes durability;
 /// durable metadata/object commits still require explicit `sync_data` / `fsync_dir`.
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DirectIoProbeReport {
     pub(crate) active: bool,
@@ -228,12 +243,60 @@ impl DirectIoProbeReport {
             fallback_reason: Some(reason),
         }
     }
+
+    /// Emits a bounded, allowlist-compliant lifecycle trace event (and a single operator banner
+    /// line when `FIFI_HONEYCOMB_NVME_DIRECT_IO` was explicitly opted into) describing the active
+    /// or fallback NVMe spill I/O mode.
+    pub(crate) fn emit_open_trace(
+        &self,
+        resource: &'static str,
+        req: DirectIoRequest,
+        logical_stride_bytes: usize,
+        aligned_stride_bytes: usize,
+    ) {
+        let mode = if self.active { "direct_io" } else { "buffered" };
+        let outcome = if self.active {
+            "active"
+        } else {
+            "fallback_buffered"
+        };
+        let reason = self
+            .fallback_reason
+            .map_or("direct_io_active", DirectIoFallbackReason::as_str);
+        tracing::info!(
+            operation = "nvme_spill_open",
+            resource = resource,
+            tier = "nvme",
+            mode = mode,
+            source = self.source.as_str(),
+            outcome = outcome,
+            reason = reason,
+            bytes = aligned_stride_bytes as u64,
+            "opened honeycomb NVMe spill slab"
+        );
+        #[cfg(not(test))]
+        if self.active || req == DirectIoRequest::OptIn {
+            eprintln!(
+                "honeycomb nvme ({resource}): mode={mode} source={} reason={reason} fs={} mem_align={} read_align={} write_align={} stride={}->{}",
+                self.source.as_str(),
+                self.filesystem.as_deref().unwrap_or("unknown"),
+                self.alignment.mem_align_bytes,
+                self.alignment.read_offset_align_bytes,
+                self.alignment.write_offset_align_bytes,
+                logical_stride_bytes,
+                aligned_stride_bytes,
+            );
+        }
+        #[cfg(test)]
+        let _ = (req, logical_stride_bytes);
+    }
 }
 
 /// Mutually distinct physical storage accounting for a spill slab.
 ///
 /// Never equates `apparent_file_bytes - logical_payload_bytes` with `reclaimable_bytes`:
 /// reclamation requires unfenced, non-active-writer trailing free slots eligible for truncation.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SlabPhysicalAccounting {
     /// Sum of unpadded KV payload bytes across currently live slots.
@@ -314,9 +377,76 @@ impl AlignedIoBuffer {
     }
 
     /// Returns the active aligned window previously initialized via [`Self::window_mut`].
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub(crate) fn as_slice(&self) -> &[u8] {
         &self.raw[self.head..self.head + self.len]
     }
+}
+
+/// Writes `bytes` completely at `offset` via `pwrite`, retrying on `EINTR`.
+#[cfg(unix)]
+pub(crate) fn write_all_at_retry(file: &File, mut offset: u64, mut bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt as UnixFileExt;
+    while !bytes.is_empty() {
+        match file.write_at(bytes, offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "zero-byte write_at to NVMe spill slab",
+                ));
+            }
+            Ok(n) => {
+                offset = offset.checked_add(n as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "write_at offset overflow")
+                })?;
+                bytes = &bytes[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Reads at least `min_bytes` (up to `buf.len()`) starting at `offset` via `pread`, retrying on
+/// `EINTR`.
+///
+/// For direct I/O (`O_DIRECT`), callers supply an aligned buffer of length `>= min_bytes` and stop
+/// once `done >= min_bytes` so a short trailing file never loops into past-EOF unaligned reads.
+#[cfg(unix)]
+pub(crate) fn read_at_least_retry(
+    file: &File,
+    mut offset: u64,
+    buf: &mut [u8],
+    min_bytes: usize,
+) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt as UnixFileExt;
+    if min_bytes > buf.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "read_at_least_retry min_bytes exceeds buffer length",
+        ));
+    }
+    let mut done = 0usize;
+    while done < min_bytes {
+        match file.read_at(&mut buf[done..], offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading NVMe spill slab",
+                ));
+            }
+            Ok(n) => {
+                done += n;
+                offset = offset.checked_add(n as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "read_at offset overflow")
+                })?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(done)
 }
 
 /// Queries the kernel for exact direct-I/O alignment constraints on `file` via Linux
@@ -362,8 +492,10 @@ fn probe_direct_rw_candidate(
     truncate_fd: &File,
     align: DirectIoAlignment,
 ) -> bool {
-    use std::os::unix::fs::FileExt;
-    let probe_len = usize::try_from(align.stride_align_bytes()).unwrap_or(0);
+    let Some(stride) = align.stride_align_bytes() else {
+        return false;
+    };
+    let probe_len = usize::try_from(stride).unwrap_or(0);
     if probe_len == 0 || probe_len > 65_536 {
         return false;
     }
@@ -372,18 +504,33 @@ fn probe_direct_rw_candidate(
     for (i, b) in wslice.iter_mut().enumerate() {
         *b = ((i.wrapping_mul(31)) ^ 0xA5) as u8;
     }
-    let write_ok = direct_file.write_all_at(wslice, 0).is_ok();
+    let write_ok = write_all_at_retry(direct_file, 0, wslice).is_ok();
     let mut rbuf = AlignedIoBuffer::with_alignment(align.mem_align_bytes);
     let rslice = rbuf.window_mut(probe_len);
-    let read_ok = write_ok && direct_file.read_exact_at(rslice, 0).is_ok();
-    let matched = read_ok && rslice == wbuf.as_slice();
-    let _ = truncate_fd.set_len(0);
-    matched
+    let read_ok = write_ok && read_at_least_retry(direct_file, 0, rslice, probe_len).is_ok();
+    let mut matched = read_ok && rslice == wbuf.as_slice();
+    // When read alignment is strictly smaller than write alignment, independently verify a
+    // `read_offset_align_bytes`-length direct read succeeds before committing to that geometry.
+    let rlen = usize::try_from(align.read_offset_align_bytes).unwrap_or(0);
+    if matched && rlen > 0 && rlen < probe_len {
+        let mut rsmall = AlignedIoBuffer::with_alignment(align.mem_align_bytes);
+        let small_slice = rsmall.window_mut(rlen);
+        matched = read_at_least_retry(direct_file, 0, small_slice, rlen).is_ok()
+            && small_slice == &wbuf.as_slice()[..rlen];
+    }
+    let truncated_ok = truncate_fd.set_len(0).is_ok();
+    matched && truncated_ok
 }
 
 /// Opens a direct-I/O handle on a freshly created, empty mutable spill slab at `path` when
 /// `request == DirectIoRequest::OptIn`, dynamically querying kernel alignment constraints and
 /// verifying them with a live write/readback probe before truncating back to 0.
+///
+/// Enforces fail-closed invariants before any write-probe:
+/// - `existing_fd` must be a regular file of length `0` (immutable checkpoints and populated slabs
+///   are never modified and cleanly fall back to buffered I/O).
+/// - The reopened `O_DIRECT` / `F_NOCACHE` descriptor must match `existing_fd`'s `(st_dev, st_ino)`
+///   identity, closing path-swap TOCTOU races.
 ///
 /// Immutable checkpoint weight shards must never pass through this write-probe path; they use
 /// read-only [`open_direct`].
@@ -394,8 +541,9 @@ pub(crate) fn open_slab_direct_rw(
     request: DirectIoRequest,
 ) -> (Option<File>, DirectIoProbeReport) {
     use std::os::unix::fs::MetadataExt;
-    let fs_blk = existing_fd
-        .metadata()
+    let existing_meta = existing_fd.metadata().ok();
+    let fs_blk = existing_meta
+        .as_ref()
         .map(|m| m.blksize().max(512))
         .unwrap_or(SECTOR);
     let fs_name = filesystem_of(path);
@@ -422,6 +570,31 @@ pub(crate) fn open_slab_direct_rw(
         }
         DirectIoRequest::OptIn => {}
     }
+    let Some(existing_meta) = existing_meta else {
+        return (
+            None,
+            DirectIoProbeReport::buffered(
+                fs_blk,
+                fs_name,
+                DirectIoFallbackReason::FilesystemRefused,
+            ),
+        );
+    };
+    if !existing_meta.is_file() || existing_meta.len() != 0 {
+        return (
+            None,
+            DirectIoProbeReport::buffered(
+                fs_blk,
+                fs_name,
+                DirectIoFallbackReason::UnalignedGeometry,
+            ),
+        );
+    }
+    let same_inode = |candidate: &File| -> bool {
+        candidate.metadata().is_ok_and(|m| {
+            m.is_file() && m.dev() == existing_meta.dev() && m.ino() == existing_meta.ino()
+        })
+    };
     #[cfg(target_os = "linux")]
     {
         let open_res = std::fs::OpenOptions::new()
@@ -439,6 +612,16 @@ pub(crate) fn open_slab_direct_rw(
                 ),
             );
         };
+        if !same_inode(&direct_file) {
+            return (
+                None,
+                DirectIoProbeReport::buffered(
+                    fs_blk,
+                    fs_name,
+                    DirectIoFallbackReason::FilesystemRefused,
+                ),
+            );
+        }
         let mut candidates: Vec<(DirectIoAlignment, DirectIoAlignSource)> = Vec::new();
         if let Some((statx_align, src)) = query_direct_io_alignment(&direct_file) {
             candidates.push((statx_align, src));
@@ -490,7 +673,7 @@ pub(crate) fn open_slab_direct_rw(
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(path);
         match open_res {
-            Ok(file) if rustix::fs::fcntl_nocache(&file, true).is_ok() => (
+            Ok(file) if same_inode(&file) && rustix::fs::fcntl_nocache(&file, true).is_ok() => (
                 Some(file),
                 DirectIoProbeReport {
                     active: true,
@@ -513,6 +696,7 @@ pub(crate) fn open_slab_direct_rw(
     }
     #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     {
+        let _ = same_inode;
         (
             None,
             DirectIoProbeReport::buffered(
@@ -1547,7 +1731,14 @@ pub(crate) mod tests {
             write_offset_align_bytes: 4096,
             fs_block_size_bytes: 4096,
         };
-        assert_eq!(asym.stride_align_bytes(), 4096);
+        assert_eq!(asym.stride_align_bytes(), Some(4096));
+        let overflow_align = DirectIoAlignment {
+            mem_align_bytes: 4096,
+            read_offset_align_bytes: u64::MAX,
+            write_offset_align_bytes: u64::MAX - 1,
+            fs_block_size_bytes: 4096,
+        };
+        assert_eq!(overflow_align.stride_align_bytes(), None);
         assert_eq!(align_up_checked_u64(0, 4096), Some(0));
         assert_eq!(align_up_checked_u64(4096, 4096), Some(4096));
         assert_eq!(align_up_checked_u64(4097, 4096), Some(8192));
@@ -1617,5 +1808,29 @@ pub(crate) mod tests {
             assert!(df_opt.is_none());
             assert!(rep_opt.fallback_reason.is_some());
         }
+
+        // Non-empty files (e.g. immutable checkpoints or populated slabs) must NEVER be modified
+        // by the write-probe and must fail closed to buffered fallback.
+        let non_empty_path = dir.path().join("immutable.bin");
+        let sentinel = b"immutable-checkpoint-sentinel-bytes";
+        std::fs::write(&non_empty_path, sentinel).expect("write sentinel");
+        let non_empty_fd = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&non_empty_path)
+            .expect("open sentinel");
+        let (df_non_empty, rep_non_empty) =
+            open_slab_direct_rw(&non_empty_path, &non_empty_fd, DirectIoRequest::OptIn);
+        assert!(df_non_empty.is_none());
+        assert!(!rep_non_empty.active);
+        assert_eq!(
+            rep_non_empty.fallback_reason,
+            Some(DirectIoFallbackReason::UnalignedGeometry)
+        );
+        assert_eq!(
+            std::fs::read(&non_empty_path).expect("read sentinel"),
+            sentinel,
+            "open_slab_direct_rw must never overwrite non-empty files"
+        );
     }
 }
