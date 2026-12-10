@@ -309,12 +309,14 @@ pub(crate) fn max_and_log_normalizer(row: &[f32]) -> (f64, f64) {
 /// all-`-inf` row returns `-inf`; callers that require finite values use [`visible_row`] first.
 /// Callers that subtract the result from a logit should prefer [`max_and_log_normalizer`], which
 /// keeps the small normalizer separate from a very large maximum.
+#[cfg(test)]
 pub(crate) fn log_sum_exp(row: &[f32]) -> f64 {
     let (max, log_normalizer) = max_and_log_normalizer(row);
     max + log_normalizer
 }
 
 /// The log-probability of `true_id` under the row, using the separated maximum and normalizer.
+#[cfg(test)]
 pub(crate) fn logprob_true(row: &[f32], true_id: u32) -> std::result::Result<f64, &'static str> {
     let logit = f64::from(
         row.get(true_id as usize)

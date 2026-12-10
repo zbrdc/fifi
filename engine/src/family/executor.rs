@@ -1157,15 +1157,109 @@ impl<S: TokenStepper> SerialDecode<S> {
     }
 }
 
-/// Scores one prepared serial session through its existing [`TokenStepper`]. The caller owns
-/// validation, reset, and request-budget setup; this helper owns the prompt/continuation row walk
-/// so a custom executor can expose `ExecutorOps::score` without copying the numerical contract.
+/// Validates `request` against `exec`'s context limit, resets `st`, runs `run`, and invokes
+/// `exec.boundary(st)` on both `Ok` and `Err` so transient caches are always released.
+pub(crate) fn score_serial_session<E: ExecutorOps>(
+    exec: &mut E,
+    st: &mut E::Session,
+    request: &ScoreRequest,
+    cancel: &AtomicBool,
+    run: impl FnOnce(&mut E, &mut E::Session, &ScoreRequest, &AtomicBool) -> Result<ScoreOutput>,
+) -> Result<ScoreOutput> {
+    if request.prompt.is_empty() {
+        return Err(EngError::BadRequest(
+            "score: the prompt needs at least one token".into(),
+        ));
+    }
+    let total = request
+        .prompt
+        .len()
+        .checked_add(request.continuation.len())
+        .ok_or_else(|| EngError::BadRequest("score: the context length overflows".into()))?;
+    exec.check_prompt(total)?;
+    exec.reset(st)?;
+    let result = run(exec, st, request, cancel);
+    exec.boundary(st);
+    result
+}
+
+/// Implements `ExecutorOps::supports_score` and `ExecutorOps::score` for a serial executor
+/// whose scoring path reuses its [`TokenStepper`] through [`score_serial_session`] and
+/// [`score_serial_rows`].
+macro_rules! impl_serial_score {
+    ($session:ty, |$this:ident, $st:ident| $stepper:expr) => {
+        fn supports_score(&self) -> bool {
+            true
+        }
+
+        fn score(
+            &mut self,
+            st: &mut $session,
+            request: &crate::family::scoring::ScoreRequest,
+            cancel: &std::sync::atomic::AtomicBool,
+        ) -> std::result::Result<crate::family::scoring::ScoreOutput, crate::EngError> {
+            crate::family::executor::score_serial_session(
+                self,
+                st,
+                request,
+                cancel,
+                |$this, $st, req, cancel| {
+                    let (mut step, vocab) = $stepper;
+                    crate::family::executor::score_serial_rows(&mut step, req, cancel, vocab)
+                },
+            )
+        }
+    };
+    ($session:ty, |$this:ident, $st:ident, $req:ident, $cancel:ident| $body:expr) => {
+        fn supports_score(&self) -> bool {
+            true
+        }
+
+        fn score(
+            &mut self,
+            st: &mut $session,
+            request: &crate::family::scoring::ScoreRequest,
+            cancel: &std::sync::atomic::AtomicBool,
+        ) -> std::result::Result<crate::family::scoring::ScoreOutput, crate::EngError> {
+            crate::family::executor::score_serial_session(
+                self,
+                st,
+                request,
+                cancel,
+                |$this, $st, $req, $cancel| $body,
+            )
+        }
+    };
+}
+#[cfg(feature = "native-mlx")]
+pub(crate) use impl_serial_score;
+
+/// Scores one prepared serial session through its existing [`TokenStepper`]. Validates the
+/// request length, sets the request budget, checks cancellation before feeding any prompt token,
+/// and runs the prompt/continuation row walk so every serial executor shares one scoring contract.
 pub(crate) fn score_serial_rows(
     step: &mut impl TokenStepper,
     request: &ScoreRequest,
     cancel: &AtomicBool,
     sampler_vocab: usize,
 ) -> Result<ScoreOutput> {
+    if request.prompt.is_empty() {
+        return Err(EngError::BadRequest(
+            "score: the prompt needs at least one token".into(),
+        ));
+    }
+    let total = request
+        .prompt
+        .len()
+        .checked_add(request.continuation.len())
+        .ok_or_else(|| EngError::BadRequest("score: the context length overflows".into()))?;
+    step.set_request_budget(
+        total,
+        Some(u32::try_from(request.continuation.len()).unwrap_or(u32::MAX)),
+    );
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(EngError::BadRequest("score: cancelled".into()));
+    }
     let top_n = request.top_n;
     let mut prompt = vec![None; request.prompt.len()];
     let mut row = if request.include_prompt_logprobs {
@@ -1299,37 +1393,9 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         batch
     }
 
-    fn supports_score(&self) -> bool {
-        true
-    }
-
-    fn score(
-        &mut self,
-        st: &mut Self::Session,
-        request: &ScoreRequest,
-        cancel: &AtomicBool,
-    ) -> Result<ScoreOutput> {
-        if request.prompt.is_empty() {
-            return Err(EngError::BadRequest(
-                "score: the prompt needs at least one token".into(),
-            ));
-        }
-        let total = request
-            .prompt
-            .len()
-            .checked_add(request.continuation.len())
-            .ok_or_else(|| EngError::BadRequest("score: the context length overflows".into()))?;
-        session::check_prompt(total, self.context_limit)?;
-        self.reset(st)?;
-        self.step.set_request_budget(
-            total,
-            Some(u32::try_from(request.continuation.len()).unwrap_or(u32::MAX)),
-        );
-        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(EngError::BadRequest("score: cancelled".into()));
-        }
-        score_serial_rows(&mut self.step, request, cancel, self.sampler_vocab)
-    }
+    impl_serial_score!(DecodeSession, |this, _st, req, cancel| {
+        score_serial_rows(&mut this.step, req, cancel, this.sampler_vocab)
+    });
 
     fn after_emit(&mut self) -> Result<()> {
         if let Some(disk_tier) = self
@@ -5338,5 +5404,149 @@ mod tests {
         assert!(format!("{err:?}").contains("cancelled"), "{err:?}");
         assert!(session.history().is_empty());
         assert!(executor.step.fed.is_empty());
+    }
+
+    #[test]
+    fn serial_score_session_runs_boundary_on_error_and_checks_cancel_before_prompt() {
+        struct BudgetFailStep {
+            fed: Vec<u32>,
+            budget: Option<(usize, Option<u32>)>,
+            fail_logits: bool,
+        }
+        impl TokenStepper for BudgetFailStep {
+            const OPERATION: &'static str = "test_serial_score";
+
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.fed.clear();
+                Ok(())
+            }
+            fn feed(&mut self, token: u32) -> Result<(), EngError> {
+                self.fed.push(token);
+                Ok(())
+            }
+            fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+                if self.fail_logits {
+                    return Err(EngError::Backend {
+                        operation: Self::OPERATION,
+                        message: "synthetic stepper failure".into(),
+                    });
+                }
+                self.fed.push(token);
+                Ok(vec![0.0, 1.0, 2.0])
+            }
+            fn set_request_budget(&mut self, prompt_tokens: usize, completion_limit: Option<u32>) {
+                self.budget = Some((prompt_tokens, completion_limit));
+            }
+            fn fed(&self) -> usize {
+                self.fed.len()
+            }
+        }
+        struct BorrowedStep<'a>(&'a mut BudgetFailStep);
+        impl TokenStepper for BorrowedStep<'_> {
+            const OPERATION: &'static str = "test_serial_score";
+
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.0.reset()
+            }
+            fn feed(&mut self, token: u32) -> Result<(), EngError> {
+                self.0.feed(token)
+            }
+            fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+                self.0.logits(token)
+            }
+            fn set_request_budget(&mut self, prompt_tokens: usize, completion_limit: Option<u32>) {
+                self.0.set_request_budget(prompt_tokens, completion_limit);
+            }
+            fn fed(&self) -> usize {
+                self.0.fed()
+            }
+        }
+        struct BoundarySpy {
+            step: BudgetFailStep,
+            boundaries: usize,
+        }
+        impl ExecutorOps for BoundarySpy {
+            type Session = DecodeSession;
+            fn check_prompt(&self, prompt_tokens: usize) -> Result<(), EngError> {
+                crate::family::session::check_prompt(prompt_tokens, 8)
+            }
+            fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32] {
+                st.history()
+            }
+            fn reset(&mut self, st: &mut Self::Session) -> Result<(), EngError> {
+                st.reset(&mut self.step)
+            }
+            fn prefill(&mut self, _st: &mut Self::Session, _toks: &[u32]) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn decode(
+                &mut self,
+                _st: &mut Self::Session,
+                _generation: &mut GenerationState,
+            ) -> Result<DecodeBatch, EngError> {
+                Err(EngError::BadRequest("unused".into()))
+            }
+            fn boundary(&mut self, _st: &mut Self::Session) {
+                self.boundaries += 1;
+            }
+            impl_serial_score!(DecodeSession, |this, _st| (BorrowedStep(&mut this.step), 3));
+        }
+
+        let mut exec = BoundarySpy {
+            step: BudgetFailStep {
+                fed: Vec::new(),
+                budget: None,
+                fail_logits: false,
+            },
+            boundaries: 0,
+        };
+        let mut session = DecodeSession::default();
+        assert!(exec.supports_score());
+
+        // Success path sets budget and runs boundary once.
+        let ok = exec
+            .score(
+                &mut session,
+                &score_request(vec![0, 1], vec![2], false),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("score ok");
+        assert_eq!(ok.continuation_tokens, 1);
+        assert_eq!(exec.step.budget, Some((3, Some(1))));
+        assert_eq!(exec.boundaries, 1);
+
+        // Pre-prompt cancellation refuses before feeding any prompt token and still runs boundary.
+        exec.step.budget = None;
+        let cancel_err = exec
+            .score(
+                &mut session,
+                &score_request(vec![0, 1], vec![2], false),
+                &std::sync::atomic::AtomicBool::new(true),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{cancel_err:?}").contains("cancelled"),
+            "{cancel_err:?}"
+        );
+        assert!(
+            exec.step.fed.is_empty(),
+            "pre-prompt cancel must feed zero tokens"
+        );
+        assert_eq!(exec.boundaries, 2);
+
+        // Stepper error still invokes boundary() so transient caches cannot leak.
+        exec.step.fail_logits = true;
+        let step_err = exec
+            .score(
+                &mut session,
+                &score_request(vec![0], vec![1], false),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{step_err:?}").contains("synthetic stepper failure"),
+            "{step_err:?}"
+        );
+        assert_eq!(exec.boundaries, 3);
     }
 }

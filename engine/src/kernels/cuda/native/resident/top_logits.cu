@@ -86,14 +86,19 @@ __global__ void row_score_kernel(const float *x, int n, unsigned selected,
         const double lp_i = (double)value - (double)best[0] - normalizer;
         entropy -= exp(lp_i) * lp_i;
     }
-    *count = (unsigned)(unmasked < 5 ? unmasked : 5);
-    for (int k = 0; k < (int)*count; ++k) {
+    const int top_count = unmasked < 5 ? unmasked : 5;
+    *count = (unsigned)top_count;
+    for (int k = 0; k < top_count; ++k) {
         ids[k] = best_id[k];
         lp[k] = (float)((double)best[k] - (double)best[0] - normalizer);
     }
+    for (int k = top_count; k < 5; ++k) {
+        ids[k] = 0;
+        lp[k] = 0.0f;
+    }
     summary[0] = (float)((double)x[selected] - (double)best[0] - normalizer);
     summary[1] = (float)entropy;
-    summary[2] = (float)(best[0] - x[selected]);
+    summary[2] = (float)((double)best[0] - (double)x[selected]);
 }
 }
 
