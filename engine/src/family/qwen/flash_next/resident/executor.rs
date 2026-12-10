@@ -78,9 +78,10 @@ use super::{
 use crate::{
     EngError,
     family::{
-        executor::{ExecutorOps, GenerationState},
+        executor::{ExecutorOps, GenerationState, score_serial_rows},
         mlx_budget::{DeviceBudget, PRESSURE_MARGIN},
         mlx_report::{MlxExecutionPlan, MlxPrefillMemory, PrefillReason},
+        scoring::{ScoreOutput, ScoreRequest},
         session::{
             DecodeSession, Limits, PrefixSlot, SaveKind, SnapshotBudget, StoreLimits, TokenStepper,
             check_prompt,
@@ -91,6 +92,7 @@ use crate::{
     weights::StreamedCheckpoint,
 };
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 type Result<T> = std::result::Result<T, EngError>;
 
@@ -715,6 +717,42 @@ impl ExecutorOps for FlashExecutor {
         let FlashSession { state, core } = st;
         let (mut step, limits) = self.split(state);
         core.prefill(&mut step, toks, limits.context_limit)
+    }
+
+    fn supports_score(&self) -> bool {
+        true
+    }
+
+    /// Scores through the same resident step the decode path uses. The worker serializes the job,
+    /// so the session is reset and no other request shares the resident state.
+    fn score(
+        &mut self,
+        st: &mut FlashSession,
+        request: &ScoreRequest,
+        cancel: &AtomicBool,
+    ) -> Result<ScoreOutput> {
+        if request.prompt.is_empty() {
+            return Err(EngError::BadRequest(
+                "score: the prompt needs at least one token".into(),
+            ));
+        }
+        let total = request
+            .prompt
+            .len()
+            .checked_add(request.continuation.len())
+            .ok_or_else(|| EngError::BadRequest("score: the context length overflows".into()))?;
+        self.check_prompt(total)?;
+        self.reset(st)?;
+        let output = {
+            let (mut step, limits) = self.split(&mut st.state);
+            step.set_request_budget(
+                total,
+                Some(u32::try_from(request.continuation.len()).unwrap_or(u32::MAX)),
+            );
+            score_serial_rows(&mut step, request, cancel, limits.sampler_vocab)?
+        };
+        self.decoder.release_decode_cache();
+        Ok(output)
     }
 
     fn decode(

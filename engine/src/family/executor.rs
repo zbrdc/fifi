@@ -1157,6 +1157,55 @@ impl<S: TokenStepper> SerialDecode<S> {
     }
 }
 
+/// Scores one prepared serial session through its existing [`TokenStepper`]. The caller owns
+/// validation, reset, and request-budget setup; this helper owns the prompt/continuation row walk
+/// so a custom executor can expose `ExecutorOps::score` without copying the numerical contract.
+pub(crate) fn score_serial_rows(
+    step: &mut impl TokenStepper,
+    request: &ScoreRequest,
+    cancel: &AtomicBool,
+    sampler_vocab: usize,
+) -> Result<ScoreOutput> {
+    let top_n = request.top_n;
+    let mut prompt = vec![None; request.prompt.len()];
+    let mut row = if request.include_prompt_logprobs {
+        let mut row = step.logits(request.prompt[0])?;
+        for position in 1..request.prompt.len() {
+            prompt[position] = Some(score_row(
+                position,
+                &row,
+                sampler_vocab,
+                request.prompt[position],
+                top_n,
+            )?);
+            row = step.logits(request.prompt[position])?;
+        }
+        row
+    } else {
+        if request.prompt.len() > 1 {
+            step.feed_rows(&request.prompt[..request.prompt.len() - 1])?;
+        }
+        step.logits(request.prompt[request.prompt.len() - 1])?
+    };
+    let mut continuation = Vec::with_capacity(request.continuation.len());
+    for (position, &token) in request.continuation.iter().enumerate() {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(EngError::BadRequest("score: cancelled".into()));
+        }
+        continuation.push(score_row(position, &row, sampler_vocab, token, top_n)?);
+        if position + 1 < request.continuation.len() {
+            row = step.logits(token)?;
+        }
+    }
+    step.on_turn_end(false);
+    ScoreOutput::from_records(
+        request.prompt.len(),
+        request.continuation.len(),
+        prompt,
+        continuation,
+    )
+}
+
 impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     type Session = DecodeSession;
 
@@ -1279,46 +1328,7 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(EngError::BadRequest("score: cancelled".into()));
         }
-        let vocab = self.sampler_vocab;
-        let top_n = request.top_n;
-        let mut prompt = vec![None; request.prompt.len()];
-        let mut row = if request.include_prompt_logprobs {
-            let mut row = self.step.logits(request.prompt[0])?;
-            for position in 1..request.prompt.len() {
-                prompt[position] = Some(score_row(
-                    position,
-                    &row,
-                    vocab,
-                    request.prompt[position],
-                    top_n,
-                )?);
-                row = self.step.logits(request.prompt[position])?;
-            }
-            row
-        } else {
-            if request.prompt.len() > 1 {
-                self.step
-                    .feed_rows(&request.prompt[..request.prompt.len() - 1])?;
-            }
-            self.step.logits(request.prompt[request.prompt.len() - 1])?
-        };
-        let mut continuation = Vec::with_capacity(request.continuation.len());
-        for (position, &token) in request.continuation.iter().enumerate() {
-            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(EngError::BadRequest("score: cancelled".into()));
-            }
-            continuation.push(score_row(position, &row, vocab, token, top_n)?);
-            if position + 1 < request.continuation.len() {
-                row = self.step.logits(token)?;
-            }
-        }
-        self.step.on_turn_end(false);
-        ScoreOutput::from_records(
-            request.prompt.len(),
-            request.continuation.len(),
-            prompt,
-            continuation,
-        )
+        score_serial_rows(&mut self.step, request, cancel, self.sampler_vocab)
     }
 
     fn after_emit(&mut self) -> Result<()> {
