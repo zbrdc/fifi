@@ -1,4 +1,4 @@
-//! FFI for the test-only, fixed-size top-five trace.
+//! FFI for the fixed-size top-five trace and compact row-score reduction.
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 use std::ffi::{c_int, c_void};
 

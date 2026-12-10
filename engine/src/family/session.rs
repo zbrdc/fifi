@@ -23,7 +23,7 @@
 
 use crate::{
     EngError,
-    family::{executor::GenerationState, sampler::Sampler},
+    family::{executor::GenerationState, sampler::Sampler, scoring::CompactRow},
     tokenizer::{DecodeBatch, DecodeFinish},
 };
 use std::{cmp::Reverse, ops::ControlFlow, sync::atomic::Ordering};
@@ -48,6 +48,21 @@ pub(crate) trait TokenStepper {
     }
     /// Feeds `token`, runs the head, and returns the full logits row of the next token.
     fn logits(&mut self, token: u32) -> Result<Vec<f32>>;
+    /// Whether [`Self::compact_row`] can report a device reduction without reading the row back.
+    /// The default is `false`; a device stepper reports it only when its logits buffer and the
+    /// shared row-score kernel are both available.
+    fn supports_compact_scoring(&self) -> bool {
+        false
+    }
+
+    /// Feeds `token`, scores the resulting row on the device for `selected`, and returns the
+    /// compact report. The default is `None`; a caller chooses this path only after
+    /// [`Self::supports_compact_scoring`] says yes. A `None` here is a contract violation and is
+    /// refused rather than silently read back in full.
+    fn compact_row(&mut self, _token: u32, _selected: u32) -> Result<Option<CompactRow>> {
+        Ok(None)
+    }
+
     /// Feeds `token` and returns the next token. The default reads the full logits row through
     /// `logits`, hands the first `sampler_vocab` values to `sampler`, and returns its draw. A
     /// model that draws on its own device overrides it. A row narrower than `sampler_vocab` is a

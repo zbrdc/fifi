@@ -260,9 +260,10 @@ mod device {
             Ok(drawn)
         }
 
-        fn fed(&self) -> usize {
-            *self.pos
-        }
+        #[rustfmt::skip]        fn supports_compact_scoring(&self) -> bool { true }
+        #[rustfmt::skip]        fn compact_row(&mut self, token: u32, selected: u32) -> Result<Option<crate::family::scoring::CompactRow>, EngError> { self.model.decode(self.seq, token, *self.pos)?; *self.pos += 1; crate::family::step::stepper::compact_row_from_device(&self.model.ctx, &self.model.stream, &self.model.logits_capped.buf, VOCAB, selected).map(Some) }
+
+        #[rustfmt::skip]        fn fed(&self) -> usize { *self.pos }
 
         fn reset(&mut self) -> Result<(), EngError> {
             // A replay from position 0 overwrites every cache cell it uses.
@@ -1018,6 +1019,48 @@ mod device {
             std::env::var("BOLT_Q8_FILE")
                 .map(std::path::PathBuf::from)
                 .expect("BOLT_Q8_FILE must point at a Bolt Q8_0 file")
+        }
+
+        #[test]
+        #[ignore = "requires BOLT_Q8_FILE and a device; use --release --test-threads=1"]
+        fn compact_bolt_row_matches_the_full_capped_row() {
+            let path = bolt_file();
+            let bytes = std::fs::metadata(&path).expect("model file").len();
+            let model = bolt::load_choosing(
+                &[crate::family::gguf_select::GgufFile { path, bytes }],
+                MaxSeqs::Count(1),
+                &|_| {},
+            )
+            .expect("load Bolt");
+            let mut serve = serve_of(model);
+            let mut session = sized_session(&mut serve, 8);
+            let mut step = Step {
+                model: &mut serve.model,
+                seq: &session.seq,
+                pos: &mut session.pos,
+            };
+            step.feed_rows(&[1, 2, 3]).expect("prompt rows");
+            let selected = 7;
+            let got = step
+                .compact_row(4, selected)
+                .expect("compact row")
+                .expect("compact row present");
+            let full = step.model.capped_logits().expect("full capped row");
+            let want = crate::family::scoring::score_row(0, &full, VOCAB, selected, 5)
+                .expect("host reduction");
+            let within = |a: f64, b: f64| (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0);
+            assert!(
+                within(got.selected_logprob, want.logprob),
+                "{got:?} {want:?}"
+            );
+            assert!(within(got.entropy, want.entropy), "{got:?} {want:?}");
+            assert_eq!((got.argmax, got.runner_up), (want.argmax, want.runner_up));
+            assert!(within(got.margin, want.margin), "{got:?} {want:?}");
+            assert_eq!(got.top.len(), want.top_logprobs.len());
+            for (device, host) in got.top.iter().zip(&want.top_logprobs) {
+                assert_eq!(device.token, host.token);
+                assert!(within(device.logprob, host.logprob), "{device:?} {host:?}");
+            }
         }
 
         /// Greedy argmax of the capped logits after one decode step.

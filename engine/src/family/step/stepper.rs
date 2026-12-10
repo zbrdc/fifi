@@ -12,6 +12,7 @@ use crate::EngError;
 use crate::family::executor::SerialDecode;
 use crate::family::mem::resource_ledger::{ResourceLedger, ResourceOwnerId, ResourceOwnerKind};
 use crate::family::sampler::Sampler;
+use crate::family::scoring::{CompactRow, TopLogprob};
 use crate::family::session::{DecodeSession, Kept, StoreLimits, TokenStepper, sample_logits};
 use crate::family::step::tail::{can_shortlist_sample, read_logits_row, sample_shortlist};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
@@ -115,6 +116,39 @@ pub(crate) struct ShortlistIo<'a> {
     pub(crate) logits: &'a DeviceBuffer,
     pub(crate) scratch: &'a DeviceBuffer,
     pub(crate) vocab: usize,
+}
+
+/// Scores the resident `logits` row on the device for `selected` and returns the compact report.
+/// One 60-byte host readback and one stream synchronization per call; the vocabulary row stays on
+/// the card. `-inf` masks are skipped; NaN, `+inf`, a masked selected token, and fewer than two
+/// unmasked ids are refused by [`CudaContext::row_score`].
+#[cfg(feature = "native-cuda")]
+pub(crate) fn compact_row_from_device(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    logits: &DeviceBuffer,
+    vocab: usize,
+    selected: u32,
+) -> Result<CompactRow, EngError> {
+    let bytes = vocab
+        .checked_mul(4)
+        .ok_or_else(|| EngError::BadRequest("score: vocabulary overflows bytes".into()))?;
+    let score = ctx.row_score(stream, logits.range(0, bytes)?, vocab, selected)?;
+    let top = score.top[..score.top_len]
+        .iter()
+        .map(|&(token, logprob)| TopLogprob {
+            token,
+            logprob: f64::from(logprob),
+        })
+        .collect();
+    Ok(CompactRow {
+        selected_logprob: f64::from(score.selected_logprob),
+        entropy: f64::from(score.entropy),
+        argmax: score.argmax,
+        runner_up: score.runner_up,
+        margin: f64::from(score.margin),
+        top,
+    })
 }
 
 /// Model-specific device operations driven by [`DeviceStepper`].
@@ -592,6 +626,34 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
         let row = self.checked(row)?;
         self.pos += 1;
         Ok(row)
+    }
+    fn supports_compact_scoring(&self) -> bool {
+        self.device.shortlist_io().is_some()
+    }
+
+    #[cfg(feature = "native-cuda")]
+    fn compact_row(&mut self, token: u32, selected: u32) -> Result<Option<CompactRow>, EngError> {
+        self.begin();
+        if self.device.shortlist_io().is_none() {
+            return Ok(None);
+        }
+        let decoded = self.device.decode_to_logits(token, self.pos);
+        if decoded.is_err() {
+            let _ = self.device.after_decode_sync();
+        }
+        self.checked(decoded)?;
+        self.pos += 1;
+        let result = {
+            let io = self
+                .device
+                .shortlist_io()
+                .expect("shortlist io was checked before the step");
+            compact_row_from_device(io.ctx, io.stream, io.logits, io.vocab, selected)
+        };
+        let score = self.checked(result)?;
+        let post = self.device.after_decode_sync();
+        self.checked(post)?;
+        Ok(Some(score))
     }
 
     /// A greedy pick is made on the device when the step holds the embedding table (after the
@@ -1286,5 +1348,124 @@ mod tests {
         assert_eq!(step.device().host_logits, 2);
         assert_eq!(step.device().device_picks, 0);
         assert_eq!(with_lp.take_logprobs().len(), 1);
+    }
+}
+
+#[cfg(all(test, feature = "native-cuda"))]
+mod compact_device_tests {
+    use super::*;
+    use crate::family::scoring::score_row;
+
+    struct RowDevice {
+        ctx: CudaContext,
+        stream: DeviceStream,
+        logits: DeviceBuffer,
+        scratch: DeviceBuffer,
+        vocab: usize,
+    }
+
+    impl DeviceStep for RowDevice {
+        const OPERATION: &'static str = "fake_compact_row";
+
+        fn feed_rows(&mut self, _tokens: &[u32], _pos: usize) -> Result<(), EngError> {
+            Ok(())
+        }
+
+        fn takes_tokens(&self) -> bool {
+            false
+        }
+
+        fn decode_token(
+            &mut self,
+            _token: u32,
+            _pos: usize,
+            _sampler_vocab: usize,
+        ) -> Result<u32, EngError> {
+            Err(EngError::BadRequest("fake: no greedy decode".into()))
+        }
+
+        fn reset(&mut self) -> Result<(), EngError> {
+            Ok(())
+        }
+
+        fn reset_running(&mut self) -> Result<(), EngError> {
+            Ok(())
+        }
+
+        fn kept_bytes(&self) -> u64 {
+            0
+        }
+
+        fn keep(&self, _rows: usize) -> Result<Kept, EngError> {
+            Err(EngError::BadRequest("fake: no kept state".into()))
+        }
+
+        fn put_back(&mut self, _kept: &Kept) -> Result<(), EngError> {
+            Err(EngError::BadRequest("fake: no kept state".into()))
+        }
+
+        fn decode_to_logits(&mut self, _token: u32, _pos: usize) -> Result<(), EngError> {
+            Ok(())
+        }
+
+        fn shortlist_io(&self) -> Option<ShortlistIo<'_>> {
+            Some(ShortlistIo {
+                ctx: &self.ctx,
+                stream: &self.stream,
+                logits: &self.logits,
+                scratch: &self.scratch,
+                vocab: self.vocab,
+            })
+        }
+    }
+
+    #[test]
+    fn device_stepper_compact_row_matches_the_host_reduction() {
+        let values: Vec<f32> = (0..32)
+            .map(|i| ((i as f32) * 0.37 - 4.0).sin() * 2.0 + i as f32 * 0.03)
+            .collect();
+        let ctx = CudaContext::new().expect("cuda context");
+        let stream = ctx.stream().expect("cuda stream");
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for value in &values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let logits = ctx.upload(&bytes).expect("logits");
+        let scratch = ctx.upload(&[0u8; 64]).expect("scratch");
+        let device = RowDevice {
+            ctx,
+            stream,
+            logits,
+            scratch,
+            vocab: values.len(),
+        };
+        let mut step = DeviceStepper::over(device);
+        assert!(step.supports_compact_scoring());
+        let selected = 7u32;
+        let got = step
+            .compact_row(selected, selected)
+            .expect("compact row")
+            .expect("compact row present");
+        let want = score_row(0, &values, values.len(), selected, 5).expect("host score");
+        let within = |a: f64, b: f64| (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0);
+        assert!(
+            within(got.selected_logprob, want.logprob),
+            "{got:?} {want:?}"
+        );
+        assert!(within(got.entropy, want.entropy), "{got:?} {want:?}");
+        assert_eq!((got.argmax, got.runner_up), (want.argmax, want.runner_up));
+        assert!(within(got.margin, want.margin), "{got:?} {want:?}");
+        assert_eq!(got.top.len(), want.top_logprobs.len());
+        for (device, host) in got.top.iter().zip(&want.top_logprobs) {
+            assert_eq!(device.token, host.token);
+            assert!(within(device.logprob, host.logprob), "{device:?} {host:?}");
+        }
+        assert!(step.fed() > 0, "the compact step consumed its prompt token");
+        let began = std::time::Instant::now();
+        for _ in 0..100 {
+            let _ = step.compact_row(selected, selected).expect("compact row");
+        }
+        let per_row = began.elapsed().as_secs_f64() * 1e3 / 100.0;
+        eprintln!("compact row reduction + 60 B readback + sync: {per_row:.4} ms/row");
     }
 }

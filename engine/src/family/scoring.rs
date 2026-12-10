@@ -402,6 +402,68 @@ pub(crate) fn top_k(row: &[f32], k: usize) -> Vec<u32> {
     order
 }
 
+/// One compact device row: the selected token's log-probability, full-row entropy, the
+/// argmax/runner-up pair, the selected-token margin, and at most five top entries. This is the
+/// device reduction's report, not a replacement for a caller that needs the complete row.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CompactRow {
+    pub(crate) selected_logprob: f64,
+    pub(crate) entropy: f64,
+    pub(crate) argmax: u32,
+    pub(crate) runner_up: u32,
+    pub(crate) margin: f64,
+    pub(crate) top: Vec<TopLogprob>,
+}
+
+impl CompactRow {
+    /// Turns the compact report into the same per-token record the host reduction builds. The
+    /// caller has already restricted this path to `top_n <= 5` and no prompt logprobs.
+    pub(crate) fn into_token_score(
+        self,
+        position: usize,
+        token: u32,
+        top_n: usize,
+    ) -> Result<TokenScore> {
+        if !self.selected_logprob.is_finite()
+            || !self.entropy.is_finite()
+            || !self.margin.is_finite()
+        {
+            return Err(score_error(
+                "the compact row produced a non-finite summary".to_string(),
+            ));
+        }
+        if self.argmax == self.runner_up {
+            return Err(score_error(
+                "the compact row produced no distinct runner-up".to_string(),
+            ));
+        }
+        if self.top.len() < 2 {
+            return Err(score_error(
+                "the compact row returned fewer than two top entries".to_string(),
+            ));
+        }
+        let top = self.top.into_iter().take(top_n.min(5)).collect::<Vec<_>>();
+        if top
+            .iter()
+            .any(|entry| !entry.logprob.is_finite() || entry.logprob > 0.0)
+        {
+            return Err(score_error(
+                "the compact row returned an invalid top entry".to_string(),
+            ));
+        }
+        Ok(TokenScore {
+            position,
+            token,
+            logprob: self.selected_logprob,
+            argmax: self.argmax,
+            runner_up: self.runner_up,
+            margin: self.margin,
+            entropy: self.entropy,
+            top_logprobs: top,
+        })
+    }
+}
+
 /// Scores `token` against one full logits row, narrowed to `vocab` ids.
 pub(crate) fn score_row(
     position: usize,

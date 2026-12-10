@@ -446,6 +446,7 @@ mod tests {
         (exec, st, control)
     }
 
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     #[test]
     fn host_logits_executor_scores_and_advertises_the_capability() {
         let (mut exec, mut st, _) = adapter(8, &[3], false);

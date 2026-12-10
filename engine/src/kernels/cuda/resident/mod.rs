@@ -163,7 +163,7 @@ mod gemma4_reference_tests;
 #[cfg(all(test, feature = "native-cuda"))]
 mod krow_attention_tests;
 
-#[cfg(test)]
+#[cfg(feature = "native-cuda")]
 mod top_logits;
 
 #[cfg(all(test, feature = "native-cuda"))]

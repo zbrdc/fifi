@@ -327,6 +327,12 @@ impl Shared {
         EngineState::from_u8(self.state.load(Ordering::SeqCst))
     }
 
+    /// Withdraws the load-time scoring advertisement when the batch worker takes over: that
+    /// worker has no `ExecutorOps::score` dispatch and refuses every scoring job.
+    pub(super) fn withdraw_score_capability(&self) {
+        self.supports_score.store(false, Ordering::SeqCst);
+    }
+
     fn set_state(&self, state: EngineState) {
         self.state.store(state as u8, Ordering::SeqCst);
     }
@@ -448,7 +454,6 @@ impl EngineHandle {
     pub(crate) fn supports_score(&self) -> bool {
         self.state() == EngineState::Ready && self.shared.supports_score.load(Ordering::SeqCst)
     }
-
     /// What the built executor has reported about output constraints: `None` until it has reported,
     /// `Some(false)` only when a loaded executor affirmatively says it does not enforce them. A
     /// constrained request is refused with `400` only for `Some(false)`; while the engine loads the
@@ -3316,6 +3321,20 @@ mod tests {
         while events.events.blocking_recv().is_some() {}
         assert_eq!(handle.queued(), 0);
         drop(engine);
+    }
+
+    #[test]
+    fn batch_worker_withdraws_the_single_session_score_advertisement() {
+        let shared = super::Shared::new();
+        shared
+            .supports_score
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        shared.withdraw_score_capability();
+        assert!(
+            !shared
+                .supports_score
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
     }
 
     fn queue_for_test(capacity: usize) -> (EngineHandle, mpsc::Receiver<super::Message>) {

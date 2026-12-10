@@ -1,4 +1,4 @@
-//! Test-only reduction: log-softmax over the full row, with exactly five entries read back.
+//! Compact row reduction: log-softmax over the full row with a 60-byte readback.
 use crate::EngError;
 use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
@@ -6,6 +6,7 @@ use crate::kernels::cuda::context::{
 use crate::kernels::cuda::native::resident::top_logits;
 
 impl CudaContext {
+    #[cfg(test)]
     pub(crate) fn top_logits(
         &self,
         stream: &DeviceStream,

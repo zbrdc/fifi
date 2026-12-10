@@ -1260,6 +1260,54 @@ pub(crate) fn score_serial_rows(
     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(EngError::BadRequest("score: cancelled".into()));
     }
+    if !request.include_prompt_logprobs && request.top_n <= 5 && step.supports_compact_scoring() {
+        if request.prompt.len() > 1 {
+            step.feed_rows(&request.prompt[..request.prompt.len() - 1])?;
+        }
+        let mut continuation = Vec::with_capacity(request.continuation.len());
+        if let Some(&first) = request.continuation.first() {
+            let mut row = Some(
+                step.compact_row(request.prompt[request.prompt.len() - 1], first)?
+                    .ok_or_else(|| {
+                        EngError::BadRequest(
+                            "score: compact scoring is unavailable after its capability was reported"
+                                .into(),
+                        )
+                    })?,
+            );
+            for (position, &token) in request.continuation.iter().enumerate() {
+                let current = row.take().ok_or_else(|| {
+                    EngError::BadRequest("score: compact row went missing".into())
+                })?;
+                continuation.push(current.into_token_score(position, token, request.top_n)?);
+                if let Some(&next) = request.continuation.get(position + 1) {
+                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err(EngError::BadRequest("score: cancelled".into()));
+                    }
+                    row = Some(step.compact_row(token, next)?.ok_or_else(|| {
+                        EngError::BadRequest(
+                            "score: compact scoring is unavailable after its capability was reported"
+                                .into(),
+                        )
+                    })?);
+                }
+            }
+        }
+        tracing::info!(
+            rows = request.continuation.len(),
+            readback_bytes = request.continuation.len().saturating_mul(60),
+            synchronizations = request.continuation.len(),
+            top_n = request.top_n,
+            "score: compact device row path"
+        );
+        step.on_turn_end(false);
+        return ScoreOutput::from_records(
+            request.prompt.len(),
+            request.continuation.len(),
+            vec![None; request.prompt.len()],
+            continuation,
+        );
+    }
     let top_n = request.top_n;
     let mut prompt = vec![None; request.prompt.len()];
     let mut row = if request.include_prompt_logprobs {
@@ -5443,6 +5491,128 @@ mod tests {
         assert!(format!("{err:?}").contains("cancelled"), "{err:?}");
         assert!(session.history().is_empty());
         assert!(executor.step.fed.is_empty());
+    }
+
+    #[test]
+    fn compact_score_is_used_only_for_continuation_only_top_five_requests() {
+        use crate::family::{
+            executor::score_serial_rows,
+            scoring::{CompactRow, ScoreRequest, TopLogprob},
+        };
+
+        struct CompactStep {
+            fed: Vec<u32>,
+            host_calls: usize,
+            enabled: bool,
+        }
+        impl TokenStepper for CompactStep {
+            const OPERATION: &'static str = "test_compact_score";
+
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.fed.clear();
+                Ok(())
+            }
+            fn feed(&mut self, token: u32) -> Result<(), EngError> {
+                self.fed.push(token);
+                Ok(())
+            }
+            fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+                self.host_calls += 1;
+                self.fed.push(token);
+                Ok(vec![0.0, 1.0, 2.0, 3.0])
+            }
+            fn supports_compact_scoring(&self) -> bool {
+                self.enabled
+            }
+            fn compact_row(
+                &mut self,
+                token: u32,
+                selected: u32,
+            ) -> Result<Option<CompactRow>, EngError> {
+                self.fed.push(token);
+                Ok(Some(CompactRow {
+                    selected_logprob: -1.0,
+                    entropy: 0.5,
+                    argmax: 0,
+                    runner_up: 1,
+                    margin: 0.25,
+                    top: vec![
+                        TopLogprob {
+                            token: 0,
+                            logprob: -0.1,
+                        },
+                        TopLogprob {
+                            token: selected,
+                            logprob: -0.2,
+                        },
+                    ],
+                }))
+            }
+            fn fed(&self) -> usize {
+                self.fed.len()
+            }
+        }
+
+        let request = |top_n, include_prompt| ScoreRequest {
+            prompt: vec![0, 1],
+            continuation: vec![2, 3],
+            top_n,
+            include_prompt_logprobs: include_prompt,
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+
+        let mut compact = CompactStep {
+            fed: Vec::new(),
+            host_calls: 0,
+            enabled: true,
+        };
+        let out = score_serial_rows(&mut compact, &request(2, false), &cancel, 4).unwrap();
+        assert_eq!(
+            compact.host_calls, 0,
+            "compact path must not read the full row"
+        );
+        assert_eq!(out.continuation.len(), 2);
+        assert_eq!(out.continuation[0].logprob, -1.0);
+        assert_eq!(out.continuation[0].top_logprobs.len(), 2);
+        assert!(out.prompt.iter().all(Option::is_none));
+        assert!((out.nll.unwrap() - 2.0).abs() < 1e-12);
+
+        let mut executor = SerialDecode::new(
+            CompactStep {
+                fed: Vec::new(),
+                host_calls: 0,
+                enabled: true,
+            },
+            Vec::new(),
+            4,
+            8,
+        );
+        let out = executor
+            .score(&mut DecodeSession::default(), &request(2, false), &cancel)
+            .unwrap();
+        assert_eq!(out.continuation.len(), 2);
+        assert_eq!(executor.step.host_calls, 0);
+
+        let mut full = CompactStep {
+            fed: Vec::new(),
+            host_calls: 0,
+            enabled: true,
+        };
+        let out = score_serial_rows(&mut full, &request(6, false), &cancel, 4).unwrap();
+        assert!(full.host_calls > 0, "a wider top-N must use the full row");
+        assert_eq!(out.continuation.len(), 2);
+
+        let mut prompt = CompactStep {
+            fed: Vec::new(),
+            host_calls: 0,
+            enabled: true,
+        };
+        let out = score_serial_rows(&mut prompt, &request(2, true), &cancel, 4).unwrap();
+        assert!(
+            prompt.host_calls > 0,
+            "prompt logprobs must use the full row"
+        );
+        assert!(out.prompt[0].is_none());
     }
 
     #[test]

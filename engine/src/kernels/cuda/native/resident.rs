@@ -2043,5 +2043,4 @@ mod tests {
     }
 }
 
-#[cfg(test)]
 pub(in crate::kernels::cuda) mod top_logits;

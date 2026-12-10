@@ -1063,6 +1063,10 @@ fn work_loop<E: ExecutorOps>(
     iteration_rows: usize,
     max_seqs: usize,
 ) {
+    // This worker multiplexes sessions and has no score dispatch. The single-session builder may
+    // have advertised the executor's score support, so withdraw it before the engine reports
+    // ready; `/v1/score` and `/v1/engines` must agree with what this route can execute.
+    shared.withdraw_score_capability();
     let share = executor.prompt_rows_per_tick();
     let policy = executor.batch_policy();
     let mut pool = Pool::new(session, &shared.ticks, policy.idle_trim);
