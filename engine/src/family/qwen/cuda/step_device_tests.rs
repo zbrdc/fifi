@@ -10461,6 +10461,7 @@ fn loopstep_pooled_window_and_stepper_honor_grammar_and_modifiers_on_device() {
 
     let mut with_lp = Sampler::greedy().with_logprobs(Some(1)).unwrap();
     with_lp.sample(&[0.0; SYNTH_VOCAB]).unwrap();
+    assert_eq!(with_lp.take_logprobs().len(), 1);
     let _ = probe_exec
         .step_mut()
         .next_token(forced_tok, &mut with_lp, SYNTH_VOCAB)
@@ -10481,7 +10482,8 @@ fn loopstep_pooled_window_and_stepper_honor_grammar_and_modifiers_on_device() {
     // 2. Build PooledSessions (batched WindowWalk) and compare 3-slot window vs solo SerialDecode.
     let make_grammar_gen = || {
         let ctrl = LazyGrammarController::new(
-            LazyGrammarConfig::new(SYNTH_VOCAB, 32, vec![base_tok]).with_bound_token(base_tok),
+            LazyGrammarConfig::new(SYNTH_VOCAB, SYNTH_VOCAB as u32 - 1, vec![base_tok])
+                .with_bound_token(base_tok),
             AllowedTokenSet::new(vec![forced_tok, 9], vec![]),
         )
         .into_boxed();
@@ -10543,18 +10545,12 @@ fn loopstep_pooled_window_and_stepper_honor_grammar_and_modifiers_on_device() {
         ));
     }
 
-    let step_pool = LoopStep::open_model(
-        f.ctx.clone(),
-        &f.loaded,
-        &f.model,
-        f.routing,
-        SYNTH_CEILING_ROWS,
-    )
-    .expect("open pooled LoopStep");
+    let step_pool = LoopStep::open_model(f.ctx.clone(), &f.loaded, &f.model, f.routing, 4096)
+        .expect("open pooled LoopStep");
     assert!(step_pool.can_batch_window());
     let shape = step_pool.snapshot_shape();
     let ledger = Arc::new(ResourceLedger::discrete(8 << 30, 8 << 30));
-    let (mut pooled, _first_sess): (PooledSessions<_>, _) = finish_pooled_step_host_with_ledger(
+    let (mut pooled, mut s0): (PooledSessions<_>, _) = finish_pooled_step_host_with_ledger(
         SynthPooledStep {
             step: step_pool,
             fix: f,
@@ -10564,7 +10560,7 @@ fn loopstep_pooled_window_and_stepper_honor_grammar_and_modifiers_on_device() {
         SYNTH_VOCAB,
         16,
         3,
-        true,
+        false,
         shape,
         StoreLimits {
             roots: 0,
@@ -10577,7 +10573,6 @@ fn loopstep_pooled_window_and_stepper_honor_grammar_and_modifiers_on_device() {
     .expect("pooled host");
     assert!(pooled.enforces_output_constraints());
 
-    let mut s0 = pooled.new_session().unwrap();
     let mut s1 = pooled.new_session().unwrap();
     let mut s2 = pooled.new_session().unwrap();
     pooled.prefill(&mut s0, &prompts[0]).unwrap();
