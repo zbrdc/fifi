@@ -12,7 +12,7 @@ use crate::{
     EngError,
     family::{
         executor::{ExecutorOps, GenerationState, PrefillPairOutcome, impl_serial_score},
-        kv_disk::{DiskOwner, HostStoreDisk, PumpPhase},
+        kv_disk::{AsyncDiskOwner, DiskOwner, HostStoreDisk, PumpPhase},
         mlx_budget::{self, RetentionAdmission},
         mlx_report::MlxExecutionPlan,
         session::{
@@ -986,7 +986,6 @@ impl ExecutorOps for FlintExecutor {
     }
 
     fn background_drain(&mut self) {
-        use crate::family::kv_disk::AsyncDiskOwner;
         self.cancel_async_disk_promote_owner(None);
         self.drain_disk();
     }
@@ -1001,22 +1000,18 @@ impl ExecutorOps for FlintExecutor {
         _tip: Option<usize>,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> crate::family::executor::AsyncDiskPromoteStart {
-        use crate::family::kv_disk::AsyncDiskOwner;
         self.start_async_disk_promote_owner((), prompt, cancel)
     }
 
     fn poll_async_disk_promotes(&mut self) -> Vec<(u64, bool)> {
-        use crate::family::kv_disk::AsyncDiskOwner;
         self.poll_async_disk_promotes_owner(())
     }
 
     fn cancel_async_disk_promote_id(&mut self, id: u64) {
-        use crate::family::kv_disk::AsyncDiskOwner;
         self.cancel_async_disk_promote_owner(Some(id));
     }
 
     fn cancel_async_disk_promote(&mut self) {
-        use crate::family::kv_disk::AsyncDiskOwner;
         self.cancel_async_disk_promote_owner(None);
     }
 

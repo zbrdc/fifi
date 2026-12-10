@@ -194,9 +194,8 @@ impl TokenStepper for FlashStep<'_> {
 
     /// Feeds one prompt token. No head runs and nothing is read back.
     fn feed(&mut self, token: u32) -> Result<()> {
-        self.decoder
-            .step(self.state, token, StepMode::Prompt)
-            .map(|_| ())
+        self.decoder.step(self.state, token, StepMode::Prompt)?;
+        Ok(())
     }
 
     fn feed_rows(&mut self, tokens: &[u32]) -> Result<()> {
