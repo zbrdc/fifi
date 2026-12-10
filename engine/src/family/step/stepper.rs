@@ -351,6 +351,14 @@ pub(crate) trait DeviceStep {
     /// when VMM backing allocated against it during open), so [`DeviceStepper::over`] reuses it
     /// instead of constructing a second ledger.
     fn existing_resource_ledger(&self) -> Option<Arc<ResourceLedger>> {
+        #[cfg(feature = "native-cuda")]
+        if let Some(ledger) = self
+            .compacted_expert_store()
+            .filter(|s| s.is_vmm_backed())
+            .and_then(crate::family::step::expert_store::CompactedExpertStore::resource_ledger)
+        {
+            return Some(ledger);
+        }
         None
     }
 

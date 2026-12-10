@@ -585,26 +585,48 @@ impl PinnedUploader {
                 dst.bytes()
             )));
         }
+        let vmm_lease = match dst.vmm() {
+            Some(vmm) => Some(vmm.acquire_lease(offset..end, vmm.backing_generation())?),
+            None => None,
+        };
         let mut src_off = 0usize;
-        while src_off < total_len {
-            let take = (total_len - src_off).min(self.chunk_bytes);
-            let slot = self.next_slot & 1;
-            if self.in_flight[slot] {
-                let (buf, event) = self.ping_pong.slot_pair_mut(slot);
-                buf.wait(event)?;
-                self.in_flight[slot] = false;
+        let mut queued_any = false;
+        let loop_res = (|| -> Result<(), EngError> {
+            while src_off < total_len {
+                let take = (total_len - src_off).min(self.chunk_bytes);
+                let slot = self.next_slot & 1;
+                if self.in_flight[slot] {
+                    let (buf, event) = self.ping_pong.slot_pair_mut(slot);
+                    buf.wait(event)?;
+                    self.in_flight[slot] = false;
+                }
+                {
+                    let (buf, event) = self.ping_pong.slot_pair_mut(slot);
+                    buf.fill(take, |dst_slice| fill_chunk(src_off, dst_slice))?;
+                    let range = dst.range_or_leased(vmm_lease.as_ref(), offset + src_off, take)?;
+                    ctx.copy_from_pinned(&self.stream, buf, 0, range)?;
+                    queued_any = true;
+                    self.stream.record(event)?;
+                }
+                self.in_flight[slot] = true;
+                self.next_slot = slot ^ 1;
+                src_off += take;
             }
-            {
-                let (buf, event) = self.ping_pong.slot_pair_mut(slot);
-                buf.fill(take, |dst_slice| fill_chunk(src_off, dst_slice))?;
-                let range = dst.range(offset + src_off, take)?;
-                ctx.copy_from_pinned(&self.stream, buf, 0, range)?;
-                self.stream.record(event)?;
+            Ok(())
+        })();
+        let fence_res = if queued_any {
+            match (dst.vmm(), vmm_lease.as_ref()) {
+                (Some(vmm), Some(lease)) => {
+                    vmm.record_lease_fence_if_not_capturing(ctx, lease, &self.stream)
+                }
+                _ => Ok(None),
             }
-            self.in_flight[slot] = true;
-            self.next_slot = slot ^ 1;
-            src_off += take;
-        }
+        } else {
+            Ok(None)
+        };
+        drop(vmm_lease);
+        loop_res?;
+        fence_res?;
         Ok(())
     }
 

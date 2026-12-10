@@ -14,13 +14,15 @@
 //! Cleanup is skipped after terminal failure. Admission behaviour is the tiled path's.
 
 use crate::EngError;
+use crate::family::mem::resource_ledger::ResourceLedgerVmmHooks;
 use crate::kernels::cuda::native;
 use crate::kernels::cuda::resident::matvec_q::QuantType;
+use crate::kernels::vmm_core::{VmmBackingLease, VmmChunkState};
 use std::{marker::PhantomData, rc::Rc, sync::atomic::Ordering};
 
 use super::{
-    BlockReader, CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, PinnedBuf,
-    QuantTensor, host_source,
+    BlockReader, CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream,
+    DeviceVmmBuffer, PinnedBuf, QuantTensor, host_source,
 };
 
 /// Two page-locked staging buffers, a stream and one event per buffer: the file read of the
@@ -297,12 +299,44 @@ impl CudaContext {
         chunk_bytes: usize,
         read: BlockReader<'_>,
     ) -> Result<bool, EngError> {
+        let total_bytes = plan.rows.checked_mul(row_bytes).ok_or_else(|| {
+            EngError::BadRequest("native upload ring byte length overflows usize".into())
+        })?;
         let uploaded = self.with_upload_ring(chunk_bytes, |ring| {
-            for first in (0..plan.rows).step_by(plan.per_chunk) {
-                let bytes = plan.count_of(first) * row_bytes;
-                let offset = first * row_bytes;
-                self.stage_chunk(ring, buffer, offset, bytes, |part| read(offset, part))?;
-            }
+            let vmm_lease = match buffer.vmm() {
+                Some(vmm) => Some(vmm.acquire_lease(0..total_bytes, vmm.backing_generation())?),
+                None => None,
+            };
+            let mut queued_any = false;
+            let loop_res = (|| -> Result<(), EngError> {
+                for first in (0..plan.rows).step_by(plan.per_chunk) {
+                    let bytes = plan.count_of(first) * row_bytes;
+                    let offset = first * row_bytes;
+                    self.stage_chunk_leased(
+                        ring,
+                        buffer,
+                        offset,
+                        bytes,
+                        vmm_lease.as_ref(),
+                        |part| read(offset, part),
+                    )?;
+                    queued_any = true;
+                }
+                Ok(())
+            })();
+            let fence_res = if queued_any {
+                match (buffer.vmm(), vmm_lease.as_ref()) {
+                    (Some(vmm), Some(lease)) => {
+                        vmm.record_lease_fence_if_not_capturing(self, lease, &ring.stream)
+                    }
+                    _ => Ok(None),
+                }
+            } else {
+                Ok(None)
+            };
+            drop(vmm_lease);
+            loop_res?;
+            fence_res?;
             Ok(())
         })?;
         Ok(uploaded.is_some())
@@ -316,6 +350,18 @@ impl CudaContext {
         buffer: &DeviceBuffer,
         offset: usize,
         bytes: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), EngError>,
+    ) -> Result<(), EngError> {
+        self.stage_chunk_leased(ring, buffer, offset, bytes, None, fill)
+    }
+
+    fn stage_chunk_leased(
+        &self,
+        ring: &mut UploadRing,
+        buffer: &DeviceBuffer,
+        offset: usize,
+        bytes: usize,
+        vmm_lease: Option<&VmmBackingLease>,
         fill: impl FnOnce(&mut [u8]) -> Result<(), EngError>,
     ) -> Result<(), EngError> {
         let profile = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
@@ -347,7 +393,7 @@ impl CudaContext {
             &ring.stream,
             &mut slot.buffer,
             0,
-            buffer.range(offset, bytes)?,
+            buffer.range_or_leased(vmm_lease, offset, bytes)?,
         )?;
         ring.stream.record(&slot.copied)?;
         if let Some(t_h2d) = t_h2d {
@@ -420,6 +466,75 @@ impl CudaContext {
             experts: None,
         })
     }
+
+    /// Uploads a native quantized weight tensor into an elastic stock-driver CUDA VMM buffer bound
+    /// to authoritative [`ResourceLedgerVmmHooks`]. Reserves stable virtual address space for the
+    /// full tensor, maps physical granules at runtime-queried granularity, uploads rows through
+    /// the shared pinned ring (or pageable fallback), and records exact per-chunk occupancy.
+    ///
+    /// Shared by routed expert stacks and elastic dense weights.
+    pub(crate) fn upload_native_vmm(
+        &self,
+        tensor: QuantTensor<'_>,
+        chunk_limit: usize,
+        hooks: ResourceLedgerVmmHooks,
+        read: BlockReader<'_>,
+    ) -> Result<NativeWeight, EngError> {
+        self.ensure_usable()?;
+        super::graph::ensure_closed("a VMM native upload")?;
+        let quant = checked_native(tensor)?;
+        let name = tensor.name;
+        let row_bytes = quant.weight_bytes(1, tensor.k).ok_or_else(|| {
+            EngError::Checkpoint(format!(
+                "tensor {name} has {} values, which the native block grid cannot hold",
+                tensor.k
+            ))
+        })?;
+        let plan = RowChunkPlan::new(tensor.n_rows, row_bytes, chunk_limit);
+        let mut vmm = self.reserve_vmm(hooks, tensor.source_len, None)?;
+        let chunk_count = vmm.chunk_count();
+        vmm.map_chunks(0..chunk_count, 0, &|| false)?;
+        sync_vmm_occupied_bytes(&mut vmm, tensor.source_len)?;
+        let buffer = DeviceBuffer::from_vmm(vmm);
+        let chunk_bytes = plan.per_chunk * row_bytes;
+        if !self.upload_through_ring(&buffer, &plan, row_bytes, chunk_bytes, read)? {
+            let mut source = host_source(name, chunk_bytes)?;
+            let stream = self.stream()?;
+            for first in (0..plan.rows).step_by(plan.per_chunk) {
+                let part = &mut source[..plan.count_of(first) * row_bytes];
+                read(first * row_bytes, part)?;
+                buffer.write_at(&stream, first * row_bytes, part)?;
+            }
+            stream.synchronize()?;
+        }
+        Ok(NativeWeight {
+            buffer,
+            quant,
+            k: tensor.k,
+            n_rows: tensor.n_rows,
+            experts: None,
+        })
+    }
+}
+
+/// Synchronizes per-chunk `occupied_bytes` across all `Published` chunks of `vmm` to match the
+/// active logical prefix `active_bytes` so `ResourceLedger` distinguishes occupied payload from
+/// trailing partial-granule stranding.
+pub(crate) fn sync_vmm_occupied_bytes(
+    vmm: &mut DeviceVmmBuffer,
+    active_bytes: usize,
+) -> Result<(), EngError> {
+    let chunk_bytes = vmm.chunk_bytes();
+    let chunk_count = vmm.chunk_count();
+    let mut remaining = active_bytes;
+    for idx in 0..chunk_count {
+        let take = remaining.min(chunk_bytes);
+        remaining = remaining.saturating_sub(take);
+        if vmm.chunk_state(idx) == Some(VmmChunkState::Published) {
+            vmm.set_chunk_occupied_bytes(idx, take as u64)?;
+        }
+    }
+    Ok(())
 }
 
 /// Frees a mapping on read failure without ever exposing its device pointer.
@@ -502,10 +617,105 @@ impl NativeWeight {
         &self.buffer
     }
 
-    /// The stored bytes of the weight.
+    /// The stored bytes of the weight's underlying allocation (reserved VA ceiling for VMM).
     #[cfg(feature = "native-cuda")]
     pub(crate) fn bytes(&self) -> usize {
         self.buffer.bytes()
+    }
+
+    /// Active logical byte span covered by `self.n_rows` rows of `self.k` values (`<= bytes()`).
+    pub(crate) fn active_bytes(&self) -> usize {
+        self.quant
+            .weight_bytes(self.n_rows, self.k)
+            .unwrap_or_else(|| self.buffer.bytes())
+    }
+
+    /// Returns `true` when this weight is backed by an elastic [`DeviceVmmBuffer`].
+    pub(crate) fn is_vmm(&self) -> bool {
+        self.buffer.vmm().is_some()
+    }
+
+    /// Borrows the underlying [`DeviceVmmBuffer`] when VMM-backed.
+    pub(crate) fn vmm(&self) -> Option<&DeviceVmmBuffer> {
+        self.buffer.vmm()
+    }
+
+    /// Mutably borrows the underlying [`DeviceVmmBuffer`] when VMM-backed.
+    pub(crate) fn vmm_mut(&mut self) -> Option<&mut DeviceVmmBuffer> {
+        self.buffer.vmm_mut()
+    }
+
+    /// Updates the active expert count and row span of a VMM-backed expert stack after an
+    /// in-place shrink or restore, verifying mapped physical coverage and refreshing per-chunk
+    /// occupancy.
+    pub(crate) fn set_active_experts(
+        &mut self,
+        experts: usize,
+        rows_per_expert: usize,
+    ) -> Result<(), EngError> {
+        let n_rows = experts.checked_mul(rows_per_expert).ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "native weight: {experts} experts of {rows_per_expert} rows overflow"
+            ))
+        })?;
+        let active = self.quant.weight_bytes(n_rows, self.k).ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "native weight: {n_rows} rows of {} values overflow",
+                self.k
+            ))
+        })?;
+        if active > self.buffer.bytes() {
+            return Err(EngError::BadRequest(format!(
+                "native weight: active span {active} exceeds allocation {}",
+                self.buffer.bytes()
+            )));
+        }
+        if let Some(vmm) = self.buffer.vmm_mut() {
+            let published = vmm.accounting().published_physical_bytes;
+            if (active as u64) > published {
+                return Err(EngError::BadRequest(format!(
+                    "native weight: active span {active} exceeds published VMM backing {published}"
+                )));
+            }
+            sync_vmm_occupied_bytes(vmm, active)?;
+        }
+        self.experts = Some(experts);
+        self.n_rows = n_rows;
+        Ok(())
+    }
+
+    /// Acquires an authoritative VMM backing lease covering `0..self.active_bytes()` when this
+    /// weight is VMM-backed (`Ok(None)` for conventional or host-mapped weights).
+    pub(crate) fn acquire_active_vmm_lease(&self) -> Result<Option<VmmBackingLease>, EngError> {
+        let Some(vmm) = self.buffer.vmm() else {
+            return Ok(None);
+        };
+        let len = self.active_bytes();
+        vmm.acquire_lease(0..len, vmm.backing_generation())
+            .map(Some)
+    }
+
+    /// Returns the active [`DeviceRange`] (`0..self.active_bytes()`), attaching `lease` when VMM.
+    pub(crate) fn active_range<'a>(
+        &'a self,
+        lease: Option<&'a VmmBackingLease>,
+    ) -> Result<DeviceRange<'a>, EngError> {
+        self.buffer.range_or_leased(lease, 0, self.active_bytes())
+    }
+
+    /// Records the asynchronous stream completion fence for `lease` before dropping it.
+    pub(crate) fn finish_vmm_lease(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        lease: Option<VmmBackingLease>,
+    ) -> Result<(), EngError> {
+        let fence = match (self.buffer.vmm(), lease.as_ref()) {
+            (Some(vmm), Some(l)) => vmm.record_lease_fence_if_not_capturing(ctx, l, stream),
+            _ => Ok(None),
+        };
+        drop(lease);
+        fence.map(|_| ())
     }
 
     /// Records the stack depth of a rank-3 tensor (`None` for a plain matrix). The upload

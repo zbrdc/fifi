@@ -887,19 +887,24 @@ impl NativeRow<'_> {
     /// Decode the weight's blocks by type and multiply them by the f32 row. No scratch.
     pub(crate) fn exact(&self, ctx: &CudaContext, stream: &DeviceStream) -> Result<(), EngError> {
         self.require_matrix()?;
-        let w = self.weight.buffer();
-        ctx.matvec_gguf_f32(
-            stream,
-            DenseF32Call {
-                ty: self.weight.quant(),
-                w: w.range(0, w.bytes())?,
-                x: self.input,
-                y: self.output,
-                k: self.weight.k(),
-                rows: self.weight.n_rows(),
-                ncols: 1,
-            },
-        )
+        let lease = self.weight.acquire_active_vmm_lease()?;
+        let res = (|| -> Result<(), EngError> {
+            ctx.matvec_gguf_f32(
+                stream,
+                DenseF32Call {
+                    ty: self.weight.quant(),
+                    w: self.weight.active_range(lease.as_ref())?,
+                    x: self.input,
+                    y: self.output,
+                    k: self.weight.k(),
+                    rows: self.weight.n_rows(),
+                    ncols: 1,
+                },
+            )
+        })();
+        let fence = self.weight.finish_vmm_lease(ctx, stream, lease);
+        res?;
+        fence
     }
 
     /// Opt into q8_1 activation arithmetic. Check both launches before writing scratch.
@@ -1907,43 +1912,49 @@ impl Device for Cuda {
         y: DeviceRange<'_>,
         step: ExpertStep,
     ) -> Result<(), EngError> {
-        let w_stack = StepIo::whole(weight.buffer())?;
-        match x {
-            ExpertInput::F32(x) => io.ctx.matvec_gguf_f32_expert(
-                io.stream,
-                CudaExpertF32Call {
-                    ty: weight.quant(),
-                    w_stack,
-                    ids,
-                    x,
-                    x_per_slot: step.x_per_slot,
-                    y,
-                    y_slot_stride: step.y_slot_stride,
-                    k: step.k,
-                    rows: step.rows,
-                    n_expert: step.n_expert,
-                    n_used: step.n_used,
-                    glu_gate: None,
-                },
-            ),
-            ExpertInput::Q8(x_q8) => io.ctx.matvec_expert(
-                io.stream,
-                CudaExpertMatvecCall {
-                    ty: weight.quant(),
-                    w_stack,
-                    ids,
-                    x_q8,
-                    x_per_slot: step.x_per_slot,
-                    y,
-                    y_slot_stride: step.y_slot_stride,
-                    k: step.k,
-                    rows: step.rows,
-                    n_expert: step.n_expert,
-                    n_used: step.n_used,
-                    glu_gate: None,
-                },
-            ),
-        }
+        let lease = weight.acquire_active_vmm_lease()?;
+        let run_res = (|| -> Result<(), EngError> {
+            let w_stack = weight.active_range(lease.as_ref())?;
+            match x {
+                ExpertInput::F32(x) => io.ctx.matvec_gguf_f32_expert(
+                    io.stream,
+                    CudaExpertF32Call {
+                        ty: weight.quant(),
+                        w_stack,
+                        ids,
+                        x,
+                        x_per_slot: step.x_per_slot,
+                        y,
+                        y_slot_stride: step.y_slot_stride,
+                        k: step.k,
+                        rows: step.rows,
+                        n_expert: step.n_expert,
+                        n_used: step.n_used,
+                        glu_gate: None,
+                    },
+                ),
+                ExpertInput::Q8(x_q8) => io.ctx.matvec_expert(
+                    io.stream,
+                    CudaExpertMatvecCall {
+                        ty: weight.quant(),
+                        w_stack,
+                        ids,
+                        x_q8,
+                        x_per_slot: step.x_per_slot,
+                        y,
+                        y_slot_stride: step.y_slot_stride,
+                        k: step.k,
+                        rows: step.rows,
+                        n_expert: step.n_expert,
+                        n_used: step.n_used,
+                        glu_gate: None,
+                    },
+                ),
+            }
+        })();
+        let fence = weight.finish_vmm_lease(io.ctx, io.stream, lease);
+        run_res?;
+        fence
     }
 
     fn moe_fused_swiglu_serves(io: &StepIo<'_, Cuda>, gate: &str, up: &str) -> bool {
@@ -1962,23 +1973,32 @@ impl Device for Cuda {
         act: DeviceRange<'_>,
         step: moe::ExpertStep,
     ) -> Result<(), EngError> {
-        io.ctx.matvec_expert_chunks(
-            io.stream,
-            CudaExpertMatvecCall {
-                ty: up.quant(),
-                w_stack: StepIo::whole(up.buffer())?,
-                ids,
-                x_q8: x,
-                x_per_slot: step.x_per_slot,
-                y: act,
-                y_slot_stride: step.y_slot_stride,
-                k: step.k,
-                rows: step.rows,
-                n_expert: step.n_expert,
-                n_used: step.n_used,
-                glu_gate: Some(StepIo::whole(gate.buffer())?),
-            },
-        )
+        let up_lease = up.acquire_active_vmm_lease()?;
+        let gate_lease = gate.acquire_active_vmm_lease()?;
+        let run_res = (|| -> Result<(), EngError> {
+            io.ctx.matvec_expert_chunks(
+                io.stream,
+                CudaExpertMatvecCall {
+                    ty: up.quant(),
+                    w_stack: up.active_range(up_lease.as_ref())?,
+                    ids,
+                    x_q8: x,
+                    x_per_slot: step.x_per_slot,
+                    y: act,
+                    y_slot_stride: step.y_slot_stride,
+                    k: step.k,
+                    rows: step.rows,
+                    n_expert: step.n_expert,
+                    n_used: step.n_used,
+                    glu_gate: Some(gate.active_range(gate_lease.as_ref())?),
+                },
+            )
+        })();
+        let gate_fence = gate.finish_vmm_lease(io.ctx, io.stream, gate_lease);
+        let up_fence = up.finish_vmm_lease(io.ctx, io.stream, up_lease);
+        run_res?;
+        gate_fence?;
+        up_fence
     }
 
     fn quantize_rows(

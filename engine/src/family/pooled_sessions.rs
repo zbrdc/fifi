@@ -2054,13 +2054,13 @@ impl<E: PartHost> PooledSessions<E> {
                 target = avail;
             }
         }
-        if let Err(err) = session
+        let resized = session
             .slot
             .inner
             .borrow_mut()
             .lease
-            .resize_for(target, self.ceiling)
-        {
+            .resize_for(target, self.ceiling);
+        if let Err(err) = resized {
             if needs_recurrent_credit {
                 session.slot.inner.borrow_mut().recurrent_credit = None;
                 self.rebalance_recurrent_credits();
@@ -2730,10 +2730,11 @@ impl<E: PartHost> PooledSessions<E> {
         {
             return self.materialize_warm_entry_in_place(widx);
         }
-        if let Some(res) = self.resident.clone()
-            && res.inner.borrow().part_id == owner_part_id
-        {
-            return self.materialize_slot_if_needed(&res, 0);
+        if let Some(res) = self.resident.clone() {
+            let matches = res.inner.borrow().part_id == owner_part_id;
+            if matches {
+                return self.materialize_slot_if_needed(&res, 0);
+            }
         }
         let mut found = None;
         self.live_slots.retain(|weak| {
@@ -3641,10 +3642,11 @@ impl<E: PartHost> PooledSessions<E> {
             self.release_progressive_credit(replaced_credit_id);
         }
         self.track_credit_slot(entry.credit_id, &st.slot);
-        if let Some(target) = pending_target
-            && st.slot.inner.borrow().lease.cells() < target
-        {
-            self.make_room(st, target)?;
+        if let Some(target) = pending_target {
+            let needs_room = st.slot.inner.borrow().lease.cells() < target;
+            if needs_room {
+                self.make_room(st, target)?;
+            }
         }
         self.sync_allocated_cells();
         Ok(())
@@ -10872,6 +10874,43 @@ mod tests {
                 out == "resource_constrained" && reason == "no_reclaimable_experts"
             }),
             "expected resource_constrained/no_reclaimable_experts trace event, saw {events:?}"
+        );
+    }
+
+    #[test]
+    fn resize_for_request_failure_rolls_back_recurrent_credit_without_refcell_panic() {
+        // Regression for RefCell temporary-lifetime double-borrow when `lease.resize_for` fails
+        // while `needs_recurrent_credit == true` (observed under concurrent non-CoW pressure).
+        let mut fake = Fake::new(false);
+        fake.running.cells = 32_768;
+        fake.per_session_fixed_bytes = 65_863_680;
+        fake.per_cell_bytes = 10_880;
+        fake.dynamic_recurrent_backed = Some(1);
+        let (mut eng, mut s0) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        // Hold half the pool in s0 so a second concurrent session can be created, acquire a
+        // dynamic recurrent credit (6,054 cells), and then fail `lease.resize_for` on a request
+        // larger than remaining free cells (hitting the rollback path at resize_for_request).
+        eng.resize_for_request(&mut s0, 16_384, 16_384)
+            .expect("s0 holds 16384 of 32768 cells");
+        let mut s1 = eng.new_session().expect("s1 admitted");
+        {
+            let mut inner = s1.slot.inner.borrow_mut();
+            inner.part = None;
+            inner.recurrent_credit = None;
+            inner.lease.resize(0);
+        }
+        eng.rebalance_recurrent_credits();
+        let err = eng
+            .resize_for_request(&mut s1, 20_480, 20_480)
+            .expect_err("oversized concurrent request must return Err cleanly without panic");
+        assert!(
+            matches!(err, EngError::MemoryPlan(_)),
+            "expected MemoryPlan error, got {err:?}"
+        );
+        assert!(
+            s1.slot.inner.borrow().recurrent_credit.is_none(),
+            "failed resize_for_request must release acquired recurrent_credit cleanly"
         );
     }
 }

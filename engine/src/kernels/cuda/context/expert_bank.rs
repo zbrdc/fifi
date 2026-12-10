@@ -228,9 +228,61 @@ impl ExpertBank {
 
     /// Total device bytes held by all three stacks (`gate + up + down`) of this bank.
     pub(crate) fn total_bytes(&self) -> u64 {
-        (self.gate.bytes() as u64)
-            .saturating_add(self.up.bytes() as u64)
-            .saturating_add(self.down.bytes() as u64)
+        (self.gate.active_bytes() as u64)
+            .saturating_add(self.up.active_bytes() as u64)
+            .saturating_add(self.down.active_bytes() as u64)
+    }
+
+    /// Wraps three already-owned `[gate, up, down]` stacks (including VMM-backed stacks resized
+    /// in-place over stable virtual addresses) as an [`ExpertBank`] of `slots` active experts.
+    pub(crate) fn from_stacks(
+        stacks: [NativeWeight; 3],
+        slots: usize,
+        geometry: ExpertBankGeometry,
+    ) -> Result<Self, EngError> {
+        Self::bytes_for(geometry, slots)?;
+        let [gate, up, down] = stacks;
+        let expected_slices = geometry.slice_bytes()?;
+        let checks = [
+            ("gate", &gate, 0usize, geometry.inter, geometry.hidden),
+            ("up", &up, 1usize, geometry.inter, geometry.hidden),
+            ("down", &down, 2usize, geometry.hidden, geometry.inter),
+        ];
+        for (label, stack, which, rows, k) in checks {
+            let want_quant = geometry.stack_type(which)?;
+            let want_rows = rows
+                .checked_mul(slots)
+                .ok_or_else(|| refuse(format!("{slots} slots of {rows} rows overflow")))?;
+            let want_bytes = expected_slices[which]
+                .checked_mul(slots)
+                .ok_or_else(|| refuse(format!("{label}: {slots} slot bytes overflow")))?;
+            if stack.quant() != want_quant
+                || stack.k() != k
+                || stack.n_rows() != want_rows
+                || stack.experts() != Some(slots)
+                || stack.active_bytes() != want_bytes
+            {
+                return Err(refuse(format!(
+                    "{label} stack shape mismatch for {slots} slots (quant {:?} vs {:?}, k {} vs {}, n_rows {} vs {}, experts {:?}, active_bytes {} vs {})",
+                    stack.quant(),
+                    want_quant,
+                    stack.k(),
+                    k,
+                    stack.n_rows(),
+                    want_rows,
+                    stack.experts(),
+                    stack.active_bytes(),
+                    want_bytes
+                )));
+            }
+        }
+        Ok(Self {
+            gate,
+            up,
+            down,
+            slots,
+            geometry,
+        })
     }
 
     /// Consumes the bank and returns its three owned `[gate, up, down]` native stacks.

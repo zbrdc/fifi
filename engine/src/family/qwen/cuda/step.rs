@@ -1012,16 +1012,12 @@ impl<'a> LoopStep<'a> {
             && !is_packed
             && !attn_slot_window.iter().any(Option::is_some);
         let vmm_switch_cfg = VmmSwitchConfig::from_env()?;
-        let vmm_ledger = if vmm_switch_cfg.enabled && cache_rows > 1 {
-            let info = ctx.memory_info()?;
-            Some(Arc::new(ResourceLedger::from_current_host(
-                u64::try_from(info.total).unwrap_or(0),
-                u64::try_from(info.free).unwrap_or(0),
-                crate::family::mem::DEVICE.runtime_overhead_floor,
-            )))
-        } else {
-            None
-        };
+        let vmm_ledger = crate::family::step::expert_store::resolve_shared_vmm_ledger(
+            &ctx,
+            vmm_switch_cfg,
+            cache_rows > 1,
+            expert_store.as_ref(),
+        )?;
         let (state, dormant, cow_pool, active_cow) = open_step_state_cow_or_dormant(
             &ctx,
             &stream,
@@ -1037,8 +1033,12 @@ impl<'a> LoopStep<'a> {
             vmm_switch_cfg,
         )?;
         let cache_rows = state.rows();
-        let vmm_ledger = vmm_ledger
-            .filter(|_| cow_pool.as_ref().is_some_and(StepCowPool::is_vmm) || state.is_vmm_f16());
+        let kv_vmm = cow_pool.as_ref().is_some_and(StepCowPool::is_vmm) || state.is_vmm_f16();
+        let vmm_ledger = crate::family::step::expert_store::retain_active_vmm_ledger(
+            vmm_ledger,
+            kv_vmm,
+            expert_store.as_ref(),
+        );
         let cow_backing_generation = cow_pool.as_ref().map_or(0, StepCowPool::backing_generation);
         let state_backing_generation = state.backing_generation();
         let dormant = dormant.map(Rc::new);

@@ -25,9 +25,10 @@ use std::time::{Duration, Instant};
 
 use crate::EngError;
 use crate::expert_tier::{
-    BlockGranularity, LayerBlockTable, LayerOccupancySnapshot, LogicalBlockKind, RawStagePoolPlan,
-    RouteCoalescer, StagePoolTelemetry, copy_coalesced_d2d_buffers, plan_coalesced_slot_copies,
-    raw_stage_pool_from_env,
+    BlockGranularity, InPlaceIdentityStep, LayerBlockTable, LayerOccupancySnapshot,
+    LogicalBlockKind, RawStagePoolPlan, RouteCoalescer, StagePoolTelemetry,
+    copy_coalesced_d2d_buffers, plan_coalesced_slot_copies, plan_in_place_identity_cycles,
+    plan_in_place_tail_evacuation, raw_stage_pool_from_env,
 };
 use crate::family::mapped_file::MappedFile;
 use crate::family::mem::HostFacts;
@@ -36,12 +37,15 @@ use crate::family::mem::moe_evict::{
     MemoryPressureDemand, MigrationInfeasibility, MoeEvictConfig, MoeEvictController,
     MoeEvictPolicy, MoeEvictReport, PlanFeasibilityInput, PlanFeasibilityReport,
     PlanStagingGeometry, RebalanceContext, RebalancePlan, ReclaimDisposition,
-    assess_migration_plan_feasibility, decide_layer_migration_mode,
+    VmmInPlaceLayerGeometry, assess_migration_plan_feasibility, decide_layer_migration_mode,
     plan_and_assess_eviction_demand,
 };
 use crate::family::mem::moe_heat::{MoeHeatEpochTracker, MoeHeatGeometry};
 use crate::family::mem::residency_transition::WholeLayerPromotionOutcome;
-use crate::family::mem::resource_ledger::{ExpertResidencyLedgerInput, ResourceLedger};
+use crate::family::mem::resource_ledger::{
+    ExpertResidencyLedgerInput, ResourceCategory, ResourceLedger, ResourceLedgerVmmHooks,
+    ResourceOwnerId, ResourceOwnerKind,
+};
 use crate::family::qwen::qwen36::tiered::cpu_pool::{CpuPool, ExpertKernel, MappedRegion};
 use crate::family::qwen::qwen36::tiered::locator::ExpertLocator;
 use crate::family::qwen::qwen36::tiered::server::{LayerServer, RequestPort, ServerRequest};
@@ -62,12 +66,13 @@ use crate::kernels::cuda::resident::tiered_classify::{
 };
 use crate::kernels::cuda::resident::tiered_wait_add::WaitAddCall;
 use crate::kernels::cuda::{
-    CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, ExpertBank,
-    ExpertBankGeometry, Mailbox, MailboxPort, NativeWeight, PinnedBuf, PinnedUploader, QuantTensor,
-    TimingEvent,
+    CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream,
+    DeviceVmmBuffer, ExpertBank, ExpertBankGeometry, Mailbox, MailboxPort, NativeWeight, PinnedBuf,
+    PinnedUploader, QuantTensor, TimingEvent,
 };
 use crate::kernels::expert_cpu::{ExpertActivation, ExpertShape};
 use crate::kernels::expert_cpu_q8k::DotBackend;
+use crate::kernels::vmm_core::{VmmBackingLease, VmmChunkState, VmmSwitchConfig};
 use crate::weights::{ExpertTensorNames, GgufType, GgufWeights};
 
 #[path = "virtual_expert_pool.rs"]
@@ -99,6 +104,27 @@ pub(crate) struct AppliedMigration {
     pub(crate) net_reclaimed_after: u64,
     pub(crate) unlocked_cells_before: usize,
     pub(crate) unlocked_cells_after: usize,
+}
+
+/// Point-in-time telemetry snapshot of elastic stock-driver CUDA VMM expert backing inside
+/// [`CompactedExpertStore`] (`Group C C4`).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExpertVmmTelemetry {
+    pub(crate) vmm_backed: bool,
+    pub(crate) vmm_backed_layers: usize,
+    pub(crate) granule_bytes: u64,
+    pub(crate) reserved_va_bytes: u64,
+    pub(crate) mapped_physical_bytes: u64,
+    pub(crate) occupied_logical_bytes: u64,
+    pub(crate) stranded_granule_bytes: u64,
+    pub(crate) quarantined_bytes: u64,
+    pub(crate) in_place_compacts: u64,
+    pub(crate) in_place_restores: u64,
+    pub(crate) physical_bytes_reclaimed: u64,
+    pub(crate) physical_bytes_remapped: u64,
+    pub(crate) peak_temporary_vram_bytes: u64,
+    pub(crate) va_bases_stable_preserved: u64,
 }
 
 /// Bridges [`MailboxPort`] to [`LayerServer`]'s [`RequestPort`].
@@ -626,7 +652,107 @@ impl LayerEntry {
         (self.slice_bytes[0] + self.slice_bytes[1] + self.slice_bytes[2]) as u64
     }
 
+    fn stacks(&self) -> Option<[&NativeWeight; 3]> {
+        match &self.residency {
+            LayerResidency::Full([g, u, d]) => Some([g, u, d]),
+            LayerResidency::Compacted { bank, .. } => Some([bank.gate(), bank.up(), bank.down()]),
+            LayerResidency::Empty => None,
+        }
+    }
+
+    fn is_vmm_backed(&self) -> bool {
+        self.stacks()
+            .is_some_and(|[g, u, d]| g.is_vmm() && u.is_vmm() && d.is_vmm())
+    }
+
+    fn vmm_geometry(&self) -> Option<VmmInPlaceLayerGeometry> {
+        let [g, u, d] = self.stacks()?;
+        let (vg, vu, vd) = (g.vmm()?, u.vmm()?, d.vmm()?);
+        let granule = vg.chunk_bytes() as u64;
+        if granule == 0 || vu.chunk_bytes() as u64 != granule || vd.chunk_bytes() as u64 != granule
+        {
+            return None;
+        }
+        let current_slots = match &self.residency {
+            LayerResidency::Full(_) => self.n_experts,
+            LayerResidency::Compacted { bank, .. } => bank.slots_of(),
+            LayerResidency::Empty => return None,
+        };
+        let current_mapped_bank_bytes = vg
+            .accounting()
+            .published_physical_bytes
+            .saturating_add(vu.accounting().published_physical_bytes)
+            .saturating_add(vd.accounting().published_physical_bytes);
+        Some(VmmInPlaceLayerGeometry {
+            granule_bytes: granule,
+            stack_slice_bytes: [
+                self.slice_bytes[0] as u64,
+                self.slice_bytes[1] as u64,
+                self.slice_bytes[2] as u64,
+            ],
+            current_slots,
+            current_mapped_bank_bytes,
+        })
+    }
+
+    fn va_bases(&self) -> Option<[u64; 3]> {
+        let [g, u, d] = self.stacks()?;
+        Some([g.vmm()?.va_base(), u.vmm()?.va_base(), d.vmm()?.va_base()])
+    }
+
+    #[cfg(test)]
+    fn vmm_backing_generations(&self) -> Option<[u64; 3]> {
+        let [g, u, d] = self.stacks()?;
+        Some([
+            g.vmm()?.backing_generation(),
+            u.vmm()?.backing_generation(),
+            d.vmm()?.backing_generation(),
+        ])
+    }
+
+    fn current_slot_to_expert(&self) -> Result<Vec<Option<u16>>, EngError> {
+        match &self.residency {
+            LayerResidency::Full(_) => (0..self.n_experts)
+                .map(|e| {
+                    u16::try_from(e)
+                        .map(Some)
+                        .map_err(|_| EngError::BadRequest("expert_store: expert id > u16".into()))
+                })
+                .collect(),
+            LayerResidency::Compacted {
+                bank, block_table, ..
+            } => {
+                let slots = bank.slots_of();
+                let mut out = vec![None; slots];
+                let table = block_table.borrow();
+                let b2s = table.block_to_slot().ok_or_else(|| {
+                    EngError::BadRequest("expert_store: compacted table missing slot map".into())
+                })?;
+                for (e, &slot) in b2s.iter().enumerate() {
+                    if slot >= 0 {
+                        let s = slot as usize;
+                        if s >= slots {
+                            return Err(EngError::BadRequest(format!(
+                                "expert_store: slot {s} out of bounds for bank of {slots}"
+                            )));
+                        }
+                        out[s] = Some(u16::try_from(e).map_err(|_| {
+                            EngError::BadRequest("expert_store: expert id > u16".into())
+                        })?);
+                    }
+                }
+                Ok(out)
+            }
+            LayerResidency::Empty => Err(EngError::BadRequest(
+                "expert_store: cannot read slot map from Empty layer".into(),
+            )),
+        }
+    }
+
     fn current_vram_bytes(&self) -> u64 {
+        if let Some(vmm) = self.vmm_geometry() {
+            return vmm.current_mapped_bank_bytes;
+        }
         match &self.residency {
             LayerResidency::Full(_) => self.expert_bytes() * self.n_experts as u64,
             LayerResidency::Compacted { bank, .. } => self.expert_bytes() * bank.slots_of() as u64,
@@ -800,6 +926,19 @@ pub(crate) struct CompactedExpertStore {
     /// Authoritative shared [`ResourceLedger`] receiving block-granular expert & pinned staging
     /// occupancy updates without introducing a parallel allocator or accounting authority.
     ledger: RefCell<Option<Arc<ResourceLedger>>>,
+    /// True when routed expert stacks were allocated through stock-driver CUDA VMM
+    /// (`FIFI_CUDA_VMM=1` on a capable discrete GPU) with authoritative [`ResourceLedgerVmmHooks`].
+    vmm_backed: bool,
+    /// Registered `ResourceOwnerKind::ExpertPool` owner ID bound to VMM expert stack hooks.
+    vmm_owner_id: Option<ResourceOwnerId>,
+    /// Runtime-queried CUDA VMM allocation granularity (`0` when conventional).
+    vmm_granule_bytes: u64,
+    vmm_in_place_compacts: Cell<u64>,
+    vmm_in_place_restores: Cell<u64>,
+    vmm_physical_bytes_reclaimed: Cell<u64>,
+    vmm_physical_bytes_remapped: Cell<u64>,
+    vmm_peak_temporary_vram_bytes: Cell<u64>,
+    vmm_va_bases_stable_preserved: Cell<u64>,
 }
 
 impl Drop for CompactedExpertStore {
@@ -841,6 +980,81 @@ fn upload_full_stack(
     Ok(ctx
         .upload_native(qt, CHUNK_LIMIT, &mut read)?
         .with_experts(Some(n_experts)))
+}
+
+fn upload_full_stack_vmm(
+    ctx: &CudaContext,
+    gguf: &GgufWeights,
+    name: &str,
+    n_rows_per_expert: usize,
+    k: usize,
+    n_experts: usize,
+    hooks: ResourceLedgerVmmHooks,
+) -> Result<NativeWeight, EngError> {
+    let tensor = gguf
+        .header()
+        .tensor(name)
+        .ok_or_else(|| EngError::Checkpoint(format!("expert_store: missing tensor {name}")))?;
+    let total_rows = n_rows_per_expert
+        .checked_mul(n_experts)
+        .ok_or_else(|| EngError::BadRequest(format!("expert_store: rows overflow for {name}")))?;
+    let source_len = usize::try_from(tensor.byte_len())
+        .map_err(|_| EngError::Checkpoint(format!("expert_store: byte_len overflow for {name}")))?;
+    let qt = QuantTensor {
+        name,
+        ty: tensor.ggml_type(),
+        n_rows: total_rows,
+        k,
+        source_len,
+    };
+    let mut read = |offset: usize, out: &mut [u8]| gguf.read_range(name, offset as u64, out);
+    Ok(ctx
+        .upload_native_vmm(qt, CHUNK_LIMIT, hooks, &mut read)?
+        .with_experts(Some(n_experts)))
+}
+
+fn vmm_published_prefix_chunks(vmm: &DeviceVmmBuffer) -> usize {
+    let mut count = 0usize;
+    while count < vmm.chunk_count() && vmm.chunk_state(count) == Some(VmmChunkState::Published) {
+        count += 1;
+    }
+    count
+}
+
+fn vmm_chunks_for_bytes(bytes: usize, chunk_bytes: usize) -> usize {
+    if bytes == 0 || chunk_bytes == 0 {
+        return 0;
+    }
+    bytes.div_ceil(chunk_bytes)
+}
+
+fn acquire_buf_vmm_lease(
+    buf: &DeviceBuffer,
+    offset: usize,
+    len: usize,
+) -> Result<Option<VmmBackingLease>, EngError> {
+    let Some(vmm) = buf.vmm() else {
+        return Ok(None);
+    };
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| EngError::BadRequest("expert_store: VMM lease offset overflow".into()))?;
+    vmm.acquire_lease(offset..end, vmm.backing_generation())
+        .map(Some)
+}
+
+fn finish_buf_vmm_lease(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    buf: &DeviceBuffer,
+    lease: Option<VmmBackingLease>,
+) -> Result<(), EngError> {
+    let fence = match (buf.vmm(), lease.as_ref()) {
+        (Some(vmm), Some(l)) => vmm.record_lease_fence_if_not_capturing(ctx, l, stream),
+        _ => Ok(None),
+    };
+    drop(lease);
+    fence.map(|_| ())
 }
 
 fn encode_i32s(ints: &[i32]) -> Vec<u8> {
@@ -1266,6 +1480,44 @@ pub(crate) fn load_planned_native_dense(
     Ok((loaded, plan))
 }
 
+/// Resolves or initializes the shared authoritative [`ResourceLedger`] for VMM-backed KV and
+/// expert storage, reusing `expert_store`'s existing VMM ledger when present so KV and expert
+/// hooks never split accounting across two ledgers.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn resolve_shared_vmm_ledger(
+    ctx: &CudaContext,
+    vmm_switch_cfg: VmmSwitchConfig,
+    kv_vmm_eligible: bool,
+    expert_store: Option<&CompactedExpertStore>,
+) -> Result<Option<Arc<ResourceLedger>>, EngError> {
+    if let Some(existing) = expert_store
+        .filter(|s| s.is_vmm_backed())
+        .and_then(CompactedExpertStore::resource_ledger)
+    {
+        return Ok(Some(existing));
+    }
+    if vmm_switch_cfg.enabled && kv_vmm_eligible {
+        let info = ctx.memory_info()?;
+        return Ok(Some(Arc::new(ResourceLedger::from_current_host(
+            u64::try_from(info.total).unwrap_or(0),
+            u64::try_from(info.free).unwrap_or(0),
+            crate::family::mem::DEVICE.runtime_overhead_floor,
+        ))));
+    }
+    Ok(None)
+}
+
+/// Keeps `ledger` only when either KV or `expert_store` activated CUDA VMM backing.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn retain_active_vmm_ledger(
+    ledger: Option<Arc<ResourceLedger>>,
+    kv_vmm_active: bool,
+    expert_store: Option<&CompactedExpertStore>,
+) -> Option<Arc<ResourceLedger>> {
+    ledger
+        .filter(|_| kv_vmm_active || expert_store.is_some_and(CompactedExpertStore::is_vmm_backed))
+}
+
 /// Loads non-routed weights to CUDA alongside a [`CompactedExpertStore`] owning every routed
 /// expert stack across `model_layers`.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -1353,6 +1605,7 @@ impl CompactedExpertStore {
         cfg: MoeEvictConfig,
     ) -> Result<Self, EngError> {
         let raw_stage_pool = raw_stage_pool_from_env()?;
+        let vmm = VmmSwitchConfig::from_env()?;
         Self::from_gguf_with_options(
             ctx,
             gguf,
@@ -1363,7 +1616,11 @@ impl CompactedExpertStore {
             max_rows,
             kv_bytes_per_cell,
             cfg,
-            CompactedStoreOptions { raw_stage_pool },
+            CompactedStoreOptions {
+                raw_stage_pool,
+                vmm,
+                vmm_ledger: None,
+            },
         )
     }
 
@@ -1392,6 +1649,50 @@ impl CompactedExpertStore {
                 ));
             }
         };
+        let (vmm_backed, vmm_ledger_init, vmm_owner_id, vmm_granule_bytes) = if opts.vmm.enabled {
+            let caps = ctx.probe_vmm();
+            if caps.supported {
+                let ledger = match opts.vmm_ledger {
+                    Some(existing) => existing,
+                    None => {
+                        let info = ctx.memory_info()?;
+                        Arc::new(ResourceLedger::from_current_host(
+                            u64::try_from(info.total).unwrap_or(0),
+                            u64::try_from(info.free).unwrap_or(0),
+                            crate::family::mem::DEVICE.runtime_overhead_floor,
+                        ))
+                    }
+                };
+                let owner_id =
+                    ledger.register_owner(ResourceOwnerKind::ExpertPool, "compacted_expert_store");
+                tracing::info!(
+                    operation = "expert_vmm_config",
+                    switch = "FIFI_CUDA_VMM",
+                    mode = "vmm_in_place",
+                    bytes = caps.recommended_granularity,
+                    outcome = "enabled",
+                    "stock-driver CUDA VMM elastic expert backing enabled for CompactedExpertStore"
+                );
+                (
+                    true,
+                    Some(ledger),
+                    Some(owner_id),
+                    caps.recommended_granularity as u64,
+                )
+            } else {
+                tracing::info!(
+                    operation = "expert_vmm_config",
+                    switch = "FIFI_CUDA_VMM",
+                    mode = "conventional_fallback",
+                    reason = caps.refusal.map_or("device_unsupported", |r| r.as_str()),
+                    outcome = "fallback",
+                    "CUDA VMM unavailable for CompactedExpertStore; retaining conventional expert backing"
+                );
+                (false, None, None, 0u64)
+            }
+        } else {
+            (false, None, None, 0u64)
+        };
         let mut layers = Vec::new();
         let mut layer_expert_bytes = Vec::new();
         let mut widest_expert_bytes = 0u64;
@@ -1414,24 +1715,61 @@ impl CompactedExpertStore {
                 quant,
             };
             let slice_bytes = geometry.slice_bytes()?;
-            let gate_w = upload_full_stack(
-                ctx,
-                &gguf,
-                &gate_name,
-                dims.inner,
-                dims.hidden,
-                dims.experts,
-            )?;
-            let up_w =
-                upload_full_stack(ctx, &gguf, &up_name, dims.inner, dims.hidden, dims.experts)?;
-            let down_w = upload_full_stack(
-                ctx,
-                &gguf,
-                &down_name,
-                dims.hidden,
-                dims.inner,
-                dims.experts,
-            )?;
+            let [gate_w, up_w, down_w] = if let (Some(ledger), Some(owner_id)) =
+                (vmm_ledger_init.as_ref(), vmm_owner_id)
+            {
+                let mk_hooks =
+                    || ledger.device_vmm_hooks(owner_id, ResourceCategory::ExpertWeights);
+                [
+                    upload_full_stack_vmm(
+                        ctx,
+                        &gguf,
+                        &gate_name,
+                        dims.inner,
+                        dims.hidden,
+                        dims.experts,
+                        mk_hooks(),
+                    )?,
+                    upload_full_stack_vmm(
+                        ctx,
+                        &gguf,
+                        &up_name,
+                        dims.inner,
+                        dims.hidden,
+                        dims.experts,
+                        mk_hooks(),
+                    )?,
+                    upload_full_stack_vmm(
+                        ctx,
+                        &gguf,
+                        &down_name,
+                        dims.hidden,
+                        dims.inner,
+                        dims.experts,
+                        mk_hooks(),
+                    )?,
+                ]
+            } else {
+                [
+                    upload_full_stack(
+                        ctx,
+                        &gguf,
+                        &gate_name,
+                        dims.inner,
+                        dims.hidden,
+                        dims.experts,
+                    )?,
+                    upload_full_stack(ctx, &gguf, &up_name, dims.inner, dims.hidden, dims.experts)?,
+                    upload_full_stack(
+                        ctx,
+                        &gguf,
+                        &down_name,
+                        dims.hidden,
+                        dims.inner,
+                        dims.experts,
+                    )?,
+                ]
+            };
             let single_file = gguf.files().len() == 1;
             let file_abs_offsets = if single_file {
                 [
@@ -1551,8 +1889,72 @@ impl CompactedExpertStore {
             transfer_uploader: RefCell::new(None),
             transfer_pinned: RefCell::new(None),
             transfer_host_buf: RefCell::new(Vec::new()),
-            ledger: RefCell::new(None),
+            ledger: RefCell::new(vmm_ledger_init),
+            vmm_backed,
+            vmm_owner_id,
+            vmm_granule_bytes,
+            vmm_in_place_compacts: Cell::new(0),
+            vmm_in_place_restores: Cell::new(0),
+            vmm_physical_bytes_reclaimed: Cell::new(0),
+            vmm_physical_bytes_remapped: Cell::new(0),
+            vmm_peak_temporary_vram_bytes: Cell::new(0),
+            vmm_va_bases_stable_preserved: Cell::new(0),
         })
+    }
+
+    /// Returns `true` when routed expert stacks are backed by elastic stock-driver CUDA VMM.
+    pub(crate) fn is_vmm_backed(&self) -> bool {
+        self.vmm_backed
+    }
+
+    /// Point-in-time telemetry snapshot of VMM expert backing, physical granules, and in-place
+    /// migration counters.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn vmm_telemetry(&self) -> ExpertVmmTelemetry {
+        let mut t = ExpertVmmTelemetry {
+            vmm_backed: self.vmm_backed,
+            granule_bytes: self.vmm_granule_bytes,
+            in_place_compacts: self.vmm_in_place_compacts.get(),
+            in_place_restores: self.vmm_in_place_restores.get(),
+            physical_bytes_reclaimed: self.vmm_physical_bytes_reclaimed.get(),
+            physical_bytes_remapped: self.vmm_physical_bytes_remapped.get(),
+            peak_temporary_vram_bytes: self.vmm_peak_temporary_vram_bytes.get(),
+            va_bases_stable_preserved: self.vmm_va_bases_stable_preserved.get(),
+            ..ExpertVmmTelemetry::default()
+        };
+        for layer in &self.layers {
+            if let Some([g, u, d]) = layer.stacks()
+                && let (Some(vg), Some(vu), Some(vd)) = (g.vmm(), u.vmm(), d.vmm())
+            {
+                t.vmm_backed_layers += 1;
+                for v in [vg, vu, vd] {
+                    let a = v.accounting();
+                    t.reserved_va_bytes = t.reserved_va_bytes.saturating_add(a.reserved_va_bytes);
+                    t.mapped_physical_bytes = t
+                        .mapped_physical_bytes
+                        .saturating_add(a.published_physical_bytes);
+                    t.occupied_logical_bytes =
+                        t.occupied_logical_bytes.saturating_add(a.occupied_bytes);
+                    t.quarantined_bytes = t.quarantined_bytes.saturating_add(a.quarantined_bytes);
+                }
+            }
+        }
+        t.stranded_granule_bytes = t
+            .mapped_physical_bytes
+            .saturating_sub(t.occupied_logical_bytes);
+        t
+    }
+
+    #[cfg(test)]
+    pub(crate) fn layer_va_bases(&self, layer_idx: usize) -> Option<[u64; 3]> {
+        self.layers.get(layer_idx).and_then(LayerEntry::va_bases)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn layer_vmm_backing_generations(&self, layer_idx: usize) -> Option<[u64; 3]> {
+        self.layers
+            .get(layer_idx)
+            .and_then(LayerEntry::vmm_backing_generations)
     }
 
     pub(crate) fn routed_layer_count(&self) -> usize {
@@ -1825,33 +2227,68 @@ impl CompactedExpertStore {
     }
 
     /// Binds this store to the authoritative shared [`ResourceLedger`] and publishes current
-    /// block-granular expert and pinned-staging occupancy.
+    /// block-granular expert and pinned-staging occupancy. When VMM expert stacks were already
+    /// allocated against a VMM-bound ledger, preserves that ledger if a distinct instance is
+    /// passed so VMM hook accounting and overlay sync never diverge across two ledgers.
     pub(crate) fn bind_resource_ledger(
         &self,
         ledger: &Arc<ResourceLedger>,
         adopt_preallocated: bool,
     ) {
-        *self.ledger.borrow_mut() = Some(Arc::clone(ledger));
-        self.sync_resource_ledger(adopt_preallocated);
+        {
+            let mut slot = self.ledger.borrow_mut();
+            let preserve_vmm_ledger = self.vmm_backed
+                && slot
+                    .as_ref()
+                    .is_some_and(|existing| !Arc::ptr_eq(existing, ledger));
+            if !preserve_vmm_ledger {
+                *slot = Some(Arc::clone(ledger));
+            }
+        }
+        self.sync_resource_ledger(adopt_preallocated && !self.vmm_backed);
     }
 
     pub(crate) fn resource_ledger(&self) -> Option<Arc<ResourceLedger>> {
         self.ledger.borrow().clone()
     }
 
-    /// Pushes current `LayerBlockTable` occupancy + CUDA-pinned staging bytes to `ResourceLedger`.
+    /// Pushes current non-VMM `LayerBlockTable` occupancy + CUDA-pinned staging bytes to
+    /// `ResourceLedger`. VMM-backed layers are owned additively by [`ResourceLedgerVmmHooks`] and
+    /// excluded from the snapshot overlay to preserve exact single-count physical conservation.
     pub(crate) fn sync_resource_ledger(&self, adopt_preallocated: bool) {
         let Some(ledger) = self.ledger.borrow().clone() else {
             return;
         };
-        let logical_expert_bytes: u64 = self
-            .layers
-            .iter()
-            .map(|l| l.expert_bytes().saturating_mul(l.n_experts as u64))
-            .sum();
+        let mut logical_expert_bytes = 0u64;
+        let mut snap = LayerOccupancySnapshot::default();
+        for layer in &self.layers {
+            if layer.is_vmm_backed() {
+                continue;
+            }
+            logical_expert_bytes = logical_expert_bytes
+                .saturating_add(layer.expert_bytes().saturating_mul(layer.n_experts as u64));
+            match &layer.residency {
+                LayerResidency::Full(_) => {
+                    let bytes = layer.current_vram_bytes();
+                    snap = snap.saturating_add(LayerOccupancySnapshot {
+                        resident_bytes: bytes,
+                        resident_blocks: layer.n_experts,
+                        reclaimable_bytes: bytes,
+                        ..LayerOccupancySnapshot::default()
+                    });
+                }
+                LayerResidency::Compacted { block_table, .. } => {
+                    snap = snap.saturating_add(block_table.borrow().occupancy_snapshot());
+                }
+                LayerResidency::Empty => {}
+            }
+        }
+        let stage_vram = self.staging_vram_bytes();
+        snap.staging_bytes = snap.staging_bytes.saturating_add(stage_vram);
+        snap.temporary_peak_bytes = snap.staging_bytes.saturating_add(snap.draining_bytes);
         ledger.record_expert_residency(ExpertResidencyLedgerInput {
             logical_expert_bytes,
-            occupancy: self.total_occupancy_summary(),
+            occupancy: snap,
             device_staging_bytes: 0,
             host_pinned_expert_bytes: 0,
             host_pinned_staging_bytes: self.pinned_host_bytes(),
@@ -2464,22 +2901,55 @@ impl CompactedExpertStore {
                         ));
                         break;
                     }
+                    let bank_bufs = [
+                        bank.gate().buffer(),
+                        bank.up().buffer(),
+                        bank.down().buffer(),
+                    ];
+                    let leases_res = (|| -> Result<[Option<VmmBackingLease>; 3], EngError> {
+                        Ok([
+                            acquire_buf_vmm_lease(bank_bufs[0], dst_slot * s0, s0)?,
+                            acquire_buf_vmm_lease(bank_bufs[1], dst_slot * s1, s1)?,
+                            acquire_buf_vmm_lease(bank_bufs[2], dst_slot * s2, s2)?,
+                        ])
+                    })();
+                    let vmm_leases = match leases_res {
+                        Ok(l) => l,
+                        Err(err) => {
+                            gpu_err = Some(err);
+                            break;
+                        }
+                    };
                     let ranges = (|| -> Result<[DeviceRange<'_>; 3], EngError> {
                         Ok([
-                            bank.gate().buffer().range(dst_slot * s0, s0)?,
-                            bank.up().buffer().range(dst_slot * s1, s1)?,
-                            bank.down().buffer().range(dst_slot * s2, s2)?,
+                            bank_bufs[0].range_or_leased(
+                                vmm_leases[0].as_ref(),
+                                dst_slot * s0,
+                                s0,
+                            )?,
+                            bank_bufs[1].range_or_leased(
+                                vmm_leases[1].as_ref(),
+                                dst_slot * s1,
+                                s1,
+                            )?,
+                            bank_bufs[2].range_or_leased(
+                                vmm_leases[2].as_ref(),
+                                dst_slot * s2,
+                                s2,
+                            )?,
                         ])
                     })();
                     let dsts = match ranges {
                         Ok(r) => r,
                         Err(err) => {
+                            drop(vmm_leases);
                             gpu_err = Some(err);
                             break;
                         }
                     };
                     if record_calib && !started_timing {
                         if let Err(err) = copy_stream.record_timing(&swap_calib.t_start) {
+                            drop(vmm_leases);
                             gpu_err = Some(err);
                             break;
                         }
@@ -2506,8 +2976,37 @@ impl CompactedExpertStore {
                             .ok()
                             .map(|r_dst| (r_dst, rb))
                     });
-                    match stage.enqueue_packed_expert(ctx, copy_stream, dsts, slices, trailing) {
+                    let enqueue_res =
+                        stage.enqueue_packed_expert(ctx, copy_stream, dsts, slices, trailing);
+                    let mut fence_err: Option<EngError> = None;
+                    let [l0, l1, l2] = vmm_leases;
+                    let started_count = match &enqueue_res {
+                        Ok(_) => 3usize,
+                        Err((started, _)) => *started,
+                    };
+                    for (idx, (buf, lease)) in
+                        [(bank_bufs[0], l0), (bank_bufs[1], l1), (bank_bufs[2], l2)]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        if idx < started_count {
+                            if let Err(err) = finish_buf_vmm_lease(ctx, copy_stream, buf, lease)
+                                && fence_err.is_none()
+                            {
+                                fence_err = Some(err);
+                            }
+                        } else {
+                            drop(lease);
+                        }
+                    }
+                    match enqueue_res {
                         Ok(packed_row) => {
+                            if let Some(err) = fence_err {
+                                let _ = table.poison_slot(dst_slot);
+                                self.slot_row_sync_failed.set(true);
+                                gpu_err = Some(err);
+                                break;
+                            }
                             total_enqueued_bytes =
                                 total_enqueued_bytes.saturating_add(expert_bytes);
                             if let Err(err) = table.migrate_block_in_place(
@@ -2627,15 +3126,20 @@ impl CompactedExpertStore {
                 for item in staged_list {
                     let dst_slot = item.slot as usize;
                     // Pre-validate all 3 device ranges BEFORE issuing slice 0.
-                    let ranges = (|| -> Result<[DeviceRange<'_>; 3], EngError> {
+                    let bank_bufs = [
+                        bank.gate().buffer(),
+                        bank.up().buffer(),
+                        bank.down().buffer(),
+                    ];
+                    let leases_res = (|| -> Result<[Option<VmmBackingLease>; 3], EngError> {
                         Ok([
-                            bank.gate().buffer().range(dst_slot * s0, s0)?,
-                            bank.up().buffer().range(dst_slot * s1, s1)?,
-                            bank.down().buffer().range(dst_slot * s2, s2)?,
+                            acquire_buf_vmm_lease(bank_bufs[0], dst_slot * s0, s0)?,
+                            acquire_buf_vmm_lease(bank_bufs[1], dst_slot * s1, s1)?,
+                            acquire_buf_vmm_lease(bank_bufs[2], dst_slot * s2, s2)?,
                         ])
                     })();
-                    let [d0, d1, d2] = match ranges {
-                        Ok(r) => r,
+                    let [l0, l1, l2] = match leases_res {
+                        Ok(l) => l,
                         Err(err) => {
                             gpu_err = Some(err);
                             break;
@@ -2644,17 +3148,24 @@ impl CompactedExpertStore {
                     let started = Instant::now();
                     let mut copied = 0u64;
                     let mut swap_ok = true;
-                    for (started_slices, (which, dst)) in [(0usize, d0), (1usize, d1), (2usize, d2)]
-                        .into_iter()
-                        .enumerate()
+                    for (started_slices, (which, buf, lease)) in [
+                        (0usize, bank_bufs[0], l0),
+                        (1usize, bank_bufs[1], l1),
+                        (2usize, bank_bufs[2], l2),
+                    ]
+                    .into_iter()
+                    .enumerate()
                     {
                         let n = layer.slice_bytes[which];
                         let off = item.host_offsets[which];
-                        let copy_res = pinned.write(0, &host_tmp[off..off + n]).and_then(|()| {
+                        let copy_res = (|| -> Result<(), EngError> {
+                            let dst = buf.range_or_leased(lease.as_ref(), dst_slot * n, n)?;
+                            pinned.write(0, &host_tmp[off..off + n])?;
                             let queued = ctx.copy_from_pinned(stream, pinned, 0, dst);
                             pinned.synchronize_after_enqueue(stream, queued)
-                        });
-                        if let Err(err) = copy_res {
+                        })();
+                        let fence_res = finish_buf_vmm_lease(ctx, stream, buf, lease);
+                        if let Err(err) = copy_res.and(fence_res) {
                             if started_slices > 0 {
                                 // Fail closed: poison torn victim slot.
                                 let _ = table.poison_slot(dst_slot);
@@ -3227,9 +3738,15 @@ impl CompactedExpertStore {
             let n = layer.slice_bytes[which];
             let off = staged_idx * expert_bytes + offsets[which];
             pinned.write(0, &staged[off..off + n])?;
-            let dst = dst_buf.range(dst_slot * n, n)?;
-            let queued = ctx.copy_from_pinned(stream, pinned, 0, dst);
-            pinned.synchronize_after_enqueue(stream, queued)?;
+            let lease = acquire_buf_vmm_lease(dst_buf, dst_slot * n, n)?;
+            let copy_res = (|| -> Result<(), EngError> {
+                let dst = dst_buf.range_or_leased(lease.as_ref(), dst_slot * n, n)?;
+                let queued = ctx.copy_from_pinned(stream, pinned, 0, dst);
+                pinned.synchronize_after_enqueue(stream, queued)
+            })();
+            let fence_res = finish_buf_vmm_lease(ctx, stream, dst_buf, lease);
+            copy_res?;
+            fence_res?;
             copied = copied.saturating_add(n as u64);
         }
         let us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
@@ -3285,9 +3802,15 @@ impl CompactedExpertStore {
             let n = layer.slice_bytes[which];
             let off = offsets[which];
             pinned.write(0, &host_tmp[off..off + n])?;
-            let dst = dst_buf.range(dst_slot * n, n)?;
-            let queued = ctx.copy_from_pinned(stream, pinned, 0, dst);
-            pinned.synchronize_after_enqueue(stream, queued)?;
+            let lease = acquire_buf_vmm_lease(dst_buf, dst_slot * n, n)?;
+            let copy_res = (|| -> Result<(), EngError> {
+                let dst = dst_buf.range_or_leased(lease.as_ref(), dst_slot * n, n)?;
+                let queued = ctx.copy_from_pinned(stream, pinned, 0, dst);
+                pinned.synchronize_after_enqueue(stream, queued)
+            })();
+            let fence_res = finish_buf_vmm_lease(ctx, stream, dst_buf, lease);
+            copy_res?;
+            fence_res?;
             copied = copied.saturating_add(n as u64);
         }
         let us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
@@ -3354,7 +3877,7 @@ impl CompactedExpertStore {
             expert_bytes: entry.expert_bytes(),
             slot_row_bytes: (n_experts as u64).saturating_mul(std::mem::size_of::<i32>() as u64),
             active_readers: entry.active_readers(),
-            vmm_in_place: None,
+            vmm_in_place: entry.vmm_geometry(),
         };
         (cand, target_kept)
     }
@@ -3404,6 +3927,9 @@ impl CompactedExpertStore {
         }
         stream.synchronize()?;
         self.finish_decode_after_sync(stream)?;
+        // Drain any asynchronous cold-stage / E1.2 hot-swap work on `copy_stream` before
+        // migrating or unmapping any layer so multi-stream VMM fences are strictly quiescent.
+        self.drain_cold_stages();
 
         let before = self.controller.borrow().report();
         let ordered_layers = self.ordered_plan_layers(plan);
@@ -3655,12 +4181,51 @@ impl CompactedExpertStore {
             if first_err.is_some() {
                 break;
             }
+            let was_vmm = self.layers[layer_idx].is_vmm_backed();
             self.layers[layer_idx].residency = LayerResidency::Empty;
             let uploaded = (|| -> Result<[NativeWeight; 3], EngError> {
-                let g = upload_full_stack(ctx, &self.gguf, &names[0], inner, hidden, n_experts)?;
-                let u = upload_full_stack(ctx, &self.gguf, &names[1], inner, hidden, n_experts)?;
-                let d = upload_full_stack(ctx, &self.gguf, &names[2], hidden, inner, n_experts)?;
-                Ok([g, u, d])
+                if was_vmm
+                    && let (Some(ledger), Some(owner_id)) =
+                        (self.ledger.borrow().as_ref(), self.vmm_owner_id)
+                {
+                    let mk = || ledger.device_vmm_hooks(owner_id, ResourceCategory::ExpertWeights);
+                    let g = upload_full_stack_vmm(
+                        ctx,
+                        &self.gguf,
+                        &names[0],
+                        inner,
+                        hidden,
+                        n_experts,
+                        mk(),
+                    )?;
+                    let u = upload_full_stack_vmm(
+                        ctx,
+                        &self.gguf,
+                        &names[1],
+                        inner,
+                        hidden,
+                        n_experts,
+                        mk(),
+                    )?;
+                    let d = upload_full_stack_vmm(
+                        ctx,
+                        &self.gguf,
+                        &names[2],
+                        hidden,
+                        inner,
+                        n_experts,
+                        mk(),
+                    )?;
+                    Ok([g, u, d])
+                } else {
+                    let g =
+                        upload_full_stack(ctx, &self.gguf, &names[0], inner, hidden, n_experts)?;
+                    let u =
+                        upload_full_stack(ctx, &self.gguf, &names[1], inner, hidden, n_experts)?;
+                    let d =
+                        upload_full_stack(ctx, &self.gguf, &names[2], hidden, inner, n_experts)?;
+                    Ok([g, u, d])
+                }
             })();
             match uploaded {
                 Ok(stacks) => {
@@ -3968,11 +4533,16 @@ impl CompactedExpertStore {
                 return Ok(());
             }
             LayerMigrationMode::FastD2dCompact | LayerMigrationMode::HostStagedLowVramShrink => {}
-            LayerMigrationMode::VmmInPlaceCompact | LayerMigrationMode::VmmInPlaceFull => {
-                return Err(EngError::BadRequest(
-                    "expert_store: VMM in-place expert migration requested without VMM-backed stacks"
-                        .into(),
-                ));
+            LayerMigrationMode::VmmInPlaceCompact => {
+                return self.migrate_layer_vmm_in_place_compact(
+                    ctx,
+                    stream,
+                    layer_idx,
+                    &target_kept,
+                );
+            }
+            LayerMigrationMode::VmmInPlaceFull => {
+                return self.migrate_layer_vmm_in_place_full(ctx, stream, layer_idx);
             }
         }
 
@@ -4168,6 +4738,718 @@ impl CompactedExpertStore {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restore_layer_residency_after_rollback(
+        &mut self,
+        layer_idx: usize,
+        stacks: [NativeWeight; 3],
+        was_full: bool,
+        old_slots: usize,
+        geometry: ExpertBankGeometry,
+        prev_slot_row_dev: Option<DeviceBuffer>,
+        prev_block_table: Option<Box<RefCell<LayerBlockTable>>>,
+    ) {
+        if was_full {
+            self.layers[layer_idx].residency = LayerResidency::Full(stacks);
+        } else if let (Ok(bank), Some(slot_row_dev), Some(block_table)) = (
+            ExpertBank::from_stacks(stacks, old_slots, geometry),
+            prev_slot_row_dev,
+            prev_block_table,
+        ) {
+            self.layers[layer_idx].residency = LayerResidency::Compacted {
+                bank,
+                slot_row_dev,
+                block_table,
+            };
+        }
+    }
+
+    fn migrate_layer_vmm_in_place_compact(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        layer_idx: usize,
+        target_kept: &[u16],
+    ) -> Result<(), EngError> {
+        let entry = &self.layers[layer_idx];
+        let n_experts = entry.n_experts;
+        let geometry = entry.geometry;
+        let slice_bytes = entry.slice_bytes;
+        let expert_bytes = entry.expert_bytes();
+        let va_before = entry.va_bases().ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "expert_store: layer {layer_idx} is not VMM-backed for VmmInPlaceCompact"
+            ))
+        })?;
+        let old_slot_to_expert = entry.current_slot_to_expert()?;
+        let old_slots = old_slot_to_expert.len();
+        let new_slots = target_kept.len();
+        let evac_plan = plan_in_place_tail_evacuation(n_experts, &old_slot_to_expert, target_kept)?;
+        let kept_u32: Vec<u32> = evac_plan
+            .new_slot_to_expert
+            .iter()
+            .map(|&e| u32::from(e))
+            .collect();
+        let granularity = BlockGranularity::new(
+            expert_bytes,
+            256,
+            COALESCED_TRANSFER_CHUNK_BYTES.max(expert_bytes),
+            256,
+        )
+        .ok();
+        let new_table = LayerBlockTable::new_indexed_from_slots(
+            [0; 8],
+            LogicalBlockKind::RoutedExpert,
+            layer_idx as u32,
+            n_experts,
+            &kept_u32,
+            expert_bytes,
+            0,
+            granularity,
+        )?;
+        let slot_row_bytes = encode_i32s(&evac_plan.new_expert_to_slot);
+
+        // Pre-read ALL missing host uploads BEFORE mutating any VMM mapping or GPU slot so I/O
+        // errors abort cleanly with zero physical or residency state corruption.
+        let [s0, s1, s2] = slice_bytes;
+        let expert_bytes_usize = s0 + s1 + s2;
+        let mut staged_uploads = Vec::new();
+        if !evac_plan.host_uploads.is_empty() {
+            let total = evac_plan
+                .host_uploads
+                .len()
+                .checked_mul(expert_bytes_usize)
+                .ok_or_else(|| {
+                    EngError::BadRequest("expert_store: VMM upload staging overflows".into())
+                })?;
+            staged_uploads.try_reserve_exact(total).map_err(|_| {
+                EngError::MemoryPlan(format!(
+                    "expert_store: host memory unavailable ({total} B) for VMM compact pre-staging"
+                ))
+            })?;
+            staged_uploads.resize(total, 0);
+            let offsets = [0usize, s0, s0 + s1];
+            for (idx, &(expert_u16, _dst_slot)) in evac_plan.host_uploads.iter().enumerate() {
+                let base = idx * expert_bytes_usize;
+                for which in 0..3 {
+                    let n = slice_bytes[which];
+                    let off = base + offsets[which];
+                    self.read_expert_slice(
+                        &self.layers[layer_idx],
+                        which,
+                        usize::from(expert_u16),
+                        &mut staged_uploads[off..off + n],
+                    )?;
+                }
+            }
+        }
+
+        // Pre-allocate `slot_row_dev` when transitioning Full -> Compacted so metadata OOM
+        // refuses BEFORE touching any VMM stacks or in-place expert slots.
+        let was_full = matches!(self.layers[layer_idx].residency, LayerResidency::Full(_));
+        let mut new_slot_row_dev = if was_full {
+            Some(ctx.upload(&slot_row_bytes)?)
+        } else {
+            None
+        };
+        let temp_peak = new_slot_row_dev.as_ref().map_or(0, |b| b.bytes() as u64);
+
+        let prev = std::mem::replace(&mut self.layers[layer_idx].residency, LayerResidency::Empty);
+        let (mut stacks, prev_slot_row_dev, prev_block_table) = match prev {
+            LayerResidency::Full(s) => (s, None, None),
+            LayerResidency::Compacted {
+                bank,
+                slot_row_dev,
+                block_table,
+            } => (bank.into_stacks(), Some(slot_row_dev), Some(block_table)),
+            LayerResidency::Empty => {
+                return Err(EngError::BadRequest(format!(
+                    "expert_store: layer {layer_idx} is Empty during VmmInPlaceCompact"
+                )));
+            }
+        };
+
+        let cur_chunks: [usize; 3] = [
+            vmm_published_prefix_chunks(stacks[0].vmm().expect("vmm")),
+            vmm_published_prefix_chunks(stacks[1].vmm().expect("vmm")),
+            vmm_published_prefix_chunks(stacks[2].vmm().expect("vmm")),
+        ];
+        let target_chunks: [usize; 3] = std::array::from_fn(|w| {
+            let chunk_bytes = stacks[w].vmm().expect("vmm").chunk_bytes();
+            vmm_chunks_for_bytes(new_slots * slice_bytes[w], chunk_bytes)
+        });
+
+        // Step 1 (Grow case): transactionally map newly required chunks across all 3 stacks with
+        // exact multi-stack rollback if any stack fails admission/mapping.
+        let mut mapped_ranges: [Option<std::ops::Range<usize>>; 3] = [None, None, None];
+        let mut remapped_bytes = 0u64;
+        for w in 0..3 {
+            if target_chunks[w] > cur_chunks[w] {
+                let range = cur_chunks[w]..target_chunks[w];
+                let vmm = stacks[w].vmm_mut().expect("vmm");
+                let mapped_before = vmm.accounting().published_physical_bytes;
+                match vmm.map_chunks(range.clone(), 0, &|| false) {
+                    Ok(_gen) => {
+                        remapped_bytes = remapped_bytes.saturating_add(
+                            vmm.accounting()
+                                .published_physical_bytes
+                                .saturating_sub(mapped_before),
+                        );
+                        mapped_ranges[w] = Some(range);
+                    }
+                    Err(err) => {
+                        for k in 0..w {
+                            if let Some(r) = mapped_ranges[k].take() {
+                                let _ =
+                                    stacks[k].vmm_mut().expect("vmm").unmap_chunks(r, &|| false);
+                            }
+                        }
+                        self.restore_layer_residency_after_rollback(
+                            layer_idx,
+                            stacks,
+                            was_full,
+                            old_slots,
+                            geometry,
+                            prev_slot_row_dev,
+                            prev_block_table,
+                        );
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        // Step 2: Execute strictly non-overlapping coalesced in-bank D2D tail evacuation under
+        // authoritative VMM backing leases covering `0..max_slots * slice_bytes[w]`.
+        let max_slots = old_slots.max(new_slots);
+        let d2d_res = (|| -> Result<(), EngError> {
+            if evac_plan.d2d_copies.is_empty() {
+                return Ok(());
+            }
+            for w in 0..3 {
+                let buf = stacks[w].buffer();
+                let span = max_slots * slice_bytes[w];
+                let lease = acquire_buf_vmm_lease(buf, 0, span)?;
+                let mut queued_any = false;
+                let run_res = (|| -> Result<(), EngError> {
+                    let (runs, _) = plan_coalesced_slot_copies(
+                        &evac_plan.d2d_copies,
+                        slice_bytes[w],
+                        COALESCED_TRANSFER_CHUNK_BYTES,
+                    )?;
+                    for run in runs {
+                        let src = buf.range_or_leased(
+                            lease.as_ref(),
+                            run.src_offset as usize,
+                            run.byte_len as usize,
+                        )?;
+                        let dst = buf.range_or_leased(
+                            lease.as_ref(),
+                            run.dst_offset as usize,
+                            run.byte_len as usize,
+                        )?;
+                        ctx.copy_device_nonoverlapping(stream, src, dst)?;
+                        queued_any = true;
+                    }
+                    Ok(())
+                })();
+                let fence_res = if queued_any {
+                    finish_buf_vmm_lease(ctx, stream, buf, lease)
+                } else {
+                    drop(lease);
+                    Ok(())
+                };
+                run_res?;
+                fence_res?;
+            }
+            stream.synchronize()
+        })();
+        if let Err(err) = d2d_res {
+            let _ = stream.synchronize();
+            return Err(EngError::Backend {
+                operation: "moe_evict_vmm_compact_d2d",
+                message: format!("layer {layer_idx} VMM in-place D2D evacuation failed: {err:?}"),
+            });
+        }
+
+        // Step 3: Upload any missing experts from pre-staged host buffer into their destination slots.
+        if !evac_plan.host_uploads.is_empty() {
+            let started = Instant::now();
+            let mut copied = 0u64;
+            let upload_res = (|| -> Result<(), EngError> {
+                let max_slice = s0.max(s1).max(s2);
+                let offsets = [0usize, s0, s0 + s1];
+                if self.async_cold_staging {
+                    let mut uploader =
+                        Self::ensure_transfer_uploader(&self.transfer_uploader, ctx, max_slice)?;
+                    let up = (|| -> Result<(), EngError> {
+                        for (idx, &(_expert_u16, dst_slot)) in
+                            evac_plan.host_uploads.iter().enumerate()
+                        {
+                            let base = idx * expert_bytes_usize;
+                            for w in 0..3 {
+                                let n = slice_bytes[w];
+                                let off = base + offsets[w];
+                                uploader.upload(
+                                    ctx,
+                                    stacks[w].buffer(),
+                                    dst_slot * n,
+                                    &staged_uploads[off..off + n],
+                                )?;
+                                copied = copied.saturating_add(n as u64);
+                            }
+                        }
+                        uploader.finish()
+                    })();
+                    if let Err(err) = up {
+                        let _ = uploader.finish();
+                        return Err(err);
+                    }
+                } else {
+                    let mut pinned_slot = self.transfer_pinned.borrow_mut();
+                    if pinned_slot.as_ref().is_none_or(|b| b.len() < max_slice) {
+                        *pinned_slot = Some(ctx.pinned_buf(max_slice)?);
+                    }
+                    let pinned = pinned_slot.as_mut().expect("allocated above");
+                    for (idx, &(_expert_u16, dst_slot)) in evac_plan.host_uploads.iter().enumerate()
+                    {
+                        let base = idx * expert_bytes_usize;
+                        for w in 0..3 {
+                            let n = slice_bytes[w];
+                            let off = base + offsets[w];
+                            pinned.write(0, &staged_uploads[off..off + n])?;
+                            let buf = stacks[w].buffer();
+                            let lease = acquire_buf_vmm_lease(buf, dst_slot * n, n)?;
+                            let copy_res = (|| -> Result<(), EngError> {
+                                let dst = buf.range_or_leased(lease.as_ref(), dst_slot * n, n)?;
+                                let queued = ctx.copy_from_pinned(stream, pinned, 0, dst);
+                                pinned.synchronize_after_enqueue(stream, queued)
+                            })();
+                            let fence_res = finish_buf_vmm_lease(ctx, stream, buf, lease);
+                            copy_res?;
+                            fence_res?;
+                            copied = copied.saturating_add(n as u64);
+                        }
+                    }
+                }
+                stream.synchronize()
+            })();
+            if let Err(err) = upload_res {
+                let _ = stream.synchronize();
+                return Err(EngError::Backend {
+                    operation: "moe_evict_vmm_compact_upload",
+                    message: format!("layer {layer_idx} VMM in-place upload failed: {err:?}"),
+                });
+            }
+            let h2d_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            if copied > 0 {
+                self.controller
+                    .borrow_mut()
+                    .record_physical_reload(copied, h2d_us.max(1));
+            }
+        }
+
+        // Step 4 (Shrink case): unmap now-unused tail physical chunks after stream quiescence.
+        let mut reclaimed_bytes = 0u64;
+        let mut unmap_err: Option<EngError> = None;
+        for w in 0..3 {
+            if target_chunks[w] < cur_chunks[w] {
+                let vmm = stacks[w].vmm_mut().expect("vmm");
+                let mapped_before = vmm.accounting().published_physical_bytes;
+                match vmm.unmap_chunks(target_chunks[w]..cur_chunks[w], &|| false) {
+                    Ok(_gen) => {
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(
+                            mapped_before.saturating_sub(vmm.accounting().published_physical_bytes),
+                        );
+                    }
+                    Err(err) => {
+                        if unmap_err.is_none() {
+                            unmap_err = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 5: Update active expert counts + per-chunk occupancy and publish the compacted bank
+        // wrapping the EXACT SAME 3 VMM stacks over their stable virtual addresses.
+        let rows_per_expert = [geometry.inter, geometry.inter, geometry.hidden];
+        for w in 0..3 {
+            stacks[w].set_active_experts(new_slots, rows_per_expert[w])?;
+        }
+        let va_after = [
+            stacks[0].vmm().expect("vmm").va_base(),
+            stacks[1].vmm().expect("vmm").va_base(),
+            stacks[2].vmm().expect("vmm").va_base(),
+        ];
+        debug_assert_eq!(va_before, va_after);
+        let bank = ExpertBank::from_stacks(stacks, new_slots, geometry)?;
+        let slot_row_dev = match new_slot_row_dev.take() {
+            Some(buf) => buf,
+            None => {
+                let buf = prev_slot_row_dev.expect("compacted layer has slot_row_dev");
+                ctx.upload_at(&buf, 0, &slot_row_bytes)?;
+                buf
+            }
+        };
+        self.layers[layer_idx].residency = LayerResidency::Compacted {
+            bank,
+            slot_row_dev,
+            block_table: Box::new(RefCell::new(new_table)),
+        };
+
+        self.vmm_in_place_compacts
+            .set(self.vmm_in_place_compacts.get().saturating_add(1));
+        self.vmm_physical_bytes_reclaimed.set(
+            self.vmm_physical_bytes_reclaimed
+                .get()
+                .saturating_add(reclaimed_bytes),
+        );
+        self.vmm_physical_bytes_remapped.set(
+            self.vmm_physical_bytes_remapped
+                .get()
+                .saturating_add(remapped_bytes),
+        );
+        self.vmm_peak_temporary_vram_bytes
+            .set(self.vmm_peak_temporary_vram_bytes.get().max(temp_peak));
+        if va_after == va_before {
+            self.vmm_va_bases_stable_preserved
+                .set(self.vmm_va_bases_stable_preserved.get().saturating_add(1));
+        }
+        tracing::info!(
+            operation = "expert_vmm_migrate",
+            mode = "vmm_in_place_compact",
+            count = layer_idx,
+            slots = target_kept.len(),
+            bytes = reclaimed_bytes,
+            outcome = if unmap_err.is_some() {
+                "partial_unmap_error"
+            } else if va_after == va_before {
+                "ok_stable_va"
+            } else {
+                "ok"
+            },
+            "in-place VMM expert compaction completed"
+        );
+
+        if let Some(err) = unmap_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn migrate_layer_vmm_in_place_full(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        layer_idx: usize,
+    ) -> Result<(), EngError> {
+        let entry = &self.layers[layer_idx];
+        let n_experts = entry.n_experts;
+        let geometry = entry.geometry;
+        let slice_bytes = entry.slice_bytes;
+        let va_before = entry.va_bases().ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "expert_store: layer {layer_idx} is not VMM-backed for VmmInPlaceFull"
+            ))
+        })?;
+        let old_slot_to_expert = entry.current_slot_to_expert()?;
+        let old_slots = old_slot_to_expert.len();
+        let id_plan = plan_in_place_identity_cycles(n_experts, &old_slot_to_expert)?;
+
+        // Pre-read ALL evicted experts from GGUF/mmap BEFORE mapping any VMM tail chunks or
+        // permuting any GPU slot so disk/I/O failures leave existing residency completely intact.
+        let [s0, s1, s2] = slice_bytes;
+        let expert_bytes_usize = s0 + s1 + s2;
+        let mut staged_uploads = Vec::new();
+        if !id_plan.host_uploads.is_empty() {
+            let total = id_plan
+                .host_uploads
+                .len()
+                .checked_mul(expert_bytes_usize)
+                .ok_or_else(|| {
+                    EngError::BadRequest("expert_store: VMM restore staging overflows".into())
+                })?;
+            staged_uploads.try_reserve_exact(total).map_err(|_| {
+                EngError::MemoryPlan(format!(
+                    "expert_store: host memory unavailable ({total} B) for VMM full restore pre-staging"
+                ))
+            })?;
+            staged_uploads.resize(total, 0);
+            let offsets = [0usize, s0, s0 + s1];
+            for (idx, &expert_u16) in id_plan.host_uploads.iter().enumerate() {
+                let base = idx * expert_bytes_usize;
+                for which in 0..3 {
+                    let n = slice_bytes[which];
+                    let off = base + offsets[which];
+                    self.read_expert_slice(
+                        &self.layers[layer_idx],
+                        which,
+                        usize::from(expert_u16),
+                        &mut staged_uploads[off..off + n],
+                    )?;
+                }
+            }
+        }
+
+        // Only full-bank non-identity permutations (0 evicted slots) need 1 external expert scratch;
+        // every compacted -> full restore reuses an evicted in-bank slot with 0 B extra VRAM.
+        let ext_scratch: Option<[DeviceBuffer; 3]> = if id_plan.needs_external_scratch {
+            Some([ctx.allocate(s0)?, ctx.allocate(s1)?, ctx.allocate(s2)?])
+        } else {
+            None
+        };
+        let temp_peak = ext_scratch
+            .as_ref()
+            .map_or(0, |s| (s[0].bytes() + s[1].bytes() + s[2].bytes()) as u64);
+
+        let was_full = matches!(self.layers[layer_idx].residency, LayerResidency::Full(_));
+        let prev = std::mem::replace(&mut self.layers[layer_idx].residency, LayerResidency::Empty);
+        let (mut stacks, prev_slot_row_dev, prev_block_table) = match prev {
+            LayerResidency::Full(s) => (s, None, None),
+            LayerResidency::Compacted {
+                bank,
+                slot_row_dev,
+                block_table,
+            } => (bank.into_stacks(), Some(slot_row_dev), Some(block_table)),
+            LayerResidency::Empty => {
+                return Err(EngError::BadRequest(format!(
+                    "expert_store: layer {layer_idx} is Empty during VmmInPlaceFull"
+                )));
+            }
+        };
+
+        let cur_chunks: [usize; 3] = [
+            vmm_published_prefix_chunks(stacks[0].vmm().expect("vmm")),
+            vmm_published_prefix_chunks(stacks[1].vmm().expect("vmm")),
+            vmm_published_prefix_chunks(stacks[2].vmm().expect("vmm")),
+        ];
+        let full_chunks: [usize; 3] = [
+            stacks[0].vmm().expect("vmm").chunk_count(),
+            stacks[1].vmm().expect("vmm").chunk_count(),
+            stacks[2].vmm().expect("vmm").chunk_count(),
+        ];
+
+        // Step 1: Transactionally map all tail chunks `[cur_chunks[w]..full_chunks[w]]` across all
+        // 3 stacks with exact multi-stack rollback if any stack fails admission/mapping.
+        let mut mapped_ranges: [Option<std::ops::Range<usize>>; 3] = [None, None, None];
+        let mut remapped_bytes = 0u64;
+        for w in 0..3 {
+            if full_chunks[w] > cur_chunks[w] {
+                let range = cur_chunks[w]..full_chunks[w];
+                let vmm = stacks[w].vmm_mut().expect("vmm");
+                let mapped_before = vmm.accounting().published_physical_bytes;
+                match vmm.map_chunks(range.clone(), 0, &|| false) {
+                    Ok(_gen) => {
+                        remapped_bytes = remapped_bytes.saturating_add(
+                            vmm.accounting()
+                                .published_physical_bytes
+                                .saturating_sub(mapped_before),
+                        );
+                        mapped_ranges[w] = Some(range);
+                    }
+                    Err(err) => {
+                        for k in 0..w {
+                            if let Some(r) = mapped_ranges[k].take() {
+                                let _ =
+                                    stacks[k].vmm_mut().expect("vmm").unmap_chunks(r, &|| false);
+                            }
+                        }
+                        self.restore_layer_residency_after_rollback(
+                            layer_idx,
+                            stacks,
+                            was_full,
+                            old_slots,
+                            geometry,
+                            prev_slot_row_dev,
+                            prev_block_table,
+                        );
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        // Step 2: Execute `id_plan.steps` in exact sequential order on `stream` under VMM leases
+        // so chains and cycle breaks preserve strict intra-stream data dependencies.
+        let perm_res = (|| -> Result<(), EngError> {
+            if id_plan.steps.is_empty() {
+                return Ok(());
+            }
+            for w in 0..3 {
+                let buf = stacks[w].buffer();
+                let sb = slice_bytes[w];
+                let full_len = n_experts * sb;
+                let lease = acquire_buf_vmm_lease(buf, 0, full_len)?;
+                let mut queued_any = false;
+                let run_res = (|| -> Result<(), EngError> {
+                    for &step in &id_plan.steps {
+                        match step {
+                            InPlaceIdentityStep::SlotToSlot { src_slot, dst_slot } => {
+                                let src = buf.range_or_leased(lease.as_ref(), src_slot * sb, sb)?;
+                                let dst = buf.range_or_leased(lease.as_ref(), dst_slot * sb, sb)?;
+                                ctx.copy_device_nonoverlapping(stream, src, dst)?;
+                                queued_any = true;
+                            }
+                            InPlaceIdentityStep::SaveToScratch { src_slot } => {
+                                let scratch_buf = &ext_scratch.as_ref().expect("scratch")[w];
+                                let src = buf.range_or_leased(lease.as_ref(), src_slot * sb, sb)?;
+                                let dst = scratch_buf.range(0, sb)?;
+                                ctx.copy_device(stream, src, dst)?;
+                                queued_any = true;
+                            }
+                            InPlaceIdentityStep::RestoreFromScratch { dst_slot } => {
+                                let scratch_buf = &ext_scratch.as_ref().expect("scratch")[w];
+                                let src = scratch_buf.range(0, sb)?;
+                                let dst = buf.range_or_leased(lease.as_ref(), dst_slot * sb, sb)?;
+                                ctx.copy_device(stream, src, dst)?;
+                                queued_any = true;
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                let fence_res = if queued_any {
+                    finish_buf_vmm_lease(ctx, stream, buf, lease)
+                } else {
+                    drop(lease);
+                    Ok(())
+                };
+                run_res?;
+                fence_res?;
+            }
+            stream.synchronize()
+        })();
+        if let Err(err) = perm_res {
+            let _ = stream.synchronize();
+            return Err(EngError::Backend {
+                operation: "moe_evict_vmm_restore_d2d",
+                message: format!(
+                    "layer {layer_idx} VMM in-place identity permutation failed: {err:?}"
+                ),
+            });
+        }
+
+        // Step 3: Upload evicted experts directly into their identity slots `(e, e)`.
+        if !id_plan.host_uploads.is_empty() {
+            let started = Instant::now();
+            let mut copied = 0u64;
+            let upload_res = (|| -> Result<(), EngError> {
+                let max_slice = s0.max(s1).max(s2);
+                let offsets = [0usize, s0, s0 + s1];
+                if self.async_cold_staging {
+                    let mut uploader =
+                        Self::ensure_transfer_uploader(&self.transfer_uploader, ctx, max_slice)?;
+                    let up = (|| -> Result<(), EngError> {
+                        for (idx, &expert_u16) in id_plan.host_uploads.iter().enumerate() {
+                            let dst_slot = usize::from(expert_u16);
+                            let base = idx * expert_bytes_usize;
+                            for w in 0..3 {
+                                let n = slice_bytes[w];
+                                let off = base + offsets[w];
+                                uploader.upload(
+                                    ctx,
+                                    stacks[w].buffer(),
+                                    dst_slot * n,
+                                    &staged_uploads[off..off + n],
+                                )?;
+                                copied = copied.saturating_add(n as u64);
+                            }
+                        }
+                        uploader.finish()
+                    })();
+                    if let Err(err) = up {
+                        let _ = uploader.finish();
+                        return Err(err);
+                    }
+                } else {
+                    let mut pinned_slot = self.transfer_pinned.borrow_mut();
+                    if pinned_slot.as_ref().is_none_or(|b| b.len() < max_slice) {
+                        *pinned_slot = Some(ctx.pinned_buf(max_slice)?);
+                    }
+                    let pinned = pinned_slot.as_mut().expect("allocated above");
+                    for (idx, &expert_u16) in id_plan.host_uploads.iter().enumerate() {
+                        let dst_slot = usize::from(expert_u16);
+                        let base = idx * expert_bytes_usize;
+                        for w in 0..3 {
+                            let n = slice_bytes[w];
+                            let off = base + offsets[w];
+                            pinned.write(0, &staged_uploads[off..off + n])?;
+                            let buf = stacks[w].buffer();
+                            let lease = acquire_buf_vmm_lease(buf, dst_slot * n, n)?;
+                            let copy_res = (|| -> Result<(), EngError> {
+                                let dst = buf.range_or_leased(lease.as_ref(), dst_slot * n, n)?;
+                                let queued = ctx.copy_from_pinned(stream, pinned, 0, dst);
+                                pinned.synchronize_after_enqueue(stream, queued)
+                            })();
+                            let fence_res = finish_buf_vmm_lease(ctx, stream, buf, lease);
+                            copy_res?;
+                            fence_res?;
+                            copied = copied.saturating_add(n as u64);
+                        }
+                    }
+                }
+                stream.synchronize()
+            })();
+            if let Err(err) = upload_res {
+                let _ = stream.synchronize();
+                return Err(EngError::Backend {
+                    operation: "moe_evict_vmm_restore_upload",
+                    message: format!(
+                        "layer {layer_idx} VMM in-place restore upload failed: {err:?}"
+                    ),
+                });
+            }
+            let h2d_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            if copied > 0 {
+                self.controller
+                    .borrow_mut()
+                    .record_physical_reload(copied, h2d_us.max(1));
+            }
+        }
+
+        // Step 4: Refresh active expert counts + occupancy and publish `LayerResidency::Full`.
+        let rows_per_expert = [geometry.inter, geometry.inter, geometry.hidden];
+        for w in 0..3 {
+            stacks[w].set_active_experts(n_experts, rows_per_expert[w])?;
+        }
+        let va_after = [
+            stacks[0].vmm().expect("vmm").va_base(),
+            stacks[1].vmm().expect("vmm").va_base(),
+            stacks[2].vmm().expect("vmm").va_base(),
+        ];
+        debug_assert_eq!(va_before, va_after);
+        self.layers[layer_idx].residency = LayerResidency::Full(stacks);
+
+        self.vmm_in_place_restores
+            .set(self.vmm_in_place_restores.get().saturating_add(1));
+        self.vmm_physical_bytes_remapped.set(
+            self.vmm_physical_bytes_remapped
+                .get()
+                .saturating_add(remapped_bytes),
+        );
+        self.vmm_peak_temporary_vram_bytes
+            .set(self.vmm_peak_temporary_vram_bytes.get().max(temp_peak));
+        if va_after == va_before {
+            self.vmm_va_bases_stable_preserved
+                .set(self.vmm_va_bases_stable_preserved.get().saturating_add(1));
+        }
+        tracing::info!(
+            operation = "expert_vmm_migrate",
+            mode = "vmm_in_place_full",
+            count = layer_idx,
+            slots = n_experts,
+            bytes = remapped_bytes,
+            outcome = if va_after == va_before {
+                "ok_stable_va"
+            } else {
+                "ok"
+            },
+            "in-place VMM expert full restoration completed"
+        );
         Ok(())
     }
 
@@ -9457,6 +10739,7 @@ mod tests {
             cfg,
             CompactedStoreOptions {
                 raw_stage_pool: true,
+                ..CompactedStoreOptions::default()
             },
         )
         .expect("raw pool store");
@@ -9685,5 +10968,708 @@ mod tests {
             weights,
             vec![1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn c4_vmm_in_place_compact_restore_parity_stable_va_and_conservation() {
+        let test_name = "c4_vmm_in_place_compact_restore_parity_stable_va_and_conservation";
+        if !device_present(test_name) {
+            return;
+        }
+        use crate::family::mem::resource_ledger::PhysicalMemoryDomain;
+        use crate::family::project::cuda::BorrowedLoader;
+        use crate::family::step::scratch::OnDevice;
+        use std::rc::Rc;
+
+        let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+        let caps = ctx.probe_vmm();
+        if !caps.supported {
+            eprintln!("skipping {test_name}: VMM unsupported ({:?})", caps.refusal);
+            return;
+        }
+        let stream = ctx.stream().expect("stream");
+        let granule = caps.recommended_granularity as u64;
+
+        // 32 Q4_K experts of 512x512 => 147,456 B/slice => 4,718,592 B/stack => 3 x 2 MiB granules
+        // (6 MiB/stack, 18 MiB/layer); compacting to 10 experts => 1,474,560 B/stack => 1 granule
+        // (2 MiB/stack, 6 MiB/layer), reclaiming 12 MiB of real physical VRAM in-place.
+        let (hidden, inter, n_experts, top_k, layers) =
+            (512usize, 512usize, 32usize, 4usize, 1usize);
+        let tmp =
+            std::env::temp_dir().join(format!("fifi_c4_vmm_in_place_{}.gguf", std::process::id()));
+        let mut seed = 0xC402_BEEFu64;
+        let mut entries: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+        let g = random_q4k_weight(n_experts * inter, hidden, &mut seed);
+        let u = random_q4k_weight(n_experts * inter, hidden, &mut seed);
+        let d = random_q4k_weight(n_experts * hidden, inter, &mut seed);
+        entries.push((
+            "blk.0.ffn_gate_exps.weight".into(),
+            vec![hidden as u64, inter as u64, n_experts as u64],
+            12,
+            g,
+        ));
+        entries.push((
+            "blk.0.ffn_up_exps.weight".into(),
+            vec![hidden as u64, inter as u64, n_experts as u64],
+            12,
+            u,
+        ));
+        entries.push((
+            "blk.0.ffn_down_exps.weight".into(),
+            vec![inter as u64, hidden as u64, n_experts as u64],
+            12,
+            d,
+        ));
+        // Router 0 picks resident + tail experts [0, 1, 28, 29]; Router 1 picks evicted cold
+        // experts [10, 11, 12, 13] so compacted execution verifies both evacuated D2D slots and
+        // cold-staged misses against the conventional full baseline.
+        let mut router_hot = vec![0.0f32; n_experts * hidden];
+        for (e, w) in [(0usize, 3.2f32), (1, 3.0), (28, 2.9), (29, 2.7)] {
+            router_hot[e * hidden..(e + 1) * hidden].fill(w / (hidden as f32).sqrt());
+        }
+        let mut router_cold = vec![0.0f32; n_experts * hidden];
+        for (e, w) in [(10usize, 3.3f32), (11, 3.1), (12, 2.95), (13, 2.75)] {
+            router_cold[e * hidden..(e + 1) * hidden].fill(w / (hidden as f32).sqrt());
+        }
+        entries.push((
+            "blk.0.ffn_gate_inp.weight".into(),
+            vec![hidden as u64, n_experts as u64],
+            0,
+            encode_f32s(&router_hot),
+        ));
+        entries.push((
+            "blk.0.ffn_gate_inp_cold.weight".into(),
+            vec![hidden as u64, n_experts as u64],
+            0,
+            encode_f32s(&router_cold),
+        ));
+        let mut offsets = Vec::with_capacity(entries.len());
+        let mut cursor = 0u64;
+        for (_, _, _, payload) in &entries {
+            offsets.push(cursor);
+            cursor = (cursor + payload.len() as u64).div_ceil(32) * 32;
+        }
+        let mut raw_gguf = Vec::new();
+        raw_gguf.extend_from_slice(b"GGUF");
+        raw_gguf.extend_from_slice(&3u32.to_le_bytes());
+        raw_gguf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        raw_gguf.extend_from_slice(&0u64.to_le_bytes());
+        for ((name, dims_v, ty, _), &off) in entries.iter().zip(&offsets) {
+            raw_gguf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            raw_gguf.extend_from_slice(name.as_bytes());
+            raw_gguf.extend_from_slice(&(dims_v.len() as u32).to_le_bytes());
+            for &dim in dims_v {
+                raw_gguf.extend_from_slice(&dim.to_le_bytes());
+            }
+            raw_gguf.extend_from_slice(&ty.to_le_bytes());
+            raw_gguf.extend_from_slice(&off.to_le_bytes());
+        }
+        while raw_gguf.len() % 32 != 0 {
+            raw_gguf.push(0);
+        }
+        let data_start = raw_gguf.len();
+        for ((_, _, _, payload), &off) in entries.iter().zip(&offsets) {
+            let at = data_start + off as usize;
+            if raw_gguf.len() < at + payload.len() {
+                raw_gguf.resize(at + payload.len(), 0);
+            }
+            raw_gguf[at..at + payload.len()].copy_from_slice(payload);
+        }
+        std::fs::write(&tmp, raw_gguf).expect("write c4 vmm gguf");
+
+        let limits = GgufLimits {
+            max_header_bytes: 16 << 20,
+            max_tensor_bytes: 1 << 30,
+        };
+        let gguf = Arc::new(GgufWeights::open_any_type(&tmp, limits, None).expect("open gguf"));
+        let router_names = vec![
+            "blk.0.ffn_gate_inp.weight".to_owned(),
+            "blk.0.ffn_gate_inp_cold.weight".to_owned(),
+        ];
+        let weights = BorrowedLoader::load_native_dense(&ctx, &gguf, &router_names, &[], &[])
+            .expect("routers");
+        let mk_names = |router: &str| Names {
+            router: router.to_owned(),
+            rule: moe::Router::SoftmaxOnly,
+            stacks: [
+                "blk.0.ffn_gate_exps.weight".into(),
+                "blk.0.ffn_up_exps.weight".into(),
+                "blk.0.ffn_down_exps.weight".into(),
+            ],
+            shared: [String::new(), String::new(), String::new()],
+        };
+        let names_hot = mk_names("blk.0.ffn_gate_inp.weight");
+        let names_cold = mk_names("blk.0.ffn_gate_inp_cold.weight");
+        let model_layers = vec![Layer {
+            norms: [None, None],
+            site: crate::family::step::recipe::Site::Plain,
+            mixer: crate::family::step::recipe::Mixer::Attend {
+                scoring: crate::family::step::attend::Scoring::Rotary {
+                    stem: "blk.0.".into(),
+                    norms: true,
+                    gate: None,
+                    sinks: None,
+                },
+                slot: 0,
+            },
+            forward: Forward::Routed(mk_names("blk.0.ffn_gate_inp.weight")),
+        }];
+        let dims = moe::Dims {
+            hidden,
+            inner: inter,
+            experts: n_experts,
+            used: top_k,
+            gated_shared: false,
+        };
+        let max_rows = 8usize;
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            use_mailbox: false,
+            low_vram_shrink: false,
+            decode_reload_budget_us_per_token: 5000.0,
+            prefill_pcie_budget_bytes_per_k_tokens: 1 << 30,
+            max_evict_pct: 50,
+            max_evicted_layers_pct: 100,
+            min_epochs_before_evict: 1,
+            min_evict_dwell_epochs: 0,
+            min_resident_dwell_epochs: 0,
+            staging_reserve_bytes: 4 << 20,
+            ..MoeEvictConfig::default()
+        };
+
+        let conv_store = CompactedExpertStore::from_gguf_with_options(
+            &ctx,
+            Arc::clone(&gguf),
+            Some(&tmp),
+            &model_layers,
+            dims,
+            ffn::Join::Swiglu,
+            max_rows,
+            10_880,
+            cfg,
+            CompactedStoreOptions {
+                raw_stage_pool: false,
+                vmm: VmmSwitchConfig::explicit_disabled(),
+                vmm_ledger: None,
+            },
+        )
+        .expect("conv store");
+        assert!(!conv_store.is_vmm_backed());
+
+        let ledger = Arc::new(ResourceLedger::discrete(24 << 30, 64 << 30));
+        let mut vmm_store = CompactedExpertStore::from_gguf_with_options(
+            &ctx,
+            Arc::clone(&gguf),
+            Some(&tmp),
+            &model_layers,
+            dims,
+            ffn::Join::Swiglu,
+            max_rows,
+            10_880,
+            cfg,
+            CompactedStoreOptions {
+                raw_stage_pool: false,
+                vmm: VmmSwitchConfig::explicit_enabled(),
+                vmm_ledger: Some(Arc::clone(&ledger)),
+            },
+        )
+        .expect("vmm store");
+        assert!(vmm_store.is_vmm_backed());
+        vmm_store.bind_resource_ledger(&ledger, true);
+
+        let tel_init = vmm_store.vmm_telemetry();
+        assert_eq!(tel_init.vmm_backed_layers, layers);
+        assert_eq!(tel_init.granule_bytes, granule);
+        let init_snap = ledger.snapshot();
+        assert_eq!(
+            init_snap
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::ExpertWeights
+                )
+                .backed_bytes,
+            tel_init.mapped_physical_bytes,
+            "ResourceLedger must track exact VMM expert bytes with zero double-counting"
+        );
+
+        let alloc = OnDevice(&ctx);
+        let sc = moe::Scratch::new(&alloc, dims, max_rows).expect("moe scratch");
+        let product_q8 = ctx
+            .allocate(crate::family::step::rows::q8(hidden.max(inter), max_rows))
+            .expect("pq8");
+        let fixup = ctx.allocate(1024).expect("fixup");
+        let x_host: Vec<f32> = (0..max_rows * hidden)
+            .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.015)
+            .collect();
+        let x_f32_buf = ctx.upload(&encode_f32s(&x_host)).expect("x_f32");
+        let x_q8_buf = ctx
+            .allocate(crate::family::step::rows::q8(hidden, max_rows))
+            .expect("x_q8");
+        let out_buf = ctx.allocate(max_rows * hidden * 4).expect("out");
+        let io = StepIo {
+            family: "c4-vmm-test",
+            ctx: ctx.as_ref(),
+            stream: &stream,
+            weights: &weights,
+            derived: None,
+            product_q8: &product_q8,
+            fixup: &fixup,
+            exact: false,
+        };
+        CudaDev::quantize_rows(
+            &io,
+            x_f32_buf.range(0, max_rows * hidden * 4).unwrap(),
+            x_q8_buf
+                .range(0, crate::family::step::rows::q8(hidden, max_rows))
+                .unwrap(),
+            hidden,
+            max_rows,
+        )
+        .expect("quantize");
+        stream.synchronize().expect("sync quant");
+
+        let run_fwd = |st: &CompactedExpertStore, nm: &Names, n: usize| -> Vec<f32> {
+            out_buf.zero_at(&stream, 0, n * hidden * 4).expect("zero");
+            st.forward_routed(
+                &io,
+                0,
+                nm,
+                (dims, ffn::Join::Swiglu),
+                &sc,
+                None,
+                Rows::both(&x_q8_buf, &x_f32_buf),
+                n,
+                &out_buf,
+                false,
+            )
+            .expect("forward_routed");
+            stream.synchronize().expect("sync fwd");
+            let mut raw = vec![0u8; n * hidden * 4];
+            out_buf.read_at(&stream, 0, &mut raw).expect("read out");
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect()
+        };
+
+        let ref_hot_n1 = run_fwd(&conv_store, &names_hot, 1);
+        let ref_hot_n4 = run_fwd(&conv_store, &names_hot, 4);
+        let ref_cold_n1 = run_fwd(&conv_store, &names_cold, 1);
+        let ref_cold_n4 = run_fwd(&conv_store, &names_cold, 4);
+
+        crate::test_parity::assert_bits_eq_finite(
+            "VMM Full hot n=1 matches conventional to 0 ULP",
+            &run_fwd(&vmm_store, &names_hot, 1),
+            &ref_hot_n1,
+        );
+        crate::test_parity::assert_bits_eq_finite(
+            "VMM Full hot n=4 matches conventional to 0 ULP",
+            &run_fwd(&vmm_store, &names_hot, 4),
+            &ref_hot_n4,
+        );
+
+        let va_before = vmm_store.layer_va_bases(0).expect("va_before");
+        let gen_before = vmm_store
+            .layer_vmm_backing_generations(0)
+            .expect("gen_before");
+
+        // Build an explicit non-prefix eviction plan keeping [0..8, 24..32] (evicting 8..24 = 50%)
+        // so all 8 tail experts 24..31 must evacuate in-place into holes 8..15 and reclaim 1 full
+        // 2 MiB physical granule per stack (6 MiB total) without allocating a replacement bank!
+        let evict_ids: Vec<usize> = (8..24).collect();
+        let e_bytes = vmm_store.layers[0].expert_bytes();
+        let evict_plan = EvictPlan {
+            reason: EvictPlanReason::PressureEvict,
+            epoch: 1,
+            gross_evict_bytes: e_bytes * evict_ids.len() as u64,
+            restore_bytes: 0,
+            to_evict: evict_ids
+                .iter()
+                .map(|&expert| crate::family::mem::moe_evict::ExpertMigration {
+                    layer: 0,
+                    expert,
+                    bytes: e_bytes,
+                    marginal_decode_us_per_tok_x1000: 100,
+                })
+                .collect(),
+            to_restore: Vec::new(),
+            resulting_net_reclaimed_bytes: e_bytes * evict_ids.len() as u64,
+            projected_decode_reload_us_per_tok: 1.0,
+            projected_prefill_bytes_per_k_tok: 0,
+        };
+
+        // Under tight headroom (~64 KiB free after protected commitments), conventional FastD2d
+        // MUST refuse before disruption, whereas VmmInPlaceCompact MUST admit and succeed with
+        // near-zero temporary VRAM (only `slot_row_dev` = 128 B).
+        let free_now = ctx.memory_info().expect("mem info").free as u64;
+        let tight_protected = free_now.saturating_sub(64 * 1024);
+        assert!(
+            conv_store
+                .assess_plan_feasibility(&ctx, &evict_plan, tight_protected, true)
+                .is_err(),
+            "conventional FastD2dCompact must refuse under 64 KiB tight headroom"
+        );
+        // Note: on first compaction, cold staging reserve (~3.4 MiB) + D2D_COMPACT_HEADROOM_BYTES
+        // (64 MiB) = ~67.4 MiB is assessed against post-compaction free VRAM, whereas conventional
+        // FastD2dCompact must FIRST hold the 6 MiB replacement bank + 64 MiB headroom (70 MiB)
+        // before freeing anything. Give 65 MiB headroom (strictly below FastD2d's 70 MiB, while
+        // VmmInPlaceCompact compacts in-place using only 128 B metadata, frees +6 MiB -> 71 MiB,
+        // and clears the 67.4 MiB staging check!).
+        let stage_plus_tight = free_now.saturating_sub(65 * 1024 * 1024);
+        assert!(
+            conv_store
+                .assess_plan_feasibility(&ctx, &evict_plan, stage_plus_tight, true)
+                .is_err(),
+            "conventional FastD2dCompact (requiring 6 MiB bank + 64 MiB headroom = 70 MiB) must refuse at 65 MiB"
+        );
+        let feas_vmm = vmm_store
+            .assess_plan_feasibility(&ctx, &evict_plan, stage_plus_tight, true)
+            .expect("VmmInPlaceCompact must admit under 65 MiB headroom where FastD2d refused");
+        assert!(
+            feas_vmm.expected_net_vram_delta_bytes > 0,
+            "expected positive net VRAM recovery, got {}",
+            feas_vmm.expected_net_vram_delta_bytes
+        );
+
+        let heat = MoeHeatEpochTracker::new(
+            MoeHeatGeometry::with_default_granule(1, n_experts, top_k, e_bytes, 10_880),
+            MoeHeatConfig::default(),
+        )
+        .expect("heat");
+        let (mig_c, err_c) = vmm_store
+            .apply_plan_with_protected(&ctx, &stream, &heat, &evict_plan, stage_plus_tight)
+            .expect("vmm compact");
+        assert!(err_c.is_none(), "unexpected partial err: {err_c:?}");
+        assert_eq!(mig_c.layers_changed, 1);
+        assert_eq!(mig_c.evicted_delta, evict_ids.len());
+
+        let va_after_compact = vmm_store.layer_va_bases(0).expect("va_after_compact");
+        let gen_after_compact = vmm_store
+            .layer_vmm_backing_generations(0)
+            .expect("gen_after_compact");
+        assert_eq!(
+            va_after_compact, va_before,
+            "VMM compaction must preserve stable VAs"
+        );
+        for w in 0..3 {
+            assert!(
+                gen_after_compact[w] > gen_before[w],
+                "VMM unmap must bump backing_generation for stack {w}"
+            );
+        }
+        let tel_compact = vmm_store.vmm_telemetry();
+        assert_eq!(tel_compact.in_place_compacts, 1);
+        assert_eq!(tel_compact.va_bases_stable_preserved, 1);
+        assert!(
+            tel_compact.mapped_physical_bytes < tel_init.mapped_physical_bytes,
+            "in-place VMM shrink must reclaim real physical granules"
+        );
+        assert_eq!(
+            tel_init.mapped_physical_bytes - tel_compact.mapped_physical_bytes,
+            tel_compact.physical_bytes_reclaimed
+        );
+        assert!(
+            tel_compact.peak_temporary_vram_bytes <= (n_experts * 4) as u64,
+            "VMM in-place compaction must allocate zero replacement bank (peak={} B)",
+            tel_compact.peak_temporary_vram_bytes
+        );
+        let compact_snap = ledger.snapshot();
+        assert_eq!(
+            compact_snap
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::ExpertWeights
+                )
+                .backed_bytes,
+            tel_compact.mapped_physical_bytes,
+            "ResourceLedger must conserve exact physical bytes after VMM shrink"
+        );
+
+        // Verify 0-ULP forward parity on VMM-compacted bank for BOTH hot evacuated tail experts
+        // and cold-staged evicted experts across n=1 and n=4!
+        crate::test_parity::assert_bits_eq_finite(
+            "VMM Compacted hot (evacuated tail) n=1 must match Full to 0 ULP",
+            &run_fwd(&vmm_store, &names_hot, 1),
+            &ref_hot_n1,
+        );
+        crate::test_parity::assert_bits_eq_finite(
+            "VMM Compacted hot (evacuated tail) n=4 must match Full to 0 ULP",
+            &run_fwd(&vmm_store, &names_hot, 4),
+            &ref_hot_n4,
+        );
+        crate::test_parity::assert_bits_eq_finite(
+            "VMM Compacted cold n=1 must match Full to 0 ULP",
+            &run_fwd(&vmm_store, &names_cold, 1),
+            &ref_cold_n1,
+        );
+        crate::test_parity::assert_bits_eq_finite(
+            "VMM Compacted cold n=4 must match Full to 0 ULP",
+            &run_fwd(&vmm_store, &names_cold, 4),
+            &ref_cold_n4,
+        );
+
+        // Exercise active-reader fencing BEFORE full restoration: acquiring a reader on any
+        // resident block must refuse migration fail-closed before touching VMM mappings.
+        let restore_plan = EvictPlan {
+            reason: EvictPlanReason::ForceRestoreAll,
+            epoch: 2,
+            gross_evict_bytes: 0,
+            restore_bytes: e_bytes * evict_ids.len() as u64,
+            to_evict: Vec::new(),
+            to_restore: evict_ids
+                .iter()
+                .map(|&expert| crate::family::mem::moe_evict::ExpertMigration {
+                    layer: 0,
+                    expert,
+                    bytes: e_bytes,
+                    marginal_decode_us_per_tok_x1000: 100,
+                })
+                .collect(),
+            resulting_net_reclaimed_bytes: 0,
+            projected_decode_reload_us_per_tok: 0.0,
+            projected_prefill_bytes_per_k_tok: 0,
+        };
+        if let LayerResidency::Compacted { block_table, .. } = &vmm_store.layers[0].residency {
+            block_table
+                .borrow_mut()
+                .acquire_reader(0, 1)
+                .expect("acquire reader");
+        }
+        assert!(
+            matches!(
+                vmm_store.assess_plan_feasibility(&ctx, &restore_plan, 0, false),
+                Err(MigrationInfeasibility::ActiveReaders {
+                    layer: 0,
+                    readers: 1
+                })
+            ),
+            "active reader fence must refuse VMM migration before disruption"
+        );
+        if let LayerResidency::Compacted { block_table, .. } = &vmm_store.layers[0].residency {
+            block_table
+                .borrow_mut()
+                .release_reader(0)
+                .expect("release reader");
+        }
+
+        // Restore Layer 0 back to Full via VmmInPlaceFull (in-place identity cycles + pinned H2D).
+        let (mig_r, err_r) = vmm_store
+            .apply_plan(&ctx, &stream, &heat, &restore_plan)
+            .expect("vmm restore");
+        assert!(err_r.is_none(), "unexpected restore partial err: {err_r:?}");
+        assert_eq!(mig_r.layers_changed, 1);
+        assert_eq!(mig_r.restored_delta, evict_ids.len());
+        assert_eq!(vmm_store.full_layer_count(), 1);
+        assert_eq!(vmm_store.staging_vram_bytes(), 0);
+
+        let va_after_restore = vmm_store.layer_va_bases(0).expect("va_after_restore");
+        let gen_after_restore = vmm_store
+            .layer_vmm_backing_generations(0)
+            .expect("gen_after_restore");
+        assert_eq!(
+            va_after_restore, va_before,
+            "VMM full restore must keep identical stable VAs"
+        );
+        for w in 0..3 {
+            assert!(
+                gen_after_restore[w] > gen_after_compact[w],
+                "VMM remap must bump backing_generation for stack {w}"
+            );
+        }
+        let tel_restored = vmm_store.vmm_telemetry();
+        assert_eq!(tel_restored.in_place_restores, 1);
+        assert_eq!(tel_restored.va_bases_stable_preserved, 2);
+        assert_eq!(
+            tel_restored.mapped_physical_bytes, tel_init.mapped_physical_bytes,
+            "VMM full restore must map exact initial physical bytes"
+        );
+        let restored_snap = ledger.snapshot();
+        assert_eq!(
+            restored_snap
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::ExpertWeights
+                )
+                .backed_bytes,
+            tel_init.mapped_physical_bytes
+        );
+
+        crate::test_parity::assert_bits_eq_finite(
+            "VMM Restored Full hot n=1 must match conventional to 0 ULP",
+            &run_fwd(&vmm_store, &names_hot, 1),
+            &ref_hot_n1,
+        );
+        crate::test_parity::assert_bits_eq_finite(
+            "VMM Restored Full cold n=4 must match conventional to 0 ULP",
+            &run_fwd(&vmm_store, &names_cold, 4),
+            &ref_cold_n4,
+        );
+
+        drop(vmm_store);
+        let dropped_snap = ledger.snapshot();
+        let after_drop = dropped_snap.category(
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::ExpertWeights,
+        );
+        assert_eq!(
+            after_drop.backed_bytes, 0,
+            "teardown must release all VMM physical bytes"
+        );
+        assert_eq!(
+            after_drop.quarantined_bytes, 0,
+            "clean teardown must leave 0 quarantined bytes"
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+        crate::kernels::cuda::record_device_test_passed(test_name);
+    }
+
+    #[test]
+    fn c4_native_weight_vmm_dense_matvec_parity_and_copy_nonoverlapping_guards() {
+        let test_name = "c4_native_weight_vmm_dense_matvec_parity_and_copy_nonoverlapping_guards";
+        if !device_present(test_name) {
+            return;
+        }
+        use crate::family::mem::resource_ledger::PhysicalMemoryDomain;
+        use crate::family::step::rows::NativeRow;
+
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let caps = ctx.probe_vmm();
+        if !caps.supported {
+            eprintln!("skipping {test_name}: VMM unsupported ({:?})", caps.refusal);
+            return;
+        }
+        let stream = ctx.stream().expect("stream");
+        let (rows, k) = (512usize, 512usize);
+        let mut seed = 0xAC74_D3A5u64;
+        let weight_bytes = random_q4k_weight(rows, k, &mut seed);
+        let tensor = QuantTensor {
+            name: "dense.test.weight",
+            ty: GgufType::Q4K,
+            n_rows: rows,
+            k,
+            source_len: weight_bytes.len(),
+        };
+        let mut read_conv = |off: usize, out: &mut [u8]| {
+            out.copy_from_slice(&weight_bytes[off..off + out.len()]);
+            Ok(())
+        };
+        let conv_w = ctx
+            .upload_native(tensor, CHUNK_LIMIT, &mut read_conv)
+            .expect("conv dense upload");
+
+        let ledger = Arc::new(ResourceLedger::discrete(24 << 30, 64 << 30));
+        let owner = ledger.register_owner(ResourceOwnerKind::ExpertPool, "c4_dense_vmm_test");
+        let hooks = ledger.device_vmm_hooks(owner, ResourceCategory::DenseWeights);
+        let mut read_vmm = |off: usize, out: &mut [u8]| {
+            out.copy_from_slice(&weight_bytes[off..off + out.len()]);
+            Ok(())
+        };
+        let vmm_w = ctx
+            .upload_native_vmm(tensor, CHUNK_LIMIT, hooks, &mut read_vmm)
+            .expect("vmm dense upload");
+        assert!(vmm_w.is_vmm());
+        let dense_cat = ledger.snapshot().category(
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::DenseWeights,
+        );
+        assert_eq!(
+            dense_cat.backed_bytes,
+            vmm_w.vmm().unwrap().accounting().published_physical_bytes
+        );
+
+        let x_host: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.013).sin() * 0.25).collect();
+        let x_dev = ctx.upload(&encode_f32s(&x_host)).expect("x");
+        let scratch = ctx.allocate(q8(k, 1)).expect("scratch");
+        let y_conv_exact = ctx.allocate(rows * 4).expect("y_ce");
+        let y_vmm_exact = ctx.allocate(rows * 4).expect("y_ve");
+        let y_conv_q8 = ctx.allocate(rows * 4).expect("y_cq");
+        let y_vmm_q8 = ctx.allocate(rows * 4).expect("y_vq");
+
+        NativeRow {
+            weight: &conv_w,
+            input: x_dev.range(0, k * 4).unwrap(),
+            output: y_conv_exact.range(0, rows * 4).unwrap(),
+        }
+        .exact(&ctx, &stream)
+        .expect("conv exact");
+        NativeRow {
+            weight: &vmm_w,
+            input: x_dev.range(0, k * 4).unwrap(),
+            output: y_vmm_exact.range(0, rows * 4).unwrap(),
+        }
+        .exact(&ctx, &stream)
+        .expect("vmm exact");
+        NativeRow {
+            weight: &conv_w,
+            input: x_dev.range(0, k * 4).unwrap(),
+            output: y_conv_q8.range(0, rows * 4).unwrap(),
+        }
+        .quantized(&ctx, &stream, scratch.range(0, q8(k, 1)).unwrap())
+        .expect("conv q8");
+        NativeRow {
+            weight: &vmm_w,
+            input: x_dev.range(0, k * 4).unwrap(),
+            output: y_vmm_q8.range(0, rows * 4).unwrap(),
+        }
+        .quantized(&ctx, &stream, scratch.range(0, q8(k, 1)).unwrap())
+        .expect("vmm q8");
+        stream.synchronize().expect("sync dense");
+
+        let read_f32 = |buf: &DeviceBuffer| -> Vec<f32> {
+            let mut raw = vec![0u8; rows * 4];
+            buf.read_at(&stream, 0, &mut raw).expect("read");
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect()
+        };
+        crate::test_parity::assert_bits_eq_finite(
+            "VMM dense NativeRow::exact matches conventional to 0 ULP",
+            &read_f32(&y_vmm_exact),
+            &read_f32(&y_conv_exact),
+        );
+        crate::test_parity::assert_bits_eq_finite(
+            "VMM dense NativeRow::quantized matches conventional to 0 ULP",
+            &read_f32(&y_vmm_q8),
+            &read_f32(&y_conv_q8),
+        );
+
+        // Verify `copy_device_nonoverlapping` refuses overlapping same-buffer ranges fail-closed
+        // and succeeds bit-exact on disjoint same-buffer ranges under VMM leases.
+        let vmm_buf = vmm_w.buffer();
+        let lease = vmm_w.acquire_active_vmm_lease().expect("lease");
+        let ov_src = vmm_buf.range_or_leased(lease.as_ref(), 0, 4096).unwrap();
+        let ov_dst = vmm_buf.range_or_leased(lease.as_ref(), 2048, 4096).unwrap();
+        assert!(
+            ctx.copy_device_nonoverlapping(&stream, ov_src, ov_dst)
+                .is_err(),
+            "overlapping same-buffer copy must refuse fail-closed"
+        );
+        let ok_src = vmm_buf.range_or_leased(lease.as_ref(), 0, 4096).unwrap();
+        let ok_dst = vmm_buf.range_or_leased(lease.as_ref(), 8192, 4096).unwrap();
+        ctx.copy_device_nonoverlapping(&stream, ok_src, ok_dst)
+            .expect("disjoint same-buffer VMM copy must succeed");
+        vmm_w.finish_vmm_lease(&ctx, &stream, lease).expect("fence");
+        stream.synchronize().expect("sync copy");
+        let mut got = vec![0u8; 4096];
+        vmm_buf.read_at(&stream, 8192, &mut got).expect("read back");
+        assert_eq!(got, &weight_bytes[..4096]);
+
+        drop(vmm_w);
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::DenseWeights
+                )
+                .backed_bytes,
+            0,
+            "dropping VMM dense NativeWeight must release 100% of DenseWeights backing"
+        );
+        crate::kernels::cuda::record_device_test_passed(test_name);
     }
 }

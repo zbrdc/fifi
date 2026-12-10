@@ -14,13 +14,15 @@ use crate::kernels::cuda::prefill::gemm_q::{
 };
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream, NativeWeight};
+use crate::kernels::vmm_core::VmmBackingLease;
 
-/// The [`GroupedWeight`] of one routed stack: the whole stack buffer, its type, `k` values per
+/// The [`GroupedWeight`] of one routed stack: the active stack range, its type, `k` values per
 /// expert row, the expert's `n` rows, and the per-expert byte stride derived from the type.
-pub(crate) fn routed_weight<'a>(
+fn routed_weight_leased<'a>(
     stack: &'a NativeWeight,
     k: usize,
     n: usize,
+    vmm_lease: Option<&'a VmmBackingLease>,
 ) -> Result<GroupedWeight<'a, QuantType>, EngError> {
     let quant = stack.quant();
     let stride_bytes = quant.weight_bytes(n, k).ok_or_else(|| {
@@ -29,7 +31,7 @@ pub(crate) fn routed_weight<'a>(
         ))
     })?;
     Ok(GroupedWeight {
-        base: stack.buffer().range(0, stack.buffer().bytes())?,
+        base: stack.active_range(vmm_lease)?,
         ty: quant,
         k,
         n,
@@ -287,30 +289,36 @@ pub(crate) fn routed_gemm(
         )));
     }
     let n = weight.n_rows() / experts;
-    let routed = routed_weight(weight, weight.k(), n)?;
-    let tc_weight = gemm_q_weight_type(ctx, weight).map(|ty| GroupedWeight {
-        base: routed.base,
-        ty,
-        k: routed.k,
-        n: routed.n,
-        stride_bytes: routed.stride_bytes,
-    });
-    routed_gemm_grouped(
-        ctx,
-        stream,
-        RoutedGroupedCall {
-            tc_weight,
-            dq_weight: Some(routed),
-            ids,
-            q8: Some(x.q8),
-            rows: x.rows,
-            row_stride: x.row_stride,
-            per_slot: x.per_slot,
-            quant: &x.quant,
-            ld,
-            dst,
-        },
-    )
+    let lease = weight.acquire_active_vmm_lease()?;
+    let run_res = (|| -> Result<(), EngError> {
+        let routed = routed_weight_leased(weight, weight.k(), n, lease.as_ref())?;
+        let tc_weight = gemm_q_weight_type(ctx, weight).map(|ty| GroupedWeight {
+            base: routed.base,
+            ty,
+            k: routed.k,
+            n: routed.n,
+            stride_bytes: routed.stride_bytes,
+        });
+        routed_gemm_grouped(
+            ctx,
+            stream,
+            RoutedGroupedCall {
+                tc_weight,
+                dq_weight: Some(routed),
+                ids,
+                q8: Some(x.q8),
+                rows: x.rows,
+                row_stride: x.row_stride,
+                per_slot: x.per_slot,
+                quant: &x.quant,
+                ld,
+                dst,
+            },
+        )
+    })();
+    let fence = weight.finish_vmm_lease(ctx, stream, lease);
+    run_res?;
+    fence
 }
 
 #[cfg(test)]

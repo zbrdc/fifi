@@ -158,6 +158,45 @@ impl CudaContext {
         })
     }
 
+    /// Queues an asynchronous device-to-device copy between two strictly non-overlapping byte
+    /// ranges inside the same allocation (or distinct allocations), enforcing active VMM backing
+    /// leases when either range targets a VMM-backed buffer.
+    pub(crate) fn copy_device_nonoverlapping(
+        &self,
+        stream: &DeviceStream,
+        source: DeviceRange<'_>,
+        destination: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        ensure_closed("a device copy")?;
+        if source.bytes() != destination.bytes() {
+            return Err(EngError::BadRequest(
+                "device copies need equal byte ranges".into(),
+            ));
+        }
+        if std::ptr::eq(source.buffer(), destination.buffer()) {
+            let src_start = source.offset();
+            let dst_start = destination.offset();
+            let len = source.bytes();
+            let src_end = src_start
+                .checked_add(len)
+                .ok_or_else(|| EngError::BadRequest("device copy source offset overflow".into()))?;
+            let dst_end = dst_start.checked_add(len).ok_or_else(|| {
+                EngError::BadRequest("device copy destination offset overflow".into())
+            })?;
+            if src_end > dst_start && dst_end > src_start {
+                return Err(EngError::BadRequest(
+                    "in-place device copies require strictly non-overlapping byte ranges".into(),
+                ));
+            }
+        }
+        let source = self.raw_range(&source)?;
+        let destination = self.raw_range(&destination)?;
+        self.launch_on(stream, |raw| {
+            resident::copy_d2d_nonoverlapping_async(source, destination, raw)
+        })
+    }
+
     /// The capture-legal form of [`Self::copy_device`]: the same launch-only D2D enqueue,
     /// allowed inside an open capture window, where it becomes a memcpy node of the graph.
     /// CONTRACT: the caller pins both allocations for the whole life of any graph that records

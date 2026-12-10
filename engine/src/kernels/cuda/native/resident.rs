@@ -778,6 +778,38 @@ pub(in crate::kernels::cuda) fn copy_d2d_async(
     checked(status, stage)
 }
 
+/// Like [`copy_d2d_async`], permitting disjoint ranges within the same allocation (e.g. in-place
+/// VMM slab evacuation inside one reserved virtual range) while still rejecting zero-length,
+/// mismatched-size, or overlapping device address ranges fail-closed.
+pub(in crate::kernels::cuda) fn copy_d2d_nonoverlapping_async(
+    source: RawRange<'_>,
+    destination: RawRange<'_>,
+    stream: &RawStream,
+) -> Result<(), DeviceFailure> {
+    let src_addr = source.address() as usize;
+    let dst_addr = destination.address() as usize;
+    if source.bytes == 0
+        || source.bytes != destination.bytes
+        || dst_addr.abs_diff(src_addr) < source.bytes
+    {
+        return Err(invalid_argument());
+    }
+    let mut stage = STAGE_NONE;
+    // SAFETY: checked ranges stay alive until their synchronizing frees. Both ranges have been
+    // verified disjoint in device virtual address space, satisfying `cudaMemcpyAsync` D2D
+    // preconditions within or across allocations.
+    let status = unsafe {
+        copy_d2d_async_raw(
+            destination.address(),
+            source.address().cast_const(),
+            source.bytes,
+            stream.0.as_ptr(),
+            &mut stage,
+        )
+    };
+    checked(status, stage)
+}
+
 /// Enqueues a device-side fill of `value` (one byte) over `dst`, behind the work queued
 /// earlier on `stream`, and returns without waiting: the next work on the stream sees the
 /// fill. Launch-only; a fault in the fill surfaces at the next synchronize.

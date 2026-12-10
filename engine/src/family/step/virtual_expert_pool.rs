@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use crate::EngError;
 use crate::expert_tier::{RawStageBankLayout, RawStagePoolPlan};
 use crate::family::mem::HostFacts;
+use crate::family::mem::resource_ledger::ResourceLedger;
 use crate::family::qwen::qwen36::tiered::cpu_pool::MappedRegion;
 use crate::family::step::moe::{ExpertInput, ExpertStep};
 use crate::family::step::rows::StepIo;
@@ -30,16 +31,32 @@ use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::cuda::{
     CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, ExpertBank, PinnedBuf,
 };
+use crate::kernels::vmm_core::VmmSwitchConfig;
 use crate::weights::{GgufType, GgufWeights};
 
 use super::{
     CalibTiming, ColdStageBank, LayerEntry, RING_BATCH, RING_DEPTH, RingSlot, StagedBatch,
 };
 
-/// Options controlling [`super::CompactedExpertStore`] cold-staging behavior.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Options controlling [`super::CompactedExpertStore`] cold-staging and VMM backing behavior.
+#[derive(Clone, Debug)]
 pub(crate) struct CompactedStoreOptions {
     pub(crate) raw_stage_pool: bool,
+    /// Resolved `FIFI_CUDA_VMM` switch policy (strictly default-off experimental until promoted).
+    pub(crate) vmm: VmmSwitchConfig,
+    /// Optional pre-existing shared [`ResourceLedger`] so VMM expert stacks share one authoritative
+    /// ledger with KV pools and `PooledSessions` without splitting accounting.
+    pub(crate) vmm_ledger: Option<Arc<ResourceLedger>>,
+}
+
+impl Default for CompactedStoreOptions {
+    fn default() -> Self {
+        Self {
+            raw_stage_pool: false,
+            vmm: VmmSwitchConfig::disabled(),
+            vmm_ledger: None,
+        }
+    }
 }
 
 /// One dynamically carved or bank-owned expert stack projection (`gate`, `up`, or `down`).

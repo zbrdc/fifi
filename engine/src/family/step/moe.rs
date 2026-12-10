@@ -1563,7 +1563,7 @@ pub(super) fn fused_swiglu_serves_weights(
         && gate.quant() == up.quant()
         && gate.k() == up.k()
         && gate.n_rows() == up.n_rows()
-        && gate.buffer().bytes() == up.buffer().bytes()
+        && gate.active_bytes() == up.active_bytes()
         && crate::kernels::cuda::resident::matvec_expert::ExpertKernel::of(up.quant())
             == crate::kernels::cuda::resident::matvec_expert::ExpertKernel::InHouse
 }
