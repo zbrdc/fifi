@@ -225,12 +225,8 @@ fn device_attn_splits(ctx: &CudaContext) -> Result<usize, EngError> {
 /// Bolt's split count from a multiprocessor discovery outcome. A refused query fails the load; the
 /// tuned count is not a silent fallback, so the refusal reaches the caller with its
 /// `device.multiprocessors` gate.
-fn attn_splits_from_discovery(discovered: Result<usize, EngError>) -> Result<usize, EngError> {
-    crate::capability::tuning::attention_splits_or_env(
-        ATTN_SPLITS_VAR,
-        ATTN_SPLIT_MAX,
-        discovered? as u32,
-    )
+fn attn_splits_from_discovery(d: Result<usize, EngError>) -> Result<usize, EngError> {
+    crate::capability::tuning::attention_splits_or_env(ATTN_SPLITS_VAR, ATTN_SPLIT_MAX, d? as u32)
 }
 
 /// The environment variable that sets the split count of the decode attention instead of the
