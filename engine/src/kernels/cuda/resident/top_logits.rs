@@ -65,13 +65,17 @@ impl CudaContext {
     /// Scores one row on the device through the shared top-logits reduction. `-inf` masks are
     /// skipped; NaN, `+inf`, a masked selected token, and a row with fewer than two unmasked ids
     /// are refused. The host receives 60 bytes, never the vocabulary row.
-    pub(crate) fn row_score(
+    /// Queues the compact row-score launch without allocating, copying, or synchronizing. This is
+    /// the capture-legal half of [`Self::row_score`]; the caller owns the 60-byte output buffer
+    /// and reads it after the stream is synchronized. It performs no readback itself.
+    pub(crate) fn row_score_launch(
         &self,
         stream: &DeviceStream,
         row: DeviceRange<'_>,
         n: usize,
         selected: u32,
-    ) -> Result<RowScore, EngError> {
+        out: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
         self.ensure_usable()?;
         if !(2..=4_194_304).contains(&n) {
             return Err(EngError::BadRequest(
@@ -84,11 +88,21 @@ impl CudaContext {
             ));
         }
         require_fit("logits", &row, n * 4, 4)?;
+        require_fit("row score output", &out, 60, 4)?;
         let x = self.raw_range(&row)?;
+        let raw = self.raw_range(&out)?;
+        self.launch_on(stream, |s| top_logits::launch_score(s, raw, x, n, selected))
+    }
+
+    pub(crate) fn row_score(
+        &self,
+        stream: &DeviceStream,
+        row: DeviceRange<'_>,
+        n: usize,
+        selected: u32,
+    ) -> Result<RowScore, EngError> {
         let out = self.upload(&[0u8; 60])?;
-        let range = out.range(0, 60)?;
-        let raw = self.raw_range(&range)?;
-        self.launch_on(stream, |s| top_logits::launch_score(s, raw, x, n, selected))?;
+        self.row_score_launch(stream, row, n, selected, out.range(0, 60)?)?;
         stream.synchronize()?;
         let mut bytes = [0u8; 60];
         self.download(&out, &mut bytes)?;
@@ -339,5 +353,99 @@ mod tests {
             ctx.top_logits(&stream, bad.range(0, 128).expect("row"), 32)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn compact_row_score_breaks_ties_by_id_and_is_repeatable() {
+        if !testkit::device_present("compact row score tie qualification") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let values = [0.0_f32; 8];
+        let first = assert_row_score_parity(&ctx, &stream, &values, 0, "all_tied");
+        assert_eq!(first.argmax, 0);
+        assert_eq!(first.runner_up, 1);
+        assert_eq!(first.margin, 0.0);
+        for _ in 0..4 {
+            let again = assert_row_score_parity(&ctx, &stream, &values, 0, "all_tied_repeat");
+            assert_eq!(again, first);
+        }
+    }
+
+    #[test]
+    fn compact_row_score_stays_finite_for_extreme_logits() {
+        if !testkit::device_present("compact row score extreme qualification") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let values = [1.0e30_f32, 0.0, -1.0e30, 1.0e30, -1.0e30, 0.0, 0.0, 0.0];
+        let n = values.len();
+        let row = testkit::upload_f32(&ctx, &values);
+        let got = ctx
+            .row_score(&stream, row.range(0, n * 4).expect("row"), n, 2)
+            .expect("device score");
+        let want = score_row(0, &values, n, 2, 5).expect("host score");
+        assert_eq!(got.argmax, want.argmax);
+        assert_eq!(got.runner_up, want.runner_up);
+        for (label, device, host) in [
+            ("selected", f64::from(got.selected_logprob), want.logprob),
+            ("entropy", f64::from(got.entropy), want.entropy),
+            ("margin", f64::from(got.margin), want.margin),
+        ] {
+            assert!(device.is_finite(), "{label}: device value is not finite");
+            assert!(host.is_finite(), "{label}: host value is not finite");
+            let scale = host.abs().max(1.0);
+            assert!(
+                (device - host).abs() / scale < 1e-6,
+                "{label}: got {device} want {host}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_row_score_replays_through_a_cuda_graph() {
+        if !testkit::device_present("compact row score graph replay qualification") {
+            return;
+        }
+        use crate::kernels::cuda::context::CapturePlan;
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let values = [2.0_f32, -f32::INFINITY, 1.0, 0.0, -1.0, -2.0, -3.0, -4.0];
+        let n = values.len();
+        let row = testkit::upload_f32(&ctx, &values);
+        let out = testkit::upload_filled(&ctx, 0, 60);
+        let row_range = row.range(0, n * 4).expect("row");
+        let out_range = out.range(0, 60).expect("out");
+        // Warm the module eagerly; a first launch loads it, which a capture forbids.
+        ctx.row_score_launch(&stream, row_range, n, 2, out_range)
+            .expect("warm");
+        stream.synchronize().expect("drain");
+        let pins = [&row, &out];
+        let (graph, ()) = ctx
+            .capture(
+                &stream,
+                CapturePlan {
+                    pins: &pins,
+                    holds: Vec::new(),
+                },
+                || ctx.row_score_launch(&stream, row_range, n, 2, out_range),
+            )
+            .expect("capture");
+        for _ in 0..3 {
+            graph.launch(&stream).expect("replay");
+            stream.synchronize().expect("replay drain");
+            let mut bytes = [0u8; 60];
+            ctx.download(&out, &mut bytes).expect("read");
+            let selected = f32::from_le_bytes(bytes[40..44].try_into().expect("selected"));
+            let entropy = f32::from_le_bytes(bytes[44..48].try_into().expect("entropy"));
+            let margin = f32::from_le_bytes(bytes[48..52].try_into().expect("margin"));
+            assert!(selected.is_finite() && entropy.is_finite() && margin.is_finite());
+            assert_eq!(
+                u32::from_le_bytes(bytes[56..60].try_into().expect("status")),
+                0
+            );
+        }
     }
 }
