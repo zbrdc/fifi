@@ -80,7 +80,7 @@ use crate::family::prefill::mlx::PREFILL_CANDIDATES;
 use crate::{
     EngError,
     family::{
-        executor::{ExecutorOps, GenerationState},
+        executor::{ExecutorOps, GenerationState, score_serial_rows},
         mlx_budget::DeviceBudget,
         mlx_report::{MlxExecutionPlan, MlxPrefillMemory, PrefillReason},
         qwen::qwen36::{
@@ -91,6 +91,7 @@ use crate::{
             },
         },
         sampler::Sampler,
+        scoring::{ScoreOutput, ScoreRequest},
         session::{
             DecodePreparation, DecodeSession, Limits, PrefixSlot, SaveKind, ShadowLcp, StoreLimits,
             TokenStepper, check_prompt, sample_logits, shadow_block_lcp_enabled,
@@ -106,6 +107,7 @@ use crate::{
     tokenizer::DecodeBatch,
     weights::StreamedCheckpoint,
 };
+use std::sync::atomic::AtomicBool;
 use std::{ops::ControlFlow, path::Path};
 
 // The largest planned chunk is the most rows that the decoder accepts. The build fails if they differ.
@@ -1728,6 +1730,39 @@ impl ExecutorOps for Q36Executor {
         self.prefix_uncached = 0;
         self.prefix_shadow = None;
         Ok(())
+    }
+
+    fn supports_score(&self) -> bool {
+        true
+    }
+
+    /// Scores through the same resident step the decode path uses. The worker serializes the job,
+    /// so the session is reset and no other request shares the resident state.
+    fn score(
+        &mut self,
+        st: &mut Q36Session,
+        request: &ScoreRequest,
+        cancel: &AtomicBool,
+    ) -> Result<ScoreOutput> {
+        if request.prompt.is_empty() {
+            return Err(EngError::BadRequest(
+                "score: the prompt needs at least one token".into(),
+            ));
+        }
+        let total = request
+            .prompt
+            .len()
+            .checked_add(request.continuation.len())
+            .ok_or_else(|| EngError::BadRequest("score: the context length overflows".into()))?;
+        self.check_prompt(total)?;
+        self.reset(st)?;
+        let Q36Session { state, .. } = st;
+        let (mut step, limits) = self.split(state);
+        step.set_request_budget(
+            total,
+            Some(u32::try_from(request.continuation.len()).unwrap_or(u32::MAX)),
+        );
+        score_serial_rows(&mut step, request, cancel, limits.sampler_vocab)
     }
 
     /// Feeds the prompt rows of one piece. After any error the caller must reset the session
