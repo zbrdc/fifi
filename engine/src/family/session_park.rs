@@ -18073,6 +18073,7 @@ mod tests {
         let late_acct = late_store
             .nvme_physical_accounting()
             .expect("late nvme accounting present");
-        assert_eq!(late_acct.live_slots, 0);
+        assert_eq!(late_acct.logical_payload_bytes, 0);
+        assert_eq!(late_acct.aligned_extent_bytes, 0);
     }
 }
