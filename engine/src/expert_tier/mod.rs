@@ -52,10 +52,12 @@ pub use plan::{
 pub use report::{TierReport, TokenSplit};
 pub use residency::{
     BlockBacking, BlockDescriptor, BlockGranularity, BlockReaderKind, BlockSlotState,
-    CoalesceSummary, CoalescedTransfer, Coverage, LayerBlockMode, LayerBlockTable,
-    LayerOccupancySnapshot, LogicalBlockId, LogicalBlockKind, Placement, Residency, TransferSpan,
-    check_all_invariants, expire_all_staging, plan_coalesced_slot_copies, plan_coalesced_transfers,
-    publish_all_ready, sum_indexed_occupancy_snapshots, sum_occupancy_snapshots,
+    CoalesceSummary, CoalescedTransfer, Coverage, InPlaceIdentityPlan, InPlaceIdentityStep,
+    InPlaceTailEvacuationPlan, LayerBlockMode, LayerBlockTable, LayerOccupancySnapshot,
+    LogicalBlockId, LogicalBlockKind, Placement, Residency, TransferSpan, check_all_invariants,
+    expire_all_staging, plan_coalesced_slot_copies, plan_coalesced_transfers,
+    plan_in_place_identity_cycles, plan_in_place_tail_evacuation, publish_all_ready,
+    sum_indexed_occupancy_snapshots, sum_occupancy_snapshots,
 };
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) use residency::{

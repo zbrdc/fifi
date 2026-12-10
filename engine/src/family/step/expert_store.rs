@@ -3354,6 +3354,7 @@ impl CompactedExpertStore {
             expert_bytes: entry.expert_bytes(),
             slot_row_bytes: (n_experts as u64).saturating_mul(std::mem::size_of::<i32>() as u64),
             active_readers: entry.active_readers(),
+            vmm_in_place: None,
         };
         (cand, target_kept)
     }
@@ -3967,6 +3968,12 @@ impl CompactedExpertStore {
                 return Ok(());
             }
             LayerMigrationMode::FastD2dCompact | LayerMigrationMode::HostStagedLowVramShrink => {}
+            LayerMigrationMode::VmmInPlaceCompact | LayerMigrationMode::VmmInPlaceFull => {
+                return Err(EngError::BadRequest(
+                    "expert_store: VMM in-place expert migration requested without VMM-backed stacks"
+                        .into(),
+                ));
+            }
         }
 
         // Case 2: Compact or resize `LayerResidency::Compacted` to `target_kept.len()` slots.

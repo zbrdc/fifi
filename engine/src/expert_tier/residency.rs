@@ -317,6 +317,337 @@ pub fn plan_coalesced_slot_copies(
     Ok(plan_coalesced_transfers(&spans, max_chunk_bytes))
 }
 
+/// Conflict-free in-place slot compaction/resize plan for a fixed-VA VMM expert bank.
+///
+/// Surviving experts already residing in `[0..target_slots)` stay in place with zero device
+/// copies. Surviving experts residing in tail slots `>= target_slots` evacuate into evicted holes
+/// `< target_slots` via strictly disjoint `(src_slot, dst_slot)` D2D copies (`src_slot >=
+/// target_slots` and `dst_slot < target_slots`). Kept experts not currently resident anywhere are
+/// returned in `host_uploads` for H2D upload into remaining holes `< target_slots`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InPlaceTailEvacuationPlan {
+    /// Resulting resident expert ID at each slot `0..target_slots`.
+    pub new_slot_to_expert: Vec<u16>,
+    /// Resulting expert-to-slot table of length `n_experts` (`-1` when evicted).
+    pub new_expert_to_slot: Vec<i32>,
+    /// Strictly disjoint `(src_slot, dst_slot)` tail-to-hole D2D copies sorted by `src_slot`.
+    pub d2d_copies: Vec<(usize, usize)>,
+    /// Missing kept experts `(expert_id, dst_slot)` to upload from host backing into holes.
+    pub host_uploads: Vec<(u16, usize)>,
+    /// Surviving experts preserved in their current slot without copying.
+    pub kept_in_place: usize,
+}
+
+/// Computes a zero-replacement-bank, conflict-free in-place compaction or resize plan for a
+/// uniform-stride expert bank (`Group C C4`).
+///
+/// `old_slot_to_expert` describes the current occupant of each physical slot `0..old_slots`
+/// (pass identity `[Some(0), Some(1), ..., Some(n_experts - 1)]` when compacting a `Full` layer).
+/// `target_kept` lists the unique expert IDs that must remain resident in `[0..target_kept.len())`.
+pub fn plan_in_place_tail_evacuation(
+    n_experts: usize,
+    old_slot_to_expert: &[Option<u16>],
+    target_kept: &[u16],
+) -> Result<InPlaceTailEvacuationPlan, EngError> {
+    if n_experts > usize::from(u16::MAX) + 1 {
+        return Err(EngError::BadRequest(format!(
+            "in_place_tail_evacuation: n_experts {n_experts} exceeds u16 domain"
+        )));
+    }
+    if old_slot_to_expert.len() > n_experts {
+        return Err(EngError::BadRequest(format!(
+            "in_place_tail_evacuation: old_slots {} > n_experts {n_experts}",
+            old_slot_to_expert.len()
+        )));
+    }
+    if target_kept.len() > n_experts {
+        return Err(EngError::BadRequest(format!(
+            "in_place_tail_evacuation: target_kept {} > n_experts {n_experts}",
+            target_kept.len()
+        )));
+    }
+
+    let mut old_pos: Vec<Option<usize>> = vec![None; n_experts];
+    for (slot, &occ) in old_slot_to_expert.iter().enumerate() {
+        let Some(e_u16) = occ else {
+            continue;
+        };
+        let e = usize::from(e_u16);
+        if e >= n_experts {
+            return Err(EngError::BadRequest(format!(
+                "in_place_tail_evacuation: old slot {slot} expert {e} >= n_experts {n_experts}"
+            )));
+        }
+        if let Some(prev) = old_pos[e] {
+            return Err(EngError::BadRequest(format!(
+                "in_place_tail_evacuation: duplicate resident expert {e} in slots {prev} and {slot}"
+            )));
+        }
+        old_pos[e] = Some(slot);
+    }
+
+    let mut want = vec![false; n_experts];
+    for &e_u16 in target_kept {
+        let e = usize::from(e_u16);
+        if e >= n_experts {
+            return Err(EngError::BadRequest(format!(
+                "in_place_tail_evacuation: target expert {e} >= n_experts {n_experts}"
+            )));
+        }
+        if want[e] {
+            return Err(EngError::BadRequest(format!(
+                "in_place_tail_evacuation: duplicate target expert {e}"
+            )));
+        }
+        want[e] = true;
+    }
+
+    let target_slots = target_kept.len();
+    let mut assigned: Vec<Option<u16>> = vec![None; target_slots];
+    let mut free_holes: Vec<usize> = Vec::new();
+    let mut kept_in_place = 0usize;
+
+    for (slot, dest) in assigned.iter_mut().enumerate() {
+        if let Some(Some(e_u16)) = old_slot_to_expert.get(slot).copied()
+            && want[usize::from(e_u16)]
+        {
+            *dest = Some(e_u16);
+            kept_in_place += 1;
+        } else {
+            free_holes.push(slot);
+        }
+    }
+
+    let mut tail_sources: Vec<(usize, u16)> = Vec::new();
+    for (tail_slot, &occ) in old_slot_to_expert.iter().enumerate().skip(target_slots) {
+        if let Some(e_u16) = occ
+            && want[usize::from(e_u16)]
+        {
+            tail_sources.push((tail_slot, e_u16));
+        }
+    }
+
+    let mut missing_experts: Vec<u16> = Vec::new();
+    for (e, &is_wanted) in want.iter().enumerate() {
+        if is_wanted && old_pos[e].is_none() {
+            missing_experts.push(e as u16);
+        }
+    }
+
+    debug_assert_eq!(tail_sources.len() + missing_experts.len(), free_holes.len());
+
+    let mut d2d_copies = Vec::with_capacity(tail_sources.len());
+    for ((src_slot, e_u16), &dst_slot) in tail_sources.iter().copied().zip(free_holes.iter()) {
+        d2d_copies.push((src_slot, dst_slot));
+        assigned[dst_slot] = Some(e_u16);
+    }
+
+    let mut host_uploads = Vec::with_capacity(missing_experts.len());
+    for (e_u16, &dst_slot) in missing_experts
+        .iter()
+        .copied()
+        .zip(free_holes.iter().skip(tail_sources.len()))
+    {
+        host_uploads.push((e_u16, dst_slot));
+        assigned[dst_slot] = Some(e_u16);
+    }
+
+    let mut new_slot_to_expert = Vec::with_capacity(target_slots);
+    let mut new_expert_to_slot = vec![-1i32; n_experts];
+    for (slot, occ) in assigned.into_iter().enumerate() {
+        let e_u16 = occ.ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "in_place_tail_evacuation: internal unassigned slot {slot}"
+            ))
+        })?;
+        new_slot_to_expert.push(e_u16);
+        new_expert_to_slot[usize::from(e_u16)] = slot as i32;
+    }
+
+    Ok(InPlaceTailEvacuationPlan {
+        new_slot_to_expert,
+        new_expert_to_slot,
+        d2d_copies,
+        host_uploads,
+        kept_in_place,
+    })
+}
+
+/// One sequential D2D step in an [`InPlaceIdentityPlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InPlaceIdentityStep {
+    /// Non-overlapping single-slot D2D move inside the fixed-VA bank.
+    SlotToSlot { src_slot: usize, dst_slot: usize },
+    /// Save `src_slot` into an external 1-expert scratch buffer (used only when all `n_experts`
+    /// are simultaneously resident in a non-identity permutation with zero evicted slots).
+    SaveToScratch { src_slot: usize },
+    /// Restore the external 1-expert scratch buffer into `dst_slot`.
+    RestoreFromScratch { dst_slot: usize },
+}
+
+/// Complete in-place identity restoration plan mapping every resident expert back to `slot ==
+/// expert_id` without allocating a replacement bank (`Group C C4`).
+///
+/// Open chains unwind in reverse with zero scratch. When at least one expert is evicted (always
+/// true when restoring any compacted bank with `old_slots < n_experts`), directed cycles reuse an
+/// evicted in-bank slot as zero-VRAM temporary scratch before `host_uploads` populate evicted
+/// experts into their identity slots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InPlaceIdentityPlan {
+    /// Ordered D2D copy steps bringing every currently resident expert to its identity slot.
+    pub steps: Vec<InPlaceIdentityStep>,
+    /// Evicted experts to upload from host backing into their identity slots after `steps`.
+    pub host_uploads: Vec<u16>,
+    /// Resident experts already located at `slot == expert_id` (zero copies).
+    pub already_in_place: usize,
+    /// Number of directed cycles broken during in-place permutation.
+    pub cycle_count: usize,
+    /// Evicted in-bank slot reused as zero-VRAM cycle-breaking scratch, if any cycles existed.
+    pub in_bank_scratch_slot: Option<usize>,
+    /// `true` iff `SaveToScratch`/`RestoreFromScratch` steps require a 1-expert external buffer.
+    pub needs_external_scratch: bool,
+}
+
+/// Computes an in-place permutation plan restoring a compacted or permuted bank to identity layout
+/// (`slot e == expert e` for all `0..n_experts`).
+pub fn plan_in_place_identity_cycles(
+    n_experts: usize,
+    old_slot_to_expert: &[Option<u16>],
+) -> Result<InPlaceIdentityPlan, EngError> {
+    if n_experts > usize::from(u16::MAX) + 1 {
+        return Err(EngError::BadRequest(format!(
+            "in_place_identity_cycles: n_experts {n_experts} exceeds u16 domain"
+        )));
+    }
+    if old_slot_to_expert.len() > n_experts {
+        return Err(EngError::BadRequest(format!(
+            "in_place_identity_cycles: old_slots {} > n_experts {n_experts}",
+            old_slot_to_expert.len()
+        )));
+    }
+
+    let mut slot_occupant: Vec<Option<usize>> = vec![None; n_experts];
+    let mut expert_pos: Vec<Option<usize>> = vec![None; n_experts];
+    for (slot, &occ) in old_slot_to_expert.iter().enumerate() {
+        let Some(e_u16) = occ else {
+            continue;
+        };
+        let e = usize::from(e_u16);
+        if e >= n_experts {
+            return Err(EngError::BadRequest(format!(
+                "in_place_identity_cycles: old slot {slot} expert {e} >= n_experts {n_experts}"
+            )));
+        }
+        if let Some(prev) = expert_pos[e] {
+            return Err(EngError::BadRequest(format!(
+                "in_place_identity_cycles: duplicate resident expert {e} in slots {prev} and {slot}"
+            )));
+        }
+        slot_occupant[slot] = Some(e);
+        expert_pos[e] = Some(slot);
+    }
+
+    let mut host_uploads = Vec::new();
+    let mut already_in_place = 0usize;
+    for (e, &pos) in expert_pos.iter().enumerate() {
+        match pos {
+            None => host_uploads.push(e as u16),
+            Some(slot) if slot == e => already_in_place += 1,
+            Some(_) => {}
+        }
+    }
+
+    let mut steps = Vec::new();
+
+    // Phase 1: Unwind every open chain starting from every currently empty slot (`slot_occupant[v]
+    // == None`). Walking backwards along `src = expert_pos[cur]` places every chain member directly
+    // into its identity slot with zero scratch and leaves every evicted expert slot empty.
+    for start in 0..n_experts {
+        if slot_occupant[start].is_some() {
+            continue;
+        }
+        let mut cur = start;
+        while let Some(src) = expert_pos[cur] {
+            debug_assert_ne!(src, cur);
+            steps.push(InPlaceIdentityStep::SlotToSlot {
+                src_slot: src,
+                dst_slot: cur,
+            });
+            slot_occupant[cur] = Some(cur);
+            expert_pos[cur] = Some(cur);
+            slot_occupant[src] = None;
+            cur = src;
+        }
+    }
+
+    // Phase 2: Every remaining misplaced expert belongs to a pure directed cycle. Reuse the first
+    // evicted expert slot (guaranteed empty after Phase 1 and untouched by any cycle) as zero-VRAM
+    // scratch; only pure full-bank permutations with zero evicted slots need 1-expert external scratch.
+    let candidate_scratch = host_uploads.first().map(|&e| usize::from(e));
+    let mut cycle_count = 0usize;
+    let mut used_in_bank_scratch = None;
+    let mut needs_external_scratch = false;
+
+    for start in 0..n_experts {
+        let Some(exp_at_start) = slot_occupant[start] else {
+            continue;
+        };
+        if exp_at_start == start {
+            continue;
+        }
+        cycle_count += 1;
+        if let Some(scratch) = candidate_scratch {
+            debug_assert!(slot_occupant[scratch].is_none());
+            steps.push(InPlaceIdentityStep::SlotToSlot {
+                src_slot: start,
+                dst_slot: scratch,
+            });
+            used_in_bank_scratch = Some(scratch);
+        } else {
+            steps.push(InPlaceIdentityStep::SaveToScratch { src_slot: start });
+            needs_external_scratch = true;
+        }
+        slot_occupant[start] = None;
+
+        let mut cur = start;
+        while cur != exp_at_start {
+            let src = expert_pos[cur].ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "in_place_identity_cycles: broken cycle predecessor for slot {cur}"
+                ))
+            })?;
+            steps.push(InPlaceIdentityStep::SlotToSlot {
+                src_slot: src,
+                dst_slot: cur,
+            });
+            slot_occupant[cur] = Some(cur);
+            expert_pos[cur] = Some(cur);
+            slot_occupant[src] = None;
+            cur = src;
+        }
+
+        if let Some(scratch) = candidate_scratch {
+            steps.push(InPlaceIdentityStep::SlotToSlot {
+                src_slot: scratch,
+                dst_slot: cur,
+            });
+        } else {
+            steps.push(InPlaceIdentityStep::RestoreFromScratch { dst_slot: cur });
+        }
+        slot_occupant[cur] = Some(exp_at_start);
+        expert_pos[exp_at_start] = Some(cur);
+    }
+
+    Ok(InPlaceIdentityPlan {
+        steps,
+        host_uploads,
+        already_in_place,
+        cycle_count,
+        in_bank_scratch_slot: used_in_bank_scratch,
+        needs_external_scratch,
+    })
+}
+
 /// Enqueues coalesced pinned-to-device DMA copies for uniform-stride `(src_slot, dst_slot)` pairs
 /// bounded by `max_chunk_bytes`, returning the coalescing summary. Validates every run's source and
 /// destination bounds before enqueuing the first transfer so validation errors never partially
@@ -2484,5 +2815,219 @@ mod tests {
         let indexed_only = sum_indexed_occupancy_snapshots([&full_table, &indexed_table]);
         assert_eq!(indexed_only.resident_blocks, 4);
         assert_eq!(indexed_only.resident_bytes, 4 * 512 * 1024);
+    }
+
+    fn simulate_tail_evacuation(
+        n_experts: usize,
+        initial: &[Option<u16>],
+        plan: &InPlaceTailEvacuationPlan,
+    ) -> Vec<u16> {
+        let target_slots = plan.new_slot_to_expert.len();
+        let mut bank: Vec<Option<u16>> = vec![None; initial.len().max(target_slots)];
+        bank[..initial.len()].copy_from_slice(initial);
+        // Verify all d2d_copies are strictly disjoint tail -> hole moves.
+        let mut srcs = std::collections::BTreeSet::new();
+        let mut dsts = std::collections::BTreeSet::new();
+        for &(src, dst) in &plan.d2d_copies {
+            assert!(
+                src >= target_slots,
+                "src {src} must be in tail >= {target_slots}"
+            );
+            assert!(
+                dst < target_slots,
+                "dst {dst} must be in prefix < {target_slots}"
+            );
+            assert!(srcs.insert(src), "duplicate d2d src {src}");
+            assert!(dsts.insert(dst), "duplicate d2d dst {dst}");
+            bank[dst] = bank[src];
+        }
+        for &(expert, dst) in &plan.host_uploads {
+            assert!(
+                dst < target_slots,
+                "upload dst {dst} must be < {target_slots}"
+            );
+            assert!(
+                dsts.insert(dst),
+                "host upload collided with d2d/upload dst {dst}"
+            );
+            bank[dst] = Some(expert);
+        }
+        bank.truncate(target_slots);
+        let result: Vec<u16> = bank.into_iter().map(|o| o.expect("slot filled")).collect();
+        assert_eq!(result, plan.new_slot_to_expert);
+        for (e, &slot) in plan.new_expert_to_slot.iter().enumerate() {
+            if slot >= 0 {
+                assert_eq!(result[slot as usize], e as u16);
+            }
+        }
+        assert_eq!(
+            plan.new_expert_to_slot.iter().filter(|&&s| s >= 0).count(),
+            target_slots
+        );
+        assert_eq!(plan.new_expert_to_slot.len(), n_experts);
+        result
+    }
+
+    fn simulate_identity_restore(
+        n_experts: usize,
+        initial: &[Option<u16>],
+        plan: &InPlaceIdentityPlan,
+    ) {
+        let mut bank: Vec<Option<u16>> = vec![None; n_experts];
+        bank[..initial.len()].copy_from_slice(initial);
+        let mut scratch: Option<u16> = None;
+        for &step in &plan.steps {
+            match step {
+                InPlaceIdentityStep::SlotToSlot { src_slot, dst_slot } => {
+                    assert_ne!(src_slot, dst_slot);
+                    let val = bank[src_slot].take().expect("SlotToSlot src occupied");
+                    assert!(
+                        bank[dst_slot].is_none(),
+                        "SlotToSlot dst {dst_slot} must be empty before write"
+                    );
+                    bank[dst_slot] = Some(val);
+                }
+                InPlaceIdentityStep::SaveToScratch { src_slot } => {
+                    assert!(scratch.is_none(), "external scratch already occupied");
+                    scratch = Some(bank[src_slot].take().expect("SaveToScratch src occupied"));
+                }
+                InPlaceIdentityStep::RestoreFromScratch { dst_slot } => {
+                    assert!(bank[dst_slot].is_none(), "RestoreFromScratch dst occupied");
+                    bank[dst_slot] = Some(scratch.take().expect("external scratch empty"));
+                }
+            }
+        }
+        assert!(scratch.is_none(), "external scratch must be empty at end");
+        for &e in &plan.host_uploads {
+            let idx = usize::from(e);
+            assert!(bank[idx].is_none(), "upload slot {idx} already occupied");
+            bank[idx] = Some(e);
+        }
+        for (e, occ) in bank.into_iter().enumerate() {
+            assert_eq!(occ, Some(e as u16), "slot {e} failed identity restore");
+        }
+    }
+
+    #[test]
+    fn c4_in_place_tail_evacuation_and_identity_cycles_edge_cases_and_fuzz() {
+        // 1. Qwen3.6 256 -> 232 -> 256 round-trip: evict 24 experts, move <= 24 tail experts,
+        //    restore with zero cycles and zero external scratch.
+        let full_256: Vec<Option<u16>> = (0..256u16).map(Some).collect();
+        let evicted_24: std::collections::BTreeSet<u16> = (0..24u16).map(|i| i * 10).collect();
+        let kept_232: Vec<u16> = (0..256u16).filter(|e| !evicted_24.contains(e)).collect();
+        let evac = plan_in_place_tail_evacuation(256, &full_256, &kept_232).expect("evac 256->232");
+        assert_eq!(evac.host_uploads.len(), 0);
+        assert!(evac.d2d_copies.len() <= 24, "at most 24 tail moves");
+        assert!(evac.kept_in_place >= 208);
+        let after_232 = simulate_tail_evacuation(256, &full_256, &evac);
+        let after_232_opt: Vec<Option<u16>> = after_232.iter().copied().map(Some).collect();
+
+        let restore = plan_in_place_identity_cycles(256, &after_232_opt).expect("restore 232->256");
+        assert_eq!(restore.cycle_count, 0);
+        assert!(!restore.needs_external_scratch);
+        assert_eq!(restore.in_bank_scratch_slot, None);
+        assert_eq!(restore.host_uploads.len(), 24);
+        assert_eq!(restore.steps.len(), evac.d2d_copies.len());
+        simulate_identity_restore(256, &after_232_opt, &restore);
+
+        // 2. Multi-step shrink -> partial grow -> full restore (`256 -> 192 -> 216 -> 256`).
+        let kept_192: Vec<u16> = (0..256u16).filter(|e| e % 4 != 1).collect();
+        let p1 = plan_in_place_tail_evacuation(256, &full_256, &kept_192).expect("256->192");
+        let s1: Vec<Option<u16>> = simulate_tail_evacuation(256, &full_256, &p1)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let kept_216: Vec<u16> = (0..256u16).filter(|e| e % 4 != 1 || *e < 96).collect();
+        assert_eq!(kept_216.len(), 216);
+        let p2 = plan_in_place_tail_evacuation(256, &s1, &kept_216).expect("192->216");
+        assert_eq!(
+            p2.d2d_copies.len(),
+            0,
+            "pure growth needs zero tail evacuations"
+        );
+        assert_eq!(p2.host_uploads.len(), 24);
+        let s2: Vec<Option<u16>> = simulate_tail_evacuation(256, &s1, &p2)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let p3 = plan_in_place_identity_cycles(256, &s2).expect("216->256");
+        assert!(!p3.needs_external_scratch);
+        simulate_identity_restore(256, &s2, &p3);
+
+        // 3. Explicit cycle + chain mixed bank with 1 evicted expert -> zero external scratch!
+        let mixed = [Some(1u16), Some(0u16), Some(3u16)];
+        let mixed_plan = plan_in_place_identity_cycles(4, &mixed).expect("mixed 4");
+        assert_eq!(mixed_plan.cycle_count, 1);
+        assert_eq!(mixed_plan.in_bank_scratch_slot, Some(2));
+        assert!(!mixed_plan.needs_external_scratch);
+        assert_eq!(mixed_plan.host_uploads, vec![2]);
+        simulate_identity_restore(4, &mixed, &mixed_plan);
+
+        // 4. Full derangement with zero evicted experts -> uses external 1-expert scratch.
+        let deranged = [Some(1u16), Some(2u16), Some(0u16), Some(4u16), Some(3u16)];
+        let der_plan = plan_in_place_identity_cycles(5, &deranged).expect("deranged 5");
+        assert_eq!(der_plan.cycle_count, 2);
+        assert_eq!(der_plan.in_bank_scratch_slot, None);
+        assert!(der_plan.needs_external_scratch);
+        assert!(der_plan.host_uploads.is_empty());
+        simulate_identity_restore(5, &deranged, &der_plan);
+
+        // 5. Boundary edge cases: n=0, n=1, all evicted, validation errors.
+        let empty = plan_in_place_identity_cycles(0, &[]).expect("n=0");
+        assert!(empty.steps.is_empty() && empty.host_uploads.is_empty());
+        let one_evicted = plan_in_place_identity_cycles(1, &[]).expect("n=1 empty");
+        simulate_identity_restore(1, &[], &one_evicted);
+        assert!(plan_in_place_tail_evacuation(4, &[Some(0), Some(0)], &[0]).is_err());
+        assert!(plan_in_place_tail_evacuation(4, &[Some(4)], &[0]).is_err());
+        assert!(plan_in_place_tail_evacuation(4, &[Some(0)], &[1, 1]).is_err());
+        assert!(plan_in_place_identity_cycles(4, &[Some(2), Some(2)]).is_err());
+        assert!(
+            plan_in_place_identity_cycles(4, &[Some(0), Some(1), Some(2), Some(3), Some(0)])
+                .is_err()
+        );
+
+        // 6. Deterministic PRNG fuzz across 1,024 random permutations, multi-resizes, and restores.
+        let mut seed = 0x51a7_c4e2_9b3d_1047u64;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+        for case in 0..1024usize {
+            let n = 1 + (next_u64() as usize % 48);
+            let mut perm: Vec<u16> = (0..n as u16).collect();
+            for i in (1..n).rev() {
+                let j = next_u64() as usize % (i + 1);
+                perm.swap(i, j);
+            }
+            let old_len = next_u64() as usize % (n + 1);
+            let mut old: Vec<Option<u16>> = Vec::with_capacity(old_len);
+            for &e in perm.iter().take(old_len) {
+                if case % 5 == 0 && next_u64() % 4 == 0 {
+                    old.push(None);
+                } else {
+                    old.push(Some(e));
+                }
+            }
+            let id_plan = plan_in_place_identity_cycles(n, &old).expect("fuzz identity");
+            if old.iter().filter(|o| o.is_some()).count() < n {
+                assert!(!id_plan.needs_external_scratch);
+            }
+            simulate_identity_restore(n, &old, &id_plan);
+
+            let mut target_pool: Vec<u16> = (0..n as u16).collect();
+            for i in (1..n).rev() {
+                let j = next_u64() as usize % (i + 1);
+                target_pool.swap(i, j);
+            }
+            let target_len = next_u64() as usize % (n + 1);
+            let target = &target_pool[..target_len];
+            let evac_plan = plan_in_place_tail_evacuation(n, &old, target).expect("fuzz evac");
+            let post_evac = simulate_tail_evacuation(n, &old, &evac_plan);
+            let post_opt: Vec<Option<u16>> = post_evac.into_iter().map(Some).collect();
+            let post_id = plan_in_place_identity_cycles(n, &post_opt).expect("fuzz post-evac id");
+            simulate_identity_restore(n, &post_opt, &post_id);
+        }
     }
 }

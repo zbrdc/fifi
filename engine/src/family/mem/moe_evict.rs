@@ -1435,6 +1435,14 @@ pub(crate) enum LayerMigrationMode {
     FastD2dCompact,
     /// Explicitly armed fenced host-staged shrink (`FIFI_MOE_EVICT_LOW_VRAM_SHRINK=1`).
     HostStagedLowVramShrink,
+    /// Non-destructive fixed-VA CUDA VMM in-place compaction/resize (`Group C C4`): evacuates
+    /// surviving tail experts into evicted holes with zero replacement bank and unmaps freed tail
+    /// physical granules (or maps only delta granules on partial growth).
+    VmmInPlaceCompact,
+    /// Non-destructive fixed-VA CUDA VMM in-place full identity restoration (`Group C C4`): maps
+    /// only delta physical granules, unwinds open chains and cycles in place with zero replacement
+    /// bank and zero host-RAM full-layer staging, and uploads evicted experts into identity slots.
+    VmmInPlaceFull,
 }
 
 /// Exact physical/accounting reason a planned expert migration cannot safely execute.
@@ -1587,6 +1595,64 @@ impl MigrationInfeasibility {
     }
 }
 
+/// Physical VMM slab geometry for a layer backed by per-stack `DeviceVmmBuffer`s (`Group C C4`).
+///
+/// Present on [`LayerMigrationCandidate`] only when every weight stack in the layer is backed by
+/// an eligible `DeviceVmmBuffer` (explicit `FIFI_CUDA_VMM=1`, non-zero runtime-queried driver
+/// allocation granularity). When `None`, feasibility preserves conventional `FastD2d*` /
+/// `HostStaged*` planning verbatim.
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VmmInPlaceLayerGeometry {
+    /// Runtime-queried CUDA VMM allocation granularity (`bytes`, never hardcoded).
+    pub(crate) granule_bytes: u64,
+    /// Per-expert byte stride of each weight stack (`[gate, up, down]`; unused stacks = `0` for
+    /// 2-stack architectures such as `[w13, w2]`).
+    pub(crate) stack_slice_bytes: [u64; 3],
+    /// Current logical slot count resident in the layer (`n_experts` when `Full`).
+    pub(crate) current_slots: usize,
+    /// Currently mapped physical VMM bytes across all weight stacks (excluding `slot_row_dev`).
+    pub(crate) current_mapped_bank_bytes: u64,
+}
+
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+impl VmmInPlaceLayerGeometry {
+    /// Physical VMM bytes required across all active weight stacks for `slots` experts, rounding
+    /// each stack independently up to `granule_bytes`.
+    pub(crate) fn bank_mapped_bytes_for_slots(self, slots: usize) -> Option<u64> {
+        if self.granule_bytes == 0 {
+            return None;
+        }
+        let mut total = 0u64;
+        let slots_u64 = slots as u64;
+        for slice in self.stack_slice_bytes {
+            if slice == 0 {
+                continue;
+            }
+            let logical = slice.checked_mul(slots_u64)?;
+            let rem = logical % self.granule_bytes;
+            let mapped = if rem == 0 {
+                logical
+            } else {
+                logical.checked_add(self.granule_bytes - rem)?
+            };
+            total = total.checked_add(mapped)?;
+        }
+        Some(total)
+    }
+
+    /// Physical VMM bytes stranded in trailing partial granules across all stacks at `slots`.
+    pub(crate) fn stranded_bytes_for_slots(self, slots: usize) -> Option<u64> {
+        let mapped = self.bank_mapped_bytes_for_slots(slots)?;
+        let mut logical_total = 0u64;
+        let slots_u64 = slots as u64;
+        for slice in self.stack_slice_bytes {
+            logical_total = logical_total.checked_add(slice.checked_mul(slots_u64)?)?;
+        }
+        Some(mapped.saturating_sub(logical_total))
+    }
+}
+
 /// Authoritative layer geometry & residency inputs shared between pre-disruption feasibility
 /// checks and [`CompactedExpertStore::migrate_layer`].
 #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
@@ -1601,14 +1667,19 @@ pub(crate) struct LayerMigrationCandidate {
     pub(crate) expert_bytes: u64,
     pub(crate) slot_row_bytes: u64,
     pub(crate) active_readers: u32,
+    pub(crate) vmm_in_place: Option<VmmInPlaceLayerGeometry>,
 }
 
 #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
 impl LayerMigrationCandidate {
     /// Destination device allocation bytes for this layer (`full_bytes` for Full, `new_bytes +
-    /// slot_row_bytes` for Compacted).
-    pub(crate) const fn destination_vram_bytes(self) -> u64 {
-        let bank = self.expert_bytes.saturating_mul(self.target_slots as u64);
+    /// slot_row_bytes` for Compacted; rounded per stack to runtime VMM granularity when
+    /// `vmm_in_place` is active, keeping `slot_row_bytes` unrounded as a conventional buffer).
+    pub(crate) fn destination_vram_bytes(self) -> u64 {
+        let bank = self
+            .vmm_in_place
+            .and_then(|vmm| vmm.bank_mapped_bytes_for_slots(self.target_slots))
+            .unwrap_or_else(|| self.expert_bytes.saturating_mul(self.target_slots as u64));
         if self.target_slots == self.n_experts {
             bank
         } else {
@@ -1710,6 +1781,21 @@ pub(crate) fn decide_layer_migration_mode(
         if cand.already_full {
             return Ok(LayerMigrationMode::Noop);
         }
+        if let Some(vmm) = cand.vmm_in_place
+            && let Some(full_mapped) = vmm.bank_mapped_bytes_for_slots(cand.n_experts)
+        {
+            let delta_bytes = full_mapped.saturating_sub(vmm.current_mapped_bank_bytes);
+            let delta_req = delta_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
+            if avail_vram_bytes >= delta_req {
+                return Ok(LayerMigrationMode::VmmInPlaceFull);
+            }
+            return Err(MigrationInfeasibility::InsufficientVramForRestore {
+                layer: cand.layer,
+                available_bytes: avail_vram_bytes,
+                full_required_bytes: delta_req,
+                delta_required_bytes: delta_req,
+            });
+        }
         let full_bytes = cand.expert_bytes.saturating_mul(cand.n_experts as u64);
         let fast_req = full_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
         if avail_vram_bytes >= fast_req {
@@ -1732,6 +1818,55 @@ pub(crate) fn decide_layer_migration_mode(
             });
         }
         return Ok(LayerMigrationMode::HostStagedFullRestore);
+    }
+
+    if let Some(vmm) = cand.vmm_in_place
+        && let Some(new_mapped) = vmm.bank_mapped_bytes_for_slots(cand.target_slots)
+    {
+        let slot_row_extra = if cand.already_full {
+            cand.slot_row_bytes
+        } else {
+            0
+        };
+        if cand.target_slots < vmm.current_slots {
+            // Non-destructive VMM in-place shrink: refuses before graph invalidation whenever
+            // evicted experts stay inside the same physical granules and free <= `slot_row_extra`.
+            let gross_freed = vmm.current_mapped_bank_bytes.saturating_sub(new_mapped);
+            if gross_freed <= slot_row_extra {
+                let net_i64 = (i128::from(gross_freed) - i128::from(slot_row_extra))
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                    as i64;
+                return Err(MigrationInfeasibility::InsufficientNetRecovery {
+                    gross_freed_bytes: gross_freed,
+                    staging_bytes: slot_row_extra,
+                    net_recovery_bytes: net_i64,
+                });
+            }
+            if avail_vram_bytes < slot_row_extra {
+                return Err(MigrationInfeasibility::InsufficientVramForGrowth {
+                    layer: cand.layer,
+                    available_bytes: avail_vram_bytes,
+                    required_bytes: slot_row_extra,
+                });
+            }
+            return Ok(LayerMigrationMode::VmmInPlaceCompact);
+        }
+        // Compacted in-place growth / resize: only map newly crossed physical granules.
+        let delta_bytes = new_mapped
+            .saturating_sub(vmm.current_mapped_bank_bytes)
+            .saturating_add(slot_row_extra);
+        if delta_bytes == 0 {
+            return Ok(LayerMigrationMode::VmmInPlaceCompact);
+        }
+        let req = delta_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
+        if avail_vram_bytes >= req {
+            return Ok(LayerMigrationMode::VmmInPlaceCompact);
+        }
+        return Err(MigrationInfeasibility::InsufficientVramForGrowth {
+            layer: cand.layer,
+            available_bytes: avail_vram_bytes,
+            required_bytes: req,
+        });
     }
 
     let new_bytes = cand.expert_bytes.saturating_mul(cand.target_slots as u64);
@@ -1805,10 +1940,20 @@ pub(crate) fn assess_migration_plan_feasibility(
     for &cand in ordered_candidates {
         match decide_layer_migration_mode(cand, avail, input.low_vram_shrink, &mut host_admit) {
             Ok(LayerMigrationMode::Noop) => {}
-            Ok(_) => {
+            Ok(mode) => {
                 executable_layers += 1;
                 let dest = cand.destination_vram_bytes();
-                estimated_migration_bytes = estimated_migration_bytes.saturating_add(dest);
+                let moved = match (mode, cand.vmm_in_place) {
+                    (LayerMigrationMode::VmmInPlaceCompact, Some(vmm)) => cand
+                        .expert_bytes
+                        .saturating_mul(vmm.current_slots.abs_diff(cand.target_slots) as u64),
+                    (LayerMigrationMode::VmmInPlaceFull, Some(vmm)) => cand
+                        .expert_bytes
+                        .saturating_mul(cand.n_experts.saturating_sub(vmm.current_slots) as u64)
+                        .saturating_mul(2),
+                    _ => dest,
+                };
+                estimated_migration_bytes = estimated_migration_bytes.saturating_add(moved);
                 let delta = i128::from(cand.old_vram_bytes) - i128::from(dest);
                 gross_vram_delta = (i128::from(gross_vram_delta) + delta)
                     .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
@@ -6963,6 +7108,7 @@ mod tests {
             expert_bytes,
             slot_row_bytes: 256 * 4,
             active_readers: 0,
+            vmm_in_place: None,
         };
         let base_in = PlanFeasibilityInput {
             free_vram_bytes: 410 << 20, // Slice 2B tight-VRAM window: < 448.75 MiB, >= 388.0 MiB
@@ -7078,6 +7224,7 @@ mod tests {
             expert_bytes,
             slot_row_bytes: 256 * 4,
             active_readers: 0,
+            vmm_in_place: None,
         };
         let restore_in = PlanFeasibilityInput {
             free_vram_bytes: 150 << 20, // + 60.75 MiB released staging = 210.75 MiB >= 108 + 64 MiB
@@ -7175,6 +7322,7 @@ mod tests {
                     expert_bytes,
                     slot_row_bytes,
                     active_readers: 0,
+                    vmm_in_place: None,
                 });
             }
             let add_vram = (if has_a { stage_a } else { 0 }) + (if has_b { stage_b } else { 0 });
@@ -7429,6 +7577,177 @@ mod tests {
             ReclaimDisposition::InfeasibleReclaim(
                 MigrationInfeasibility::LowVramShrinkDisabled { .. }
             )
+        ));
+    }
+
+    #[test]
+    fn c4_vmm_in_place_feasibility_clears_p1_tight_headroom_cliff_and_enforces_granularity() {
+        // Exact Qwen3.6-35B-A3B-Q4_K_M routed-layer geometry (`[576 KiB, 576 KiB, 576 KiB]` per
+        // expert = 1,769,472 B, 256 experts = 432 MiB) under RTX 3090 2 MiB VMM granule.
+        let slice = 589_824u64;
+        let expert_bytes = slice * 3;
+        let granule = 2u64 << 20;
+        let full_mapped = 432u64 << 20;
+        let cold_stage_vram = expert_bytes * 18 * 2; // 60.75 MiB
+        let full_vmm = VmmInPlaceLayerGeometry {
+            granule_bytes: granule,
+            stack_slice_bytes: [slice, slice, slice],
+            current_slots: 256,
+            current_mapped_bank_bytes: full_mapped,
+        };
+        assert_eq!(full_vmm.bank_mapped_bytes_for_slots(256), Some(full_mapped));
+        // 232 experts -> 130.5 MiB/stack -> rounds to 132 MiB/stack = 396 MiB total (4.5 MiB stranded).
+        assert_eq!(
+            full_vmm.bank_mapped_bytes_for_slots(232),
+            Some(396u64 << 20)
+        );
+        assert_eq!(
+            full_vmm.stranded_bytes_for_slots(232),
+            Some((396u64 << 20) - expert_bytes * 232)
+        );
+        // 255 experts -> 143.4375 MiB/stack -> STILL 144 MiB/stack = 432 MiB (0 granules freed!).
+        assert_eq!(full_vmm.bank_mapped_bytes_for_slots(255), Some(full_mapped));
+
+        // 1. P1 tight-VRAM refusal baseline: 120 MiB free (well below conventional ~455.5 MiB
+        //    FastD2dCompact cliff). Conventional refuses with LowVramShrinkDisabled; VMM in-place
+        //    succeeds across 3 layers (256 -> 232), freeing 3 * 36 MiB - 3 KiB - 60.75 MiB =
+        //    +47.25 MiB net physical VRAM with zero replacement bank and zero host staging RAM.
+        let make_cand =
+            |layer: usize, target_slots: usize, vmm: Option<VmmInPlaceLayerGeometry>| {
+                LayerMigrationCandidate {
+                    layer,
+                    n_experts: 256,
+                    top_k: 8,
+                    already_full: true,
+                    target_slots,
+                    old_vram_bytes: full_mapped,
+                    expert_bytes,
+                    slot_row_bytes: 256 * 4,
+                    active_readers: 0,
+                    vmm_in_place: vmm,
+                }
+            };
+        let tight_in = PlanFeasibilityInput {
+            free_vram_bytes: 120 << 20,
+            protected_commitment_bytes: 0,
+            additional_staging_vram_bytes: cold_stage_vram,
+            additional_staging_host_pinned_bytes: 16 << 20,
+            released_staging_vram_bytes: 0,
+            is_eviction_plan: true,
+            low_vram_shrink: false,
+            require_positive_net_recovery: true,
+            min_useful_net_recovery_bytes: 10_880,
+        };
+
+        let conv_cands = [
+            make_cand(0, 232, None),
+            make_cand(1, 232, None),
+            make_cand(2, 232, None),
+        ];
+        assert!(matches!(
+            assess_migration_plan_feasibility(&conv_cands, tight_in, |_| true),
+            Err(MigrationInfeasibility::LowVramShrinkDisabled { layer: 0, .. })
+        ));
+
+        let vmm_cands = [
+            make_cand(0, 232, Some(full_vmm)),
+            make_cand(1, 232, Some(full_vmm)),
+            make_cand(2, 232, Some(full_vmm)),
+        ];
+        assert_eq!(
+            decide_layer_migration_mode(vmm_cands[0], 120 << 20, false, |_| false),
+            Ok(LayerMigrationMode::VmmInPlaceCompact)
+        );
+        let rep = assess_migration_plan_feasibility(&vmm_cands, tight_in, |_| true)
+            .expect("VMM in-place must clear 120 MiB tight-VRAM window");
+        assert_eq!(rep.executable_layers, 3);
+        assert_eq!(
+            rep.expected_net_vram_delta_bytes,
+            (3 * (36u64 << 20) - 3 * 1024) as i64 - cold_stage_vram as i64
+        );
+        // Moved bytes reflects delta (~24 experts/layer) instead of 3 * 396 MiB full copies.
+        assert_eq!(rep.estimated_migration_bytes, 3 * 24 * expert_bytes);
+
+        // 2. Single-layer 256 -> 232 frees only 36 MiB gross < 60.75 MiB cold staging: VMM
+        //    still refuses cleanly BEFORE graph invalidation (net-negative recovery).
+        assert!(matches!(
+            assess_migration_plan_feasibility(&[vmm_cands[0]], tight_in, |_| true),
+            Err(MigrationInfeasibility::InsufficientNetRecovery { .. })
+        ));
+
+        // 3. Evicting 1 expert (256 -> 255) crosses ZERO 2 MiB VMM granules -> refused cleanly
+        //    before graph invalidation rather than causing zero-gain disruption.
+        let one_evict = make_cand(0, 255, Some(full_vmm));
+        assert!(matches!(
+            decide_layer_migration_mode(one_evict, 512 << 20, false, |_| true),
+            Err(MigrationInfeasibility::InsufficientNetRecovery {
+                gross_freed_bytes: 0,
+                ..
+            })
+        ));
+
+        // 4. Protected commitments still block VMM shrink if post-compaction staging cannot fit.
+        let mut protected_tight = tight_in;
+        protected_tight.protected_commitment_bytes = 110 << 20; // only 10 MiB unprotected
+        // 10 + 108 = 118 MiB < 60.75 + 64 = 124.75 MiB staging_req -> refused cleanly!
+        assert!(matches!(
+            assess_migration_plan_feasibility(&vmm_cands, protected_tight, |_| true),
+            Err(MigrationInfeasibility::InsufficientVramForStaging { .. })
+        ));
+
+        // 5. VMM in-place full restoration (232 -> 256) needs ONLY 36 MiB delta + 64 MiB
+        //    headroom = 100 MiB and ZERO host staging RAM (`host_admit = false` still succeeds!).
+        let compacted_vmm = VmmInPlaceLayerGeometry {
+            granule_bytes: granule,
+            stack_slice_bytes: [slice, slice, slice],
+            current_slots: 232,
+            current_mapped_bank_bytes: 396u64 << 20,
+        };
+        let restore_cand = LayerMigrationCandidate {
+            layer: 0,
+            n_experts: 256,
+            top_k: 8,
+            already_full: false,
+            target_slots: 256,
+            old_vram_bytes: (396u64 << 20) + 1024,
+            expert_bytes,
+            slot_row_bytes: 1024,
+            active_readers: 0,
+            vmm_in_place: Some(compacted_vmm),
+        };
+        assert_eq!(
+            decide_layer_migration_mode(restore_cand, 100 << 20, false, |_| false),
+            Ok(LayerMigrationMode::VmmInPlaceFull)
+        );
+        assert!(matches!(
+            decide_layer_migration_mode(restore_cand, 99 << 20, false, |_| true),
+            Err(MigrationInfeasibility::InsufficientVramForRestore { layer: 0, .. })
+        ));
+
+        // 6. Partial growth inside stranded tail (232 -> 234 experts, 131.625 MiB <= 132 MiB
+        //    already mapped) requires ZERO new physical VRAM granules!
+        let stranded_grow = LayerMigrationCandidate {
+            target_slots: 234,
+            ..restore_cand
+        };
+        assert_eq!(
+            decide_layer_migration_mode(stranded_grow, 0, false, |_| false),
+            Ok(LayerMigrationMode::VmmInPlaceCompact)
+        );
+
+        // 7. Partial growth crossing a granule boundary (232 -> 240, 135 MiB -> 136 MiB/stack =
+        //    +12 MiB delta) requires 12 MiB + 64 MiB = 76 MiB.
+        let cross_grow = LayerMigrationCandidate {
+            target_slots: 240,
+            ..restore_cand
+        };
+        assert_eq!(
+            decide_layer_migration_mode(cross_grow, 76 << 20, false, |_| false),
+            Ok(LayerMigrationMode::VmmInPlaceCompact)
+        );
+        assert!(matches!(
+            decide_layer_migration_mode(cross_grow, 75 << 20, false, |_| true),
+            Err(MigrationInfeasibility::InsufficientVramForGrowth { layer: 0, .. })
         ));
     }
 }
