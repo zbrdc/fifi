@@ -46,6 +46,52 @@ pub(crate) struct VisitStateSpec {
     pub(crate) transform: KvTransformMeta,
 }
 
+impl VisitStateSpec {
+    /// True when either the key or value plane of this visit uses a quantized/packed
+    /// representation rather than floating-point (`F16`/`BF16`/`F32`).
+    pub(crate) const fn is_quantized(&self) -> bool {
+        if !self.k_format.is_float() {
+            return true;
+        }
+        match self.v_format {
+            Some(vf) => !vf.is_float(),
+            None => false,
+        }
+    }
+
+    /// Derives the authoritative Contract B [`KvBlockReprDesc`] for this attention visit at
+    /// `block_tokens` and `align_bytes`, preserving independent K/V planes, sliding-window vs
+    /// linear topology, and transform metadata.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "queried by CUDA tests and Group C backing bridges"
+        )
+    )]
+    pub(crate) fn block_repr_desc(
+        &self,
+        block_tokens: usize,
+        align_bytes: usize,
+    ) -> Result<crate::family::kv_format::KvBlockReprDesc, EngError> {
+        use crate::family::kv_format::{KvBlockReprDesc, KvPlanePair};
+        match self.v_format {
+            Some(vf) => {
+                let pair = KvPlanePair::asymmetric(self.k_format, vf, self.transform);
+                KvBlockReprDesc::derive(pair, self.row_shape, 1, block_tokens, align_bytes)
+            }
+            None => KvBlockReprDesc::derive_mla_latent(
+                self.k_format,
+                self.transform,
+                self.row_shape,
+                1,
+                block_tokens,
+                align_bytes,
+            ),
+        }
+    }
+}
+
 pub(crate) struct State<B = DefaultBuffer> {
     rows: usize,
     /// Contract 4 session-state epoch: advanced through `State::lifecycle(StateTransition)`
@@ -404,6 +450,19 @@ impl<B> State<B> {
             .get(slot)
             .copied()
             .ok_or_else(|| Self::missing("attention visit"))
+    }
+
+    /// True when at least one attention visit carries a quantized or packed KV plane (requiring
+    /// f32 post-RoPE scratch rows even when other visits stay F16).
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(
+            dead_code,
+            reason = "checked by CUDA LoopStep heterogeneous visit allocation"
+        )
+    )]
+    pub(crate) fn has_quantized_visit(&self) -> bool {
+        self.visit_meta.iter().any(VisitStateSpec::is_quantized)
     }
 
     /// Key plane buffer for attention slot `slot`.

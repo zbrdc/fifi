@@ -117,6 +117,10 @@ typedef struct inference_cuda_attn_packed_decode_args {
     const void *kv_len_ptr;
     const void *proj;
     const void *slot_table;
+    /* NULL or raw unscaled per-query-head f32 [n_head] learned attention-sink logits (4B aligned),
+     * folded exactly once into softmax normalization across split reductions. Strictly distinct
+     * from `sink_tokens` (`k_sink`/`v_sink` FP16 leading-token sidecars). */
+    const void *learned_sinks;
     uint64_t sign_seed;
     float scale;
     int k_mode;
@@ -148,9 +152,10 @@ static_assert(alignof(inference_cuda_kv_packed_pack_args) == 8 &&
                   offsetof(inference_cuda_kv_packed_pack_args, sink_tokens) == 140,
               "inference_cuda_kv_packed_pack_args layout");
 static_assert(alignof(inference_cuda_attn_packed_decode_args) == 8 &&
-                  sizeof(inference_cuda_attn_packed_decode_args) == 184 &&
-                  offsetof(inference_cuda_attn_packed_decode_args, sign_seed) == 112 &&
-                  offsetof(inference_cuda_attn_packed_decode_args, q_rotated) == 176,
+                  sizeof(inference_cuda_attn_packed_decode_args) == 192 &&
+                  offsetof(inference_cuda_attn_packed_decode_args, learned_sinks) == 112 &&
+                  offsetof(inference_cuda_attn_packed_decode_args, sign_seed) == 120 &&
+                  offsetof(inference_cuda_attn_packed_decode_args, q_rotated) == 184,
               "inference_cuda_attn_packed_decode_args layout");
 #endif
 

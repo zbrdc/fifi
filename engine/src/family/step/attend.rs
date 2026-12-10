@@ -1093,7 +1093,7 @@ impl<'a, D: Device> Q8Attend<'a, D> {
                 v_hi_offset: s.v_hi_offset,
                 v_scales_offset: s.v_scales_offset,
                 v_sink_offset: s.v_sink_offset,
-                kv_transform,
+                kv_transform: s.transform,
                 dormant,
                 cow,
             },

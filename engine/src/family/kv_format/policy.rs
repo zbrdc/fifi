@@ -429,6 +429,37 @@ impl KvPrecisionPolicy {
             estimated_kv_bytes: chosen.bytes_per_position.saturating_mul(context_tokens),
         })
     }
+
+    /// Resolves the active [`KvPlanePair`] for attention visit `layer` in a potentially
+    /// heterogeneous model topology (e.g. mixed sliding-window rings + global linear attention,
+    /// or per-layer precision overrides).
+    ///
+    /// Precedence:
+    /// 1. Explicit per-layer override in `self.overrides` (`layer == Some(idx) && head.is_none()`).
+    /// 2. When `is_sliding_window` is `true` and `default_global` is quantized/non-float, selects
+    ///    `ring_fallback` (keeping small fixed sliding-window rings on their qualified ring path
+    ///    while global linear visits use compressed storage).
+    /// 3. Otherwise returns `default_global`.
+    pub(crate) fn pair_for_visit(
+        &self,
+        layer: usize,
+        is_sliding_window: bool,
+        default_global: KvPlanePair,
+        ring_fallback: KvPlanePair,
+    ) -> KvPlanePair {
+        if let Some(ov) = self
+            .overrides
+            .iter()
+            .rev()
+            .find(|o| o.layer == Some(layer) && o.head.is_none())
+        {
+            return ov.pair;
+        }
+        if is_sliding_window && (!default_global.k.is_float() || !default_global.v.is_float()) {
+            return ring_fallback;
+        }
+        default_global
+    }
 }
 
 /// Observable execution receipt emitted by [`KvPrecisionPolicy::resolve`] across startup,

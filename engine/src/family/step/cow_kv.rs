@@ -1367,6 +1367,7 @@ mod cuda {
                 part: part.range(0, part_bytes)?,
                 out: attended_f32,
                 proj: Some(proj),
+                learned_sinks: None,
                 k_mode,
                 v_mode,
                 sign_seed,

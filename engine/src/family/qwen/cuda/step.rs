@@ -463,20 +463,18 @@ impl<'a> LoopStep<'a> {
         flint: &FlintGgufSpec,
         sliding_slack: usize,
     ) -> Result<u64, EngError> {
-        let q8 = attend::step_q8_kv_enabled_with_default(
+        let _ = sliding_slack;
+        let full_slots = flint.is_swa.iter().filter(|&&swa| !swa).count();
+        let pair = crate::family::step::step_kv_plane_pair_with_default(
             flint.heads_q,
             flint.heads_kv,
             flint.head_dim,
             false,
-        );
-        let full_slots = flint.is_swa.iter().filter(|&&swa| !swa).count();
-        let _ = sliding_slack;
-        let plane_cell_bytes = attend::plane_bytes(2, flint.heads_kv, flint.head_dim, q8)
-            .saturating_sub(attend::plane_bytes(1, flint.heads_kv, flint.head_dim, q8));
-        Ok((full_slots as u64)
-            .saturating_mul(2)
-            .saturating_mul(plane_cell_bytes as u64)
-            .max(1))
+        )?;
+        Ok(
+            attend::kv_pair_bytes_per_cell(full_slots, flint.heads_kv, flint.head_dim, pair)?
+                .max(1),
+        )
     }
 
     pub(crate) fn kv_bytes_per_cell_for(model: &Model) -> Result<u64, EngError> {
@@ -814,6 +812,37 @@ impl<'a> LoopStep<'a> {
     }
 
     #[cfg(test)]
+    pub(crate) fn open_flint_with_kv_pair(
+        ctx: Rc<CudaContext>,
+        weights: &'a CudaWeights,
+        flint: &FlintGgufSpec,
+        cache_rows: usize,
+        kv_pair: crate::family::kv_format::KvPlanePair,
+        kv_transform: crate::family::kv_format::KvTransformMeta,
+    ) -> Result<Self, EngError> {
+        let q8_kv = !kv_pair.k.is_float() || !kv_pair.v.is_float();
+        let prefill_rows = Self::test_prefill_rows(flint.hidden);
+        let slack = prefill_rows.max(16);
+        let mut desc = StepSpec::from_flint(flint, slack, q8_kv)?;
+        desc.plan_spec = desc.plan_spec.with_kv_pair(kv_pair);
+        let mut none_store = None;
+        Self::open_spec_with(
+            ctx,
+            weights,
+            desc,
+            cache_rows,
+            q8_kv,
+            None,
+            &mut none_store,
+            false,
+            cache_rows,
+            prefill_rows,
+            Some(kv_transform),
+            (1, 0),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn open_model_with_kv_pair(
         ctx: Rc<CudaContext>,
         weights: &'a CudaWeights,
@@ -1105,7 +1134,7 @@ impl<'a> LoopStep<'a> {
             shared_ff,
             has_gate,
             ctx.device_multiprocessors()?,
-            q8_kv,
+            q8_kv || state.has_quantized_visit(),
             prefill_rows,
             prefill::indexer_scratch(&layers, cache_rows),
         )?;

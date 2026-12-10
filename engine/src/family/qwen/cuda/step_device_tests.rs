@@ -10642,3 +10642,343 @@ fn loopstep_pooled_window_and_stepper_honor_grammar_and_modifiers_on_device() {
         "loopstep_pooled_window_and_stepper_honor_grammar_and_modifiers_on_device: 3-slot mixed grammar+modifiers+logprobs window matched solo bit-for-bit on CUDA"
     );
 }
+
+/// Real Flint v1.1 (`general.architecture == "flint"`, 49 layers: 35 SWA RoPE window=513 +
+/// 14 global NoPE, all 49 with learned `attn_sinks`, D=128, G=8, 256 experts top-6) live RTX 3090
+/// residency audit, hybrid SWA F16 + packed-global lifecycle verification (ring wraparound past
+/// window=513, State::snapshot/import_snapshot round-trip, State::grow_cuda + CUDA graph replay),
+/// and Stage-1 progressive screening with exact full-vocabulary KL divergence against matched F16.
+#[test]
+#[ignore = "requires local Flint v1.1 GGUF (FLINT_STEP_GGUF); residency + hybrid packed Stage-1 screening"]
+fn flint_v1_1_residency_and_stage1_packed_kv_screening() {
+    use super::step::LoopStep;
+    use crate::family::flint::recipe::FlintGgufSpec;
+    use crate::family::kv_format::{KvFormat, KvPlanePair, KvTransformMeta};
+    use crate::family::mem::DEVICE;
+    use crate::family::step::expert_store::{load_planned_native_dense, swa_kv_device_reserve};
+    use crate::family::step::recipe::{dense_tensors, gate_fuses, tensors};
+    use std::time::Instant;
+
+    if !device_present("flint_v1_1_residency_and_stage1_packed_kv_screening") {
+        return;
+    }
+    let Ok(target_path) = std::env::var("FLINT_STEP_GGUF") else {
+        eprintln!("skipped: set FLINT_STEP_GGUF to a local Flint v1.1 GGUF checkpoint");
+        return;
+    };
+    if !std::path::Path::new(&target_path).exists() {
+        eprintln!("skip: Flint v1.1 checkpoint {target_path} not present");
+        return;
+    }
+
+    let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+    let pre_load = ctx.memory_info().expect("pre_load memory_info");
+    let gguf = Arc::new(
+        GgufWeights::open_any_type(
+            std::path::Path::new(&target_path),
+            GgufLimits {
+                max_header_bytes: 32 << 20,
+                max_tensor_bytes: 8 << 30,
+            },
+            None,
+        )
+        .expect("open flint v1.1 gguf"),
+    );
+    let flint = FlintGgufSpec::from_weights(&gguf).expect("FlintGgufSpec::from_weights");
+    let swa_layers = flint.is_swa.iter().filter(|&&s| s).count();
+    let global_layers = flint.block_count - swa_layers;
+    let sinks_layers = flint.has_sinks.iter().filter(|&&s| s).count();
+    let vocab = flint.vocab;
+    let hidden = flint.hidden;
+    let piece = LoopStep::test_prefill_rows(hidden);
+    let slack = piece.max(16);
+
+    // Reserve enough device headroom for Stage-1 + grow test + F16 reference without spilling
+    // dense weights (exact production `load_planned_native_dense` contract).
+    let model_layers = flint.layers();
+    let all_names = tensors(&model_layers);
+    let dense = dense_tensors(&model_layers, Some("output.weight"));
+    let fuses = gate_fuses(&model_layers, flint.head_dim);
+    let f16_kv_per_cell = LoopStep::flint_kv_bytes_per_cell_for(&flint, slack).expect("kv/cell");
+    let target_kv = 4096usize;
+    let reserve_bytes = swa_kv_device_reserve(
+        "flint",
+        DEVICE.load_headroom + (1536 << 20),
+        swa_layers,
+        flint.sliding_window,
+        slack,
+        flint.heads_kv,
+        flint.head_dim,
+        f16_kv_per_cell,
+        target_kv as u64,
+    )
+    .expect("swa_kv_device_reserve");
+    let (loaded, spill_plan) = load_planned_native_dense(
+        "flint",
+        &ctx,
+        &gguf,
+        &model_layers,
+        &all_names,
+        &dense,
+        &fuses,
+        reserve_bytes,
+        &["FIFI_HOST_EXPERT_BYTES", "FIFI_FLINT_HOST_EXPERT_BYTES"],
+    )
+    .expect("load_planned_native_dense");
+    let post_load = ctx.memory_info().expect("post_load memory_info");
+    let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+    let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+    println!(
+        "[flint_v1_1_residency] path={target_path} | layers={} (swa={swa_layers} w={}, global={global_layers} NoPE, sinks={sinks_layers}) | heads={}/{} D={} vocab={vocab} hidden={hidden} | non_routed={:.1} MiB routed={:.1} MiB | resident_dev={:.1} MiB host_spill={:.1} MiB | vram_before_free={:.1} MiB vram_after_free={:.1} MiB (weight_delta={:.1} MiB)",
+        flint.block_count,
+        flint.sliding_window,
+        flint.heads_q,
+        flint.heads_kv,
+        flint.head_dim,
+        mib(spill_plan.non_routed_bytes),
+        mib(spill_plan.routed_bytes),
+        mib(spill_plan.resident_device_bytes),
+        mib(spill_plan.planned_host_bytes),
+        mib(pre_load.free as u64),
+        mib(post_load.free as u64),
+        mib((pre_load.free as u64).saturating_sub(post_load.free as u64)),
+    );
+
+    // Build deterministic prompt exceeding sliding_window=513 (`544` prefix + `32` scored decode
+    // tokens -> total 576 > 513 + 16 = 529 ring capacity!) to guarantee real SWA ring wraparound
+    // alongside global packed attention + learned sinks.
+    let prompt_tokens = 544usize;
+    let score_tokens = 32usize;
+    let init_rows = 1024usize;
+    let tok_mod = vocab.clamp(256, 32_000) as u32;
+    let mut seq = Vec::with_capacity(prompt_tokens + score_tokens + 1);
+    let mut s = 0xF11A_7011_CAFE_BEEFu64;
+    for _ in 0..(prompt_tokens + score_tokens + 1) {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let tok = ((s >> 33) as u32) % (tok_mod - 16) + 16;
+        seq.push(tok);
+    }
+    let prefix = &seq[..prompt_tokens];
+    let eval_stream = &seq[prompt_tokens..];
+
+    let formats: &[(&str, KvPlanePair, KvTransformMeta)] = &[
+        ("f16_ref", KvPlanePair::F16, KvTransformMeta::NONE),
+        (
+            "int6_g32_dh",
+            KvPlanePair::uniform(KvFormat::INT6_G32, KvTransformMeta::FWHT_Q8_D128),
+            KvTransformMeta::FWHT_Q8_D128,
+        ),
+        (
+            "int5_g32_dh",
+            KvPlanePair::uniform(KvFormat::INT5_G32, KvTransformMeta::FWHT_Q8_D128),
+            KvTransformMeta::FWHT_Q8_D128,
+        ),
+        (
+            "int4_g32_dh_s4",
+            KvPlanePair::uniform(KvFormat::INT4_G32, KvTransformMeta::FWHT_Q8_D128_SINK4_F16),
+            KvTransformMeta::FWHT_Q8_D128_SINK4_F16,
+        ),
+        (
+            "int4_g64_dh_s4",
+            KvPlanePair::uniform(KvFormat::INT4_G64, KvTransformMeta::FWHT_Q8_D128_SINK4_F16),
+            KvTransformMeta::FWHT_Q8_D128_SINK4_F16,
+        ),
+        (
+            "k8v4_sym_dh_s4",
+            KvPlanePair::asymmetric(
+                KvFormat::INT8_G32,
+                KvFormat::INT4_G32,
+                KvTransformMeta::FWHT_Q8_D128_SINK4_F16,
+            ),
+            KvTransformMeta::FWHT_Q8_D128_SINK4_F16,
+        ),
+    ];
+
+    let mut ref_logits: Option<Vec<Vec<f32>>> = None;
+    let mut f16_global_kv = 0u64;
+    let mut f16_swa_kv = 0u64;
+
+    for &(label, pair, tx) in formats {
+        let pre_open = ctx.memory_info().expect("pre_open");
+        let step =
+            LoopStep::open_flint_with_kv_pair(Rc::clone(&ctx), loaded, &flint, init_rows, pair, tx)
+                .unwrap_or_else(|e| panic!("open flint {label}: {e:?}"));
+        let (global_kv, swa_kv, rec_b) = step.state_for_test().category_backed_bytes();
+        let post_step = ctx.memory_info().expect("post_step");
+        let step_oh = (pre_open.free as u64)
+            .saturating_sub(post_step.free as u64)
+            .saturating_sub(global_kv + swa_kv + rec_b);
+        if label == "f16_ref" {
+            f16_global_kv = global_kv;
+            f16_swa_kv = swa_kv;
+        } else {
+            assert_eq!(
+                swa_kv, f16_swa_kv,
+                "{label}: SWA F16 ring bytes {swa_kv} must match F16 reference {f16_swa_kv}"
+            );
+            assert!(
+                global_kv < f16_global_kv,
+                "{label}: packed global KV {global_kv} must be strictly smaller than F16 {f16_global_kv}"
+            );
+        }
+
+        let mut part_for_grow =
+            (label == "int4_g32_dh_s4").then(|| step.new_part(init_rows).expect("flint new_part"));
+        let mut card = CardStep::new_for_shape(step, &gguf, vocab, hidden, 0)
+            .unwrap_or_else(|e| panic!("card flint {label}: {e:?}"));
+        card.reset().expect("reset");
+
+        let t_pf0 = Instant::now();
+        card.feed_rows(prefix).expect("prefill past window=513");
+        let pf_ms = t_pf0.elapsed().as_secs_f64() * 1000.0;
+        let pf_tok_s = (prompt_tokens as f64) / (pf_ms * 1e-3);
+
+        let t_dec0 = Instant::now();
+        let mut out = Vec::with_capacity(score_tokens);
+        for &tok_id in &eval_stream[..score_tokens] {
+            let logits = card.logits(tok_id).expect("decode logits");
+            assert!(
+                logits.iter().take(vocab).all(|v| v.is_finite()),
+                "{label}: non-finite logits on Flint v1.1"
+            );
+            out.push(logits[..vocab].to_vec());
+        }
+        let dec_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
+        let dec_tok_s = (score_tokens as f64) / (dec_ms * 1e-3);
+
+        // Lifecycle qualification on int4_g32_dh_s4 after SWA ring wraparound (> 529 tokens):
+        // 1) Prefix keep/put_back AND State::export_snapshot -> reset -> import_snapshot reproduce
+        //    BIT-EXACT next logits after ring wraparound.
+        // 2) State::grow_cuda via grow_part (1024 -> 2048) advances backing_generation cleanly.
+        // 3) Consecutive greedy decode steps capture and replay a CUDA graph (`token_step_replayed`).
+        let mut graphed = false;
+        if label == "int4_g32_dh_s4" {
+            let fed_now = card.fed();
+            assert!(
+                fed_now > flint.sliding_window + slack,
+                "must have wrapped SWA ring (fed={fed_now} <= {})",
+                flint.sliding_window + slack
+            );
+            let kept = card.keep().expect("flint keep");
+            let snap = card
+                .loop_step_mut()
+                .export_snapshot(fed_now)
+                .expect("flint export_snapshot");
+            let next_tok = eval_stream[score_tokens];
+            let expected_after = card.logits(next_tok).expect("post-snap baseline logits");
+
+            card.reset().expect("reset before put_back");
+            card.put_back(&kept).expect("flint put_back");
+            let got_kept = card.logits(next_tok).expect("put_back logits");
+            assert_eq!(
+                &got_kept[..vocab],
+                &expected_after[..vocab],
+                "Flint hybrid SWA F16 + packed-global keep/put_back must be bit-exact after ring wraparound"
+            );
+
+            card.reset().expect("reset before import_snapshot");
+            card.loop_step_mut()
+                .import_snapshot(&snap, Some(&seq[..fed_now]))
+                .expect("import flint packed snapshot");
+            let embd = crate::family::project::gguf::GgufMatrix::new(
+                gguf.header(),
+                "token_embd.weight",
+                vocab,
+                hidden,
+            )
+            .expect("flint embd");
+            let mut proj_snap = crate::family::project::gguf::GgufProjector::new(Arc::clone(&gguf));
+            let row_buf = proj_snap.rows(&embd, &[next_tok]).expect("embed row");
+            card.loop_step_mut()
+                .decode(&row_buf, fed_now)
+                .expect("decode after import_snapshot");
+            let got_restored = drain_row(&ctx, card.loop_step_mut());
+            assert_eq!(
+                &got_restored[..vocab],
+                &expected_after[..vocab],
+                "Flint hybrid SWA F16 + packed-global snapshot restore must be bit-exact after ring wraparound"
+            );
+
+            // Verify CUDA graph capture & replay on hybrid SWA F16 + packed-global decode.
+            card.reset().expect("reset before graph check");
+            card.put_back(&kept).expect("put_back before graph check");
+            let mut greedy = crate::family::sampler::Sampler::greedy();
+            let g0 = card
+                .next_token(next_tok, &mut greedy, vocab)
+                .expect("graph step 0");
+            let g1 = card
+                .next_token(g0, &mut greedy, vocab)
+                .expect("graph step 1");
+            let _g2 = card
+                .next_token(g1, &mut greedy, vocab)
+                .expect("graph step 2");
+            graphed = card.token_step_replayed();
+
+            // Verify R2c grow_part on hybrid SWA F16 + packed-global state (1024 -> 2048).
+            let part = part_for_grow.as_mut().expect("part_for_grow");
+            let gen_before = part.state_backing_generation_for_test();
+            card.loop_step_mut()
+                .grow_part(part, init_rows * 2)
+                .expect("flint grow_part 1024->2048");
+            let gen_after = part.state_backing_generation_for_test();
+            assert_eq!(
+                gen_after,
+                gen_before + 1,
+                "grow_part must advance backing_generation"
+            );
+            println!(
+                "[flint_v1_1_lifecycle] {label}: SWA wraparound (fed={fed_now} > ring={}), keep/put_back=BIT_EXACT, export/import_snapshot=BIT_EXACT, grow_part 1024->2048 (gen {gen_before}->{gen_after})=OK, graph={graphed}",
+                flint.sliding_window + slack
+            );
+        }
+
+        if let Some(ref f16_l) = ref_logits {
+            let log_softmax_f64 = |logits: &[f32]| -> Vec<f64> {
+                let m = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                let sum: f64 = logits.iter().map(|&v| (f64::from(v) - m).exp()).sum();
+                let lse = m + sum.ln();
+                logits.iter().map(|&v| f64::from(v) - lse).collect()
+            };
+            let mut sum_kl = 0.0f64;
+            let mut max_kl = 0.0f64;
+            let mut sum_nll_ref = 0.0f64;
+            let mut sum_nll_cur = 0.0f64;
+            let mut top1_ok = 0usize;
+            for i in 0..score_tokens {
+                let target = eval_stream[i + 1] as usize;
+                let lp_ref = log_softmax_f64(&f16_l[i]);
+                let lp_cur = log_softmax_f64(&out[i]);
+                let mut kl = 0.0f64;
+                for v in 0..vocab {
+                    kl += lp_ref[v].exp() * (lp_ref[v] - lp_cur[v]);
+                }
+                sum_kl += kl;
+                max_kl = max_kl.max(kl);
+                sum_nll_ref -= lp_ref[target];
+                sum_nll_cur -= lp_cur[target];
+                if argmax(&f16_l[i]) == argmax(&out[i]) {
+                    top1_ok += 1;
+                }
+            }
+            let mean_kl = sum_kl / (score_tokens as f64);
+            let dnll = (sum_nll_cur - sum_nll_ref) / (score_tokens as f64);
+            let g_save = (1.0 - (global_kv as f64 / f16_global_kv as f64)) * 100.0;
+            println!(
+                "[flint_v1_1_stage1 p={prompt_tokens} s={score_tokens}] {label:15} | global_kv={:.2} MiB (-{g_save:.1}% vs F16) swa_kv={:.2} MiB step_oh={:.1} MiB | pf={pf_tok_s:.1} tok/s dec={dec_tok_s:.2} tok/s graph={graphed} | mean_kl={mean_kl:.6} max_kl={max_kl:.6} dnll={dnll:+.6} top1={top1_ok}/{score_tokens}",
+                mib(global_kv),
+                mib(swa_kv),
+                mib(step_oh),
+            );
+        } else {
+            println!(
+                "[flint_v1_1_stage1 p={prompt_tokens} s={score_tokens}] {label:15} | global_kv={:.2} MiB (ref)       swa_kv={:.2} MiB step_oh={:.1} MiB | pf={pf_tok_s:.1} tok/s dec={dec_tok_s:.2} tok/s graph={graphed} | REFERENCE",
+                mib(global_kv),
+                mib(swa_kv),
+                mib(step_oh),
+            );
+            ref_logits = Some(out);
+        }
+    }
+}

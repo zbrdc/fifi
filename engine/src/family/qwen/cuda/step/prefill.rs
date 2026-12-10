@@ -521,7 +521,8 @@ impl Model for LoopStep<'_> {
             .copied()
             .unwrap_or(self.attn_dims);
         let spec_opt = self.state.visit_spec(slot).ok();
-        let fallback_scales = if self.q8_kv {
+        let visit_quantized = spec_opt.map_or(self.q8_kv, |s| s.is_quantized());
+        let fallback_scales = if visit_quantized {
             attend::plane_scales_offset(self.cache_rows, dims.kv_heads, dims.head_dim)
         } else {
             0
@@ -542,7 +543,7 @@ impl Model for LoopStep<'_> {
             q8: rows
                 .kv_q8
                 .as_ref()
-                .filter(|_| self.q8_kv)
+                .filter(|_| visit_quantized)
                 .map(|(k_rows, v_rows)| {
                     attend::Q8Attend::from_visit_spec(
                         k_rows,

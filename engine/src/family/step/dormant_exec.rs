@@ -3493,6 +3493,9 @@ pub(crate) struct StepPlanSpec {
     /// Optional per-attention-visit sliding window spec (e.g., Flint mixed Full + SWA rings).
     /// When `None`, every attention visit uses uniform linear storage (`None`).
     pub(crate) sliding_per_slot: Option<Vec<Option<crate::family::step::layout::SlidingWindow>>>,
+    /// Optional per-attention-visit authoritative K/V plane pair overrides (heterogeneous
+    /// active-session precision derived from [`KvPrecisionPolicy::pair_for_visit`]).
+    pub(crate) visit_kv_pairs: Option<Vec<crate::family::kv_format::KvPlanePair>>,
     /// `(rot_dims, sections, freq_base, factor, original_context)`.
     pub(crate) rope_params: (usize, [usize; 4], f32, f32, usize),
     pub(crate) model_digest: [u8; 32],
@@ -3580,6 +3583,7 @@ impl StepPlanSpec {
             kv_transform: KvTransformMeta::NONE,
             indexer: None,
             sliding_per_slot: None,
+            visit_kv_pairs: None,
             rope_params,
             model_digest,
             tokenizer_digest: Sha256::digest(b"fifi-default-tokenizer-v1").into(),
@@ -3618,6 +3622,31 @@ impl StepPlanSpec {
             )));
         }
         self.sliding_per_slot = Some(sliding);
+        Ok(self)
+    }
+
+    /// Declares explicit per-attention-visit K/V plane pairs (including per-visit transforms) for
+    /// heterogeneous active-session cache precision.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "used by heterogeneous StepPlanSpec builders and tests"
+        )
+    )]
+    pub(crate) fn with_visit_kv_pairs(
+        mut self,
+        pairs: Vec<crate::family::kv_format::KvPlanePair>,
+    ) -> Result<Self, EngError> {
+        if pairs.len() != self.attend_slots {
+            return Err(EngError::BadRequest(format!(
+                "{}: visit_kv_pairs length {} does not match {} attention slots",
+                self.family,
+                pairs.len(),
+                self.attend_slots
+            )));
+        }
+        self.visit_kv_pairs = Some(pairs);
         Ok(self)
     }
 
@@ -3867,14 +3896,43 @@ impl StepPlanSpec {
                 heads_kv: self.heads_kv as u64,
                 head_dim: self.head_dim as u64,
             };
-            let make_spec = |sw| {
-                AttentionSpec::asymmetric(k_fmt, v_fmt, shape, sw).with_transform(self.kv_transform)
-            };
+            let default_global =
+                crate::family::kv_format::KvPlanePair::asymmetric(k_fmt, v_fmt, self.kv_transform);
+            let ring_fallback = crate::family::kv_format::KvPlanePair::F16;
+            let default_policy = crate::family::kv_format::KvPrecisionPolicy::default();
+            if let Some(pairs) = &self.visit_kv_pairs
+                && pairs.len() != self.attend_slots
+            {
+                return Err(EngError::BadRequest(format!(
+                    "{}: visit_kv_pairs length {} does not match {} attention slots",
+                    self.family,
+                    pairs.len(),
+                    self.attend_slots
+                )));
+            }
+            let make_spec =
+                |slot: usize, sw: Option<crate::family::step::layout::SlidingWindow>| {
+                    let pair = match self
+                        .visit_kv_pairs
+                        .as_ref()
+                        .and_then(|pairs| pairs.get(slot))
+                        .copied()
+                    {
+                        Some(explicit) => explicit,
+                        None => default_policy.pair_for_visit(
+                            slot,
+                            sw.is_some(),
+                            default_global,
+                            ring_fallback,
+                        ),
+                    };
+                    AttentionSpec::asymmetric(pair.k, pair.v, shape, sw)
+                        .with_transform(pair.transform)
+                };
             builder = match (self.indexer, &self.sliding_per_slot) {
-                (Some(indexer), None) => {
-                    let spec = make_spec(None).with_indexer(indexer);
-                    (0..self.attend_slots).fold(builder, |b, _| b.push_attention(spec))
-                }
+                (Some(indexer), None) => (0..self.attend_slots).fold(builder, |b, slot| {
+                    b.push_attention(make_spec(slot, None).with_indexer(indexer))
+                }),
                 (Some(_), Some(_)) => {
                     return Err(EngError::BadRequest(format!(
                         "{}: sparse indexer attention with mixed sliding windows is not supported",
@@ -3890,13 +3948,12 @@ impl StepPlanSpec {
                             self.attend_slots
                         )));
                     }
-                    windows
-                        .iter()
-                        .fold(builder, |b, &sw| b.push_attention(make_spec(sw)))
+                    windows.iter().enumerate().fold(builder, |b, (slot, &sw)| {
+                        b.push_attention(make_spec(slot, sw))
+                    })
                 }
-                (None, None) => {
-                    (0..self.attend_slots).fold(builder, |b, _| b.push_attention(make_spec(None)))
-                }
+                (None, None) => (0..self.attend_slots)
+                    .fold(builder, |b, slot| b.push_attention(make_spec(slot, None))),
             };
         }
         builder.finalize()
@@ -5765,5 +5822,142 @@ mod tests {
             discrete_rollback.session_reserve,
             static_plan.session_reserve
         );
+    }
+
+    #[test]
+    fn flint_heterogeneous_per_visit_kv_layout_repr_and_snapshot_shape() {
+        use crate::family::kv_format::{
+            DEFAULT_PLANE_ALIGN, KvFormat, KvPlanePair, KvPrecisionOverride, KvPrecisionPolicy,
+            KvTransformMeta,
+        };
+        use crate::family::step::layout::SlidingWindow;
+        use crate::family::step::scratch::Count;
+
+        // 49-layer Flint-like topology: 35 SWA (window=513, slack=16 -> ring=529) + 14 global
+        // linear visits, heads_q=32, heads_kv=4, head_dim=128 (G=8).
+        let mut sliding = Vec::with_capacity(49);
+        for i in 0..49 {
+            if i % 7 == 6 || i % 7 == 3 {
+                sliding.push(None); // 14 global visits
+            } else {
+                sliding.push(Some(SlidingWindow::new(513, 16, 529).expect("sw")));
+            }
+        }
+        assert_eq!(sliding.iter().filter(|s| s.is_none()).count(), 14);
+        assert_eq!(sliding.iter().filter(|s| s.is_some()).count(), 35);
+
+        let base_spec = StepPlanSpec::from_parts(
+            "flint",
+            [0, 0, 0, 49],
+            [32, 4, 128],
+            false,
+            (128, [0; 4], 10_000.0, 1.0, 262_144),
+        )
+        .with_sliding_per_slot(sliding.clone())
+        .expect("sliding_per_slot");
+
+        // 1. Uniform F16 baseline: all 49 visits are F16 with KvTransformMeta::NONE.
+        let f16_layout = base_spec.state_layout(4096, false).expect("f16 layout");
+        assert_eq!(f16_layout.attention().len(), 49);
+        for (slot, v) in f16_layout.attention().iter().enumerate() {
+            assert_eq!(v.k_format, KvFormat::F16, "f16 slot {slot} k");
+            assert_eq!(v.v_format, Some(KvFormat::F16), "f16 slot {slot} v");
+            assert_eq!(v.transform, KvTransformMeta::NONE, "f16 slot {slot} tx");
+            assert_eq!(v.sliding, sliding[slot]);
+        }
+
+        // 2. Hybrid packed global (Int4G32 + DH128 + sink4) with automatic F16 SWA rings.
+        let q4_pair =
+            KvPlanePair::uniform(KvFormat::INT4_G32, KvTransformMeta::FWHT_Q8_D128_SINK4_F16);
+        let q4_spec = base_spec
+            .clone()
+            .with_kv_pair(q4_pair)
+            .with_kv_transform(KvTransformMeta::FWHT_Q8_D128_SINK4_F16);
+        let q4_layout = q4_spec.state_layout(4096, true).expect("q4 hybrid layout");
+        let q4_state = State::from_layout(&Count::default(), &q4_layout).expect("count state");
+        assert!(q4_state.has_quantized_visit());
+        for (slot, v) in q4_layout.attention().iter().enumerate() {
+            let vspec = q4_state.visit_spec(slot).expect("visit_spec");
+            let repr = vspec
+                .block_repr_desc(16, DEFAULT_PLANE_ALIGN)
+                .expect("Contract B repr");
+            if sliding[slot].is_some() {
+                assert_eq!(v.k_format, KvFormat::F16, "SWA slot {slot} stays F16");
+                assert_eq!(v.v_format, Some(KvFormat::F16));
+                assert_eq!(v.transform, KvTransformMeta::NONE);
+                assert!(!vspec.is_quantized());
+                assert_eq!(repr.k_format, KvFormat::F16);
+                assert_eq!(repr.v_format, Some(KvFormat::F16));
+                assert_eq!(repr.transform, KvTransformMeta::NONE);
+                assert_eq!(v.physical_rows, 529);
+            } else {
+                assert_eq!(v.k_format, KvFormat::INT4_G32, "global slot {slot} packed");
+                assert_eq!(v.v_format, Some(KvFormat::INT4_G32));
+                assert_eq!(v.transform, KvTransformMeta::FWHT_Q8_D128_SINK4_F16);
+                assert!(vspec.is_quantized());
+                assert_eq!(repr.k_format, q4_pair.k);
+                assert_eq!(repr.v_format, Some(q4_pair.v));
+                assert_eq!(repr.transform, q4_pair.transform);
+                assert_eq!(v.physical_rows, 4096);
+            }
+        }
+
+        // Marginal per-position growth reflects ONLY the 14 packed global visits (fixed SWA rings
+        // cancel out) and saves >70% vs F16 global KV!
+        let f16_per_pos = step_bytes_per_position(&base_spec).expect("f16 per_pos");
+        let q4_per_pos = step_bytes_per_position(&q4_spec).expect("q4 per_pos");
+        assert_eq!(f16_per_pos, 14 * 2 * 4 * 128 * 2); // 28,672 B/pos
+        // Int4G32: per plane/head/pos = 64B codes + 8B scales = 72B -> 14 * 2 * 4 * 72 = 8,064 B/pos.
+        assert_eq!(q4_per_pos, 14 * 2 * 4 * (64 + 8));
+        assert!(q4_per_pos * 3 < f16_per_pos);
+
+        // 3. Explicit per-layer KvPrecisionPolicy override: pin global slot 3 to F16 while other
+        //    global visits use Int6G32+DH128 and SWA visits stay F16.
+        let mut policy = KvPrecisionPolicy::default();
+        policy.overrides.push(KvPrecisionOverride {
+            layer: Some(3),
+            head: None,
+            pair: KvPlanePair::F16,
+        });
+        let q6_pair = KvPlanePair::uniform(KvFormat::INT6_G32, KvTransformMeta::FWHT_Q8_D128);
+        let visit_pairs: Vec<KvPlanePair> = sliding
+            .iter()
+            .enumerate()
+            .map(|(slot, sw)| policy.pair_for_visit(slot, sw.is_some(), q6_pair, KvPlanePair::F16))
+            .collect();
+        let hetero_spec = base_spec
+            .with_kv_pair(q6_pair)
+            .with_kv_transform(KvTransformMeta::FWHT_Q8_D128)
+            .with_visit_kv_pairs(visit_pairs)
+            .expect("visit_kv_pairs");
+        let hetero_layout = hetero_spec.state_layout(2048, true).expect("hetero layout");
+        assert_eq!(hetero_layout.attention()[3].k_format, KvFormat::F16);
+        assert_eq!(
+            hetero_layout.attention()[3].transform,
+            KvTransformMeta::NONE
+        );
+        assert_eq!(hetero_layout.attention()[6].k_format, KvFormat::INT6_G32);
+        assert_eq!(
+            hetero_layout.attention()[6].transform,
+            KvTransformMeta::FWHT_Q8_D128
+        );
+        assert_eq!(hetero_layout.attention()[0].k_format, KvFormat::F16);
+
+        // SnapshotShape preserves exact per-visit heterogeneous formats, transforms, and windows.
+        #[cfg(feature = "native-cuda")]
+        {
+            let snap = crate::family::step::snapshot::SnapshotShape::from_layout(&hetero_layout, 0)
+                .expect("snapshot shape");
+            assert_eq!(snap.visits.len(), 49);
+            assert_eq!(snap.visits[3].k_format, KvFormat::F16);
+            assert_eq!(snap.visits[6].k_format, KvFormat::INT6_G32);
+            assert_eq!(snap.effective_visit_transform(3), KvTransformMeta::NONE);
+            assert_eq!(
+                snap.effective_visit_transform(6),
+                KvTransformMeta::FWHT_Q8_D128
+            );
+            assert!(snap.visits[0].window.is_some());
+            assert!(snap.visits[6].window.is_none());
+        }
     }
 }

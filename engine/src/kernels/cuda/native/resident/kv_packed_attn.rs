@@ -78,6 +78,7 @@ struct AttnPackedDecodeArgsRaw {
     kv_len_ptr: *const c_void,
     proj: *const c_void,
     slot_table: *const c_void,
+    learned_sinks: *const c_void,
     sign_seed: u64,
     scale: c_float,
     k_mode: c_int,
@@ -110,10 +111,11 @@ const _: () = assert!(
         && offset_of!(KvPackedPackArgsRaw, sink_tokens) == 140
 );
 const _: () = assert!(
-    size_of::<AttnPackedDecodeArgsRaw>() == 184
+    size_of::<AttnPackedDecodeArgsRaw>() == 192
         && align_of::<AttnPackedDecodeArgsRaw>() == 8
-        && offset_of!(AttnPackedDecodeArgsRaw, sign_seed) == 112
-        && offset_of!(AttnPackedDecodeArgsRaw, q_rotated) == 176
+        && offset_of!(AttnPackedDecodeArgsRaw, learned_sinks) == 112
+        && offset_of!(AttnPackedDecodeArgsRaw, sign_seed) == 120
+        && offset_of!(AttnPackedDecodeArgsRaw, q_rotated) == 184
 );
 
 pub(in crate::kernels::cuda) struct KvPackedSlotRowSpec<'a> {
@@ -261,6 +263,7 @@ pub(in crate::kernels::cuda) struct AttnPackedDecodeRaw<'a> {
     pub(in crate::kernels::cuda) kv_len_ptr: Option<RawRange<'a>>,
     pub(in crate::kernels::cuda) proj: Option<RawRange<'a>>,
     pub(in crate::kernels::cuda) slot_table: Option<RawRange<'a>>,
+    pub(in crate::kernels::cuda) learned_sinks: Option<RawRange<'a>>,
     pub(in crate::kernels::cuda) sign_seed: u64,
     pub(in crate::kernels::cuda) scale: c_float,
     pub(in crate::kernels::cuda) k_mode: c_int,
@@ -316,6 +319,9 @@ fn build_decode_args(raw: &AttnPackedDecodeRaw<'_>) -> AttnPackedDecodeArgsRaw {
             .map_or(std::ptr::null(), |r| r.address().cast_const()),
         slot_table: raw
             .slot_table
+            .map_or(std::ptr::null(), |r| r.address().cast_const()),
+        learned_sinks: raw
+            .learned_sinks
             .map_or(std::ptr::null(), |r| r.address().cast_const()),
         sign_seed: raw.sign_seed,
         scale: raw.scale,

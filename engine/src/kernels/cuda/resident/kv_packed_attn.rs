@@ -316,6 +316,10 @@ pub(crate) struct AttnPackedDecodeCall<'b> {
     pub(crate) kv_len_ptr: Option<DeviceRange<'b>>,
     /// Optional `[m][ld]` strided Q|gate projection for fused Qwen/LoopStep SiLU output gate.
     pub(crate) proj: Option<DeviceRange<'b>>,
+    /// Optional per-query-head learned attention-sink logits (`f32 [n_head]`, raw unscaled, zero
+    /// value), folded exactly once into softmax normalization across split reductions. Strictly
+    /// distinct from `sink_tokens` (`k_sink`/`v_sink` FP16 leading-token sidecars).
+    pub(crate) learned_sinks: Option<DeviceRange<'b>>,
     pub(crate) sign_seed: u64,
     pub(crate) scale: f32,
     pub(crate) m: usize,
@@ -341,6 +345,10 @@ pub(crate) struct AttnPackedPrefillCall<'b> {
     pub(crate) part: Option<DeviceRange<'b>>,
     pub(crate) out: DeviceRange<'b>,
     pub(crate) proj: Option<DeviceRange<'b>>,
+    /// Optional per-query-head learned attention-sink logits (`f32 [n_head]`, raw unscaled, zero
+    /// value), folded exactly once into softmax normalization across split reductions. Strictly
+    /// distinct from `sink_tokens` (`k_sink`/`v_sink` FP16 leading-token sidecars).
+    pub(crate) learned_sinks: Option<DeviceRange<'b>>,
     pub(crate) sign_seed: u64,
     pub(crate) scale: f32,
     pub(crate) m: usize,
@@ -389,6 +397,10 @@ pub(crate) struct AttnPackedDecodeSlotsCall<'b> {
     pub(crate) part: DeviceRange<'b>,
     pub(crate) out: DeviceRange<'b>,
     pub(crate) proj: Option<DeviceRange<'b>>,
+    /// Optional per-query-head learned attention-sink logits (`f32 [n_head]`, raw unscaled, zero
+    /// value), folded exactly once into softmax normalization across split reductions. Strictly
+    /// distinct from `sink_tokens` (`k_sink`/`v_sink` FP16 leading-token sidecars).
+    pub(crate) learned_sinks: Option<DeviceRange<'b>>,
     pub(crate) k_mode: KvPackedPlaneMode,
     pub(crate) v_mode: KvPackedPlaneMode,
     pub(crate) sign_seed: u64,
@@ -682,6 +694,13 @@ impl CudaContext {
             require_fit("proj", proj, proj_bytes, 4)?;
             read.push(Claim::of("proj", proj, proj_bytes));
         }
+        if let Some(ref ls) = call.learned_sinks {
+            let ls_bytes = call.n_head.checked_mul(4).ok_or_else(|| {
+                EngError::MemoryPlan("attn_packed_decode learned_sinks overflow".into())
+            })?;
+            require_fit("learned_sinks", ls, ls_bytes, 4)?;
+            read.push(Claim::of("learned_sinks", ls, ls_bytes));
+        }
         if call.sink_tokens > 0 {
             let sbytes = sink_sidecar_plane_bytes(call.n_kv_head, call.sink_tokens, call.head_dim)?;
             let ks = call
@@ -737,6 +756,11 @@ impl CudaContext {
                 .transpose()?,
             proj: call.proj.as_ref().map(|r| self.raw_range(r)).transpose()?,
             slot_table: None,
+            learned_sinks: call
+                .learned_sinks
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
             sign_seed: call.sign_seed,
             scale: call.scale,
             k_mode: call.k_plane.mode.abi_code(),
@@ -849,6 +873,13 @@ impl CudaContext {
             require_fit("proj", proj, proj_bytes, 4)?;
             read.push(Claim::of("proj", proj, proj_bytes));
         }
+        if let Some(ref ls) = call.learned_sinks {
+            let ls_bytes = call.n_head.checked_mul(4).ok_or_else(|| {
+                EngError::MemoryPlan("attn_packed_prefill learned_sinks overflow".into())
+            })?;
+            require_fit("learned_sinks", ls, ls_bytes, 4)?;
+            read.push(Claim::of("learned_sinks", ls, ls_bytes));
+        }
         if call.sink_tokens > 0 {
             let sbytes = sink_sidecar_plane_bytes(call.n_kv_head, call.sink_tokens, call.head_dim)?;
             let ks = call
@@ -904,6 +935,11 @@ impl CudaContext {
             kv_len_ptr: None,
             proj: call.proj.as_ref().map(|r| self.raw_range(r)).transpose()?,
             slot_table: None,
+            learned_sinks: call
+                .learned_sinks
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
             sign_seed: call.sign_seed,
             scale: call.scale,
             k_mode: call.k_plane.mode.abi_code(),
@@ -1139,6 +1175,13 @@ impl CudaContext {
             require_fit("proj", proj, proj_bytes, 4)?;
             read.push(Claim::of("proj", proj, proj_bytes));
         }
+        if let Some(ref ls) = call.learned_sinks {
+            let ls_bytes = call.n_head.checked_mul(4).ok_or_else(|| {
+                EngError::MemoryPlan("attn_packed_decode_slots learned_sinks overflow".into())
+            })?;
+            require_fit("learned_sinks", ls, ls_bytes, 4)?;
+            read.push(Claim::of("learned_sinks", ls, ls_bytes));
+        }
         check_disjoint(&written, &read)?;
 
         let raw = AttnPackedDecodeRaw {
@@ -1156,6 +1199,11 @@ impl CudaContext {
             kv_len_ptr: None,
             proj: call.proj.as_ref().map(|r| self.raw_range(r)).transpose()?,
             slot_table: Some(self.raw_range(&call.slot_table)?),
+            learned_sinks: call
+                .learned_sinks
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
             sign_seed: call.sign_seed,
             scale: call.scale,
             k_mode: call.k_mode.abi_code(),
@@ -1747,6 +1795,7 @@ mod tests {
                         out: d_out.range(0, d_out.bytes()).unwrap(),
                         kv_len_ptr: None,
                         proj: None,
+                        learned_sinks: None,
                         sign_seed,
                         scale,
                         m: 1,
@@ -2081,6 +2130,7 @@ mod tests {
                         part: d_pf_part.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
                         out: d_out.range(0, d_out.bytes()).unwrap(),
                         proj: Some(d_proj.range(0, d_proj.bytes()).unwrap()),
+                        learned_sinks: None,
                         sign_seed,
                         scale,
                         m,
@@ -2304,6 +2354,7 @@ mod tests {
                         out: d_out.range(0, d_out.bytes()).unwrap(),
                         kv_len_ptr: Some(d_kv_len.range(0, 4).unwrap()),
                         proj: Some(d_proj.range(0, d_proj.bytes()).unwrap()),
+                        learned_sinks: None,
                         sign_seed: s_seed,
                         scale,
                         m,
@@ -2330,6 +2381,7 @@ mod tests {
                         part: None,
                         out: d_out_pf.range(0, d_out_pf.bytes()).unwrap(),
                         proj: Some(d_proj.range(0, d_proj.bytes()).unwrap()),
+                        learned_sinks: None,
                         sign_seed: s_seed,
                         scale,
                         m,
@@ -2578,6 +2630,7 @@ mod tests {
                             out: d_out_1.range(0, d_out_1.bytes()).unwrap(),
                             kv_len_ptr: None,
                             proj: Some(d_p1.range(0, d_p1.bytes()).unwrap()),
+                            learned_sinks: None,
                             sign_seed,
                             scale,
                             m: 1,
@@ -2659,6 +2712,7 @@ mod tests {
                         part: d_part_m.range(0, d_part_m.bytes()).unwrap(),
                         out: d_out_m.range(0, d_out_m.bytes()).unwrap(),
                         proj: Some(d_proj_all.range(0, d_proj_all.bytes()).unwrap()),
+                        learned_sinks: None,
                         k_mode,
                         v_mode,
                         sign_seed,
@@ -3096,6 +3150,7 @@ mod tests {
                         out: d_out.range(0, d_out.bytes()).unwrap(),
                         kv_len_ptr: None,
                         proj: None,
+                        learned_sinks: None,
                         sign_seed: seed,
                         scale,
                         m: 1,
@@ -3127,6 +3182,7 @@ mod tests {
                         out: d_out.range(0, d_out.bytes()).unwrap(),
                         kv_len_ptr: None,
                         proj: None,
+                        learned_sinks: None,
                         sign_seed: seed,
                         scale,
                         m: 1,
@@ -3177,6 +3233,7 @@ mod tests {
                             out: d_out.range(0, d_out.bytes()).unwrap(),
                             kv_len_ptr: None,
                             proj: None,
+                            learned_sinks: None,
                             sign_seed: seed,
                             scale,
                             m: 1,
@@ -3343,6 +3400,7 @@ mod tests {
                         out: d_mout.range(0, d_mout.bytes()).unwrap(),
                         kv_len_ptr: None,
                         proj: None,
+                        learned_sinks: None,
                         sign_seed: seed,
                         scale: m_scale,
                         m: 1,
@@ -3374,6 +3432,7 @@ mod tests {
                         out: d_mout.range(0, d_mout.bytes()).unwrap(),
                         kv_len_ptr: None,
                         proj: None,
+                        learned_sinks: None,
                         sign_seed: seed,
                         scale: m_scale,
                         m: 1,
@@ -3488,6 +3547,7 @@ mod tests {
                     out: d_out_dec.range(0, d_out_dec.bytes()).unwrap(),
                     kv_len_ptr: None,
                     proj: None,
+                    learned_sinks: None,
                     sign_seed,
                     scale,
                     m: 1,
@@ -3521,6 +3581,7 @@ mod tests {
                     part: (pf_splits > 1).then(|| d_part_pf.range(0, d_part_pf.bytes()).unwrap()),
                     out: d_out_pf.range(0, d_out_pf.bytes()).unwrap(),
                     proj: None,
+                    learned_sinks: None,
                     sign_seed,
                     scale,
                     m: 16,
@@ -3639,6 +3700,445 @@ mod tests {
 
         testkit::record_gpu_passed(
             "nb1_active_split_non_finite_propagates_while_empty_splits_stay_finite",
+        );
+    }
+
+    #[test]
+    fn packed_kv_learned_sinks_parity_split_invariance_and_sink4_orthogonality() {
+        if !testkit::device_present(
+            "packed_kv_learned_sinks_parity_split_invariance_and_sink4_orthogonality",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("open CUDA device 0");
+        let stream = ctx.stream().expect("create stream");
+
+        // Exercise both Flint global geometry (D=128, G=8, ungated) and Qwen geometry (D=256, G=8,
+        // gated) with simultaneous learned attention sinks (`learned_sinks`) AND protected
+        // leading-token FP16 `sink4` sidecars + full-head DH rotation.
+        let configs = [
+            (
+                "flint_d128_g8_int4_g32_dh_s4_learned_sinks",
+                128usize,
+                16usize,
+                2usize,
+                KvPackedPlaneMode::Int4SymG32,
+                KvPackedPlaneMode::Int4SymG32,
+                0x517c_c1b7_2722_0a95u64,
+                4usize,
+            ),
+            (
+                "flint_d128_g8_int6_g32_dh_learned_sinks",
+                128usize,
+                16usize,
+                2usize,
+                KvPackedPlaneMode::Int6SymG32,
+                KvPackedPlaneMode::Int6SymG32,
+                0x9e37_79b9_7f4a_7c15u64,
+                0usize,
+            ),
+            (
+                "qwen_d256_g8_int4_g64_dh_s4_learned_sinks",
+                256usize,
+                16usize,
+                2usize,
+                KvPackedPlaneMode::Int4SymG64,
+                KvPackedPlaneMode::Int4SymG64,
+                0x517c_c1b7_2722_0a95u64,
+                4usize,
+            ),
+        ];
+
+        for &(label, head_dim, n_head, n_kv_head, k_mode, v_mode, sign_seed, sink_tokens) in
+            &configs
+        {
+            let g_ratio = n_head / n_kv_head;
+            let kv_len = 96usize;
+            let cells = 128usize;
+            let m_pf = 16usize;
+            let p0_pf = kv_len - m_pf;
+            let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+            let k_host = synth_vec(kv_len * n_kv_head * head_dim, 0x1101 ^ head_dim as u64);
+            let v_host = synth_vec(kv_len * n_kv_head * head_dim, 0x2202 ^ head_dim as u64);
+            let q_pf_host = synth_vec(m_pf * n_head * head_dim, 0x3303 ^ head_dim as u64);
+            let q_dec_host = q_pf_host[(m_pf - 1) * n_head * head_dim..].to_vec();
+            let learned_sinks_host: Vec<f32> =
+                (0..n_head).map(|h| -1.5 + 0.35 * (h as f32)).collect();
+
+            // CPU quantized reference in f64 with exact learned-sink denominator folding.
+            let mut k_ref = vec![0.0f32; kv_len * n_kv_head * head_dim];
+            let mut v_ref = vec![0.0f32; kv_len * n_kv_head * head_dim];
+            for pos in 0..kv_len {
+                for kvh in 0..n_kv_head {
+                    let base = (pos * n_kv_head + kvh) * head_dim;
+                    let kr = rotate_fwd_cpu(&k_host[base..base + head_dim], sign_seed);
+                    let vr = rotate_fwd_cpu(&v_host[base..base + head_dim], sign_seed);
+                    if pos < sink_tokens {
+                        for d in 0..head_dim {
+                            k_ref[base + d] = f16_roundtrip(kr[d]);
+                            v_ref[base + d] = f16_roundtrip(vr[d]);
+                        }
+                    } else {
+                        let kd = quant_dequant_cpu(&kr, k_mode);
+                        let vd = quant_dequant_cpu(&vr, v_mode);
+                        k_ref[base..base + head_dim].copy_from_slice(&kd);
+                        v_ref[base..base + head_dim].copy_from_slice(&vd);
+                    }
+                }
+            }
+            let cpu_attend_row =
+                |q_row: &[f32], lim: usize, sinks_opt: Option<&[f32]>| -> Vec<f32> {
+                    let mut out = vec![0.0f32; n_head * head_dim];
+                    for h in 0..n_head {
+                        let kvh = h / g_ratio;
+                        let qr =
+                            rotate_fwd_cpu(&q_row[h * head_dim..(h + 1) * head_dim], sign_seed);
+                        let mut scores = Vec::with_capacity(lim);
+                        let mut m_max = f64::NEG_INFINITY;
+                        for pos in 0..lim {
+                            let kb = (pos * n_kv_head + kvh) * head_dim;
+                            let mut dot = 0.0f64;
+                            for d in 0..head_dim {
+                                dot += f64::from(qr[d]) * f64::from(k_ref[kb + d]);
+                            }
+                            let s = dot * f64::from(scale);
+                            if s > m_max {
+                                m_max = s;
+                            }
+                            scores.push(s);
+                        }
+                        let sink_val = sinks_opt.map(|s| f64::from(s[h]));
+                        if let Some(sv) = sink_val
+                            && sv > m_max
+                        {
+                            m_max = sv;
+                        }
+                        let mut denom = match sink_val {
+                            Some(sv) if sv != f64::NEG_INFINITY => (sv - m_max).exp(),
+                            _ => 0.0f64,
+                        };
+                        let mut acc = vec![0.0f64; head_dim];
+                        for (pos, &s) in scores.iter().enumerate() {
+                            let w = (s - m_max).exp();
+                            denom += w;
+                            let vb = (pos * n_kv_head + kvh) * head_dim;
+                            for d in 0..head_dim {
+                                acc[d] += w * f64::from(v_ref[vb + d]);
+                            }
+                        }
+                        let rot_out: Vec<f32> = acc.iter().map(|&a| (a / denom) as f32).collect();
+                        let inv = rotate_inv_cpu(&rot_out, sign_seed);
+                        out[h * head_dim..(h + 1) * head_dim].copy_from_slice(&inv);
+                    }
+                    out
+                };
+
+            let ref_dec_sinks = cpu_attend_row(&q_dec_host, kv_len, Some(&learned_sinks_host));
+            let ref_dec_none = cpu_attend_row(&q_dec_host, kv_len, None);
+            let mut diff_no_sink = 0.0f32;
+            for (&a, &b) in ref_dec_sinks.iter().zip(&ref_dec_none) {
+                diff_no_sink = diff_no_sink.max((a - b).abs());
+            }
+            assert!(
+                diff_no_sink > 1e-2,
+                "{label}: learned_sinks must meaningfully shift output (diff={diff_no_sink})"
+            );
+
+            let kb = PackedKvBuffers::allocate(&ctx, k_mode, n_kv_head, cells, head_dim).unwrap();
+            let vb = PackedKvBuffers::allocate(&ctx, v_mode, n_kv_head, cells, head_dim).unwrap();
+            let d_k = ctx.upload(&f32_slice_to_bytes(&k_host)).unwrap();
+            let d_v = ctx.upload(&f32_slice_to_bytes(&v_host)).unwrap();
+            let d_ks = (sink_tokens > 0).then(|| {
+                ctx.allocate(sink_sidecar_plane_bytes(n_kv_head, sink_tokens, head_dim).unwrap())
+                    .unwrap()
+            });
+            let d_vs = (sink_tokens > 0).then(|| {
+                ctx.allocate(sink_sidecar_plane_bytes(n_kv_head, sink_tokens, head_dim).unwrap())
+                    .unwrap()
+            });
+            ctx.kv_packed_pack(
+                &stream,
+                KvPackedPackCall {
+                    k: d_k.range(0, d_k.bytes()).unwrap(),
+                    v: d_v.range(0, d_v.bytes()).unwrap(),
+                    k_plane: kb.as_plane().unwrap(),
+                    v_plane: vb.as_plane().unwrap(),
+                    k_sink: d_ks.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                    v_sink: d_vs.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                    pos_ptr: None,
+                    status_ptr: None,
+                    sign_seed,
+                    pos0: 0,
+                    rows: kv_len,
+                    n_kv_head,
+                    head_dim,
+                    cells,
+                    sink_tokens,
+                },
+            )
+            .unwrap();
+
+            let d_q_dec = ctx.upload(&f32_slice_to_bytes(&q_dec_host)).unwrap();
+            let d_q_pf = ctx.upload(&f32_slice_to_bytes(&q_pf_host)).unwrap();
+            let d_sinks = ctx
+                .upload(&f32_slice_to_bytes(&learned_sinks_host))
+                .unwrap();
+            let d_out_dec = ctx.allocate(n_head * head_dim * 4).unwrap();
+            let d_out_pf = ctx.allocate(m_pf * n_head * head_dim * 4).unwrap();
+
+            // 1. Decode across splits in {1, 4, 8, 9} (splits=9 creates empty splits for kv_len=96):
+            //    every split count must match CPU reference to <= 2e-5 (proving once-only sink).
+            let mut dec_s1 = Vec::new();
+            for &sp in &[1usize, 4, 8, 9] {
+                let d_part = ctx
+                    .allocate(attn_packed_part_bytes(n_head, sp, head_dim).unwrap())
+                    .unwrap();
+                ctx.attn_packed_decode(
+                    &stream,
+                    AttnPackedDecodeCall {
+                        q: d_q_dec.range(0, d_q_dec.bytes()).unwrap(),
+                        k_plane: kb.as_plane().unwrap(),
+                        v_plane: vb.as_plane().unwrap(),
+                        k_sink: d_ks.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                        v_sink: d_vs.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                        part: d_part.range(0, d_part.bytes()).unwrap(),
+                        out: d_out_dec.range(0, d_out_dec.bytes()).unwrap(),
+                        kv_len_ptr: None,
+                        proj: None,
+                        learned_sinks: Some(d_sinks.range(0, d_sinks.bytes()).unwrap()),
+                        sign_seed,
+                        scale,
+                        m: 1,
+                        ld: 0,
+                        n_head,
+                        n_kv_head,
+                        head_dim,
+                        cells,
+                        kv_len,
+                        splits: sp,
+                        sink_tokens,
+                        apply_inverse_out: true,
+                    },
+                )
+                .unwrap();
+                stream.synchronize().unwrap();
+                let mut raw = vec![0u8; d_out_dec.bytes()];
+                ctx.download(&d_out_dec, &mut raw).unwrap();
+                let got = bytes_to_f32(&raw);
+                let mut max_err = 0.0f32;
+                for (&g, &r) in got.iter().zip(&ref_dec_sinks) {
+                    assert!(g.is_finite(), "{label} decode splits={sp} non-finite");
+                    max_err = max_err.max((g - r).abs());
+                }
+                assert!(
+                    max_err <= 2e-5,
+                    "{label} decode splits={sp} learned_sinks max_err={max_err:.3e}"
+                );
+                if sp == 1 {
+                    dec_s1 = got;
+                } else {
+                    let mut split_drift = 0.0f32;
+                    for (&a, &b) in got.iter().zip(&dec_s1) {
+                        split_drift = split_drift.max((a - b).abs());
+                    }
+                    assert!(
+                        split_drift <= 2e-5,
+                        "{label} decode splits={sp} vs splits=1 drift={split_drift:.3e}"
+                    );
+                }
+            }
+
+            // 2. FA2 prefill single-split (splits=1) AND multi-split (splits=4, 8):
+            //    verify all m_pf causal rows match CPU reference (once-only sink across splits).
+            let mut ref_pf = Vec::with_capacity(m_pf * n_head * head_dim);
+            for t in 0..m_pf {
+                let row = &q_pf_host[t * n_head * head_dim..(t + 1) * n_head * head_dim];
+                ref_pf.extend_from_slice(&cpu_attend_row(
+                    row,
+                    p0_pf + t + 1,
+                    Some(&learned_sinks_host),
+                ));
+            }
+            for &sp in &[1usize, 4, 8] {
+                let d_pf_part = (sp > 1).then(|| {
+                    ctx.allocate(
+                        attn_packed_prefill_part_bytes(m_pf, n_head, n_kv_head, sp, head_dim)
+                            .unwrap(),
+                    )
+                    .unwrap()
+                });
+                ctx.attn_packed_prefill(
+                    &stream,
+                    AttnPackedPrefillCall {
+                        q: d_q_pf.range(0, d_q_pf.bytes()).unwrap(),
+                        k_plane: kb.as_plane().unwrap(),
+                        v_plane: vb.as_plane().unwrap(),
+                        k_sink: d_ks.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                        v_sink: d_vs.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                        part: d_pf_part.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                        out: d_out_pf.range(0, d_out_pf.bytes()).unwrap(),
+                        proj: None,
+                        learned_sinks: Some(d_sinks.range(0, d_sinks.bytes()).unwrap()),
+                        sign_seed,
+                        scale,
+                        m: m_pf,
+                        ld: 0,
+                        p0: p0_pf,
+                        n_head,
+                        n_kv_head,
+                        head_dim,
+                        cells,
+                        kv_len,
+                        splits: sp,
+                        sink_tokens,
+                        apply_inverse_out: true,
+                        q_rotated: false,
+                    },
+                )
+                .unwrap();
+                stream.synchronize().unwrap();
+                let mut raw = vec![0u8; d_out_pf.bytes()];
+                ctx.download(&d_out_pf, &mut raw).unwrap();
+                let got = bytes_to_f32(&raw);
+                let mut max_err = 0.0f32;
+                for (&g, &r) in got.iter().zip(&ref_pf) {
+                    assert!(g.is_finite(), "{label} prefill splits={sp} non-finite");
+                    max_err = max_err.max((g - r).abs());
+                }
+                // FA2 casts Q/K/V tiles to FP16 for Tensor Core MMA.
+                assert!(
+                    max_err <= 2e-3,
+                    "{label} prefill splits={sp} learned_sinks max_err={max_err:.3e}"
+                );
+            }
+
+            // 3. Negative / neutral sink controls on first config:
+            //    -inf matches learned_sinks=None bit-for-bit; NaN and +inf propagate non-finite.
+            if head_dim == 128 && sink_tokens == 4 {
+                let d_part = ctx
+                    .allocate(attn_packed_part_bytes(n_head, 4, head_dim).unwrap())
+                    .unwrap();
+                let d_pf_part = ctx
+                    .allocate(
+                        attn_packed_prefill_part_bytes(m_pf, n_head, n_kv_head, 4, head_dim)
+                            .unwrap(),
+                    )
+                    .unwrap();
+                let run_dec_with =
+                    |s_opt: Option<&crate::kernels::cuda::DeviceBuffer>| -> Vec<f32> {
+                        ctx.attn_packed_decode(
+                            &stream,
+                            AttnPackedDecodeCall {
+                                q: d_q_dec.range(0, d_q_dec.bytes()).unwrap(),
+                                k_plane: kb.as_plane().unwrap(),
+                                v_plane: vb.as_plane().unwrap(),
+                                k_sink: d_ks.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                                v_sink: d_vs.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                                part: d_part.range(0, d_part.bytes()).unwrap(),
+                                out: d_out_dec.range(0, d_out_dec.bytes()).unwrap(),
+                                kv_len_ptr: None,
+                                proj: None,
+                                learned_sinks: s_opt.map(|b| b.range(0, b.bytes()).unwrap()),
+                                sign_seed,
+                                scale,
+                                m: 1,
+                                ld: 0,
+                                n_head,
+                                n_kv_head,
+                                head_dim,
+                                cells,
+                                kv_len,
+                                splits: 4,
+                                sink_tokens,
+                                apply_inverse_out: true,
+                            },
+                        )
+                        .unwrap();
+                        stream.synchronize().unwrap();
+                        let mut raw = vec![0u8; d_out_dec.bytes()];
+                        ctx.download(&d_out_dec, &mut raw).unwrap();
+                        bytes_to_f32(&raw)
+                    };
+                let run_pf_with = |sp: usize,
+                                   s_opt: Option<&crate::kernels::cuda::DeviceBuffer>|
+                 -> Vec<f32> {
+                    ctx.attn_packed_prefill(
+                        &stream,
+                        AttnPackedPrefillCall {
+                            q: d_q_pf.range(0, d_q_pf.bytes()).unwrap(),
+                            k_plane: kb.as_plane().unwrap(),
+                            v_plane: vb.as_plane().unwrap(),
+                            k_sink: d_ks.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                            v_sink: d_vs.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                            part: (sp > 1).then(|| d_pf_part.range(0, d_pf_part.bytes()).unwrap()),
+                            out: d_out_pf.range(0, d_out_pf.bytes()).unwrap(),
+                            proj: None,
+                            learned_sinks: s_opt.map(|b| b.range(0, b.bytes()).unwrap()),
+                            sign_seed,
+                            scale,
+                            m: m_pf,
+                            ld: 0,
+                            p0: p0_pf,
+                            n_head,
+                            n_kv_head,
+                            head_dim,
+                            cells,
+                            kv_len,
+                            splits: sp,
+                            sink_tokens,
+                            apply_inverse_out: true,
+                            q_rotated: false,
+                        },
+                    )
+                    .unwrap();
+                    stream.synchronize().unwrap();
+                    let mut raw = vec![0u8; d_out_pf.bytes()];
+                    ctx.download(&d_out_pf, &mut raw).unwrap();
+                    bytes_to_f32(&raw)
+                };
+
+                let d_neg_inf = ctx
+                    .upload(&f32_slice_to_bytes(&vec![f32::NEG_INFINITY; n_head]))
+                    .unwrap();
+                assert_eq!(
+                    run_dec_with(None),
+                    run_dec_with(Some(&d_neg_inf)),
+                    "-inf learned_sinks must equal learned_sinks=None bit-for-bit on decode"
+                );
+                assert_eq!(
+                    run_pf_with(1, None),
+                    run_pf_with(1, Some(&d_neg_inf)),
+                    "-inf learned_sinks must equal learned_sinks=None bit-for-bit on single-split prefill"
+                );
+                assert_eq!(
+                    run_pf_with(4, None),
+                    run_pf_with(4, Some(&d_neg_inf)),
+                    "-inf learned_sinks must equal learned_sinks=None bit-for-bit on multi-split prefill"
+                );
+
+                for &(bad_name, bad_val) in &[("NaN", f32::NAN), ("+inf", f32::INFINITY)] {
+                    let d_bad = ctx
+                        .upload(&f32_slice_to_bytes(&vec![bad_val; n_head]))
+                        .unwrap();
+                    assert!(
+                        run_dec_with(Some(&d_bad)).iter().all(|v| !v.is_finite()),
+                        "NB1: {bad_name} learned_sinks must propagate non-finite on decode"
+                    );
+                    assert!(
+                        run_pf_with(1, Some(&d_bad)).iter().all(|v| !v.is_finite()),
+                        "NB1: {bad_name} learned_sinks must propagate non-finite on single-split prefill"
+                    );
+                    assert!(
+                        run_pf_with(4, Some(&d_bad)).iter().all(|v| !v.is_finite()),
+                        "NB1: {bad_name} learned_sinks must propagate non-finite on multi-split prefill"
+                    );
+                }
+            }
+        }
+
+        testkit::record_gpu_passed(
+            "packed_kv_learned_sinks_parity_split_invariance_and_sink4_orthogonality",
         );
     }
 }

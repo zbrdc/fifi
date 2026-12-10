@@ -1067,6 +1067,17 @@ __device__ __forceinline__ float safe_div_al(float a, float l, float m) {
     return (isfinite(l) && isfinite(m)) ? (a / l) : NAN;
 }
 
+__device__ __forceinline__ float safe_inv_l_with_sink(float l, float m, bool has_sink, float sink) {
+    if (!has_sink || sink == -INFINITY) return safe_inv_l(l, m);
+    if (!isfinite(sink) || isnan(m) || m == INFINITY || !isfinite(l)) return NAN;
+    if (m == -INFINITY && l == 0.0f) return 0.0f;
+    const float m_eff = fmaxf(m, sink);
+    const float w_run = expf(m - m_eff);
+    const float w_sink = expf(sink - m_eff);
+    const float denom = fmaf(l, w_run, w_sink);
+    return (denom == 0.0f) ? 0.0f : (w_run / denom);
+}
+
 /* Shared split-KV FP32 combine using `attn_split_reduce.cuh`, with optional fused inverse FWHT
  * and optional fused Qwen/LoopStep SiLU output gate (`proj`, applied strictly after inverse R^T). */
 template <int D, int G>
@@ -1091,17 +1102,25 @@ __global__ void attn_packed_combine_k(inference_cuda_attn_packed_decode_args a) 
     const size_t ml_step = (size_t)G * 2;
     const size_t ac_step = (size_t)G * D;
 
-    const float M = inference::attn_split_max<D>(d, a.splits, ml, ml_step, s_l, s_red);
+    float M = inference::attn_split_max<D>(d, a.splits, ml, ml_step, s_l, s_red);
+    const bool has_sink = (a.learned_sinks != nullptr);
+    const float sink = has_sink ? ((const float *)a.learned_sinks)[head_global] : -INFINITY;
+    if (has_sink) {
+        M = (isnan(M) || isnan(sink)) ? NAN : fmaxf(M, sink);
+    }
     if (d < a.splits) {
         const float ms = ml[d * ml_step];
         const float ls = s_l[d];
         s_w[d] = (ms == -INFINITY && ls == 0.0f)
                      ? 0.0f
-                     : ((isfinite(ms) && isfinite(ls)) ? expf(ms - M) : NAN);
+                     : ((isfinite(ms) && isfinite(ls) && isfinite(M)) ? expf(ms - M) : NAN);
     }
     __syncthreads();
 
     float L = 0.0f;
+    if (has_sink && sink != -INFINITY) {
+        L = (isfinite(sink) && isfinite(M)) ? expf(sink - M) : NAN;
+    }
     float A = 0.0f;
     for (int s = 0; s < a.splits; ++s) {
         const float ws = s_w[s];
@@ -1285,8 +1304,10 @@ __global__ void __launch_bounds__(256, 2)
         __syncthreads();
     }
 
-    const float inv0 = safe_inv_l(l0, m0);
-    const float inv1 = safe_inv_l(l1, m1);
+    const bool has_sink = (a.learned_sinks != nullptr);
+    const float sink = has_sink ? ((const float *)a.learned_sinks)[head_global] : -INFINITY;
+    const float inv0 = safe_inv_l_with_sink(l0, m0, has_sink, sink);
+    const float inv1 = safe_inv_l_with_sink(l1, m1, has_sink, sink);
     if (v0) {
 #pragma unroll
         for (int i = 0; i < kDpL; ++i) {
@@ -1834,8 +1855,13 @@ __global__ void __launch_bounds__(kFa2Threads, 1)
     }
 
     // Single-split direct writeout in two 64-row passes over dsmem (64*D*4 + D*4 <= smem).
-    const float inv0 = safe_inv_l(l_run[0], m_run[0]);
-    const float inv1 = safe_inv_l(l_run[1], m_run[1]);
+    const bool has_sink = (a.learned_sinks != nullptr);
+    const float sink0 =
+        has_sink ? ((const float *)a.learned_sinks)[kvh * G + (r0 & (G - 1))] : -INFINITY;
+    const float sink1 =
+        has_sink ? ((const float *)a.learned_sinks)[kvh * G + (r1 & (G - 1))] : -INFINITY;
+    const float inv0 = safe_inv_l_with_sink(l_run[0], m_run[0], has_sink, sink0);
+    const float inv1 = safe_inv_l_with_sink(l_run[1], m_run[1], has_sink, sink1);
     const bool inv_had =
         (a.apply_inverse_out != 0) && (a.sign_seed != INFERENCE_CUDA_PACKED_HADAMARD_SKIP_SEED);
     const float sgn =
@@ -1909,17 +1935,25 @@ __global__ void attn_packed_prefill_combine_k(inference_cuda_attn_packed_decode_
     const size_t ml_step = (size_t)kFa2QRows * 2;
     const size_t ac_step = (size_t)kFa2QRows * D;
 
-    const float M = inference::attn_split_max<D>(d, a.splits, ml, ml_step, s_l, s_red);
+    float M = inference::attn_split_max<D>(d, a.splits, ml, ml_step, s_l, s_red);
+    const bool has_sink = (a.learned_sinks != nullptr);
+    const float sink = has_sink ? ((const float *)a.learned_sinks)[head_global] : -INFINITY;
+    if (has_sink) {
+        M = (isnan(M) || isnan(sink)) ? NAN : fmaxf(M, sink);
+    }
     if (d < a.splits) {
         const float ms = ml[d * ml_step];
         const float ls = s_l[d];
         s_w[d] = (ms == -INFINITY && ls == 0.0f)
                      ? 0.0f
-                     : ((isfinite(ms) && isfinite(ls)) ? expf(ms - M) : NAN);
+                     : ((isfinite(ms) && isfinite(ls) && isfinite(M)) ? expf(ms - M) : NAN);
     }
     __syncthreads();
 
     float L = 0.0f;
+    if (has_sink && sink != -INFINITY) {
+        L = (isfinite(sink) && isfinite(M)) ? expf(sink - M) : NAN;
+    }
     float A = 0.0f;
     for (int s = 0; s < a.splits; ++s) {
         const float ws = s_w[s];
@@ -2141,6 +2175,7 @@ extern "C" int inference_cuda_attn_packed_decode_launch(
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (a == nullptr || a->q == nullptr || a->part == nullptr || a->out == nullptr ||
             !aligned(a->q, 16) || !aligned(a->part, 8) || !aligned(a->out, 4) ||
+            (a->learned_sinks != nullptr && !aligned(a->learned_sinks, 4)) ||
             (a->proj != nullptr && (!aligned(a->proj, 4) || a->ld < 2 * a->n_head * a->head_dim)) ||
             (a->sink_tokens < 0) || !mode_pair_supported(a->k_mode, a->v_mode) ||
             !isfinite(a->scale) || a->scale <= 0.0f || a->n_head < 1 || a->n_head > kMaxHeads ||
@@ -2207,6 +2242,7 @@ extern "C" int inference_cuda_attn_packed_prefill_launch(
             !aligned(a->k_scales, 4) || !aligned(a->v_lo, mode_lo_align(a->v_mode, a->head_dim)) ||
             !aligned(a->v_scales, 4) || !aligned(a->out, 4) ||
             (a->part != nullptr && !aligned(a->part, 8)) ||
+            (a->learned_sinks != nullptr && !aligned(a->learned_sinks, 4)) ||
             (a->proj != nullptr && (!aligned(a->proj, 4) || a->ld < 2 * a->n_head * a->head_dim)) ||
             (mode_needs_hi(a->k_mode) && (a->k_hi == nullptr || !aligned(a->k_hi, 4))) ||
             (mode_needs_hi(a->v_mode) && (a->v_hi == nullptr || !aligned(a->v_hi, 4))) ||

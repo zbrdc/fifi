@@ -680,6 +680,23 @@ impl CardStep {
             step, file, model, 0,
         )?))
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_shape(
+        step: LoopStep<'static>,
+        file: &Arc<GgufWeights>,
+        vocab: usize,
+        hidden: usize,
+        extra_reserve: u64,
+    ) -> Result<Self, EngError> {
+        Ok(DeviceStepper::over(CardDevice::new_for_shape(
+            step,
+            file,
+            vocab,
+            hidden,
+            extra_reserve,
+        )?))
+    }
 }
 
 #[cfg(test)]

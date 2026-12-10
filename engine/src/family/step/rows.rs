@@ -2520,9 +2520,9 @@ impl Device for Cuda {
                         ),
                     );
                     if use_packed {
-                        if sinks.is_some() || cache.ring > 0 || cache.window.is_some() {
+                        if cache.ring > 0 || cache.window.is_some() {
                             return Err(EngError::BadRequest(format!(
-                                "{}: packed KV row decode requires linear caches without learned attention sinks",
+                                "{}: packed KV row decode requires linear caches (sliding-window rings use F16)",
                                 io.family
                             )));
                         }
@@ -2644,6 +2644,7 @@ impl Device for Cuda {
                                 out: attended,
                                 kv_len_ptr: Some(kv_len),
                                 proj: has_gate.then_some(proj),
+                                learned_sinks: sinks,
                                 sign_seed,
                                 scale: dims.scale,
                                 m: n,
@@ -2658,6 +2659,12 @@ impl Device for Cuda {
                                 apply_inverse_out: true,
                             },
                         );
+                    }
+                    if cache.ring > 0 || cache.window.is_some() {
+                        return Err(EngError::BadRequest(format!(
+                            "{}: Int8G32 row decode requires linear caches (sliding-window rings use F16)",
+                            io.family
+                        )));
                     }
                     let code_bytes = cache_rows * hkv * hd;
                     let scale_bytes = cache_rows * hkv * (hd / 32) * 2;
@@ -2978,9 +2985,9 @@ impl Device for Cuda {
                                 ),
                             );
                             if use_packed {
-                                if sinks.is_some() || cache.ring > 0 || cache.window.is_some() {
+                                if cache.ring > 0 || cache.window.is_some() {
                                     return Err(EngError::BadRequest(format!(
-                                        "{}: packed KV chunk prefill requires linear caches without learned attention sinks",
+                                        "{}: packed KV chunk prefill requires linear caches (sliding-window rings use F16)",
                                         io.family
                                     )));
                                 }
@@ -3122,6 +3129,7 @@ impl Device for Cuda {
                                         part: prefill_part,
                                         out: attended,
                                         proj: has_gate.then_some(proj),
+                                        learned_sinks: sinks,
                                         sign_seed,
                                         scale: dims.scale,
                                         m: n,
@@ -3138,6 +3146,12 @@ impl Device for Cuda {
                                         q_rotated: q8_cfg.kv_transform.uses_hadamard(),
                                     },
                                 );
+                            }
+                            if cache.ring > 0 || cache.window.is_some() {
+                                return Err(EngError::BadRequest(format!(
+                                    "{}: Int8G32 chunk prefill requires linear caches (sliding-window rings use F16)",
+                                    io.family
+                                )));
                             }
                             let code_bytes = cache_rows * hkv * hd;
                             let scale_bytes = cache_rows * hkv * (hd / 32) * 2;

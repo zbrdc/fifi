@@ -1693,3 +1693,216 @@ fn rows_capture_phase(words: &[i32; 3]) -> Result<RowsCaptureOut, EngError> {
         replayed,
     })
 }
+
+/// Verifies generalized `attn_prep_rows` for `head_dim = 128`, `has_gate = false`, and both
+/// `n_rot = 0` (Flint global NoPE) and `n_rot = 128` (RoPE), including the device-side bounds
+/// poison guard (`StepParams.status` mask 4).
+#[test]
+fn attn_prep_rows_supports_d128_ungated_and_nope() {
+    if !testkit::device_present("attn_prep_rows_supports_d128_ungated_and_nope") {
+        return;
+    }
+    let ctx = crate::kernels::cuda::CudaContext::new().expect("open CUDA 0");
+    let stream = ctx.stream().expect("create stream");
+
+    let (m, n_head, n_kv_head, head_dim, cells) = (2usize, 8usize, 2usize, 128usize, 64usize);
+    let has_gate = false;
+    let ld = row_width_for(n_head, n_kv_head, head_dim, has_gate);
+    let eps = 1e-6f32;
+    let rope_base = 10_000.0f32;
+
+    let synth = |len: usize, seed: u64| -> Vec<f32> {
+        let mut s = seed;
+        (0..len)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (((s >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0
+            })
+            .collect()
+    };
+    let to_bytes = |xs: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(xs.len() * 4);
+        for &v in xs {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let from_bytes = |bs: &[u8]| -> Vec<f32> {
+        bs.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    };
+
+    let proj_h = synth(m * ld, 0xA11CE);
+    let qn_h = synth(head_dim, 0xB0B0);
+    let kn_h = synth(head_dim, 0xCAFE);
+    let d_proj = ctx.upload(&to_bytes(&proj_h)).unwrap();
+    let d_qn = ctx.upload(&to_bytes(&qn_h)).unwrap();
+    let d_kn = ctx.upload(&to_bytes(&kn_h)).unwrap();
+    let d_q = ctx.allocate(q_bytes(m, n_head, head_dim)).unwrap();
+    let d_kr = ctx.allocate(rows_bytes(m, n_kv_head, head_dim)).unwrap();
+    let d_vr = ctx.allocate(rows_bytes(m, n_kv_head, head_dim)).unwrap();
+    let d_params = ctx.upload(&params_block(7, 0)).unwrap();
+
+    for &n_rot in &[0usize, 128usize] {
+        ctx.attn_prep_rows(
+            &stream,
+            AttnPrepRowsCall {
+                shape: AttnPrepShape {
+                    m,
+                    n_head,
+                    n_kv_head,
+                    head_dim,
+                    n_rot,
+                    has_gate,
+                    slot: SlotMode::Position,
+                    rows: cells,
+                    ld,
+                },
+                rope: RopeParams { eps, rope_base },
+                admit_pos: 7,
+                proj: d_proj.range(0, d_proj.bytes()).unwrap(),
+                norms: Some((
+                    d_qn.range(0, d_qn.bytes()).unwrap(),
+                    d_kn.range(0, d_kn.bytes()).unwrap(),
+                )),
+                k_rows: d_kr.range(0, d_kr.bytes()).unwrap(),
+                v_rows: d_vr.range(0, d_vr.bytes()).unwrap(),
+                q: d_q.range(0, d_q.bytes()).unwrap(),
+                pos: d_params.range(0, 4).unwrap(),
+                status: d_params.range(8, 4).unwrap(),
+                inv_freq: None,
+            },
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+
+        let mut qb = vec![0u8; d_q.bytes()];
+        let mut kb = vec![0u8; d_kr.bytes()];
+        let mut vb = vec![0u8; d_vr.bytes()];
+        let mut pb = vec![0u8; d_params.bytes()];
+        ctx.download(&d_q, &mut qb).unwrap();
+        ctx.download(&d_kr, &mut kb).unwrap();
+        ctx.download(&d_vr, &mut vb).unwrap();
+        ctx.download(&d_params, &mut pb).unwrap();
+        assert_eq!(i32::from_le_bytes([pb[8], pb[9], pb[10], pb[11]]), 0);
+
+        let q_got = from_bytes(&qb);
+        let k_got = from_bytes(&kb);
+        let v_got = from_bytes(&vb);
+
+        // Verify exact CPU reference for RMSNorm + optional NEOX RoPE (skipped for n_rot == 0).
+        let kv_base = n_head * head_dim;
+        for t in 0..m {
+            let pos = 7 + t;
+            let row = &proj_h[t * ld..t * ld + ld];
+            for h in 0..n_head {
+                let src = &row[h * head_dim..(h + 1) * head_dim];
+                let ss: f64 = src.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+                let rstd = 1.0f64 / (ss / (head_dim as f64) + f64::from(eps)).sqrt();
+                let normed: Vec<f64> = (0..head_dim)
+                    .map(|d| f64::from(src[d]) * rstd * f64::from(qn_h[d]))
+                    .collect();
+                for d in 0..head_dim {
+                    let expected = if n_rot > 0 && d < n_rot {
+                        let half = n_rot / 2;
+                        let i = d % half;
+                        let freq = f64::from(rope_base).powf(-2.0 * (i as f64) / (n_rot as f64));
+                        let theta = (pos as f64) * freq;
+                        let (sn, cs) = theta.sin_cos();
+                        if d < half {
+                            normed[d] * cs - normed[d + half] * sn
+                        } else {
+                            normed[d - half] * sn + normed[d] * cs
+                        }
+                    } else {
+                        normed[d]
+                    };
+                    let got = f64::from(q_got[(t * n_head + h) * head_dim + d]);
+                    assert!(
+                        (got - expected).abs() <= 1e-5,
+                        "n_rot={n_rot} q[{t},{h},{d}]: got={got} expected={expected}"
+                    );
+                }
+            }
+            for kh in 0..n_kv_head {
+                let src = &row[kv_base + kh * head_dim..kv_base + (kh + 1) * head_dim];
+                let ss: f64 = src.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+                let rstd = 1.0f64 / (ss / (head_dim as f64) + f64::from(eps)).sqrt();
+                let normed: Vec<f64> = (0..head_dim)
+                    .map(|d| f64::from(src[d]) * rstd * f64::from(kn_h[d]))
+                    .collect();
+                for d in 0..head_dim {
+                    let expected = if n_rot > 0 && d < n_rot {
+                        let half = n_rot / 2;
+                        let i = d % half;
+                        let freq = f64::from(rope_base).powf(-2.0 * (i as f64) / (n_rot as f64));
+                        let theta = (pos as f64) * freq;
+                        let (sn, cs) = theta.sin_cos();
+                        if d < half {
+                            normed[d] * cs - normed[d + half] * sn
+                        } else {
+                            normed[d - half] * sn + normed[d] * cs
+                        }
+                    } else {
+                        normed[d]
+                    };
+                    let got = f64::from(k_got[(t * n_kv_head + kh) * head_dim + d]);
+                    assert!(
+                        (got - expected).abs() <= 1e-5,
+                        "n_rot={n_rot} k[{t},{kh},{d}]: got={got} expected={expected}"
+                    );
+                }
+                let v_src = &row[kv_base + (n_kv_head + kh) * head_dim
+                    ..kv_base + (n_kv_head + kh + 1) * head_dim];
+                let v_dst =
+                    &v_got[(t * n_kv_head + kh) * head_dim..(t * n_kv_head + kh + 1) * head_dim];
+                assert_eq!(v_dst, v_src, "n_rot={n_rot} v must copy verbatim");
+            }
+        }
+    }
+
+    // Negative control: out-of-range device pos triggers status mask 4 and NaN q.
+    d_params
+        .write_at(&stream, 0, &params_block(cells as i32, 0))
+        .unwrap();
+    ctx.attn_prep_rows(
+        &stream,
+        AttnPrepRowsCall {
+            shape: AttnPrepShape {
+                m,
+                n_head,
+                n_kv_head,
+                head_dim,
+                n_rot: 0,
+                has_gate,
+                slot: SlotMode::Position,
+                rows: cells,
+                ld,
+            },
+            rope: RopeParams { eps, rope_base },
+            admit_pos: 0,
+            proj: d_proj.range(0, d_proj.bytes()).unwrap(),
+            norms: None,
+            k_rows: d_kr.range(0, d_kr.bytes()).unwrap(),
+            v_rows: d_vr.range(0, d_vr.bytes()).unwrap(),
+            q: d_q.range(0, d_q.bytes()).unwrap(),
+            pos: d_params.range(0, 4).unwrap(),
+            status: d_params.range(8, 4).unwrap(),
+            inv_freq: None,
+        },
+    )
+    .unwrap();
+    stream.synchronize().unwrap();
+    let mut pb = vec![0u8; d_params.bytes()];
+    let mut qb = vec![0u8; d_q.bytes()];
+    ctx.download(&d_params, &mut pb).unwrap();
+    ctx.download(&d_q, &mut qb).unwrap();
+    assert_eq!(i32::from_le_bytes([pb[8], pb[9], pb[10], pb[11]]) & 4, 4);
+    assert!(from_bytes(&qb).iter().all(|v| v.is_nan()));
+    testkit::record_gpu_passed("attn_prep_rows_supports_d128_ungated_and_nope");
+}
