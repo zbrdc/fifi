@@ -290,7 +290,6 @@ mod tests {
                 exec::{ExpertIndex, ExpertProjection, NemotronExecSpec, NemotronState},
             },
             sampler::{Sampler, SamplingParams},
-            scoring::ScoreRequest,
         },
         sched::{
             job::{Job, JobEvent},
@@ -451,7 +450,7 @@ mod tests {
     fn host_logits_executor_scores_and_advertises_the_capability() {
         let (mut exec, mut st, _) = adapter(8, &[3], false);
         assert!(exec.supports_score());
-        let request = ScoreRequest {
+        let request = crate::family::scoring::ScoreRequest {
             prompt: vec![0, 1],
             continuation: vec![2],
             top_n: 2,
