@@ -102,6 +102,7 @@ pub(crate) mod hadamard_kv;
 pub(crate) mod head_tile;
 pub(crate) mod hyper;
 pub(crate) mod inkling_controller;
+pub(crate) mod inkling_decode_controller;
 pub(crate) mod kv8_append;
 pub(crate) mod kv8_block_table;
 pub(crate) mod kv_f16_append;
