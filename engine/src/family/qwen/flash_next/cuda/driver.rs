@@ -33,6 +33,7 @@ use std::{
 };
 
 use super::feeds::{StartShape, StartSink, write_start};
+use super::phases::Phases;
 use super::ple_feed::PleKeyValue;
 use crate::{EngError, family::session::TokenStepper};
 
@@ -353,6 +354,17 @@ pub(in crate::family::qwen::flash_next) trait TokenDevice:
     /// Drops the rung's open decode step (an aborted turn's half-observed
     /// one), for a device with a disk-rung bank.
     fn discard_decode_step(&self) {}
+    /// Opens device phase `phase` of the token's phase clock (the profile switch), for a device
+    /// that carries the clock; any other device does nothing.
+    fn mark(&mut self, _phase: usize) -> Result<()> {
+        Ok(())
+    }
+    /// Adds the host time the driver spent in host phase `phase`, for a device that carries the
+    /// clock.
+    fn host_phase(&mut self, _phase: Phases, _spent: Duration) {}
+    /// Names the step: `sampled` when it ends in the head and the logits row, for a device that
+    /// carries the phase clock; any other device does nothing.
+    fn step_kind(&mut self, _sampled: bool) {}
 }
 
 /// The token driver: a [`TokenStepper`] over a device and its feeds.
@@ -455,6 +467,7 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
         // Host reads only: a failure here leaves the state as it was.
         let opened = Instant::now();
         let start = self.feeds.begin(token)?;
+        self.device.host_phase(Phases::Rows, opened.elapsed());
         // The generation advances at the ATTEMPT of a fresh sequence's first row, not only on
         // success: a first chunk that fails after queueing device work may still have written
         // the rows, and a stale snapshot must never survive that.
@@ -487,6 +500,7 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
     ) -> Result<Option<Vec<f32>>> {
         let pos = self.pos;
         let shape = self.shape;
+        self.device.step_kind(want_logits);
         let mut clock = Instant::now();
         let mut lap = || {
             let spent = clock.elapsed();
@@ -503,10 +517,14 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
         )?;
         self.device.begin_token()?;
         self.times.start = lap();
+        self.device.host_phase(Phases::Start, self.times.start);
+        self.device.mark(Phases::Begin.index())?;
         self.device.layers(0..shape.ple_layer, pos)?;
         self.times.layers_before = lap();
+        self.device.mark(Phases::PleSync.index())?;
         let mut stream = self.device.read_stream()?;
         self.times.ple_sync = lap();
+        self.device.mark(Phases::PleHost.index())?;
         let update = self.feeds.ple_update(token, &stream)?;
         self.times.ple_host = lap();
         if update.len() != stream.len() {
@@ -519,18 +537,22 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
         for (value, delta) in stream.iter_mut().zip(&update) {
             *value += delta;
         }
+        self.device.mark(Phases::PleWrite.index())?;
         self.device.write_stream_back(&stream)?;
         self.times.ple_write = lap();
         self.device.layers(shape.ple_layer..shape.layers, pos)?;
         self.times.layers_after = lap();
         let logits = if want_logits {
+            self.device.mark(Phases::Head.index())?;
             self.device.head()?;
+            self.device.mark(Phases::Logits.index())?;
             let row = self.device.read_logits()?;
             self.times.head = lap();
             Some(row)
         } else {
             None
         };
+        self.device.mark(Phases::Health.index())?;
         self.device.check_health()?;
         self.times.health = lap();
         Ok(logits)

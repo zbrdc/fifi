@@ -70,6 +70,7 @@ use crate::{
             moe::context_budget::KvFormat,
             step::{GgufDecodePrecision, ModelShape},
         },
+        step::phase_clock::Marks,
         step::rows::NativeRow,
     },
     kernels::cuda::{
@@ -205,6 +206,9 @@ pub(super) struct FlashStep<'a> {
     pub(super) rows: usize,
     /// The shared owner also serves decode: only an open prefill window uses its new launches.
     pub(super) prefill_window: Cell<bool>,
+    /// The phase clock of a GGUF decode owner (the profile switch), shared with its MoE block
+    /// and its device. A step without one marks nothing.
+    pub(super) clock: Marks,
     /// Set by any error of a launch call; cleared by [`Self::reset`].
     poisoned: Cell<bool>,
 }
@@ -576,6 +580,7 @@ impl<'a> FlashStep<'a> {
             gdn_form: GdnForm::FLASH_NEXT,
             rows,
             prefill_window: Cell::new(false),
+            clock: Marks::default(),
             poisoned: Cell::new(false),
         };
         step.reset()?;
@@ -639,6 +644,16 @@ impl<'a> FlashStep<'a> {
     ) -> Result<(), EngError> {
         self.state_plan
             .write_slot(&self.state, &self.stream, slot, bytes)
+    }
+
+    /// Attaches the phase clock of a GGUF decode owner (the profile switch).
+    pub(super) fn set_phase_clock(&mut self, clock: Marks) {
+        self.clock = clock;
+    }
+
+    /// Opens `phase` at the stream, behind the work queued so far.
+    pub(super) fn mark(&self, phase: usize) {
+        self.clock.open(&self.stream, phase);
     }
 
     /// Refuses while the step is poisoned.

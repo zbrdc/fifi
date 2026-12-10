@@ -10,6 +10,7 @@
 
 use super::{
     gguf_stream::{ExpertCache, StreamTotals},
+    phases::Phases,
     step::{MoeBlock, refuse},
 };
 use crate::family::engine_owner::Handle;
@@ -30,6 +31,7 @@ use crate::{
                 run_moe_ops,
             },
         },
+        step::phase_clock::Marks,
     },
     kernels::cuda::{
         CudaContext, DeviceBuffer, DeviceRange, NativeWeight,
@@ -45,6 +47,8 @@ pub(in crate::family::qwen::flash_next) struct GgufMoe<'w> {
     shared: DeviceBuffer,
     /// The cache of the experts when they do not all fit the card; `None` when they do.
     cache: Option<ExpertCache>,
+    /// The phase clock of the decode step (the profile switch).
+    clock: Marks,
 }
 
 fn pack(ctx: &CudaContext, k: usize, rows: usize) -> Result<DeviceBuffer, EngError> {
@@ -66,7 +70,13 @@ impl<'w> GgufMoe<'w> {
             down: pack(ctx, dims.inter, dims.top_k)?,
             shared: pack(ctx, dims.shared_inter, 1)?,
             cache,
+            clock: Marks::default(),
         })
+    }
+
+    /// Attaches the phase clock of the decode step (the profile switch).
+    pub(in crate::family::qwen::flash_next) fn set_phase_clock(&mut self, clock: Marks) {
+        self.clock = clock;
     }
 
     /// What the staging has moved and used so far, when any layer streams.
@@ -195,6 +205,7 @@ impl MoeBlock for GgufMoe<'_> {
         dims: &MoeDims,
     ) -> Result<(), EngError> {
         let moe = whole(&self.moe)?;
+        self.clock.open(launch.stream, Phases::MoeRouter.index());
         launch.ctx.quantize_q8_1(
             launch.stream,
             QuantizeCall {
@@ -227,12 +238,15 @@ impl MoeBlock for GgufMoe<'_> {
             run_moe_ops(launch, &weights, &buffers, dims, 0..1)
         };
         router_only?;
+        self.clock.open(launch.stream, Phases::MoePicks.index());
         let picks = read_picks(launch, &bufs.route.ids, dims.n_expert)?;
+        self.clock.open(launch.stream, Phases::MoeStage.index());
         let slots = self
             .cache
             .as_mut()
             .ok_or_else(|| refuse("no expert cache".into()))?
             .stage(layer, &picks.distinct)?;
+        self.clock.open(launch.stream, Phases::MoeExperts.index());
         let mut raw = Vec::with_capacity(picks.in_order.len() * 4);
         for &expert in &picks.in_order {
             let slot = *picks

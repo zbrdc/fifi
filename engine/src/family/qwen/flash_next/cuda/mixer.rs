@@ -19,6 +19,7 @@
 #![cfg_attr(not(test), allow(dead_code, reason = "staged for the executor"))]
 
 use super::{
+    phases::Phases,
     state::StateSlot,
     step::{FlashStep, refuse},
     step_plan::{Site, Slot},
@@ -59,6 +60,7 @@ impl FlashStep<'_> {
     }
 
     fn delta_mixer(&self, layer: usize, pos: usize, m: usize) -> Result<(), EngError> {
+        self.mark(Phases::MixerGdn.index());
         let delta = self.geometry.delta;
         let hidden = self.geometry.hidden;
         let x = self.slot(Slot::Mixed(Site::Attn))?;
@@ -124,6 +126,7 @@ impl FlashStep<'_> {
         let ring = self.state_slot(StateSlot::DeltaConv(layer))?;
         let conv_out = self.slot(Slot::DeltaConv)?;
         let conv_weights = self.float(&at("linear_attn.conv1d.weight"))?;
+        self.mark(Phases::GdnCore.index());
         self.ctx.gdn_conv(
             &self.stream,
             ConvCall {
@@ -210,6 +213,7 @@ impl FlashStep<'_> {
             }
             _ => core,
         };
+        self.mark(Phases::GdnOut.index());
         self.project(
             &out_name,
             projection_input,
@@ -219,6 +223,7 @@ impl FlashStep<'_> {
     }
 
     fn qsa_mixer(&self, layer: usize, pos: usize, m: usize) -> Result<(), EngError> {
+        self.mark(Phases::MixerQsa.index());
         let qsa = self.geometry.qsa;
         let dims = self.model.qsa.dims();
         let x = self.slot(Slot::Mixed(Site::Attn))?;
@@ -287,6 +292,7 @@ impl FlashStep<'_> {
         };
         let q_norm = self.float(&at("self_attn.q_norm.weight"))?;
         let k_norm = self.float(&at("self_attn.k_norm.weight"))?;
+        self.mark(Phases::QsaCore.index());
         if self.qsa_cache_f32 {
             // The f32 rows entry writes its m rows from the start of the range it is given, so
             // each range is the plane from this step's position, in bytes. The slots live in one
@@ -431,6 +437,7 @@ impl FlashStep<'_> {
         } else {
             self.ctx.qsa_attn(&self.stream, attend)
         }?;
+        self.mark(Phases::QsaOut.index());
         self.project(
             &at("self_attn.o_proj"),
             core,

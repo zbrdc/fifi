@@ -12,6 +12,7 @@
 use std::ops::Range;
 
 use super::{
+    phases::Phases,
     step::{FlashStep, MoeBlock, refuse},
     step_plan::Slot,
 };
@@ -27,6 +28,7 @@ use crate::{
         project::cuda::{CudaWeight, CudaWeights},
         qwen::flash_next::load::gguf::{routed::PersistentRouted, staged_trunk::GgufTrunk},
         qwen::flash_next::step::GgufDecodePrecision,
+        step::phase_clock::Marks,
     },
     kernels::cuda::{
         CudaContext, DeviceRange, DeviceStream,
@@ -189,6 +191,11 @@ impl<'a> GgufMoeOwner<'a> {
         })
     }
 
+    /// Attaches the phase clock of the decode step (the profile switch), for the routed pass.
+    pub(super) fn set_phase_clock(&mut self, clock: Marks) {
+        self.routed.set_phase_clock(clock);
+    }
+
     /// The shared bank's counters, for a receipt: what the admitted capacity actually bought.
     pub(super) fn stats(&self) -> &crate::family::expert_bank::BankStats {
         self.routed.stats()
@@ -245,6 +252,7 @@ impl GgufMoe<'_, '_> {
                 "GGUF MoE launch does not belong to its decode step".into(),
             ));
         }
+        self.step.mark(Phases::MoeRouter.index());
         let router = self.step.float(&layer_name(layer, "mlp.gate.weight"))?;
         let shared = self
             .step
@@ -272,6 +280,7 @@ impl GgufMoe<'_, '_> {
                 },
             },
         )?;
+        self.step.mark(Phases::MoeShared.index());
         self.step.gguf_shared_expert(layer)?;
         self.owner.routed.run(layer, bufs, dims)?;
         Ok(())

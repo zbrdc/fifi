@@ -619,3 +619,229 @@ mod tests {
         drop(reacquired);
     }
 }
+
+/// The whole-step profile of the staged GGUF path on this card: the executor [`super::gguf_start`]
+/// builds over the model at `FIFI_FLASH_GGUF`, planned by [`plan`] as the start plans it, with
+/// the token ids of the model's own tokenizer (the metadata of the shard that carries it; no
+/// other tokenizer stands in). `FIFI_FLASH_PROFILE_STEPS` sampled tokens in a measured window
+/// (256), `FIFI_FLASH_PROFILE_CONTEXT` cached positions (4096), and `FIFI_FLASH_PROFILE_PROMPT`
+/// a text file to prefill (a fixed paragraph otherwise).
+///
+/// Four windows run in one process: the first as the page cache and the expert bank are found,
+/// a warm-up, a first passage and a repeat of the same prompt, which differs from the first
+/// passage by the cold-bank misses alone. Each `reset` makes the device print the phase clock's
+/// report of the window that ended (`INFERENCE_FLASH_NEXT_PROFILE=1`) and the expert bank's
+/// counters; without the switch the same run gives the unprofiled wall times, so the clock's own
+/// cost is the difference.
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+mod profile_tests {
+    use super::*;
+    use crate::{
+        family::{
+            executor::{ExecutorOps, GenerationState},
+            qwen::flash_next::cuda::gguf_start::{PlannedStart, build_for_test},
+            sampler::Sampler,
+            session::PrefixIdentity,
+        },
+        test_paths,
+        tokenizer::IncrementalDecoder,
+    };
+
+    const PROMPT: &str = "The engine serves a mixture-of-experts model from a quantized file on one \
+        graphics card. Each decoded token runs every layer in turn: a small router chooses a few \
+        experts per layer, their weights are copied into a bank of slots on the card when they are \
+        not already there, and the layer combines their outputs with a shared expert. Between the \
+        attention layers an n-gram table reads rows of the file for the token, so the residual \
+        stream makes one round trip to the host per token. The step is launched eagerly: kernels \
+        are queued one after another, and the host waits three kinds of times, at the n-gram \
+        layer, for the picks of every router, and for the logits row. A profile that splits each \
+       phase into the time the device spent working and the time the host spent waiting shows \
+        which of the three bounds the step.";
+
+    /// Plans, builds and times the executor over the real artifact, window by window, and prints
+    /// what each window measured.
+    #[test]
+    #[ignore = "needs a GPU and the model at FIFI_FLASH_GGUF"]
+    fn the_whole_decode_step_of_the_staged_gguf_path_is_timed_by_phase() {
+        let Some(dir) = test_paths::or_skip("FIFI_FLASH_GGUF") else {
+            return;
+        };
+        let steps = number(std::env::var("FIFI_FLASH_PROFILE_STEPS")).unwrap_or(256);
+        let options = FlashOptions {
+            context: Some(number(std::env::var("FIFI_FLASH_PROFILE_CONTEXT")).unwrap_or(4096)),
+            ..Default::default()
+        };
+        let model = GgufModel::open(&dir)
+            .expect("the model opens")
+            .expect("a GGUF model");
+        let head_vocab = model
+            .config()
+            .model_shape()
+            .expect("the model's shape")
+            .vocab;
+        let (context, load) = plan(&model, Some(&options)).expect("the plan on this card");
+        let protocol = crate::family::qwen::identity::protocol_of_dims(&model.config().dims)
+            .expect("the chat protocol of the model's dimensions");
+        // The model's own tokenizer, from the metadata of the shard that carries it, and the
+        // sampler rules of the start over it: no other tokenizer stands in.
+        let vocabulary = crate::tokenizer::gguf::vocabulary_gguf(&dir)
+            .expect("the shards are read")
+            .expect("a shard of the model carries the tokenizer");
+        let bundle = crate::tokenizer::gguf::bundle_from_gguf_for(&vocabulary, protocol)
+            .expect("the tokenizer bundle of the model");
+        let tok = bundle.tokenizer();
+        let mut rules =
+            gguf_start::cuda_rules(&bundle, head_vocab).expect("the sampler rules of the start");
+        let stop_ids = rules.eos.clone();
+        let sampler_vocab = rules.sampler_vocab;
+        // The start's sampler vocabulary, and no stop id: a window is measured for its whole
+        // budget of steps, and a stop id ends a generation where the model emits one. The ids
+        // are printed with the first sampled ids of every window, for the record.
+        rules.eos = Arc::from([]);
+        let text = std::env::var("FIFI_FLASH_PROFILE_PROMPT")
+            .ok()
+            .and_then(|file| std::fs::read_to_string(file).ok())
+            .unwrap_or_else(|| PROMPT.to_owned());
+        let prompt: Vec<u32> = tok
+            .encode_ordinary(&text)
+            .expect("the prompt encodes")
+            .into_iter()
+            .filter(|&id| (id as usize) < sampler_vocab)
+            .collect();
+        eprintln!(
+            "gguf profile: the prompt is {} tokens of the model's own tokenizer ({} of the \
+             vocabulary); {} cached positions; {} sampled tokens in a measured window",
+            prompt.len(),
+            sampler_vocab,
+            context,
+            steps
+        );
+        let (mut exec, mut st) = build_for_test(PlannedStart {
+            model,
+            positions: context as usize,
+            rules,
+            identity: PrefixIdentity::pinned(
+                "gguf-profile-weights",
+                "gguf-profile-tok",
+                "gguf-profile-tmpl",
+            ),
+            load,
+        })
+        .expect("the start builds the executor");
+        let switch = std::env::var("INFERENCE_FLASH_NEXT_PROFILE").unwrap_or_default();
+        // The last window repeats the prompt: the bank then holds every expert the text routes
+        // to, so the two differ by the cold-bank misses alone.
+        for (name, decode) in [
+            ("as found", 1),
+            ("warm-up", (steps / 4).max(1)),
+            ("first passage", steps),
+            ("repeat", steps),
+        ] {
+            // The reset of a window prints the phase report of the one before it. The lines
+            // below stamp the window's start and the end of its prefill on the host's clock, so
+            // the power samples of the card can be split at them.
+            exec.reset(&mut st).expect("the reset");
+            eprintln!("gguf profile: window '{name}' begins");
+            let io_before = io_counters();
+            let began = Instant::now();
+            exec.prefill(&mut st, &prompt).expect("the prefill");
+            let prefill = began.elapsed().as_secs_f64() * 1e3;
+            eprintln!(
+                "gguf profile: window '{name}': prefill of {} ids done in {prefill:.1} ms",
+                prompt.len()
+            );
+            let mut generation =
+                GenerationState::with_sampler(IncrementalDecoder::new(tok), Sampler::greedy())
+                    .with_max_tokens(decode);
+            let mut latencies = Vec::with_capacity(decode as usize);
+            let mut tokens = 0usize;
+            loop {
+                let at = Instant::now();
+                let batch = exec.decode(&mut st, &mut generation).expect("the decode");
+                if batch.tokens.is_empty() && batch.finish.is_none() {
+                    break;
+                }
+                tokens += batch.tokens.len();
+                latencies.push(at.elapsed().as_secs_f64() * 1e3 / batch.tokens.len() as f64);
+                if latencies.len() == 1 {
+                    eprintln!(
+                        "gguf profile: window '{name}': the first sampled ids are {:?}; the start's stop ids are {:?}",
+                        batch.tokens, stop_ids
+                    );
+                }
+                if batch.finish.is_some() {
+                    break;
+                }
+            }
+            let io_after = io_counters();
+            let first = latencies.first().copied().unwrap_or(0.0);
+            let order = latencies.clone();
+            latencies.sort_unstable_by(f64::total_cmp);
+            let total: f64 = latencies.iter().sum();
+            let at = |quantile: f64| {
+                latencies
+                    .get(((latencies.len() as f64 - 1.0) * quantile) as usize)
+                    .copied()
+                    .unwrap_or(0.0)
+            };
+            let ratio = |ms: f64, n: usize| if n == 0 { 0.0 } else { ms / n as f64 };
+            let rate = |n: usize, ms: f64| if n == 0 { 0.0 } else { 1e3 * n as f64 / ms };
+            eprintln!(
+                "gguf profile: window '{name}', INFERENCE_FLASH_NEXT_PROFILE={switch:?}: {} prompt \
+                 ids prefilled in {prefill:.1} ms ({:.3} ms per id); {tokens} tokens sampled in \
+                 {total:.1} ms, {:.2} ms per token ({:.1} tok/s); first token {first:.2} ms after \
+                 the prefill; per-token ms: fastest {:.2}, median {:.2}, p95 {:.2}, max {:.2}",
+                prompt.len(),
+                ratio(prefill, prompt.len()),
+                ratio(total, tokens),
+                rate(tokens, total),
+                at(0.0),
+                at(0.5),
+                at(0.95),
+                at(1.0),
+            );
+            // The first tokens apart from the rest: a window that still warms up shows it here.
+            let block = 16;
+            let first: Vec<String> = order.iter().take(8).map(|ms| format!("{ms:.1}")).collect();
+            let rest: Vec<String> = (1..order.len() / block)
+                .map(|at| {
+                    let mean: f64 =
+                        order[at * block..(at + 1) * block].iter().sum::<f64>() / block as f64;
+                    format!("{mean:.1}")
+                })
+                .collect();
+            eprintln!(
+                "gguf profile: window '{name}': per-token ms, the first eight then the mean of \
+                 each block of {block}: {} | {}",
+                first.join(" "),
+                rest.join(" ")
+            );
+            if let Some(((read, stored), (read_now, stored_now))) = io_before.zip(io_after) {
+                eprintln!(
+                    "gguf profile: window '{name}': the process read {:.1} MiB through read \
+                     calls; the storage returned {:.1} MiB for it",
+                    (read_now - read) as f64 / 1_048_576.0,
+                    (stored_now - stored) as f64 / 1_048_576.0
+                );
+            }
+        }
+        // The reset after the last window prints its report.
+        exec.reset(&mut st).expect("the last reset");
+    }
+
+    /// A whole number set through the environment.
+    fn number(value: Result<String, std::env::VarError>) -> Option<u32> {
+        value.ok().and_then(|value| value.parse().ok())
+    }
+
+    /// The bytes the process passed through read calls and the bytes the kernel fetched from
+    /// storage for it, from `/proc/self/io`; `None` without the file.
+    fn io_counters() -> Option<(u64, u64)> {
+        let text = std::fs::read_to_string("/proc/self/io").ok()?;
+        let counter = |name: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
+        };
+        Some((counter("rchar:")?, counter("read_bytes:")?))
+    }
+}

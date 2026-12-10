@@ -188,5 +188,15 @@ pub(in crate::family::qwen::flash_next) mod executor;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 #[cfg_attr(not(test), allow(dead_code, reason = "staged for the engine start"))]
 pub(in crate::family::qwen::flash_next) mod pack_feeds;
+/// The phases of the decode token for the shared phase clock (the profile switch).
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(
+        dead_code,
+        reason = "the phase names are read by the CUDA device that owns the clock"
+    )
+)]
+pub(in crate::family::qwen::flash_next) mod phases;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(in crate::family::qwen::flash_next) mod start;

@@ -6,7 +6,7 @@ use super::{FlashStep, MoeBlock, Site, layer_name};
 use crate::{
     EngError,
     family::{
-        qwen::flash_next::cuda::driver::chunk::prof,
+        qwen::flash_next::cuda::{driver::chunk::prof, phases::Phases},
         step::walk::{self, Half, Visits},
     },
 };
@@ -47,6 +47,10 @@ impl Visits for GgufVisits<'_, '_> {
         if half == Half::Mixer {
             self.clock = self.profile.then(Instant::now);
         }
+        self.step.mark(match half {
+            Half::Mixer => Phases::HyperAttnRead.index(),
+            Half::Forward => Phases::HyperMlpRead.index(),
+        });
         let (site, suffix) = Self::site(half);
         self.step.hyper_read(site, &layer_name(layer, suffix), n)?;
         if half == Half::Forward {
@@ -62,6 +66,7 @@ impl Visits for GgufVisits<'_, '_> {
                 MIXER_TIME
             }
             Half::Forward => {
+                self.step.mark(Phases::Moe.index());
                 self.step.moe_block(layer, p0, self.moe, n)?;
                 MOE_TIME
             }
@@ -71,6 +76,10 @@ impl Visits for GgufVisits<'_, '_> {
     }
 
     fn apply(&mut self, _layer: usize, half: Half, n: usize) -> Result<(), EngError> {
+        self.step.mark(match half {
+            Half::Mixer => Phases::HyperAttnApply.index(),
+            Half::Forward => Phases::HyperMlpApply.index(),
+        });
         let result = self.step.hyper_apply(Self::site(half).0, n);
         if half == Half::Forward {
             self.tick(HYPER_TIME);

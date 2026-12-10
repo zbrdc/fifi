@@ -3,7 +3,7 @@
 //! [`CardDevice`](super::device::CardDevice)'s; this device has no expert bank, so it reports no
 //! bank counters.
 
-use std::{ops::Range, rc::Rc, sync::Arc};
+use std::{ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 use super::{
     driver::{DriverShape, StateIo, TokenDevice, TokenDriver},
@@ -11,6 +11,7 @@ use super::{
     gguf_moe::GgufMoe,
     gguf_stream::{ExpertCache, StreamTotals},
     pack_feeds::PackFeeds,
+    phases::{self, Phases},
     state::StateSlot,
     step::FlashStep,
     step_plan::Slot,
@@ -29,6 +30,7 @@ use crate::{
             placement::{ExpertSetup, LayerStacks, layer_stacks},
             trunk::gguf_trunk,
         },
+        step::phase_clock::Marks,
     },
     kernels::cuda::{
         CudaContext, DeviceStream, prefill::gdn_scan_seq::GdnForm,
@@ -96,7 +98,7 @@ pub(in crate::family::qwen::flash_next) fn gguf_driver_with_index(
     };
     let config = model.config();
     let layers = config.layers();
-    let step = FlashStep::from_shape_with_index(
+    let mut step = FlashStep::from_shape_with_index(
         Handle::Shared(Rc::clone(&ctx)),
         Handle::Shared(Rc::clone(&stream)),
         Handle::Shared(Rc::clone(&weights)),
@@ -107,14 +109,17 @@ pub(in crate::family::qwen::flash_next) fn gguf_driver_with_index(
         index_format,
     )?
     .with_gdn_form(GdnForm::FLASH_NEXT_GGUF);
+    let clock = phases::clock(&ctx, layers)?;
+    step.set_phase_clock(clock.clone());
     let receipt = memory_receipt(&ctx, &model, &stacks, &setup);
     let ledger = ExpertCache::adopt_receipt(cache.as_mut(), &ctx, receipt.as_ref().ok());
-    let moe = GgufMoe::new(
+    let mut moe = GgufMoe::new(
         &ctx,
         Handle::Shared(Rc::clone(&weights)),
         &step.moe_dims(1),
         cache,
     )?;
+    moe.set_phase_clock(clock.clone());
     let feeds = gguf_feeds(&model, threads)?;
     let ple = config.model_shape()?.ple;
     let shape = DriverShape {
@@ -149,6 +154,7 @@ pub(in crate::family::qwen::flash_next) fn gguf_driver_with_index(
             marks,
             reported: StreamTotals::default(),
             ledger,
+            clock,
         },
         feeds,
         shape,
@@ -201,6 +207,9 @@ pub(in crate::family::qwen::flash_next) struct GgufDevice {
     /// The staging totals at the last receipt line.
     reported: StreamTotals,
     pub(in crate::family::qwen::flash_next) ledger: Arc<crate::family::mem::ResourceLedger>,
+    /// The phase clock of the decode token (the profile switch), shared with the step and the MoE
+    /// block.
+    clock: Marks,
 }
 
 impl StartSink for GgufDevice {
@@ -229,7 +238,18 @@ impl StartSink for GgufDevice {
 
 impl TokenDevice for GgufDevice {
     fn begin_token(&mut self) -> Result<(), EngError> {
+        self.clock.begin_step();
         self.owner.step().step.begin_token()
+    }
+    fn mark(&mut self, phase: usize) -> Result<(), EngError> {
+        self.owner.step().step.mark(phase);
+        Ok(())
+    }
+    fn host_phase(&mut self, phase: Phases, spent: Duration) {
+        self.clock.host_only(phase.index(), spent);
+    }
+    fn step_kind(&mut self, sampled: bool) {
+        self.clock.set_group(usize::from(sampled));
     }
 
     fn layers(&mut self, range: Range<usize>, pos: usize) -> Result<(), EngError> {
@@ -284,7 +304,11 @@ impl TokenDevice for GgufDevice {
         }) {
             eprintln!("flash-next gguf: {line}");
         }
-        self.owner.step().step.finish_token()
+        let done = self.owner.step().step.finish_token();
+        let _ = self
+            .clock
+            .close(&self.owner.step().step.stream, Phases::End.index(), 0);
+        done
     }
 
     fn reset(&mut self) -> Result<(), EngError> {
@@ -306,6 +330,7 @@ impl TokenDevice for GgufDevice {
             );
             self.reported = now;
         }
+        eprint!("{}", self.clock.take_report());
         self.owner.step().step.reset()
     }
 }

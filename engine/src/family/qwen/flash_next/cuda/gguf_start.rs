@@ -19,6 +19,7 @@ use super::{
     driver::{DriverShape, TokenDriver},
     executor::{CudaRules, FlashCudaExecutor},
     feeds::StartShape,
+    phases,
     staged_device::GgufCardDevice,
     staged_moe::{GgufMoeOwner, GgufStep},
     start::{BuildGuard, ple_threads, register_served_kernels},
@@ -43,7 +44,7 @@ use crate::{
 };
 
 /// The executor of one Flash-Next GGUF on a card: the token driver over the GGUF device.
-type GgufExecutor =
+pub(in crate::family::qwen::flash_next) type GgufExecutor =
     FlashCudaExecutor<TokenDriver<GgufCardDevice<'static>, GgufTokenFeeds<'static>>>;
 
 /// What the calling thread hands the engine thread: the model it planned from, the context the
@@ -136,11 +137,13 @@ fn make(
         0..layers,
     )?));
     stage("the decode step");
-    let step = GgufStep::new_with_index(ctx, stream, trunk, positions, index_format)?;
+    let mut step = GgufStep::new_with_index(ctx, stream, trunk, positions, index_format)?;
+    step.step_mut().set_phase_clock(phases::clock(ctx, layers)?);
     let step_context_bytes = u64::try_from(step.step().state_plan.bytes()?.context_bytes())
         .map_err(|_| EngError::MemoryPlan("GGUF state context bytes overflow".into()))?;
     let slots = shape.moe.top_k() + 1;
-    let owner = GgufMoeOwner::new(&step, slots)?;
+    let mut owner = GgufMoeOwner::new(&step, slots)?;
+    owner.set_phase_clock(step.step().clock.clone());
     let (device_expert_bytes, host_staging_bytes) = owner.bank_and_staging_bytes();
     // The memory plan the calling thread printed sized `planned_slots` experts per layer; this
     // executor builds fewer: an LRU bank of `slots`, refilled from the files on a miss.
@@ -173,6 +176,14 @@ fn make(
         executor.prefix_limits()
     );
     Ok((executor, session))
+}
+
+/// The profiling test's build: [`make`] on the calling thread, behind the one-engine guard.
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+pub(in crate::family::qwen::flash_next) fn build_for_test(
+    planned: PlannedStart,
+) -> Result<(GgufExecutor, DecodeSession), EngError> {
+    make(&|_| {}, planned, BuildGuard::acquire()?)
 }
 
 /// Starts the engine thread, which builds the executor ([`make`]) and its first session there,

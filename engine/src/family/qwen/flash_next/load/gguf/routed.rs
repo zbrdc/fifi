@@ -22,7 +22,9 @@ use crate::{
     family::{
         exl3::{launch::MoeDims, moe::Exl3MoeBufs},
         expert_bank::{BankGeometry, ExpertBankState, HostMode, PassCopies, ReplaceOnMissLru},
+        qwen::flash_next::cuda::phases::Phases,
         recipe::Role,
+        step::phase_clock::Marks,
     },
     kernels::cuda::{
         CudaContext, DeviceBuffer, DeviceRange, DeviceStream,
@@ -110,6 +112,8 @@ pub(in super::super::super) struct PersistentRouted<'a> {
     /// The arithmetic of the expert projections: [`GgufDecodePrecision::default()`] until
     /// [`Self::set_decode_precision`].
     precision: GgufDecodePrecision,
+    /// The phase clock of the decode step (the profile switch).
+    clock: Marks,
     poisoned: bool,
 }
 
@@ -196,6 +200,7 @@ impl<'a> PersistentRouted<'a> {
             #[cfg(test)]
             f16_down_probe,
             precision: GgufDecodePrecision::default(),
+            clock: Marks::default(),
             poisoned: false,
         })
     }
@@ -204,6 +209,11 @@ impl<'a> PersistentRouted<'a> {
     /// scratch stays allocated either way.
     pub(in super::super::super) fn set_decode_precision(&mut self, precision: GgufDecodePrecision) {
         self.precision = precision;
+    }
+
+    /// Attaches the phase clock of the decode step (the profile switch).
+    pub(in super::super::super) fn set_phase_clock(&mut self, clock: Marks) {
+        self.clock = clock;
     }
 
     /// Consumes the caller's GPU router output in rank order; the shared expert output and gate
@@ -234,8 +244,10 @@ impl<'a> PersistentRouted<'a> {
         if *dims != self.dims || !self.layers.contains(&layer) {
             return Err(bad("dimensions or layer do not match the owner"));
         }
+        self.clock.open(self.stream, Phases::MoePicks.index());
         let picks = read_picks(self.stream, bufs.route.ids, dims)?;
         let index = layer - self.layers.start;
+        self.clock.open(self.stream, Phases::MoeStage.index());
         let copies = self.refills[index].step(&mut self.banks[index], &mut self.state, &picks)?;
         let bank = &self.banks[index];
         let row = self.state.slot_row(layer);
@@ -251,6 +263,7 @@ impl<'a> PersistentRouted<'a> {
             #[cfg(test)]
             host_slots.push(slot);
         }
+        self.clock.open(self.stream, Phases::MoeExperts.index());
         self.slots.write_at(self.stream, 0, &slot_bytes)?;
         launch_experts(
             self,
