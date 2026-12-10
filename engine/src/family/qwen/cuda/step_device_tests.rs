@@ -10744,28 +10744,36 @@ fn flint_v1_1_residency_and_stage1_packed_kv_screening() {
         mib((pre_load.free as u64).saturating_sub(post_load.free as u64)),
     );
 
-    // Build deterministic prompt exceeding the full production SWA ring (`sliding_window + slack`,
-    // e.g. `513 + 1024 = 1537`) so `fed` genuinely wraps the SWA ring alongside global packed
-    // attention + learned sinks, while staying within `init_rows` (2048 -> 4096 on grow_cuda).
+    // Tokenize real Rust source (`executor.rs`) via Flint's own GGUF tokenizer, exceeding the full
+    // production SWA ring (`sliding_window + slack`, e.g. `513 + 1024 = 1537`) so `fed` genuinely
+    // wraps the SWA ring alongside global packed attention + learned sinks.
+    let bundle = bundle_from_gguf(std::path::Path::new(&target_path)).expect("flint gguf tokenizer");
+    let tok = bundle.tokenizer();
+    let src_text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/family/executor.rs"
+    ))
+    .expect("read executor.rs");
+    let base_ids = tok.encode(&src_text).expect("encode executor.rs");
     let ring_cells = flint.sliding_window + slack;
     let prompt_tokens = (ring_cells + 63).max(544);
-    let score_tokens = 32usize;
+    let score_tokens = 64usize;
     let init_rows = (prompt_tokens + score_tokens + 64).next_power_of_two();
-    let tok_mod = vocab.clamp(256, 32_000) as u32;
     let mut seq = Vec::with_capacity(prompt_tokens + score_tokens + 1);
-    let mut s = 0xF11A_7011_CAFE_BEEFu64;
-    for _ in 0..(prompt_tokens + score_tokens + 1) {
-        s = s
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let tok = ((s >> 33) as u32) % (tok_mod - 16) + 16;
-        seq.push(tok);
+    while seq.len() < prompt_tokens + score_tokens + 1 {
+        seq.extend_from_slice(&base_ids);
     }
+    seq.truncate(prompt_tokens + score_tokens + 1);
     let prefix = &seq[..prompt_tokens];
     let eval_stream = &seq[prompt_tokens..];
 
     let formats: &[(&str, KvPlanePair, KvTransformMeta)] = &[
         ("f16_ref", KvPlanePair::F16, KvTransformMeta::NONE),
+        (
+            "int6_g32_plain",
+            KvPlanePair::uniform(KvFormat::INT6_G32, KvTransformMeta::NONE),
+            KvTransformMeta::NONE,
+        ),
         (
             "int6_g32_dh",
             KvPlanePair::uniform(KvFormat::INT6_G32, KvTransformMeta::FWHT_Q8_D128),
