@@ -50,6 +50,20 @@ const SAMPLING_FIELDS: [&str; 20] = [
     "stream_options",
 ];
 
+/// Fields that would constrain the token distribution through a grammar. The score is the raw
+/// model distribution, so these are refused rather than ignored: a grammar-shaped request must
+/// not receive an unconstrained score labelled as if the grammar had run.
+const GRAMMAR_FIELDS: [&str; 8] = [
+    "response_format",
+    "grammar",
+    "grammar_json",
+    "json_schema",
+    "guided_json",
+    "guided_regex",
+    "guided_choice",
+    "guided_grammar",
+];
+
 pub(super) fn parse_score(object: &Map<String, Value>) -> Result<ScoreInput, ServerError> {
     if let Some(field) = SAMPLING_FIELDS
         .iter()
@@ -57,6 +71,14 @@ pub(super) fn parse_score(object: &Map<String, Value>) -> Result<ScoreInput, Ser
     {
         return Err(bad(format!(
             "score reports raw model probabilities; sampling field '{field}' is not supported"
+        )));
+    }
+    if let Some(field) = GRAMMAR_FIELDS
+        .iter()
+        .find(|field| object.get(**field).is_some_and(|value| !value.is_null()))
+    {
+        return Err(bad(format!(
+            "score reports the raw model distribution; grammar field '{field}' is not supported"
         )));
     }
     if flag(object, "stream")? {
@@ -177,6 +199,16 @@ mod tests {
     fn sampling_fields_are_refused() {
         let error = parse_score(&object(json!({"prompt": "x", "top_p": 0.9}))).unwrap_err();
         assert!(format!("{error:?}").contains("raw model probabilities"));
+    }
+
+    #[test]
+    fn grammar_fields_are_refused_as_unconstrained_scoring() {
+        for field in ["response_format", "grammar", "guided_json"] {
+            let error = parse_score(&object(json!({"prompt": "x", field: {}}))).unwrap_err();
+            let text = format!("{error:?}");
+            assert!(text.contains("raw model distribution"), "{field}: {text}");
+            assert!(text.contains(field), "{field}: {text}");
+        }
     }
 
     #[test]
