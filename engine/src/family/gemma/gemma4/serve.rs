@@ -637,6 +637,8 @@ mod device {
         fn coalesce_qualified_default(&self) -> bool {
             self.model.coalesce_qualified_default()
         }
+
+        #[rustfmt::skip]        crate::family::executor::impl_serial_score!(BoltSession, |this, st, req, cancel| { this.model.make_room(&mut st.seq, st.pos, req.prompt.len() + req.continuation.len())?; crate::family::executor::score_serial_rows(&mut Step { model: &mut this.model, seq: &st.seq, pos: &mut st.pos }, req, cancel, VOCAB) });
     }
 
     impl DiskOwner for BoltServe {

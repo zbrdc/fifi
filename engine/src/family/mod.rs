@@ -196,6 +196,8 @@ pub mod spec;
 )]
 pub(crate) mod speculate;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) mod stack_score;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(in crate::family) mod state_words;
 #[allow(
     dead_code,

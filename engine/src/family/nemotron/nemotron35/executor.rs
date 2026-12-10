@@ -263,6 +263,8 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
     ) -> Option<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
         Some(std::sync::Arc::clone(&self.ledger))
     }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))] #[rustfmt::skip]    crate::family::executor::impl_serial_score!(NemotronSession<S>, |this, st| (crate::family::stack_score::StackScoreStep(&mut st.stack), this.vocab_size as usize));
 }
 
 fn can_use_device_greedy(sampler: &crate::family::sampler::Sampler) -> bool {
@@ -272,9 +274,7 @@ fn can_use_device_greedy(sampler: &crate::family::sampler::Sampler) -> bool {
         && !sampler.params().has_distribution_truncation()
 }
 
-fn bad(message: &str) -> EngError {
-    EngError::BadRequest(format!("Nemotron executor: {message}"))
-}
+#[rustfmt::skip] fn bad(message: &str) -> EngError { EngError::BadRequest(format!("Nemotron executor: {message}")) }
 
 fn memory() -> EngError {
     EngError::MemoryPlan("Nemotron executor: cannot reserve token publication".into())
@@ -290,6 +290,7 @@ mod tests {
                 exec::{ExpertIndex, ExpertProjection, NemotronExecSpec, NemotronState},
             },
             sampler::{Sampler, SamplingParams},
+            scoring::ScoreRequest,
         },
         sched::{
             job::{Job, JobEvent},
@@ -443,6 +444,33 @@ mod tests {
         let (exec, st) =
             NemotronExecutor::new(stack(capacity, control.clone(), uniform), eos.to_vec()).unwrap();
         (exec, st, control)
+    }
+
+    #[test]
+    fn host_logits_executor_scores_and_advertises_the_capability() {
+        let (mut exec, mut st, _) = adapter(8, &[3], false);
+        assert!(exec.supports_score());
+        let request = ScoreRequest {
+            prompt: vec![0, 1],
+            continuation: vec![2],
+            top_n: 2,
+            include_prompt_logprobs: true,
+        };
+        let output = exec
+            .score(
+                &mut st,
+                &request,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(output.prompt_tokens, 2);
+        assert_eq!(output.continuation_tokens, 1);
+        assert!(output.prompt[0].is_none());
+        assert!(output.prompt[1].is_some());
+        assert_eq!(output.continuation.len(), 1);
+        assert!(output.continuation[0].logprob.is_finite());
+        assert!(output.nll.is_some_and(f64::is_finite));
+        assert!(exec.history(&st).is_empty(), "scoring resets the session");
     }
 
     #[test]

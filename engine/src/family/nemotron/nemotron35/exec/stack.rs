@@ -588,7 +588,7 @@ impl<S: WeightSource> NemotronStack<S> {
 
     /// Consume one input token for serving decode, selecting device argmax (`need_logits = false`)
     /// or full host logits (`need_logits = true`) for the subsequent step.
-    pub(in super::super) fn step_for_decode(
+    pub(crate) fn step_for_decode(
         &mut self,
         token: u32,
         need_logits: bool,
