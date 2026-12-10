@@ -444,6 +444,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fifi"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "cc",
+ "futures",
+ "half",
+ "http-body-util",
+ "jsonschema",
+ "memmap2",
+ "minijinja",
+ "mlx-sys",
+ "rustix",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "sha2",
+ "spellbook",
+ "static_assertions",
+ "tempfile",
+ "tokenizers",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "ureq",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -731,35 +760,6 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.1",
-]
-
-[[package]]
-name = "inference-engine"
-version = "0.1.0"
-dependencies = [
- "axum",
- "cc",
- "futures",
- "half",
- "http-body-util",
- "jsonschema",
- "memmap2",
- "minijinja",
- "mlx-sys",
- "rustix",
- "safetensors",
- "serde",
- "serde_json",
- "sha2",
- "spellbook",
- "static_assertions",
- "tempfile",
- "tokenizers",
- "tokio",
- "tower",
- "tracing",
- "tracing-subscriber",
- "ureq",
 ]
 
 [[package]]

@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use inference_engine::{
+use fifi::{
     EngError,
     kernels::{
         HostPages, MlxKernels, PackedPages, PackedWeight, PageRange, QuantizationMode,
@@ -655,7 +655,7 @@ mod faults {
     };
 
     use super::{EngError, HostPages, MlxKernels, pages_of, range, serial};
-    use inference_engine::tensor::Dtype;
+    use fifi::tensor::Dtype;
 
     /// Collects a child pipe on its own thread, so a full pipe cannot block the child.
     fn drain<R: Read + Send + 'static>(mut pipe: R) -> thread::JoinHandle<String> {

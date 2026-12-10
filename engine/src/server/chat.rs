@@ -2204,7 +2204,7 @@ mod tests {
 
     /// An engine whose executor does not draw through the sampler (the `fake` family) refuses a
     /// constrained request with 400 instead of answering it with unconstrained text. The
-    /// `enginesrv` reply of the fake engine is a fixed sentence, which is not JSON.
+    /// `fifisrv` reply of the fake engine is a fixed sentence, which is not JSON.
     /// One engine per request, so no request can borrow another request's executor state.
     fn constraint_probe_engine(script: Vec<Vec<u32>>) -> crate::sched::worker::Engine {
         use crate::exec_fake::FakeExecutor;

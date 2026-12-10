@@ -17,18 +17,18 @@ use crate::server::config::PreflightSummary;
 
 pub const USAGE: &str = "\
 usage:
-  enginesrv --config <path>            serve (same as `serve --config <path>`)
-  enginesrv serve [--model <path>]      simplified startup: discover the model,
+  fifisrv --config <path>            serve (same as `serve --config <path>`)
+  fifisrv serve [--model <path>]      simplified startup: discover the model,
                     preflight it, and serve the qualified defaults
-  enginesrv doctor [--config <path>] [--json | --bundle <file>]
-  enginesrv check <model_path> [--tokenizer-dir <dir>] [--family <name>]
+  fifisrv doctor [--config <path>] [--json | --bundle <file>]
+  fifisrv check <model_path> [--tokenizer-dir <dir>] [--family <name>]
                     [--context <tokens>] [--kv <f32|bf16|q8>] [--json]
-  enginesrv config validate <path> [--json]
-  enginesrv config effective <path> [--json]
-  enginesrv --check-config <path>      same check as `config validate`, JSON output
-  enginesrv --help | --version
+  fifisrv config validate <path> [--json]
+  fifisrv config effective <path> [--json]
+  fifisrv --check-config <path>      same check as `config validate`, JSON output
+  fifisrv --help | --version
 
-serve options (all optional; `enginesrv serve --help` lists them):
+serve options (all optional; `fifisrv serve --help` lists them):
   --model <dir|file.gguf|name|org/repo[:QUANT]>   what to serve; omitted picks the
                     most recent local model this build can serve
   --tokenizer-dir <dir>   read tokenizer files from <dir>
@@ -103,16 +103,16 @@ pub fn parse(args: &[String]) -> Option<Result<Action, String>> {
                 (Some(path), Some(flag)) if flag == "--json" && args.len() == 4 => {
                     Ok(Action::ConfigValidate(PathBuf::from(path), true))
                 }
-                _ => Err("usage: enginesrv config validate <path> [--json]".to_string()),
+                _ => Err("usage: fifisrv config validate <path> [--json]".to_string()),
             },
             Some("effective") => match (args.get(2), args.get(3)) {
                 (Some(path), None) => Ok(Action::ConfigEffective(PathBuf::from(path), false)),
                 (Some(path), Some(flag)) if flag == "--json" && args.len() == 4 => {
                     Ok(Action::ConfigEffective(PathBuf::from(path), true))
                 }
-                _ => Err("usage: enginesrv config effective <path> [--json]".to_string()),
+                _ => Err("usage: fifisrv config effective <path> [--json]".to_string()),
             },
-            _ => Err("usage: enginesrv config validate|effective <path>".to_string()),
+            _ => Err("usage: fifisrv config validate|effective <path>".to_string()),
         }),
         _ => None,
     }
@@ -205,12 +205,12 @@ fn parse_check(rest: &[String]) -> Result<Action, String> {
             candidate,
             json,
         }),
-        None => Err("usage: enginesrv check <model_path> [options]".to_string()),
+        None => Err("usage: fifisrv check <model_path> [options]".to_string()),
     }
 }
 
 /// Run one diagnostic action, printing to stdout. `Err` text is for the
-/// caller's `enginesrv: <error>` line and exit 1.
+/// caller's `fifisrv: <error>` line and exit 1.
 pub fn run(action: &Action) -> Result<(), String> {
     match action {
         Action::Help => {
@@ -218,7 +218,7 @@ pub fn run(action: &Action) -> Result<(), String> {
             Ok(())
         }
         Action::Version => {
-            println!("enginesrv {}", env!("CARGO_PKG_VERSION"));
+            println!("fifisrv {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Action::Doctor {
@@ -338,7 +338,7 @@ pub fn run(action: &Action) -> Result<(), String> {
 }
 
 /// The startup preflight of one configuration file: the same implementation
-/// `enginesrv --check-config` runs, so `config validate`, `doctor --config` and
+/// `fifisrv --check-config` runs, so `config validate`, `doctor --config` and
 /// `--check-config` cannot disagree about whether a file would start. It reads no device, binds
 /// no port, and never returns or prints a key value.
 pub fn validate_config(path: &std::path::Path) -> Result<PreflightSummary, String> {
@@ -593,7 +593,7 @@ fn probe_line<T>(label: &str, probe: &Probe<T>, render: impl Fn(&T) -> String) -
 
 pub fn render_doctor(facts: &HardwareFacts) -> String {
     let mut out = String::new();
-    out.push_str(&format!("enginesrv {}\n", env!("CARGO_PKG_VERSION")));
+    out.push_str(&format!("fifisrv {}\n", env!("CARGO_PKG_VERSION")));
     let backends: Vec<&str> = [
         (facts.backends.cuda, "CUDA"),
         (facts.backends.mlx, "MLX (Apple Silicon)"),

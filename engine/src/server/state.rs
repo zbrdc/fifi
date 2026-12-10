@@ -724,7 +724,7 @@ impl AppState {
         &self.workers
     }
 
-    /// A test drives the real spawn with a stand-in for `enginesrv`.
+    /// A test drives the real spawn with a stand-in for `fifisrv`.
     #[cfg(test)]
     pub(crate) fn with_worker_binary(mut self, binary: std::path::PathBuf) -> Self {
         self.workers = Arc::new(super::supervisor::WorkerSupervisor::with_worker_binary(
@@ -1021,10 +1021,10 @@ pub(crate) fn engine_error_info(entry: &EngineEntry) -> Option<EngineErrorInfo> 
 fn suggestion_for(code: &str) -> Option<&'static str> {
     match code {
         "memory_plan" => Some(
-            "free memory or lower the context, then restart; `enginesrv check <model_dir>` estimates the largest fitting context",
+            "free memory or lower the context, then restart; `fifisrv check <model_dir>` estimates the largest fitting context",
         ),
         "checkpoint_failure" => Some(
-            "verify the model and tokenizer files; `enginesrv check <model_dir>` runs the same file and pin checks",
+            "verify the model and tokenizer files; `fifisrv check <model_dir>` runs the same file and pin checks",
         ),
         "bad_request" | "context_limit" => {
             Some("correct the engine entry in the configuration file, then restart")

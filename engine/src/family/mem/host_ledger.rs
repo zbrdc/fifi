@@ -1,5 +1,5 @@
-//! The host ledger: the host memory promises of the enginesrv processes that are inside their
-//! load window, read by every host admission of the same user's enginesrv processes on the
+//! The host ledger: the host memory promises of the fifisrv processes that are inside their
+//! load window, read by every host admission of the same user's fifisrv processes on the
 //! machine.
 //!
 //! A family's load plan admits its host need against [`super::HostFacts`] once and allocates it
@@ -21,7 +21,7 @@
 //! promised bytes. The window covers the synchronous load up to the starter's return; an
 //! admission that allocates right after it needs no window.
 //!
-//! One file per pid under one directory shared by every enginesrv process of the same user on
+//! One file per pid under one directory shared by every fifisrv process of the same user on
 //! the machine: `$XDG_RUNTIME_DIR/enginesrv-host-ledger`, else the temp directory. A lane sets
 //! its own `TMPDIR`, so the runtime directory is preferred; a worker inherits its front's
 //! environment and resolves the same directory by the same rule. Creating and removing a file
@@ -42,7 +42,7 @@
 //! `qualified_default = false` until the two-load race is qualified on a device host: `1` on,
 //! `0` off, unset or any other value the default. The effect is Linux-only, where the host
 //! facts are read; the Mac reader keeps the unified-memory pool. The ledger does not see the
-//! host load of processes that are not enginesrv; the OS floor stays the guard against them.
+//! host load of processes that are not fifisrv; the OS floor stays the guard against them.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -60,7 +60,7 @@ pub(crate) const HOST_LEDGER_STAGE_KEY_ENV: &str = "FIFI_HOST_LEDGER_STAGE_KEY";
 
 /// Optional internal environment handoff specifying the shared `HostLedger` directory,
 /// canonical device key, and parent-authorized per-domain resource grant passed by
-/// `ResidencyManager` or `WorkerSupervisor` to supervised `enginesrv` child processes.
+/// `ResidencyManager` or `WorkerSupervisor` to supervised `fifisrv` child processes.
 pub(crate) const HOST_LEDGER_WORKER_GRANT_ENV: &str = "FIFI_HOST_LEDGER_WORKER_GRANT";
 
 /// Domain slot count shared with [`super::resource_ledger::PhysicalMemoryDomain`].
@@ -603,7 +603,7 @@ impl CrossProcessSnapshot {
 }
 
 /// Exclusive lock guard synchronizing both threads within the same process (`_dir_guard`) and
-/// separate `enginesrv` processes (`_flock`). Field drop order releases OS `flock` before the
+/// separate `fifisrv` processes (`_flock`). Field drop order releases OS `flock` before the
 /// intra-process mutex.
 pub(crate) struct BridgeLockGuard<'a> {
     _flock: std::fs::File,
@@ -923,7 +923,7 @@ fn confirm_remove_quarantine_file(
     }
 }
 
-/// The ledger of one process: the directory every enginesrv process of the user shares, and
+/// The ledger of one process: the directory every fifisrv process of the user shares, and
 /// this process's pid, which names its own file.
 #[derive(Debug, Clone)]
 pub(crate) struct HostLedger {
@@ -1050,7 +1050,7 @@ impl HostLedger {
         Self::env_override().unwrap_or_else(Self::qualified_default)
     }
 
-    /// The directory every enginesrv process of the user shares.
+    /// The directory every fifisrv process of the user shares.
     pub(crate) fn shared_directory() -> PathBuf {
         std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
@@ -1435,7 +1435,7 @@ impl HostLedger {
 
     /// Runs one admission with the ledger lock held: the inspection of the other processes'
     /// promises, the decision and the publication of this process's promise are one step
-    /// across every enginesrv process of the host. The lock is an advisory `flock` on the
+    /// across every fifisrv process of the host. The lock is an advisory `flock` on the
     /// shared directory's lock file; the kernel releases it when the process exits, so a killed
     /// process leaves no lock behind. When the ledger switch is off, runs without a lock; when
     /// active and lock acquisition fails, fails closed with `EngError::MemoryPlan`.

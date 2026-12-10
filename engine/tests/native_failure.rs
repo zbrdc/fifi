@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use inference_engine::{
+use fifi::{
     EngError,
     cache::{DenseParts, KvParts, KvStore, LayerStateKind},
     family::attend_preprojected,

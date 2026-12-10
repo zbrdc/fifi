@@ -1,4 +1,4 @@
-//! The engine factory for Q36 and dense Qwen3.8 entries of the `enginesrv` config.
+//! The engine factory for Q36 and dense Qwen3.8 entries of the `fifisrv` config.
 //!
 //! It follows the interface of the Flash-Next factory (`flash_next/factory.rs`) and returns the
 //! same `StartedEngine`. The server start-up code (`server/run.rs`) calls it for the entries of

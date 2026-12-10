@@ -1,6 +1,4 @@
-use inference_engine::family::nemotron::nemotron35::{
-    NemotronActivation, NemotronBlockKind, NemotronTextSpec,
-};
+use fifi::family::nemotron::nemotron35::{NemotronActivation, NemotronBlockKind, NemotronTextSpec};
 
 const CONFIG: &[u8] = include_bytes!("fixtures/nemotron35/config.json");
 const PINNED_BLOCK_ORDER: &str =
@@ -70,7 +68,7 @@ fn accepts_pinned_nemotron_text_config_and_preserves_order_and_geometry() {
 
 #[test]
 fn rejects_wrong_wrapper_family() {
-    use inference_engine::EngError;
+    use fifi::EngError;
 
     let mut config: serde_json::Value = serde_json::from_slice(CONFIG).expect("fixture JSON");
     config["model_type"] = serde_json::json!("other_family");
@@ -83,7 +81,7 @@ fn rejects_wrong_wrapper_family() {
 
 #[test]
 fn rejects_wrong_text_model_type() {
-    use inference_engine::EngError;
+    use fifi::EngError;
 
     let mut config: serde_json::Value = serde_json::from_slice(CONFIG).expect("fixture JSON");
     config["llm_config"]["model_type"] = serde_json::json!("other_text_model");
@@ -96,7 +94,7 @@ fn rejects_wrong_text_model_type() {
 
 #[test]
 fn rejects_missing_wrapper_architecture() {
-    use inference_engine::EngError;
+    use fifi::EngError;
 
     let mut config: serde_json::Value = serde_json::from_slice(CONFIG).expect("fixture JSON");
     config
@@ -112,7 +110,7 @@ fn rejects_missing_wrapper_architecture() {
 
 #[test]
 fn rejects_missing_text_architecture() {
-    use inference_engine::EngError;
+    use fifi::EngError;
 
     let mut config: serde_json::Value = serde_json::from_slice(CONFIG).expect("fixture JSON");
     config["llm_config"]
@@ -128,7 +126,7 @@ fn rejects_missing_text_architecture() {
 
 #[test]
 fn rejects_reordered_mamba_and_moe_blocks() {
-    use inference_engine::EngError;
+    use fifi::EngError;
 
     let mut config: serde_json::Value = serde_json::from_slice(CONFIG).expect("fixture JSON");
     config["llm_config"]["layers_block_type"][0] = serde_json::json!("moe");
@@ -142,7 +140,7 @@ fn rejects_reordered_mamba_and_moe_blocks() {
 
 #[test]
 fn rejects_unsupported_hidden_geometry() {
-    use inference_engine::EngError;
+    use fifi::EngError;
 
     let mut config: serde_json::Value = serde_json::from_slice(CONFIG).expect("fixture JSON");
     config["llm_config"]["hidden_size"] = serde_json::json!(2048);
@@ -156,7 +154,7 @@ fn rejects_unsupported_hidden_geometry() {
 
 #[test]
 fn rejects_unsupported_mamba_convolution_geometry() {
-    use inference_engine::EngError;
+    use fifi::EngError;
 
     let mut config: serde_json::Value = serde_json::from_slice(CONFIG).expect("fixture JSON");
     config["llm_config"]["conv_kernel"] = serde_json::json!(3);
@@ -170,7 +168,7 @@ fn rejects_unsupported_mamba_convolution_geometry() {
 
 #[test]
 fn rejects_unsupported_grouped_router_geometry() {
-    use inference_engine::EngError;
+    use fifi::EngError;
 
     let mut config: serde_json::Value = serde_json::from_slice(CONFIG).expect("fixture JSON");
     config["llm_config"]["n_groups"] = serde_json::json!(16);
@@ -184,7 +182,7 @@ fn rejects_unsupported_grouped_router_geometry() {
 
 #[test]
 fn rejects_mamba_activation_outside_pinned_declaration() {
-    use inference_engine::EngError;
+    use fifi::EngError;
 
     let mut config: serde_json::Value = serde_json::from_slice(CONFIG).expect("fixture JSON");
     config["llm_config"]["mamba_hidden_act"] = serde_json::json!("relu2");
@@ -198,7 +196,7 @@ fn rejects_mamba_activation_outside_pinned_declaration() {
 
 #[test]
 fn rejects_mlp_activation_outside_pinned_declaration() {
-    use inference_engine::EngError;
+    use fifi::EngError;
 
     let mut config: serde_json::Value = serde_json::from_slice(CONFIG).expect("fixture JSON");
     config["llm_config"]["mlp_hidden_act"] = serde_json::json!("silu");
@@ -212,7 +210,7 @@ fn rejects_mlp_activation_outside_pinned_declaration() {
 
 #[test]
 fn rejects_root_and_nested_duplicate_json_members() {
-    use inference_engine::EngError;
+    use fifi::EngError;
 
     let original = std::str::from_utf8(CONFIG).expect("fixture UTF-8");
     let root_duplicate = original.replacen(
@@ -243,7 +241,7 @@ fn rejects_root_and_nested_duplicate_json_members() {
 
 #[test]
 fn rejects_malformed_json_types_and_missing_required_fields() {
-    use inference_engine::EngError;
+    use fifi::EngError;
 
     assert!(matches!(
         NemotronTextSpec::from_config(b"{"),
@@ -273,7 +271,7 @@ fn rejects_malformed_json_types_and_missing_required_fields() {
 
 #[test]
 fn rejects_unsupported_block_kind() {
-    use inference_engine::EngError;
+    use fifi::EngError;
 
     let mut config: serde_json::Value = serde_json::from_slice(CONFIG).expect("fixture JSON");
     config["llm_config"]["layers_block_type"][22] = serde_json::json!("linear_attention");
@@ -286,7 +284,7 @@ fn rejects_unsupported_block_kind() {
 
 #[test]
 fn rejects_unrepresentable_and_overflowing_numeric_extents() {
-    use inference_engine::EngError;
+    use fifi::EngError;
 
     let mut out_of_range: serde_json::Value = serde_json::from_slice(CONFIG).expect("fixture JSON");
     out_of_range["llm_config"]["hidden_size"] = serde_json::json!(4_294_967_296_u64);
@@ -327,7 +325,7 @@ fn rejects_unrepresentable_and_overflowing_numeric_extents() {
 
 #[test]
 fn rejects_unsupported_normalization_and_top_k_geometry() {
-    use inference_engine::EngError;
+    use fifi::EngError;
 
     let mut normalization: serde_json::Value =
         serde_json::from_slice(CONFIG).expect("fixture JSON");
@@ -369,9 +367,7 @@ fn text_plan_carries_mamba_groups_and_residual_and_embedding_policy() {
         config["llm_config"][member] = wrong.into();
         let error = NemotronTextSpec::from_config(&serde_json::to_vec(&config).unwrap())
             .expect_err("unsupported text policy");
-        assert!(
-            matches!(error, inference_engine::EngError::Checkpoint(message) if message.contains(member))
-        );
+        assert!(matches!(error, fifi::EngError::Checkpoint(message) if message.contains(member)));
     }
 }
 
@@ -384,7 +380,7 @@ fn mtp_metadata_is_recorded_but_rejected_from_execution() {
     ] {
         assert!(spec.excluded_members().iter().any(|name| name == member));
         assert!(matches!(spec.validate_execution_member(member),
-            Err(inference_engine::EngError::Checkpoint(message))
+            Err(fifi::EngError::Checkpoint(message))
                 if message.contains(member) && message.contains("out of scope")));
     }
     assert!(
@@ -407,7 +403,7 @@ fn vision_metadata_is_recorded_but_rejected_from_execution() {
     ] {
         assert!(spec.excluded_members().iter().any(|name| name == member));
         assert!(matches!(spec.validate_execution_member(member),
-            Err(inference_engine::EngError::Checkpoint(message)) if message.contains(member)));
+            Err(fifi::EngError::Checkpoint(message)) if message.contains(member)));
     }
     assert!(
         spec.validate_execution_member("vision_config.hidden_size")
@@ -425,15 +421,13 @@ fn audio_metadata_is_recorded_but_rejected_from_execution() {
     for member in ["sound_config", "sound_context_token", "audio_config"] {
         assert!(spec.excluded_members().iter().any(|name| name == member));
         assert!(matches!(spec.validate_execution_member(member),
-            Err(inference_engine::EngError::Checkpoint(message)) if message.contains(member)));
+            Err(fifi::EngError::Checkpoint(message)) if message.contains(member)));
     }
 }
 
 #[test]
 fn attention_has_explicit_no_rotation_with_reference_provenance() {
-    use inference_engine::family::nemotron::nemotron35::{
-        NEMOTRON_ROTATION_PROVENANCE, NemotronRotation,
-    };
+    use fifi::family::nemotron::nemotron35::{NEMOTRON_ROTATION_PROVENANCE, NemotronRotation};
     let config: serde_json::Value = serde_json::from_slice(CONFIG).unwrap();
     assert!(
         config["llm_config"]
@@ -456,9 +450,7 @@ fn attention_has_explicit_no_rotation_with_reference_provenance() {
 
 #[test]
 fn key_plan_maps_pinned_text_names_to_block_roles() {
-    use inference_engine::family::nemotron::nemotron35::{
-        NemotronKeyClass as K, NemotronTensorPart as P,
-    };
+    use fifi::family::nemotron::nemotron35::{NemotronKeyClass as K, NemotronTensorPart as P};
     let spec = NemotronTextSpec::from_config(CONFIG).unwrap();
     for (name, block, class, expert, part) in [
         (
@@ -692,7 +684,7 @@ fn key_plan_rejects_mtp_vision_audio_execution_with_named_members() {
     ] {
         assert!(
             matches!(spec.key_plan(name),
-            Err(inference_engine::EngError::Checkpoint(message))
+            Err(fifi::EngError::Checkpoint(message))
                 if message.contains(member) && message.contains("out of scope")),
             "{name}"
         );
@@ -730,10 +722,7 @@ fn key_plan_rejects_wrong_block_types_extents_parts_and_unknown_names() {
         "language_model.backbone.layers.1.mixer.experts.00.up_proj.weight",
     ] {
         assert!(
-            matches!(
-                spec.key_plan(name),
-                Err(inference_engine::EngError::Checkpoint(_))
-            ),
+            matches!(spec.key_plan(name), Err(fifi::EngError::Checkpoint(_))),
             "{name}"
         );
     }

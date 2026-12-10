@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use inference_engine::{
+use fifi::{
     EngError,
     tensor::{Dtype, Tensor},
     weights::{

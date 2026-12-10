@@ -1,6 +1,6 @@
-use inference_engine::EngError;
-use inference_engine::family::RecurrentLayout;
-use inference_engine::tensor::Dtype;
+use fifi::EngError;
+use fifi::family::RecurrentLayout;
+use fifi::tensor::Dtype;
 
 fn hand_layout() -> RecurrentLayout {
     RecurrentLayout {

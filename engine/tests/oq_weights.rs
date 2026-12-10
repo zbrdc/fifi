@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use inference_engine::{
+use fifi::{
     kernels::{PackedWeight, QuantizationMode, QuantizationSpec},
     tensor::{Dtype, Tensor},
     weights::{ResidentWeights, WeightSource},
@@ -70,8 +70,8 @@ fn affine(bits: u32, group_size: u32) -> QuantizationSpec {
     }
 }
 
-fn assert_checkpoint(result: Result<PackedWeight, inference_engine::EngError>, field: &str) {
-    let Err(inference_engine::EngError::Checkpoint(message)) = result else {
+fn assert_checkpoint(result: Result<PackedWeight, fifi::EngError>, field: &str) {
+    let Err(fifi::EngError::Checkpoint(message)) = result else {
         panic!("invalid packed storage must fail for {field}");
     };
     assert!(message.contains(field), "{message}");

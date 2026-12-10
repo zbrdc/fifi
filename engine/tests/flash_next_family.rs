@@ -3,7 +3,7 @@
 //! The fixture holds the pinned artifact `config.json` values of
 //! `Qwen/Qwen3.8-Flash-Next-oQ4e-mtp`.
 
-use inference_engine::{
+use fifi::{
     EngError,
     family::{Act, AttentionKind, QWEN3_8_FLASH_NEXT, Router, qwen3_8_flash_next},
 };

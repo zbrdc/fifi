@@ -2,7 +2,7 @@
 //!
 //! A runtime-added engine of a family that keeps its card memory for
 //! the process lifetime (`holds_memory_until_restart`) can be served
-//! by a supervised `enginesrv serve --config` child process instead of
+//! by a supervised `fifisrv serve --config` child process instead of
 //! loading in the process: stopping such an engine ends the worker
 //! and the operating system frees its memory, where an in-process
 //! stop cannot. The front server routes requests to a ready worker
@@ -11,7 +11,7 @@
 //!
 //! The worker is the same binary (`current_exe`), started from the
 //! configuration the front derived, written to a file the child reads
-//! once, on a loopback port the kernel picks; the first `enginesrv
+//! once, on a loopback port the kernel picks; the first `fifisrv
 //! listening on <addr>` line on its
 //! stdout names the port. Its API key is generated per worker and set
 //! through the child environment, and the front replaces the caller's
@@ -57,7 +57,7 @@ pub(crate) const SUPERVISED_ENV: &str = "ENGINESRV_SUPERVISED";
 
 /// The line `run` prints once the listener is bound: the worker's
 /// port discovery, so no fixed port is ever contended.
-const LISTEN_PREFIX: &str = "enginesrv listening on ";
+const LISTEN_PREFIX: &str = "fifisrv listening on ";
 
 /// The worker listens here: a loopback port the kernel picks, named
 /// on the listen line the front reads.
@@ -173,7 +173,7 @@ fn terminate(worker: &Worker) {
 
 pub(crate) struct WorkerSupervisor {
     workers: Mutex<HashMap<String, Arc<Worker>>>,
-    /// The worker executable; `None` is this binary, `enginesrv`.
+    /// The worker executable; `None` is this binary, `fifisrv`.
     binary: Option<PathBuf>,
     ledger: Mutex<Option<Arc<ResourceLedger>>>,
     host_ledger_dir: Option<PathBuf>,
@@ -1254,7 +1254,7 @@ mod tests {
     const WORKER_KEY: &str = "sk-worker";
 
     /// A real second server on a loopback port serving the fake
-    /// family: the stand-in for a spawned `enginesrv` worker.
+    /// family: the stand-in for a spawned `fifisrv` worker.
     async fn worker_server(script: Vec<Vec<u32>>) -> String {
         let engine = testkit::engine(script);
         let entry = testkit::entry("worker-engine", "fake-model", &engine, 128);
@@ -1315,7 +1315,7 @@ mod tests {
     /// The real child-process path. The front writes the configuration
     /// it derived, starts `serve --config <file>`, learns the address
     /// from the child's listen line, and the file goes with the worker.
-    /// A shell script stands in for `enginesrv`: it copies the file
+    /// A shell script stands in for `fifisrv`: it copies the file
     /// aside for the assertions and names the address of a second
     /// server that requires the key the spawn generated.
     #[tokio::test]
@@ -1338,7 +1338,7 @@ mod tests {
                  # $1 $2 are `serve --config`; $3 names the file\n\
                  cp \"$3\" {}\n\
                  printf '%s' \"$ENGINESRV_SUPERVISED\" > {}\n\
-                 echo \"enginesrv listening on {addr}\"\n\
+                 echo \"fifisrv listening on {addr}\"\n\
                  exec sleep 60\n",
                 copied.display(),
                 marker.display()
@@ -2024,7 +2024,7 @@ mod tests {
                  idx=0\n\
                  while [ -f {grant_dir}/grant-$idx.json ]; do idx=$((idx+1)); done\n\
                  printf '%s' \"${{{env_name}:-}}\" > {grant_dir}/grant-$idx.json\n\
-                 echo \"enginesrv listening on {addr}\"\n\
+                 echo \"fifisrv listening on {addr}\"\n\
                  exec sleep 60\n",
                 grant_dir = grant_dir.display(),
                 env_name = HOST_LEDGER_WORKER_GRANT_ENV,

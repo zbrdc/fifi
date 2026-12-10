@@ -37,7 +37,7 @@ use super::inkling_metal_decode::{
 pub(crate) const MAX_RESIDENT_PREFILL_M: usize = 64;
 
 /// Default-on switch for GPU-resident multi-row Inkling prefill. Qualified on M4 Max (live
-/// `enginesrv` 1111 vs 111 vs 00, full-vocab KLD, cancellation/restore, zero allocation drift,
+/// `fifisrv` 1111 vs 111 vs 00, full-vocab KLD, cancellation/restore, zero allocation drift,
 /// flat 4x lifecycle `phys_footprint`). Set `FIFI_METAL_INKLING_RESIDENT_PREFILL=0` (or any
 /// non-true / malformed value) to roll back to the legacy grouped prefill path.
 pub(crate) fn resident_prefill_enabled() -> bool {

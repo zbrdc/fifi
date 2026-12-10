@@ -7,13 +7,13 @@
 //!   cargo test --release --locked --test retry_bench -- --nocapture --test-threads=1
 //! with ENGINESRV_SEED_RESENDS=1 for the on-config, unset for off.
 
-use inference_engine::tokenizer::PromptMessage;
-use inference_engine::tokenizer::Role;
-use inference_engine::tokenizer::Thinking;
-use inference_engine::tokenizer::TokenizerBundle;
-use inference_engine::tokenizer::TokenizerPin;
-use inference_engine::tokenizer::ToolSpec;
-use inference_engine::tokenizer::WarmTurnCache;
+use fifi::tokenizer::PromptMessage;
+use fifi::tokenizer::Role;
+use fifi::tokenizer::Thinking;
+use fifi::tokenizer::TokenizerBundle;
+use fifi::tokenizer::TokenizerPin;
+use fifi::tokenizer::ToolSpec;
+use fifi::tokenizer::WarmTurnCache;
 
 fn hex(text: &str) -> [u8; 32] {
     let mut out = [0u8; 32];

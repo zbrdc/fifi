@@ -1,4 +1,4 @@
-//! Settings of one Q36 engine entry in the `enginesrv` config.
+//! Settings of one Q36 engine entry in the `fifisrv` config.
 //!
 //! The entry carries `id`, `family`, `model_dir`, `tokenizer_dir`, and `model` (server config) plus
 //! the `qwen36` object, which `Q36Options` reads. A key that is absent takes its default or its

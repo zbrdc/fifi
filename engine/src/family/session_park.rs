@@ -847,7 +847,7 @@ pub(crate) fn combine_host_budgets(
 }
 
 /// Authoritative physical host-RAM budget available to Honeycomb parking above the OS floor,
-/// cgroup limits, and `HostLedger` commitments of other active `enginesrv` loads.
+/// cgroup limits, and `HostLedger` commitments of other active `fifisrv` loads.
 #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
 pub(crate) fn honeycomb_host_budget_bytes() -> Option<u64> {
     let store_budget =
@@ -17416,7 +17416,7 @@ mod tests {
             SessionParkMode::Off
         );
 
-        // HostLedger promises from concurrent enginesrv loads reduce honeycomb_host_budget_bytes.
+        // HostLedger promises from concurrent fifisrv loads reduce honeycomb_host_budget_bytes.
         let meminfo = "MemTotal:       33554432 kB\nMemAvailable:   16777216 kB\n";
         let baseline = HostFacts::from_meminfo("test", meminfo, None).expect("meminfo");
         // 32 GiB total -> 8 GiB OS floor; 16 GiB available -> 8 GiB payload_spare.

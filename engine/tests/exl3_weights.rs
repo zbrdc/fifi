@@ -1,6 +1,6 @@
 use std::{io::Cursor, sync::Arc};
 
-use inference_engine::{
+use fifi::{
     EngError,
     tensor::{Dtype, Tensor},
     weights::{

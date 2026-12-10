@@ -16,8 +16,8 @@
 //! and the report says what the arithmetic leaves out. Nothing here is a
 //! benchmark result, and nothing is presented as one.
 //!
-//! Probing is for short-lived diagnostic invocations (`enginesrv doctor`,
-//! `enginesrv check`). The CUDA queries latch the backend terminal on a
+//! Probing is for short-lived diagnostic invocations (`fifisrv doctor`,
+//! `fifisrv check`). The CUDA queries latch the backend terminal on a
 //! native failure for the rest of the process (`kernels::cuda`), so a
 //! serving process must not call `probe`; it already reads the same facts
 //! through its own context at load time.

@@ -1,4 +1,4 @@
-use inference_engine::{
+use fifi::{
     EngError,
     family::nemotron::nemotron35::forward::mamba::{MambaConfig, mamba_block_forward},
     tensor::{Dtype, Tensor},

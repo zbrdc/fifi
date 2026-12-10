@@ -334,7 +334,7 @@ fn a_plan_from_the_machine_charges_the_admission_ledger_and_follows_the_free_mem
         )
     };
     let base = measured(free, 54 * GIB);
-    // The ledger of `enginesrv check`: 64 MiB of state, the 384 MiB runtime floor, and the 256 MiB
+    // The ledger of `fifisrv check`: 64 MiB of state, the 384 MiB runtime floor, and the 256 MiB
     // admission margin + 64 MiB spare + 128 MiB band.
     assert_eq!(base.vram.usable, free);
     assert_eq!(

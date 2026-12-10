@@ -1,5 +1,5 @@
-use inference_engine::kernels::nvfp4::WeightBlock;
-use inference_engine::tensor::Dtype;
+use fifi::kernels::nvfp4::WeightBlock;
+use fifi::tensor::Dtype;
 
 #[test]
 #[allow(clippy::chunks_exact_to_as_chunks)]

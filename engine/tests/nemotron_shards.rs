@@ -1,6 +1,6 @@
 use std::{fs, path::Path};
 
-use inference_engine::{EngError, weights::nemotron_shards::NemotronShardReader};
+use fifi::{EngError, weights::nemotron_shards::NemotronShardReader};
 
 const HEADER: &[u8] = include_bytes!("fixtures/nemotron35/shard-header.json");
 

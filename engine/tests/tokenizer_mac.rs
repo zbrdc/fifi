@@ -3,7 +3,7 @@
 //! These tests skip unless the pinned checkpoint directory is present.
 //! They cover the file pins, the golden id vectors, the eos ids, and the rendered smoke
 //! prompt vector. They load no model and use no GPU.
-use inference_engine::tokenizer::{
+use fifi::tokenizer::{
     DecodeBatch, DecodeFinish, IncrementalDecoder, OutputAssembler, PromptMessage, Role, Thinking,
     TokenizerBundle, TokenizerPin, ToolCallSpec, ToolSpec,
 };

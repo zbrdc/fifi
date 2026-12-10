@@ -1,4 +1,4 @@
-//! Starts the Q36 engine of one `enginesrv` config entry.
+//! Starts the Q36 engine of one `fifisrv` config entry.
 //!
 //! The tokenizer bundle loads on the calling thread. It carries only portable data. The engine
 //! thread builds everything native inside the `make` closure (`Q36Executor::open`), so no native

@@ -21,8 +21,8 @@ hf download thinkingmachines/Inkling-2-Mini \
 ```sh
 cd engine
 export ENGINESRV_API_KEY=my-secret-key
-cargo build --release --locked --features native-metal,native-mlx --bin enginesrv
-target/release/enginesrv serve --model ~/models/inkling2-mini \
+cargo build --release --locked --features native-metal,native-mlx --bin fifisrv
+target/release/fifisrv serve --model ~/models/inkling2-mini \
   --context 32768 --listen 127.0.0.1:18795
 ```
 
@@ -33,11 +33,11 @@ When `--context` (or `context_limit` in a config file) is omitted, `inkling2_min
 Pass a text GGUF file (`inkling2_loop` or `inkling2` layout, including `.gguf_file` suffixes) and the pinned tokenizer directory:
 
 ```sh
-target/release/enginesrv serve --model /path/to/Inkling-2-Mini-IQ2_XXS.gguf \
+target/release/fifisrv serve --model /path/to/Inkling-2-Mini-IQ2_XXS.gguf \
   --tokenizer-dir ~/models/inkling2-mini --context 4096 --listen 127.0.0.1:18795
 ```
 
-GGUF checkpoints default to the MLX worker (`FIFI_INKLING2_MINI_GGUF_MLX=0` disables GGUF serving). `enginesrv check` inspects vision projector (`clip`) and DSpark drafter (`dflash`) metadata if present, though neither runs on this text worker.
+GGUF checkpoints default to the MLX worker (`FIFI_INKLING2_MINI_GGUF_MLX=0` disables GGUF serving). `fifisrv check` inspects vision projector (`clip`) and DSpark drafter (`dflash`) metadata if present, though neither runs on this text worker.
 
 ## Memory and runtime controls
 

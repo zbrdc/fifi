@@ -40,7 +40,7 @@ pub(crate) const CONTEXT_SEARCH_STEP: u32 = 1024;
 /// The largest context, a multiple of [`CONTEXT_SEARCH_STEP`] and below `requested`, for which
 /// `fits` holds; `None` when not even one step fits (or `requested` is at most one step). `fits`
 /// must be monotone (a longer context never fits where a shorter one does not) and `requested` is
-/// assumed not to fit: it is never asked. Shared by the `enginesrv check` proposal and the
+/// assumed not to fit: it is never asked. Shared by the `fifisrv check` proposal and the
 /// expert-budget search, so both bisect the same way.
 pub(crate) fn largest_fitting_context(requested: u32, fits: &dyn Fn(u32) -> bool) -> Option<u32> {
     crate::family::device_budget::largest_fitting(requested, CONTEXT_SEARCH_STEP, fits)

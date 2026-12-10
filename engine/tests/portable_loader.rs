@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use inference_engine::{
+use fifi::{
     tensor::{Dtype, Tensor},
     weights::{ResidentWeights, Tier, WeightSource},
 };
@@ -34,7 +34,7 @@ fn host_storage_rejects_short_and_long_payloads() {
     for bytes in [vec![0; 23], vec![0; 25]] {
         assert!(matches!(
             Tensor::try_from_host(Dtype::F32, vec![2, 3], bytes),
-            Err(inference_engine::EngError::Checkpoint(_))
+            Err(fifi::EngError::Checkpoint(_))
         ));
     }
 }
@@ -43,7 +43,7 @@ fn host_storage_rejects_short_and_long_payloads() {
 fn shape_product_overflow_returns_a_checkpoint_error() {
     assert!(matches!(
         Tensor::try_from_host(Dtype::U8, vec![2147483648, 2147483648, 4], vec![]),
-        Err(inference_engine::EngError::Checkpoint(_))
+        Err(fifi::EngError::Checkpoint(_))
     ));
 }
 
@@ -51,7 +51,7 @@ fn shape_product_overflow_returns_a_checkpoint_error() {
 fn byte_product_overflow_returns_a_checkpoint_error() {
     assert!(matches!(
         Tensor::try_from_host(Dtype::F32, vec![2147483648, 2147483648], vec![]),
-        Err(inference_engine::EngError::Checkpoint(_))
+        Err(fifi::EngError::Checkpoint(_))
     ));
 }
 
@@ -59,7 +59,7 @@ fn byte_product_overflow_returns_a_checkpoint_error() {
 fn a_later_zero_dimension_does_not_hide_overflow() {
     assert!(matches!(
         Tensor::try_from_host(Dtype::U8, vec![2147483648, 2147483648, 4, 0], vec![]),
-        Err(inference_engine::EngError::Checkpoint(_))
+        Err(fifi::EngError::Checkpoint(_))
     ));
 }
 
@@ -136,7 +136,7 @@ fn malformed_files_fail_before_a_weight_source_is_published() {
     for bytes in cases {
         assert!(matches!(
             ResidentWeights::from_bytes(bytes),
-            Err(inference_engine::EngError::Checkpoint(_))
+            Err(fifi::EngError::Checkpoint(_))
         ));
     }
 }
@@ -148,7 +148,7 @@ fn unsupported_dtype_rejects_the_entire_checkpoint_with_key_context() {
         &[42, 1],
     );
     let error = ResidentWeights::from_bytes(bytes).unwrap_err();
-    let inference_engine::EngError::Checkpoint(message) = error else {
+    let fifi::EngError::Checkpoint(message) = error else {
         panic!("expected a checkpoint error");
     };
     assert!(message.contains("unsupported"));
@@ -163,7 +163,7 @@ fn header_dimensions_cannot_truncate_to_u32() {
     );
     assert!(matches!(
         ResidentWeights::from_bytes(bytes),
-        Err(inference_engine::EngError::Checkpoint(_))
+        Err(fifi::EngError::Checkpoint(_))
     ));
 }
 
@@ -234,7 +234,7 @@ fn cumulative_tensor_ranges_return_a_checkpoint_error_without_overflow() {
     let header = format!("{{{}}}", entries.join(","));
     assert!(matches!(
         ResidentWeights::from_bytes(file_bytes(&header, &[])),
-        Err(inference_engine::EngError::Checkpoint(_))
+        Err(fifi::EngError::Checkpoint(_))
     ));
 }
 
@@ -272,9 +272,9 @@ const DUPLICATE_CASES: [(&str, &str, &str); 6] = [
     ),
 ];
 
-fn checkpoint_message(error: inference_engine::EngError) -> String {
+fn checkpoint_message(error: fifi::EngError) -> String {
     match error {
-        inference_engine::EngError::Checkpoint(message) => message,
+        fifi::EngError::Checkpoint(message) => message,
         other => panic!("expected a checkpoint error, found {other:?}"),
     }
 }
@@ -309,7 +309,7 @@ fn metadata_and_whitespace_padding_remain_valid_header_content() {
 
 #[test]
 fn the_resident_loader_and_the_shard_header_return_the_same_duplicate_text() {
-    use inference_engine::weights::ShardHeader;
+    use fifi::weights::ShardHeader;
     for (label, header, name) in DUPLICATE_CASES {
         let bytes = file_bytes(header, &[0; 8]);
         let length = bytes.len() as u64;
@@ -341,7 +341,7 @@ fn an_unsupported_dtype_error_names_the_tensor_and_the_stored_dtype() {
     );
     assert_eq!(
         ResidentWeights::from_bytes(bytes).unwrap_err(),
-        inference_engine::EngError::Checkpoint(r#"tensor "flag": unsupported dtype BOOL"#.into())
+        fifi::EngError::Checkpoint(r#"tensor "flag": unsupported dtype BOOL"#.into())
     );
 }
 
@@ -356,8 +356,8 @@ const INVALID_METADATA: [&str; 7] = [
     r#"{"format":{"nested":"pt"}}"#,
 ];
 
-fn load_on_every_path(metadata: &str) -> [Result<(), inference_engine::EngError>; 4] {
-    use inference_engine::weights::{IndexedWeights, ShardHeader};
+fn load_on_every_path(metadata: &str) -> [Result<(), fifi::EngError>; 4] {
+    use fifi::weights::{IndexedWeights, ShardHeader};
     let header = format!(r#"{{"__metadata__":{metadata},{METADATA_ENTRY}}}"#);
     let bytes = file_bytes(&header, &[0]);
     let length = bytes.len() as u64;
@@ -389,7 +389,7 @@ fn metadata_that_is_not_a_string_map_is_rejected_on_every_path() {
     for metadata in INVALID_METADATA {
         for (path, result) in load_on_every_path(metadata).into_iter().enumerate() {
             assert!(
-                matches!(result, Err(inference_engine::EngError::Checkpoint(_))),
+                matches!(result, Err(fifi::EngError::Checkpoint(_))),
                 "path {path} accepted metadata {metadata}"
             );
         }

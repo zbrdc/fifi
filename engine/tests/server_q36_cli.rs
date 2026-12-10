@@ -1,4 +1,4 @@
-//! Command-line tests of the `qwen3_6_35b_a3b` entry of `enginesrv`.
+//! Command-line tests of the `qwen3_6_35b_a3b` entry of `fifisrv`.
 //! No test loads weights. Every run stops at a configuration or backend error before an engine
 //! thread starts.
 //! The tests whose premise is the MLX reading (the cache-limit requirement, the chunked-prefill
@@ -32,12 +32,12 @@ fn config(listen: &str, qwen36: Option<serde_json::Value>) -> serde_json::Value 
     })
 }
 
-/// Runs `enginesrv --config` on `value` with a clean Q36 environment. `env` adds variables.
+/// Runs `fifisrv --config` on `value` with a clean Q36 environment. `env` adds variables.
 fn run(value: &serde_json::Value, env: &[(&str, &str)]) -> Output {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
     std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_enginesrv"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fifisrv"));
     command
         .arg("--config")
         .arg(&path)

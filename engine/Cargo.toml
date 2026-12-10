@@ -1,5 +1,5 @@
 [package]
-name = "inference-engine"
+name = "fifi"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.98.1"
@@ -74,7 +74,7 @@ static_assertions = "=1.1.0"
 mlx-sys = { path = "vendor/mlx-sys" }
 
 [[bin]]
-name = "enginesrv"
+name = "fifisrv"
 path = "src/main.rs"
 
 [lints.rust]

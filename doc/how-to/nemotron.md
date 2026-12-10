@@ -22,7 +22,7 @@ You need Linux with the CUDA 12 toolkit and about 76 GB of free disk space.
 
    ```sh
    cd fifi/engine
-   cargo build --release --bin enginesrv --features native-cuda
+   cargo build --release --bin fifisrv --features native-cuda
    ```
 
 3. Create `nemotron.json`. Write the paths out in full:
@@ -55,7 +55,7 @@ You need Linux with the CUDA 12 toolkit and about 76 GB of free disk space.
 
    ```sh
    export ENGINESRV_API_KEY=my-secret-key
-   target/release/enginesrv --config nemotron.json
+   target/release/fifisrv --config nemotron.json
    ```
 
    Startup checks host and GPU memory and refuses the load if either is short. The log names the part that does not fit. On CUDA, the optional device weight cache requests 12 GiB. When the loader fits the cache count, admission trims that request to what the card holds free.

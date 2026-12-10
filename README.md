@@ -29,10 +29,10 @@ Capability availability and default enablement depend on the selected model, bac
 Build fifi, select a supported checkpoint and start the inference server:
 
 ```sh
-enginesrv serve --model /path/to/model.gguf
+fifisrv serve --model /path/to/model.gguf
 ```
 
-fifi is distributed as source: there is no published binary or install script yet. The [getting-started guide](doc/getting-started.md) lists the prerequisites for each backend, the exact build commands, how to put `enginesrv` on your `PATH`, and how to send a first request. See [Serve a model without a config file](doc/how-to/serve-a-model.md) and [Connect a client](doc/how-to/clients.md) for the two shortest paths to a first reply.
+fifi is distributed as source: there is no published binary or install script yet. The [getting-started guide](doc/getting-started.md) lists the prerequisites for each backend, the exact build commands, how to put `fifisrv` on your `PATH`, and how to send a first request. See [Serve a model without a config file](doc/how-to/serve-a-model.md) and [Connect a client](doc/how-to/clients.md) for the two shortest paths to a first reply.
 
 ## How a request runs
 
@@ -73,7 +73,7 @@ The [model reference](doc/reference/models.md) lists the `family` ids, the check
 
 ## Performance
 
-The project measured these figures with `enginesrv` on 2 December 2026 and reported them then. The raw per-run records are not in this repository, so the figures are not independently verified from raw records. Run-to-run variance on these hosts is about 4%. Each row keeps its own conditions; do not read one row as a prediction for another.
+The project measured these figures with `fifisrv` on 2 December 2026 and reported them then. The raw per-run records are not in this repository, so the figures are not independently verified from raw records. Run-to-run variance on these hosts is about 4%. Each row keeps its own conditions; do not read one row as a prediction for another.
 
 | System | Model | Weights | Prompt speed | Token speed | Context |
 | --- | --- | --- | ---: | ---: | ---: |
@@ -113,7 +113,7 @@ See [benchmarks](doc/explanation/benchmarks.md) for the method, the other models
 
 fifi plans memory before it loads weights. It keeps conversation state in GPU memory, in host RAM, or on local NVMe storage. See the [configuration reference](doc/reference/configuration.md), [example configurations](engine/config/README.md), [memory planning](doc/explanation/memory.md), and [how conversation reuse works](doc/explanation/prefix-reuse.md).
 
-Use `enginesrv doctor`, `enginesrv check`, `enginesrv --check-config`, and `enginesrv config effective` to inspect hardware and configuration state without loading weights. See [diagnostics](doc/how-to/diagnostics.md).
+Use `fifisrv doctor`, `fifisrv check`, `fifisrv --check-config`, and `fifisrv config effective` to inspect hardware and configuration state without loading weights. See [diagnostics](doc/how-to/diagnostics.md).
 
 ## Documentation
 
@@ -150,7 +150,7 @@ revision, and reproduction steps, or attach a reviewed
 git clone https://github.com/zbrdc/fifi.git
 ```
 
-The server executable is `enginesrv`. The Rust crate is `inference-engine`.
+The server executable is `fifisrv`. The Rust crate is `fifi`.
 
 ## Thanks to
 

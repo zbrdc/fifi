@@ -1260,7 +1260,7 @@ mod tests {
         let proc_io = "rchar: 123456\nwchar: 789\nread_bytes: 65536\nwrite_bytes: 0\n";
         assert_eq!(parse_proc_io(proc_io), (Some(123_456), Some(65_536)));
 
-        let proc_status = "Name:\tenginesrv\nVmHWM:\t  4096 kB\nVmRSS:\t  2048 kB\n";
+        let proc_status = "Name:\tfifisrv\nVmHWM:\t  4096 kB\nVmRSS:\t  2048 kB\n";
         assert_eq!(
             parse_proc_status_rss(proc_status),
             (Some(4096 * 1024), Some(2048 * 1024))

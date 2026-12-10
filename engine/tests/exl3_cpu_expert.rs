@@ -6,8 +6,7 @@
 
 use std::collections::HashMap;
 
-use half::f16;
-use inference_engine::{
+use fifi::{
     kernels::{
         exl3_cpu::{Exl3Isa, Exl3Projection, ExpertCpu, ExpertPick, ExpertView},
         nvfp4_cpu::WaitPolicy,
@@ -18,6 +17,7 @@ use inference_engine::{
         exl3::{Config, Matrix},
     },
 };
+use half::f16;
 
 struct Components(HashMap<String, Tensor>);
 

@@ -6,17 +6,17 @@ For Apple Silicon, see [Run Inkling 2 Mini on Apple Silicon](inkling.md).
 
 ## Start with a configuration file
 
-`inkling2_loop` requires a `--config` JSON file (`enginesrv serve` does not yet synthesize a bare startup for `inkling2_loop`).
+`inkling2_loop` requires a `--config` JSON file (`fifisrv serve` does not yet synthesize a bare startup for `inkling2_loop`).
 
 1. Download the pinned safetensors checkpoint (`thinkingmachines/Inkling-2-Mini`, revision `ed40e7da625f594fc9c4990f5f66be24873c22d7`) or a published fixed-loop text GGUF alongside the pinned tokenizer files.
-2. From the repository root, build `enginesrv` for CPU:
+2. From the repository root, build `fifisrv` for CPU:
 
    ```sh
    cd engine
-   cargo build --release --locked --bin enginesrv
+   cargo build --release --locked --bin fifisrv
    ```
 
-   For CUDA on Linux, use `cargo build --release --locked --bin enginesrv --features native-cuda` instead.
+   For CUDA on Linux, use `cargo build --release --locked --bin fifisrv --features native-cuda` instead.
 
 3. Create `inkling-loop.json` with full local paths:
 
@@ -42,11 +42,11 @@ For Apple Silicon, see [Run Inkling 2 Mini on Apple Silicon](inkling.md).
 
    ```sh
    export ENGINESRV_API_KEY=my-secret-key
-   target/release/enginesrv --config inkling-loop.json
+   target/release/fifisrv --config inkling-loop.json
    ```
 
 With no backend override set, a 64-bit Linux build with `native-cuda` runs on the first visible CUDA device (`CUDA_VISIBLE_DEVICES` selects a card); any other 64-bit build runs on the CPU.
-For `enginesrv check` on a GGUF directory, pass `--tokenizer-dir` explicitly.
+For `fifisrv check` on a GGUF directory, pass `--tokenizer-dir` explicitly.
 
 ## Common options
 

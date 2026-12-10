@@ -70,7 +70,7 @@ Speculative decoding is off unless it is enabled for the model and hardware. [Cu
 
 On Apple Silicon the engine selects the native Metal backend when the working set is large enough, and the MLX backend otherwise. On NVIDIA GPUs it uses CUDA. `GET /v1/system` reports the capabilities of each running engine, including context limits, state formats, thinking controls and output constraints.
 
-`enginesrv doctor` and `enginesrv check` report what this build can serve on this machine before any model is loaded. See [diagnostics](../how-to/diagnostics.md).
+`fifisrv doctor` and `fifisrv check` report what this build can serve on this machine before any model is loaded. See [diagnostics](../how-to/diagnostics.md).
 
 ## What is planned
 

@@ -46,7 +46,7 @@ fn starter_signature_takes_config_prefix_reuse_and_ready_note() {
 #[test]
 fn nemotron35_row_pins_to_the_nemotron_factory_refusal() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("enginesrv.json");
+    let path = dir.path().join("fifisrv.json");
     std::fs::write(
         &path,
         r#"{
@@ -78,7 +78,7 @@ fn nemotron35_row_pins_to_the_nemotron_factory_refusal() {
 #[test]
 fn gemma4_row_refuses_without_a_bolt_model() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("enginesrv.json");
+    let path = dir.path().join("fifisrv.json");
     std::fs::write(
         &path,
         r#"{
@@ -144,7 +144,7 @@ fn every_family_the_config_gate_accepts_resolves_through_the_registry() {
 #[test]
 fn unknown_family_error_text_is_the_config_gate_text() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("enginesrv.json");
+    let path = dir.path().join("fifisrv.json");
     std::fs::write(
         &path,
         r#"{
@@ -180,7 +180,7 @@ fn raon1_row_refuses_a_directory_without_a_raon1_gguf() {
         crate::tokenizer::gguf::tests::tiny_gguf("llama", "gpt2", "raon"),
     )
     .expect("write");
-    let config_path = dir.path().join("enginesrv.json");
+    let config_path = dir.path().join("fifisrv.json");
     std::fs::write(
         &config_path,
         format!(
@@ -216,7 +216,7 @@ fn raon1_row_refuses_a_directory_without_a_raon1_gguf() {
 #[test]
 fn mellum2_1_row_accepts_context_limit_and_enforces_metal_gate() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let config_path = dir.path().join("enginesrv.json");
+    let config_path = dir.path().join("fifisrv.json");
     std::fs::write(
         &config_path,
         format!(

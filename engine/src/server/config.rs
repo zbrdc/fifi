@@ -1,4 +1,4 @@
-//! The `enginesrv` configuration file and command line.
+//! The `fifisrv` configuration file and command line.
 //!
 //! The file carries no key.
 
@@ -160,7 +160,7 @@ pub(crate) struct Config {
     pub(crate) sample_trace: bool,
     /// True when a runtime-added engine of a family that keeps its card memory for the
     /// process lifetime (Qwen3.6 dense/moe, Flash-Next) is served by a supervised
-    /// `enginesrv serve --model` worker process instead: stopping that engine ends the
+    /// `fifisrv serve --model` worker process instead: stopping that engine ends the
     /// worker and frees its memory, where the in-process start holds it until restart.
     /// The default is false: such an add is refused exactly as before, and every other
     /// family still loads in-process whatever this key says.
@@ -1007,7 +1007,7 @@ impl PreflightSummary {
     }
 }
 
-/// Validates a configuration file in preflight mode (`enginesrv --check-config`) without
+/// Validates a configuration file in preflight mode (`fifisrv --check-config`) without
 /// allocating GPU/device memory or binding a TCP port.
 ///
 /// Checks config JSON syntax and schema, loopback listen address, primary and per-tenant key
@@ -1142,7 +1142,7 @@ pub fn parse_check_config_args(args: &[String]) -> Result<Option<PathBuf>, Start
     }
     let usage = || {
         StartupError(
-            "usage: enginesrv --check-config --config <path> (or enginesrv --check-config <path>)"
+            "usage: fifisrv --check-config --config <path> (or fifisrv --check-config <path>)"
                 .to_string(),
         )
     };
@@ -1166,23 +1166,23 @@ pub fn parse_check_config_args(args: &[String]) -> Result<Option<PathBuf>, Start
 }
 
 pub(crate) fn config_path(args: &[String]) -> Result<PathBuf, StartupError> {
-    const HELP: &str = "run `enginesrv --help` for every command and flag";
+    const HELP: &str = "run `fifisrv --help` for every command and flag";
     match args {
         [flag, path] if flag == "--config" => Ok(PathBuf::from(path)),
         [flag] if flag == "--config" => Err(StartupError(format!(
-            "--config needs a path: enginesrv --config <path>\n{HELP}"
+            "--config needs a path: fifisrv --config <path>\n{HELP}"
         ))),
         [flag, _path, extra, ..] if flag == "--config" => Err(StartupError(format!(
             "unknown argument {extra:?} beside --config (the configuration file carries the settings; \
-             `enginesrv serve --help` lists the flags of a simplified start)\n{HELP}"
+             `fifisrv serve --help` lists the flags of a simplified start)\n{HELP}"
         ))),
         [flag, ..] if flag.starts_with('-') => {
             Err(StartupError(format!("unknown argument {flag:?}\n{HELP}")))
         }
         [word, ..] => Err(StartupError(format!("unknown command {word:?}\n{HELP}"))),
         _ => Err(StartupError(format!(
-            "usage: enginesrv --config <path>\nno command given: enginesrv --config <path> \
-             serves a configuration file, enginesrv serve --model <path> serves one model\n{HELP}"
+            "usage: fifisrv --config <path>\nno command given: fifisrv --config <path> \
+             serves a configuration file, fifisrv serve --model <path> serves one model\n{HELP}"
         ))),
     }
 }
@@ -1225,7 +1225,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     fn write(dir: &Path, text: &str) -> PathBuf {
-        let path = dir.join("enginesrv.json");
+        let path = dir.join("fifisrv.json");
         std::fs::write(&path, text).expect("write config");
         path
     }
@@ -1493,9 +1493,9 @@ mod tests {
 
     #[test]
     fn a_missing_file_names_the_path() {
-        let error = Config::from_file(Path::new("/nonexistent/enginesrv.json")).expect_err("error");
+        let error = Config::from_file(Path::new("/nonexistent/fifisrv.json")).expect_err("error");
         assert!(
-            error.to_string().contains("/nonexistent/enginesrv.json"),
+            error.to_string().contains("/nonexistent/fifisrv.json"),
             "{error}"
         );
     }
@@ -1899,11 +1899,11 @@ mod tests {
             args(&["--conf", "a"]),
         ] {
             let error = config_path(&bad).expect_err("usage error");
-            // The printed line is `enginesrv: {error}`, so the message itself carries no prefix.
+            // The printed line is `fifisrv: {error}`, so the message itself carries no prefix.
             let text = error.to_string();
-            assert!(!text.starts_with("enginesrv:"), "{text}");
-            assert!(text.contains("enginesrv --help"), "{text}");
-            assert!(text.contains("enginesrv"), "{text}");
+            assert!(!text.starts_with("fifisrv:"), "{text}");
+            assert!(text.contains("fifisrv --help"), "{text}");
+            assert!(text.contains("fifisrv"), "{text}");
         }
         // Each refusal names its own problem, not one generic usage line.
         let refusal = |items: &[&str]| config_path(&args(items)).expect_err("refused").0;

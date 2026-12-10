@@ -1,11 +1,11 @@
 {
- "x-source-sha256": "09e8a2ab14503bcadcb7558a2059dbda92372b314d4a69ad9acf0bfc33380f8d",
+ "x-source-sha256": "0df4e234684e8d0f3cc73c8bab390a3357eb4e34461598e70b6e261d8a593175",
  "components": {
   "securitySchemes": {
    "apiKey": {
     "type": "http",
     "scheme": "bearer",
-    "description": "Send `Authorization: Bearer <key>`. Every path except /health, /ready, and static / and /assets/* (when web_dir is enabled) requires an API key or a loopback fifi_session cookie. With `--config`, the server reads keys from `api_key_env` (and optional `tenant_keys_env`) and refuses to start if unset; on `enginesrv serve` with ENGINESRV_API_KEY unset, it creates or reuses `~/.config/fifi/loopback-key`. A request with more than one Authorization header gets 401."
+    "description": "Send `Authorization: Bearer <key>`. Every path except /health, /ready, and static / and /assets/* (when web_dir is enabled) requires an API key or a loopback fifi_session cookie. With `--config`, the server reads keys from `api_key_env` (and optional `tenant_keys_env`) and refuses to start if unset; on `fifisrv serve` with ENGINESRV_API_KEY unset, it creates or reuses `~/.config/fifi/loopback-key`. A request with more than one Authorization header gets 401."
    },
    "apiKeyHeader": {
     "type": "apiKey",
@@ -4408,7 +4408,7 @@
    "get": {
     "operationId": "getSystem",
     "summary": "Process and host facts (server extension)",
-    "description": "Server extension, not part of the OpenAI API. What this build and process are: the crate version, the native backends compiled in, host memory and CPU threads, and the engines with their states, resolved settings, and reported startup plans. The route does not probe devices. It reads the execution plan already published by the worker. For independent device facts use the short-lived `enginesrv doctor` command.",
+    "description": "Server extension, not part of the OpenAI API. What this build and process are: the crate version, the native backends compiled in, host memory and CPU threads, and the engines with their states, resolved settings, and reported startup plans. The route does not probe devices. It reads the execution plan already published by the worker. For independent device facts use the short-lived `fifisrv doctor` command.",
     "responses": {
      "401": {
       "$ref": "#/components/responses/Unauthorized"

@@ -1,4 +1,4 @@
-use inference_engine::{
+use fifi::{
     EngError,
     kernels::f8::WeightBlock,
     tensor::{Dtype, Tensor},

@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
-use inference_engine::{
+use fifi::{
     EngError,
     family::nemotron::nemotron35::{
         exec::WeightSource,

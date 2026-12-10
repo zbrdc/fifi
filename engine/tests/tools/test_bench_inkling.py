@@ -15,7 +15,7 @@ class BenchmarkTests(unittest.TestCase):
         process.poll.return_value = None
         with TemporaryDirectory() as path, patch.object(bench, "Server") as server:
             log = Path(path) / "server.log"
-            log.write_text("enginesrv listening on 127.0.0.1:51234\n")
+            log.write_text("fifisrv listening on 127.0.0.1:51234\n")
             client = server.return_value
             client.json.return_value = {
                 "engines": [{"id": "inkling", "model": "inkling", "state": "ready", "context_limit": 128}],

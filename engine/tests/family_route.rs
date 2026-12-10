@@ -1,5 +1,5 @@
-use inference_engine::EngError;
-use inference_engine::family::{Router, route_experts};
+use fifi::EngError;
+use fifi::family::{Router, route_experts};
 
 #[test]
 fn ties_break_to_the_lower_index_and_renormalize() {

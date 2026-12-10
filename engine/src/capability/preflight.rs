@@ -1116,7 +1116,7 @@ fn inkling2_preflight(
         decisions: Vec::new(),
         estimate: None,
         next_step: if servable {
-            "Use the Inkling family in an enginesrv config to try text generation.".into()
+            "Use the Inkling family in a fifisrv config to try text generation.".into()
         } else {
             "Address the failed Inkling checks above.".into()
         },
@@ -1710,7 +1710,7 @@ fn q36_verdict(
     }
     (
         Verdict::Ready,
-        "Serve it: enginesrv --config <file> with this directory as model_dir (load-time admission re-checks the plan).".to_string(),
+        "Serve it: fifisrv --config <file> with this directory as model_dir (load-time admission re-checks the plan).".to_string(),
     )
 }
 

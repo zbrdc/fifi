@@ -1,6 +1,6 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use inference_engine::{
+use fifi::{
     EngError,
     family::nemotron::nemotron35::{
         NemotronBlockKind, NemotronGeometry, NemotronMambaGeometry, NemotronMoeGeometry,

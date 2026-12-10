@@ -2,7 +2,7 @@
 
 use std::{path::Path, time::Instant};
 
-use inference_engine::{
+use fifi::{
     EngError,
     family::{chat_protocols::load_nemotron35_tokenizer, nemotron::nemotron35::runner},
 };

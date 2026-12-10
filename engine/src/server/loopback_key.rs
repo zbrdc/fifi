@@ -18,7 +18,7 @@ const FILE_NAME: &str = "loopback-key";
 const KEY_BYTES: usize = 32;
 /// The variable the getting-started configuration names. A simplified start reads it when its
 /// own variable (`ENGINESRV_API_KEY`) is unset, so a user who followed the tutorial and then ran
-/// `enginesrv serve` is not asked to export a second name.
+/// `fifisrv serve` is not asked to export a second name.
 const COMPATIBILITY_KEY_ENV: &str = "FIFI_API_KEY";
 
 /// The file the key is kept in: `$XDG_CONFIG_HOME/fifi` or `~/.config/fifi`.

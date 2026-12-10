@@ -730,7 +730,7 @@ export class MonitorView {
       const alert = document.createElement("div");
       alert.className = "monitor-alert";
       alert.setAttribute("role", "status");
-      alert.textContent = "Server not answering. Check that enginesrv is running, then select Refresh.";
+      alert.textContent = "Server not answering. Check that fifisrv is running, then select Refresh.";
       column.append(alert);
     }
     const engineErrors = (this.data.models ?? [])

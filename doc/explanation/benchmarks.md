@@ -1,6 +1,6 @@
 # Benchmarks
 
-This page reports what `enginesrv` delivers on tested hardware. The project measured these figures on 2 December 2026 and reported them then. The raw per-run records are not in this repository, so no figure here is independently verified from raw records. Fourteen figures in eight rows of the earlier version of this page have no measurement record in the source repository. Those cells now read unverified and await a measurement. The rest are taken from the measurement tables kept with the charts and benchmark scripts, except seven figures that appear only in a document: an earlier qualification report, a planning note, or the context limit recorded in `models.md`. Run-to-run variance on these hosts is about 4%, so treat smaller differences as noise.
+This page reports what `fifisrv` delivers on tested hardware. The project measured these figures on 2 December 2026 and reported them then. The raw per-run records are not in this repository, so no figure here is independently verified from raw records. Fourteen figures in eight rows of the earlier version of this page have no measurement record in the source repository. Those cells now read unverified and await a measurement. The rest are taken from the measurement tables kept with the charts and benchmark scripts, except seven figures that appear only in a document: an earlier qualification report, a planning note, or the context limit recorded in `models.md`. Run-to-run variance on these hosts is about 4%, so treat smaller differences as noise.
 
 This page is organized by capability: prompt reading and token generation, context capacity, state reuse across turns, concurrent requests, memory, and numerical quality. Each section names the model, the weights, the hardware and the conditions of its runs. Model switching has no published measurement on this page; see [Share one GPU across multiple models](../how-to/single-gpu-residency.md).
 
@@ -16,7 +16,7 @@ This page is organized by capability: prompt reading and token generation, conte
 - **Populated execution** is a run that actually held that many tokens.
 - **Independently qualified context** is a context length an independent qualification covers for that family and hardware.
 
-Every figure comes from a request sent to `enginesrv` over HTTP, unless a table says otherwise. The MLX-LM figures come from a Python process with no HTTP server.
+Every figure comes from a request sent to `fifisrv` over HTTP, unless a table says otherwise. The MLX-LM figures come from a Python process with no HTTP server.
 
 Each section names the model, the weights, the hardware, the context length and the conditions of the run. Where the source of a run does not record a condition, the section says so.
 

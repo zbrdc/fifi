@@ -27,9 +27,9 @@ Prerequisites on macOS:
 
    ```sh
    cd fifi/engine
-   cargo build --release --bin enginesrv --features native-metal,native-mlx
+   cargo build --release --bin fifisrv --features native-metal,native-mlx
    export ENGINESRV_API_KEY=my-secret-key
-   target/release/enginesrv serve --model ~/models/qwen3.6-gguf/Qwen3.6-35B-A3B-Q4_K_M.gguf --context 32768
+   target/release/fifisrv serve --model ~/models/qwen3.6-gguf/Qwen3.6-35B-A3B-Q4_K_M.gguf --context 32768
    ```
 
    When `context_limit` is omitted on native Metal, Qwen3.6 defaults to `32,768` tokens and supports up to `262,144` by default on M4 Max.
@@ -46,9 +46,9 @@ Prerequisites on macOS:
 
    ```sh
    cd fifi/engine
-   cargo build --release --bin enginesrv --features native-mlx
+   cargo build --release --bin fifisrv --features native-mlx
    export ENGINESRV_API_KEY=my-secret-key
-   target/release/enginesrv --config config/qwen36-mac-studio-36gb.json
+   target/release/fifisrv --config config/qwen36-mac-studio-36gb.json
    ```
 
 3. Wait until `curl http://127.0.0.1:18791/ready` returns `{"status":"ready"}`. Requests use `"model": "fifi-q36"`.
@@ -58,7 +58,7 @@ Prerequisites on macOS:
 Prerequisites on Linux:
 
 - NVIDIA driver and CUDA 12 toolkit (`nvcc --version` reporting release 12.x; CUDA 12.8+ for `INFERENCE_CUDA_ARCHS=120` on RTX 50 series).
-- Hugging Face CLI (`pip install -U huggingface_hub`), or let `enginesrv serve --model ggml-org/Qwen3.6-35B-A3B-GGUF` download into the hub cache.
+- Hugging Face CLI (`pip install -U huggingface_hub`), or let `fifisrv serve --model ggml-org/Qwen3.6-35B-A3B-GGUF` download into the hub cache.
 
 1. Download a GGUF checkpoint. `Q4_K_M` (`20,419,565,568` bytes) is the pinned default qualified checkpoint, while `Q36_ALLOW_UNPINNED_GGUF=1` (on by default) also serves other Qwen3.6 GGUF quantizations such as `UD-IQ4_XS` and `UD-IQ3_XXS`:
 
@@ -78,12 +78,12 @@ Prerequisites on Linux:
 
    ```sh
    cd fifi/engine
-   cargo build --release --bin enginesrv --features native-cuda
+   cargo build --release --bin fifisrv --features native-cuda
    ```
 
    For faster single-architecture builds, set `INFERENCE_CUDA_ARCHS` (for example `INFERENCE_CUDA_ARCHS=86` for RTX 30 series or `89` for RTX 40 series).
 
-4. Choose a shipped profile from `config/` (or run `enginesrv serve --model ~/models/qwen3.6/Qwen3.6-35B-A3B-Q4_K_M.gguf` for automatic VRAM context sizing):
+4. Choose a shipped profile from `config/` (or run `fifisrv serve --model ~/models/qwen3.6/Qwen3.6-35B-A3B-Q4_K_M.gguf` for automatic VRAM context sizing):
 
    | Profile | Context | Use it when |
    | --- | ---: | --- |
@@ -98,10 +98,10 @@ Prerequisites on Linux:
 
    ```sh
    export ENGINESRV_API_KEY=my-secret-key
-   target/release/enginesrv --config config/qwen36-cuda-3090-kv8-prefix.json
+   target/release/fifisrv --config config/qwen36-cuda-3090-kv8-prefix.json
    ```
 
-To verify the GGUF SHA-256 digest at load, set `Q36_VERIFY_GGUF_SHA256=1` or `qwen36.gguf_sha256`. One `enginesrv` process runs at most one in-process Qwen3.6 CUDA engine (use [dynamic single-GPU residency](single-gpu-residency.md) to rotate multiple models).
+To verify the GGUF SHA-256 digest at load, set `Q36_VERIFY_GGUF_SHA256=1` or `qwen36.gguf_sha256`. One `fifisrv` process runs at most one in-process Qwen3.6 CUDA engine (use [dynamic single-GPU residency](single-gpu-residency.md) to rotate multiple models).
 
 ## Conversation prefix reuse
 
@@ -110,11 +110,11 @@ On Apple Silicon MLX, omitting `prefix_reuse` auto-enables reuse when host memor
 
 ## Troubleshooting startup refusals
 
-If every configured engine fails to load, `enginesrv` prints the refusal on standard error and exits with a non-zero code instead of staying up unready.
+If every configured engine fails to load, `fifisrv` prints the refusal on standard error and exits with a non-zero code instead of staying up unready.
 
 | Log message mentions | Cause | Fix |
 | --- | --- | --- |
-| GGUF architecture or tensor set | File is truncated, not a Qwen3.6 GGUF, or `Q36_ALLOW_UNPINNED_GGUF=0` rejected a non-pinned quant | Check the file with `enginesrv check <path>` or re-download from `ggml-org/Qwen3.6-35B-A3B-GGUF`. |
+| GGUF architecture or tensor set | File is truncated, not a Qwen3.6 GGUF, or `Q36_ALLOW_UNPINNED_GGUF=0` rejected a non-pinned quant | Check the file with `fifisrv check <path>` or re-download from `ggml-org/Qwen3.6-35B-A3B-GGUF`. |
 | tokenizer file or SHA-256 | `tokenizer_dir` files are missing or do not match the pinned release | Download the four tokenizer files from `mlx-community/Qwen3.6-35B-A3B-4bit`, or omit `tokenizer_dir` to use the embedded GGUF tokenizer. |
 | free GPU memory / cuda admission | Requested context + workspace exceed free VRAM | Close other GPU processes (`nvidia-smi`), pick a smaller context profile, or use `UD-IQ4_XS` / `UD-IQ3_XXS`. |
 | `session_cap_bytes` | MLX prefix reuse needs room for live state plus one saved prefix | Raise `session_cap_bytes` (for example `5770117120` at 262K Q8) or set `"prefix_reuse": false`. |

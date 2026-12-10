@@ -1,9 +1,9 @@
 # Example configs
 
-Ready-made `enginesrv` configuration files for Qwen3.6-35B-A3B and single-GPU multi-model rotation.
+Ready-made `fifisrv` configuration files for Qwen3.6-35B-A3B and single-GPU multi-model rotation.
 Set `model_dir` and `tokenizer_dir` before use. All files read the API key from `ENGINESRV_API_KEY`.
 
-For single-turn testing without a config file, `enginesrv serve --model <dir>` discovers the
+For single-turn testing without a config file, `fifisrv serve --model <dir>` discovers the
 model, preflights it, and serves with `prefix_reuse: false` (`--print-config` prints the equivalent
 JSON configuration so you can enable `"prefix_reuse": true` and launch with `--config`).
 

@@ -1,6 +1,6 @@
 #![cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 
-use inference_engine::{
+use fifi::{
     kernels::MlxKernels,
     tensor::{Dtype, ExecutionTensor, Tensor},
 };
@@ -40,11 +40,11 @@ fn imported_values_keep_bytes_and_owner_lease() {
     let mut second = MlxKernels::try_new().unwrap();
     assert!(matches!(
         second.readback(&retained[0]),
-        Err(inference_engine::EngError::BadRequest(_))
+        Err(fifi::EngError::BadRequest(_))
     ));
     assert!(matches!(
         MlxKernels::try_new(),
-        Err(inference_engine::EngError::Backend {
+        Err(fifi::EngError::Backend {
             operation: "initialize",
             ..
         })

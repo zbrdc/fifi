@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
-  title: fifi enginesrv API
+  title: fifi fifisrv API
   version: 0.1.0
   description: |-
-    The HTTP API of `enginesrv`, the fifi server: an LLM inference server for
+    The HTTP API of `fifisrv`, the fifi server: an LLM inference server for
     Apple Silicon (MLX/Metal) and NVIDIA CUDA with OpenAI-compatible Chat
     Completions, Completions, and stateless Responses APIs and an
     Anthropic-compatible Messages API.
@@ -29,7 +29,7 @@ info:
 servers:
   - url: http://127.0.0.1:18791
     description: >-
-      Default `enginesrv serve` address. With `--config`, the server listens on
+      Default `fifisrv serve` address. With `--config`, the server listens on
       the loopback address and port that the `listen` key sets.
 security:
   - apiKey: []
@@ -43,7 +43,7 @@ components:
         and static / and /assets/* (when web_dir is enabled) requires an API
         key or a loopback fifi_session cookie. With `--config`, the server
         reads keys from `api_key_env` (and optional `tenant_keys_env`) and
-        refuses to start if unset; on `enginesrv serve` with ENGINESRV_API_KEY
+        refuses to start if unset; on `fifisrv serve` with ENGINESRV_API_KEY
         unset, it creates or reuses `~/.config/fifi/loopback-key`. A request
         with more than one Authorization header gets 401.
     apiKeyHeader:
@@ -3140,7 +3140,7 @@ paths:
         with their states, resolved settings, and reported startup plans.
         The route does not probe devices. It reads the execution plan
         already published by the worker. For independent device facts
-        use the short-lived `enginesrv doctor` command.
+        use the short-lived `fifisrv doctor` command.
       responses:
         "401":
           $ref: "#/components/responses/Unauthorized"

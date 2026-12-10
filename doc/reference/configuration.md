@@ -1,8 +1,8 @@
 # Configuration file
 
-`enginesrv --config <file>` reads one JSON file.
+`fifisrv --config <file>` reads one JSON file.
 Startup refuses unknown keys, out-of-range values, and models that do not fit in memory.
-Use `enginesrv config validate <file>`, `enginesrv --check-config <file>`, or `enginesrv config effective <file>` to check a configuration without loading weights.
+Use `fifisrv config validate <file>`, `fifisrv --check-config <file>`, or `fifisrv config effective <file>` to check a configuration without loading weights.
 
 Example files live in [`engine/config`](../../engine/config/README.md).
 

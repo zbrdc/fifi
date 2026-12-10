@@ -136,7 +136,7 @@ fn tolerance_comparison_rejects_and_accepts_known_differences() {
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 mod mac {
     use super::*;
-    use inference_engine::{
+    use fifi::{
         kernels::{MlxKernels, PackedWeight, QuantizationMode, QuantizationSpec},
         tensor::{Dtype, Tensor},
     };

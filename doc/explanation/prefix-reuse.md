@@ -7,7 +7,7 @@ With reuse, the engine saves its state after each finished turn and at block bou
 ## Turning reuse on
 
 - Set `"prefix_reuse": true` in the configuration file to turn reuse on.
-- Omit the key in a `--config` file (or launch with `enginesrv serve --model`) and the family default applies. It is **on** for `qwen3_6_35b_a3b` CUDA, `qwen3_8_flash_next` CUDA, `gemma4` Bolt CUDA, `inkling2_loop` CUDA, `raon1` CUDA, and `qwen3_6_35b_a3b` Apple Silicon MLX when host memory fits. It is **off** elsewhere.
+- Omit the key in a `--config` file (or launch with `fifisrv serve --model`) and the family default applies. It is **on** for `qwen3_6_35b_a3b` CUDA, `qwen3_8_flash_next` CUDA, `gemma4` Bolt CUDA, `inkling2_loop` CUDA, `raon1` CUDA, and `qwen3_6_35b_a3b` Apple Silicon MLX when host memory fits. It is **off** elsewhere.
 - Set `"prefix_reuse": false` in a `--config` file (or on an engine entry) to disable reuse explicitly.
 - An engine entry's own `prefix_reuse` overrides the top-level file setting.
 

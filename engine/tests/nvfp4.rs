@@ -1,4 +1,4 @@
-use inference_engine::{
+use fifi::{
     EngError,
     kernels::nvfp4::{ScaleRole, WeightBlock},
     tensor::{Dtype, Tensor},
@@ -162,7 +162,7 @@ fn nvfp4_scale_roles_round_trip_the_pinned_config_member_names() {
 
 #[test]
 fn nvfp4_e4m3_table_covers_subnormal_normal_and_finite_only_boundaries() {
-    use inference_engine::kernels::nvfp4::E4M3_VALUES;
+    use fifi::kernels::nvfp4::E4M3_VALUES;
     // E4M3FN has bias 7, subnormal steps 1/512, and a maximum finite value of 448.
     for (code, expected) in [
         (0x00, 0.0f32),

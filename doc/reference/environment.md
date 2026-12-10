@@ -1,6 +1,6 @@
 # Environment variables
 
-Set serving variables before starting `enginesrv`, unless an entry says otherwise.
+Set serving variables before starting `fifisrv`, unless an entry says otherwise.
 The API key variable comes from `api_key_env` in the [configuration file](configuration.md).
 
 Two kinds of values appear below:
@@ -35,7 +35,7 @@ NVIDIA documents [GPU compute capabilities](https://developer.nvidia.com/cuda/gp
 
 ## Model stores and the hub
 
-Read by `enginesrv serve` when `--model` is a name, and by the model page of the web console. See [Serve a model without a config file](../how-to/serve-a-model.md).
+Read by `fifisrv serve` when `--model` is a name, and by the model page of the web console. See [Serve a model without a config file](../how-to/serve-a-model.md).
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

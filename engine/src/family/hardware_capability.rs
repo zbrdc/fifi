@@ -402,7 +402,7 @@ impl Observations {
     }
 }
 
-/// The bytes the other live enginesrv processes promised. No ledger figure is read for this
+/// The bytes the other live fifisrv processes promised. No ledger figure is read for this
 /// process when the switch is off or the platform's host facts do not read the ledger, and that
 /// is not a known zero.
 fn commitments(host: &Result<HostFacts, EngError>, ledger_on: bool, at: u64) -> Observation<u64> {
@@ -454,7 +454,7 @@ pub(crate) fn record() -> &'static CapabilityRecord {
 }
 
 /// Whether the record was explicitly asked for. One implementation for every entry point, so
-/// `enginesrv serve` and `enginesrv doctor` agree on what turns it on.
+/// `fifisrv serve` and `fifisrv doctor` agree on what turns it on.
 pub(crate) fn record_requested(value: Option<&str>) -> bool {
     value.is_some_and(|raw| {
         let value = raw.trim();

@@ -1,6 +1,6 @@
 //! The development engine: it replays a fixed reply for every job.
 //!
-//! The family name `fake` selects it. It lets `enginesrv` run on any machine, and it serves the
+//! The family name `fake` selects it. It lets `fifisrv` run on any machine, and it serves the
 //! client fixtures. It runs no model and makes no claim about any real family.
 //! The tokenizer files of the engine are trusted as found, because the files carry no pin.
 

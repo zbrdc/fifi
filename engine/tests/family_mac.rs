@@ -2,10 +2,10 @@
 mod recurrent_state {
     use std::sync::Mutex;
 
-    use inference_engine::EngError;
-    use inference_engine::family::{RecurrentLayout, RecurrentState};
-    use inference_engine::kernels::MlxKernels;
-    use inference_engine::tensor::Dtype;
+    use fifi::EngError;
+    use fifi::family::{RecurrentLayout, RecurrentState};
+    use fifi::kernels::MlxKernels;
+    use fifi::tensor::Dtype;
 
     static GPU_TEST: Mutex<()> = Mutex::new(());
 

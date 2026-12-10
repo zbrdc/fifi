@@ -28,7 +28,7 @@ On CUDA (and Apple Silicon Metal), any valid `.gguf` quantization of `Qwen3.6-35
 With `ENGINESRV_API_KEY` set (or using auto-generated `loopback-key`), run:
 
 ```sh
-enginesrv serve --model /path/to/SenseNova-Loop-9B-Q4_K_M.gguf --family sensenova
+fifisrv serve --model /path/to/SenseNova-Loop-9B-Q4_K_M.gguf --family sensenova
 ```
 
 Without `FIFI_SENSENOVA_CUDA=1`, the experimental CPU reference path serves text up to `4,096` tokens using the GGUF's embedded tokenizer and chat template. On a `native-cuda` Linux build, `FIFI_SENSENOVA_CUDA=1` serves from one GPU up to the checkpoint's trained context (admitted against free VRAM).

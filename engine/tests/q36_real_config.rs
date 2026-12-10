@@ -7,7 +7,7 @@
 
 use std::{collections::BTreeMap, io::Cursor};
 
-use inference_engine::{
+use fifi::{
     EngError,
     family::{
         AttentionKind, KeyTier, QWEN3_6_35B_A3B, WeightPlan,

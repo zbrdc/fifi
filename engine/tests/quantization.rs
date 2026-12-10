@@ -1,4 +1,4 @@
-use inference_engine::{
+use fifi::{
     family::quantization::{ModuleQuantization, QuantizationMap},
     kernels::{QuantizationMode, QuantizationSpec},
 };
@@ -106,7 +106,7 @@ fn mlx_fallback_resolves_defaults_and_overrides() {
 }
 
 fn checkpoint_error(config: &[u8], context: &str) {
-    let inference_engine::EngError::Checkpoint(message) =
+    let fifi::EngError::Checkpoint(message) =
         QuantizationMap::from_json(config).expect_err("malformed metadata must fail")
     else {
         panic!("expected a checkpoint error");
@@ -250,7 +250,7 @@ fn module_paths_are_validated_in_overrides_and_lookups() {
         "模型",
         "proj\\path",
     ] {
-        let inference_engine::EngError::Checkpoint(message) = map
+        let fifi::EngError::Checkpoint(message) = map
             .resolve(module)
             .expect_err("invalid lookup path must fail")
         else {
@@ -377,7 +377,7 @@ fn malformed_missing_and_excessively_nested_configurations_fail() {
         assert!(
             matches!(
                 QuantizationMap::from_json(config.as_bytes()),
-                Err(inference_engine::EngError::Checkpoint(_))
+                Err(fifi::EngError::Checkpoint(_))
             ),
             "{config}"
         );

@@ -1,4 +1,4 @@
-//! Command-line tests of `enginesrv`: configuration errors, startup, a served request, and shutdown.
+//! Command-line tests of `fifisrv`: configuration errors, startup, a served request, and shutdown.
 //! The server runs the `fake` family, which replays a fixed reply and needs no checkpoint.
 //! The tests use `kill`, so they run on Unix only.
 
@@ -45,13 +45,13 @@ fn config_text(listen: &str, family: &str) -> String {
 }
 
 fn write_config(dir: &Path, text: &str) -> PathBuf {
-    let path = dir.join("enginesrv.json");
+    let path = dir.join("fifisrv.json");
     std::fs::write(&path, text).expect("write config");
     path
 }
 
 fn command(args: &[&str], key: Option<&str>) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_enginesrv"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fifisrv"));
     command.args(args).env_remove(KEY_VARIABLE);
     if let Some(key) = key {
         command.env(KEY_VARIABLE, key);
@@ -82,7 +82,7 @@ fn fail(args: &[&str], key: Option<&str>) -> (Option<i32>, String) {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn enginesrv");
+        .expect("spawn fifisrv");
     let status = wait_for_exit(&mut child);
     let mut stderr = String::new();
     child
@@ -99,16 +99,16 @@ fn a_missing_config_argument_prints_the_usage_and_fails() {
     let (code, stderr) = fail(&[], Some(KEY));
     assert_eq!(code, Some(1));
     assert!(
-        stderr.contains("usage: enginesrv --config <path>"),
+        stderr.contains("usage: fifisrv --config <path>"),
         "{stderr}"
     );
 }
 
 #[test]
 fn a_missing_config_file_names_the_path() {
-    let (code, stderr) = fail(&["--config", "/nonexistent/enginesrv.json"], Some(KEY));
+    let (code, stderr) = fail(&["--config", "/nonexistent/fifisrv.json"], Some(KEY));
     assert_eq!(code, Some(1));
-    assert!(stderr.contains("/nonexistent/enginesrv.json"), "{stderr}");
+    assert!(stderr.contains("/nonexistent/fifisrv.json"), "{stderr}");
 }
 
 #[test]
@@ -141,7 +141,7 @@ fn an_address_in_use_stops_startup() {
     assert!(stderr.contains(&listen), "{stderr}");
 }
 
-/// A running `enginesrv` and the address that it printed. Dropping it kills the process.
+/// A running `fifisrv` and the address that it printed. Dropping it kills the process.
 struct Running {
     child: Child,
     address: String,
@@ -164,7 +164,7 @@ fn start(dir: &Path) -> Running {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn enginesrv"),
+            .expect("spawn fifisrv"),
         address: String::new(),
     };
     let stdout = running.child.stdout.take().expect("stdout");
@@ -180,7 +180,7 @@ fn start(dir: &Path) -> Running {
         .expect("read the banner");
     running.address = line
         .trim()
-        .strip_prefix("enginesrv listening on ")
+        .strip_prefix("fifisrv listening on ")
         .unwrap_or_else(|| panic!("unexpected banner {line:?}"))
         .to_string();
     running

@@ -1,6 +1,6 @@
 # Share one GPU across multiple models
 
-Dynamic single-GPU model residency lets one `enginesrv` coordinator serve multiple large models on a single CUDA GPU by loading them on demand. Eligible cached prefixes can be saved to local storage across unloads; clients must still send conversation history with each request.
+Dynamic single-GPU model residency lets one `fifisrv` coordinator serve multiple large models on a single CUDA GPU by loading them on demand. Eligible cached prefixes can be saved to local storage across unloads; clients must still send conversation history with each request.
 
 Dynamic residency is opt-in and off by default. Configurations without a top-level `residency` block keep the standard startup behavior.
 
@@ -19,7 +19,7 @@ Dynamic residency is opt-in and off by default. Configurations without a top-lev
 Multiple families can point their `kv_cache.dir` at the same owner-only (`0700`) directory on a local filesystem that supports direct I/O.
 Each worker derives a cryptographic load-identity namespace from its model weights, architecture, numeric path, and tokenizer, to isolate cached entries for different models.
 
-Create the parent directory and let `enginesrv` create the leaf cache directory (or set permissions to `0700` explicitly).
+Create the parent directory and let `fifisrv` create the leaf cache directory (or set permissions to `0700` explicitly).
 
 ## Example: Qwen3.6, Inkling 2 Mini, and Raon-1 on one 24 GB GPU
 
@@ -84,7 +84,7 @@ From the repository root, after updating the paths in the configuration, start t
 
 ```sh
 export ENGINESRV_API_KEY=my-secret-key
-enginesrv --config engine/config/residency-3090-qwen36-inkling2-raon1.json
+fifisrv --config engine/config/residency-3090-qwen36-inkling2-raon1.json
 ```
 
 Send requests to any configured `model` (`fifi-q36`, `inkling2`, or `raon1`) on `http://127.0.0.1:18791/v1/chat/completions`. The coordinator swaps workers automatically when the requested model differs from the currently loaded one.

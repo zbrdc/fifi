@@ -1,4 +1,4 @@
-use inference_engine::{
+use fifi::{
     family::nemotron::nemotron35::forward::moe::{
         ExpertWeights, MlpWeights, MoeConfig, RoutedExpert, apply_routed_experts, expert_forward,
         moe_block_forward, route,

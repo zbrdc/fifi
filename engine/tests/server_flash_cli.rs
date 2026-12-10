@@ -1,4 +1,4 @@
-//! Command-line tests of the `qwen3_8_flash_next` entry of `enginesrv`.
+//! Command-line tests of the `qwen3_8_flash_next` entry of `fifisrv`.
 //! No test loads weights. Every run stops at a configuration or backend error before an engine
 //! thread starts.
 
@@ -24,12 +24,12 @@ fn config(listen: &str, flash_next: Option<serde_json::Value>) -> serde_json::Va
     })
 }
 
-/// Runs `enginesrv --config` on `value` with a clean Flash-Next environment. `env` adds variables.
+/// Runs `fifisrv --config` on `value` with a clean Flash-Next environment. `env` adds variables.
 fn run(value: &serde_json::Value, env: &[(&str, &str)]) -> Output {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
     std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_enginesrv"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fifisrv"));
     command
         .arg("--config")
         .arg(&path)

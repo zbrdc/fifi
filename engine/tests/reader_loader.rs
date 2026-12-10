@@ -1,4 +1,4 @@
-use inference_engine::{
+use fifi::{
     tensor::Dtype,
     weights::{ResidentWeights, WeightSource},
 };
@@ -22,7 +22,7 @@ fn zero_budget_rejects_input_before_reading() {
     let mut reader = std::io::Cursor::new(bytes);
     assert!(matches!(
         ResidentWeights::from_reader(&mut reader, bytes.len() as u64, 0),
-        Err(inference_engine::EngError::BadRequest(_))
+        Err(fifi::EngError::BadRequest(_))
     ));
     assert_eq!(reader.position(), 0);
 }
@@ -33,7 +33,7 @@ fn inputs_shorter_than_a_header_fail_before_reading() {
         let mut reader = std::io::Cursor::new([0; 8]);
         assert!(matches!(
             ResidentWeights::from_reader(&mut reader, length, 8),
-            Err(inference_engine::EngError::Checkpoint(_))
+            Err(fifi::EngError::Checkpoint(_))
         ));
         assert_eq!(reader.position(), 0);
     }
@@ -49,7 +49,7 @@ fn oversized_inputs_fail_before_reading_or_allocation() {
         let mut reader = std::io::Cursor::new([0; 8]);
         assert!(matches!(
             ResidentWeights::from_reader(&mut reader, length, budget),
-            Err(inference_engine::EngError::MemoryPlan(_))
+            Err(fifi::EngError::MemoryPlan(_))
         ));
         assert_eq!(reader.position(), 0);
     }
@@ -63,7 +63,7 @@ fn trailing_input_rejects_the_source_after_one_extra_byte() {
     let mut reader = std::io::Cursor::new(extended);
     assert!(matches!(
         ResidentWeights::from_reader(&mut reader, bytes.len() as u64, 1024),
-        Err(inference_engine::EngError::Checkpoint(_))
+        Err(fifi::EngError::Checkpoint(_))
     ));
     assert_eq!(reader.position(), bytes.len() as u64 + 1);
 }
@@ -102,7 +102,7 @@ fn mixed_storage_preserves_metadata_and_payload_accounting() {
     let length = bytes.len() as u64;
     let source = ResidentWeights::from_reader(&mut bytes, length, length).unwrap();
     assert_eq!(source.resident_bytes(), 81);
-    assert_eq!(source.tier(), inference_engine::weights::Tier::Resident);
+    assert_eq!(source.tier(), fifi::weights::Tier::Resident);
     assert!(source.tensor("missing").is_none());
     for (key, dtype, expected) in [
         ("u8", Dtype::U8, &[42][..]),
@@ -132,7 +132,7 @@ fn early_end_and_reader_failures_reject_the_source() {
     let mut short = &fixture[..fixture.len() - 1];
     assert!(matches!(
         ResidentWeights::from_reader(&mut short, length, length),
-        Err(inference_engine::EngError::Checkpoint(_))
+        Err(fifi::EngError::Checkpoint(_))
     ));
     for fail_at in [0, 5, fixture.len()] {
         let mut bytes = fixture.as_slice();
@@ -147,10 +147,8 @@ fn early_end_and_reader_failures_reject_the_source() {
             Ok(count)
         });
         let error = ResidentWeights::from_reader(&mut reader, length, length).unwrap_err();
-        assert!(
-            matches!(error, inference_engine::EngError::Checkpoint(message)
-            if message.contains("fixture reader failure"))
-        );
+        assert!(matches!(error, fifi::EngError::Checkpoint(message)
+            if message.contains("fixture reader failure")));
     }
 }
 
@@ -205,7 +203,7 @@ fn malformed_storage_rejects_the_complete_source() {
         let length = bytes.len() as u64;
         assert!(matches!(
             ResidentWeights::from_reader(&mut bytes.as_slice(), length, length),
-            Err(inference_engine::EngError::Checkpoint(_))
+            Err(fifi::EngError::Checkpoint(_))
         ));
     }
 }
@@ -287,7 +285,7 @@ fn duplicate_json_names_reject_the_reader_source() {
         let length = bytes.len() as u64;
         let error =
             ResidentWeights::from_reader(&mut bytes.as_slice(), length, length).unwrap_err();
-        let inference_engine::EngError::Checkpoint(message) = error else {
+        let fifi::EngError::Checkpoint(message) = error else {
             panic!("expected a checkpoint error");
         };
         assert!(
@@ -304,7 +302,7 @@ fn an_unmappable_declared_length_reports_the_mapping_failure() {
     assert!(
         matches!(
             error,
-            inference_engine::EngError::Backend {
+            fifi::EngError::Backend {
                 operation: "host_map_create",
                 ..
             }

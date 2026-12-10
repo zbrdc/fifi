@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use inference_engine::{
+use fifi::{
     EngError,
     family::{Act, AttentionKind, FamilySpec, Router, WeightPlan, quantization::QuantizationMap},
     tensor::Dtype,

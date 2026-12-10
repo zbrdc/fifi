@@ -5,7 +5,7 @@
 
 use std::{sync::Mutex, time::Instant};
 
-use inference_engine::{
+use fifi::{
     EngError,
     kernels::{MlxKernels, PackedWeight, QuantizationMode, QuantizationSpec, QuantizedKv},
     tensor::{Dtype, ExecutionTensor, Tensor},
@@ -1158,7 +1158,7 @@ mod fault_hooks {
         time::{Duration, Instant},
     };
 
-    use inference_engine::{
+    use fifi::{
         EngError,
         kernels::{MlxKernels, QuantizedKv},
         tensor::ExecutionTensor,

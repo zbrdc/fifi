@@ -1,4 +1,4 @@
-//! Opt-in structured diagnostics for `enginesrv`: levels, timestamps, spans and request
+//! Opt-in structured diagnostics for `fifisrv`: levels, timestamps, spans and request
 //! correlation, off unless `FIFI_TRACE` says on.
 //!
 //! Rules: the request log's rule (`super::reqlog`) — counts, timings, codes, names and clocks

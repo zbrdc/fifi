@@ -7,7 +7,7 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
-use inference_engine::{
+use fifi::{
     EngError,
     kernels::MlxKernels,
     tensor::{Dtype, Tensor},
@@ -71,7 +71,7 @@ fn decode_hex(value: &str) -> Vec<u8> {
 fn import_fixture_tensor(
     kernels: &mut MlxKernels,
     value: &serde_json::Value,
-) -> inference_engine::tensor::ExecutionTensor {
+) -> fifi::tensor::ExecutionTensor {
     let source = tensor(
         json_dtype(&value["dtype"]),
         json_shape(&value["shape"]),

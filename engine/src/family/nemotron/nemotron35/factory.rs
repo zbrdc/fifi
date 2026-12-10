@@ -1,4 +1,4 @@
-//! Engine factory for one nemotron35 entry of the enginesrv config.
+//! Engine factory for one nemotron35 entry of the fifisrv config.
 //!
 //! It follows the interface of the Flash-Next and Q36 factories and returns the
 //! same StartedEngine. Options are checked before any file is read. The engine

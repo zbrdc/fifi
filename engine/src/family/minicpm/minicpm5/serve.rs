@@ -1,4 +1,4 @@
-//! The serving entry of the MiniCPM5 family: the engine start that `enginesrv` calls for a
+//! The serving entry of the MiniCPM5 family: the engine start that `fifisrv` calls for a
 //! `minicpm5` entry. The weights are one GGUF file; the tokenizer bundle comes from the same
 //! file.
 //!

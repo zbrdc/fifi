@@ -1,4 +1,4 @@
-use inference_engine::weights::{
+use fifi::weights::{
     GgufType, dequantize, dequantize_into, dequantize_nvfp4_expert_into, repack_nvfp4_into,
     sha256_hex,
 };
@@ -142,7 +142,7 @@ fn expert_decode_checks_ranges_scales_and_finite_results() {
 
 #[test]
 fn repacking_into_modelopt_preserves_every_representable_weight_bit() {
-    use inference_engine::{kernels::nvfp4::WeightBlock, tensor::Dtype};
+    use fifi::{kernels::nvfp4::WeightBlock, tensor::Dtype};
     for entry in manifest()["entries"].as_array().unwrap() {
         let source = fixture(entry, "blocks");
         let want = fixture(entry, "raw_f32");
@@ -195,13 +195,13 @@ fn repacking_checks_all_lengths_before_touching_outputs() {
     assert_eq!(scales, [0xa5; 8]);
     source[36] = 0x38;
     repack_nvfp4_into(&source, &mut data, &mut scales).unwrap();
-    let tensor = inference_engine::kernels::nvfp4::WeightBlock {
+    let tensor = fifi::kernels::nvfp4::WeightBlock {
         packed: &data,
         weight_scale: &scales,
         weight_scale_2: 1.0,
         input_scale: None,
     }
-    .decode(&[2, 64], inference_engine::tensor::Dtype::F32)
+    .decode(&[2, 64], fifi::tensor::Dtype::F32)
     .unwrap();
     let got: Vec<f32> = tensor
         .host_bytes()

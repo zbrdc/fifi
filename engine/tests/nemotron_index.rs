@@ -1,4 +1,4 @@
-use inference_engine::{
+use fifi::{
     EngError,
     weights::nemotron_index::{NemotronComponent, NemotronIndex},
 };

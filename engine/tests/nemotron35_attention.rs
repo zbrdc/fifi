@@ -1,4 +1,4 @@
-use inference_engine::{
+use fifi::{
     family::nemotron::nemotron35::forward::attention_block_forward,
     tensor::{Dtype, Tensor},
 };
@@ -229,7 +229,7 @@ fn attention_block_softmax_is_stable_for_large_finite_scores() {
 
 #[test]
 fn attention_block_rejects_invalid_geometry_and_epsilon() {
-    use inference_engine::EngError;
+    use fifi::EngError;
     let norm = tensor(&[2], &[1.0; 2]);
     let hidden = tensor(&[1, 2], &[1.0, 2.0]);
     let id = identity(2);
@@ -265,7 +265,7 @@ fn attention_block_rejects_invalid_geometry_and_epsilon() {
 
 #[test]
 fn attention_block_rejects_wrong_tensor_shapes_dtypes_and_nonfinite_values() {
-    use inference_engine::EngError;
+    use fifi::EngError;
     let norm = tensor(&[2], &[1.0; 2]);
     let hidden = tensor(&[1, 2], &[1.0, 2.0]);
     let id = identity(2);
@@ -299,7 +299,7 @@ fn attention_block_rejects_wrong_tensor_shapes_dtypes_and_nonfinite_values() {
 
 #[test]
 fn attention_block_reports_nonfinite_intermediate_or_output() {
-    use inference_engine::EngError;
+    use fifi::EngError;
     let norm = tensor(&[2], &[1.0; 2]);
     let huge = tensor(&[2, 2], &[f32::MAX; 4]);
     let id = identity(2);

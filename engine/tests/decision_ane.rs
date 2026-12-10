@@ -10,7 +10,7 @@
 
 use std::sync::Mutex;
 
-use inference_engine::{
+use fifi::{
     EngError,
     kernels::decision::{DecisionHead, HeadConfig, HeadWeights},
 };

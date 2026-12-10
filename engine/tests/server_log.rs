@@ -1,4 +1,4 @@
-//! The request log of `enginesrv`: a served chat request writes one JSON line to the real
+//! The request log of `fifisrv`: a served chat request writes one JSON line to the real
 //! standard error of the process. The server runs the `fake` family and needs no checkpoint.
 //! The test uses `kill`, so it runs on Unix only.
 
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 const KEY: &str = "sk-log-test-key-4711";
 const KEY_VARIABLE: &str = "ENGINESRV_LOG_TEST_KEY";
 
-/// A running `enginesrv`. Dropping it kills the process, so that a failed assertion leaves none.
+/// A running `fifisrv`. Dropping it kills the process, so that a failed assertion leaves none.
 struct Running(Child);
 
 impl Drop for Running {
@@ -68,17 +68,17 @@ fn chat(address: &str, body: &str) -> String {
 #[test]
 fn a_chat_request_writes_one_json_line_to_standard_error_without_text_or_key() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("enginesrv.json");
+    let path = dir.path().join("fifisrv.json");
     std::fs::write(&path, config_text()).expect("write config");
     let mut server = Running(
-        Command::new(env!("CARGO_BIN_EXE_enginesrv"))
+        Command::new(env!("CARGO_BIN_EXE_fifisrv"))
             .args(["--config", path.to_str().expect("utf-8")])
             .env(KEY_VARIABLE, KEY)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn enginesrv"),
+            .expect("spawn fifisrv"),
     );
     let stdout = server.0.stdout.take().expect("stdout");
     let mut banner = String::new();
@@ -87,7 +87,7 @@ fn a_chat_request_writes_one_json_line_to_standard_error_without_text_or_key() {
         .expect("banner");
     let address = banner
         .trim()
-        .strip_prefix("enginesrv listening on ")
+        .strip_prefix("fifisrv listening on ")
         .unwrap_or_else(|| panic!("unexpected banner {banner:?}"))
         .to_string();
     let served = chat(

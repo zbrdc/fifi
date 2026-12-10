@@ -4,24 +4,24 @@ Use these commands to diagnose why fifi will not run, before or after a failure.
 None loads model weights, starts a server, or touches the network.
 
 ```text
-enginesrv doctor [--config <path>] [--json | --bundle <file>]
-enginesrv check <model_dir-or-gguf> [--tokenizer-dir <dir>] [--family <name>]
+fifisrv doctor [--config <path>] [--json | --bundle <file>]
+fifisrv check <model_dir-or-gguf> [--tokenizer-dir <dir>] [--family <name>]
                  [--context <tokens>] [--kv <f32|bf16|q8>] [--json]
-enginesrv config validate <path> [--json]
-enginesrv config effective <path> [--json]
-enginesrv --check-config [--config] <path>
+fifisrv config validate <path> [--json]
+fifisrv config effective <path> [--json]
+fifisrv --check-config [--config] <path>
 ```
 
 ## Which surface answers which question
 
 | Question | Surface |
 | --- | --- |
-| Would this configuration file start? | `enginesrv config validate <path> [--json]` — the same preflight `--check-config` runs |
-| What would `enginesrv serve --model` start? | `enginesrv serve --model <path> --print-config` (never downloads a model) |
-| Can this build and this machine serve it? | `enginesrv doctor [--json]` and `enginesrv check <model_dir-or-gguf>` |
+| Would this configuration file start? | `fifisrv config validate <path> [--json]` — the same preflight `--check-config` runs |
+| What would `fifisrv serve --model` start? | `fifisrv serve --model <path> --print-config` (never downloads a model) |
+| Can this build and this machine serve it? | `fifisrv doctor [--json]` and `fifisrv check <model_dir-or-gguf>` |
 | What is a running server doing now? | `GET /v1/system` (facts, settings and capabilities), `GET /metrics` (counters and gauges), `GET /v1/logs` (the lifecycle ring) |
 | What happened at startup? | the banner on standard error, and the same lifecycle lines in `GET /v1/logs` |
-| What should I attach to an issue? | `enginesrv doctor --bundle <file>` |
+| What should I attach to an issue? | `fifisrv doctor --bundle <file>` |
 
 `GET /v1/logs` holds lifecycle lines only — listening, engine registration, hub download progress
 and failures — with counts, names and clocks; it never holds a key, a prompt or a reply. The
@@ -49,14 +49,14 @@ when `FIFI_CAPABILITY_RECORD` is `1`, `true` or `on`.
   `ignored on this backend`).
 - `--check-config` — the same preflight at startup, printing a
   `PreflightSummary` JSON object and exiting `0` without touching GPUs or
-  binding a port. `enginesrv doctor --config <path>` reports the same facts.
+  binding a port. `fifisrv doctor --config <path>` reports the same facts.
 
 ## The support bundle
 
 From the repository root, for example:
 
 ```bash
-enginesrv doctor --bundle fifi-bundle.json --config engine/config/qwen36-cuda-3090-kv8-prefix.json
+fifisrv doctor --bundle fifi-bundle.json --config engine/config/qwen36-cuda-3090-kv8-prefix.json
 ```
 
 This writes one JSON document you can attach to an issue. It works with no GPU,

@@ -6,7 +6,7 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
-use inference_engine::{
+use fifi::{
     EngError,
     kernels::MlxKernels,
     tensor::{Dtype, ExecutionTensor, Tensor},

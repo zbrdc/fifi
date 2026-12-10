@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use inference_engine::{
+use fifi::{
     tensor::Dtype,
     weights::{IndexedWeights, Tier, WeightSource},
 };
@@ -64,7 +64,7 @@ fn index_requires_a_nonempty_weight_map_object() {
         assert!(
             matches!(
                 IndexedWeights::from_shards(index.as_bytes(), shards()),
-                Err(inference_engine::EngError::Checkpoint(_))
+                Err(fifi::EngError::Checkpoint(_))
             ),
             "accepted {index}"
         );
@@ -85,7 +85,7 @@ fn index_rejects_duplicate_json_names_including_ignored_metadata() {
     ];
     for index in cases {
         let error = IndexedWeights::from_shards(index.as_bytes(), shards()).unwrap_err();
-        let inference_engine::EngError::Checkpoint(message) = error else {
+        let fifi::EngError::Checkpoint(message) = error else {
             panic!("expected a checkpoint error");
         };
         assert!(message.contains("duplicate"), "{message}");
@@ -102,7 +102,7 @@ fn every_index_entry_requires_a_nonempty_tensor_name_and_string_shard() {
     ] {
         assert!(matches!(
             IndexedWeights::from_shards(index, shards()),
-            Err(inference_engine::EngError::Checkpoint(_))
+            Err(fifi::EngError::Checkpoint(_))
         ));
     }
 }
@@ -128,7 +128,7 @@ fn shard_names_must_be_ascii_safetensors_basenames() {
         assert!(
             matches!(
                 IndexedWeights::from_shards(&index, BTreeMap::from([(name.into(), bytes)])),
-                Err(inference_engine::EngError::Checkpoint(_))
+                Err(fifi::EngError::Checkpoint(_))
             ),
             "accepted {name:?}"
         );
@@ -147,7 +147,7 @@ fn supplied_shards_must_equal_the_index_shard_set() {
     for inputs in [missing, extra, BTreeMap::new()] {
         assert!(matches!(
             IndexedWeights::from_shards(INDEX, inputs),
-            Err(inference_engine::EngError::Checkpoint(_))
+            Err(fifi::EngError::Checkpoint(_))
         ));
     }
 }
@@ -163,7 +163,7 @@ fn tensor_keys_cannot_appear_in_more_than_one_shard() {
         .unwrap()
         .replace("\"answer\":", "\"other\":\"extra.safetensors\",\"answer\":");
     let error = IndexedWeights::from_shards(index.as_bytes(), inputs).unwrap_err();
-    let inference_engine::EngError::Checkpoint(message) = error else {
+    let fifi::EngError::Checkpoint(message) = error else {
         panic!("expected a checkpoint error");
     };
     assert!(message.contains("answer"), "{message}");
@@ -183,7 +183,7 @@ fn index_assignment_must_identify_the_shard_that_contains_the_tensor() {
             "\"packed\":\"scalar.safetensors\"",
         );
     let error = IndexedWeights::from_shards(index.as_bytes(), shards()).unwrap_err();
-    let inference_engine::EngError::Checkpoint(message) = error else {
+    let fifi::EngError::Checkpoint(message) = error else {
         panic!("expected a checkpoint error");
     };
     assert!(
@@ -200,7 +200,7 @@ fn every_stored_tensor_requires_an_index_entry() {
         "\"ghost\":\"mixed.safetensors\"",
     );
     let error = IndexedWeights::from_shards(index.as_bytes(), shards()).unwrap_err();
-    let inference_engine::EngError::Checkpoint(message) = error else {
+    let fifi::EngError::Checkpoint(message) = error else {
         panic!("expected a checkpoint error");
     };
     assert!(message.contains("empty"), "{message}");
@@ -213,7 +213,7 @@ fn every_indexed_tensor_must_exist_in_the_named_shard() {
         .unwrap()
         .replace("\"answer\":", "\"ghost\":\"mixed.safetensors\",\"answer\":");
     let error = IndexedWeights::from_shards(index.as_bytes(), shards()).unwrap_err();
-    let inference_engine::EngError::Checkpoint(message) = error else {
+    let fifi::EngError::Checkpoint(message) = error else {
         panic!("expected a checkpoint error");
     };
     assert!(message.contains("ghost"), "{message}");
@@ -230,7 +230,7 @@ fn each_shard_must_pass_complete_buffer_validation_before_publication() {
         let mut inputs = shards();
         inputs.insert("scalar.safetensors".into(), Arc::from(broken));
         let error = IndexedWeights::from_shards(INDEX, inputs).unwrap_err();
-        let inference_engine::EngError::Checkpoint(message) = error else {
+        let fifi::EngError::Checkpoint(message) = error else {
             panic!("expected a checkpoint error");
         };
         assert!(message.contains("scalar.safetensors"), "{message}");
@@ -306,7 +306,7 @@ fn invalid_scalar_storage_and_empty_tensor_names_fail_with_shard_context() {
         let mut inputs = shards();
         inputs.insert("scalar.safetensors".into(), Arc::from(bytes));
         let error = IndexedWeights::from_shards(INDEX, inputs).unwrap_err();
-        let inference_engine::EngError::Checkpoint(message) = error else {
+        let fifi::EngError::Checkpoint(message) = error else {
             panic!("expected a checkpoint error");
         };
         assert!(message.contains("scalar.safetensors"), "{message}");
@@ -329,7 +329,7 @@ fn a_shard_header_with_a_repeated_tensor_name_names_the_shard() {
         shard_with_header(header, &[0; 8]),
     )]);
     let error = IndexedWeights::from_shards(index, shards).unwrap_err();
-    let inference_engine::EngError::Checkpoint(message) = error else {
+    let fifi::EngError::Checkpoint(message) = error else {
         panic!("expected a checkpoint error");
     };
     assert!(message.contains("dup.safetensors"), "{message}");
@@ -357,7 +357,7 @@ fn multi_shard_escape_rejection_releases_every_supplied_owner() {
     );
     let owners: Vec<_> = inputs.values().map(Arc::downgrade).collect();
     let error = IndexedWeights::from_shards(&index, inputs).unwrap_err();
-    let inference_engine::EngError::Checkpoint(message) = error else {
+    let fifi::EngError::Checkpoint(message) = error else {
         panic!("expected a checkpoint error");
     };
     assert!(message.contains("leak"), "{message}");

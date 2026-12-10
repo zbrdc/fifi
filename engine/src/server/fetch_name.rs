@@ -370,7 +370,7 @@ pub(crate) fn resolve(
             .map(|label| format!("{label} quantization of"))
             .unwrap_or_else(|| "complete quantization of".to_string());
         return Err(StartupError(format!(
-            "serve --model {repo}: --print-config never downloads a model, and the hub cache holds no {wanted_quant} this repo; fetch it first (`hf download {repo}` or `enginesrv serve --model {repo}` once), or pass a local path"
+            "serve --model {repo}: --print-config never downloads a model, and the hub cache holds no {wanted_quant} this repo; fetch it first (`hf download {repo}` or `fifisrv serve --model {repo}` once), or pass a local path"
         )));
     }
     fetch(hub, wanted, planner, say)

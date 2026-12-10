@@ -1,6 +1,6 @@
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
-use inference_engine::{
+use fifi::{
     EngError,
     tensor::Dtype,
     weights::{
@@ -275,8 +275,7 @@ fn checkpoint_with_budget(
         .into_iter()
         .map(|(name, bytes)| {
             let len = bytes.len() as u64;
-            let reader: Box<dyn inference_engine::weights::ShardIo + Send> =
-                Box::new(Cursor::new(bytes));
+            let reader: Box<dyn fifi::weights::ShardIo + Send> = Box::new(Cursor::new(bytes));
             (name.to_string(), reader, len)
         })
         .collect();

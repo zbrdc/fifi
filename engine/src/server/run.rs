@@ -1,4 +1,4 @@
-//! Startup and shutdown of `enginesrv`.
+//! Startup and shutdown of `fifisrv`.
 //!
 //! `SIGTERM` or `SIGINT` stops the listener, lets the running requests finish,
 //! stops the engine threads, and returns. The caller then exits with code 0.
@@ -101,8 +101,8 @@ fn purge_kv_caches(_config: &Config) -> Result<(), StartupError> {
 /// `--version`) are dispatched first and never start the server; see
 /// `capability::cli`. The probing they do can latch the CUDA backend on
 /// failure, which is safe only because they run instead of serving. A
-/// leading `serve` is stripped, so `enginesrv serve --config <path>` and
-/// `enginesrv --config <path>` are the same invocation.
+/// leading `serve` is stripped, so `fifisrv serve --config <path>` and
+/// `fifisrv --config <path>` are the same invocation.
 pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
     // The diagnostic subscriber is installed first, so a start that fails still has levels,
     // timestamps and spans on its lines. It is off unless FIFI_TRACE says on.
@@ -301,7 +301,7 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
             eprintln!("seeded retries: {seed_state} (ENGINESRV_SEED_RESENDS is not valid UTF-8)");
         }
     }
-    println!("enginesrv listening on {bound}");
+    println!("fifisrv listening on {bound}");
     let served = runtime.block_on(serve(listener, state, shutdown));
     let mut failures = Vec::new();
     for (config, engine) in config.engines.iter().zip(engines) {
@@ -692,7 +692,7 @@ pub(crate) fn start_one(
         mut effective,
     } = {
         // From the first admission of this load to the starter's return, its host promise is
-        // visible to the other enginesrv processes (family/mem/host_ledger.rs).
+        // visible to the other fifisrv processes (family/mem/host_ledger.rs).
         crate::family::mem::HostLedger::begin_load();
         let started = starter(config, prefix_reuse, ready_note);
         crate::family::mem::HostLedger::end_load();
@@ -1738,7 +1738,7 @@ async fn serve_with_exit_policy(
     };
     let listener = listener.tap_io(|stream| {
         if let Err(error) = stream.set_nodelay(true) {
-            eprintln!("enginesrv: cannot set TCP_NODELAY on an accepted connection: {error}");
+            eprintln!("fifisrv: cannot set TCP_NODELAY on an accepted connection: {error}");
         }
     });
     let served = axum::serve(
@@ -1785,7 +1785,7 @@ fn shutdown_signal() -> impl Future<Output = ()> + Send + 'static {
                     _ = terminate.recv() => {}
                     _ = interrupt.recv() => {}
                 }
-                eprintln!("enginesrv: second stop signal: not waiting for unsaved prefixes");
+                eprintln!("fifisrv: second stop signal: not waiting for unsaved prefixes");
                 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
                 crate::family::kv_disk::request_hurry();
             });

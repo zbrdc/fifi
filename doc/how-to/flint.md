@@ -7,21 +7,21 @@ If you have not built fifi before, follow the [tutorial](../getting-started.md) 
 
 ## GGUF on NVIDIA CUDA (`native-cuda`) or Apple Silicon Metal (`native-metal`)
 
-1. Build `enginesrv` with the native backend for your platform:
+1. Build `fifisrv` with the native backend for your platform:
 
    ```sh
    cd fifi/engine
    # Linux / NVIDIA CUDA
-   cargo build --release --bin enginesrv --features native-cuda
+   cargo build --release --bin fifisrv --features native-cuda
    # macOS / Apple Silicon Metal
-   cargo build --release --bin enginesrv --features native-metal
+   cargo build --release --bin fifisrv --features native-metal
    ```
 
 2. Start the server directly against the GGUF file (omit `prefix_reuse` to inherit qualified defaults):
 
    ```sh
    export ENGINESRV_API_KEY=my-secret-key
-   target/release/enginesrv serve --model /path/to/flint-v1.1-UD-Q4_K_XL.gguf --context 65536
+   target/release/fifisrv serve --model /path/to/flint-v1.1-UD-Q4_K_XL.gguf --context 65536
    ```
 
    Or write a JSON config file with explicit paths (optional `kv_cache` enables Honeycomb disk persistence across restarts):
@@ -66,7 +66,7 @@ The int4 safetensors checkpoint is 22.6 GB.
 
    ```sh
    cd fifi/engine
-   cargo build --release --bin enginesrv --features native-mlx
+   cargo build --release --bin fifisrv --features native-mlx
    ```
 
 3. Create `flint.json`. Write the paths out in full:
@@ -90,7 +90,7 @@ The int4 safetensors checkpoint is 22.6 GB.
 
    ```sh
    export ENGINESRV_API_KEY=my-secret-key
-   target/release/enginesrv --config flint.json
+   target/release/fifisrv --config flint.json
    ```
 
 The MLX default context limit is 32,768 tokens. Set `FIFI_FLINT_MLX_CONTEXT_LIMIT` to any capacity in `513..=262144` that unified memory can admit (for example `8192` for a tight memory budget, or `262144` when unified memory admits the model and requested KV capacity). Out-of-range or un-admittable settings refuse startup explicitly.

@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use inference_engine::{
+use fifi::{
     EngError,
     kernels::{MlxKernels, PackedWeight, QuantizationMode, QuantizationSpec},
     tensor::Dtype,
@@ -42,8 +42,8 @@ fn mxfp4_weight() -> PackedWeight {
         .collect();
     let scales = vec![1u8, 2, 3, 4];
     PackedWeight::try_new(
-        inference_engine::tensor::Tensor::try_from_host(Dtype::U32, vec![2, 8], words).unwrap(),
-        inference_engine::tensor::Tensor::try_from_host(Dtype::U8, vec![2, 2], scales).unwrap(),
+        fifi::tensor::Tensor::try_from_host(Dtype::U32, vec![2, 8], words).unwrap(),
+        fifi::tensor::Tensor::try_from_host(Dtype::U8, vec![2, 2], scales).unwrap(),
         None,
         vec![2, 64],
         QuantizationSpec {

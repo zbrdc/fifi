@@ -3,7 +3,7 @@ fifi loads the gguf file first and falls back to safetensors, then prefill runs 
 device while the tokenizer streams. The logits pass through softmax and argmax, and the cache
 lives in vram until the residency policy pages it out to nvme. A mixture of experts model keeps
 its moe experts in host memory, and the tokenizer uses sentencepiece with bpe merges.
-Qwen and Nemotron start through enginesrv; tensorrt and vllm are the comparison engines.
+Qwen and Nemotron start through fifisrv; tensorrt and vllm are the comparison engines.
 The ggml backend dequantizes every tensor before the matmul. Attention uses gqa with a sliding
 window, the mlp is a feedforward block with silu, and a lora adapter is merged at load time
 while qlora keeps the base weights quantized.

@@ -20,7 +20,7 @@ from check_inkling_serving import RAW_PATH, RAW_PROMPT, Server, require
 
 MODEL = "inkling"
 KEY_ENV = "FIFI_INKLING_BENCH_KEY"
-LISTENING = re.compile(r"^enginesrv listening on (127\.0\.0\.1:[1-9][0-9]*)$", re.MULTILINE)
+LISTENING = re.compile(r"^fifisrv listening on (127\.0\.0\.1:[1-9][0-9]*)$", re.MULTILINE)
 SWAP_FIELDS = ("Swapins", "Swapouts")
 RECEIPT_ENV = (
     "FIFI_INKLING2_MINI_MLX", "FIFI_INKLING2_MINI_GGUF_MLX",
@@ -190,7 +190,7 @@ def stop(process):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--server", type=Path, required=True, help="path to a built enginesrv binary")
+    parser.add_argument("--server", type=Path, required=True, help="path to a built fifisrv binary")
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--tokenizer-dir", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True, help="new directory for config, log and receipt")

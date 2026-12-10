@@ -1,4 +1,4 @@
-//! The diagnostic support bundle: `enginesrv doctor --bundle <file>`.
+//! The diagnostic support bundle: `fifisrv doctor --bundle <file>`.
 //!
 //! One self-contained JSON document (`bundle_schema
 //! fifi-diagnostic-bundle/1`) with structured sections, a section
@@ -230,7 +230,7 @@ fn summary_of(bundle: &Value) -> String {
     let mut out = String::new();
     out.push_str(&format!("fifi diagnostic bundle ({})\n", BUNDLE_SCHEMA));
     out.push_str(&format!(
-        "enginesrv {} on {}/{}\n",
+        "fifisrv {} on {}/{}\n",
         fifi["version"], fifi["platform"]["os"], fifi["platform"]["arch"]
     ));
     let hardware = &bundle["hardware"];

@@ -1,6 +1,6 @@
 //! Fixtures are generated here from the GGUF v3 layout. No tensor payload is parsed.
 
-use inference_engine::{
+use fifi::{
     EngError,
     weights::{
         GgufHeader, GgufType, MetaValue, SplitInfo, check_split_set, sha256_hex, sha256_stream,

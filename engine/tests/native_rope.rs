@@ -4,7 +4,7 @@ use std::{env, fs, sync::Mutex};
 
 use sha2::{Digest, Sha256};
 
-use inference_engine::{
+use fifi::{
     EngError,
     kernels::{MlxKernels, RopeStep},
     tensor::{Dtype, ExecutionTensor, Tensor},

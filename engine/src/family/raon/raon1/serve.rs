@@ -1,4 +1,4 @@
-//! The serving entry of the Raon-1 family: the engine start that `enginesrv` calls for a
+//! The serving entry of the Raon-1 family: the engine start that `fifisrv` calls for a
 //! `raon1` entry. The weights are one GGUF file; the tokenizer bundle comes from the same file.
 //!
 //! One session per engine, driven by the shared [`SerialDecode`] executor with prompt reuse over

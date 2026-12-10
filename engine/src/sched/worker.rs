@@ -992,7 +992,7 @@ fn engine_error(message: impl Into<String>) -> EngError {
 /// The target every job transition is reported under, whichever worker path served the job:
 /// one `FIFI_TRACE_TARGET` selects the whole stream together with the job spans that carry
 /// the request ids, so a narrower per-path target can never drop the span from its events.
-pub(crate) const JOB_TARGET: &str = "inference_engine::sched::worker";
+pub(crate) const JOB_TARGET: &str = "fifi::sched::worker";
 
 pub(crate) fn job_span(request_id: &str) -> tracing::Span {
     tracing::info_span!(target: JOB_TARGET, "job", request_id = %request_id)
@@ -8019,7 +8019,7 @@ mod tests {
         let path = worker_trace_file();
         let id = format!("req-adoption-transitions-{}", std::process::id());
         assert!(
-            crate::server::trace::install_for_test(&path, "inference_engine::sched::worker"),
+            crate::server::trace::install_for_test(&path, "fifi::sched::worker"),
             "the worker tracing tests need the process subscriber"
         );
         let log: Log = Arc::new(Mutex::new(Vec::new()));
@@ -8052,7 +8052,7 @@ mod tests {
         let id = format!("req-adoption-cancelled-{}", std::process::id());
         assert!(crate::server::trace::install_for_test(
             &path,
-            "inference_engine::sched::worker"
+            "fifi::sched::worker"
         ));
         let log: Log = Arc::new(Mutex::new(Vec::new()));
         let engine = start_spy(2, Spy::new(vec![vec![0]], &log));
@@ -8089,7 +8089,7 @@ mod tests {
         let id = format!("req-adoption-refused-{}", std::process::id());
         assert!(crate::server::trace::install_for_test(
             &path,
-            "inference_engine::sched::worker"
+            "fifi::sched::worker"
         ));
         let (handle, receiver) = queue_for_test(1);
         drop(receiver);
@@ -8113,7 +8113,7 @@ mod tests {
     fn two_jobs_report_only_their_own_transitions() {
         let path = worker_trace_file();
         assert!(
-            crate::server::trace::install_for_test(&path, "inference_engine::sched::worker"),
+            crate::server::trace::install_for_test(&path, "fifi::sched::worker"),
             "the worker tracing tests need the process subscriber"
         );
         let first_id = format!("req-adoption-tenant-a-{}", std::process::id());
@@ -8165,7 +8165,7 @@ mod tests {
         let path = worker_trace_file();
         assert!(crate::server::trace::install_for_test(
             &path,
-            "inference_engine::sched::worker"
+            "fifi::sched::worker"
         ));
         let id = format!("req-adoption-redaction-{}", std::process::id());
         let log: Log = Arc::new(Mutex::new(Vec::new()));

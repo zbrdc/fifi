@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use inference_engine::{
+use fifi::{
     kernels::{MlxKernels, PackedWeight, QuantizationMode, QuantizationSpec},
     tensor::{Dtype, Tensor},
     weights::{ResidentWeights, WeightSource},
@@ -299,7 +299,7 @@ fn invalid_activation_dtypes_leave_the_adapter_usable() {
         let activation = Tensor::try_from_host(dtype, vec![2, 64], vec![0; bytes]).unwrap();
         assert!(matches!(
             kernels.dequant_matmul(&activation, &weight),
-            Err(inference_engine::EngError::BadRequest(_))
+            Err(fifi::EngError::BadRequest(_))
         ));
     }
     assert_fixture_output(
@@ -329,7 +329,7 @@ fn invalid_activation_shapes_leave_the_adapter_usable() {
         let activation = Tensor::try_from_host(Dtype::F32, shape, vec![0; elements * 4]).unwrap();
         assert!(matches!(
             kernels.dequant_matmul(&activation, &weight),
-            Err(inference_engine::EngError::BadRequest(_))
+            Err(fifi::EngError::BadRequest(_))
         ));
     }
     assert_fixture_output(
@@ -359,7 +359,7 @@ fn batched_storage_is_rejected_without_claiming_batched_execution() {
     .unwrap();
     assert!(matches!(
         kernels.dequant_matmul(&fixture_activation(64), &batched),
-        Err(inference_engine::EngError::BadRequest(_))
+        Err(fifi::EngError::BadRequest(_))
     ));
     assert_fixture_output(
         &kernels
@@ -407,7 +407,7 @@ fn nonfinite_inputs_are_rejected_before_native_execution() {
             assert!(
                 matches!(
                     kernels.dequant_matmul(&activation, &invalid),
-                    Err(inference_engine::EngError::BadRequest(_))
+                    Err(fifi::EngError::BadRequest(_))
                 ),
                 "{role}"
             );
@@ -460,7 +460,7 @@ fn two_owner_slots_release_after_completed_teardown() {
     assert_ne!(first.owner_key(), second.owner_key());
     assert!(matches!(
         MlxKernels::try_new(),
-        Err(inference_engine::EngError::Backend {
+        Err(fifi::EngError::Backend {
             operation: "initialize",
             message,
         }) if message == "this process already holds two native adapter leases"
@@ -582,7 +582,7 @@ fn resident_qmm_rejects_misshapen_activations_and_stays_usable() {
         let result = kernels.qmm(&activation, &weight);
 
         assert!(
-            matches!(&result, Err(inference_engine::EngError::BadRequest(_))),
+            matches!(&result, Err(fifi::EngError::BadRequest(_))),
             "shape {shape:?}: {:?}",
             result.as_ref().err()
         );

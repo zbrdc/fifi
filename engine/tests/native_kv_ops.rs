@@ -2,7 +2,7 @@
 
 use std::{sync::Mutex, time::Instant};
 
-use inference_engine::{
+use fifi::{
     EngError,
     kernels::{MlxKernels, UnaryOp},
     tensor::{Dtype, ExecutionTensor, Tensor},

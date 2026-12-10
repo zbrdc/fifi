@@ -1,17 +1,17 @@
 # Serve a model without a config file
 
-`enginesrv serve` starts a single model from a local path, a model name, or a Hugging Face repository. It runs the same startup validation and memory admission checks as `--config`.
+`fifisrv serve` starts a single model from a local path, a model name, or a Hugging Face repository. It runs the same startup validation and memory admission checks as `--config`.
 
 ```sh
 export ENGINESRV_API_KEY=my-secret-key
-enginesrv serve --model ~/models/qwen3.6/Qwen3.6-35B-A3B-Q4_K_M.gguf
+fifisrv serve --model ~/models/qwen3.6/Qwen3.6-35B-A3B-Q4_K_M.gguf
 ```
 
-The server listens on `127.0.0.1:18791` by default and reads the API key from `ENGINESRV_API_KEY`. When `ENGINESRV_API_KEY` is unset or empty on `enginesrv serve`, the server creates (or reuses) a `0600` 64-hex-character loopback key at `$XDG_CONFIG_HOME/fifi/loopback-key` (`~/.config/fifi/loopback-key`) and prints its path on standard error (`--config` starts still require the configured environment variable to be set). When `ENGINESRV_API_KEY` is unset, a simplified start also accepts `FIFI_API_KEY`, the variable the getting-started configuration names.
+The server listens on `127.0.0.1:18791` by default and reads the API key from `ENGINESRV_API_KEY`. When `ENGINESRV_API_KEY` is unset or empty on `fifisrv serve`, the server creates (or reuses) a `0600` 64-hex-character loopback key at `$XDG_CONFIG_HOME/fifi/loopback-key` (`~/.config/fifi/loopback-key`) and prints its path on standard error (`--config` starts still require the configured environment variable to be set). When `ENGINESRV_API_KEY` is unset, a simplified start also accepts `FIFI_API_KEY`, the variable the getting-started configuration names.
 
 Wait for `curl --fail http://127.0.0.1:18791/ready` to return ready before sending requests; see [Connect a client](clients.md).
 
-`enginesrv serve` leaves `prefix_reuse` unset in its synthesized configuration so each family's qualified default applies automatically (see [`prefix_reuse`](../reference/configuration.md#top-level)): conversation reuse is enabled where it is qualified for the model and backend, and disabled otherwise. To disable reuse explicitly or configure multiple engines, print the generated configuration with `--print-config`, set `"prefix_reuse": false` (or adjust entries), and launch with `--config`.
+`fifisrv serve` leaves `prefix_reuse` unset in its synthesized configuration so each family's qualified default applies automatically (see [`prefix_reuse`](../reference/configuration.md#top-level)): conversation reuse is enabled where it is qualified for the model and backend, and disabled otherwise. To disable reuse explicitly or configure multiple engines, print the generated configuration with `--print-config`, set `"prefix_reuse": false` (or adjust entries), and launch with `--config`.
 
 ## What `--model` accepts
 
@@ -21,7 +21,7 @@ Wait for `curl --fail http://127.0.0.1:18791/ready` to return ready before sendi
 | A `.gguf` file | That file, reading embedded tokenizer and chat-template metadata from its header unless `--tokenizer-dir` overrides it. |
 | A plain name, such as `qwen3.6` | A matching local model searched in order across `$FIFI_MODELS_DIR` (`~/models`), `$OLLAMA_MODELS` (`~/.ollama/models`, supporting `name:tag`), and the Hugging Face hub cache. Multiple matches in one store fail closed and list their paths. |
 | `org/repo` or `org/repo:QUANT` | A GGUF repository on Hugging Face. Downloads one quantization into the hub cache and serves it; without `:QUANT`, picks the largest quantization that fits the GPU at the default context (otherwise the smallest) and logs the reason. |
-| Omitted (`enginesrv serve`) | The most recently modified local model that this build can serve, logging which model was chosen and any newer ones skipped. |
+| Omitted (`fifisrv serve`) | The most recently modified local model that this build can serve, logging which model was chosen and any newer ones skipped. |
 
 GGUF auto-detection maps `qwen35moe` to `qwen3_6_35b_a3b`, `gemma4` to `gemma4` (Bolt E4B), `raon1` to `raon1`, `flint` to `flint`, and Inkling text GGUFs (`inkling2` / `inkling2_loop`) to `inkling2_mini` on Apple Silicon. SenseNova-Loop requires `--family sensenova`. Families that require multi-field configuration (`inkling2_loop`, `mellum2_1`, `nemotron35`, `qwen3_8_flash_next`) use `--config`; see [Models](../reference/models.md).
 

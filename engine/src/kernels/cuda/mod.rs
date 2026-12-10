@@ -373,7 +373,7 @@ pub(crate) fn device_is_discrete_ampere_or_newer() -> Result<bool, EngError> {
 }
 
 /// Free and total bytes of the first device, from `cudaMemGetInfo`, for
-/// short-lived diagnostic processes (`enginesrv doctor` / `check`). Like
+/// short-lived diagnostic processes (`fifisrv doctor` / `check`). Like
 /// every query here, a native failure latches the backend terminal for the
 /// rest of the process, so a serving process must never call this; it reads
 /// memory through its context instead (`context::Context::memory_info`).

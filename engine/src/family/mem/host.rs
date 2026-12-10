@@ -34,7 +34,7 @@ pub(crate) struct HostFacts {
     provenance: Provenance,
     // This process's resident set when the facts were read; 0 when it could not be read.
     process_rss: u64,
-    // The bytes the other live enginesrv processes promised inside their load window
+    // The bytes the other live fifisrv processes promised inside their load window
     // ([`super::host_ledger`]); 0 when the ledger is off.
     others_promised: u64,
 }
@@ -212,7 +212,7 @@ impl HostFacts {
     /// These facts with `inactive_file` bytes of the cgroup's charge being reclaimable file cache:
     /// the room the cgroup leaves a payload (`max - (current - inactive_file)`) grows by them, the
     /// bytes it leaves unused do not.
-    /// These facts with `bytes` promised by the other live enginesrv processes
+    /// These facts with `bytes` promised by the other live fifisrv processes
     /// ([`super::host_ledger`]).
     #[cfg(test)]
     pub(crate) fn with_others_promised(mut self, bytes: u64) -> Self {
@@ -245,7 +245,7 @@ impl HostFacts {
             })
     }
 
-    /// [`HostFacts::budget`] less the bytes the other live enginesrv processes promised inside
+    /// [`HostFacts::budget`] less the bytes the other live fifisrv processes promised inside
     /// their load window (the snapshot's figure and the live one, the larger): fails closed when
     /// the host ledger directory is unreadable.
     pub(crate) fn try_unreserved_budget(&self) -> Result<u64, EngError> {
@@ -280,7 +280,7 @@ impl HostFacts {
     /// The floor guards the rest of the host (the OS, other processes) from this one. A cgroup
     /// limit already fences this process off from the host, so it is spent whole and the floor is
     /// not charged inside it: a start under `MemoryMax=12G` plans against 12 GiB, not 4. The
-    /// promises of the other live enginesrv processes inside their load window
+    /// promises of the other live fifisrv processes inside their load window
     /// ([`super::host_ledger`]) are subtracted; what this process keeps back is not, so those
     /// promises are never charged as this process's own terms.
     pub(crate) fn spare(&self) -> u64 {
@@ -313,7 +313,7 @@ impl HostFacts {
     pub(crate) fn process_resident(&self) -> u64 {
         self.process_rss
     }
-    /// The bytes the other live enginesrv processes promised inside their load window when the
+    /// The bytes the other live fifisrv processes promised inside their load window when the
     /// facts were read; zero when the ledger is off.
     pub(crate) fn others_promised(&self) -> u64 {
         self.others_promised
@@ -2069,7 +2069,7 @@ mod tests {
         (outcomes, runtime)
     }
 
-    /// Inspect, decision and publication of a host admission are one step across the enginesrv
+    /// Inspect, decision and publication of a host admission are one step across the fifisrv
     /// processes of the host: two processes that admit against room for one, released at one
     /// barrier, pass exactly one of them in every round. The children close their windows as
     /// `start_one` does, so no promise file survives a round.

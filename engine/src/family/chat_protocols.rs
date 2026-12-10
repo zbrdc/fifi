@@ -327,7 +327,7 @@ pub const MELLUM_PROTOCOL: ChatProtocol = ChatProtocol {
     },
 };
 
-/// Resolves the authoritative [`ChatProtocol`] for any canonical `enginesrv` family identifier.
+/// Resolves the authoritative [`ChatProtocol`] for any canonical `fifisrv` family identifier.
 /// For a starter that serves more than one model of its lineage this is the first of
 /// [`protocols_for_family`]; the starter binds the checkpoint's own.
 pub fn protocol_for_family(family: &str) -> Option<ChatProtocol> {

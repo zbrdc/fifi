@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use inference_engine::{
+use fifi::{
     EngError,
     weights::{GgufType, dequantize, dequantize_into, sha256_hex},
 };

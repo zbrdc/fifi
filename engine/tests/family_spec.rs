@@ -1,4 +1,4 @@
-use inference_engine::{
+use fifi::{
     EngError,
     family::{
         Act, AttentionKind, FamilySpec, LinearAttention, QWEN3_6_35B_A3B, Router, TierAssignment,

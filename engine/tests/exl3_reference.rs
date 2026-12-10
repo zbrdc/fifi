@@ -1,4 +1,4 @@
-use inference_engine::{
+use fifi::{
     EngError,
     tensor::{Dtype, Tensor},
     weights::exl3::Codebook,

@@ -1502,7 +1502,7 @@ mod tests {
             "the prefill logits the tokenizer",
             "the gitignore csv the yaml",
             "cuda env ctx the worktree",
-            "the enginesrv linux vram cpu",
+            "the fifisrv linux vram cpu",
         ] {
             assert!(
                 reported(&checker, quiet).is_empty(),

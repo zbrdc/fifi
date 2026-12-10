@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise an isolated enginesrv with the original Inkling 2 Mini checkpoint."""
+"""Exercise an isolated fifisrv with the original Inkling 2 Mini checkpoint."""
 
 import argparse
 from contextlib import contextmanager

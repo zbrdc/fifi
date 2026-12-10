@@ -411,7 +411,7 @@ async fn ready(State(state): State<Arc<AppState>>) -> Response {
 
 /// `GET /v1/system` (authenticated): what this build and process are,
 /// without probing devices. Device facts deliberately stay in the
-/// short-lived `enginesrv doctor` process: a CUDA query here could
+/// short-lived `fifisrv doctor` process: a CUDA query here could
 /// latch the serving backend terminal on failure, and a detected
 /// device says nothing about what the loaded executors use. So this
 /// reports compiled-in backends, host memory and threads, and the
@@ -1960,7 +1960,7 @@ mod tests {
             &script,
             format!(
                 "#!/bin/sh\n\
-                 echo \"enginesrv listening on 127.0.0.1:{port}\"\n\
+                 echo \"fifisrv listening on 127.0.0.1:{port}\"\n\
                  exec sleep 60\n"
             ),
         )

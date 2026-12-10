@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use inference_engine::{
+use fifi::{
     tensor::{Dtype, Tensor},
     weights::{
         Tier, WeightSource,
@@ -169,7 +169,7 @@ fn batched_fp64_rejects_bad_spans_without_partial_writes() {
     let wide = matrix(128, 256, None);
     assert!(matches!(
         wide.project_fp64_into(&[], usize::MAX / 256 + 1, &mut []),
-        Err(inference_engine::EngError::MemoryPlan(_))
+        Err(fifi::EngError::MemoryPlan(_))
     ));
 }
 

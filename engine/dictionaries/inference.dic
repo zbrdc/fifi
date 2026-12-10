@@ -33,13 +33,13 @@ detokenize
 detokenized
 detokenizer
 detokenizers
-enginesrv
 eos
 exl
 exllama
 feedforward
 ffn
 fifi
+fifisrv
 gdn
 gelu
 ggml

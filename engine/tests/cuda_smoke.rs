@@ -5,9 +5,9 @@
 
 #![cfg(all(feature = "native-cuda", target_os = "linux"))]
 
-use inference_engine::EngError;
-use inference_engine::kernels::cuda::device_gate::{device_present, record_device_test_passed};
-use inference_engine::kernels::cuda::vector_add_f32;
+use fifi::EngError;
+use fifi::kernels::cuda::device_gate::{device_present, record_device_test_passed};
+use fifi::kernels::cuda::vector_add_f32;
 
 #[test]
 fn mismatched_lengths_are_bad_requests() {

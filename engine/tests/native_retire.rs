@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use inference_engine::{
+use fifi::{
     EngError,
     kernels::MlxKernels,
     tensor::{Dtype, Tensor},

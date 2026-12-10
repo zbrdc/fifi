@@ -1,4 +1,4 @@
-//! `enginesrv serve --model <path>`: the simplified startup.
+//! `fifisrv serve --model <path>`: the simplified startup.
 //!
 //! A front end, not a second loader. Discovery reads the directory the
 //! way `capability::inspect` already does; the chosen settings go into
@@ -309,7 +309,7 @@ fn validate_flag_values(args: &ModelServeArgs) -> Result<(), StartupError> {
     Ok(())
 }
 
-pub(crate) const USAGE: &str = "usage: enginesrv serve [--model <dir|file.gguf|name|org/repo[:QUANT]>] [--tokenizer-dir <dir>] [--family <name>] [--context <n>] [--kv f32|q8|bf16] [--listen <addr>] [--slo-mode off|observe|enforce|auto] [--slo-ttft-ms <ms>] [--slo-tpot-ms <ms>] [--slo-prefill-chunk <n>] [--slo-adaptive-chunk] [--slo-itl-target-ms <ms>] [--web | --web-dir <dir>] [--print-config]";
+pub(crate) const USAGE: &str = "usage: fifisrv serve [--model <dir|file.gguf|name|org/repo[:QUANT]>] [--tokenizer-dir <dir>] [--family <name>] [--context <n>] [--kv f32|q8|bf16] [--listen <addr>] [--slo-mode off|observe|enforce|auto] [--slo-ttft-ms <ms>] [--slo-tpot-ms <ms>] [--slo-prefill-chunk <n>] [--slo-adaptive-chunk] [--slo-itl-target-ms <ms>] [--web | --web-dir <dir>] [--print-config]";
 
 /// Locates a built `web/dist` directory relative to cwd or the running binary when `--web` is passed.
 fn discover_web_dir() -> Result<PathBuf, StartupError> {
@@ -648,7 +648,7 @@ struct Vetted {
 /// Discovery and the preflight of a serving process: every check that needs no device. CUDA
 /// facts stay deliberately unavailable (the module docs); host facts are a /proc read the
 /// system endpoint already does per request. An unsupported verdict is the error.
-/// The non-probing preflight of one model path: the same report `enginesrv check` prints, with
+/// The non-probing preflight of one model path: the same report `fifisrv check` prints, with
 /// the family the discovery named. `vet` runs it after resolution and the hub planner runs it on
 /// a header stub before any download, so both refuse a model this build cannot serve with the
 /// same text.
@@ -761,7 +761,7 @@ pub(crate) fn build_config(args: &ModelServeArgs) -> Result<Config, StartupError
         );
     } else if discovered.qwen36.is_some() {
         eprintln!(
-            "settings: the family defaults for context and KV dtype (override with --context, --kv); memory feasibility is decided at load by the runtime admission ledger — 'enginesrv check {}' prints the full preflight",
+            "settings: the family defaults for context and KV dtype (override with --context, --kv); memory feasibility is decided at load by the runtime admission ledger — 'fifisrv check {}' prints the full preflight",
             args.model_dir.display()
         );
     }

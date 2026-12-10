@@ -1,4 +1,4 @@
-//! Starts the Flash-Next CUDA engine of one `enginesrv` config entry: the tokenizer bundle and the
+//! Starts the Flash-Next CUDA engine of one `fifisrv` config entry: the tokenizer bundle and the
 //! rules on the calling thread, then the engine thread builds everything CUDA inside `make` (no
 //! CUDA value crosses a thread boundary). It follows `qwen36/cuda/start.rs`.
 //!

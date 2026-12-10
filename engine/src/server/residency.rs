@@ -1,7 +1,7 @@
 //! Opt-in single-GPU dynamic model residency manager.
 //!
 //! When `residency` is configured, each configured engine runs inside a supervised
-//! `enginesrv serve --config` worker process with at most `max_resident` models loaded
+//! `fifisrv serve --config` worker process with at most `max_resident` models loaded
 //! simultaneously. On a switch to a dormant model, the manager waits for in-flight
 //! requests on the resident victim, triggers a bounded graceful durability drain
 //! (`SIGTERM`), inspects the worker's structured `DrainOutcome` telemetry, reaps the
@@ -121,7 +121,7 @@ fn path_regular_file_bytes(path: &Path) -> u64 {
 const MIB_BYTES: u64 = 1024 * 1024;
 
 const WORKER_KEY_ENV: &str = "ENGINESRV_API_KEY";
-const LISTEN_PREFIX: &str = "enginesrv listening on ";
+const LISTEN_PREFIX: &str = "fifisrv listening on ";
 const SWITCH_HISTORY_CAP: usize = 64;
 const STDERR_TAIL_CAP: usize = 24;
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -3908,7 +3908,7 @@ def on_term(signum, frame):
     threading.Thread(target=httpd.shutdown, daemon=True).start()
 
 signal.signal(signal.SIGTERM, on_term)
-sys.stdout.write(f"enginesrv listening on 127.0.0.1:{{port}}\n")
+sys.stdout.write(f"fifisrv listening on 127.0.0.1:{{port}}\n")
 sys.stdout.flush()
 httpd.serve_forever()
 "#,
@@ -4113,7 +4113,7 @@ if eid == "stubborn":
 
 httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
 port = httpd.server_address[1]
-sys.stdout.write(f"enginesrv listening on 127.0.0.1:{port}\n")
+sys.stdout.write(f"fifisrv listening on 127.0.0.1:{port}\n")
 sys.stdout.flush()
 httpd.serve_forever()
 "#,
@@ -4300,7 +4300,7 @@ def on_term(signum, frame):
     threading.Thread(target=httpd.shutdown, daemon=True).start()
 
 signal.signal(signal.SIGTERM, on_term)
-sys.stdout.write(f"enginesrv listening on 127.0.0.1:{{port}}\n")
+sys.stdout.write(f"fifisrv listening on 127.0.0.1:{{port}}\n")
 sys.stdout.flush()
 httpd.serve_forever()
 "#,
@@ -4750,7 +4750,7 @@ def on_term(signum, frame):
     threading.Thread(target=httpd.shutdown, daemon=True).start()
 
 signal.signal(signal.SIGTERM, on_term)
-sys.stdout.write(f"enginesrv listening on 127.0.0.1:{{port}}\n")
+sys.stdout.write(f"fifisrv listening on 127.0.0.1:{{port}}\n")
 sys.stdout.flush()
 httpd.serve_forever()
 "#,
@@ -5315,7 +5315,7 @@ def on_term(signum, frame):
     threading.Thread(target=httpd.shutdown, daemon=True).start()
 
 signal.signal(signal.SIGTERM, on_term)
-sys.stdout.write(f"enginesrv listening on 127.0.0.1:{{port}}\n")
+sys.stdout.write(f"fifisrv listening on 127.0.0.1:{{port}}\n")
 sys.stdout.flush()
 httpd.serve_forever()
 "#

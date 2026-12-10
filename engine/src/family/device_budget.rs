@@ -8,7 +8,7 @@
 //! their refusal text and their gate.
 //!
 //! * [`largest_fitting`] is the bisecting context search (a monotone
-//!   `fits`): the paper admission and its `enginesrv check` proposal
+//!   `fits`): the paper admission and its `fifisrv check` proposal
 //!   search both delegate to it.
 //! * [`largest_fitting_linear`] is the stop-at-first-false scan for
 //!   predicates that need not be monotone (an admitting later step must not

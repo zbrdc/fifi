@@ -104,7 +104,7 @@ fn hand_probe_carries_the_pinned_expectation() {
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 mod mac {
     use super::*;
-    use inference_engine::{
+    use fifi::{
         EngError,
         kernels::{MlxKernels, PackedWeight, QuantizationMode, QuantizationSpec},
         tensor::{Dtype, Tensor},

@@ -5186,7 +5186,7 @@ fn a_batch_job_reports_its_transitions_under_its_request_id() {
     let id = format!("req-adoption-batch-{}", std::process::id());
     assert!(crate::server::trace::install_for_test(
         &path,
-        "inference_engine::sched::worker"
+        "fifi::sched::worker"
     ));
     let log = Log::default();
     let (engine, release) = start(WindowFake::new(&log));
@@ -5297,7 +5297,7 @@ fn two_batch_jobs_report_only_their_own_transitions() {
     let second_id = format!("req-adoption-batch-tenant-b-{}", std::process::id());
     assert!(crate::server::trace::install_for_test(
         &path,
-        "inference_engine::sched::worker"
+        "fifi::sched::worker"
     ));
     let log = Log::default();
     let (engine, release) = start(WindowFake::new(&log));
@@ -5346,7 +5346,7 @@ fn a_batch_job_cancelled_before_it_starts_reports_one_cancellation() {
     let id = format!("req-adoption-batch-cancelled-{}", std::process::id());
     assert!(crate::server::trace::install_for_test(
         &path,
-        "inference_engine::sched::worker"
+        "fifi::sched::worker"
     ));
     let log = Log::default();
     let (engine, release) = start(WindowFake::new(&log));

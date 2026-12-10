@@ -538,11 +538,7 @@ impl HfHub {
         chunk_timeout: Duration,
         free_space: FreeSpaceFn,
     ) -> Self {
-        let user_agent = concat!(
-            "fifi-enginesrv/",
-            env!("CARGO_PKG_VERSION"),
-            " (hub bridge)"
-        );
+        let user_agent = concat!("fifisrv/", env!("CARGO_PKG_VERSION"), " (hub bridge)");
         // An https hub never redirects a read to plain http; a configured http endpoint (a
         // mirror on loopback) is the user's own choice.
         let https_only = !endpoint.starts_with("http://");

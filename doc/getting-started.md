@@ -28,7 +28,7 @@ service unit yet, so a checkout is the installation.
 ```sh
 git clone https://github.com/zbrdc/fifi.git   # or use the checkout you already have
 cd fifi/engine
-cargo build --locked --release --bin enginesrv
+cargo build --locked --release --bin fifisrv
 ```
 
 `--locked` builds the exact dependency versions the repository pins, so two builds of the same
@@ -40,17 +40,17 @@ with a backend:
 
 | Backend | Build command | Prerequisites |
 | --- | --- | --- |
-| NVIDIA GPU (Linux) | `cargo build --locked --release --bin enginesrv --features native-cuda` | NVIDIA driver and the CUDA 12 toolkit (`nvcc` 12.1 or newer; 12.8 or newer for `INFERENCE_CUDA_ARCHS=120` on RTX 50 series) |
-| Apple Silicon | `cargo build --locked --release --bin enginesrv --features native-metal,native-mlx` | Xcode command line tools (`xcode-select --install`) |
+| NVIDIA GPU (Linux) | `cargo build --locked --release --bin fifisrv --features native-cuda` | NVIDIA driver and the CUDA 12 toolkit (`nvcc` 12.1 or newer; 12.8 or newer for `INFERENCE_CUDA_ARCHS=120` on RTX 50 series) |
+| Apple Silicon | `cargo build --locked --release --bin fifisrv --features native-metal,native-mlx` | Xcode command line tools (`xcode-select --install`) |
 
-When it finishes, the server is at `target/release/enginesrv`.
+When it finishes, the server is at `target/release/fifisrv`.
 
-To put `enginesrv` on your `PATH` (in `~/.cargo/bin`), install it from the checkout with the same
+To put `fifisrv` on your `PATH` (in `~/.cargo/bin`), install it from the checkout with the same
 features you built:
 
 ```sh
-cargo install --locked --path . --bin enginesrv                          # no backend
-cargo install --locked --path . --bin enginesrv --features native-cuda   # NVIDIA GPU
+cargo install --locked --path . --bin fifisrv                          # no backend
+cargo install --locked --path . --bin fifisrv --features native-cuda   # NVIDIA GPU
 ```
 
 The optional web UI is a separate build that needs Node.js 20+ (`npm ci` and `npm run build` in
@@ -86,7 +86,7 @@ Choose an API key, set the variable you named, and start the server:
 
 ```sh
 export FIFI_API_KEY=my-secret-key
-target/release/enginesrv --config fifi.json
+target/release/fifisrv --config fifi.json
 ```
 
 The server prints:
@@ -95,7 +95,7 @@ The server prints:
 engine demo: sampling defaults temperature 0.7, top_p 1, top_k 0 from src/server/testdata/tokenizer/generation_config.json
 warm turns: ON (default; ENGINESRV_WARM_TURNS=0 disables)
 seeded retries: ON (default; ENGINESRV_SEED_RESENDS=0 disables)
-enginesrv listening on 127.0.0.1:18791
+fifisrv listening on 127.0.0.1:18791
 ```
 
 Leave it running and open a second terminal for the next steps.
@@ -185,7 +185,7 @@ Press `Ctrl+C` in the terminal where the server runs.
 
 ## What you did
 
-You built `enginesrv` and configured an engine. You protected the server with an API key. You sent requests through the OpenAI-style and Anthropic-style APIs.
+You built `fifisrv` and configured an engine. You protected the server with an API key. You sent requests through the OpenAI-style and Anthropic-style APIs.
 Every real model works the same way. Only the engine entry and the build change.
 
 ## Next steps

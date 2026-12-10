@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use inference_engine::family::quantization::{ModuleQuantization, QuantizationMap};
+use fifi::family::quantization::{ModuleQuantization, QuantizationMap};
 
 const SCHEMA: &str = "p0a05-real-group-1";
 const MANIFEST_SCHEMA: &str = "p0a05-real-group-manifest-1";
@@ -288,8 +288,8 @@ fn quantization_metadata_resolves_the_sampled_modules() {
     let wrapped = serde_json::json!({"quantization": serde_json::from_slice::<serde_json::Value>(&config).unwrap()});
     let map = QuantizationMap::from_json(&serde_json::to_vec(&wrapped).unwrap())
         .expect("quantization map");
-    let default = ModuleQuantization::Quantized(inference_engine::kernels::QuantizationSpec {
-        mode: inference_engine::kernels::QuantizationMode::Affine,
+    let default = ModuleQuantization::Quantized(fifi::kernels::QuantizationSpec {
+        mode: fifi::kernels::QuantizationMode::Affine,
         bits: 4,
         group_size: GROUP_SIZE as u32,
     });
@@ -324,7 +324,7 @@ fn comparison_rejects_different_lengths() {
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 mod mac {
     use super::*;
-    use inference_engine::{
+    use fifi::{
         kernels::{MlxKernels, PackedWeight, QuantizationMode, QuantizationSpec},
         tensor::{Dtype, Tensor},
     };
