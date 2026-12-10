@@ -70,7 +70,7 @@ pub(crate) trait WindowRows: ExecutorOps {
     fn row_growth(&self, session: &Self::Session) -> Result<u64>;
 
     /// Reserves `bytes` of growth. A `MemoryPlan` error refuses the row only.
-    fn reserve_growth(&self, bytes: u64) -> Result<Self::Permit>;
+    fn reserve_growth(&mut self, bytes: u64) -> Result<Self::Permit>;
 
     /// Steps every session once with its pending token and returns one logits row per session,
     /// in order. Called with two or more rows. The rows advance together, so an error leaves
@@ -85,6 +85,13 @@ pub(crate) trait WindowRows: ExecutorOps {
     /// sampler, so that the logits never leave the card. Such a family runs
     /// [`Self::step_rows_drawn`] and its `step_rows` is not called.
     fn draws_on_device(&self) -> bool {
+        false
+    }
+
+    /// Whether the executor validates every non-terminating row before mutating any row and
+    /// propagates non-`MemoryPlan` admission, sampling, or finish errors as window-level errors
+    /// before publishing partial rows.
+    fn atomic_window(&self) -> bool {
         false
     }
 
@@ -137,6 +144,17 @@ pub(crate) fn decode_window<F: WindowRows>(
             .decode(&mut *sessions[0], &mut *generations[0])
             .map(|batch| vec![Ok(batch)]);
     }
+    let atomic = family.atomic_window();
+    if atomic {
+        for (session, generation) in sessions.iter_mut().zip(generations.iter()) {
+            let token = pending_of(family, *session)?;
+            if generation.cancel.load(Ordering::SeqCst) || generation.remaining_tokens() == Some(0)
+            {
+                continue;
+            }
+            family.check_row(&**session, token)?;
+        }
+    }
     // Every refusal before the step belongs to its row: the other rows still finish, cancel or
     // step, so one bad row never loses another row's finish. The checks that change nothing run
     // first for each row; only a row that passes them reaches `prepare_decode`, which can finish
@@ -164,7 +182,10 @@ pub(crate) fn decode_window<F: WindowRows>(
                 permits.push(permit);
                 admitted.push(slot);
             }
-            Err(error) => results[slot] = Some(Err(error)),
+            Err(error) if !atomic || matches!(error, EngError::MemoryPlan(_)) => {
+                results[slot] = Some(Err(error));
+            }
+            Err(error) => return Err(error),
         }
     }
     drop(permits);
@@ -207,7 +228,10 @@ fn prepare_row<F: WindowRows>(
         core.prepare_decode(&mut step, generation)?
     };
     match prepared {
-        DecodePreparation::Finished(batch) => Ok(Prepared::Done(batch)),
+        DecodePreparation::Finished(batch) => {
+            generation.sampler.set_banned_tokens(&[]);
+            Ok(Prepared::Done(batch))
+        }
         DecodePreparation::Token(_) => Ok(Prepared::Step(family.row_growth(&*session)?)),
     }
 }
@@ -312,6 +336,28 @@ fn step_window_armed<F: WindowRows>(
     if stepped.len() != admitted.len() {
         return Err(window_error("the step returned the wrong row count"));
     }
+    if family.atomic_window() {
+        let mut sampled_tokens = Vec::with_capacity(admitted.len());
+        for (&slot, logits) in admitted.iter().zip(&stepped) {
+            sampled_tokens.push(sample_row_token(
+                F::OPERATION,
+                &mut *generations[slot],
+                logits,
+                vocab,
+            )?);
+        }
+        for (&slot, token) in admitted.iter().zip(sampled_tokens) {
+            family.activate_row(&mut *sessions[slot])?;
+            let (core, mut step, limits) = family.split(&mut *sessions[slot]);
+            results[slot] = Some(Ok(core.finish_decode_token(
+                &mut step,
+                &mut *generations[slot],
+                &limits,
+                token,
+            )?));
+        }
+        return Ok(());
+    }
     for (&slot, logits) in admitted.iter().zip(&stepped) {
         results[slot] = Some(publish_row(
             family,
@@ -322,6 +368,24 @@ fn step_window_armed<F: WindowRows>(
         ));
     }
     Ok(())
+}
+
+/// Samples one row from its logits with symmetric EOS-floor unbanning and vocabulary bounds check.
+fn sample_row_token(
+    operation: &'static str,
+    generation: &mut GenerationState,
+    logits: &[f32],
+    vocab: usize,
+) -> Result<u32> {
+    let sampled = sample_logits(operation, logits, &mut generation.sampler, vocab);
+    generation.sampler.set_banned_tokens(&[]);
+    let token = sampled?;
+    if usize::try_from(token).map_or(true, |token| token >= vocab) {
+        return Err(window_error(
+            "a row returned a token outside the sampler vocabulary",
+        ));
+    }
+    Ok(token)
 }
 
 /// Publishes the token the device drew for one row with the policy of a solo token.
@@ -351,14 +415,7 @@ fn publish_row<F: WindowRows>(
     logits: &[f32],
     vocab: usize,
 ) -> Result<DecodeBatch> {
-    let sampled = sample_logits(F::OPERATION, logits, &mut generation.sampler, vocab);
-    generation.sampler.set_banned_tokens(&[]);
-    let token = sampled?;
-    if usize::try_from(token).map_or(true, |token| token >= vocab) {
-        return Err(window_error(
-            "a row returned a token outside the sampler vocabulary",
-        ));
-    }
+    let token = sample_row_token(F::OPERATION, generation, logits, vocab)?;
     family.activate_row(session)?;
     let (core, mut step, limits) = family.split(session);
     core.finish_decode_token(&mut step, generation, &limits, token)

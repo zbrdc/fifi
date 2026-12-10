@@ -114,6 +114,8 @@ struct Rows {
     device_draw: bool,
     /// Calls of `step_rows_drawn`.
     drawn_calls: usize,
+    /// Opt-in atomic window semantics (prevalidate all rows before mutations; outer-error sampling).
+    atomic: bool,
 }
 
 impl Rows {
@@ -133,6 +135,7 @@ impl Rows {
             reserve_error: false,
             device_draw: false,
             drawn_calls: 0,
+            atomic: false,
         }
     }
 }
@@ -213,7 +216,7 @@ impl WindowRows for Rows {
         Ok(self.growth)
     }
 
-    fn reserve_growth(&self, bytes: u64) -> Result<Permit> {
+    fn reserve_growth(&mut self, bytes: u64) -> Result<Permit> {
         if self.reserve_error {
             return Err(EngError::BadRequest("the growth ledger is closed".into()));
         }
@@ -226,6 +229,10 @@ impl WindowRows for Rows {
 
     fn draws_on_device(&self) -> bool {
         self.device_draw
+    }
+
+    fn atomic_window(&self) -> bool {
+        self.atomic
     }
 
     fn step_rows_drawn(
@@ -1141,4 +1148,39 @@ fn window_never_leaks_banned_tokens_on_early_done_growth_refusal_or_step_error()
             "slot {idx} leaked banned_tokens after failed/early-exit decode_window"
         );
     }
+}
+
+#[test]
+fn atomic_window_prevalidates_bad_rows_and_propagates_sample_errors_atomically() {
+    // 1. Out-of-vocab pending token in slot 1 refuses the whole window BEFORE slot 0 cancels.
+    let mut family = Rows::new(4);
+    family.atomic = true;
+    let mut s0 = session(&mut family, &[1]);
+    let mut s1 = session(&mut family, &[VOCAB as u32]);
+    let mut g0 = generation(2);
+    let mut g1 = generation(2);
+    g0.cancel.store(true, Ordering::SeqCst);
+    let err = decode_window(
+        &mut family,
+        &mut [&mut s0, &mut s1],
+        &mut [&mut g0, &mut g1],
+    )
+    .unwrap_err();
+    assert!(matches!(err, EngError::BadRequest(_)));
+    assert_eq!(s0.core.history(), [1], "slot 0 must stay untouched");
+    assert_eq!(family.step_calls, 0);
+
+    // 2. Narrow logits on slot 1 fail window-wide before slot 0 commits any sampled token to history.
+    let mut family2 = Rows::new(4);
+    family2.atomic = true;
+    family2.narrow_row = Some(1);
+    let mut a = session(&mut family2, &[1, 2]);
+    let mut b = session(&mut family2, &[3, 4]);
+    let mut ga = generation(3);
+    let mut gb = generation(3);
+    let err2 =
+        decode_window(&mut family2, &mut [&mut a, &mut b], &mut [&mut ga, &mut gb]).unwrap_err();
+    assert!(matches!(err2, EngError::Backend { .. }));
+    assert_eq!(a.core.history(), [1, 2], "slot 0 history stays unmutated");
+    assert_eq!(b.core.history(), [3, 4], "slot 1 history stays unmutated");
 }

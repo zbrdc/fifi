@@ -725,7 +725,7 @@ mod device {
             Ok(0)
         }
 
-        fn reserve_growth(&self, _bytes: u64) -> Result<(), EngError> {
+        fn reserve_growth(&mut self, _bytes: u64) -> Result<(), EngError> {
             Ok(())
         }
 

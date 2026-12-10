@@ -92,13 +92,14 @@ use crate::{
         },
         sampler::Sampler,
         session::{
-            DecodePreparation, DecodeSession, Limits, PrefixSlot, SaveKind, ShadowLcp, StoreLimits,
-            TokenStepper, check_prompt, sample_logits, shadow_block_lcp_enabled,
+            DecodeSession, Limits, PrefixSlot, SaveKind, ShadowLcp, StoreLimits, TokenStepper,
+            check_prompt, sample_logits, shadow_block_lcp_enabled,
         },
         spec::{AttentionKind, FamilySpec, QWEN3_6_35B_A3B},
         speculate::config::SpecConfig,
         speculate::driver::{RepeatDrafter, Speculator, WindowModel},
         speculate::window::Commit,
+        window::{self, WindowRows},
     },
     kernels::MlxKernels,
     sched::job::{PrefixHit, PrefixReport, PrefixTier},
@@ -1517,147 +1518,7 @@ impl ExecutorOps for Q36Executor {
         sessions: &mut [&mut Q36Session],
         generations: &mut [&mut GenerationState],
     ) -> Result<Vec<Result<DecodeBatch>>> {
-        if sessions.is_empty()
-            || sessions.len() != generations.len()
-            || sessions.len() > self.max_seqs
-        {
-            return Err(EngError::BadRequest(
-                "Qwen decode window needs equal nonempty slices within max_seqs".into(),
-            ));
-        }
-        if sessions.len() == 1 {
-            return self
-                .decode(sessions[0], generations[0])
-                .map(|batch| vec![Ok(batch)]);
-        }
-        // Validate every input before cancellation or a decoder tail can mutate any row.
-        for (session, generation) in sessions.iter().zip(generations.iter()) {
-            let token = session.core.checked_pending()?;
-            if generation.cancel.load(std::sync::atomic::Ordering::SeqCst)
-                || generation.remaining_tokens() == Some(0)
-            {
-                continue;
-            }
-            session
-                .state
-                .check_step(&self.decoder.weights, self.decoder.context_limit)?;
-            if token as usize >= self.decoder.weights.shape.vocab {
-                return Err(EngError::BadRequest(
-                    "token is outside the embedding table".into(),
-                ));
-            }
-        }
-        let mut results: Vec<Option<Result<DecodeBatch>>> =
-            (0..sessions.len()).map(|_| None).collect();
-        let mut active = Vec::new();
-        for (slot, (session, generation)) in
-            sessions.iter_mut().zip(generations.iter_mut()).enumerate()
-        {
-            if generation.pending_answer_transition().is_some() {
-                results[slot] = Some(self.decode(session, generation));
-                continue;
-            }
-            let Q36Session { state, core, .. } = &mut **session;
-            let (mut step, _) = self.split(state);
-            match core.prepare_decode(&mut step, generation)? {
-                DecodePreparation::Finished(batch) => results[slot] = Some(Ok(batch)),
-                DecodePreparation::Token(_) => {
-                    active.push((slot, advance_charge(state, &self.decoder.weights, 1)?))
-                }
-            }
-        }
-        let mut permits = Vec::new();
-        let mut admitted = Vec::new();
-        for (slot, growth) in active {
-            match self.decoder.budget.acquire_growth(growth) {
-                Ok(permit) => {
-                    permits.push(permit);
-                    admitted.push(slot);
-                }
-                Err(error @ EngError::MemoryPlan(_)) => results[slot] = Some(Err(error)),
-                Err(error) => return Err(error),
-            }
-        }
-        // Select rows with cumulative charges; native decode recharges them on this engine thread.
-        drop(permits);
-        let active = admitted;
-        if active.len() == 1 {
-            let slot = active[0];
-            results[slot] = Some(Ok(self.decode(sessions[slot], generations[slot])?));
-        } else if !active.is_empty() {
-            let tokens = active
-                .iter()
-                .map(|&slot| sessions[slot].core.checked_pending())
-                .collect::<Result<Vec<_>>>()?;
-            let fed_before: Vec<_> = active
-                .iter()
-                .map(|&slot| fed_positions(&sessions[slot].state))
-                .collect();
-            let mut states: Vec<_> = sessions
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(slot, session)| active.contains(&slot).then_some(&mut session.state))
-                .collect();
-            // Device argmax has no final-logit finite check; use the solo sampler policy.
-            let stepped = self
-                .decoder
-                .decode_rows(&mut states, &tokens, StepMode::Logits);
-            drop(states);
-            // Record every consumed input before any result validation or sampler can fail.
-            // The worker discards the entire window on error and never publishes partial rows.
-            for (&slot, &before) in active.iter().zip(&fed_before) {
-                let after = fed_positions(&sessions[slot].state);
-                sessions[slot].core.record_feed(before, after);
-            }
-            let stepped = stepped?;
-            if stepped.len() != active.len() {
-                return Err(window_output_error(
-                    "the decoder returned the wrong row count",
-                ));
-            }
-            let mut sampled = Vec::with_capacity(active.len());
-            for (&slot, row) in active.iter().zip(stepped) {
-                let logits = row
-                    .logits
-                    .ok_or_else(|| window_output_error("the row returned no logits"))?;
-                let (_, limits) = self.split(&mut sessions[slot].state);
-                generations[slot].sampler.set_banned_tokens(
-                    if generations[slot].min_tokens_remaining() > 0 {
-                        limits.eos
-                    } else {
-                        &[]
-                    },
-                );
-                let sampled = sample_logits(
-                    Q36Step::OPERATION,
-                    &logits,
-                    &mut generations[slot].sampler,
-                    self.sampler_vocab,
-                );
-                generations[slot].sampler.set_banned_tokens(&[]);
-                let token = sampled?;
-                if usize::try_from(token).map_or(true, |token| token >= self.sampler_vocab) {
-                    return Err(window_output_error(
-                        "the row returned a token outside the sampler vocabulary",
-                    ));
-                }
-                sampled.push(token);
-            }
-            for (&slot, token) in active.iter().zip(sampled) {
-                let Q36Session { state, core, .. } = &mut *sessions[slot];
-                let (mut step, limits) = self.split(state);
-                results[slot] = Some(Ok(core.finish_decode_token(
-                    &mut step,
-                    generations[slot],
-                    &limits,
-                    token,
-                )?));
-            }
-        }
-        results
-            .into_iter()
-            .map(|row| row.ok_or_else(|| window_output_error("the window omitted a result row")))
-            .collect()
+        window::decode_window(self, sessions, generations)
     }
 
     /// Refuses a prompt that cannot fit before any state changes. The limit is the same number
@@ -2027,6 +1888,66 @@ impl ExecutorOps for Q36Executor {
             growth
         };
         Some((self.decoder.budget.free() + session).saturating_sub(next) / per_position.max(1))
+    }
+}
+
+impl WindowRows for Q36Executor {
+    type Stepper<'a> = Q36Step<'a>;
+    type Permit = GrowthPermit;
+    const OPERATION: &'static str = <Q36Step<'_> as TokenStepper>::OPERATION;
+
+    fn atomic_window(&self) -> bool {
+        true
+    }
+
+    fn split<'a>(
+        &'a mut self,
+        session: &'a mut Q36Session,
+    ) -> (&'a mut DecodeSession, Q36Step<'a>, Limits<'a>) {
+        let Q36Session { state, core, .. } = session;
+        let (step, limits) = self.split(state);
+        (core, step, limits)
+    }
+
+    fn check_row(&self, session: &Q36Session, token: u32) -> Result<()> {
+        session
+            .state
+            .check_step(&self.decoder.weights, self.decoder.context_limit)?;
+        if token as usize >= self.decoder.weights.shape.vocab {
+            return Err(EngError::BadRequest(
+                "token is outside the embedding table".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn row_growth(&self, session: &Q36Session) -> Result<u64> {
+        advance_charge(&session.state, &self.decoder.weights, 1)
+    }
+
+    fn reserve_growth(&mut self, bytes: u64) -> Result<GrowthPermit> {
+        self.decoder.budget.acquire_growth(bytes)
+    }
+
+    fn step_rows(
+        &mut self,
+        sessions: &mut [&mut Q36Session],
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        let mut states: Vec<_> = sessions
+            .iter_mut()
+            .map(|session| &mut session.state)
+            .collect();
+        let stepped = self
+            .decoder
+            .decode_rows(&mut states, tokens, StepMode::Logits)?;
+        stepped
+            .into_iter()
+            .map(|row| {
+                row.logits
+                    .ok_or_else(|| window_output_error("the row returned no logits"))
+            })
+            .collect()
     }
 }
 

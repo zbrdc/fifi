@@ -5156,7 +5156,7 @@ impl<E: PartHost> WindowRows for PooledSessions<E> {
         Ok(0)
     }
 
-    fn reserve_growth(&self, _bytes: u64) -> Result<()> {
+    fn reserve_growth(&mut self, _bytes: u64) -> Result<()> {
         Ok(())
     }
 
