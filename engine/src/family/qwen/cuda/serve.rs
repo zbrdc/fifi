@@ -22,17 +22,17 @@ use crate::family::{
     executor::{EitherExecutor, SerialDecode},
     flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec},
     mem::moe_evict::{MoeEvictQualificationEnvelope, MoeEvictStructuralProfile},
-    project::cuda::{BorrowedLoader, CudaWeights, served_admission},
+    project::cuda::{CudaWeights, served_admission},
     qwen::recipe::{Model, ROUTED_EXPERTS, layers, routed_experts, tensors},
     session::{DecodeSession, StoreLimits},
     session_park::SingleEngineGuard,
     step::card_device::{CardDevice, acquire_card_guard, embed_table_keep_free, open_card_disk},
+    step::dense_blocks::{DenseWeightRegistry, log_card_load_profile, open_dense_card_weights},
     step::expert_store,
     step::pooled_host::{PooledDeviceStep, finish_pooled_step_host},
     step::prefill_geometry::PrefillGeometry,
     step::recipe::{dense_tensors, gate_fuses},
     step::state_disk::{DiskPlan, TIER_LABEL},
-    step::stepper::DeviceStepper,
 };
 use crate::kernels::cuda::CudaContext;
 use crate::sched::worker::{Engine, ReadyNote};
@@ -65,16 +65,22 @@ pub(crate) fn model_of(file: &Arc<GgufWeights>) -> Result<(Model, Routing), EngE
 
 /// The device load of `model`: every tensor its layers name, in the blocks of the file, with dense
 /// plain-float (`F32`/`F16`/`BF16`) projections encoded to `Q8_0` blocks through the shared loader.
+#[cfg(test)]
 pub(crate) fn load_model(
     ctx: &Rc<CudaContext>,
     file: &GgufWeights,
     model: &Model,
 ) -> Result<CudaWeights, EngError> {
-    let (model_layers, _) = layers(&model.visits, model.blocks);
-    let dense = crate::family::step::recipe::dense_tensors(&model_layers, Some("output.weight"));
-    let fuses = crate::family::step::recipe::gate_fuses(&model_layers, model.shape.head_dim);
-    BorrowedLoader::load_native_dense(ctx, file, &tensors(&model_layers), &dense, &fuses)
+    crate::family::step::dense_blocks::load_native_cuda_model(ctx, file, model)
 }
+
+type CardLoadBundle = (
+    Rc<CudaContext>,
+    Arc<GgufWeights>,
+    Model,
+    LoopStep<'static>,
+    Option<DenseWeightRegistry>,
+);
 
 #[allow(clippy::too_many_arguments)]
 fn load_card_step(
@@ -87,7 +93,7 @@ fn load_card_step(
     exact_sessions: bool,
     guard: &mut SingleEngineGuard,
     geometry: PrefillGeometry,
-) -> Result<(Rc<CudaContext>, Arc<GgufWeights>, Model, LoopStep<'static>), EngError> {
+) -> Result<CardLoadBundle, EngError> {
     let profile_on = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
     let t_start = Instant::now();
     let evict_cfg = crate::family::mem::moe_evict::MoeEvictConfig::from_env()?;
@@ -108,7 +114,7 @@ fn load_card_step(
             EngError::MemoryPlan(format!("{}: startup reserve overflow", model.family))
         })?;
     let t_weights = Instant::now();
-    let (loaded, mut expert_store) = if let Some((experts, used)) = model.experts {
+    let (loaded, mut expert_store, dense_blocks) = if let Some((experts, used)) = model.experts {
         let (model_layers, _) = layers(&model.visits, model.blocks);
         let all_names = tensors(&model_layers);
         let dense = dense_tensors(&model_layers, Some("output.weight"));
@@ -176,7 +182,7 @@ fn load_card_step(
                 evict_cfg.max_evict_pct,
                 evict_cfg.max_evicted_layers_pct,
             );
-            (loaded, Some(store))
+            (loaded, Some(store), None)
         } else {
             let fuses = gate_fuses(&model_layers, model.shape.head_dim);
             let (loaded, _plan) = crate::family::step::expert_store::load_planned_native_dense(
@@ -190,10 +196,11 @@ fn load_card_step(
                 reserve,
                 &["FIFI_HOST_EXPERT_BYTES"],
             )?;
-            (loaded, None)
+            (loaded, None, None)
         }
     } else {
-        (load_model(&ctx, &gguf, &model)?, None)
+        let (loaded, dense_blocks) = open_dense_card_weights(&ctx, &gguf, &model)?;
+        (loaded, None, dense_blocks)
     };
     guard.commit();
     let weights_upload_ms = t_weights.elapsed().as_secs_f64() * 1e3;
@@ -232,24 +239,21 @@ fn load_card_step(
     };
     step.configure_dormant_identity(gguf.header(), true)?;
     crate::family::mem::alloc_sampler::sample("q36_step_resources");
-    if profile_on {
-        let step_init_ms = t_step.elapsed().as_secs_f64() * 1e3;
-        let r = |v: f64| (v * 10.0).round() / 10.0;
-        eprintln!(
-            "fifi: load_profile {}",
-            serde_json::json!({
-                "family": "qwen36",
-                "phase": "load_card_step",
-                "cuda_ctx_ms": r(cuda_ctx_ms),
-                "gguf_open_ms": r(gguf_open_ms),
-                "weights_upload_ms": r(weights_upload_ms),
-                "step_init_ms": r(step_init_ms),
-                "total_ms": r(t_start.elapsed().as_secs_f64() * 1e3),
-            })
-        );
-    }
+    let step_init_ms = t_step.elapsed().as_secs_f64() * 1e3;
+    let total_ms = t_start.elapsed().as_secs_f64() * 1e3;
+    log_card_load_profile(
+        profile_on,
+        [
+            cuda_ctx_ms,
+            gguf_open_ms,
+            weights_upload_ms,
+            step_init_ms,
+            total_ms,
+        ],
+        dense_blocks.as_ref(),
+    );
     drop(sampler_binding);
-    Ok((ctx, gguf, model, step))
+    Ok((ctx, gguf, model, step, dense_blocks))
 }
 
 /// Starts the card engine of one GGUF file and returns it with the context it serves: the
@@ -335,7 +339,7 @@ pub(crate) fn start_with_sessions(
         return spawn_planned_engine(piece, ready_note, "the card", move |_, announce| {
             let began = Instant::now();
             crate::family::mem::alloc_sampler::phase("load");
-            let (ctx, gguf, model, step) = load_card_step(
+            let (ctx, gguf, model, step, dense_blocks) = load_card_step(
                 &file,
                 limits,
                 effective_trained,
@@ -357,7 +361,8 @@ pub(crate) fn start_with_sessions(
             crate::family::mem::alloc_sampler::sample("q36_card_before");
             let (park, shared_disk) = step.open_session_park(disk.as_ref().map(|p| &p.resolved))?;
             let session_reserve = step.pooled_session_reserve(funded)?;
-            let card = CardDevice::new_with_reserve(step, &gguf, &model, session_reserve)?;
+            let card = CardDevice::new_with_reserve(step, &gguf, &model, session_reserve)?
+                .with_dense_blocks(dense_blocks);
             let card_step_ms = t_card.elapsed().as_secs_f64() * 1e3;
             crate::family::mem::alloc_sampler::sample("q36_card");
             let batched = card.batched();
@@ -420,7 +425,7 @@ pub(crate) fn start_with_sessions(
     spawn_planned_engine(piece, ready_note, "the card", move |_, announce| {
         let began = Instant::now();
         crate::family::mem::alloc_sampler::phase("load");
-        let (ctx, gguf, model, mut step) = load_card_step(
+        let (ctx, gguf, model, mut step, dense_blocks) = load_card_step(
             &file,
             limits,
             effective_trained,
@@ -486,7 +491,9 @@ pub(crate) fn start_with_sessions(
             );
             return Ok((EitherExecutor::Spec(spec), DecodeSession::default()));
         }
-        let card = CardStep::new(step, &gguf, &model)?;
+        let card = CardStep::over(
+            CardDevice::new_with_reserve(step, &gguf, &model, 0)?.with_dense_blocks(dense_blocks),
+        );
         announce(u32::try_from(rows).unwrap_or(u32::MAX));
         let (prefix_line, plain, session) = match plain_reuse {
             Some(kept) => {
@@ -671,12 +678,13 @@ impl CardDevice {
 }
 
 impl CardStep {
+    #[cfg(test)]
     pub(crate) fn new(
         step: LoopStep<'static>,
         file: &Arc<GgufWeights>,
         model: &Model,
     ) -> Result<Self, EngError> {
-        Ok(DeviceStepper::over(CardDevice::new_with_reserve(
+        Ok(Self::over(CardDevice::new_with_reserve(
             step, file, model, 0,
         )?))
     }
@@ -689,7 +697,7 @@ impl CardStep {
         hidden: usize,
         extra_reserve: u64,
     ) -> Result<Self, EngError> {
-        Ok(DeviceStepper::over(CardDevice::new_for_shape(
+        Ok(Self::over(CardDevice::new_for_shape(
             step,
             file,
             vocab,

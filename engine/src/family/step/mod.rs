@@ -92,6 +92,14 @@ pub(crate) mod cow_kv;
     )
 )]
 pub(crate) mod delta;
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(
+        dead_code,
+        reason = "shared immutable dense/attention weight block descriptors and placement evaluator; consumed by LoopStep CUDA serving and host qualification tests"
+    )
+)]
+pub(crate) mod dense_blocks;
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")

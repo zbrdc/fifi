@@ -37,6 +37,7 @@ use crate::family::{
     sampler::Sampler,
     session::{Kept, StoreLimits},
     session_park::SingleEngineGuard,
+    step::dense_blocks::DenseWeightRegistry,
     step::dormant_exec::StepPlanSpec,
     step::expert_store::CompactedExpertStore,
     step::pooled_host::{PooledDeviceStep, finish_pooled_step_host},
@@ -126,6 +127,7 @@ pub(crate) struct CardDevice {
     gguf: Arc<GgufWeights>,
     embd: crate::family::project::gguf::GgufMatrix,
     projector: crate::family::project::gguf::GgufProjector,
+    _dense_blocks: Option<DenseWeightRegistry>,
 }
 
 impl CardDevice {
@@ -157,7 +159,13 @@ impl CardDevice {
                 hidden,
             )?,
             projector: crate::family::project::gguf::GgufProjector::new(Arc::clone(file)),
+            _dense_blocks: None,
         })
+    }
+
+    pub(crate) fn with_dense_blocks(mut self, dense_blocks: Option<DenseWeightRegistry>) -> Self {
+        self._dense_blocks = dense_blocks;
+        self
     }
 }
 
