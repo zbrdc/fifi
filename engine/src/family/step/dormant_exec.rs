@@ -8,6 +8,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
+#[cfg(unix)]
+use std::sync::Arc;
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
@@ -33,6 +35,8 @@ use super::sparse_exec::{SparseConfig, SparseExec, SparseGeometry};
 use super::state::State;
 use crate::EngError;
 use crate::family::engine_announce::{ContextBudget, plan_context};
+#[cfg(unix)]
+use crate::family::kv_disk::SharedDiskBudget;
 use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
 use crate::kernels::cuda::prefill::gemm_q::{gemm_q_act_bytes, gemm_q_fixup_bytes_for_sm};
 use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
@@ -479,6 +483,8 @@ pub(crate) struct StepDormantExecutor {
     initial_recurrent_basis: RefCell<[u8; 32]>,
     delta_slots: usize,
     _peer_pool: Option<Rc<SharedPeerPool>>,
+    #[cfg(unix)]
+    shared_disk_budget: Option<Arc<SharedDiskBudget>>,
     explicit_token_range: Cell<(usize, usize)>,
     pending_running_reset: Cell<bool>,
     force_adaptive_next: Cell<bool>,
@@ -617,6 +623,10 @@ impl StepDormantExecutor {
         let per_layer_nvme = config
             .nvme_max_bytes
             .map(|total| total / (layers.max(1) as u64));
+        #[cfg(unix)]
+        let shared_disk_budget = config.nvme_dir.as_ref().map(|_| {
+            SharedDiskBudget::partition(config.nvme_max_bytes.unwrap_or(u64::MAX / 2), None, false)
+        });
         let stage_storage = HoneycombStorageConfig {
             block_tokens: config.block_tokens,
             park_budget_bytes: per_layer_park,
@@ -632,6 +642,16 @@ impl StepDormantExecutor {
         let exp_max_row = max_row + select_every + expand_hot_blocks * config.block_tokens;
         for slot in 0..layers {
             let tracker = DormantBlockTracker::new(tracker_cfg)?;
+            #[cfg(unix)]
+            let stage = DormantRecallStage::from_storage_config_with_budget(
+                ctx,
+                tracker,
+                layout.clone(),
+                &stage_storage,
+                (slot as u64) + 1,
+                shared_disk_budget.clone(),
+            )?;
+            #[cfg(not(unix))]
             let stage = DormantRecallStage::from_storage_config(
                 ctx,
                 tracker,
@@ -726,6 +746,8 @@ impl StepDormantExecutor {
             initial_recurrent_basis: RefCell::new(gdn_zero_basis()),
             delta_slots,
             _peer_pool: active_peer_pool,
+            #[cfg(unix)]
+            shared_disk_budget,
             explicit_token_range: Cell::new((0, 0)),
             pending_running_reset: Cell::new(false),
             force_adaptive_next: Cell::new(true),
@@ -752,6 +774,11 @@ impl StepDormantExecutor {
             r.gpu_written_up_to = 0;
             r.steps_since_select = 0;
         }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn shared_disk_budget(&self) -> Option<&Arc<SharedDiskBudget>> {
+        self.shared_disk_budget.as_ref()
     }
 
     pub(crate) fn can_capture_graph(&self, pos: usize) -> bool {

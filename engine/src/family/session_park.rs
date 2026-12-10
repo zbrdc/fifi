@@ -29,6 +29,14 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 
 use crate::EngError;
+#[cfg(unix)]
+use crate::family::expert_bank::host_tier::{
+    AlignedIoBuffer, DirectIoFallbackReason, align_up_checked_usize, open_slab_direct_rw,
+    query_file_footprint,
+};
+use crate::family::expert_bank::host_tier::{
+    DirectIoProbeReport, DirectIoRequest, SlabPhysicalAccounting, direct_io_request_from_env,
+};
 use crate::family::kv_disk::cost_model::{
     OverlapBackend, OverlapContext, PayloadSizeBucket, ReadDistributionTracker, RestoreAction,
     RestorePipelineMode, ShadowAuditCounters, StorageAccessPattern, StorageDeviceProfile,
@@ -731,6 +739,7 @@ pub(crate) struct SessionParkConfig {
     pub(crate) park_budget_bytes: u64,
     pub(crate) nvme_dir: Option<PathBuf>,
     pub(crate) nvme_max_bytes: Option<u64>,
+    pub(crate) nvme_direct_io: DirectIoRequest,
     pub(crate) peer: Option<PeerTierConfig>,
     pub(crate) block_tokens: usize,
     pub(crate) staging_slot_bytes: usize,
@@ -751,6 +760,7 @@ impl Default for SessionParkConfig {
             park_budget_bytes: DEFAULT_PARK_BUDGET_MIB * 1024 * 1024,
             nvme_dir: None,
             nvme_max_bytes: None,
+            nvme_direct_io: DirectIoRequest::DefaultOff,
             peer: None,
             block_tokens: BLOCK_TOKENS,
             staging_slot_bytes: DEFAULT_STAGING_SLOT_BYTES,
@@ -1634,6 +1644,7 @@ impl SessionParkConfig {
         let high_wm_raw = parse_env_opt("FIFI_HONEYCOMB_HIGH_WM_PCT")?;
         let idle_ms_raw = parse_env_opt("FIFI_HONEYCOMB_IDLE_TIMEOUT_MS")?;
         let lineage_raw = parse_env_opt("FIFI_GDN_ANCHOR_MAX_PER_LINEAGE")?;
+        let nvme_direct_io = direct_io_request_from_env()?;
         let peer = PeerTierConfig::from_env()?;
         let mut cfg = Self::from_raw_with_options(
             (default_mode, imply_semantic_anchors),
@@ -1646,6 +1657,7 @@ impl SessionParkConfig {
             nvme_max_mib_raw.as_deref(),
             peer,
         )?;
+        cfg.nvme_direct_io = nvme_direct_io;
         if let Some(raw) = low_wm_raw.as_deref() {
             cfg.low_watermark_pct = raw.trim().parse::<u8>().map_err(|e| {
                 bad_request(format!("invalid FIFI_HONEYCOMB_LOW_WM_PCT={raw:?}: {e}"))
@@ -1804,6 +1816,7 @@ impl SessionParkConfig {
             park_budget_bytes,
             nvme_dir,
             nvme_max_bytes,
+            nvme_direct_io: DirectIoRequest::DefaultOff,
             peer,
             block_tokens: BLOCK_TOKENS,
             staging_slot_bytes: DEFAULT_STAGING_SLOT_BYTES,
@@ -2953,11 +2966,41 @@ fn promote_reservation_to_committed(
 }
 
 #[cfg(unix)]
+fn write_spill_direct_or_buffered(
+    worker_file: &File,
+    direct_worker_file: Option<&File>,
+    aligned_buf: &mut AlignedIoBuffer,
+    direct_report: &DirectIoProbeReport,
+    offset: u64,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    if let Some(df) = direct_worker_file
+        && direct_report.active
+    {
+        let walign = direct_report.alignment.write_offset_align_bytes.max(1);
+        let aligned_len = align_up_checked_usize(payload.len(), walign).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "session_park: direct-I/O aligned write length overflow",
+            )
+        })?;
+        let window = aligned_buf.window_mut(aligned_len);
+        window[..payload.len()].copy_from_slice(payload);
+        window[payload.len()..aligned_len].fill(0);
+        return write_exact_at(df, offset, window);
+    }
+    write_exact_at(worker_file, offset, payload)
+}
+
+#[cfg(unix)]
 fn run_spill_writer(
     worker_file: File,
+    direct_worker_file: Option<File>,
+    direct_report: DirectIoProbeReport,
     rx: mpsc::Receiver<SpillMsg>,
     shared: Arc<Mutex<SpillShared>>,
 ) {
+    let mut aligned_buf = AlignedIoBuffer::with_alignment(direct_report.alignment.mem_align_bytes);
     while let Ok(msg) = rx.recv() {
         match msg {
             SpillMsg::Write(job) => {
@@ -3013,10 +3056,24 @@ fn run_spill_writer(
                     let _ = write_exact_at(&worker_file, job.offset, &job.bytes[..prefix_len]);
                     Err(std::io::Error::other("injected partial NVMe write failure"))
                 } else {
-                    write_exact_at(&worker_file, job.offset, job.bytes.as_slice())
+                    write_spill_direct_or_buffered(
+                        &worker_file,
+                        direct_worker_file.as_ref(),
+                        &mut aligned_buf,
+                        &direct_report,
+                        job.offset,
+                        job.bytes.as_slice(),
+                    )
                 };
                 #[cfg(not(test))]
-                let res = write_exact_at(&worker_file, job.offset, job.bytes.as_slice());
+                let res = write_spill_direct_or_buffered(
+                    &worker_file,
+                    direct_worker_file.as_ref(),
+                    &mut aligned_buf,
+                    &direct_report,
+                    job.offset,
+                    job.bytes.as_slice(),
+                );
 
                 let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 guard.inflight.remove(&job.op_seq);
@@ -3078,21 +3135,26 @@ pub(crate) struct VerifiedDiskRun {
     pub(crate) buf: Vec<u8>,
 }
 
-/// Bounded reusable freelist NVMe spill file for cold 128-token KV blocks with digest verification.
+/// Bounded reusable freelist NVMe spill file for cold 128-token KV blocks with digest verification
+/// and optional direct-I/O aligned extents.
 pub(crate) struct FreelistSpillStore {
     #[cfg(unix)]
     file: Option<File>,
+    #[cfg(unix)]
+    direct_file: Option<File>,
     #[cfg(unix)]
     path: PathBuf,
     #[cfg(unix)]
     writer_tx: Option<mpsc::SyncSender<SpillMsg>>,
     #[cfg(unix)]
     writer_join: Option<std::thread::JoinHandle<()>>,
+    direct_io_report: DirectIoProbeReport,
     shared: Arc<Mutex<SpillShared>>,
     #[cfg(not(unix))]
     mem_slots: Vec<Vec<u8>>,
     budget: Option<Arc<SharedDiskBudget>>,
     slot_stride_bytes: usize,
+    aligned_slot_stride_bytes: usize,
     max_slots: Option<usize>,
     free_slots: Vec<usize>,
     high_water_slots: usize,
@@ -3116,24 +3178,25 @@ impl FreelistSpillStore {
         slot_stride_bytes: usize,
         max_bytes: Option<u64>,
     ) -> Result<Self, EngError> {
+        Self::open_with_direct_io(
+            dir,
+            slot_stride_bytes,
+            max_bytes,
+            DirectIoRequest::DefaultOff,
+        )
+    }
+
+    pub(crate) fn open_with_direct_io(
+        dir: &Path,
+        slot_stride_bytes: usize,
+        max_bytes: Option<u64>,
+        direct_io_req: DirectIoRequest,
+    ) -> Result<Self, EngError> {
         if slot_stride_bytes == 0 {
             return Err(bad_request("NVMe spill slot_stride_bytes must be nonzero"));
         }
-        let max_slots = match max_bytes {
-            None => None,
-            Some(0) => return Err(bad_request("NVMe spill max_bytes must be nonzero")),
-            Some(b) => {
-                let stride_u64 = slot_stride_bytes as u64;
-                if b < stride_u64 {
-                    return Err(EngError::MemoryPlan(format!(
-                        "session_park: NVMe max_bytes ({b}) is below one block stride ({slot_stride_bytes} B)"
-                    )));
-                }
-                Some(usize::try_from(b / stride_u64).unwrap_or(usize::MAX))
-            }
-        };
         #[cfg(unix)]
-        let (file, path, writer_tx, writer_join, shared) = {
+        let (file, direct_file, path, direct_io_report, aligned_slot_stride_bytes) = {
             let pid = std::process::id();
             let (file, path) = crate::family::step::dormant_stage::open_locked_slab(
                 dir,
@@ -3146,6 +3209,76 @@ impl FreelistSpillStore {
             )?;
             #[cfg(target_os = "linux")]
             try_set_nocow(&path);
+            let (mut direct_file, mut report) = open_slab_direct_rw(&path, &file, direct_io_req);
+            let aligned_stride = if direct_file.is_some() && report.active {
+                match align_up_checked_usize(
+                    slot_stride_bytes,
+                    report.alignment.stride_align_bytes(),
+                ) {
+                    Some(aligned) => aligned,
+                    None => {
+                        direct_file = None;
+                        report = DirectIoProbeReport::buffered(
+                            report.alignment.fs_block_size_bytes,
+                            report.filesystem.clone(),
+                            DirectIoFallbackReason::UnalignedGeometry,
+                        );
+                        slot_stride_bytes
+                    }
+                }
+            } else {
+                slot_stride_bytes
+            };
+            (file, direct_file, path, report, aligned_stride)
+        };
+        #[cfg(not(unix))]
+        let (direct_io_report, aligned_slot_stride_bytes) = {
+            let _ = dir;
+            let reason = match direct_io_req {
+                DirectIoRequest::DefaultOff => {
+                    crate::family::expert_bank::host_tier::DirectIoFallbackReason::ExperimentalDefaultOff
+                }
+                DirectIoRequest::ForceBuffered => {
+                    crate::family::expert_bank::host_tier::DirectIoFallbackReason::DisabledByOperator
+                }
+                DirectIoRequest::OptIn => {
+                    crate::family::expert_bank::host_tier::DirectIoFallbackReason::UnsupportedPlatform
+                }
+            };
+            (
+                DirectIoProbeReport::buffered(4096, None, reason),
+                slot_stride_bytes,
+            )
+        };
+        let max_slots = match max_bytes {
+            None => None,
+            Some(0) => {
+                #[cfg(unix)]
+                {
+                    drop(direct_file);
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                }
+                return Err(bad_request("NVMe spill max_bytes must be nonzero"));
+            }
+            Some(b) => {
+                let stride_u64 = aligned_slot_stride_bytes as u64;
+                if b < stride_u64 {
+                    #[cfg(unix)]
+                    {
+                        drop(direct_file);
+                        drop(file);
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    return Err(EngError::MemoryPlan(format!(
+                        "session_park: NVMe max_bytes ({b}) is below one block stride ({aligned_slot_stride_bytes} B)"
+                    )));
+                }
+                Some(usize::try_from(b / stride_u64).unwrap_or(usize::MAX))
+            }
+        };
+        #[cfg(unix)]
+        let (file, direct_file, writer_tx, writer_join, shared) = {
             let worker_file = file.try_clone().map_err(|e| {
                 let _ = std::fs::remove_file(&path);
                 EngError::Checkpoint(format!(
@@ -3153,36 +3286,55 @@ impl FreelistSpillStore {
                     path.display()
                 ))
             })?;
+            let direct_worker_file = direct_file
+                .as_ref()
+                .map(|df| {
+                    df.try_clone().map_err(|e| {
+                        let _ = std::fs::remove_file(&path);
+                        EngError::Checkpoint(format!(
+                            "session_park: failed to clone direct NVMe spill fd {}: {e}",
+                            path.display()
+                        ))
+                    })
+                })
+                .transpose()?;
             let (tx, rx) = mpsc::sync_channel::<SpillMsg>(SPILL_WRITER_QUEUE_CAP);
             let shared = Arc::new(Mutex::new(SpillShared::default()));
             let shared_bg = Arc::clone(&shared);
+            let report_bg = direct_io_report.clone();
             let handle = std::thread::Builder::new()
                 .name("fifi-spill-wr".to_owned())
-                .spawn(move || run_spill_writer(worker_file, rx, shared_bg))
+                .spawn(move || {
+                    run_spill_writer(worker_file, direct_worker_file, report_bg, rx, shared_bg)
+                })
                 .map_err(|e| {
                     let _ = std::fs::remove_file(&path);
                     EngError::Checkpoint(format!(
                         "session_park: failed to spawn NVMe spill writer: {e}"
                     ))
                 })?;
-            (Some(file), path, Some(tx), Some(handle), shared)
+            (Some(file), direct_file, Some(tx), Some(handle), shared)
         };
         #[cfg(not(unix))]
-        let (shared, _) = (Arc::new(Mutex::new(SpillShared::default())), dir);
+        let shared = Arc::new(Mutex::new(SpillShared::default()));
         Ok(Self {
             #[cfg(unix)]
             file,
+            #[cfg(unix)]
+            direct_file,
             #[cfg(unix)]
             path,
             #[cfg(unix)]
             writer_tx,
             #[cfg(unix)]
             writer_join,
+            direct_io_report,
             shared,
             #[cfg(not(unix))]
             mem_slots: Vec::new(),
             budget: None,
             slot_stride_bytes,
+            aligned_slot_stride_bytes,
             max_slots,
             free_slots: Vec::new(),
             high_water_slots: 0,
@@ -3201,6 +3353,62 @@ impl FreelistSpillStore {
         })
     }
 
+    pub(crate) fn direct_io_report(&self) -> &DirectIoProbeReport {
+        &self.direct_io_report
+    }
+
+    pub(crate) fn aligned_slot_stride_bytes(&self) -> usize {
+        self.aligned_slot_stride_bytes
+    }
+
+    /// Mutually distinct physical storage accounting for this spill slab.
+    pub(crate) fn physical_accounting(&self) -> SlabPhysicalAccounting {
+        let stride = self.aligned_slot_stride_bytes as u64;
+        let logical_payload_bytes: u64 = self.slots.values().map(|m| m.len as u64).sum();
+        let aligned_extent_bytes = (self.slots.len() as u64).saturating_mul(stride);
+        let padding_overhead_bytes = aligned_extent_bytes.saturating_sub(logical_payload_bytes);
+        let fallback_apparent = self.physical_bytes();
+        #[cfg(unix)]
+        let (apparent_file_bytes, physical_allocated_bytes) = self
+            .file
+            .as_ref()
+            .map_or((fallback_apparent, fallback_apparent), |f| {
+                query_file_footprint(f, fallback_apparent)
+            });
+        #[cfg(not(unix))]
+        let (apparent_file_bytes, physical_allocated_bytes) =
+            (fallback_apparent, fallback_apparent);
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let in_flight_reservation_bytes =
+            (guard.pending_reservations.len() as u64).saturating_mul(stride);
+        let mut reclaim_high = self.high_water_slots;
+        while reclaim_high > 0 {
+            let top = reclaim_high - 1;
+            if self.free_slots.contains(&top)
+                && !guard.fenced_slots.contains_key(&top)
+                && !guard.writer_active_slots.contains_key(&top)
+            {
+                reclaim_high -= 1;
+            } else {
+                break;
+            }
+        }
+        drop(guard);
+        let reclaimable_bytes = self
+            .high_water_slots
+            .saturating_sub(reclaim_high)
+            .saturating_mul(self.aligned_slot_stride_bytes) as u64;
+        SlabPhysicalAccounting {
+            logical_payload_bytes,
+            aligned_extent_bytes,
+            padding_overhead_bytes,
+            apparent_file_bytes,
+            physical_allocated_bytes,
+            in_flight_reservation_bytes,
+            reclaimable_bytes,
+        }
+    }
+
     pub(crate) fn has_shared_budget(&self) -> bool {
         self.budget.is_some()
     }
@@ -3212,7 +3420,7 @@ impl FreelistSpillStore {
         let phys = self.physical_bytes();
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         for meta in self.slots.values_mut() {
-            meta.budget_bytes = self.slot_stride_bytes as u64;
+            meta.budget_bytes = self.aligned_slot_stride_bytes as u64;
             meta.budget_state = SlotBudgetState::Committed;
             guard.committed_ops.remove(&meta.op_seq);
         }
@@ -3325,7 +3533,7 @@ impl FreelistSpillStore {
         if let Some(ref budget) = self.budget {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let phys = self.physical_bytes();
-            let stride = self.slot_stride_bytes as u64;
+            let stride = self.aligned_slot_stride_bytes as u64;
             let in_flight = (guard.pending_reservations.len() as u64).saturating_mul(stride);
             let expected_committed = phys.saturating_sub(in_flight);
             let prev = guard.tracked_committed_bytes;
@@ -3516,7 +3724,8 @@ impl FreelistSpillStore {
             }
         }
         if target_high < self.high_water_slots {
-            let target_bytes = (target_high as u64).saturating_mul(self.slot_stride_bytes as u64);
+            let target_bytes =
+                (target_high as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
             #[cfg(unix)]
             let truncated_ok = {
                 if let Some(tx) = &self.writer_tx {
@@ -3631,7 +3840,7 @@ impl FreelistSpillStore {
             self.touch(&chunk_id);
             return Ok(());
         }
-        let slot_budget_bytes = self.slot_stride_bytes as u64;
+        let slot_budget_bytes = self.aligned_slot_stride_bytes as u64;
         // Reusing an unfenced hole in `free_slots` keeps `high_water_slots` unchanged, so its
         // physical slab bytes are already committed in `SharedDiskBudget` and need no new reserve.
         let need_new_slot_budget = self.free_slots.is_empty();
@@ -3689,7 +3898,7 @@ impl FreelistSpillStore {
                     "session_park: NVMe spill write failed: {err}"
                 )));
             }
-            let offset = (slot_idx as u64).saturating_mul(self.slot_stride_bytes as u64);
+            let offset = (slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
             let arc_bytes = Arc::new(bytes);
             let state_tag = if write_reservation.is_some() {
                 SlotBudgetState::InFlight
@@ -3849,13 +4058,37 @@ impl FreelistSpillStore {
         let _reader_fence = self.acquire_reader_fences(&[*chunk_id]);
         #[cfg(unix)]
         {
-            let file = self.file.as_ref().ok_or_else(|| {
-                EngError::Checkpoint("session_park: NVMe spill file closed".to_owned())
-            })?;
-            let offset = (meta.slot_idx as u64).saturating_mul(self.slot_stride_bytes as u64);
-            read_exact_at(file, offset, &mut buf).map_err(|e| {
-                EngError::Checkpoint(format!("session_park: NVMe spill read failed: {e}"))
-            })?;
+            let offset =
+                (meta.slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
+            if let Some(df) = self.direct_file.as_ref()
+                && self.direct_io_report.active
+            {
+                let ralign = self
+                    .direct_io_report
+                    .alignment
+                    .read_offset_align_bytes
+                    .max(1);
+                let aligned_len = align_up_checked_usize(meta.len, ralign).ok_or_else(|| {
+                    EngError::Checkpoint("session_park: direct read length overflow".to_owned())
+                })?;
+                let mut abuf = AlignedIoBuffer::with_alignment(
+                    self.direct_io_report.alignment.mem_align_bytes,
+                );
+                let window = abuf.window_mut(aligned_len);
+                read_exact_at(df, offset, window).map_err(|e| {
+                    EngError::Checkpoint(format!(
+                        "session_park: NVMe direct spill read failed: {e}"
+                    ))
+                })?;
+                buf.copy_from_slice(&window[..meta.len]);
+            } else {
+                let file = self.file.as_ref().ok_or_else(|| {
+                    EngError::Checkpoint("session_park: NVMe spill file closed".to_owned())
+                })?;
+                read_exact_at(file, offset, &mut buf).map_err(|e| {
+                    EngError::Checkpoint(format!("session_park: NVMe spill read failed: {e}"))
+                })?;
+            }
         }
         #[cfg(not(unix))]
         {
@@ -3980,7 +4213,7 @@ impl FreelistSpillStore {
         let disk_cids: Vec<ChunkId> = disk_items.iter().map(|it| it.chunk_id).collect();
         let _reader_fences = self.acquire_reader_fences(&disk_cids);
         const MAX_COALESCED_RUN_BYTES: usize = 4 * 1024 * 1024;
-        let stride = self.slot_stride_bytes;
+        let stride = self.aligned_slot_stride_bytes;
         let max_run_slots = (MAX_COALESCED_RUN_BYTES / stride).max(1);
 
         let mut sorted: Vec<DiskReadItem> = disk_items.to_vec();
@@ -4016,23 +4249,68 @@ impl FreelistSpillStore {
                 .saturating_sub(first_slot)
                 .saturating_mul(stride)
                 .saturating_add(last_len);
+            #[cfg(unix)]
+            let use_direct = self.direct_file.is_some() && self.direct_io_report.active;
+            #[cfg(not(unix))]
+            let use_direct = false;
+            #[cfg(unix)]
+            let (read_bytes, mem_align) = if use_direct {
+                let ralign = self
+                    .direct_io_report
+                    .alignment
+                    .read_offset_align_bytes
+                    .max(1);
+                let aligned = align_up_checked_usize(run_bytes, ralign).ok_or_else(|| {
+                    let bad: Vec<ChunkId> = slice.iter().map(|it| it.chunk_id).collect();
+                    (
+                        bad,
+                        EngError::Checkpoint(
+                            "session_park: NVMe direct run length overflow".to_owned(),
+                        ),
+                    )
+                })?;
+                (
+                    aligned,
+                    self.direct_io_report.alignment.mem_align_bytes.max(1),
+                )
+            } else {
+                (run_bytes, 1usize)
+            };
+            #[cfg(not(unix))]
+            let (read_bytes, mem_align) = (run_bytes, 1usize);
+            let need_buf_len = if use_direct && mem_align > 1 {
+                read_bytes.saturating_add(mem_align.saturating_sub(1))
+            } else {
+                read_bytes
+            };
             let mut buf = recycle_pool
                 .and_then(|pool| pool.lock().unwrap_or_else(|e| e.into_inner()).pop())
                 .unwrap_or_default();
-            if buf.len() != run_bytes {
-                buf.resize(run_bytes, 0);
+            if buf.len() < need_buf_len || (!use_direct && buf.len() != need_buf_len) {
+                buf.resize(need_buf_len, 0);
             }
+            let head = if use_direct && mem_align > 1 {
+                let addr = buf.as_ptr() as usize;
+                (mem_align - (addr % mem_align)) % mem_align
+            } else {
+                0usize
+            };
             #[cfg(unix)]
             {
                 let bad: Vec<ChunkId> = slice.iter().map(|it| it.chunk_id).collect();
-                let file = self.file.as_ref().ok_or_else(|| {
+                let file = if use_direct {
+                    self.direct_file.as_ref()
+                } else {
+                    self.file.as_ref()
+                }
+                .ok_or_else(|| {
                     (
                         bad.clone(),
                         EngError::Checkpoint("session_park: NVMe spill file closed".to_owned()),
                     )
                 })?;
                 let file_off = (first_slot as u64).saturating_mul(stride as u64);
-                if let Err(e) = read_exact_at(file, file_off, &mut buf) {
+                if let Err(e) = read_exact_at(file, file_off, &mut buf[head..head + read_bytes]) {
                     return Err((
                         bad,
                         EngError::Checkpoint(format!("session_park: NVMe spill read failed: {e}")),
@@ -4043,16 +4321,16 @@ impl FreelistSpillStore {
             {
                 let span_slots = last_slot.saturating_sub(first_slot) + 1;
                 for s in 0..span_slots {
-                    let dst_off = s * stride;
+                    let dst_off = head + s * stride;
                     let src = &self.mem_slots[first_slot + s];
-                    let copy_len = src.len().min(run_bytes.saturating_sub(dst_off));
+                    let copy_len = src.len().min(run_bytes.saturating_sub(s * stride));
                     buf[dst_off..dst_off + copy_len].copy_from_slice(&src[..copy_len]);
                 }
             }
             let mut bad_cids = Vec::new();
             let mut locs = Vec::with_capacity(slice.len());
             for item in slice {
-                let off = (item.slot_idx - first_slot).saturating_mul(stride);
+                let off = head + (item.slot_idx - first_slot).saturating_mul(stride);
                 let payload = &buf[off..off + item.len];
                 let actual: [u8; 32] = Sha256::digest(payload).into();
                 if actual != item.expected_digest {
@@ -4225,7 +4503,8 @@ impl FreelistSpillStore {
             let Some(file) = self.file.as_ref() else {
                 return false;
             };
-            let offset = (meta.slot_idx as u64).saturating_mul(self.slot_stride_bytes as u64);
+            let offset =
+                (meta.slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
             let mut byte = [0u8; 1];
             if read_exact_at(file, offset, &mut byte).is_err() {
                 return false;
@@ -4241,20 +4520,20 @@ impl FreelistSpillStore {
     }
 
     /// Physical byte footprint currently allocated by this reusable freelist slab on disk
-    /// (`high_water_slots * slot_stride_bytes`), bounded by the shared Honeycomb disk quota.
+    /// (`high_water_slots * aligned_slot_stride_bytes`), bounded by the shared Honeycomb disk quota.
     pub(crate) fn physical_bytes(&self) -> u64 {
-        (self.high_water_slots as u64).saturating_mul(self.slot_stride_bytes as u64)
+        (self.high_water_slots as u64).saturating_mul(self.aligned_slot_stride_bytes as u64)
     }
 
-    /// Tightens the slot cap to `max_bytes` (rounded down to whole block strides) when sharing
-    /// physical storage quota with `--kv-cache`.
+    /// Tightens the slot cap to `max_bytes` (rounded down to whole aligned block strides) when
+    /// sharing physical storage quota with `--kv-cache`.
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn cap_max_bytes(&mut self, max_bytes: u64) -> Result<(), EngError> {
-        let stride_u64 = self.slot_stride_bytes as u64;
+        let stride_u64 = self.aligned_slot_stride_bytes as u64;
         if max_bytes < stride_u64 {
             return Err(EngError::MemoryPlan(format!(
                 "session_park: NVMe max_bytes ({max_bytes}) is below one block stride ({} B)",
-                self.slot_stride_bytes
+                self.aligned_slot_stride_bytes
             )));
         }
         let capped = usize::try_from(max_bytes / stride_u64).unwrap_or(usize::MAX);
@@ -4323,8 +4602,9 @@ impl Drop for FreelistSpillStore {
                     Err(_) => false,
                 }
             };
-            // Close our last slab file descriptor before releasing budget credits so kernel
+            // Close our last slab file descriptors before releasing budget credits so kernel
             // blocks held by this unlinked inode are actually freed prior to returning headroom.
+            drop(self.direct_file.take());
             drop(self.file.take());
             unlinked
         };
@@ -5074,10 +5354,11 @@ impl SessionParkStore {
             }
         }
         let nvme = match &config.nvme_dir {
-            Some(dir) if config.any_armed() => Some(FreelistSpillStore::open(
+            Some(dir) if config.any_armed() => Some(FreelistSpillStore::open_with_direct_io(
                 dir,
                 full_block_bytes.max(1),
                 config.nvme_max_bytes,
+                config.nvme_direct_io,
             )?),
             _ => None,
         };
@@ -5130,6 +5411,27 @@ impl SessionParkStore {
 
     pub(crate) fn global_slots(&self) -> usize {
         self.global_slot_indices.len()
+    }
+
+    pub(crate) fn nvme_direct_io_report(&self) -> Option<&DirectIoProbeReport> {
+        self.nvme.as_ref().map(FreelistSpillStore::direct_io_report)
+    }
+
+    pub(crate) fn nvme_direct_io_active(&self) -> bool {
+        self.nvme_direct_io_report().is_some_and(|r| r.active)
+    }
+
+    pub(crate) fn nvme_direct_io_fallback_reason(&self) -> Option<&'static str> {
+        self.nvme_direct_io_report()
+            .and_then(|r| r.fallback_reason)
+            .map(|r| r.as_str())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn nvme_physical_accounting(&self) -> Option<SlabPhysicalAccounting> {
+        self.nvme
+            .as_ref()
+            .map(FreelistSpillStore::physical_accounting)
     }
 
     #[cfg_attr(
@@ -10207,6 +10509,8 @@ impl SessionParkStore {
                 "global_visits": store.global_slots(),
                 "kv_format": kv_format_tag,
                 "nvme": store.has_nvme(),
+                "nvme_direct_io": store.nvme_direct_io_active(),
+                "nvme_direct_io_fallback": store.nvme_direct_io_fallback_reason(),
                 "semantic_anchors": store.semantic_anchors_armed(),
             })
         );
@@ -17524,5 +17828,139 @@ mod tests {
             ledger.domain_headroom(PhysicalMemoryDomain::HostRam),
             16 << 30
         );
+    }
+
+    #[test]
+    fn c3_freelist_spill_direct_io_aligned_coalesced_reads_accounting_and_fallback() {
+        use crate::family::expert_bank::host_tier::{DirectIoFallbackReason, DirectIoRequest};
+        use crate::family::kv_disk::SharedDiskBudget;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Non-4KiB stride exercises alignment rounding, padding overhead, and coalesced direct
+        // reads through the recycled Vec<u8> pool.
+        let logical_stride = 5_197usize;
+
+        // 1. DefaultOff & ForceBuffered record explicit fallback reasons and keep zero padding.
+        for (req, want_reason) in [
+            (
+                DirectIoRequest::DefaultOff,
+                DirectIoFallbackReason::ExperimentalDefaultOff,
+            ),
+            (
+                DirectIoRequest::ForceBuffered,
+                DirectIoFallbackReason::DisabledByOperator,
+            ),
+        ] {
+            let store =
+                FreelistSpillStore::open_with_direct_io(dir.path(), logical_stride, None, req)
+                    .expect("open buffered");
+            assert!(!store.direct_io_report().active);
+            assert_eq!(store.direct_io_report().fallback_reason, Some(want_reason));
+            assert_eq!(store.aligned_slot_stride_bytes(), logical_stride);
+        }
+
+        // 2. OptIn probes kernel alignment, writes & coalesces reads across 8 chunks with a
+        // recycled buffer pool, checks reader fences, corrupt purge, and SharedDiskBudget balance.
+        let mut store = FreelistSpillStore::open_with_direct_io(
+            dir.path(),
+            logical_stride,
+            None,
+            DirectIoRequest::OptIn,
+        )
+        .expect("open opt-in direct");
+        let aligned_stride = store.aligned_slot_stride_bytes();
+        assert!(aligned_stride >= logical_stride);
+        assert!(store.direct_io_report().direct_io_is_not_durable);
+        if store.direct_io_report().active {
+            let salign = store.direct_io_report().alignment.stride_align_bytes() as usize;
+            assert_eq!(aligned_stride % salign, 0);
+        }
+
+        let quota = (aligned_stride as u64) * 16;
+        let budget = SharedDiskBudget::partition(quota, None, false);
+        store.attach_shared_budget(Arc::clone(&budget));
+
+        let mut expected: Vec<(ChunkId, Vec<u8>)> = Vec::new();
+        for idx in 0..8usize {
+            let mut cid = [0u8; 32];
+            cid[0] = (idx as u8).wrapping_add(1);
+            cid[31] = 0xC3;
+            let len = logical_stride - (idx * 37);
+            let payload: Vec<u8> = (0..len)
+                .map(|j| ((j.wrapping_mul(17) ^ idx.wrapping_mul(53)) & 0xFF) as u8)
+                .collect();
+            store
+                .enqueue_spill(cid, payload.clone())
+                .expect("enqueue spill");
+            expected.push((cid, payload));
+        }
+        store.flush();
+        assert_eq!(
+            budget.snapshot().honeycomb_used_bytes,
+            (aligned_stride as u64) * 8
+        );
+        assert_eq!(budget.snapshot().honeycomb_in_flight_bytes, 0);
+
+        let acct = store.physical_accounting();
+        let expected_logical: u64 = expected.iter().map(|(_, p)| p.len() as u64).sum();
+        assert_eq!(acct.logical_payload_bytes, expected_logical);
+        assert_eq!(acct.aligned_extent_bytes, (aligned_stride as u64) * 8);
+        assert_eq!(
+            acct.padding_overhead_bytes,
+            acct.aligned_extent_bytes - expected_logical
+        );
+        assert_eq!(acct.reclaimable_bytes, 0);
+
+        // Coalesced reads through recycled Vec<u8> pool across two waves verify bit-exact data.
+        let recycle_pool: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+        let reqs: Vec<(usize, ChunkId)> = expected
+            .iter()
+            .enumerate()
+            .map(|(i, (cid, _))| (i, *cid))
+            .collect();
+        for _wave in 0..2 {
+            let (ready, disk_items) = store.prepare_disk_read_items(&reqs).expect("prepare");
+            assert!(ready.is_empty());
+            assert_eq!(disk_items.len(), 8);
+            let (runs, coalesced) = store
+                .execute_disk_read_items_with_pool(&disk_items, Some(&recycle_pool))
+                .expect("coalesced direct read");
+            assert_eq!(coalesced, 1, "8 contiguous slots should coalesce to 1 run");
+            let mut seen = vec![false; 8];
+            for run in runs {
+                for (out_idx, off, len) in run.items {
+                    assert_eq!(&run.buf[off..off + len], expected[out_idx].1.as_slice());
+                    seen[out_idx] = true;
+                }
+                recycle_pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(run.buf);
+            }
+            assert!(seen.into_iter().all(|ok| ok));
+        }
+
+        // Active reader fence blocks eviction of chunk 0; dropping fence allows eviction & shrink.
+        let fence = store.acquire_reader_fences(&[expected[0].0]);
+        assert!(store.is_reader_fenced(&expected[0].0));
+        assert!(!store.remove(&expected[0].0));
+        drop(fence);
+        assert!(store.remove(&expected[7].0));
+        assert_eq!(
+            budget.snapshot().honeycomb_used_bytes,
+            (aligned_stride as u64) * 7
+        );
+
+        // Corrupting chunk 6 fails batch verification and purges it cleanly.
+        assert!(store.corrupt_slot_for_test(&expected[6].0));
+        assert!(store.read_verified_batch(&[(0, expected[6].0)]).is_err());
+        assert!(!store.contains(&expected[6].0));
+        assert_eq!(
+            budget.snapshot().honeycomb_used_bytes,
+            (aligned_stride as u64) * 6
+        );
+
+        drop(store);
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, 0);
     }
 }

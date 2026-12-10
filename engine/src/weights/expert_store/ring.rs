@@ -31,7 +31,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::family::expert_bank::host_tier::{
-    CopyFence, ODirectRing, SECTOR, Slot as RingSlot, align_up_sector, aligned_span, open_direct,
+    AlignedIoBuffer, CopyFence, ODirectRing, SECTOR, Slot as RingSlot, align_up_sector,
+    aligned_span, open_direct,
 };
 
 use super::{
@@ -320,26 +321,17 @@ fn finish(
     outcome_tx.send(Outcome { slot, span, got }).is_err()
 }
 
-/// A worker's staging scratch: a `Vec` grown with a page of slop so the
-/// window it hands out is sector-aligned — O_DIRECT refuses a
-/// misaligned destination, and a plain `Vec`'s own pointer is only
-/// 16-byte aligned. The interior is recomputed per call; a resize may
-/// move the buffer.
+/// A worker's staging scratch backed by the shared [`AlignedIoBuffer`] helper in
+/// `expert_bank::host_tier`, eliminating duplicated manual alignment arithmetic.
 #[derive(Default)]
 struct AlignedScratch {
-    raw: Vec<u8>,
+    buf: AlignedIoBuffer,
 }
 
 impl AlignedScratch {
     /// A sector-aligned `bytes`-long window, zero-filled on growth.
     fn window(&mut self, bytes: usize) -> &mut [u8] {
-        const ALIGN: usize = 4096;
-        if self.raw.len() < bytes + ALIGN {
-            self.raw.resize(bytes + ALIGN - 1, 0);
-        }
-        let address = self.raw.as_ptr() as usize;
-        let head = (ALIGN - address % ALIGN) % ALIGN;
-        &mut self.raw[head..head + bytes]
+        self.buf.window_mut(bytes)
     }
 }
 

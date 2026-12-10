@@ -15,8 +15,8 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "native-cuda")]
 use std::rc::Rc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use sha2::{Digest, Sha256};
 
@@ -26,6 +26,15 @@ use super::peer_tier::PeerTierConfig;
 #[cfg(feature = "native-cuda")]
 use super::peer_tier::{PeerKvTier, PeerTierTelemetry, SpilledPeerBlock};
 use crate::EngError;
+#[cfg(unix)]
+use crate::family::expert_bank::host_tier::{
+    AlignedIoBuffer, DirectIoFallbackReason, DirectIoProbeReport, DirectIoRequest,
+    SlabPhysicalAccounting, align_up_checked_usize, open_slab_direct_rw, query_file_footprint,
+};
+#[cfg(unix)]
+use crate::family::kv_disk::{
+    DiskReservationErr, SharedDiskBudget, SharedDiskResource, SharedDiskTier,
+};
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::parking::ParkedPayload;
 #[cfg(feature = "native-cuda")]
@@ -765,22 +774,105 @@ struct NvmeSpillSlot {
 
 /// Local-NVMe spill backing file for KV blocks evicted past `ParkStore` RAM capacity.
 ///
-/// Uses fixed-size slab slots of `slot_stride_bytes` with a reusable freelist and optional
-/// `max_bytes` ceiling, writing replacements into a newly allocated slot before releasing the
-/// previous valid slot so write errors preserve the prior copy.
+/// Uses fixed-size slab slots (`slot_stride_bytes` logical payload max, rounded up to
+/// `aligned_slot_stride_bytes` when opt-in direct I/O is active) with a reusable freelist,
+/// authoritative [`SharedDiskBudget`] admission/reconciliation/reader-fencing, trailing free-slot
+/// truncation, and SHA-256 verification with automatic corrupt-slot purging.
 #[cfg(unix)]
 pub(crate) struct NvmeSpillFile {
-    file: File,
+    file: Option<File>,
+    direct_file: Option<File>,
+    direct_io_report: DirectIoProbeReport,
+    io_buf: AlignedIoBuffer,
     path: PathBuf,
     slot_stride_bytes: usize,
+    aligned_slot_stride_bytes: usize,
     max_slots: Option<usize>,
     free_slots: Vec<usize>,
     high_water_slots: usize,
     slots: std::collections::BTreeMap<(usize, ChunkId), NvmeSpillSlot>,
+    budget: Option<Arc<SharedDiskBudget>>,
+    tracked_committed_bytes: u64,
     write_bytes: u64,
     read_bytes: u64,
+    write_amplification_bytes: u64,
+    read_amplification_bytes: u64,
     #[cfg(test)]
     inject_write_failure: bool,
+    #[cfg(test)]
+    inject_truncate_failure: bool,
+    #[cfg(test)]
+    inject_unlink_failure: bool,
+}
+
+#[cfg(unix)]
+fn ensure_owner_only_spill_dir(dir: &Path, what: &str) -> Result<(), EngError> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(EngError::Checkpoint(format!(
+                    "{what}: refused non-directory or symlink path {}",
+                    dir.display()
+                )));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let uid = crate::family::expert_bank::disk_store::effective_uid();
+                if meta.uid() != uid {
+                    return Err(EngError::Checkpoint(format!(
+                        "{what}: refused directory {} owned by another user",
+                        dir.display()
+                    )));
+                }
+            }
+            if (meta.permissions().mode() & 0o077) != 0 {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(
+                    |e| {
+                        EngError::Checkpoint(format!(
+                            "{what}: failed to tighten directory {} permissions to 0700: {e}",
+                            dir.display()
+                        ))
+                    },
+                )?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Create every missing component with owner-only `0o700` permissions so initializing
+            // `<kv_cache.dir>/honeycomb-park` before `KvDisk::open` never leaves `<kv_cache.dir>`
+            // group/world-accessible under default Linux `umask 0002` / `0022`.
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700).recursive(true);
+            match builder.create(dir) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = std::fs::symlink_metadata(dir).map_err(|se| {
+                        EngError::Checkpoint(format!(
+                            "{what}: failed to stat directory {}: {se}",
+                            dir.display()
+                        ))
+                    })?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(EngError::Checkpoint(format!(
+                            "{what}: refused non-directory or symlink path {}",
+                            dir.display()
+                        )));
+                    }
+                    Ok(())
+                }
+                Err(err) => Err(EngError::Checkpoint(format!(
+                    "{what}: failed to create directory {}: {err}",
+                    dir.display()
+                ))),
+            }
+        }
+        Err(e) => Err(EngError::Checkpoint(format!(
+            "{what}: failed to stat directory {}: {e}",
+            dir.display()
+        ))),
+    }
 }
 
 #[cfg(unix)]
@@ -834,13 +926,10 @@ pub(crate) fn open_locked_slab(
     mut next_name: impl FnMut() -> String,
     what: &str,
 ) -> Result<(File, PathBuf), EngError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
     crate::storage_guard::require_local(dir, what)?;
-    std::fs::create_dir_all(dir).map_err(|e| {
-        EngError::Checkpoint(format!(
-            "{what}: failed to create directory {}: {e}",
-            dir.display()
-        ))
-    })?;
+    ensure_owner_only_spill_dir(dir, what)?;
     crate::storage_guard::require_local(dir, what)?;
     let _dir_lock = acquire_dir_sweep_lock(dir, what)?;
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -872,6 +961,7 @@ pub(crate) fn open_locked_slab(
             .read(true)
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&path)
         {
             Ok(file) => file,
@@ -933,6 +1023,64 @@ fn read_exact_at(file: &File, mut offset: u64, mut bytes: &mut [u8]) -> std::io:
 }
 
 #[cfg(unix)]
+fn write_slot_bytes(
+    buffered: &File,
+    direct: Option<&File>,
+    io_buf: &mut AlignedIoBuffer,
+    report: &DirectIoProbeReport,
+    offset: u64,
+    payload: &[u8],
+) -> std::io::Result<u64> {
+    if let Some(df) = direct
+        && report.active
+    {
+        let walign = report.alignment.write_offset_align_bytes.max(1);
+        let aligned_len = align_up_checked_usize(payload.len(), walign).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "direct-I/O aligned write length overflow",
+            )
+        })?;
+        let window = io_buf.window_mut(aligned_len);
+        window[..payload.len()].copy_from_slice(payload);
+        // Zero trailing padding bytes so no stale staging memory ever touches disk.
+        window[payload.len()..aligned_len].fill(0);
+        write_exact_at(df, offset, window)?;
+        return Ok((aligned_len - payload.len()) as u64);
+    }
+    write_exact_at(buffered, offset, payload)?;
+    Ok(0)
+}
+
+#[cfg(unix)]
+fn read_slot_bytes(
+    buffered: &File,
+    direct: Option<&File>,
+    io_buf: &mut AlignedIoBuffer,
+    report: &DirectIoProbeReport,
+    offset: u64,
+    out: &mut [u8],
+) -> std::io::Result<u64> {
+    if let Some(df) = direct
+        && report.active
+    {
+        let ralign = report.alignment.read_offset_align_bytes.max(1);
+        let aligned_len = align_up_checked_usize(out.len(), ralign).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "direct-I/O aligned read length overflow",
+            )
+        })?;
+        let window = io_buf.window_mut(aligned_len);
+        read_exact_at(df, offset, window)?;
+        out.copy_from_slice(&window[..out.len()]);
+        return Ok((aligned_len - out.len()) as u64);
+    }
+    read_exact_at(buffered, offset, out)?;
+    Ok(0)
+}
+
+#[cfg(unix)]
 impl NvmeSpillFile {
     /// Validates `dir` with `storage_guard::require_local`, creates an unbounded `.slab` file
     /// with fixed slot stride `slot_stride_bytes`, and removes the file on `Drop`.
@@ -942,37 +1090,50 @@ impl NvmeSpillFile {
         entry_id: u64,
         slot_stride_bytes: usize,
     ) -> Result<Self, EngError> {
-        Self::open_with_limit(dir, entry_id, slot_stride_bytes, None)
+        Self::open_with_budget(
+            dir,
+            entry_id,
+            slot_stride_bytes,
+            None,
+            None,
+            DirectIoRequest::DefaultOff,
+        )
     }
 
     /// Opens a slab spill file with an optional `max_bytes` ceiling.
     ///
     /// Fails closed when `slot_stride_bytes == 0`, when `max_bytes == Some(0)`, or when
     /// `max_bytes == Some(b)` with `b < slot_stride_bytes`.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn open_with_limit(
         dir: &Path,
         entry_id: u64,
         slot_stride_bytes: usize,
         max_bytes: Option<u64>,
     ) -> Result<Self, EngError> {
+        Self::open_with_budget(
+            dir,
+            entry_id,
+            slot_stride_bytes,
+            max_bytes,
+            None,
+            DirectIoRequest::DefaultOff,
+        )
+    }
+
+    /// Opens a slab spill file bound to an optional authoritative [`SharedDiskBudget`] and
+    /// explicit [`DirectIoRequest`] policy.
+    pub(crate) fn open_with_budget(
+        dir: &Path,
+        entry_id: u64,
+        slot_stride_bytes: usize,
+        max_bytes: Option<u64>,
+        budget: Option<Arc<SharedDiskBudget>>,
+        direct_io_req: DirectIoRequest,
+    ) -> Result<Self, EngError> {
         if slot_stride_bytes == 0 {
             return Err(bad_request("NVMe spill slot_stride_bytes must be nonzero"));
         }
-        let max_slots = match max_bytes {
-            None => None,
-            Some(0) => {
-                return Err(bad_request("NVMe spill max_bytes must be nonzero"));
-            }
-            Some(b) => {
-                let stride_u64 = slot_stride_bytes as u64;
-                if b < stride_u64 {
-                    return Err(EngError::MemoryPlan(format!(
-                        "dormant_stage: NVMe spill max_bytes ({b}) is below one slab slot ({slot_stride_bytes} B)"
-                    )));
-                }
-                Some(usize::try_from(b / stride_u64).unwrap_or(usize::MAX))
-            }
-        };
         let pid = std::process::id();
         let (file, path) = open_locked_slab(
             dir,
@@ -983,19 +1144,131 @@ impl NvmeSpillFile {
             },
             "dormant NVMe spill directory",
         )?;
+        let (mut direct_file, mut direct_io_report) =
+            open_slab_direct_rw(&path, &file, direct_io_req);
+        let aligned_slot_stride_bytes = if direct_file.is_some() && direct_io_report.active {
+            match align_up_checked_usize(
+                slot_stride_bytes,
+                direct_io_report.alignment.stride_align_bytes(),
+            ) {
+                Some(aligned) => aligned,
+                None => {
+                    direct_file = None;
+                    direct_io_report = DirectIoProbeReport::buffered(
+                        direct_io_report.alignment.fs_block_size_bytes,
+                        direct_io_report.filesystem.clone(),
+                        DirectIoFallbackReason::UnalignedGeometry,
+                    );
+                    slot_stride_bytes
+                }
+            }
+        } else {
+            slot_stride_bytes
+        };
+        let max_slots = match max_bytes {
+            None => None,
+            Some(0) => {
+                drop(direct_file);
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return Err(bad_request("NVMe spill max_bytes must be nonzero"));
+            }
+            Some(b) => {
+                let stride_u64 = aligned_slot_stride_bytes as u64;
+                if b < stride_u64 {
+                    drop(direct_file);
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(EngError::MemoryPlan(format!(
+                        "dormant_stage: NVMe spill max_bytes ({b}) is below one slab slot ({aligned_slot_stride_bytes} B)"
+                    )));
+                }
+                Some(usize::try_from(b / stride_u64).unwrap_or(usize::MAX))
+            }
+        };
+        let io_buf = AlignedIoBuffer::with_alignment(direct_io_report.alignment.mem_align_bytes);
         Ok(Self {
-            file,
+            file: Some(file),
+            direct_file,
+            direct_io_report,
+            io_buf,
             path,
             slot_stride_bytes,
+            aligned_slot_stride_bytes,
             max_slots,
             free_slots: Vec::new(),
             high_water_slots: 0,
             slots: std::collections::BTreeMap::new(),
+            budget,
+            tracked_committed_bytes: 0,
             write_bytes: 0,
             read_bytes: 0,
+            write_amplification_bytes: 0,
+            read_amplification_bytes: 0,
             #[cfg(test)]
             inject_write_failure: false,
+            #[cfg(test)]
+            inject_truncate_failure: false,
+            #[cfg(test)]
+            inject_unlink_failure: false,
         })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn has_shared_budget(&self) -> bool {
+        self.budget.is_some()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn direct_io_report(&self) -> &DirectIoProbeReport {
+        &self.direct_io_report
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn aligned_slot_stride_bytes(&self) -> usize {
+        self.aligned_slot_stride_bytes
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn write_amplification_bytes(&self) -> u64 {
+        self.write_amplification_bytes
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn read_amplification_bytes(&self) -> u64 {
+        self.read_amplification_bytes
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn physical_accounting(&self) -> SlabPhysicalAccounting {
+        let stride = self.aligned_slot_stride_bytes as u64;
+        let logical_payload_bytes: u64 = self.slots.values().map(|s| s.len as u64).sum();
+        let aligned_extent_bytes = (self.slots.len() as u64).saturating_mul(stride);
+        let padding_overhead_bytes = aligned_extent_bytes.saturating_sub(logical_payload_bytes);
+        let fallback_apparent = self.physical_file_bytes();
+        let (apparent_file_bytes, physical_allocated_bytes) = self
+            .file
+            .as_ref()
+            .map_or((fallback_apparent, fallback_apparent), |f| {
+                query_file_footprint(f, fallback_apparent)
+            });
+        let mut reclaim_high = self.high_water_slots;
+        while reclaim_high > 0 && self.free_slots.contains(&(reclaim_high - 1)) {
+            reclaim_high -= 1;
+        }
+        let reclaimable_bytes = self
+            .high_water_slots
+            .saturating_sub(reclaim_high)
+            .saturating_mul(self.aligned_slot_stride_bytes) as u64;
+        SlabPhysicalAccounting {
+            logical_payload_bytes,
+            aligned_extent_bytes,
+            padding_overhead_bytes,
+            apparent_file_bytes,
+            physical_allocated_bytes,
+            in_flight_reservation_bytes: 0,
+            reclaimable_bytes,
+        }
     }
 
     fn alloc_slot(&mut self) -> Result<(usize, bool), EngError> {
@@ -1007,7 +1280,7 @@ impl NvmeSpillFile {
         {
             return Err(EngError::MemoryPlan(format!(
                 "dormant_stage: NVMe spill capacity reached ({max} slots, {} B)",
-                (max as u64).saturating_mul(self.slot_stride_bytes as u64)
+                (max as u64).saturating_mul(self.aligned_slot_stride_bytes as u64)
             )));
         }
         let slot_idx = self.high_water_slots;
@@ -1025,11 +1298,61 @@ impl NvmeSpillFile {
         }
     }
 
+    fn shrink_trailing_free_slots(&mut self) {
+        let mut target_high = self.high_water_slots;
+        while target_high > 0 && self.free_slots.contains(&(target_high - 1)) {
+            target_high -= 1;
+        }
+        if target_high < self.high_water_slots {
+            let target_bytes =
+                (target_high as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
+            #[cfg(test)]
+            let forced_fail = self.inject_truncate_failure;
+            #[cfg(not(test))]
+            let forced_fail = false;
+            let truncated_ok = !forced_fail
+                && self
+                    .file
+                    .as_ref()
+                    .is_some_and(|f| f.set_len(target_bytes).is_ok());
+            if truncated_ok {
+                self.high_water_slots = target_high;
+                self.free_slots.retain(|&s| s < target_high);
+            }
+        }
+    }
+
     fn compact_if_empty(&mut self) {
         if self.slots.is_empty() {
-            self.high_water_slots = 0;
-            self.free_slots.clear();
-            let _ = self.file.set_len(0);
+            #[cfg(test)]
+            let forced_fail = self.inject_truncate_failure;
+            #[cfg(not(test))]
+            let forced_fail = false;
+            let truncated_ok =
+                !forced_fail && self.file.as_ref().is_some_and(|f| f.set_len(0).is_ok());
+            if truncated_ok {
+                self.high_water_slots = 0;
+                self.free_slots.clear();
+            }
+        }
+    }
+
+    fn reconcile_shrink(&mut self, eviction_delta: u64) {
+        self.shrink_trailing_free_slots();
+        self.compact_if_empty();
+        if let Some(ref budget) = self.budget {
+            let expected_committed = self.physical_file_bytes();
+            let prev = self.tracked_committed_bytes;
+            if expected_committed != prev || eviction_delta > 0 {
+                budget.reconcile_tier(
+                    SharedDiskTier::Honeycomb,
+                    prev,
+                    expected_committed,
+                    0,
+                    eviction_delta,
+                );
+                self.tracked_committed_bytes = expected_committed;
+            }
         }
     }
 
@@ -1098,31 +1421,100 @@ impl NvmeSpillFile {
         } else {
             Vec::new()
         };
-        let has_spare_slot = !self.free_slots.is_empty()
+        let slot_budget_bytes = self.aligned_slot_stride_bytes as u64;
+        let has_local_spare_slot = !self.free_slots.is_empty()
             || self.max_slots.is_none_or(|max| self.high_water_slots < max);
+        let need_new_budget = self.free_slots.is_empty();
+        let write_reservation = if has_local_spare_slot && need_new_budget {
+            match self.budget.as_ref() {
+                Some(budget) => {
+                    match budget.try_reserve_write(SharedDiskTier::Honeycomb, slot_budget_bytes) {
+                        Ok(res) => Some(res),
+                        Err(DiskReservationErr::ExceedsQuota {
+                            requested_bytes,
+                            quota_bytes,
+                        }) => {
+                            return Err(EngError::MemoryPlan(format!(
+                                "dormant_stage: NVMe spill slot ({requested_bytes} B) exceeds shared Honeycomb quota ({quota_bytes} B)"
+                            )));
+                        }
+                        Err(DiskReservationErr::InsufficientHeadroom {
+                            requested_bytes,
+                            available_bytes,
+                        }) => {
+                            if old_keys.is_empty() {
+                                return Err(EngError::MemoryPlan(format!(
+                                    "dormant_stage: NVMe spill budget exhausted ({requested_bytes} B needed, {available_bytes} B available)"
+                                )));
+                            }
+                            None
+                        }
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let can_alloc_fresh_slot = has_local_spare_slot
+            && (!need_new_budget || self.budget.is_none() || write_reservation.is_some());
 
-        if !has_spare_slot && !old_keys.is_empty() {
-            // Slab is at full physical capacity and `block_idx` already owns a slot: back up the
-            // old slot payload in memory so even a short write error preserves the last valid copy.
+        if !can_alloc_fresh_slot && !old_keys.is_empty() {
+            // Slab or shared budget is at full physical capacity and `block_idx` already owns a
+            // slot: back up the old slot payload in memory so write errors preserve the prior copy.
             let reuse_slot = self.slots[&old_keys[0]].clone();
-            let offset = (reuse_slot.slot_idx as u64).saturating_mul(self.slot_stride_bytes as u64);
+            let offset =
+                (reuse_slot.slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
             #[cfg(test)]
             if self.inject_write_failure {
                 return Err(EngError::Checkpoint(format!(
                     "dormant_stage: injected write failure for block {block_idx}"
                 )));
             }
+            let file = self.file.as_ref().ok_or_else(|| {
+                EngError::Checkpoint("dormant_stage: NVMe spill file closed".to_owned())
+            })?;
             let mut backup = vec![0u8; reuse_slot.len];
-            read_exact_at(&self.file, offset, &mut backup).map_err(|e| {
+            let backup_amp = read_slot_bytes(
+                file,
+                self.direct_file.as_ref(),
+                &mut self.io_buf,
+                &self.direct_io_report,
+                offset,
+                &mut backup,
+            )
+            .map_err(|e| {
                 EngError::Checkpoint(format!(
                     "dormant_stage: failed backing up block {block_idx} before overwrite: {e}"
                 ))
             })?;
-            if let Err(e) = write_exact_at(&self.file, offset, kv_rows) {
-                let _ = write_exact_at(&self.file, offset, &backup);
-                return Err(EngError::Checkpoint(format!(
-                    "dormant_stage: failed overwriting block {block_idx} in NVMe spill: {e}"
-                )));
+            self.read_amplification_bytes =
+                self.read_amplification_bytes.saturating_add(backup_amp);
+            match write_slot_bytes(
+                file,
+                self.direct_file.as_ref(),
+                &mut self.io_buf,
+                &self.direct_io_report,
+                offset,
+                kv_rows,
+            ) {
+                Ok(amp) => {
+                    self.write_amplification_bytes =
+                        self.write_amplification_bytes.saturating_add(amp);
+                }
+                Err(e) => {
+                    let _ = write_slot_bytes(
+                        file,
+                        self.direct_file.as_ref(),
+                        &mut self.io_buf,
+                        &self.direct_io_report,
+                        offset,
+                        &backup,
+                    );
+                    return Err(EngError::Checkpoint(format!(
+                        "dormant_stage: failed overwriting block {block_idx} in NVMe spill: {e}"
+                    )));
+                }
             }
             for old_k in old_keys {
                 if let Some(old_slot) = self.slots.remove(&old_k)
@@ -1141,26 +1533,77 @@ impl NvmeSpillFile {
                     digest: fixed_digest,
                 },
             );
+            self.reconcile_shrink(0);
             return Ok(());
         }
 
         // Allocate and write into a fresh slot before retiring any prior copy for `block_idx`,
         // so write or ceiling failures leave the previous valid block intact.
-        let (slot_idx, from_free) = self.alloc_slot()?;
-        let offset = (slot_idx as u64).saturating_mul(self.slot_stride_bytes as u64);
+        let (slot_idx, from_free) = match self.alloc_slot() {
+            Ok(pair) => pair,
+            Err(err) => {
+                drop(write_reservation);
+                return Err(err);
+            }
+        };
+        let offset = (slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
         #[cfg(test)]
         if self.inject_write_failure {
+            drop(write_reservation);
             self.release_slot_alloc(slot_idx, from_free);
             return Err(EngError::Checkpoint(format!(
                 "dormant_stage: injected write failure for block {block_idx}"
             )));
         }
-        if let Err(e) = write_exact_at(&self.file, offset, kv_rows) {
-            self.release_slot_alloc(slot_idx, from_free);
-            return Err(EngError::Checkpoint(format!(
-                "dormant_stage: failed writing block {block_idx} to NVMe spill: {e}"
-            )));
+        let write_res = {
+            let file = self.file.as_ref().ok_or_else(|| {
+                EngError::Checkpoint("dormant_stage: NVMe spill file closed".to_owned())
+            })?;
+            write_slot_bytes(
+                file,
+                self.direct_file.as_ref(),
+                &mut self.io_buf,
+                &self.direct_io_report,
+                offset,
+                kv_rows,
+            )
+        };
+        let write_amp = match write_res {
+            Ok(amp) => amp,
+            Err(e) => {
+                // If a partial write extended the backing file beyond prior committed bytes,
+                // keep the physical charge committed until trailing truncation succeeds.
+                let extended_past_tracked = self.file.as_ref().is_some_and(|f| {
+                    let (apparent, _) = query_file_footprint(f, self.tracked_committed_bytes);
+                    apparent > self.tracked_committed_bytes
+                });
+                if let Some(res) = write_reservation {
+                    if extended_past_tracked {
+                        self.tracked_committed_bytes = self
+                            .tracked_committed_bytes
+                            .saturating_add(slot_budget_bytes);
+                        res.commit(slot_budget_bytes);
+                        self.free_slots.push(slot_idx);
+                        self.reconcile_shrink(0);
+                    } else {
+                        drop(res);
+                        self.release_slot_alloc(slot_idx, from_free);
+                    }
+                } else {
+                    self.release_slot_alloc(slot_idx, from_free);
+                }
+                return Err(EngError::Checkpoint(format!(
+                    "dormant_stage: failed writing block {block_idx} to NVMe spill: {e}"
+                )));
+            }
+        };
+        if let Some(res) = write_reservation {
+            self.tracked_committed_bytes = self
+                .tracked_committed_bytes
+                .saturating_add(slot_budget_bytes);
+            res.commit(slot_budget_bytes);
         }
+        self.write_amplification_bytes = self.write_amplification_bytes.saturating_add(write_amp);
 
         for old_k in old_keys {
             if let Some(old_slot) = self.slots.remove(&old_k) {
@@ -1177,6 +1620,7 @@ impl NvmeSpillFile {
                 digest: fixed_digest,
             },
         );
+        self.reconcile_shrink(0);
         Ok(())
     }
 
@@ -1188,16 +1632,40 @@ impl NvmeSpillFile {
         let Some(slot) = self.slots.get(&(block_idx, chunk_id)).cloned() else {
             return Ok(None);
         };
-        let offset = (slot.slot_idx as u64).saturating_mul(self.slot_stride_bytes as u64);
+        let reader_fence = self
+            .budget
+            .as_ref()
+            .map(|b| b.acquire_reader_fence(SharedDiskResource::HoneycombChunk(chunk_id)));
+        let offset = (slot.slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
         let mut buf = vec![0u8; slot.len];
-        read_exact_at(&self.file, offset, &mut buf).map_err(|e| {
-            EngError::Checkpoint(format!(
-                "dormant_stage: failed reading block {block_idx} from NVMe spill: {e}"
-            ))
-        })?;
+        let read_amp = {
+            let file = self.file.as_ref().ok_or_else(|| {
+                EngError::Checkpoint("dormant_stage: NVMe spill file closed".to_owned())
+            })?;
+            read_slot_bytes(
+                file,
+                self.direct_file.as_ref(),
+                &mut self.io_buf,
+                &self.direct_io_report,
+                offset,
+                &mut buf,
+            )
+            .map_err(|e| {
+                EngError::Checkpoint(format!(
+                    "dormant_stage: failed reading block {block_idx} from NVMe spill: {e}"
+                ))
+            })?
+        };
         self.read_bytes = self.read_bytes.saturating_add(slot.len as u64);
+        self.read_amplification_bytes = self.read_amplification_bytes.saturating_add(read_amp);
         let actual = Sha256::digest(&buf);
+        drop(reader_fence);
         if actual.as_slice() != slot.digest.as_slice() {
+            // Purge corrupt slot and reclaim trailing physical bytes / shared budget cleanly.
+            if let Some(removed) = self.slots.remove(&(block_idx, chunk_id)) {
+                self.free_slots.push(removed.slot_idx);
+                self.reconcile_shrink(0);
+            }
             return Err(EngError::Checkpoint(format!(
                 "dormant_stage: NVMe spill block {block_idx} failed sha256 verification"
             )));
@@ -1221,7 +1689,7 @@ impl NvmeSpillFile {
             return false;
         };
         self.free_slots.push(slot.slot_idx);
-        self.compact_if_empty();
+        self.reconcile_shrink(0);
         true
     }
 
@@ -1252,7 +1720,7 @@ impl NvmeSpillFile {
                 self.free_slots.push(slot.slot_idx);
             }
         }
-        self.compact_if_empty();
+        self.reconcile_shrink(0);
         removed
     }
 
@@ -1273,23 +1741,36 @@ impl NvmeSpillFile {
                 self.free_slots.push(slot.slot_idx);
             }
         }
-        self.compact_if_empty();
+        self.reconcile_shrink(0);
     }
 
     pub(crate) fn reset(&mut self) -> Result<(), EngError> {
+        let file = self.file.as_ref().ok_or_else(|| {
+            EngError::Checkpoint("dormant_stage: NVMe spill file closed".to_owned())
+        })?;
+        file.set_len(0).map_err(|e| {
+            EngError::Checkpoint(format!("dormant_stage: NVMe spill reset failed: {e}"))
+        })?;
         self.slots.clear();
         self.free_slots.clear();
         self.high_water_slots = 0;
         self.write_bytes = 0;
         self.read_bytes = 0;
-        self.file.set_len(0).map_err(|e| {
-            EngError::Checkpoint(format!("dormant_stage: NVMe spill reset failed: {e}"))
-        })
+        self.write_amplification_bytes = 0;
+        self.read_amplification_bytes = 0;
+        if let Some(ref budget) = self.budget
+            && self.tracked_committed_bytes > 0
+        {
+            let prev = self.tracked_committed_bytes;
+            budget.reconcile_tier(SharedDiskTier::Honeycomb, prev, 0, 0, 0);
+            self.tracked_committed_bytes = 0;
+        }
+        Ok(())
     }
 
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn physical_file_bytes(&self) -> u64 {
-        (self.high_water_slots as u64).saturating_mul(self.slot_stride_bytes as u64)
+        (self.high_water_slots as u64).saturating_mul(self.aligned_slot_stride_bytes as u64)
     }
 
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
@@ -1312,6 +1793,33 @@ impl NvmeSpillFile {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_inject_truncate_failure(&mut self, fail: bool) {
+        self.inject_truncate_failure = fail;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_inject_unlink_failure(&mut self, fail: bool) {
+        self.inject_unlink_failure = fail;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_slot_for_test(&mut self, block_idx: usize, chunk_id: ChunkId) -> bool {
+        let Some(slot) = self.slots.get(&(block_idx, chunk_id)).cloned() else {
+            return false;
+        };
+        let Some(file) = self.file.as_ref() else {
+            return false;
+        };
+        let offset = (slot.slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
+        let mut byte = [0u8; 1];
+        if read_exact_at(file, offset, &mut byte).is_err() {
+            return false;
+        }
+        byte[0] ^= 0xFF;
+        write_exact_at(file, offset, &byte).is_ok()
+    }
+
+    #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
@@ -1320,7 +1828,29 @@ impl NvmeSpillFile {
 #[cfg(unix)]
 impl Drop for NvmeSpillFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        #[cfg(test)]
+        let forced_fail = self.inject_unlink_failure;
+        #[cfg(not(test))]
+        let forced_fail = false;
+        let unlinked = if forced_fail {
+            false
+        } else {
+            match std::fs::remove_file(&self.path) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            }
+        };
+        drop(self.direct_file.take());
+        drop(self.file.take());
+        if unlinked
+            && let Some(ref budget) = self.budget
+            && self.tracked_committed_bytes > 0
+        {
+            let release = self.tracked_committed_bytes;
+            self.tracked_committed_bytes = 0;
+            budget.release_committed(SharedDiskTier::Honeycomb, release);
+        }
     }
 }
 
@@ -1486,6 +2016,25 @@ impl DormantRecallStage {
         storage: &HoneycombStorageConfig,
         entry_id: u64,
     ) -> Result<Self, EngError> {
+        #[cfg(unix)]
+        let budget = None;
+        #[cfg(not(unix))]
+        let budget = ();
+        Self::from_storage_config_with_budget(ctx, tracker, layout, storage, entry_id, budget)
+    }
+
+    /// Creates a recall stage bound to an authoritative [`SharedDiskBudget`] so per-layer
+    /// [`NvmeSpillFile`] instances coordinate physical quota, in-flight write reservations, and
+    /// reader eviction fences through the shared storage authority.
+    pub(crate) fn from_storage_config_with_budget(
+        ctx: &CudaContext,
+        tracker: DormantBlockTracker,
+        layout: BlockPlaneLayout,
+        storage: &HoneycombStorageConfig,
+        entry_id: u64,
+        #[cfg(unix)] shared_budget: Option<Arc<SharedDiskBudget>>,
+        #[cfg(not(unix))] _shared_budget: (),
+    ) -> Result<Self, EngError> {
         storage.validate()?;
         if tracker.config().block_tokens != layout.block_tokens() {
             return Err(bad_request(format!(
@@ -1503,18 +2052,23 @@ impl DormantRecallStage {
         }
         let slot_stride_bytes = layout.block_payload_bytes(layout.block_tokens())?;
         #[cfg(unix)]
-        let nvme_spill = storage
-            .nvme_dir
-            .as_deref()
-            .map(|dir| {
-                NvmeSpillFile::open_with_limit(
-                    dir,
-                    entry_id,
-                    slot_stride_bytes,
-                    storage.nvme_max_bytes,
-                )
-            })
-            .transpose()?;
+        let nvme_spill = {
+            let direct_io_req = direct_io_request_from_env()?;
+            storage
+                .nvme_dir
+                .as_deref()
+                .map(|dir| {
+                    NvmeSpillFile::open_with_budget(
+                        dir,
+                        entry_id,
+                        slot_stride_bytes,
+                        storage.nvme_max_bytes,
+                        shared_budget.clone(),
+                        direct_io_req,
+                    )
+                })
+                .transpose()?
+        };
         #[cfg(not(unix))]
         if storage.nvme_dir.is_some() {
             return Err(bad_request("NVMe spill backing requires Unix FileExt"));
@@ -3508,14 +4062,19 @@ mod tests {
             assert_eq!(got_a.kv_rows, payload_a);
             assert_eq!(spill.read_bytes(), 4_096);
 
-            // Corrupt the slab file at offset 0 and verify SHA-256 readback fails closed without
-            // removing the slot metadata.
-            spill.file.write_at(&[0xFF], 0).unwrap();
+            // Corrupt the slab file at offset 0 and verify SHA-256 readback fails closed and
+            // purges the corrupt slot (converged with `FreelistSpillStore` recovery semantics).
+            spill
+                .file
+                .as_ref()
+                .expect("open slab")
+                .write_at(&[0xFF], 0)
+                .unwrap();
             assert!(matches!(
                 spill.read_block(2, [1; 32]),
                 Err(EngError::Checkpoint(_))
             ));
-            assert!(spill.contains(2, [1; 32]));
+            assert!(!spill.contains(2, [1; 32]));
             // Uncorrupted block B still passes.
             let (toks_b, got_b) = spill.read_block(5, [2; 32]).unwrap().unwrap();
             assert_eq!(toks_b, 64);
@@ -3573,7 +4132,16 @@ mod tests {
                 assert_eq!(spill.remove_block(1), 1);
                 assert_eq!(spill.invalidate_block(0), 1);
                 assert_eq!(spill.physical_file_bytes(), 0);
-                assert_eq!(spill.file.metadata().unwrap().len(), 0);
+                assert_eq!(
+                    spill
+                        .file
+                        .as_ref()
+                        .expect("open slab")
+                        .metadata()
+                        .unwrap()
+                        .len(),
+                    0
+                );
             } else {
                 spill.drop_blocks_from(1);
                 assert_eq!(spill.remaining_free_slots(), Some(3));
@@ -3738,6 +4306,244 @@ mod tests {
         drop(held_file);
         assert!(!path_1.exists());
         assert!(!path_2.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn c3_open_locked_slab_owner_only_0700_allows_subsequent_kv_disk_open() {
+        use crate::family::kv_disk::{FamilyContract, KvDisk, LoadIdentity};
+        use std::os::unix::fs::PermissionsExt;
+
+        // Regression for the umask-0002 defect: Honeycomb `session_park` creates
+        // `<kv_cache_root>/honeycomb-park` before `KvDisk::open(<kv_cache_root>)` runs.
+        // Both `<kv_cache_root>` and `honeycomb-park` must be owner-only (`0o700`) and `.slab`
+        // files must be `0o600` so `KvDisk::open` never disables the disk tier.
+        let base = tempfile::tempdir().expect("tempdir");
+        let kv_root = base.path().join("fresh_kv_root");
+        let park_dir = kv_root.join("honeycomb-park");
+        assert!(!kv_root.exists());
+
+        let (slab_file, slab_path) = open_locked_slab(
+            &park_dir,
+            &["fifi-session-park-"],
+            || "fifi-session-park-perm-test.slab".to_owned(),
+            "session park perm test",
+        )
+        .expect("open_locked_slab creates fresh kv_root/honeycomb-park");
+
+        let root_mode = std::fs::symlink_metadata(&kv_root)
+            .expect("stat kv_root")
+            .permissions()
+            .mode();
+        let park_mode = std::fs::symlink_metadata(&park_dir)
+            .expect("stat park_dir")
+            .permissions()
+            .mode();
+        let slab_mode = std::fs::symlink_metadata(&slab_path)
+            .expect("stat slab")
+            .permissions()
+            .mode();
+        assert_eq!(
+            root_mode & 0o077,
+            0,
+            "fresh kv_root created by open_locked_slab must be owner-only 0700, got {:o}",
+            root_mode & 0o777
+        );
+        assert_eq!(
+            park_mode & 0o077,
+            0,
+            "fresh honeycomb-park must be owner-only 0700, got {:o}",
+            park_mode & 0o777
+        );
+        assert_eq!(
+            slab_mode & 0o077,
+            0,
+            "slab file must be owner-only 0600, got {:o}",
+            slab_mode & 0o777
+        );
+
+        let load = LoadIdentity::unscoped(
+            "w-c3-perm-test",
+            "tok",
+            "tpl",
+            "steps-q8",
+            "attn-c3-perm",
+            FamilyContract {
+                adapter: "test.adapter",
+                backend: "test.backend",
+                snapshot_schema: "test.state.v1",
+                payload_abi: "test.payload.v1",
+                position_policy: "absolute",
+                render_mode: "chat",
+            },
+        );
+        let opened = KvDisk::open(&kv_root, 64 << 20, &load);
+        assert!(
+            opened.is_ok(),
+            "KvDisk::open must succeed after open_locked_slab created kv_root/honeycomb-park: {:?}",
+            opened.err()
+        );
+        drop(opened);
+        drop(slab_file);
+        let _ = std::fs::remove_file(&slab_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn c3_nvme_spill_file_shared_disk_budget_trailing_shrink_corrupt_purge_and_direct_io() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Non-4KiB stride exercises alignment rounding, padding accounting, and extent amplification
+        // when direct I/O activates on a direct-capable local filesystem.
+        let logical_stride = 5_000usize;
+        for req in [DirectIoRequest::DefaultOff, DirectIoRequest::OptIn] {
+            let probe_budget = SharedDiskBudget::partition(64 << 20, None, false);
+            let probe = NvmeSpillFile::open_with_budget(
+                dir.path(),
+                100,
+                logical_stride,
+                None,
+                Some(Arc::clone(&probe_budget)),
+                req,
+            )
+            .expect("open probe");
+            let aligned_stride = probe.aligned_slot_stride_bytes();
+            assert!(aligned_stride >= logical_stride);
+            if probe.direct_io_report().active {
+                let salign = probe.direct_io_report().alignment.stride_align_bytes() as usize;
+                assert_eq!(aligned_stride % salign, 0);
+            } else {
+                assert_eq!(aligned_stride, logical_stride);
+            }
+            drop(probe);
+            assert_eq!(probe_budget.snapshot().honeycomb_used_bytes, 0);
+
+            // Bind two layers to ONE SharedDiskBudget capped at exactly 3 aligned slots.
+            let shared_cap = (aligned_stride as u64) * 3;
+            let budget = SharedDiskBudget::partition(shared_cap, None, false);
+            let mut layer0 = NvmeSpillFile::open_with_budget(
+                dir.path(),
+                1,
+                logical_stride,
+                None,
+                Some(Arc::clone(&budget)),
+                req,
+            )
+            .expect("open layer0");
+            let mut layer1 = NvmeSpillFile::open_with_budget(
+                dir.path(),
+                2,
+                logical_stride,
+                None,
+                Some(Arc::clone(&budget)),
+                req,
+            )
+            .expect("open layer1");
+            assert!(layer0.has_shared_budget());
+            assert!(layer1.has_shared_budget());
+
+            let p0 = vec![0x11u8; logical_stride];
+            let p1 = vec![0x22u8; logical_stride];
+            let p2 = vec![0x33u8; logical_stride - 17];
+            let p3 = vec![0x44u8; logical_stride];
+            let d0: [u8; 32] = Sha256::digest(&p0).into();
+            let d1: [u8; 32] = Sha256::digest(&p1).into();
+            let d2: [u8; 32] = Sha256::digest(&p2).into();
+            let d3: [u8; 32] = Sha256::digest(&p3).into();
+            let c0 = [0xA0u8; 32];
+            let c1 = [0xA1u8; 32];
+            let c2 = [0xA2u8; 32];
+            let c3 = [0xA3u8; 32];
+
+            layer0.write_block(0, c0, 128, &p0, &d0).expect("write b0");
+            layer0.write_block(1, c1, 128, &p1, &d1).expect("write b1");
+            layer1.write_block(0, c2, 111, &p2, &d2).expect("write b2");
+            assert_eq!(budget.snapshot().honeycomb_used_bytes, shared_cap);
+            assert_eq!(budget.snapshot().honeycomb_in_flight_bytes, 0);
+
+            // 4th slot across shared budget must fail closed with MemoryPlan without leaking credits.
+            assert!(
+                matches!(
+                    layer1.write_block(1, c3, 128, &p3, &d3),
+                    Err(EngError::MemoryPlan(_))
+                ),
+                "shared budget must block 4th slot across layers"
+            );
+            assert_eq!(budget.snapshot().honeycomb_used_bytes, shared_cap);
+            assert_eq!(budget.snapshot().honeycomb_in_flight_bytes, 0);
+
+            // Physical accounting separates logical payload, aligned extent, and padding.
+            let acct1 = layer1.physical_accounting();
+            assert_eq!(acct1.logical_payload_bytes, p2.len() as u64);
+            assert_eq!(acct1.aligned_extent_bytes, aligned_stride as u64);
+            assert_eq!(
+                acct1.padding_overhead_bytes,
+                (aligned_stride - p2.len()) as u64
+            );
+            assert_eq!(acct1.reclaimable_bytes, 0);
+
+            // Verified readback matches exact unpadded payload.
+            let (vt2, payload2) = layer1.read_block(0, c2).expect("read b2").expect("present");
+            assert_eq!(vt2, 111);
+            assert_eq!(payload2.kv_rows, p2);
+
+            // Corrupting block 1 on layer0 must fail verification AND purge the corrupt slot,
+            // shrinking trailing physical space and returning 1 slot to SharedDiskBudget.
+            assert!(layer0.corrupt_slot_for_test(1, c1));
+            assert!(layer0.read_block(1, c1).is_err());
+            assert!(
+                !layer0.contains(1, c1),
+                "corrupt slot must be purged on SHA-256 mismatch"
+            );
+            assert_eq!(
+                layer0.physical_file_bytes(),
+                aligned_stride as u64,
+                "trailing purged slot must shrink slab"
+            );
+            assert_eq!(
+                budget.snapshot().honeycomb_used_bytes,
+                (aligned_stride as u64) * 2
+            );
+
+            // Now layer1 can admit the 3rd slot without double reservation.
+            layer1.write_block(1, c3, 128, &p3, &d3).expect("write b3");
+            assert_eq!(budget.snapshot().honeycomb_used_bytes, shared_cap);
+
+            // Failed truncation retains conservative physical accounting until truncate succeeds.
+            layer1.set_inject_truncate_failure(true);
+            assert!(layer1.remove_chunk(1, c3));
+            assert_eq!(
+                budget.snapshot().honeycomb_used_bytes,
+                shared_cap,
+                "failed shrink must retain conservative SharedDiskBudget charge"
+            );
+            assert_eq!(
+                layer1.physical_accounting().reclaimable_bytes,
+                aligned_stride as u64
+            );
+            layer1.set_inject_truncate_failure(false);
+            layer1.reconcile_shrink(0);
+            assert_eq!(
+                budget.snapshot().honeycomb_used_bytes,
+                (aligned_stride as u64) * 2
+            );
+
+            // Dropping layer0 releases its committed bytes cleanly; failed unlink on layer1
+            // conservatively keeps layer1's charge until manual cleanup.
+            drop(layer0);
+            assert_eq!(
+                budget.snapshot().honeycomb_used_bytes,
+                aligned_stride as u64
+            );
+            let leaked_path = layer1.path().to_path_buf();
+            layer1.set_inject_unlink_failure(true);
+            drop(layer1);
+            assert_eq!(
+                budget.snapshot().honeycomb_used_bytes,
+                aligned_stride as u64,
+                "failed unlink must not falsely release SharedDiskBudget bytes"
+            );
+            let _ = std::fs::remove_file(&leaked_path);
+        }
     }
 }
 

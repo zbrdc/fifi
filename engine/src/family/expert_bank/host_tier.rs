@@ -37,6 +37,493 @@ use std::path::Path;
 /// ext4 both accept.
 pub(crate) const SECTOR: u64 = 4096;
 
+/// Environment switch for experimental opt-in `O_DIRECT` / `F_NOCACHE` on mutable Honeycomb and
+/// dormant-stage NVMe spill slabs (`0`/`false`/`off`/`no` explicit rollback, `1`/`true`/`on`/`yes`
+/// opt-in with runtime alignment discovery and structured buffered fallback, unset/`auto`
+/// default-off experimental).
+pub(crate) const HONEYCOMB_NVME_DIRECT_IO_VAR: &str = "FIFI_HONEYCOMB_NVME_DIRECT_IO";
+
+/// Linux `STATX_DIO_READ_ALIGN` mask bit (Linux 6.14+, `<linux/stat.h>`).
+#[cfg(target_os = "linux")]
+const STATX_DIO_READ_ALIGN_MASK: u32 = 0x0002_0000;
+
+/// Operator request state for spill-slab direct I/O.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DirectIoRequest {
+    /// Unset or `auto`: remains default-off experimental until independently qualified.
+    #[default]
+    DefaultOff,
+    /// Explicit opt-in (`1`/`true`/`on`/`yes`): probe filesystem direct-I/O alignment and fall
+    /// back cleanly to buffered I/O with a structured reason if unsupported.
+    OptIn,
+    /// Explicit rollback (`0`/`false`/`off`/`no`): force buffered I/O.
+    ForceBuffered,
+}
+
+/// Parses [`HONEYCOMB_NVME_DIRECT_IO_VAR`] with tri-state fail-closed semantics:
+/// `None` / `"auto"` -> [`DirectIoRequest::DefaultOff`], truthy -> [`DirectIoRequest::OptIn`],
+/// falsy -> [`DirectIoRequest::ForceBuffered`], unrecognized -> `Err(EngError::BadRequest)`.
+pub(crate) fn direct_io_request_from_raw(
+    raw: Option<&str>,
+) -> Result<DirectIoRequest, crate::EngError> {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DirectIoRequest::DefaultOff);
+    };
+    if v.eq_ignore_ascii_case("auto") {
+        return Ok(DirectIoRequest::DefaultOff);
+    }
+    match crate::env_switch::parse_bool_word_yes_no(v) {
+        Some(true) => Ok(DirectIoRequest::OptIn),
+        Some(false) => Ok(DirectIoRequest::ForceBuffered),
+        None => Err(crate::EngError::BadRequest(format!(
+            "{HONEYCOMB_NVME_DIRECT_IO_VAR} accepts auto, 1/true/on/yes, or 0/false/off/no; got {v:?}"
+        ))),
+    }
+}
+
+/// Reads [`HONEYCOMB_NVME_DIRECT_IO_VAR`] from the process environment (fail-closed on invalid
+/// tokens).
+pub(crate) fn direct_io_request_from_env() -> Result<DirectIoRequest, crate::EngError> {
+    match std::env::var(HONEYCOMB_NVME_DIRECT_IO_VAR) {
+        Ok(v) => direct_io_request_from_raw(Some(&v)),
+        Err(std::env::VarError::NotPresent) => Ok(DirectIoRequest::DefaultOff),
+        Err(std::env::VarError::NotUnicode(_)) => Err(crate::EngError::BadRequest(format!(
+            "{HONEYCOMB_NVME_DIRECT_IO_VAR} contains invalid UTF-8"
+        ))),
+    }
+}
+
+/// Independently represented direct-I/O alignment constraints queried from the kernel/filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirectIoAlignment {
+    /// Required memory-buffer pointer alignment in bytes (`stx_dio_mem_align` or probed).
+    pub(crate) mem_align_bytes: usize,
+    /// Required file-offset and transfer-length alignment for direct reads (`stx_dio_read_offset_align`
+    /// when reported by Linux 6.14+, otherwise `stx_dio_offset_align` or probed).
+    pub(crate) read_offset_align_bytes: u64,
+    /// Required file-offset and transfer-length alignment for direct writes (`stx_dio_offset_align`
+    /// or probed).
+    pub(crate) write_offset_align_bytes: u64,
+    /// Filesystem preferred block size (`st_blksize` / `stx_blksize`).
+    pub(crate) fs_block_size_bytes: u64,
+}
+
+impl DirectIoAlignment {
+    /// Unaligned buffered-I/O geometry (`1`-byte alignment, `fs_block_size_bytes` informational).
+    pub(crate) const fn buffered(fs_block_size_bytes: u64) -> Self {
+        Self {
+            mem_align_bytes: 1,
+            read_offset_align_bytes: 1,
+            write_offset_align_bytes: 1,
+            fs_block_size_bytes,
+        }
+    }
+
+    /// Least common multiple of read and write offset alignments so fixed-stride slab offsets
+    /// satisfy both direct-read and direct-write alignment simultaneously.
+    pub(crate) fn stride_align_bytes(&self) -> u64 {
+        fn gcd(mut a: u64, mut b: u64) -> u64 {
+            while b != 0 {
+                let r = a % b;
+                a = b;
+                b = r;
+            }
+            a.max(1)
+        }
+        let r = self.read_offset_align_bytes.max(1);
+        let w = self.write_offset_align_bytes.max(1);
+        let g = gcd(r, w);
+        (r / g).checked_mul(w).unwrap_or_else(|| r.max(w))
+    }
+}
+
+/// Checked round-up of `n` to a multiple of `align` (`align >= 1`).
+pub(crate) fn align_up_checked_u64(n: u64, align: u64) -> Option<u64> {
+    let a = align.max(1);
+    let rem = n % a;
+    if rem == 0 {
+        Some(n)
+    } else {
+        n.checked_add(a - rem)
+    }
+}
+
+/// Checked round-up of `n` to a multiple of `align` (`align >= 1`).
+pub(crate) fn align_up_checked_usize(n: usize, align: u64) -> Option<usize> {
+    let aligned = align_up_checked_u64(n as u64, align)?;
+    usize::try_from(aligned).ok()
+}
+
+/// Provenance of the active direct-I/O alignment geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectIoAlignSource {
+    /// Reported directly by Linux `statx(STATX_DIOALIGN)` (and `STATX_DIO_READ_ALIGN` when set).
+    StatxDioAlign,
+    /// Verified empirically via aligned probe write/read when `STATX_DIOALIGN` was unavailable.
+    ProbeVerified,
+    /// Apple `F_NOCACHE` uncached descriptor (no strict Linux `O_DIRECT` alignment constraint).
+    AppleNoCache,
+    /// Buffered page-cache I/O fallback.
+    FallbackBuffered,
+}
+
+/// Discoverable, machine-readable reason why a spill slab is using buffered I/O instead of direct
+/// I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectIoFallbackReason {
+    /// Unset or `auto` while `FIFI_HONEYCOMB_NVME_DIRECT_IO` remains default-off experimental.
+    ExperimentalDefaultOff,
+    /// Explicitly rolled back via `FIFI_HONEYCOMB_NVME_DIRECT_IO=0|false|off|no`.
+    DisabledByOperator,
+    /// Target OS has no supported direct-I/O / uncached descriptor contract.
+    UnsupportedPlatform,
+    /// Opening the slab with `O_DIRECT` / `F_NOCACHE` was refused by the filesystem or kernel.
+    FilesystemRefused,
+    /// Runtime alignment probe write/read failed on all candidate alignments.
+    AlignmentProbeFailed,
+    /// Aligning the caller's slot stride overflowed address/size bounds.
+    UnalignedGeometry,
+}
+
+impl DirectIoFallbackReason {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExperimentalDefaultOff => "experimental_default_off",
+            Self::DisabledByOperator => "disabled_by_operator",
+            Self::UnsupportedPlatform => "unsupported_platform",
+            Self::FilesystemRefused => "filesystem_refused",
+            Self::AlignmentProbeFailed => "alignment_probe_failed",
+            Self::UnalignedGeometry => "unaligned_geometry",
+        }
+    }
+}
+
+/// Runtime direct-I/O capability and fallback report for a spill slab.
+///
+/// `O_DIRECT` / `F_NOCACHE` bypasses the OS page cache only and **never** establishes durability;
+/// durable metadata/object commits still require explicit `sync_data` / `fsync_dir`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DirectIoProbeReport {
+    pub(crate) active: bool,
+    /// Explicit invariant reminder: direct I/O bypasses page cache only and does not imply `fsync`.
+    pub(crate) direct_io_is_not_durable: bool,
+    pub(crate) alignment: DirectIoAlignment,
+    pub(crate) filesystem: Option<String>,
+    pub(crate) source: DirectIoAlignSource,
+    pub(crate) fallback_reason: Option<DirectIoFallbackReason>,
+}
+
+impl DirectIoProbeReport {
+    pub(crate) fn buffered(
+        fs_block_size_bytes: u64,
+        filesystem: Option<String>,
+        reason: DirectIoFallbackReason,
+    ) -> Self {
+        Self {
+            active: false,
+            direct_io_is_not_durable: true,
+            alignment: DirectIoAlignment::buffered(fs_block_size_bytes),
+            filesystem,
+            source: DirectIoAlignSource::FallbackBuffered,
+            fallback_reason: Some(reason),
+        }
+    }
+}
+
+/// Mutually distinct physical storage accounting for a spill slab.
+///
+/// Never equates `apparent_file_bytes - logical_payload_bytes` with `reclaimable_bytes`:
+/// reclamation requires unfenced, non-active-writer trailing free slots eligible for truncation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SlabPhysicalAccounting {
+    /// Sum of unpadded KV payload bytes across currently live slots.
+    pub(crate) logical_payload_bytes: u64,
+    /// Sum of aligned slot extents across currently live slots (`live_slots * aligned_stride`).
+    pub(crate) aligned_extent_bytes: u64,
+    /// Internal slot padding overhead across live slots (`aligned_extent_bytes - logical_payload_bytes`).
+    pub(crate) padding_overhead_bytes: u64,
+    /// Apparent file size (`st_size` or `high_water_slots * aligned_stride`).
+    pub(crate) apparent_file_bytes: u64,
+    /// Actual filesystem-allocated physical blocks (`st_blocks * 512` on Unix, else apparent size).
+    pub(crate) physical_allocated_bytes: u64,
+    /// Outstanding uncommitted write reservations held in `SharedDiskBudget`.
+    pub(crate) in_flight_reservation_bytes: u64,
+    /// Strictly unfenced, non-active-writer trailing free-slot bytes eligible for `set_len` shrink.
+    pub(crate) reclaimable_bytes: u64,
+}
+
+/// Queries `(apparent_st_size, physical_st_blocks_bytes)` for `file` from OS metadata.
+#[cfg(unix)]
+pub(crate) fn query_file_footprint(file: &File, fallback_apparent: u64) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    match file.metadata() {
+        Ok(meta) => (meta.size(), meta.blocks().saturating_mul(512)),
+        Err(_) => (fallback_apparent, fallback_apparent),
+    }
+}
+
+/// Zero-unsafe dynamically aligned staging buffer for direct I/O (`O_DIRECT` requires buffer
+/// pointers aligned to `mem_align_bytes`, whereas a plain `Vec<u8>` only guarantees alignment 1).
+#[derive(Clone, Debug)]
+pub(crate) struct AlignedIoBuffer {
+    raw: Vec<u8>,
+    align: usize,
+    head: usize,
+    len: usize,
+}
+
+impl Default for AlignedIoBuffer {
+    fn default() -> Self {
+        Self::with_alignment(SECTOR as usize)
+    }
+}
+
+impl AlignedIoBuffer {
+    /// Creates an empty aligned buffer targeting `align`-byte pointer alignment (`align >= 1`).
+    pub(crate) fn with_alignment(align: usize) -> Self {
+        Self {
+            raw: Vec::new(),
+            align: align.max(1),
+            head: 0,
+            len: 0,
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn alignment(&self) -> usize {
+        self.align
+    }
+
+    /// Returns a `bytes`-long mutable slice whose start pointer is a multiple of `self.align`,
+    /// growing `self.raw` only when needed.
+    pub(crate) fn window_mut(&mut self, bytes: usize) -> &mut [u8] {
+        let align = self.align.max(1);
+        let need = bytes.saturating_add(align.saturating_sub(1));
+        if self.raw.len() < need {
+            self.raw.resize(need, 0);
+        }
+        let addr = self.raw.as_ptr() as usize;
+        let head = if align <= 1 {
+            0
+        } else {
+            (align - (addr % align)) % align
+        };
+        self.head = head;
+        self.len = bytes;
+        &mut self.raw[head..head + bytes]
+    }
+
+    /// Returns the active aligned window previously initialized via [`Self::window_mut`].
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.raw[self.head..self.head + self.len]
+    }
+}
+
+/// Queries the kernel for exact direct-I/O alignment constraints on `file` via Linux
+/// `statx(STATX_DIOALIGN | STATX_DIO_READ_ALIGN)`.
+#[cfg(target_os = "linux")]
+pub(crate) fn query_direct_io_alignment(
+    file: &File,
+) -> Option<(DirectIoAlignment, DirectIoAlignSource)> {
+    use rustix::fs::{AtFlags, StatxFlags};
+    let mask = StatxFlags::DIOALIGN
+        | StatxFlags::BASIC_STATS
+        | StatxFlags::from_bits_retain(STATX_DIO_READ_ALIGN_MASK);
+    let stx = rustix::fs::statx(file, "", AtFlags::EMPTY_PATH, mask).ok()?;
+    let fs_blk = u64::from(stx.stx_blksize).max(512);
+    if (stx.stx_mask & StatxFlags::DIOALIGN.bits()) != 0
+        && stx.stx_dio_mem_align > 0
+        && stx.stx_dio_offset_align > 0
+    {
+        let write_align = u64::from(stx.stx_dio_offset_align);
+        let read_align = if (stx.stx_mask & STATX_DIO_READ_ALIGN_MASK) != 0
+            && stx.stx_dio_read_offset_align > 0
+        {
+            u64::from(stx.stx_dio_read_offset_align)
+        } else {
+            write_align
+        };
+        return Some((
+            DirectIoAlignment {
+                mem_align_bytes: stx.stx_dio_mem_align as usize,
+                read_offset_align_bytes: read_align,
+                write_offset_align_bytes: write_align,
+                fs_block_size_bytes: fs_blk,
+            },
+            DirectIoAlignSource::StatxDioAlign,
+        ));
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn probe_direct_rw_candidate(
+    direct_file: &File,
+    truncate_fd: &File,
+    align: DirectIoAlignment,
+) -> bool {
+    use std::os::unix::fs::FileExt;
+    let probe_len = usize::try_from(align.stride_align_bytes()).unwrap_or(0);
+    if probe_len == 0 || probe_len > 65_536 {
+        return false;
+    }
+    let mut wbuf = AlignedIoBuffer::with_alignment(align.mem_align_bytes);
+    let wslice = wbuf.window_mut(probe_len);
+    for (i, b) in wslice.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(31)) ^ 0xA5) as u8;
+    }
+    let write_ok = direct_file.write_all_at(wslice, 0).is_ok();
+    let mut rbuf = AlignedIoBuffer::with_alignment(align.mem_align_bytes);
+    let rslice = rbuf.window_mut(probe_len);
+    let read_ok = write_ok && direct_file.read_exact_at(rslice, 0).is_ok();
+    let matched = read_ok && rslice == wbuf.as_slice();
+    let _ = truncate_fd.set_len(0);
+    matched
+}
+
+/// Opens a direct-I/O handle on a freshly created, empty mutable spill slab at `path` when
+/// `request == DirectIoRequest::OptIn`, dynamically querying kernel alignment constraints and
+/// verifying them with a live write/readback probe before truncating back to 0.
+///
+/// Immutable checkpoint weight shards must never pass through this write-probe path; they use
+/// read-only [`open_direct`].
+#[cfg(unix)]
+pub(crate) fn open_slab_direct_rw(
+    path: &Path,
+    existing_fd: &File,
+    request: DirectIoRequest,
+) -> (Option<File>, DirectIoProbeReport) {
+    use std::os::unix::fs::MetadataExt;
+    let fs_blk = existing_fd
+        .metadata()
+        .map(|m| m.blksize().max(512))
+        .unwrap_or(SECTOR);
+    let fs_name = filesystem_of(path);
+    match request {
+        DirectIoRequest::DefaultOff => {
+            return (
+                None,
+                DirectIoProbeReport::buffered(
+                    fs_blk,
+                    fs_name,
+                    DirectIoFallbackReason::ExperimentalDefaultOff,
+                ),
+            );
+        }
+        DirectIoRequest::ForceBuffered => {
+            return (
+                None,
+                DirectIoProbeReport::buffered(
+                    fs_blk,
+                    fs_name,
+                    DirectIoFallbackReason::DisabledByOperator,
+                ),
+            );
+        }
+        DirectIoRequest::OptIn => {}
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let open_res = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags((OFlags::DIRECT | OFlags::NOFOLLOW).bits() as i32)
+            .open(path);
+        let Ok(direct_file) = open_res else {
+            return (
+                None,
+                DirectIoProbeReport::buffered(
+                    fs_blk,
+                    fs_name,
+                    DirectIoFallbackReason::FilesystemRefused,
+                ),
+            );
+        };
+        let mut candidates: Vec<(DirectIoAlignment, DirectIoAlignSource)> = Vec::new();
+        if let Some((statx_align, src)) = query_direct_io_alignment(&direct_file) {
+            candidates.push((statx_align, src));
+        }
+        for cand in [fs_blk, 4096, 8192, 16384, 512] {
+            if cand == 0 || !cand.is_power_of_two() {
+                continue;
+            }
+            let a = DirectIoAlignment {
+                mem_align_bytes: cand as usize,
+                read_offset_align_bytes: cand,
+                write_offset_align_bytes: cand,
+                fs_block_size_bytes: fs_blk,
+            };
+            if !candidates.iter().any(|(existing, _)| *existing == a) {
+                candidates.push((a, DirectIoAlignSource::ProbeVerified));
+            }
+        }
+        for (align, source) in candidates {
+            if probe_direct_rw_candidate(&direct_file, existing_fd, align) {
+                return (
+                    Some(direct_file),
+                    DirectIoProbeReport {
+                        active: true,
+                        direct_io_is_not_durable: true,
+                        alignment: align,
+                        filesystem: fs_name,
+                        source,
+                        fallback_reason: None,
+                    },
+                );
+            }
+        }
+        (
+            None,
+            DirectIoProbeReport::buffered(
+                fs_blk,
+                fs_name,
+                DirectIoFallbackReason::AlignmentProbeFailed,
+            ),
+        )
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let open_res = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(path);
+        match open_res {
+            Ok(file) if rustix::fs::fcntl_nocache(&file, true).is_ok() => (
+                Some(file),
+                DirectIoProbeReport {
+                    active: true,
+                    direct_io_is_not_durable: true,
+                    alignment: DirectIoAlignment::buffered(fs_blk),
+                    filesystem: fs_name,
+                    source: DirectIoAlignSource::AppleNoCache,
+                    fallback_reason: None,
+                },
+            ),
+            _ => (
+                None,
+                DirectIoProbeReport::buffered(
+                    fs_blk,
+                    fs_name,
+                    DirectIoFallbackReason::FilesystemRefused,
+                ),
+            ),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    {
+        (
+            None,
+            DirectIoProbeReport::buffered(
+                fs_blk,
+                fs_name,
+                DirectIoFallbackReason::UnsupportedPlatform,
+            ),
+        )
+    }
+}
+
 /// The direct-read open flag comes from rustix's per-target tables:
 /// the numeric `O_DIRECT` value differs between Linux archs (x86_64
 /// 0o040000, aarch64 0o200000), so no literal is written here. The
@@ -720,8 +1207,10 @@ pub(crate) mod tests {
     }
 
     use super::{
-        AdmitOutcome, CopyFence, HostTierLru, ImmediateFence, ODirectRing, SECTOR,
-        align_down_sector, align_up_sector, aligned_span, open_direct,
+        AdmitOutcome, AlignedIoBuffer, CopyFence, DirectIoAlignment, DirectIoFallbackReason,
+        DirectIoRequest, HostTierLru, ImmediateFence, ODirectRing, SECTOR, align_down_sector,
+        align_up_checked_u64, align_up_checked_usize, align_up_sector, aligned_span,
+        direct_io_request_from_raw, open_direct, open_slab_direct_rw,
     };
     use std::num::{NonZeroU64, NonZeroUsize};
 
@@ -1019,5 +1508,114 @@ pub(crate) mod tests {
         assert!(HostTierLru::from_fill(1, 3, &short).is_err());
         let twice = vec![vec![10, 10, 11]];
         assert!(HostTierLru::from_fill(1, 3, &twice).is_err());
+    }
+
+    #[test]
+    fn c3_direct_io_tri_state_switch_is_default_off_and_fails_closed() {
+        assert_eq!(
+            direct_io_request_from_raw(None).unwrap(),
+            DirectIoRequest::DefaultOff
+        );
+        assert_eq!(
+            direct_io_request_from_raw(Some("")).unwrap(),
+            DirectIoRequest::DefaultOff
+        );
+        assert_eq!(
+            direct_io_request_from_raw(Some("auto")).unwrap(),
+            DirectIoRequest::DefaultOff
+        );
+        for truthy in ["1", "true", "on", "yes", "TRUE"] {
+            assert_eq!(
+                direct_io_request_from_raw(Some(truthy)).unwrap(),
+                DirectIoRequest::OptIn
+            );
+        }
+        for falsy in ["0", "false", "off", "no", "OFF"] {
+            assert_eq!(
+                direct_io_request_from_raw(Some(falsy)).unwrap(),
+                DirectIoRequest::ForceBuffered
+            );
+        }
+        assert!(direct_io_request_from_raw(Some("sometimes")).is_err());
+    }
+
+    #[test]
+    fn c3_direct_io_alignment_lcm_checked_overflow_and_aligned_io_buffer() {
+        let asym = DirectIoAlignment {
+            mem_align_bytes: 512,
+            read_offset_align_bytes: 512,
+            write_offset_align_bytes: 4096,
+            fs_block_size_bytes: 4096,
+        };
+        assert_eq!(asym.stride_align_bytes(), 4096);
+        assert_eq!(align_up_checked_u64(0, 4096), Some(0));
+        assert_eq!(align_up_checked_u64(4096, 4096), Some(4096));
+        assert_eq!(align_up_checked_u64(4097, 4096), Some(8192));
+        assert_eq!(align_up_checked_u64(u64::MAX, 4096), None);
+        assert_eq!(align_up_checked_usize(usize::MAX, 4096), None);
+
+        for align in [512usize, 4096, 8192] {
+            let mut buf = AlignedIoBuffer::with_alignment(align);
+            assert_eq!(buf.alignment(), align);
+            let w = buf.window_mut(align + 137);
+            assert_eq!(w.len(), align + 137);
+            assert_eq!(
+                (w.as_ptr() as usize) % align,
+                0,
+                "AlignedIoBuffer pointer must satisfy runtime mem_align={align}"
+            );
+            w[0] = 0x5A;
+            w[align + 136] = 0xA5;
+            assert_eq!(buf.as_slice()[0], 0x5A);
+            assert_eq!(buf.as_slice()[align + 136], 0xA5);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn c3_direct_io_slab_probe_discovers_alignment_or_records_fallback_reason() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("probe.slab");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create slab");
+
+        let (df_off, rep_off) = open_slab_direct_rw(&path, &file, DirectIoRequest::DefaultOff);
+        assert!(df_off.is_none());
+        assert!(!rep_off.active);
+        assert_eq!(
+            rep_off.fallback_reason,
+            Some(DirectIoFallbackReason::ExperimentalDefaultOff)
+        );
+        assert!(rep_off.direct_io_is_not_durable);
+
+        let (df_rb, rep_rb) = open_slab_direct_rw(&path, &file, DirectIoRequest::ForceBuffered);
+        assert!(df_rb.is_none());
+        assert!(!rep_rb.active);
+        assert_eq!(
+            rep_rb.fallback_reason,
+            Some(DirectIoFallbackReason::DisabledByOperator)
+        );
+
+        let (df_opt, rep_opt) = open_slab_direct_rw(&path, &file, DirectIoRequest::OptIn);
+        assert!(rep_opt.direct_io_is_not_durable);
+        if rep_opt.active {
+            assert!(df_opt.is_some());
+            assert!(rep_opt.fallback_reason.is_none());
+            assert!(rep_opt.alignment.mem_align_bytes >= 1);
+            assert!(rep_opt.alignment.read_offset_align_bytes >= 1);
+            assert!(rep_opt.alignment.write_offset_align_bytes >= 1);
+            assert_eq!(
+                file.metadata().expect("stat").len(),
+                0,
+                "probe must truncate empty slab back to 0 bytes"
+            );
+        } else {
+            assert!(df_opt.is_none());
+            assert!(rep_opt.fallback_reason.is_some());
+        }
     }
 }
