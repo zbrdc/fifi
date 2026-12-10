@@ -388,6 +388,18 @@ pub(crate) mod verify;
 )]
 pub(crate) mod walk;
 
+/// The phase clock of a step: the device time and the host time of each phase, one shared
+/// timing event behind every mark. The clock itself builds with the CUDA backend; the phases
+/// and their totals are plain host code.
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    allow(
+        dead_code,
+        reason = "the phases and the totals of the step clock are read by the CUDA step owners and by their tests; the allow covers host builds without the CUDA backend"
+    )
+)]
+pub(crate) mod phase_clock;
+
 /// Pure geometry gate for `Int8G32` step attention: group 4 or 8 at head dimension 256,
 /// or group 8 or 16 at head dimension 128.
 #[cfg_attr(

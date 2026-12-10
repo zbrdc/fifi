@@ -378,6 +378,7 @@ impl DeviceBuffer {
         offset: usize,
         out: &mut [u8],
     ) -> Result<(), EngError> {
+        super::stream::note_blocking();
         let vmm_lease = self.acquire_sync_vmm_lease(stream, "read", offset, out.len())?;
         self.io_range_with_lease(stream, "read", offset, out.len(), vmm_lease.as_ref())?;
         #[cfg(test)]
@@ -433,6 +434,7 @@ impl DeviceBuffer {
         offset: usize,
         bytes: &[u8],
     ) -> Result<(), EngError> {
+        super::stream::note_blocking();
         let vmm_lease = self.acquire_sync_vmm_lease(stream, "write", offset, bytes.len())?;
         self.io_range_with_lease(stream, "write", offset, bytes.len(), vmm_lease.as_ref())?;
         let mut staging = pageable_staging(bytes.len())?;

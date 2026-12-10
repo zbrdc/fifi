@@ -35,7 +35,8 @@ use std::{
 use super::DESTROY_CALLS;
 use super::graph::{self, ensure_closed, run_or_defer};
 use super::{
-    CudaContext, LIVE_EVENTS, LIVE_STREAMS, STREAM_IDS, device_error, enter_on, select_device,
+    BLOCKING_CALLS, CudaContext, LIVE_EVENTS, LIVE_STREAMS, STREAM_IDS, device_error, enter_on,
+    select_device,
 };
 use crate::EngError;
 use crate::kernels::cuda::guard::{DispatchGuard, Lease};
@@ -187,6 +188,7 @@ impl DeviceStream {
     /// Blocks until all work queued on this stream has finished. A fault in
     /// that work surfaces here and latches the backend.
     pub(crate) fn synchronize(&self) -> Result<(), EngError> {
+        note_blocking();
         ensure_usable(&TERMINAL)?;
         ensure_closed("a stream synchronize")?;
         let raw = self.raw()?;
@@ -210,6 +212,17 @@ impl DeviceStream {
     #[cfg(test)]
     pub(crate) fn enqueued(&self) -> u64 {
         self.enqueued.get()
+    }
+
+    /// The operations enqueued on this stream since it was created, the marks of a step phase
+    /// clock among them.
+    pub(crate) fn operations(&self) -> u64 {
+        self.enqueued.get()
+    }
+
+    /// The host calls that blocked on the device since the process started.
+    pub(crate) fn blocking_calls() -> u64 {
+        BLOCKING_CALLS.load(Ordering::Relaxed)
     }
 
     /// The process-unique id of the stream, from 1.
@@ -250,6 +263,7 @@ impl DeviceStream {
 impl DeviceEvent {
     /// Blocks the host until the last record of this event has completed.
     pub(crate) fn synchronize(&self) -> Result<(), EngError> {
+        note_blocking();
         ensure_usable(&TERMINAL)?;
         ensure_closed("an event synchronize")?;
         self.ensure_host_waitable()?;
@@ -449,3 +463,9 @@ impl Drop for DeviceEvent {
 
 #[cfg(test)]
 mod tests;
+
+/// Counts a host call that blocks on the device: one relaxed addition, read by the step phase
+/// clock.
+pub(super) fn note_blocking() {
+    BLOCKING_CALLS.fetch_add(1, Ordering::Relaxed);
+}

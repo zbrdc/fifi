@@ -135,6 +135,10 @@ static LIVE_PINNED: AtomicUsize = AtomicUsize::new(0);
 /// The last stream id handed out. Ids start at 1, so 0 names no stream.
 static STREAM_IDS: AtomicU64 = AtomicU64::new(0);
 
+/// Host calls that blocked on the device since the process started: stream and event waits and
+/// the blocking pageable copies of the buffers. The step phase clock reports them per step.
+static BLOCKING_CALLS: AtomicU64 = AtomicU64::new(0);
+
 /// Live executable graphs of this process. An owner skipped after a terminal
 /// failure stays counted.
 static LIVE_GRAPHS: AtomicUsize = AtomicUsize::new(0);
