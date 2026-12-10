@@ -2980,6 +2980,21 @@ mod tests {
         assert!(plan_in_place_tail_evacuation(4, &[Some(0), Some(0)], &[0]).is_err());
         assert!(plan_in_place_tail_evacuation(4, &[Some(4)], &[0]).is_err());
         assert!(plan_in_place_tail_evacuation(4, &[Some(0)], &[1, 1]).is_err());
+        assert!(plan_in_place_tail_evacuation(4, &[Some(0)], &[4]).is_err());
+        assert!(
+            plan_in_place_tail_evacuation(4, &[Some(0), Some(1), Some(2), Some(3), None], &[0])
+                .is_err()
+        );
+        assert!(plan_in_place_tail_evacuation(4, &[Some(0)], &[0, 1, 2, 3, 4]).is_err());
+        let empty_evac = plan_in_place_tail_evacuation(0, &[], &[]).expect("n_experts == 0 evac");
+        assert!(empty_evac.d2d_copies.is_empty());
+        assert!(empty_evac.host_uploads.is_empty());
+        assert!(empty_evac.new_slot_to_expert.is_empty());
+        let max_u16_n = usize::from(u16::MAX) + 1;
+        assert!(plan_in_place_tail_evacuation(max_u16_n, &[], &[]).is_ok());
+        assert!(plan_in_place_tail_evacuation(max_u16_n + 1, &[], &[]).is_err());
+        assert!(plan_in_place_identity_cycles(max_u16_n, &[]).is_ok());
+        assert!(plan_in_place_identity_cycles(max_u16_n + 1, &[]).is_err());
         assert!(plan_in_place_identity_cycles(4, &[Some(2), Some(2)]).is_err());
         assert!(
             plan_in_place_identity_cycles(4, &[Some(0), Some(1), Some(2), Some(3), Some(0)])

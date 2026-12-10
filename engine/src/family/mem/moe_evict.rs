@@ -1454,6 +1454,15 @@ pub(crate) enum MigrationInfeasibility {
         kept: usize,
         top_k: usize,
     },
+    TargetSlotsExceedExperts {
+        layer: usize,
+        kept: usize,
+        n_experts: usize,
+    },
+    InvalidVmmGeometry {
+        layer: usize,
+        detail: &'static str,
+    },
     ActiveReaders {
         layer: usize,
         readers: u32,
@@ -1472,6 +1481,11 @@ pub(crate) enum MigrationInfeasibility {
         delta_required_bytes: u64,
     },
     InsufficientVramForGrowth {
+        layer: usize,
+        available_bytes: u64,
+        required_bytes: u64,
+    },
+    InsufficientVramForShrinkMetadata {
         layer: usize,
         available_bytes: u64,
         required_bytes: u64,
@@ -1506,12 +1520,16 @@ impl MigrationInfeasibility {
     /// Machine-readable reason code for bounded allowlisted tracing.
     pub(crate) const fn reason_str(self) -> &'static str {
         match self {
-            Self::InvalidTargetSlots { .. } => "invalid_target_slots",
+            Self::InvalidTargetSlots { .. } | Self::TargetSlotsExceedExperts { .. } => {
+                "invalid_target_slots"
+            }
+            Self::InvalidVmmGeometry { .. } => "invalid_vmm_geometry",
             Self::ActiveReaders { .. } => "active_readers",
             Self::InsufficientHostRamForStaging { .. } => "insufficient_host_ram_staging",
             Self::InsufficientVramForStaging { .. } => "insufficient_vram_staging",
             Self::InsufficientVramForRestore { .. } => "insufficient_vram_restore",
             Self::InsufficientVramForGrowth { .. } => "insufficient_vram_growth",
+            Self::InsufficientVramForShrinkMetadata { .. } => "insufficient_vram_shrink_metadata",
             Self::LowVramShrinkDisabled { .. } => "low_vram_shrink_disabled",
             Self::InsufficientVramForLowVramShrink { .. } => "insufficient_vram_low_vram_shrink",
             Self::InsufficientHostRamForMigration { .. } => "insufficient_host_ram_migration",
@@ -1527,6 +1545,16 @@ impl MigrationInfeasibility {
         match self {
             Self::InvalidTargetSlots { layer, kept, top_k } => EngError::BadRequest(format!(
                 "expert_store: layer {layer} kept {kept} < top_k {top_k}"
+            )),
+            Self::TargetSlotsExceedExperts {
+                layer,
+                kept,
+                n_experts,
+            } => EngError::BadRequest(format!(
+                "expert_store: layer {layer} kept {kept} > n_experts {n_experts}"
+            )),
+            Self::InvalidVmmGeometry { layer, detail } => EngError::BadRequest(format!(
+                "expert_store: layer {layer} invalid VMM in-place geometry: {detail}"
             )),
             Self::ActiveReaders { layer, readers } => EngError::MemoryPlan(format!(
                 "expert_store: layer {layer} has {readers} active pinned reader(s)"
@@ -1556,6 +1584,13 @@ impl MigrationInfeasibility {
                 required_bytes,
             } => EngError::MemoryPlan(format!(
                 "expert_store: insufficient usable VRAM ({available_bytes} B) to grow compacted layer {layer} ({required_bytes} B)"
+            )),
+            Self::InsufficientVramForShrinkMetadata {
+                layer,
+                available_bytes,
+                required_bytes,
+            } => EngError::MemoryPlan(format!(
+                "expert_store: insufficient usable VRAM ({available_bytes} B) for VMM shrink slot metadata on layer {layer} ({required_bytes} B)"
             )),
             Self::LowVramShrinkDisabled {
                 layer,
@@ -1641,6 +1676,49 @@ impl VmmInPlaceLayerGeometry {
         Some(total)
     }
 
+    /// Validates structural VMM invariants fail-closed against the owning layer candidate and
+    /// computes the exact granule-aligned physical bytes mapped for `target_slots`.
+    pub(crate) fn validate_and_mapped_bytes(
+        self,
+        layer: usize,
+        n_experts: usize,
+        expert_bytes: u64,
+        target_slots: usize,
+    ) -> Result<u64, MigrationInfeasibility> {
+        if self.granule_bytes == 0 {
+            return Err(MigrationInfeasibility::InvalidVmmGeometry {
+                layer,
+                detail: "granule_bytes must be non-zero",
+            });
+        }
+        if self.current_slots > n_experts {
+            return Err(MigrationInfeasibility::InvalidVmmGeometry {
+                layer,
+                detail: "current_slots exceeds n_experts",
+            });
+        }
+        let slice_sum = self
+            .stack_slice_bytes
+            .iter()
+            .try_fold(0u64, |acc, &s| acc.checked_add(s))
+            .ok_or(MigrationInfeasibility::InvalidVmmGeometry {
+                layer,
+                detail: "stack_slice_bytes sum overflowed u64",
+            })?;
+        if slice_sum != expert_bytes || (expert_bytes > 0 && slice_sum == 0) {
+            return Err(MigrationInfeasibility::InvalidVmmGeometry {
+                layer,
+                detail: "stack_slice_bytes sum must equal expert_bytes",
+            });
+        }
+        self.bank_mapped_bytes_for_slots(target_slots).ok_or(
+            MigrationInfeasibility::InvalidVmmGeometry {
+                layer,
+                detail: "VMM mapped bank byte calculation overflowed",
+            },
+        )
+    }
+
     /// Physical VMM bytes stranded in trailing partial granules across all stacks at `slots`.
     pub(crate) fn stranded_bytes_for_slots(self, slots: usize) -> Option<u64> {
         let mapped = self.bank_mapped_bytes_for_slots(slots)?;
@@ -1672,19 +1750,54 @@ pub(crate) struct LayerMigrationCandidate {
 
 #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
 impl LayerMigrationCandidate {
-    /// Destination device allocation bytes for this layer (`full_bytes` for Full, `new_bytes +
-    /// slot_row_bytes` for Compacted; rounded per stack to runtime VMM granularity when
-    /// `vmm_in_place` is active, keeping `slot_row_bytes` unrounded as a conventional buffer).
-    pub(crate) fn destination_vram_bytes(self) -> u64 {
-        let bank = self
-            .vmm_in_place
-            .and_then(|vmm| vmm.bank_mapped_bytes_for_slots(self.target_slots))
-            .unwrap_or_else(|| self.expert_bytes.saturating_mul(self.target_slots as u64));
-        if self.target_slots == self.n_experts {
-            bank
+    /// Authoritative current device allocation bytes for this layer: when `vmm_in_place` is
+    /// present, derives directly from `current_mapped_bank_bytes` plus `slot_row_bytes` (only when
+    /// currently compacted) so `slot_row_bytes` is never double-deducted or inconsistent with
+    /// [`Self::checked_destination_vram_bytes`].
+    pub(crate) fn effective_old_vram_bytes(self) -> u64 {
+        if let Some(vmm) = self.vmm_in_place {
+            if self.already_full {
+                vmm.current_mapped_bank_bytes
+            } else {
+                vmm.current_mapped_bank_bytes
+                    .saturating_add(self.slot_row_bytes)
+            }
         } else {
-            bank.saturating_add(self.slot_row_bytes)
+            self.old_vram_bytes
         }
+    }
+
+    /// Checked destination device allocation bytes for this layer (`full_bytes` for Full,
+    /// `new_bytes + slot_row_bytes` for Compacted; rounded per stack to runtime VMM granularity
+    /// when `vmm_in_place` is active, failing closed on invalid or overflowing VMM geometry).
+    pub(crate) fn checked_destination_vram_bytes(self) -> Result<u64, MigrationInfeasibility> {
+        let bank = if let Some(vmm) = self.vmm_in_place {
+            vmm.validate_and_mapped_bytes(
+                self.layer,
+                self.n_experts,
+                self.expert_bytes,
+                self.target_slots,
+            )?
+        } else {
+            self.expert_bytes.saturating_mul(self.target_slots as u64)
+        };
+        if self.target_slots == self.n_experts {
+            Ok(bank)
+        } else {
+            Ok(bank.saturating_add(self.slot_row_bytes))
+        }
+    }
+
+    /// Destination device allocation bytes for conventional (non-VMM) paths.
+    pub(crate) fn destination_vram_bytes(self) -> u64 {
+        self.checked_destination_vram_bytes().unwrap_or_else(|_| {
+            let bank = self.expert_bytes.saturating_mul(self.target_slots as u64);
+            if self.target_slots == self.n_experts {
+                bank
+            } else {
+                bank.saturating_add(self.slot_row_bytes)
+            }
+        })
     }
 }
 
@@ -1771,21 +1884,50 @@ pub(crate) fn decide_layer_migration_mode(
             top_k: cand.top_k,
         });
     }
+    if cand.target_slots > cand.n_experts {
+        return Err(MigrationInfeasibility::TargetSlotsExceedExperts {
+            layer: cand.layer,
+            kept: cand.target_slots,
+            n_experts: cand.n_experts,
+        });
+    }
     if cand.active_readers > 0 {
         return Err(MigrationInfeasibility::ActiveReaders {
             layer: cand.layer,
             readers: cand.active_readers,
         });
     }
+    // Fail closed on any invalid or overflowing VMM geometry before choosing any path: never fall
+    // through silently to conventional FastD2d* / HostStaged* when VMM backing is declared.
+    let vmm_target_mapped = match cand.vmm_in_place {
+        Some(vmm) => Some((
+            vmm,
+            vmm.validate_and_mapped_bytes(
+                cand.layer,
+                cand.n_experts,
+                cand.expert_bytes,
+                cand.target_slots,
+            )?,
+        )),
+        None => None,
+    };
     if cand.target_slots == cand.n_experts {
         if cand.already_full {
             return Ok(LayerMigrationMode::Noop);
         }
-        if let Some(vmm) = cand.vmm_in_place
-            && let Some(full_mapped) = vmm.bank_mapped_bytes_for_slots(cand.n_experts)
-        {
+        if let Some((vmm, full_mapped)) = vmm_target_mapped {
             let delta_bytes = full_mapped.saturating_sub(vmm.current_mapped_bank_bytes);
-            let delta_req = delta_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
+            // A non-identity full permutation with 0 evicted slots (`current_slots >= n_experts`)
+            // requires 1 external expert scratch buffer during cycle breaking; compacted restores
+            // (`current_slots < n_experts`) reuse an evicted in-bank slot with zero extra scratch.
+            let scratch_bytes = if vmm.current_slots >= cand.n_experts {
+                cand.expert_bytes
+            } else {
+                0
+            };
+            let delta_req = delta_bytes
+                .saturating_add(scratch_bytes)
+                .saturating_add(D2D_COMPACT_HEADROOM_BYTES);
             if avail_vram_bytes >= delta_req {
                 return Ok(LayerMigrationMode::VmmInPlaceFull);
             }
@@ -1820,9 +1962,7 @@ pub(crate) fn decide_layer_migration_mode(
         return Ok(LayerMigrationMode::HostStagedFullRestore);
     }
 
-    if let Some(vmm) = cand.vmm_in_place
-        && let Some(new_mapped) = vmm.bank_mapped_bytes_for_slots(cand.target_slots)
-    {
+    if let Some((vmm, new_mapped)) = vmm_target_mapped {
         let slot_row_extra = if cand.already_full {
             cand.slot_row_bytes
         } else {
@@ -1843,7 +1983,7 @@ pub(crate) fn decide_layer_migration_mode(
                 });
             }
             if avail_vram_bytes < slot_row_extra {
-                return Err(MigrationInfeasibility::InsufficientVramForGrowth {
+                return Err(MigrationInfeasibility::InsufficientVramForShrinkMetadata {
                     layer: cand.layer,
                     available_bytes: avail_vram_bytes,
                     required_bytes: slot_row_extra,
@@ -1942,7 +2082,8 @@ pub(crate) fn assess_migration_plan_feasibility(
             Ok(LayerMigrationMode::Noop) => {}
             Ok(mode) => {
                 executable_layers += 1;
-                let dest = cand.destination_vram_bytes();
+                let dest = cand.checked_destination_vram_bytes()?;
+                let old_vram = cand.effective_old_vram_bytes();
                 let moved = match (mode, cand.vmm_in_place) {
                     (LayerMigrationMode::VmmInPlaceCompact, Some(vmm)) => cand
                         .expert_bytes
@@ -1954,7 +2095,7 @@ pub(crate) fn assess_migration_plan_feasibility(
                     _ => dest,
                 };
                 estimated_migration_bytes = estimated_migration_bytes.saturating_add(moved);
-                let delta = i128::from(cand.old_vram_bytes) - i128::from(dest);
+                let delta = i128::from(old_vram) - i128::from(dest);
                 gross_vram_delta = (i128::from(gross_vram_delta) + delta)
                     .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
                     as i64;
@@ -7749,5 +7890,312 @@ mod tests {
             decide_layer_migration_mode(cross_grow, 75 << 20, false, |_| true),
             Err(MigrationInfeasibility::InsufficientVramForGrowth { layer: 0, .. })
         ));
+
+        // 8. Fail-closed invalid VMM geometry (B1): granule_bytes == 0, overflowing stack_slice
+        //    rounding, zero/mismatched stack_slice_bytes, and current_slots > n_experts MUST fail
+        //    closed with InvalidVmmGeometry rather than falling through to FastD2d* / HostStaged*.
+        let zero_granule = make_cand(
+            0,
+            232,
+            Some(VmmInPlaceLayerGeometry {
+                granule_bytes: 0,
+                ..full_vmm
+            }),
+        );
+        assert!(matches!(
+            decide_layer_migration_mode(zero_granule, 500 << 20, false, |_| true),
+            Err(MigrationInfeasibility::InvalidVmmGeometry { layer: 0, .. })
+        ));
+        assert!(matches!(
+            decide_layer_migration_mode(zero_granule, 120 << 20, false, |_| true),
+            Err(MigrationInfeasibility::InvalidVmmGeometry { layer: 0, .. })
+        ));
+
+        let overflow_granule = make_cand(
+            0,
+            232,
+            Some(VmmInPlaceLayerGeometry {
+                granule_bytes: 1u64 << 63,
+                ..full_vmm
+            }),
+        );
+        assert!(matches!(
+            decide_layer_migration_mode(overflow_granule, 500 << 20, false, |_| true),
+            Err(MigrationInfeasibility::InvalidVmmGeometry { layer: 0, .. })
+        ));
+
+        let zero_slices = make_cand(
+            0,
+            255,
+            Some(VmmInPlaceLayerGeometry {
+                stack_slice_bytes: [0, 0, 0],
+                ..full_vmm
+            }),
+        );
+        assert!(matches!(
+            decide_layer_migration_mode(zero_slices, 500 << 20, false, |_| true),
+            Err(MigrationInfeasibility::InvalidVmmGeometry { layer: 0, .. })
+        ));
+
+        let mismatched_slices = make_cand(
+            0,
+            232,
+            Some(VmmInPlaceLayerGeometry {
+                stack_slice_bytes: [slice, slice, 0],
+                ..full_vmm
+            }),
+        );
+        assert!(matches!(
+            decide_layer_migration_mode(mismatched_slices, 500 << 20, false, |_| true),
+            Err(MigrationInfeasibility::InvalidVmmGeometry { layer: 0, .. })
+        ));
+
+        let oob_current = make_cand(
+            0,
+            232,
+            Some(VmmInPlaceLayerGeometry {
+                current_slots: 257,
+                ..full_vmm
+            }),
+        );
+        assert!(matches!(
+            decide_layer_migration_mode(oob_current, 500 << 20, false, |_| true),
+            Err(MigrationInfeasibility::InvalidVmmGeometry { layer: 0, .. })
+        ));
+
+        // 9. Upper-bound target_slots > n_experts (B2) fails closed rather than allocating past
+        //    the fixed [0..n_experts) VMM VA reservation.
+        let oob_target = make_cand(0, 257, Some(full_vmm));
+        assert!(matches!(
+            decide_layer_migration_mode(oob_target, 500 << 20, false, |_| true),
+            Err(MigrationInfeasibility::TargetSlotsExceedExperts {
+                layer: 0,
+                kept: 257,
+                n_experts: 256,
+            })
+        ));
+
+        // 10. 0-evicted non-identity full permutation (B2): current_slots == n_experts with
+        //     already_full == false requires 1 external expert scratch buffer in VmmInPlaceFull.
+        let full_perm_restore = LayerMigrationCandidate {
+            already_full: false,
+            target_slots: 256,
+            ..make_cand(0, 256, Some(full_vmm))
+        };
+        let perm_req = expert_bytes + D2D_COMPACT_HEADROOM_BYTES;
+        assert!(matches!(
+            decide_layer_migration_mode(full_perm_restore, perm_req - 1, false, |_| true),
+            Err(MigrationInfeasibility::InsufficientVramForRestore { layer: 0, .. })
+        ));
+        assert_eq!(
+            decide_layer_migration_mode(full_perm_restore, perm_req, false, |_| false),
+            Ok(LayerMigrationMode::VmmInPlaceFull)
+        );
+
+        // 11. Shrink metadata refusal uses dedicated InsufficientVramForShrinkMetadata (NB1).
+        assert!(matches!(
+            decide_layer_migration_mode(vmm_cands[0], 512, false, |_| true),
+            Err(MigrationInfeasibility::InsufficientVramForShrinkMetadata {
+                layer: 0,
+                required_bytes: 1024,
+                ..
+            })
+        ));
+
+        // 12. Already-compacted VMM re-shrink (already_full: false, NB2/NB5): zero extra
+        //     slot_row_bytes charged, 0-granule re-shrink refused (234 -> 232 stays in 132 MiB/
+        //     stack), granule-crossing re-shrink approved even if caller's old_vram_bytes omitted
+        //     slot_row_bytes.
+        let reshrink_same_granule = LayerMigrationCandidate {
+            target_slots: 232, // 234 * 576 KiB = 131.625 MiB -> 232 * 576 KiB = 130.5 MiB (still 132 MiB/stack)
+            vmm_in_place: Some(VmmInPlaceLayerGeometry {
+                current_slots: 234,
+                ..compacted_vmm
+            }),
+            ..restore_cand
+        };
+        assert!(matches!(
+            decide_layer_migration_mode(reshrink_same_granule, 0, false, |_| true),
+            Err(MigrationInfeasibility::InsufficientNetRecovery {
+                gross_freed_bytes: 0,
+                staging_bytes: 0,
+                net_recovery_bytes: 0,
+            })
+        ));
+        let reshrink_cross = LayerMigrationCandidate {
+            target_slots: 224, // 224 * 576 KiB = 126 MiB/stack -> frees 6 MiB/stack = 18 MiB!
+            old_vram_bytes: 396u64 << 20, // intentionally omits slot_row_bytes to verify NB2
+            ..restore_cand
+        };
+        let reshrink_in = PlanFeasibilityInput {
+            free_vram_bytes: 0,
+            protected_commitment_bytes: 0,
+            additional_staging_vram_bytes: 0,
+            additional_staging_host_pinned_bytes: 0,
+            released_staging_vram_bytes: 0,
+            is_eviction_plan: true,
+            low_vram_shrink: false,
+            require_positive_net_recovery: true,
+            min_useful_net_recovery_bytes: 1,
+        };
+        let reshrink_rep =
+            assess_migration_plan_feasibility(&[reshrink_cross], reshrink_in, |_| false)
+                .expect("already-compacted VMM re-shrink crossing granule must succeed");
+        assert_eq!(
+            reshrink_rep.expected_net_vram_delta_bytes,
+            (18u64 << 20) as i64
+        );
+
+        // 13. Non-2 MiB runtime granularities (64 KiB, 4 MiB, 16 MiB), 2-stack Situ MoE (Raon-1
+        //     `[w13, w2, 0]`), and asymmetric 3-stack `[Q4_K, Q4_K, Q6_K]` (NB5).
+        for granule_alt in [64u64 << 10, 4u64 << 20, 16u64 << 20] {
+            let two_stack = VmmInPlaceLayerGeometry {
+                granule_bytes: granule_alt,
+                stack_slice_bytes: [1_048_576, 524_288, 0],
+                current_slots: 64,
+                current_mapped_bank_bytes: 0,
+            };
+            let full_two = two_stack.bank_mapped_bytes_for_slots(64).unwrap();
+            let two_stack = VmmInPlaceLayerGeometry {
+                current_mapped_bank_bytes: full_two,
+                ..two_stack
+            };
+            let cand_two = LayerMigrationCandidate {
+                layer: 0,
+                n_experts: 64,
+                top_k: 4,
+                already_full: true,
+                target_slots: 32,
+                old_vram_bytes: full_two,
+                expert_bytes: 1_048_576 + 524_288,
+                slot_row_bytes: 256,
+                active_readers: 0,
+                vmm_in_place: Some(two_stack),
+            };
+            assert_eq!(
+                decide_layer_migration_mode(cand_two, 4096, false, |_| false),
+                Ok(LayerMigrationMode::VmmInPlaceCompact)
+            );
+
+            let asym_three = VmmInPlaceLayerGeometry {
+                granule_bytes: granule_alt,
+                stack_slice_bytes: [589_824, 589_824, 860_160],
+                current_slots: 128,
+                current_mapped_bank_bytes: 0,
+            };
+            let full_asym = asym_three.bank_mapped_bytes_for_slots(128).unwrap();
+            let asym_three = VmmInPlaceLayerGeometry {
+                current_mapped_bank_bytes: full_asym,
+                ..asym_three
+            };
+            let cand_asym = LayerMigrationCandidate {
+                layer: 1,
+                n_experts: 128,
+                top_k: 8,
+                already_full: true,
+                target_slots: 64,
+                old_vram_bytes: full_asym,
+                expert_bytes: 589_824 + 589_824 + 860_160,
+                slot_row_bytes: 512,
+                active_readers: 0,
+                vmm_in_place: Some(asym_three),
+            };
+            assert_eq!(
+                decide_layer_migration_mode(cand_asym, 4096, false, |_| false),
+                Ok(LayerMigrationMode::VmmInPlaceCompact)
+            );
+        }
+
+        // 14. Bounded replan (`plan_and_assess_eviction_demand`) with VMM candidates clears a
+        //     tight-VRAM cliff and honors cancellation cleanly before disruption (NB5).
+        let layers_rp = 4usize;
+        let geom_rp =
+            MoeHeatGeometry::with_default_granule(layers_rp, 256, 8, expert_bytes, 10_880);
+        let cfg_rp = MoeEvictConfig {
+            enabled: true,
+            min_epochs_before_evict: 1,
+            min_evict_dwell_epochs: 0,
+            min_resident_dwell_epochs: 0,
+            max_evict_pct: 50,
+            max_evicted_layers_pct: 100,
+            staging_reserve_bytes: 0,
+            decode_reload_budget_us_per_token: 10_000.0,
+            prefill_pcie_budget_bytes_per_k_tokens: 64 << 30,
+            ..MoeEvictConfig::default()
+        };
+        let ctrl_rp = MoeEvictController::with_hardware_and_layer_bytes(
+            geom_rp,
+            cfg_rp,
+            vec![expert_bytes; layers_rp],
+            HardwareClass::DiscreteCuda,
+        )
+        .expect("ctrl");
+        let mut heat_rp = MoeHeatEpochTracker::new(
+            geom_rp,
+            MoeHeatConfig {
+                mode: MoeHeatMode::Gpu,
+                staging_reserve_bytes: 0,
+                ..MoeHeatConfig::default()
+            },
+        )
+        .expect("heat");
+        let mut dec_rp = vec![0u32; layers_rp * 256];
+        for l in 0..layers_rp {
+            for e in 0..160 {
+                dec_rp[l * 256 + e] = 100;
+            }
+        }
+        heat_rp.ingest_epoch_deltas(&dec_rp, &vec![0u32; layers_rp * 256]);
+        let demand_rp = MemoryPressureDemand {
+            deficit_bytes: 32 << 20,
+            ..Default::default()
+        };
+        let fctx_rp = DemandFeasibilityContext {
+            free_vram_bytes: 120 << 20,
+            protected_commitment_bytes: 0,
+            low_vram_shrink: false,
+            require_positive_net_recovery: true,
+            min_useful_net_recovery_bytes: 10_880,
+        };
+        let build_vmm_geom =
+            |plan: &EvictPlan| -> Result<PlanStagingGeometry, MigrationInfeasibility> {
+                let mut by_layer = std::collections::BTreeMap::<usize, usize>::new();
+                for m in &plan.to_evict {
+                    *by_layer.entry(m.layer).or_insert(0) += 1;
+                }
+                let candidates = by_layer
+                    .into_iter()
+                    .map(|(layer, evicted)| make_cand(layer, 256 - evicted, Some(full_vmm)))
+                    .collect();
+                Ok(PlanStagingGeometry {
+                    candidates,
+                    additional_staging_vram_bytes: cold_stage_vram,
+                    additional_staging_host_pinned_bytes: 16 << 20,
+                    released_staging_vram_bytes: 0,
+                })
+            };
+        let (plan_ok, disp_ok) = plan_and_assess_eviction_demand(
+            &ctrl_rp,
+            &heat_rp,
+            demand_rp,
+            fctx_rp,
+            build_vmm_geom,
+            |_| true,
+            || false,
+        );
+        assert!(plan_ok.is_some());
+        assert!(disp_ok.is_feasible());
+
+        let (plan_cancel, disp_cancel) = plan_and_assess_eviction_demand(
+            &ctrl_rp,
+            &heat_rp,
+            demand_rp,
+            fctx_rp,
+            build_vmm_geom,
+            |_| true,
+            || true,
+        );
+        assert!(plan_cancel.is_none());
+        assert_eq!(disp_cancel.reason_str(), "cancelled");
     }
 }
