@@ -10269,8 +10269,7 @@ fn phase_c_s3_qwen36_populated_256k_and_production_admission() {
 
 #[test]
 fn loopstep_pooled_window_and_stepper_honor_grammar_and_modifiers_on_device() {
-    use super::step::sessions::LoopPart;
-    use super::step::{LoopPrefixPath, LoopStep};
+    use super::step::{LoopPart, LoopPrefixPath, LoopStep};
     use crate::family::executor::{ExecutorOps, GenerationState, SerialDecode};
     use crate::family::mem::resource_ledger::ResourceLedger;
     use crate::family::pooled_sessions::PooledSessions;

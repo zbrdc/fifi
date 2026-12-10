@@ -1273,6 +1273,7 @@ mod tests {
 
         let mut with_lp = Sampler::greedy().with_logprobs(Some(1)).unwrap();
         with_lp.sample(&[0.0, 2.0, 1.0]).unwrap();
+        assert_eq!(with_lp.take_logprobs().len(), 1);
         assert_eq!(step.next_token(0, &mut with_lp, 3).unwrap(), 1);
         assert_eq!(step.device().host_logits, 2);
         assert_eq!(step.device().device_picks, 0);

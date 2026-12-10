@@ -4158,7 +4158,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
 
     /// The wrapper adds pooling, not constraint enforcement: report the wrapped host's own answer.
     fn enforces_output_constraints(&self) -> bool {
-        self.step.enforces_output_constraints()
+        ExecutorOps::enforces_output_constraints(&self.step)
     }
 
     fn max_seqs(&self) -> usize {

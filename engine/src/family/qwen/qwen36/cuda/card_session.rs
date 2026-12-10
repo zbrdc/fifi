@@ -1061,6 +1061,13 @@ pub(crate) enum Q36CudaStep {
 impl TokenStepper for Q36CudaStep {
     const OPERATION: &'static str = "qwen36_cuda";
 
+    fn enforces_output_constraints(&self) -> bool {
+        match self {
+            Self::Single(step) => TokenStepper::enforces_output_constraints(step),
+            Self::Cards(session) => TokenStepper::enforces_output_constraints(&**session),
+        }
+    }
+
     fn feed(&mut self, token: u32) -> Result<(), EngError> {
         match self {
             Self::Single(step) => step.feed(token),
@@ -1104,8 +1111,8 @@ impl ExecutorOps for Q36CudaStep {
 
     fn enforces_output_constraints(&self) -> bool {
         match self {
-            Self::Single(step) => step.enforces_output_constraints(),
-            Self::Cards(session) => session.enforces_output_constraints(),
+            Self::Single(step) => ExecutorOps::enforces_output_constraints(step),
+            Self::Cards(session) => ExecutorOps::enforces_output_constraints(&**session),
         }
     }
 

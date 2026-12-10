@@ -576,7 +576,7 @@ impl<D: Drafter> Speculator<D> {
         }
         let verify_start = Instant::now();
         let greedy_fast = generation.sampler.allows_device_greedy() && !self.exact_rejection;
-        let run_and_commit = || -> Result<(VerifyStepKind, Accepted)> {
+        let mut run_and_commit = || -> Result<(VerifyStepKind, Accepted)> {
             if greedy_fast {
                 model.run_window_greedy(&inputs, limits.sampler_vocab)?;
             } else {
@@ -1829,18 +1829,12 @@ mod tests {
             AllowedTokenSet, GrammarPhase, LazyGrammarConfig, LazyGrammarController,
         };
 
-        // Trigger [4, 5], force trigger [4] when close, then restrict to [0, 6] until finished.
+        // Trigger [4, 5], mask unconstrained choice 6 down to [0], close on 1, then stop on EOS 7.
         let make_ctrl = || {
             LazyGrammarController::new(
-                LazyGrammarConfig::new(VOCAB, 3, vec![4, 5])
-                    .with_close_trigger(3)
-                    .with_eos_tokens(vec![7]),
-                AllowedTokenSet::new(vec![0, 6], vec![]),
+                LazyGrammarConfig::new(VOCAB, 7, vec![4, 5]).with_reenter(false),
+                AllowedTokenSet::new(vec![0], vec![1]),
             )
-            .with_scripted_mask_for_tests(vec![
-                AllowedTokenSet::new(vec![0, 6], vec![]),
-                AllowedTokenSet::new(vec![7], vec![]),
-            ])
             .into_boxed()
         };
 
@@ -1864,7 +1858,7 @@ mod tests {
             .prefill(&mut lm_spec, &PROMPT, CONTEXT)
             .expect("prefill");
         let mut gen_spec = generation(make_greedy(), 10);
-        let mut spec = Speculator::new(ScriptedDraft::new([4, 5, 0, 7]), 3).with_exact_rejection();
+        let mut spec = Speculator::new(ScriptedDraft::new([2, 0, 1]), 3).with_exact_rejection();
         let mut spec_tokens = Vec::new();
         loop {
             let batch = spec
@@ -1897,6 +1891,7 @@ mod tests {
                 break;
             }
         }
+        assert_eq!(spec_tokens, vec![4, 5, 0, 1, 7]);
         assert_eq!(spec_tokens, solo_tokens);
         assert_eq!(sess_spec.history(), sess_solo.history());
         assert_eq!(gen_spec.sampler.rng_state(), gen_solo.sampler.rng_state());
@@ -1991,13 +1986,9 @@ mod tests {
 
         let make_ctrl = || {
             LazyGrammarController::new(
-                LazyGrammarConfig::new(VOCAB, 32, vec![4]),
-                AllowedTokenSet::new(vec![5, 6, 7], vec![]),
+                LazyGrammarConfig::new(VOCAB, 7, vec![4]),
+                AllowedTokenSet::new(vec![0, 1, 2, 3, 4, 5, 6], vec![]),
             )
-            .with_scripted_mask_for_tests(vec![AllowedTokenSet::new(
-                vec![0, 1, 2, 3, 4, 5, 6],
-                vec![],
-            )])
             .into_boxed()
         };
         let make_sampler = || {
@@ -2067,12 +2058,12 @@ mod tests {
             assert_eq!(gen_state.sampler.grammar_state_digest(), pre_grammar);
             assert_eq!(gen_state.sampler.grammar_phase(), pre_phase.as_ref());
             assert!(gen_state.sampler.take_logprobs().is_empty());
-            assert_eq!(
-                spec.rollback_ring()
+            assert!(
+                spec.rollback_ring
+                    .as_mut()
                     .expect("ring")
                     .begin_verify_rows(12, &[3, 4])
                     .is_ok(),
-                true,
                 "aborted verification must release active_verify_rows"
             );
         }

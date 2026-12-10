@@ -5603,28 +5603,33 @@ mod tests {
             fn enforces_output_constraints(&self) -> bool {
                 self.enforces
             }
-            fn feed(&mut self, _token: u32) -> Result<()> {
+            fn feed(&mut self, _token: u32) -> super::Result<()> {
                 Ok(())
             }
-            fn logits(&mut self, _token: u32) -> Result<Vec<f32>> {
+            fn logits(&mut self, _token: u32) -> super::Result<Vec<f32>> {
                 Ok(vec![0.0; 4])
             }
             fn fed(&self) -> usize {
                 0
             }
-            fn reset(&mut self) -> Result<()> {
+            fn reset(&mut self) -> super::Result<()> {
                 Ok(())
             }
         }
 
         impl WindowModel for CapabilityStepper {
-            fn run_window(&mut self, _inputs: &[u32]) -> Result<()> {
+            fn run_window(&mut self, _inputs: &[u32]) -> super::Result<()> {
                 Ok(())
             }
-            fn draw(&mut self, _row: usize, _sampler: &mut Sampler, _vocab: usize) -> Result<u32> {
+            fn draw(
+                &mut self,
+                _row: usize,
+                _sampler: &mut Sampler,
+                _vocab: usize,
+            ) -> super::Result<u32> {
                 Ok(0)
             }
-            fn commit_window(&mut self, _commit: &Commit) -> Result<()> {
+            fn commit_window(&mut self, _commit: &Commit) -> super::Result<()> {
                 Ok(())
             }
         }

@@ -552,22 +552,26 @@ fn run_session_rig(
 
     // Compare consecutive greedy draws through the same session. The first draw
     // must latch the full-row margin before the following draws use shard winners.
-    let mut draws = |enabled| -> Result<_, EngError> {
-        TokenStepper::reset(&mut session)?;
-        session.set_compact_greedy_for_test(enabled);
-        let mut sampler = crate::family::sampler::Sampler::greedy();
-        let before = session.compact_draws;
-        let mut token = 0;
-        let mut tokens = Vec::new();
-        for _ in 0..4 {
-            token = session.next_token(token, &mut sampler, vocab)?;
-            tokens.push(token);
-        }
-        assert_eq!(session.fed(), 4);
-        assert_eq!(session.compact_draws - before, if enabled { 3 } else { 0 });
-        Ok((tokens, sampler.first_top2_margin()))
+    let base = {
+        let mut draws = |enabled| -> Result<_, EngError> {
+            TokenStepper::reset(&mut session)?;
+            session.set_compact_greedy_for_test(enabled);
+            let mut sampler = crate::family::sampler::Sampler::greedy();
+            let before = session.compact_draws;
+            let mut token = 0;
+            let mut tokens = Vec::new();
+            for _ in 0..4 {
+                token = session.next_token(token, &mut sampler, vocab)?;
+                tokens.push(token);
+            }
+            assert_eq!(session.fed(), 4);
+            assert_eq!(session.compact_draws - before, if enabled { 3 } else { 0 });
+            Ok((tokens, sampler.first_top2_margin()))
+        };
+        let host_base = draws(false)?;
+        assert_eq!(host_base, draws(true)?);
+        host_base.0
     };
-    assert_eq!(draws(false)?, draws(true)?);
     session.set_compact_greedy_for_test(false);
 
     // Compact device-greedy must stand down when grammar masking, logit_bias, min_tokens EOS ban,
@@ -576,8 +580,8 @@ fn run_session_rig(
         use crate::family::sampler::Sampler;
         use crate::tokenizer::{AllowedTokenSet, LazyGrammarConfig, LazyGrammarController};
 
-        let sample_sequence = |enabled: bool,
-                               make_sampler: &dyn Fn() -> Sampler|
+        let mut sample_sequence = |enabled: bool,
+                                   make_sampler: &dyn Fn() -> Sampler|
          -> Result<(Vec<u32>, usize), EngError> {
             TokenStepper::reset(&mut session)?;
             session.set_compact_greedy_for_test(enabled);
@@ -593,7 +597,6 @@ fn run_session_rig(
         };
 
         // 1. Pre-trigger lazy grammar -> device greedy -> trigger activates mask -> host forced.
-        let base = draws(false)?.0;
         let allowed_forced = if base[2] == 0 { 1 } else { 0 };
         let make_grammar_sampler = || {
             let ctrl = LazyGrammarController::new(
