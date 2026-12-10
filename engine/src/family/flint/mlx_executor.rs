@@ -11,10 +11,11 @@ use crate::sched::job::{PrefixHit, PrefixReport, PrefixTier};
 use crate::{
     EngError,
     family::{
-        executor::{ExecutorOps, GenerationState, PrefillPairOutcome},
+        executor::{ExecutorOps, GenerationState, PrefillPairOutcome, score_serial_rows},
         kv_disk::{DiskOwner, HostStoreDisk, PumpPhase},
         mlx_budget::{self, RetentionAdmission},
         mlx_report::MlxExecutionPlan,
+        scoring::{ScoreOutput, ScoreRequest},
         session::{
             DecodeSession, Limits, PrefixStore, SaveKind, StoreLimits, TokenStepper, check_prompt,
         },
@@ -756,6 +757,38 @@ impl ExecutorOps for FlintExecutor {
             );
         }
         Ok(())
+    }
+
+    fn supports_score(&self) -> bool {
+        true
+    }
+
+    /// Scores through the same MLX step the decode path uses. The worker serializes the job, so
+    /// the session is reset and no other request shares the model state.
+    fn score(
+        &mut self,
+        st: &mut FlintSession,
+        request: &ScoreRequest,
+        cancel: &AtomicBool,
+    ) -> Result<ScoreOutput> {
+        if request.prompt.is_empty() {
+            return Err(EngError::BadRequest(
+                "score: the prompt needs at least one token".into(),
+            ));
+        }
+        let total = request
+            .prompt
+            .len()
+            .checked_add(request.continuation.len())
+            .ok_or_else(|| EngError::BadRequest("score: the context length overflows".into()))?;
+        self.check_prompt(total)?;
+        self.reset(st)?;
+        let mut step = Step::new(&mut self.model, &mut st.state);
+        step.set_request_budget(
+            total,
+            Some(u32::try_from(request.continuation.len()).unwrap_or(u32::MAX)),
+        );
+        score_serial_rows(&mut step, request, cancel, self.vocab)
     }
 
     fn prefill(&mut self, st: &mut FlintSession, tokens: &[u32]) -> Result<()> {
