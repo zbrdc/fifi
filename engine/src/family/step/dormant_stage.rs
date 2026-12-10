@@ -1797,10 +1797,17 @@ impl NvmeSpillFile {
         let shared_rem = self.budget.as_ref().map(|budget| {
             let stride = (self.aligned_slot_stride_bytes as u64).max(1);
             let snap = budget.snapshot();
-            let avail_bytes = snap
+            let tier_avail = snap
                 .honeycomb_quota_bytes
                 .saturating_sub(snap.honeycomb_used_bytes)
                 .saturating_sub(snap.honeycomb_in_flight_bytes);
+            let total_avail = snap
+                .total_quota_bytes
+                .saturating_sub(snap.kv_disk_used_bytes)
+                .saturating_sub(snap.kv_disk_in_flight_bytes)
+                .saturating_sub(snap.honeycomb_used_bytes)
+                .saturating_sub(snap.honeycomb_in_flight_bytes);
+            let avail_bytes = tier_avail.min(total_avail);
             let avail_new = usize::try_from(avail_bytes / stride).unwrap_or(usize::MAX);
             self.free_slots.len().saturating_add(avail_new)
         });
@@ -5458,6 +5465,7 @@ mod cuda_tests {
         let park_budget = entry_charge * 2 + 64;
 
         let nvme_dir = tempfile::tempdir().unwrap();
+        let nvme_spill = nvme_dir.path().join("spill");
         let tracker = DormantBlockTracker::new(DormantBlockConfig {
             block_tokens: BLOCK_TOKENS,
             sink_blocks: 1,
@@ -5473,7 +5481,7 @@ mod cuda_tests {
             tracker,
             layout.clone(),
             park_budget,
-            Some(nvme_dir.path()),
+            Some(&nvme_spill),
             11,
         )
         .unwrap();
@@ -6421,6 +6429,7 @@ mod cuda_tests {
         // Fit exactly one block in RAM ParkStore so the 2nd & 3rd blocks force cross-session NVMe cascade.
         let one_block_budget = key_overhead + 32 + block_bytes as u64 + 64;
         let spill_dir = tempfile::tempdir().unwrap();
+        let spill_root = spill_dir.path().join("spill");
         let tracker_cfg = DormantBlockConfig {
             block_tokens: 128,
             sink_blocks: 1,
@@ -6435,7 +6444,7 @@ mod cuda_tests {
             DormantBlockTracker::new(tracker_cfg).unwrap(),
             layout.clone(),
             one_block_budget,
-            Some(spill_dir.path()),
+            Some(&spill_root),
             1,
         )
         .unwrap();

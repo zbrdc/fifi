@@ -3167,6 +3167,7 @@ pub(crate) struct FreelistSpillStore {
 }
 
 impl FreelistSpillStore {
+    #[cfg(test)]
     pub(crate) fn open(
         dir: &Path,
         slot_stride_bytes: usize,
@@ -5470,7 +5471,7 @@ impl SessionParkStore {
             .map(|r| r.as_str())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) fn nvme_physical_accounting(&self) -> Option<SlabPhysicalAccounting> {
         self.nvme
             .as_ref()
@@ -18069,5 +18070,9 @@ mod tests {
             Some(DirectIoFallbackReason::DisabledByOperator),
             "attach_kv_cache_nvme_default must propagate config.nvme_direct_io rather than defaulting off"
         );
+        let late_acct = late_store
+            .nvme_physical_accounting()
+            .expect("late nvme accounting present");
+        assert_eq!(late_acct.live_slots, 0);
     }
 }

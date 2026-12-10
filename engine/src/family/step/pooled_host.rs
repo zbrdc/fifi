@@ -1783,6 +1783,27 @@ mod tests {
     };
     use std::path::PathBuf;
 
+    fn ensure_owner_only_dir(dir: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            if let Err(err) = std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(dir)
+            {
+                assert_eq!(
+                    err.kind(),
+                    std::io::ErrorKind::AlreadyExists,
+                    "create owner-only test spill dir {}: {err}",
+                    dir.display()
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(dir).expect("create test spill dir");
+    }
+
     fn temp_spill_dir(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1790,17 +1811,7 @@ mod tests {
             .unwrap_or(0);
         let dir =
             std::env::temp_dir().join(format!("fifi-raon-r4-{tag}-{}-{nanos}", std::process::id()));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .recursive(true)
-                .create(&dir)
-                .expect("create owner-only temp spill dir");
-        }
-        #[cfg(not(unix))]
-        std::fs::create_dir_all(&dir).expect("create temp spill dir");
+        ensure_owner_only_dir(&dir);
         dir
     }
 
@@ -2334,7 +2345,7 @@ mod tests {
         let spill_dir = std::env::var("FIFI_RAON_R5_NVME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| temp_spill_dir("r5-gate"));
-        std::fs::create_dir_all(&spill_dir).expect("create r5 spill dir");
+        ensure_owner_only_dir(&spill_dir);
 
         let (ref_t1, ref_t2_strip, ref_t2_grow, ref_fork_0, ref_fork_1, ref_branches);
         {
@@ -2938,7 +2949,7 @@ mod tests {
         let spill_dir = std::env::var("FIFI_RAON_R5_NVME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| temp_spill_dir("r5-long"));
-        std::fs::create_dir_all(&spill_dir).expect("create r5 long spill dir");
+        ensure_owner_only_dir(&spill_dir);
 
         let model = Raon1Device::load_pooled(&path, Some(ceiling), &mut |_| {})
             .expect("load_pooled Raon-1 R5 long");
@@ -3307,7 +3318,7 @@ mod tests {
         let spill_dir = std::env::var("FIFI_RAON_R5_PRESSURE_NVME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| temp_spill_dir("r5-pressure"));
-        std::fs::create_dir_all(&spill_dir).expect("create r5 pressure spill dir");
+        ensure_owner_only_dir(&spill_dir);
 
         let model = Raon1Device::load_pooled(&path, Some(ceiling), &mut |_| {})
             .expect("load_pooled Raon-1 R5 pressure");
@@ -4353,7 +4364,7 @@ mod tests {
         let spill_dir = std::env::var("FIFI_RAON_R5_SOAK_NVME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| temp_spill_dir("r5-256k-soak"));
-        std::fs::create_dir_all(&spill_dir).expect("create r5 soak spill dir");
+        ensure_owner_only_dir(&spill_dir);
 
         // For 256K qualification (>= 200K), use natural RTX 3090 admission (`None`) so the KV
         // pool is never artificially enlarged beyond what the GPU physically admits. For smaller
@@ -5163,16 +5174,16 @@ mod tests {
         let base_nvme = std::env::var("FIFI_RAON_R5_RESTART_NVME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| temp_spill_dir("r5-256k-restart"));
-        std::fs::create_dir_all(&base_nvme).expect("create restart base dir");
+        ensure_owner_only_dir(&base_nvme);
         let bw_spill_dir = base_nvme.join("park-bw");
         let run1_park_dir = base_nvme.join("park-run1");
         let run2_park_dir = base_nvme.join("park-run2");
-        // Leave `kv_disk_dir` uncreated so `open_gguf_host_store_disk` creates it 0700 owner-only.
+        // Leave `kv_disk_dir` and spill subdirs uncreated so their openers create them 0700 owner-only.
         let kv_disk_dir = base_nvme.join("kv-disk");
         let _ = std::fs::remove_dir_all(&kv_disk_dir);
-        std::fs::create_dir_all(&bw_spill_dir).expect("create bw spill dir");
-        std::fs::create_dir_all(&run1_park_dir).expect("create run1 park dir");
-        std::fs::create_dir_all(&run2_park_dir).expect("create run2 park dir");
+        let _ = std::fs::remove_dir_all(&bw_spill_dir);
+        let _ = std::fs::remove_dir_all(&run1_park_dir);
+        let _ = std::fs::remove_dir_all(&run2_park_dir);
 
         let requested_limit = if requested_ctx >= 200_000 {
             None
@@ -5605,7 +5616,7 @@ mod tests {
         let base_nvme = std::env::var("FIFI_RAON_R5_RESTORE_PROFILE_NVME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| temp_spill_dir("r5-restore-prof"));
-        std::fs::create_dir_all(&base_nvme).expect("create profile spill dir");
+        ensure_owner_only_dir(&base_nvme);
 
         let max_ctx = *ctx_list.iter().max().unwrap();
         let requested_limit = if max_ctx >= 200_000 {

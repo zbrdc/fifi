@@ -484,7 +484,7 @@ pub(crate) struct StepDormantExecutor {
     delta_slots: usize,
     _peer_pool: Option<Rc<SharedPeerPool>>,
     #[cfg(unix)]
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     shared_disk_budget: Option<Arc<SharedDiskBudget>>,
     explicit_token_range: Cell<(usize, usize)>,
     pending_running_reset: Cell<bool>,
@@ -778,6 +778,7 @@ impl StepDormantExecutor {
     }
 
     #[cfg(all(test, unix))]
+    #[allow(dead_code)]
     pub(crate) fn shared_disk_budget(&self) -> Option<&Arc<SharedDiskBudget>> {
         self.shared_disk_budget.as_ref()
     }
