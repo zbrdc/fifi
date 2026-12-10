@@ -10916,20 +10916,37 @@ fn flint_v1_1_residency_and_stage1_packed_kv_screening() {
                 .expect("graph step 2");
             graphed = card.token_step_replayed();
 
-            // Verify R2c grow_part on hybrid SWA F16 + packed-global state (1024 -> 2048).
+            // Verify R2c grow_part on POPULATED hybrid SWA F16 + packed-global state (fed_now >
+            // ring capacity, 1024 -> 2048): exercises copy_plane_cuda across wrapped SWA rings,
+            // packed global planes, and sink4 sidecars, and verifies BIT-EXACT post-grow logits.
+            card.reset().expect("reset before populated grow");
+            card.put_back(&kept)
+                .expect("put_back before populated grow");
             let part = part_for_grow.as_mut().expect("part_for_grow");
+            card.loop_step_mut().swap_part(part);
+            part.fed = fed_now;
             let gen_before = part.state_backing_generation_for_test();
             card.loop_step_mut()
                 .grow_part(part, init_rows * 2)
-                .expect("flint grow_part 1024->2048");
+                .expect("flint populated grow_part 1024->2048");
             let gen_after = part.state_backing_generation_for_test();
             assert_eq!(
                 gen_after,
                 gen_before + 1,
                 "grow_part must advance backing_generation"
             );
+            card.loop_step_mut().swap_part(part);
+            card.loop_step_mut()
+                .decode(&row_buf, fed_now)
+                .expect("decode after populated grow_part");
+            let got_grown = drain_row(&ctx, card.loop_step_mut());
+            assert_eq!(
+                &got_grown[..vocab],
+                &expected_after[..vocab],
+                "Flint hybrid populated grow_part 1024->2048 must be bit-exact after ring wraparound"
+            );
             println!(
-                "[flint_v1_1_lifecycle] {label}: SWA wraparound (fed={fed_now} > ring={}), keep/put_back=BIT_EXACT, export/import_snapshot=BIT_EXACT, grow_part 1024->2048 (gen {gen_before}->{gen_after})=OK, graph={graphed}",
+                "[flint_v1_1_lifecycle] {label}: SWA wraparound (fed={fed_now} > ring={}), keep/put_back=BIT_EXACT, export/import_snapshot=BIT_EXACT, populated_grow_part 1024->2048 (gen {gen_before}->{gen_after})=BIT_EXACT, graph={graphed}",
                 flint.sliding_window + slack
             );
         }

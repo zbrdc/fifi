@@ -3976,11 +3976,10 @@ pub(crate) fn step_bytes_per_position(spec: &StepPlanSpec) -> Result<u64, EngErr
             StepDormantExecutor::per_position_bytes(spec.attend_slots, spec.heads_kv, c.rank)
         }
     });
-    // Marginal per-position growth (ignoring fixed sliding rings when `sliding_per_slot` is set).
+    // Marginal per-position growth (excluding fixed sliding rings when `sliding_per_slot` is set,
+    // computed analytically from visit layouts without subregion alignment-aliasing drift).
     let per_position = if spec.sliding_per_slot.is_some() {
-        let at_one = count_state_bytes(spec, 1, q8)?;
-        let at_two = count_state_bytes(spec, 2, q8)?;
-        at_two.saturating_sub(at_one)
+        spec.state_layout(1, q8)?.global_kv_bytes_per_position()?
     } else {
         spec.state_layout(1, q8)?.kv_bytes_per_position()?
     };

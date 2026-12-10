@@ -968,6 +968,8 @@ impl LoopStep<'_> {
         self.batched_window
             && self.check_sessions().is_ok()
             && norms_ok
+            && self.spec.sliding_per_slot.is_none()
+            && self.spec.visit_kv_pairs.is_none()
             && self.layers.iter().all(|l| matches!(l.site, Site::Plain))
             && !self.dq
             && !self.exact_chunks

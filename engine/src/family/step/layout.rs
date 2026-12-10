@@ -1882,6 +1882,12 @@ impl StepStateLayout {
         self.kv_bytes_per_position_filtered(true)
     }
 
+    /// Exact marginal KV (plus pooled QSA indexer key) bytes per logical position across linear
+    /// (non-sliding) global visits only, immune to fixed-ring and subregion alignment aliasing.
+    pub(crate) fn global_kv_bytes_per_position(&self) -> Result<u64, EngError> {
+        self.kv_bytes_per_position_filtered(false)
+    }
+
     fn kv_bytes_per_position_filtered(&self, include_sliding: bool) -> Result<u64, EngError> {
         let mut total = 0u64;
         for visit in &self.attention {

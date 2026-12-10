@@ -1075,7 +1075,7 @@ __device__ __forceinline__ float safe_inv_l_with_sink(float l, float m, bool has
     const float w_run = expf(m - m_eff);
     const float w_sink = expf(sink - m_eff);
     const float denom = fmaf(l, w_run, w_sink);
-    return (denom == 0.0f) ? 0.0f : (w_run / denom);
+    return (denom == 0.0f) ? 0.0f : (isfinite(denom) ? (w_run / denom) : NAN);
 }
 
 /* Shared split-KV FP32 combine using `attn_split_reduce.cuh`, with optional fused inverse FWHT
