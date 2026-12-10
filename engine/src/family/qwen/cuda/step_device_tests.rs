@@ -10747,7 +10747,8 @@ fn flint_v1_1_residency_and_stage1_packed_kv_screening() {
     // Tokenize real Rust source (`executor.rs`) via Flint's own GGUF tokenizer, exceeding the full
     // production SWA ring (`sliding_window + slack`, e.g. `513 + 1024 = 1537`) so `fed` genuinely
     // wraps the SWA ring alongside global packed attention + learned sinks.
-    let bundle = bundle_from_gguf(std::path::Path::new(&target_path)).expect("flint gguf tokenizer");
+    let bundle = crate::tokenizer::gguf::bundle_from_gguf(std::path::Path::new(&target_path))
+        .expect("flint gguf tokenizer");
     let tok = bundle.tokenizer();
     let src_text = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
