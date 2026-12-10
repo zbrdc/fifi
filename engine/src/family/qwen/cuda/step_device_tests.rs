@@ -10824,8 +10824,6 @@ fn flint_v1_1_residency_and_stage1_packed_kv_screening() {
             );
         }
 
-        let mut part_for_grow =
-            (label == "int4_g32_dh_s4").then(|| step.new_part(init_rows).expect("flint new_part"));
         let mut card = CardStep::new_for_shape(step, &gguf, vocab, hidden, 0)
             .unwrap_or_else(|e| panic!("card flint {label}: {e:?}"));
         card.reset().expect("reset");
@@ -10916,37 +10914,33 @@ fn flint_v1_1_residency_and_stage1_packed_kv_screening() {
                 .expect("graph step 2");
             graphed = card.token_step_replayed();
 
-            // Verify R2c grow_part on POPULATED hybrid SWA F16 + packed-global state (fed_now >
+            // Verify R2c grow_cuda on POPULATED hybrid SWA F16 + packed-global state (fed_now >
             // ring capacity, 1024 -> 2048): exercises copy_plane_cuda across wrapped SWA rings,
             // packed global planes, and sink4 sidecars, and verifies BIT-EXACT post-grow logits.
             card.reset().expect("reset before populated grow");
             card.put_back(&kept)
                 .expect("put_back before populated grow");
-            let part = part_for_grow.as_mut().expect("part_for_grow");
-            card.loop_step_mut().swap_part(part);
-            part.fed = fed_now;
-            let gen_before = part.state_backing_generation_for_test();
+            let gen_before = card.loop_step_mut().state_for_test().backing_generation();
             card.loop_step_mut()
-                .grow_part(part, init_rows * 2)
-                .expect("flint populated grow_part 1024->2048");
-            let gen_after = part.state_backing_generation_for_test();
+                .grow_active_state_for_test(init_rows * 2, fed_now)
+                .expect("flint populated grow_cuda 1024->2048");
+            let gen_after = card.loop_step_mut().state_for_test().backing_generation();
             assert_eq!(
                 gen_after,
                 gen_before + 1,
-                "grow_part must advance backing_generation"
+                "grow_cuda must advance backing_generation"
             );
-            card.loop_step_mut().swap_part(part);
             card.loop_step_mut()
                 .decode(&row_buf, fed_now)
-                .expect("decode after populated grow_part");
+                .expect("decode after populated grow_cuda");
             let got_grown = drain_row(&ctx, card.loop_step_mut());
             assert_eq!(
                 &got_grown[..vocab],
                 &expected_after[..vocab],
-                "Flint hybrid populated grow_part 1024->2048 must be bit-exact after ring wraparound"
+                "Flint hybrid populated grow_cuda 1024->2048 must be bit-exact after ring wraparound"
             );
             println!(
-                "[flint_v1_1_lifecycle] {label}: SWA wraparound (fed={fed_now} > ring={}), keep/put_back=BIT_EXACT, export/import_snapshot=BIT_EXACT, populated_grow_part 1024->2048 (gen {gen_before}->{gen_after})=BIT_EXACT, graph={graphed}",
+                "[flint_v1_1_lifecycle] {label}: SWA wraparound (fed={fed_now} > ring={}), keep/put_back=BIT_EXACT, export/import_snapshot=BIT_EXACT, populated_grow_cuda 1024->2048 (gen {gen_before}->{gen_after})=BIT_EXACT, graph={graphed}",
                 flint.sliding_window + slack
             );
         }

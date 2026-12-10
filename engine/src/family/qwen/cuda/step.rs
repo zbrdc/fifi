@@ -2090,6 +2090,22 @@ impl<'a> LoopStep<'a> {
         &self.state
     }
 
+    #[cfg(test)]
+    pub(crate) fn grow_active_state_for_test(
+        &mut self,
+        cells: usize,
+        fed: usize,
+    ) -> Result<(), EngError> {
+        self.stream.synchronize()?;
+        let layout = self.state_layout_for(cells)?;
+        let grown = self.state.grow_cuda(&self.ctx, &self.stream, &layout, fed)?;
+        self.replay = Replay::default();
+        self.tail_replay = Replay::default();
+        self.state = grown;
+        self.cache_rows = cells;
+        Ok(())
+    }
+
     fn params_word(&self, offset: usize) -> Result<DeviceRange<'_>, EngError> {
         self.params.range(offset, 4)
     }
