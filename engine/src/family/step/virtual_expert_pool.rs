@@ -331,6 +331,7 @@ impl RawStagePool {
             dst,
             src_bytes,
         )
+        .map_err(|(_, err)| err)
     }
 
     pub(super) fn enqueue_packed_expert(

@@ -1538,12 +1538,12 @@ impl Raon1Device {
                 Some(_) => self.tail_replay = replay,
                 None => self.decode_replay = replay,
             }
-            if left.is_ok()
-                && let Some(h) = &self.moe_heat
-            {
-                h.record_graph_step(!was_recorded && now_recorded, was_recorded && now_recorded);
-            }
-            left.map(|c| self.sc.core.cur.set(c))
+            left.and_then(|c| {
+                self.sc.core.cur.set(c);
+                let (h, s) = (self.moe_heat.as_ref(), self.expert_store.as_ref());
+                let r = (was_recorded, now_recorded);
+                CompactedExpertStore::finish_graph_replay(&self.ctx, &self.stream, h, s, r)
+            })
         };
         if let Err(err) = run_res {
             let _ = self.stream.synchronize();

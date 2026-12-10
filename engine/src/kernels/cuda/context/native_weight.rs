@@ -653,6 +653,11 @@ impl NativeWeight {
         experts: usize,
         rows_per_expert: usize,
     ) -> Result<(), EngError> {
+        if experts == 0 {
+            return Err(EngError::BadRequest(
+                "native weight: active expert count must be non-zero".to_owned(),
+            ));
+        }
         let n_rows = experts.checked_mul(rows_per_expert).ok_or_else(|| {
             EngError::BadRequest(format!(
                 "native weight: {experts} experts of {rows_per_expert} rows overflow"
@@ -671,11 +676,14 @@ impl NativeWeight {
             )));
         }
         if let Some(vmm) = self.buffer.vmm_mut() {
-            let published = vmm.accounting().published_physical_bytes;
-            if (active as u64) > published {
-                return Err(EngError::BadRequest(format!(
-                    "native weight: active span {active} exceeds published VMM backing {published}"
-                )));
+            let chunk_bytes = vmm.chunk_bytes().max(1);
+            let required_chunks = active.div_ceil(chunk_bytes);
+            for idx in 0..required_chunks {
+                if vmm.chunk_state(idx) != Some(VmmChunkState::Published) {
+                    return Err(EngError::BadRequest(format!(
+                        "native weight: active span {active} requires published prefix chunk {idx}"
+                    )));
+                }
             }
             sync_vmm_occupied_bytes(vmm, active)?;
         }

@@ -2069,7 +2069,8 @@ impl<E: PartHost> PooledSessions<E> {
         }
         if session.slot.inner.borrow().part.is_some() {
             self.step.sync_for_reclaim()?;
-            if let Some(mut old_part) = session.slot.inner.borrow_mut().part.take() {
+            let old_part = session.slot.inner.borrow_mut().part.take();
+            if let Some(mut old_part) = old_part {
                 E::invalidate_part_graphs(&mut old_part);
                 drop(old_part);
             }

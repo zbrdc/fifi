@@ -211,18 +211,19 @@ fn ring_enqueue_from_host_slice(
     copy_stream: &DeviceStream,
     dst: DeviceRange<'_>,
     src_bytes: &[u8],
-) -> Result<(), EngError> {
+) -> Result<(), (bool, EngError)> {
     let slot_idx = *ring_cursor % ring.len();
     *ring_cursor = ring_cursor.wrapping_add(1);
     let slot = &mut ring[slot_idx];
     if slot.pending {
-        slot.buf.wait(&slot.event)?;
+        slot.buf.wait(&slot.event).map_err(|e| (false, e))?;
         slot.pending = false;
     }
-    slot.buf.write(0, src_bytes)?;
-    ctx.copy_from_pinned(copy_stream, &mut slot.buf, 0, dst)?;
+    slot.buf.write(0, src_bytes).map_err(|e| (false, e))?;
+    ctx.copy_from_pinned(copy_stream, &mut slot.buf, 0, dst)
+        .map_err(|e| (false, e))?;
     slot.pending = true;
-    copy_stream.record(&slot.event)?;
+    copy_stream.record(&slot.event).map_err(|e| (true, e))?;
     Ok(())
 }
 
@@ -301,10 +302,10 @@ fn ring_enqueue_packed_expert(
         .into_iter()
         .enumerate()
     {
-        if let Err(err) =
+        if let Err((enqueued, err)) =
             ring_enqueue_from_host_slice(ring, ring_cursor, ctx, copy_stream, dst, bytes)
         {
-            return Err((started, err));
+            return Err((started + usize::from(enqueued), err));
         }
     }
     Ok(false)
@@ -440,6 +441,7 @@ impl ColdStageBank {
             dst,
             src_bytes,
         )
+        .map_err(|(_, err)| err)
     }
 
     fn enqueue_packed_expert(
@@ -948,6 +950,44 @@ impl Drop for CompactedExpertStore {
             && let Some(uploader) = slot.as_mut()
         {
             let _ = uploader.finish();
+        }
+    }
+}
+
+/// Reconciles one layer's `migrate_layer` result into controller commit lists without splitting
+/// controller state from committed device residency. Returns `true` when the caller should halt
+/// remaining layers in the plan.
+fn apply_layer_migrate_outcome(
+    res: Result<Option<EngError>, EngError>,
+    layer_idx: usize,
+    plan: &EvictPlan,
+    layers_changed: &mut usize,
+    committed_evict: &mut Vec<crate::family::mem::moe_evict::ExpertMigration>,
+    committed_restore: &mut Vec<crate::family::mem::moe_evict::ExpertMigration>,
+    first_err: &mut Option<EngError>,
+) -> bool {
+    match res {
+        Ok(post_err) => {
+            *layers_changed += 1;
+            for m in &plan.to_evict {
+                if m.layer == layer_idx {
+                    committed_evict.push(*m);
+                }
+            }
+            for m in &plan.to_restore {
+                if m.layer == layer_idx {
+                    committed_restore.push(*m);
+                }
+            }
+            if let Some(err) = post_err {
+                *first_err = Some(err);
+                return true;
+            }
+            false
+        }
+        Err(err) => {
+            *first_err = Some(err);
+            true
         }
     }
 }
@@ -1955,6 +1995,76 @@ impl CompactedExpertStore {
         self.layers
             .get(layer_idx)
             .and_then(LayerEntry::vmm_backing_generations)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn layer_vmm_pending_fences(&self, layer_idx: usize) -> Option<[usize; 3]> {
+        let stacks = self.layers.get(layer_idx)?.stacks()?;
+        Some([
+            stacks[0].vmm()?.pending_fence_count(),
+            stacks[1].vmm()?.pending_fence_count(),
+            stacks[2].vmm()?.pending_fence_count(),
+        ])
+    }
+
+    /// Records reusable per-stream VMM reader completion fences across every VMM-backed expert
+    /// stack after a captured CUDA Graph launches or replays on `stream` (no-op when conventional).
+    ///
+    /// Prevents asynchronous `DeviceVmmBuffer` unmap or teardown from releasing physical backing
+    /// while a captured graph is still executing on `stream`.
+    pub(crate) fn record_vmm_graph_replay_fences(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+    ) -> Result<(), EngError> {
+        if !self.vmm_backed {
+            return Ok(());
+        }
+        for layer in &self.layers {
+            if let Some(stacks) = layer.stacks() {
+                for w in stacks {
+                    let lease = w.acquire_active_vmm_lease()?;
+                    w.finish_vmm_lease(ctx, stream, lease)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Shared CUDA Graph replay completion helper: records MoE heat graph-step counters and arms
+    /// per-stream VMM reader fences on `expert_store` whenever a captured graph ran (`now_recorded`).
+    pub(crate) fn finish_graph_replay(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        moe_heat: Option<&StepMoeHeat>,
+        expert_store: Option<&Self>,
+        (was_recorded, now_recorded): (bool, bool),
+    ) -> Result<(), EngError> {
+        if let Some(h) = moe_heat {
+            h.record_graph_step(!was_recorded && now_recorded, was_recorded && now_recorded);
+        }
+        if now_recorded && let Some(s) = expert_store {
+            s.record_vmm_graph_replay_fences(ctx, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Shared CUDA Graph replay VMM fence helper covering optional `StepCowPool`, optional
+    /// `CompactedExpertStore`, and `State` global F16 planes on `stream`.
+    pub(crate) fn fence_step_vmm(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        cow_pool: Option<&crate::family::step::cow_kv::StepCowPool>,
+        expert_store: Option<&Self>,
+        state: &crate::family::step::state::State,
+    ) -> Result<(), EngError> {
+        if let Some(pool) = cow_pool {
+            pool.record_graph_replay_fences(ctx, stream)?;
+        }
+        if let Some(s) = expert_store {
+            s.record_vmm_graph_replay_fences(ctx, stream)?;
+        }
+        state.record_vmm_f16_graph_replay_fences(ctx, stream)
     }
 
     pub(crate) fn routed_layer_count(&self) -> usize {
@@ -3963,24 +4073,16 @@ impl CompactedExpertStore {
                 restores,
                 protected_commitments,
             );
-            match res {
-                Ok(()) => {
-                    layers_changed += 1;
-                    for m in &plan.to_evict {
-                        if m.layer == layer_idx {
-                            committed_evict.push(*m);
-                        }
-                    }
-                    for m in &plan.to_restore {
-                        if m.layer == layer_idx {
-                            committed_restore.push(*m);
-                        }
-                    }
-                }
-                Err(err) => {
-                    first_err = Some(err);
-                    break;
-                }
+            if apply_layer_migrate_outcome(
+                res,
+                layer_idx,
+                plan,
+                &mut layers_changed,
+                &mut committed_evict,
+                &mut committed_restore,
+                &mut first_err,
+            ) {
+                break;
             }
         }
 
@@ -4269,6 +4371,14 @@ impl CompactedExpertStore {
         Ok(())
     }
 
+    /// Migrates one layer according to `decide_layer_migration_mode`.
+    ///
+    /// Return semantics preserve strict controller/residency consistency:
+    /// - `Ok(None)`: layer migrated and committed cleanly.
+    /// - `Ok(Some(post_err))`: layer residency **committed**, then a non-fatal post-commit error
+    ///   occurred (e.g., partial tail `unmap_chunks` failure or `slot_row_dev` upload failure);
+    ///   callers MUST commit `layer_idx` into the controller before reporting `post_err`.
+    /// - `Err(err)`: layer did **not** commit (aborted pre-mutation or rolled back cleanly).
     fn migrate_layer(
         &mut self,
         ctx: &CudaContext,
@@ -4277,7 +4387,7 @@ impl CompactedExpertStore {
         evicts: &[usize],
         restores: &[usize],
         protected_commitments: u64,
-    ) -> Result<(), EngError> {
+    ) -> Result<Option<EngError>, EngError> {
         let (cand, target_kept) = self.layer_migration_candidate(layer_idx, evicts, restores);
         let n_experts = cand.n_experts;
         let free_now = ctx.memory_info().ok().map_or(0, |m| m.free as u64);
@@ -4293,7 +4403,7 @@ impl CompactedExpertStore {
         let expert_bytes = cand.expert_bytes;
 
         match mode {
-            LayerMigrationMode::Noop => return Ok(()),
+            LayerMigrationMode::Noop => return Ok(None),
             LayerMigrationMode::HostStagedFullRestore => {
                 let full_bytes = expert_bytes * n_experts as u64;
                 let delta_bytes = full_bytes.saturating_sub(old_bytes);
@@ -4371,7 +4481,7 @@ impl CompactedExpertStore {
                             .borrow_mut()
                             .record_physical_reload(full_bytes, h2d_us.max(1));
                         self.layers[layer_idx].residency = LayerResidency::Full(new_full);
-                        return Ok(());
+                        return Ok(None);
                     }
                     Err(restore_err) => {
                         // Best-effort recovery of the smaller compacted bank directly from `host_full`.
@@ -4530,7 +4640,7 @@ impl CompactedExpertStore {
                 let new_full =
                     bank_into_stacks(bank, ctx, stream, &self.layers[layer_idx], &self.gguf)?;
                 self.layers[layer_idx].residency = LayerResidency::Full(new_full);
-                return Ok(());
+                return Ok(None);
             }
             LayerMigrationMode::FastD2dCompact | LayerMigrationMode::HostStagedLowVramShrink => {}
             LayerMigrationMode::VmmInPlaceCompact => {
@@ -4542,7 +4652,9 @@ impl CompactedExpertStore {
                 );
             }
             LayerMigrationMode::VmmInPlaceFull => {
-                return self.migrate_layer_vmm_in_place_full(ctx, stream, layer_idx);
+                return self
+                    .migrate_layer_vmm_in_place_full(ctx, stream, layer_idx)
+                    .map(|()| None);
             }
         }
 
@@ -4738,6 +4850,26 @@ impl CompactedExpertStore {
                 }
             }
         }
+        Ok(None)
+    }
+
+    /// Pre-allocates the reusable host transfer staging (`transfer_uploader` or `transfer_pinned`)
+    /// BEFORE any destructive or in-place VMM mutation so pinned-host allocation failures abort
+    /// cleanly without stranding a layer in `LayerResidency::Empty`.
+    fn preallocate_transfer_staging(
+        &self,
+        ctx: &CudaContext,
+        max_slice: usize,
+    ) -> Result<(), EngError> {
+        if self.async_cold_staging {
+            let _uploader =
+                Self::ensure_transfer_uploader(&self.transfer_uploader, ctx, max_slice)?;
+        } else {
+            let mut pinned_slot = self.transfer_pinned.borrow_mut();
+            if pinned_slot.as_ref().is_none_or(|b| b.len() < max_slice) {
+                *pinned_slot = Some(ctx.pinned_buf(max_slice)?);
+            }
+        }
         Ok(())
     }
 
@@ -4773,7 +4905,7 @@ impl CompactedExpertStore {
         stream: &DeviceStream,
         layer_idx: usize,
         target_kept: &[u16],
-    ) -> Result<(), EngError> {
+    ) -> Result<Option<EngError>, EngError> {
         let entry = &self.layers[layer_idx];
         let n_experts = entry.n_experts;
         let geometry = entry.geometry;
@@ -4787,6 +4919,11 @@ impl CompactedExpertStore {
         let old_slot_to_expert = entry.current_slot_to_expert()?;
         let old_slots = old_slot_to_expert.len();
         let new_slots = target_kept.len();
+        if new_slots == 0 {
+            return Err(EngError::BadRequest(format!(
+                "expert_store: layer {layer_idx} VmmInPlaceCompact requires >= 1 kept expert"
+            )));
+        }
         let evac_plan = plan_in_place_tail_evacuation(n_experts, &old_slot_to_expert, target_kept)?;
         let kept_u32: Vec<u32> = evac_plan
             .new_slot_to_expert
@@ -4847,8 +4984,11 @@ impl CompactedExpertStore {
             }
         }
 
-        // Pre-allocate `slot_row_dev` when transitioning Full -> Compacted so metadata OOM
-        // refuses BEFORE touching any VMM stacks or in-place expert slots.
+        // Pre-allocate `slot_row_dev` (when Full -> Compacted) and transfer staging (when host
+        // uploads are needed) BEFORE taking residency or mutating any VMM stack.
+        if !evac_plan.host_uploads.is_empty() {
+            self.preallocate_transfer_staging(ctx, s0.max(s1).max(s2))?;
+        }
         let was_full = matches!(self.layers[layer_idx].residency, LayerResidency::Full(_));
         let mut new_slot_row_dev = if was_full {
             Some(ctx.upload(&slot_row_bytes)?)
@@ -5087,11 +5227,17 @@ impl CompactedExpertStore {
         ];
         debug_assert_eq!(va_before, va_after);
         let bank = ExpertBank::from_stacks(stacks, new_slots, geometry)?;
+        let mut post_commit_err = unmap_err;
         let slot_row_dev = match new_slot_row_dev.take() {
             Some(buf) => buf,
             None => {
                 let buf = prev_slot_row_dev.expect("compacted layer has slot_row_dev");
-                ctx.upload_at(&buf, 0, &slot_row_bytes)?;
+                if let Err(err) = ctx.upload_at(&buf, 0, &slot_row_bytes) {
+                    self.slot_row_sync_failed.set(true);
+                    if post_commit_err.is_none() {
+                        post_commit_err = Some(err);
+                    }
+                }
                 buf
             }
         };
@@ -5125,8 +5271,8 @@ impl CompactedExpertStore {
             count = layer_idx,
             slots = target_kept.len(),
             bytes = reclaimed_bytes,
-            outcome = if unmap_err.is_some() {
-                "partial_unmap_error"
+            outcome = if post_commit_err.is_some() {
+                "partial_post_commit_error"
             } else if va_after == va_before {
                 "ok_stable_va"
             } else {
@@ -5135,10 +5281,7 @@ impl CompactedExpertStore {
             "in-place VMM expert compaction completed"
         );
 
-        if let Some(err) = unmap_err {
-            return Err(err);
-        }
-        Ok(())
+        Ok(post_commit_err)
     }
 
     fn migrate_layer_vmm_in_place_full(
@@ -5195,8 +5338,11 @@ impl CompactedExpertStore {
             }
         }
 
-        // Only full-bank non-identity permutations (0 evicted slots) need 1 external expert scratch;
-        // every compacted -> full restore reuses an evicted in-bank slot with 0 B extra VRAM.
+        // Pre-allocate transfer staging and optional external scratch BEFORE taking residency or
+        // mutating any VMM stack.
+        if !id_plan.host_uploads.is_empty() {
+            self.preallocate_transfer_staging(ctx, s0.max(s1).max(s2))?;
+        }
         let ext_scratch: Option<[DeviceBuffer; 3]> = if id_plan.needs_external_scratch {
             Some([ctx.allocate(s0)?, ctx.allocate(s1)?, ctx.allocate(s2)?])
         } else {
@@ -11670,6 +11816,385 @@ mod tests {
             0,
             "dropping VMM dense NativeWeight must release 100% of DenseWeights backing"
         );
+        crate::kernels::cuda::record_device_test_passed(test_name);
+    }
+
+    #[test]
+    fn c4_vmm_post_commit_error_commits_controller_without_split_brain() {
+        let mk_mig = |layer: usize, expert: usize| crate::family::mem::moe_evict::ExpertMigration {
+            layer,
+            expert,
+            bytes: 1_048_576,
+            marginal_decode_us_per_tok_x1000: 100,
+        };
+        let plan = EvictPlan {
+            reason: EvictPlanReason::PressureEvict,
+            epoch: 1,
+            gross_evict_bytes: 2 * 1_048_576,
+            restore_bytes: 0,
+            to_evict: vec![mk_mig(0, 1), mk_mig(1, 2)],
+            to_restore: Vec::new(),
+            resulting_net_reclaimed_bytes: 2 * 1_048_576,
+            projected_decode_reload_us_per_tok: 1.0,
+            projected_prefill_bytes_per_k_tok: 0,
+        };
+
+        // 1. Post-commit error (`Ok(Some(err))`) on layer 0 MUST commit layer 0 into
+        //    `committed_evict` so controller matches committed residency, record `first_err`, and
+        //    halt remaining layers (`stop == true`).
+        let mut changed = 0usize;
+        let mut committed_evict = Vec::new();
+        let mut committed_restore = Vec::new();
+        let mut first_err = None;
+        let stop = apply_layer_migrate_outcome(
+            Ok(Some(EngError::Backend {
+                operation: "vmm_unmap",
+                message: "simulated partial tail unmap failure".into(),
+            })),
+            0,
+            &plan,
+            &mut changed,
+            &mut committed_evict,
+            &mut committed_restore,
+            &mut first_err,
+        );
+        assert!(stop, "post-commit error must halt remaining layers");
+        assert_eq!(changed, 1, "committed layer must increment layers_changed");
+        assert_eq!(
+            committed_evict.len(),
+            1,
+            "post-commit error must record committed layer into controller commit list"
+        );
+        assert_eq!(committed_evict[0].layer, 0);
+        assert!(first_err.is_some());
+
+        // 2. Pre-commit error (`Err(err)`) on layer 1 MUST NOT commit layer 1.
+        let mut changed2 = 0usize;
+        let mut committed_evict2 = Vec::new();
+        let mut committed_restore2 = Vec::new();
+        let mut first_err2 = None;
+        let stop2 = apply_layer_migrate_outcome(
+            Err(EngError::MemoryPlan("pre-mutation OOM".into())),
+            1,
+            &plan,
+            &mut changed2,
+            &mut committed_evict2,
+            &mut committed_restore2,
+            &mut first_err2,
+        );
+        assert!(stop2, "pre-commit error must halt remaining layers");
+        assert_eq!(changed2, 0);
+        assert!(
+            committed_evict2.is_empty(),
+            "aborted pre-commit layer must never enter controller commit list"
+        );
+        assert!(first_err2.is_some());
+    }
+
+    #[test]
+    fn c4_vmm_expert_store_graph_replay_arms_active_stream_fences() {
+        let test_name = "c4_vmm_expert_store_graph_replay_arms_active_stream_fences";
+        if !device_present(test_name) {
+            return;
+        }
+        use crate::family::mem::resource_ledger::PhysicalMemoryDomain;
+        use crate::family::project::cuda::BorrowedLoader;
+        use crate::family::step::recipe::{Forward, Layer};
+        use crate::family::step::replay::Replay;
+        use crate::family::step::scratch::OnDevice;
+        use std::rc::Rc;
+
+        let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+        let caps = ctx.probe_vmm();
+        if !caps.supported {
+            eprintln!("skipping {test_name}: VMM unsupported ({:?})", caps.refusal);
+            return;
+        }
+        let stream = ctx.stream().expect("stream");
+        let (hidden, inter, n_experts, top_k) = (512usize, 512usize, 32usize, 4usize);
+        let tmp = std::env::temp_dir().join(format!(
+            "fifi_c4_vmm_graph_fence_{}.gguf",
+            std::process::id()
+        ));
+        let mut seed = 0xC403_F3A5u64;
+        let mut entries: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+        let g = random_q4k_weight(n_experts * inter, hidden, &mut seed);
+        let u = random_q4k_weight(n_experts * inter, hidden, &mut seed);
+        let d = random_q4k_weight(n_experts * hidden, inter, &mut seed);
+        entries.push((
+            "blk.0.ffn_gate_exps.weight".into(),
+            vec![hidden as u64, inter as u64, n_experts as u64],
+            12,
+            g,
+        ));
+        entries.push((
+            "blk.0.ffn_up_exps.weight".into(),
+            vec![hidden as u64, inter as u64, n_experts as u64],
+            12,
+            u,
+        ));
+        entries.push((
+            "blk.0.ffn_down_exps.weight".into(),
+            vec![inter as u64, hidden as u64, n_experts as u64],
+            12,
+            d,
+        ));
+        let mut router_hot = vec![0.0f32; n_experts * hidden];
+        for (e, w) in [(0usize, 3.2f32), (1, 3.0), (28, 2.9), (29, 2.7)] {
+            router_hot[e * hidden..(e + 1) * hidden].fill(w / (hidden as f32).sqrt());
+        }
+        entries.push((
+            "blk.0.ffn_gate_inp.weight".into(),
+            vec![hidden as u64, n_experts as u64],
+            0,
+            encode_f32s(&router_hot),
+        ));
+        let mut offsets = Vec::with_capacity(entries.len());
+        let mut cursor = 0u64;
+        for (_, _, _, payload) in &entries {
+            offsets.push(cursor);
+            cursor = (cursor + payload.len() as u64).div_ceil(32) * 32;
+        }
+        let mut raw_gguf = Vec::new();
+        raw_gguf.extend_from_slice(b"GGUF");
+        raw_gguf.extend_from_slice(&3u32.to_le_bytes());
+        raw_gguf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        raw_gguf.extend_from_slice(&0u64.to_le_bytes());
+        for ((name, dims_v, ty, _), &off) in entries.iter().zip(&offsets) {
+            raw_gguf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            raw_gguf.extend_from_slice(name.as_bytes());
+            raw_gguf.extend_from_slice(&(dims_v.len() as u32).to_le_bytes());
+            for &dim in dims_v {
+                raw_gguf.extend_from_slice(&dim.to_le_bytes());
+            }
+            raw_gguf.extend_from_slice(&ty.to_le_bytes());
+            raw_gguf.extend_from_slice(&off.to_le_bytes());
+        }
+        while raw_gguf.len() % 32 != 0 {
+            raw_gguf.push(0);
+        }
+        let data_start = raw_gguf.len();
+        for ((_, _, _, payload), &off) in entries.iter().zip(&offsets) {
+            let at = data_start + off as usize;
+            if raw_gguf.len() < at + payload.len() {
+                raw_gguf.resize(at + payload.len(), 0);
+            }
+            raw_gguf[at..at + payload.len()].copy_from_slice(payload);
+        }
+        std::fs::write(&tmp, raw_gguf).expect("write c4 graph gguf");
+
+        let limits = GgufLimits {
+            max_header_bytes: 16 << 20,
+            max_tensor_bytes: 1 << 30,
+        };
+        let gguf = Arc::new(GgufWeights::open_any_type(&tmp, limits, None).expect("open gguf"));
+        let router_names = vec!["blk.0.ffn_gate_inp.weight".to_owned()];
+        let weights = BorrowedLoader::load_native_dense(&ctx, &gguf, &router_names, &[], &[])
+            .expect("routers");
+        let mk_names = || Names {
+            router: "blk.0.ffn_gate_inp.weight".to_owned(),
+            rule: moe::Router::SoftmaxOnly,
+            stacks: [
+                "blk.0.ffn_gate_exps.weight".into(),
+                "blk.0.ffn_up_exps.weight".into(),
+                "blk.0.ffn_down_exps.weight".into(),
+            ],
+            shared: [String::new(), String::new(), String::new()],
+        };
+        let names = mk_names();
+        let model_layers = vec![Layer {
+            norms: [None, None],
+            site: crate::family::step::recipe::Site::Plain,
+            mixer: crate::family::step::recipe::Mixer::Attend {
+                scoring: crate::family::step::attend::Scoring::Rotary {
+                    stem: "blk.0.".into(),
+                    norms: true,
+                    gate: None,
+                    sinks: None,
+                },
+                slot: 0,
+            },
+            forward: Forward::Routed(mk_names()),
+        }];
+        let dims = moe::Dims {
+            hidden,
+            inner: inter,
+            experts: n_experts,
+            used: top_k,
+            gated_shared: false,
+        };
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            use_mailbox: false,
+            ..MoeEvictConfig::default()
+        };
+        let ledger = Arc::new(ResourceLedger::discrete(24 << 30, 64 << 30));
+        let vmm_store = CompactedExpertStore::from_gguf_with_options(
+            &ctx,
+            Arc::clone(&gguf),
+            Some(&tmp),
+            &model_layers,
+            dims,
+            ffn::Join::Swiglu,
+            4,
+            10_880,
+            cfg,
+            CompactedStoreOptions {
+                raw_stage_pool: false,
+                vmm: VmmSwitchConfig::explicit_enabled(),
+                vmm_ledger: Some(Arc::clone(&ledger)),
+            },
+        )
+        .expect("vmm store");
+
+        let alloc = OnDevice(&ctx);
+        let sc = moe::Scratch::new(&alloc, dims, 4).expect("moe scratch");
+        let product_q8 = ctx
+            .allocate(crate::family::step::rows::q8(hidden.max(inter), 4))
+            .expect("pq8");
+        let fixup = ctx.allocate(1024).expect("fixup");
+        let x_host: Vec<f32> = (0..hidden)
+            .map(|i| (((i * 29 + 5) % 97) as f32 - 48.0) * 0.01)
+            .collect();
+        let x_f32_buf = ctx.upload(&encode_f32s(&x_host)).expect("x_f32");
+        let x_q8_buf = ctx
+            .allocate(crate::family::step::rows::q8(hidden, 1))
+            .expect("x_q8");
+        let out_eager = ctx.allocate(hidden * 4).expect("out eager");
+        let out_graph = ctx.allocate(hidden * 4).expect("out graph");
+        let io = StepIo {
+            family: "c4-vmm-graph-test",
+            ctx: ctx.as_ref(),
+            stream: &stream,
+            weights: &weights,
+            derived: None,
+            product_q8: &product_q8,
+            fixup: &fixup,
+            exact: false,
+        };
+        CudaDev::quantize_rows(
+            &io,
+            x_f32_buf.range(0, hidden * 4).unwrap(),
+            x_q8_buf
+                .range(0, crate::family::step::rows::q8(hidden, 1))
+                .unwrap(),
+            hidden,
+            1,
+        )
+        .expect("quantize");
+        stream.synchronize().expect("sync quant");
+
+        // Eager reference output.
+        out_eager.zero_at(&stream, 0, hidden * 4).expect("zero");
+        vmm_store
+            .forward_routed(
+                &io,
+                0,
+                &names,
+                (dims, ffn::Join::Swiglu),
+                &sc,
+                None,
+                Rows::both(&x_q8_buf, &x_f32_buf),
+                1,
+                &out_eager,
+                false,
+            )
+            .expect("eager forward");
+        stream.synchronize().expect("sync eager");
+        let mut raw_eager = vec![0u8; hidden * 4];
+        out_eager
+            .read_at(&stream, 0, &mut raw_eager)
+            .expect("read eager");
+        let ref_vals: Vec<f32> = raw_eager
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+
+        // Capture + replay via `Replay::run` (step 0 warms eager, step 1 captures & launches,
+        // step 2 replays captured graph) and arm `record_vmm_graph_replay_fences` on every
+        // recorded launch, verifying active stream fences on all 3 VMM stacks.
+        let mut replay = Replay::<()>::default();
+        for step in 0..3 {
+            out_graph.zero_at(&stream, 0, hidden * 4).expect("zero");
+            replay
+                .run(&ctx, &stream, || {
+                    vmm_store.forward_routed(
+                        &io,
+                        0,
+                        &names,
+                        (dims, ffn::Join::Swiglu),
+                        &sc,
+                        None,
+                        Rows::both(&x_q8_buf, &x_f32_buf),
+                        1,
+                        &out_graph,
+                        false,
+                    )
+                })
+                .expect("replay step");
+            if replay.recorded() {
+                vmm_store
+                    .record_vmm_graph_replay_fences(&ctx, &stream)
+                    .expect("record graph replay fences");
+                let fences = vmm_store
+                    .layer_vmm_pending_fences(0)
+                    .expect("layer 0 VMM stacks");
+                assert!(
+                    fences.iter().all(|&f| f >= 1),
+                    "step {step}: captured/replayed CUDA Graph MUST arm >=1 stream fence on all 3 VMM stacks, got {fences:?}"
+                );
+            }
+        }
+        assert!(replay.recorded(), "Replay must have captured a CUDA graph");
+        let mut raw_graph = vec![0u8; hidden * 4];
+        out_graph
+            .read_at(&stream, 0, &mut raw_graph)
+            .expect("read graph");
+        let got_vals: Vec<f32> = raw_graph
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        crate::test_parity::assert_bits_eq_finite(
+            "VMM expert store CUDA Graph replay matches eager to 0 ULP",
+            &got_vals,
+            &ref_vals,
+        );
+
+        // Replay once more and intentionally drop `replay` + `vmm_store` WITHOUT a preceding
+        // `stream.synchronize()` to verify `DeviceVmmBuffer::drop` drains active graph replay
+        // fences safely before `cuMemUnmap`/`cuMemRelease` (validated under 4/4 compute-sanitizer).
+        replay
+            .run(&ctx, &stream, || {
+                vmm_store.forward_routed(
+                    &io,
+                    0,
+                    &names,
+                    (dims, ffn::Join::Swiglu),
+                    &sc,
+                    None,
+                    Rows::both(&x_q8_buf, &x_f32_buf),
+                    1,
+                    &out_graph,
+                    false,
+                )
+            })
+            .expect("final async graph replay");
+        vmm_store
+            .record_vmm_graph_replay_fences(&ctx, &stream)
+            .expect("final graph replay fences");
+        drop(replay);
+        drop(vmm_store);
+        let after_drop = ledger.snapshot().category(
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::ExpertWeights,
+        );
+        assert_eq!(after_drop.backed_bytes, 0);
+        assert_eq!(after_drop.quarantined_bytes, 0);
+        let _ = std::fs::remove_file(&tmp);
         crate::kernels::cuda::record_device_test_passed(test_name);
     }
 }

@@ -167,7 +167,7 @@ fn gemm_q_weight_type(ctx: &CudaContext, weight: &NativeWeight) -> Option<GemmQT
         weight.n_rows(),
         weight.experts().unwrap_or(1),
         k,
-        weight.buffer().bytes(),
+        weight.active_bytes(),
     )
 }
 
@@ -186,7 +186,7 @@ pub(crate) fn routed_serves(weight: &NativeWeight) -> bool {
         && k.is_multiple_of(unit)
         && quant
             .weight_bytes(weight.n_rows(), k)
-            .is_some_and(|need| weight.buffer().bytes() >= need)
+            .is_some_and(|need| weight.active_bytes() >= need)
 }
 
 /// Shared grouped routed-expert GEMM dispatcher: runs `gemm_q_mmid` (quantizing universal Q8_1

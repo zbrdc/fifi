@@ -1263,11 +1263,8 @@ impl<'a> LoopStep<'a> {
     }
 
     pub(super) fn record_vmm_graph_fences(&self) -> Result<(), EngError> {
-        if let Some(pool) = &self.cow_pool {
-            pool.record_graph_replay_fences(&self.ctx, &self.stream)?;
-        }
-        self.state
-            .record_vmm_f16_graph_replay_fences(&self.ctx, &self.stream)
+        let (cow, exp) = (self.cow_pool.as_ref(), self.expert_store.as_ref());
+        CompactedExpertStore::fence_step_vmm(&self.ctx, &self.stream, cow, exp, &self.state)
     }
 
     fn exec_decode_step(
