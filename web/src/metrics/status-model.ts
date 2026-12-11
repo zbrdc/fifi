@@ -222,8 +222,8 @@ function scopeOf(
     named.add(name);
     if (isCurrent(view, ctx)) reporting.add(name);
   }
-  for (const labels of store.droppedLabels(family, since)) {
-    const name = labelValue(labels, label);
+  for (const entry of store.droppedLabels(family, since)) {
+    const name = labelValue(entry.labels, label);
     if (name === undefined) bare++;
     else named.add(name);
   }
@@ -232,8 +232,8 @@ function scopeOf(
       const name = labelValue(view.labels, label);
       if (name !== undefined) named.add(name);
     }
-    for (const labels of store.droppedLabels(other, since)) {
-      const name = labelValue(labels, label);
+    for (const entry of store.droppedLabels(other, since)) {
+      const name = labelValue(entry.labels, label);
       if (name !== undefined) named.add(name);
     }
   }
@@ -286,7 +286,7 @@ function rateFact(
   const ctx: ReadContext = { nowMs: input.nowMs, staleAfterMs: input.staleAfterMs };
   const reading = counterRate(store, spec.family, {}, from, to, ctx);
   const scope = scopeOf(store, spec.family, [], "engine", ctx);
-  const points = ratePoints(store, spec.family, {}, from, to, MAX_POINTS);
+  const points = ratePoints(store, spec.family, {}, from, to, MAX_POINTS, { label: "engine", alsoKnown: [] });
   const trend = points.values;
   const available = reading.perSecond !== null;
   const partial = isPartial(scope);
@@ -335,7 +335,14 @@ function queueFact(input: StatusInput, range: RangeOption): StatusFact | null {
   const from = to - range.ms;
   const trendFamily = hasQueued ? queuedFamily : liveFamily;
   const overCapacity = live.overflow || queued.overflow;
-  const points = gaugePoints(store, trendFamily, {}, from, to, MAX_POINTS, "sum");
+  // The trend is held to the same rule as the figure, at every time:
+  // a time at which an engine the other family knows has no reading
+  // here has no total, so the trend never shows a partial one.
+  const alsoKnown = trendFamily === queuedFamily ? (hasLive ? [liveFamily] : []) : hasQueued ? [queuedFamily] : [];
+  const points = gaugePoints(store, trendFamily, {}, from, to, MAX_POINTS, "sum", {
+    label: "engine",
+    alsoKnown,
+  });
   // Each total is checked on its own, against every engine either
   // family has seen: an engine that still reports live jobs but has
   // stopped reporting queued ones is missing from the queued total.
@@ -417,7 +424,10 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
     published(store, name)
   );
   const scope = scopeOf(store, family, families.filter((name) => name !== family), "engine", ctx);
-  const points = ratePoints(store, family, {}, from, to, MAX_POINTS);
+  const points = ratePoints(store, family, {}, from, to, MAX_POINTS, {
+    label: "engine",
+    alsoKnown: families.filter((name) => name !== family),
+  });
   // A family the server does not publish is left out rather than shown as zero.
   let partPartial = false;
   const part = (name: string, label: string): string | null => {
@@ -433,6 +443,9 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
         : formatRate(reading.perSecond, "/s") + scopeSuffix(partScope, label))
     );
   };
+  // The parts are built first: whether one of them is partial decides
+  // the tone.
+  const parts = [part("fifi_sched_rejected_total", "rejected"), part("fifi_sched_deferred_total", "deferred")];
   const rejected = counterRate(store, "fifi_sched_rejected_total", {}, from, to, ctx);
   const available = admitted.perSecond !== null;
   const partial = isPartial(scope) || partPartial;
@@ -443,8 +456,8 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
     detail: joinDetail([
       range.label + " average",
       scopeDetail(scope, "all engines"),
-      part("fifi_sched_rejected_total", "rejected"),
-      part("fifi_sched_deferred_total", "deferred"),
+      parts[0] ?? null,
+      parts[1] ?? null,
       available && admitted.coveredMs < range.ms - 1000
         ? "observed " + formatAge(admitted.coveredMs) + " of " + range.label
         : null,
@@ -476,7 +489,7 @@ function powerFact(input: StatusInput, range: RangeOption): StatusFact | null {
   const power = latestSum(store, family, {}, ctx);
   const to = input.nowMs;
   const from = to - range.ms;
-  const points = gaugePoints(store, family, {}, from, to, MAX_POINTS, "sum");
+  const points = gaugePoints(store, family, {}, from, to, MAX_POINTS, "sum", { label: "gpu", alsoKnown: [] });
   const scope = scopeOf(store, family, [], "gpu", ctx);
   const complete = power.absent === 0 && !power.overflow && !isPartial(scope);
   return {

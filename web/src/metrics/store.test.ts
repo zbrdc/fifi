@@ -252,6 +252,26 @@ test("a series seen only with stale samples expires and is remembered as dropped
   strictEqual(s.droppedSince("a", 0), 0);
 });
 
+test("a series that was fresh and then keeps publishing stale timestamps stays known", () => {
+  const s = store();
+  s.watch("a");
+  ingest(s, scrape(family("a", "gauge", ["a 1"])), 0);
+  ingest(s, scrape(family("a", "gauge", ["a 2"])), 10_000);
+  // From here the server keeps publishing the series with a timestamp
+  // far older than the scrape that carried it.
+  for (const at of [40_000, 50_000, 80_000, 200_000]) {
+    ingest(s, scrape(family("a", "gauge", ["a 3 0"])), at);
+  }
+  const view = viewOf(s, "a");
+  strictEqual(view.current, false);
+  strictEqual(view.stale, true);
+  strictEqual(view.goneAt, null);
+  strictEqual(s.droppedSince("a", 0), 0);
+  // Once the server stops publishing it, it is judged gone as before.
+  ingest(s, scrape(family("b", "gauge", ["b 1"])), 260_000);
+  strictEqual(viewOf(s, "a").goneAt, 260_000);
+});
+
 test("two samples further apart than the pair limit do not form a pair", () => {
   const s = store();
   s.watch("a");

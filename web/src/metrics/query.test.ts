@@ -24,7 +24,7 @@ const at = (nowMs: number): ReadContext => ({ nowMs, staleAfterMs: 30_000 });
 
 function store(): SeriesStore {
   const s = new SeriesStore({ capacity: 64, ttlMs: 3_600_000, maxSeries: 64 });
-  for (const name of ["c", "g", "h", "s", "u", "u_total"]) s.watch(name);
+  for (const name of ["c", "g", "h", "p", "s", "u", "u_total"]) s.watch(name);
   return s;
 }
 
@@ -39,6 +39,45 @@ function perEngine(name: string, type: string, values: Record<string, number>): 
     Object.entries(values).map(([e, value]) => sampleLine(name, value, { e }))
   );
 }
+
+test("a gauge total has no value at times when an owner known from another family is uncovered", () => {
+  const s = store();
+  // The second engine reports the other family from the start and this
+  // one only later.
+  feed(s, scrape(perEngine("g", "gauge", { "1": 2 }), perEngine("p", "gauge", { "1": 5, "2": 1 })), 0);
+  feed(s, scrape(perEngine("g", "gauge", { "1": 2, "2": 3 }), perEngine("p", "gauge", { "1": 5, "2": 1 })), 10_000);
+  const rule = { label: "e", alsoKnown: ["p"] };
+  deepStrictEqual(gaugePoints(s, "g", {}, 0, 10_000, 8, "sum", rule), { times: [0, 10_000], values: [null, 5] });
+  // Without the rule the first total is the one engine's alone.
+  deepStrictEqual(gaugePoints(s, "g", {}, 0, 10_000, 8, "sum"), { times: [0, 10_000], values: [2, 5] });
+});
+
+test("a gauge total has no value while a series it had seen is gone", () => {
+  const s = store();
+  feed(s, scrape(perEngine("g", "gauge", { "1": 2, "2": 3 })), 10_000);
+  feed(s, scrape(perEngine("g", "gauge", { "1": 2 })), 15_000);
+  feed(s, scrape(perEngine("g", "gauge", { "1": 2 })), 80_000);
+  // The second series is judged gone at 80 s; the total over the
+  // remaining series alone is not plotted there. (The store's gap
+  // marker at 45 s is a time without a reading.)
+  deepStrictEqual(gaugePoints(s, "g", {}, 0, 80_000, 8, "sum", { label: "e", alsoKnown: [] }), {
+    times: [10_000, 15_000, 45_000, 80_000],
+    values: [5, null, null, null],
+  });
+  // Without a rule the figure at 80 s is the remaining series' alone.
+  deepStrictEqual(gaugePoints(s, "g", {}, 0, 80_000, 8, "sum").values, [5, null, null, 2]);
+});
+
+test("a rate total has no value at times when an owner known from another family is uncovered", () => {
+  const s = store();
+  // Only the first engine reports this counter; the other family shows
+  // that the second engine exists.
+  feed(s, scrape(perEngine("c", "counter", { "1": 0 }), perEngine("p", "counter", { "1": 0, "2": 0 })), 0);
+  feed(s, scrape(perEngine("c", "counter", { "1": 10 }), perEngine("p", "counter", { "1": 0, "2": 0 })), 10_000);
+  const rule = { label: "e", alsoKnown: ["p"] };
+  deepStrictEqual(ratePoints(s, "c", {}, 0, 10_000, 8, rule), { times: [0, 10_000], values: [null, null] });
+  deepStrictEqual(ratePoints(s, "c", {}, 0, 10_000, 8), { times: [0, 10_000], values: [null, 1] });
+});
 
 test("latestSum adds current series and is unknown when one is absent", () => {
   const s = store();

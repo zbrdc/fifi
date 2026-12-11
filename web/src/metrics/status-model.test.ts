@@ -195,14 +195,20 @@ test("an engine missing from one queue family is not masked by the other", () =>
   strictEqual(first.value, "3 live · 1 queued (queued: 1 of 2 engines reporting)");
   strictEqual(first.detail, "live: all 2 engines · queued: 1 of 2 engines still reporting");
   strictEqual(first.tone, "warn");
-  // The trend is of the same population, and says so.
-  strictEqual(first.trendLabel, "Queued jobs trend over the last 10 min: 1.0 to 1.0 jobs (1 of 2 engines reporting)");
+  // Its one point covers one engine of two, so the trend has no value
+  // there: a partial total is never plotted.
+  deepStrictEqual(first.trend, [null]);
+  strictEqual(first.trendLabel, "Queued jobs trend over the last 10 min: no samples yet (1 of 2 engines reporting)");
   // It reports, and the total is whole.
   feed(s, both({ e1: 1, e2: 1 }), 10_000);
   const whole = queue(10_000);
   strictEqual(whole.value, "3 live · 2 queued");
   strictEqual(whole.detail, "all 2 engines");
   strictEqual(whole.tone, "normal");
+  // The earlier partial point stays out now that the total is whole,
+  // so it cannot be taken for a total it was not.
+  deepStrictEqual(whole.trend, [null, 2]);
+  strictEqual(whole.trendLabel, "Queued jobs trend over the last 10 min: 2.0 to 2.0 jobs");
   // e2 stops reporting queued jobs but keeps reporting live jobs.
   feed(s, both({ e1: 1 }), 15_000);
   const during = queue(15_000);
@@ -218,6 +224,9 @@ test("an engine missing from one queue family is not masked by the other", () =>
   strictEqual(after.value, "3 live · 1 queued (queued: 1 of 2 engines reporting)");
   strictEqual(after.detail, "live: all 2 engines · queued: 1 of 2 engines still reporting · 1 series dropped out in the last hour");
   strictEqual(after.tone, "warn");
+  // Neither the time at which the series went missing nor the time at
+  // which it was judged gone has a total.
+  deepStrictEqual(after.trend, [null, 2, null, null, null]);
 });
 
 test("a series seen only with stale samples keeps the total unknown", () => {
@@ -285,6 +294,55 @@ test("a series that is gone is named and no longer blocks the sum", () => {
   strictEqual(after.value, "1 live · 0 queued (1 of 2 engines reporting)");
   strictEqual(after.detail, "1 of 2 engines still reporting · 2 series dropped out in the last hour");
   strictEqual(after.tone, "warn");
+  // The trend keeps no value for the times at which the engine was
+  // missing, only for the time at which every engine reported.
+  deepStrictEqual(after.trend, [1, null, null, null]);
+});
+
+test("incomplete admission coverage warns even when nothing is rejected", () => {
+  const s = watchedStore();
+  // Both engines report admissions and nothing is ever rejected; only
+  // e1 reports rejections at all.
+  const feedBoth = (at: number) =>
+    feed(
+      s,
+      scrape(
+        perEngine("fifi_sched_admitted_total", "counter", { e1: 0, e2: 0 }),
+        perEngine("fifi_sched_rejected_total", "counter", { e1: 0 })
+      ),
+      at
+    );
+  feedBoth(0);
+  feedBoth(10_000);
+  const fact = buildStatusModel(input(s, 10_000)).facts.find((f) => f.id === "admission")!;
+  strictEqual(fact.value, "0.0 /s");
+  strictEqual(
+    fact.detail,
+    "10 min average · all engines · rejected 0.0 /s (rejected: 1 of 2 engines reporting) · observed 10 s of 10 min"
+  );
+  // A zero rate is not a warning by itself; the incomplete figure is.
+  strictEqual(fact.tone, "warn");
+});
+
+test("the admitted trend has no value at times an engine known from rejections did not report", () => {
+  const s = watchedStore();
+  const feedBoth = (at: number, admitted: number) =>
+    feed(
+      s,
+      scrape(
+        perEngine("fifi_sched_admitted_total", "counter", { e1: admitted }),
+        perEngine("fifi_sched_rejected_total", "counter", { e1: 0, e2: 0 })
+      ),
+      at
+    );
+  feedBoth(0, 0);
+  feedBoth(10_000, 10);
+  const fact = buildStatusModel(input(s, 10_000)).facts.find((f) => f.id === "admission")!;
+  ok(fact.value.startsWith("1.0 /s"));
+  ok(fact.detail.includes("1 of 2 engines"));
+  // The rejected family shows that e2 exists; without an admission
+  // reading from it there is no total to plot.
+  deepStrictEqual(fact.trend, [null, null]);
 });
 
 test("an admission family that not every engine reports is qualified", () => {

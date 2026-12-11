@@ -257,12 +257,12 @@ export class SeriesStore {
     return count;
   }
 
-  /** The label sets of those series, so a fact can say which engines or
-   *  GPUs stopped reporting. */
-  droppedLabels(family: string, sinceMs: number): ReadonlyArray<readonly [string, string]>[] {
-    const out: ReadonlyArray<readonly [string, string]>[] = [];
+  /** When each of those series was judged gone, and its labels, so a
+   *  fact can say which engines or GPUs stopped reporting. */
+  droppedLabels(family: string, sinceMs: number): ReadonlyArray<{ at: number; labels: ReadonlyArray<readonly [string, string]> }> {
+    const out: { at: number; labels: ReadonlyArray<readonly [string, string]> }[] = [];
     for (const entry of this.dropped.values()) {
-      if (entry.family === family && entry.at >= sinceMs) out.push(entry.labels);
+      if (entry.family === family && entry.at >= sinceMs) out.push({ at: entry.at, labels: entry.labels });
     }
     return out;
   }
@@ -313,11 +313,13 @@ export class SeriesStore {
     const maxPairMs = limits.maxPairMs ?? limits.staleAfterMs;
     const goneAfterMs = limits.goneAfterMs ?? DEFAULT_GONE_AFTER_MS;
     const seen = new Set<string>();
+    // Series the scrape carried, whether or not their sample was usable.
+    const carried = new Set<string>();
     for (const sample of scrape.samples) {
       if (!this.watched.has(sample.family)) continue;
-      this.ingestSample(sample, scrape.families.get(sample.family)?.type, atMs, staleAfterMs, maxPairMs, seen, report);
+      this.ingestSample(sample, scrape.families.get(sample.family)?.type, atMs, staleAfterMs, maxPairMs, seen, carried, report);
     }
-    this.markGaps(seen, atMs, goneAfterMs, report);
+    this.markGaps(seen, carried, atMs, goneAfterMs, report);
     this.evict(atMs, report);
     report.retained = this.records.size;
     this.lastIngestAt = atMs;
@@ -350,6 +352,7 @@ export class SeriesStore {
     staleAfterMs: number,
     maxPairMs: number,
     seen: Set<string>,
+    carried: Set<string>,
     report: IngestReport
   ): void {
     const key = seriesKey(sample.name, sample.labels);
@@ -389,6 +392,7 @@ export class SeriesStore {
     } else if (declared !== undefined) {
       rec.type = declared;
     }
+    carried.add(key);
     let at = sample.timestampMs ?? atMs;
     if (at > atMs) {
       at = atMs;
@@ -431,9 +435,12 @@ export class SeriesStore {
     report.appended++;
   }
 
-  private markGaps(seen: Set<string>, atMs: number, goneAfterMs: number, report: IngestReport): void {
+  private markGaps(seen: Set<string>, carried: Set<string>, atMs: number, goneAfterMs: number, report: IngestReport): void {
     for (const rec of this.records.values()) {
       if (seen.has(rec.key)) continue;
+      // A series the scrape carried with a sample too old to use is not
+      // absent: it is known, and its family stays unknown.
+      const published = carried.has(rec.key);
       // A series past its time-to-live is about to be evicted, so it gets
       // no marker; it is still judged gone first, so that leaving is
       // remembered rather than forgotten.
@@ -443,7 +450,7 @@ export class SeriesStore {
         report.gaps++;
       }
       rec.current = false;
-      if (rec.lastAt !== null && rec.goneAt === null && atMs - rec.lastAt > goneAfterMs) {
+      if (!published && rec.lastAt !== null && rec.goneAt === null && atMs - rec.lastAt > goneAfterMs) {
         rec.goneAt = atMs;
         this.dropped.set(rec.key, { family: rec.family, at: atMs, labels: rec.labels });
         report.gone++;
