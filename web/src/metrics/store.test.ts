@@ -329,6 +329,24 @@ test("a series published again after being gone keeps the interval it was gone f
   deepStrictEqual(viewOf(s, "a").goneSpans, [{ from: 70_000, to: 80_000 }]);
 });
 
+test("a dropped record the cap discards makes its family's coverage unknown", () => {
+  const s = store({ ttlMs: 5_000, maxSeries: 2 });
+  s.watch("a");
+  const limits = { staleAfterMs: 30_000, goneAfterMs: 1_000 };
+  const two = () => family("a", "gauge", [sampleLine("a", 1, { e: "x1" }), sampleLine("a", 2, { e: "x2" })]);
+  ingest(s, scrape(two()), 0);
+  // Both are judged gone, then evicted; two records are remembered.
+  ingest(s, "b 1\n", 4_000, limits);
+  ingest(s, "b 1\n", 6_000, limits);
+  strictEqual(s.droppedSince("a", 0), 2);
+  strictEqual(s.hasOverflowed("a"), false);
+  // A third series is judged gone. The memory of one of the first two no
+  // longer fits, and the family can no longer say what it covers.
+  ingest(s, scrape(family("a", "gauge", [sampleLine("a", 3, { e: "y1" })])), 6_000, limits);
+  ingest(s, "b 1\n", 8_000, limits);
+  strictEqual(s.hasOverflowed("a"), true);
+});
+
 test("two samples further apart than the pair limit do not form a pair", () => {
   const s = store();
   s.watch("a");

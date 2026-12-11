@@ -171,8 +171,17 @@ interface DroppedRecord {
 }
 
 const SERIES_OVERHEAD_BYTES = 256;
-/** How many intervals of absence a series remembers for its trend. */
-const MAX_GONE_SPANS = 8;
+/** Forget the intervals of absence that have fallen out of the history
+ *  the store keeps. A count cap would drop an interval a trend can still
+ *  show; a series cannot be judged gone more than once per gone limit,
+ *  so the count within the time-to-live is bounded by itself. */
+function pruneSpans(spans: GoneSpan[], cutoff: number): void {
+  while (spans.length > 0) {
+    const oldest = spans[0]!;
+    if (oldest.to === null || oldest.to >= cutoff) break;
+    spans.shift();
+  }
+}
 const DEFAULT_GONE_AFTER_MS = 60_000;
 
 function append(rec: SeriesRecord, at: number, value: number): void {
@@ -348,6 +357,11 @@ export class SeriesStore {
     }
     this.markGaps(seen, carried, atMs, goneAfterMs, report);
     this.evict(atMs, report);
+    // Intervals of absence are kept for as long as the history they
+    // belong to.
+    const cutoff = atMs - this.ttlMs;
+    for (const rec of this.records.values()) pruneSpans(rec.goneSpans, cutoff);
+    for (const entry of this.dropped.values()) pruneSpans(entry.goneSpans, cutoff);
     report.retained = this.records.size;
     this.lastIngestAt = atMs;
     return report;
@@ -515,7 +529,6 @@ export class SeriesStore {
       if (!published && rec.lastAt !== null && rec.goneAt === null && atMs - rec.lastSeenAt > goneAfterMs) {
         rec.goneAt = atMs;
         rec.goneSpans.push({ from: atMs, to: null });
-        if (rec.goneSpans.length > MAX_GONE_SPANS) rec.goneSpans.shift();
         this.remember(rec, atMs);
         report.gone++;
       }
@@ -551,6 +564,10 @@ export class SeriesStore {
         if (oldestKey === null || entry.at < this.dropped.get(oldestKey)!.at) oldestKey = key;
       }
       if (oldestKey === null) break;
+      // The family can no longer say which owners it has seen, so it is
+      // treated as having lost coverage, as when a series is evicted for
+      // room.
+      this.overflowed.add(this.dropped.get(oldestKey)!.family);
       this.dropped.delete(oldestKey);
     }
   }

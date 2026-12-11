@@ -344,8 +344,8 @@ function coversOwners(
     if (view.firstAt !== null && view.firstAt <= at) required.add(owner);
   }
   for (const view of others) {
-    const owner = labelValue(view.labels, rule.label);
-    if (owner !== undefined && view.firstAt !== null && view.firstAt <= at) required.add(owner);
+    const value = labelValue(view.labels, rule.label);
+    if (value !== undefined && view.firstAt !== null && view.firstAt <= at) required.add(namedOwner(value));
   }
   for (const entry of dropped) {
     if (entry.firstAt <= at) required.add(entry.owner);
@@ -363,11 +363,25 @@ interface DroppedOwner {
   owner: string;
 }
 
-/** Each series of the family is its own owner when it lacks the label. */
+/** An owner named by the rule's label. */
+function namedOwner(value: string): string {
+  return "n\u0000" + value;
+}
+
+/** A series without the label is its own owner. The two kinds of name
+ *  start with different letters before a separator, so a label value
+ *  spelled like a series key is still a different owner. */
+function seriesOwner(key: string): string {
+  return "s\u0000" + key;
+}
+
 function ownerMap(selected: readonly SeriesView[], rule: CoverageRule | undefined): Map<string, string> {
   const owners = new Map<string, string>();
   if (rule === undefined) return owners;
-  for (const view of selected) owners.set(view.key, labelValue(view.labels, rule.label) ?? view.key);
+  for (const view of selected) {
+    const value = labelValue(view.labels, rule.label);
+    owners.set(view.key, value === undefined ? seriesOwner(view.key) : namedOwner(value));
+  }
   return owners;
 }
 
@@ -382,11 +396,11 @@ function droppedOwners(store: SeriesStore, family: string, rule: CoverageRule | 
   const out: DroppedOwner[] = [];
   for (const name of [family, ...rule.alsoKnown]) {
     for (const entry of store.droppedLabels(name, Number.NEGATIVE_INFINITY)) {
-      const owner = labelValue(entry.labels, rule.label);
+      const value = labelValue(entry.labels, rule.label);
       // An unlabelled series of another family cannot be matched here;
       // one of this family is its own owner, as a retained view is.
-      if (owner !== undefined) out.push({ firstAt: entry.firstAt, owner });
-      else if (name === family) out.push({ firstAt: entry.firstAt, owner: entry.key });
+      if (value !== undefined) out.push({ firstAt: entry.firstAt, owner: namedOwner(value) });
+      else if (name === family) out.push({ firstAt: entry.firstAt, owner: seriesOwner(entry.key) });
     }
   }
   return out;

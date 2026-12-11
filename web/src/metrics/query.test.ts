@@ -127,6 +127,42 @@ test("a series published again after being gone does not change the points of it
   deepStrictEqual(gaugePoints(s, "g", {}, 0, 90_000, 8, "sum", rule).values, [3, null, null, 2, null]);
 });
 
+test("many absences do not change an earlier point of an absence", () => {
+  const s = store();
+  // Two series of one owner; the second keeps reporting while the first
+  // is gone, so the owner is covered all the same.
+  const a = (value: number) => sampleLine("g", value, { e: "1", m: "a" });
+  const b = (value: number) => sampleLine("g", value, { e: "1", m: "b" });
+  const feedAt = (at: number, withA: boolean) =>
+    s.ingest(parseExposition(scrape(family("g", "gauge", withA ? [a(1), b(2)] : [b(2)]))), at, {
+      staleAfterMs: 30_000,
+      goneAfterMs: 1_000,
+    });
+  for (let cycle = 0; cycle < 10; cycle++) {
+    feedAt(cycle * 4_000, true);
+    feedAt(cycle * 4_000 + 2_000, false);
+  }
+  feedAt(40_000, true);
+  // Ten absences later, the point of the first one is still the total it
+  // was: 3 jobs when both reported, 2 when only the second did.
+  const expected = Array.from({ length: 21 }, (_, i) => (i % 2 === 0 ? 3 : 2));
+  deepStrictEqual(gaugePoints(s, "g", {}, 0, 40_000, 64, "sum", { label: "e", alsoKnown: [] }).values, expected);
+});
+
+test("a bare series key does not stand for a named owner", () => {
+  const s = store();
+  // The unlabelled series has the key `g`; the labelled one has an owner
+  // spelled the same way.
+  const bare = (value: number) => "g " + value;
+  const named = (value: number) => sampleLine("g", value, { e: "g" });
+  feed(s, scrape(family("g", "gauge", [bare(1), named(2)])), 10_000);
+  feed(s, scrape(family("g", "gauge", [named(2)])), 15_000);
+  feed(s, scrape(family("g", "gauge", [named(2)])), 80_000);
+  // The unlabelled series is gone at 80 s, and the labelled one does not
+  // cover it.
+  deepStrictEqual(gaugePoints(s, "g", {}, 0, 80_000, 8, "sum", { label: "e", alsoKnown: [] }).values, [3, null, null, null]);
+});
+
 test("a rate total has no value at times when an owner known from another family is uncovered", () => {
   const s = store();
   // Only the first engine reports this counter; the other family shows
