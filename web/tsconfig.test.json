@@ -14,6 +14,7 @@
     "noEmit": false
   },
   "include": [
+    "src/api.metrics.test.ts",
     "src/api.trace.test.ts",
     "src/deadchats.ts",
     "src/deadchats.test.ts",

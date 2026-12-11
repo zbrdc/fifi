@@ -41,6 +41,7 @@ let sample = 0;
 let logPoll = 0;
 let metricsPoll = 0;
 let metricsRefuse = false;
+let metricsDropEngine = false;
 // The default stub is two engines and the eight families the bar reads.
 // FIFI_BROWSER_TEST_ENGINES and FIFI_BROWSER_TEST_FILLER scale it to a
 // realistic scrape for overhead measurements; the checks are unchanged.
@@ -48,11 +49,13 @@ let tick = 0;
 const ENGINE_COUNT = Math.max(2, Number(process.env.FIFI_BROWSER_TEST_ENGINES ?? 2));
 const FILLER_FAMILIES = Math.max(0, Number(process.env.FIFI_BROWSER_TEST_FILLER ?? 0));
 const engineIds = Array.from({ length: ENGINE_COUNT }, (_, i) => "e" + (i + 1));
-const engineSeries = (name, type, value) =>
+const engineSeries = (name, type, value, skip = () => false) =>
   family(
     name,
     type,
-    engineIds.map((engine) => sampleLine(name, value(engine), { engine, model: "fake" }))
+    engineIds
+      .filter((engine) => !skip(engine))
+      .map((engine) => sampleLine(name, value(engine), { engine, model: "fake" }))
   );
 const filler = Array.from({ length: FILLER_FAMILIES }, (_, i) =>
   engineSeries("fifi_bench_family_" + i + "_total", "counter", () => tick * (i + 1))
@@ -71,7 +74,13 @@ const metricsText = () => {
     "# HELP fifi_serving_prefill_tokens_total Total freshly prefilled prompt tokens.",
     "# TYPE fifi_serving_prefill_tokens_total counter",
     `fifi_serving_prefill_tokens_total ${tick * 1000}`,
-    engineSeries("fifi_engine_live_jobs", "gauge", (engine) => (engine === "e1" ? 1 : engine === engineIds[engineIds.length - 1] ? 2 : 0)),
+    engineSeries(
+      "fifi_engine_live_jobs",
+      "gauge",
+      (engine) => (engine === "e1" ? 1 : engine === engineIds[engineIds.length - 1] ? 2 : 0),
+      // On request, one engine stops reporting live jobs.
+      (engine) => metricsDropEngine && engine === engineIds[engineIds.length - 1]
+    ),
     engineSeries("fifi_engine_queued_jobs", "gauge", (engine) => (engine === "e1" ? 1 : 0)),
     engineSeries("fifi_sched_admitted_total", "counter", () => tick * 5),
     engineSeries("fifi_sched_rejected_total", "counter", () => (tick >= 2 ? 2 : 0)),
@@ -225,7 +234,8 @@ try {
   await send("Runtime.enable");
   await send("Fetch.enable", { patterns: [{ urlPattern: BASE + "/v1/*" }, { urlPattern: BASE + "/health" }, { urlPattern: BASE + "/ready" }, { urlPattern: BASE + "/metrics" }] });
   await send("Page.addScriptToEvaluateOnNewDocument", {
-    source: "localStorage.setItem('fifi-settings', JSON.stringify({theme:'system', model:'fake', inspectorOpen:false, drawer:{temperature:null,topP:null,topK:null,maxTokens:2048,thinking:'default',systemMessage:'',recordTrace:false}}));",
+    // The saved status-bar choice survives a reload, as it does in a real browser.
+    source: "(() => { const prev = JSON.parse(localStorage.getItem('fifi-settings') || '{}'); localStorage.setItem('fifi-settings', JSON.stringify({theme:'system', model:'fake', inspectorOpen:false, statusBar: prev.statusBar === true, drawer:{temperature:null,topP:null,topK:null,maxTokens:2048,thinking:'default',systemMessage:'',recordTrace:false}})); })();",
   });
   await send("Page.navigate", { url: BASE + "/" });
   await waitFor(() => evaluate("!!document.querySelector('#composer-input')"), "composer");
@@ -264,7 +274,15 @@ try {
   check("message copy action", await evaluate("[...document.querySelectorAll('.msg-copy')].some(b => b.textContent === 'Copy')"));
   check("regenerate action", await evaluate("[...document.querySelectorAll('.msg-copy')].some(b => b.textContent === 'Regenerate')"));
 
-  // Status bar: facts from /metrics, range selector, diagnostics, and the saved toggle.
+  // Status bar: off until it is turned on; then facts from /metrics, the
+  // range selector, diagnostics, the coverage rules, and the saved toggle.
+  check("the status bar is off until it is turned on", await evaluate(
+    "document.querySelector('#status-bar').hidden === true && document.querySelector('#status-bar-toggle').getAttribute('aria-pressed') === 'false' && JSON.parse(localStorage.getItem('fifi-settings')).statusBar !== true"
+  ));
+  await evaluate(`document.querySelector('#status-bar-toggle').click(); true`);
+  check("the sidebar toggle turns the status bar on and saves the choice", await evaluate(
+    "document.querySelector('#status-bar').hidden === false && document.querySelector('#status-bar-toggle').getAttribute('aria-pressed') === 'true' && JSON.parse(localStorage.getItem('fifi-settings')).statusBar === true"
+  ));
   await waitFor(() => evaluate("document.querySelectorAll('.status-fact').length === 5"), "status bar facts");
   check("status bar shows decode, prefill, queue, admission and power", await evaluate(`(() => {
     const ids = [...document.querySelectorAll('.status-fact')].map(b => b.dataset.fact);
@@ -303,14 +321,15 @@ try {
   await waitFor(() => evaluate("!document.querySelector('#status-diag').hidden && document.querySelector('#status-diag').textContent.includes('Retained history')"), "diagnostics panel");
   check("diagnostics panel reports the pipeline's own cost", await evaluate(`(() => {
     const text = document.querySelector('#status-diag').textContent;
-    return ['State', 'Poll interval', 'Scrapes', 'Fetch', 'Parse', 'Store update', 'Status bar render', 'Retained history', 'JS heap', 'Status bar DOM']
+    return ['State', 'Poll interval', 'Scrapes', 'Fetch', 'Parse', 'Store update', 'View model + render', 'Freshness tick', 'Retained history', 'Page JS heap', 'Status bar DOM']
       .every(label => text.includes(label))
       && document.querySelector('.status-diag-toggle').getAttribute('aria-expanded') === 'true';
   })()`));
   const diag = JSON.parse(await evaluate("JSON.stringify(window.__fifiMetricsDiagnostics())"));
   check("diagnostics snapshot is bounded and numeric",
     diag.retainedSeries > 0 && diag.retainedSeries <= 256 && diag.storeBytes > 0 && diag.scrapes >= 1
-      && diag.statusBarNodes > 0 && diag.intervalMs === 5000 && diag.state === "live",
+      && diag.statusBarNodes > 0 && diag.intervalMs === 5000 && diag.state === "live"
+      && diag.tick.count > 0 && diag.goneSeries === 0 && diag.droppedSeries === 0,
     JSON.stringify(diag));
   await evaluate(`(() => {
     const toggle = document.querySelector('.status-diag-toggle');
@@ -324,25 +343,55 @@ try {
 
   await waitFor(() => evaluate("document.querySelector('.status-fact[data-fact=\"decode\"]').title.includes('counter reset')"), "counter reset noted", 30000);
   check("a counter reset is reported in the decode fact", await evaluate(
-    "document.querySelector('.status-fact[data-fact=\"decode\"] .status-fact-value').textContent !== '—'"
+    "document.querySelector('.status-fact[data-fact=\"decode\"] .status-fact-value').textContent.endsWith('tok/s')"
   ));
 
+  // Coverage: one engine stops reporting live jobs.
+  metricsDropEngine = true;
+  await waitFor(() => evaluate("document.querySelector('.status-fact[data-fact=\"queue\"] .status-fact-value').textContent === '— live · 1 queued'"), "queue unknown while an engine is missing", 20000);
+  check("a missing engine makes the total unknown, not partial", await evaluate(`(() => {
+    const fact = document.querySelector('.status-fact[data-fact="queue"]');
+    return fact.dataset.tone === 'warn' && fact.title.includes('1 series without a current sample');
+  })()`));
+  metricsDropEngine = false;
+  await waitFor(() => evaluate("document.querySelector('.status-fact[data-fact=\"queue\"] .status-fact-value').textContent === '3 live · 1 queued'"), "queue total restored", 20000);
+  check("the total returns once every engine reports again", true);
+
+  // Interruption: switching the bar off and on must not show old figures.
   await evaluate(`document.querySelector('#status-bar-toggle').click(); true`);
   check("sidebar toggle hides the status bar and saves the choice", await evaluate(
     "document.querySelector('#status-bar').hidden === true && JSON.parse(localStorage.getItem('fifi-settings')).statusBar === false"
   ));
   await evaluate(`document.querySelector('#status-bar-toggle').click(); true`);
-  check("sidebar toggle shows the status bar again", await evaluate("document.querySelector('#status-bar').hidden === false"));
+  check("switching the bar on shows no figure from before the interruption", await evaluate(`(() => {
+    const values = [...document.querySelectorAll('.status-fact-value')].map(n => n.textContent);
+    // The queue fact reads "— live · — queued"; no value carries a number.
+    return values.length === 5 && values.every(v => v.includes('—') && !/\\d/.test(v));
+  })()`));
+  await waitFor(() => evaluate("document.querySelector('.status-fact[data-fact=\"decode\"] .status-fact-value').textContent.endsWith('tok/s')"), "decode rate after the interruption", 30000);
+  check("rates resume from a new baseline", true);
 
-  // A refused key stops the poll; the next healthy snapshot starts it again.
+  // A refused key stops the poll for good: no figure stays, and nothing
+  // retries on a timer.
   metricsRefuse = true;
-  await waitFor(() => evaluate("document.querySelector('.status-state').textContent === 'Metrics need the API key'"), "metrics unauthorized", 20000);
-  check("a refused key is reported without stale figures", await evaluate(
-    "document.querySelector('#status-bar').dataset.state === 'unauthorized'"
+  await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'unauthorized'"), "metrics unauthorized", 20000);
+  check("a refused key is reported without stale figures", await evaluate(`(() => {
+    const values = [...document.querySelectorAll('.status-fact-value')].map(n => n.textContent);
+    const retry = document.querySelector('.status-retry');
+    return document.querySelector('.status-state').textContent.startsWith('Metrics need the API key')
+      && values.length === 5 && values.every(v => v.includes('—') && !/\\d/.test(v))
+      && [...document.querySelectorAll('.status-fact')].every(b => b.title.includes('polling stopped'))
+      && retry !== null && retry.hidden === false;
+  })()`));
+  const scrapesAtStop = JSON.parse(await evaluate("JSON.stringify(window.__fifiMetricsDiagnostics())")).scrapes;
+  await sleep(12000);
+  check("a stopped poll is not retried on a timer", await evaluate(
+    `window.__fifiMetricsDiagnostics().scrapes === ${scrapesAtStop} && document.querySelector('#status-bar').dataset.state === 'unauthorized'`
   ));
   metricsRefuse = false;
-  await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'live'"), "metrics recovered", 20000);
-  check("the poll restarts once the session is accepted again", true);
+  await evaluate(`document.querySelector('.status-retry').click(); true`);
+  await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'live'"), "metrics recovered by Retry", 20000);
+  check("Retry starts the poll again and hides itself", await evaluate("document.querySelector('.status-retry').hidden === true"));
 
   // Large paste becomes a chip, not textarea text.
   await evaluate(`(() => { const input = document.querySelector('#composer-input'); const text = Array.from({length: 40}, (_, i) => 'line ' + i).join('\\n'); const e = new ClipboardEvent('paste', {bubbles: true, cancelable: true}); Object.defineProperty(e, 'clipboardData', {value: {getData: (t) => t === 'text' ? text : '', files: []}}); input.dispatchEvent(e); return true; })()`);
@@ -552,10 +601,18 @@ try {
   check("status bar text meets 4.5:1 contrast in the dark theme", Object.values(dark).every(v => v.ratio >= 4.5), JSON.stringify(dark));
   check("the two themes really differed", light.value.color !== dark.value.color && light.value.bar !== dark.value.bar);
 
-  // Explicit rollback: ?statusbar=0 hides the bar whatever is saved.
+  // Explicit rollback: ?statusbar=0 hides the bar although the saved
+  // setting is still "on".
+  check("the status bar is still on before the rollback check", await evaluate(
+    "document.querySelector('#status-bar').hidden === false && JSON.parse(localStorage.getItem('fifi-settings')).statusBar === true"
+  ));
   await send("Page.navigate", { url: BASE + "/?statusbar=0" });
-  await waitFor(() => evaluate("!!document.querySelector('#composer-input') && document.querySelector('#status-bar').hidden === true"), "status bar hidden by URL", 20000);
-  check("?statusbar=0 hides the status bar", await evaluate("document.querySelector('#status-bar').hidden === true"));
+  // The bar's own controls exist once the app has started, so the wait
+  // cannot pass on the static page before the script has run.
+  await waitFor(() => evaluate("!!document.querySelector('#status-bar .status-controls') && document.querySelector('#status-bar').hidden === true"), "status bar hidden by URL", 20000);
+  check("?statusbar=0 hides the status bar although the setting is on", await evaluate(
+    "document.querySelector('#status-bar').hidden === true && JSON.parse(localStorage.getItem('fifi-settings')).statusBar === true && document.querySelector('#status-bar-toggle').getAttribute('aria-pressed') === 'false'"
+  ));
 } catch (err) {
   check("browser run completed", false, String(err).slice(0, 300));
   if (sessionId !== null) {

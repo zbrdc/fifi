@@ -402,9 +402,21 @@ export interface MetricsText {
   text: string;
 }
 
+/** The metrics scrape was larger than the caller accepts. */
+export class MetricsTooLargeError extends Error {
+  readonly code = "metrics_too_large";
+
+  constructor(readonly limitBytes: number) {
+    super("Metrics response is larger than " + limitBytes + " bytes.");
+    this.name = "MetricsTooLargeError";
+  }
+}
+
 /** The server's Prometheus exposition. Authenticated like every other
- *  data route: the bearer key, or the loopback session cookie. */
-export async function getMetricsText(signal?: AbortSignal): Promise<MetricsText> {
+ *  data route: the bearer key, or the loopback session cookie. The body
+ *  is read as a stream and cancelled once it passes `maxBytes`, so an
+ *  oversized or endless response cannot exhaust the page's memory. */
+export async function getMetricsText(signal?: AbortSignal, maxBytes = 4 * 1024 * 1024): Promise<MetricsText> {
   let res: Response;
   try {
     res = await fetch("/metrics", { signal, headers: authHeaders() });
@@ -413,7 +425,33 @@ export async function getMetricsText(signal?: AbortSignal): Promise<MetricsText>
     throw new ApiError("Server unreachable.", "network", 0);
   }
   if (!res.ok) throw await toApiError(res);
-  return { text: await res.text() };
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw new MetricsTooLargeError(maxBytes);
+  }
+  const body = res.body;
+  if (body === null) return { text: await res.text() };
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > maxBytes) {
+        await reader.cancel();
+        throw new MetricsTooLargeError(maxBytes);
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+  } finally {
+    reader.releaseLock();
+  }
+  return { text };
 }
 
 export function listModels(signal?: AbortSignal): Promise<ModelList> {

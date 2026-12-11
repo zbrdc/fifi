@@ -13,4 +13,9 @@ declare module "node:assert" {
   export function deepStrictEqual(actual: unknown, expected: unknown, message?: string): void;
   export function ok(value: unknown, message?: string): void;
   export function notStrictEqual(actual: unknown, expected: unknown, message?: string): void;
+  export function rejects(
+    promise: Promise<unknown>,
+    error?: RegExp | ((err: unknown) => boolean) | (new (...args: never[]) => Error),
+    message?: string
+  ): Promise<void>;
 }

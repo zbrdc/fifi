@@ -7,10 +7,15 @@
  *   or a first sighting yields a baseline, never an assumed zero, so a
  *   rate is never computed across time the UI did not observe.
  * - A counter that decreases is treated as a reset: that interval's
- *   increase is the new value, and the reset is reported.
- * - Sums across engines are taken over per-series readings. A series
- *   that is present in the window but cannot yield a reading makes the
- *   sum null with a reason, instead of silently under-reporting.
+ *   increase is the new value, the assumption Prometheus `increase()`
+ *   makes, and the reset is reported.
+ * - Each series' rate is its own increase divided by the time its pairs
+ *   actually cover. An engine seen for ten seconds of a ten-minute
+ *   window is never divided by another engine's span.
+ * - A sum or a rate over several series is reported only when every
+ *   series still expected has a current reading. A series that is
+ *   missing, stale, or waiting for a baseline makes the whole reading
+ *   null with a reason, instead of silently under-reporting a total.
  * - Histogram buckets are additive, so bucket deltas are summed across
  *   engines before a quantile is taken. Quantiles are never averaged.
  *
@@ -37,13 +42,17 @@ export interface ReadContext {
 }
 
 export interface LatestReading {
+  /** Sum over the expected series, or null when any of them has no
+   *  current sample. */
   value: number | null;
   /** Series that contributed a current sample. */
   series: number;
-  /** Selected series without a current sample. */
+  /** Expected series without a current sample. */
   absent: number;
   /** Newest contributing sample time. */
   at: number | null;
+  /** Series of this family that were judged gone in the last hour. */
+  dropped: number;
 }
 
 export type RateReason = "absent" | "not_counter" | "insufficient" | "incomplete" | null;
@@ -54,11 +63,13 @@ export interface RateReading {
   total: number | null;
   /** Selected series. */
   series: number;
-  /** Series with a usable reading. */
+  /** Series with a usable current reading. */
   contributing: number;
   resets: number;
-  /** Longest observed span among contributing series. */
-  spanMs: number;
+  /** Shortest time covered by a contributing series' pairs. */
+  coveredMs: number;
+  /** Series of this family that were judged gone in the last hour. */
+  dropped: number;
   reason: RateReason;
 }
 
@@ -71,13 +82,16 @@ export interface Delta {
   total: number;
   pairs: number;
   resets: number;
-  spanMs: number;
+  /** Time the pairs cover: the sum of their spans. */
+  coveredMs: number;
+  /** Time of the later sample of the last pair, or null. */
+  lastPairAt: number | null;
   /** Present samples with no preceding adjacent sample. */
   baselines: number;
   present: number;
 }
 
-export type QuantileReason = RateReason | "not_histogram" | "no_observations";
+export type QuantileReason = RateReason | "not_histogram" | "no_observations" | "no_inf_bucket";
 
 export interface QuantileReading {
   value: number | null;
@@ -102,6 +116,9 @@ export interface SeriesReading {
   stale: boolean;
 }
 
+/** Window over which a series that left is still reported as dropped. */
+const RECENT_MS = 3_600_000;
+
 function matches(view: SeriesView, opts: QueryOptions): boolean {
   if (opts.suffix !== undefined && opts.suffix !== "any" && view.suffix !== opts.suffix) return false;
   if (opts.match === undefined) return true;
@@ -122,31 +139,47 @@ export function isCounter(view: SeriesView): boolean {
   return view.type === "counter" || (view.type === "untyped" && view.name.endsWith("_total"));
 }
 
+/** The newest scrape carried a usable sample, and it is not older than
+ *  the staleness limit. */
 function isCurrent(view: SeriesView, ctx: ReadContext): boolean {
   return (
+    view.current &&
     view.lastAt !== null &&
     view.lastValue !== null &&
-    !view.stale &&
-    ctx.nowMs - view.lastAt <= ctx.staleAfterMs &&
-    Number.isFinite(view.lastValue)
+    Number.isFinite(view.lastValue) &&
+    ctx.nowMs - view.lastAt <= ctx.staleAfterMs
   );
 }
 
-/** Sum of the current value of every selected series that has one. A
- *  series without a current sample is counted in `absent` and adds
- *  nothing, so the reading never shows a stale figure as current. */
+/** The series existed at `at` and had not been judged gone by then. */
+function isExpected(view: SeriesView, at: number): boolean {
+  return view.firstAt !== null && view.firstAt <= at && (view.goneAt === null || at < view.goneAt);
+}
+
+function droppedOf(store: SeriesStore, family: string, ctx: ReadContext): number {
+  return store.droppedSince(family, ctx.nowMs - RECENT_MS);
+}
+
+/** Sum of the current value of every expected series. Null unless all of
+ *  them have a current sample: a partial total would read as the total. */
 export function latestSum(store: SeriesStore, family: string, opts: QueryOptions, ctx: ReadContext): LatestReading {
   const selected = selectSeries(store, family, opts);
   let value = 0;
   let series = 0;
+  let absent = 0;
   let at: number | null = null;
   for (const view of selected) {
-    if (!isCurrent(view, ctx)) continue;
+    if (!isExpected(view, ctx.nowMs)) continue;
+    if (!isCurrent(view, ctx)) {
+      absent++;
+      continue;
+    }
     value += view.lastValue!;
     series++;
     at = at === null ? view.lastAt : Math.max(at, view.lastAt!);
   }
-  return { value: series === 0 ? null : value, series, absent: selected.length - series, at };
+  const complete = series > 0 && absent === 0;
+  return { value: complete ? value : null, series, absent, at, dropped: droppedOf(store, family, ctx) };
 }
 
 /** One reading per selected series, never aggregated. Use this for a
@@ -170,11 +203,9 @@ export function latestEach(store: SeriesStore, family: string, opts: QueryOption
  *  window. A decrease is a reset: that interval counts as the new value. */
 export function seriesDelta(view: SeriesView, fromMs: number, toMs: number): Delta {
   const { times, values } = view.window(fromMs, toMs);
-  const delta: Delta = { total: 0, pairs: 0, resets: 0, spanMs: 0, baselines: 0, present: 0 };
+  const delta: Delta = { total: 0, pairs: 0, resets: 0, coveredMs: 0, lastPairAt: null, baselines: 0, present: 0 };
   let prev: number | null = null;
   let prevAt = 0;
-  let firstAt = Number.NaN;
-  let lastAt = Number.NaN;
   for (let i = 0; i < times.length; i++) {
     const value = values[i]!;
     const at = times[i]!;
@@ -193,65 +224,75 @@ export function seriesDelta(view: SeriesView, fromMs: number, toMs: number): Del
         delta.resets++;
       }
       delta.pairs++;
-      if (Number.isNaN(firstAt)) firstAt = prevAt;
-      lastAt = at;
+      delta.coveredMs += at - prevAt;
+      delta.lastPairAt = at;
     }
     prev = value;
     prevAt = at;
   }
-  delta.spanMs = delta.pairs > 0 ? lastAt - firstAt : 0;
   return delta;
 }
 
-function emptyRate(series: number, reason: RateReason): RateReading {
-  return { perSecond: null, total: null, series, contributing: 0, resets: 0, spanMs: 0, reason };
+function emptyRate(series: number, reason: RateReason, dropped: number): RateReading {
+  return { perSecond: null, total: null, series, contributing: 0, resets: 0, coveredMs: 0, dropped, reason };
 }
 
 /** Per-second increase of a counter family over [fromMs, toMs], summed
- *  across the selected series. Null with a reason when the sum cannot
- *  be trusted. */
+ *  across the expected series. Each series is divided by the time its
+ *  own pairs cover. Null with a reason unless every expected series has
+ *  a current reading: a pair that ends at the series' newest sample,
+ *  which is itself current. */
 export function counterRate(
   store: SeriesStore,
   family: string,
   opts: QueryOptions,
   fromMs: number,
-  toMs: number
+  toMs: number,
+  ctx: ReadContext
 ): RateReading {
   const selected = selectSeries(store, family, opts);
-  if (selected.length === 0) return emptyRate(0, "absent");
-  if (!selected.every(isCounter)) return emptyRate(selected.length, "not_counter");
+  const dropped = droppedOf(store, family, ctx);
+  if (selected.length === 0) return emptyRate(0, "absent", dropped);
+  if (!selected.every(isCounter)) return emptyRate(selected.length, "not_counter", dropped);
+  const expected = selected.filter((view) => isExpected(view, toMs));
+  if (expected.length === 0) return emptyRate(selected.length, "absent", dropped);
+  let perSecond = 0;
   let total = 0;
-  let spanMs = 0;
   let contributing = 0;
   let resets = 0;
-  let incomplete = false;
-  for (const view of selected) {
+  let coveredMs = Number.POSITIVE_INFINITY;
+  let waiting = 0;
+  let missing = 0;
+  for (const view of expected) {
     const delta = seriesDelta(view, fromMs, toMs);
-    if (delta.present === 0) continue;
-    if (delta.pairs === 0) {
-      incomplete = true;
-      continue;
-    }
-    total += delta.total;
-    spanMs = Math.max(spanMs, delta.spanMs);
-    contributing++;
     resets += delta.resets;
+    if (delta.pairs > 0 && delta.lastPairAt === view.lastAt && isCurrent(view, ctx)) {
+      perSecond += delta.total / (delta.coveredMs / 1000);
+      total += delta.total;
+      contributing++;
+      coveredMs = Math.min(coveredMs, delta.coveredMs);
+    } else if (isCurrent(view, ctx)) {
+      waiting++;
+    } else {
+      missing++;
+    }
   }
-  if (incomplete) return { ...emptyRate(selected.length, "incomplete"), resets };
-  if (contributing === 0) return emptyRate(selected.length, "insufficient");
+  if (missing > 0) return { ...emptyRate(selected.length, "incomplete", dropped), contributing, resets };
+  if (waiting > 0) return { ...emptyRate(selected.length, "insufficient", dropped), contributing, resets };
   return {
-    perSecond: total / (spanMs / 1000),
+    perSecond,
     total,
     series: selected.length,
     contributing,
     resets,
-    spanMs,
+    coveredMs,
+    dropped,
     reason: null,
   };
 }
 
-/** Mean of the non-null values in each equal-size bucket; null when a
- *  bucket holds none. */
+/** Mean of the values in each equal-size bucket. A bucket that holds a
+ *  hole is null: a gap is never averaged away. */
 export function downsample(values: ReadonlyArray<number | null>, maxPoints: number): (number | null)[] {
   if (maxPoints < 1 || values.length <= maxPoints) return values.slice();
   const size = Math.ceil(values.length / maxPoints);
@@ -259,22 +300,26 @@ export function downsample(values: ReadonlyArray<number | null>, maxPoints: numb
   for (let start = 0; start < values.length; start += size) {
     let sum = 0;
     let count = 0;
+    let hole = false;
     for (let i = start; i < Math.min(start + size, values.length); i++) {
       const value = values[i]!;
-      if (value === null || !Number.isFinite(value)) continue;
+      if (value === null || !Number.isFinite(value)) {
+        hole = true;
+        continue;
+      }
       sum += value;
       count++;
     }
-    out.push(count === 0 ? null : sum / count);
+    out.push(hole || count === 0 ? null : sum / count);
   }
   return out;
 }
 
-/** Per-interval rates for a sparkline, summed across the selected
- *  series at each sample time. A time is null when a series that was
- *  already observed in the window has no reading there: it is missing
- *  at that scrape, or it has just come back and needs one sample to
- *  re-establish a baseline. Buckets longer than the series are averaged. */
+/** Per-interval rates for a sparkline, summed across the expected
+ *  series at each sample time. A time is null when a series expected
+ *  there has no pair ending at it: it is missing at that scrape, or it
+ *  has just come back and needs one sample to re-establish a baseline.
+ *  Buckets longer than the series keep their holes. */
 export function ratePoints(
   store: SeriesStore,
   family: string,
@@ -283,45 +328,38 @@ export function ratePoints(
   toMs: number,
   maxPoints: number
 ): Points {
-  const acc = new Map<number, { sum: number; n: number; bad: number }>();
-  for (const view of selectSeries(store, family, opts)) {
+  const selected = selectSeries(store, family, opts);
+  const sums = new Map<number, number>();
+  const pairEnds = new Map<string, Set<number>>();
+  for (const view of selected) {
+    const ends = new Set<number>();
     const { times, values } = view.window(fromMs, toMs);
     let prev: number | null = null;
     let prevAt = 0;
-    let afterGap = false;
-    let observed = false;
     for (let i = 0; i < times.length; i++) {
       const value = values[i]!;
       const at = times[i]!;
       if (!Number.isFinite(value)) {
-        if (observed) {
-          const hole = acc.get(at) ?? { sum: 0, n: 0, bad: 0 };
-          hole.bad++;
-          acc.set(at, hole);
-        }
         prev = null;
-        afterGap = true;
         continue;
       }
-      observed = true;
-      const entry = acc.get(at) ?? { sum: 0, n: 0, bad: 0 };
-      if (prev === null) {
-        if (afterGap) entry.bad++;
-        afterGap = false;
-      } else {
+      if (prev !== null) {
         const increase = value >= prev ? value - prev : value;
-        entry.sum += increase / ((at - prevAt) / 1000);
-        entry.n++;
+        sums.set(at, (sums.get(at) ?? 0) + increase / ((at - prevAt) / 1000));
+        ends.add(at);
       }
-      acc.set(at, entry);
       prev = value;
       prevAt = at;
     }
+    pairEnds.set(view.key, ends);
   }
-  const times = Array.from(acc.keys()).sort((a, b) => a - b);
+  const times = Array.from(sums.keys()).sort((a, b) => a - b);
   const values = times.map((at) => {
-    const entry = acc.get(at)!;
-    return entry.bad > 0 || entry.n === 0 ? null : entry.sum;
+    for (const view of selected) {
+      if (!isExpected(view, at)) continue;
+      if (!pairEnds.get(view.key)!.has(at)) return null;
+    }
+    return sums.get(at)!;
   });
   return { times, values: downsample(values, maxPoints) };
 }
@@ -333,10 +371,10 @@ function reduceValues(values: readonly number[], reduce: Reduce): number {
   return values.reduce((a, b) => a + b, 0) / values.length;
 }
 
-/** Gauge values over the window, reduced across the selected series at
- *  each sample time. A time at which no selected series was present is
- *  null; a time at which only some were present reduces the present
- *  ones. Buckets longer than the series are averaged. */
+/** Gauge values over the window, reduced across the expected series at
+ *  each sample time. A time is null when a series expected there has no
+ *  sample, and when none was expected at all. Buckets longer than the
+ *  series keep their holes. */
 export function gaugePoints(
   store: SeriesStore,
   family: string,
@@ -346,19 +384,30 @@ export function gaugePoints(
   maxPoints: number,
   reduce: Reduce = "sum"
 ): Points {
-  const acc = new Map<number, number[]>();
-  for (const view of selectSeries(store, family, opts)) {
+  const selected = selectSeries(store, family, opts);
+  const allTimes = new Set<number>();
+  const present = new Map<string, Map<number, number>>();
+  for (const view of selected) {
     const { times, values } = view.window(fromMs, toMs);
+    const samples = new Map<number, number>();
     for (let i = 0; i < times.length; i++) {
-      const value = values[i]!;
-      if (!Number.isFinite(value)) continue;
-      const bucket = acc.get(times[i]!);
-      if (bucket === undefined) acc.set(times[i]!, [value]);
-      else bucket.push(value);
+      const at = times[i]!;
+      allTimes.add(at);
+      if (Number.isFinite(values[i]!)) samples.set(at, values[i]!);
     }
+    present.set(view.key, samples);
   }
-  const times = Array.from(acc.keys()).sort((a, b) => a - b);
-  const values = times.map((at) => reduceValues(acc.get(at)!, reduce));
+  const times = Array.from(allTimes).sort((a, b) => a - b);
+  const values = times.map((at) => {
+    const bucket: number[] = [];
+    for (const view of selected) {
+      if (!isExpected(view, at)) continue;
+      const value = present.get(view.key)!.get(at);
+      if (value === undefined) return null;
+      bucket.push(value);
+    }
+    return bucket.length === 0 ? null : reduceValues(bucket, reduce);
+  });
   return { times, values: downsample(values, maxPoints) };
 }
 
@@ -369,14 +418,27 @@ export interface Bucket {
   count: number;
 }
 
+/** An `le` label. Prometheus writes the overflow bucket as `+Inf`, which
+ *  `Number()` does not parse. */
+function parseBound(raw: string | undefined): number {
+  if (raw === undefined) return Number.NaN;
+  const text = raw.trim();
+  if (text === "+Inf" || text === "Inf" || text === "+Infinity" || text === "Infinity") return Number.POSITIVE_INFINITY;
+  if (text === "-Inf" || text === "-Infinity") return Number.NEGATIVE_INFINITY;
+  return Number(text);
+}
+
 /** Prometheus `histogram_quantile` semantics over cumulative buckets:
  *  linear interpolation inside the bucket that holds the rank, the
  *  upper bound of the first bucket when the rank falls there, and the
  *  lower bound of the last bucket when it falls in the last one. NaN
- *  when fewer than two buckets exist or nothing was observed. */
+ *  when fewer than two buckets exist, the last one is not `+Inf`, or
+ *  nothing was observed. */
 export function quantileFromBuckets(q: number, buckets: readonly Bucket[]): number {
   if (buckets.length < 2) return Number.NaN;
-  const observations = buckets[buckets.length - 1]!.count;
+  const last = buckets[buckets.length - 1]!;
+  if (last.le !== Number.POSITIVE_INFINITY) return Number.NaN;
+  const observations = last.count;
   if (!(observations > 0)) return Number.NaN;
   const rank = q * observations;
   let index = 0;
@@ -389,29 +451,37 @@ export function quantileFromBuckets(q: number, buckets: readonly Bucket[]): numb
   return lowerLe + (upper.le - lowerLe) * ((rank - lowerCount) / (upper.count - lowerCount));
 }
 
+interface BucketResult {
+  buckets: Bucket[];
+  resets: number;
+  incomplete: boolean;
+  found: boolean;
+  notHistogram: boolean;
+}
+
 function bucketIncreases(
   store: SeriesStore,
   family: string,
   opts: QueryOptions,
   fromMs: number,
   toMs: number
-): { buckets: Bucket[]; resets: number; incomplete: boolean; found: boolean; notHistogram: boolean } {
+): BucketResult {
   const selected = selectSeries(store, family, { ...opts, suffix: "bucket" });
   const acc = new Map<number, number>();
   let resets = 0;
   let incomplete = false;
   for (const view of selected) {
     if (view.type !== "histogram") return { buckets: [], resets, incomplete, found: true, notHistogram: true };
-    const le = Number(labelValue(view.labels, "le"));
+    if (!isExpected(view, toMs)) continue;
+    const le = parseBound(labelValue(view.labels, "le"));
     if (Number.isNaN(le)) continue;
     const delta = seriesDelta(view, fromMs, toMs);
-    if (delta.present === 0) continue;
+    resets += delta.resets;
     if (delta.pairs === 0) {
       incomplete = true;
       continue;
     }
     acc.set(le, (acc.get(le) ?? 0) + delta.total);
-    resets += delta.resets;
   }
   let running = 0;
   const buckets = Array.from(acc.entries())
@@ -440,7 +510,9 @@ export function histogramQuantile(
   if (result.notHistogram) return { ...empty, reason: "not_histogram" };
   if (result.incomplete) return { ...empty, buckets: result.buckets.length, reason: "incomplete" };
   if (result.buckets.length === 0) return { ...empty, reason: "insufficient" };
-  const observations = result.buckets[result.buckets.length - 1]!.count;
+  const last = result.buckets[result.buckets.length - 1]!;
+  if (last.le !== Number.POSITIVE_INFINITY) return { ...empty, buckets: result.buckets.length, reason: "no_inf_bucket" };
+  const observations = last.count;
   const value = quantileFromBuckets(q, result.buckets);
   if (!Number.isFinite(value)) return { ...empty, buckets: result.buckets.length, observations, reason: "no_observations" };
   return { value, buckets: result.buckets.length, observations, resets: result.resets, reason: null };
@@ -460,14 +532,14 @@ function suffixTotal(
   let incomplete = false;
   for (const view of selected) {
     if (view.type !== "histogram") return { total, resets, incomplete, found: true, notHistogram: true };
+    if (!isExpected(view, toMs)) continue;
     const delta = seriesDelta(view, fromMs, toMs);
-    if (delta.present === 0) continue;
+    resets += delta.resets;
     if (delta.pairs === 0) {
       incomplete = true;
       continue;
     }
     total += delta.total;
-    resets += delta.resets;
   }
   return { total, resets, found: selected.length > 0, incomplete, notHistogram: false };
 }

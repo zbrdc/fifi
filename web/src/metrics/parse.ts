@@ -66,12 +66,16 @@ function parseValue(token: string): number | null {
   return Number(token);
 }
 
-/** The canonical identity of a sample: its name and its sorted labels. */
+/** The canonical identity of a sample: its name and its sorted labels.
+ *  The labels are sorted here as well as in the scanner, so a caller that
+ *  passes them in exposition order still gets the same key. */
 export function seriesKey(name: string, labels: ReadonlyArray<readonly [string, string]>): string {
   if (labels.length === 0) return name;
+  const sorted =
+    labels.length > 1 ? [...labels].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)) : labels;
   let out = name + "{";
-  for (let i = 0; i < labels.length; i++) {
-    const pair = labels[i]!;
+  for (let i = 0; i < sorted.length; i++) {
+    const pair = sorted[i]!;
     if (i > 0) out += ",";
     out += pair[0] + '="' + pair[1].replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n") + '"';
   }

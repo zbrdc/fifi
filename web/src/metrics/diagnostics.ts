@@ -69,7 +69,11 @@ export interface MetricsDiagnostics {
   fetch: StageStats;
   parse: StageStats;
   ingest: StageStats;
+  /** Building the view model and updating the bar after a scrape or a
+   *  state change. */
   render: StageStats;
+  /** The once-a-second pass that re-checks freshness without a scrape. */
+  tick: StageStats;
   /** Successful scrapes since the page loaded. */
   scrapes: number;
   /** Failed scrape attempts since the page loaded. */
@@ -85,8 +89,13 @@ export interface MetricsDiagnostics {
   retainedSamples: number;
   /** Bytes held by the store's rings and per-series overhead. */
   storeBytes: number;
-  /** JS heap in use, read from `performance.memory` where the browser
-   *  exposes it (Chromium); null elsewhere. */
+  /** Retained series that are gone. */
+  goneSeries: number;
+  /** Series remembered as having left, within the time-to-live. */
+  droppedSeries: number;
+  /** JS heap in use by the whole page, read from `performance.memory`
+   *  where the browser exposes it (Chromium); null elsewhere. It is not
+   *  the metrics pipeline's own memory. */
   heapBytes: number | null;
   /** Elements in the status bar, or null when it is not mounted. */
   statusBarNodes: number | null;
@@ -97,6 +106,7 @@ export class Diagnostics {
   readonly parse = new RollingStats();
   readonly ingest = new RollingStats();
   readonly render = new RollingStats();
+  readonly tick = new RollingStats();
   scrapes = 0;
   failures = 0;
   lastScrapeAt: number | null = null;
@@ -112,6 +122,8 @@ export class Diagnostics {
     retainedSeries: number;
     retainedSamples: number;
     storeBytes: number;
+    goneSeries: number;
+    droppedSeries: number;
     heapBytes: number | null;
     statusBarNodes: number | null;
   }): MetricsDiagnostics {
@@ -122,6 +134,7 @@ export class Diagnostics {
       parse: this.parse.snapshot(),
       ingest: this.ingest.snapshot(),
       render: this.render.snapshot(),
+      tick: this.tick.snapshot(),
       scrapes: this.scrapes,
       failures: this.failures,
       lastScrapeAt: this.lastScrapeAt,
@@ -133,6 +146,8 @@ export class Diagnostics {
       retainedSeries: input.retainedSeries,
       retainedSamples: input.retainedSamples,
       storeBytes: input.storeBytes,
+      goneSeries: input.goneSeries,
+      droppedSeries: input.droppedSeries,
       heapBytes: input.heapBytes,
       statusBarNodes: input.statusBarNodes,
     };

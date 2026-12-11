@@ -6,6 +6,11 @@
  * does not publish omits its fact, so the bar never shows a zero for
  * something that was not measured.
  *
+ * A fact whose series are not all current reads "—" with the reason in
+ * its detail, never a partial total. When polling has stopped for good
+ * (a refused key, a server without the route) every fact reads "—" too,
+ * so an old figure cannot sit in the bar looking live.
+ *
  * Pure and DOM-free.
  */
 
@@ -73,6 +78,10 @@ export interface StatusInput {
 /** Sparkline points per fact; longer windows are bucketed to this. */
 const MAX_POINTS = 120;
 
+/** States in which polling has stopped until something changes, so no
+ *  reading in the store can be presented as current. */
+const TERMINAL_STATES: readonly MetricsState[] = ["unauthorized", "unsupported"];
+
 export function formatAge(ms: number): string {
   if (ms < 60_000) return Math.max(0, Math.round(ms / 1000)) + " s";
   if (ms < 3_600_000) return Math.round(ms / 60_000) + " min";
@@ -84,7 +93,7 @@ function reasonText(reason: RateReason): string | null {
     case "insufficient":
       return "waiting for a second sample";
     case "incomplete":
-      return "a series has no reading yet";
+      return "a series has no current reading";
     case "not_counter":
       return "not a counter";
     case "absent":
@@ -111,6 +120,18 @@ function joinDetail(parts: ReadonlyArray<string | null>): string {
   return parts.filter((part): part is string => part !== null && part !== "").join(" · ");
 }
 
+function droppedText(dropped: number): string | null {
+  return dropped > 0 ? dropped + " series dropped out in the last hour" : null;
+}
+
+function resetsText(resets: number): string | null {
+  return resets > 0 ? resets + " counter reset" + (resets === 1 ? "" : "s") + " in window" : null;
+}
+
+function seriesText(count: number): string {
+  return count === 1 ? "1 series" : count + " series";
+}
+
 function rateFact(
   input: StatusInput,
   range: RangeOption,
@@ -120,20 +141,25 @@ function rateFact(
   if (store.list(spec.family).length === 0) return null;
   const to = input.nowMs;
   const from = to - range.ms;
-  const reading = counterRate(store, spec.family, {}, from, to);
+  const ctx: ReadContext = { nowMs: input.nowMs, staleAfterMs: input.staleAfterMs };
+  const reading = counterRate(store, spec.family, {}, from, to, ctx);
   const trend = ratePoints(store, spec.family, {}, from, to, MAX_POINTS).values;
-  const scope = reading.series === 1 ? "1 series" : reading.series + " series";
+  const available = reading.perSecond !== null;
   return {
     id: spec.id,
     label: spec.label,
-    value: reading.perSecond === null ? "—" : formatRate(reading.perSecond, spec.unit),
+    value: available ? formatRate(reading.perSecond!, spec.unit) : "—",
     detail: joinDetail([
       range.label + " average",
-      scope,
-      reading.resets > 0 ? reading.resets + " counter reset" + (reading.resets === 1 ? "" : "s") + " in window" : null,
+      seriesText(reading.series),
+      available && reading.coveredMs < range.ms - 1000
+        ? "observed " + formatAge(reading.coveredMs) + " of " + range.label
+        : null,
+      resetsText(reading.resets),
+      droppedText(reading.dropped),
       reasonText(reading.reason),
     ]),
-    tone: reading.perSecond === null ? "warn" : "normal",
+    tone: available ? "normal" : "warn",
     trend,
     trendLabel: trendLabel(spec.label, spec.unit, range, trend),
   };
@@ -143,29 +169,34 @@ function queueFact(input: StatusInput, range: RangeOption): StatusFact | null {
   const { store } = input;
   const liveFamily = "fifi_engine_live_jobs";
   const queuedFamily = "fifi_engine_queued_jobs";
-  const retained = store.list(liveFamily).length + store.list(queuedFamily).length;
-  if (retained === 0) return null;
+  const hasLive = store.list(liveFamily).length > 0;
+  const hasQueued = store.list(queuedFamily).length > 0;
+  if (!hasLive && !hasQueued) return null;
   const ctx: ReadContext = { nowMs: input.nowMs, staleAfterMs: input.staleAfterMs };
   const live = latestSum(store, liveFamily, {}, ctx);
   const queued = latestSum(store, queuedFamily, {}, ctx);
   const to = input.nowMs;
   const from = to - range.ms;
-  const trendFamily = store.list(queuedFamily).length > 0 ? queuedFamily : liveFamily;
+  const trendFamily = hasQueued ? queuedFamily : liveFamily;
   const trend = gaugePoints(store, trendFamily, {}, from, to, MAX_POINTS, "sum").values;
-  const engines = Math.max(live.series, queued.series);
+  const engines = Math.max(live.series + live.absent, queued.series + queued.absent);
   const absent = live.absent + queued.absent;
+  const parts: string[] = [];
+  if (hasLive) parts.push((live.value === null ? "—" : String(live.value)) + " live");
+  if (hasQueued) parts.push((queued.value === null ? "—" : String(queued.value)) + " queued");
   return {
     id: "queue",
     label: "Queue",
-    value: (live.value === null ? "—" : String(live.value)) + " live · " + (queued.value === null ? "—" : String(queued.value)) + " queued",
+    value: parts.join(" · "),
     detail: joinDetail([
       "all engines",
       engines === 1 ? "1 engine" : engines + " engines",
       absent > 0 ? absent + " series without a current sample" : null,
+      droppedText(live.dropped + queued.dropped),
     ]),
-    tone: "normal",
+    tone: absent > 0 ? "warn" : "normal",
     trend,
-    trendLabel: trendLabel("Queued jobs", "jobs", range, trend),
+    trendLabel: trendLabel(hasQueued ? "Queued jobs" : "Live jobs", "jobs", range, trend),
   };
 }
 
@@ -175,26 +206,34 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
   if (store.list(family).length === 0) return null;
   const to = input.nowMs;
   const from = to - range.ms;
-  const admitted = counterRate(store, family, {}, from, to);
-  const rejected = counterRate(store, "fifi_sched_rejected_total", {}, from, to);
-  const deferred = counterRate(store, "fifi_sched_deferred_total", {}, from, to);
+  const ctx: ReadContext = { nowMs: input.nowMs, staleAfterMs: input.staleAfterMs };
+  const admitted = counterRate(store, family, {}, from, to, ctx);
   const trend = ratePoints(store, family, {}, from, to, MAX_POINTS).values;
-  const part = (reading: typeof admitted) =>
-    reading.perSecond === null ? "—" : formatRate(reading.perSecond, "/s");
-  const rejectedRate = rejected.perSecond ?? 0;
+  // A family the server does not publish is left out rather than shown as zero.
+  const part = (name: string, label: string): string | null => {
+    if (store.list(name).length === 0) return null;
+    const reading = counterRate(store, name, {}, from, to, ctx);
+    return label + " " + (reading.perSecond === null ? "—" : formatRate(reading.perSecond, "/s"));
+  };
+  const rejected = counterRate(store, "fifi_sched_rejected_total", {}, from, to, ctx);
+  const available = admitted.perSecond !== null;
   return {
     id: "admission",
     label: "Admission",
-    value: admitted.perSecond === null ? "—" : formatRate(admitted.perSecond, "/s"),
+    value: available ? formatRate(admitted.perSecond!, "/s") : "—",
     detail: joinDetail([
       range.label + " average",
       "all engines",
-      "rejected " + part(rejected),
-      "deferred " + part(deferred),
-      admitted.resets > 0 ? admitted.resets + " counter reset" + (admitted.resets === 1 ? "" : "s") + " in window" : null,
+      part("fifi_sched_rejected_total", "rejected"),
+      part("fifi_sched_deferred_total", "deferred"),
+      available && admitted.coveredMs < range.ms - 1000
+        ? "observed " + formatAge(admitted.coveredMs) + " of " + range.label
+        : null,
+      resetsText(admitted.resets),
+      droppedText(admitted.dropped),
       reasonText(admitted.reason),
     ]),
-    tone: rejectedRate > 0 || admitted.perSecond === null ? "warn" : "normal",
+    tone: (rejected.perSecond ?? 0) > 0 || !available ? "warn" : "normal",
     trend,
     trendLabel: trendLabel("Admissions", "per second", range, trend),
   };
@@ -209,15 +248,17 @@ function powerFact(input: StatusInput, range: RangeOption): StatusFact | null {
   const to = input.nowMs;
   const from = to - range.ms;
   const trend = gaugePoints(store, family, {}, from, to, MAX_POINTS, "sum").values;
+  const expected = power.series + power.absent;
   return {
     id: "power",
     label: "GPU power",
     value: power.value === null ? "—" : Math.round(power.value) + " W",
     detail: joinDetail([
-      power.series === 1 ? "1 GPU" : power.series + " GPUs",
+      expected === 1 ? "1 GPU" : expected + " GPUs",
       power.absent > 0 ? power.absent + " series without a current sample" : null,
+      droppedText(power.dropped),
     ]),
-    tone: "normal",
+    tone: power.absent > 0 ? "warn" : "normal",
     trend,
     trendLabel: trendLabel("GPU power", "W", range, trend),
   };
@@ -226,6 +267,7 @@ function powerFact(input: StatusInput, range: RangeOption): StatusFact | null {
 function stateText(input: StatusInput): string {
   const age = input.lastSuccessAt === null ? null : input.nowMs - input.lastSuccessAt;
   const detail = input.stateDetail === null || input.stateDetail === "" ? "" : " (" + input.stateDetail + ")";
+  const lastSample = age === null || age <= 0 ? "" : " · last sample " + formatAge(age) + " ago";
   switch (input.state) {
     case "off":
       return "Status bar off";
@@ -238,10 +280,21 @@ function stateText(input: StatusInput): string {
     case "unavailable":
       return "Metrics unavailable" + detail;
     case "unauthorized":
-      return "Metrics need the API key";
+      return "Metrics need the API key" + lastSample;
     case "unsupported":
-      return "This server does not publish /metrics";
+      return "This server does not publish /metrics" + lastSample;
   }
+}
+
+function stopped(fact: StatusFact): StatusFact {
+  return {
+    ...fact,
+    value: "—",
+    detail: "no current reading · polling stopped",
+    tone: "warn",
+    trend: [],
+    trendLabel: fact.label + " trend: no current samples",
+  };
 }
 
 /** Builds the model the status bar renders. */
@@ -254,10 +307,11 @@ export function buildStatusModel(input: StatusInput): StatusModel {
     admissionFact(input, range),
     powerFact(input, range),
   ].filter((fact): fact is StatusFact => fact !== null);
+  const terminal = TERMINAL_STATES.includes(input.state);
   return {
     state: input.state,
     stateText: stateText(input),
-    facts,
+    facts: terminal ? facts.map(stopped) : facts,
     range: range.id,
     rangeLabel: range.label,
   };

@@ -92,12 +92,17 @@ test("status bar settings coerce to the contract", () => {
   strictEqual(kept.statusBar, false);
   strictEqual(kept.statusRange, "2m");
   strictEqual(kept.metricsIntervalSec, 30);
-  const wrong = coerceSettings({ statusBar: "no", statusRange: "7d", metricsIntervalSec: 2, drawer: baseDrawer });
-  strictEqual(wrong.statusBar, true);
-  strictEqual(wrong.statusRange, defaultSettings.statusRange);
-  strictEqual(wrong.metricsIntervalSec, defaultSettings.metricsIntervalSec);
+  const on = coerceSettings({ statusBar: true, statusRange: "7d", metricsIntervalSec: 2, drawer: baseDrawer });
+  strictEqual(on.statusBar, true);
+  strictEqual(on.statusRange, defaultSettings.statusRange);
+  strictEqual(on.metricsIntervalSec, defaultSettings.metricsIntervalSec);
+  // Anything but an explicit true leaves the bar off: new behavior stays
+  // off until it is turned on.
+  const wrong = coerceSettings({ statusBar: "yes", statusRange: "1h", metricsIntervalSec: 30, drawer: baseDrawer });
+  strictEqual(wrong.statusBar, false);
   const absent = coerceSettings({ drawer: baseDrawer });
-  strictEqual(absent.statusBar, true);
+  strictEqual(absent.statusBar, false);
+  strictEqual(defaultSettings.statusBar, false);
   strictEqual(absent.statusRange, defaultSettings.statusRange);
   strictEqual(absent.metricsIntervalSec, defaultSettings.metricsIntervalSec);
 });

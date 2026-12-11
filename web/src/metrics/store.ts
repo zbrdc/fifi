@@ -8,6 +8,18 @@
  * ring capacity, a time-to-live for unseen series, and a hard cap on the
  * number of retained series.
  *
+ * Three states are kept apart for every series, because an old figure
+ * must never be presented as a current one:
+ * - current: the newest scrape carried a usable sample;
+ * - absent: the newest scrape did not (a gap marker was appended);
+ * - gone: the series has been absent for longer than `goneAfterMs`. It is
+ *   no longer expected in a sum, and the family remembers that it left.
+ *
+ * Two samples form a rate pair only when they are adjacent in the ring
+ * and no further apart than `maxPairMs`. A longer silence, or an explicit
+ * `discontinue()`, puts a marker between them, so the next sample starts
+ * a new baseline instead of being differenced against an old value.
+ *
  * Pure and DOM-free; Node tests drive it with synthetic scrapes.
  */
 
@@ -22,6 +34,15 @@ export interface StoreOptions {
   maxSeries: number;
 }
 
+export interface IngestLimits {
+  /** A sample with an explicit timestamp older than this is not a current reading. */
+  staleAfterMs: number;
+  /** Two samples further apart than this do not form a rate pair. Defaults to `staleAfterMs`. */
+  maxPairMs?: number;
+  /** A series absent for longer than this is treated as gone. Defaults to one minute. */
+  goneAfterMs?: number;
+}
+
 export interface SeriesView {
   key: string;
   family: string;
@@ -29,13 +50,20 @@ export interface SeriesView {
   labels: ReadonlyArray<readonly [string, string]>;
   type: MetricType;
   suffix: SampleSuffix;
+  /** Time of the oldest present sample, or null when none was ever seen. */
+  firstAt: number | null;
   /** Time of the newest present sample, or null when none was ever seen. */
   lastAt: number | null;
   /** Value at `lastAt`, or null. */
   lastValue: number | null;
-  /** True when the newest scrape carried only a sample older than the
-   *  staleness limit, so `lastValue` is not a current reading. */
+  /** True when the newest scrape carried a usable sample for the series. */
+  current: boolean;
+  /** True when the newest present sample carried an explicit timestamp
+   *  older than the staleness limit, so `lastValue` is not a current
+   *  reading. */
   stale: boolean;
+  /** Scrape time at which the series was first judged gone, or null. */
+  goneAt: number | null;
   /** Oldest-first copies of the ring within [fromMs, toMs]. NaN marks a gap. */
   window(fromMs: number, toMs: number): { times: number[]; values: number[] };
 }
@@ -46,6 +74,10 @@ export interface IngestReport {
   appended: number;
   /** Gap markers appended for retained series the scrape did not carry. */
   gaps: number;
+  /** Markers inserted because two samples were further apart than the pair limit. */
+  discontinuities: number;
+  /** Series newly judged gone at this scrape. */
+  gone: number;
   /** Series dropped by the time-to-live or the series cap. */
   evicted: number;
   /** Samples whose time was not newer than the newest ring entry. */
@@ -69,6 +101,10 @@ export interface StoreStats {
   capacity: number;
   maxSeries: number;
   watched: number;
+  /** Retained series that are gone. */
+  gone: number;
+  /** Series remembered as having left, within the time-to-live. */
+  dropped: number;
 }
 
 interface SeriesRecord {
@@ -82,13 +118,22 @@ interface SeriesRecord {
   values: Float64Array;
   head: number;
   size: number;
+  firstAt: number | null;
   lastAt: number | null;
   lastValue: number | null;
   lastRingAt: number;
+  current: boolean;
   stale: boolean;
+  goneAt: number | null;
+}
+
+interface DroppedRecord {
+  family: string;
+  at: number;
 }
 
 const SERIES_OVERHEAD_BYTES = 256;
+const DEFAULT_GONE_AFTER_MS = 60_000;
 
 function append(rec: SeriesRecord, at: number, value: number): void {
   const cap = rec.times.length;
@@ -103,6 +148,11 @@ function append(rec: SeriesRecord, at: number, value: number): void {
     rec.head = (rec.head + 1) % cap;
   }
   rec.lastRingAt = at;
+}
+
+function lastRingValue(rec: SeriesRecord): number {
+  if (rec.size === 0) return Number.NaN;
+  return rec.values[(rec.head + rec.size - 1) % rec.times.length]!;
 }
 
 function readWindow(rec: SeriesRecord, fromMs: number, toMs: number): { times: number[]; values: number[] } {
@@ -127,15 +177,19 @@ function toView(rec: SeriesRecord): SeriesView {
     labels: rec.labels,
     type: rec.type,
     suffix: rec.suffix,
+    firstAt: rec.firstAt,
     lastAt: rec.lastAt,
     lastValue: rec.lastValue,
+    current: rec.current,
     stale: rec.stale,
+    goneAt: rec.goneAt,
     window: (fromMs, toMs) => readWindow(rec, fromMs, toMs),
   };
 }
 
 export class SeriesStore {
   private readonly records = new Map<string, SeriesRecord>();
+  private readonly dropped = new Map<string, DroppedRecord>();
   private readonly watched = new Set<string>();
   private readonly capacity: number;
   private readonly ttlMs: number;
@@ -172,12 +226,24 @@ export class SeriesStore {
     return this.lastIngestAt;
   }
 
+  /** How many series of one family were judged gone at or after `sinceMs`
+   *  and have not come back. */
+  droppedSince(family: string, sinceMs: number): number {
+    let count = 0;
+    for (const entry of this.dropped.values()) {
+      if (entry.family === family && entry.at >= sinceMs) count++;
+    }
+    return count;
+  }
+
   stats(): StoreStats {
     let samples = 0;
     let bytes = 0;
+    let gone = 0;
     for (const rec of this.records.values()) {
       samples += rec.size;
       bytes += rec.times.byteLength + rec.values.byteLength + SERIES_OVERHEAD_BYTES;
+      if (rec.goneAt !== null) gone++;
     }
     return {
       series: this.records.size,
@@ -186,30 +252,52 @@ export class SeriesStore {
       capacity: this.capacity,
       maxSeries: this.maxSeries,
       watched: this.watched.size,
+      gone,
+      dropped: this.dropped.size,
     };
   }
 
-  ingest(scrape: ParsedScrape, atMs: number, staleAfterMs: number): IngestReport {
+  ingest(scrape: ParsedScrape, atMs: number, limits: IngestLimits): IngestReport {
     const report: IngestReport = {
       at: atMs,
       appended: 0,
       gaps: 0,
+      discontinuities: 0,
+      gone: 0,
       evicted: 0,
       outOfOrder: 0,
       staleSkipped: 0,
       futureClamped: 0,
       retained: 0,
     };
+    const staleAfterMs = limits.staleAfterMs;
+    const maxPairMs = limits.maxPairMs ?? limits.staleAfterMs;
+    const goneAfterMs = limits.goneAfterMs ?? DEFAULT_GONE_AFTER_MS;
     const seen = new Set<string>();
     for (const sample of scrape.samples) {
       if (!this.watched.has(sample.family)) continue;
-      this.ingestSample(sample, scrape.families.get(sample.family)?.type, atMs, staleAfterMs, seen, report);
+      this.ingestSample(sample, scrape.families.get(sample.family)?.type, atMs, staleAfterMs, maxPairMs, seen, report);
     }
-    this.markGaps(seen, atMs, report);
+    this.markGaps(seen, atMs, goneAfterMs, report);
     this.evict(atMs, report);
     report.retained = this.records.size;
     this.lastIngestAt = atMs;
     return report;
+  }
+
+  /** Records that observation stopped at `atMs`: no value counts as
+   *  current, and the next sample of every series starts a new baseline.
+   *  Returns the number of series that received a marker. */
+  discontinue(atMs: number): number {
+    let marked = 0;
+    for (const rec of this.records.values()) {
+      if (rec.size > 0 && rec.lastRingAt < atMs) {
+        append(rec, atMs, Number.NaN);
+        marked++;
+      }
+      rec.current = false;
+    }
+    return marked;
   }
 
   private ingestSample(
@@ -217,6 +305,7 @@ export class SeriesStore {
     declared: MetricType | undefined,
     atMs: number,
     staleAfterMs: number,
+    maxPairMs: number,
     seen: Set<string>,
     report: IngestReport
   ): void {
@@ -238,10 +327,13 @@ export class SeriesStore {
         values: new Float64Array(this.capacity),
         head: 0,
         size: 0,
+        firstAt: null,
         lastAt: null,
         lastValue: null,
         lastRingAt: Number.NEGATIVE_INFINITY,
+        current: false,
         stale: false,
+        goneAt: null,
       };
       this.records.set(key, rec);
     } else if (declared !== undefined) {
@@ -253,8 +345,9 @@ export class SeriesStore {
       report.futureClamped++;
     }
     if (sample.timestampMs !== null && atMs - sample.timestampMs > staleAfterMs) {
-      // An old explicit timestamp is not a current reading: record that
-      // the series is stale and let the gap pass mark the scrape.
+      // An old explicit timestamp is not a current reading. The series
+      // exists, so it stays in the store and the gap pass marks it absent.
+      rec.current = false;
       rec.stale = true;
       report.staleSkipped++;
       return;
@@ -263,27 +356,47 @@ export class SeriesStore {
       report.outOfOrder++;
       return;
     }
+    if (rec.size > 0 && at - rec.lastRingAt > maxPairMs && !Number.isNaN(lastRingValue(rec))) {
+      // The silence since the previous sample was not observed: break the
+      // pair rather than difference across it.
+      append(rec, rec.lastRingAt + maxPairMs, Number.NaN);
+      report.discontinuities++;
+    }
     append(rec, at, sample.value);
+    if (rec.firstAt === null) rec.firstAt = at;
     rec.lastAt = at;
     rec.lastValue = sample.value;
+    rec.current = true;
     rec.stale = false;
+    rec.goneAt = null;
+    this.dropped.delete(key);
     seen.add(key);
     report.appended++;
   }
 
-  private markGaps(seen: Set<string>, atMs: number, report: IngestReport): void {
+  private markGaps(seen: Set<string>, atMs: number, goneAfterMs: number, report: IngestReport): void {
     for (const rec of this.records.values()) {
       if (seen.has(rec.key)) continue;
-      if (rec.lastAt !== null && atMs - rec.lastAt > this.ttlMs) continue;
-      if (rec.lastRingAt >= atMs) continue;
-      append(rec, atMs, Number.NaN);
-      report.gaps++;
+      // A series past its time-to-live is about to be evicted, so it gets
+      // no marker; it is still judged gone first, so that leaving is
+      // remembered rather than forgotten.
+      const overTtl = rec.lastAt !== null && atMs - rec.lastAt > this.ttlMs;
+      if (!overTtl && rec.size > 0 && rec.lastRingAt < atMs) {
+        append(rec, atMs, Number.NaN);
+        report.gaps++;
+      }
+      rec.current = false;
+      if (rec.lastAt !== null && rec.goneAt === null && atMs - rec.lastAt > goneAfterMs) {
+        rec.goneAt = atMs;
+        this.dropped.set(rec.key, { family: rec.family, at: atMs });
+        report.gone++;
+      }
     }
   }
 
   private evict(atMs: number, report: IngestReport): void {
     for (const rec of Array.from(this.records.values())) {
-      if (rec.lastAt === null || atMs - rec.lastAt > this.ttlMs) {
+      if (rec.lastAt !== null && atMs - rec.lastAt > this.ttlMs) {
         this.records.delete(rec.key);
         report.evicted++;
       }
@@ -291,6 +404,17 @@ export class SeriesStore {
     while (this.records.size > this.maxSeries) {
       this.dropOldest();
       report.evicted++;
+    }
+    for (const [key, entry] of Array.from(this.dropped)) {
+      if (atMs - entry.at > this.ttlMs) this.dropped.delete(key);
+    }
+    while (this.dropped.size > this.maxSeries) {
+      let oldestKey: string | null = null;
+      for (const [key, entry] of this.dropped) {
+        if (oldestKey === null || entry.at < this.dropped.get(oldestKey)!.at) oldestKey = key;
+      }
+      if (oldestKey === null) break;
+      this.dropped.delete(oldestKey);
     }
   }
 

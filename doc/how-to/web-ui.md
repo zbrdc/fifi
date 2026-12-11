@@ -55,14 +55,20 @@ After you enter the key:
 
 The status bar sits under every view and shows live facts from the server's Prometheus endpoint (`GET /metrics`): decode and prefill throughput, live and queued jobs, admission rate, and GPU power. Each fact carries a sparkline over the selected range (**2 min**, **10 min**, **1 hour**). Select a fact to open Monitor.
 
+The bar is **off until you turn it on** with the **Live status bar** button in the sidebar footer. The choice is saved in the browser.
+
 The bar reads `/metrics` with the same authentication as every other data route (the bearer key or the loopback session cookie). A fact disappears when the server does not publish its metric; it never shows zero for something that was not measured.
 
-How the readings are taken:
+### How the readings are taken
 
-- A rate uses only adjacent scrapes. A missing metric or a first sighting leaves a gap; a rate is never computed across time the page did not observe.
+- A rate uses only adjacent scrapes. A missing metric, a first sighting, or a silence longer than three poll intervals leaves a gap; a rate is never computed across time the page did not observe.
 - A counter that decreases is treated as a reset. The rate stays, and the fact's tooltip says how many resets the window contains.
-- Figures summed across engines add per-engine readings. If one engine has no reading, the sum shows `—` rather than an under-count.
-- Samples older than three poll intervals (at least 15 s) are stale: the bar says so and the tooltip names the last sample's age.
+- Each series is divided by the time its own pairs cover, so an engine seen for ten seconds of a ten-minute window is not divided by another engine's span. The tooltip says how much of the window was observed.
+- A figure summed across engines is shown only when every engine has a current reading. If one is missing, the fact reads `—` and the tooltip says how many series have no current sample; it never shows a partial total as the total.
+- A series that stays absent for longer than a minute (three staleness limits at longer intervals) is treated as gone: it leaves the sum, and the tooltip says how many series dropped out in the last hour. If it reports again, it counts again.
+- Samples older than three poll intervals (at least 15 s) are stale: the fact reads `—` and the bar says so.
+- Any interruption (a failed fetch, a hidden tab, switching the bar off) ends the current readings. When observation resumes, every series starts a new baseline, so the bar reads `—` until there is something current to show.
+- Histogram quantiles interpolate Prometheus buckets, `+Inf` included, and bucket increases are summed across engines first. Summary quantiles stay per series.
 
 ### Status bar settings
 
@@ -70,19 +76,19 @@ These settings are stored in the browser (`fifi-settings` in `localStorage`), no
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `statusBar` | `true` | Shows the status bar and polls `/metrics`. The **Live status bar** button in the sidebar footer turns it off or on. |
+| `statusBar` | `false` | Shows the status bar and polls `/metrics`. The **Live status bar** button in the sidebar footer turns it off or on. |
 | `statusRange` | `10m` | Window the trends and rate averages cover: `2m`, `10m`, or `1h`. |
 | `metricsIntervalSec` | `5` | Seconds between scrapes while the tab is visible (5 to 60). The diagnostics panel offers 5, 10, and 30 s. |
 
-Polling pauses while the tab is hidden, backs off after a failure (up to one minute), and stops when the server refuses the key or does not publish `/metrics`. It starts again by itself once the session is accepted.
+Polling pauses while the tab is hidden and backs off after a failure (up to one minute). It stops when the server refuses the key or does not publish `/metrics`; the bar then shows no figures and a **Retry** button. The poll starts again by itself only for what could fix it: a key the server has just accepted, or a different server version. A missing route is otherwise left alone until **Retry**, until the bar is switched off and on, or until the page is reloaded.
 
 For an explicit rollback without changing the saved setting, open the page with `?statusbar=0`.
 
 ### Diagnostics panel
 
-The **Metrics** button in the status bar opens the pipeline's own cost: poll interval, scrape count and size, fetch, parse, store-update, and render times (last, median, maximum), the series and samples retained, the bytes the history holds, the JS heap where the browser exposes it, and the number of elements in the bar. `window.__fifiMetricsDiagnostics()` returns the same snapshot.
+The **Metrics** button in the status bar opens the pipeline's own cost: poll interval, scrape count and size, fetch, parse, store-update, and view-model-plus-render times (last, median, maximum), the cost of the once-a-second freshness pass, the series and samples retained, the bytes the history holds, the JS heap of the whole page where the browser exposes it, and the number of elements in the bar. `window.__fifiMetricsDiagnostics()` returns the same snapshot.
 
-History is bounded: only the families the bar reads are retained, each series keeps at most 732 samples (one hour at the shortest interval), a series unseen for an hour is dropped, and at most 256 series are kept.
+History is bounded: only the families the bar reads are retained, each series keeps at most 732 samples (one hour at the shortest interval), a series unseen for an hour is dropped, at most 256 series are kept, and a scrape larger than 4 MiB is cancelled while it is being read.
 
 ## 5. Frontend development workflow
 

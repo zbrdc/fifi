@@ -1719,6 +1719,7 @@ details.engine-settings[open] summary { margin-bottom: var(--fifi-space-1); }
 .status-bar[data-state="unauthorized"] .status-state,
 .status-bar[data-state="unsupported"] .status-state { color: var(--fifi-text); font-weight: 650; }
 .status-range button { min-height: 28px; padding: 0 var(--fifi-space-2); font-size: var(--fifi-size-1); color: var(--fifi-text); }
+.status-retry { min-height: 28px; padding: 0 var(--fifi-space-2); font-size: var(--fifi-size-1); }
 .status-diag {
   position: absolute;
   right: clamp(12px, 3vw, 40px);

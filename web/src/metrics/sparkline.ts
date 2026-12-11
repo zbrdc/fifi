@@ -35,17 +35,34 @@ function segments(values: readonly (number | null)[], top: number): Array<Array<
   return out;
 }
 
+/** Half-width of the tick drawn for a run of one point, in viewBox units.
+ *  Without it a single sample between two gaps would be invisible. */
+const TICK = 0.5;
+
+function tickEdges(x: number): [number, number] {
+  return [Math.max(0, x - TICK), Math.min(100, x + TICK)];
+}
+
+function lineOf(run: Array<readonly [number, number]>): string {
+  if (run.length === 1) {
+    const [x0, x1] = tickEdges(run[0]![0]);
+    const y = run[0]![1].toFixed(2);
+    return "M" + x0.toFixed(2) + "," + y + "L" + x1.toFixed(2) + "," + y;
+  }
+  let path = "";
+  for (let i = 0; i < run.length; i++) {
+    const point = run[i]!;
+    path += (i === 0 ? "M" : "L") + point[0].toFixed(2) + "," + point[1].toFixed(2);
+  }
+  return path;
+}
+
 /** Line path; one subpath per run of consecutive values. */
 export function gapSparkPath(values: readonly (number | null)[], max?: number): string {
   if (values.length < 2) return "";
   const runs = segments(values, topOf(values, max));
   let path = "";
-  for (const run of runs) {
-    for (let i = 0; i < run.length; i++) {
-      const point = run[i]!;
-      path += (i === 0 ? "M" : "L") + point[0].toFixed(2) + "," + point[1].toFixed(2);
-    }
-  }
+  for (const run of runs) path += lineOf(run);
   return path;
 }
 
@@ -55,12 +72,11 @@ export function gapSparkArea(values: readonly (number | null)[], max?: number): 
   const runs = segments(values, topOf(values, max));
   let path = "";
   for (const run of runs) {
-    if (run.length < 2) continue;
-    for (let i = 0; i < run.length; i++) {
-      const point = run[i]!;
-      path += (i === 0 ? "M" : "L") + point[0].toFixed(2) + "," + point[1].toFixed(2);
-    }
-    path += "L" + run[run.length - 1]![0].toFixed(2) + ",32L" + run[0]![0].toFixed(2) + ",32Z";
+    const first = run[0]!;
+    const last = run[run.length - 1]!;
+    const [x0, x1] = run.length === 1 ? tickEdges(first[0]) : [first[0], last[0]];
+    path += lineOf(run);
+    path += "L" + x1.toFixed(2) + ",32L" + x0.toFixed(2) + ",32Z";
   }
   return path;
 }

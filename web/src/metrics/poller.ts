@@ -130,14 +130,17 @@ export class MetricsPoller {
 }
 
 /** Maps a fetch failure to a poller outcome. The error class is the
- *  API client's, so it is matched by name and code rather than by
- *  importing it here. */
+ *  API client's, so it is matched by name, status, and code rather than
+ *  by importing it here. */
 function classify(err: unknown): FailureKind {
   // AbortSignal.timeout rejects with a TimeoutError, not an AbortError.
   if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) return "timeout";
-  const code = (err as { code?: unknown }).code;
-  if (code === "unauthorized") return "unauthorized";
-  if (code === "not_found") return "unsupported";
+  const { code, status } = err as { code?: unknown; status?: unknown };
+  if (code === "metrics_too_large") return "oversized";
+  if (status === 401 || status === 403 || code === "unauthorized") return "unauthorized";
+  // A missing route is decided by the status: a plain 404 from a proxy or
+  // a static file server carries no contract code in its body.
+  if (status === 404 || status === 405 || code === "not_found") return "unsupported";
   if (code === "network") return "network";
   return "http";
 }

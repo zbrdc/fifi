@@ -14,6 +14,8 @@ export interface StatusBarHooks {
   onOpenMonitor: () => void;
   onRange: (range: RangeId) => void;
   onInterval: (seconds: number) => void;
+  /** The reader asked for another attempt after polling stopped. */
+  onRetry: () => void;
 }
 
 /** Poll intervals the diagnostics panel offers, in seconds. */
@@ -56,6 +58,7 @@ export class StatusBar {
   private readonly state = element("span", "status-state");
   private readonly rangeButtons = new Map<RangeId, HTMLButtonElement>();
   private readonly diagToggle = element("button", "btn-subtle status-diag-toggle");
+  private readonly retryButton = element("button", "btn-subtle status-retry");
   private readonly diagPanel = element("div", "status-diag");
   private readonly diagGrid = element("dl", "fact-grid");
   private readonly intervalButtons = new Map<number, HTMLButtonElement>();
@@ -85,7 +88,12 @@ export class StatusBar {
     this.diagToggle.setAttribute("aria-expanded", "false");
     this.diagToggle.setAttribute("aria-controls", "status-diag");
     this.diagToggle.addEventListener("click", () => this.toggleDiagnostics());
-    controls.append(this.state, rangeGroup, this.diagToggle);
+    this.retryButton.type = "button";
+    this.retryButton.textContent = "Retry";
+    this.retryButton.setAttribute("aria-label", "Retry the metrics poll");
+    this.retryButton.hidden = true;
+    this.retryButton.addEventListener("click", () => hooks.onRetry());
+    controls.append(this.state, this.retryButton, rangeGroup, this.diagToggle);
 
     this.diagPanel.id = "status-diag";
     this.diagPanel.hidden = true;
@@ -113,13 +121,14 @@ export class StatusBar {
     this.host.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && !this.diagPanel.hidden) {
         event.preventDefault();
-        this.closeDiagnostics();
+        this.closeDiagnostics(true);
       }
     });
     document.addEventListener("pointerdown", (event) => {
       if (this.diagPanel.hidden) return;
       const target = event.target;
-      if (target instanceof Node && !this.host.contains(target)) this.closeDiagnostics();
+      // An outside press keeps its own focus; only Escape returns focus.
+      if (target instanceof Node && !this.host.contains(target)) this.closeDiagnostics(false);
     });
   }
 
@@ -141,11 +150,11 @@ export class StatusBar {
     }
   }
 
-  closeDiagnostics(): void {
+  closeDiagnostics(restoreFocus = true): void {
     if (this.diagPanel.hidden) return;
     this.diagPanel.hidden = true;
     this.diagToggle.setAttribute("aria-expanded", "false");
-    this.diagToggle.focus();
+    if (restoreFocus) this.diagToggle.focus();
   }
 
   update(model: StatusModel): void {
@@ -169,6 +178,10 @@ export class StatusBar {
     if (model.state !== this.lastState) {
       this.host.dataset.state = model.state;
       this.lastState = model.state;
+      // Polling only stops for good on a refused key or a missing route;
+      // both are worth another try when the reader asks for one.
+      const stopped = model.state === "unauthorized" || model.state === "unsupported";
+      this.retryButton.hidden = !stopped;
     }
     for (const [id, button] of this.rangeButtons) {
       const pressed = String(id === model.range);
@@ -203,16 +216,19 @@ export class StatusBar {
       stage("Fetch", diag.fetch),
       stage("Parse", diag.parse),
       stage("Store update", diag.ingest),
-      stage("Status bar render", diag.render),
+      stage("View model + render", diag.render),
+      stage("Freshness tick", diag.tick),
       [
         "Retained history",
         diag.retainedSeries +
           " series · " +
           diag.retainedSamples.toLocaleString() +
           " samples · " +
-          formatBytes(diag.storeBytes),
+          formatBytes(diag.storeBytes) +
+          (diag.goneSeries > 0 ? " · " + diag.goneSeries + " gone" : "") +
+          (diag.droppedSeries > 0 ? " · " + diag.droppedSeries + " dropped" : ""),
       ],
-      ["JS heap", diag.heapBytes === null ? "not exposed by this browser" : formatBytes(diag.heapBytes)],
+      ["Page JS heap", diag.heapBytes === null ? "not exposed by this browser" : formatBytes(diag.heapBytes)],
       ["Status bar DOM", diag.statusBarNodes === null ? "not mounted" : diag.statusBarNodes + " elements"],
     ];
     this.diagGrid.replaceChildren();

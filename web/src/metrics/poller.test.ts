@@ -182,6 +182,12 @@ test("failure kinds are classified", async () => {
     { code: "not_found" },
     { code: "network" },
     new Error("x"),
+    // A plain 404 carries no contract code; the status decides.
+    Object.assign(new Error("n"), { status: 404, code: "backend_error" }),
+    Object.assign(new Error("n"), { status: 405, code: "backend_error" }),
+    Object.assign(new Error("u"), { status: 401, code: "backend_error" }),
+    Object.assign(new Error("l"), { code: "metrics_too_large" }),
+    Object.assign(new Error("s"), { status: 503, code: "backend_error" }),
   ];
   const kinds: FailureKind[] = [];
   for (const error of errors) {
@@ -189,7 +195,19 @@ test("failure kinds are classified", async () => {
     await h.poller.pollNow();
     kinds.push(h.failures[0]!);
   }
-  deepStrictEqual(kinds, ["timeout", "timeout", "unauthorized", "unsupported", "network", "http"]);
+  deepStrictEqual(kinds, [
+    "timeout",
+    "timeout",
+    "unauthorized",
+    "unsupported",
+    "network",
+    "http",
+    "unsupported",
+    "unsupported",
+    "unauthorized",
+    "oversized",
+    "http",
+  ]);
 });
 
 test("changing the interval reschedules and stop cancels", async () => {

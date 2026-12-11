@@ -207,6 +207,12 @@ function main(): void {
     onIntervalChange: (sec) => saveSettings({ ...loadSettings(), metricsIntervalSec: sec }),
   });
 
+  // A stopped metrics poll is restarted only by what could fix it: a
+  // session that has just become accepted, a different server build, or
+  // the reader pressing Retry.
+  let lastAuthOk: boolean | null = null;
+  let lastServerVersion: string | null = null;
+
   function syncStatusBarToggle(): void {
     statusBarToggle.setAttribute("aria-pressed", String(loadSettings().statusBar && !statusBarOff));
   }
@@ -282,7 +288,14 @@ function main(): void {
 
   function applySnapshot(snap: LiveSnapshot): void {
     latestSnapshot = snap;
-    if (snap.healthOk && !snap.unauthorized) metrics.retry();
+    const authOk = snap.healthOk && !snap.unauthorized;
+    if (authOk && lastAuthOk === false) metrics.retry("credentials");
+    lastAuthOk = authOk;
+    const serverVersion = snap.system?.version ?? null;
+    if (serverVersion !== null && lastServerVersion !== null && serverVersion !== lastServerVersion) {
+      metrics.retry("server");
+    }
+    if (serverVersion !== null) lastServerVersion = serverVersion;
     chat.setOffline(!snap.healthOk);
     renderPicker(snap.models, snap.unauthorized, snap);
     syncEngineContext(snap);
@@ -405,6 +418,9 @@ function main(): void {
     authInput.value = "";
     syncAuthControls();
     closeAuthBar();
+    // A key the server has just accepted is the one thing that can fix a
+    // metrics poll stopped by a refused key.
+    metrics.retry("credentials");
     void triggerRefresh(true);
     if (currentView === "models") void modelsView.refresh(true);
   });

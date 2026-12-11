@@ -1,15 +1,23 @@
 import { test } from "node:test";
 import { deepStrictEqual, ok, strictEqual } from "node:assert";
 import { parseExposition } from "./parse.js";
-import { SeriesStore } from "./store.js";
+import { SeriesStore, type IngestLimits } from "./store.js";
 import { family, sampleLine, scrape } from "./test-support.js";
 
 function store(overrides: Partial<{ capacity: number; ttlMs: number; maxSeries: number }> = {}): SeriesStore {
   return new SeriesStore({ capacity: 8, ttlMs: 60_000, maxSeries: 4, ...overrides });
 }
 
-function ingest(s: SeriesStore, text: string, at: number, staleAfter = 30_000) {
-  return s.ingest(parseExposition(text), at, staleAfter);
+const LIMITS: IngestLimits = { staleAfterMs: 30_000 };
+
+function ingest(s: SeriesStore, text: string, at: number, limits: IngestLimits = LIMITS) {
+  return s.ingest(parseExposition(text), at, limits);
+}
+
+function viewOf(s: SeriesStore, key: string) {
+  const view = s.list("a").find((candidate) => candidate.key === key);
+  if (view === undefined) throw new Error("no series " + key);
+  return view;
 }
 
 test("retains watched families only", () => {
@@ -30,8 +38,10 @@ test("the ring keeps the newest samples", () => {
   const view = s.list("a")[0]!;
   deepStrictEqual(view.window(0, 10_000).times, [3000, 4000, 5000]);
   deepStrictEqual(view.window(0, 10_000).values, [3, 4, 5]);
+  strictEqual(view.firstAt, 1000);
   strictEqual(view.lastAt, 5000);
   strictEqual(view.lastValue, 5);
+  strictEqual(view.current, true);
   strictEqual(s.stats().samples, 3);
 });
 
@@ -39,12 +49,16 @@ test("a series missing from a scrape gets a gap, not a zero", () => {
   const s = store();
   s.watch("a");
   ingest(s, scrape(family("a", "gauge", ["a 1"])), 1000);
-  const report = ingest(s, scrape(family("a", "gauge", ["a 2"]), family("b", "gauge", ["b 1"])), 2000);
+  const report = ingest(s, scrape(family("b", "gauge", ["b 1"])), 2000);
   const view = s.list("a")[0]!;
   deepStrictEqual(view.window(0, 5000).values, [1, Number.NaN]);
   strictEqual(report.gaps, 1);
   strictEqual(view.lastAt, 1000);
   strictEqual(view.lastValue, 1);
+  // The value is kept for the record, but it is no longer a current reading.
+  strictEqual(view.current, false);
+  strictEqual(view.stale, false);
+  strictEqual(view.goneAt, null);
 });
 
 test("a series unseen past the time-to-live is dropped", () => {
@@ -77,17 +91,24 @@ test("the series cap drops the least recently seen series", () => {
 test("an old explicit timestamp is stale, not a current reading", () => {
   const s = store();
   s.watch("a");
-  const report = ingest(s, "a 5 0\n", 100_000, 30_000);
+  const report = ingest(s, "a 5 0\n", 100_000, { staleAfterMs: 30_000 });
   strictEqual(report.staleSkipped, 1);
   strictEqual(report.appended, 0);
-  strictEqual(report.gaps, 1);
-  const view = s.list("a")[0]!;
-  strictEqual(view.stale, true);
-  strictEqual(view.lastAt, null);
-  strictEqual(view.lastValue, null);
-  ingest(s, "a 6 100000\n", 100_000, 30_000);
-  strictEqual(view.stale, false);
-  strictEqual(view.lastValue, 6);
+  strictEqual(report.gaps, 0);
+  // The series exists and stays, so a sum over its family knows that one
+  // of its series has no current reading.
+  strictEqual(s.list("a").length, 1);
+  const stale = s.list("a")[0]!;
+  strictEqual(stale.stale, true);
+  strictEqual(stale.current, false);
+  strictEqual(stale.lastAt, null);
+  strictEqual(stale.lastValue, null);
+  ingest(s, "a 6 100000\n", 100_000, { staleAfterMs: 30_000 });
+  const fresh = s.list("a")[0]!;
+  strictEqual(fresh.stale, false);
+  strictEqual(fresh.current, true);
+  strictEqual(fresh.firstAt, 100_000);
+  strictEqual(fresh.lastValue, 6);
 });
 
 test("samples that are not newer than the ring are skipped", () => {
@@ -131,5 +152,82 @@ test("stats account for ring bytes and per-series overhead", () => {
   strictEqual(stats.capacity, 8);
   strictEqual(stats.maxSeries, 4);
   strictEqual(stats.watched, 1);
+  strictEqual(stats.gone, 0);
+  strictEqual(stats.dropped, 0);
   ok(s.isWatched("a"));
+});
+
+test("a series absent past the gone limit is gone, is remembered, and can come back", () => {
+  const s = store({ ttlMs: 3_600_000 });
+  s.watch("a");
+  const both = (second: number) =>
+    scrape(family("a", "gauge", [sampleLine("a", 1, { e: "1" }), sampleLine("a", second, { e: "2" })]));
+  const first = scrape(family("a", "gauge", [sampleLine("a", 1, { e: "1" })]));
+  ingest(s, both(2), 0);
+  const soon = ingest(s, first, 30_000);
+  strictEqual(soon.gone, 0);
+  strictEqual(viewOf(s, 'a{e="2"}').goneAt, null);
+  strictEqual(viewOf(s, 'a{e="2"}').current, false);
+  const later = ingest(s, first, 61_000);
+  strictEqual(later.gone, 1);
+  strictEqual(viewOf(s, 'a{e="2"}').goneAt, 61_000);
+  strictEqual(s.droppedSince("a", 0), 1);
+  strictEqual(s.stats().gone, 1);
+  strictEqual(s.stats().dropped, 1);
+  // The samples are kept until the time-to-live, so a trend can still
+  // show where the series stopped.
+  deepStrictEqual(viewOf(s, 'a{e="2"}').window(0, 61_000).values, [2, Number.NaN, Number.NaN]);
+  ingest(s, both(5), 66_000);
+  strictEqual(viewOf(s, 'a{e="2"}').goneAt, null);
+  strictEqual(viewOf(s, 'a{e="2"}').current, true);
+  strictEqual(s.droppedSince("a", 0), 0);
+  strictEqual(s.droppedSince("b", 0), 0);
+});
+
+test("a series evicted while absent is still remembered as dropped", () => {
+  const s = store({ ttlMs: 5000 });
+  s.watch("a");
+  ingest(s, scrape(family("a", "gauge", [sampleLine("a", 1, { e: "1" }), sampleLine("a", 2, { e: "2" })])), 0);
+  const report = ingest(s, scrape(family("a", "gauge", [sampleLine("a", 1, { e: "1" })])), 6000, {
+    staleAfterMs: 30_000,
+    goneAfterMs: 1000,
+  });
+  strictEqual(report.gone, 1);
+  strictEqual(report.evicted, 1);
+  strictEqual(report.gaps, 0);
+  deepStrictEqual(s.list("a").map((view) => view.key), ['a{e="1"}']);
+  strictEqual(s.droppedSince("a", 0), 1);
+  // The memory of it expires with the time-to-live.
+  ingest(s, scrape(family("a", "gauge", [sampleLine("a", 1, { e: "1" })])), 12_000, {
+    staleAfterMs: 30_000,
+    goneAfterMs: 1000,
+  });
+  strictEqual(s.droppedSince("a", 0), 0);
+});
+
+test("two samples further apart than the pair limit do not form a pair", () => {
+  const s = store();
+  s.watch("a");
+  ingest(s, "a 1\n", 0);
+  const report = ingest(s, "a 5\n", 40_000, { staleAfterMs: 30_000, maxPairMs: 30_000 });
+  strictEqual(report.discontinuities, 1);
+  deepStrictEqual(s.list("a")[0]!.window(0, 40_000).times, [0, 30_000, 40_000]);
+  deepStrictEqual(s.list("a")[0]!.window(0, 40_000).values, [1, Number.NaN, 5]);
+  // A silence within the limit keeps the pair.
+  const t = store();
+  t.watch("a");
+  ingest(t, "a 1\n", 0);
+  strictEqual(ingest(t, "a 5\n", 20_000, { staleAfterMs: 30_000, maxPairMs: 30_000 }).discontinuities, 0);
+});
+
+test("discontinue marks every series absent and breaks the next pair", () => {
+  const s = store();
+  s.watch("a");
+  ingest(s, scrape(family("a", "gauge", [sampleLine("a", 1, { e: "1" }), sampleLine("a", 2, { e: "2" })])), 0);
+  strictEqual(s.discontinue(10_000), 2);
+  strictEqual(s.list("a").every((view) => !view.current), true);
+  strictEqual(s.discontinue(10_000), 0);
+  ingest(s, scrape(family("a", "gauge", [sampleLine("a", 3, { e: "1" }), sampleLine("a", 4, { e: "2" })])), 20_000);
+  deepStrictEqual(viewOf(s, 'a{e="1"}').window(0, 20_000).values, [1, Number.NaN, 3]);
+  strictEqual(viewOf(s, 'a{e="1"}').current, true);
 });

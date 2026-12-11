@@ -43,7 +43,7 @@ export const defaultSettings: Settings = {
   theme: "system",
   model: "",
   inspectorOpen: false,
-  statusBar: true,
+  statusBar: false,
   statusRange: "10m",
   metricsIntervalSec: 5,
   drawer: {
@@ -86,8 +86,8 @@ export function coerceSettings(raw: unknown): Settings {
     theme: themeOf(root["theme"]),
     model: stringOf(root["model"], defaultSettings.model),
     inspectorOpen: root["inspectorOpen"] === true,
-    // The bar is on unless it was explicitly turned off.
-    statusBar: root["statusBar"] !== false,
+    // New behavior stays off until it is turned on explicitly.
+    statusBar: root["statusBar"] === true,
     statusRange: statusRangeOf(root["statusRange"]),
     metricsIntervalSec: boundedIntegerOf(root["metricsIntervalSec"], defaultSettings.metricsIntervalSec, 5, 60),
     drawer: {

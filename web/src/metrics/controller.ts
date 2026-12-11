@@ -2,7 +2,17 @@
  * Owns the metrics pipeline in the running page: the authenticated
  * `/metrics` poll, parsing, the bounded store, the status bar, and the
  * measurements of each stage. The shell creates one, applies the saved
- * settings, and asks it to retry after the API key changes.
+ * settings, and tells it when the credentials or the server changed.
+ *
+ * Three things keep the bar honest between scrapes:
+ * - any interruption (a failed fetch, a hidden tab, switching the bar
+ *   off) calls `discontinue()`, so the next scrape starts a new baseline
+ *   instead of being differenced against a value from before the gap;
+ * - a once-a-second pass re-reads freshness, so a figure that has aged
+ *   past the staleness limit turns into "—" without waiting for a
+ *   scrape that may never come;
+ * - a terminal outcome (a refused key, a server without the route) is
+ *   retried only for the reason that could fix it.
  */
 
 import { getMetricsText } from "../api.js";
@@ -29,6 +39,10 @@ export interface MetricsControllerOptions {
   now?: () => number;
 }
 
+/** Why a stopped poll is being started again. A new key cannot add a
+ *  route, and a new server build cannot fix a refused key. */
+export type RetryReason = "credentials" | "server" | "explicit";
+
 /** Families the status bar reads. History is retained for these only. */
 const WATCHED = [
   "fifi_serving_decode_tokens_total",
@@ -45,8 +59,15 @@ const WATCHED = [
 const CAPACITY = 732;
 const MAX_SERIES = 256;
 const TTL_MS = 3_660_000;
-/** A scrape larger than this is refused before parsing. */
-const MAX_SCRAPE_CHARS = 4 * 1024 * 1024;
+/** A scrape larger than this is refused while it is being read. */
+const MAX_SCRAPE_BYTES = 4 * 1024 * 1024;
+/** How often freshness is re-read while the bar is visible. */
+const FRESHNESS_MS = 1000;
+/** A series absent for longer than this is treated as gone: at least a
+ *  minute, and three staleness limits. */
+const MIN_GONE_MS = 60_000;
+
+type RenderKind = "scrape" | "event" | "tick";
 
 declare global {
   interface Window {
@@ -76,6 +97,7 @@ export class MetricsController {
   private terminal: FailureKind | null = null;
   private lastFailure: string | null = null;
   private announced: string | null = null;
+  private freshTimer: number | null = null;
 
   constructor(options: MetricsControllerOptions) {
     for (const family of WATCHED) this.store.watch(family);
@@ -90,14 +112,15 @@ export class MetricsController {
       onRange: (range) => {
         this.range = range;
         options.onRangeChange(range);
-        this.render(this.now());
+        this.render(this.now(), "event");
       },
       onInterval: (sec) => {
         this.setIntervalSec(sec);
         options.onIntervalChange(sec);
       },
+      onRetry: () => this.retry("explicit"),
     });
-    const fetchText = options.fetchText ?? ((signal: AbortSignal) => getMetricsText(signal));
+    const fetchText = options.fetchText ?? ((signal: AbortSignal) => getMetricsText(signal, MAX_SCRAPE_BYTES));
     this.poller = new MetricsPoller(
       {
         fetchText,
@@ -108,10 +131,17 @@ export class MetricsController {
         onScrape: (text, at, fetchMs) => this.onScrape(text, at, fetchMs),
         onFailure: (kind, message) => this.onFailure(kind, message),
       },
-      { intervalMs: this.intervalMs, maxChars: MAX_SCRAPE_CHARS }
+      { intervalMs: this.intervalMs, maxChars: MAX_SCRAPE_BYTES }
     );
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && this.enabled) void this.poller.pollNow();
+      if (document.hidden) {
+        // The tab is not observing any more; say so rather than let the
+        // next scrape bridge the silence.
+        this.store.discontinue(this.now());
+      } else if (this.enabled) {
+        void this.poller.pollNow();
+      }
+      this.syncFreshTimer();
     });
     window.__fifiMetricsDiagnostics = () => this.diagnostics();
   }
@@ -130,7 +160,7 @@ export class MetricsController {
   setRange(range: RangeId): void {
     if (range === this.range) return;
     this.range = range;
-    this.render(this.now());
+    this.render(this.now(), "event");
   }
 
   setIntervalSec(sec: number): void {
@@ -140,11 +170,14 @@ export class MetricsController {
     this.poller.setIntervalMs(ms);
   }
 
-  /** Polls again after the API key or session changed. Does nothing
-   *  unless a refused key or a missing route had stopped the poll. */
-  retry(): void {
+  /** Polls again after something changed that could fix a stopped poll.
+   *  Does nothing unless a refused key or a missing route had stopped it. */
+  retry(reason: RetryReason): void {
     if (!this.enabled || this.terminal === null) return;
+    if (this.terminal === "unsupported" && reason === "credentials") return;
+    if (this.terminal === "unauthorized" && reason === "server") return;
     this.terminal = null;
+    this.stateDetail = null;
     this.poller.start();
   }
 
@@ -156,6 +189,8 @@ export class MetricsController {
       retainedSeries: stats.series,
       retainedSamples: stats.samples,
       storeBytes: stats.bytes,
+      goneSeries: stats.gone,
+      droppedSeries: stats.dropped,
       heapBytes: readHeapBytes(),
       statusBarNodes: this.bar.nodeCount(),
     });
@@ -165,13 +200,32 @@ export class MetricsController {
     this.host.hidden = !this.enabled;
     if (!this.enabled) {
       this.poller.stop();
+      this.store.discontinue(this.now());
       this.state = "off";
       this.stateDetail = null;
-      this.bar.closeDiagnostics();
+      this.bar.closeDiagnostics(false);
+      this.syncFreshTimer();
       return;
     }
+    // Turning the bar on is an explicit request to try again. Nothing is
+    // current after the interruption, so the bar reads "—" until the
+    // first scrape lands rather than showing what it showed before.
+    this.terminal = null;
+    this.lastFailure = null;
     this.state = "starting";
+    this.render(this.now(), "event");
     this.poller.start();
+    this.syncFreshTimer();
+  }
+
+  private syncFreshTimer(): void {
+    const wanted = this.enabled && !document.hidden;
+    if (wanted && this.freshTimer === null) {
+      this.freshTimer = window.setInterval(() => this.render(this.now(), "tick"), FRESHNESS_MS);
+    } else if (!wanted && this.freshTimer !== null) {
+      window.clearInterval(this.freshTimer);
+      this.freshTimer = null;
+    }
   }
 
   private staleAfterMs(): number {
@@ -182,7 +236,12 @@ export class MetricsController {
     const t0 = performance.now();
     const parsed = parseExposition(text);
     const t1 = performance.now();
-    this.store.ingest(parsed, at, this.staleAfterMs());
+    const staleAfterMs = this.staleAfterMs();
+    this.store.ingest(parsed, at, {
+      staleAfterMs,
+      maxPairMs: staleAfterMs,
+      goneAfterMs: Math.max(MIN_GONE_MS, 3 * staleAfterMs),
+    });
     const t2 = performance.now();
     this.diag.fetch.push(fetchMs);
     this.diag.parse.push(t1 - t0);
@@ -196,19 +255,27 @@ export class MetricsController {
     this.diag.duplicates = parsed.duplicates;
     this.terminal = null;
     this.lastFailure = null;
-    this.render(at);
+    this.render(at, "scrape");
   }
 
   private onFailure(kind: FailureKind, message: string): void {
+    const at = this.now();
     this.diag.failures++;
-    this.diag.lastScrapeAt = this.now();
+    this.diag.lastScrapeAt = at;
+    this.store.discontinue(at);
     if (kind === "unauthorized" || kind === "unsupported") {
       this.terminal = kind;
       this.stateDetail = null;
+    } else if (kind === "timeout") {
+      this.lastFailure = "timed out";
+    } else if (kind === "network") {
+      this.lastFailure = "server unreachable";
+    } else if (kind === "oversized") {
+      this.lastFailure = "scrape larger than the limit";
     } else {
-      this.lastFailure = kind === "timeout" ? "timed out" : kind === "network" ? "server unreachable" : message;
+      this.lastFailure = message;
     }
-    this.render(this.now());
+    this.render(at, "event");
   }
 
   private currentState(at: number): MetricsState {
@@ -220,7 +287,8 @@ export class MetricsController {
     return at - success > this.staleAfterMs() ? "stale" : "live";
   }
 
-  private render(at: number): void {
+  private render(at: number, kind: RenderKind): void {
+    const t0 = performance.now();
     const state = this.currentState(at);
     const detail = state === "unavailable" || state === "live" || state === "stale" ? this.lastFailure : null;
     const model = buildStatusModel({
@@ -232,12 +300,15 @@ export class MetricsController {
       stateDetail: detail,
       lastSuccessAt: this.diag.lastSuccessAt,
     });
-    const t0 = performance.now();
     this.bar.update(model);
-    this.diag.render.push(performance.now() - t0);
+    // The panel's figures only move with a scrape; a freshness pass
+    // leaves them alone.
+    if (kind !== "tick" && this.bar.isDiagnosticsOpen()) this.bar.updateDiagnostics(this.diagnostics());
+    const cost = performance.now() - t0;
+    if (kind === "tick") this.diag.tick.push(cost);
+    else this.diag.render.push(cost);
     this.state = state;
     this.stateDetail = detail;
-    if (this.bar.isDiagnosticsOpen()) this.bar.updateDiagnostics(this.diagnostics());
     if (state !== this.announced) {
       this.announced = state;
       if (state !== "live" && state !== "starting" && state !== "off") this.announce("Metrics: " + model.stateText);
