@@ -20,6 +20,7 @@
 import { getMetricsText } from "../api.js";
 import { Diagnostics, type MetricsDiagnostics, type MetricsState } from "./diagnostics.js";
 import { parseExposition } from "./parse.js";
+import type { MetricsEvent } from "./observer.js";
 import { MetricsPoller, type FailureKind, type ScrapeText } from "./poller.js";
 import { buildStatusModel, rangeOf, type RangeId } from "./status-model.js";
 import { StatusBar } from "./statusbar.js";
@@ -75,6 +76,8 @@ declare global {
   interface Window {
     /** Read-only diagnostics for the browser tests and for support. */
     __fifiMetricsDiagnostics?: () => MetricsDiagnostics;
+    /** Optional bystander that is told what the pipeline is doing. */
+    __fifiMetricsObserver?: (event: MetricsEvent) => void;
   }
 }
 
@@ -133,11 +136,42 @@ export class MetricsController {
       {
         fetchText,
         now: this.now,
-        setTimer: (fn, ms) => window.setTimeout(fn, ms),
-        clearTimer: (id) => window.clearTimeout(id),
+        setTimer: (fn, ms, purpose) => {
+          // The times around the native call: a timer cannot run before the first.
+          const armedAt = performance.now();
+          const timer = window.setTimeout(() => {
+            this.observe({ type: "timerFired", purpose, timer });
+            fn();
+          }, ms);
+          const installedAt = performance.now();
+          this.observe({ type: "timer", purpose, timer, delay: ms, armedAt, installedAt, run: fn });
+          return timer;
+        },
+        clearTimer: (id, purpose) => {
+          window.clearTimeout(id);
+          this.observe({ type: "timerCleared", purpose, timer: id });
+        },
         isHidden: () => document.hidden,
+        onStart: (info) => this.observe({ type: "request", index: info.index, reason: info.reason }),
         onScrape: (text, at, fetchMs) => this.onScrape(text, at, fetchMs),
         onFailure: (kind, message) => this.onFailure(kind, message),
+        onSettled: (info) => {
+          this.diag.finished++;
+          // The count changes after the outcome has rendered, so an open panel is
+          // refreshed here; a terminal or abandoned request repaints nothing else.
+          if (this.bar.isDiagnosticsOpen()) this.bar.updateDiagnostics(this.diagnostics());
+          this.observe({
+            type: "settled",
+            index: info.index,
+            reason: info.reason,
+            outcome: info.outcome,
+            state: this.state,
+            detail: this.stateDetail,
+            scrapes: this.diag.scrapes,
+            failures: this.diag.failures,
+            finished: this.diag.finished,
+          });
+        },
       },
       { intervalMs: this.intervalMs, maxChars: MAX_SCRAPE_BYTES }
     );
@@ -154,12 +188,13 @@ export class MetricsController {
         this.paused = true;
         this.render(this.now(), "event");
       } else {
+        this.observe({ type: "return" });
         // The figures on screen are older than they look until the next
         // scrape lands: repaint before fetching.
         if (this.enabled) this.render(this.now(), "event");
         // Coming back is not a reason to retry a refused key or a
         // server without the route; only what could fix those does.
-        if (this.enabled && this.terminal === null) void this.poller.pollNow();
+        if (this.enabled && this.terminal === null) void this.poller.pollNow("return");
       }
       this.syncFreshTimer();
     });
@@ -238,6 +273,20 @@ export class MetricsController {
     this.render(this.now(), "event");
     this.poller.start();
     this.syncFreshTimer();
+  }
+
+  /**
+   * Reports what the pipeline is doing to an observer installed on the page, if
+   * there is one. An observer is a bystander: its errors are not allowed to
+   * reach the pipeline.
+   */
+  private observe(event: MetricsEvent): void {
+    try {
+      const observer = window.__fifiMetricsObserver;
+      if (typeof observer === "function") observer(event);
+    } catch {
+      // Nothing to do: the bar is not affected by its observer.
+    }
   }
 
   private syncFreshTimer(): void {
@@ -339,6 +388,7 @@ export class MetricsController {
     this.state = state;
     this.stateDetail = detail;
     this.bar.update(model);
+    this.observe({ type: "state", state, detail });
     // The panel's figures only move with a scrape; a freshness pass
     // leaves them alone unless the state itself changed.
     if ((kind !== "tick" || changed) && this.bar.isDiagnosticsOpen()) this.bar.updateDiagnostics(this.diagnostics());

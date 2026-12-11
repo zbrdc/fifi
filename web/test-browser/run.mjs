@@ -45,6 +45,35 @@ let metricsDropEngine = false;
 let metricsFail = false;
 let metricsHold = false;
 let metricsRequests = 0;
+// While metricsHold is set, a /metrics answer is parked here until the test releases it, so a
+// scrape can stay in flight while the tab is hidden or while the bar is inspected. A timer
+// would race the poller's own four-second request timeout. The page numbers its /metrics
+// fetches and sends the number with the request, so a parked reply knows which fetch it is the
+// answer to: a check releases the fetch it means even if another reply was parked in the
+// meantime, and an interception that arrives late for a fetch an earlier step abandoned is not
+// mistaken for the one a step is waiting for.
+const heldReplies = [];
+// Every /metrics request the harness intercepts, with the number of the page fetch it is for.
+const interceptions = [];
+// Interceptions, and parked replies, for fetches the page started at or after this one.
+const interceptionsSince = (fetchIndex) => interceptions.filter((i) => i.pageRequest !== null && Number(i.pageRequest) >= fetchIndex).length;
+const parkedSince = (fetchIndex) => heldReplies.filter((r) => r.pageRequest !== null && Number(r.pageRequest) >= fetchIndex).length;
+// Resolved when a reply is parked, so a check can react to the interception itself.
+let onParked = null;
+// A parked reply can carry a mark, so the scrape it produces can be told apart from any other.
+let markParkedReply = false;
+const releaseHeld = () => {
+  for (const reply of heldReplies.splice(0)) reply.release();
+};
+// The parked reply to the fetch with this number. Any other one that was parked meanwhile is
+// answered at once, so that it cannot keep the poller waiting.
+const takeParked = (pageRequest) => {
+  const parked = heldReplies.splice(0);
+  const reply = parked.find((r) => r.pageRequest === pageRequest);
+  if (reply === undefined) throw new Error("no parked reply for fetch " + pageRequest + " (parked: " + parked.map((r) => r.pageRequest).join(", ") + ")");
+  for (const other of parked) if (other !== reply) other.release();
+  return reply;
+};
 // The default stub is two engines and the eight families the bar reads.
 // FIFI_BROWSER_TEST_ENGINES and FIFI_BROWSER_TEST_FILLER scale it to a
 // realistic scrape for overhead measurements; the checks are unchanged.
@@ -65,7 +94,7 @@ const filler = Array.from({ length: FILLER_FAMILIES }, (_, i) =>
 );
 // A Prometheus scrape whose decode counter drops once (a reset) and
 // whose queue and power figures come from two engines and two GPUs.
-const metricsText = () => {
+const metricsText = (marked = false) => {
   metricsPoll += 1;
   tick = metricsPoll;
   const decode = tick < 3 ? tick * 100 : 50 + (tick - 3) * 100;
@@ -89,8 +118,9 @@ const metricsText = () => {
     engineSeries("fifi_sched_rejected_total", "counter", () => (tick >= 2 ? 2 : 0)),
     "# HELP fifi_gpu_power_watts Current GPU board power draw in watts.",
     "# TYPE fifi_gpu_power_watts gauge",
-    'fifi_gpu_power_watts{gpu_uuid="GPU-1234-abcd",gpu_index="0",gpu_name="Test GPU",pci_bus_id="00000000:01:00.0"} 120.5',
-    'fifi_gpu_power_watts{gpu_uuid="GPU-5678-efgh",gpu_index="1",gpu_name="Test GPU 2",pci_bus_id="00000000:02:00.0"} 79.5',
+    // A marked scrape reports 212 W in total, so the bar can show which answer it ingested.
+    `fifi_gpu_power_watts{gpu_uuid="GPU-1234-abcd",gpu_index="0",gpu_name="Test GPU",pci_bus_id="00000000:01:00.0"} ${marked ? "111.5" : "120.5"}`,
+    `fifi_gpu_power_watts{gpu_uuid="GPU-5678-efgh",gpu_index="1",gpu_name="Test GPU 2",pci_bus_id="00000000:02:00.0"} ${marked ? "100.5" : "79.5"}`,
     "",
   ].join("\n");
 };
@@ -165,12 +195,14 @@ function family(name, type, lines) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// What the last idle check saw, reported if a wait for it times out.
+let lastIdle = "";
 async function waitFor(fn, label, timeout = 15000) {
   const start = Date.now();
   for (;;) {
     const v = await fn();
     if (v) return v;
-    if (Date.now() - start > timeout) throw new Error("timeout waiting for " + label);
+    if (Date.now() - start > timeout) throw new Error("timeout waiting for " + label + (lastIdle === "" ? "" : " :: " + lastIdle));
     await sleep(150);
   }
 }
@@ -220,17 +252,25 @@ try {
       }));
       if (request.url.includes("/v1/chat/completions")) {
         respond(200, "text/event-stream", SSE);
-      } else if (request.url.endsWith("/metrics")) {
+      } else if (new URL(request.url).pathname === "/metrics") {
         metricsRequests += 1;
-        const reply = () => {
+        const reply = (marked = false) => {
           if (metricsRefuse) respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
           else if (metricsFail) respond(503, "application/json", JSON.stringify({ error: { message: "metrics unavailable", code: "backend_error" } }));
-          else respond(200, "text/plain; version=0.0.4", metricsText());
+          else respond(200, "text/plain; version=0.0.4", metricsText(marked));
         };
         // On request, the answer is held so a scrape can be in flight
-        // while the tab is hidden.
-        if (metricsHold) setTimeout(reply, 2500);
-        else reply();
+        // while the tab is hidden or while the bar is inspected.
+        // The page numbers its /metrics fetches and sends the number with the request: this
+        // interception is for that fetch, and was made now.
+        const tag = Object.entries(request.headers ?? {}).find(([name]) => name.toLowerCase() === 'x-fifi-test-request');
+        const pageRequest = tag === undefined ? null : tag[1];
+        const interceptedAt = Date.now();
+        interceptions.push({ ordinal: metricsRequests, pageRequest, interceptedAt });
+        if (metricsHold) {
+          heldReplies.push({ ordinal: metricsRequests, pageRequest, interceptedAt, release: () => reply(markParkedReply) });
+          onParked?.();
+        } else reply();
       } else {
         const hit = stub(request.url);
         if (hit) respond(200, "application/json", JSON.stringify(hit.body));
@@ -247,6 +287,257 @@ try {
   await send("Page.addScriptToEvaluateOnNewDocument", {
     // The saved status-bar choice survives a reload, as it does in a real browser.
     source: "(() => { const prev = JSON.parse(localStorage.getItem('fifi-settings') || '{}'); localStorage.setItem('fifi-settings', JSON.stringify({theme:'system', model:'fake', inspectorOpen:false, statusBar: prev.statusBar === true, drawer:{temperature:null,topP:null,topK:null,maxTokens:2048,thinking:'default',systemMessage:'',recordTrace:false}})); })();",
+  });
+  // Test-only probe, injected before the application loads:
+  // - it records what the pipeline reports about itself (why a request was started, which
+  //   timer is a request's deadline and when a timer has run or been cleared, the state the
+  //   bar is put in, and how every request ended), and holds a request's deadline while the
+  //   test controls deadlines;
+  // - it wraps fetch to keep one record per /metrics request: the poller request it belongs
+  //   to, its full URL, outcome, status, start and end time, whether it was the first after
+  //   the tab's return, and what the page showed when it was made and when the response
+  //   arrived (before the application can read it).
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      const realFetch = window.fetch;
+      // Deadlines are held by default, so that no check can race them; one check turns the
+      // control off to see the real deadline run.
+      const probe = (window.__metricsProbe = {
+        controlDeadlines: true,
+        returnPending: false,
+        requests: [],
+        fetches: [],
+        settled: [],
+        states: [],
+        returns: [],
+        domEvents: [],
+        schedule: new Set(),
+        held: new Map(),
+        unclaimedDeadline: null,
+        captured: null,
+        live: null,
+      });
+      const isMetrics = (url) => {
+        try { return new URL(url, location.href).pathname === '/metrics'; } catch { return false; }
+      };
+      const snapshot = () => {
+        const bar = document.querySelector('#status-bar');
+        const values = [...document.querySelectorAll('.status-fact-value')].map((n) => n.textContent);
+        const diag = typeof window.__fifiMetricsDiagnostics === 'function' ? window.__fifiMetricsDiagnostics() : null;
+        const label = document.querySelector('#status-bar .status-state');
+        return {
+          state: bar === null ? null : bar.dataset.state,
+          label: label === null ? null : label.textContent,
+          noFigure: values.length === 5 && values.every((v) => v.includes('—') && !/\\d/.test(v)),
+          scrapes: diag === null ? null : diag.scrapes,
+          finished: diag === null ? null : diag.finished,
+        };
+      };
+      window.__fifiMetricsObserver = (event) => {
+        if (event.type === 'timer') {
+          if (event.purpose === 'schedule') { probe.schedule.add(event.timer); return; }
+          // A request's deadline. While the test controls deadlines it is held instead of run.
+          // The delay it was set for and the times around installing it are the pipeline's.
+          let entry = null;
+          if (probe.controlDeadlines) {
+            entry = { timer: event.timer, fired: false, cancelled: false, fallback: 0 };
+            clearTimeout(event.timer);
+            entry.fallback = setTimeout(() => { entry.fired = true; event.run(); }, 600000);
+            probe.held.set(event.timer, entry);
+          }
+          // It belongs to the request being started, whichever of the two is reported first.
+          const request = probe.requests.length > 0 ? probe.requests[probe.requests.length - 1] : null;
+          if (request !== null && request.fetch === null && request.deadlineArmedAt === null) {
+            request.deadline = entry;
+            request.deadlineTimer = event.timer;
+            request.deadlineDelay = event.delay;
+            request.deadlineArmedAt = event.armedAt;
+            request.deadlineInstalledAt = event.installedAt;
+            probe.unclaimedDeadline = null;
+          } else {
+            probe.unclaimedDeadline = { timer: event.timer, entry, delay: event.delay, armedAt: event.armedAt, installedAt: event.installedAt };
+          }
+          return;
+        }
+        if (event.type === 'timerFired') {
+          if (event.purpose === 'schedule') { probe.schedule.delete(event.timer); return; }
+          // A deadline that ran: it belongs to the request it was set for.
+          const request = probe.requests.find((r) => r.deadlineTimer === event.timer);
+          if (request !== undefined) {
+            request.deadlineFired = true;
+            request.deadlineFiredAt = performance.now();
+          }
+          return;
+        }
+        if (event.type === 'timerCleared') {
+          if (event.purpose === 'schedule') {
+            probe.schedule.delete(event.timer);
+          } else {
+            const entry = probe.held.get(event.timer);
+            if (entry !== undefined) {
+              entry.cancelled = true;
+              clearTimeout(entry.fallback);
+              probe.held.delete(event.timer);
+            }
+            if (probe.unclaimedDeadline !== null && probe.unclaimedDeadline.timer === event.timer) probe.unclaimedDeadline = null;
+          }
+          return;
+        }
+        if (event.type === 'request') {
+          const request = { index: event.index, reason: event.reason, fetch: null, deadline: null, deadlineTimer: null, deadlineFired: false, deadlineFiredAt: null, deadlineDelay: null, deadlineArmedAt: null, deadlineInstalledAt: null };
+          if (probe.unclaimedDeadline !== null) {
+            request.deadline = probe.unclaimedDeadline.entry;
+            request.deadlineTimer = probe.unclaimedDeadline.timer;
+            request.deadlineDelay = probe.unclaimedDeadline.delay;
+            request.deadlineArmedAt = probe.unclaimedDeadline.armedAt;
+            request.deadlineInstalledAt = probe.unclaimedDeadline.installedAt;
+            probe.unclaimedDeadline = null;
+          }
+          probe.requests.push(request);
+          return;
+        }
+        if (event.type === 'return') {
+          // The handler has run for a tab that came back: how many requests there had been.
+          probe.returns.push({ requests: probe.requests.length, fetches: probe.fetches.length });
+          return;
+        }
+        if (event.type === 'state') {
+          // Every state the bar is put in, with what it shows at that instant.
+          probe.states.push({ state: event.state, detail: event.detail, dom: snapshot() });
+          return;
+        }
+        if (event.type === 'settled') {
+          probe.settled.push({
+            index: event.index,
+            reason: event.reason,
+            outcome: event.outcome,
+            state: event.state,
+            detail: event.detail,
+            scrapes: event.scrapes,
+            failures: event.failures,
+            finished: event.finished,
+            fetches: probe.fetches.length,
+            requests: probe.requests.length,
+            pending: probe.fetches.filter((f) => f.outcome === 'pending').length,
+          });
+          // The bar's next live state is captured from the pipeline's own report of the
+          // request that ended in it, at the instant it ends.
+          if (probe.live !== null && event.outcome === 'ingested' && event.state === 'live') {
+            // What the bar shows at the instant the request is reported as ended, and the
+            // last state it was put in before that.
+            const shown = snapshot();
+            const power = document.querySelector('#status-bar .status-fact[data-fact="power"] .status-fact-value');
+            const capture = {
+              index: event.index,
+              outcome: event.outcome,
+              state: event.state,
+              fetches: probe.fetches.length,
+              stateIndex: probe.states.length - 1,
+              lastRender: probe.states[probe.states.length - 1],
+              dom: { state: shown.state, label: shown.label, noFigure: shown.noFigure, power: power === null ? null : power.textContent },
+              scrapes: event.scrapes,
+              failures: event.failures,
+              finished: event.finished,
+            };
+            const notify = probe.live;
+            probe.live = null;
+            notify(capture);
+          }
+        }
+      };
+      // Every change to the bar's own state, its label and its figures, with what the change
+      // replaced, so that a state shown and taken back within one task is not lost. This is
+      // read from the page itself and does not depend on what the pipeline reports.
+      new MutationObserver((records) => {
+        const bar = document.querySelector('#status-bar');
+        const states = [];
+        const figures = [];
+        const labels = [];
+        // A change is classified by the element it happened in: a node that was replaced is
+        // detached by the time this runs, and its own parent is gone.
+        const push = (el, text) => {
+          if (el === null || typeof el.closest !== 'function') return;
+          if (el.closest('.status-fact-value') !== null || el.querySelector('.status-fact-value') !== null) figures.push(text);
+          else if (el.closest('.status-state') !== null || el.querySelector('.status-state') !== null) labels.push(text);
+        };
+        for (const record of records) {
+          const el = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+          if (bar === null || el === null || !bar.contains(el)) continue;
+          if (record.type === 'attributes') {
+            if (record.attributeName === 'data-state') states.push(record.oldValue);
+          } else if (record.type === 'characterData') {
+            push(record.target.parentElement, record.oldValue);
+          } else {
+            for (const node of record.removedNodes) push(record.target, node.textContent);
+            for (const node of record.addedNodes) push(record.target, node.textContent);
+          }
+        }
+        if (states.length === 0 && figures.length === 0 && labels.length === 0) return;
+        if (bar !== null) states.push(bar.dataset.state);
+        for (const node of document.querySelectorAll('#status-bar .status-fact-value')) figures.push(node.textContent);
+        for (const node of document.querySelectorAll('#status-bar .status-state')) labels.push(node.textContent);
+        probe.domEvents.push({ states, figures, labels, dom: snapshot() });
+      }).observe(document, { subtree: true, attributes: true, attributeOldValue: true, childList: true, characterData: true, characterDataOldValue: true });
+      window.fetch = function (input, init) {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : String(input && input.url);
+        if (!isMetrics(url)) return realFetch.call(this, input, init);
+        const request = probe.requests.length > 0 ? probe.requests[probe.requests.length - 1] : null;
+        const index = probe.fetches.length;
+        // The counts at the moment this fetch is made, kept with it: nothing can change them
+        // before the page is asked again.
+        const startCounts = {
+          fetches: probe.fetches.length + 1,
+          requests: probe.requests.length,
+          pending: probe.fetches.filter((f) => f.outcome === 'pending').length + 1,
+          returns: probe.returns.length,
+          returnRequests: probe.returns.length > 0 ? probe.returns[probe.returns.length - 1].requests : null,
+        };
+        const record = {
+          url: new URL(url, location.href).href,
+          startCounts,
+          // The poller request this fetch is the one fetch of, or null when it is none.
+          request: request !== null && request.fetch === null ? request.index : null,
+          outcome: 'pending',
+          status: null,
+          startedAt: performance.now(),
+          endedAt: null,
+          startedAtEpoch: Date.now(),
+          endedAtEpoch: null,
+          afterReturn: probe.returnPending === true,
+          deadline: request === null ? null : request.deadline,
+          deadlineTimer: request === null ? null : request.deadlineTimer,
+          deadlineDelay: request === null ? null : request.deadlineDelay,
+          deadlineArmedAt: request === null ? null : request.deadlineArmedAt,
+          deadlineInstalledAt: request === null ? null : request.deadlineInstalledAt,
+          atStart: snapshot(),
+          atResponse: null,
+        };
+        if (request !== null && request.fetch === null) request.fetch = probe.fetches.length;
+        // Only the first fetch after the return is the return's scrape.
+        if (record.afterReturn) probe.returnPending = false;
+        probe.fetches.push(record);
+        // The request carries its number, so that whoever answers it can tell which fetch it is for.
+        const headers = new Headers(init === undefined || init === null ? undefined : init.headers);
+        headers.set('x-fifi-test-request', String(index));
+        return realFetch.call(this, input, Object.assign({}, init, { headers })).then(
+          (res) => {
+            record.outcome = 'fulfilled';
+            record.status = res.status;
+            record.endedAt = performance.now();
+            record.endedAtEpoch = Date.now();
+            record.atResponse = snapshot();
+            return res;
+          },
+          (err) => {
+            record.outcome = 'rejected';
+            record.error = err && err.name;
+            record.endedAt = performance.now();
+            record.endedAtEpoch = Date.now();
+            throw err;
+          }
+        );
+      };
+    })();`,
   });
   await send("Page.navigate", { url: BASE + "/" });
   await waitFor(() => evaluate("!!document.querySelector('#composer-input')"), "composer");
@@ -396,11 +687,19 @@ try {
       && [...document.querySelectorAll('.status-fact')].every(b => b.title.includes('polling stopped'))
       && retry !== null && retry.hidden === false;
   })()`));
-  const scrapesAtStop = JSON.parse(await evaluate("JSON.stringify(window.__fifiMetricsDiagnostics())")).scrapes;
+  // Counted at the request, not at the scrape: a retry that was refused again would leave
+  // the scrape count alone and would still be a retry. The page's own count of the fetches it
+  // started is read together with the state, so a retry that has not reached the harness yet
+  // counts too; the harness's own count of the interceptions for fetches started since then
+  // is the independent cross-check.
+  const fetchesAtRefusal = await evaluate("window.__metricsProbe.fetches.length");
   await sleep(12000);
-  check("a stopped poll is not retried on a timer", await evaluate(
-    `window.__fifiMetricsDiagnostics().scrapes === ${scrapesAtStop} && document.querySelector('#status-bar').dataset.state === 'unauthorized'`
-  ));
+  const stopped = JSON.parse(await evaluate(`(() => { const p = window.__metricsProbe; return JSON.stringify({ fetches: p.fetches.length, state: document.querySelector('#status-bar').dataset.state }); })()`));
+  // A second round trip, so a retry intercepted while that was read is counted as well.
+  await evaluate("true");
+  check("a stopped poll is not retried on a timer",
+    stopped.state === 'unauthorized' && stopped.fetches === fetchesAtRefusal
+      && interceptionsSince(fetchesAtRefusal) === 0);
   metricsRefuse = false;
   await evaluate(`document.querySelector('.status-retry').click(); true`);
   await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'live'"), "metrics recovered by Retry", 20000);
@@ -428,33 +727,88 @@ try {
   await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'live'"), "metrics recovered after a failure", 20000);
   check("the bar recovers by itself after a transient failure", true);
 
-  // A scrape that was already on its way when the tab was hidden is not
+  // A scrape that was already on its way when the tab is hidden is abandoned, so it is not
   // ingested as an observation after the interruption.
   const hide = `(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); return true; })()`;
-  const show = `(() => { Object.defineProperty(document, 'hidden', { get: () => false, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); return true; })()`;
-  const scrapesBeforeHide = JSON.parse(await evaluate("JSON.stringify(window.__fifiMetricsDiagnostics())")).scrapes;
-  const requestsBeforeHide = metricsRequests;
+  // The flag marks the first fetch after the return; the fetch itself clears it, and
+  // endReturn clears it when a step that returned is over.
+  const show = `(() => { Object.defineProperty(document, 'hidden', { get: () => false, configurable: true }); window.__metricsProbe.returnPending = true; document.dispatchEvent(new Event('visibilitychange')); return true; })()`;
+  const endReturn = `(() => { window.__metricsProbe.returnPending = false; return true; })()`;
+  const probeCounts = `(() => { const p = window.__metricsProbe; const d = window.__fifiMetricsDiagnostics(); return JSON.stringify({ fetches: p.fetches.length, requests: p.requests.length, pending: p.fetches.filter((f) => f.outcome === 'pending').length, scrapes: d.scrapes, failures: d.failures, finished: d.finished, scheduled: p.schedule.size > 0, states: p.states.length, returns: p.returns.length, returnRequests: p.returns.length > 0 ? p.returns[p.returns.length - 1].requests : null, domEvents: p.domEvents.length }); })()`;
+  // Nothing in flight: every request the poller has started has made its one fetch and has
+  // been fully processed, and for two consecutive looks nothing has started or reached the
+  // harness. The page's fetch count and the harness's interception count are not required
+  // to be equal: a request abandoned before the harness saw it never arrives.
+  let idleSeen = { fetches: -1, finished: -1, intercepted: -1, held: -1 };
+  const idle = async () => {
+    const counts = JSON.parse(await evaluate(probeCounts));
+    const settled = counts.fetches === counts.finished && counts.requests === counts.fetches && counts.pending === 0
+      && counts.fetches === idleSeen.fetches && counts.finished === idleSeen.finished
+      && metricsRequests === idleSeen.intercepted && heldReplies.length === idleSeen.held;
+    idleSeen = { fetches: counts.fetches, finished: counts.finished, intercepted: metricsRequests, held: heldReplies.length };
+    lastIdle = JSON.stringify(counts) + " intercepted=" + metricsRequests;
+    return settled;
+  };
+  await waitFor(idle, "no scrape in flight", 20000);
+  // The hold is armed before the request to park is chosen, so that the parked request is known
+  // to have been held from its start: a poll that started between an idle look and the hold
+  // would have been answered normally and could never be the parked request. The count of
+  // fetches is read after the hold is armed. A request that was already in flight then is
+  // answered at once whenever its reply is parked, so that it settles and the poll this step
+  // parks can start.
   metricsHold = true;
-  await waitFor(() => metricsRequests > requestsBeforeHide, "a scrape in flight");
-  await evaluate(hide);
+  const fetchesBeforePark = JSON.parse(await evaluate(probeCounts)).fetches;
+  await waitFor(() => {
+    for (const older of heldReplies.filter((r) => r.pageRequest !== null && Number(r.pageRequest) < fetchesBeforePark)) {
+      older.release();
+      heldReplies.splice(heldReplies.indexOf(older), 1);
+    }
+    return heldReplies.some((r) => r.pageRequest === String(fetchesBeforePark));
+  }, "a scrape in flight", 20000);
+  const parkedAtHide = parkedSince(fetchesBeforePark);
+  const beforeHide = JSON.parse(await evaluate(probeCounts));
+  const hiddenRequest = beforeHide.requests - 1;
+  // The request is looked at and the tab is hidden in one page evaluation, so that it cannot
+  // end in between.
+  const atHide = JSON.parse(await evaluate(`(() => {
+    const p = window.__metricsProbe;
+    const record = p.fetches[${beforeHide.fetches - 1}];
+    const before = { fetches: p.fetches.length, requests: p.requests.length, pending: record === undefined ? null : record.outcome === 'pending', request: record === undefined ? null : record.request, deadlineHeld: record !== undefined && record.deadline !== null, deadlineFired: record === undefined || record.deadline === null ? null : record.deadline.fired };
+    ${hide};
+    return JSON.stringify(before);
+  })()`));
   metricsHold = false;
-  await sleep(3500);
-  check("a scrape in flight when the tab is hidden is dropped", await evaluate(
-    `window.__fifiMetricsDiagnostics().scrapes === ${scrapesBeforeHide}`
+  // Released while the tab is still hidden. An implementation that abandons the request has
+  // nothing left to read; one that lets the answer through must drop it.
+  takeParked(String(beforeHide.fetches - 1)).release();
+  await waitFor(() => evaluate(`window.__metricsProbe.settled.some((e) => e.index === ${hiddenRequest})`), "the parked scrape has been fully processed", 20000);
+  const afterHide = JSON.parse(await evaluate(`(() => { const p = window.__metricsProbe; const d = window.__fifiMetricsDiagnostics(); const record = p.fetches[${beforeHide.fetches - 1}]; const settled = p.settled.find((e) => e.index === ${hiddenRequest}); return JSON.stringify({ fetches: p.fetches.length, requests: p.requests.length, pending: p.fetches.filter((f) => f.outcome === 'pending').length, outcome: record === undefined ? null : record.outcome, deadlineHeld: record !== undefined && record.deadline !== null, deadlineFired: record === undefined || record.deadline === null ? null : record.deadline.fired, settledOutcome: settled.outcome, settledState: settled.state, scrapes: d.scrapes, failures: d.failures, finished: d.finished, scheduled: p.schedule.size > 0 }); })()`));
+  check("the parked scrape is the only request in flight, with its deadline held, when the tab is hidden",
+    beforeHide.pending === 1 && beforeHide.fetches === beforeHide.finished + 1 && beforeHide.requests === beforeHide.fetches
+      && beforeHide.fetches === fetchesBeforePark + 1 && interceptionsSince(fetchesBeforePark) === 1 && parkedAtHide === 1
+      && atHide.fetches === beforeHide.fetches && atHide.requests === beforeHide.requests
+      && atHide.pending === true && atHide.request === hiddenRequest
+      && atHide.deadlineHeld === true && atHide.deadlineFired === false);
+  check("a scrape in flight when the tab is hidden is abandoned, not ingested",
+    afterHide.fetches === beforeHide.fetches && afterHide.requests === beforeHide.requests && afterHide.pending === 0
+      && afterHide.outcome !== 'pending' && afterHide.outcome !== null
+      && afterHide.settledOutcome === 'dropped' && afterHide.settledState === 'interrupted'
+      && afterHide.scrapes === beforeHide.scrapes && afterHide.failures === beforeHide.failures
+      && afterHide.finished === beforeHide.finished + 1
+      && afterHide.deadlineHeld === true && afterHide.deadlineFired === false && afterHide.scheduled === false);
+  // A hidden tab starts no scrape of its own and has no poll scheduled, so the request that
+  // follows its return is the one the return asks for.
+  await sleep(6500);
+  check("a hidden tab starts no scrape on its own and schedules no poll", await evaluate(
+    `(() => { const p = window.__metricsProbe; const d = window.__fifiMetricsDiagnostics(); return p.fetches.length === ${afterHide.fetches} && p.requests.length === ${afterHide.requests} && d.finished === ${afterHide.finished} && document.querySelector('#status-bar').dataset.state === 'interrupted' && p.schedule.size === 0; })()`
   ));
   await evaluate(show);
-  await waitFor(() => evaluate(`window.__fifiMetricsDiagnostics().scrapes > ${scrapesBeforeHide}`), "scrape after returning to the tab", 20000);
+  await waitFor(() => evaluate(`window.__fifiMetricsDiagnostics().scrapes > ${beforeHide.scrapes}`), "scrape after returning to the tab", 20000);
   await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'live'"), "live after returning", 20000);
   check("returning to the tab scrapes again", true);
+  await evaluate(endReturn);
 
-  // Hiding the tab repaints at once, and so does returning to it: what
-  // was true of the last scrape is not shown as live in between. Rates
-  // need two scrapes after an interruption, so wait until every figure
-  // has something current before hiding the tab.
-  await waitFor(() => evaluate(`(() => {
-    const values = [...document.querySelectorAll('.status-fact-value')].map((n) => n.textContent);
-    return values.length === 5 && values.every((v) => /\\d/.test(v));
-  })()`), "every figure current", 30000);
+  // Hiding repaints at once: the readings on screen are not left to look live.
   const interruptedWithNoFigure = `(() => {
     const values = [...document.querySelectorAll('.status-fact-value')].map((n) => n.textContent);
     return document.querySelector('#status-bar').dataset.state === 'interrupted'
@@ -462,26 +816,325 @@ try {
   })()`;
   await evaluate(hide);
   check("hiding the tab ends the current readings at once", await evaluate(interruptedWithNoFigure));
+
+  // Returning starts a scrape. The step starts from a genuinely hidden tab with no poll
+  // scheduled, so the request that follows is the one the return asks for: the pipeline
+  // reports that request's reason. The harness parks its answer, the bar is inspected while
+  // the request is pending, and the page records what it showed when the request was made
+  // and when the response arrived (before the application can read it). The probe holds this
+  // request's deadline, and the checks assert that it was held, never fired, and cancelled
+  // by the poller. The parked reply is then released with a mark of its own, and the
+  // pipeline's own report of the request's end is read: it must be this request that made
+  // the bar live again. Nothing is retried: a request the harness never saw is a failure.
+  await evaluate(hide);
+  await waitFor(idle, "no scrape in flight", 20000);
+  const beforeReturn = JSON.parse(await evaluate(probeCounts));
+  const fetchesBeforeReturn = beforeReturn.fetches;
+  const returnRequest = beforeReturn.requests;
+  const returnTag = String(fetchesBeforeReturn);
+  check("no poll is scheduled while the tab is hidden", beforeReturn.scheduled === false);
+  await evaluate(`(() => { const p = window.__metricsProbe; p.captured = null; p.live = (capture) => { p.captured = capture; }; return true; })()`);
+  metricsHold = true;
+  markParkedReply = true;
+  await evaluate(show);
+  // The answer to the return's fetch is held; a request the harness never sees is a failure.
+  await waitFor(() => heldReplies.some((r) => r.pageRequest === returnTag), "the return scrape is held", 20000);
+  await sleep(300);
+  const held = JSON.parse(await evaluate(`(() => {
+    const p = window.__metricsProbe;
+    const record = p.fetches[${fetchesBeforeReturn}];
+    const values = [...document.querySelectorAll('.status-fact-value')].map((n) => n.textContent);
+    const d = window.__fifiMetricsDiagnostics();
+    return JSON.stringify({
+      fetches: p.fetches.length,
+      requests: p.requests.length,
+      made: record !== undefined,
+      sameOrigin: record !== undefined && record.url === new URL('/metrics', location.href).href,
+      request: record === undefined ? null : record.request,
+      reason: record === undefined || record.request === null ? null : p.requests[record.request].reason,
+      afterReturn: record === undefined ? null : record.afterReturn,
+      pending: record === undefined ? null : record.outcome === 'pending',
+      deadlineHeld: record !== undefined && record.deadline !== null,
+      deadlineFired: record === undefined || record.deadline === null ? null : record.deadline.fired,
+      state: document.querySelector('#status-bar').dataset.state,
+      noFigure: values.length === 5 && values.every((v) => v.includes('—') && !/\\d/.test(v)),
+      // Every state the bar has been put in since the return, with what it showed.
+      statesSince: p.states.length - ${beforeReturn.states},
+      statesOk: p.states.slice(${beforeReturn.states}).every((s) => s.state === 'interrupted' && s.dom.state === 'interrupted' && s.dom.noFigure === true && typeof s.dom.label === 'string' && s.dom.label.startsWith('Interrupted')),
+      // The same for what changed in the page itself, and for the handler that ran on return.
+      domOk: p.domEvents.slice(${beforeReturn.domEvents}).every((e) => e.states.every((s) => s === 'interrupted') && e.figures.every((t) => typeof t === 'string' && t.includes('—') && !/\\d/.test(t)) && e.labels.every((t) => typeof t === 'string' && t.startsWith('Interrupted'))),
+      returns: p.returns.length - ${beforeReturn.returns},
+      returnRequests: p.returns.length > ${beforeReturn.returns} ? p.returns[p.returns.length - 1].requests : null,
+      scrapes: d.scrapes,
+      finished: d.finished,
+    });
+  })()`));
+  const parkedAtReturn = parkedSince(fetchesBeforeReturn);
+  const interceptedAtReturn = interceptionsSince(fetchesBeforeReturn);
+  // The request is the first one started after the handler ran for the tab's return; how the
+  // handler got it started is its own business.
+  const heldOk = interceptedAtReturn === 1 && parkedAtReturn === 1
+    && held.returns === 1 && held.returnRequests === beforeReturn.requests && held.domOk === true
+    && held.made && held.fetches === fetchesBeforeReturn + 1 && held.requests === returnRequest + 1
+    && held.sameOrigin === true && held.request === returnRequest
+    && held.afterReturn === true && held.pending === true
+    && held.deadlineHeld === true && held.deadlineFired === false;
+  check("returning to the tab requests a scrape that is still held", heldOk,
+    !held.made ? "no /metrics request was made after the tab returned" : JSON.stringify(held));
+  check("no figure is shown while the return scrape is held",
+    held.state === 'interrupted' && held.noFigure && held.statesOk === true && held.statesSince >= 1
+      && held.domOk === true
+      && held.scrapes === beforeReturn.scrapes && held.finished === beforeReturn.finished,
+    JSON.stringify(held));
+  const endAttempt = async () => {
+    metricsHold = false;
+    markParkedReply = false;
+    releaseHeld();
+    await evaluate(endReturn);
+  };
+  if (!heldOk) {
+    await endAttempt();
+  } else {
+    // Every change to the bar in the page since the return, up to the moment the reply is released.
+    const holdDom = JSON.parse(await evaluate(`(() => { const p = window.__metricsProbe; return JSON.stringify(p.domEvents.slice(${beforeReturn.domEvents}).every((e) => e.states.every((s) => s === 'interrupted') && e.figures.every((t) => typeof t === 'string' && t.includes('—') && !/\\d/.test(t)) && e.labels.every((t) => typeof t === 'string' && t.startsWith('Interrupted')))); })()`));
+    const parkedReply = takeParked(returnTag);
+    metricsHold = false;
+    parkedReply.release();
+    markParkedReply = false;
+    await waitFor(() => evaluate("window.__metricsProbe.captured !== null"), "the bar becomes live again", 20000);
+    const landed = JSON.parse(await evaluate(`(() => {
+      const p = window.__metricsProbe;
+      const record = p.fetches[${fetchesBeforeReturn}];
+      const settled = p.settled.find((e) => e.index === ${returnRequest});
+      return JSON.stringify({
+        captured: p.captured,
+        outcome: record.outcome,
+        status: record.status,
+        atStart: record.atStart,
+        atResponse: record.atResponse,
+        deadlineFired: record.deadline === null ? null : record.deadline.fired,
+        deadlineCancelled: record.deadline === null ? null : record.deadline.cancelled,
+        settledOutcome: settled === undefined ? null : settled.outcome,
+        settledState: settled === undefined ? null : settled.state,
+        // Every state from the return up to the one that made the bar live again, and that one.
+        holdStatesOk: p.states.slice(${beforeReturn.states}, p.captured.stateIndex).every((s) => s.state === 'interrupted' && s.dom.state === 'interrupted' && s.dom.noFigure === true && typeof s.dom.label === 'string' && s.dom.label.startsWith('Interrupted')),
+        finalRender: p.states[p.captured.stateIndex],
+        finalIndex: p.captured.stateIndex,
+      });
+    })()`));
+    check("the page showed nothing from before the interruption while the answer was held",
+      landed.atStart.state === 'interrupted' && landed.atStart.noFigure
+        && landed.atStart.scrapes === beforeReturn.scrapes
+        && landed.atResponse.state === 'interrupted' && landed.atResponse.noFigure
+        && landed.atResponse.scrapes === beforeReturn.scrapes
+        && landed.atResponse.finished === beforeReturn.finished
+        && landed.holdStatesOk === true && landed.finalIndex > beforeReturn.states && holdDom === true
+        && landed.finalRender.state === 'live' && landed.finalRender.dom.state === 'live'
+        && typeof landed.finalRender.dom.label === 'string' && landed.finalRender.dom.label.startsWith('Live'),
+      JSON.stringify(landed));
+    check("the released scrape is the one that makes the bar live again",
+      landed.captured.index === returnRequest && landed.captured.outcome === 'ingested'
+        && landed.captured.state === 'live' && landed.captured.dom.power === '212 W'
+        && landed.captured.dom.state === 'live' && landed.captured.dom.noFigure === false
+        && typeof landed.captured.dom.label === 'string' && landed.captured.dom.label.startsWith('Live')
+        && landed.captured.fetches === fetchesBeforeReturn + 1
+        && landed.captured.scrapes === beforeReturn.scrapes + 1
+        && landed.captured.finished === beforeReturn.finished + 1
+        && landed.outcome === 'fulfilled' && landed.status === 200
+        && landed.settledOutcome === 'ingested' && landed.settledState === 'live'
+        && landed.deadlineFired === false && landed.deadlineCancelled === true);
+    await evaluate(endReturn);
+  }
+
+  // The real deadline still exists: with the control off for one request, a return scrape
+  // whose answer is held past four seconds ends as a timeout. The tab is hidden first, with
+  // no poll scheduled, so the return's request is the next one and nothing else can start.
+  // What is read is the pipeline's own report of that request's end.
+  //
+  // Nothing here is asserted from a round trip made after the request was made: how many
+  // replies are parked is taken when the selected reply is intercepted, and the page's counts
+  // are the ones the fetch kept at the moment it was made and the ones the pipeline reported
+  // when the request ended. The one thing the harness must do in time is hold the answer. If
+  // the request reached its real deadline before the browser delivered the request to the
+  // harness, the scenario was not set up: that is not a result, and it is set up again. Any
+  // other ending before the answer is held is a failure.
+  const readDeadline = (before) => `(() => { const p = window.__metricsProbe; const record = p.fetches[${before.fetches}]; const settled = p.settled.find((e) => e.index === ${before.requests}); const request = record === undefined || record.request === null ? null : p.requests[record.request]; return JSON.stringify({ found: record !== undefined && settled !== undefined, startCounts: record === undefined ? null : record.startCounts, startedAtEpoch: record === undefined ? null : record.startedAtEpoch, endedAtEpoch: record === undefined ? null : record.endedAtEpoch, fired: request === null ? null : request.deadlineFired, firedBeforeEnd: request === null || request.deadlineFiredAt === null || record.endedAt === null ? null : request.deadlineFiredAt <= record.endedAt, fetches: settled === undefined ? null : settled.fetches, requests: settled === undefined ? null : settled.requests, pending: settled === undefined ? null : settled.pending, outcome: record === undefined ? null : record.outcome, elapsed: record === undefined || record.endedAt === null || record.deadlineArmedAt === null ? null : record.endedAt - record.deadlineArmedAt, delay: record === undefined ? null : record.deadlineDelay, installMs: record === undefined || record.deadlineInstalledAt === null || record.deadlineArmedAt === null ? null : record.deadlineInstalledAt - record.deadlineArmedAt, deadlineHeld: record !== undefined && record.deadline !== null, request: record === undefined ? null : record.request, reason: record === undefined || record.request === null ? null : p.requests[record.request].reason, settledOutcome: settled === undefined ? null : settled.outcome, settledState: settled === undefined ? null : settled.state, settledDetail: settled === undefined ? null : settled.detail, scrapes: settled === undefined ? null : settled.scrapes, failures: settled === undefined ? null : settled.failures, finished: settled === undefined ? null : settled.finished }); })()`;
+  const controlDeadlines = (on) => evaluate(`(() => { window.__metricsProbe.controlDeadlines = ${on}; return true; })()`);
+  // The request reached its real deadline with nothing else the matter: what the pipeline
+  // reported, and the counts its fetch kept at the moment it was made.
+  const cleanTimeout = (after, before) => after.found && after.settledOutcome === 'failed' && after.settledDetail === 'timed out' && after.outcome === 'rejected'
+    && after.delay === 4000 && after.fired === true && after.firedBeforeEnd === true && after.elapsed !== null && after.elapsed >= 3900
+    && after.startCounts !== null && after.startCounts.fetches === before.fetches + 1 && after.startCounts.requests === before.requests + 1
+    && after.startCounts.returns === before.returns + 1 && after.startCounts.returnRequests === before.requests;
+  const inconclusive = [];
+  let deadline = null;
+  for (let attempt = 1; deadline === null; attempt++) {
+    if (attempt > 3) throw new Error("the deadline scenario was not set up in three attempts: " + JSON.stringify(inconclusive));
+    await evaluate(hide);
+    await waitFor(idle, "no scrape in flight", 20000);
+    const before = JSON.parse(await evaluate(probeCounts));
+    const selected = String(before.fetches);
+    await controlDeadlines(false);
+    metricsHold = true;
+    let parkedAtIntercept = -1;
+    let interceptionsAtIntercept = -1;
+    const deadlineParked = new Promise((resolve) => {
+      onParked = () => {
+        // Once, and only for the reply to the fetch this attempt means: the reply to a later
+        // request is not its reply. It stays installed until the attempt is classified, so
+        // that an interception which arrives after the wait below is recorded as well.
+        if (parkedAtIntercept !== -1 || heldReplies.find((r) => r.pageRequest === selected) === undefined) return;
+        parkedAtIntercept = parkedSince(before.fetches);
+        interceptionsAtIntercept = interceptionsSince(before.fetches);
+        resolve();
+      };
+    });
+    await evaluate(show);
+    const deadlineParkTimedOut = await Promise.race([deadlineParked.then(() => false), sleep(10000).then(() => true)]);
+    // The request is given the time to reach its end. Whether the harness held its answer is
+    // read from what the page and the harness recorded, not from when this was reached.
+    const ended = await waitFor(() => evaluate(`(() => { const p = window.__metricsProbe; return p.fetches[${before.fetches}] === undefined || p.settled.some((e) => e.index === ${before.requests}); })()`), "the request reaches its end", 20000).then(() => true, () => false);
+    const after = JSON.parse(await evaluate(readDeadline(before)));
+    // The reply to this fetch, intercepted after the fetch was made and before it ended: the
+    // harness held the answer while the request was in flight.
+    const heldReply = heldReplies.find((r) => r.pageRequest === selected);
+    const held = heldReply !== undefined && after.startedAtEpoch !== null && after.endedAtEpoch !== null
+      && heldReply.interceptedAt >= after.startedAtEpoch && heldReply.interceptedAt < after.endedAtEpoch;
+    onParked = null;
+    if (!held) {
+      // The harness did not hold this request's answer while the request was in flight. If the
+      // request had reached its real deadline by then, or has not reached its end at all, the
+      // attempt was not set up and is repeated; any other ending is a failure.
+      if (!ended || (after.found && cleanTimeout(after, before))) {
+        inconclusive.push({ parkTimedOut: deadlineParkTimedOut, ended, after });
+        metricsHold = false;
+        releaseHeld();
+        await controlDeadlines(true);
+        await evaluate(endReturn);
+        continue;
+      }
+      throw new Error("the return's request ended before the harness could hold its answer: " + JSON.stringify(after));
+    }
+    metricsHold = false;
+    const reply = takeParked(selected);
+    reply.release();
+    deadline = { before, selected, parkedAtIntercept, interceptionsAtIntercept, held, reply, after };
+  }
+  // The reply released is the one to the selected fetch, it was the only reply parked when it
+  // was intercepted, and it was intercepted while that fetch was in flight. The page's counts
+  // are the ones the fetch kept at the moment it was made: exactly one request and one fetch
+  // since the baseline, the first after the handler ran for the return, and that fetch pending.
+  // The delay of its deadline is the pipeline's own, its timer must have run before the request
+  // was abandoned, and the time is counted from before the timer was installed, so a slow
+  // machine can only make it longer. The unit suite pins the four seconds exactly on a
+  // controlled clock.
+  const { before: beforeDeadline, selected: deadlineSelected, reply: deadlineReply, parkedAtIntercept, interceptionsAtIntercept, held: deadlineHeld, after: afterTimeout } = deadline;
+  check("a held answer runs into the poller's four-second deadline",
+    beforeDeadline.scheduled === false && deadlineHeld === true && deadlineReply.pageRequest === deadlineSelected
+      && parkedAtIntercept === 1 && interceptionsAtIntercept === 1
+      && afterTimeout.found === true && afterTimeout.startCounts !== null
+      && afterTimeout.startCounts.fetches === beforeDeadline.fetches + 1 && afterTimeout.startCounts.requests === beforeDeadline.requests + 1 && afterTimeout.startCounts.pending === 1
+      && afterTimeout.startCounts.returns === beforeDeadline.returns + 1 && afterTimeout.startCounts.returnRequests === beforeDeadline.requests
+      && afterTimeout.fetches === beforeDeadline.fetches + 1
+      && afterTimeout.requests === beforeDeadline.requests + 1 && afterTimeout.pending === 0
+      && afterTimeout.request === beforeDeadline.requests
+      && afterTimeout.outcome === 'rejected' && afterTimeout.deadlineHeld === false
+      && afterTimeout.delay === 4000 && afterTimeout.fired === true && afterTimeout.firedBeforeEnd === true
+      && afterTimeout.elapsed !== null && afterTimeout.elapsed >= 3900
+      && afterTimeout.settledOutcome === 'failed' && afterTimeout.settledState === 'interrupted'
+      && afterTimeout.settledDetail === 'timed out'
+      && afterTimeout.scrapes === beforeDeadline.scrapes && afterTimeout.failures === beforeDeadline.failures + 1
+      && afterTimeout.finished === beforeDeadline.finished + 1,
+    JSON.stringify({ afterTimeout, held: deadlineHeld, parkedAtIntercept, interceptionsAtIntercept, pageRequest: deadlineReply.pageRequest, selected: deadlineSelected, beforeDeadline, inconclusive: inconclusive.length }));
+  await evaluate("(() => { window.__metricsProbe.controlDeadlines = true; return true; })()");
+  await evaluate(endReturn);
+  await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'live'"), "the bar recovers after the timeout", 20000);
+
+  // The diagnostics panel shows the finished-request count as it changes, including the
+  // completions that repaint nothing: a refused key and an abandoned request.
+  const panelCounts = `(() => { const row = [...document.querySelectorAll('#status-diag dt')].find((n) => n.textContent === 'Requests finished'); const d = window.__fifiMetricsDiagnostics(); return JSON.stringify({ shown: row === undefined ? null : row.nextElementSibling.textContent, finished: d.finished, state: document.querySelector('#status-bar').dataset.state }); })()`;
+  await evaluate(`document.querySelector('.status-diag-toggle').click(); true`);
+  let panel = JSON.parse(await evaluate(panelCounts));
+  check("the diagnostics panel opens with the finished-request count", panel.shown === String(panel.finished));
+  await waitFor(() => evaluate(`window.__fifiMetricsDiagnostics().finished > ${panel.finished}`), "a scrape completes with the panel open", 20000);
+  panel = JSON.parse(await evaluate(panelCounts));
+  check("the panel's finished-request count follows a completed scrape", panel.shown === String(panel.finished));
+
+  // A refused key. The tab is hidden first, so that the next request is the one the return
+  // asks for after refusal has been armed, and the panel is read when that request ends.
+  await evaluate(hide);
+  await waitFor(idle, "no scrape in flight", 20000);
+  const beforeRefusal = JSON.parse(await evaluate(probeCounts));
+  const panelBeforeRefusal = JSON.parse(await evaluate(panelCounts));
+  metricsRefuse = true;
+  await evaluate(show);
+  await waitFor(() => evaluate(`window.__metricsProbe.settled.some((e) => e.index === ${beforeRefusal.requests})`), "the refused scrape ends with the panel open", 20000);
+  const refusal = JSON.parse(await evaluate(`(() => { const p = window.__metricsProbe; const settled = p.settled.find((e) => e.index === ${beforeRefusal.requests}); const row = [...document.querySelectorAll('#status-diag dt')].find((n) => n.textContent === 'Requests finished'); return JSON.stringify({ fetches: p.fetches.length, requests: p.requests.length, settledOutcome: settled.outcome, settledState: settled.state, finished: settled.finished, shown: row === undefined ? null : row.nextElementSibling.textContent }); })()`));
+  check("the panel's finished-request count follows a refused key",
+    panelBeforeRefusal.shown === String(panelBeforeRefusal.finished)
+      && panelBeforeRefusal.finished === beforeRefusal.finished && beforeRefusal.scheduled === false
+      && refusal.fetches === beforeRefusal.fetches + 1 && refusal.requests === beforeRefusal.requests + 1
+      && refusal.settledOutcome === 'failed' && refusal.settledState === 'unauthorized'
+      && refusal.finished === beforeRefusal.finished + 1 && refusal.shown === String(refusal.finished));
+  metricsRefuse = false;
+  await evaluate(`document.querySelector('.status-retry').click(); true`);
+  await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'live'"), "metrics recovered by Retry with the panel open", 20000);
+
+  // An abandoned request. The tab is hidden first, so that the request which follows is the
+  // one the return asks for and nothing else can start before it is parked; it is then looked
+  // at and the tab is hidden again in one page evaluation.
+  await evaluate(hide);
+  await waitFor(idle, "no scrape in flight", 20000);
+  const beforeAbandon = JSON.parse(await evaluate(probeCounts));
+  const abandonTag = String(beforeAbandon.fetches);
   metricsHold = true;
   await evaluate(show);
-  await sleep(500);
-  check("returning to the tab shows no figure until the next scrape lands", await evaluate(interruptedWithNoFigure));
+  await waitFor(() => heldReplies.some((r) => r.pageRequest === abandonTag), "a scrape in flight with the panel open", 20000);
+  const parkedAtAbandon = parkedSince(beforeAbandon.fetches);
+  const abandonedRequest = beforeAbandon.requests;
+  const atAbandon = JSON.parse(await evaluate(`(() => {
+    const p = window.__metricsProbe;
+    const record = p.fetches[${beforeAbandon.fetches}];
+    const row = [...document.querySelectorAll('#status-diag dt')].find((n) => n.textContent === 'Requests finished');
+    const before = { fetches: p.fetches.length, requests: p.requests.length, pending: record === undefined ? null : record.outcome === 'pending', request: record === undefined ? null : record.request, deadlineHeld: record !== undefined && record.deadline !== null, deadlineFired: record === undefined || record.deadline === null ? null : record.deadline.fired, shown: row === undefined ? null : row.nextElementSibling.textContent, finished: window.__fifiMetricsDiagnostics().finished };
+    ${hide};
+    return JSON.stringify(before);
+  })()`));
   metricsHold = false;
-  await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'live'"), "live after the held scrape", 20000);
+  takeParked(abandonTag).release();
+  await waitFor(() => evaluate(`window.__metricsProbe.settled.some((e) => e.index === ${abandonedRequest})`), "the abandoned request ends with the panel open", 20000);
+  const afterAbandon = JSON.parse(await evaluate(`(() => { const p = window.__metricsProbe; const record = p.fetches[${beforeAbandon.fetches}]; const settled = p.settled.find((e) => e.index === ${abandonedRequest}); const row = [...document.querySelectorAll('#status-diag dt')].find((n) => n.textContent === 'Requests finished'); return JSON.stringify({ fetches: p.fetches.length, requests: p.requests.length, ended: record !== undefined && record.outcome !== 'pending', settledOutcome: settled.outcome, settledState: settled.state, finished: settled.finished, shown: row === undefined ? null : row.nextElementSibling.textContent }); })()`));
+  check("the scrape to be abandoned is in flight with its deadline held when the tab is hidden",
+    atAbandon.fetches === beforeAbandon.fetches + 1 && atAbandon.requests === beforeAbandon.requests + 1
+      && atAbandon.pending === true && atAbandon.request === abandonedRequest
+      && atAbandon.deadlineHeld === true && atAbandon.deadlineFired === false
+      && interceptionsSince(beforeAbandon.fetches) === 1 && parkedAtAbandon === 1
+      && beforeAbandon.scheduled === false
+      && atAbandon.shown === String(atAbandon.finished) && atAbandon.finished === beforeAbandon.finished);
+  check("the panel's finished-request count follows an abandoned request",
+    afterAbandon.ended === true && afterAbandon.fetches === atAbandon.fetches && afterAbandon.requests === atAbandon.requests
+      && afterAbandon.settledOutcome === 'dropped' && afterAbandon.settledState === 'interrupted'
+      && afterAbandon.finished === atAbandon.finished + 1 && afterAbandon.shown === String(afterAbandon.finished));
+  await evaluate(show);
+  await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'live'"), "live again with the panel open", 20000);
+  await evaluate(endReturn);
+  await evaluate(`document.querySelector('.status-diag-toggle').click(); true`);
+  check("the diagnostics panel closes", await evaluate("document.querySelector('#status-diag').hidden === true"));
 
   // Returning to the tab is not a reason to retry a refused key.
   metricsRefuse = true;
   await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'unauthorized'"), "metrics unauthorized again", 20000);
-  const requestsAtStop = metricsRequests;
+  const fetchesAtStop = await evaluate("window.__metricsProbe.fetches.length");
   for (let i = 0; i < 2; i++) {
     await evaluate(hide);
     await sleep(300);
     await evaluate(show);
     await sleep(300);
+    await evaluate(endReturn);
   }
   await sleep(12000);
   check("returning to the tab does not retry a refused key",
-    metricsRequests === requestsAtStop && (await evaluate("document.querySelector('#status-bar').dataset.state === 'unauthorized'")));
+    interceptionsSince(fetchesAtStop) === 0 && (await evaluate("document.querySelector('#status-bar').dataset.state === 'unauthorized'")));
   metricsRefuse = false;
   await evaluate(`document.querySelector('.status-retry').click(); true`);
   await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'live'"), "metrics recovered by Retry again", 20000);

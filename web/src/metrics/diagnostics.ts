@@ -84,6 +84,8 @@ export interface MetricsDiagnostics {
   scrapes: number;
   /** Failed scrape attempts since the page loaded. */
   failures: number;
+  /** Scrape requests whose processing has finished since the page loaded, whatever the outcome: ingested, failed, or abandoned. */
+  finished: number;
   lastScrapeAt: number | null;
   lastSuccessAt: number | null;
   /** Length in UTF-16 code units of the newest scrape. */
@@ -115,6 +117,7 @@ export class Diagnostics {
   readonly tick = new RollingStats();
   scrapes = 0;
   failures = 0;
+  finished = 0;
   lastScrapeAt: number | null = null;
   lastSuccessAt: number | null = null;
   scrapeChars = 0;
@@ -143,6 +146,7 @@ export class Diagnostics {
       tick: this.tick.snapshot(),
       scrapes: this.scrapes,
       failures: this.failures,
+      finished: this.finished,
       lastScrapeAt: this.lastScrapeAt,
       lastSuccessAt: this.lastSuccessAt,
       scrapeChars: this.scrapeChars,

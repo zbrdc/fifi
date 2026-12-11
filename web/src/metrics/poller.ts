@@ -18,14 +18,40 @@ export interface ScrapeText {
   text: string;
 }
 
+/** Why a request was started. */
+export type PollReason = "start" | "schedule" | "return" | "manual";
+
+/** How a request ended: ingested, failed, or dropped because an interruption abandoned it. */
+export type PollOutcome = "ingested" | "failed" | "dropped";
+
+/** What a timer the poller sets is for. */
+export type TimerPurpose = "deadline" | "schedule";
+
+export interface RequestInfo {
+  /** Counts requests from zero, in the order they were started. */
+  index: number;
+  reason: PollReason;
+}
+
+export interface SettledInfo extends RequestInfo {
+  outcome: PollOutcome;
+}
+
 export interface PollerDeps {
   fetchText: (signal: AbortSignal) => Promise<ScrapeText>;
   now: () => number;
-  setTimer: (fn: () => void, ms: number) => number;
-  clearTimer: (id: number) => void;
+  setTimer: (fn: () => void, ms: number, purpose: TimerPurpose) => number;
+  clearTimer: (id: number, purpose: TimerPurpose) => void;
   isHidden: () => boolean;
   onScrape: (text: string, fetchedAt: number, fetchMs: number) => void;
   onFailure: (kind: FailureKind, message: string) => void;
+  /** Called when a request starts, once its deadline has been set. An error it throws is reported as a failed request through `onFailure`. */
+  onStart?: (info: RequestInfo) => void;
+  /**
+   * Called once a request's processing has finished, whatever its outcome: ingested, failed, or dropped because an interruption abandoned it. A call that started no request does not report.
+   * An error it throws rejects the promise returned by `pollNow`; the poller is still left idle and, when it is running, scheduled.
+   */
+  onSettled?: (info: SettledInfo) => void;
 }
 
 export interface PollerOptions {
@@ -51,6 +77,7 @@ export class MetricsPoller {
    *  belongs to a request that has been abandoned. */
   private generation = 0;
   private consecutiveFailures = 0;
+  private requestCount = 0;
 
   constructor(deps: PollerDeps, options: PollerOptions) {
     this.deps = deps;
@@ -78,7 +105,7 @@ export class MetricsPoller {
       this.schedule(this.intervalMs);
       return;
     }
-    void this.pollNow();
+    void this.pollNow("start");
   }
 
   stop(): void {
@@ -99,43 +126,64 @@ export class MetricsPoller {
     this.clear();
   }
 
-  /** Scrape once now, whether or not the poller is running. */
-  async pollNow(): Promise<void> {
+  /** Scrape once now, whether or not the poller is running. `reason` says why. */
+  async pollNow(reason: PollReason = "manual"): Promise<void> {
     if (this.inFlight) return;
     this.clear();
+    const index = this.requestCount++;
     this.inFlight = true;
     const generation = this.generation;
     const started = this.deps.now();
     const controller = new AbortController();
     this.inFlightAbort = controller;
     let timedOut = false;
+    let outcome: PollOutcome = "dropped";
+    let reporting = false;
     const timeoutId = this.deps.setTimer(() => {
       timedOut = true;
       controller.abort();
-    }, this.requestTimeoutMs);
+    }, this.requestTimeoutMs, "deadline");
     try {
+      this.deps.onStart?.({ index, reason });
       const scrape = await this.deps.fetchText(controller.signal);
       if (generation !== this.generation) return;
       if (timedOut) {
         // The answer ignored its deadline; it is still a timeout.
+        outcome = "failed";
+        reporting = true;
         this.fail("timeout", "request timed out");
         return;
       }
       if (scrape.text.length > this.maxChars) {
+        outcome = "failed";
+        reporting = true;
         this.fail("oversized", "scrape larger than " + this.maxChars + " characters");
         return;
       }
       this.consecutiveFailures = 0;
       this.deps.onScrape(scrape.text, this.deps.now(), this.deps.now() - started);
+      outcome = "ingested";
     } catch (err) {
+      // The failure callback itself threw: the failure has been reported once, and
+      // reporting it again would count it twice.
+      if (reporting) throw err;
       if (generation !== this.generation) return;
+      // The outcome is settled before the callback runs, so that a callback
+      // which throws is not reported as an abandoned request.
+      outcome = "failed";
       this.fail(timedOut ? "timeout" : classify(err), timedOut ? "request timed out" : err instanceof Error ? err.message : String(err));
     } finally {
-      this.deps.clearTimer(timeoutId);
-      if (generation === this.generation) {
-        this.inFlight = false;
-        this.inFlightAbort = null;
-        if (this.running) this.schedule(this.nextDelayMs());
+      this.deps.clearTimer(timeoutId, "deadline");
+      try {
+        this.deps.onSettled?.({ index, reason, outcome });
+      } finally {
+        // The poller's own bookkeeping is done whatever the observer did: it
+        // must not be left busy, or without its next poll, by a throw.
+        if (generation === this.generation) {
+          this.inFlight = false;
+          this.inFlightAbort = null;
+          if (this.running) this.schedule(this.nextDelayMs());
+        }
       }
     }
   }
@@ -161,13 +209,13 @@ export class MetricsPoller {
         if (this.running) this.schedule(this.intervalMs);
         return;
       }
-      void this.pollNow();
-    }, ms);
+      void this.pollNow("schedule");
+    }, ms, "schedule");
   }
 
   private clear(): void {
     if (this.timer !== null) {
-      this.deps.clearTimer(this.timer);
+      this.deps.clearTimer(this.timer, "schedule");
       this.timer = null;
     }
   }
@@ -180,7 +228,8 @@ function classify(err: unknown): FailureKind {
   // An abort that reaches here is the request timeout; an abandoned
   // request is dropped before it is classified.
   if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) return "timeout";
-  const { code, status } = err as { code?: unknown; status?: unknown };
+  // Anything that is not an object carries neither a code nor a status.
+  const { code, status } = (typeof err === "object" && err !== null ? err : {}) as { code?: unknown; status?: unknown };
   if (code === "metrics_too_large") return "oversized";
   if (status === 401 || status === 403 || code === "unauthorized") return "unauthorized";
   // A missing route is decided by the status: a plain 404 from a proxy or

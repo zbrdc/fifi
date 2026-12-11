@@ -203,6 +203,7 @@ export class StatusBar {
       ["State", diag.state],
       ["Poll interval", Math.round(diag.intervalMs / 1000) + " s"],
       ["Scrapes", diag.scrapes + " ok · " + diag.failures + " failed"],
+      ["Requests finished", String(diag.finished)],
       [
         "Newest scrape",
         diag.lastScrapeAt === null
