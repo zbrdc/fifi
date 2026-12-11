@@ -89,8 +89,8 @@ const metricsText = () => {
     engineSeries("fifi_sched_rejected_total", "counter", () => (tick >= 2 ? 2 : 0)),
     "# HELP fifi_gpu_power_watts Current GPU board power draw in watts.",
     "# TYPE fifi_gpu_power_watts gauge",
-    'fifi_gpu_power_watts{gpu="0",name="Test GPU"} 120.5',
-    'fifi_gpu_power_watts{gpu="1",name="Test GPU 2"} 79.5',
+    'fifi_gpu_power_watts{gpu_uuid="GPU-1234-abcd",gpu_index="0",gpu_name="Test GPU",pci_bus_id="00000000:01:00.0"} 120.5',
+    'fifi_gpu_power_watts{gpu_uuid="GPU-5678-efgh",gpu_index="1",gpu_name="Test GPU 2",pci_bus_id="00000000:02:00.0"} 79.5',
     "",
   ].join("\n");
 };

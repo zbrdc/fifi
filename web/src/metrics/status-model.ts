@@ -212,11 +212,10 @@ function scopeOf(
   for (const view of store.list(family)) {
     const name = labelValue(view.labels, label);
     if (name === undefined) {
-      // A series that dropped out is counted from its memory below.
-      if (view.goneAt === null) {
-        bare++;
-        if (isCurrent(view, ctx)) bareReporting++;
-      }
+      // A series without the label is its own unit; one that dropped
+      // out is still known, and counted here while it is retained.
+      bare++;
+      if (isCurrent(view, ctx)) bareReporting++;
       continue;
     }
     named.add(name);
@@ -237,7 +236,7 @@ function scopeOf(
       if (name !== undefined) named.add(name);
     }
   }
-  const unit = named.size === 0 ? "series" : label === "gpu" ? "GPUs" : label + "s";
+  const unit = named.size === 0 ? "series" : label === "gpu_uuid" ? "GPUs" : label + "s";
   return { known: named.size + bare, reporting: reporting.size + bareReporting, unit };
 }
 
@@ -430,11 +429,15 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
   });
   // A family the server does not publish is left out rather than shown as zero.
   let partPartial = false;
+  let partUnknown = false;
   const part = (name: string, label: string): string | null => {
     if (!published(store, name)) return null;
     const reading = counterRate(store, name, {}, from, to, ctx);
     const partScope = scopeOf(store, name, families.filter((other) => other !== name), "engine", ctx);
     partPartial = partPartial || isPartial(partScope);
+    // A published part with no rate of its own is not a reason to look
+    // unconcerned.
+    partUnknown = partUnknown || reading.perSecond === null;
     return (
       label +
       " " +
@@ -448,7 +451,7 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
   const parts = [part("fifi_sched_rejected_total", "rejected"), part("fifi_sched_deferred_total", "deferred")];
   const rejected = counterRate(store, "fifi_sched_rejected_total", {}, from, to, ctx);
   const available = admitted.perSecond !== null;
-  const partial = isPartial(scope) || partPartial;
+  const partial = isPartial(scope) || partPartial || partUnknown;
   return {
     id: "admission",
     label: "Admission",
@@ -489,8 +492,10 @@ function powerFact(input: StatusInput, range: RangeOption): StatusFact | null {
   const power = latestSum(store, family, {}, ctx);
   const to = input.nowMs;
   const from = to - range.ms;
-  const points = gaugePoints(store, family, {}, from, to, MAX_POINTS, "sum", { label: "gpu", alsoKnown: [] });
-  const scope = scopeOf(store, family, [], "gpu", ctx);
+  // The server identifies a GPU by `gpu_uuid`; a series without it is
+  // checked on its own.
+  const points = gaugePoints(store, family, {}, from, to, MAX_POINTS, "sum", { label: "gpu_uuid", alsoKnown: [] });
+  const scope = scopeOf(store, family, [], "gpu_uuid", ctx);
   const complete = power.absent === 0 && !power.overflow && !isPartial(scope);
   return {
     id: "power",

@@ -317,15 +317,16 @@ export interface CoverageRule {
 
 /**
  * Whether every owner known at `at` has a reading of its own in the
- * selected series at `at`. An owner is known at `at` when another
- * family of the fact expects it then, or when this family had seen it
- * by then and it has since been judged gone. A time that fails the
- * check has no total, so a trend never shows a partial one.
+ * selected series at `at`. An owner is known at `at` when a family of
+ * the fact had seen it by then and still remembers it: in this family
+ * or another, still retained or only remembered as dropped. A time that
+ * fails the check has no total, so a trend never shows a partial one.
  */
 function coversOwners(
   selected: readonly SeriesView[],
   owners: ReadonlyMap<string, string>,
   others: readonly SeriesView[],
+  dropped: readonly DroppedOwner[],
   rule: CoverageRule,
   at: number,
   covered: (view: SeriesView) => boolean
@@ -338,7 +339,10 @@ function coversOwners(
   }
   for (const view of others) {
     const owner = labelValue(view.labels, rule.label);
-    if (owner !== undefined && isExpected(view, at)) required.add(owner);
+    if (owner !== undefined && view.firstAt !== null && view.firstAt <= at) required.add(owner);
+  }
+  for (const entry of dropped) {
+    if (entry.firstAt <= at) required.add(entry.owner);
   }
   if (required.size === 0) return true;
   for (const view of selected) {
@@ -348,19 +352,35 @@ function coversOwners(
   return required.size === 0;
 }
 
+interface DroppedOwner {
+  firstAt: number;
+  owner: string;
+}
+
+/** Each series of the family is its own owner when it lacks the label. */
 function ownerMap(selected: readonly SeriesView[], rule: CoverageRule | undefined): Map<string, string> {
   const owners = new Map<string, string>();
   if (rule === undefined) return owners;
-  for (const view of selected) {
-    const owner = labelValue(view.labels, rule.label);
-    if (owner !== undefined) owners.set(view.key, owner);
-  }
+  for (const view of selected) owners.set(view.key, labelValue(view.labels, rule.label) ?? view.key);
   return owners;
 }
 
 function otherViews(store: SeriesStore, rule: CoverageRule | undefined): SeriesView[] {
   if (rule === undefined) return [];
   return rule.alsoKnown.flatMap((family) => store.list(family));
+}
+
+/** Owners that are only remembered as dropped, across the fact's families. */
+function droppedOwners(store: SeriesStore, family: string, rule: CoverageRule | undefined): DroppedOwner[] {
+  if (rule === undefined) return [];
+  const out: DroppedOwner[] = [];
+  for (const name of [family, ...rule.alsoKnown]) {
+    for (const entry of store.droppedLabels(name, Number.NEGATIVE_INFINITY)) {
+      const owner = labelValue(entry.labels, rule.label);
+      if (owner !== undefined) out.push({ firstAt: entry.firstAt, owner });
+    }
+  }
+  return out;
 }
 
 /** Buckets points into at most `maxPoints` equal spans of
@@ -413,6 +433,7 @@ export function ratePoints(
   if (store.hasOverflowed(family)) return { times: [], values: [] };
   const owners = ownerMap(selected, coverage);
   const others = otherViews(store, coverage);
+  const dropped = droppedOwners(store, family, coverage);
   const allTimes = new Set<number>();
   const pairRates = new Map<string, Map<number, number>>();
   for (const view of selected) {
@@ -449,7 +470,7 @@ export function ratePoints(
       any = true;
     }
     if (!any) return null;
-    if (coverage !== undefined && !coversOwners(selected, owners, others, coverage, at, (view) => pairRates.get(view.key)!.has(at))) {
+    if (coverage !== undefined && !coversOwners(selected, owners, others, dropped, coverage, at, (view) => pairRates.get(view.key)!.has(at))) {
       return null;
     }
     return sum;
@@ -482,6 +503,7 @@ export function gaugePoints(
   if (store.hasOverflowed(family)) return { times: [], values: [] };
   const owners = ownerMap(selected, coverage);
   const others = otherViews(store, coverage);
+  const dropped = droppedOwners(store, family, coverage);
   const allTimes = new Set<number>();
   const present = new Map<string, Map<number, number>>();
   // Timestamps at which a gap marker shares its time with the sample
@@ -519,7 +541,8 @@ export function gaugePoints(
     const whole =
       bucket.length > 0 &&
       bucket.length === selected.filter((view) => isExpected(view, at)).length &&
-      (coverage === undefined || coversOwners(selected, owners, others, coverage, at, (view) => present.get(view.key)!.has(at)));
+      (coverage === undefined ||
+        coversOwners(selected, owners, others, dropped, coverage, at, (view) => present.get(view.key)!.has(at)));
     if (broken && whole) {
       outTimes.push(at);
       outValues.push(null);

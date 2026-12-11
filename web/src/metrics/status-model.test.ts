@@ -52,6 +52,16 @@ function perEngine(name: string, type: string, values: Record<string, number>): 
   );
 }
 
+// The labels the server puts on a GPU sample.
+function gpu(uuid: string, index: number, watts: number): string {
+  return sampleLine("fifi_gpu_power_watts", watts, {
+    gpu_uuid: uuid,
+    gpu_index: String(index),
+    gpu_name: "NVIDIA GeForce RTX 3090",
+    pci_bus_id: "00000000:0" + (index + 1) + ":00.0",
+  });
+}
+
 test("a family the server does not publish omits its fact", () => {
   const s = watchedStore();
   feed(s, scrape(counter("fifi_serving_decode_tokens_total", 0)), 0);
@@ -393,12 +403,119 @@ test("the power fact sums the GPUs that report", () => {
   const s = watchedStore();
   feed(
     s,
-    scrape(family("fifi_gpu_power_watts", "gauge", [sampleLine("fifi_gpu_power_watts", 100, { gpu: "0" }), sampleLine("fifi_gpu_power_watts", 50, { gpu: "1" })])),
+    scrape(family("fifi_gpu_power_watts", "gauge", [gpu("GPU-1234-abcd", 0, 100), gpu("GPU-5678-efgh", 1, 50)])),
     10_000
   );
   const fact = buildStatusModel(input(s, 10_000)).facts.find((f) => f.id === "power")!;
   strictEqual(fact.value, "150 W");
   strictEqual(fact.detail, "2 GPUs");
+});
+
+test("a GPU whose series is gone is named, and its trend has no total for those times", () => {
+  const s = watchedStore();
+  const both = () => family("fifi_gpu_power_watts", "gauge", [gpu("GPU-1234-abcd", 0, 100), gpu("GPU-5678-efgh", 1, 50)]);
+  const one = () => family("fifi_gpu_power_watts", "gauge", [gpu("GPU-1234-abcd", 0, 100)]);
+  feed(s, scrape(both()), 10_000);
+  feed(s, scrape(one()), 15_000);
+  feed(s, scrape(one()), 80_000);
+  const fact = buildStatusModel(input(s, 80_000)).facts.find((f) => f.id === "power")!;
+  strictEqual(fact.value, "100 W (1 of 2 GPUs reporting)");
+  strictEqual(fact.detail, "1 of 2 GPUs still reporting · 1 series dropped out in the last hour");
+  strictEqual(fact.tone, "warn");
+  // Only the time at which both GPUs reported has a total.
+  deepStrictEqual(fact.trend, [150, null, null, null]);
+});
+
+test("an engine known only from the other family keeps the total out after that family goes away", () => {
+  const s = watchedStore();
+  const both = (live: Record<string, number>, queued: Record<string, number>) =>
+    scrape(perEngine("fifi_engine_live_jobs", "gauge", live), perEngine("fifi_engine_queued_jobs", "gauge", queued));
+  const queue = (nowMs: number) => buildStatusModel(input(s, nowMs)).facts.find((f) => f.id === "queue")!;
+  feed(s, both({ e1: 1, e2: 2 }, { e1: 1 }), 0);
+  feed(s, both({ e1: 1, e2: 2 }, { e1: 1 }), 10_000);
+  // e2 stops reporting altogether and is judged gone.
+  feed(s, both({ e1: 1 }, { e1: 1 }), 15_000);
+  feed(s, both({ e1: 1 }, { e1: 1 }), 80_000);
+  const fact = queue(80_000);
+  strictEqual(fact.value, "1 live · 1 queued (1 of 2 engines reporting)");
+  strictEqual(fact.detail, "1 of 2 engines still reporting · 1 series dropped out in the last hour");
+  // e2 is still known through the live family, so no time has a total.
+  deepStrictEqual(fact.trend, [null, null, null, null, null]);
+});
+
+test("an engine remembered only as dropped still keeps the total out", () => {
+  const s = new SeriesStore({ capacity: 732, ttlMs: 60_000, maxSeries: 256 });
+  for (const name of WATCHED) s.watch(name);
+  const both = (live: Record<string, number>, queued: Record<string, number>) =>
+    scrape(perEngine("fifi_engine_live_jobs", "gauge", live), perEngine("fifi_engine_queued_jobs", "gauge", queued));
+  feed(s, both({ e1: 1, e2: 2 }, { e1: 1 }), 0);
+  feed(s, both({ e1: 1, e2: 2 }, { e1: 1 }), 10_000);
+  feed(s, both({ e1: 1 }, { e1: 1 }), 15_000);
+  // By now e2's records have been evicted; only the memory of them is
+  // left, and it says that the engine was seen from the start.
+  feed(s, both({ e1: 1 }, { e1: 1 }), 80_000);
+  feed(s, both({ e1: 1 }, { e1: 1 }), 110_000);
+  strictEqual(s.droppedSince("fifi_engine_live_jobs", 0), 1);
+  strictEqual(s.droppedSince("fifi_engine_queued_jobs", 0), 0);
+  const fact = buildStatusModel(input(s, 110_000)).facts.find((f) => f.id === "queue")!;
+  strictEqual(fact.value, "1 live · 1 queued (1 of 2 engines reporting)");
+  ok(fact.trend.length >= 5);
+  ok(fact.trend.every((value) => value === null));
+});
+
+test("an admission part with no rate of its own warns: first sample", () => {
+  const s = watchedStore();
+  feed(s, scrape(perEngine("fifi_sched_admitted_total", "counter", { e1: 0 })), 0);
+  // The second scrape carries rejections for the first time.
+  feed(
+    s,
+    scrape(perEngine("fifi_sched_admitted_total", "counter", { e1: 10 }), perEngine("fifi_sched_rejected_total", "counter", { e1: 0 })),
+    10_000
+  );
+  const fact = buildStatusModel(input(s, 10_000)).facts.find((f) => f.id === "admission")!;
+  strictEqual(fact.value, "1.0 /s");
+  ok(fact.detail.includes("rejected —"));
+  strictEqual(fact.tone, "warn");
+});
+
+test("an admission part with no rate of its own warns: interruption", () => {
+  const s = watchedStore();
+  const feedBoth = (at: number, admitted: number, rejected: number) =>
+    feed(
+      s,
+      scrape(perEngine("fifi_sched_admitted_total", "counter", { e1: admitted }), perEngine("fifi_sched_rejected_total", "counter", { e1: rejected })),
+      at
+    );
+  feedBoth(0, 0, 0);
+  s.discontinue(5_000);
+  feed(s, scrape(perEngine("fifi_sched_admitted_total", "counter", { e1: 10 })), 10_000);
+  feedBoth(20_000, 20, 5);
+  const fact = buildStatusModel(input(s, 20_000)).facts.find((f) => f.id === "admission")!;
+  strictEqual(fact.value, "1.0 /s");
+  ok(fact.detail.includes("rejected —"));
+  strictEqual(fact.tone, "warn");
+});
+
+test("an admission part with no rate of its own warns: over capacity", () => {
+  const s = new SeriesStore({ capacity: 732, ttlMs: 3_600_000, maxSeries: 3 });
+  for (const name of WATCHED) s.watch(name);
+  const rejected = (engines: string[]) =>
+    family(
+      "fifi_sched_rejected_total",
+      "counter",
+      engines.map((engine) => sampleLine("fifi_sched_rejected_total", 0, { engine, model: "m" }))
+    );
+  // The second engine's rejections stop and a third engine's start, so
+  // the rejected family is the one that outgrows the cap.
+  feed(s, scrape(perEngine("fifi_sched_admitted_total", "counter", { e1: 0 }), rejected(["e1", "e2"])), 0);
+  feed(s, scrape(perEngine("fifi_sched_admitted_total", "counter", { e1: 10 }), rejected(["e1", "e3"])), 10_000);
+  const fact = buildStatusModel(input(s, 10_000)).facts.find((f) => f.id === "admission")!;
+  // The admitted figure is qualified, because the rejected family knows
+  // an engine that does not report admissions.
+  strictEqual(fact.value, "1.0 /s (admitted: 1 of 2 engines reporting)");
+  // The rejected part has no rate because its family is over capacity.
+  ok(fact.detail.includes("rejected —"));
+  strictEqual(fact.tone, "warn");
 });
 
 test("polling that has stopped shows no figure", () => {

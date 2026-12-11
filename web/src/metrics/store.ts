@@ -147,6 +147,9 @@ interface SeriesRecord {
 }
 
 interface DroppedRecord {
+  /** When the fact first saw the series, so a trend can still tell
+   *  which times the owner was known at. */
+  firstAt: number;
   family: string;
   at: number;
   labels: ReadonlyArray<readonly [string, string]>;
@@ -257,12 +260,18 @@ export class SeriesStore {
     return count;
   }
 
-  /** When each of those series was judged gone, and its labels, so a
-   *  fact can say which engines or GPUs stopped reporting. */
-  droppedLabels(family: string, sinceMs: number): ReadonlyArray<{ at: number; labels: ReadonlyArray<readonly [string, string]> }> {
-    const out: { at: number; labels: ReadonlyArray<readonly [string, string]> }[] = [];
+  /** When each of those series was judged gone, when it was first
+   *  seen, and its labels, so a fact can say which engines or GPUs
+   *  stopped reporting and since when it has known them. */
+  droppedLabels(
+    family: string,
+    sinceMs: number
+  ): ReadonlyArray<{ at: number; firstAt: number; labels: ReadonlyArray<readonly [string, string]> }> {
+    const out: { at: number; firstAt: number; labels: ReadonlyArray<readonly [string, string]> }[] = [];
     for (const entry of this.dropped.values()) {
-      if (entry.family === family && entry.at >= sinceMs) out.push({ at: entry.at, labels: entry.labels });
+      if (entry.family === family && entry.at >= sinceMs) {
+        out.push({ at: entry.at, firstAt: entry.firstAt, labels: entry.labels });
+      }
     }
     return out;
   }
@@ -401,6 +410,10 @@ export class SeriesStore {
     if (sample.timestampMs !== null && atMs - sample.timestampMs > staleAfterMs) {
       // An old explicit timestamp is not a current reading. The series
       // exists, so it stays in the store and the gap pass marks it absent.
+      // If it had been judged gone, the server is publishing it again:
+      // it is known once more, without a current reading. The markers of
+      // its absence keep the holes in its trend.
+      this.markPresent(rec);
       rec.lastSeenAt = atMs;
       rec.current = false;
       rec.stale = true;
@@ -408,6 +421,8 @@ export class SeriesStore {
       return;
     }
     if (at <= rec.lastRingAt) {
+      this.markPresent(rec);
+      rec.lastSeenAt = atMs;
       report.outOfOrder++;
       return;
     }
@@ -435,12 +450,21 @@ export class SeriesStore {
     report.appended++;
   }
 
+  /** A series the server publishes again is no longer gone. */
+  private markPresent(rec: SeriesRecord): void {
+    rec.goneAt = null;
+    this.dropped.delete(rec.key);
+  }
+
   private markGaps(seen: Set<string>, carried: Set<string>, atMs: number, goneAfterMs: number, report: IngestReport): void {
     for (const rec of this.records.values()) {
       if (seen.has(rec.key)) continue;
       // A series the scrape carried with a sample too old to use is not
       // absent: it is known, and its family stays unknown.
       const published = carried.has(rec.key);
+      // Absence is measured from the last scrape that carried the series,
+      // not from its last usable sample, so a series that had been
+      // publishing stale timestamps is not gone the moment it is left out.
       // A series past its time-to-live is about to be evicted, so it gets
       // no marker; it is still judged gone first, so that leaving is
       // remembered rather than forgotten.
@@ -450,9 +474,9 @@ export class SeriesStore {
         report.gaps++;
       }
       rec.current = false;
-      if (!published && rec.lastAt !== null && rec.goneAt === null && atMs - rec.lastAt > goneAfterMs) {
+      if (!published && rec.lastAt !== null && rec.goneAt === null && atMs - rec.lastSeenAt > goneAfterMs) {
         rec.goneAt = atMs;
-        this.dropped.set(rec.key, { family: rec.family, at: atMs, labels: rec.labels });
+        this.dropped.set(rec.key, { family: rec.family, at: atMs, firstAt: rec.firstAt ?? atMs, labels: rec.labels });
         report.gone++;
       }
     }
@@ -465,7 +489,7 @@ export class SeriesStore {
         // A series that never had a usable sample was not judged gone
         // while it was carried; remember it as dropped coverage now.
         if (rec.lastAt === null && !this.dropped.has(rec.key)) {
-          this.dropped.set(rec.key, { family: rec.family, at: atMs, labels: rec.labels });
+          this.dropped.set(rec.key, { family: rec.family, at: atMs, firstAt: rec.firstAt ?? atMs, labels: rec.labels });
         }
         report.evicted++;
       }

@@ -253,7 +253,7 @@ test("a series seen only with stale samples expires and is remembered as dropped
 });
 
 test("a series that was fresh and then keeps publishing stale timestamps stays known", () => {
-  const s = store();
+  const s = store({ ttlMs: 3_600_000 });
   s.watch("a");
   ingest(s, scrape(family("a", "gauge", ["a 1"])), 0);
   ingest(s, scrape(family("a", "gauge", ["a 2"])), 10_000);
@@ -267,9 +267,31 @@ test("a series that was fresh and then keeps publishing stale timestamps stays k
   strictEqual(view.stale, true);
   strictEqual(view.goneAt, null);
   strictEqual(s.droppedSince("a", 0), 0);
-  // Once the server stops publishing it, it is judged gone as before.
-  ingest(s, scrape(family("b", "gauge", ["b 1"])), 260_000);
-  strictEqual(viewOf(s, "a").goneAt, 260_000);
+  // The first scrape that leaves it out does not make it gone: it was
+  // carried by the scrape before.
+  ingest(s, scrape(family("b", "gauge", ["b 1"])), 210_000);
+  strictEqual(viewOf(s, "a").goneAt, null);
+  // Once it has been absent for longer than the limit, it is gone.
+  ingest(s, scrape(family("b", "gauge", ["b 1"])), 270_000);
+  strictEqual(viewOf(s, "a").goneAt, 270_000);
+});
+
+test("a series judged gone that is published again with stale timestamps is known without a current reading", () => {
+  const s = store({ ttlMs: 3_600_000 });
+  s.watch("a");
+  ingest(s, "a 1\n", 0);
+  ingest(s, "b 1\n", 70_000);
+  strictEqual(viewOf(s, "a").goneAt, 70_000);
+  strictEqual(s.droppedSince("a", 0), 1);
+  // The server publishes it again, with a timestamp too old to use.
+  ingest(s, "a 2 0\n", 80_000);
+  const view = viewOf(s, "a");
+  strictEqual(view.goneAt, null);
+  strictEqual(view.current, false);
+  strictEqual(view.stale, true);
+  strictEqual(s.droppedSince("a", 0), 0);
+  // The times at which it was missing still have no reading.
+  deepStrictEqual(view.window(0, 80_000).values, [1, Number.NaN, Number.NaN]);
 });
 
 test("two samples further apart than the pair limit do not form a pair", () => {

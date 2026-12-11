@@ -22,8 +22,8 @@ const CTX: ReadContext = { nowMs: 10_000, staleAfterMs: 30_000 };
 /** A read context whose clock is at the end of the window. */
 const at = (nowMs: number): ReadContext => ({ nowMs, staleAfterMs: 30_000 });
 
-function store(): SeriesStore {
-  const s = new SeriesStore({ capacity: 64, ttlMs: 3_600_000, maxSeries: 64 });
+function store(overrides: Partial<{ ttlMs: number }> = {}): SeriesStore {
+  const s = new SeriesStore({ capacity: 64, ttlMs: 3_600_000, maxSeries: 64, ...overrides });
   for (const name of ["c", "g", "h", "p", "s", "u", "u_total"]) s.watch(name);
   return s;
 }
@@ -66,6 +66,31 @@ test("a gauge total has no value while a series it had seen is gone", () => {
   });
   // Without a rule the figure at 80 s is the remaining series' alone.
   deepStrictEqual(gaugePoints(s, "g", {}, 0, 80_000, 8, "sum").values, [5, null, null, 2]);
+});
+
+test("a series without the owner label is its own owner", () => {
+  const s = store();
+  feed(s, scrape(family("g", "gauge", ["g 5"])), 10_000);
+  feed(s, scrape(family("p", "gauge", ["p 1"])), 15_000);
+  feed(s, scrape(family("p", "gauge", ["p 1"])), 80_000);
+  // The unlabelled series is judged gone at 80 s; its own value alone
+  // is not a total there.
+  deepStrictEqual(gaugePoints(s, "g", {}, 0, 80_000, 8, "sum", { label: "e", alsoKnown: [] }).values, [5, null, null]);
+});
+
+test("an owner remembered only as dropped still has to be covered", () => {
+  const s = store({ ttlMs: 60_000 });
+  // The second engine reports the other family early and then stops; its
+  // record is evicted and only the memory of it remains.
+  feed(s, scrape(perEngine("g", "gauge", { "1": 2 }), perEngine("p", "gauge", { "1": 5, "2": 1 })), 0);
+  feed(s, scrape(perEngine("g", "gauge", { "1": 2 }), perEngine("p", "gauge", { "1": 5, "2": 1 })), 10_000);
+  feed(s, scrape(perEngine("g", "gauge", { "1": 2 }), perEngine("p", "gauge", { "1": 5 })), 80_000);
+  feed(s, scrape(perEngine("g", "gauge", { "1": 2 }), perEngine("p", "gauge", { "1": 5 })), 110_000);
+  strictEqual(s.droppedSince("p", 0), 1);
+  const rule = { label: "e", alsoKnown: ["p"] };
+  // The engine was seen from the start and is still remembered, so no
+  // time has a total.
+  deepStrictEqual(gaugePoints(s, "g", {}, 0, 110_000, 8, "sum", rule).values, [null, null, null, null, null]);
 });
 
 test("a rate total has no value at times when an owner known from another family is uncovered", () => {
