@@ -1063,6 +1063,64 @@ mod device {
             }
         }
 
+        #[test]
+        #[ignore = "requires BOLT_Q8_FILE and a device; use --release --test-threads=1"]
+        fn compact_reduce_only_breakdown() {
+            let path = bolt_file();
+            let bytes = std::fs::metadata(&path).expect("model file").len();
+            let model = bolt::load_choosing(
+                &[crate::family::gguf_select::GgufFile { path, bytes }],
+                MaxSeqs::Count(1),
+                &|_| {},
+            )
+            .expect("load Bolt");
+            let mut serve = serve_of(model);
+            let mut session = sized_session(&mut serve, 8);
+            let mut step = Step {
+                model: &mut serve.model,
+                seq: &session.seq,
+                pos: &mut session.pos,
+            };
+            step.feed_rows(&[1, 2, 3]).expect("prompt rows");
+            let selected = 7u32;
+            let _ = step
+                .compact_row(4, selected, VOCAB)
+                .expect("warm compact row");
+            let mut full = Vec::with_capacity(20);
+            let mut narrow = Vec::with_capacity(20);
+            for index in 0..40 {
+                let width = if index % 2 == 0 { VOCAB } else { 24 };
+                let began = std::time::Instant::now();
+                let _ = crate::family::step::stepper::compact_row_from_device(
+                    &step.model.ctx,
+                    &step.model.stream,
+                    &step.model.logits_capped.buf,
+                    VOCAB,
+                    width,
+                    selected,
+                )
+                .expect("compact row");
+                let elapsed = began.elapsed().as_secs_f64() * 1e6;
+                if width == VOCAB {
+                    full.push(elapsed);
+                } else {
+                    narrow.push(elapsed);
+                }
+            }
+            let median = |values: &mut [f64]| {
+                values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                values[values.len() / 2]
+            };
+            let mean = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
+            eprintln!(
+                "fused reduce only: full-vocab median {:.3} ms mean {:.3} ms; 24-id median {:.3} ms mean {:.3} ms",
+                median(&mut full) / 1e3,
+                mean(&full) / 1e3,
+                median(&mut narrow) / 1e3,
+                mean(&narrow) / 1e3,
+            );
+        }
+
         /// Greedy argmax of the capped logits after one decode step.
         fn greedy_step(model: &mut Bolt, seq: &BoltSeq, token: u32, pos: usize) -> u32 {
             model.decode(seq, token, pos).expect("decode");
