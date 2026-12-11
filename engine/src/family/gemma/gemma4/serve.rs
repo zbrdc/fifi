@@ -261,7 +261,7 @@ mod device {
         }
 
         #[rustfmt::skip]        fn supports_compact_scoring(&self) -> bool { true }
-        #[rustfmt::skip]        fn compact_row(&mut self, token: u32, selected: u32) -> Result<Option<crate::family::scoring::CompactRow>, EngError> { self.model.decode(self.seq, token, *self.pos)?; *self.pos += 1; crate::family::step::stepper::compact_row_from_device(&self.model.ctx, &self.model.stream, &self.model.logits_capped.buf, VOCAB, selected).map(Some) }
+        #[rustfmt::skip]        fn compact_row(&mut self, token: u32, selected: u32, sampler_vocab: usize) -> Result<Option<crate::family::scoring::CompactRow>, EngError> { if sampler_vocab != VOCAB { return Err(EngError::BadRequest("score: sampler vocabulary is not the head width".into())); } self.model.decode(self.seq, token, *self.pos)?; *self.pos += 1; crate::family::step::stepper::compact_row_from_device(&self.model.ctx, &self.model.stream, &self.model.logits_capped.buf, VOCAB, sampler_vocab, selected).map(Some) }
 
         #[rustfmt::skip]        fn fed(&self) -> usize { *self.pos }
 
@@ -1042,7 +1042,7 @@ mod device {
             step.feed_rows(&[1, 2, 3]).expect("prompt rows");
             let selected = 7;
             let got = step
-                .compact_row(4, selected)
+                .compact_row(4, selected, VOCAB)
                 .expect("compact row")
                 .expect("compact row present");
             let full = step.model.capped_logits().expect("full capped row");

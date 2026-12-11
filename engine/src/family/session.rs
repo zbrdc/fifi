@@ -55,11 +55,16 @@ pub(crate) trait TokenStepper {
         false
     }
 
-    /// Feeds `token`, scores the resulting row on the device for `selected`, and returns the
-    /// compact report. The default is `None`; a caller chooses this path only after
-    /// [`Self::supports_compact_scoring`] says yes. A `None` here is a contract violation and is
-    /// refused rather than silently read back in full.
-    fn compact_row(&mut self, _token: u32, _selected: u32) -> Result<Option<CompactRow>> {
+    /// Feeds `token`, scores the resulting row on the device for `selected` over the first
+    /// `sampler_vocab` ids, and returns the compact report. The default is `None`; a caller chooses
+    /// this path only after [`Self::supports_compact_scoring`] says yes. A `None` here is a contract
+    /// violation and is refused rather than silently read back in full.
+    fn compact_row(
+        &mut self,
+        _token: u32,
+        _selected: u32,
+        _sampler_vocab: usize,
+    ) -> Result<Option<CompactRow>> {
         Ok(None)
     }
 

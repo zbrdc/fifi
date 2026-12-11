@@ -128,12 +128,18 @@ pub(crate) fn compact_row_from_device(
     stream: &DeviceStream,
     logits: &DeviceBuffer,
     vocab: usize,
+    sampler_vocab: usize,
     selected: u32,
 ) -> Result<CompactRow, EngError> {
-    let bytes = vocab
+    if !(2..=vocab).contains(&sampler_vocab) {
+        return Err(EngError::BadRequest(format!(
+            "score: sampler vocabulary {sampler_vocab} is outside 2..={vocab}"
+        )));
+    }
+    let bytes = sampler_vocab
         .checked_mul(4)
         .ok_or_else(|| EngError::BadRequest("score: vocabulary overflows bytes".into()))?;
-    let score = ctx.row_score(stream, logits.range(0, bytes)?, vocab, selected)?;
+    let score = ctx.row_score(stream, logits.range(0, bytes)?, sampler_vocab, selected)?;
     let top = score.top[..score.top_len]
         .iter()
         .map(|&(token, logprob)| TopLogprob {
@@ -632,10 +638,20 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
     }
 
     #[cfg(feature = "native-cuda")]
-    fn compact_row(&mut self, token: u32, selected: u32) -> Result<Option<CompactRow>, EngError> {
+    fn compact_row(
+        &mut self,
+        token: u32,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<CompactRow>, EngError> {
         self.begin();
-        if self.device.shortlist_io().is_none() {
+        let Some(vocab) = self.device.shortlist_io().map(|io| io.vocab) else {
             return Ok(None);
+        };
+        if !(2..=vocab).contains(&sampler_vocab) {
+            return Err(EngError::BadRequest(format!(
+                "score: sampler vocabulary {sampler_vocab} is outside 2..={vocab}"
+            )));
         }
         let decoded = self.device.decode_to_logits(token, self.pos);
         if decoded.is_err() {
@@ -648,7 +664,14 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
                 .device
                 .shortlist_io()
                 .expect("shortlist io was checked before the step");
-            compact_row_from_device(io.ctx, io.stream, io.logits, io.vocab, selected)
+            compact_row_from_device(
+                io.ctx,
+                io.stream,
+                io.logits,
+                io.vocab,
+                sampler_vocab,
+                selected,
+            )
         };
         let score = self.checked(result)?;
         let post = self.device.after_decode_sync();
@@ -1424,9 +1447,14 @@ mod compact_device_tests {
         if !crate::kernels::cuda::device_present("compact stepper adapter") {
             return;
         }
-        let values: Vec<f32> = (0..32)
+        let mut values: Vec<f32> = (0..32)
             .map(|i| ((i as f32) * 0.37 - 4.0).sin() * 2.0 + i as f32 * 0.03)
             .collect();
+        // The padded tail must not enter the normalizer or the reported ids.
+        for (index, value) in values.iter_mut().enumerate().skip(24) {
+            *value = 1_000.0 + index as f32;
+        }
+        let sampler_vocab = 24usize;
         let ctx = CudaContext::new().expect("cuda context");
         let stream = ctx.stream().expect("cuda stream");
         let mut bytes = Vec::with_capacity(values.len() * 4);
@@ -1446,10 +1474,22 @@ mod compact_device_tests {
         assert!(step.supports_compact_scoring());
         let selected = 7u32;
         let got = step
-            .compact_row(selected, selected)
+            .compact_row(selected, selected, sampler_vocab)
             .expect("compact row")
             .expect("compact row present");
-        let want = score_row(0, &values, values.len(), selected, 5).expect("host score");
+        let want = score_row(0, &values, sampler_vocab, selected, 5).expect("host score");
+        assert!((got.argmax as usize) < sampler_vocab);
+        assert!((got.runner_up as usize) < sampler_vocab);
+        assert!(
+            got.top
+                .iter()
+                .all(|entry| (entry.token as usize) < sampler_vocab),
+            "padded ids must not be reported: {got:?}"
+        );
+        assert!(
+            step.compact_row(selected, 30, sampler_vocab).is_err(),
+            "a selected id in the padded tail must be refused"
+        );
         let within = |a: f64, b: f64| (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0);
         assert!(
             within(got.selected_logprob, want.logprob),
@@ -1466,7 +1506,9 @@ mod compact_device_tests {
         assert!(step.fed() > 0, "the compact step consumed its prompt token");
         let began = std::time::Instant::now();
         for _ in 0..100 {
-            let _ = step.compact_row(selected, selected).expect("compact row");
+            let _ = step
+                .compact_row(selected, selected, sampler_vocab)
+                .expect("compact row");
         }
         let per_row = began.elapsed().as_secs_f64() * 1e3 / 100.0;
         eprintln!("compact row reduction + 60 B readback + sync: {per_row:.4} ms/row");

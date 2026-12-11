@@ -1271,13 +1271,17 @@ pub(crate) fn score_serial_rows(
         let mut continuation = Vec::with_capacity(request.continuation.len());
         if let Some(&first) = request.continuation.first() {
             let mut row = Some(
-                step.compact_row(request.prompt[request.prompt.len() - 1], first)?
-                    .ok_or_else(|| {
-                        EngError::BadRequest(
-                            "score: compact scoring is unavailable after its capability was reported"
-                                .into(),
-                        )
-                    })?,
+                step.compact_row(
+                    request.prompt[request.prompt.len() - 1],
+                    first,
+                    sampler_vocab,
+                )?
+                .ok_or_else(|| {
+                    EngError::BadRequest(
+                        "score: compact scoring is unavailable after its capability was reported"
+                            .into(),
+                    )
+                })?,
             );
             for (position, &token) in request.continuation.iter().enumerate() {
                 let current = row.take().ok_or_else(|| {
@@ -1288,7 +1292,7 @@ pub(crate) fn score_serial_rows(
                     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                         return Err(EngError::BadRequest("score: cancelled".into()));
                     }
-                    row = Some(step.compact_row(token, next)?.ok_or_else(|| {
+                    row = Some(step.compact_row(token, next, sampler_vocab)?.ok_or_else(|| {
                         EngError::BadRequest(
                             "score: compact scoring is unavailable after its capability was reported"
                                 .into(),
@@ -5532,6 +5536,7 @@ mod tests {
                 &mut self,
                 token: u32,
                 selected: u32,
+                _sampler_vocab: usize,
             ) -> Result<Option<CompactRow>, EngError> {
                 self.fed.push(token);
                 Ok(Some(CompactRow {
