@@ -269,9 +269,24 @@ test("a family that outgrew the series cap has no total", () => {
   feed(s, scrape(three("fifi_engine_live_jobs", "gauge"), three("fifi_engine_queued_jobs", "gauge")), 10_000);
   const fact = buildStatusModel(input(s, 10_000)).facts.find((f) => f.id === "queue")!;
   strictEqual(fact.value, "— live · — queued");
+  // The series still in the store are not counted as the population.
+  ok(!fact.detail.includes("engines"));
   ok(fact.detail.includes("history is over capacity"));
   strictEqual(fact.tone, "warn");
   deepStrictEqual(fact.trend, []);
+});
+
+test("a power family over the series cap counts no population", () => {
+  const s = new SeriesStore({ capacity: 732, ttlMs: 3_600_000, maxSeries: 1 });
+  for (const name of WATCHED) s.watch(name);
+  feed(s, scrape(family("fifi_gpu_power_watts", "gauge", [gpu("GPU-1234-abcd", 0, 100), gpu("GPU-5678-efgh", 1, 50)])), 10_000);
+  const fact = buildStatusModel(input(s, 10_000)).facts.find((f) => f.id === "power")!;
+  strictEqual(fact.value, "—");
+  // The GPU still in the store is not counted as the population.
+  ok(!fact.detail.includes("GPU"));
+  ok(fact.detail.includes("history is over capacity"));
+  strictEqual(fact.tone, "warn");
+  strictEqual(fact.trendLabel, "GPU power trend over the last 10 min: history is over capacity");
 });
 
 test("a series that is gone is named and no longer blocks the sum", () => {
@@ -531,6 +546,7 @@ test("an admission family over the series cap makes the fact's totals unknown", 
   // engines it has seen can no longer be told, and the admitted figure,
   // which is checked against them, is unknown too.
   strictEqual(fact.value, "—");
+  ok(!fact.detail.includes("engines"));
   ok(fact.detail.includes("rejected —"));
   ok(fact.detail.includes("history is over capacity"));
   strictEqual(fact.tone, "warn");
@@ -558,8 +574,10 @@ test("a queue family that lost coverage makes the other family's total unknown",
   feedAt(scrape(queued({ a1: 1 })), 45_000);
   const fact = buildStatusModel(input(s, 45_000)).facts.find((f) => f.id === "queue")!;
   // The queued total is checked against the engines the live family has
-  // seen, so it cannot be shown as a whole total.
+  // seen, so it cannot be shown as a whole total, and the engines still
+  // in the store are not counted as the population.
   strictEqual(fact.value, "— live · — queued");
+  ok(!fact.detail.includes("engines"));
   ok(fact.detail.includes("history is over capacity"));
   strictEqual(fact.tone, "warn");
   deepStrictEqual(fact.trend, []);
@@ -585,13 +603,15 @@ test("an admission family that lost coverage makes the fact's totals unknown", (
   strictEqual(s.hasOverflowed("fifi_sched_admitted_total"), false);
   const fact = buildStatusModel(input(s, 21_002)).facts.find((f) => f.id === "admission")!;
   // The admitted figure is checked against the engines the rejected
-  // family has seen, so neither figure can be shown.
+  // family has seen, so neither figure can be shown, and the engines
+  // still in the store are not counted as the population.
   strictEqual(fact.value, "—");
+  ok(!fact.detail.includes("engines"));
   ok(fact.detail.includes("rejected —"));
   ok(fact.detail.includes("history is over capacity"));
   strictEqual(fact.tone, "warn");
   deepStrictEqual(fact.trend, []);
-  ok(fact.trendLabel.startsWith("Admissions trend over the last 10 min: history is over capacity"));
+  strictEqual(fact.trendLabel, "Admissions trend over the last 10 min: history is over capacity");
 });
 
 test("polling that has stopped shows no figure", () => {

@@ -144,8 +144,11 @@ function trendLabel(
   emptyNote: string | null = null,
   scope: Scope | null = null
 ): string {
-  // A trend of a population that is not whole says so, as the figure does.
-  const coverage = scope !== null && isPartial(scope)
+  // A trend of a population that is not whole says so, as the figure
+  // does. A population that cannot be told is not counted: when the
+  // history is over capacity, the owners still in the store are not all
+  // of them.
+  const coverage = scope !== null && isPartial(scope) && emptyNote !== OVER_CAPACITY
     ? " (" + scope.reporting + " of " + scope.known + " " + scope.unit + " reporting)"
     : "";
   const span = valueRange(trend);
@@ -299,7 +302,7 @@ function rateFact(
     detail: joinDetail([
       range.label + " average",
       spec.note,
-      scopeDetail(scope, seriesText(reading.series)),
+      reading.reason === "overflow" ? null : scopeDetail(scope, seriesText(reading.series)),
       available && reading.coveredMs < range.ms - 1000
         ? "observed " + formatAge(reading.coveredMs) + " of " + range.label
         : null,
@@ -387,12 +390,17 @@ function queueFact(input: StatusInput, range: RangeOption): StatusFact | null {
     label: "Queue",
     value,
     detail: joinDetail([
-      sameScope
-        ? scopeDetail(hasLive ? liveScope : queuedScope, allEngines(hasLive ? liveScope : queuedScope))
-        : joinDetail([
-            hasLive ? "live: " + scopeDetail(liveScope, allEngines(liveScope)) : null,
-            hasQueued ? "queued: " + scopeDetail(queuedScope, allEngines(queuedScope)) : null,
-          ]),
+      // With the history over capacity the engines still in the store
+      // are not all the engines the families have seen, so they are not
+      // counted as the population.
+      overCapacity
+        ? null
+        : sameScope
+          ? scopeDetail(hasLive ? liveScope : queuedScope, allEngines(hasLive ? liveScope : queuedScope))
+          : joinDetail([
+              hasLive ? "live: " + scopeDetail(liveScope, allEngines(liveScope)) : null,
+              hasQueued ? "queued: " + scopeDetail(queuedScope, allEngines(queuedScope)) : null,
+            ]),
       absent > 0 ? absent + " series without a current sample" : null,
       overCapacity ? OVER_CAPACITY : null,
       droppedText(live.dropped + queued.dropped),
@@ -466,7 +474,7 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
     value: available ? formatRate(admitted.perSecond!, "/s") + scopeSuffix(scope, "admitted") : "—",
     detail: joinDetail([
       range.label + " average",
-      scopeDetail(scope, "all engines"),
+      lost ? null : scopeDetail(scope, "all engines"),
       parts[0] ?? null,
       parts[1] ?? null,
       available && admitted.coveredMs < range.ms - 1000
@@ -510,7 +518,7 @@ function powerFact(input: StatusInput, range: RangeOption): StatusFact | null {
     label: "GPU power",
     value: power.overflow || power.value === null ? "—" : Math.round(power.value) + " W" + scopeSuffix(scope),
     detail: joinDetail([
-      scopeDetail(scope, allGpus(scope)),
+      power.overflow ? null : scopeDetail(scope, allGpus(scope)),
       power.absent > 0 ? power.absent + " series without a current sample" : null,
       power.overflow ? OVER_CAPACITY : null,
       droppedText(power.dropped),
