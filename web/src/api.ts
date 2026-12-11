@@ -397,6 +397,25 @@ export async function deleteWebSession(signal?: AbortSignal): Promise<void> {
   }
 }
 
+export interface MetricsText {
+  /** The Prometheus text exposition body. */
+  text: string;
+}
+
+/** The server's Prometheus exposition. Authenticated like every other
+ *  data route: the bearer key, or the loopback session cookie. */
+export async function getMetricsText(signal?: AbortSignal): Promise<MetricsText> {
+  let res: Response;
+  try {
+    res = await fetch("/metrics", { signal, headers: authHeaders() });
+  } catch (err) {
+    if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
+    throw new ApiError("Server unreachable.", "network", 0);
+  }
+  if (!res.ok) throw await toApiError(res);
+  return { text: await res.text() };
+}
+
 export function listModels(signal?: AbortSignal): Promise<ModelList> {
   return getJson<ModelList>("/v1/models", true, signal);
 }

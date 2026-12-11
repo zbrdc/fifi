@@ -55,6 +55,9 @@
             <button id="auth-trigger" class="btn-subtle" type="button">API key</button>
             <a id="server-version-link" class="version-link" href="#about" title="Connection &amp; endpoints">About</a>
           </div>
+          <div class="sidebar-footer-row">
+            <button id="status-bar-toggle" class="btn-subtle" type="button" aria-pressed="true" title="Show or hide the live status bar">Live status bar</button>
+          </div>
           <div id="theme-segmented" class="segmented segmented-compact" role="group" aria-label="Appearance">
             <button type="button" data-theme-choice="system" aria-pressed="false">System</button>
             <button type="button" data-theme-choice="light" aria-pressed="false">Light</button>
@@ -111,6 +114,7 @@
           <section id="view-trace" class="view" aria-label="Token trace" hidden></section>
           <section id="view-about" class="view" aria-label="About" hidden></section>
         </main>
+        <footer id="status-bar" class="status-bar" role="region" aria-label="Live engine status" hidden></footer>
       </div>
     </div>
     <div id="live-region" class="sr-only" aria-live="polite"></div>

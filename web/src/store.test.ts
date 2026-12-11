@@ -53,6 +53,9 @@ test("valid stored settings pass through unchanged", () => {
     theme: "dark",
     model: "fifi-8b",
     inspectorOpen: true,
+    statusBar: false,
+    statusRange: "1h",
+    metricsIntervalSec: 15,
     drawer: {
       temperature: 0.2,
       topP: 0.9,
@@ -68,6 +71,9 @@ test("valid stored settings pass through unchanged", () => {
     theme: "dark",
     model: "fifi-8b",
     inspectorOpen: true,
+    statusBar: false,
+    statusRange: "1h",
+    metricsIntervalSec: 15,
     drawer: {
       temperature: 0.2,
       topP: 0.9,
@@ -79,6 +85,21 @@ test("valid stored settings pass through unchanged", () => {
       recordTrace: true,
     },
   });
+});
+
+test("status bar settings coerce to the contract", () => {
+  const kept = coerceSettings({ statusBar: false, statusRange: "2m", metricsIntervalSec: 30, drawer: baseDrawer });
+  strictEqual(kept.statusBar, false);
+  strictEqual(kept.statusRange, "2m");
+  strictEqual(kept.metricsIntervalSec, 30);
+  const wrong = coerceSettings({ statusBar: "no", statusRange: "7d", metricsIntervalSec: 2, drawer: baseDrawer });
+  strictEqual(wrong.statusBar, true);
+  strictEqual(wrong.statusRange, defaultSettings.statusRange);
+  strictEqual(wrong.metricsIntervalSec, defaultSettings.metricsIntervalSec);
+  const absent = coerceSettings({ drawer: baseDrawer });
+  strictEqual(absent.statusBar, true);
+  strictEqual(absent.statusRange, defaultSettings.statusRange);
+  strictEqual(absent.metricsIntervalSec, defaultSettings.metricsIntervalSec);
 });
 
 test("explicitly saved legacy sampling numbers (e.g. temperature 0.7, topP 1) are preserved", () => {

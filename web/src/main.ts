@@ -7,6 +7,7 @@ import { createWebSession, deleteWebSession, type Model } from "./api";
 import { AboutView, applyTheme } from "./about";
 import { ChatView } from "./chat";
 import { Drawer } from "./drawer";
+import { MetricsController } from "./metrics/controller";
 import {
   LiveStore,
   formatModelOption,
@@ -79,6 +80,10 @@ function main(): void {
   const authClose = el<HTMLButtonElement>("auth-bar-close");
   const authTrigger = el<HTMLButtonElement>("auth-trigger");
   const versionLink = el<HTMLAnchorElement>("server-version-link");
+  const statusBarHost = el<HTMLElement>("status-bar");
+  const statusBarToggle = el<HTMLButtonElement>("status-bar-toggle");
+  // Explicit rollback: ?statusbar=0 hides the bar whatever the saved setting says.
+  const statusBarOff = new URLSearchParams(window.location.search).get("statusbar") === "0";
 
   const about = new AboutView(el<HTMLElement>("view-about"));
   const monitor = new MonitorView(el<HTMLElement>("view-monitor"));
@@ -189,6 +194,27 @@ function main(): void {
 
   const liveStore = new LiveStore();
 
+  const metrics = new MetricsController({
+    host: statusBarHost,
+    enabled: loadSettings().statusBar && !statusBarOff,
+    range: loadSettings().statusRange,
+    intervalSec: loadSettings().metricsIntervalSec,
+    announce,
+    openMonitor: () => {
+      window.location.hash = "#monitor";
+    },
+    onRangeChange: (range) => saveSettings({ ...loadSettings(), statusRange: range }),
+    onIntervalChange: (sec) => saveSettings({ ...loadSettings(), metricsIntervalSec: sec }),
+  });
+
+  function syncStatusBarToggle(): void {
+    statusBarToggle.setAttribute("aria-pressed", String(loadSettings().statusBar && !statusBarOff));
+  }
+
+  statusBarToggle.addEventListener("click", () => {
+    saveSettings({ ...loadSettings(), statusBar: !loadSettings().statusBar });
+  });
+
   function renderTelemetryStrip(snap: LiveSnapshot): void {
     const modelId = loadSettings().model;
     const speed =
@@ -256,6 +282,7 @@ function main(): void {
 
   function applySnapshot(snap: LiveSnapshot): void {
     latestSnapshot = snap;
+    if (snap.healthOk && !snap.unauthorized) metrics.retry();
     chat.setOffline(!snap.healthOk);
     renderPicker(snap.models, snap.unauthorized, snap);
     syncEngineContext(snap);
@@ -673,12 +700,18 @@ function main(): void {
   onSettingsChange((settings) => {
     applyTheme(settings.theme);
     syncThemeButtons(settings.theme);
+    metrics.setEnabled(settings.statusBar && !statusBarOff);
+    metrics.setRange(settings.statusRange);
+    metrics.setIntervalSec(settings.metricsIntervalSec);
+    syncStatusBarToggle();
   });
 
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) void triggerRefresh(false);
   });
 
+  metrics.start();
+  syncStatusBarToggle();
   applyHashRoute();
   drawer.restoreDocked(loadSettings().inspectorOpen);
   void renderChatList();

@@ -51,7 +51,40 @@ After you enter the key:
 - Sessions are kept strictly in server memory (revoked immediately on `Forget` / `DELETE /v1/web-session` or when `fifisrv` restarts), with a 2-hour idle timeout and an 8-hour maximum lifetime.
 - Cookie-authenticated requests enforce loopback peer checks and same-origin `Origin` / `Sec-Fetch-Site` validation. API clients sending `Authorization: Bearer` continue to authenticate directly with no behavior change.
 
-## 4. Frontend development workflow
+## 4. Live status bar
+
+The status bar sits under every view and shows live facts from the server's Prometheus endpoint (`GET /metrics`): decode and prefill throughput, live and queued jobs, admission rate, and GPU power. Each fact carries a sparkline over the selected range (**2 min**, **10 min**, **1 hour**). Select a fact to open Monitor.
+
+The bar reads `/metrics` with the same authentication as every other data route (the bearer key or the loopback session cookie). A fact disappears when the server does not publish its metric; it never shows zero for something that was not measured.
+
+How the readings are taken:
+
+- A rate uses only adjacent scrapes. A missing metric or a first sighting leaves a gap; a rate is never computed across time the page did not observe.
+- A counter that decreases is treated as a reset. The rate stays, and the fact's tooltip says how many resets the window contains.
+- Figures summed across engines add per-engine readings. If one engine has no reading, the sum shows `—` rather than an under-count.
+- Samples older than three poll intervals (at least 15 s) are stale: the bar says so and the tooltip names the last sample's age.
+
+### Status bar settings
+
+These settings are stored in the browser (`fifi-settings` in `localStorage`), not in the server configuration.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `statusBar` | `true` | Shows the status bar and polls `/metrics`. The **Live status bar** button in the sidebar footer turns it off or on. |
+| `statusRange` | `10m` | Window the trends and rate averages cover: `2m`, `10m`, or `1h`. |
+| `metricsIntervalSec` | `5` | Seconds between scrapes while the tab is visible (5 to 60). The diagnostics panel offers 5, 10, and 30 s. |
+
+Polling pauses while the tab is hidden, backs off after a failure (up to one minute), and stops when the server refuses the key or does not publish `/metrics`. It starts again by itself once the session is accepted.
+
+For an explicit rollback without changing the saved setting, open the page with `?statusbar=0`.
+
+### Diagnostics panel
+
+The **Metrics** button in the status bar opens the pipeline's own cost: poll interval, scrape count and size, fetch, parse, store-update, and render times (last, median, maximum), the series and samples retained, the bytes the history holds, the JS heap where the browser exposes it, and the number of elements in the bar. `window.__fifiMetricsDiagnostics()` returns the same snapshot.
+
+History is bounded: only the families the bar reads are retained, each series keeps at most 732 samples (one hour at the shortest interval), a series unseen for an hour is dropped, and at most 256 series are kept.
+
+## 5. Frontend development workflow
 
 During UI development, run `fifisrv` on `127.0.0.1:18791` and start Vite's dev server in a second terminal from the repository root:
 

@@ -10,6 +10,7 @@ export default defineConfig({
       "/health": engineTarget,
       "/ready": engineTarget,
       "/v1": engineTarget,
+      "/metrics": engineTarget,
     },
   },
   preview: {
@@ -19,6 +20,7 @@ export default defineConfig({
       "/health": engineTarget,
       "/ready": engineTarget,
       "/v1": engineTarget,
+      "/metrics": engineTarget,
     },
   },
 });

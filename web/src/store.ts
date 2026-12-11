@@ -24,10 +24,18 @@ export interface DrawerSettings {
 
 export type ThemeChoice = "system" | "light" | "dark";
 
+/** Window the status bar's trends and rate averages cover. */
+export type StatusRange = "2m" | "10m" | "1h";
+
 export interface Settings {
   theme: ThemeChoice;
   model: string;
   inspectorOpen: boolean;
+  /** Shows the live status bar and polls /metrics. */
+  statusBar: boolean;
+  statusRange: StatusRange;
+  /** Seconds between /metrics scrapes while the tab is visible. */
+  metricsIntervalSec: number;
   drawer: DrawerSettings;
 }
 
@@ -35,6 +43,9 @@ export const defaultSettings: Settings = {
   theme: "system",
   model: "",
   inspectorOpen: false,
+  statusBar: true,
+  statusRange: "10m",
+  metricsIntervalSec: 5,
   drawer: {
     temperature: null,
     topP: null,
@@ -75,6 +86,10 @@ export function coerceSettings(raw: unknown): Settings {
     theme: themeOf(root["theme"]),
     model: stringOf(root["model"], defaultSettings.model),
     inspectorOpen: root["inspectorOpen"] === true,
+    // The bar is on unless it was explicitly turned off.
+    statusBar: root["statusBar"] !== false,
+    statusRange: statusRangeOf(root["statusRange"]),
+    metricsIntervalSec: boundedIntegerOf(root["metricsIntervalSec"], defaultSettings.metricsIntervalSec, 5, 60),
     drawer: {
       // Preserve explicitly saved numeric overrides (including 0); null/unset falls back to model default.
       temperature: optionalBoundedNumberOf(drawer["temperature"], 0, 2),
@@ -117,6 +132,10 @@ function optionalTopKOf(value: unknown): number | null {
 function boundedIntegerOf(value: unknown, fallback: number, min: number, max: number): number {
   if (typeof value !== "number" || !Number.isInteger(value)) return fallback;
   return value < min || value > max ? fallback : value;
+}
+
+function statusRangeOf(value: unknown): StatusRange {
+  return value === "2m" || value === "10m" || value === "1h" ? value : defaultSettings.statusRange;
 }
 
 function themeOf(value: unknown): ThemeChoice {

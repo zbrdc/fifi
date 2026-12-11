@@ -39,6 +39,49 @@ const ROW = {
 };
 let sample = 0;
 let logPoll = 0;
+let metricsPoll = 0;
+let metricsRefuse = false;
+// The default stub is two engines and the eight families the bar reads.
+// FIFI_BROWSER_TEST_ENGINES and FIFI_BROWSER_TEST_FILLER scale it to a
+// realistic scrape for overhead measurements; the checks are unchanged.
+let tick = 0;
+const ENGINE_COUNT = Math.max(2, Number(process.env.FIFI_BROWSER_TEST_ENGINES ?? 2));
+const FILLER_FAMILIES = Math.max(0, Number(process.env.FIFI_BROWSER_TEST_FILLER ?? 0));
+const engineIds = Array.from({ length: ENGINE_COUNT }, (_, i) => "e" + (i + 1));
+const engineSeries = (name, type, value) =>
+  family(
+    name,
+    type,
+    engineIds.map((engine) => sampleLine(name, value(engine), { engine, model: "fake" }))
+  );
+const filler = Array.from({ length: FILLER_FAMILIES }, (_, i) =>
+  engineSeries("fifi_bench_family_" + i + "_total", "counter", () => tick * (i + 1))
+);
+// A Prometheus scrape whose decode counter drops once (a reset) and
+// whose queue and power figures come from two engines and two GPUs.
+const metricsText = () => {
+  metricsPoll += 1;
+  tick = metricsPoll;
+  const decode = tick < 3 ? tick * 100 : 50 + (tick - 3) * 100;
+  return [
+    ...filler,
+    "# HELP fifi_serving_decode_tokens_total Total generated decode tokens.",
+    "# TYPE fifi_serving_decode_tokens_total counter",
+    `fifi_serving_decode_tokens_total ${decode}`,
+    "# HELP fifi_serving_prefill_tokens_total Total freshly prefilled prompt tokens.",
+    "# TYPE fifi_serving_prefill_tokens_total counter",
+    `fifi_serving_prefill_tokens_total ${tick * 1000}`,
+    engineSeries("fifi_engine_live_jobs", "gauge", (engine) => (engine === "e1" ? 1 : engine === engineIds[engineIds.length - 1] ? 2 : 0)),
+    engineSeries("fifi_engine_queued_jobs", "gauge", (engine) => (engine === "e1" ? 1 : 0)),
+    engineSeries("fifi_sched_admitted_total", "counter", () => tick * 5),
+    engineSeries("fifi_sched_rejected_total", "counter", () => (tick >= 2 ? 2 : 0)),
+    "# HELP fifi_gpu_power_watts Current GPU board power draw in watts.",
+    "# TYPE fifi_gpu_power_watts gauge",
+    'fifi_gpu_power_watts{gpu="0",name="Test GPU"} 120.5',
+    'fifi_gpu_power_watts{gpu="1",name="Test GPU 2"} 79.5',
+    "",
+  ].join("\n");
+};
 const stub = (url) => {
   if (url.endsWith("/health") || url.endsWith("/ready")) return { body: { status: "ok" } };
   if (url.includes("/v1/models")) return { body: { object: "list", data: [{ id: "fake", object: "model", created: 1700000000, owned_by: "fifi", engines: [{ id: "e1", state: "ready", cache: { kv_bytes: 1024, prefix_hits: 3, prefix_misses: 1 } }] }] } };
@@ -99,6 +142,16 @@ const SSE = [
   "data: [DONE]\n\n",
 ].join("");
 
+function sampleLine(name, value, labels = {}) {
+  const entries = Object.entries(labels);
+  const labelText = entries.length === 0 ? "" : "{" + entries.map(([key, v]) => key + '="' + v + '"').join(",") + "}";
+  return name + labelText + " " + value;
+}
+
+function family(name, type, lines) {
+  return ["# HELP " + name + " " + name + " help text", "# TYPE " + name + " " + type, ...lines].join("\n");
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function waitFor(fn, label, timeout = 15000) {
   const start = Date.now();
@@ -155,6 +208,9 @@ try {
       }));
       if (request.url.includes("/v1/chat/completions")) {
         respond(200, "text/event-stream", SSE);
+      } else if (request.url.endsWith("/metrics")) {
+        if (metricsRefuse) respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
+        else respond(200, "text/plain; version=0.0.4", metricsText());
       } else {
         const hit = stub(request.url);
         if (hit) respond(200, "application/json", JSON.stringify(hit.body));
@@ -167,7 +223,7 @@ try {
   sessionId = attached.sessionId;
   await send("Page.enable");
   await send("Runtime.enable");
-  await send("Fetch.enable", { patterns: [{ urlPattern: BASE + "/v1/*" }, { urlPattern: BASE + "/health" }, { urlPattern: BASE + "/ready" }] });
+  await send("Fetch.enable", { patterns: [{ urlPattern: BASE + "/v1/*" }, { urlPattern: BASE + "/health" }, { urlPattern: BASE + "/ready" }, { urlPattern: BASE + "/metrics" }] });
   await send("Page.addScriptToEvaluateOnNewDocument", {
     source: "localStorage.setItem('fifi-settings', JSON.stringify({theme:'system', model:'fake', inspectorOpen:false, drawer:{temperature:null,topP:null,topK:null,maxTokens:2048,thinking:'default',systemMessage:'',recordTrace:false}}));",
   });
@@ -207,6 +263,86 @@ try {
   check("code copy button", await evaluate("!!document.querySelector('.code-block .code-copy')"));
   check("message copy action", await evaluate("[...document.querySelectorAll('.msg-copy')].some(b => b.textContent === 'Copy')"));
   check("regenerate action", await evaluate("[...document.querySelectorAll('.msg-copy')].some(b => b.textContent === 'Regenerate')"));
+
+  // Status bar: facts from /metrics, range selector, diagnostics, and the saved toggle.
+  await waitFor(() => evaluate("document.querySelectorAll('.status-fact').length === 5"), "status bar facts");
+  check("status bar shows decode, prefill, queue, admission and power", await evaluate(`(() => {
+    const ids = [...document.querySelectorAll('.status-fact')].map(b => b.dataset.fact);
+    return ['decode', 'prefill', 'queue', 'admission', 'power'].every(id => ids.includes(id));
+  })()`));
+  check("queue fact sums both engines", await evaluate(
+    "document.querySelector('.status-fact[data-fact=\"queue\"] .status-fact-value').textContent === '3 live · 1 queued'"
+  ));
+  check("power fact sums both GPUs", await evaluate(
+    "document.querySelector('.status-fact[data-fact=\"power\"] .status-fact-value').textContent === '200 W'"
+  ));
+  check("status bar is a labelled region and every fact has an accessible name", await evaluate(`(() => {
+    const bar = document.querySelector('#status-bar');
+    if (bar.getAttribute('role') !== 'region' || !bar.getAttribute('aria-label')) return false;
+    const facts = [...bar.querySelectorAll('.status-fact')];
+    return facts.length === 5 && facts.every(b => (b.getAttribute('aria-label') || '').includes('Open Monitor') && b.title.length > 0);
+  })()`));
+  check("range selector is a labelled group with one pressed option", await evaluate(`(() => {
+    const group = document.querySelector('.status-range');
+    const buttons = [...group.querySelectorAll('button')];
+    return group.getAttribute('role') === 'group' && group.getAttribute('aria-label') === 'Trend range'
+      && buttons.length === 3 && buttons.filter(b => b.getAttribute('aria-pressed') === 'true').length === 1;
+  })()`));
+  await waitFor(() => evaluate("document.querySelector('.status-fact[data-fact=\"decode\"] .status-fact-value').textContent !== '—'"), "decode rate");
+  check("decode rate renders once two scrapes exist", await evaluate(
+    "document.querySelector('.status-fact[data-fact=\"decode\"] .status-fact-value').textContent.endsWith('tok/s')"
+  ));
+  await evaluate(`document.querySelector('.status-range button[data-range="2m"]').click(); true`);
+  check("range selector marks the chosen range and saves it", await evaluate(`(() => {
+    const pressed = document.querySelector('.status-range button[data-range="2m"]').getAttribute('aria-pressed') === 'true';
+    return pressed && JSON.parse(localStorage.getItem('fifi-settings')).statusRange === '2m';
+  })()`));
+  await evaluate(`document.querySelector('.status-range button[data-range="10m"]').click(); true`);
+
+  await evaluate(`document.querySelector('.status-diag-toggle').click(); true`);
+  await waitFor(() => evaluate("!document.querySelector('#status-diag').hidden && document.querySelector('#status-diag').textContent.includes('Retained history')"), "diagnostics panel");
+  check("diagnostics panel reports the pipeline's own cost", await evaluate(`(() => {
+    const text = document.querySelector('#status-diag').textContent;
+    return ['State', 'Poll interval', 'Scrapes', 'Fetch', 'Parse', 'Store update', 'Status bar render', 'Retained history', 'JS heap', 'Status bar DOM']
+      .every(label => text.includes(label))
+      && document.querySelector('.status-diag-toggle').getAttribute('aria-expanded') === 'true';
+  })()`));
+  const diag = JSON.parse(await evaluate("JSON.stringify(window.__fifiMetricsDiagnostics())"));
+  check("diagnostics snapshot is bounded and numeric",
+    diag.retainedSeries > 0 && diag.retainedSeries <= 256 && diag.storeBytes > 0 && diag.scrapes >= 1
+      && diag.statusBarNodes > 0 && diag.intervalMs === 5000 && diag.state === "live",
+    JSON.stringify(diag));
+  await evaluate(`(() => {
+    const toggle = document.querySelector('.status-diag-toggle');
+    toggle.focus();
+    toggle.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    return true;
+  })()`);
+  check("Escape closes the diagnostics panel", await evaluate(
+    "document.querySelector('#status-diag').hidden && document.querySelector('.status-diag-toggle').getAttribute('aria-expanded') === 'false'"
+  ));
+
+  await waitFor(() => evaluate("document.querySelector('.status-fact[data-fact=\"decode\"]').title.includes('counter reset')"), "counter reset noted", 30000);
+  check("a counter reset is reported in the decode fact", await evaluate(
+    "document.querySelector('.status-fact[data-fact=\"decode\"] .status-fact-value').textContent !== '—'"
+  ));
+
+  await evaluate(`document.querySelector('#status-bar-toggle').click(); true`);
+  check("sidebar toggle hides the status bar and saves the choice", await evaluate(
+    "document.querySelector('#status-bar').hidden === true && JSON.parse(localStorage.getItem('fifi-settings')).statusBar === false"
+  ));
+  await evaluate(`document.querySelector('#status-bar-toggle').click(); true`);
+  check("sidebar toggle shows the status bar again", await evaluate("document.querySelector('#status-bar').hidden === false"));
+
+  // A refused key stops the poll; the next healthy snapshot starts it again.
+  metricsRefuse = true;
+  await waitFor(() => evaluate("document.querySelector('.status-state').textContent === 'Metrics need the API key'"), "metrics unauthorized", 20000);
+  check("a refused key is reported without stale figures", await evaluate(
+    "document.querySelector('#status-bar').dataset.state === 'unauthorized'"
+  ));
+  metricsRefuse = false;
+  await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'live'"), "metrics recovered", 20000);
+  check("the poll restarts once the session is accepted again", true);
 
   // Large paste becomes a chip, not textarea text.
   await evaluate(`(() => { const input = document.querySelector('#composer-input'); const text = Array.from({length: 40}, (_, i) => 'line ' + i).join('\\n'); const e = new ClipboardEvent('paste', {bubbles: true, cancelable: true}); Object.defineProperty(e, 'clipboardData', {value: {getData: (t) => t === 'text' ? text : '', files: []}}); input.dispatchEvent(e); return true; })()`);
@@ -372,6 +508,54 @@ try {
       && !!document.querySelector('.models-cache-toolbar')
       && !!removeBtn && !removeBtn.disabled;
   })()`));
+  // Contrast of the bar's text against its background, in both themes. The
+  // system preference is emulated, so the result does not depend on the host
+  // (headless Chromium here reports dark).
+  const contrast = `(() => {
+    const parse = (value) => (value.match(/[\\d.]+/g) || []).slice(0, 3).map(Number);
+    const lum = (rgb) => {
+      const [r, g, b] = rgb.map(v => { const c = v / 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const bgOf = (el) => {
+      for (let node = el; node; node = node.parentElement) {
+        const color = getComputedStyle(node).backgroundColor;
+        if (color && color !== 'transparent' && !color.startsWith('rgba(0, 0, 0, 0)')) return parse(color);
+      }
+      return [255, 255, 255];
+    };
+    const ratio = (el) => {
+      const a = lum(parse(getComputedStyle(el).color));
+      const b = lum(bgOf(el));
+      const [hi, lo] = a > b ? [a, b] : [b, a];
+      return (hi + 0.05) / (lo + 0.05);
+    };
+    const row = (selector) => {
+      const el = document.querySelector(selector);
+      return { ratio: ratio(el), color: getComputedStyle(el).color, bar: getComputedStyle(document.querySelector('#status-bar')).backgroundColor };
+    };
+    return JSON.stringify({
+      value: row('.status-fact-value'),
+      label: row('.status-fact-label'),
+      state: row('.status-state'),
+      range: row('.status-range button'),
+    });
+  })()`;
+  const scheme = async (value) => {
+    await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value }] });
+    await waitFor(() => evaluate(`!document.documentElement.dataset.theme && window.matchMedia('(prefers-color-scheme: ${value})').matches`), `${value} colour scheme`, 10000);
+    return JSON.parse(await evaluate(contrast));
+  };
+  const light = await scheme("light");
+  check("status bar text meets 4.5:1 contrast in the light theme", Object.values(light).every(v => v.ratio >= 4.5), JSON.stringify(light));
+  const dark = await scheme("dark");
+  check("status bar text meets 4.5:1 contrast in the dark theme", Object.values(dark).every(v => v.ratio >= 4.5), JSON.stringify(dark));
+  check("the two themes really differed", light.value.color !== dark.value.color && light.value.bar !== dark.value.bar);
+
+  // Explicit rollback: ?statusbar=0 hides the bar whatever is saved.
+  await send("Page.navigate", { url: BASE + "/?statusbar=0" });
+  await waitFor(() => evaluate("!!document.querySelector('#composer-input') && document.querySelector('#status-bar').hidden === true"), "status bar hidden by URL", 20000);
+  check("?statusbar=0 hides the status bar", await evaluate("document.querySelector('#status-bar').hidden === true"));
 } catch (err) {
   check("browser run completed", false, String(err).slice(0, 300));
   if (sessionId !== null) {
