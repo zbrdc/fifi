@@ -268,8 +268,10 @@ export function counterRate(
 ): RateReading {
   const selected = selectSeries(store, family, opts);
   const dropped = droppedOf(store, family, ctx);
-  if (selected.length === 0) return emptyRate(0, "absent", dropped);
+  // Losing track of series is said before anything else: a family with
+  // no series left has still lost coverage.
   if (store.hasOverflowed(family)) return emptyRate(selected.length, "overflow", dropped);
+  if (selected.length === 0) return emptyRate(0, "absent", dropped);
   if (!selected.every(isCounter)) return emptyRate(selected.length, "not_counter", dropped);
   const expected = selected.filter((view) => isExpected(view, toMs));
   if (expected.length === 0) return emptyRate(selected.length, "absent", dropped);
@@ -363,6 +365,12 @@ interface DroppedOwner {
   owner: string;
 }
 
+/** Whether the family, or a family its totals are checked against, has
+ *  lost track of the series it has seen. */
+function lostCoverage(store: SeriesStore, family: string, rule: CoverageRule | undefined): boolean {
+  return store.hasOverflowed(family) || (rule !== undefined && rule.alsoKnown.some((other) => store.hasOverflowed(other)));
+}
+
 /** An owner named by the rule's label. */
 function namedOwner(value: string): string {
   return "n\u0000" + value;
@@ -453,7 +461,7 @@ export function ratePoints(
   coverage?: CoverageRule
 ): Points {
   const selected = selectSeries(store, family, opts);
-  if (store.hasOverflowed(family)) return { times: [], values: [] };
+  if (lostCoverage(store, family, coverage)) return { times: [], values: [] };
   const owners = ownerMap(selected, coverage);
   const others = otherViews(store, coverage);
   const dropped = droppedOwners(store, family, coverage);
@@ -523,7 +531,7 @@ export function gaugePoints(
   coverage?: CoverageRule
 ): Points {
   const selected = selectSeries(store, family, opts);
-  if (store.hasOverflowed(family)) return { times: [], values: [] };
+  if (lostCoverage(store, family, coverage)) return { times: [], values: [] };
   const owners = ownerMap(selected, coverage);
   const others = otherViews(store, coverage);
   const dropped = droppedOwners(store, family, coverage);

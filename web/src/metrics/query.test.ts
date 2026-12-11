@@ -22,7 +22,7 @@ const CTX: ReadContext = { nowMs: 10_000, staleAfterMs: 30_000 };
 /** A read context whose clock is at the end of the window. */
 const at = (nowMs: number): ReadContext => ({ nowMs, staleAfterMs: 30_000 });
 
-function store(overrides: Partial<{ ttlMs: number }> = {}): SeriesStore {
+function store(overrides: Partial<{ ttlMs: number; maxSeries: number }> = {}): SeriesStore {
   const s = new SeriesStore({ capacity: 64, ttlMs: 3_600_000, maxSeries: 64, ...overrides });
   for (const name of ["c", "g", "h", "p", "s", "u", "u_total"]) s.watch(name);
   return s;
@@ -161,6 +161,18 @@ test("a bare series key does not stand for a named owner", () => {
   // The unlabelled series is gone at 80 s, and the labelled one does not
   // cover it.
   deepStrictEqual(gaugePoints(s, "g", {}, 0, 80_000, 8, "sum", { label: "e", alsoKnown: [] }).values, [3, null, null, null]);
+});
+
+test("an over-capacity counter says so even when no series is left", () => {
+  const s = store({ maxSeries: 1 });
+  feed(s, scrape(perEngine("c", "counter", { "1": 0, "2": 0 })), 1000);
+  // The next series takes the only place, so the counter family has no
+  // series left and has lost track of what it held.
+  feed(s, "p 1\n", 2000);
+  strictEqual(s.list("c").length, 0);
+  const reading = counterRate(s, "c", {}, 0, 2000, at(2000));
+  strictEqual(reading.perSecond, null);
+  strictEqual(reading.reason, "overflow");
 });
 
 test("a rate total has no value at times when an owner known from another family is uncovered", () => {

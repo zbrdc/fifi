@@ -513,7 +513,7 @@ test("an admission part with no rate of its own warns: interruption", () => {
   strictEqual(fact.tone, "warn");
 });
 
-test("an admission part with no rate of its own warns: over capacity", () => {
+test("an admission family over the series cap makes the fact's totals unknown", () => {
   const s = new SeriesStore({ capacity: 732, ttlMs: 3_600_000, maxSeries: 3 });
   for (const name of WATCHED) s.watch(name);
   const rejected = (engines: string[]) =>
@@ -527,12 +527,71 @@ test("an admission part with no rate of its own warns: over capacity", () => {
   feed(s, scrape(perEngine("fifi_sched_admitted_total", "counter", { e1: 0 }), rejected(["e1", "e2"])), 0);
   feed(s, scrape(perEngine("fifi_sched_admitted_total", "counter", { e1: 10 }), rejected(["e1", "e3"])), 10_000);
   const fact = buildStatusModel(input(s, 10_000)).facts.find((f) => f.id === "admission")!;
-  // The admitted figure is qualified, because the rejected family knows
-  // an engine that does not report admissions.
-  strictEqual(fact.value, "1.0 /s (admitted: 1 of 2 engines reporting)");
-  // The rejected part has no rate because its family is over capacity.
+  // The rejected family has lost track of the series it held, so the
+  // engines it has seen can no longer be told, and the admitted figure,
+  // which is checked against them, is unknown too.
+  strictEqual(fact.value, "—");
   ok(fact.detail.includes("rejected —"));
+  ok(fact.detail.includes("history is over capacity"));
   strictEqual(fact.tone, "warn");
+});
+
+test("a queue family that lost coverage makes the other family's total unknown", () => {
+  const s = new SeriesStore({ capacity: 732, ttlMs: 20_000, maxSeries: 2 });
+  for (const name of WATCHED) s.watch(name);
+  const limits = { staleAfterMs: 30_000, goneAfterMs: 500 };
+  const feedAt = (text: string, at: number) => s.ingest(parseExposition(text), at, limits);
+  const live = (values: Record<string, number>) => perEngine("fifi_engine_live_jobs", "gauge", values);
+  const queued = (values: Record<string, number>) => perEngine("fifi_engine_queued_jobs", "gauge", values);
+  const none = family("fifi_engine_live_jobs", "gauge", []);
+  // Two engines report live jobs, stop, and are evicted.
+  feedAt(scrape(live({ b1: 1, b2: 2 })), 0);
+  feedAt(scrape(none), 1_500);
+  feedAt(scrape(none), 20_500);
+  // A third reports live jobs once, and the queued family starts.
+  feedAt(scrape(live({ b3: 1 }), queued({ a1: 1 })), 20_501);
+  // The third is judged gone: the memory of dropped series outgrows its
+  // cap, and the live family loses track of what it has seen.
+  feedAt(scrape(queued({ a1: 1 })), 21_002);
+  strictEqual(s.hasOverflowed("fifi_engine_live_jobs"), true);
+  strictEqual(s.hasOverflowed("fifi_engine_queued_jobs"), false);
+  feedAt(scrape(queued({ a1: 1 })), 45_000);
+  const fact = buildStatusModel(input(s, 45_000)).facts.find((f) => f.id === "queue")!;
+  // The queued total is checked against the engines the live family has
+  // seen, so it cannot be shown as a whole total.
+  strictEqual(fact.value, "— live · — queued");
+  ok(fact.detail.includes("history is over capacity"));
+  strictEqual(fact.tone, "warn");
+  deepStrictEqual(fact.trend, []);
+  strictEqual(fact.trendLabel, "Queued jobs trend over the last 10 min: history is over capacity");
+});
+
+test("an admission family that lost coverage makes the fact's totals unknown", () => {
+  const s = new SeriesStore({ capacity: 732, ttlMs: 20_000, maxSeries: 2 });
+  for (const name of WATCHED) s.watch(name);
+  const limits = { staleAfterMs: 30_000, goneAfterMs: 500 };
+  const feedAt = (text: string, at: number) => s.ingest(parseExposition(text), at, limits);
+  const rejected = (values: Record<string, number>) => perEngine("fifi_sched_rejected_total", "counter", values);
+  const admitted = (value: number) => perEngine("fifi_sched_admitted_total", "counter", { a1: value });
+  const none = family("fifi_sched_rejected_total", "counter", []);
+  // Two engines report rejections, stop, and are evicted; a third
+  // reports once, and the memory of dropped series outgrows its cap.
+  feedAt(scrape(rejected({ r1: 0, r2: 0 })), 0);
+  feedAt(scrape(none), 1_500);
+  feedAt(scrape(none), 20_500);
+  feedAt(scrape(admitted(0), rejected({ r3: 0 })), 20_501);
+  feedAt(scrape(admitted(10)), 21_002);
+  strictEqual(s.hasOverflowed("fifi_sched_rejected_total"), true);
+  strictEqual(s.hasOverflowed("fifi_sched_admitted_total"), false);
+  const fact = buildStatusModel(input(s, 21_002)).facts.find((f) => f.id === "admission")!;
+  // The admitted figure is checked against the engines the rejected
+  // family has seen, so neither figure can be shown.
+  strictEqual(fact.value, "—");
+  ok(fact.detail.includes("rejected —"));
+  ok(fact.detail.includes("history is over capacity"));
+  strictEqual(fact.tone, "warn");
+  deepStrictEqual(fact.trend, []);
+  ok(fact.trendLabel.startsWith("Admissions trend over the last 10 min: history is over capacity"));
 });
 
 test("polling that has stopped shows no figure", () => {

@@ -336,7 +336,9 @@ function queueFact(input: StatusInput, range: RangeOption): StatusFact | null {
   const to = input.nowMs;
   const from = to - range.ms;
   const trendFamily = hasQueued ? queuedFamily : liveFamily;
-  const overCapacity = live.overflow || queued.overflow;
+  // Either family having lost coverage makes both totals unknown: each
+  // is checked against the engines the other has seen.
+  const overCapacity = store.hasOverflowed(liveFamily) || store.hasOverflowed(queuedFamily);
   // The trend is held to the same rule as the figure, at every time:
   // a time at which an engine the other family knows has no reading
   // here has no total, so the trend never shows a partial one.
@@ -362,12 +364,12 @@ function queueFact(input: StatusInput, range: RangeOption): StatusFact | null {
   const parts: string[] = [];
   let anyShown = false;
   if (hasLive) {
-    const shown = !live.overflow && live.value !== null;
+    const shown = !overCapacity && live.value !== null;
     anyShown = anyShown || shown;
     parts.push((shown ? String(live.value) : "—") + " live" + (shown && !sameScope ? scopeSuffix(liveScope, "live") : ""));
   }
   if (hasQueued) {
-    const shown = !queued.overflow && queued.value !== null;
+    const shown = !overCapacity && queued.value !== null;
     anyShown = anyShown || shown;
     parts.push(
       (shown ? String(queued.value) : "—") + " queued" + (shown && !sameScope ? scopeSuffix(queuedScope, "queued") : "")
@@ -430,6 +432,9 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
     label: "engine",
     alsoKnown: families.filter((name) => name !== family),
   });
+  // Each figure is checked against the engines the other families have
+  // seen, so one family having lost coverage makes them all unknown.
+  const lost = families.some((name) => store.hasOverflowed(name));
   // A family the server does not publish is left out rather than shown as zero.
   let partPartial = false;
   let partUnknown = false;
@@ -440,11 +445,11 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
     partPartial = partPartial || isPartial(partScope);
     // A published part with no rate of its own is not a reason to look
     // unconcerned.
-    partUnknown = partUnknown || reading.perSecond === null;
+    partUnknown = partUnknown || lost || reading.perSecond === null;
     return (
       label +
       " " +
-      (reading.perSecond === null
+      (lost || reading.perSecond === null
         ? "—"
         : formatRate(reading.perSecond, "/s") + scopeSuffix(partScope, label))
     );
@@ -453,7 +458,7 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
   // the tone.
   const parts = [part("fifi_sched_rejected_total", "rejected"), part("fifi_sched_deferred_total", "deferred")];
   const rejected = counterRate(store, "fifi_sched_rejected_total", {}, from, to, ctx);
-  const available = admitted.perSecond !== null;
+  const available = admitted.perSecond !== null && !lost;
   const partial = isPartial(scope) || partPartial || partUnknown;
   return {
     id: "admission",
@@ -469,7 +474,7 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
         : null,
       resetsText(admitted.resets),
       droppedText(admitted.dropped),
-      reasonText(admitted.reason),
+      lost ? OVER_CAPACITY : reasonText(admitted.reason),
     ]),
     tone: (rejected.perSecond ?? 0) > 0 || !available || partial ? "warn" : "normal",
     trend: points.values,
@@ -481,7 +486,7 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
       "per second",
       range,
       points.values,
-      admitted.reason === "overflow" ? OVER_CAPACITY : null,
+      admitted.reason === "overflow" || lost ? OVER_CAPACITY : null,
       scope
     ),
   };
