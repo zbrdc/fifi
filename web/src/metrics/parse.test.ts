@@ -92,15 +92,30 @@ test("counts unreadable lines and keeps the rest", () => {
 
 test("a sample whose timestamp cannot be read is not a sample", () => {
   const parsed = parseExposition(
-    ["good 1", "badts 2 NaN", "infts 3 1e999", "ok 4 1700000000000", "nots 5"].join("\n")
+    [
+      "good 1",
+      "badts 2 NaN",
+      "infts 3 1e999",
+      "hex 4 0x10",
+      "exp 5 1e3",
+      "frac 6 1.5",
+      "huge 7 1700000000000000000000",
+      "ok 8 1700000000000",
+      "plus 9 +1700000000000",
+      "nots 10",
+      'exemplar 11 1700000000000 # {trace_id="x"} 0.5',
+    ].join("\n")
   );
-  strictEqual(parsed.malformed, 2);
+  // Only a decimal integer is a timestamp; what follows one is ignored.
+  strictEqual(parsed.malformed, 6);
   deepStrictEqual(
     parsed.samples.map((sample) => [sample.name, sample.timestampMs]),
     [
       ["good", null],
       ["ok", 1_700_000_000_000],
+      ["plus", 1_700_000_000_000],
       ["nots", null],
+      ["exemplar", 1_700_000_000_000],
     ]
   );
 });

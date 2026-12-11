@@ -43,6 +43,8 @@ export interface ParsedScrape {
 }
 
 const NAME_RE = /^[a-zA-Z_:][a-zA-Z0-9_:]*$/;
+/** A timestamp in the exposition format: a decimal integer. */
+const TIMESTAMP_RE = /^[+-]?[0-9]+$/;
 const LABEL_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const FLOAT_RE = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 const SUFFIXES: ReadonlyArray<Exclude<SampleSuffix, null>> = ["bucket", "sum", "count"];
@@ -194,11 +196,14 @@ function readSample(line: string): RawSample | null {
   while (i < n && isSpace(line.charCodeAt(i))) i++;
   let timestampMs: number | null = null;
   if (i < n && line.charCodeAt(i) !== 35) {
-    const tsEnd = tokenEnd(line, i);
-    const ts = Number(line.slice(i, tsEnd));
-    // A timestamp that cannot be read leaves the sample's age unknown.
-    // It is not a sample without a timestamp, so it is not accepted.
-    if (!Number.isFinite(ts)) return null;
+    const token = line.slice(i, tokenEnd(line, i));
+    // The format's timestamp is a decimal integer. A token that is not
+    // one leaves the sample's age unknown; it is not a sample without a
+    // timestamp, so it is not accepted. Anything after the timestamp is
+    // an exemplar or trailing text, and is ignored.
+    if (!TIMESTAMP_RE.test(token)) return null;
+    const ts = Number(token);
+    if (!Number.isSafeInteger(ts)) return null;
     timestampMs = ts;
   }
   // Anything after the timestamp is an exemplar or trailing text; ignored.

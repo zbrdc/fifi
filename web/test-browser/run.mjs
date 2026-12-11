@@ -448,20 +448,26 @@ try {
   check("returning to the tab scrapes again", true);
 
   // Hiding the tab repaints at once, and so does returning to it: what
-  // was true of the last scrape is not shown as live in between.
-  const ratesNotShown = `(() => ['decode', 'prefill', 'admission'].every((id) => {
-    const value = document.querySelector('.status-fact[data-fact="' + id + '"] .status-fact-value');
-    return value !== null && value.textContent.includes('—');
-  }))()`;
+  // was true of the last scrape is not shown as live in between. Rates
+  // need two scrapes after an interruption, so wait until every figure
+  // has something current before hiding the tab.
+  await waitFor(() => evaluate(`(() => {
+    const values = [...document.querySelectorAll('.status-fact-value')].map((n) => n.textContent);
+    return values.length === 5 && values.every((v) => /\\d/.test(v));
+  })()`), "every figure current", 30000);
+  const interruptedWithNoFigure = `(() => {
+    const values = [...document.querySelectorAll('.status-fact-value')].map((n) => n.textContent);
+    return document.querySelector('#status-bar').dataset.state === 'interrupted'
+      && values.length === 5 && values.every((v) => v.includes('—') && !/\\d/.test(v));
+  })()`;
   await evaluate(hide);
-  check("hiding the tab repaints: no rate figure stays on screen", await evaluate(ratesNotShown));
+  check("hiding the tab ends the current readings at once", await evaluate(interruptedWithNoFigure));
   metricsHold = true;
   await evaluate(show);
   await sleep(500);
-  check("returning to the tab repaints before the scrape lands", await evaluate(ratesNotShown));
+  check("returning to the tab shows no figure until the next scrape lands", await evaluate(interruptedWithNoFigure));
   metricsHold = false;
   await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'live'"), "live after the held scrape", 20000);
-  await waitFor(() => evaluate("[...document.querySelectorAll('.status-fact-value')].some((n) => /\\d/.test(n.textContent))"), "figures after returning", 20000);
 
   // Returning to the tab is not a reason to retry a refused key.
   metricsRefuse = true;

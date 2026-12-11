@@ -98,6 +98,8 @@ export class MetricsController {
   private stateDetail: string | null = null;
   private terminal: FailureKind | null = null;
   private lastFailure: string | null = null;
+  /** Set when the tab is hidden; cleared by the next successful scrape. */
+  private paused = false;
   private announced: string | null = null;
   private freshTimer: number | null = null;
 
@@ -147,7 +149,9 @@ export class MetricsController {
         this.store.discontinue(this.now());
         this.poller.invalidate();
         // What is on screen was true of the last scrape, so it is
-        // repainted now rather than left to look live.
+        // repainted now rather than left to look live, and the bar says
+        // that observation is interrupted until a scrape succeeds.
+        this.paused = true;
         this.render(this.now(), "event");
       } else {
         // The figures on screen are older than they look until the next
@@ -273,6 +277,7 @@ export class MetricsController {
     this.diag.duplicates = parsed.duplicates;
     this.terminal = null;
     this.lastFailure = null;
+    this.paused = false;
     this.render(at, "scrape");
   }
 
@@ -300,6 +305,9 @@ export class MetricsController {
     if (!this.enabled) return "off";
     if (this.terminal === "unauthorized") return "unauthorized";
     if (this.terminal === "unsupported") return "unsupported";
+    // The tab was hidden: observation stopped, and has not resumed
+    // until a scrape succeeds.
+    if (this.paused) return "interrupted";
     const success = this.diag.lastSuccessAt;
     if (success === null) return this.lastFailure === null ? "starting" : "unavailable";
     // A failure ended the current readings; the next success restores them.
@@ -311,9 +319,11 @@ export class MetricsController {
     const t0 = performance.now();
     const state = this.currentState(at);
     const detail =
-      state === "unavailable" || state === "live" || state === "stale" || state === "interrupted"
-        ? this.lastFailure
-        : null;
+      state === "interrupted" && this.lastFailure === null
+        ? "tab was hidden"
+        : state === "unavailable" || state === "live" || state === "stale" || state === "interrupted"
+          ? this.lastFailure
+          : null;
     const model = buildStatusModel({
       store: this.store,
       nowMs: at,

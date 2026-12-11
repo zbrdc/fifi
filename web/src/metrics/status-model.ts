@@ -552,7 +552,8 @@ function stateText(input: StatusInput): string {
     case "live":
       return "Live · " + (age === null ? "just now" : formatAge(age) + " ago");
     case "interrupted":
-      // The last scrape failed, so nothing in the bar is current any more.
+      // The last scrape failed, or the tab was hidden, so nothing in
+      // the bar is current any more.
       return "Interrupted" + (lastSample === "" ? "" : " ·" + lastSample.slice(2)) + detail;
     case "stale":
       return "Stale · last sample " + (age === null ? "unknown" : formatAge(age) + " ago");
