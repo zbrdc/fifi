@@ -141,14 +141,30 @@ function trendLabel(
   unit: string,
   range: RangeOption,
   trend: readonly (number | null)[],
-  emptyNote: string | null = null
+  emptyNote: string | null = null,
+  scope: Scope | null = null
 ): string {
+  // A trend of a population that is not whole says so, as the figure does.
+  const coverage = scope !== null && isPartial(scope)
+    ? " (" + scope.reporting + " of " + scope.known + " " + scope.unit + " reporting)"
+    : "";
   const span = valueRange(trend);
   if (span === null) {
-    return label + " trend over the last " + range.label + ": " + (emptyNote ?? "no samples yet");
+    return label + " trend over the last " + range.label + ": " + (emptyNote ?? "no samples yet") + coverage;
   }
   const fmt = (v: number) => (v >= 1000 ? formatTokens(Math.round(v)) : v.toFixed(1));
-  return label + " trend over the last " + range.label + ": " + fmt(span.min) + " to " + fmt(span.max) + " " + unit;
+  return (
+    label +
+    " trend over the last " +
+    range.label +
+    ": " +
+    fmt(span.min) +
+    " to " +
+    fmt(span.max) +
+    " " +
+    unit +
+    coverage
+  );
 }
 
 function joinDetail(parts: ReadonlyArray<string | null>): string {
@@ -294,7 +310,14 @@ function rateFact(
     trendTimes: points.times,
     trendFrom: from,
     trendTo: to,
-    trendLabel: trendLabel(spec.label, spec.unit, range, trend, reading.reason === "overflow" ? OVER_CAPACITY : null),
+    trendLabel: trendLabel(
+      spec.label,
+      spec.unit,
+      range,
+      trend,
+      reading.reason === "overflow" ? OVER_CAPACITY : null,
+      scope
+    ),
   };
 }
 
@@ -318,10 +341,14 @@ function queueFact(input: StatusInput, range: RangeOption): StatusFact | null {
   // stopped reporting queued ones is missing from the queued total.
   const liveScope = scopeOf(store, liveFamily, hasQueued ? [queuedFamily] : [], "engine", ctx);
   const queuedScope = scopeOf(store, queuedFamily, hasLive ? [liveFamily] : [], "engine", ctx);
+  // With one family published there is nothing to compare, so its scope
+  // is the fact's scope.
   const sameScope =
-    liveScope.known === queuedScope.known &&
-    liveScope.reporting === queuedScope.reporting &&
-    liveScope.unit === queuedScope.unit;
+    !hasLive ||
+    !hasQueued ||
+    (liveScope.known === queuedScope.known &&
+      liveScope.reporting === queuedScope.reporting &&
+      liveScope.unit === queuedScope.unit);
   const absent = live.absent + queued.absent;
   const parts: string[] = [];
   let anyShown = false;
@@ -337,9 +364,12 @@ function queueFact(input: StatusInput, range: RangeOption): StatusFact | null {
       (shown ? String(queued.value) : "—") + " queued" + (shown && !sameScope ? scopeSuffix(queuedScope, "queued") : "")
     );
   }
-  const partial = isPartial(liveScope) || isPartial(queuedScope);
+  // A family the server does not publish is not part of the fact, so it
+  // cannot make the family that is published look degraded.
+  const partial = (hasLive && isPartial(liveScope)) || (hasQueued && isPartial(queuedScope));
   const complete = absent === 0 && !overCapacity && !partial;
   const shared = hasLive ? liveScope : queuedScope;
+  const trendScope = hasQueued ? queuedScope : liveScope;
   const value = parts.join(" · ") + (sameScope && anyShown ? scopeSuffix(shared) : "");
   return {
     id: "queue",
@@ -366,7 +396,8 @@ function queueFact(input: StatusInput, range: RangeOption): StatusFact | null {
       "jobs",
       range,
       points.values,
-      overCapacity ? OVER_CAPACITY : null
+      overCapacity ? OVER_CAPACITY : null,
+      trendScope
     ),
   };
 }
@@ -379,13 +410,21 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
   const from = to - range.ms;
   const ctx: ReadContext = { nowMs: input.nowMs, staleAfterMs: input.staleAfterMs };
   const admitted = counterRate(store, family, {}, from, to, ctx);
-  const scope = scopeOf(store, family, [], "engine", ctx);
+  // Each family is checked against the engines the other admission
+  // families have seen, so an engine that reports admissions but has
+  // never reported rejections is named in the rejection figure.
+  const families = [family, "fifi_sched_rejected_total", "fifi_sched_deferred_total"].filter((name) =>
+    published(store, name)
+  );
+  const scope = scopeOf(store, family, families.filter((name) => name !== family), "engine", ctx);
   const points = ratePoints(store, family, {}, from, to, MAX_POINTS);
   // A family the server does not publish is left out rather than shown as zero.
+  let partPartial = false;
   const part = (name: string, label: string): string | null => {
     if (!published(store, name)) return null;
     const reading = counterRate(store, name, {}, from, to, ctx);
-    const partScope = scopeOf(store, name, [], "engine", ctx);
+    const partScope = scopeOf(store, name, families.filter((other) => other !== name), "engine", ctx);
+    partPartial = partPartial || isPartial(partScope);
     return (
       label +
       " " +
@@ -396,7 +435,7 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
   };
   const rejected = counterRate(store, "fifi_sched_rejected_total", {}, from, to, ctx);
   const available = admitted.perSecond !== null;
-  const partial = isPartial(scope);
+  const partial = isPartial(scope) || partPartial;
   return {
     id: "admission",
     label: "Admission",
@@ -423,7 +462,8 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
       "per second",
       range,
       points.values,
-      admitted.reason === "overflow" ? OVER_CAPACITY : null
+      admitted.reason === "overflow" ? OVER_CAPACITY : null,
+      scope
     ),
   };
 }
@@ -454,7 +494,7 @@ function powerFact(input: StatusInput, range: RangeOption): StatusFact | null {
     trendTimes: points.times,
     trendFrom: from,
     trendTo: to,
-    trendLabel: trendLabel("GPU power", "W", range, points.values, power.overflow ? OVER_CAPACITY : null),
+    trendLabel: trendLabel("GPU power", "W", range, points.values, power.overflow ? OVER_CAPACITY : null, scope),
   };
 }
 

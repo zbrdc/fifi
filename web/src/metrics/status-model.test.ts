@@ -195,6 +195,8 @@ test("an engine missing from one queue family is not masked by the other", () =>
   strictEqual(first.value, "3 live · 1 queued (queued: 1 of 2 engines reporting)");
   strictEqual(first.detail, "live: all 2 engines · queued: 1 of 2 engines still reporting");
   strictEqual(first.tone, "warn");
+  // The trend is of the same population, and says so.
+  strictEqual(first.trendLabel, "Queued jobs trend over the last 10 min: 1.0 to 1.0 jobs (1 of 2 engines reporting)");
   // It reports, and the total is whole.
   feed(s, both({ e1: 1, e2: 1 }), 10_000);
   const whole = queue(10_000);
@@ -283,6 +285,39 @@ test("a series that is gone is named and no longer blocks the sum", () => {
   strictEqual(after.value, "1 live · 0 queued (1 of 2 engines reporting)");
   strictEqual(after.detail, "1 of 2 engines still reporting · 2 series dropped out in the last hour");
   strictEqual(after.tone, "warn");
+});
+
+test("an admission family that not every engine reports is qualified", () => {
+  const s = watchedStore();
+  // Both engines report admissions; only e1 has ever reported rejections.
+  const feedBoth = (at: number, admitted: number, rejected: number) =>
+    feed(
+      s,
+      scrape(
+        perEngine("fifi_sched_admitted_total", "counter", { e1: admitted, e2: admitted }),
+        perEngine("fifi_sched_rejected_total", "counter", { e1: rejected })
+      ),
+      at
+    );
+  feedBoth(0, 0, 0);
+  feedBoth(10_000, 10, 2);
+  const fact = buildStatusModel(input(s, 10_000)).facts.find((f) => f.id === "admission")!;
+  strictEqual(fact.value, "2.0 /s");
+  strictEqual(
+    fact.detail,
+    "10 min average · all engines · rejected 0.2 /s (rejected: 1 of 2 engines reporting) · observed 10 s of 10 min"
+  );
+  strictEqual(fact.tone, "warn");
+});
+
+test("a queue family the server does not publish does not degrade the other", () => {
+  const s = watchedStore();
+  feed(s, scrape(perEngine("fifi_engine_live_jobs", "gauge", { e1: 1, e2: 2 })), 10_000);
+  const fact = buildStatusModel(input(s, 10_000)).facts.find((f) => f.id === "queue")!;
+  strictEqual(fact.value, "3 live");
+  strictEqual(fact.detail, "all 2 engines");
+  strictEqual(fact.tone, "normal");
+  strictEqual(fact.trendLabel, "Live jobs trend over the last 10 min: 3.0 to 3.0 jobs");
 });
 
 test("admission turns warn when requests are rejected", () => {

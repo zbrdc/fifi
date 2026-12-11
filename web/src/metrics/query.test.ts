@@ -282,6 +282,21 @@ test("gaugePoints reduces across series and leaves incomplete times null", () =>
   deepStrictEqual(gaugePoints(s, "g", { match: { e: "2" } }, 0, 10_000, 100).values, [5, null]);
 });
 
+test("a gauge trend breaks at an interruption that shares the returning sample's time", () => {
+  const s = store();
+  feed(s, scrape(family("g", "gauge", ["g 1"])), 0);
+  feed(s, scrape(family("g", "gauge", ["g 5"])), 10_000);
+  // The interruption falls on the last sample's own time, so its marker
+  // is placed at the returning sample: the reading stays, and the line
+  // breaks before it.
+  s.discontinue(10_000);
+  feed(s, scrape(family("g", "gauge", ["g 9"])), 20_000);
+  deepStrictEqual(gaugePoints(s, "g", {}, 0, 20_000, 100, "sum"), {
+    times: [0, 10_000, 20_000, 20_000],
+    values: [1, 5, null, 9],
+  });
+});
+
 test("downsample buckets by time and keeps a hole a hole", () => {
   const points = (times: number[], values: (number | null)[]) => ({ times, values });
   // Two spans of 5 s.

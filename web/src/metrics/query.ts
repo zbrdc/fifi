@@ -415,28 +415,47 @@ export function gaugePoints(
   if (store.hasOverflowed(family)) return { times: [], values: [] };
   const allTimes = new Set<number>();
   const present = new Map<string, Map<number, number>>();
+  // Timestamps at which a gap marker shares its time with the sample
+  // that follows it: the reading is kept, and the line breaks before it.
+  const gapBefore = new Map<string, Set<number>>();
   for (const view of selected) {
     const { times, values } = view.window(fromMs, toMs);
     const samples = new Map<number, number>();
+    const gaps = new Set<number>();
     for (let i = 0; i < times.length; i++) {
       const at = times[i]!;
       allTimes.add(at);
-      if (Number.isFinite(values[i]!)) samples.set(at, values[i]!);
+      if (Number.isFinite(values[i]!)) {
+        samples.set(at, values[i]!);
+      } else if (i + 1 < times.length && times[i + 1] === at && Number.isFinite(values[i + 1]!)) {
+        gaps.add(at);
+      }
     }
     present.set(view.key, samples);
+    gapBefore.set(view.key, gaps);
   }
   const times = Array.from(allTimes).sort((a, b) => a - b);
-  const values = times.map((at) => {
+  const outTimes: number[] = [];
+  const outValues: (number | null)[] = [];
+  for (const at of times) {
     const bucket: number[] = [];
+    let broken = false;
     for (const view of selected) {
       if (!isExpected(view, at)) continue;
       const value = present.get(view.key)!.get(at);
-      if (value === undefined) return null;
+      if (value === undefined) break;
+      if (gapBefore.get(view.key)!.has(at)) broken = true;
       bucket.push(value);
     }
-    return bucket.length === 0 ? null : reduceValues(bucket, reduce);
-  });
-  return downsample({ times, values }, fromMs, toMs, maxPoints);
+    const whole = bucket.length > 0 && bucket.length === selected.filter((view) => isExpected(view, at)).length;
+    if (broken && whole) {
+      outTimes.push(at);
+      outValues.push(null);
+    }
+    outTimes.push(at);
+    outValues.push(bucket.length === 0 || !whole ? null : reduceValues(bucket, reduce));
+  }
+  return downsample({ times: outTimes, values: outValues }, fromMs, toMs, maxPoints);
 }
 
 export interface Bucket {

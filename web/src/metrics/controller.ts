@@ -178,6 +178,8 @@ export class MetricsController {
     if (ms === this.intervalMs) return;
     this.intervalMs = ms;
     this.poller.setIntervalMs(ms);
+    // An open diagnostics panel shows the interval that is now in force.
+    if (this.bar.isDiagnosticsOpen()) this.bar.updateDiagnostics(this.diagnostics());
   }
 
   /** Polls again after something changed that could fix a stopped poll.
