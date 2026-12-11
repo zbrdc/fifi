@@ -311,20 +311,34 @@ function authHeaders(): Record<string, string> {
   return key === "" ? {} : { Authorization: "Bearer " + key };
 }
 
-async function toApiError(res: Response): Promise<ApiError> {
-  let message = "HTTP " + res.status;
+/** How much of an error body is read for its wording; the rest is
+ *  cancelled. The status decides what the failure means. */
+const MAX_ERROR_BYTES = 64 * 1024;
+
+function apiErrorFrom(status: number, body: string): ApiError {
+  let message = "HTTP " + status;
   let code: ErrorCode | "network" = "backend_error";
   try {
-    const body = (await res.json()) as { error?: { message?: string; code?: ErrorCode } };
-    if (body.error !== undefined) {
-      if (body.error.message !== undefined) message = body.error.message;
-      if (body.error.code !== undefined) code = body.error.code;
+    const parsed = JSON.parse(body) as { error?: { message?: string; code?: ErrorCode } };
+    if (parsed.error !== undefined) {
+      if (parsed.error.message !== undefined) message = parsed.error.message;
+      if (parsed.error.code !== undefined) code = parsed.error.code;
     }
   } catch {
     // Non-JSON body keeps the HTTP status text.
   }
-  if (res.status === 401 && code !== "unauthorized") code = "unauthorized";
-  return new ApiError(message, code, res.status);
+  if (status === 401 && code !== "unauthorized") code = "unauthorized";
+  return new ApiError(message, code, status);
+}
+
+async function toApiError(res: Response): Promise<ApiError> {
+  let body = "";
+  try {
+    body = await res.text();
+  } catch {
+    // An unreadable body keeps the HTTP status text.
+  }
+  return apiErrorFrom(res.status, body);
 }
 
 async function getJson<T>(
@@ -424,14 +438,25 @@ export async function getMetricsText(signal?: AbortSignal, maxBytes = 4 * 1024 *
     if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
     throw new ApiError("Server unreachable.", "network", 0);
   }
-  if (!res.ok) throw await toApiError(res);
+  if (!res.ok) {
+    // An error body is bounded like a scrape: a failing server must not
+    // be able to stream an unbounded answer into the page either.
+    const body = await readBounded(res, MAX_ERROR_BYTES).catch(() => "");
+    throw apiErrorFrom(res.status, body);
+  }
+  return { text: await readBounded(res, maxBytes) };
+}
+
+/** Reads at most `maxBytes` of a response body as text, cancelling the
+ *  stream as soon as the limit is passed. */
+async function readBounded(res: Response, maxBytes: number): Promise<string> {
   const declared = Number(res.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) {
     await res.body?.cancel().catch(() => {});
     throw new MetricsTooLargeError(maxBytes);
   }
   const body = res.body;
-  if (body === null) return { text: await res.text() };
+  if (body === null) return res.text();
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let text = "";
@@ -451,7 +476,7 @@ export async function getMetricsText(signal?: AbortSignal, maxBytes = 4 * 1024 *
   } finally {
     reader.releaseLock();
   }
-  return { text };
+  return text;
 }
 
 export function listModels(signal?: AbortSignal): Promise<ModelList> {

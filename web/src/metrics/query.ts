@@ -18,6 +18,10 @@
  *   null with a reason, instead of silently under-reporting a total.
  * - Histogram buckets are additive, so bucket deltas are summed across
  *   engines before a quantile is taken. Quantiles are never averaged.
+ *   Every bucket of every engine must be current and report the same
+ *   bounds, and `_sum` and `_count` must cover the same engines.
+ * - A family that lost a series to the store's series cap has no
+ *   trustworthy total: its readings are null with the reason.
  *
  * Pure and DOM-free.
  */
@@ -53,9 +57,11 @@ export interface LatestReading {
   at: number | null;
   /** Series of this family that were judged gone in the last hour. */
   dropped: number;
+  /** The family lost a series to the series cap, so the sum is unknown. */
+  overflow: boolean;
 }
 
-export type RateReason = "absent" | "not_counter" | "insufficient" | "incomplete" | null;
+export type RateReason = "absent" | "not_counter" | "insufficient" | "incomplete" | "overflow" | null;
 
 export interface RateReading {
   perSecond: number | null;
@@ -91,7 +97,7 @@ export interface Delta {
   present: number;
 }
 
-export type QuantileReason = RateReason | "not_histogram" | "no_observations" | "no_inf_bucket";
+export type QuantileReason = RateReason | "not_histogram" | "no_observations" | "no_inf_bucket" | "mismatched";
 
 export interface QuantileReading {
   value: number | null;
@@ -117,7 +123,9 @@ export interface SeriesReading {
 }
 
 /** Window over which a series that left is still reported as dropped. */
-const RECENT_MS = 3_600_000;
+/** How long a series that dropped out is remembered as having been
+ *  part of a total. */
+export const DROPPED_WINDOW_MS = 3_600_000;
 
 function matches(view: SeriesView, opts: QueryOptions): boolean {
   if (opts.suffix !== undefined && opts.suffix !== "any" && view.suffix !== opts.suffix) return false;
@@ -141,7 +149,7 @@ export function isCounter(view: SeriesView): boolean {
 
 /** The newest scrape carried a usable sample, and it is not older than
  *  the staleness limit. */
-function isCurrent(view: SeriesView, ctx: ReadContext): boolean {
+export function isCurrent(view: SeriesView, ctx: ReadContext): boolean {
   return (
     view.current &&
     view.lastAt !== null &&
@@ -157,7 +165,7 @@ function isExpected(view: SeriesView, at: number): boolean {
 }
 
 function droppedOf(store: SeriesStore, family: string, ctx: ReadContext): number {
-  return store.droppedSince(family, ctx.nowMs - RECENT_MS);
+  return store.droppedSince(family, ctx.nowMs - DROPPED_WINDOW_MS);
 }
 
 /** Sum of the current value of every expected series. Null unless all of
@@ -179,7 +187,8 @@ export function latestSum(store: SeriesStore, family: string, opts: QueryOptions
     at = at === null ? view.lastAt : Math.max(at, view.lastAt!);
   }
   const complete = series > 0 && absent === 0;
-  return { value: complete ? value : null, series, absent, at, dropped: droppedOf(store, family, ctx) };
+  const overflow = store.hasOverflowed(family);
+  return { value: complete && !overflow ? value : null, series, absent, at, dropped: droppedOf(store, family, ctx), overflow };
 }
 
 /** One reading per selected series, never aggregated. Use this for a
@@ -253,6 +262,7 @@ export function counterRate(
   const selected = selectSeries(store, family, opts);
   const dropped = droppedOf(store, family, ctx);
   if (selected.length === 0) return emptyRate(0, "absent", dropped);
+  if (store.hasOverflowed(family)) return emptyRate(selected.length, "overflow", dropped);
   if (!selected.every(isCounter)) return emptyRate(selected.length, "not_counter", dropped);
   const expected = selected.filter((view) => isExpected(view, toMs));
   if (expected.length === 0) return emptyRate(selected.length, "absent", dropped);
@@ -316,10 +326,13 @@ export function downsample(values: ReadonlyArray<number | null>, maxPoints: numb
 }
 
 /** Per-interval rates for a sparkline, summed across the expected
- *  series at each sample time. A time is null when a series expected
- *  there has no pair ending at it: it is missing at that scrape, or it
- *  has just come back and needs one sample to re-establish a baseline.
- *  Buckets longer than the series keep their holes. */
+ *  series at each sample time. Every ring time in the window is on the
+ *  timeline, so a scrape at which nothing could be measured is a hole
+ *  rather than a join between the readings on either side. A time is
+ *  null when a series expected there has no pair ending at it: it is
+ *  missing at that scrape, or it has just come back and needs one
+ *  sample to re-establish a baseline. Buckets longer than the series
+ *  keep their holes. */
 export function ratePoints(
   store: SeriesStore,
   family: string,
@@ -329,37 +342,43 @@ export function ratePoints(
   maxPoints: number
 ): Points {
   const selected = selectSeries(store, family, opts);
-  const sums = new Map<number, number>();
-  const pairEnds = new Map<string, Set<number>>();
+  if (store.hasOverflowed(family)) return { times: [], values: [] };
+  const allTimes = new Set<number>();
+  const pairRates = new Map<string, Map<number, number>>();
   for (const view of selected) {
-    const ends = new Set<number>();
+    const rates = new Map<number, number>();
     const { times, values } = view.window(fromMs, toMs);
     let prev: number | null = null;
     let prevAt = 0;
     for (let i = 0; i < times.length; i++) {
-      const value = values[i]!;
       const at = times[i]!;
+      const value = values[i]!;
+      allTimes.add(at);
       if (!Number.isFinite(value)) {
         prev = null;
         continue;
       }
       if (prev !== null) {
         const increase = value >= prev ? value - prev : value;
-        sums.set(at, (sums.get(at) ?? 0) + increase / ((at - prevAt) / 1000));
-        ends.add(at);
+        rates.set(at, increase / ((at - prevAt) / 1000));
       }
       prev = value;
       prevAt = at;
     }
-    pairEnds.set(view.key, ends);
+    pairRates.set(view.key, rates);
   }
-  const times = Array.from(sums.keys()).sort((a, b) => a - b);
+  const times = Array.from(allTimes).sort((a, b) => a - b);
   const values = times.map((at) => {
+    let sum = 0;
+    let any = false;
     for (const view of selected) {
       if (!isExpected(view, at)) continue;
-      if (!pairEnds.get(view.key)!.has(at)) return null;
+      const rate = pairRates.get(view.key)!.get(at);
+      if (rate === undefined) return null;
+      sum += rate;
+      any = true;
     }
-    return sums.get(at)!;
+    return any ? sum : null;
   });
   return { times, values: downsample(values, maxPoints) };
 }
@@ -385,6 +404,7 @@ export function gaugePoints(
   reduce: Reduce = "sum"
 ): Points {
   const selected = selectSeries(store, family, opts);
+  if (store.hasOverflowed(family)) return { times: [], values: [] };
   const allTimes = new Set<number>();
   const present = new Map<string, Map<number, number>>();
   for (const view of selected) {
@@ -455,8 +475,31 @@ interface BucketResult {
   buckets: Bucket[];
   resets: number;
   incomplete: boolean;
+  mismatched: boolean;
+  overflow: boolean;
   found: boolean;
   notHistogram: boolean;
+}
+
+/** Identity of the series that owns a bucket or a `_sum` / `_count`
+ *  pair: every label except the ones that distinguish its samples. */
+function ownerKey(labels: ReadonlyArray<readonly [string, string]>, without: readonly string[]): string {
+  return labels
+    .filter(([name]) => !without.includes(name))
+    .map(([name, value]) => name + "=" + value)
+    .join(",");
+}
+
+/** A series can stand for the window only when the newest scrape
+ *  carried it and its pairs reach its newest sample. */
+function coversWindow(view: SeriesView, delta: Delta): boolean {
+  return view.current && delta.pairs > 0 && delta.lastPairAt === view.lastAt;
+}
+
+function sameMembers(a: Set<number>, b: Set<number>): boolean {
+  if (a.size !== b.size) return false;
+  for (const value of a) if (!b.has(value)) return false;
+  return true;
 }
 
 function bucketIncreases(
@@ -467,21 +510,47 @@ function bucketIncreases(
   toMs: number
 ): BucketResult {
   const selected = selectSeries(store, family, { ...opts, suffix: "bucket" });
+  const none: BucketResult = {
+    buckets: [],
+    resets: 0,
+    incomplete: false,
+    mismatched: false,
+    overflow: false,
+    found: selected.length > 0,
+    notHistogram: false,
+  };
+  if (store.hasOverflowed(family)) return { ...none, overflow: true };
   const acc = new Map<number, number>();
+  const owners = new Map<string, Set<number>>();
   let resets = 0;
   let incomplete = false;
   for (const view of selected) {
-    if (view.type !== "histogram") return { buckets: [], resets, incomplete, found: true, notHistogram: true };
+    if (view.type !== "histogram") return { ...none, notHistogram: true };
     if (!isExpected(view, toMs)) continue;
     const le = parseBound(labelValue(view.labels, "le"));
     if (Number.isNaN(le)) continue;
     const delta = seriesDelta(view, fromMs, toMs);
     resets += delta.resets;
-    if (delta.pairs === 0) {
+    if (!coversWindow(view, delta)) {
       incomplete = true;
       continue;
     }
+    const owner = ownerKey(view.labels, ["le"]);
+    let bounds = owners.get(owner);
+    if (bounds === undefined) {
+      bounds = new Set<number>();
+      owners.set(owner, bounds);
+    }
+    bounds.add(le);
     acc.set(le, (acc.get(le) ?? 0) + delta.total);
+  }
+  // Cumulative counts only add up when every engine reports the same
+  // bounds; otherwise the buckets describe different populations.
+  let reference: Set<number> | null = null;
+  let mismatched = false;
+  for (const bounds of owners.values()) {
+    if (reference === null) reference = bounds;
+    else if (!sameMembers(reference, bounds)) mismatched = true;
   }
   let running = 0;
   const buckets = Array.from(acc.entries())
@@ -491,7 +560,7 @@ function bucketIncreases(
       running = Math.max(running, count);
       return { le, count: running };
     });
-  return { buckets, resets, incomplete, found: selected.length > 0, notHistogram: false };
+  return { ...none, buckets, resets, incomplete, mismatched };
 }
 
 /** Quantile over the window's bucket increases, summed across engines
@@ -508,7 +577,9 @@ export function histogramQuantile(
   const empty: QuantileReading = { value: null, buckets: 0, observations: 0, resets: result.resets, reason: null };
   if (!result.found) return { ...empty, reason: "absent" };
   if (result.notHistogram) return { ...empty, reason: "not_histogram" };
+  if (result.overflow) return { ...empty, reason: "overflow" };
   if (result.incomplete) return { ...empty, buckets: result.buckets.length, reason: "incomplete" };
+  if (result.mismatched) return { ...empty, buckets: result.buckets.length, reason: "mismatched" };
   if (result.buckets.length === 0) return { ...empty, reason: "insufficient" };
   const last = result.buckets[result.buckets.length - 1]!;
   if (last.le !== Number.POSITIVE_INFINITY) return { ...empty, buckets: result.buckets.length, reason: "no_inf_bucket" };
@@ -518,6 +589,16 @@ export function histogramQuantile(
   return { value, buckets: result.buckets.length, observations, resets: result.resets, reason: null };
 }
 
+interface SuffixResult {
+  total: number;
+  resets: number;
+  owners: Set<string>;
+  found: boolean;
+  incomplete: boolean;
+  notHistogram: boolean;
+  overflow: boolean;
+}
+
 function suffixTotal(
   store: SeriesStore,
   family: string,
@@ -525,23 +606,35 @@ function suffixTotal(
   suffix: Exclude<SampleSuffix, null>,
   fromMs: number,
   toMs: number
-): { total: number; resets: number; found: boolean; incomplete: boolean; notHistogram: boolean } {
+): SuffixResult {
   const selected = selectSeries(store, family, { ...opts, suffix });
+  const none: SuffixResult = {
+    total: 0,
+    resets: 0,
+    owners: new Set<string>(),
+    found: selected.length > 0,
+    incomplete: false,
+    notHistogram: false,
+    overflow: false,
+  };
+  if (store.hasOverflowed(family)) return { ...none, overflow: true };
   let total = 0;
   let resets = 0;
   let incomplete = false;
+  const owners = new Set<string>();
   for (const view of selected) {
-    if (view.type !== "histogram") return { total, resets, incomplete, found: true, notHistogram: true };
+    if (view.type !== "histogram") return { ...none, notHistogram: true };
     if (!isExpected(view, toMs)) continue;
     const delta = seriesDelta(view, fromMs, toMs);
     resets += delta.resets;
-    if (delta.pairs === 0) {
+    if (!coversWindow(view, delta)) {
       incomplete = true;
       continue;
     }
+    owners.add(ownerKey(view.labels, []));
     total += delta.total;
   }
-  return { total, resets, found: selected.length > 0, incomplete, notHistogram: false };
+  return { ...none, total, resets, owners, incomplete };
 }
 
 /** Mean observation value over the window: increase of `_sum` divided
@@ -558,7 +651,13 @@ export function histogramMean(
   const empty: MeanReading = { mean: null, observations: 0, resets: sum.resets + count.resets, reason: null };
   if (!sum.found || !count.found) return { ...empty, reason: "absent" };
   if (sum.notHistogram || count.notHistogram) return { ...empty, reason: "not_histogram" };
+  if (sum.overflow || count.overflow) return { ...empty, reason: "overflow" };
   if (sum.incomplete || count.incomplete) return { ...empty, reason: "incomplete" };
+  // A mean over `_sum` divided by a `_count` from different engines is
+  // not a mean of anything.
+  if (sum.owners.size !== count.owners.size || Array.from(sum.owners).some((owner) => !count.owners.has(owner))) {
+    return { ...empty, reason: "mismatched" };
+  }
   if (count.total <= 0) return { ...empty, observations: count.total, reason: "no_observations" };
   return { mean: sum.total / count.total, observations: count.total, resets: empty.resets, reason: null };
 }

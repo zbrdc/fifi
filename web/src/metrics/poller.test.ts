@@ -104,6 +104,23 @@ test("start scrapes at once and schedules the next scrape at the interval", asyn
   strictEqual(h.clock.nextDue(), 10_000);
 });
 
+test("starting in a hidden tab scrapes nothing until the tab comes back", async () => {
+  const h = harness();
+  h.hidden = true;
+  h.poller.start();
+  await flush();
+  strictEqual(h.calls, 0);
+  // The schedule is kept, and each tick finds the tab still hidden.
+  strictEqual(h.clock.nextDue(), 5000);
+  h.clock.advance(5000);
+  await flush();
+  strictEqual(h.calls, 0);
+  h.hidden = false;
+  await h.poller.pollNow();
+  strictEqual(h.calls, 1);
+  strictEqual(h.scrapes.length, 1);
+});
+
 test("only one request runs at a time", async () => {
   let release: (value: ScrapeText) => void = () => {};
   const pending = new Promise<ScrapeText>((resolve) => {
@@ -132,6 +149,83 @@ test("a hidden tab skips the scrape and keeps the schedule", async () => {
   h.clock.advance(5000);
   await flush();
   strictEqual(h.scrapes.length, 2);
+});
+
+test("a response that arrives after stop is dropped", async () => {
+  let release: (value: ScrapeText) => void = () => {};
+  let pending = new Promise<ScrapeText>((resolve) => {
+    release = resolve;
+  });
+  let signal: AbortSignal | null = null;
+  const h = harness((s) => {
+    signal = s;
+    return pending;
+  });
+  h.poller.start();
+  strictEqual(h.calls, 1);
+  h.poller.stop();
+  strictEqual(signal!.aborted, true);
+  release({ text: "m 1\n" });
+  await pending;
+  await flush();
+  strictEqual(h.scrapes.length, 0);
+  deepStrictEqual(h.failures, []);
+  strictEqual(h.clock.nextDue(), null);
+  // The abandoned request does not hold up the next one.
+  pending = Promise.resolve({ text: "m 2\n" });
+  await h.poller.pollNow();
+  strictEqual(h.calls, 2);
+  strictEqual(h.scrapes.length, 1);
+});
+
+test("invalidating drops the answer in flight and clears the schedule", async () => {
+  let release: (value: ScrapeText) => void = () => {};
+  let pending = new Promise<ScrapeText>((resolve) => {
+    release = resolve;
+  });
+  const h = harness(() => pending);
+  h.poller.start();
+  strictEqual(h.calls, 1);
+  // The tab was hidden: the poller is still running, but this scrape
+  // belongs to before the interruption.
+  h.poller.invalidate();
+  release({ text: "m 1\n" });
+  await pending;
+  await flush();
+  strictEqual(h.scrapes.length, 0);
+  strictEqual(h.clock.nextDue(), null);
+  pending = Promise.resolve({ text: "m 2\n" });
+  await h.poller.pollNow();
+  strictEqual(h.scrapes.length, 1);
+  strictEqual(h.scrapes[0]!.text, "m 2\n");
+});
+
+test("the request is abandoned at its deadline", async () => {
+  const h = harness(
+    (signal) =>
+      new Promise<ScrapeText>((_, reject) => {
+        signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      })
+  );
+  const running = h.poller.pollNow();
+  h.clock.advance(4000);
+  await running;
+  deepStrictEqual(h.failures, ["timeout"]);
+  strictEqual(h.scrapes.length, 0);
+});
+
+test("an answer that ignores its deadline is still a timeout", async () => {
+  let release: (value: ScrapeText) => void = () => {};
+  const pending = new Promise<ScrapeText>((resolve) => {
+    release = resolve;
+  });
+  const h = harness(() => pending);
+  const running = h.poller.pollNow();
+  h.clock.advance(4000);
+  release({ text: "m 1\n" });
+  await running;
+  deepStrictEqual(h.failures, ["timeout"]);
+  strictEqual(h.scrapes.length, 0);
 });
 
 test("failures back off up to one minute", async () => {

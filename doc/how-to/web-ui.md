@@ -53,7 +53,7 @@ After you enter the key:
 
 ## 4. Live status bar
 
-The status bar sits under every view and shows live facts from the server's Prometheus endpoint (`GET /metrics`): decode and prefill throughput, live and queued jobs, admission rate, and GPU power. Each fact carries a sparkline over the selected range (**2 min**, **10 min**, **1 hour**). Select a fact to open Monitor.
+The status bar sits under every view and shows facts from the server's Prometheus endpoint (`GET /metrics`): completed decode and prefill token rates, live and queued jobs, admission rate, and GPU power. Each fact carries a sparkline over the selected range (**2 min**, **10 min**, **1 hour**). Select a fact to open Monitor.
 
 The bar is **off until you turn it on** with the **Live status bar** button in the sidebar footer. The choice is saved in the browser.
 
@@ -61,14 +61,17 @@ The bar reads `/metrics` with the same authentication as every other data route 
 
 ### How the readings are taken
 
-- A rate uses only adjacent scrapes. A missing metric, a first sighting, or a silence longer than three poll intervals leaves a gap; a rate is never computed across time the page did not observe.
+- **Completed decode** and **Completed prefill** are rates of finished work. The server adds a request's tokens to its counters when the request completes, so a generation that is still running is not in the figure until it finishes, and the trend steps when requests do.
+- A rate uses only adjacent scrapes. A missing metric, a first sighting, or a silence longer than three poll intervals leaves a gap; a rate is never computed across time the page did not observe. The trend shows the gap as a break rather than joining the readings on either side.
 - A counter that decreases is treated as a reset. The rate stays, and the fact's tooltip says how many resets the window contains.
 - Each series is divided by the time its own pairs cover, so an engine seen for ten seconds of a ten-minute window is not divided by another engine's span. The tooltip says how much of the window was observed.
 - A figure summed across engines is shown only when every engine has a current reading. If one is missing, the fact reads `—` and the tooltip says how many series have no current sample; it never shows a partial total as the total.
-- A series that stays absent for longer than a minute (three staleness limits at longer intervals) is treated as gone: it leaves the sum, and the tooltip says how many series dropped out in the last hour. If it reports again, it counts again.
-- Samples older than three poll intervals (at least 15 s) are stale: the fact reads `—` and the bar says so.
-- Any interruption (a failed fetch, a hidden tab, switching the bar off) ends the current readings. When observation resumes, every series starts a new baseline, so the bar reads `—` until there is something current to show.
-- Histogram quantiles interpolate Prometheus buckets, `+Inf` included, and bucket increases are summed across engines first. Summary quantiles stay per series.
+- A series that stays absent for longer than a minute (three staleness limits at longer intervals) is treated as gone and leaves the sum. The bar cannot tell an engine that left from one whose metric went missing, so the figure is labelled for what it is: `1 live · 0 queued (1 of 2 engines reporting)`, with the tooltip saying how many series dropped out in the last hour. If the series reports again, it counts again.
+- Samples older than three poll intervals (at least 15 s) are stale: the fact reads `—` and the bar says so. A series whose samples are all stale is still known, so it keeps its family's total unknown rather than dropping out of it.
+- If more than 256 series are seen, the least recently seen is dropped and the store can no longer tell which series are missing. Every fact that reads an affected family then reads `—` with `history is over capacity` in its tooltip, for as long as the page lives.
+- Any interruption (a failed fetch, a hidden tab, switching the bar off) ends the current readings, and a scrape that was already on its way is discarded rather than taken as an observation after the interruption. When observation resumes, every series starts a new baseline, so the bar reads `—` until there is something current to show.
+- A failed scrape is reported at once as **Interrupted**, with the age of the last sample and the reason; the bar does not keep saying "Live" while its figures are no longer current. It recovers by itself with the next successful scrape.
+- Histogram quantiles interpolate Prometheus buckets, `+Inf` included, and bucket increases are summed across engines first. Every bucket of every engine must be in the newest scrape and every engine must report the same bounds; a mean needs `_sum` and `_count` from the same engines. Otherwise the reading is refused with its reason. Summary quantiles stay per series.
 
 ### Status bar settings
 
@@ -80,7 +83,7 @@ These settings are stored in the browser (`fifi-settings` in `localStorage`), no
 | `statusRange` | `10m` | Window the trends and rate averages cover: `2m`, `10m`, or `1h`. |
 | `metricsIntervalSec` | `5` | Seconds between scrapes while the tab is visible (5 to 60). The diagnostics panel offers 5, 10, and 30 s. |
 
-Polling pauses while the tab is hidden and backs off after a failure (up to one minute). It stops when the server refuses the key or does not publish `/metrics`; the bar then shows no figures and a **Retry** button. The poll starts again by itself only for what could fix it: a key the server has just accepted, or a different server version. A missing route is otherwise left alone until **Retry**, until the bar is switched off and on, or until the page is reloaded.
+Polling pauses while the tab is hidden and backs off after a failure (up to one minute). It stops when the server refuses the key or does not publish `/metrics`; the bar then shows no figures and a **Retry** button. The poll starts again by itself only for what could fix it: a key the server has just accepted, or a different server version. A missing route is otherwise left alone until **Retry**, until the bar is switched off and on, or until the page is reloaded. Coming back to the tab resumes a running poll but does not retry a refused key or a missing route.
 
 For an explicit rollback without changing the saved setting, open the page with `?statusbar=0`.
 
@@ -88,7 +91,7 @@ For an explicit rollback without changing the saved setting, open the page with 
 
 The **Metrics** button in the status bar opens the pipeline's own cost: poll interval, scrape count and size, fetch, parse, store-update, and view-model-plus-render times (last, median, maximum), the cost of the once-a-second freshness pass, the series and samples retained, the bytes the history holds, the JS heap of the whole page where the browser exposes it, and the number of elements in the bar. `window.__fifiMetricsDiagnostics()` returns the same snapshot.
 
-History is bounded: only the families the bar reads are retained, each series keeps at most 732 samples (one hour at the shortest interval), a series unseen for an hour is dropped, at most 256 series are kept, and a scrape larger than 4 MiB is cancelled while it is being read.
+History is bounded: only the families the bar reads are retained, each series keeps at most 732 samples (one hour at the shortest interval), a series unseen for an hour is dropped, at most 256 series are kept, and a scrape larger than 4 MiB is cancelled while it is being read. An error body is read up to 64 KiB and the rest is cancelled; the HTTP status decides what the failure means.
 
 ## 5. Frontend development workflow
 

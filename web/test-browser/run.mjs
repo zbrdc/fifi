@@ -42,6 +42,9 @@ let logPoll = 0;
 let metricsPoll = 0;
 let metricsRefuse = false;
 let metricsDropEngine = false;
+let metricsFail = false;
+let metricsHold = false;
+let metricsRequests = 0;
 // The default stub is two engines and the eight families the bar reads.
 // FIFI_BROWSER_TEST_ENGINES and FIFI_BROWSER_TEST_FILLER scale it to a
 // realistic scrape for overhead measurements; the checks are unchanged.
@@ -218,8 +221,16 @@ try {
       if (request.url.includes("/v1/chat/completions")) {
         respond(200, "text/event-stream", SSE);
       } else if (request.url.endsWith("/metrics")) {
-        if (metricsRefuse) respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
-        else respond(200, "text/plain; version=0.0.4", metricsText());
+        metricsRequests += 1;
+        const reply = () => {
+          if (metricsRefuse) respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
+          else if (metricsFail) respond(503, "application/json", JSON.stringify({ error: { message: "metrics unavailable", code: "backend_error" } }));
+          else respond(200, "text/plain; version=0.0.4", metricsText());
+        };
+        // On request, the answer is held so a scrape can be in flight
+        // while the tab is hidden.
+        if (metricsHold) setTimeout(reply, 2500);
+        else reply();
       } else {
         const hit = stub(request.url);
         if (hit) respond(200, "application/json", JSON.stringify(hit.body));
@@ -317,8 +328,10 @@ try {
   })()`));
   await evaluate(`document.querySelector('.status-range button[data-range="10m"]').click(); true`);
 
-  await evaluate(`document.querySelector('.status-diag-toggle').click(); true`);
-  await waitFor(() => evaluate("!document.querySelector('#status-diag').hidden && document.querySelector('#status-diag').textContent.includes('Retained history')"), "diagnostics panel");
+  check("the diagnostics panel is filled as it opens", await evaluate(`(() => {
+    document.querySelector('.status-diag-toggle').click();
+    return !document.querySelector('#status-diag').hidden && document.querySelector('#status-diag').textContent.includes('Retained history');
+  })()`));
   check("diagnostics panel reports the pipeline's own cost", await evaluate(`(() => {
     const text = document.querySelector('#status-diag').textContent;
     return ['State', 'Poll interval', 'Scrapes', 'Fetch', 'Parse', 'Store update', 'View model + render', 'Freshness tick', 'Retained history', 'Page JS heap', 'Status bar DOM']
@@ -392,6 +405,64 @@ try {
   await evaluate(`document.querySelector('.status-retry').click(); true`);
   await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'live'"), "metrics recovered by Retry", 20000);
   check("Retry starts the poll again and hides itself", await evaluate("document.querySelector('.status-retry').hidden === true"));
+
+  // The server counts tokens when a request finishes, so the facts say so.
+  check("token facts are labelled as completed-request rates", await evaluate(`(() => {
+    const decode = document.querySelector('.status-fact[data-fact="decode"]');
+    const prefill = document.querySelector('.status-fact[data-fact="prefill"]');
+    return decode.querySelector('.status-fact-label').textContent === 'Completed decode'
+      && prefill.querySelector('.status-fact-label').textContent === 'Completed prefill'
+      && decode.title.includes('counted when a request finishes')
+      && prefill.title.includes('counted when a request finishes');
+  })()`));
+
+  // A failed scrape ends the current readings at once.
+  metricsFail = true;
+  await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'interrupted'"), "metrics interrupted", 20000);
+  check("a failed scrape is reported as interrupted, with no figure left", await evaluate(`(() => {
+    const values = [...document.querySelectorAll('.status-fact-value')].map(n => n.textContent);
+    return document.querySelector('.status-state').textContent.startsWith('Interrupted')
+      && values.length === 5 && values.every(v => v.includes('—') && !/\\d/.test(v));
+  })()`));
+  metricsFail = false;
+  await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'live'"), "metrics recovered after a failure", 20000);
+  check("the bar recovers by itself after a transient failure", true);
+
+  // A scrape that was already on its way when the tab was hidden is not
+  // ingested as an observation after the interruption.
+  const hide = `(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); return true; })()`;
+  const show = `(() => { Object.defineProperty(document, 'hidden', { get: () => false, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); return true; })()`;
+  const scrapesBeforeHide = JSON.parse(await evaluate("JSON.stringify(window.__fifiMetricsDiagnostics())")).scrapes;
+  const requestsBeforeHide = metricsRequests;
+  metricsHold = true;
+  await waitFor(() => metricsRequests > requestsBeforeHide, "a scrape in flight");
+  await evaluate(hide);
+  metricsHold = false;
+  await sleep(3500);
+  check("a scrape in flight when the tab is hidden is dropped", await evaluate(
+    `window.__fifiMetricsDiagnostics().scrapes === ${scrapesBeforeHide}`
+  ));
+  await evaluate(show);
+  await waitFor(() => evaluate(`window.__fifiMetricsDiagnostics().scrapes > ${scrapesBeforeHide}`), "scrape after returning to the tab", 20000);
+  await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'live'"), "live after returning", 20000);
+  check("returning to the tab scrapes again", true);
+
+  // Returning to the tab is not a reason to retry a refused key.
+  metricsRefuse = true;
+  await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'unauthorized'"), "metrics unauthorized again", 20000);
+  const requestsAtStop = metricsRequests;
+  for (let i = 0; i < 2; i++) {
+    await evaluate(hide);
+    await sleep(300);
+    await evaluate(show);
+    await sleep(300);
+  }
+  await sleep(12000);
+  check("returning to the tab does not retry a refused key",
+    metricsRequests === requestsAtStop && (await evaluate("document.querySelector('#status-bar').dataset.state === 'unauthorized'")));
+  metricsRefuse = false;
+  await evaluate(`document.querySelector('.status-retry').click(); true`);
+  await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'live'"), "metrics recovered by Retry again", 20000);
 
   // Large paste becomes a chip, not textarea text.
   await evaluate(`(() => { const input = document.querySelector('#composer-input'); const text = Array.from({length: 40}, (_, i) => 'line ' + i).join('\\n'); const e = new ClipboardEvent('paste', {bubbles: true, cancelable: true}); Object.defineProperty(e, 'clipboardData', {value: {getData: (t) => t === 'text' ? text : '', files: []}}); input.dispatchEvent(e); return true; })()`);

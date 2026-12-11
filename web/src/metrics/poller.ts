@@ -4,6 +4,11 @@
  * Terminal outcomes (the key was refused, the route does not exist)
  * stop the timer until the caller starts the poller again.
  *
+ * Every interruption (stop, or `invalidate` when the tab is hidden)
+ * abandons the request that is in flight: its answer described a
+ * moment before the interruption and must not be ingested as an
+ * observation after it.
+ *
  * Pure and DOM-free: timers, the clock, and the fetch are injected.
  */
 
@@ -21,7 +26,6 @@ export interface PollerDeps {
   isHidden: () => boolean;
   onScrape: (text: string, fetchedAt: number, fetchMs: number) => void;
   onFailure: (kind: FailureKind, message: string) => void;
-  timeout?: (ms: number) => AbortSignal;
 }
 
 export interface PollerOptions {
@@ -42,6 +46,10 @@ export class MetricsPoller {
   private timer: number | null = null;
   private running = false;
   private inFlight = false;
+  private inFlightAbort: AbortController | null = null;
+  /** Bumped by every interruption, so a late answer can tell that it
+   *  belongs to a request that has been abandoned. */
+  private generation = 0;
   private consecutiveFailures = 0;
 
   constructor(deps: PollerDeps, options: PollerOptions) {
@@ -60,16 +68,34 @@ export class MetricsPoller {
     if (this.running) this.schedule(this.intervalMs);
   }
 
-  /** Begin polling; the first scrape runs immediately. */
+  /** Begin polling; the first scrape runs immediately, unless the tab
+   *  is hidden, in which case nothing is scraped until it comes back. */
   start(): void {
     if (this.running) return;
     this.running = true;
     this.consecutiveFailures = 0;
+    if (this.deps.isHidden()) {
+      this.schedule(this.intervalMs);
+      return;
+    }
     void this.pollNow();
   }
 
   stop(): void {
     this.running = false;
+    this.invalidate();
+  }
+
+  /**
+   * Abandons the request in flight and clears the schedule without
+   * stopping the poller: the caller decides when it resumes. A
+   * response that arrives after this is dropped.
+   */
+  invalidate(): void {
+    this.generation++;
+    this.inFlightAbort?.abort();
+    this.inFlightAbort = null;
+    this.inFlight = false;
     this.clear();
   }
 
@@ -78,10 +104,23 @@ export class MetricsPoller {
     if (this.inFlight) return;
     this.clear();
     this.inFlight = true;
+    const generation = this.generation;
     const started = this.deps.now();
+    const controller = new AbortController();
+    this.inFlightAbort = controller;
+    let timedOut = false;
+    const timeoutId = this.deps.setTimer(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.requestTimeoutMs);
     try {
-      const timeout = this.deps.timeout ?? AbortSignal.timeout;
-      const scrape = await this.deps.fetchText(timeout(this.requestTimeoutMs));
+      const scrape = await this.deps.fetchText(controller.signal);
+      if (generation !== this.generation) return;
+      if (timedOut) {
+        // The answer ignored its deadline; it is still a timeout.
+        this.fail("timeout", "request timed out");
+        return;
+      }
       if (scrape.text.length > this.maxChars) {
         this.fail("oversized", "scrape larger than " + this.maxChars + " characters");
         return;
@@ -89,10 +128,15 @@ export class MetricsPoller {
       this.consecutiveFailures = 0;
       this.deps.onScrape(scrape.text, this.deps.now(), this.deps.now() - started);
     } catch (err) {
-      this.fail(classify(err), err instanceof Error ? err.message : String(err));
+      if (generation !== this.generation) return;
+      this.fail(timedOut ? "timeout" : classify(err), timedOut ? "request timed out" : err instanceof Error ? err.message : String(err));
     } finally {
-      this.inFlight = false;
-      if (this.running) this.schedule(this.nextDelayMs());
+      this.deps.clearTimer(timeoutId);
+      if (generation === this.generation) {
+        this.inFlight = false;
+        this.inFlightAbort = null;
+        if (this.running) this.schedule(this.nextDelayMs());
+      }
     }
   }
 
@@ -133,7 +177,8 @@ export class MetricsPoller {
  *  API client's, so it is matched by name, status, and code rather than
  *  by importing it here. */
 function classify(err: unknown): FailureKind {
-  // AbortSignal.timeout rejects with a TimeoutError, not an AbortError.
+  // An abort that reaches here is the request timeout; an abandoned
+  // request is dropped before it is classified.
   if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) return "timeout";
   const { code, status } = err as { code?: unknown; status?: unknown };
   if (code === "metrics_too_large") return "oversized";

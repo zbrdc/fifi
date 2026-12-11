@@ -16,6 +16,8 @@ export interface StatusBarHooks {
   onInterval: (seconds: number) => void;
   /** The reader asked for another attempt after polling stopped. */
   onRetry: () => void;
+  /** The diagnostics panel was opened; fill it before it paints. */
+  onDiagnosticsOpen: () => void;
 }
 
 /** Poll intervals the diagnostics panel offers, in seconds. */
@@ -145,6 +147,7 @@ export class StatusBar {
     if (this.diagPanel.hidden) {
       this.diagPanel.hidden = false;
       this.diagToggle.setAttribute("aria-expanded", "true");
+      this.hooks.onDiagnosticsOpen();
     } else {
       this.closeDiagnostics();
     }

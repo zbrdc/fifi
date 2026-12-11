@@ -38,10 +38,14 @@ export class RollingStats {
   }
 
   snapshot(): StageStats {
+    // While the ring is filling, the populated slots start at zero; once
+    // it is full, the oldest sample sits at the write position.
+    const length = this.ring.length;
+    const oldest = this.size < length ? 0 : this.head;
     const recent: number[] = [];
-    for (let i = 0; i < this.size; i++) recent.push(this.ring[(this.head + i) % this.ring.length]!);
+    for (let i = 0; i < this.size; i++) recent.push(this.ring[(oldest + i) % length]!);
     recent.sort((a, b) => a - b);
-    const last = this.size === 0 ? 0 : this.ring[(this.head + this.ring.length - 1) % this.ring.length]!;
+    const last = this.size === 0 ? 0 : this.ring[(this.head + length - 1) % length]!;
     const middle = Math.floor(recent.length / 2);
     const median =
       recent.length === 0
@@ -57,6 +61,8 @@ export type MetricsState =
   | "off"
   | "starting"
   | "live"
+  /** A scrape failed since the last success: nothing is current. */
+  | "interrupted"
   | "stale"
   | "unavailable"
   | "unauthorized"

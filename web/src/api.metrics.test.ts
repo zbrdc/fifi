@@ -102,6 +102,64 @@ test("a declared length over the limit is refused before the body is read", asyn
   strictEqual(cancelled, true);
 });
 
+test("an error body is bounded like a scrape", async () => {
+  let cancelled = false;
+  let produced = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      produced++;
+      // Never ends: only the limit stops the read.
+      controller.enqueue(new Uint8Array(16 * 1024).fill(65));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  await withFetch(
+    async () => new Response(body, { status: 500 }),
+    async () => {
+      await rejects(
+        getMetricsText(),
+        (err: unknown) => err instanceof ApiError && err.status === 500 && err.code === "backend_error"
+      );
+    }
+  );
+  strictEqual(cancelled, true);
+  ok(produced <= 8, "read " + produced + " chunks of 16 KiB for a 64 KiB error limit");
+});
+
+test("the status decides what an error means when its body cannot be read", async () => {
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(16 * 1024).fill(65));
+    },
+    cancel() {},
+  });
+  await withFetch(
+    async () => new Response(body, { status: 401 }),
+    async () => {
+      await rejects(
+        getMetricsText(),
+        (err: unknown) => err instanceof ApiError && err.code === "unauthorized" && err.status === 401
+      );
+    }
+  );
+});
+
+test("a small error body still supplies its wording", async () => {
+  await withFetch(
+    async () =>
+      new Response(JSON.stringify({ error: { message: "no such route", code: "not_found" } }), { status: 404 }),
+    async () => {
+      await rejects(
+        getMetricsText(),
+        (err: unknown) =>
+          err instanceof ApiError && err.code === "not_found" && err.message === "no such route" && err.status === 404
+      );
+    }
+  );
+});
+
 test("a refused key and an unreachable server keep the API client's error classes", async () => {
   await withFetch(
     async () =>

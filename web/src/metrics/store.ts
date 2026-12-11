@@ -15,6 +15,10 @@
  * - gone: the series has been absent for longer than `goneAfterMs`. It is
  *   no longer expected in a sum, and the family remembers that it left.
  *
+ * The series cap never drops a series quietly: a family that lost one
+ * to the cap is remembered as over capacity, and its sums stay unknown
+ * because the UI can no longer tell which series are missing.
+ *
  * Two samples form a rate pair only when they are adjacent in the ring
  * and no further apart than `maxPairMs`. A longer silence, or an explicit
  * `discontinue()`, puts a marker between them, so the next sample starts
@@ -105,6 +109,8 @@ export interface StoreStats {
   gone: number;
   /** Series remembered as having left, within the time-to-live. */
   dropped: number;
+  /** Families that lost a series to the series cap. */
+  overflowed: number;
 }
 
 interface SeriesRecord {
@@ -130,6 +136,7 @@ interface SeriesRecord {
 interface DroppedRecord {
   family: string;
   at: number;
+  labels: ReadonlyArray<readonly [string, string]>;
 }
 
 const SERIES_OVERHEAD_BYTES = 256;
@@ -190,6 +197,7 @@ function toView(rec: SeriesRecord): SeriesView {
 export class SeriesStore {
   private readonly records = new Map<string, SeriesRecord>();
   private readonly dropped = new Map<string, DroppedRecord>();
+  private readonly overflowed = new Set<string>();
   private readonly watched = new Set<string>();
   private readonly capacity: number;
   private readonly ttlMs: number;
@@ -236,6 +244,23 @@ export class SeriesStore {
     return count;
   }
 
+  /** The label sets of those series, so a fact can say which engines or
+   *  GPUs stopped reporting. */
+  droppedLabels(family: string, sinceMs: number): ReadonlyArray<readonly [string, string]>[] {
+    const out: ReadonlyArray<readonly [string, string]>[] = [];
+    for (const entry of this.dropped.values()) {
+      if (entry.family === family && entry.at >= sinceMs) out.push(entry.labels);
+    }
+    return out;
+  }
+
+  /** True once the series cap has dropped a series of this family. The
+   *  store can no longer tell which series are missing, so the family's
+   *  sums must not be presented as totals. */
+  hasOverflowed(family: string): boolean {
+    return this.overflowed.has(family);
+  }
+
   stats(): StoreStats {
     let samples = 0;
     let bytes = 0;
@@ -254,6 +279,7 @@ export class SeriesStore {
       watched: this.watched.size,
       gone,
       dropped: this.dropped.size,
+      overflowed: this.overflowed.size,
     };
   }
 
@@ -313,8 +339,11 @@ export class SeriesStore {
     let rec = this.records.get(key);
     if (rec === undefined) {
       if (this.records.size >= this.maxSeries) {
-        this.dropOldest();
-        report.evicted++;
+        const dropped = this.dropOldest();
+        if (dropped !== null) {
+          this.overflowed.add(dropped.family);
+          report.evicted++;
+        }
       }
       rec = {
         key,
@@ -327,7 +356,9 @@ export class SeriesStore {
         values: new Float64Array(this.capacity),
         head: 0,
         size: 0,
-        firstAt: null,
+        // The series counts as known from the scrape that first carried
+        // it, even when that sample turns out to be too old to use.
+        firstAt: atMs,
         lastAt: null,
         lastValue: null,
         lastRingAt: Number.NEGATIVE_INFINITY,
@@ -363,7 +394,6 @@ export class SeriesStore {
       report.discontinuities++;
     }
     append(rec, at, sample.value);
-    if (rec.firstAt === null) rec.firstAt = at;
     rec.lastAt = at;
     rec.lastValue = sample.value;
     rec.current = true;
@@ -388,7 +418,7 @@ export class SeriesStore {
       rec.current = false;
       if (rec.lastAt !== null && rec.goneAt === null && atMs - rec.lastAt > goneAfterMs) {
         rec.goneAt = atMs;
-        this.dropped.set(rec.key, { family: rec.family, at: atMs });
+        this.dropped.set(rec.key, { family: rec.family, at: atMs, labels: rec.labels });
         report.gone++;
       }
     }
@@ -401,8 +431,15 @@ export class SeriesStore {
         report.evicted++;
       }
     }
+    // The memory of a dropped series is kept for its own time-to-live
+    // after it was judged gone, however long its samples lasted.
+    for (const [key, entry] of this.dropped) {
+      if (atMs - entry.at > this.ttlMs) this.dropped.delete(key);
+    }
     while (this.records.size > this.maxSeries) {
-      this.dropOldest();
+      const dropped = this.dropOldest();
+      if (dropped === null) break;
+      this.overflowed.add(dropped.family);
       report.evicted++;
     }
     for (const [key, entry] of Array.from(this.dropped)) {
@@ -418,7 +455,7 @@ export class SeriesStore {
     }
   }
 
-  private dropOldest(): void {
+  private dropOldest(): SeriesRecord | null {
     let oldest: SeriesRecord | null = null;
     for (const rec of this.records.values()) {
       if (oldest === null || (rec.lastAt ?? Number.NEGATIVE_INFINITY) < (oldest.lastAt ?? Number.NEGATIVE_INFINITY)) {
@@ -426,5 +463,6 @@ export class SeriesStore {
       }
     }
     if (oldest !== null) this.records.delete(oldest.key);
+    return oldest;
   }
 }

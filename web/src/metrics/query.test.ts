@@ -40,8 +40,15 @@ function perEngine(name: string, type: string, values: Record<string, number>): 
 test("latestSum adds current series and is unknown when one is absent", () => {
   const s = store();
   feed(s, scrape(perEngine("g", "gauge", { "1": 2, "2": 3 })), 9000);
-  deepStrictEqual(latestSum(s, "g", {}, CTX), { value: 5, series: 2, absent: 0, at: 9000, dropped: 0 });
-  deepStrictEqual(latestSum(s, "g", { match: { e: "2" } }, CTX), { value: 3, series: 1, absent: 0, at: 9000, dropped: 0 });
+  deepStrictEqual(latestSum(s, "g", {}, CTX), { value: 5, series: 2, absent: 0, at: 9000, dropped: 0, overflow: false });
+  deepStrictEqual(latestSum(s, "g", { match: { e: "2" } }, CTX), {
+    value: 3,
+    series: 1,
+    absent: 0,
+    at: 9000,
+    dropped: 0,
+    overflow: false,
+  });
   // e2 stops reporting; the all-engine total is unknown, not 4.
   feed(s, scrape(perEngine("g", "gauge", { "1": 4 })), 39_000);
   deepStrictEqual(latestSum(s, "g", {}, { nowMs: 40_000, staleAfterMs: 30_000 }), {
@@ -50,6 +57,7 @@ test("latestSum adds current series and is unknown when one is absent", () => {
     absent: 1,
     at: 39_000,
     dropped: 0,
+    overflow: false,
   });
   // Past the gone limit e2 leaves the sum, and the reading says one left.
   feed(s, scrape(perEngine("g", "gauge", { "1": 5 })), 70_000);
@@ -59,6 +67,7 @@ test("latestSum adds current series and is unknown when one is absent", () => {
     absent: 0,
     at: 70_000,
     dropped: 1,
+    overflow: false,
   });
 });
 
@@ -198,10 +207,66 @@ test("ratePoints gives per-interval rates and holes at gaps", () => {
   feed(s, scrape(perEngine("c", "counter", { "1": 20 })), 20_000);
   feed(s, scrape(perEngine("c", "counter", { "1": 30, "2": 60 })), 30_000);
   const points = ratePoints(s, "c", {}, 0, 30_000, 100);
-  deepStrictEqual(points.times, [10_000, 20_000, 30_000]);
-  // The second engine is missing at 20 s and needs a sample at 30 s to
-  // re-establish a baseline, so both times are holes.
-  deepStrictEqual(points.values, [4, null, null]);
+  // The first sample is a baseline, so there is no rate at 0. The second
+  // engine is missing at 20 s and needs a sample at 30 s to re-establish
+  // a baseline, so both times are holes.
+  deepStrictEqual(points.times, [0, 10_000, 20_000, 30_000]);
+  deepStrictEqual(points.values, [null, 4, null, null]);
+});
+
+test("a rate trend does not bridge an interruption", () => {
+  const one = (value: number) => scrape(family("c", "counter", ["c " + value]));
+  const s = store();
+  feed(s, one(0), 0);
+  feed(s, one(10), 10_000);
+  // The scrape at 20 s did not carry the counter; the sample at 30 s is
+  // a new baseline.
+  feed(s, scrape(family("u", "gauge", ["u 1"])), 20_000);
+  feed(s, one(30), 30_000);
+  deepStrictEqual(ratePoints(s, "c", {}, 0, 30_000, 100), {
+    times: [0, 10_000, 20_000, 30_000],
+    values: [null, 1, null, null],
+  });
+  // The same hole appears when polling itself was interrupted.
+  const t = store();
+  feed(t, one(0), 0);
+  feed(t, one(10), 10_000);
+  t.discontinue(20_000);
+  feed(t, one(30), 30_000);
+  deepStrictEqual(ratePoints(t, "c", {}, 0, 30_000, 100).values, [null, 1, null, null]);
+});
+
+test("a series seen only with stale samples still blocks the total", () => {
+  const s = store();
+  // The second engine's only sample carries a timestamp far older than
+  // the scrape that carried it.
+  feed(s, scrape(perEngine("g", "gauge", { "1": 2 }), sampleLine("g", 3, { e: "2" }, 0)), 100_000);
+  const sum = latestSum(s, "g", {}, { nowMs: 100_000, staleAfterMs: 30_000 });
+  strictEqual(sum.value, null);
+  strictEqual(sum.series, 1);
+  strictEqual(sum.absent, 1);
+});
+
+test("a family that outgrew the series cap has no total", () => {
+  const s = new SeriesStore({ capacity: 64, ttlMs: 3_600_000, maxSeries: 2 });
+  s.watch("g");
+  s.watch("c");
+  feed(s, scrape(perEngine("g", "gauge", { "1": 1, "2": 2 })), 0);
+  feed(s, scrape(perEngine("g", "gauge", { "1": 1, "2": 2, "3": 3 })), 10_000);
+  strictEqual(s.hasOverflowed("g"), true);
+  strictEqual(s.hasOverflowed("c"), false);
+  const sum = latestSum(s, "g", {}, CTX);
+  strictEqual(sum.value, null);
+  strictEqual(sum.overflow, true);
+  strictEqual(counterRate(s, "g", {}, 0, 10_000, CTX).reason, "overflow");
+  deepStrictEqual(gaugePoints(s, "g", {}, 0, 10_000, 100, "sum"), { times: [], values: [] });
+  deepStrictEqual(ratePoints(s, "g", {}, 0, 10_000, 100), { times: [], values: [] });
+  // A family that fits is unaffected.
+  feed(s, scrape(perEngine("c", "counter", { "1": 0 })), 0);
+  feed(s, scrape(perEngine("c", "counter", { "1": 10 })), 10_000);
+  const rate = counterRate(s, "c", {}, 0, 10_000, CTX);
+  strictEqual(rate.perSecond, 1);
+  strictEqual(rate.reason, null);
 });
 
 test("gaugePoints reduces across series and leaves incomplete times null", () => {
@@ -297,6 +362,65 @@ test("a histogram without a +Inf bucket has no quantile", () => {
   strictEqual(reading.value, null);
   strictEqual(reading.reason, "no_inf_bucket");
   strictEqual(reading.buckets, 2);
+});
+
+test("a quantile needs every bucket current and the same bounds from every engine", () => {
+  // A bucket that is missing from the newest scrape is not in the window,
+  // even though its own last pair would otherwise reach the window end.
+  const t = store();
+  const three = (at: number, values: number[]) =>
+    family(
+      "h",
+      "histogram",
+      ["1", "2", "+Inf"].map((le, i) => sampleLine("h_bucket", at === 0 ? 0 : values[i]!, { engine: "1", le }))
+    );
+  const withoutTwo = (at: number, values: number[]) =>
+    family(
+      "h",
+      "histogram",
+      ["1", "+Inf"].map((le, i) => sampleLine("h_bucket", at === 0 ? 0 : values[i]!, { engine: "1", le }))
+    );
+  feed(t, scrape(three(0, [0, 0, 0])), 0);
+  feed(t, scrape(withoutTwo(10_000, [10, 30])), 10_000);
+  strictEqual(histogramQuantile(t, "h", {}, 0.5, 0, 10_000).reason, "incomplete");
+
+  // Engines that report different bounds describe different populations.
+  const u = store();
+  const engine1 = (at: number, values: number[]) =>
+    family(
+      "h",
+      "histogram",
+      ["1", "2", "+Inf"].map((le, i) => sampleLine("h_bucket", at === 0 ? 0 : values[i]!, { engine: "1", le }))
+    );
+  const engine2 = (at: number, values: number[]) =>
+    family(
+      "h",
+      "histogram",
+      ["1", "+Inf"].map((le, i) => sampleLine("h_bucket", at === 0 ? 0 : values[i]!, { engine: "2", le }))
+    );
+  feed(u, scrape(engine1(0, [0, 0, 0]), engine2(0, [0, 0])), 0);
+  feed(u, scrape(engine1(10_000, [10, 20, 30]), engine2(10_000, [5, 5])), 10_000);
+  strictEqual(histogramQuantile(u, "h", {}, 0.5, 0, 10_000).reason, "mismatched");
+});
+
+test("a histogram mean needs _sum and _count from the same engines", () => {
+  const lines = (at: number, value: number, withSecondCount: boolean) =>
+    family("h", "histogram", [
+      sampleLine("h_sum", at === 0 ? 0 : value, { engine: "1" }),
+      sampleLine("h_count", at === 0 ? 0 : value, { engine: "1" }),
+      sampleLine("h_sum", at === 0 ? 0 : value, { engine: "2" }),
+      ...(withSecondCount ? [sampleLine("h_count", at === 0 ? 0 : value, { engine: "2" })] : []),
+    ]);
+  const matched = store();
+  feed(matched, scrape(lines(0, 0, true)), 0);
+  feed(matched, scrape(lines(10_000, 10, true)), 10_000);
+  strictEqual(histogramMean(matched, "h", {}, 0, 10_000).mean, 1);
+  // Engine 2 reports a sum but never a count: the ratio would be a mean
+  // of nothing.
+  const s = store();
+  feed(s, scrape(lines(0, 0, false)), 0);
+  feed(s, scrape(lines(10_000, 10, false)), 10_000);
+  strictEqual(histogramMean(s, "h", {}, 0, 10_000).reason, "mismatched");
 });
 
 test("histogramQuantile survives a counter reset inside the window", () => {

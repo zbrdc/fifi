@@ -27,6 +27,7 @@
     "src/live-store.ts",
     "src/live-store.test.ts",
     "src/markdown.ts",
+    "src/metrics/diagnostics.test.ts",
     "src/metrics/parse.ts",
     "src/metrics/parse.test.ts",
     "src/metrics/poller.ts",

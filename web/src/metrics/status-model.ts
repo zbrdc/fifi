@@ -7,16 +7,31 @@
  * something that was not measured.
  *
  * A fact whose series are not all current reads "—" with the reason in
- * its detail, never a partial total. When polling has stopped for good
- * (a refused key, a server without the route) every fact reads "—" too,
- * so an old figure cannot sit in the bar looking live.
+ * its detail, never a partial total. When other series have dropped
+ * out, what remains is labelled in the value itself as the total over
+ * the engines (or GPUs) still reporting: without authoritative
+ * membership the bar cannot tell an engine that left from one whose
+ * metric went missing, so it does not call the figure a total of all of
+ * them. When polling has stopped for good (a refused key, a server
+ * without the route) every fact reads "—" too, so an old figure cannot
+ * sit in the bar looking live.
  *
  * Pure and DOM-free.
  */
 
 import { formatTokens } from "../format.js";
 import type { MetricsState } from "./diagnostics.js";
-import { counterRate, gaugePoints, latestSum, ratePoints, type RateReason, type ReadContext } from "./query.js";
+import { labelValue } from "./parse.js";
+import {
+  counterRate,
+  DROPPED_WINDOW_MS,
+  gaugePoints,
+  isCurrent,
+  latestSum,
+  ratePoints,
+  type RateReason,
+  type ReadContext,
+} from "./query.js";
 import { valueRange } from "./sparkline.js";
 import type { SeriesStore } from "./store.js";
 
@@ -82,6 +97,8 @@ const MAX_POINTS = 120;
  *  reading in the store can be presented as current. */
 const TERMINAL_STATES: readonly MetricsState[] = ["unauthorized", "unsupported"];
 
+const OVER_CAPACITY = "history is over capacity";
+
 export function formatAge(ms: number): string {
   if (ms < 60_000) return Math.max(0, Math.round(ms / 1000)) + " s";
   if (ms < 3_600_000) return Math.round(ms / 60_000) + " min";
@@ -94,6 +111,8 @@ function reasonText(reason: RateReason): string | null {
       return "waiting for a second sample";
     case "incomplete":
       return "a series has no current reading";
+    case "overflow":
+      return OVER_CAPACITY;
     case "not_counter":
       return "not a counter";
     case "absent":
@@ -109,9 +128,17 @@ function formatRate(perSecond: number, unit: string): string {
   return perSecond.toFixed(1) + " " + unit;
 }
 
-function trendLabel(label: string, unit: string, range: RangeOption, trend: readonly (number | null)[]): string {
+function trendLabel(
+  label: string,
+  unit: string,
+  range: RangeOption,
+  trend: readonly (number | null)[],
+  emptyNote: string | null = null
+): string {
   const span = valueRange(trend);
-  if (span === null) return label + " trend over the last " + range.label + ": no samples yet";
+  if (span === null) {
+    return label + " trend over the last " + range.label + ": " + (emptyNote ?? "no samples yet");
+  }
   const fmt = (v: number) => (v >= 1000 ? formatTokens(Math.round(v)) : v.toFixed(1));
   return label + " trend over the last " + range.label + ": " + fmt(span.min) + " to " + fmt(span.max) + " " + unit;
 }
@@ -132,26 +159,92 @@ function seriesText(count: number): string {
   return count === 1 ? "1 series" : count + " series";
 }
 
+/** Who a total covers, and who is reporting right now. */
+interface Scope {
+  known: number;
+  reporting: number;
+  unit: string;
+}
+
+/**
+ * Counts the engines (or GPUs) behind a set of families by their label,
+ * falling back to series when the label is absent. Series that dropped
+ * out count as known, because a total that leaves them out is not a
+ * total of what the bar has seen.
+ */
+function scopeOf(store: SeriesStore, families: readonly string[], label: string, ctx: ReadContext): Scope {
+  const named = new Set<string>();
+  const reporting = new Set<string>();
+  let bare = 0;
+  let bareReporting = 0;
+  const since = ctx.nowMs - DROPPED_WINDOW_MS;
+  for (const family of families) {
+    for (const view of store.list(family)) {
+      const name = labelValue(view.labels, label);
+      if (name === undefined) {
+        // A series that dropped out is counted from its memory below.
+        if (view.goneAt === null) {
+          bare++;
+          if (isCurrent(view, ctx)) bareReporting++;
+        }
+        continue;
+      }
+      named.add(name);
+      if (isCurrent(view, ctx)) reporting.add(name);
+    }
+    for (const labels of store.droppedLabels(family, since)) {
+      const name = labelValue(labels, label);
+      if (name === undefined) bare++;
+      else named.add(name);
+    }
+  }
+  const unit = named.size === 0 ? "series" : label === "gpu" ? "GPUs" : label + "s";
+  return { known: named.size + bare, reporting: reporting.size + bareReporting, unit };
+}
+
+/** The visible qualifier for a total that does not cover everything
+ *  the bar has seen. */
+function scopeSuffix(scope: Scope): string {
+  if (scope.reporting >= scope.known) return "";
+  return " (" + scope.reporting + " of " + scope.known + " " + scope.unit + " reporting)";
+}
+
+function scopeDetail(scope: Scope, all: string): string {
+  if (scope.reporting < scope.known) {
+    return scope.reporting + " of " + scope.known + " " + scope.unit + " still reporting";
+  }
+  return scope.unit === "series" ? seriesText(scope.known) : all;
+}
+
+/** A family the server publishes, or published until the series cap
+ *  took its last series: that one still has a fact, reading "—". */
+function published(store: SeriesStore, family: string): boolean {
+  return store.list(family).length > 0 || store.hasOverflowed(family);
+}
+
 function rateFact(
   input: StatusInput,
   range: RangeOption,
-  spec: { id: string; label: string; family: string; unit: string }
+  spec: { id: string; label: string; family: string; unit: string; note: string }
 ): StatusFact | null {
   const { store } = input;
-  if (store.list(spec.family).length === 0) return null;
+  if (!published(store, spec.family)) return null;
   const to = input.nowMs;
   const from = to - range.ms;
   const ctx: ReadContext = { nowMs: input.nowMs, staleAfterMs: input.staleAfterMs };
   const reading = counterRate(store, spec.family, {}, from, to, ctx);
+  const scope = scopeOf(store, [spec.family], "engine", ctx);
   const trend = ratePoints(store, spec.family, {}, from, to, MAX_POINTS).values;
   const available = reading.perSecond !== null;
+  const partial = scope.reporting < scope.known;
   return {
     id: spec.id,
     label: spec.label,
-    value: available ? formatRate(reading.perSecond!, spec.unit) : "—",
+    value: available ? formatRate(reading.perSecond!, spec.unit) + scopeSuffix(scope) : "—",
     detail: joinDetail([
       range.label + " average",
-      seriesText(reading.series),
+      spec.note,
+      scopeDetail(scope, seriesText(reading.series)),
       available && reading.coveredMs < range.ms - 1000
         ? "observed " + formatAge(reading.coveredMs) + " of " + range.label
         : null,
@@ -159,9 +252,9 @@ function rateFact(
       droppedText(reading.dropped),
       reasonText(reading.reason),
     ]),
-    tone: available ? "normal" : "warn",
+    tone: available && !partial ? "normal" : "warn",
     trend,
-    trendLabel: trendLabel(spec.label, spec.unit, range, trend),
+    trendLabel: trendLabel(spec.label, spec.unit, range, trend, reading.reason === "overflow" ? OVER_CAPACITY : null),
   };
 }
 
@@ -169,8 +262,8 @@ function queueFact(input: StatusInput, range: RangeOption): StatusFact | null {
   const { store } = input;
   const liveFamily = "fifi_engine_live_jobs";
   const queuedFamily = "fifi_engine_queued_jobs";
-  const hasLive = store.list(liveFamily).length > 0;
-  const hasQueued = store.list(queuedFamily).length > 0;
+  const hasLive = published(store, liveFamily);
+  const hasQueued = published(store, queuedFamily);
   if (!hasLive && !hasQueued) return null;
   const ctx: ReadContext = { nowMs: input.nowMs, staleAfterMs: input.staleAfterMs };
   const live = latestSum(store, liveFamily, {}, ctx);
@@ -178,52 +271,62 @@ function queueFact(input: StatusInput, range: RangeOption): StatusFact | null {
   const to = input.nowMs;
   const from = to - range.ms;
   const trendFamily = hasQueued ? queuedFamily : liveFamily;
+  const overCapacity = live.overflow || queued.overflow;
   const trend = gaugePoints(store, trendFamily, {}, from, to, MAX_POINTS, "sum").values;
-  const engines = Math.max(live.series + live.absent, queued.series + queued.absent);
+  const scope = scopeOf(store, [liveFamily, queuedFamily], "engine", ctx);
   const absent = live.absent + queued.absent;
   const parts: string[] = [];
-  if (hasLive) parts.push((live.value === null ? "—" : String(live.value)) + " live");
-  if (hasQueued) parts.push((queued.value === null ? "—" : String(queued.value)) + " queued");
+  if (hasLive) parts.push((live.overflow || live.value === null ? "—" : String(live.value)) + " live");
+  if (hasQueued) parts.push((queued.overflow || queued.value === null ? "—" : String(queued.value)) + " queued");
+  const complete = absent === 0 && !overCapacity;
   return {
     id: "queue",
     label: "Queue",
-    value: parts.join(" · "),
+    value: parts.join(" · ") + (complete ? scopeSuffix(scope) : ""),
     detail: joinDetail([
-      "all engines",
-      engines === 1 ? "1 engine" : engines + " engines",
+      scopeDetail(scope, scope.known === 1 ? "1 engine" : "all " + scope.known + " engines"),
       absent > 0 ? absent + " series without a current sample" : null,
+      overCapacity ? OVER_CAPACITY : null,
       droppedText(live.dropped + queued.dropped),
     ]),
-    tone: absent > 0 ? "warn" : "normal",
+    tone: complete && scope.reporting >= scope.known ? "normal" : "warn",
     trend,
-    trendLabel: trendLabel(hasQueued ? "Queued jobs" : "Live jobs", "jobs", range, trend),
+    trendLabel: trendLabel(
+      hasQueued ? "Queued jobs" : "Live jobs",
+      "jobs",
+      range,
+      trend,
+      overCapacity ? OVER_CAPACITY : null
+    ),
   };
 }
 
 function admissionFact(input: StatusInput, range: RangeOption): StatusFact | null {
   const { store } = input;
   const family = "fifi_sched_admitted_total";
-  if (store.list(family).length === 0) return null;
+  if (!published(store, family)) return null;
   const to = input.nowMs;
   const from = to - range.ms;
   const ctx: ReadContext = { nowMs: input.nowMs, staleAfterMs: input.staleAfterMs };
   const admitted = counterRate(store, family, {}, from, to, ctx);
+  const scope = scopeOf(store, [family], "engine", ctx);
   const trend = ratePoints(store, family, {}, from, to, MAX_POINTS).values;
   // A family the server does not publish is left out rather than shown as zero.
   const part = (name: string, label: string): string | null => {
-    if (store.list(name).length === 0) return null;
+    if (!published(store, name)) return null;
     const reading = counterRate(store, name, {}, from, to, ctx);
     return label + " " + (reading.perSecond === null ? "—" : formatRate(reading.perSecond, "/s"));
   };
   const rejected = counterRate(store, "fifi_sched_rejected_total", {}, from, to, ctx);
   const available = admitted.perSecond !== null;
+  const partial = scope.reporting < scope.known;
   return {
     id: "admission",
     label: "Admission",
-    value: available ? formatRate(admitted.perSecond!, "/s") : "—",
+    value: available ? formatRate(admitted.perSecond!, "/s") + scopeSuffix(scope) : "—",
     detail: joinDetail([
       range.label + " average",
-      "all engines",
+      scopeDetail(scope, "all engines"),
       part("fifi_sched_rejected_total", "rejected"),
       part("fifi_sched_deferred_total", "deferred"),
       available && admitted.coveredMs < range.ms - 1000
@@ -233,34 +336,36 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
       droppedText(admitted.dropped),
       reasonText(admitted.reason),
     ]),
-    tone: (rejected.perSecond ?? 0) > 0 || !available ? "warn" : "normal",
+    tone: (rejected.perSecond ?? 0) > 0 || !available || partial ? "warn" : "normal",
     trend,
-    trendLabel: trendLabel("Admissions", "per second", range, trend),
+    trendLabel: trendLabel("Admissions", "per second", range, trend, admitted.reason === "overflow" ? OVER_CAPACITY : null),
   };
 }
 
 function powerFact(input: StatusInput, range: RangeOption): StatusFact | null {
   const { store } = input;
   const family = "fifi_gpu_power_watts";
-  if (store.list(family).length === 0) return null;
+  if (!published(store, family)) return null;
   const ctx: ReadContext = { nowMs: input.nowMs, staleAfterMs: input.staleAfterMs };
   const power = latestSum(store, family, {}, ctx);
   const to = input.nowMs;
   const from = to - range.ms;
   const trend = gaugePoints(store, family, {}, from, to, MAX_POINTS, "sum").values;
-  const expected = power.series + power.absent;
+  const scope = scopeOf(store, [family], "gpu", ctx);
+  const complete = power.absent === 0 && !power.overflow;
   return {
     id: "power",
     label: "GPU power",
-    value: power.value === null ? "—" : Math.round(power.value) + " W",
+    value: power.overflow || power.value === null ? "—" : Math.round(power.value) + " W" + (complete ? scopeSuffix(scope) : ""),
     detail: joinDetail([
-      expected === 1 ? "1 GPU" : expected + " GPUs",
+      scopeDetail(scope, scope.known === 1 ? "1 GPU" : scope.known + " GPUs"),
       power.absent > 0 ? power.absent + " series without a current sample" : null,
+      power.overflow ? OVER_CAPACITY : null,
       droppedText(power.dropped),
     ]),
-    tone: power.absent > 0 ? "warn" : "normal",
+    tone: complete && scope.reporting >= scope.known ? "normal" : "warn",
     trend,
-    trendLabel: trendLabel("GPU power", "W", range, trend),
+    trendLabel: trendLabel("GPU power", "W", range, trend, power.overflow ? OVER_CAPACITY : null),
   };
 }
 
@@ -275,6 +380,9 @@ function stateText(input: StatusInput): string {
       return "Metrics starting…";
     case "live":
       return "Live · " + (age === null ? "just now" : formatAge(age) + " ago");
+    case "interrupted":
+      // The last scrape failed, so nothing in the bar is current any more.
+      return "Interrupted" + (lastSample === "" ? "" : " ·" + lastSample.slice(2)) + detail;
     case "stale":
       return "Stale · last sample " + (age === null ? "unknown" : formatAge(age) + " ago");
     case "unavailable":
@@ -301,8 +409,23 @@ function stopped(fact: StatusFact): StatusFact {
 export function buildStatusModel(input: StatusInput): StatusModel {
   const range = rangeOf(input.range);
   const facts = [
-    rateFact(input, range, { id: "decode", label: "Decode", family: "fifi_serving_decode_tokens_total", unit: "tok/s" }),
-    rateFact(input, range, { id: "prefill", label: "Prefill", family: "fifi_serving_prefill_tokens_total", unit: "tok/s" }),
+    // The server's token counters are updated once per completed
+    // request, so these are rates of finished work: a generation that is
+    // still running is not in them yet.
+    rateFact(input, range, {
+      id: "decode",
+      label: "Completed decode",
+      family: "fifi_serving_decode_tokens_total",
+      unit: "tok/s",
+      note: "counted when a request finishes",
+    }),
+    rateFact(input, range, {
+      id: "prefill",
+      label: "Completed prefill",
+      family: "fifi_serving_prefill_tokens_total",
+      unit: "tok/s",
+      note: "counted when a request finishes",
+    }),
     queueFact(input, range),
     admissionFact(input, range),
     powerFact(input, range),

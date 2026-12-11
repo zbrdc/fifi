@@ -59,9 +59,29 @@ test("a family the server does not publish omits its fact", () => {
   const model = buildStatusModel(input(s, 10_000));
   deepStrictEqual(model.facts.map((fact) => fact.id), ["decode"]);
   strictEqual(model.facts[0]!.value, "10.0 tok/s");
-  strictEqual(model.facts[0]!.detail, "10 min average · 1 series · observed 10 s of 10 min");
   strictEqual(model.facts[0]!.tone, "normal");
-  strictEqual(model.facts[0]!.trendLabel, "Decode trend over the last 10 min: 10.0 to 10.0 tok/s");
+  // The server counts tokens when a request finishes, so the fact says
+  // so rather than claiming live throughput.
+  strictEqual(model.facts[0]!.label, "Completed decode");
+  strictEqual(
+    model.facts[0]!.detail,
+    "10 min average · counted when a request finishes · 1 series · observed 10 s of 10 min"
+  );
+  strictEqual(model.facts[0]!.trendLabel, "Completed decode trend over the last 10 min: 10.0 to 10.0 tok/s");
+});
+
+test("a long generation is not in the rate until it completes", () => {
+  const s = watchedStore();
+  // Two requests of 1,000 tokens each finish 30 s apart; the tokens of
+  // the third, still running, have not been counted.
+  for (const [at, value] of [[0, 0], [10_000, 1000], [20_000, 1000], [30_000, 2000], [40_000, 2000]] as const) {
+    feed(s, scrape(counter("fifi_serving_decode_tokens_total", value)), at);
+  }
+  const fact = buildStatusModel(input(s, 40_000)).facts.find((f) => f.id === "decode")!;
+  // The last 10 s saw no completion, so the rate over that interval is 0.
+  strictEqual(fact.value, "50.0 tok/s");
+  deepStrictEqual(fact.trend, [null, 100, 0, 100, 0]);
+  strictEqual(fact.trendLabel, "Completed decode trend over the last 10 min: 0.0 to 100.0 tok/s");
 });
 
 test("a counter reset keeps the rate and is reported", () => {
@@ -71,7 +91,10 @@ test("a counter reset keeps the rate and is reported", () => {
   }
   const fact = buildStatusModel(input(s, 15_000)).facts[0]!;
   strictEqual(fact.value, "9.3 tok/s");
-  strictEqual(fact.detail, "10 min average · 1 series · observed 15 s of 10 min · 1 counter reset in window");
+  strictEqual(
+    fact.detail,
+    "10 min average · counted when a request finishes · 1 series · observed 15 s of 10 min · 1 counter reset in window"
+  );
   strictEqual(fact.tone, "normal");
 });
 
@@ -86,10 +109,10 @@ test("the range selects the window the rate averages over", () => {
   strictEqual(buildStatusModel(input(s, 600_000, { range: "2m" })).facts[0]!.value, "5.5 tok/s");
   const ten = buildStatusModel(input(s, 600_000, { range: "10m" })).facts[0]!;
   strictEqual(ten.value, "1.9 tok/s");
-  strictEqual(ten.detail, "10 min average · 1 series");
+  strictEqual(ten.detail, "10 min average · counted when a request finishes · 1 series");
   const hour = buildStatusModel(input(s, 600_000, { range: "1h" })).facts[0]!;
   strictEqual(hour.value, "1.9 tok/s");
-  strictEqual(hour.detail, "1 hour average · 1 series · observed 10 min of 1 hour");
+  strictEqual(hour.detail, "1 hour average · counted when a request finishes · 1 series · observed 10 min of 1 hour");
 });
 
 test("a rate waits for a second sample", () => {
@@ -97,7 +120,7 @@ test("a rate waits for a second sample", () => {
   feed(s, scrape(counter("fifi_serving_decode_tokens_total", 5)), 10_000);
   const fact = buildStatusModel(input(s, 10_000)).facts[0]!;
   strictEqual(fact.value, "—");
-  strictEqual(fact.detail, "10 min average · 1 series · waiting for a second sample");
+  strictEqual(fact.detail, "10 min average · counted when a request finishes · 1 series · waiting for a second sample");
   strictEqual(fact.tone, "warn");
 });
 
@@ -117,6 +140,13 @@ test("state text names the state and the age", () => {
     buildStatusModel(input(s, 10_000, { state: "unsupported" })).stateText,
     "This server does not publish /metrics"
   );
+  // A failed scrape ends the current readings at once; it does not wait
+  // for the last success to age out.
+  strictEqual(
+    buildStatusModel(input(s, 50_000, { state: "interrupted", stateDetail: "server unreachable", lastSuccessAt: 10_000 }))
+      .stateText,
+    "Interrupted · last sample 40 s ago (server unreachable)"
+  );
   strictEqual(
     buildStatusModel(input(s, 130_000, { state: "unauthorized", lastSuccessAt: 10_000 })).stateText,
     "Metrics need the API key · last sample 2 min ago"
@@ -135,7 +165,7 @@ test("the queue fact is unknown, not partial, when a series has no current sampl
   );
   const fresh = buildStatusModel(input(s, 10_000)).facts.find((fact) => fact.id === "queue")!;
   strictEqual(fresh.value, "3 live · 3 queued");
-  strictEqual(fresh.detail, "all engines · 2 engines");
+  strictEqual(fresh.detail, "all 2 engines");
   strictEqual(fresh.tone, "normal");
   feed(
     s,
@@ -146,8 +176,40 @@ test("the queue fact is unknown, not partial, when a series has no current sampl
   // that scrape, so the total is unknown.
   const later = buildStatusModel(input(s, 40_000)).facts.find((fact) => fact.id === "queue")!;
   strictEqual(later.value, "— live · — queued");
-  strictEqual(later.detail, "all engines · 2 engines · 2 series without a current sample");
+  strictEqual(later.detail, "1 of 2 engines still reporting · 2 series without a current sample");
   strictEqual(later.tone, "warn");
+});
+
+test("a series seen only with stale samples keeps the total unknown", () => {
+  const s = watchedStore();
+  const queued = family("fifi_engine_queued_jobs", "gauge", [
+    sampleLine("fifi_engine_queued_jobs", 0, { engine: "e1", model: "m" }),
+    // e2's only sample carries a timestamp far older than the scrape
+    // that carried it.
+    sampleLine("fifi_engine_queued_jobs", 1, { engine: "e2", model: "m" }, 0),
+  ]);
+  feed(s, scrape(perEngine("fifi_engine_live_jobs", "gauge", { e1: 1 }), queued), 100_000);
+  const fact = buildStatusModel(input(s, 100_000)).facts.find((f) => f.id === "queue")!;
+  strictEqual(fact.value, "1 live · — queued");
+  strictEqual(fact.detail, "1 of 2 engines still reporting · 1 series without a current sample");
+  strictEqual(fact.tone, "warn");
+});
+
+test("a family that outgrew the series cap has no total", () => {
+  const s = new SeriesStore({ capacity: 732, ttlMs: 3_600_000, maxSeries: 2 });
+  for (const name of WATCHED) s.watch(name);
+  const three = (name: string, type: string) =>
+    family(
+      name,
+      type,
+      ["e1", "e2", "e3"].map((engine) => sampleLine(name, 1, { engine, model: "m" }))
+    );
+  feed(s, scrape(three("fifi_engine_live_jobs", "gauge"), three("fifi_engine_queued_jobs", "gauge")), 10_000);
+  const fact = buildStatusModel(input(s, 10_000)).facts.find((f) => f.id === "queue")!;
+  strictEqual(fact.value, "— live · — queued");
+  ok(fact.detail.includes("history is over capacity"));
+  strictEqual(fact.tone, "warn");
+  deepStrictEqual(fact.trend, []);
 });
 
 test("a series that is gone is named and no longer blocks the sum", () => {
@@ -174,9 +236,12 @@ test("a series that is gone is named and no longer blocks the sum", () => {
     80_000
   );
   const after = buildStatusModel(input(s, 80_000)).facts.find((fact) => fact.id === "queue")!;
-  strictEqual(after.value, "1 live · 0 queued");
-  strictEqual(after.detail, "all engines · 1 engine · 2 series dropped out in the last hour");
-  strictEqual(after.tone, "normal");
+  // The bar cannot tell an engine that left from one whose metric went
+  // missing, so the figure is labelled as what it is: the total over
+  // the engines still reporting.
+  strictEqual(after.value, "1 live · 0 queued (1 of 2 engines reporting)");
+  strictEqual(after.detail, "1 of 2 engines still reporting · 2 series dropped out in the last hour");
+  strictEqual(after.tone, "warn");
 });
 
 test("admission turns warn when requests are rejected", () => {

@@ -6,8 +6,10 @@
  *
  * Three things keep the bar honest between scrapes:
  * - any interruption (a failed fetch, a hidden tab, switching the bar
- *   off) calls `discontinue()`, so the next scrape starts a new baseline
- *   instead of being differenced against a value from before the gap;
+ *   off) calls `discontinue()` and abandons the request in flight, so
+ *   the next scrape starts a new baseline instead of being differenced
+ *   against a value from before the gap, and a late answer cannot
+ *   present itself as an observation after it;
  * - a once-a-second pass re-reads freshness, so a figure that has aged
  *   past the staleness limit turns into "—" without waiting for a
  *   scrape that may never come;
@@ -119,6 +121,10 @@ export class MetricsController {
         options.onIntervalChange(sec);
       },
       onRetry: () => this.retry("explicit"),
+      onDiagnosticsOpen: () => {
+        // The panel's first paint should already carry the figures.
+        if (this.bar.isDiagnosticsOpen()) this.bar.updateDiagnostics(this.diagnostics());
+      },
     });
     const fetchText = options.fetchText ?? ((signal: AbortSignal) => getMetricsText(signal, MAX_SCRAPE_BYTES));
     this.poller = new MetricsPoller(
@@ -136,9 +142,13 @@ export class MetricsController {
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
         // The tab is not observing any more; say so rather than let the
-        // next scrape bridge the silence.
+        // next scrape bridge the silence, and do not let a scrape that
+        // was already on its way land as an observation after it.
         this.store.discontinue(this.now());
-      } else if (this.enabled) {
+        this.poller.invalidate();
+      } else if (this.enabled && this.terminal === null) {
+        // Coming back is not a reason to retry a refused key or a
+        // server without the route; only what could fix those does.
         void this.poller.pollNow();
       }
       this.syncFreshTimer();
@@ -284,13 +294,18 @@ export class MetricsController {
     if (this.terminal === "unsupported") return "unsupported";
     const success = this.diag.lastSuccessAt;
     if (success === null) return this.lastFailure === null ? "starting" : "unavailable";
+    // A failure ended the current readings; the next success restores them.
+    if (this.lastFailure !== null) return "interrupted";
     return at - success > this.staleAfterMs() ? "stale" : "live";
   }
 
   private render(at: number, kind: RenderKind): void {
     const t0 = performance.now();
     const state = this.currentState(at);
-    const detail = state === "unavailable" || state === "live" || state === "stale" ? this.lastFailure : null;
+    const detail =
+      state === "unavailable" || state === "live" || state === "stale" || state === "interrupted"
+        ? this.lastFailure
+        : null;
     const model = buildStatusModel({
       store: this.store,
       nowMs: at,

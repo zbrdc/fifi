@@ -86,6 +86,11 @@ test("the series cap drops the least recently seen series", () => {
   deepStrictEqual(s.list("a").map((view) => view.key), ['a{e="2"}', 'a{e="3"}']);
   strictEqual(report.evicted, 1);
   strictEqual(report.retained, 2);
+  // The family remembers that it lost a series, so its totals stop
+  // being presented as totals.
+  strictEqual(s.hasOverflowed("a"), true);
+  strictEqual(s.hasOverflowed("b"), false);
+  strictEqual(s.stats().overflowed, 1);
 });
 
 test("an old explicit timestamp is stale, not a current reading", () => {
@@ -99,6 +104,7 @@ test("an old explicit timestamp is stale, not a current reading", () => {
   // of its series has no current reading.
   strictEqual(s.list("a").length, 1);
   const stale = s.list("a")[0]!;
+  strictEqual(stale.firstAt, 100_000);
   strictEqual(stale.stale, true);
   strictEqual(stale.current, false);
   strictEqual(stale.lastAt, null);
