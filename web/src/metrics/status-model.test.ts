@@ -269,8 +269,10 @@ test("a family that outgrew the series cap has no total", () => {
   feed(s, scrape(three("fifi_engine_live_jobs", "gauge"), three("fifi_engine_queued_jobs", "gauge")), 10_000);
   const fact = buildStatusModel(input(s, 10_000)).facts.find((f) => f.id === "queue")!;
   strictEqual(fact.value, "— live · — queued");
-  // The series still in the store are not counted as the population.
+  // The series still in the store are not counted as the population,
+  // nor as all the series that dropped out.
   ok(!fact.detail.includes("engines"));
+  ok(!fact.detail.includes("dropped out"));
   ok(fact.detail.includes("history is over capacity"));
   strictEqual(fact.tone, "warn");
   deepStrictEqual(fact.trend, []);
@@ -282,8 +284,10 @@ test("a power family over the series cap counts no population", () => {
   feed(s, scrape(family("fifi_gpu_power_watts", "gauge", [gpu("GPU-1234-abcd", 0, 100), gpu("GPU-5678-efgh", 1, 50)])), 10_000);
   const fact = buildStatusModel(input(s, 10_000)).facts.find((f) => f.id === "power")!;
   strictEqual(fact.value, "—");
-  // The GPU still in the store is not counted as the population.
+  // The GPU still in the store is not counted as the population, nor
+  // as all the series that dropped out.
   ok(!fact.detail.includes("GPU"));
+  ok(!fact.detail.includes("dropped out"));
   ok(fact.detail.includes("history is over capacity"));
   strictEqual(fact.tone, "warn");
   strictEqual(fact.trendLabel, "GPU power trend over the last 10 min: history is over capacity");
@@ -547,6 +551,7 @@ test("an admission family over the series cap makes the fact's totals unknown", 
   // which is checked against them, is unknown too.
   strictEqual(fact.value, "—");
   ok(!fact.detail.includes("engines"));
+  ok(!fact.detail.includes("dropped out"));
   ok(fact.detail.includes("rejected —"));
   ok(fact.detail.includes("history is over capacity"));
   strictEqual(fact.tone, "warn");
@@ -571,6 +576,11 @@ test("a queue family that lost coverage makes the other family's total unknown",
   feedAt(scrape(queued({ a1: 1 })), 21_002);
   strictEqual(s.hasOverflowed("fifi_engine_live_jobs"), true);
   strictEqual(s.hasOverflowed("fifi_engine_queued_jobs"), false);
+  // At the moment a dropped record is discarded, the count of dropped
+  // series is no longer a count of all that dropped out, and is not
+  // given.
+  const atLoss = buildStatusModel(input(s, 21_002)).facts.find((f) => f.id === "queue")!;
+  strictEqual(atLoss.detail, "history is over capacity");
   feedAt(scrape(queued({ a1: 1 })), 45_000);
   const fact = buildStatusModel(input(s, 45_000)).facts.find((f) => f.id === "queue")!;
   // The queued total is checked against the engines the live family has
@@ -607,6 +617,7 @@ test("an admission family that lost coverage makes the fact's totals unknown", (
   // still in the store are not counted as the population.
   strictEqual(fact.value, "—");
   ok(!fact.detail.includes("engines"));
+  ok(!fact.detail.includes("dropped out"));
   ok(fact.detail.includes("rejected —"));
   ok(fact.detail.includes("history is over capacity"));
   strictEqual(fact.tone, "warn");

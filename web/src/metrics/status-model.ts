@@ -307,7 +307,9 @@ function rateFact(
         ? "observed " + formatAge(reading.coveredMs) + " of " + range.label
         : null,
       resetsText(reading.resets),
-      droppedText(reading.dropped),
+      // With the history over capacity the count of dropped series is
+      // no longer a count of all that dropped out.
+      reading.reason === "overflow" ? null : droppedText(reading.dropped),
       reasonText(reading.reason),
     ]),
     tone: available && !partial ? "normal" : "warn",
@@ -403,7 +405,9 @@ function queueFact(input: StatusInput, range: RangeOption): StatusFact | null {
             ]),
       absent > 0 ? absent + " series without a current sample" : null,
       overCapacity ? OVER_CAPACITY : null,
-      droppedText(live.dropped + queued.dropped),
+      // With the history over capacity the count of dropped series is
+      // no longer a count of all that dropped out.
+      overCapacity ? null : droppedText(live.dropped + queued.dropped),
     ]),
     tone: complete ? "normal" : "warn",
     trend: points.values,
@@ -481,7 +485,7 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
         ? "observed " + formatAge(admitted.coveredMs) + " of " + range.label
         : null,
       resetsText(admitted.resets),
-      droppedText(admitted.dropped),
+      lost ? null : droppedText(admitted.dropped),
       lost ? OVER_CAPACITY : reasonText(admitted.reason),
     ]),
     tone: (rejected.perSecond ?? 0) > 0 || !available || partial ? "warn" : "normal",
@@ -521,7 +525,7 @@ function powerFact(input: StatusInput, range: RangeOption): StatusFact | null {
       power.overflow ? null : scopeDetail(scope, allGpus(scope)),
       power.absent > 0 ? power.absent + " series without a current sample" : null,
       power.overflow ? OVER_CAPACITY : null,
-      droppedText(power.dropped),
+      power.overflow ? null : droppedText(power.dropped),
     ]),
     tone: complete ? "normal" : "warn",
     trend: points.values,
