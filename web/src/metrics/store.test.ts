@@ -347,6 +347,20 @@ test("a dropped record the cap discards makes its family's coverage unknown", ()
   strictEqual(s.hasOverflowed("a"), true);
 });
 
+test("a series seen only with stale samples is judged gone once it stops being published", () => {
+  const s = store({ ttlMs: 3_600_000 });
+  s.watch("a");
+  // Every sample carries a timestamp far older than the scrape.
+  ingest(s, "a 5 0\n", 100_000);
+  strictEqual(viewOf(s, "a").goneAt, null);
+  // It is left out for longer than the gone limit.
+  ingest(s, "b 1\n", 170_000);
+  strictEqual(viewOf(s, "a").goneAt, 170_000);
+  // It is remembered as dropped from when it stopped appearing, not
+  // from when its record would have been evicted.
+  deepStrictEqual(s.droppedLabels("a", 0).map((entry) => entry.at), [170_000]);
+});
+
 test("two samples further apart than the pair limit do not form a pair", () => {
   const s = store();
   s.watch("a");

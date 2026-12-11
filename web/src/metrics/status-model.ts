@@ -299,19 +299,22 @@ function rateFact(
     id: spec.id,
     label: spec.label,
     value: available ? formatRate(reading.perSecond!, spec.unit) + scopeSuffix(scope) : "—",
-    detail: joinDetail([
-      range.label + " average",
-      spec.note,
-      reading.reason === "overflow" ? null : scopeDetail(scope, seriesText(reading.series)),
-      available && reading.coveredMs < range.ms - 1000
-        ? "observed " + formatAge(reading.coveredMs) + " of " + range.label
-        : null,
-      resetsText(reading.resets),
-      // With the history over capacity the count of dropped series is
-      // no longer a count of all that dropped out.
-      reading.reason === "overflow" ? null : droppedText(reading.dropped),
-      reasonText(reading.reason),
-    ]),
+    // With the history over capacity nothing about the population or
+    // the counts can be said, so the tooltip says only that.
+    detail:
+      reading.reason === "overflow"
+        ? OVER_CAPACITY
+        : joinDetail([
+            range.label + " average",
+            spec.note,
+            scopeDetail(scope, seriesText(reading.series)),
+            available && reading.coveredMs < range.ms - 1000
+              ? "observed " + formatAge(reading.coveredMs) + " of " + range.label
+              : null,
+            resetsText(reading.resets),
+            droppedText(reading.dropped),
+            reasonText(reading.reason),
+          ]),
     tone: available && !partial ? "normal" : "warn",
     trend,
     trendTimes: points.times,
@@ -391,24 +394,20 @@ function queueFact(input: StatusInput, range: RangeOption): StatusFact | null {
     id: "queue",
     label: "Queue",
     value,
-    detail: joinDetail([
-      // With the history over capacity the engines still in the store
-      // are not all the engines the families have seen, so they are not
-      // counted as the population.
-      overCapacity
-        ? null
-        : sameScope
-          ? scopeDetail(hasLive ? liveScope : queuedScope, allEngines(hasLive ? liveScope : queuedScope))
-          : joinDetail([
-              hasLive ? "live: " + scopeDetail(liveScope, allEngines(liveScope)) : null,
-              hasQueued ? "queued: " + scopeDetail(queuedScope, allEngines(queuedScope)) : null,
-            ]),
-      absent > 0 ? absent + " series without a current sample" : null,
-      overCapacity ? OVER_CAPACITY : null,
-      // With the history over capacity the count of dropped series is
-      // no longer a count of all that dropped out.
-      overCapacity ? null : droppedText(live.dropped + queued.dropped),
-    ]),
+    // With the history over capacity nothing about the population or
+    // the counts can be said, so the tooltip says only that.
+    detail: overCapacity
+      ? OVER_CAPACITY
+      : joinDetail([
+          sameScope
+            ? scopeDetail(hasLive ? liveScope : queuedScope, allEngines(hasLive ? liveScope : queuedScope))
+            : joinDetail([
+                hasLive ? "live: " + scopeDetail(liveScope, allEngines(liveScope)) : null,
+                hasQueued ? "queued: " + scopeDetail(queuedScope, allEngines(queuedScope)) : null,
+              ]),
+          absent > 0 ? absent + " series without a current sample" : null,
+          droppedText(live.dropped + queued.dropped),
+        ]),
     tone: complete ? "normal" : "warn",
     trend: points.values,
     trendTimes: points.times,
@@ -457,11 +456,11 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
     partPartial = partPartial || isPartial(partScope);
     // A published part with no rate of its own is not a reason to look
     // unconcerned.
-    partUnknown = partUnknown || lost || reading.perSecond === null;
+    partUnknown = partUnknown || reading.perSecond === null;
     return (
       label +
       " " +
-      (lost || reading.perSecond === null
+      (reading.perSecond === null
         ? "—"
         : formatRate(reading.perSecond, "/s") + scopeSuffix(partScope, label))
     );
@@ -476,18 +475,22 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
     id: "admission",
     label: "Admission",
     value: available ? formatRate(admitted.perSecond!, "/s") + scopeSuffix(scope, "admitted") : "—",
-    detail: joinDetail([
-      range.label + " average",
-      lost ? null : scopeDetail(scope, "all engines"),
-      parts[0] ?? null,
-      parts[1] ?? null,
-      available && admitted.coveredMs < range.ms - 1000
-        ? "observed " + formatAge(admitted.coveredMs) + " of " + range.label
-        : null,
-      resetsText(admitted.resets),
-      lost ? null : droppedText(admitted.dropped),
-      lost ? OVER_CAPACITY : reasonText(admitted.reason),
-    ]),
+    // With the history over capacity nothing about the population or
+    // the counts can be said, so the tooltip says only that.
+    detail: lost
+      ? OVER_CAPACITY
+      : joinDetail([
+          range.label + " average",
+          scopeDetail(scope, "all engines"),
+          parts[0] ?? null,
+          parts[1] ?? null,
+          available && admitted.coveredMs < range.ms - 1000
+            ? "observed " + formatAge(admitted.coveredMs) + " of " + range.label
+            : null,
+          resetsText(admitted.resets),
+          droppedText(admitted.dropped),
+          reasonText(admitted.reason),
+        ]),
     tone: (rejected.perSecond ?? 0) > 0 || !available || partial ? "warn" : "normal",
     trend: points.values,
     trendTimes: points.times,
@@ -521,12 +524,13 @@ function powerFact(input: StatusInput, range: RangeOption): StatusFact | null {
     id: "power",
     label: "GPU power",
     value: power.overflow || power.value === null ? "—" : Math.round(power.value) + " W" + scopeSuffix(scope),
-    detail: joinDetail([
-      power.overflow ? null : scopeDetail(scope, allGpus(scope)),
-      power.absent > 0 ? power.absent + " series without a current sample" : null,
-      power.overflow ? OVER_CAPACITY : null,
-      power.overflow ? null : droppedText(power.dropped),
-    ]),
+    detail: power.overflow
+      ? OVER_CAPACITY
+      : joinDetail([
+          scopeDetail(scope, allGpus(scope)),
+          power.absent > 0 ? power.absent + " series without a current sample" : null,
+          droppedText(power.dropped),
+        ]),
     tone: complete ? "normal" : "warn",
     trend: points.values,
     trendTimes: points.times,

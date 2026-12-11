@@ -526,7 +526,9 @@ export class SeriesStore {
         report.gaps++;
       }
       rec.current = false;
-      if (!published && rec.lastAt !== null && rec.goneAt === null && atMs - rec.lastSeenAt > goneAfterMs) {
+      // A series that never had a usable sample is judged gone the same
+      // way, from the last scrape that carried it.
+      if (!published && rec.goneAt === null && atMs - rec.lastSeenAt > goneAfterMs) {
         rec.goneAt = atMs;
         rec.goneSpans.push({ from: atMs, to: null });
         this.remember(rec, atMs);

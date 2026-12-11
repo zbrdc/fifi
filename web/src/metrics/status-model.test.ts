@@ -271,11 +271,16 @@ test("a family that outgrew the series cap has no total", () => {
   strictEqual(fact.value, "— live · — queued");
   // The series still in the store are not counted as the population,
   // nor as all the series that dropped out.
-  ok(!fact.detail.includes("engines"));
-  ok(!fact.detail.includes("dropped out"));
-  ok(fact.detail.includes("history is over capacity"));
+  strictEqual(fact.detail, "history is over capacity");
   strictEqual(fact.tone, "warn");
   deepStrictEqual(fact.trend, []);
+  // The count of retained series without a current sample is not given
+  // either: it is not a count of all that are missing.
+  feed(s, scrape(perEngine("fifi_engine_live_jobs", "gauge", { e1: 1 }), perEngine("fifi_engine_queued_jobs", "gauge", { e1: 1 })), 20_000);
+  feed(s, scrape(perEngine("fifi_engine_live_jobs", "gauge", { e1: 1 })), 30_000);
+  const later = buildStatusModel(input(s, 30_000)).facts.find((f) => f.id === "queue")!;
+  strictEqual(later.value, "— live · — queued");
+  strictEqual(later.detail, "history is over capacity");
 });
 
 test("a power family over the series cap counts no population", () => {
@@ -286,11 +291,13 @@ test("a power family over the series cap counts no population", () => {
   strictEqual(fact.value, "—");
   // The GPU still in the store is not counted as the population, nor
   // as all the series that dropped out.
-  ok(!fact.detail.includes("GPU"));
-  ok(!fact.detail.includes("dropped out"));
-  ok(fact.detail.includes("history is over capacity"));
+  strictEqual(fact.detail, "history is over capacity");
   strictEqual(fact.tone, "warn");
   strictEqual(fact.trendLabel, "GPU power trend over the last 10 min: history is over capacity");
+  // Nor is the count of retained series without a current sample.
+  feed(s, scrape(family("fifi_gpu_power_watts", "gauge", [])), 20_000);
+  const later = buildStatusModel(input(s, 20_000)).facts.find((f) => f.id === "power")!;
+  strictEqual(later.detail, "history is over capacity");
 });
 
 test("a series that is gone is named and no longer blocks the sum", () => {
@@ -550,10 +557,7 @@ test("an admission family over the series cap makes the fact's totals unknown", 
   // engines it has seen can no longer be told, and the admitted figure,
   // which is checked against them, is unknown too.
   strictEqual(fact.value, "—");
-  ok(!fact.detail.includes("engines"));
-  ok(!fact.detail.includes("dropped out"));
-  ok(fact.detail.includes("rejected —"));
-  ok(fact.detail.includes("history is over capacity"));
+  strictEqual(fact.detail, "history is over capacity");
   strictEqual(fact.tone, "warn");
 });
 
@@ -587,8 +591,7 @@ test("a queue family that lost coverage makes the other family's total unknown",
   // seen, so it cannot be shown as a whole total, and the engines still
   // in the store are not counted as the population.
   strictEqual(fact.value, "— live · — queued");
-  ok(!fact.detail.includes("engines"));
-  ok(fact.detail.includes("history is over capacity"));
+  strictEqual(fact.detail, "history is over capacity");
   strictEqual(fact.tone, "warn");
   deepStrictEqual(fact.trend, []);
   strictEqual(fact.trendLabel, "Queued jobs trend over the last 10 min: history is over capacity");
@@ -616,13 +619,28 @@ test("an admission family that lost coverage makes the fact's totals unknown", (
   // family has seen, so neither figure can be shown, and the engines
   // still in the store are not counted as the population.
   strictEqual(fact.value, "—");
-  ok(!fact.detail.includes("engines"));
-  ok(!fact.detail.includes("dropped out"));
-  ok(fact.detail.includes("rejected —"));
-  ok(fact.detail.includes("history is over capacity"));
+  strictEqual(fact.detail, "history is over capacity");
   strictEqual(fact.tone, "warn");
   deepStrictEqual(fact.trend, []);
   strictEqual(fact.trendLabel, "Admissions trend over the last 10 min: history is over capacity");
+});
+
+test("a series seen only with stale samples is gone once it stops being published", () => {
+  const s = watchedStore();
+  const live = (values: Record<string, number>) => perEngine("fifi_engine_live_jobs", "gauge", values);
+  const queued = (text: string) => family("fifi_engine_queued_jobs", "gauge", [text]);
+  const queue = (nowMs: number) => buildStatusModel(input(s, nowMs)).facts.find((f) => f.id === "queue")!;
+  // e2's only queued sample carries a timestamp far older than the scrape.
+  feed(s, scrape(live({ e1: 1 }), queued(sampleLine("fifi_engine_queued_jobs", 1, { engine: "e1", model: "m" })), queued(sampleLine("fifi_engine_queued_jobs", 1, { engine: "e2", model: "m" }, 0))), 100_000);
+  strictEqual(queue(100_000).value, "1 live · — queued (1 of 2 engines reporting)");
+  // It is left out for longer than the gone limit.
+  feed(s, scrape(live({ e1: 1 }), queued(sampleLine("fifi_engine_queued_jobs", 1, { engine: "e1", model: "m" }))), 170_000);
+  const fact = queue(170_000);
+  // It no longer blocks the queued total, and it is reported as dropped
+  // from when it stopped appearing.
+  strictEqual(fact.value, "1 live · 1 queued (1 of 2 engines reporting)");
+  strictEqual(fact.detail, "1 of 2 engines still reporting · 1 series dropped out in the last hour");
+  deepStrictEqual(s.droppedLabels("fifi_engine_queued_jobs", 0).map((entry) => entry.at), [170_000]);
 });
 
 test("polling that has stopped shows no figure", () => {
