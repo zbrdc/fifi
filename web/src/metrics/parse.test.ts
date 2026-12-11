@@ -81,10 +81,27 @@ test("counts unreadable lines and keeps the rest", () => {
       "good2 5",
     ].join("\n")
   );
-  strictEqual(parsed.malformed, 5);
+  // The trailing token after a value is a timestamp, so an unreadable
+  // one makes the line unreadable too.
+  strictEqual(parsed.malformed, 6);
   deepStrictEqual(
     parsed.samples.map((sample) => sample.name),
-    ["good", "trailing", "good2"]
+    ["good", "good2"]
+  );
+});
+
+test("a sample whose timestamp cannot be read is not a sample", () => {
+  const parsed = parseExposition(
+    ["good 1", "badts 2 NaN", "infts 3 1e999", "ok 4 1700000000000", "nots 5"].join("\n")
+  );
+  strictEqual(parsed.malformed, 2);
+  deepStrictEqual(
+    parsed.samples.map((sample) => [sample.name, sample.timestampMs]),
+    [
+      ["good", null],
+      ["ok", 1_700_000_000_000],
+      ["nots", null],
+    ]
   );
 });
 

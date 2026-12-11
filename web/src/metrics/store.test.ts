@@ -361,6 +361,29 @@ test("a series seen only with stale samples is judged gone once it stops being p
   deepStrictEqual(s.droppedLabels("a", 0).map((entry) => entry.at), [170_000]);
 });
 
+test("a series seen only with stale samples stays known while it is published", () => {
+  const s = store({ ttlMs: 3_600_000 });
+  s.watch("a");
+  // Published with stale timestamps for far longer than the gone limit.
+  for (const at of [100_000, 140_000, 180_000, 220_000]) ingest(s, "a 5 0\n", at);
+  const view = viewOf(s, "a");
+  strictEqual(view.current, false);
+  strictEqual(view.stale, true);
+  strictEqual(view.goneAt, null);
+  strictEqual(s.droppedSince("a", 0), 0);
+  // Left out for longer than the limit: gone, and remembered as dropped.
+  ingest(s, "b 1\n", 290_000);
+  strictEqual(viewOf(s, "a").goneAt, 290_000);
+  strictEqual(s.droppedSince("a", 0), 1);
+  // Published again, still stale: known again, without a current reading.
+  ingest(s, "a 6 0\n", 300_000);
+  const back = viewOf(s, "a");
+  strictEqual(back.goneAt, null);
+  strictEqual(back.current, false);
+  strictEqual(back.stale, true);
+  strictEqual(s.droppedSince("a", 0), 0);
+});
+
 test("two samples further apart than the pair limit do not form a pair", () => {
   const s = store();
   s.watch("a");

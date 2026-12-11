@@ -569,7 +569,10 @@ function stopped(fact: StatusFact): StatusFact {
   return {
     ...fact,
     value: "—",
-    detail: "no current reading · polling stopped",
+    // A fact whose history is over capacity still says so: that is a
+    // reason there is no figure, and the bar already shows that polling
+    // stopped.
+    detail: fact.detail === OVER_CAPACITY ? OVER_CAPACITY : "no current reading · polling stopped",
     tone: "warn",
     trend: [],
     trendTimes: [],

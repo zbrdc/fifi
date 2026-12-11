@@ -447,6 +447,22 @@ try {
   await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'live'"), "live after returning", 20000);
   check("returning to the tab scrapes again", true);
 
+  // Hiding the tab repaints at once, and so does returning to it: what
+  // was true of the last scrape is not shown as live in between.
+  const ratesNotShown = `(() => ['decode', 'prefill', 'admission'].every((id) => {
+    const value = document.querySelector('.status-fact[data-fact="' + id + '"] .status-fact-value');
+    return value !== null && value.textContent.includes('—');
+  }))()`;
+  await evaluate(hide);
+  check("hiding the tab repaints: no rate figure stays on screen", await evaluate(ratesNotShown));
+  metricsHold = true;
+  await evaluate(show);
+  await sleep(500);
+  check("returning to the tab repaints before the scrape lands", await evaluate(ratesNotShown));
+  metricsHold = false;
+  await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'live'"), "live after the held scrape", 20000);
+  await waitFor(() => evaluate("[...document.querySelectorAll('.status-fact-value')].some((n) => /\\d/.test(n.textContent))"), "figures after returning", 20000);
+
   // Returning to the tab is not a reason to retry a refused key.
   metricsRefuse = true;
   await waitFor(() => evaluate("document.querySelector('#status-bar').dataset.state === 'unauthorized'"), "metrics unauthorized again", 20000);

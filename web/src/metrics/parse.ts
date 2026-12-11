@@ -196,7 +196,10 @@ function readSample(line: string): RawSample | null {
   if (i < n && line.charCodeAt(i) !== 35) {
     const tsEnd = tokenEnd(line, i);
     const ts = Number(line.slice(i, tsEnd));
-    if (Number.isFinite(ts)) timestampMs = ts;
+    // A timestamp that cannot be read leaves the sample's age unknown.
+    // It is not a sample without a timestamp, so it is not accepted.
+    if (!Number.isFinite(ts)) return null;
+    timestampMs = ts;
   }
   // Anything after the timestamp is an exemplar or trailing text; ignored.
   return { name, labels, value, timestampMs };

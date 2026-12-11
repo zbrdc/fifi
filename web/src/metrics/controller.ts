@@ -146,10 +146,16 @@ export class MetricsController {
         // was already on its way land as an observation after it.
         this.store.discontinue(this.now());
         this.poller.invalidate();
-      } else if (this.enabled && this.terminal === null) {
+        // What is on screen was true of the last scrape, so it is
+        // repainted now rather than left to look live.
+        this.render(this.now(), "event");
+      } else {
+        // The figures on screen are older than they look until the next
+        // scrape lands: repaint before fetching.
+        if (this.enabled) this.render(this.now(), "event");
         // Coming back is not a reason to retry a refused key or a
         // server without the route; only what could fix those does.
-        void this.poller.pollNow();
+        if (this.enabled && this.terminal === null) void this.poller.pollNow();
       }
       this.syncFreshTimer();
     });

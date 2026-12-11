@@ -643,6 +643,41 @@ test("a series seen only with stale samples is gone once it stops being publishe
   deepStrictEqual(s.droppedLabels("fifi_engine_queued_jobs", 0).map((entry) => entry.at), [170_000]);
 });
 
+test("an over-capacity fact still says so when polling has stopped", () => {
+  const three = (name: string) =>
+    family(
+      name,
+      "gauge",
+      ["e1", "e2", "e3"].map((engine) => sampleLine(name, 1, { engine, model: "m" }))
+    );
+  for (const state of ["unauthorized", "unsupported"] as const) {
+    const s = new SeriesStore({ capacity: 732, ttlMs: 3_600_000, maxSeries: 2 });
+    for (const name of WATCHED) s.watch(name);
+    feed(s, scrape(three("fifi_engine_live_jobs"), three("fifi_engine_queued_jobs")), 10_000);
+    const model = buildStatusModel(input(s, 10_000, { state }));
+    const fact = model.facts.find((f) => f.id === "queue")!;
+    strictEqual(fact.value, "—");
+    strictEqual(fact.detail, "history is over capacity");
+    strictEqual(fact.tone, "warn");
+  }
+});
+
+test("a sample whose timestamp cannot be read is not a current reading", () => {
+  const s = watchedStore();
+  const first = gpu("GPU-1234-abcd", 0, 100);
+  const second = gpu("GPU-5678-efgh", 1, 50);
+  const power = (nowMs: number) => buildStatusModel(input(s, nowMs)).facts.find((f) => f.id === "power")!;
+  feed(s, scrape(family("fifi_gpu_power_watts", "gauge", [first, second])), 10_000);
+  ok(power(10_000).value.includes("150"));
+  // The second GPU's line now ends in a timestamp that cannot be read,
+  // so it is not a sample: the GPU has no current reading, and the total
+  // of both is not shown as if it still had one.
+  feed(s, scrape(family("fifi_gpu_power_watts", "gauge", [first, second + " NaN"])), 20_000);
+  const fact = power(20_000);
+  ok(!fact.value.includes("150"));
+  ok(fact.detail.includes("1 series without a current sample"));
+});
+
 test("polling that has stopped shows no figure", () => {
   const s = watchedStore();
   feed(s, scrape(counter("fifi_serving_decode_tokens_total", 0), family("fifi_gpu_power_watts", "gauge", ["fifi_gpu_power_watts 100"])), 0);
