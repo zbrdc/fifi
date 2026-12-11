@@ -2,10 +2,28 @@
  * Gap-aware sparkline paths in the 100x32 viewBox the Monitor
  * sparklines use, so the status bar reuses their CSS classes and
  * proportions. A null breaks the line: a missing metric is drawn as a
- * hole, never as zero.
+ * hole, never as zero. Given a window, points are placed by their time
+ * across it, so a silence is as wide as it was long; without one they
+ * are spaced evenly.
  *
  * Pure and DOM-free.
  */
+
+/** Where each value sits on the x axis. */
+export interface SparkWindow {
+  /** Sample time of each value, in the same order. */
+  times: readonly number[];
+  from: number;
+  to: number;
+}
+
+function xOf(i: number, last: number, window: SparkWindow | undefined): number {
+  if (window === undefined || window.times.length !== last + 1 || window.to <= window.from) {
+    return last === 0 ? 0 : (i / last) * 100;
+  }
+  const x = ((window.times[i]! - window.from) / (window.to - window.from)) * 100;
+  return Math.min(100, Math.max(0, x));
+}
 
 /** The largest finite value, or `max` when it is larger. */
 function topOf(values: readonly (number | null)[], max?: number): number {
@@ -16,7 +34,11 @@ function topOf(values: readonly (number | null)[], max?: number): number {
   return Math.max(top, 1e-9);
 }
 
-function segments(values: readonly (number | null)[], top: number): Array<Array<readonly [number, number]>> {
+function segments(
+  values: readonly (number | null)[],
+  top: number,
+  window: SparkWindow | undefined
+): Array<Array<readonly [number, number]>> {
   const out: Array<Array<readonly [number, number]>> = [];
   const last = values.length - 1;
   let current: Array<readonly [number, number]> = [];
@@ -27,7 +49,7 @@ function segments(values: readonly (number | null)[], top: number): Array<Array<
       current = [];
       continue;
     }
-    const x = last === 0 ? 0 : (i / last) * 100;
+    const x = xOf(i, last, window);
     const y = 30 - (Math.max(0, value) / top) * 26;
     current.push([x, y]);
   }
@@ -58,18 +80,18 @@ function lineOf(run: Array<readonly [number, number]>): string {
 }
 
 /** Line path; one subpath per run of consecutive values. */
-export function gapSparkPath(values: readonly (number | null)[], max?: number): string {
+export function gapSparkPath(values: readonly (number | null)[], max?: number, window?: SparkWindow): string {
   if (values.length < 2) return "";
-  const runs = segments(values, topOf(values, max));
+  const runs = segments(values, topOf(values, max), window);
   let path = "";
   for (const run of runs) path += lineOf(run);
   return path;
 }
 
 /** Filled area under each run, closed along the bottom edge. */
-export function gapSparkArea(values: readonly (number | null)[], max?: number): string {
+export function gapSparkArea(values: readonly (number | null)[], max?: number, window?: SparkWindow): string {
   if (values.length < 2) return "";
-  const runs = segments(values, topOf(values, max));
+  const runs = segments(values, topOf(values, max), window);
   let path = "";
   for (const run of runs) {
     const first = run[0]!;

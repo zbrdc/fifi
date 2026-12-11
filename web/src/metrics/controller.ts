@@ -315,15 +315,18 @@ export class MetricsController {
       stateDetail: detail,
       lastSuccessAt: this.diag.lastSuccessAt,
     });
+    const changed = state !== this.state || detail !== this.stateDetail;
+    // The state is recorded before any snapshot is taken, so an open
+    // diagnostics panel describes the state the bar is now in.
+    this.state = state;
+    this.stateDetail = detail;
     this.bar.update(model);
     // The panel's figures only move with a scrape; a freshness pass
-    // leaves them alone.
-    if (kind !== "tick" && this.bar.isDiagnosticsOpen()) this.bar.updateDiagnostics(this.diagnostics());
+    // leaves them alone unless the state itself changed.
+    if ((kind !== "tick" || changed) && this.bar.isDiagnosticsOpen()) this.bar.updateDiagnostics(this.diagnostics());
     const cost = performance.now() - t0;
     if (kind === "tick") this.diag.tick.push(cost);
     else this.diag.render.push(cost);
-    this.state = state;
-    this.stateDetail = detail;
     if (state !== this.announced) {
       this.announced = state;
       if (state !== "live" && state !== "starting" && state !== "off") this.announce("Metrics: " + model.stateText);

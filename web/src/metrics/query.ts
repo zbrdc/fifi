@@ -18,8 +18,9 @@
  *   null with a reason, instead of silently under-reporting a total.
  * - Histogram buckets are additive, so bucket deltas are summed across
  *   engines before a quantile is taken. Quantiles are never averaged.
- *   Every bucket of every engine must be current and report the same
- *   bounds, and `_sum` and `_count` must cover the same engines.
+ *   Every bucket of every engine must be current, report the same
+ *   bounds, and have been observed at the same scrapes; `_sum` and
+ *   `_count` must cover the same engines at the same scrapes.
  * - A family that lost a series to the store's series cap has no
  *   trustworthy total: its readings are null with the reason.
  *
@@ -303,26 +304,33 @@ export function counterRate(
 
 /** Mean of the values in each equal-size bucket. A bucket that holds a
  *  hole is null: a gap is never averaged away. */
-export function downsample(values: ReadonlyArray<number | null>, maxPoints: number): (number | null)[] {
-  if (maxPoints < 1 || values.length <= maxPoints) return values.slice();
-  const size = Math.ceil(values.length / maxPoints);
-  const out: (number | null)[] = [];
-  for (let start = 0; start < values.length; start += size) {
-    let sum = 0;
-    let count = 0;
-    let hole = false;
-    for (let i = start; i < Math.min(start + size, values.length); i++) {
-      const value = values[i]!;
-      if (value === null || !Number.isFinite(value)) {
-        hole = true;
-        continue;
-      }
-      sum += value;
-      count++;
+/** Buckets points into at most `maxPoints` equal spans of
+ *  [fromMs, toMs]. A span with a hole, or with no reading at all, stays
+ *  a hole, so a silence keeps its width on the trend. */
+export function downsample(points: Points, fromMs: number, toMs: number, maxPoints: number): Points {
+  const { times, values } = points;
+  if (maxPoints < 1 || times.length <= maxPoints) return { times: times.slice(), values: values.slice() };
+  const span = Math.max(1, (toMs - fromMs) / maxPoints);
+  const sums = new Array<number>(maxPoints).fill(0);
+  const counts = new Array<number>(maxPoints).fill(0);
+  const holes = new Array<boolean>(maxPoints).fill(false);
+  for (let i = 0; i < times.length; i++) {
+    const value = values[i]!;
+    const bucket = Math.min(maxPoints - 1, Math.max(0, Math.floor((times[i]! - fromMs) / span)));
+    if (value === null || !Number.isFinite(value)) {
+      holes[bucket] = true;
+      continue;
     }
-    out.push(hole || count === 0 ? null : sum / count);
+    sums[bucket] = sums[bucket]! + value;
+    counts[bucket] = counts[bucket]! + 1;
   }
-  return out;
+  const outTimes: number[] = [];
+  const outValues: (number | null)[] = [];
+  for (let b = 0; b < maxPoints; b++) {
+    outTimes.push(fromMs + (b + 0.5) * span);
+    outValues.push(holes[b] || counts[b] === 0 ? null : sums[b]! / counts[b]!);
+  }
+  return { times: outTimes, values: outValues };
 }
 
 /** Per-interval rates for a sparkline, summed across the expected
@@ -380,7 +388,7 @@ export function ratePoints(
     }
     return any ? sum : null;
   });
-  return { times, values: downsample(values, maxPoints) };
+  return downsample({ times, values }, fromMs, toMs, maxPoints);
 }
 
 function reduceValues(values: readonly number[], reduce: Reduce): number {
@@ -428,7 +436,7 @@ export function gaugePoints(
     }
     return bucket.length === 0 ? null : reduceValues(bucket, reduce);
   });
-  return { times, values: downsample(values, maxPoints) };
+  return downsample({ times, values }, fromMs, toMs, maxPoints);
 }
 
 export interface Bucket {
@@ -490,10 +498,26 @@ function ownerKey(labels: ReadonlyArray<readonly [string, string]>, without: rea
     .join(",");
 }
 
-/** A series can stand for the window only when the newest scrape
- *  carried it and its pairs reach its newest sample. */
-function coversWindow(view: SeriesView, delta: Delta): boolean {
-  return view.current && delta.pairs > 0 && delta.lastPairAt === view.lastAt;
+/** A series can stand for the window only when it is a current
+ *  reading and its pairs reach its newest sample. */
+function coversWindow(view: SeriesView, delta: Delta, ctx: ReadContext): boolean {
+  return isCurrent(view, ctx) && delta.pairs > 0 && delta.lastPairAt === view.lastAt;
+}
+
+/** The scrapes in the window at which the series had a usable sample. */
+function observedTimes(view: SeriesView, fromMs: number, toMs: number): number[] {
+  const { times, values } = view.window(fromMs, toMs);
+  const out: number[] = [];
+  for (let i = 0; i < times.length; i++) {
+    if (Number.isFinite(values[i]!)) out.push(times[i]!);
+  }
+  return out;
+}
+
+function sameTimes(a: readonly number[], b: readonly number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
 }
 
 function sameMembers(a: Set<number>, b: Set<number>): boolean {
@@ -507,7 +531,8 @@ function bucketIncreases(
   family: string,
   opts: QueryOptions,
   fromMs: number,
-  toMs: number
+  toMs: number,
+  ctx: ReadContext
 ): BucketResult {
   const selected = selectSeries(store, family, { ...opts, suffix: "bucket" });
   const none: BucketResult = {
@@ -524,6 +549,8 @@ function bucketIncreases(
   const owners = new Map<string, Set<number>>();
   let resets = 0;
   let incomplete = false;
+  let mismatched = false;
+  let intervals: number[] | null = null;
   for (const view of selected) {
     if (view.type !== "histogram") return { ...none, notHistogram: true };
     if (!isExpected(view, toMs)) continue;
@@ -531,10 +558,15 @@ function bucketIncreases(
     if (Number.isNaN(le)) continue;
     const delta = seriesDelta(view, fromMs, toMs);
     resets += delta.resets;
-    if (!coversWindow(view, delta)) {
+    if (!coversWindow(view, delta, ctx)) {
       incomplete = true;
       continue;
     }
+    // A bucket that was missing at one scrape and back at the next
+    // covers less time than its neighbours; the two cannot be added.
+    const observed = observedTimes(view, fromMs, toMs);
+    if (intervals === null) intervals = observed;
+    else if (!sameTimes(intervals, observed)) mismatched = true;
     const owner = ownerKey(view.labels, ["le"]);
     let bounds = owners.get(owner);
     if (bounds === undefined) {
@@ -547,7 +579,6 @@ function bucketIncreases(
   // Cumulative counts only add up when every engine reports the same
   // bounds; otherwise the buckets describe different populations.
   let reference: Set<number> | null = null;
-  let mismatched = false;
   for (const bounds of owners.values()) {
     if (reference === null) reference = bounds;
     else if (!sameMembers(reference, bounds)) mismatched = true;
@@ -571,9 +602,10 @@ export function histogramQuantile(
   opts: QueryOptions,
   q: number,
   fromMs: number,
-  toMs: number
+  toMs: number,
+  ctx: ReadContext
 ): QuantileReading {
-  const result = bucketIncreases(store, family, opts, fromMs, toMs);
+  const result = bucketIncreases(store, family, opts, fromMs, toMs, ctx);
   const empty: QuantileReading = { value: null, buckets: 0, observations: 0, resets: result.resets, reason: null };
   if (!result.found) return { ...empty, reason: "absent" };
   if (result.notHistogram) return { ...empty, reason: "not_histogram" };
@@ -593,6 +625,8 @@ interface SuffixResult {
   total: number;
   resets: number;
   owners: Set<string>;
+  /** The scrapes at which each contributing series was observed. */
+  observed: number[][];
   found: boolean;
   incomplete: boolean;
   notHistogram: boolean;
@@ -605,13 +639,15 @@ function suffixTotal(
   opts: QueryOptions,
   suffix: Exclude<SampleSuffix, null>,
   fromMs: number,
-  toMs: number
+  toMs: number,
+  ctx: ReadContext
 ): SuffixResult {
   const selected = selectSeries(store, family, { ...opts, suffix });
   const none: SuffixResult = {
     total: 0,
     resets: 0,
     owners: new Set<string>(),
+    observed: [],
     found: selected.length > 0,
     incomplete: false,
     notHistogram: false,
@@ -622,19 +658,21 @@ function suffixTotal(
   let resets = 0;
   let incomplete = false;
   const owners = new Set<string>();
+  const observed: number[][] = [];
   for (const view of selected) {
     if (view.type !== "histogram") return { ...none, notHistogram: true };
     if (!isExpected(view, toMs)) continue;
     const delta = seriesDelta(view, fromMs, toMs);
     resets += delta.resets;
-    if (!coversWindow(view, delta)) {
+    if (!coversWindow(view, delta, ctx)) {
       incomplete = true;
       continue;
     }
     owners.add(ownerKey(view.labels, []));
+    observed.push(observedTimes(view, fromMs, toMs));
     total += delta.total;
   }
-  return { ...none, total, resets, owners, incomplete };
+  return { ...none, total, resets, owners, observed, incomplete };
 }
 
 /** Mean observation value over the window: increase of `_sum` divided
@@ -644,10 +682,11 @@ export function histogramMean(
   family: string,
   opts: QueryOptions,
   fromMs: number,
-  toMs: number
+  toMs: number,
+  ctx: ReadContext
 ): MeanReading {
-  const sum = suffixTotal(store, family, opts, "sum", fromMs, toMs);
-  const count = suffixTotal(store, family, opts, "count", fromMs, toMs);
+  const sum = suffixTotal(store, family, opts, "sum", fromMs, toMs, ctx);
+  const count = suffixTotal(store, family, opts, "count", fromMs, toMs, ctx);
   const empty: MeanReading = { mean: null, observations: 0, resets: sum.resets + count.resets, reason: null };
   if (!sum.found || !count.found) return { ...empty, reason: "absent" };
   if (sum.notHistogram || count.notHistogram) return { ...empty, reason: "not_histogram" };
@@ -656,6 +695,13 @@ export function histogramMean(
   // A mean over `_sum` divided by a `_count` from different engines is
   // not a mean of anything.
   if (sum.owners.size !== count.owners.size || Array.from(sum.owners).some((owner) => !count.owners.has(owner))) {
+    return { ...empty, reason: "mismatched" };
+  }
+  // The same engines, but observed at different scrapes, are still
+  // different populations.
+  const observed = [...sum.observed, ...count.observed];
+  const reference = observed[0];
+  if (reference !== undefined && observed.some((times) => !sameTimes(reference, times))) {
     return { ...empty, reason: "mismatched" };
   }
   if (count.total <= 0) return { ...empty, observations: count.total, reason: "no_observations" };

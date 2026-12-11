@@ -22,7 +22,14 @@
  * Two samples form a rate pair only when they are adjacent in the ring
  * and no further apart than `maxPairMs`. A longer silence, or an explicit
  * `discontinue()`, puts a marker between them, so the next sample starts
- * a new baseline instead of being differenced against an old value.
+ * a new baseline instead of being differenced against an old value. An
+ * interruption that falls on the last sample's own time has no room for
+ * a marker; it is remembered, and the next sample breaks the pair.
+ *
+ * A series is dropped once it has not been carried by a scrape for the
+ * time-to-live, whether or not its samples were usable. One that never
+ * had a usable sample is then remembered as dropped coverage, so its
+ * family does not quietly forget it.
  *
  * Pure and DOM-free; Node tests drive it with synthetic scrapes.
  */
@@ -128,6 +135,12 @@ interface SeriesRecord {
   lastAt: number | null;
   lastValue: number | null;
   lastRingAt: number;
+  /** Scrape time of the last scrape that carried the series, whether
+   *  or not its sample was usable. */
+  lastSeenAt: number;
+  /** An interruption that could not be marked in place; the next
+   *  sample breaks the pair. */
+  pendingBreak: boolean;
   current: boolean;
   stale: boolean;
   goneAt: number | null;
@@ -320,6 +333,10 @@ export class SeriesStore {
       if (rec.size > 0 && rec.lastRingAt < atMs) {
         append(rec, atMs, Number.NaN);
         marked++;
+      } else if (rec.size > 0 && !Number.isNaN(lastRingValue(rec))) {
+        // No room for a marker at the interruption; the next sample
+        // breaks the pair instead.
+        rec.pendingBreak = true;
       }
       rec.current = false;
     }
@@ -362,6 +379,8 @@ export class SeriesStore {
         lastAt: null,
         lastValue: null,
         lastRingAt: Number.NEGATIVE_INFINITY,
+        lastSeenAt: atMs,
+        pendingBreak: false,
         current: false,
         stale: false,
         goneAt: null,
@@ -378,6 +397,7 @@ export class SeriesStore {
     if (sample.timestampMs !== null && atMs - sample.timestampMs > staleAfterMs) {
       // An old explicit timestamp is not a current reading. The series
       // exists, so it stays in the store and the gap pass marks it absent.
+      rec.lastSeenAt = atMs;
       rec.current = false;
       rec.stale = true;
       report.staleSkipped++;
@@ -387,6 +407,12 @@ export class SeriesStore {
       report.outOfOrder++;
       return;
     }
+    if (rec.pendingBreak) {
+      // The interruption fell on the last sample's own time, or before
+      // it: break the pair here, at the new sample.
+      if (rec.size > 0 && !Number.isNaN(lastRingValue(rec))) append(rec, at, Number.NaN);
+      rec.pendingBreak = false;
+    }
     if (rec.size > 0 && at - rec.lastRingAt > maxPairMs && !Number.isNaN(lastRingValue(rec))) {
       // The silence since the previous sample was not observed: break the
       // pair rather than difference across it.
@@ -394,6 +420,7 @@ export class SeriesStore {
       report.discontinuities++;
     }
     append(rec, at, sample.value);
+    rec.lastSeenAt = atMs;
     rec.lastAt = at;
     rec.lastValue = sample.value;
     rec.current = true;
@@ -410,7 +437,7 @@ export class SeriesStore {
       // A series past its time-to-live is about to be evicted, so it gets
       // no marker; it is still judged gone first, so that leaving is
       // remembered rather than forgotten.
-      const overTtl = rec.lastAt !== null && atMs - rec.lastAt > this.ttlMs;
+      const overTtl = atMs - rec.lastSeenAt > this.ttlMs;
       if (!overTtl && rec.size > 0 && rec.lastRingAt < atMs) {
         append(rec, atMs, Number.NaN);
         report.gaps++;
@@ -426,15 +453,15 @@ export class SeriesStore {
 
   private evict(atMs: number, report: IngestReport): void {
     for (const rec of Array.from(this.records.values())) {
-      if (rec.lastAt !== null && atMs - rec.lastAt > this.ttlMs) {
+      if (atMs - rec.lastSeenAt > this.ttlMs) {
         this.records.delete(rec.key);
+        // A series that never had a usable sample was not judged gone
+        // while it was carried; remember it as dropped coverage now.
+        if (rec.lastAt === null && !this.dropped.has(rec.key)) {
+          this.dropped.set(rec.key, { family: rec.family, at: atMs, labels: rec.labels });
+        }
         report.evicted++;
       }
-    }
-    // The memory of a dropped series is kept for its own time-to-live
-    // after it was judged gone, however long its samples lasted.
-    for (const [key, entry] of this.dropped) {
-      if (atMs - entry.at > this.ttlMs) this.dropped.delete(key);
     }
     while (this.records.size > this.maxSeries) {
       const dropped = this.dropOldest();
@@ -442,6 +469,8 @@ export class SeriesStore {
       this.overflowed.add(dropped.family);
       report.evicted++;
     }
+    // The memory of a dropped series is kept for its own time-to-live
+    // after it was judged gone, however long its samples lasted.
     for (const [key, entry] of Array.from(this.dropped)) {
       if (atMs - entry.at > this.ttlMs) this.dropped.delete(key);
     }
@@ -458,7 +487,7 @@ export class SeriesStore {
   private dropOldest(): SeriesRecord | null {
     let oldest: SeriesRecord | null = null;
     for (const rec of this.records.values()) {
-      if (oldest === null || (rec.lastAt ?? Number.NEGATIVE_INFINITY) < (oldest.lastAt ?? Number.NEGATIVE_INFINITY)) {
+      if (oldest === null || rec.lastSeenAt < oldest.lastSeenAt) {
         oldest = rec;
       }
     }

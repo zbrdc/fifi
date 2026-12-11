@@ -81,6 +81,9 @@ test("a long generation is not in the rate until it completes", () => {
   // The last 10 s saw no completion, so the rate over that interval is 0.
   strictEqual(fact.value, "50.0 tok/s");
   deepStrictEqual(fact.trend, [null, 100, 0, 100, 0]);
+  deepStrictEqual(fact.trendTimes, [0, 10_000, 20_000, 30_000, 40_000]);
+  strictEqual(fact.trendFrom, 40_000 - 600_000);
+  strictEqual(fact.trendTo, 40_000);
   strictEqual(fact.trendLabel, "Completed decode trend over the last 10 min: 0.0 to 100.0 tok/s");
 });
 
@@ -180,6 +183,41 @@ test("the queue fact is unknown, not partial, when a series has no current sampl
   strictEqual(later.tone, "warn");
 });
 
+test("an engine missing from one queue family is not masked by the other", () => {
+  const s = watchedStore();
+  const both = (queued: Record<string, number>) =>
+    scrape(perEngine("fifi_engine_live_jobs", "gauge", { e1: 1, e2: 2 }), perEngine("fifi_engine_queued_jobs", "gauge", queued));
+  const queue = (nowMs: number) => buildStatusModel(input(s, nowMs)).facts.find((f) => f.id === "queue")!;
+  // e2's queued series has never been seen, although the live family
+  // shows that the engine exists.
+  feed(s, both({ e1: 1 }), 0);
+  const first = queue(0);
+  strictEqual(first.value, "3 live · 1 queued (queued: 1 of 2 engines reporting)");
+  strictEqual(first.detail, "live: all 2 engines · queued: 1 of 2 engines still reporting");
+  strictEqual(first.tone, "warn");
+  // It reports, and the total is whole.
+  feed(s, both({ e1: 1, e2: 1 }), 10_000);
+  const whole = queue(10_000);
+  strictEqual(whole.value, "3 live · 2 queued");
+  strictEqual(whole.detail, "all 2 engines");
+  strictEqual(whole.tone, "normal");
+  // e2 stops reporting queued jobs but keeps reporting live jobs.
+  feed(s, both({ e1: 1 }), 15_000);
+  const during = queue(15_000);
+  // Nothing is shown for the queued total, so there is no figure to
+  // qualify; the tooltip says which engine is missing.
+  strictEqual(during.value, "3 live · — queued");
+  strictEqual(during.detail, "live: all 2 engines · queued: 1 of 2 engines still reporting · 1 series without a current sample");
+  strictEqual(during.tone, "warn");
+  // Once the queued series is judged gone, the queued total is still
+  // not called a total of all engines.
+  feed(s, both({ e1: 1 }), 80_000);
+  const after = queue(80_000);
+  strictEqual(after.value, "3 live · 1 queued (queued: 1 of 2 engines reporting)");
+  strictEqual(after.detail, "live: all 2 engines · queued: 1 of 2 engines still reporting · 1 series dropped out in the last hour");
+  strictEqual(after.tone, "warn");
+});
+
 test("a series seen only with stale samples keeps the total unknown", () => {
   const s = watchedStore();
   const queued = family("fifi_engine_queued_jobs", "gauge", [
@@ -190,7 +228,10 @@ test("a series seen only with stale samples keeps the total unknown", () => {
   ]);
   feed(s, scrape(perEngine("fifi_engine_live_jobs", "gauge", { e1: 1 }), queued), 100_000);
   const fact = buildStatusModel(input(s, 100_000)).facts.find((f) => f.id === "queue")!;
-  strictEqual(fact.value, "1 live · — queued");
+  // The live total is a figure, and e2 is known through the queued
+  // family to exist without ever reporting live jobs, so the figure
+  // says who it covers.
+  strictEqual(fact.value, "1 live · — queued (1 of 2 engines reporting)");
   strictEqual(fact.detail, "1 of 2 engines still reporting · 1 series without a current sample");
   strictEqual(fact.tone, "warn");
 });
@@ -288,6 +329,12 @@ test("sparkline paths break at gaps", () => {
   ok(line.startsWith("M0.00,"));
   strictEqual(gapSparkArea([1, null, 2, 3]).split("Z").length - 1, 2);
   strictEqual(gapSparkPath([1]), "");
+  // With a window, points are placed by time: the second reading is
+  // three quarters of the way across a 40 s window.
+  const timed = gapSparkPath([1, 2], undefined, { times: [10_000, 30_000], from: 0, to: 40_000 });
+  strictEqual(timed, "M25.00,17.00L75.00,4.00");
+  // Without one they are spaced evenly.
+  strictEqual(gapSparkPath([1, 2]), "M0.00,17.00L100.00,4.00");
   strictEqual(gapSparkArea([null, null]), "");
   deepStrictEqual(valueRange([1, null, 5]), { min: 1, max: 5 });
   strictEqual(valueRange([null, Number.NaN]), null);

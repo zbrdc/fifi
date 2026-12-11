@@ -211,6 +211,47 @@ test("a series evicted while absent is still remembered as dropped", () => {
   strictEqual(s.droppedSince("a", 0), 0);
 });
 
+test("an interruption at the last sample's own time still breaks the pair", () => {
+  const s = store();
+  s.watch("a");
+  ingest(s, "a 1\n", 0);
+  ingest(s, "a 5\n", 10_000);
+  // The tab is hidden in the same millisecond as the last sample, so
+  // there is no room for a marker between them.
+  strictEqual(s.discontinue(10_000), 0);
+  ingest(s, "a 9\n", 20_000);
+  const window = s.list("a")[0]!.window(0, 20_000);
+  deepStrictEqual(window.values, [1, 5, Number.NaN, 9]);
+  deepStrictEqual(window.times, [0, 10_000, 20_000, 20_000]);
+  // An interruption dated before the last sample is handled the same way.
+  const t = store();
+  t.watch("a");
+  ingest(t, "a 1\n", 0);
+  ingest(t, "a 5\n", 10_000);
+  t.discontinue(5000);
+  ingest(t, "a 9\n", 20_000);
+  deepStrictEqual(t.list("a")[0]!.window(0, 20_000).values, [1, 5, Number.NaN, 9]);
+});
+
+test("a series seen only with stale samples expires and is remembered as dropped", () => {
+  const s = store({ ttlMs: 5000 });
+  s.watch("a");
+  // Every sample carries a timestamp far older than the scrape.
+  ingest(s, "a 5 0\n", 100_000, { staleAfterMs: 30_000 });
+  ingest(s, "a 6 0\n", 102_000, { staleAfterMs: 30_000 });
+  strictEqual(s.list("a").length, 1);
+  strictEqual(s.droppedSince("a", 0), 0);
+  // The next scrape does not carry it: it is dropped, and remembered
+  // rather than forgotten.
+  const report = ingest(s, "b 1\n", 108_000, { staleAfterMs: 30_000 });
+  strictEqual(report.evicted, 1);
+  strictEqual(s.list("a").length, 0);
+  strictEqual(s.droppedSince("a", 0), 1);
+  // The memory of it expires in turn.
+  ingest(s, "b 1\n", 120_000, { staleAfterMs: 30_000 });
+  strictEqual(s.droppedSince("a", 0), 0);
+});
+
 test("two samples further apart than the pair limit do not form a pair", () => {
   const s = store();
   s.watch("a");

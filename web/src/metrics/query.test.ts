@@ -19,6 +19,9 @@ import { family, sampleLine, scrape } from "./test-support.js";
 
 const CTX: ReadContext = { nowMs: 10_000, staleAfterMs: 30_000 };
 
+/** A read context whose clock is at the end of the window. */
+const at = (nowMs: number): ReadContext => ({ nowMs, staleAfterMs: 30_000 });
+
 function store(): SeriesStore {
   const s = new SeriesStore({ capacity: 64, ttlMs: 3_600_000, maxSeries: 64 });
   for (const name of ["c", "g", "h", "s", "u", "u_total"]) s.watch(name);
@@ -279,11 +282,22 @@ test("gaugePoints reduces across series and leaves incomplete times null", () =>
   deepStrictEqual(gaugePoints(s, "g", { match: { e: "2" } }, 0, 10_000, 100).values, [5, null]);
 });
 
-test("downsample averages equal buckets and keeps a hole a hole", () => {
-  deepStrictEqual(downsample([1, 2, 3, 4], 2), [1.5, 3.5]);
-  deepStrictEqual(downsample([1, null, null, 4], 2), [null, null]);
-  deepStrictEqual(downsample([null, null, null, null], 2), [null, null]);
-  deepStrictEqual(downsample([1, 2], 5), [1, 2]);
+test("downsample buckets by time and keeps a hole a hole", () => {
+  const points = (times: number[], values: (number | null)[]) => ({ times, values });
+  // Two spans of 5 s.
+  deepStrictEqual(downsample(points([0, 1000, 5000, 6000], [1, 2, 3, 4]), 0, 10_000, 2), {
+    times: [2500, 7500],
+    values: [1.5, 3.5],
+  });
+  deepStrictEqual(downsample(points([0, 1000, 5000, 6000], [1, null, null, 4]), 0, 10_000, 2).values, [null, null]);
+  // A span with no reading at all is a hole, so a silence keeps its width.
+  deepStrictEqual(
+    downsample(points([0, 1000, 9000, 9500, 9600, 9700], [1, 2, 3, 4, 5, 6]), 0, 10_000, 4).values,
+    [1.5, null, null, 4.5]
+  );
+  deepStrictEqual(downsample(points([0, 1000, 5000, 6000], [null, null, null, null]), 0, 10_000, 2).values, [null, null]);
+  // Fewer points than spans: nothing is bucketed.
+  deepStrictEqual(downsample(points([0, 1000], [1, 2]), 0, 10_000, 5), { times: [0, 1000], values: [1, 2] });
 });
 
 test("quantileFromBuckets follows Prometheus interpolation", () => {
@@ -326,14 +340,14 @@ test("histogramQuantile sums bucket increases across engines before interpolatin
   const s = store();
   feed(s, scrape(histogramText(0, "1", [0, 0, 0]), histogramText(0, "2", [0, 0, 0])), 0);
   feed(s, scrape(histogramText(10_000, "1", [10, 20, 30]), histogramText(10_000, "2", [5, 5, 5])), 10_000);
-  const median = histogramQuantile(s, "h", {}, 0.5, 0, 10_000);
+  const median = histogramQuantile(s, "h", {}, 0.5, 0, 10_000, at(10_000));
   strictEqual(median.value, 1.25);
   strictEqual(median.observations, 35);
   strictEqual(median.buckets, 3);
   strictEqual(median.reason, null);
-  const one = histogramQuantile(s, "h", { match: { engine: "1" } }, 0.5, 0, 10_000);
+  const one = histogramQuantile(s, "h", { match: { engine: "1" } }, 0.5, 0, 10_000, at(10_000));
   strictEqual(one.value, 1.5);
-  const mean = histogramMean(s, "h", {}, 0, 10_000);
+  const mean = histogramMean(s, "h", {}, 0, 10_000, at(10_000));
   strictEqual(mean.mean, 1);
   strictEqual(mean.observations, 35);
 });
@@ -341,11 +355,11 @@ test("histogramQuantile sums bucket increases across engines before interpolatin
 test("histogram readings refuse incomplete windows and non-histograms", () => {
   const s = store();
   feed(s, scrape(histogramText(0, "1", [0, 0, 0])), 0);
-  strictEqual(histogramQuantile(s, "h", {}, 0.5, 0, 10_000).reason, "incomplete");
+  strictEqual(histogramQuantile(s, "h", {}, 0.5, 0, 10_000, at(10_000)).reason, "incomplete");
   feed(s, scrape(histogramText(10_000, "1", [10, 20, 30])), 10_000);
   feed(s, scrape(family("s", "summary", [sampleLine("s_bucket", 1, { le: "1" })])), 10_000);
-  strictEqual(histogramQuantile(s, "s", {}, 0.5, 0, 10_000).reason, "not_histogram");
-  strictEqual(histogramQuantile(s, "missing", {}, 0.5, 0, 10_000).reason, "absent");
+  strictEqual(histogramQuantile(s, "s", {}, 0.5, 0, 10_000, at(10_000)).reason, "not_histogram");
+  strictEqual(histogramQuantile(s, "missing", {}, 0.5, 0, 10_000, at(10_000)).reason, "absent");
 });
 
 test("a histogram without a +Inf bucket has no quantile", () => {
@@ -358,7 +372,7 @@ test("a histogram without a +Inf bucket has no quantile", () => {
     );
   feed(s, scrape(text(0, [0, 0])), 0);
   feed(s, scrape(text(10_000, [10, 20])), 10_000);
-  const reading = histogramQuantile(s, "h", {}, 0.5, 0, 10_000);
+  const reading = histogramQuantile(s, "h", {}, 0.5, 0, 10_000, at(10_000));
   strictEqual(reading.value, null);
   strictEqual(reading.reason, "no_inf_bucket");
   strictEqual(reading.buckets, 2);
@@ -382,7 +396,7 @@ test("a quantile needs every bucket current and the same bounds from every engin
     );
   feed(t, scrape(three(0, [0, 0, 0])), 0);
   feed(t, scrape(withoutTwo(10_000, [10, 30])), 10_000);
-  strictEqual(histogramQuantile(t, "h", {}, 0.5, 0, 10_000).reason, "incomplete");
+  strictEqual(histogramQuantile(t, "h", {}, 0.5, 0, 10_000, at(10_000)).reason, "incomplete");
 
   // Engines that report different bounds describe different populations.
   const u = store();
@@ -400,7 +414,7 @@ test("a quantile needs every bucket current and the same bounds from every engin
     );
   feed(u, scrape(engine1(0, [0, 0, 0]), engine2(0, [0, 0])), 0);
   feed(u, scrape(engine1(10_000, [10, 20, 30]), engine2(10_000, [5, 5])), 10_000);
-  strictEqual(histogramQuantile(u, "h", {}, 0.5, 0, 10_000).reason, "mismatched");
+  strictEqual(histogramQuantile(u, "h", {}, 0.5, 0, 10_000, at(10_000)).reason, "mismatched");
 });
 
 test("a histogram mean needs _sum and _count from the same engines", () => {
@@ -414,13 +428,52 @@ test("a histogram mean needs _sum and _count from the same engines", () => {
   const matched = store();
   feed(matched, scrape(lines(0, 0, true)), 0);
   feed(matched, scrape(lines(10_000, 10, true)), 10_000);
-  strictEqual(histogramMean(matched, "h", {}, 0, 10_000).mean, 1);
+  strictEqual(histogramMean(matched, "h", {}, 0, 10_000, at(10_000)).mean, 1);
   // Engine 2 reports a sum but never a count: the ratio would be a mean
   // of nothing.
   const s = store();
   feed(s, scrape(lines(0, 0, false)), 0);
   feed(s, scrape(lines(10_000, 10, false)), 10_000);
-  strictEqual(histogramMean(s, "h", {}, 0, 10_000).reason, "mismatched");
+  strictEqual(histogramMean(s, "h", {}, 0, 10_000, at(10_000)).reason, "mismatched");
+});
+
+test("a component that returns after a gap does not join the others", () => {
+  // The le=2 bucket is missing from the scrape at 10 s and back for
+  // 15 s and 20 s. Its pairs reach its newest sample, but they cover
+  // less time than the buckets beside it.
+  const withoutTwo = (sum: number, count: number | null) =>
+    family("h", "histogram", [
+      sampleLine("h_bucket", 6, { engine: "1", le: "1" }),
+      sampleLine("h_bucket", 9, { engine: "1", le: "+Inf" }),
+      sampleLine("h_sum", sum, { engine: "1" }),
+      ...(count === null ? [] : [sampleLine("h_count", count, { engine: "1" })]),
+    ]);
+  const s = store();
+  feed(s, scrape(histogramText(0, "1", [0, 0, 0])), 0);
+  feed(s, scrape(histogramText(5000, "1", [4, 8, 12])), 5000);
+  feed(s, scrape(withoutTwo(9, 9)), 10_000);
+  feed(s, scrape(histogramText(15_000, "1", [8, 16, 24])), 15_000);
+  feed(s, scrape(histogramText(20_000, "1", [10, 20, 30])), 20_000);
+  strictEqual(histogramQuantile(s, "h", {}, 0.5, 0, 20_000, at(20_000)).reason, "mismatched");
+
+  // The same for a mean whose _count was missing at that scrape.
+  const m = store();
+  feed(m, scrape(histogramText(0, "1", [0, 0, 0])), 0);
+  feed(m, scrape(histogramText(5000, "1", [4, 8, 12])), 5000);
+  feed(m, scrape(withoutTwo(9, null)), 10_000);
+  feed(m, scrape(histogramText(15_000, "1", [8, 16, 24])), 15_000);
+  feed(m, scrape(histogramText(20_000, "1", [10, 20, 30])), 20_000);
+  strictEqual(histogramMean(m, "h", {}, 0, 20_000, at(20_000)).reason, "mismatched");
+});
+
+test("a histogram reading goes stale with time", () => {
+  const s = store();
+  feed(s, scrape(histogramText(0, "1", [0, 0, 0])), 0);
+  feed(s, scrape(histogramText(10_000, "1", [10, 20, 30])), 10_000);
+  strictEqual(histogramQuantile(s, "h", {}, 0.5, 0, 10_000, at(10_000)).reason, null);
+  // No scrape since: past the staleness limit the reading is not usable.
+  strictEqual(histogramQuantile(s, "h", {}, 0.5, 0, 10_000, at(50_000)).reason, "incomplete");
+  strictEqual(histogramMean(s, "h", {}, 0, 10_000, at(50_000)).reason, "incomplete");
 });
 
 test("histogramQuantile survives a counter reset inside the window", () => {
@@ -428,7 +481,7 @@ test("histogramQuantile survives a counter reset inside the window", () => {
   feed(s, scrape(histogramText(0, "1", [0, 0, 0])), 0);
   feed(s, scrape(histogramText(5000, "1", [4, 8, 12])), 5000);
   feed(s, scrape(histogramText(10_000, "1", [1, 2, 3])), 10_000);
-  const reading = histogramQuantile(s, "h", {}, 0.5, 0, 10_000);
+  const reading = histogramQuantile(s, "h", {}, 0.5, 0, 10_000, at(10_000));
   strictEqual(reading.observations, 15);
   strictEqual(reading.resets, 3);
   strictEqual(reading.value, 1.5);

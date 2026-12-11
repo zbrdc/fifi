@@ -12,9 +12,11 @@
  * the engines (or GPUs) still reporting: without authoritative
  * membership the bar cannot tell an engine that left from one whose
  * metric went missing, so it does not call the figure a total of all of
- * them. When polling has stopped for good (a refused key, a server
- * without the route) every fact reads "—" too, so an old figure cannot
- * sit in the bar looking live.
+ * them. Each total is checked on its own, against every engine the
+ * fact has seen, so an engine that still reports one queue family
+ * cannot mask its absence from the other. When polling has stopped for
+ * good (a refused key, a server without the route) every fact reads "—"
+ * too, so an old figure cannot sit in the bar looking live.
  *
  * Pure and DOM-free.
  */
@@ -67,6 +69,12 @@ export interface StatusFact {
   detail: string;
   tone: FactTone;
   trend: (number | null)[];
+  /** Sample time of each trend point. */
+  trendTimes: number[];
+  /** The window the trend covers; its points are placed by time across
+   *  it, so a silence is as wide as it was long. */
+  trendFrom: number;
+  trendTo: number;
   /** Accessible description of the trend. */
   trendLabel: string;
 }
@@ -167,53 +175,81 @@ interface Scope {
 }
 
 /**
- * Counts the engines (or GPUs) behind a set of families by their label,
+ * Counts the engines (or GPUs) behind one family by their label,
  * falling back to series when the label is absent. Series that dropped
- * out count as known, because a total that leaves them out is not a
- * total of what the bar has seen.
+ * out count as known, and so do the engines the other families of the
+ * same fact have seen: a total that leaves them out is not a total of
+ * what the bar has seen.
  */
-function scopeOf(store: SeriesStore, families: readonly string[], label: string, ctx: ReadContext): Scope {
+function scopeOf(
+  store: SeriesStore,
+  family: string,
+  alsoKnown: readonly string[],
+  label: string,
+  ctx: ReadContext
+): Scope {
   const named = new Set<string>();
   const reporting = new Set<string>();
   let bare = 0;
   let bareReporting = 0;
   const since = ctx.nowMs - DROPPED_WINDOW_MS;
-  for (const family of families) {
-    for (const view of store.list(family)) {
-      const name = labelValue(view.labels, label);
-      if (name === undefined) {
-        // A series that dropped out is counted from its memory below.
-        if (view.goneAt === null) {
-          bare++;
-          if (isCurrent(view, ctx)) bareReporting++;
-        }
-        continue;
+  for (const view of store.list(family)) {
+    const name = labelValue(view.labels, label);
+    if (name === undefined) {
+      // A series that dropped out is counted from its memory below.
+      if (view.goneAt === null) {
+        bare++;
+        if (isCurrent(view, ctx)) bareReporting++;
       }
-      named.add(name);
-      if (isCurrent(view, ctx)) reporting.add(name);
+      continue;
     }
-    for (const labels of store.droppedLabels(family, since)) {
+    named.add(name);
+    if (isCurrent(view, ctx)) reporting.add(name);
+  }
+  for (const labels of store.droppedLabels(family, since)) {
+    const name = labelValue(labels, label);
+    if (name === undefined) bare++;
+    else named.add(name);
+  }
+  for (const other of alsoKnown) {
+    for (const view of store.list(other)) {
+      const name = labelValue(view.labels, label);
+      if (name !== undefined) named.add(name);
+    }
+    for (const labels of store.droppedLabels(other, since)) {
       const name = labelValue(labels, label);
-      if (name === undefined) bare++;
-      else named.add(name);
+      if (name !== undefined) named.add(name);
     }
   }
   const unit = named.size === 0 ? "series" : label === "gpu" ? "GPUs" : label + "s";
   return { known: named.size + bare, reporting: reporting.size + bareReporting, unit };
 }
 
+function isPartial(scope: Scope): boolean {
+  return scope.reporting < scope.known;
+}
+
 /** The visible qualifier for a total that does not cover everything
- *  the bar has seen. */
-function scopeSuffix(scope: Scope): string {
-  if (scope.reporting >= scope.known) return "";
-  return " (" + scope.reporting + " of " + scope.known + " " + scope.unit + " reporting)";
+ *  the fact has seen. It labels a figure that is shown; a part that
+ *  reads "—" carries no figure to qualify. */
+function scopeSuffix(scope: Scope, part?: string): string {
+  if (!isPartial(scope)) return "";
+  return " (" + (part === undefined ? "" : part + ": ") + scope.reporting + " of " + scope.known + " " + scope.unit + " reporting)";
 }
 
 function scopeDetail(scope: Scope, all: string): string {
-  if (scope.reporting < scope.known) {
+  if (isPartial(scope)) {
     return scope.reporting + " of " + scope.known + " " + scope.unit + " still reporting";
   }
   return scope.unit === "series" ? seriesText(scope.known) : all;
+}
+
+function allEngines(scope: Scope): string {
+  return scope.known === 1 ? "1 engine" : "all " + scope.known + " engines";
+}
+
+function allGpus(scope: Scope): string {
+  return scope.known === 1 ? "1 GPU" : scope.known + " GPUs";
 }
 
 /** A family the server publishes, or published until the series cap
@@ -233,10 +269,11 @@ function rateFact(
   const from = to - range.ms;
   const ctx: ReadContext = { nowMs: input.nowMs, staleAfterMs: input.staleAfterMs };
   const reading = counterRate(store, spec.family, {}, from, to, ctx);
-  const scope = scopeOf(store, [spec.family], "engine", ctx);
-  const trend = ratePoints(store, spec.family, {}, from, to, MAX_POINTS).values;
+  const scope = scopeOf(store, spec.family, [], "engine", ctx);
+  const points = ratePoints(store, spec.family, {}, from, to, MAX_POINTS);
+  const trend = points.values;
   const available = reading.perSecond !== null;
-  const partial = scope.reporting < scope.known;
+  const partial = isPartial(scope);
   return {
     id: spec.id,
     label: spec.label,
@@ -254,6 +291,9 @@ function rateFact(
     ]),
     tone: available && !partial ? "normal" : "warn",
     trend,
+    trendTimes: points.times,
+    trendFrom: from,
+    trendTo: to,
     trendLabel: trendLabel(spec.label, spec.unit, range, trend, reading.reason === "overflow" ? OVER_CAPACITY : null),
   };
 }
@@ -272,30 +312,60 @@ function queueFact(input: StatusInput, range: RangeOption): StatusFact | null {
   const from = to - range.ms;
   const trendFamily = hasQueued ? queuedFamily : liveFamily;
   const overCapacity = live.overflow || queued.overflow;
-  const trend = gaugePoints(store, trendFamily, {}, from, to, MAX_POINTS, "sum").values;
-  const scope = scopeOf(store, [liveFamily, queuedFamily], "engine", ctx);
+  const points = gaugePoints(store, trendFamily, {}, from, to, MAX_POINTS, "sum");
+  // Each total is checked on its own, against every engine either
+  // family has seen: an engine that still reports live jobs but has
+  // stopped reporting queued ones is missing from the queued total.
+  const liveScope = scopeOf(store, liveFamily, hasQueued ? [queuedFamily] : [], "engine", ctx);
+  const queuedScope = scopeOf(store, queuedFamily, hasLive ? [liveFamily] : [], "engine", ctx);
+  const sameScope =
+    liveScope.known === queuedScope.known &&
+    liveScope.reporting === queuedScope.reporting &&
+    liveScope.unit === queuedScope.unit;
   const absent = live.absent + queued.absent;
   const parts: string[] = [];
-  if (hasLive) parts.push((live.overflow || live.value === null ? "—" : String(live.value)) + " live");
-  if (hasQueued) parts.push((queued.overflow || queued.value === null ? "—" : String(queued.value)) + " queued");
-  const complete = absent === 0 && !overCapacity;
+  let anyShown = false;
+  if (hasLive) {
+    const shown = !live.overflow && live.value !== null;
+    anyShown = anyShown || shown;
+    parts.push((shown ? String(live.value) : "—") + " live" + (shown && !sameScope ? scopeSuffix(liveScope, "live") : ""));
+  }
+  if (hasQueued) {
+    const shown = !queued.overflow && queued.value !== null;
+    anyShown = anyShown || shown;
+    parts.push(
+      (shown ? String(queued.value) : "—") + " queued" + (shown && !sameScope ? scopeSuffix(queuedScope, "queued") : "")
+    );
+  }
+  const partial = isPartial(liveScope) || isPartial(queuedScope);
+  const complete = absent === 0 && !overCapacity && !partial;
+  const shared = hasLive ? liveScope : queuedScope;
+  const value = parts.join(" · ") + (sameScope && anyShown ? scopeSuffix(shared) : "");
   return {
     id: "queue",
     label: "Queue",
-    value: parts.join(" · ") + (complete ? scopeSuffix(scope) : ""),
+    value,
     detail: joinDetail([
-      scopeDetail(scope, scope.known === 1 ? "1 engine" : "all " + scope.known + " engines"),
+      sameScope
+        ? scopeDetail(hasLive ? liveScope : queuedScope, allEngines(hasLive ? liveScope : queuedScope))
+        : joinDetail([
+            hasLive ? "live: " + scopeDetail(liveScope, allEngines(liveScope)) : null,
+            hasQueued ? "queued: " + scopeDetail(queuedScope, allEngines(queuedScope)) : null,
+          ]),
       absent > 0 ? absent + " series without a current sample" : null,
       overCapacity ? OVER_CAPACITY : null,
       droppedText(live.dropped + queued.dropped),
     ]),
-    tone: complete && scope.reporting >= scope.known ? "normal" : "warn",
-    trend,
+    tone: complete ? "normal" : "warn",
+    trend: points.values,
+    trendTimes: points.times,
+    trendFrom: from,
+    trendTo: to,
     trendLabel: trendLabel(
       hasQueued ? "Queued jobs" : "Live jobs",
       "jobs",
       range,
-      trend,
+      points.values,
       overCapacity ? OVER_CAPACITY : null
     ),
   };
@@ -309,21 +379,28 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
   const from = to - range.ms;
   const ctx: ReadContext = { nowMs: input.nowMs, staleAfterMs: input.staleAfterMs };
   const admitted = counterRate(store, family, {}, from, to, ctx);
-  const scope = scopeOf(store, [family], "engine", ctx);
-  const trend = ratePoints(store, family, {}, from, to, MAX_POINTS).values;
+  const scope = scopeOf(store, family, [], "engine", ctx);
+  const points = ratePoints(store, family, {}, from, to, MAX_POINTS);
   // A family the server does not publish is left out rather than shown as zero.
   const part = (name: string, label: string): string | null => {
     if (!published(store, name)) return null;
     const reading = counterRate(store, name, {}, from, to, ctx);
-    return label + " " + (reading.perSecond === null ? "—" : formatRate(reading.perSecond, "/s"));
+    const partScope = scopeOf(store, name, [], "engine", ctx);
+    return (
+      label +
+      " " +
+      (reading.perSecond === null
+        ? "—"
+        : formatRate(reading.perSecond, "/s") + scopeSuffix(partScope, label))
+    );
   };
   const rejected = counterRate(store, "fifi_sched_rejected_total", {}, from, to, ctx);
   const available = admitted.perSecond !== null;
-  const partial = scope.reporting < scope.known;
+  const partial = isPartial(scope);
   return {
     id: "admission",
     label: "Admission",
-    value: available ? formatRate(admitted.perSecond!, "/s") + scopeSuffix(scope) : "—",
+    value: available ? formatRate(admitted.perSecond!, "/s") + scopeSuffix(scope, "admitted") : "—",
     detail: joinDetail([
       range.label + " average",
       scopeDetail(scope, "all engines"),
@@ -337,8 +414,17 @@ function admissionFact(input: StatusInput, range: RangeOption): StatusFact | nul
       reasonText(admitted.reason),
     ]),
     tone: (rejected.perSecond ?? 0) > 0 || !available || partial ? "warn" : "normal",
-    trend,
-    trendLabel: trendLabel("Admissions", "per second", range, trend, admitted.reason === "overflow" ? OVER_CAPACITY : null),
+    trend: points.values,
+    trendTimes: points.times,
+    trendFrom: from,
+    trendTo: to,
+    trendLabel: trendLabel(
+      "Admissions",
+      "per second",
+      range,
+      points.values,
+      admitted.reason === "overflow" ? OVER_CAPACITY : null
+    ),
   };
 }
 
@@ -350,22 +436,25 @@ function powerFact(input: StatusInput, range: RangeOption): StatusFact | null {
   const power = latestSum(store, family, {}, ctx);
   const to = input.nowMs;
   const from = to - range.ms;
-  const trend = gaugePoints(store, family, {}, from, to, MAX_POINTS, "sum").values;
-  const scope = scopeOf(store, [family], "gpu", ctx);
-  const complete = power.absent === 0 && !power.overflow;
+  const points = gaugePoints(store, family, {}, from, to, MAX_POINTS, "sum");
+  const scope = scopeOf(store, family, [], "gpu", ctx);
+  const complete = power.absent === 0 && !power.overflow && !isPartial(scope);
   return {
     id: "power",
     label: "GPU power",
-    value: power.overflow || power.value === null ? "—" : Math.round(power.value) + " W" + (complete ? scopeSuffix(scope) : ""),
+    value: power.overflow || power.value === null ? "—" : Math.round(power.value) + " W" + scopeSuffix(scope),
     detail: joinDetail([
-      scopeDetail(scope, scope.known === 1 ? "1 GPU" : scope.known + " GPUs"),
+      scopeDetail(scope, allGpus(scope)),
       power.absent > 0 ? power.absent + " series without a current sample" : null,
       power.overflow ? OVER_CAPACITY : null,
       droppedText(power.dropped),
     ]),
-    tone: complete && scope.reporting >= scope.known ? "normal" : "warn",
-    trend,
-    trendLabel: trendLabel("GPU power", "W", range, trend, power.overflow ? OVER_CAPACITY : null),
+    tone: complete ? "normal" : "warn",
+    trend: points.values,
+    trendTimes: points.times,
+    trendFrom: from,
+    trendTo: to,
+    trendLabel: trendLabel("GPU power", "W", range, points.values, power.overflow ? OVER_CAPACITY : null),
   };
 }
 
@@ -401,6 +490,7 @@ function stopped(fact: StatusFact): StatusFact {
     detail: "no current reading · polling stopped",
     tone: "warn",
     trend: [],
+    trendTimes: [],
     trendLabel: fact.label + " trend: no current samples",
   };
 }

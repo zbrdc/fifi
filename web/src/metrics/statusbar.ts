@@ -275,12 +275,15 @@ export class StatusBar {
       nodes.button.setAttribute("aria-label", name);
     }
     if (nodes.button.dataset.tone !== fact.tone) nodes.button.dataset.tone = fact.tone;
-    const linePath = gapSparkPath(fact.trend);
+    // Points are placed by time across the selected range, so a silence
+    // is as wide as it was long.
+    const window = { times: fact.trendTimes, from: fact.trendFrom, to: fact.trendTo };
+    const linePath = gapSparkPath(fact.trend, undefined, window);
     if (nodes.linePath !== linePath) {
       nodes.linePath = linePath;
       nodes.line.setAttribute("d", linePath);
     }
-    const areaPath = gapSparkArea(fact.trend);
+    const areaPath = gapSparkArea(fact.trend, undefined, window);
     if (nodes.areaPath !== areaPath) {
       nodes.areaPath = areaPath;
       nodes.area.setAttribute("d", areaPath);
