@@ -93,6 +93,40 @@ test("an owner remembered only as dropped still has to be covered", () => {
   deepStrictEqual(gaugePoints(s, "g", {}, 0, 110_000, 8, "sum", rule).values, [null, null, null, null, null]);
 });
 
+test("an evicted series without the owner label still has to be covered", () => {
+  const s = store({ ttlMs: 60_000 });
+  const two = (second: number) => family("g", "gauge", [sampleLine("g", 2, { k: "1" }), sampleLine("g", second, { k: "2" })]);
+  const one = () => family("g", "gauge", [sampleLine("g", 2, { k: "1" })]);
+  feed(s, scrape(two(3)), 10_000);
+  feed(s, scrape(one()), 15_000);
+  feed(s, scrape(one()), 80_000);
+  feed(s, scrape(one()), 110_000);
+  strictEqual(s.droppedSince("g", 0), 1);
+  // The second series is evicted by now and only remembered; the first
+  // one's value alone is not a total at any time.
+  const values = gaugePoints(s, "g", {}, 0, 110_000, 8, "sum", { label: "e", alsoKnown: [] }).values;
+  ok(values.length >= 3);
+  ok(values.every((value) => value === null));
+});
+
+test("a series published again after being gone does not change the points of its absence", () => {
+  const s = store();
+  // Two series of one owner; the second keeps reporting while the first
+  // is gone, so the owner is covered all the same.
+  const a = (value: number, timestampMs?: number) => sampleLine("g", value, { e: "1", m: "a" }, timestampMs);
+  const b = (value: number) => sampleLine("g", value, { e: "1", m: "b" });
+  const rule = { label: "e", alsoKnown: [] };
+  feed(s, scrape(family("g", "gauge", [a(1), b(2)])), 10_000);
+  feed(s, scrape(family("g", "gauge", [b(2)])), 15_000);
+  feed(s, scrape(family("g", "gauge", [b(2)])), 80_000);
+  deepStrictEqual(gaugePoints(s, "g", {}, 0, 80_000, 8, "sum", rule).values, [3, null, null, 2]);
+  // The first series is published again with a timestamp too old to use.
+  feed(s, scrape(family("g", "gauge", [a(9, 0), b(2)])), 90_000);
+  // The time at which it was gone keeps its total; the time of its
+  // return has none, because it has no current reading.
+  deepStrictEqual(gaugePoints(s, "g", {}, 0, 90_000, 8, "sum", rule).values, [3, null, null, 2, null]);
+});
+
 test("a rate total has no value at times when an owner known from another family is uncovered", () => {
   const s = store();
   // Only the first engine reports this counter; the other family shows

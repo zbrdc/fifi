@@ -75,8 +75,20 @@ export interface SeriesView {
   stale: boolean;
   /** Scrape time at which the series was first judged gone, or null. */
   goneAt: number | null;
+  /** The intervals, oldest first, in which the series was gone. */
+  goneSpans: readonly GoneSpan[];
   /** Oldest-first copies of the ring within [fromMs, toMs]. NaN marks a gap. */
   window(fromMs: number, toMs: number): { times: number[]; values: number[] };
+}
+
+/** An interval in which a series had been judged gone and had not yet
+ *  been carried again. */
+export interface GoneSpan {
+  /** Scrape time at which the series was judged gone. */
+  from: number;
+  /** Scrape time at which the server carried it again, or null while it
+   *  is still gone. */
+  to: number | null;
 }
 
 export interface IngestReport {
@@ -144,6 +156,7 @@ interface SeriesRecord {
   current: boolean;
   stale: boolean;
   goneAt: number | null;
+  goneSpans: GoneSpan[];
 }
 
 interface DroppedRecord {
@@ -153,9 +166,13 @@ interface DroppedRecord {
   family: string;
   at: number;
   labels: ReadonlyArray<readonly [string, string]>;
+  key: string;
+  goneSpans: GoneSpan[];
 }
 
 const SERIES_OVERHEAD_BYTES = 256;
+/** How many intervals of absence a series remembers for its trend. */
+const MAX_GONE_SPANS = 8;
 const DEFAULT_GONE_AFTER_MS = 60_000;
 
 function append(rec: SeriesRecord, at: number, value: number): void {
@@ -206,6 +223,7 @@ function toView(rec: SeriesRecord): SeriesView {
     current: rec.current,
     stale: rec.stale,
     goneAt: rec.goneAt,
+    goneSpans: rec.goneSpans.map((span) => ({ ...span })),
     window: (fromMs, toMs) => readWindow(rec, fromMs, toMs),
   };
 }
@@ -266,11 +284,11 @@ export class SeriesStore {
   droppedLabels(
     family: string,
     sinceMs: number
-  ): ReadonlyArray<{ at: number; firstAt: number; labels: ReadonlyArray<readonly [string, string]> }> {
-    const out: { at: number; firstAt: number; labels: ReadonlyArray<readonly [string, string]> }[] = [];
+  ): ReadonlyArray<{ at: number; firstAt: number; key: string; labels: ReadonlyArray<readonly [string, string]> }> {
+    const out: { at: number; firstAt: number; key: string; labels: ReadonlyArray<readonly [string, string]> }[] = [];
     for (const entry of this.dropped.values()) {
       if (entry.family === family && entry.at >= sinceMs) {
-        out.push({ at: entry.at, firstAt: entry.firstAt, labels: entry.labels });
+        out.push({ at: entry.at, firstAt: entry.firstAt, key: entry.key, labels: entry.labels });
       }
     }
     return out;
@@ -367,6 +385,9 @@ export class SeriesStore {
     const key = seriesKey(sample.name, sample.labels);
     let rec = this.records.get(key);
     if (rec === undefined) {
+      // A series that had been dropped and is seen again is still known
+      // from when it was first seen, and from the intervals it was gone.
+      const remembered = this.dropped.get(key);
       if (this.records.size >= this.maxSeries) {
         const dropped = this.dropOldest();
         if (dropped !== null) {
@@ -387,7 +408,7 @@ export class SeriesStore {
         size: 0,
         // The series counts as known from the scrape that first carried
         // it, even when that sample turns out to be too old to use.
-        firstAt: atMs,
+        firstAt: remembered?.firstAt ?? atMs,
         lastAt: null,
         lastValue: null,
         lastRingAt: Number.NEGATIVE_INFINITY,
@@ -396,6 +417,7 @@ export class SeriesStore {
         current: false,
         stale: false,
         goneAt: null,
+        goneSpans: remembered ? remembered.goneSpans.map((span) => ({ ...span })) : [],
       };
       this.records.set(key, rec);
     } else if (declared !== undefined) {
@@ -413,7 +435,7 @@ export class SeriesStore {
       // If it had been judged gone, the server is publishing it again:
       // it is known once more, without a current reading. The markers of
       // its absence keep the holes in its trend.
-      this.markPresent(rec);
+      this.markPresent(rec, atMs);
       rec.lastSeenAt = atMs;
       rec.current = false;
       rec.stale = true;
@@ -421,7 +443,7 @@ export class SeriesStore {
       return;
     }
     if (at <= rec.lastRingAt) {
-      this.markPresent(rec);
+      this.markPresent(rec, atMs);
       rec.lastSeenAt = atMs;
       report.outOfOrder++;
       return;
@@ -444,16 +466,32 @@ export class SeriesStore {
     rec.lastValue = sample.value;
     rec.current = true;
     rec.stale = false;
-    rec.goneAt = null;
-    this.dropped.delete(key);
+    this.markPresent(rec, atMs);
     seen.add(key);
     report.appended++;
   }
 
-  /** A series the server publishes again is no longer gone. */
-  private markPresent(rec: SeriesRecord): void {
+  /** A series the server publishes again is no longer gone. The
+   *  intervals it was gone for are kept, so a trend can still tell
+   *  which times had no reading from it. */
+  private markPresent(rec: SeriesRecord, atMs: number): void {
+    for (const span of rec.goneSpans) {
+      if (span.to === null) span.to = atMs;
+    }
     rec.goneAt = null;
     this.dropped.delete(rec.key);
+  }
+
+  /** Remember a series that has left, or is about to be evicted. */
+  private remember(rec: SeriesRecord, atMs: number): void {
+    this.dropped.set(rec.key, {
+      key: rec.key,
+      family: rec.family,
+      at: atMs,
+      firstAt: rec.firstAt ?? atMs,
+      labels: rec.labels,
+      goneSpans: rec.goneSpans.map((span) => ({ ...span })),
+    });
   }
 
   private markGaps(seen: Set<string>, carried: Set<string>, atMs: number, goneAfterMs: number, report: IngestReport): void {
@@ -476,7 +514,9 @@ export class SeriesStore {
       rec.current = false;
       if (!published && rec.lastAt !== null && rec.goneAt === null && atMs - rec.lastSeenAt > goneAfterMs) {
         rec.goneAt = atMs;
-        this.dropped.set(rec.key, { family: rec.family, at: atMs, firstAt: rec.firstAt ?? atMs, labels: rec.labels });
+        rec.goneSpans.push({ from: atMs, to: null });
+        if (rec.goneSpans.length > MAX_GONE_SPANS) rec.goneSpans.shift();
+        this.remember(rec, atMs);
         report.gone++;
       }
     }
@@ -489,7 +529,7 @@ export class SeriesStore {
         // A series that never had a usable sample was not judged gone
         // while it was carried; remember it as dropped coverage now.
         if (rec.lastAt === null && !this.dropped.has(rec.key)) {
-          this.dropped.set(rec.key, { family: rec.family, at: atMs, firstAt: rec.firstAt ?? atMs, labels: rec.labels });
+          this.remember(rec, atMs);
         }
         report.evicted++;
       }

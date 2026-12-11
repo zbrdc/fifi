@@ -150,7 +150,10 @@ function trendLabel(
     : "";
   const span = valueRange(trend);
   if (span === null) {
-    return label + " trend over the last " + range.label + ": " + (emptyNote ?? "no samples yet") + coverage;
+    // Times with no total at all are not the same as no times: the
+    // series were sampled, but no time had a complete total.
+    const empty = emptyNote ?? (trend.length > 0 ? "no complete samples" : "no samples yet");
+    return label + " trend over the last " + range.label + ": " + empty + coverage;
   }
   const fmt = (v: number) => (v >= 1000 ? formatTokens(Math.round(v)) : v.toFixed(1));
   return (
@@ -206,15 +209,15 @@ function scopeOf(
 ): Scope {
   const named = new Set<string>();
   const reporting = new Set<string>();
-  let bare = 0;
+  // A series without the label is its own unit, counted once whether it
+  // is still retained or only remembered as dropped.
+  const bare = new Set<string>();
   let bareReporting = 0;
   const since = ctx.nowMs - DROPPED_WINDOW_MS;
   for (const view of store.list(family)) {
     const name = labelValue(view.labels, label);
     if (name === undefined) {
-      // A series without the label is its own unit; one that dropped
-      // out is still known, and counted here while it is retained.
-      bare++;
+      bare.add(view.key);
       if (isCurrent(view, ctx)) bareReporting++;
       continue;
     }
@@ -223,7 +226,7 @@ function scopeOf(
   }
   for (const entry of store.droppedLabels(family, since)) {
     const name = labelValue(entry.labels, label);
-    if (name === undefined) bare++;
+    if (name === undefined) bare.add(entry.key);
     else named.add(name);
   }
   for (const other of alsoKnown) {
@@ -237,7 +240,7 @@ function scopeOf(
     }
   }
   const unit = named.size === 0 ? "series" : label === "gpu_uuid" ? "GPUs" : label + "s";
-  return { known: named.size + bare, reporting: reporting.size + bareReporting, unit };
+  return { known: named.size + bare.size, reporting: reporting.size + bareReporting, unit };
 }
 
 function isPartial(scope: Scope): boolean {

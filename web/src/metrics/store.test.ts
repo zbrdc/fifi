@@ -294,6 +294,41 @@ test("a series judged gone that is published again with stale timestamps is know
   deepStrictEqual(view.window(0, 80_000).values, [1, Number.NaN, Number.NaN]);
 });
 
+test("a series that returns after being evicted is known from when it was first seen", () => {
+  const limits = { staleAfterMs: 30_000, goneAfterMs: 1000 };
+  const s = store({ ttlMs: 5_000 });
+  s.watch("a");
+  ingest(s, "a 1\n", 0);
+  ingest(s, "b 1\n", 6_000, limits);
+  strictEqual(s.droppedSince("a", 0), 1);
+  // It is seen again, with a usable sample.
+  ingest(s, "a 2\n", 20_000);
+  strictEqual(viewOf(s, "a").firstAt, 0);
+  strictEqual(s.droppedSince("a", 0), 0);
+  // The same holds for a return with a timestamp too old to use.
+  const t = store({ ttlMs: 5_000 });
+  t.watch("a");
+  ingest(t, "a 1\n", 0);
+  ingest(t, "b 1\n", 6_000, limits);
+  // (A short staleness limit, so that the returning sample counts as too
+  // old, and a return while the memory of the series still lasts.)
+  ingest(t, "a 2 0\n", 10_000, { staleAfterMs: 1_000 });
+  strictEqual(viewOf(t, "a").firstAt, 0);
+  strictEqual(viewOf(t, "a").current, false);
+});
+
+test("a series published again after being gone keeps the interval it was gone for", () => {
+  const s = store({ ttlMs: 3_600_000 });
+  s.watch("a");
+  ingest(s, "a 1\n", 0);
+  ingest(s, "b 1\n", 70_000);
+  strictEqual(viewOf(s, "a").goneAt, 70_000);
+  deepStrictEqual(viewOf(s, "a").goneSpans, [{ from: 70_000, to: null }]);
+  ingest(s, "a 2 0\n", 80_000);
+  strictEqual(viewOf(s, "a").goneAt, null);
+  deepStrictEqual(viewOf(s, "a").goneSpans, [{ from: 70_000, to: 80_000 }]);
+});
+
 test("two samples further apart than the pair limit do not form a pair", () => {
   const s = store();
   s.watch("a");

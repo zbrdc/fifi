@@ -208,7 +208,7 @@ test("an engine missing from one queue family is not masked by the other", () =>
   // Its one point covers one engine of two, so the trend has no value
   // there: a partial total is never plotted.
   deepStrictEqual(first.trend, [null]);
-  strictEqual(first.trendLabel, "Queued jobs trend over the last 10 min: no samples yet (1 of 2 engines reporting)");
+  strictEqual(first.trendLabel, "Queued jobs trend over the last 10 min: no complete samples (1 of 2 engines reporting)");
   // It reports, and the total is whole.
   feed(s, both({ e1: 1, e2: 1 }), 10_000);
   const whole = queue(10_000);
@@ -424,6 +424,23 @@ test("a GPU whose series is gone is named, and its trend has no total for those 
   strictEqual(fact.tone, "warn");
   // Only the time at which both GPUs reported has a total.
   deepStrictEqual(fact.trend, [150, null, null, null]);
+});
+
+test("a gone series without the owner label is counted once", () => {
+  const s = watchedStore();
+  // Neither series carries the `gpu_uuid` label, so each is its own unit.
+  const bare = (index: number, watts: number) => sampleLine("fifi_gpu_power_watts", watts, { gpu_index: String(index) });
+  const both = () => family("fifi_gpu_power_watts", "gauge", [bare(0, 100), bare(1, 50)]);
+  const one = () => family("fifi_gpu_power_watts", "gauge", [bare(0, 100)]);
+  feed(s, scrape(both()), 10_000);
+  feed(s, scrape(one()), 15_000);
+  feed(s, scrape(one()), 80_000);
+  const fact = buildStatusModel(input(s, 80_000)).facts.find((f) => f.id === "power")!;
+  // The series is still retained and also remembered as dropped; it is
+  // one series, not two.
+  strictEqual(fact.value, "100 W (1 of 2 series reporting)");
+  strictEqual(fact.detail, "1 of 2 series still reporting · 1 series dropped out in the last hour");
+  strictEqual(fact.tone, "warn");
 });
 
 test("an engine known only from the other family keeps the total out after that family goes away", () => {

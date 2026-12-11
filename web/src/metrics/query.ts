@@ -160,9 +160,15 @@ export function isCurrent(view: SeriesView, ctx: ReadContext): boolean {
   );
 }
 
-/** The series existed at `at` and had not been judged gone by then. */
+/** The series existed at `at` and was not within an interval in which
+ *  it had been judged gone. */
 function isExpected(view: SeriesView, at: number): boolean {
-  return view.firstAt !== null && view.firstAt <= at && (view.goneAt === null || at < view.goneAt);
+  if (view.firstAt === null || view.firstAt > at) return false;
+  if (view.goneAt !== null && at >= view.goneAt) return false;
+  for (const span of view.goneSpans) {
+    if (at >= span.from && (span.to === null || at < span.to)) return false;
+  }
+  return true;
 }
 
 function droppedOf(store: SeriesStore, family: string, ctx: ReadContext): number {
@@ -377,7 +383,10 @@ function droppedOwners(store: SeriesStore, family: string, rule: CoverageRule | 
   for (const name of [family, ...rule.alsoKnown]) {
     for (const entry of store.droppedLabels(name, Number.NEGATIVE_INFINITY)) {
       const owner = labelValue(entry.labels, rule.label);
+      // An unlabelled series of another family cannot be matched here;
+      // one of this family is its own owner, as a retained view is.
       if (owner !== undefined) out.push({ firstAt: entry.firstAt, owner });
+      else if (name === family) out.push({ firstAt: entry.firstAt, owner: entry.key });
     }
   }
   return out;
