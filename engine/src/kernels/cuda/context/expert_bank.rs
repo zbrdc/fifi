@@ -21,8 +21,13 @@ use super::{CudaContext, DeviceStream, NativeWeight, QuantTensor};
 
 /// Source bytes the zero upload materialises at once.
 const ZERO_CHUNK_BYTES: usize = 8 << 20;
-/// The widest pick list the expert launch takes (`n_used` is 1 to 8).
-const MAX_TOP_K: usize = 8;
+/// Both native expert dispatches can consume a bank. Respect the narrower launch bound.
+const MAX_TOP_K: usize = {
+    use crate::kernels::cuda::native::resident::{matvec_expert_q, matvec_gguf};
+    let a = matvec_expert_q::MAX_USED;
+    let b = matvec_gguf::MAX_USED;
+    if a < b { a } else { b }
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ExpertBankGeometry {
@@ -30,7 +35,7 @@ pub(crate) struct ExpertBankGeometry {
     pub(crate) hidden: usize,
     /// Per-expert intermediate size: rows of gate and up, columns of down.
     pub(crate) inter: usize,
-    /// Experts picked per token and layer (1 to 8).
+    /// Experts picked per token and layer, bounded by the native expert launch.
     pub(crate) top_k: usize,
     /// The file's record type of the gate, up and down stacks of this layer. The three need not
     /// agree: a file may keep a layer's down projection in a wider type than its gate and up.
@@ -399,7 +404,28 @@ mod tests {
         };
         assert!(bad(REAL, 7).contains("fewer than top_k 8"));
         assert!(bad(ExpertBankGeometry { top_k: 0, ..REAL }, 8).contains("top_k 0"));
-        assert!(bad(ExpertBankGeometry { top_k: 9, ..REAL }, 9).contains("top_k 9"));
+        assert!(ExpertBank::bytes_for(ExpertBankGeometry { top_k: 16, ..REAL }, 16).is_ok());
+        assert!(
+            ExpertBank::bytes_for(
+                ExpertBankGeometry {
+                    top_k: MAX_TOP_K,
+                    ..REAL
+                },
+                MAX_TOP_K
+            )
+            .is_ok()
+        );
+        let unsupported = MAX_TOP_K + 1;
+        assert!(
+            bad(
+                ExpertBankGeometry {
+                    top_k: unsupported,
+                    ..REAL
+                },
+                unsupported
+            )
+            .contains("outside")
+        );
         assert!(
             bad(ExpertBankGeometry { hidden: 0, ..REAL }, 8).contains("nonzero multiples of 4")
         );
