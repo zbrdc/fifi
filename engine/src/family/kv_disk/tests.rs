@@ -619,6 +619,39 @@ fn a_purge_refuses_a_slab_held_by_an_independent_process() {
 }
 
 #[cfg(unix)]
+#[cfg(unix)]
+#[test]
+fn a_purge_reports_partial_slab_removal_failure_and_keeps_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    {
+        let (cache, _) = KvDisk::open(&root, 1 << 30, &load("w-partial")).unwrap();
+        let park = root.join(HONEYCOMB_PARK_SUBDIR);
+        std::fs::create_dir_all(&park).unwrap();
+        std::fs::write(park.join("fifi-session-park-a.slab"), [1u8; 4]).unwrap();
+        std::fs::write(park.join("fifi-session-park-b.slab"), [2u8; 4]).unwrap();
+        drop(cache);
+    }
+    let park = root.join(HONEYCOMB_PARK_SUBDIR);
+    {
+        let _lock =
+            crate::family::step::dormant_stage::acquire_dir_sweep_lock(&park, "test").unwrap();
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let original = std::fs::metadata(&park).unwrap().permissions();
+    let mut restricted = original.clone();
+    restricted.set_mode(0o500);
+    std::fs::set_permissions(&park, restricted).unwrap();
+    let report = purge(&root).unwrap();
+    let mut restored = std::fs::metadata(&park).unwrap().permissions();
+    restored.set_mode(0o700);
+    std::fs::set_permissions(&park, restored).unwrap();
+    assert!(!report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.honeycomb_slabs, 0);
+    assert!(park.join("fifi-session-park-a.slab").exists());
+    assert!(park.join("fifi-session-park-b.slab").exists());
+}
+
 #[test]
 fn a_purge_waits_for_a_concurrent_slab_opener() {
     let dir = tempfile::tempdir().unwrap();
