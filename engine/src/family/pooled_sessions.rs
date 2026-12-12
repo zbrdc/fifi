@@ -4182,7 +4182,21 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         let reset = this.reset(st);
         match out {
             Ok(output) => reset.map(|()| output),
-            Err(error) => Err(error),
+            Err(error) => match reset {
+                Ok(()) => Err(error),
+                Err(reset_err) => {
+                    tracing::error!(
+                        score_error = ?error,
+                        reset_error = ?reset_err,
+                        "{}: pooled score failed and cleanup reset also failed",
+                        E::LABEL,
+                    );
+                    Err(EngError::Backend {
+                        operation: "pooled score reset",
+                        message: format!("{error:?}; cleanup reset failed: {reset_err:?}"),
+                    })
+                }
+            },
         }
     });
 
@@ -5358,6 +5372,37 @@ mod tests {
         );
     }
 
+    #[cfg(any(
+        all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    #[test]
+    fn pooled_sessions_score_error_surfaces_reset_failure() {
+        use crate::family::scoring::ScoreRequest;
+        use std::sync::atomic::AtomicBool;
+
+        let mut fake = Fake::new(false);
+        fake.fail_reset_on = Some(2);
+        let (mut pooled, mut session) =
+            PooledSessions::new(fake, DecodeSession::default(), 2, false).expect("engine");
+        let request = ScoreRequest {
+            prompt: vec![1],
+            continuation: vec![2],
+            top_n: 2,
+            include_prompt_logprobs: false,
+        };
+        let cancel = AtomicBool::new(true);
+        let err = pooled
+            .score(&mut session, &request, &cancel)
+            .expect_err("cleanup reset failure must not be dropped when scoring fails");
+        let text = format!("{err:?}");
+        assert!(
+            text.contains("cleanup reset failed")
+                && text.contains("injected cleanup reset failure"),
+            "unexpected error text: {text}"
+        );
+    }
+
     use crate::tokenizer::{DecodeFinish, IncrementalDecoder, Tokenizer};
 
     const VOCAB: usize = 16;
@@ -5405,6 +5450,8 @@ mod tests {
         saves: usize,
         /// Makes the growth of a part fail, as a card with no room does.
         fail_grow: bool,
+        fail_reset_on: Option<usize>,
+        resets: usize,
         /// A save is staged and not finished.
         staged: bool,
         /// How many staged saves were discarded instead of finished.
@@ -5470,6 +5517,8 @@ mod tests {
                 fail_save_on: None,
                 saves: 0,
                 fail_grow: false,
+                fail_reset_on: None,
+                resets: 0,
                 staged: false,
                 discards: 0,
                 saved: Vec::new(),
@@ -5560,6 +5609,13 @@ mod tests {
         }
 
         fn reset(&mut self, st: &mut DecodeSession) -> Result<()> {
+            self.resets += 1;
+            if self.fail_reset_on == Some(self.resets) {
+                return Err(EngError::Backend {
+                    operation: "fake reset",
+                    message: "injected cleanup reset failure".into(),
+                });
+            }
             st.reset(self)
         }
 
