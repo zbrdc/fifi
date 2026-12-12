@@ -2403,6 +2403,9 @@ pub fn check_all_invariants(
 }
 
 #[cfg(test)]
+mod replacement_properties;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::EngError;
