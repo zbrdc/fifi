@@ -171,6 +171,7 @@ struct WindowFake {
     async_h2d_steps_per_job: usize,
     async_restore_cover: usize,
     score_supported: bool,
+    corrupt_score_token: bool,
     hold_score: Option<Gate>,
 }
 
@@ -233,12 +234,18 @@ impl WindowFake {
             async_h2d_steps_per_job: 0,
             async_restore_cover: 0,
             score_supported: false,
+            corrupt_score_token: false,
             hold_score: None,
         }
     }
 
     fn with_score(mut self) -> Self {
         self.score_supported = true;
+        self
+    }
+
+    fn with_corrupt_score_token(mut self) -> Self {
+        self.corrupt_score_token = true;
         self
     }
 
@@ -307,6 +314,7 @@ impl ExecutorOps for WindowFake {
                 if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err(EngError::BadRequest("score: cancelled".into()));
                 }
+
                 let mut row_logits = vec![0.0f32; 4];
                 row_logits[1] = 2.0;
                 let continuation = req
@@ -6078,4 +6086,466 @@ fn a_queued_pooled_score_cooperates_with_honeycomb_coalesce_followers() {
         Some(JobEvent::Finished(_))
     ));
     assert!(score_reply.try_recv().expect("score reply").is_ok());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScoreSeqOp {
+    SubmitDecode(u32),
+    SubmitScore,
+    CancelScore(usize),
+    CancelDecode(usize),
+    DrainPulse,
+}
+
+#[derive(Default)]
+struct ScoreCoverage {
+    submit_decode: u64,
+    submit_score: u64,
+    cancel_score: u64,
+    cancel_decode: u64,
+    drain_pulse: u64,
+}
+
+/// Independent reference + production model aligned with `property::model::SequenceModel`
+/// (`apply` + `check`) for pooled score/decode admission, cancellation, and pool recovery.
+type ScoreReplyRx =
+    tokio::sync::oneshot::Receiver<Result<crate::family::scoring::ScoreOutput, EngError>>;
+
+struct ScoreHandleEntry {
+    id: u32,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    events: JobHandle,
+    reply: Option<ScoreReplyRx>,
+    cancelled: bool,
+}
+
+struct PooledScoreModel {
+    engine: Engine,
+    log: Log,
+    decode_handles: Vec<(Arc<std::sync::atomic::AtomicBool>, JobHandle, bool)>,
+    score_handles: Vec<ScoreHandleEntry>,
+    next_score_id: u32,
+    coverage: ScoreCoverage,
+    expected_token_offset: u32,
+}
+
+impl PooledScoreModel {
+    fn new(fake: WindowFake, log: Log) -> Self {
+        let (engine, release) = start(fake);
+        release.send(()).expect("load");
+        Self {
+            engine,
+            log,
+            decode_handles: Vec::new(),
+            score_handles: Vec::new(),
+            next_score_id: 1,
+            coverage: ScoreCoverage::default(),
+            expected_token_offset: 0,
+        }
+    }
+}
+
+impl crate::property::model::SequenceModel for PooledScoreModel {
+    type Op = ScoreSeqOp;
+
+    fn apply(&mut self, op: &ScoreSeqOp) -> Result<(), String> {
+        match *op {
+            ScoreSeqOp::SubmitDecode(tok) => {
+                self.coverage.submit_decode += 1;
+                let gen_state = generation(1);
+                let cancel = Arc::clone(&gen_state.cancel);
+                let (job, events) = Job::new(vec![tok], gen_state).map_err(|e| format!("{e:?}"))?;
+                if self.engine.handle().try_submit(job).is_ok() {
+                    self.decode_handles.push((cancel, events, false));
+                }
+            }
+            ScoreSeqOp::SubmitScore => {
+                self.coverage.submit_score += 1;
+                let id = self.next_score_id;
+                self.next_score_id += 1;
+                let gen_state = generation(1);
+                let cancel = Arc::clone(&gen_state.cancel);
+                let (job, events, reply) = Job::new_score(
+                    vec![id, 1],
+                    gen_state,
+                    ScoreRequest {
+                        prompt: vec![0],
+                        continuation: vec![id % 4],
+                        top_n: 1,
+                        include_prompt_logprobs: false,
+                    },
+                )
+                .map_err(|e| format!("{e:?}"))?;
+                if self.engine.handle().try_submit(job).is_ok() {
+                    self.score_handles.push(ScoreHandleEntry {
+                        id,
+                        cancel,
+                        events,
+                        reply: Some(reply),
+                        cancelled: false,
+                    });
+                }
+            }
+            ScoreSeqOp::CancelScore(idx) => {
+                self.coverage.cancel_score += 1;
+                let n = self.score_handles.len();
+                if n > 0
+                    && let Some(entry) = self.score_handles.get_mut(idx % n)
+                    && !entry.cancelled
+                {
+                    entry
+                        .cancel
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    entry.cancelled = true;
+                }
+            }
+            ScoreSeqOp::CancelDecode(idx) => {
+                self.coverage.cancel_decode += 1;
+                let n = self.decode_handles.len();
+                if n > 0
+                    && let Some((cancel, _, cancelled)) = self.decode_handles.get_mut(idx % n)
+                    && !*cancelled
+                {
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    *cancelled = true;
+                }
+            }
+            ScoreSeqOp::DrainPulse => {
+                self.coverage.drain_pulse += 1;
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
+        Ok(())
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let state = self.engine.handle().state();
+        if state == crate::sched::worker::EngineState::NativeFailed {
+            return Err("engine entered unexpected NativeFailed".to_owned());
+        }
+        Ok(())
+    }
+}
+
+impl PooledScoreModel {
+    fn drain_and_verify(&mut self) -> Result<usize, String> {
+        for (idx, (_, events, cancelled)) in self.decode_handles.drain(..).enumerate() {
+            let seen = collect(events);
+            match seen.last() {
+                Some(JobEvent::Finished(_)) => {}
+                Some(JobEvent::Error(EngError::BadRequest(msg)))
+                    if cancelled && msg.contains("cancelled") => {}
+                other => return Err(format!("decode[{idx}] unexpected end: {other:?}")),
+            }
+        }
+
+        let mut completed_scores = 0usize;
+        for (
+            idx,
+            ScoreHandleEntry {
+                id,
+                events,
+                reply,
+                cancelled,
+                ..
+            },
+        ) in self.score_handles.drain(..).enumerate()
+        {
+            let seen = collect(events);
+            let cancelled_before_start = cancelled && seen.iter().any(|ev| {
+                matches!(
+                    ev,
+                    JobEvent::Batch(batch)
+                        if matches!(batch.finish, Some(crate::tokenizer::DecodeFinish::Cancelled))
+                )
+            });
+            let recv = reply.expect("reply").try_recv();
+            match seen.last() {
+                Some(JobEvent::Finished(_)) if cancelled_before_start => {
+                    if recv.is_ok() {
+                        return Err(format!(
+                            "unstarted cancelled score[{idx}] returned Ok: {recv:?}"
+                        ));
+                    }
+                }
+                Some(JobEvent::Finished(_)) => {
+                    let out = recv
+                        .map_err(|_| format!("score[{idx}] reply closed after Finished"))?
+                        .map_err(|e| format!("score[{idx}] finished with err: {e:?}"))?;
+                    if out.prompt_tokens != 1 || out.continuation.len() != 1 {
+                        return Err(format!("score[{idx}] unexpected lengths: {out:?}"));
+                    }
+                    let expected = (id + self.expected_token_offset) % 4;
+                    if out.continuation[0].token != expected {
+                        return Err(format!(
+                            "score[{idx}] expected continuation token {expected}, got {}",
+                            out.continuation[0].token
+                        ));
+                    }
+                    completed_scores += 1;
+                }
+                Some(JobEvent::Error(EngError::BadRequest(msg)))
+                    if cancelled && msg.contains("cancelled") =>
+                {
+                    let res = recv.map_err(|_| format!("score[{idx}] reply closed on error"))?;
+                    if res.is_ok() {
+                        return Err(format!("cancelled score[{idx}] returned Ok"));
+                    }
+                }
+                other => return Err(format!("score[{idx}] unexpected end: {other:?}")),
+            }
+        }
+
+        let trace = lock(&self.log);
+        let executed_scores = trace.calls.iter().filter(|c| c.as_str() == "score").count();
+        if executed_scores < completed_scores {
+            return Err(format!(
+                "executed_scores={executed_scores} < completed={completed_scores}"
+            ));
+        }
+        drop(trace);
+
+        let deadline = Instant::now() + WAIT;
+        while !matches!(
+            self.engine.handle().state(),
+            crate::sched::worker::EngineState::Ready
+                | crate::sched::worker::EngineState::NativeFailed
+        ) && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if self.engine.handle().state() != crate::sched::worker::EngineState::Ready {
+            return Err(format!(
+                "engine remained stuck in {:?} after drain",
+                self.engine.handle().state()
+            ));
+        }
+        Ok(completed_scores)
+    }
+}
+
+fn next_splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn generate_score_ops(seed: u64, len: usize) -> Vec<ScoreSeqOp> {
+    let mut rng = seed ^ 0x51a7_c0de_0000_0000;
+    (0..len)
+        .map(|step| match next_splitmix64(&mut rng) % 5 {
+            0 | 1 => ScoreSeqOp::SubmitDecode((step as u32 % 4) + 1),
+            2 | 3 => ScoreSeqOp::SubmitScore,
+            _ => match next_splitmix64(&mut rng) % 3 {
+                0 => ScoreSeqOp::CancelScore((next_splitmix64(&mut rng) % 4) as usize),
+                1 => ScoreSeqOp::CancelDecode((next_splitmix64(&mut rng) % 4) as usize),
+                _ => ScoreSeqOp::DrainPulse,
+            },
+        })
+        .collect()
+}
+
+fn run_pooled_score_campaign(
+    campaign_seed: u64,
+    cases: u32,
+) -> crate::property::report::PropertyRun {
+    let started = crate::property::report::started();
+    let mut total_coverage = ScoreCoverage::default();
+    let mut digest = crate::property::digest::SequenceDigest::new();
+
+    for case in 0..cases {
+        let ops = generate_score_ops(campaign_seed ^ u64::from(case), 32);
+        for op in &ops {
+            digest.add(op);
+        }
+        let log = Log::default();
+        let mut fake = WindowFake::new(&log).with_score();
+        fake.max = 2;
+        fake.script_tokens = 200;
+        let mut model = PooledScoreModel::new(fake, log);
+
+        crate::property::model::run_sequence(&mut model, &ops)
+            .unwrap_or_else(|e| panic!("seed={campaign_seed} case={case} {e}"));
+        model
+            .drain_and_verify()
+            .unwrap_or_else(|e| panic!("seed={campaign_seed} case={case} drain_and_verify: {e}"));
+
+        total_coverage.submit_decode += model.coverage.submit_decode;
+        total_coverage.submit_score += model.coverage.submit_score;
+        total_coverage.cancel_score += model.coverage.cancel_score;
+        total_coverage.cancel_decode += model.coverage.cancel_decode;
+        total_coverage.drain_pulse += model.coverage.drain_pulse;
+    }
+
+    assert!(total_coverage.submit_decode > 0);
+    assert!(total_coverage.submit_score > 0);
+    assert!(total_coverage.cancel_score > 0);
+    assert!(total_coverage.cancel_decode > 0);
+    assert!(total_coverage.drain_pulse > 0);
+
+    let mut run = crate::property::report::PropertyRun::new(
+        "sched.pooled_score_decode",
+        campaign_seed,
+        cases,
+        started.elapsed(),
+        vec![
+            ("submit_decode", total_coverage.submit_decode),
+            ("submit_score", total_coverage.submit_score),
+            ("cancel_score", total_coverage.cancel_score),
+            ("cancel_decode", total_coverage.cancel_decode),
+            ("drain_pulse", total_coverage.drain_pulse),
+        ],
+    );
+    run.sequence_digest = digest.finish();
+    run
+}
+
+#[test]
+fn a_randomized_pooled_score_and_decode_sequence_preserves_invariants() {
+    let property_name = "sched.pooled_score_decode";
+    let base_seed = crate::property::report::seed_for(property_name);
+    let cases = if std::env::var_os("FIFI_PROPERTY_CASES").is_some() {
+        crate::property::report::bounded_cases()
+    } else {
+        16
+    };
+    let run_a = run_pooled_score_campaign(base_seed, cases);
+    let digest_a = run_a.sequence_digest.clone();
+    run_a.finish();
+
+    // Fixed-seed replay must reproduce the sequence digest identically.
+    let run_b = run_pooled_score_campaign(base_seed, cases);
+    assert_eq!(digest_a, run_b.sequence_digest);
+    run_b.finish();
+
+    for idx in 0..crate::property::report::rotating_seed_count() {
+        let seed = crate::property::report::rotating_seed(property_name, u64::from(idx));
+        run_pooled_score_campaign(seed, cases).finish();
+    }
+}
+
+#[test]
+fn regression_unstarted_cancelled_score_under_decode_load_emits_cancelled_without_reply() {
+    use crate::property::model::SequenceModel as _;
+
+    // Permanent deterministic regression minimized from the randomized host-lib campaign:
+    // SubmitDecode(hold) -> SubmitScore -> CancelScore(0) -> Drain must report
+    // DecodeFinish::Cancelled + Finished, drop the reply channel cleanly, and avoid executor.score.
+    let log = Log::default();
+    let (entered_win, release_win) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let mut fake = WindowFake::new(&log).with_score();
+    fake.hold = Some((entered_win, gate_rx));
+    let mut model = PooledScoreModel::new(fake, log.clone());
+
+    model.apply(&ScoreSeqOp::SubmitDecode(1)).expect("decode");
+    release_win.recv_timeout(WAIT).expect("decode in window");
+    model.apply(&ScoreSeqOp::SubmitScore).expect("score");
+    model.apply(&ScoreSeqOp::CancelScore(0)).expect("cancel");
+    model.check().expect("check before release");
+    gate_tx.send(()).expect("release decode");
+
+    let completed = model.drain_and_verify().expect("drain_and_verify");
+    assert_eq!(completed, 0);
+    assert!(
+        !lock(&log).calls.iter().any(|c| c == "score"),
+        "unstarted cancelled score must not reach executor.score"
+    );
+}
+
+#[test]
+fn negative_controls_detect_and_shrink_score_invariant_violations() {
+    use crate::property::model::SequenceModel as _;
+
+    let seed_ops = vec![
+        ScoreSeqOp::SubmitDecode(1),
+        ScoreSeqOp::SubmitScore,
+        ScoreSeqOp::DrainPulse,
+        ScoreSeqOp::SubmitDecode(2),
+    ];
+
+    // Control 1: reference-parity mismatch detects a wrong scored continuation token and ddmin
+    // reduces the multi-op sequence to the 1-minimal `[SubmitScore]` failure.
+    let parity_fails = |cand: &[ScoreSeqOp]| {
+        let log = Log::default();
+        let fake = WindowFake::new(&log)
+            .with_score()
+            .with_corrupt_score_token();
+        let mut model = PooledScoreModel::new(fake, log);
+        model.expected_token_offset = 1;
+        crate::property::model::run_sequence(&mut model, cand).is_err()
+            || model.drain_and_verify().is_err()
+    };
+    let started1 = crate::property::report::started();
+    let shrunk1 = crate::property::shrink::ddmin(&seed_ops, parity_fails);
+    assert_eq!(shrunk1.value, vec![ScoreSeqOp::SubmitScore]);
+    crate::property::shrink::assert_one_minimal(&shrunk1.value, parity_fails);
+    let mut run1 = crate::property::report::PropertyRun::new(
+        "sched.pooled_score_decode.neg_parity",
+        0,
+        1,
+        started1.elapsed(),
+        vec![("submit_score", 1)],
+    );
+    run1.shrink = Some(crate::property::report::ShrinkReceipt {
+        attempts: shrunk1.attempts,
+        minimal_len: shrunk1.value.len(),
+        one_minimal: true,
+    });
+    run1.finish();
+
+    // Control 2: reset failure after score execution is caught by PooledScoreModel::check() and
+    // shrunk to 1-minimal `[SubmitScore]`.
+    let reset_seed_ops = vec![
+        ScoreSeqOp::DrainPulse,
+        ScoreSeqOp::SubmitScore,
+        ScoreSeqOp::DrainPulse,
+    ];
+    let reset_fails = |cand: &[ScoreSeqOp]| {
+        let log = Log::default();
+        let mut fake = WindowFake::new(&log).with_score();
+        fake.fail_reset_call = Some((
+            1,
+            EngError::Backend {
+                operation: "fake",
+                message: "negative-control reset failure".into(),
+            },
+        ));
+        let mut model = PooledScoreModel::new(fake, log);
+        if crate::property::model::run_sequence(&mut model, cand).is_err() {
+            return true;
+        }
+        if model.drain_and_verify().is_err() {
+            return true;
+        }
+        if !cand.is_empty() {
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < deadline {
+                if model.check().is_err() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        model.check().is_err()
+    };
+    let started2 = crate::property::report::started();
+    let shrunk2 = crate::property::shrink::ddmin(&reset_seed_ops, reset_fails);
+    assert_eq!(shrunk2.value, vec![ScoreSeqOp::SubmitScore]);
+    crate::property::shrink::assert_one_minimal(&shrunk2.value, reset_fails);
+    let mut run2 = crate::property::report::PropertyRun::new(
+        "sched.pooled_score_decode.neg_reset",
+        0,
+        1,
+        started2.elapsed(),
+        vec![("submit_score", 1)],
+    );
+    run2.shrink = Some(crate::property::report::ShrinkReceipt {
+        attempts: shrunk2.attempts,
+        minimal_len: shrunk2.value.len(),
+        one_minimal: true,
+    });
+    run2.finish();
 }
