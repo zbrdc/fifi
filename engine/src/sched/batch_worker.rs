@@ -1061,6 +1061,7 @@ fn dispatch_pooled_score<E: ExecutorOps>(
         },
     };
     let cancel = Arc::clone(&job.generation.cancel);
+    shared.set_state(EngineState::Busy);
     executor.set_tenant_scope(job.tenant_scope.as_deref());
     let state = super::run_score_job(
         executor,
@@ -1168,8 +1169,13 @@ fn work_loop<E: ExecutorOps>(
         // A score needs the whole engine: run it only when no decode slot or async restore is
         // live, then hand the session back to the pool. A score that arrived while decoders were
         // active waits here instead of being refused.
+        let mut allow_decode_turn = false;
         if slots.is_empty() && h2d_restoring.is_none() && !score_waiting.is_empty() {
-            while let Some((mut job, ticket, reserve)) = score_waiting.pop_front() {
+            let queued_scores = score_waiting.len();
+            for _ in 0..queued_scores {
+                let Some((mut job, ticket, reserve)) = score_waiting.pop_front() else {
+                    break;
+                };
                 if shared.stop.load(Ordering::SeqCst)
                     || job.generation.cancel.load(Ordering::SeqCst)
                 {
@@ -1197,6 +1203,7 @@ fn work_loop<E: ExecutorOps>(
                     return;
                 }
             }
+            allow_decode_turn = !score_waiting.is_empty();
         }
         let now_tick = Instant::now();
         if slots.is_empty()
@@ -1615,6 +1622,7 @@ fn work_loop<E: ExecutorOps>(
             //      re-admit after leader fallback).
             //   3. A capacity-deferred waiting job.
             //   4. A fresh incoming job from `jobs`.
+            let defer_decode_for_score = !score_waiting.is_empty() && !allow_decode_turn;
             let (
                 mut job,
                 ticket,
@@ -1624,12 +1632,14 @@ fn work_loop<E: ExecutorOps>(
                 was_waiting,
                 from_coalesce,
                 coalesce_fallback,
-            ) = if h2d_restoring.is_none() && !promoted_ready.is_empty() {
+            ) = if !defer_decode_for_score && h2d_restoring.is_none() && !promoted_ready.is_empty()
+            {
                 let dp = promoted_ready.pop_front().expect("non-empty");
                 (
                     dp.job, dp.ticket, dp.reserve, false, true, false, false, false,
                 )
-            } else if let Some(ready) = coalesce_ready.pop_front() {
+            } else if !defer_decode_for_score && !coalesce_ready.is_empty() {
+                let ready = coalesce_ready.pop_front().expect("non-empty");
                 (
                     ready.job,
                     ready.ticket,
@@ -1640,7 +1650,8 @@ fn work_loop<E: ExecutorOps>(
                     true,
                     ready.was_fallback,
                 )
-            } else if let Some(mut held) = waiting.pop_front() {
+            } else if !defer_decode_for_score && !waiting.is_empty() {
+                let mut held = waiting.pop_front().expect("non-empty");
                 if active_total < held.live
                     || (Instant::now() >= held.retry_at
                         && (!pool.free.is_empty() || executor.can_admit_session()))
@@ -1765,7 +1776,7 @@ fn work_loop<E: ExecutorOps>(
                 if fresh {
                     register(shared, &job);
                 }
-                if slots.is_empty() && h2d_restoring.is_none() {
+                if slots.is_empty() && h2d_restoring.is_none() && score_waiting.is_empty() {
                     let state = dispatch_pooled_score(executor, &mut pool, job, score, shared);
                     drop(ticket);
                     drop(reserve);
@@ -1852,6 +1863,18 @@ fn work_loop<E: ExecutorOps>(
                 send_data(&job.events, JobEvent::Started);
                 register(shared, &job);
             }
+            if !score_waiting.is_empty() && !allow_decode_turn {
+                shared.admission.record_deferred();
+                waiting.push_back(Waiting {
+                    job,
+                    ticket,
+                    reserve,
+                    live: active_total.max(1),
+                    retry_at: Instant::now(),
+                });
+                continue;
+            }
+            allow_decode_turn = false;
             // Opt-in in-flight cold-prefix coalescing (`FIFI_HONEYCOMB_COALESCE=1`): if an active
             // prefilling slot is computing a compatible cold prefix not yet covered by `PrefixStore`,
             // inject a save point at the shared boundary and hold this follower until the leader

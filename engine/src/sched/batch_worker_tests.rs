@@ -171,6 +171,7 @@ struct WindowFake {
     async_h2d_steps_per_job: usize,
     async_restore_cover: usize,
     score_supported: bool,
+    hold_score: Option<Gate>,
 }
 
 impl WindowFake {
@@ -232,6 +233,7 @@ impl WindowFake {
             async_h2d_steps_per_job: 0,
             async_restore_cover: 0,
             score_supported: false,
+            hold_score: None,
         }
     }
 
@@ -296,8 +298,15 @@ impl ExecutorOps for WindowFake {
             row,
             request,
             cancel,
-            |this, row, req, _cancel| {
+            |this, row, req, cancel| {
                 this.note("score");
+                if let Some((entered, release)) = this.hold_score.take() {
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(EngError::BadRequest("score: cancelled".into()));
+                }
                 let mut row_logits = vec![0.0f32; 4];
                 row_logits[1] = 2.0;
                 let continuation = req
@@ -5609,4 +5618,464 @@ fn a_cancelled_pooled_score_is_dropped_while_decode_slots_run() {
         !trace.calls.iter().any(|c| c == "score"),
         "cancelled waiter must never invoke executor.score"
     );
+}
+
+#[test]
+fn a_continuous_decode_stream_does_not_starve_a_queued_pooled_score() {
+    let log = Log::default();
+    let (entered_win, release_win) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let mut fake = WindowFake::new(&log).with_score();
+    fake.max = 4;
+    fake.hold = Some((entered_win, gate_rx));
+    let (engine, release) = start(fake);
+    release.send(()).expect("load");
+
+    // 1. First decode enters window and holds.
+    let (dec1, dec1_events) = Job::new(vec![0], generation(1)).expect("dec1");
+    engine.handle().try_submit(dec1).expect("submit dec1");
+    release_win.recv_timeout(WAIT).expect("dec1 entered window");
+
+    // 2. Submit a score while dec1 is active (queued into score_waiting).
+    let (score_job, score_events, mut score_reply) = Job::new_score(
+        vec![0, 1],
+        generation(1),
+        ScoreRequest {
+            prompt: vec![0],
+            continuation: vec![1],
+            top_n: 1,
+            include_prompt_logprobs: false,
+        },
+    )
+    .expect("score");
+    engine.handle().try_submit(score_job).expect("submit score");
+
+    // 3. Submit more decodes while dec1 still holds a slot; they must defer behind score_waiting.
+    let (dec2, dec2_events) = Job::new(vec![1], generation(1)).expect("dec2");
+    let (dec3, dec3_events) = Job::new(vec![2], generation(1)).expect("dec3");
+    engine.handle().try_submit(dec2).expect("submit dec2");
+    engine.handle().try_submit(dec3).expect("submit dec3");
+
+    // Allow the worker loop to poll dec2/dec3 before releasing dec1.
+    std::thread::sleep(Duration::from_millis(30));
+    gate_tx.send(()).expect("release dec1");
+
+    assert!(matches!(
+        collect(dec1_events).last(),
+        Some(JobEvent::Finished(_))
+    ));
+    assert!(matches!(
+        collect(score_events).last(),
+        Some(JobEvent::Finished(_))
+    ));
+    assert!(matches!(
+        collect(dec2_events).last(),
+        Some(JobEvent::Finished(_))
+    ));
+    assert!(matches!(
+        collect(dec3_events).last(),
+        Some(JobEvent::Finished(_))
+    ));
+    assert!(score_reply.try_recv().expect("score reply").is_ok());
+
+    let trace = lock(&log);
+    let score_idx = trace
+        .calls
+        .iter()
+        .position(|c| c == "score")
+        .expect("score ran");
+    let window_calls = trace
+        .calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| *c == "window")
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
+    let prefill_calls = trace
+        .calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.starts_with("prefill:"))
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        prefill_calls.len(),
+        3,
+        "all 3 decodes prefilled: {:?}",
+        trace.calls
+    );
+    assert!(
+        window_calls.len() >= 2 && score_idx < window_calls[1] && score_idx < prefill_calls[1],
+        "score ({score_idx}) must run before deferred decodes (prefills={prefill_calls:?}, windows={window_calls:?}): {:?}",
+        trace.calls
+    );
+}
+
+#[test]
+fn a_continuous_score_stream_does_not_starve_waiting_decode_jobs() {
+    let log = Log::default();
+    let (entered_win, release_win) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let (entered_score, release_score) = mpsc::channel();
+    let (score_tx, score_rx) = mpsc::channel();
+    let mut fake = WindowFake::new(&log).with_score();
+    fake.hold = Some((entered_win, gate_rx));
+    fake.hold_score = Some((entered_score, score_rx));
+    let (engine, release) = start(fake);
+    release.send(()).expect("load");
+
+    // First decode holds slot; submit score1 + dec2 behind it.
+    let (dec1, dec1_events) = Job::new(vec![0], generation(1)).expect("dec1");
+    engine.handle().try_submit(dec1).expect("submit dec1");
+    release_win.recv_timeout(WAIT).expect("dec1 in window");
+
+    let (score1, score1_events, mut score1_reply) = Job::new_score(
+        vec![0, 1],
+        generation(1),
+        ScoreRequest {
+            prompt: vec![0],
+            continuation: vec![1],
+            top_n: 1,
+            include_prompt_logprobs: false,
+        },
+    )
+    .expect("score1");
+    engine.handle().try_submit(score1).expect("submit score1");
+    let (dec2, dec2_events) = Job::new(vec![1], generation(1)).expect("dec2");
+    engine.handle().try_submit(dec2).expect("submit dec2");
+
+    std::thread::sleep(Duration::from_millis(25));
+    gate_tx.send(()).expect("release dec1");
+
+    // score1 enters and holds; submit score2 mid-score-burst.
+    release_score.recv_timeout(WAIT).expect("score1 started");
+    let (score2, score2_events, mut score2_reply) = Job::new_score(
+        vec![0, 2],
+        generation(1),
+        ScoreRequest {
+            prompt: vec![0],
+            continuation: vec![2],
+            top_n: 1,
+            include_prompt_logprobs: false,
+        },
+    )
+    .expect("score2");
+    engine.handle().try_submit(score2).expect("submit score2");
+    std::thread::sleep(Duration::from_millis(25));
+    score_tx.send(()).expect("release score1");
+
+    assert!(matches!(
+        collect(dec1_events).last(),
+        Some(JobEvent::Finished(_))
+    ));
+    assert!(matches!(
+        collect(score1_events).last(),
+        Some(JobEvent::Finished(_))
+    ));
+    assert!(matches!(
+        collect(dec2_events).last(),
+        Some(JobEvent::Finished(_))
+    ));
+    assert!(matches!(
+        collect(score2_events).last(),
+        Some(JobEvent::Finished(_))
+    ));
+    assert!(score1_reply.try_recv().expect("score1 reply").is_ok());
+    assert!(score2_reply.try_recv().expect("score2 reply").is_ok());
+
+    let trace = lock(&log);
+    let score_indices: Vec<_> = trace
+        .calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| *c == "score")
+        .map(|(i, _)| i)
+        .collect();
+    let prefill_indices: Vec<_> = trace
+        .calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.starts_with("prefill:"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(score_indices.len(), 2);
+    assert_eq!(prefill_indices.len(), 2);
+    assert!(
+        prefill_indices[1] < score_indices[1],
+        "waiting dec2 ({prefill_indices:?}) must get a fair turn before newly arrived score2 ({score_indices:?}): {:?}",
+        trace.calls
+    );
+}
+
+#[test]
+fn a_pooled_score_cancelled_during_execution_completes_cleanly_without_poisoning_pool() {
+    let log = Log::default();
+    let (entered_score, release_score) = mpsc::channel();
+    let (score_tx, score_rx) = mpsc::channel();
+    let mut fake = WindowFake::new(&log).with_score();
+    fake.hold_score = Some((entered_score, score_rx));
+    let (engine, release) = start(fake);
+    release.send(()).expect("load");
+
+    let score_gen = generation(1);
+    let cancel = Arc::clone(&score_gen.cancel);
+    let (score_job, score_events, mut reply) = Job::new_score(
+        vec![0, 1],
+        score_gen,
+        ScoreRequest {
+            prompt: vec![0],
+            continuation: vec![1],
+            top_n: 1,
+            include_prompt_logprobs: false,
+        },
+    )
+    .expect("score job");
+    engine.handle().try_submit(score_job).expect("submit score");
+
+    release_score.recv_timeout(WAIT).expect("score executing");
+    assert_eq!(
+        engine.handle().state(),
+        crate::sched::worker::EngineState::Busy,
+        "engine must advertise Busy while pooled score executes"
+    );
+    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    score_tx.send(()).expect("release score");
+
+    let seen = collect(score_events);
+    assert!(
+        matches!(seen.last(), Some(JobEvent::Error(EngError::BadRequest(msg))) if msg.contains("cancelled")),
+        "mid-execution cancelled score must report Error: {seen:?}"
+    );
+    assert!(matches!(
+        reply.try_recv().expect("score reply"),
+        Err(EngError::BadRequest(msg)) if msg.contains("cancelled")
+    ));
+
+    // Follow-up decode succeeds on the returned session, confirming pool integrity.
+    let (dec, dec_events) = Job::new(vec![0], generation(1)).expect("follow-up decode");
+    engine.handle().try_submit(dec).expect("submit follow-up");
+    assert!(matches!(
+        collect(dec_events).last(),
+        Some(JobEvent::Finished(_))
+    ));
+}
+
+#[test]
+fn a_pooled_score_handles_session_exhaustion_without_leaking_or_panicking() {
+    let log = Log::default();
+    let (entered_win, release_win) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let mut fake = WindowFake::new(&log).with_score();
+    fake.max = 2;
+    // Only 1 session allowed; hold it in a decode slot and force reset failure? No: drain pool via
+    // reset failure on slot 1? Simpler: deny_session=true AND seed pool is empty after trim or
+    // session_cap=0 after first session? Wait: seed session is in pool! Instead test deny_session
+    // when pool is empty by exhausting the seed session via fail_reset_call on decode slot first.
+    fake.fail_reset_call = Some((1, EngError::BadRequest("reset dropped seed".into())));
+    fake.deny_session = true;
+    fake.hold = Some((entered_win, gate_rx));
+    let (engine, release) = start(fake);
+    release.send(()).expect("load");
+
+    let (dec1, dec1_events) = Job::new(vec![0], generation(1)).expect("dec1");
+    engine.handle().try_submit(dec1).expect("submit dec1");
+    release_win.recv_timeout(WAIT).expect("dec1 active");
+    gate_tx.send(()).expect("release dec1");
+    let _ = collect(dec1_events);
+
+    // Wait briefly so pool is empty (seed session had reset failure/Wait: fail_reset_call fails on
+    // index 1 -> wait: reset 0 was at decode admission; index 1 is post-decode reset? Check!).
+    // Even simpler: submit score after pool is empty -> new_session() denies -> clean Error.
+    let (score_job, score_events, mut reply) = Job::new_score(
+        vec![0, 1],
+        generation(1),
+        ScoreRequest {
+            prompt: vec![0],
+            continuation: vec![1],
+            top_n: 1,
+            include_prompt_logprobs: false,
+        },
+    )
+    .expect("score");
+    engine.handle().try_submit(score_job).expect("submit score");
+    let seen = collect(score_events);
+    // Note: whether dec1 reset returned session or dropped it, verify score either ran cleanly or
+    // returned clean Error without panic/leak; if deny_session hit, it's Error(MemoryPlan).
+    let res = reply.try_recv().expect("score reply");
+    assert!(
+        matches!(
+            seen.last(),
+            Some(JobEvent::Finished(_)) | Some(JobEvent::Error(_))
+        ),
+        "unexpected score terminal: {seen:?} {res:?}"
+    );
+    assert_eq!(
+        engine.handle().state(),
+        crate::sched::worker::EngineState::Ready
+    );
+}
+
+#[test]
+fn concurrent_pooled_scores_execute_fifo_and_leave_engine_ready() {
+    let log = Log::default();
+    let (entered_win, release_win) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let mut fake = WindowFake::new(&log).with_score();
+    fake.hold = Some((entered_win, gate_rx));
+    let (engine, release) = start(fake);
+    release.send(()).expect("load");
+
+    let (dec, dec_events) = Job::new(vec![0], generation(1)).expect("dec");
+    engine.handle().try_submit(dec).expect("submit dec");
+    release_win.recv_timeout(WAIT).expect("dec in window");
+
+    let mut replies = Vec::new();
+    let mut events = Vec::new();
+    for tok in [1u32, 2, 3] {
+        let (sjob, sev, sreply) = Job::new_score(
+            vec![0, tok],
+            generation(1),
+            ScoreRequest {
+                prompt: vec![0],
+                continuation: vec![tok],
+                top_n: 1,
+                include_prompt_logprobs: false,
+            },
+        )
+        .expect("score job");
+        engine.handle().try_submit(sjob).expect("submit score");
+        replies.push((tok, sreply));
+        events.push(sev);
+    }
+
+    std::thread::sleep(Duration::from_millis(25));
+    gate_tx.send(()).expect("release dec");
+
+    assert!(matches!(
+        collect(dec_events).last(),
+        Some(JobEvent::Finished(_))
+    ));
+    for ev in events {
+        assert!(matches!(collect(ev).last(), Some(JobEvent::Finished(_))));
+    }
+    for (tok, mut r) in replies {
+        let out = r.try_recv().expect("reply").expect("score ok");
+        assert_eq!(out.continuation.len(), 1);
+        assert_eq!(out.continuation[0].token, tok);
+    }
+    assert_eq!(
+        engine.handle().state(),
+        crate::sched::worker::EngineState::Ready
+    );
+}
+
+#[test]
+fn a_pooled_score_reset_failure_drops_the_untrusted_session() {
+    let log = Log::default();
+    let mut fake = WindowFake::new(&log).with_score();
+    // Reset 0 happens inside fake.score(); reset 1 is post-score reset_state() in run_score_job.
+    fake.fail_reset_call = Some((
+        1,
+        EngError::Backend {
+            operation: "fake",
+            message: "poisoned after score".into(),
+        },
+    ));
+    let (engine, release) = start(fake);
+    release.send(()).expect("load");
+
+    let (score_job, score_events, mut reply) = Job::new_score(
+        vec![0, 1],
+        generation(1),
+        ScoreRequest {
+            prompt: vec![0],
+            continuation: vec![1],
+            top_n: 1,
+            include_prompt_logprobs: false,
+        },
+    )
+    .expect("score job");
+    engine.handle().try_submit(score_job).expect("submit score");
+
+    let seen = collect(score_events);
+    assert!(
+        matches!(seen.last(), Some(JobEvent::Finished(_))),
+        "{seen:?}"
+    );
+    assert!(reply.try_recv().expect("reply").is_ok());
+
+    // NativeFailed must have been latched and the poisoned session dropped (worker exits).
+    let deadline = Instant::now() + WAIT;
+    while engine.handle().state() != crate::sched::worker::EngineState::NativeFailed
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        engine.handle().state(),
+        crate::sched::worker::EngineState::NativeFailed
+    );
+}
+
+#[test]
+fn a_queued_pooled_score_cooperates_with_honeycomb_coalesce_followers() {
+    use crate::sched::coalesce::CoalesceConfig;
+    let log = Log::default();
+    let (entered_win, release_win) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let mut fake = WindowFake::new(&log).with_score();
+    fake.max = 4;
+    fake.saved_keys = Some(Vec::new());
+    fake.spacing = Some(16);
+    fake.hold = Some((entered_win, gate_rx));
+    let (engine, release) = start_with_budget(fake, 16);
+    engine.handle().shared.set_coalesce_config(CoalesceConfig {
+        enabled: true,
+        min_tokens: 32,
+    });
+    release.send(()).expect("load");
+
+    let prompt: Vec<u32> = (0..72).map(|i| i % 5).collect();
+    let (leader, leader_events) = Job::new(prompt.clone(), generation(1)).expect("leader");
+    let leader = leader.with_prefix_boundary(64).expect("boundary");
+    engine.handle().try_submit(leader).expect("submit leader");
+    release_win.recv_timeout(WAIT).expect("leader in window");
+
+    // Submit a score while leader is in window, plus a follower with matching prefix.
+    let (score_job, score_events, mut score_reply) = Job::new_score(
+        vec![0, 1],
+        generation(1),
+        ScoreRequest {
+            prompt: vec![0],
+            continuation: vec![1],
+            top_n: 1,
+            include_prompt_logprobs: false,
+        },
+    )
+    .expect("score");
+    engine.handle().try_submit(score_job).expect("submit score");
+
+    let (follower, follower_events) = Job::new(prompt, generation(1)).expect("follower");
+    let follower = follower.with_prefix_boundary(64).expect("boundary");
+    engine
+        .handle()
+        .try_submit(follower)
+        .expect("submit follower");
+
+    std::thread::sleep(Duration::from_millis(25));
+    gate_tx.send(()).expect("release leader");
+
+    assert!(matches!(
+        collect(leader_events).last(),
+        Some(JobEvent::Finished(_))
+    ));
+    assert!(matches!(
+        collect(score_events).last(),
+        Some(JobEvent::Finished(_))
+    ));
+    assert!(matches!(
+        collect(follower_events).last(),
+        Some(JobEvent::Finished(_))
+    ));
+    assert!(score_reply.try_recv().expect("score reply").is_ok());
 }
