@@ -36,7 +36,8 @@ use crate::family::expert_bank::host_tier::{
 };
 #[cfg(unix)]
 use crate::family::kv_disk::{
-    DiskReservationErr, SLAB_SWEEP_LOCK_FILE, SharedDiskBudget, SharedDiskResource, SharedDiskTier,
+    DiskReservationErr, SLAB_SWEEP_LOCK_FILE, SLAB_UNLINK_LEDGER_FILE, SharedDiskBudget,
+    SharedDiskResource, SharedDiskTier,
 };
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::parking::ParkedPayload;
@@ -941,6 +942,7 @@ pub(crate) fn open_locked_slab(
     ensure_owner_only_spill_dir(dir, what)?;
     crate::storage_guard::require_local(dir, what)?;
     let _dir_lock = acquire_dir_sweep_lock(dir, what)?;
+    retry_unlink_obligations(dir)?;
     let uid = rustix::process::geteuid().as_raw();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -1013,6 +1015,137 @@ pub(crate) fn open_locked_slab(
 }
 
 #[cfg(unix)]
+/// A slab file this process could not unlink. The inode still holds physical blocks, and a
+/// budget that was attached keeps its committed charge until the unlink succeeds. The ledger is a
+/// line-oriented `<bytes>\t<path>` file written with rename+fsync; the next open retries it before
+/// sweeping orphan slabs. A corrupt ledger fails the open closed rather than silently leaking.
+#[cfg(unix)]
+pub(crate) fn record_unlink_obligation(
+    dir: &Path,
+    path: &Path,
+    bytes: u64,
+) -> Result<(), EngError> {
+    let ledger = dir.join(SLAB_UNLINK_LEDGER_FILE);
+    let mut entries = read_unlink_ledger(&ledger)?;
+    if let Some(entry) = entries.iter_mut().find(|(recorded, _)| recorded == path) {
+        entry.1 = entry.1.max(bytes);
+    } else {
+        entries.push((path.to_path_buf(), bytes));
+    }
+    write_unlink_ledger(&ledger, &entries)
+}
+
+/// Removes a ledger entry after a successful unlink or a verified-absent file.
+#[cfg(unix)]
+pub(crate) fn clear_unlink_obligation(dir: &Path, path: &Path) -> Result<(), EngError> {
+    let ledger = dir.join(SLAB_UNLINK_LEDGER_FILE);
+    if !ledger.exists() {
+        return Ok(());
+    }
+    let mut entries = read_unlink_ledger(&ledger)?;
+    let before = entries.len();
+    entries.retain(|(recorded, _)| recorded != path);
+    if entries.len() != before {
+        write_unlink_ledger(&ledger, &entries)?;
+    }
+    Ok(())
+}
+
+/// Retries every recorded unlink. Entries whose file is gone or becomes gone are dropped; the
+/// rest stay for the next attempt. Returns the bytes reclaimed.
+#[cfg(unix)]
+pub(crate) fn retry_unlink_obligations(dir: &Path) -> Result<u64, EngError> {
+    let ledger = dir.join(SLAB_UNLINK_LEDGER_FILE);
+    if !ledger.exists() {
+        return Ok(0);
+    }
+    let entries = read_unlink_ledger(&ledger)?;
+    let mut kept = Vec::new();
+    let mut reclaimed = 0u64;
+    for (path, bytes) in entries {
+        match std::fs::remove_file(&path) {
+            Ok(()) => reclaimed += bytes,
+            Err(_) if !path.exists() => reclaimed += bytes,
+            Err(_) => kept.push((path, bytes)),
+        }
+    }
+    if kept.is_empty() {
+        let _ = std::fs::remove_file(&ledger);
+    } else {
+        write_unlink_ledger(&ledger, &kept)?;
+    }
+    Ok(reclaimed)
+}
+
+#[cfg(unix)]
+fn read_unlink_ledger(path: &Path) -> Result<Vec<(PathBuf, u64)>, EngError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(EngError::Checkpoint(format!(
+                "reading the unlink ledger {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    let mut entries = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let Some((bytes, recorded)) = line.split_once('\t') else {
+            return Err(EngError::Checkpoint(format!(
+                "the unlink ledger {} is corrupt",
+                path.display()
+            )));
+        };
+        let bytes = bytes.parse().map_err(|_| {
+            EngError::Checkpoint(format!(
+                "the unlink ledger {} holds an invalid byte count",
+                path.display()
+            ))
+        })?;
+        entries.push((PathBuf::from(recorded), bytes));
+    }
+    Ok(entries)
+}
+
+#[cfg(unix)]
+fn write_unlink_ledger(path: &Path, entries: &[(PathBuf, u64)]) -> Result<(), EngError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let tmp = path.with_extension("tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| {
+            EngError::Checkpoint(format!("writing the unlink ledger {}: {e}", tmp.display()))
+        })?;
+    for (recorded, bytes) in entries {
+        writeln!(file, "{bytes}\t{}", recorded.display()).map_err(|e| {
+            EngError::Checkpoint(format!("writing the unlink ledger {}: {e}", tmp.display()))
+        })?;
+    }
+    file.sync_all().map_err(|e| {
+        EngError::Checkpoint(format!("syncing the unlink ledger {}: {e}", tmp.display()))
+    })?;
+    drop(file);
+    std::fs::rename(&tmp, path).map_err(|e| {
+        EngError::Checkpoint(format!(
+            "publishing the unlink ledger {}: {e}",
+            path.display()
+        ))
+    })?;
+    if let Some(parent) = path.parent()
+        && let Ok(directory) = std::fs::File::open(parent)
+    {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
 fn write_exact_at(file: &File, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
     write_all_at_retry(file, offset, bytes)
 }
@@ -1882,6 +2015,11 @@ impl NvmeSpillFile {
 #[cfg(unix)]
 impl Drop for NvmeSpillFile {
     fn drop(&mut self) {
+        let file_bytes = self
+            .file
+            .as_ref()
+            .and_then(|file| file.metadata().ok())
+            .map_or(0, |meta| meta.len());
         #[cfg(test)]
         let forced_fail = self.inject_unlink_failure;
         #[cfg(not(test))]
@@ -1904,6 +2042,13 @@ impl Drop for NvmeSpillFile {
             let release = self.tracked_committed_bytes;
             self.tracked_committed_bytes = 0;
             budget.release_committed(SharedDiskTier::Honeycomb, release);
+        }
+        if let Some(dir) = self.path.parent() {
+            if unlinked {
+                let _ = clear_unlink_obligation(dir, &self.path);
+            } else {
+                let _ = record_unlink_obligation(dir, &self.path, file_bytes);
+            }
         }
     }
 }
@@ -4515,6 +4660,30 @@ mod tests {
         );
         drop(nested_file);
         let _ = std::fs::remove_file(&nested_slab);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvme_spill_failed_unlink_is_ledgered_and_retried_on_next_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("spill");
+        let slab_path = {
+            let mut spill = NvmeSpillFile::open(&root, 7, 4096).expect("open");
+            spill.set_inject_unlink_failure(true);
+            spill.path().to_path_buf()
+        };
+        assert!(slab_path.exists());
+        let ledger = root.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE);
+        assert!(ledger.is_file(), "a failed Drop unlink is recorded");
+        let _spill2 = NvmeSpillFile::open(&root, 7, 4096).expect("reopen");
+        assert!(
+            !slab_path.exists(),
+            "the next open retries the unlink obligation"
+        );
+        assert!(
+            !ledger.exists(),
+            "the ledger clears when the obligation is gone"
+        );
     }
 
     #[cfg(unix)]

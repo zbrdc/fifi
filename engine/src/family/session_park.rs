@@ -4621,6 +4621,12 @@ impl FreelistSpillStore {
 impl Drop for FreelistSpillStore {
     fn drop(&mut self) {
         #[cfg(unix)]
+        let file_bytes = self
+            .file
+            .as_ref()
+            .and_then(|file| file.metadata().ok())
+            .map_or(0, |meta| meta.len());
+        #[cfg(unix)]
         {
             drop(self.writer_tx.take());
             if let Some(handle) = self.writer_join.take() {
@@ -4670,6 +4676,17 @@ impl Drop for FreelistSpillStore {
             drop(guard);
             if committed_to_release > 0 {
                 budget.release_committed(SharedDiskTier::Honeycomb, committed_to_release);
+            }
+        }
+        #[cfg(unix)]
+        if let Some(dir) = self.path.parent() {
+            if unlinked {
+                let _ =
+                    crate::family::step::dormant_stage::clear_unlink_obligation(dir, &self.path);
+            } else {
+                let _ = crate::family::step::dormant_stage::record_unlink_obligation(
+                    dir, &self.path, file_bytes,
+                );
             }
         }
     }
@@ -17479,6 +17496,32 @@ mod tests {
             "failed Drop unlink must retain slab charge until file disappears"
         );
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn freelist_spill_failed_unlink_is_ledgered_and_retried_on_next_open() {
+        let cid = |b: u8| -> ChunkId { [b; 32] };
+        let stride = 1024usize;
+        let dir = temp_nvme_dir("unlink_ledger");
+        let slab_path = {
+            let mut spill = FreelistSpillStore::open(&dir, stride, Some(stride as u64)).unwrap();
+            spill.enqueue_spill(cid(1), vec![0x11; 512]).unwrap();
+            spill.flush();
+            spill.set_inject_unlink_failure(true);
+            spill.path().to_path_buf()
+        };
+        assert!(slab_path.exists());
+        let ledger = dir.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE);
+        assert!(ledger.is_file(), "a failed Drop unlink is recorded");
+        let _spill2 = FreelistSpillStore::open(&dir, stride, Some(stride as u64)).unwrap();
+        assert!(
+            !slab_path.exists(),
+            "the next open retries the unlink obligation"
+        );
+        assert!(
+            !ledger.exists(),
+            "the ledger clears when the obligation is gone"
+        );
     }
 
     #[test]

@@ -95,6 +95,9 @@ pub(crate) const HONEYCOMB_SLAB_PREFIX: &str = "fifi-session-park-";
 /// Sidecar lock that serializes slab-directory sweeps and opens.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const SLAB_SWEEP_LOCK_FILE: &str = ".fifi-slab-sweep.lock";
+/// Ledger of slab files a process failed to unlink; the next open retries it before sweeping.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) const SLAB_UNLINK_LEDGER_FILE: &str = ".fifi-unreclaimed.json";
 /// The largest share of the cache directory's free space the default quota takes, as a divisor.
 pub(crate) const QUOTA_FREE_DIVISOR: u64 = 4;
 /// The default quota never exceeds this many bytes.
@@ -4339,6 +4342,9 @@ pub(crate) struct PurgeReport {
     pub(crate) honeycomb_slabs: usize,
     /// Bytes in those Honeycomb slab files.
     pub(crate) honeycomb_bytes: u64,
+    /// Per-file removal failures that did not abort the purge. The purge is preflight-validated
+    /// but not atomic across directories; these names say exactly what remains.
+    pub(crate) errors: Vec<String>,
 }
 
 /// Empties a cache directory. It refuses a directory that holds anything besides the cache's own
@@ -4363,7 +4369,7 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
     // Validate the derived Honeycomb directory and take its sweep lock before any removal, so a
     // foreign file or a live slab owner refuses the whole purge and leaves the KV entries intact.
     #[cfg(unix)]
-    let honeycomb = inspect_honeycomb_park(dir)?;
+    let mut honeycomb = inspect_honeycomb_park(dir)?;
     let mut report = PurgeReport::default();
     for name in ["entries", "objects", "staging"] {
         let sub = dir.join(name);
@@ -4380,16 +4386,42 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
                 }
             }
         }
-        std::fs::remove_dir_all(&sub).map_err(|e| io_err("removing a cache directory", e))?;
+        if let Err(e) = std::fs::remove_dir_all(&sub) {
+            return Err(format!(
+                "removing a cache directory: {e}; already removed {} entries and {} B",
+                report.entries, report.bytes
+            ));
+        }
     }
     #[cfg(unix)]
-    if let Some((_sweep, held, slabs, bytes)) = honeycomb {
-        std::fs::remove_dir_all(dir.join(HONEYCOMB_PARK_SUBDIR))
-            .map_err(|e| io_err("removing the Honeycomb cache directory", e))?;
-        drop(held);
-        drop(_sweep);
-        report.honeycomb_slabs = slabs;
-        report.honeycomb_bytes = bytes;
+    if let Some(park) = honeycomb.take() {
+        let HoneycombPurge { sweep, slabs } = park;
+        for (path, file, bytes) in slabs {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    report.honeycomb_slabs += 1;
+                    report.honeycomb_bytes += bytes;
+                }
+                Err(e) => report
+                    .errors
+                    .push(format!("removing {}: {e}", path.display())),
+            }
+            drop(file);
+        }
+        // Clear ledger entries whose files the removal loop just deleted; entries whose files
+        // survived stay recorded for the next open.
+        let park_path = dir.join(HONEYCOMB_PARK_SUBDIR);
+        if let Err(e) = crate::family::step::dormant_stage::retry_unlink_obligations(&park_path) {
+            report.errors.push(format!(
+                "retrying unlink obligations in {}: {}",
+                park_path.display(),
+                e.describe()
+            ));
+        }
+        // Keep the sweep-lock inode and the directory: they remain the authoritative
+        // synchronization point for a concurrent slab opener. Removing the lock file while
+        // holding it would let a new process create a different lock and race the deletion.
+        drop(sweep);
     }
     if marker.exists() {
         std::fs::remove_file(&marker).map_err(|e| io_err("removing the cache marker", e))?;
@@ -4400,14 +4432,20 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
     Ok(report)
 }
 
+/// A validated Honeycomb slab directory held for purge. The sweep-lock file is deliberately left
+/// in place: it is the authoritative synchronization mechanism for concurrent openers.
+#[cfg(unix)]
+struct HoneycombPurge {
+    sweep: std::fs::File,
+    slabs: Vec<(PathBuf, std::fs::File, u64)>,
+}
+
 /// Validates the derived `honeycomb-park` directory and takes every slab's exclusive `flock`.
 /// A foreign entry, a symlink, or a slab held by a live process refuses the purge before the KV
-/// entries are touched. The sweep lock and the slab handles stay open until the caller removes
-/// the directory, so a concurrent opener cannot create or reclaim a slab in between.
+/// entries are touched. The sweep lock and the slab handles stay open while the caller removes
+/// the slab files, so a concurrent opener cannot create or reclaim a slab in between.
 #[cfg(unix)]
-fn inspect_honeycomb_park(
-    dir: &Path,
-) -> Result<Option<(std::fs::File, Vec<std::fs::File>, usize, u64)>, String> {
+fn inspect_honeycomb_park(dir: &Path) -> Result<Option<HoneycombPurge>, String> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     let park = dir.join(HONEYCOMB_PARK_SUBDIR);
@@ -4430,10 +4468,10 @@ fn inspect_honeycomb_park(
         "the Honeycomb cache directory",
     )
     .map_err(|e| e.describe())?;
+    crate::family::step::dormant_stage::retry_unlink_obligations(&park)
+        .map_err(|e| e.describe())?;
     let uid = rustix::process::geteuid().as_raw();
-    let mut held = Vec::new();
-    let mut slabs = 0usize;
-    let mut bytes = 0u64;
+    let mut slabs = Vec::new();
     for entry in
         std::fs::read_dir(&park).map_err(|e| io_err("reading the Honeycomb cache directory", e))?
     {
@@ -4445,7 +4483,7 @@ fn inspect_honeycomb_park(
                 park.display()
             ));
         };
-        if name == SLAB_SWEEP_LOCK_FILE {
+        if name == SLAB_SWEEP_LOCK_FILE || name == SLAB_UNLINK_LEDGER_FILE {
             continue;
         }
         if !(name.starts_with(HONEYCOMB_SLAB_PREFIX) && name.ends_with(".slab")) {
@@ -4473,11 +4511,7 @@ fn inspect_honeycomb_park(
             ));
         }
         match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => {
-                slabs += 1;
-                bytes += meta.len();
-                held.push(file);
-            }
+            Ok(()) => slabs.push((path, file, meta.len())),
             Err(_) => {
                 return Err(format!(
                     "{} is held by a live process; the purge is refused",
@@ -4486,7 +4520,7 @@ fn inspect_honeycomb_park(
             }
         }
     }
-    Ok(Some((sweep, held, slabs, bytes)))
+    Ok(Some(HoneycombPurge { sweep, slabs }))
 }
 
 /// The settings of the tier as the operator wrote them, before the host is probed.

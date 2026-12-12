@@ -52,6 +52,7 @@ use tokio::net::TcpListener;
 fn purge_kv_caches(config: &Config) -> Result<(), StartupError> {
     use crate::family::kv_disk as kv_cache;
     let mut done: Vec<std::path::PathBuf> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
     for engine in &config.engines {
         let Some((options, family_dir)) = engine.kv_cache_options() else {
             continue;
@@ -84,7 +85,14 @@ fn purge_kv_caches(config: &Config) -> Result<(), StartupError> {
                 dir.join(kv_cache::HONEYCOMB_PARK_SUBDIR).display()
             );
         }
+        for error in &report.errors {
+            eprintln!("kv cache purge: engine {}: {error}", engine.id);
+            errors.push(format!("engine {}: {error}", engine.id));
+        }
         done.push(dir);
+    }
+    if !errors.is_empty() {
+        return Err(StartupError(errors.join("; ")));
     }
     Ok(())
 }

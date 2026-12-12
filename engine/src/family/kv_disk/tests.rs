@@ -1,5 +1,6 @@
 use super::*;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::time::{Duration, Instant};
 
 fn load(weights: &str) -> LoadIdentity {
     LoadIdentity::unscoped(
@@ -465,7 +466,17 @@ fn a_purge_removes_the_derived_honeycomb_park_and_reports_its_slabs() {
     let report = purge(&root).unwrap();
     assert_eq!(report.honeycomb_slabs, 2);
     assert_eq!(report.honeycomb_bytes, 5);
-    assert!(!park.exists(), "the derived Honeycomb directory is removed");
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(
+        park.is_dir(),
+        "the derived directory remains the synchronization point"
+    );
+    assert!(
+        park.join(SLAB_SWEEP_LOCK_FILE).is_file(),
+        "the sweep-lock inode remains the authoritative lock"
+    );
+    assert!(!park.join("fifi-session-park-1-0.slab").exists());
+    assert!(!park.join("fifi-session-park-1-1.slab").exists());
 }
 
 #[test]
@@ -507,6 +518,124 @@ fn an_open_and_a_purge_refuse_a_network_backed_cache_directory() {
     let purge_error = crate::storage_guard::seam::with_nfs_at(&root, || purge(&root).err())
         .expect("a purge refuses a network-backed cache directory");
     assert!(purge_error.contains("local storage"), "{purge_error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_purge_refuses_a_honeycomb_park_symlink_and_leaves_the_target_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    {
+        let (cache, _) = KvDisk::open(&root, 1 << 30, &load("w")).unwrap();
+        drop(cache);
+    }
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("keep.slab"), b"keep").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, root.join(HONEYCOMB_PARK_SUBDIR)).unwrap();
+    let error = purge(&root)
+        .err()
+        .expect("a symlinked Honeycomb park refuses the purge");
+    assert!(error.contains("symlink"), "{error}");
+    assert!(elsewhere.join("keep.slab").exists());
+    assert!(
+        root.join("entries").is_dir(),
+        "the KV entries are left intact"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_purge_refuses_a_slab_held_by_an_independent_process() {
+    if std::process::Command::new("flock")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("flock is unavailable; the independent-process test is skipped");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    {
+        let (cache, _) = KvDisk::open(&root, 1 << 30, &load("w")).unwrap();
+        drop(cache);
+    }
+    let park = root.join(HONEYCOMB_PARK_SUBDIR);
+    std::fs::create_dir_all(&park).unwrap();
+    let slab = park.join("fifi-session-park-1-0.slab");
+    std::fs::write(&slab, b"abc").unwrap();
+    let mut child = std::process::Command::new("flock")
+        .arg(&slab)
+        .arg("sleep")
+        .arg("30")
+        .spawn()
+        .expect("flock starts");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&slab)
+            .unwrap();
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {
+                drop(file);
+                assert!(
+                    Instant::now() < deadline,
+                    "the independent process did not take the slab lock"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => break,
+        }
+    }
+    let error = purge(&root)
+        .err()
+        .expect("a live slab owner refuses the purge");
+    assert!(error.contains("held by a live process"), "{error}");
+    assert!(
+        slab.exists(),
+        "a refused purge leaves the live slab in place"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_purge_waits_for_a_concurrent_slab_opener() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    {
+        let (cache, _) = KvDisk::open(&root, 1 << 30, &load("w")).unwrap();
+        drop(cache);
+    }
+    let park = root.join(HONEYCOMB_PARK_SUBDIR);
+    std::fs::create_dir_all(&park).unwrap();
+    std::fs::write(park.join("fifi-session-park-1-0.slab"), b"abc").unwrap();
+    let sweep = crate::family::step::dormant_stage::acquire_dir_sweep_lock(
+        &park,
+        "the test Honeycomb cache directory",
+    )
+    .unwrap();
+    let root_clone = root.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _ = tx.send(purge(&root_clone));
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        rx.try_recv().is_err(),
+        "the purge must wait for the authoritative sweep lock"
+    );
+    drop(sweep);
+    let report = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the purge completes after the lock is released")
+        .expect("the purge succeeds");
+    assert_eq!(report.honeycomb_slabs, 1);
+    handle.join().unwrap();
 }
 
 #[test]
