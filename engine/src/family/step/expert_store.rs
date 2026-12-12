@@ -2277,6 +2277,12 @@ impl CompactedExpertStore {
         self.controller.borrow().kv_bytes_per_cell()
     }
 
+    pub(crate) fn expert_reclaim_blocker(&self) -> Option<&'static str> {
+        self.swap_backing_unusable
+            .get()
+            .then_some(MigrationInfeasibility::BackingQuarantined.reason_str())
+    }
+
     pub(crate) fn potential_reclaimable(&self) -> (usize, u64) {
         if self.swap_backing_unusable.get() {
             return (0, 0);
@@ -2661,13 +2667,8 @@ impl CompactedExpertStore {
         protected_commitments: u64,
         require_positive_net_recovery: bool,
     ) -> (Option<EvictPlan>, ReclaimDisposition) {
-        if self.swap_backing_unusable.get() {
-            return (
-                None,
-                ReclaimDisposition::ResourceConstrained {
-                    reason: MigrationInfeasibility::BackingQuarantined.reason_str(),
-                },
-            );
+        if let Some(reason) = self.expert_reclaim_blocker() {
+            return (None, ReclaimDisposition::ResourceConstrained { reason });
         }
         let Some(ctx) = fit_ctx else {
             let plan = self.plan(heat, demand);
@@ -9172,6 +9173,10 @@ mod tests {
             fault
         };
         let before = block_table.borrow().clone();
+        let reclaimable_before = store.potential_reclaimable();
+        if unrecoverable {
+            assert!(reclaimable_before.0 > 0 && reclaimable_before.1 > 0);
+        }
         PACKED_SWAP_FAULT.with(|v| v.set(Some(fault)));
         let err = store
             .maybe_rebalance_in_place(ctx, stream, heat, true, 512)
@@ -9194,7 +9199,11 @@ mod tests {
                 "failed the checkpoint read after real enqueue"
             );
             assert!(store.swap_backing_unusable.get());
-            assert_eq!(store.potential_reclaimable(), (0, 0));
+            assert_eq!(
+                store.potential_reclaimable(),
+                (0, 0),
+                "quarantine must suppress reclaimable capacity {reclaimable_before:?}",
+            );
             assert!(store.disables_graph());
             store.prepare_decode_step();
             assert!(!store.is_mailbox_armed());
@@ -9228,7 +9237,7 @@ mod tests {
             assert_eq!(store.report().swaps_committed_total, 0);
             check_forward();
             eprintln!(
-                "quarantine receipt: slot={slot} state=Poisoned retained_device_bytes={} retained_pinned_bytes={}",
+                "quarantine receipt: slot={slot} state=Poisoned retained_device_bytes={} retained_pinned_bytes={} reclaimable_before={reclaimable_before:?} reclaimable_after=(0, 0)",
                 baseline.0, baseline.1
             );
             return;
@@ -9425,12 +9434,15 @@ mod tests {
             gated_shared: false,
         };
         let max_rows = 16usize;
+        let unrecoverable = FAIL_SWAP_VICTIM_READ.get();
+        let kv_bytes_per_cell = if unrecoverable { 512 } else { 10_880 };
         let cfg = MoeEvictConfig {
             enabled: true,
             policy: MoeEvictPolicy::CostAware,
             decode_reload_budget_us_per_token: 2000.0,
             prefill_pcie_budget_bytes_per_k_tokens: 1 << 30,
-            max_evict_pct: 25,
+            // Leave headroom after the first eight evictions in the quarantine arm.
+            max_evict_pct: if unrecoverable { 50 } else { 25 },
             min_epochs_before_evict: 1,
             min_evict_dwell_epochs: 0,
             min_resident_dwell_epochs: 0,
@@ -9439,10 +9451,9 @@ mod tests {
             swap_payback_epochs: 4.0,
             max_swaps_per_layer_per_epoch: 4,
             staging_reserve_bytes: 512 << 10,
-            use_mailbox: FAIL_SWAP_VICTIM_READ.get(),
+            use_mailbox: unrecoverable,
             ..MoeEvictConfig::default()
         };
-        let unrecoverable = FAIL_SWAP_VICTIM_READ.get();
         let open_store = || {
             CompactedExpertStore::from_gguf(
                 &ctx,
@@ -9451,7 +9462,7 @@ mod tests {
                 &model_layers,
                 dims,
                 max_rows,
-                10_880,
+                kv_bytes_per_cell,
                 cfg,
             )
             .expect("store")
@@ -9532,12 +9543,13 @@ mod tests {
         crate::test_parity::assert_non_trivial_finite("in_place_rebalance ref_12", &ref_12, 1e-3);
 
         // 2. Evict [24..32) initially (so router picks [24, 25, 26, 27] are ALL cold misses!).
+        let expert_bytes = store.layers[0].expert_bytes();
         let geom = MoeHeatGeometry::with_default_granule(
             layers,
             n_experts,
             top_k,
-            store.layers[0].expert_bytes(),
-            10_880,
+            expert_bytes,
+            kv_bytes_per_cell,
         );
         let mut heat = MoeHeatEpochTracker::new(
             geom,
@@ -9554,7 +9566,11 @@ mod tests {
         let plan = store.plan(
             &heat,
             MemoryPressureDemand {
-                deficit_bytes: 32 << 20,
+                deficit_bytes: if unrecoverable {
+                    8 * expert_bytes - cfg.staging_reserve_bytes
+                } else {
+                    32 << 20
+                },
                 prefill_active: true,
                 prefill_chunk_tokens: 512,
                 ..Default::default()

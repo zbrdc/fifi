@@ -1019,6 +1019,14 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         self.stepper.device().moe_evict_reclaimable()
     }
 
+    fn expert_reclaim_blocker(&self) -> Option<&'static str> {
+        #[cfg(feature = "native-cuda")]
+        if let Some(store) = self.stepper.device().compacted_expert_store() {
+            return store.expert_reclaim_blocker();
+        }
+        None
+    }
+
     fn set_moe_runtime_context(&self, active_sessions: usize, kv_pressure_ratio: f64) {
         self.stepper
             .device()

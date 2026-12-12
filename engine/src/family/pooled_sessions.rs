@@ -374,6 +374,10 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn moe_evict_reclaimable(&self) -> (usize, u64) {
         (0, 0)
     }
+    /// A store-level refusal that takes precedence over generic exhausted capacity.
+    fn expert_reclaim_blocker(&self) -> Option<&'static str> {
+        None
+    }
     /// Updates routed-MoE runtime context (`active_sessions`, normalized `kv_pressure_ratio`)
     /// for adaptive policy resolution and contention tracking.
     fn set_moe_runtime_context(&self, _active_sessions: usize, _kv_pressure_ratio: f64) {}
@@ -3297,7 +3301,9 @@ impl<E: PartHost> PooledSessions<E> {
             } else {
                 "fixed_pool_overflow"
             };
-            let disposition = if self.step.moe_evict_reclaimable().1 == 0 {
+            let disposition = if let Some(reason) = self.step.expert_reclaim_blocker() {
+                crate::family::mem::moe_evict::ReclaimDisposition::ResourceConstrained { reason }
+            } else if self.step.moe_evict_reclaimable().1 == 0 {
                 crate::family::mem::moe_evict::ReclaimDisposition::ResourceConstrained {
                     reason: "no_reclaimable_experts",
                 }
@@ -5576,6 +5582,14 @@ mod tests {
         fn moe_evict_reclaimable(&self) -> (usize, u64) {
             let rem = self.evict_max_cells.saturating_sub(self.evicted_cells);
             (rem, rem as u64)
+        }
+
+        fn expert_reclaim_blocker(&self) -> Option<&'static str> {
+            use crate::family::mem::moe_evict::ReclaimDisposition;
+            match self.reclaim_disposition_override {
+                Some(ReclaimDisposition::ResourceConstrained { reason }) => Some(reason),
+                _ => None,
+            }
         }
 
         fn has_evicted_experts(&self) -> bool {
@@ -10854,6 +10868,16 @@ mod tests {
                 .expect("exhausted reclaimable capacity must not error");
             assert_eq!(eng.step.running.graph_invalidations, before_inv);
 
+            // 4. Zero capacity from quarantine must retain its specific reason before planning.
+            eng.step.last_assessed_protected.set(None);
+            eng.step.reclaim_disposition_override = Some(ReclaimDisposition::ResourceConstrained {
+                reason: MigrationInfeasibility::BackingQuarantined.reason_str(),
+            });
+            eng.reclaim_idle_for_demand_with_credit(32_768, 350 << 20, 0)
+                .expect("quarantined capacity must not error");
+            assert_eq!(eng.step.last_assessed_protected.get(), None);
+            assert_eq!(eng.step.running.graph_invalidations, before_inv);
+
             drop(s0);
         });
 
@@ -10875,6 +10899,12 @@ mod tests {
                 out == "resource_constrained" && reason == "no_reclaimable_experts"
             }),
             "expected resource_constrained/no_reclaimable_experts trace event, saw {events:?}"
+        );
+        assert!(
+            events.iter().any(|(_, out, reason)| {
+                out == "resource_constrained" && reason == "expert_backing_quarantined"
+            }),
+            "expected resource_constrained/expert_backing_quarantined trace event, saw {events:?}"
         );
     }
 
