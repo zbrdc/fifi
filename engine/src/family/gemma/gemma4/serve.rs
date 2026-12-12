@@ -1377,6 +1377,75 @@ mod device {
             session
         }
 
+        /// The model's own tokenizer, so the decoder accepts the ids the sampler returns.
+        /// Set BOLT_TOKENIZER_JSON to the path of tokenizer.json; the test returns early without it.
+        fn model_generation() -> Option<GenerationState> {
+            let path = std::env::var("BOLT_TOKENIZER_JSON").ok()?;
+            let bytes = std::fs::read(path).expect("tokenizer.json");
+            let tokenizer = crate::tokenizer::Tokenizer::from_bytes(&bytes).expect("tokenizer");
+            Some(GenerationState::new(
+                crate::tokenizer::IncrementalDecoder::new(&tokenizer),
+            ))
+        }
+
+        /// Fills the model's stated context, then decodes four steps, so the memory plan and the
+        /// thermals are measured at the limit. The prompt is prefilled in chunks of 64.
+        #[test]
+        #[ignore = "requires BOLT_Q8_FILE, BOLT_TOKENIZER_JSON and a device; use --release --test-threads=1"]
+        fn fills_the_stated_context() {
+            let model: Bolt = bolt::load(&bolt_file()).expect("load");
+            let cells = model.cells();
+            let mut serve = serve_with(model, 1);
+            let body = cells - 4;
+            let prompt: Vec<u32> = (0..body).map(|index| 2 + (index as u32 % 1000)).collect();
+            let mut session = sized_session(&mut serve, body);
+            serve.check_prompt(body).expect("body fits");
+            for chunk in prompt.chunks(64) {
+                serve.prefill(&mut session, chunk).expect("prefill");
+            }
+            let Some(mut generation) = model_generation() else {
+                return;
+            };
+            let mut produced = 0usize;
+            for _ in 0..4 {
+                let batch = serve.decode(&mut session, &mut generation).expect("decode");
+                produced += batch.tokens.len();
+                if batch.finish.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(serve.history(&session).len(), body + produced);
+            assert!(produced >= 1, "no token was produced");
+        }
+
+        /// Prefills two tokens, decodes three steps and resets, so the history the executor
+        /// reports follows the tokens it fed and drew.
+        #[test]
+        #[ignore = "requires BOLT_Q8_FILE, BOLT_TOKENIZER_JSON and a device; use --release --test-threads=1"]
+        fn prefills_and_decodes_three_tokens() {
+            let model: Bolt = bolt::load(&bolt_file()).expect("load");
+            let mut serve = serve_with(model, 1);
+            let mut session = sized_session(&mut serve, 2);
+            serve.check_prompt(2).expect("two prompt tokens fit");
+            serve.prefill(&mut session, &[2, 17]).expect("prefill");
+            assert_eq!(serve.history(&session), &[2, 17]);
+            let Some(mut generation) = model_generation() else {
+                return;
+            };
+            let mut produced = 0usize;
+            for _ in 0..3 {
+                let batch = serve.decode(&mut session, &mut generation).expect("decode");
+                produced += batch.tokens.len();
+                if batch.finish.is_some() {
+                    break;
+                }
+            }
+            assert!(produced >= 1, "no token was produced");
+            assert_eq!(serve.history(&session).len(), 2 + produced);
+            serve.reset(&mut session).expect("reset");
+            assert!(serve.history(&session).is_empty());
+        }
+
         /// One prompt near the model's context takes the whole pool of a default start; eight
         /// short sessions take an even share each and a long prompt queues while they are live.
         /// The cells of every session are printed.

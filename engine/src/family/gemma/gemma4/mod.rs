@@ -1,6 +1,4 @@
 mod config;
-#[cfg(feature = "native-cuda")]
-pub(crate) mod executor;
 mod gguf;
 #[cfg(feature = "native-cuda")]
 mod kv_tier;

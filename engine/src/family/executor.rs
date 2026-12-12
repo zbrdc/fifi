@@ -493,7 +493,7 @@ pub(crate) trait ExecutorOps {
     /// constrained request instead of answering it with unconstrained text.
     ///
     /// The default is `true` for host-verified executors whose sampler enforces the constraint;
-    /// executors that script tokens without the sampler (`fake`, `GemmaExecutor`) or backends not yet
+    /// executors that script tokens without the sampler (`fake`) or backends not yet
     /// qualified on hardware (Apple Metal / MLX) override this to `false`.
     fn enforces_output_constraints(&self) -> bool {
         true
