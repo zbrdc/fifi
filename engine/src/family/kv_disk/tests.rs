@@ -21,6 +21,22 @@ fn load(weights: &str) -> LoadIdentity {
 }
 
 #[test]
+fn slab_capacity_defaults_to_a_bounded_share_of_free_space() {
+    let free = 100u64 << 30;
+    let expected = ((free - MIN_FREE_RESERVE) / QUOTA_FREE_DIVISOR).min(QUOTA_CAP_BYTES);
+    assert_eq!(slab_capacity_from_free(None, free).unwrap(), expected);
+    assert_eq!(slab_capacity_from_free(Some(1), free).unwrap(), 1);
+    assert_eq!(
+        slab_capacity_from_free(Some(u64::MAX), free).unwrap(),
+        free - MIN_FREE_RESERVE
+    );
+    let error = slab_capacity_from_free(None, MIN_FREE_RESERVE / 2).unwrap_err();
+    assert!(error.describe().contains("reserve"), "{error:?}");
+    let error = slab_capacity_from_free(Some(0), free).unwrap_err();
+    assert!(error.describe().contains("capacity"), "{error:?}");
+}
+
+#[test]
 fn the_numeric_recipe_version_and_every_digest_enter_the_namespace() {
     let base = load("w").record().namespace();
     assert_eq!(load("w").record().namespace(), base);

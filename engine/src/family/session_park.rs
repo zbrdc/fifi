@@ -3186,6 +3186,9 @@ impl FreelistSpillStore {
         if slot_stride_bytes == 0 {
             return Err(bad_request("NVMe spill slot_stride_bytes must be nonzero"));
         }
+        let max_bytes = Some(crate::family::kv_disk::bounded_slab_max_bytes(
+            dir, max_bytes,
+        )?);
         #[cfg(unix)]
         let (file, direct_file, path, direct_io_report, aligned_slot_stride_bytes) = {
             let pid = std::process::id();

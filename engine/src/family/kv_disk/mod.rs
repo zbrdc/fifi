@@ -62,6 +62,7 @@ pub(crate) use tier::{
     start_line, stop_picks,
 };
 
+use crate::EngError;
 use crate::family::expert_bank::{
     disk_store::{
         self, Dependency, DiskMiss, DiskRoot, FixedState, H32, H64, Identity, Manifest,
@@ -5125,6 +5126,42 @@ pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     }
     let stat = rustix::fs::statvfs(probe).ok()?;
     stat.f_bavail.checked_mul(stat.f_frsize)
+}
+
+/// The slab capacity for `max_bytes` given `free` bytes on the filesystem. An unconfigured store
+/// gets the same quarter-of-free-space share as the KV cache default, capped at
+/// [`QUOTA_CAP_BYTES`]; an explicit cap is clamped to the space above [`MIN_FREE_RESERVE`]. Zero
+/// fails closed so an unconfigured store can never exhaust a shared filesystem.
+pub(crate) fn slab_capacity_from_free(max_bytes: Option<u64>, free: u64) -> Result<u64, EngError> {
+    let usable = free.saturating_sub(MIN_FREE_RESERVE);
+    if usable == 0 {
+        return Err(EngError::MemoryPlan(format!(
+            "the filesystem has {free} B free, below the {MIN_FREE_RESERVE} B reserve; refusing an unbounded spill"
+        )));
+    }
+    let requested = match max_bytes {
+        Some(bytes) => bytes,
+        None => (usable / QUOTA_FREE_DIVISOR).min(QUOTA_CAP_BYTES),
+    };
+    let bounded = requested.min(usable);
+    if bounded == 0 {
+        return Err(EngError::MemoryPlan(format!(
+            "the requested slab capacity {requested} B leaves no space above the {MIN_FREE_RESERVE} B reserve"
+        )));
+    }
+    Ok(bounded)
+}
+
+/// Resolves the slab capacity against the live filesystem, failing closed when the free space is
+/// unknown or below the reserve.
+pub(crate) fn bounded_slab_max_bytes(dir: &Path, max_bytes: Option<u64>) -> Result<u64, EngError> {
+    let free = free_bytes(dir).ok_or_else(|| {
+        EngError::MemoryPlan(format!(
+            "the free space of {} is unknown; refusing an unbounded spill",
+            dir.display()
+        ))
+    })?;
+    slab_capacity_from_free(max_bytes, free)
 }
 
 /// The bytes a cache directory already holds: the entries, objects and staged files of a
