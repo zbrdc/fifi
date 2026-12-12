@@ -16,7 +16,7 @@ use super::super::settings::{
 };
 use super::{
     card_load::{ModelWeights, checkpoint_card_loads},
-    card_session::{CardSession, Q36CudaStep},
+    card_session::CardSession,
     card_step::CardStack,
     card_weights::{load_card_weights, load_card_weights_mapped},
     dims::{KvMode, StepDims, StepOptions, TieredPlan},
@@ -1261,7 +1261,7 @@ fn make_multi(
     rules: QwenRules,
     plan: StartupPlan,
     mut guard: BuildGuard,
-) -> Result<(Q36CudaStep, DecodeSession), EngError> {
+) -> Result<(CardSession, DecodeSession), EngError> {
     if settings.tiered.is_some() {
         return Err(EngError::BadRequest(
             "cuda_devices: multi-device serving refuses the tiered expert banks".into(),
@@ -1543,10 +1543,7 @@ fn make_multi(
     // leaked weights the session holds, so the chunk models live beside
     // the session in the enum. A refusal logs and leaves the per-token
     // path in place.
-    Ok((
-        Q36CudaStep::Cards(Box::new(session)),
-        DecodeSession::default(),
-    ))
+    Ok((session, DecodeSession::default()))
 }
 
 /// Multi-device serving refuses the GDN input-projection fusion: the fused

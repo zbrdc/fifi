@@ -1016,7 +1016,7 @@ fn run_card_prefix_turn_chain(name: &'static str, devices: [usize; 2]) {
     );
     let control_row = TokenStepper::logits(&mut session, t2[t2.len() - 1]).expect("logits");
     let control_export = session.export_states_for_test().expect("export control");
-    let served = super::card_session::Q36CudaStep::Cards(Box::new(session));
+    let served = session;
     let report = served.prefix_report().expect("served peer-prefix report");
     assert_eq!((report.entries, report.bytes), (1, committed_bytes));
     assert_eq!(

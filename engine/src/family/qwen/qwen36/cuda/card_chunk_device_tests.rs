@@ -425,7 +425,7 @@ fn check_card_chunk(
         (got_best - want_best).abs() <= slack && (got_runner - want_runner).abs() <= slack,
         "{NAME}: margins after multiple chunks exceed {slack:.5}"
     );
-    let executor = super::card_session::Q36CudaStep::Cards(Box::new(session));
+    let executor = session;
     assert_eq!(ExecutorOps::prefill_piece(&executor), Some(rows));
     println!("{NAME}: {rows} rows, winner {want_tok}, chunk margin {got_best:.4}/{got_runner:.4}");
 }
