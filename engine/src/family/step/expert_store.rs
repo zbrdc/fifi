@@ -1001,8 +1001,8 @@ fn record_swap_failure(first: &mut Option<EngError>, phase: &'static str, err: E
     if first.is_some() {
         tracing::warn!(
             operation = "moe_evict_swap",
-            phase,
-            ?err,
+            stage = phase,
+            error_code = err.code(),
             "swap cleanup also failed"
         );
     } else {
@@ -2278,6 +2278,9 @@ impl CompactedExpertStore {
     }
 
     pub(crate) fn potential_reclaimable(&self) -> (usize, u64) {
+        if self.swap_backing_unusable.get() {
+            return (0, 0);
+        }
         let ctrl = self.controller.borrow();
         (
             ctrl.potential_extra_kv_cells(),
@@ -9191,6 +9194,7 @@ mod tests {
                 "failed the checkpoint read after real enqueue"
             );
             assert!(store.swap_backing_unusable.get());
+            assert_eq!(store.potential_reclaimable(), (0, 0));
             assert!(store.disables_graph());
             store.prepare_decode_step();
             assert!(!store.is_mailbox_armed());
