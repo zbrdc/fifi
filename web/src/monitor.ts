@@ -716,7 +716,10 @@ export class MonitorView {
       if (focused === oldTail) tail.focus({ preventScroll: true });
     }
     if (focusId !== undefined) {
-      const target = column.querySelector<HTMLElement>(`[data-keep-focus="${focusId}"]`);
+      // Compared, not interpolated into a selector: an engine id may hold any character.
+      const target = [...column.querySelectorAll<HTMLElement>("[data-keep-focus]")].find(
+        (el) => el.dataset.keepFocus === focusId
+      );
       if (target) {
         target.focus({ preventScroll: true });
         if (target instanceof HTMLInputElement && selectionStart !== null && selectionEnd !== null) {

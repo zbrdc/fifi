@@ -295,8 +295,12 @@ export class Inspector {
         closed();
       });
       select.addEventListener("keydown", (e) => {
-        if (e.key === " " || e.key === "F4" || (e.altKey && e.key.startsWith("Arrow"))) set(true);
-        else if (e.key === "Escape") {
+        if (e.key === " " || (e.altKey && e.key.startsWith("Arrow"))) set(true);
+        else if (e.key === "F4") {
+          // F4 opens a closed list and closes an open one.
+          if (isPicking()) closed();
+          else set(true);
+        } else if (e.key === "Escape") {
           // Escape closes an open list and nothing else: the panel stays open behind it.
           if (isPicking()) e.stopPropagation();
           closed();
@@ -319,6 +323,15 @@ export class Inspector {
         this.comparePicking = picking;
       }
     );
+    // A press that reaches the page from anywhere but a list is a press made with no list
+    // open: the page is only reached once a list has been dismissed.
+    document.addEventListener("pointerdown", (e) => {
+      if (e.target === this.requestSelect || e.target === this.compareSelect) return;
+      if (!this.requestPicking && !this.comparePicking) return;
+      this.requestPicking = false;
+      this.comparePicking = false;
+      this.refresh();
+    });
     this.setTab(this.tab, false);
     this.selection.subscribe(() => {
       this.note = null;
@@ -480,6 +493,16 @@ export class Inspector {
     return Inspector.tellsOpen ? select.matches(":open") : remembered;
   }
 
+  /** Brings a list that may be open up to date without rebuilding it: nothing is taken out. */
+  private refreshOptions(select: HTMLSelectElement, options: ReadonlyArray<readonly [string, string]>): void {
+    const known = new Map(Array.from(select.options, (o) => [o.value, o]));
+    for (const [key, text] of options) {
+      const existing = known.get(key);
+      if (existing === undefined) select.add(option(key, text));
+      else if (existing.textContent !== text) existing.textContent = text;
+    }
+  }
+
   private labelOf(entry: BoardEntry, now: number): string {
     const view = lifecycleOf(entry, now);
     const at = view.startedAtMs === null ? "" : clock(view.startedAtMs) + " · ";
@@ -489,14 +512,19 @@ export class Inspector {
   private syncPickers(snapshot: BoardSnapshot, selection: Selection, now: number): void {
     const has = (select: HTMLSelectElement, key: string): boolean =>
       Array.from(select.options).some((o) => o.value === key);
-    // A list the reader has open is left alone: a sweep that arrives while they are choosing
-    // must not close the list under them. It catches up when they close it.
+    // A list the reader has open is not rebuilt under their hand: a sweep that arrives while
+    // they are choosing must not close the list. Where the browser says whether the list is
+    // open, it catches up as soon as it is closed. Where it cannot, the list is brought up to
+    // date in place while it may be open (rows relabelled, new rows added), and rows that have
+    // left the board are taken out once the list is known to be closed.
     const requestPicking = this.isPicking(this.requestSelect, this.requestPicking);
     const comparePicking = this.isPicking(this.compareSelect, this.comparePicking);
     const options = snapshot.entries.map((entry) => [entry.key, this.labelOf(entry, now)] as const);
     const signature = JSON.stringify([options, selection.requestKey]);
     const requestInBoard = selection.requestKey !== null && options.some(([key]) => key === selection.requestKey);
-    if (signature !== this.pickerSignature && !requestPicking) {
+    if (signature !== this.pickerSignature && requestPicking) {
+      this.refreshOptions(this.requestSelect, options);
+    } else if (signature !== this.pickerSignature) {
       this.pickerSignature = signature;
       const nodes = [option("", snapshot.entries.length === 0 ? "No requests yet" : "Choose a request…")];
       for (const [key, text] of options) nodes.push(option(key, text));
@@ -517,7 +545,9 @@ export class Inspector {
       .map((entry) => [entry.key, this.labelOf(entry, now)] as const);
     const compareSignature = JSON.stringify([others, selection.compareKey]);
     const compareInBoard = selection.compareKey !== null && others.some(([key]) => key === selection.compareKey);
-    if (compareSignature !== this.compareSignature && !comparePicking) {
+    if (compareSignature !== this.compareSignature && comparePicking) {
+      this.refreshOptions(this.compareSelect, others);
+    } else if (compareSignature !== this.compareSignature) {
       this.compareSignature = compareSignature;
       const nodes = [option("", "None")];
       for (const [key, text] of others) nodes.push(option(key, text));
@@ -601,12 +631,18 @@ export class Inspector {
       fact(dl, "Output tokens", view.completionTokens === null ? "—" : String(view.completionTokens));
     } else if (view.state === "active") {
       fact(dl, "Phase", view.phase ?? "—");
-      fact(
-        dl,
-        "Elapsed",
-        formatMs(view.elapsedMs),
-        "From the server's start time and this device's clock, at the last check."
-      );
+      // A hole in the elapsed time says why it is a hole where the reader can see it: a
+      // tooltip alone is not enough for the one fact that otherwise reads as a duration.
+      fact(dl, "Elapsed", formatMs(view.elapsedMs), view.elapsedNote === null ? "From the server's start time and this device's clock, at the last check." : undefined);
+      if (view.elapsedNote !== null) {
+        const value = dl.lastElementChild;
+        if (value instanceof HTMLElement) {
+          const why = document.createElement("small");
+          why.className = "fact-note";
+          why.textContent = view.elapsedNote;
+          value.append(why);
+        }
+      }
       fact(dl, "Prompt tokens", view.promptTokens === null ? "—" : String(view.promptTokens));
       fact(dl, "Output tokens so far", view.completionTokens === null ? "—" : String(view.completionTokens));
     }
@@ -729,8 +765,17 @@ export class Inspector {
   }
 
   private renderCompare(selection: Selection, now: number): void {
-    const a = selection.requestKey === null ? null : this.board.get(selection.requestKey);
-    const b = selection.compareKey === null ? null : this.board.get(selection.compareKey);
+    if (selection.requestKey === null || selection.compareKey === null) {
+      // No comparison is chosen. That is not a comparison whose request has gone missing:
+      // there is nothing to draw and nothing to remember.
+      if (this.renderedCompare[0] !== null || this.renderedCompare[1] !== null) {
+        this.renderedCompare = [null, null];
+        this.compareHost.replaceChildren();
+      }
+      return;
+    }
+    const a = this.board.get(selection.requestKey);
+    const b = this.board.get(selection.compareKey);
     // Drawn again only when one of the two rows is a different row, or is still in flight.
     const drawn: Array<RecentRequest | null> = [a?.recent ?? null, b?.recent ?? null];
     const stable = (entry: BoardEntry | null): boolean => entry === null || entry.state === "finished";

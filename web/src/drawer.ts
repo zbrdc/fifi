@@ -28,6 +28,18 @@ export interface InspectorEngineContext {
  * inspector's second tab: the shell's inspector owns the panel, the open
  * state and the keyboard; this class owns the fields and their settings.
  */
+/** Whether a control is rendered and can take the focus. */
+function showing(el: HTMLElement): boolean {
+  return !(el as HTMLInputElement).disabled && !el.hidden && el.getClientRects().length > 0;
+}
+
+function firstShowing(host: HTMLElement): HTMLElement | null {
+  for (const el of host.querySelectorAll<HTMLElement>("input, select, textarea, button")) {
+    if (showing(el)) return el;
+  }
+  return null;
+}
+
 export class SamplingForm {
   private readonly host: HTMLElement;
   private readonly fieldFocus = new Map<InspectorField, HTMLElement>();
@@ -55,11 +67,13 @@ export class SamplingForm {
     for (const sync of this.syncOnOpen.values()) sync();
   }
 
-  /** Moves focus to one field, or to the first control when none is named. */
+  /** Moves focus to one field, or to the first control that is showing when none is named. */
   focus(field?: InspectorField): void {
-    const target =
-      (field !== undefined ? this.fieldFocus.get(field) : undefined) ??
-      this.host.querySelector<HTMLElement>("input, select, textarea, button");
+    const named = field !== undefined ? this.fieldFocus.get(field) : undefined;
+    // A control that is not showing (the button that clears a default the reader has not
+    // changed, a field the engine does not offer) cannot take the focus: the panel would then
+    // open with the focus left outside it.
+    const target = named !== undefined && showing(named) ? named : firstShowing(this.host);
     target?.focus();
   }
 

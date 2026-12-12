@@ -628,6 +628,7 @@ button, select, input, textarea {
 
 .fact-grid dt { color: var(--fifi-text-secondary); font-size: var(--fifi-size-2); }
 .fact-grid dd { margin: 0; font-size: var(--fifi-size-2); color: var(--fifi-text); font-weight: 500; overflow-wrap: break-word; }
+.fact-grid .fact-note { display: block; margin-top: 2px; font-size: var(--fifi-size-1); font-weight: 400; color: var(--fifi-text-secondary); }
 
 .state-chip {
   display: inline-flex;

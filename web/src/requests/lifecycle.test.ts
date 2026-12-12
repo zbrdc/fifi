@@ -132,8 +132,10 @@ test("an in-flight request shows its phase and elapsed time, and no phase durati
   strictEqual(view.promptTokens, 50);
   strictEqual(view.completionTokens, 0);
   strictEqual(requestLabel(view), "fake · prefill");
-  // A clock behind the server's start time does not produce a negative elapsed time.
-  strictEqual(lifecycleOf(running(inFlight), 500).elapsedMs, 0);
+  // A clock behind the server's start time gives a hole, not a negative time and not a zero.
+  const behind = lifecycleOf(running(inFlight), 500);
+  strictEqual(behind.elapsedMs, null);
+  strictEqual(behind.elapsedNote, "This device's clock is behind the server's start time, so the time elapsed is not known.");
 });
 
 test("a request the server no longer shows is a hole, not a guess", () => {

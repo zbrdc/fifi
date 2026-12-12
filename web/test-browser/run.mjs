@@ -8,6 +8,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import net from "node:net";
 import { join } from "node:path";
 import { stopChild } from "./cleanup.mjs";
 
@@ -37,7 +38,9 @@ const ENGINE_E1 = { id: "e1", model: "fake", family: "qwen3_6_35b_a3b", state: "
         expert_placement: { mode: "disk_streamed", vram_bytes: 1024, ram_bytes: 0,
           disk_bytes: 8 * 1024 ** 3, slots_per_layer: 8 } };
 const ENGINE_E2 = { ...ENGINE_E1, id: "e2", model: "fake2", queued: 0, scheduler: { ...ENGINE_E1.scheduler, live: 0, queued: 0 } };
-const systemEngines = () => (secondEngine ? [ENGINE_E1, ENGINE_E2] : [ENGINE_E1]);
+// An engine whose id holds a quote: whatever the server accepts as an id must not break the page.
+const QUOTED_ENGINE = { ...ENGINE_E1, id: 'e"3', model: "fake-quoted" };
+const systemEngines = () => [...(secondEngine ? [ENGINE_E1, ENGINE_E2] : [ENGINE_E1]), ...(quotedEngine ? [QUOTED_ENGINE] : [])];
 // The second the chat reply's head was created, as the server reports it.
 const createdSecond = Math.floor(now / 1000) * 1000;
 let liveStartedAt = now;
@@ -62,29 +65,43 @@ const ROW2 = {
   prompt_tokens: 80, completion_tokens: 0, reused_tokens: 0,
   queue_wait_ms: 1, prefill_ms: null, time_to_first_token_ms: null, decode_tokens_per_second: null,
 };
-// The row behind the chat reply, served only while the reply's own check is running.
-const CHAT_ROW = {
-  request_id: "r-chat", model: "fake", engine: "e1", session: "web-chat", started_at_ms: now, stream: true,
+// The request behind the second chat reply, whose stream the test feeds by hand so that a
+// sweep can be answered while the reply is still streaming.
+const CHAT2_ID = "r-chat2";
+const STREAM_START = createdSecond - 2000;
+const CHAT2_ACTIVE = {
+  request_id: CHAT2_ID, model: "fake", engine: "e1", session: "web-chat2", phase: "decode",
+  prompt_tokens: 10, completion_tokens: 1, started_at_ms: STREAM_START,
+};
+const CHAT2_ROW = {
+  request_id: CHAT2_ID, model: "fake", engine: "e1", session: "web-chat2", started_at_ms: STREAM_START, stream: true,
   status: 200, outcome: "ok", error_code: null, finish_reason: "stop",
   prompt_tokens: 10, completion_tokens: 5, reused_tokens: 0,
   queue_wait_ms: 2, prefill_ms: 30, time_to_first_token_ms: 90, decode_tokens_per_second: 25,
 };
-// The reply's id on requests the server handed it again after a restart. A fast restart reuses
-// the id inside the reply's own second, and the ring of a new run holds nothing older than the
-// reply; a slower one shows a request that started after the reply was created.
-const FAST_REUSE = { ...CHAT_ROW, session: "web-fast", started_at_ms: createdSecond + 200 };
-const LATE_REUSE = { ...CHAT_ROW, session: "web-late", started_at_ms: createdSecond + 5000 };
-// The reply's own request, logged half a minute before its head was created.
-const CHAT_ROW_DELAYED = { ...CHAT_ROW, session: "web-delayed", started_at_ms: createdSecond - 30_000 };
 // A third finished row, served only while the picker check is running.
 const THIRD_ROW = { ...ROW2, request_id: "r-third", session: "web-third", started_at_ms: createdSecond - 9000 };
+// An in-flight request whose server start time is ahead of this device's clock.
+const AHEAD_ACTIVE = {
+  request_id: "r-ahead", model: "fake", engine: "e1", session: "web-ahead", phase: "prefill",
+  prompt_tokens: 5, completion_tokens: 0, started_at_ms: now + 600_000,
+};
 let chatRow = 0;
 let extraRow = false;
 let thirdRow = false;
-// While holdRequests is set, one board request is parked until the test releases it, so that a
-// request can stay in flight across a recovery.
-let holdRequests = false;
-let heldBoard = null;
+let aheadRow = false;
+let quotedEngine = false;
+// While parkAll is set, every recent-requests request is parked here until the test answers
+// it, so that a request can stay in flight across a choice or a recovery.
+let parkAll = false;
+const parked = [];
+// While sweepBody is set, every recent-requests request is answered with it, whoever asked.
+let sweepBody = null;
+// While holdSession is set, the key form's exchange is parked until the test answers it.
+let holdSession = false;
+let heldSession = null;
+// Requests the page cancelled, by network id (Fetch's networkId and Network's requestId).
+const cancelled = new Set();
 let requestsRefuse = false;
 let refusedPolls = 0;
 let pollsAtFirstRefusal = 0;
@@ -185,6 +202,7 @@ const stub = (url) => {
     // Monitor draws its engine controls from the models list, so the second engine is there too.
     const models = [{ id: "fake", object: "model", created: 1700000000, owned_by: "fifi", engines: [{ id: "e1", state: "ready", cache: { kv_bytes: 1024, prefix_hits: 3, prefix_misses: 1 } }] }];
     if (secondEngine) models.push({ ...models[0], id: "fake2", engines: models[0].engines.map((e) => ({ ...e, id: "e2" })) });
+    if (quotedEngine) models[0].engines.push({ id: 'e"3', state: "ready", cache: { kv_bytes: 1024, prefix_hits: 3, prefix_misses: 1 } });
     return { body: { object: "list", data: models } };
   }
   if (url.includes("/v1/system")) {
@@ -211,6 +229,7 @@ const stub = (url) => {
   if (url.includes("/v1/recent-requests")) return { body: { requests: [ROW], active: [ACTIVE] } };
   if (url.includes("/v1/engines")) return { body: { engines: [
     { id: "e1", model: "fake", model_dir: "/models/fake", state: "ready", context_limit: 4096, runtime_added: false, memory_held_until_restart: false },
+    ...(quotedEngine ? [{ ...QUOTED_ENGINE, model_dir: "/models/fake-quoted" }] : []),
   ] } };
   if (url.includes("/v1/hf/cache")) return { body: { hub_dir: "/demo/cache", free_bytes: 50 * 2 ** 30, models: [
     {
@@ -265,11 +284,46 @@ async function waitFor(fn, label, timeout = 15000) {
 }
 
 // Spawn Vite directly so the process we stop actually owns the listening port.
+// A stale preview server or browser on these ports would answer in place of this run's own.
+for (const port of [PORT, 9339]) {
+  const inUse = await new Promise((resolve) => {
+    const probe = net.createServer();
+    probe.once("error", (err) => resolve(err.code === "EADDRINUSE"));
+    probe.listen(port, "127.0.0.1", () => probe.close(() => resolve(false)));
+  });
+  if (inUse) {
+    console.error(`test:browser needs port ${port} to be free`);
+    process.exit(2);
+  }
+}
 const vite = spawn(process.execPath, [join(process.cwd(), "node_modules", "vite", "bin", "vite.js"),
   "preview", "--port", String(PORT), "--strictPort", "--host", "127.0.0.1"], { stdio: "ignore" });
 const profile = mkdtempSync(join(tmpdir(), "fifi-browser-test-"));
 const chrome = spawn("chromium", ["--headless=new", "--disable-gpu", "--no-sandbox", "--remote-debugging-port=9339", `--user-data-dir=${profile}`, "about:blank"],
   { stdio: "ignore", detached: process.platform !== "win32" });
+
+// Whatever ends the run, the preview server and the browser are stopped and the profile is
+// removed: an error thrown from an event handler does not reach a try/finally.
+let tornDown = false;
+const teardown = async () => {
+  if (tornDown) return;
+  tornDown = true;
+  try { ws?.close(); } catch { /* already closed */ }
+  const stopped = await Promise.allSettled([stopChild(chrome, { processGroup: true }), stopChild(vite)]);
+  const left = stopped.filter((r) => r.status === "rejected").map((r) => String(r.reason));
+  try { rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (err) { left.push(String(err)); }
+  if (left.length > 0) {
+    console.error("test:browser could not clean up: " + left.join("; "));
+    process.exitCode = 1;
+  }
+};
+const bail = (what, err) => {
+  console.error(`test:browser ${what}${err ? ": " + (err.stack ?? err) : ""}`);
+  teardown().finally(() => process.exit(1));
+};
+process.on("uncaughtException", (err) => bail("stopped on an uncaught error", err));
+process.on("unhandledRejection", (err) => bail("stopped on an unhandled rejection", err));
+for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => bail("stopped on " + signal, null));
 
 let ws; let nextId = 0; const pending = new Map(); let sessionId = null;
 const send = (method, params = {}) => new Promise((resolve, reject) => {
@@ -279,7 +333,10 @@ const send = (method, params = {}) => new Promise((resolve, reject) => {
 });
 const evaluate = async (expression) => {
   const r = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
-  if (r.exceptionDetails) throw new Error("evaluate failed: " + JSON.stringify(r.exceptionDetails).slice(0, 300));
+  if (r.exceptionDetails) {
+    const d = r.exceptionDetails;
+    throw new Error("evaluate failed: " + (d.exception?.description ?? d.text) + " :: " + expression.slice(0, 160));
+  }
   return r.result?.value;
 };
 
@@ -300,6 +357,7 @@ try {
       if (msg.error) reject(new Error(msg.error.message));
       else resolve(msg.result);
     }
+    if (msg.method === "Network.loadingFailed") cancelled.add(msg.params.requestId);
     if (msg.method === "Fetch.requestPaused" && (msg.sessionId === sessionId || msg.params)) {
       const { requestId, request } = msg.params;
       requests.add(request.url);
@@ -334,16 +392,21 @@ try {
           refusedPolls += 1;
           if (refusedPolls === 1) pollsAtFirstRefusal = recentPoll;
           respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
-        } else if (holdRequests && heldBoard === null) {
-          heldBoard = respond;
+        } else if (parkAll) {
+          parked.push({ respond, networkId: msg.params.networkId, at: Date.now() });
+        } else if (sweepBody !== null) {
+          respond(200, "application/json", JSON.stringify(sweepBody));
         } else {
-          const requests = chatRow === 1 ? [FAST_REUSE] : chatRow === 2 ? [LATE_REUSE, ROW] : chatRow === 3 ? [CHAT_ROW, ROW]
-            : chatRow === 4 ? [CHAT_ROW_DELAYED, ROW] : chatRow === 5 ? [ROW] : extraRow ? [ROW, ROW2] : [ROW];
+          const requests = chatRow === 6 ? [ROW, CHAT2_ROW] : chatRow === 7 ? [ROW, { ...CHAT2_ROW, started_at_ms: STREAM_START + 5000 }]
+            : chatRow === 8 ? [ROW] : extraRow ? [ROW, ROW2] : [ROW];
           const rows = thirdRow ? [...requests, THIRD_ROW] : requests;
-          respond(200, "application/json", JSON.stringify({ requests: rows, active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] }));
+          const active = [{ ...ACTIVE, started_at_ms: liveStartedAt }];
+          if (aheadRow) active.push(AHEAD_ACTIVE);
+          respond(200, "application/json", JSON.stringify({ requests: rows, active }));
         }
       } else if (new URL(request.url).pathname === "/v1/web-session") {
-        respond(204, "application/json", "");
+        if (request.method === "POST" && holdSession && heldSession === null) heldSession = respond;
+        else respond(204, "application/json", "");
       } else {
         const hit = stub(request.url);
         if (hit) respond(200, "application/json", JSON.stringify(hit.body));
@@ -356,11 +419,35 @@ try {
   sessionId = attached.sessionId;
   await send("Page.enable");
   await send("Runtime.enable");
+  await send("Network.enable");
   await send("Fetch.enable", { patterns: [{ urlPattern: BASE + "/v1/*" }, { urlPattern: BASE + "/health" }, { urlPattern: BASE + "/ready" }, { urlPattern: BASE + "/metrics" }] });
   await send("Page.addScriptToEvaluateOnNewDocument", {
     // The saved status-bar choice survives a reload, as it does in a real browser.
     source: (noOpenState ? "(() => { const real = Element.prototype.matches; Element.prototype.matches = function (selector) { if (selector === ':open') throw new SyntaxError('unsupported'); return real.call(this, selector); }; })(); " : "")
       + "(() => { const prev = JSON.parse(localStorage.getItem('fifi-settings') || '{}'); localStorage.setItem('fifi-settings', JSON.stringify({theme:'system', model:'fake', inspectorOpen:false, statusBar: prev.statusBar === true, drawer:{temperature:null,topP:null,topK:null,maxTokens:2048,thinking:'default',systemMessage:'',recordTrace:false}})); })();",
+  });
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    // Test-only: while window.__fakeChat is set, the chat stream is a body the test feeds by
+    // hand, so that a sweep can be answered while the reply's stream is still open; and every
+    // recent-requests answer that has been read is counted.
+    source: `(() => {
+      const real = window.fetch;
+      window.__fakeChat = false;
+      window.__chatStream = null;
+      window.__boardReads = 0;
+      window.fetch = function (input, init) {
+        const url = typeof input === "string" ? input : (input && input.url) || "";
+        if (window.__fakeChat && url.includes("/v1/chat/completions")) {
+          const stream = new ReadableStream({ start(controller) { window.__chatStream = controller; } });
+          return Promise.resolve(new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } }));
+        }
+        const result = real.call(this, input, init);
+        if (url.includes("/v1/recent-requests")) {
+          result.then((res) => { res.clone().text().then(() => { window.__boardReads += 1; }, () => {}); }, () => {});
+        }
+        return result;
+      };
+    })();`,
   });
   // Test-only probe, injected before the application loads:
   // - it records what the pipeline reports about itself (why a request was started, which
@@ -641,6 +728,13 @@ try {
     const closed = !document.querySelector('#app').classList.contains('inspector-open') && !document.querySelector('.inspector').classList.contains('open');
     return opened && sampling && traceDisabled && closed;
   })()`));
+  check("opening the panel moves the focus into it with the default settings", await evaluate(`(() => {
+    const btn = document.querySelector('#drawer-button');
+    btn.click();
+    const inside = document.querySelector('.inspector').contains(document.activeElement);
+    btn.click();
+    return inside;
+  })()`));
   await evaluate("(() => { const i = document.querySelector('#composer-input'); i.focus(); i.value = 'hello'; i.dispatchEvent(new Event('input', {bubbles: true})); return true; })()");
   await waitFor(() => evaluate("!document.querySelector('#send-button').disabled"), "chat send ready");
   await evaluate("document.querySelector('#send-button').click(); true");
@@ -652,34 +746,124 @@ try {
   check("regenerate action", await evaluate("[...document.querySelectorAll('.msg-copy')].some(b => b.textContent === 'Regenerate')"));
 
   // A reply names its request only by an id the server numbers from one each time it starts,
-  // so the reply is held until a fresh sweep, and what that sweep's ring shows decides: a
-  // request from before the reply says the server has not restarted since.
-  const inspectReply = "[...document.querySelectorAll('.msg-copy')].find(b => b.textContent === 'Inspect request').click(); true";
-  const replyState = async (mode, wanted) => {
+  // so the reply is resolved only from what this page saw while the reply's own stream was
+  // open, checked against a sweep that was sent after the reader chose it.
+  const inspectButtons = "[...document.querySelectorAll('.msg-copy')].filter((b) => b.textContent === 'Inspect request')";
+  const clickInspect = (which) => `(() => {
+    const all = ${inspectButtons};
+    const index = ${which} < 0 ? all.length + ${which} : ${which};
+    if (index < 0) throw new Error('no Inspect request button: ' + [...document.querySelectorAll('.msg-copy')].map((b) => b.textContent).join('|'));
+    all[index].click();
+  })();`;
+  const requestState = `({ value: document.querySelector('#inspector-request').value, pane: document.querySelector('#inspector-pane-request').textContent, phases: document.querySelector('#inspector-pane-request .lifecycle-phases') !== null })`;
+  const replyState = async (mode, wanted, which = -1) => {
     chatRow = mode;
     // The click and the look at what it did are one evaluation, so that the sweep the click
     // starts cannot land in between.
-    const first = await evaluate(`(() => { ${inspectReply}; return { value: document.querySelector('#inspector-request').value, pane: document.querySelector('#inspector-pane-request').textContent }; })()`);
+    const first = await evaluate(`(() => { ${clickInspect(which)} return ${requestState}; })()`);
     await waitFor(() => evaluate(`document.querySelector('#inspector-pane-request').textContent.includes(${JSON.stringify(wanted)})`), "reply: " + wanted, 20000);
-    return { first, last: await evaluate("({ value: document.querySelector('#inspector-request').value, phases: document.querySelector('#inspector-pane-request .lifecycle-phases') !== null })") };
+    return { first, last: await evaluate(requestState) };
   };
   const heldFirst = (r) => r.first.value === '' && r.first.pane.includes("Waiting for the server's next answer to confirm this reply's request.");
   const noneShown = (r) => heldFirst(r) && r.last.value === '' && !r.last.phases;
+  const sendMessage = async (text) => {
+    await evaluate(`(() => { const i = document.querySelector('#composer-input'); i.focus(); i.value = ${JSON.stringify(text)}; i.dispatchEvent(new Event('input', {bubbles: true})); return true; })()`);
+    await waitFor(() => evaluate("!document.querySelector('#send-button').disabled"), "chat send ready");
+    await evaluate("document.querySelector('#send-button').click(); true");
+  };
+  const chunk = (obj) => "data: " + JSON.stringify(obj) + "\n\n";
+  const feed = (text) => evaluate(`(() => { window.__chatStream.enqueue(new TextEncoder().encode(${JSON.stringify(text)})); return true; })()`);
+  const closeStream = () => evaluate("(() => { window.__chatStream.close(); return true; })()");
+  const answerParked = (body) => { while (parked.length > 0) parked.shift().respond(200, "application/json", JSON.stringify(body)); };
+  const boardReads = () => evaluate("window.__boardReads");
+  const normalBody = () => ({ requests: [ROW], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] });
 
-  const fast = await replyState(1, "this page cannot tell");
-  check("a reply is held for the next sweep, and an id reused inside the reply's own second is not shown as the reply's request", noneShown(fast));
-  const late = await replyState(2, "started after the reply was created");
-  check("an id the server has reused for a request that started later is not shown as the reply's", noneShown(late));
-  const gone = await replyState(5, "do not include this reply's request");
-  check("a reply whose request the server's ring no longer holds is not shown from retained history", noneShown(gone));
-  const delayed = await replyState(4, "10 (0 reused)");
-  check("a reply head created long after its request was logged still resolves to that request", delayed.last.value === 'r-chat' && delayed.last.phases);
-  const normal = await replyState(3, "10 (0 reused)");
-  check("the reply's request arrives in the inspector with its measured phases", heldFirst(normal) && normal.last.value === 'r-chat' && normal.last.phases && await evaluate(`(() => {
+  // The first reply arrived in one piece, before any sweep could be answered during its stream.
+  const unseen = await replyState(0, "did not see the server's request", 0);
+  check("a reply whose stream this page saw no sweep during is not resolved from what the server reports now", noneShown(unseen));
+
+  // The second reply's stream is fed by hand: a sweep is answered while it is open.
+  await evaluate("window.__fakeChat = true; true");
+  await sendMessage("again");
+  await waitFor(() => evaluate("window.__chatStream !== null"), "the second reply's stream is open", 10000);
+  parkAll = true;
+  const readsBeforeSecond = await boardReads();
+  await feed(chunk({ id: CHAT2_ID, created: createdSecond / 1000, choices: [{ delta: { content: "Second reply." } }] }));
+  await waitFor(() => parked.length >= 1, "the page asks for a sweep while the reply streams", 10000);
+  answerParked({ requests: [ROW], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }, CHAT2_ACTIVE] });
+  await waitFor(async () => (await boardReads()) > readsBeforeSecond, "the sweep is read while the reply streams", 10000);
+  await sleep(150);
+  await feed(chunk({ choices: [{ delta: { content: " Done." } }] })
+    + chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }) + "data: [DONE]\n\n");
+  await closeStream();
+  parkAll = false;
+  answerParked(normalBody());
+  // The box is empty once a reply is under way, so the send button stays disabled: what tells
+  // the stream has ended is the button going back from Stop to Send.
+  await waitFor(() => evaluate("document.querySelector('#send-button').getAttribute('aria-label') === 'Send'"), "the second reply has ended", 10000);
+
+  const shown = await replyState(6, "10 (0 reused)");
+  check("a reply whose request was seen while it streamed is shown from the server's next answer", heldFirst(shown) && shown.last.value === CHAT2_ID && shown.last.phases && await evaluate(`(() => {
     const pane = document.querySelector('#inspector-pane-request');
     return pane.textContent.includes('10 (0 reused)') && pane.textContent.includes('30 ms') && pane.textContent.includes('25.0 tok/s')
       && !pane.textContent.includes('cannot tell');
   })()`));
+  const changed = await replyState(7, "lists a different request");
+  check("an id the server has since given to another request is not shown as the reply's", noneShown(changed));
+  const gone = await replyState(8, "do not include this reply's request");
+  check("a reply whose request the server's ring no longer holds is not shown from retained history", noneShown(gone));
+
+  // A sweep that was already on its way when the reader chose the reply describes the server
+  // as it was before the choice: it is abandoned, and one sent after the choice decides.
+  chatRow = 6;
+  parkAll = true;
+  await waitFor(() => parked.length >= 1, "a board request is on its way before the choice", 20000);
+  const pre = await evaluate(`(() => { ${clickInspect(-1)} return ${requestState}; })()`);
+  const fresh = await waitFor(() => parked.length >= 2, "a request sent after the choice", 2500).then(() => true, () => false);
+  const onItsWay = parked.shift();
+  const sentAfter = parked.shift();
+  if (onItsWay) onItsWay.respond(200, "application/json", JSON.stringify({ requests: [ROW, { ...CHAT2_ROW, started_at_ms: STREAM_START + 9000 }], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] }));
+  if (sentAfter) sentAfter.respond(200, "application/json", JSON.stringify({ requests: [ROW, CHAT2_ROW], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] }));
+  parkAll = false;
+  await waitFor(() => evaluate(`(() => {
+    const v = document.querySelector('#inspector-request').value;
+    return v === '${CHAT2_ID}' || document.querySelector('#inspector-pane-request').textContent.includes('different request');
+  })()`), "the reply's verdict", 20000);
+  await sleep(1200);
+  const settled = await evaluate(requestState);
+  check("a reply is settled by an answer to a request sent after the choice, not by one already on its way", pre.value === '' && fresh && settled.value === CHAT2_ID && settled.phases);
+
+  // The third reply's stream is cut off after a sweep was answered during it: a stream that
+  // did not end with the server's end marker is not proof that one server served it throughout.
+  await sendMessage("third");
+  await waitFor(() => evaluate("window.__chatStream !== null"), "the third reply's stream is open", 10000);
+  parkAll = true;
+  const readsBeforeThird = await boardReads();
+  await feed(chunk({ id: "r-chat3", created: createdSecond / 1000, choices: [{ delta: { content: "Cut off." } }] }));
+  await waitFor(() => parked.length >= 1, "the page asks for a sweep while the third reply streams", 10000);
+  answerParked({ requests: [ROW], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }, { ...CHAT2_ACTIVE, request_id: "r-chat3", session: "web-chat3" }] });
+  await waitFor(async () => (await boardReads()) > readsBeforeThird, "the third sweep is read", 10000);
+  await sleep(150);
+  await closeStream();
+  parkAll = false;
+  answerParked(normalBody());
+  await waitFor(() => evaluate("document.querySelector('#send-button').getAttribute('aria-label') === 'Send'"), "the third reply has ended", 10000);
+  const cutOff = await replyState(0, "did not see the server's request");
+  check("a reply whose stream was cut off is not resolved from what a sweep saw while it was open", noneShown(cutOff));
+  await evaluate("window.__fakeChat = false; true");
+
+  chatRow = 0;
+  // Start the rest of the run from a clean board: the server's active row gets another start
+  // time, which the board treats as a restart and drops everything it retained for it.
+  liveStartedAt = now + 1;
+  const keptReplyRows = await waitFor(
+    () => evaluate("![...document.querySelector('#inspector-request').options].some((o) => o.value === 'r-chat2' || o.value === 'r-chat3')"),
+    "the board drops what the reply section retained", 20000
+  ).then(() => false, () => true);
+  liveStartedAt = now;
+  const pollsAfterReply = recentPoll;
+  await waitFor(() => recentPoll >= pollsAfterReply + 2, "two sweeps after the restart", 20000);
+  check("a server row that returns with another start time drops what the board retained for it", !keptReplyRows);
   chatRow = 0;
   await evaluate("document.querySelector('.inspector-head .btn-icon').click(); true");
 
@@ -773,12 +957,17 @@ try {
   check("sidebar toggle hides the status bar and saves the choice", await evaluate(
     "document.querySelector('#status-bar').hidden === true && JSON.parse(localStorage.getItem('fifi-settings')).statusBar === false"
   ));
+  // The first scrape after the bar is switched on is held, so that the look at the bar cannot
+  // race a scrape that has already answered.
+  metricsHold = true;
   await evaluate(`document.querySelector('#status-bar-toggle').click(); true`);
   check("switching the bar on shows no figure from before the interruption", await evaluate(`(() => {
     const values = [...document.querySelectorAll('.status-fact-value')].map(n => n.textContent);
     // The queue fact reads "— live · — queued"; no value carries a number.
     return values.length === 5 && values.every(v => v.includes('—') && !/\\d/.test(v));
   })()`));
+  metricsHold = false;
+  for (const held of heldReplies.splice(0)) held.release();
   await waitFor(() => evaluate("document.querySelector('.status-fact[data-fact=\"decode\"] .status-fact-value').textContent.endsWith('tok/s')"), "decode rate after the interruption", 30000);
   check("rates resume from a new baseline", true);
 
@@ -1345,7 +1534,7 @@ try {
       && pane.textContent.includes('4 admit passes · 2 experts moved · 1 KiB queued for copy');
   })()`));
   check("Monitor no longer owns a request dialog", await evaluate("document.querySelector('#monitor-request-detail') === null"));
-  check("the inspector compares two retained requests and leaves a difference blank where one side is not measured", await evaluate(`(() => {
+  const compared = await evaluate(`(() => {
     const pick = (sel, wanted) => {
       const s = document.querySelector(sel);
       const o = [...s.options].find((x) => x.value === wanted);
@@ -1358,18 +1547,26 @@ try {
     // one of the two identified rows (the chat reply's and the cancelled one).
     const others = [...document.querySelector('#inspector-request').options].map((o) => o.value)
       .filter((v) => v !== '' && v !== 'r-live' && v !== 'r-done' && v !== 'r-chat');
-    if (others.length !== 1 || !pick('#inspector-request', others[0]) || !pick('#inspector-compare', 'r-done')) return false;
+    const pickedRequest = others.length === 1 && pick('#inspector-request', others[0]);
+    const pickedCompare = pick('#inspector-compare', 'r-done');
     const table = document.querySelector('.compare-table');
-    if (!table) return false;
+    if (others.length !== 1 || !pickedRequest || !pickedCompare || !table) return { ok: false, why: 'setup', others, pickedRequest, pickedCompare, table: table !== null, requestOptions: [...document.querySelector('#inspector-request').options].map((o) => o.value), compareOptions: [...document.querySelector('#inspector-compare').options].map((o) => o.value) };
     const rows = [...table.querySelectorAll('tbody tr')].map((tr) => [...tr.children].map((c) => c.textContent).join('|'));
-    return rows.includes('Prompt tokens|100|80|-20') && rows.includes('Queue wait|3 ms|1 ms|-2 ms')
+    const ok = rows.includes('Prompt tokens|100|80|-20') && rows.includes('Queue wait|3 ms|1 ms|-2 ms')
       && rows.includes('Prefill|40 ms|—|—') && rows.includes('First token|120 ms|—|—') && rows.includes('Decode rate|55.5 tok/s|—|—');
-  })()`));
+    return { ok, why: 'rows', rows };
+  })()`);
+  check("the inspector compares two retained requests and leaves a difference blank where one side is not measured", compared.ok, JSON.stringify(compared));
   check("a request is never compared with itself", await evaluate(`(() => {
     const s = document.querySelector('#inspector-request');
     s.value = 'r-done';
     s.dispatchEvent(new Event('change', { bubbles: true }));
     return document.querySelector('#inspector-compare').value === '' && document.querySelector('.compare-table') === null;
+  })()`));
+  check("no comparison chosen is not reported as a comparison whose request is missing", await evaluate(`(() => {
+    return document.querySelector('#inspector-compare').value === '' && document.querySelector('.compare-table') === null
+      && document.querySelector('.inspector-compare').textContent === ''
+      && !document.querySelector('#inspector-pane-request').textContent.includes('no longer in the board');
   })()`));
   check("a request with only one half of the time to the first batch does not claim that time", await evaluate(`(() => {
     if (document.querySelector('#inspector-request').value !== 'r-done') return false;
@@ -1441,31 +1638,63 @@ try {
     return r.hit;
   };
   const pollsBeforePicker = recentPoll;
+  const noThird = `![...document.querySelector('${picker}').options].some((o) => o.value === 'r-third')`;
+  // The server's active row gets another start time: the board treats that as a restart and
+  // drops the third row, so a list that is known closed has to give it up.
+  const restart = async () => {
+    liveStartedAt = now + 1;
+    const dropped = await waitFor(() => evaluate(noThird), "the list drops the row", 20000).then(() => true, () => false);
+    liveStartedAt = now;
+    const from = recentPoll;
+    await waitFor(() => recentPoll >= from + 2, "sweeps after the restart", 20000);
+    return dropped;
+  };
   thirdRow = true;
   if (noOpenState) {
-    await evaluate(`document.querySelector('${picker}').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); true`);
+    // Without :open the page remembers that a press opened the list. While it is remembered
+    // open, rows that arrive are added and rows that left stay; once the list is known closed
+    // it is rebuilt.
+    const press = `document.querySelector('${picker}').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); true`;
+    const f4 = `document.querySelector('${picker}').dispatchEvent(new KeyboardEvent('keydown', { key: 'F4', bubbles: true })); true`;
+    const elsewhere = `document.querySelector('#inspector-tab-request').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); true`;
+    await evaluate(press);
     await waitFor(() => recentPoll >= pollsBeforePicker + 4, "sweeps while the list is open", 30000);
-    const leftAlone = !(await evaluate(hasThird));
-    await evaluate(`document.querySelector('${picker}').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); true`);
-    await waitFor(() => evaluate(hasThird), "the list catches up once it is closed", 20000);
-    check("with no :open state, a list closed with Escape is brought up to date", leftAlone);
+    const addedWhileOpen = await evaluate(hasThird);
+    // F4 closes a list it opened: from here the list has to give up a row the server no
+    // longer reports.
+    await evaluate(f4);
+    thirdRow = false;
+    const droppedAfterF4 = await restart();
+    // A second F4 opens it again, and the row the server adds is there.
+    await evaluate(f4);
+    thirdRow = true;
+    const reopenedByF4 = await waitFor(() => evaluate(hasThird), "the row is added after F4 opened the list", 20000).then(() => true, () => false);
+    // A press elsewhere closes it as well.
+    await evaluate(elsewhere);
+    thirdRow = false;
+    const droppedAfterPress = await restart();
+    check("with no :open state, rows are added while a list may be open, and one closed with F4 or a press elsewhere is brought up to date",
+      addedWhileOpen && droppedAfterF4 && reopenedByF4 && droppedAfterPress,
+      `added=${addedWhileOpen} f4=${droppedAfterF4} reopened=${reopenedByF4} elsewhere=${droppedAfterPress}`);
   } else {
     const hit = await pressPicker();
     const opened = await evaluate(`document.querySelector('${picker}').matches(':open')`);
     await waitFor(() => recentPoll >= pollsBeforePicker + 4, "sweeps while the list is open", 30000);
-    const leftAlone = !(await evaluate(hasThird));
+    // While the list is open, a row the server adds shows up.
+    const addedWhileOpen = await evaluate(hasThird);
     // Escape dismisses the list without choosing anything.
     await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await sleep(400);
     const closed = !(await evaluate(`document.querySelector('${picker}').matches(':open')`));
     const panelOpen = await evaluate("document.querySelector('#app').classList.contains('inspector-open')");
-    await waitFor(() => evaluate(hasThird), "the list catches up once it is closed", 20000);
-    check("a list dismissed with Escape is brought up to date, and keeps the focus and the panel",
-      hit && opened && leftAlone && closed && panelOpen && await evaluate(`document.activeElement === document.querySelector('${picker}')`),
-      `hit=${hit} opened=${opened} leftAlone=${leftAlone} closed=${closed} panel=${panelOpen}`);
+    const focusKept = await evaluate(`document.activeElement === document.querySelector('${picker}')`);
+    thirdRow = false;
+    const droppedAfterClose = await restart();
+    check("a list that is open gains the rows the server adds, and one dismissed with Escape keeps the focus and the panel and gives up the rows that left",
+      hit && opened && addedWhileOpen && closed && panelOpen && focusKept && droppedAfterClose,
+      `hit=${hit} opened=${opened} added=${addedWhileOpen} closed=${closed} panel=${panelOpen} focus=${focusKept} dropped=${droppedAfterClose}`);
   }
-  thirdRow = false;
 
   // An in-flight request chosen in Monitor, by its server id.
   await evaluate(`document.querySelector('.monitor-tab[data-tab="overview"]').click(); true`);
@@ -1477,6 +1706,32 @@ try {
     return pane.querySelectorAll('.lifecycle-seg').length === 1 && pane.querySelectorAll('.basis-measured').length === 0
       && pane.querySelectorAll('.basis-missing').length === 4;
   })()`));
+
+  // A request whose server start time is ahead of this device's clock: elapsed is unknown.
+  aheadRow = true;
+  await waitFor(() => evaluate("!!document.querySelector('.req-inspect[data-request=\"r-ahead\"]')"), "the row whose start is ahead of this clock", 20000);
+  await evaluate("document.querySelector('.req-inspect[data-request=\"r-ahead\"]').click(); true");
+  await waitFor(() => evaluate("document.querySelector('#inspector-pane-request').textContent.includes(\"This device's clock is behind the server's start time\")"), "the clock-ahead note", 20000);
+  check("a request that started ahead of this device's clock shows no elapsed time rather than none", await evaluate(`(() => {
+    const pane = document.querySelector('#inspector-pane-request');
+    return document.querySelector('#inspector-request').value === 'r-ahead' && pane.textContent.includes('Elapsed')
+      && !pane.textContent.includes('0 ms') && !pane.textContent.includes('600000') && !pane.textContent.includes('600,000');
+  })()`));
+  aheadRow = false;
+
+  // An engine id can hold anything the server accepts, a quote included.
+  const quoted = `[...document.querySelectorAll('.engine-id')].find((b) => b.textContent === 'e"3')`;
+  quotedEngine = true;
+  await waitFor(() => evaluate(`!!(${quoted})`), "the engine row whose id holds a quote", 20000);
+  // A real press focuses the control before it activates it; a programmatic click does not.
+  await evaluate(`(() => { const b = ${quoted}; b.focus(); b.click(); return true; })()`);
+  await waitFor(() => evaluate(`${quoted}?.getAttribute('aria-pressed') === 'true'`), "the quoted engine is chosen", 20000);
+  await sleep(300);
+  const focusKept = await evaluate(`document.activeElement === ${quoted}`);
+  quotedEngine = false;
+  const rowGone = await waitFor(() => evaluate(`!(${quoted})`), "the quoted engine row goes away", 20000).then(() => true, () => false);
+  check("an engine id that holds a quote can be chosen, keeps the focus and does not break the next refresh", focusKept && rowGone, `focus=${focusKept} gone=${rowGone}`);
+  await evaluate(`[...document.querySelectorAll('.engine-id')].find((b) => b.textContent === 'e1').click(); true`);
 
   // Monitor and the board do not sweep together, and the server hands ids out again when it
   // restarts. A row whose id the board still reports with another start time is not selected
@@ -1494,6 +1749,32 @@ try {
     stale.value === '' && stale.pane.includes("Waiting for the server's next answer to confirm this row's request."));
   await waitFor(() => evaluate("document.querySelector('#inspector-request').value === 'r-live' && document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "the row's own request", 20000);
   check("the next sweep shows the row's own request", true);
+
+  // A held Monitor row is judged only by what the next sweep carries: a row the board still
+  // retains from an earlier sweep is not evidence of what the server reports now.
+  await evaluate("document.querySelector('.inspector-head .btn-icon').click(); true");
+  await sleep(400);
+  // The finished rows are on the Requests & Rates tab.
+  await evaluate(`document.querySelector('.monitor-tab[data-tab="requests"]').click(); true`);
+  // Monitor's row now carries another start time, while the board, which is not polling,
+  // still holds the row's old one.
+  sweepBody = { requests: [ROW, { ...ROW2, started_at_ms: now + 30_000 }], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] };
+  const pollsBeforeRow = recentPoll;
+  await waitFor(() => recentPoll >= pollsBeforeRow + 1, "Monitor has refreshed", 20000);
+  await sleep(400);
+  await waitFor(() => evaluate("!!document.querySelector('.req-inspect[data-request=\"r-done\"]')"), "Monitor shows the row", 20000);
+  // From here the server's answer no longer carries that row, for the board and for Monitor alike.
+  sweepBody = { requests: [ROW], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] };
+  const heldRow = await evaluate(`(() => { document.querySelector('.req-inspect[data-request="r-done"]').click(); return { value: document.querySelector('#inspector-request').value, pane: document.querySelector('#inspector-pane-request').textContent }; })()`);
+  const absent = await waitFor(() => evaluate("document.querySelector('#inspector-pane-request').textContent.includes(\"do not include this row's request\")"), "the row's verdict", 20000).then(() => true, () => false);
+  sweepBody = null;
+  await evaluate(`document.querySelector('.monitor-tab[data-tab="overview"]').click(); true`);
+  check("a held Monitor row whose request the next sweep does not carry is reported absent, not as a request from before a restart",
+    heldRow.value === '' && heldRow.pane.includes("Waiting for the server's next answer to confirm this row's request.") && absent
+    && await evaluate("document.querySelector('#inspector-request').value === '' && !document.querySelector('#inspector-pane-request').textContent.includes('before the server was restarted')"),
+    `held=${heldRow.value === ''} absent=${absent}`);
+  await evaluate("document.querySelector('.req-inspect[data-request=\"r-live\"]').click(); true");
+  await waitFor(() => evaluate("document.querySelector('#inspector-request').value === 'r-live'"), "the in-flight row is chosen again", 20000);
 
   // A refused key is a terminal failure of the board: named, not retried in a loop, history kept.
   // Monitor fetches the same endpoint on its own refresh, so the two checks below leave it:
@@ -1515,6 +1796,12 @@ try {
       && pane.includes('not visible') && !pane.includes('In flight in');
   })()`));
 
+  // With the board stopped, a reply cannot be confirmed: the panel says so instead of waiting
+  // for an answer that will not come.
+  const chosenWhileStopped = await evaluate(`(() => { ${clickInspect(0)} return ${requestState}; })()`);
+  check("a reply chosen while the board is stopped is not waited for",
+    chosenWhileStopped.value === '' && chosenWhileStopped.pane.includes("The request board is not polling, so this page cannot confirm this reply's request now."));
+
   // Reopening the panel and going back to the Request tab is not a reason to retry it either.
   await evaluate("document.querySelector('.inspector-head .btn-icon').click(); true");
   await sleep(300);
@@ -1534,13 +1821,13 @@ try {
   // Any request that was already on its way when the panel closed is waited out first; the
   // count must then stay put across more than a full polling interval.
   let quiet = 0;
-  for (let i = 0; i < 60 && quiet < 3; i += 1) {
+  for (let i = 0; i < 80 && quiet < 4; i += 1) {
     const seen = recentPoll;
     await sleep(500);
     quiet = recentPoll === seen ? quiet + 1 : 0;
   }
   const pollsAtClose = recentPoll;
-  await sleep(7000);
+  await sleep(7500);
   check("the board is not polled while the inspector is closed", recentPoll === pollsAtClose && await evaluate(`(() => {
     return !document.querySelector('#app').classList.contains('inspector-open')
       && document.querySelector('.inspector-status').textContent === ${JSON.stringify(statusAtClose)};
@@ -1552,9 +1839,11 @@ try {
   // flight; the refusal that answers that request comes back inside the poller's own timeout.
   await evaluate("document.querySelector('#drawer-button').click(); true");
   await evaluate("document.querySelector('#inspector-tab-request').click(); true");
-  holdRequests = true;
-  await waitFor(() => heldBoard !== null, "the board's request is parked", 20000);
+  parkAll = true;
+  await waitFor(() => parked.length >= 1, "the board's request is parked", 20000);
+  const inFlight = parked[0];
   const pollsWhenParked = recentPoll;
+  holdSession = true;
   await evaluate(`(() => {
     document.querySelector('#auth-trigger').click();
     const input = document.querySelector('#auth-bar-input');
@@ -1562,14 +1851,24 @@ try {
     document.querySelector('#auth-bar').requestSubmit();
     return true;
   })()`);
-  holdRequests = false;
-  const askedAgain = await waitFor(() => recentPoll > pollsWhenParked, "the board has asked again", 2500).then(() => true, () => false);
-  const release = heldBoard;
-  heldBoard = null;
-  release(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
+  await waitFor(() => heldSession !== null, "the key is sent", 10000);
+  heldSession(204, "application/json", "");
+  heldSession = null;
+  holdSession = false;
+  // The board asks again at once, while the old request is still inside its own timeout, and
+  // the old request is answered with a refusal while it is still inside that timeout.
+  const askedAgain = await waitFor(() => parked.length >= 2, "the board has asked again", 3000).then(() => true, () => false);
+  const releasedAfter = Date.now() - inFlight.at;
+  const oldCancelled = cancelled.has(inFlight.networkId);
+  if (parked[0] === inFlight) parked.shift();
+  inFlight.respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
+  while (parked.length > 0) parked.shift().respond(200, "application/json", JSON.stringify({ requests: [ROW], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] }));
+  parkAll = false;
   await sleep(7000);
+  const recovered = recentPoll > pollsWhenParked + 1 && await evaluate("document.querySelector('.inspector-status')?.dataset.state === 'ok'");
   check("a recovery is not lost behind an answer to a request that was sent before it",
-    askedAgain && recentPoll > pollsWhenParked + 1 && await evaluate("document.querySelector('.inspector-status')?.dataset.state === 'ok'"));
+    askedAgain && releasedAfter < 3500 && recovered && oldCancelled,
+    `askedAgain=${askedAgain} releasedAfter=${releasedAfter}ms cancelled=${oldCancelled} recovered=${recovered}`);
   await evaluate(`document.querySelector('.nav a[data-view="monitor"]').click(); true`);
   await waitFor(() => evaluate("!document.querySelector('#view-monitor').hidden"), "monitor view again");
 
@@ -1739,13 +2038,12 @@ try {
   if (sessionId !== null) {
     try {
       console.log("Requests:", [...requests]);
+      console.log("Page head:", await evaluate("document.body.innerText.slice(0, 1600)"));
       console.log("Page:", await evaluate("document.body.innerText.slice(-800)"));
     } catch { /* the browser may have already exited */ }
   }
 } finally {
-  try { ws?.close(); } catch {}
-  await Promise.all([stopChild(chrome, { processGroup: true }), stopChild(vite)]);
-  rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  await teardown();
 }
 console.log(failures.length === 0 ? "ALL BROWSER CHECKS PASSED" : "FAILURES: " + failures.join(", "));
-process.exit(failures.length === 0 ? 0 : 1);
+process.exit(failures.length === 0 && process.exitCode !== 1 ? 0 : 1);

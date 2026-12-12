@@ -49,6 +49,10 @@ export interface ChatHooks {
   onOpenInspector?(field?: InspectorField): void;
   /** The user asked to see the request behind a reply. */
   onInspectRequest?(replyId: string, created: number): void;
+  /** The stream has delivered the reply's id and creation time. */
+  onReplyStream?(replyId: string, created: number): void;
+  /** The stream has ended. `served` is true only when the server sent its end marker. */
+  onReplyStreamEnd?(replyId: string, created: number, served: boolean): void;
   /** Reported after a completed reply with positive decode speed. */
   onReplySpeed?(tokPerSec: number): void;
 }
@@ -918,6 +922,9 @@ export class ChatView {
       this.hooks.onAnnounce(
         state === "complete" ? "Reply finished" : state === "stopped" ? "Stopped" : "Reply failed"
       );
+      if (assistant.replyId !== undefined && assistant.replyCreated !== undefined) {
+        this.hooks.onReplyStreamEnd?.(assistant.replyId, assistant.replyCreated, state === "complete");
+      }
     };
 
     chatStream(
@@ -932,7 +939,10 @@ export class ChatView {
           const msg = this.streamMessage;
           if (msg === null) return;
           msg.replyId = id;
-          if (created !== null) msg.replyCreated = created;
+          if (created !== null) {
+            msg.replyCreated = created;
+            this.hooks.onReplyStream?.(id, created);
+          }
         },
         onDelta: (delta) => {
           const msg = this.streamMessage;

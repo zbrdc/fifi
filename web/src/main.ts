@@ -467,6 +467,20 @@ function main(): void {
       },
       onOpenInspector: (field) => inspector.open({ tab: "sampling", focusField: field }),
       onInspectRequest: inspectFromReply,
+      onReplyStream: (id, created) => {
+        openStream = { id, created };
+        seenInStream.delete(id);
+        // One sweep now: it is what tells this page which request the reply's id names, while
+        // the server that is serving the reply is the one that answers it.
+        if (!boardTerminal && !document.hidden) void boardPoller.pollNow("manual");
+      },
+      onReplyStreamEnd: (id, created, served) => {
+        if (openStream !== null && openStream.id === id && openStream.created === created) openStream = null;
+        if (!served || seenInStream.get(id)?.created !== created) seenInStream.delete(id);
+        if (held !== null && held.kind === "reply" && held.id === id && held.created === created && heldSwept) {
+          settleHeld(board.snapshot());
+        }
+      },
       onReplySpeed: (tokPerSec) => {
         lastReplyTokPerSec = tokPerSec;
         if (latestSnapshot !== null) renderTelemetryStrip(latestSnapshot);
@@ -754,12 +768,24 @@ function main(): void {
   // What the reader asked for before the board could name it, held until the next successful
   // sweep: a finished row from an older build that carries no id, a Monitor row whose id the
   // board does not (yet) report with the row's start time, or a chat reply's id. It is dropped
-  // the moment the reader chooses something else, and only a sweep that succeeded resolves it.
+  // the moment the reader chooses something else, and only a sweep that was requested after
+  // the choice and succeeded resolves it.
   type Held =
     | { kind: "row"; row: RecentRequest }
     | { kind: "target"; requestId: string; startedAtMs: number | null }
     | { kind: "reply"; id: string; created: number };
+  type Verdict = { key: string | null; note: string | null };
   let held: Held | null = null;
+  /** Whether a sweep requested after the choice has landed while something is held. */
+  let heldSwept = false;
+  // What a sweep showed of a reply's request while the reply's own stream was open. A sweep
+  // answered while that stream is open is answered by the server that is serving the reply, and
+  // a stream that ends with the server's end marker was served by one server from its first
+  // chunk to its last. The row such a sweep lists under the reply's id is then the reply's
+  // request, whatever the two clocks say and however the server numbers its requests.
+  let openStream: { id: string; created: number } | null = null;
+  const seenInStream = new Map<string, { created: number; startMs: number | null }>();
+
   let lastRequestKey = selection.snapshot().requestKey;
   selection.subscribe((next) => {
     if (next.requestKey === lastRequestKey) return;
@@ -776,26 +802,45 @@ function main(): void {
       selection.selectRequest(null);
       selection.selectCompare(null);
     }
-    if (held === null || snapshot.error !== null) return;
-    const asked = held;
-    held = null;
-    const verdict = resolveHeld(asked, snapshot);
-    selection.selectRequest(verdict.key);
-    if (verdict.note !== null) inspector.setNote(verdict.note);
+    if (snapshot.error !== null) return;
+    if (openStream !== null) {
+      const entry = board.get(openStream.id);
+      if (entry !== null && (snapshot.activeKeys.includes(openStream.id) || snapshot.recentKeys.includes(openStream.id))) {
+        seenInStream.set(openStream.id, { created: openStream.created, startMs: entry.startMs });
+      }
+    }
+    if (held === null) return;
+    heldSwept = true;
+    settleHeld(snapshot);
   });
 
+  /** Settles what is held against a sweep, unless it has to wait for a reply's stream to end. */
+  function settleHeld(snapshot: BoardSnapshot): void {
+    if (held === null) return;
+    const verdict = resolveHeld(held, snapshot);
+    if (verdict === "wait") return;
+    held = null;
+    selection.selectRequest(verdict.key);
+    if (verdict.note !== null) inspector.setNote(verdict.note);
+  }
+
   /** What the sweep that has just landed says about what was held. */
-  function resolveHeld(asked: Held, snapshot: BoardSnapshot): { key: string | null; note: string | null } {
+  function resolveHeld(asked: Held, snapshot: BoardSnapshot): Verdict | "wait" {
+    const listed = (key: string): boolean => snapshot.activeKeys.includes(key) || snapshot.recentKeys.includes(key);
     if (asked.kind === "row") {
       const key = board.resolve(asked.row);
       return { key, note: key === null ? "This request is no longer in the server's recent requests." : null };
     }
     if (asked.kind === "target") {
+      // Only what the sweep itself carried counts. A row the board still retains from an
+      // earlier sweep says nothing about what the server reports now.
       const entry = board.get(asked.requestId);
-      if (entry !== null && asked.startedAtMs !== null && entry.startMs === asked.startedAtMs) {
+      if (entry === null || !listed(asked.requestId)) {
+        return { key: null, note: "The server's recent requests do not include this row's request." };
+      }
+      if (asked.startedAtMs !== null && entry.startMs === asked.startedAtMs) {
         return { key: asked.requestId, note: null };
       }
-      if (entry === null) return { key: null, note: "The server's recent requests do not include this row's request." };
       if (asked.startedAtMs === null || entry.startMs === null) {
         return {
           key: null,
@@ -808,45 +853,57 @@ function main(): void {
       };
     }
     // A reply's id names its request only within the server run that sent the reply, because
-    // the counter starts again when the server restarts. The sweep that has just landed says
-    // which run the server is in. If its ring still holds a request that started before the
-    // reply was created, the server has not restarted since: such a request could not be in
-    // the ring of a newer run. The reply and the ring are then from one run, where an id is
-    // never handed out twice, and the ring's row under the reply's id is the reply's request.
+    // the counter starts again when the server restarts, and the reply's creation time is in
+    // whole seconds, which is too coarse to tell two requests apart. What does tell them apart
+    // is the reply's own stream: the row a sweep listed under the reply's id while that stream
+    // was open is the reply's request. The sweep that has just landed says whether the server
+    // still lists that same request.
+    if (openStream !== null && openStream.id === asked.id && openStream.created === asked.created) return "wait";
+    const seen = seenInStream.get(asked.id);
+    if (seen === undefined || seen.created !== asked.created) {
+      return {
+        key: null,
+        note: "This page did not see the server's request while the reply was streaming, so it cannot tell the request the server lists under the reply's id from one of a server restarted since. Nothing is selected.",
+      };
+    }
     const entry = board.get(asked.id);
-    if (entry === null || !(snapshot.activeKeys.includes(asked.id) || snapshot.recentKeys.includes(asked.id))) {
+    if (entry === null || !listed(asked.id)) {
       return { key: null, note: "The server's recent requests do not include this reply's request." };
     }
-    const started = entry.startMs;
-    if (started === null) {
+    if (seen.startMs === null || entry.startMs === null) {
       return {
         key: null,
-        note: "The server's row for this reply's id carries no start time, so this page cannot tell whether it is the reply's request.",
+        note: "The server's row for this reply's id carries no start time, so this page cannot tell whether it is still the reply's request.",
       };
     }
-    const createdMs = asked.created * 1000;
-    if (started >= createdMs + 1000) {
-      return {
-        key: null,
-        note: "The server's id for this reply now names a request that started after the reply was created. That is not this reply's request.",
-      };
+    if (entry.startMs !== seen.startMs) {
+      return { key: null, note: "The server now lists a different request under this reply's id. That is not this reply's request." };
     }
-    const older = [...snapshot.activeKeys, ...snapshot.recentKeys].some((key) => {
-      const start = board.get(key)?.startMs ?? null;
-      return start !== null && start < createdMs;
-    });
-    if (older) return { key: asked.id, note: null };
-    return {
-      key: null,
-      note: "The server's id for this reply names a request that started in the same second the reply was created, and the server's ring holds nothing older. It may be the reply's request, or one of a server that was restarted in that second; this page cannot tell, so nothing is selected.",
-    };
+    return { key: asked.id, note: null };
+  }
+
+  /** What is held is settled by an answer to a request sent after the choice: one that was
+   *  already on its way may describe a server that is gone. */
+  function sweepAfterChoice(): void {
+    heldSwept = false;
+    if (boardTerminal) return;
+    boardPoller.invalidate();
+    if (boardWanted) void boardPoller.pollNow("manual");
+  }
+
+  /** What the panel says while something is held: what is waited for, or why it cannot be. */
+  function heldNote(what: string): string {
+    return boardTerminal
+      ? `The request board is not polling, so this page cannot confirm ${what} now.`
+      : `Waiting for the server's next answer to confirm ${what}.`;
   }
 
   function inspectFromReply(replyId: string, created: number): void {
     // Never resolved against what the board already holds: the server may have restarted since
     // its last sweep, and only a fresh answer can say which run the id belongs to now.
-    inspector.open({ tab: "request", requestKey: null, note: "Waiting for the server's next answer to confirm this reply's request." });
+    inspector.open({ tab: "request", requestKey: null, note: heldNote("this reply's request") });
     held = { kind: "reply", id: replyId, created };
+    sweepAfterChoice();
   }
   function inspectFromMonitor(target: MonitorInspectTarget): void {
     if (target.requestId !== null) {
@@ -858,8 +915,9 @@ function main(): void {
         inspector.open({ tab: "request", requestKey: target.requestId });
         return;
       }
-      inspector.open({ tab: "request", requestKey: null, note: "Waiting for the server's next answer to confirm this row's request." });
+      inspector.open({ tab: "request", requestKey: null, note: heldNote("this row's request") });
       held = { kind: "target", requestId: target.requestId, startedAtMs: target.startedAtMs };
+      sweepAfterChoice();
       return;
     }
     if (target.row === null) {
@@ -871,8 +929,15 @@ function main(): void {
       inspector.open({ tab: "request", requestKey: key });
       return;
     }
-    inspector.open({ tab: "request", requestKey: null, note: "The server has not shown this request since the inspector was opened." });
+    inspector.open({
+      tab: "request",
+      requestKey: null,
+      note: boardTerminal
+        ? "The request board is not polling, so this page cannot look for this request now."
+        : "The server has not shown this request since the inspector was opened.",
+    });
     held = { kind: "row", row: target.row };
+    sweepAfterChoice();
   }
   const monitor = new MonitorView(el<HTMLElement>("view-monitor"), {
     selection,

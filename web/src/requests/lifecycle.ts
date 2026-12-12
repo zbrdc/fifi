@@ -41,6 +41,8 @@ export interface LifecycleView {
   decodeRate: number | null;
   /** How long the request has been in flight, from the server's start time and this device's clock. */
   elapsedMs: number | null;
+  /** Why the time elapsed is not known, when it is not. */
+  elapsedNote: string | null;
   outcome: RecentRequest["outcome"] | null;
   errorCode: string | null;
   status: number | null;
@@ -60,6 +62,7 @@ const EMPTY: Omit<LifecycleView, "state" | "phases"> = {
   ttftMs: null,
   decodeRate: null,
   elapsedMs: null,
+  elapsedNote: null,
   outcome: null,
   errorCode: null,
   status: null,
@@ -152,12 +155,22 @@ export function lifecycleOf(entry: BoardEntry, nowMs: number): LifecycleView {
   }
   const active = entry.active;
   if (entry.state === "active" && active !== null) {
+    const started = finite(active.started_at_ms);
+    const elapsed = started === null ? null : nowMs - started;
+    // The two clocks are not the same clock. When this device's is behind the server's start
+    // time, the difference says nothing about the time elapsed: it is a hole, not a zero.
+    const elapsedKnown = elapsed !== null && elapsed >= 0;
     return {
       ...EMPTY,
       state: "active",
       phase: active.phase,
       phases: holes("in flight: the server publishes the current phase, not when each phase began"),
-      elapsedMs: Math.max(0, nowMs - active.started_at_ms),
+      elapsedMs: elapsedKnown ? elapsed : null,
+      elapsedNote: elapsedKnown
+        ? null
+        : started === null
+          ? "The server gave no start time, so the time elapsed is not known."
+          : "This device's clock is behind the server's start time, so the time elapsed is not known.",
       model: active.model,
       engine: active.engine ?? null,
       session: active.session ?? null,
