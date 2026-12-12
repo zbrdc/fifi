@@ -1741,6 +1741,12 @@ impl CompactedExpertStore {
         opts: CompactedStoreOptions,
     ) -> Result<Self, EngError> {
         cfg.validate()?;
+        if !(1..=MAX_COLD_STAGE_SLOTS).contains(&dims.used) || dims.used > dims.experts {
+            return Err(EngError::BadRequest(format!(
+                "expert_store: unsupported route width {} for {} experts (cold staging limit {MAX_COLD_STAGE_SLOTS})",
+                dims.used, dims.experts
+            )));
+        }
         let activation = match join {
             ffn::Join::Swiglu => ExpertActivation::Swiglu,
             ffn::Join::Situ { beta, linear_beta } => ExpertActivation::Situ { beta, linear_beta },
