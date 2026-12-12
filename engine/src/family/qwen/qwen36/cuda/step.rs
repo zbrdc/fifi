@@ -1673,6 +1673,29 @@ impl<'a> QwenResidentStep<'a> {
         self.run_token_output(token, want_logits, false)
     }
 
+    /// Feeds `token` without reading the row back and scores the device row for `selected`
+    /// through the shared compact row-score kernel. One 60-byte readback and one synchronization,
+    /// the same contract as every other compact stepper; the vocabulary row stays on the card.
+    pub(super) fn compact_score_row(
+        &mut self,
+        token: u32,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<crate::family::scoring::CompactRow>, EngError> {
+        let vocab = self.res.dims.shape.vocab;
+        self.run_token(token, false)?;
+        let row = self.view(Slot::Logits)?;
+        crate::family::step::stepper::compact_row_from_device_range(
+            self.context,
+            &self.stream,
+            row,
+            vocab,
+            sampler_vocab,
+            selected,
+        )
+        .map(Some)
+    }
+
     fn run_token_output(
         &mut self,
         token: u32,

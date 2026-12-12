@@ -38,9 +38,10 @@ use crate::family::kv_disk::DiskOwner;
 use crate::{
     EngError,
     family::{
-        executor::{ExecutorOps, GenerationState},
+        executor::{ExecutorOps, GenerationState, impl_serial_score, score_serial_rows},
         prefill::piece_rows::{MEASURED_ANCHORS, piece_rows},
         sampler::Sampler,
+        scoring::CompactRow,
         session::{
             DecodeSession, Limits, PrefixIdentity, SaveKind, StoreLimits, TokenStepper,
             check_prompt, shadow_block_lcp_enabled,
@@ -117,6 +118,19 @@ impl TokenStepper for QwenResidentStep<'_> {
             }
             ChunkPath::Chunked { m_sess } => self.feed_rows_chunked(tokens, m_sess),
         }
+    }
+
+    fn supports_compact_scoring(&self) -> bool {
+        true
+    }
+
+    fn compact_row(
+        &mut self,
+        token: u32,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<CompactRow>> {
+        self.compact_score_row(token, selected, sampler_vocab)
     }
 
     /// Feeds `token` and returns the full logits row of the next token.
@@ -275,6 +289,14 @@ impl ExecutorOps for QwenResidentStep<'_> {
     ) -> Option<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
         Some(std::sync::Arc::clone(&self.ledger))
     }
+
+    // Scoring reuses this same stepper through the shared serial scoring path: no second
+    // executor, no duplicated model execution. The step is the stepper, so the macro's body
+    // hands it to `score_serial_rows` directly.
+    impl_serial_score!(DecodeSession, |this, _st, req, cancel| {
+        let vocab = this.rules.sampler_vocab;
+        score_serial_rows(this, req, cancel, vocab)
+    });
 
     /// No transient routing or draft state exists: the step keeps nothing between turns.
     fn boundary(&mut self, _st: &mut DecodeSession) {}

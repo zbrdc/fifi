@@ -280,6 +280,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_multi_byte_character_split_across_the_boundary_counts_its_bytes_once() {
+        // The prompt ends with the first byte of "é" (C3) and the continuation starts with the
+        // second (A9). The handler primes the byte decoder with the prompt tail, so the
+        // continuation's first token carries the whole two-byte character, not a replacement
+        // character and not zero bytes.
+        let app = scoring_app(4_096);
+        let (status, body) = post(
+            &app,
+            &json!({
+                "model": "model-a",
+                "prompt_tokens": [97, 195],
+                "continuation_tokens": [169],
+                "top_n": 1
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["continuation_tokens"], 1);
+        assert_eq!(body["continuation"][0]["bytes"], 2, "{body}");
+        assert_eq!(body["continuation_bytes"], 2, "{body}");
+    }
+
+    #[tokio::test]
+    async fn text_scoring_adds_no_bos_and_leaves_every_prompt_token_unscored() {
+        // The fixture tokenizer is byte-level: "ab" is ids 97 and 98, with no BOS. The prompt
+        // conditions the continuation and is never scored unless prompt logprobs are requested.
+        let app = scoring_app(4_096);
+        let (status, body) = post(
+            &app,
+            &json!({
+                "model": "model-a",
+                "prompt": "ab",
+                "continuation": "c",
+                "top_n": 1
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["prompt_tokens"], 2, "{body}");
+        assert_eq!(body["prompt_logprobs"], json!([null, null]), "{body}");
+        assert_eq!(body["continuation"][0]["token"], 99, "{body}");
+        assert_eq!(body["continuation"][0]["bytes"], 1, "{body}");
+    }
+
+    #[tokio::test]
     async fn generation_and_scoring_share_the_engine_without_crossing_state() {
         let app = scoring_app(4_096);
         let score_body = json!({

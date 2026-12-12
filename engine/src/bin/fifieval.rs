@@ -1545,6 +1545,50 @@ fn selftest() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::{plan_chunks, truncate_prefix};
+
+    #[test]
+    fn the_prefix_truncation_keeps_the_last_half_window_and_reports_it() {
+        let prefix: Vec<u32> = (0..10).collect();
+        let (kept, truncated) = truncate_prefix(prefix, 8);
+        assert_eq!(kept, vec![6, 7, 8, 9]);
+        assert!(truncated);
+        let (kept, truncated) = truncate_prefix(vec![1, 2], 8);
+        assert_eq!(kept, vec![1, 2]);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn chunks_carry_context_and_score_every_document_token_once() {
+        let document: Vec<u32> = (0..10).collect();
+        let chunks = plan_chunks(&document, &[100], 4, 2);
+        let scored: Vec<u32> = chunks
+            .iter()
+            .flat_map(|(_, continuation)| continuation.iter().copied())
+            .collect();
+        assert_eq!(scored, (1..10).collect::<Vec<u32>>());
+        for (prompt, continuation) in &chunks {
+            assert!(
+                prompt.len() + continuation.len() <= 4,
+                "chunk {:?} {:?} exceeds the window",
+                prompt,
+                continuation
+            );
+            assert!(!continuation.is_empty());
+        }
+        // Every prompt after the first is the tail of the previous chunk: the context overlap
+        // is real, and no document token is scored twice.
+        for pair in chunks.windows(2) {
+            let (previous, next) = (&pair[0], &pair[1]);
+            assert!(
+                previous.1.ends_with(&next.0),
+                "carry {:?} is not the tail of {:?}",
+                next.0,
+                previous.1
+            );
+        }
+    }
+
     #[test]
     fn the_selftest_passes() {
         super::selftest().expect("selftest");
