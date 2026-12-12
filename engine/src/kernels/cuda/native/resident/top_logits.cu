@@ -62,42 +62,64 @@ __device__ __forceinline__ bool warp_ranks_before(float value, unsigned id, floa
     return value > other || (value == other && id < other_id);
 }
 
-__device__ __forceinline__ void merge_five(float value[kRowScoreTop],
-                                           unsigned id[kRowScoreTop],
-                                           const float other[kRowScoreTop],
-                                           const unsigned other_id[kRowScoreTop]) {
-    float out_value[kRowScoreTop];
-    unsigned out_id[kRowScoreTop];
-#pragma unroll
-    for (int k = 0; k < kRowScoreTop; ++k) {
-        out_value[k] = -INFINITY;
-        out_id[k] = UINT32_MAX;
+struct TopFive {
+    float v0, v1, v2, v3, v4;
+    unsigned i0, i1, i2, i3, i4;
+};
+
+__device__ __forceinline__ TopFive top_empty() {
+    return TopFive{-INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY,
+                   UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+}
+
+__device__ __forceinline__ void top_insert(TopFive &t, float value, unsigned id) {
+    if (warp_ranks_before(value, id, t.v0, t.i0)) {
+        t.v4 = t.v3; t.i4 = t.i3;
+        t.v3 = t.v2; t.i3 = t.i2;
+        t.v2 = t.v1; t.i2 = t.i1;
+        t.v1 = t.v0; t.i1 = t.i0;
+        t.v0 = value; t.i0 = id;
+    } else if (warp_ranks_before(value, id, t.v1, t.i1)) {
+        t.v4 = t.v3; t.i4 = t.i3;
+        t.v3 = t.v2; t.i3 = t.i2;
+        t.v2 = t.v1; t.i2 = t.i1;
+        t.v1 = value; t.i1 = id;
+    } else if (warp_ranks_before(value, id, t.v2, t.i2)) {
+        t.v4 = t.v3; t.i4 = t.i3;
+        t.v3 = t.v2; t.i3 = t.i2;
+        t.v2 = value; t.i2 = id;
+    } else if (warp_ranks_before(value, id, t.v3, t.i3)) {
+        t.v4 = t.v3; t.i4 = t.i3;
+        t.v3 = value; t.i3 = id;
+    } else if (warp_ranks_before(value, id, t.v4, t.i4)) {
+        t.v4 = value; t.i4 = id;
     }
-    int a = 0;
-    int b = 0;
-#pragma unroll
-    for (int k = 0; k < kRowScoreTop; ++k) {
-        const bool has_a = a < kRowScoreTop && id[a] != UINT32_MAX;
-        const bool has_b = b < kRowScoreTop && other_id[b] != UINT32_MAX;
-        bool take_a = has_a;
-        if (has_a && has_b) {
-            take_a = warp_ranks_before(value[a], id[a], other[b], other_id[b]);
-        }
-        if (take_a) {
-            out_value[k] = value[a];
-            out_id[k] = id[a];
-            ++a;
-        } else if (has_b) {
-            out_value[k] = other[b];
-            out_id[k] = other_id[b];
-            ++b;
-        }
-    }
-#pragma unroll
-    for (int k = 0; k < kRowScoreTop; ++k) {
-        value[k] = out_value[k];
-        id[k] = out_id[k];
-    }
+}
+
+__device__ __forceinline__ TopFive merge_five(const TopFive &a, const TopFive &b) {
+    float a0 = a.v0, a1 = a.v1, a2 = a.v2, a3 = a.v3, a4 = a.v4;
+    unsigned ai0 = a.i0, ai1 = a.i1, ai2 = a.i2, ai3 = a.i3, ai4 = a.i4;
+    float b0 = b.v0, b1 = b.v1, b2 = b.v2, b3 = b.v3, b4 = b.v4;
+    unsigned bi0 = b.i0, bi1 = b.i1, bi2 = b.i2, bi3 = b.i3, bi4 = b.i4;
+    TopFive r;
+#define MERGE_PICK(V, I) do { \
+    const bool take_a = warp_ranks_before(a0, ai0, b0, bi0); \
+    r.V = take_a ? a0 : b0; r.I = take_a ? ai0 : bi0; \
+    if (take_a) { \
+        a0 = a1; ai0 = ai1; a1 = a2; ai1 = ai2; a2 = a3; ai2 = ai3; \
+        a3 = a4; ai3 = ai4; a4 = -INFINITY; ai4 = UINT32_MAX; \
+    } else { \
+        b0 = b1; bi0 = bi1; b1 = b2; bi1 = bi2; b2 = b3; bi2 = bi3; \
+        b3 = b4; bi3 = bi4; b4 = -INFINITY; bi4 = UINT32_MAX; \
+    } \
+} while (0)
+    MERGE_PICK(v0, i0);
+    MERGE_PICK(v1, i1);
+    MERGE_PICK(v2, i2);
+    MERGE_PICK(v3, i3);
+    MERGE_PICK(v4, i4);
+#undef MERGE_PICK
+    return r;
 }
 
 __device__ __forceinline__ void combine_stats(float &max_value, double &z,
@@ -140,13 +162,7 @@ __global__ void row_score_warp_kernel(const float *x, int n, unsigned selected,
     if (tid == 0) block_status = 0;
     __syncthreads();
 
-    float best[kRowScoreTop];
-    unsigned best_id[kRowScoreTop];
-#pragma unroll
-    for (int k = 0; k < kRowScoreTop; ++k) {
-        best[k] = -INFINITY;
-        best_id[k] = UINT32_MAX;
-    }
+    TopFive best = top_empty();
     int unmasked = 0;
     bool bad = false;
     float max_seen = -INFINITY;
@@ -157,18 +173,7 @@ __global__ void row_score_warp_kernel(const float *x, int n, unsigned selected,
         if (isnan(value) || value == INFINITY) { bad = true; break; }
         if (!isfinite(value)) continue;
         ++unmasked;
-#pragma unroll
-        for (int k = 0; k < kRowScoreTop; ++k) {
-            if (warp_ranks_before(value, (unsigned)i, best[k], best_id[k])) {
-                for (int j = kRowScoreTop - 1; j > k; --j) {
-                    best[j] = best[j - 1];
-                    best_id[j] = best_id[j - 1];
-                }
-                best[k] = value;
-                best_id[k] = (unsigned)i;
-                break;
-            }
-        }
+        top_insert(best, value, (unsigned)i);
         if (value > max_seen) {
             if (z == 0.0) {
                 max_seen = value;
@@ -191,29 +196,34 @@ __global__ void row_score_warp_kernel(const float *x, int n, unsigned selected,
     if (bad) atomicExch(&block_status, 1);
 
     for (int offset = 16; offset > 0; offset >>= 1) {
-        float other_value[kRowScoreTop];
-        unsigned other_id[kRowScoreTop];
-#pragma unroll
-        for (int k = 0; k < kRowScoreTop; ++k) {
-            other_value[k] = __shfl_down_sync(0xffffffffu, best[k], offset);
-            other_id[k] = __shfl_down_sync(0xffffffffu, best_id[k], offset);
-        }
+        const TopFive other{
+            __shfl_down_sync(0xffffffffu, best.v0, offset),
+            __shfl_down_sync(0xffffffffu, best.v1, offset),
+            __shfl_down_sync(0xffffffffu, best.v2, offset),
+            __shfl_down_sync(0xffffffffu, best.v3, offset),
+            __shfl_down_sync(0xffffffffu, best.v4, offset),
+            __shfl_down_sync(0xffffffffu, best.i0, offset),
+            __shfl_down_sync(0xffffffffu, best.i1, offset),
+            __shfl_down_sync(0xffffffffu, best.i2, offset),
+            __shfl_down_sync(0xffffffffu, best.i3, offset),
+            __shfl_down_sync(0xffffffffu, best.i4, offset)};
         const float other_max = __shfl_down_sync(0xffffffffu, max_seen, offset);
         const double other_z = __shfl_down_sync(0xffffffffu, z, offset);
         const double other_s = __shfl_down_sync(0xffffffffu, s, offset);
         const int other_unmasked = __shfl_down_sync(0xffffffffu, unmasked, offset);
         if (lane + offset < 32) {
-            merge_five(best, best_id, other_value, other_id);
+            best = merge_five(best, other);
             combine_stats(max_seen, z, s, other_max, other_z, other_s);
             unmasked += other_unmasked;
         }
     }
     if (lane == 0) {
 #pragma unroll
-        for (int k = 0; k < kRowScoreTop; ++k) {
-            warp_best[warp][k] = best[k];
-            warp_id[warp][k] = best_id[k];
-        }
+        warp_best[warp][0] = best.v0; warp_id[warp][0] = best.i0;
+        warp_best[warp][1] = best.v1; warp_id[warp][1] = best.i1;
+        warp_best[warp][2] = best.v2; warp_id[warp][2] = best.i2;
+        warp_best[warp][3] = best.v3; warp_id[warp][3] = best.i3;
+        warp_best[warp][4] = best.v4; warp_id[warp][4] = best.i4;
         warp_unmasked[warp] = unmasked;
         warp_max[warp] = max_seen;
         warp_z[warp] = z;
@@ -222,13 +232,7 @@ __global__ void row_score_warp_kernel(const float *x, int n, unsigned selected,
     __syncthreads();
     if (tid != 0) return;
 
-    float merged[kRowScoreTop];
-    unsigned merged_id[kRowScoreTop];
-#pragma unroll
-    for (int k = 0; k < kRowScoreTop; ++k) {
-        merged[k] = -INFINITY;
-        merged_id[k] = UINT32_MAX;
-    }
+    TopFive merged = top_empty();
     int total = 0;
     float block_max = -INFINITY;
     double block_z = 0.0;
@@ -238,23 +242,8 @@ __global__ void row_score_warp_kernel(const float *x, int n, unsigned selected,
         total += warp_unmasked[w];
         combine_stats(block_max, block_z, block_s, warp_max[w], warp_z[w], warp_s[w]);
 #pragma unroll
-        for (int k = 0; k < kRowScoreTop; ++k) {
-            const float value = warp_best[w][k];
-            const unsigned id = warp_id[w][k];
-            if (id == UINT32_MAX) continue;
-#pragma unroll
-            for (int j = 0; j < kRowScoreTop; ++j) {
-                if (warp_ranks_before(value, id, merged[j], merged_id[j])) {
-                    for (int m = kRowScoreTop - 1; m > j; --m) {
-                        merged[m] = merged[m - 1];
-                        merged_id[m] = merged_id[m - 1];
-                    }
-                    merged[j] = value;
-                    merged_id[j] = id;
-                    break;
-                }
-            }
-        }
+        for (int k = 0; k < kRowScoreTop; ++k)
+            top_insert(merged, warp_best[w][k], warp_id[w][k]);
     }
     if (block_status != 0) {
         *status = 1;
@@ -276,15 +265,13 @@ __global__ void row_score_warp_kernel(const float *x, int n, unsigned selected,
     summary[0] = (float)((double)x[selected] - (double)block_max - normalizer);
     summary[1] = (float)entropy;
     summary[2] = (float)((double)block_max - (double)x[selected]);
-    for (int k = 0; k < top_count; ++k) {
-        ids[k] = merged_id[k];
-        const int index = (int)merged_id[k];
-        lp[k] = (float)((double)x[index] - (double)block_max - normalizer);
-    }
-    for (int k = top_count; k < kRowScoreTop; ++k) {
-        ids[k] = 0;
-        lp[k] = 0.0f;
-    }
+#define WRITE_TOP(K, V, I) do {     if ((K) < top_count) {         ids[K] = (I);         const int index = (int)(I);         lp[K] = (float)((double)x[index] - (double)block_max - normalizer);     } else {         ids[K] = 0; lp[K] = 0.0f;     } } while (0)
+    WRITE_TOP(0, merged.v0, merged.i0);
+    WRITE_TOP(1, merged.v1, merged.i1);
+    WRITE_TOP(2, merged.v2, merged.i2);
+    WRITE_TOP(3, merged.v3, merged.i3);
+    WRITE_TOP(4, merged.v4, merged.i4);
+#undef WRITE_TOP
 }
 }
 
