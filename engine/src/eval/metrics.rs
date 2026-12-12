@@ -514,6 +514,42 @@ mod aggregation_property_tests {
         inputs
     }
 
+    /// One deterministic document from a seed, used by the shared-harness campaign
+    /// to grow a corpus one operation at a time.
+    fn generated_input(seed: u64) -> Input {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        macro_rules! next {
+            () => {{
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            }};
+        }
+        let domains = [
+            "general_text",
+            "mathematics",
+            "private_code",
+            "multilingual",
+            "structured_data",
+            "long_context",
+        ];
+        let domain = domains[(next!() % domains.len() as u64) as usize];
+        let scored_tokens = 1 + next!() % 400;
+        let tokens = scored_tokens + 1 + next!() % 5;
+        let document_bytes = 20 + next!() % 20_000;
+        let scored_bytes = 1 + next!() % document_bytes;
+        let nll_nats = 0.5 + (next!() % 10_000) as f64 / 2.0;
+        Input {
+            nll_nats,
+            document_bytes,
+            scored_bytes,
+            tokens,
+            scored_tokens,
+            domain,
+        }
+    }
+
     /// The independent reference, computed from the raw inputs.
     struct Reference {
         macro_bpb: f64,
@@ -588,7 +624,10 @@ mod aggregation_property_tests {
     }
 
     fn close(left: f64, right: f64) -> bool {
-        (left - right).abs() <= 1e-12 * left.abs().max(right.abs()).max(1.0)
+        // Exact equality first: an overflowing perplexity is infinite on both
+        // sides, and `inf - inf` would be NaN.
+        left == right
+            || (left - right).abs() <= 1e-12 * left.abs().max(right.abs()).max(1.0)
     }
 
     /// The aggregation invariant, shared by the generated property and its
@@ -784,5 +823,87 @@ mod aggregation_property_tests {
             check_aggregate(&dropped_domain, &documents, &inputs).is_err(),
             "an omitted domain must be rejected"
         );
+    }
+    /// The same invariant driven through the shared property harness: a
+    /// `SequenceModel` whose operations add one generated document at a time,
+    /// checked after every operation, with rotating seeds, ddmin reduction on
+    /// failure and a `PropertyRun` receipt.
+    #[test]
+    fn aggregation_conservation_shared_property_campaign() {
+        use crate::property::model::{SequenceModel, run_sequence};
+        use crate::property::report::{
+            PropertyRun, bounded_cases, replay_hint, rotating_seed, stable_seed, started,
+        };
+        use crate::property::shrink::ddmin;
+
+        #[derive(Default)]
+        struct AggregationModel {
+            inputs: Vec<Input>,
+            documents: Vec<DocumentMetrics>,
+        }
+
+        impl SequenceModel for AggregationModel {
+            type Op = u64;
+
+            fn apply(&mut self, op: &u64) -> Result<(), String> {
+                let input = generated_input(*op);
+                let document = DocumentMetrics::from_nll(
+                    format!("doc-{}", self.documents.len()),
+                    input.domain,
+                    "development",
+                    None,
+                    input.tokens,
+                    input.scored_tokens,
+                    input.document_bytes,
+                    input.scored_bytes,
+                    input.nll_nats,
+                    None,
+                    1,
+                )
+                .map_err(|error| error.to_string())?;
+                self.inputs.push(input);
+                self.documents.push(document);
+                Ok(())
+            }
+
+            fn check(&self) -> Result<(), String> {
+                let summary = summarize(&self.documents).map_err(|error| error.to_string())?;
+                check_aggregate(&summary, &self.documents, &self.inputs)
+            }
+        }
+
+        let seed = stable_seed("eval.aggregation.conservation");
+        let cases = bounded_cases();
+        let started = started();
+        let mut documents_added = 0u64;
+        for case in 0..cases {
+            let mut model = AggregationModel::default();
+            let ops: Vec<u64> = (0..8)
+                .map(|index| {
+                    rotating_seed("eval.aggregation.conservation", u64::from(case) * 8 + index)
+                })
+                .collect();
+            if let Err(failure) = run_sequence(&mut model, &ops) {
+                let minimized = ddmin(&ops, |sequence| {
+                    let mut fresh = AggregationModel::default();
+                    run_sequence(&mut fresh, sequence).is_err()
+                });
+                panic!(
+                    "{failure}; minimized {:?} (attempts {}); {}",
+                    minimized.value,
+                    minimized.attempts,
+                    replay_hint("eval.aggregation.conservation", seed, &minimized.value)
+                );
+            }
+            documents_added += model.documents.len() as u64;
+        }
+        PropertyRun::new(
+            "eval.aggregation.conservation",
+            seed,
+            cases,
+            started.elapsed(),
+            vec![("documents", documents_added)],
+        )
+        .finish();
     }
 }
