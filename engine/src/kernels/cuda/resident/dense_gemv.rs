@@ -157,7 +157,7 @@ pub(crate) struct DenseGroupPolicy {
     /// The weight-visit kernels: measured shapes read their weights once for all rows.
     pub(crate) weight_visit: bool,
     /// The split decode path's NVFP4 down projection stages a block's eight rows as one
-    /// contiguous span (`FIFI_INKLING_CUDA_NVFP4_DOWN_COOP`).
+    /// contiguous span (`FIFI_INKLING_CUDA_NVFP4_DOWN_COOP`, default on; `0` rolls back).
     pub(crate) nvfp4_down_coop: bool,
 }
 

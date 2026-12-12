@@ -45,7 +45,7 @@ crate::family::switch_table::switch_table! {
         Iq2Gate = "FIFI_INKLING_CUDA_IQ2_GATE", false;
         LoadPolicy = "FIFI_INKLING_CUDA_LOAD_POLICY", auto;
         MultirowControllers = "FIFI_INKLING_CUDA_MULTIROW_CONTROLLERS", true;
-        Nvfp4DownCoop = "FIFI_INKLING_CUDA_NVFP4_DOWN_COOP", false;
+        Nvfp4DownCoop = "FIFI_INKLING_CUDA_NVFP4_DOWN_COOP", true;
         PackedGguf = "FIFI_INKLING_CUDA_PACKED_GGUF", true;
         PartialResidentAttention = "FIFI_INKLING_CUDA_PARTIAL_RESIDENT_ATTENTION", false;
         PrefillAttentionSide = "FIFI_INKLING_CUDA_PREFILL_ATTENTION_SIDE", true;
@@ -117,6 +117,14 @@ mod tests {
         ] {
             assert_eq!(TABLE[switch as usize].2, Some(false), "{switch:?}");
         }
+    }
+
+    #[test]
+    fn the_nvfp4_down_coop_is_on_by_default() {
+        // On: three interleaved off/on serving rounds on the RTX 3090 measured +1.40 %, +1.44 % and
+        // +1.62 % at short context with identical text, and the device test shows identical result
+        // bits on the served shape (2026-12-12). `0` rolls back to the per-warp kernel.
+        assert_eq!(TABLE[Switch::Nvfp4DownCoop as usize].2, Some(true));
     }
 
     #[test]
