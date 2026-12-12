@@ -118,9 +118,12 @@ let pollsAtFirstRefusal = 0;
 let recentPoll = 0;
 // When the last recent-requests request was intercepted, and the model probe of one Monitor
 // refresh, which is held so that the refresh ends well after its rows were fetched.
-let lastRecentAnsweredAt = 0;
 let holdModels = false;
 const heldModels = [];
+// One refresh is dated on purpose: its in-flight row carries a token count that no other
+// refresh reports, and the time its rows were answered is kept.
+let datedTokens = 0;
+let lastDatedRowsAt = 0;
 let serverVersion = "test";
 let secondEngine = false;
 let systemCalls = 0;
@@ -355,7 +358,14 @@ chrome = spawn("chromium", ["--headless=new", "--disable-gpu", "--no-sandbox", "
 let nextId = 0; const pending = new Map(); let sessionId = null;
 const send = (method, params = {}) => new Promise((resolve, reject) => {
   const id = ++nextId;
-  pending.set(id, { resolve, reject });
+  // A command that is never answered must not hold the run for ever: the browser may have gone.
+  const timer = setTimeout(() => {
+    if (pending.delete(id)) reject(new Error("no answer to " + method));
+  }, 120000);
+  pending.set(id, {
+    resolve: (value) => { clearTimeout(timer); resolve(value); },
+    reject: (err) => { clearTimeout(timer); reject(err); },
+  });
   ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
 });
 const evaluate = async (expression) => {
@@ -415,7 +425,7 @@ try {
         } else reply();
       } else if (new URL(request.url).pathname === "/v1/recent-requests") {
         recentPoll += 1;
-        lastRecentAnsweredAt = Date.now();
+        if (datedTokens > 0) lastDatedRowsAt = Date.now();
         if (requestsRefuse) {
           refusedPolls += 1;
           if (refusedPolls === 1) pollsAtFirstRefusal = recentPoll;
@@ -428,6 +438,7 @@ try {
           const requests = noFinished ? [] : flood ? [ROW, ROW2, ...FLOOD_ROWS] : chatRow === 6 ? [ROW, CHAT2_ROW] : extraRow ? [ROW, ROW2] : [ROW];
           const rows = noFinished ? [] : thirdRow ? [...requests, THIRD_ROW] : requests;
           const active = [{ ...ACTIVE, started_at_ms: liveStartedAt }];
+          if (datedTokens > 0) active[0].completion_tokens = datedTokens;
           if (aheadRow) active.push(AHEAD_ACTIVE);
           respond(200, "application/json", JSON.stringify({ requests: rows, active }));
         }
@@ -444,6 +455,12 @@ try {
         else ws.send(JSON.stringify({ id: ++nextId + 100000, method: "Fetch.continueRequest", sessionId, params: { requestId } }));
       }
     }
+  });
+  // A closed connection answers nothing: every command still waiting is refused, so the run
+  // ends and stops the preview server instead of waiting for ever.
+  ws.addEventListener("close", () => {
+    for (const { reject } of pending.values()) reject(new Error("the browser connection closed"));
+    pending.clear();
   });
   const target = await send("Target.createTarget", { url: "about:blank" });
   const attached = await send("Target.attachToTarget", { targetId: target.targetId, flatten: true });
@@ -463,12 +480,16 @@ try {
     // cancellation so that the answer really reaches the page; and the lists are driven the
     // way a reader drives them, by pressing the button and then the row.
     source: `(() => {
+      // While this is set a probe's deadline does not run: the harness holds one probe on
+      // purpose, and a slow machine must not turn that hold into a timeout of the product's.
+      const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+      window.__holdProbeDeadlines = false;
+      AbortSignal.timeout = (ms) => (window.__holdProbeDeadlines ? new AbortController().signal : realTimeout(ms));
       const real = window.fetch;
       window.__fakeChat = false;
       window.__chatStream = null;
       window.__chatGen = 0;
       window.__boardReads = 0;
-      window.__modelsReads = 0;
       window.__lateRefusal = false;
       window.__late = null;
       window.__lateAt = null;
@@ -494,8 +515,6 @@ try {
         const result = real.call(this, input, init);
         if (url.includes("/v1/recent-requests")) {
           result.then((res) => { res.clone().text().then(() => { window.__boardReads += 1; }, () => {}); }, () => {});
-        } else if (url.includes("/v1/models")) {
-          result.then((res) => { res.clone().text().then(() => { window.__modelsReads += 1; }, () => {}); }, () => {});
         }
         return result;
       };
@@ -1828,6 +1847,43 @@ try {
     onlyActive && hitUsable && openedUsable && keptUsable && disabledAfterClose,
     `onlyActive=${onlyActive} usable=${keptUsable} disabledAfterClose=${disabledAfterClose} hit=${hitUsable} opened=${openedUsable} state=${JSON.stringify(usableState)}`);
 
+  // A long list in a short window, with its button partway down the pane: the list is fitted to
+  // what the pane shows, not to the window, so that no row ends up behind the inspector's
+  // header. The first and the last row are pressed for real, through the page's own hit test.
+  const sizeBeforeLong = JSON.parse(await evaluate("JSON.stringify({ width: window.innerWidth, height: window.innerHeight })"));
+  await send("Emulation.setDeviceMetricsOverride", { width: sizeBeforeLong.width, height: 420, deviceScaleFactor: 1, mobile: false });
+  flood = true;
+  await waitFor(() => evaluate("window.__rows('inspector-compare').length > 100"), "the comparison list is long", 20000);
+  // The button is scrolled to the bottom of the pane, so that a list fitted to the window
+  // instead of the pane would run up behind the inspector's header.
+  const openedLong = (await pressAt("document.querySelector('#inspector-compare')", 'end')) && (await evaluate("document.querySelector('#inspector-compare').getAttribute('aria-expanded') === 'true'"));
+  const longState = await evaluate(`(() => {
+    const list = document.querySelector('#inspector-compare-list');
+    const paneBox = list.closest('.inspector-pane').getBoundingClientRect();
+    const rows = [...list.querySelectorAll('[role="option"]')];
+    const box = list.getBoundingClientRect();
+    const hit = (row) => { const r = row.getBoundingClientRect(); return r.top >= paneBox.top && r.bottom <= paneBox.bottom && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === row; };
+    list.scrollTop = 0;
+    const first = hit(rows[0]);
+    list.scrollTop = list.scrollHeight;
+    const last = hit(rows[rows.length - 1]);
+    list.scrollTop = 0;
+    return { rows: rows.length, up: list.classList.contains('drop-up'), inside: box.top >= paneBox.top - 1 && box.bottom <= paneBox.bottom + 1, first, last, scrollTop: list.scrollTop, paneTop: Math.round(paneBox.top), listTop: Math.round(box.top) };
+  })()`);
+  await key("Escape", "Escape", 27);
+  flood = false;
+  await send("Emulation.setDeviceMetricsOverride", { width: sizeBeforeLong.width, height: sizeBeforeLong.height, deviceScaleFactor: 1, mobile: false });
+  await sleep(300);
+  // The flood is cleared the way the comparison section clears it: a new run.
+  liveStartedAt = now + 1;
+  const fromFlood = recentPoll;
+  await waitFor(() => recentPoll >= fromFlood + 2, "sweeps after the flood", 20000);
+  liveStartedAt = now;
+  const fromAfterFlood = recentPoll;
+  await waitFor(() => recentPoll >= fromAfterFlood + 2, "sweeps after the rows went back", 20000);
+  check("a long list in a short window is fitted to what the pane shows, so that its first and last rows can be reached",
+    openedLong && longState.rows > 100 && longState.inside && longState.first && longState.last && longState.scrollTop === 0, JSON.stringify(longState));
+
   // A request the board holds is chosen from the list above, and follows the board's sweeps.
   const pickOption = (id, value) => evaluate(`window.__pick(${JSON.stringify(id)}, ${JSON.stringify(value)})`);
   const listed = (value) => evaluate(`window.__rows('inspector-request').includes(${JSON.stringify(value)})`);
@@ -1853,35 +1909,39 @@ try {
   check("an in-flight row clicked in Monitor is shown as Monitor received it, with nothing selected",
     liveRecord.value === '' && liveRecord.segs === 0 && liveRecord.missing === 4
     && liveRecord.pane.includes('This is the row Monitor showed at') && liveRecord.pane.includes('when the request was in flight')
-    && liveRecord.pane.includes('last seen: decode') && liveRecord.pane.includes('Output tokens so far'),
+    && liveRecord.pane.includes('last seen: decode') && liveRecord.pane.includes('Output tokens so far')
+    && !liveRecord.pane.includes('does not hold the same row'),
     JSON.stringify(liveRecord));
 
   // A row Monitor received is dated by the fetch that carried it, not by the end of the refresh
-  // it came in: a slow probe beside it must not date the row. The panel is closed, so Monitor
-  // is the only one asking for rows, and the model probe of one refresh is held for a while.
+  // it came in: a slow probe beside it must not date the row. The panel is closed, so Monitor is
+  // the only one asking for rows. One refresh is held: its model probe is held for four seconds,
+  // with that probe's deadline held so that a slow machine cannot turn the hold into a timeout
+  // of the product's; and its in-flight row carries a token count that no other refresh reports,
+  // so that the row drawn from that refresh, and only that row, is the one clicked.
   await evaluate("document.querySelector('.inspector-head .btn-icon').click(); true");
   await sleep(1500);
-  const pollsBeforeDated = recentPoll;
-  const modelsReadsBefore = await evaluate("window.__modelsReads");
+  datedTokens = 4321;
   holdModels = true;
-  await evaluate("document.querySelector('.monitor-refresh').click(); true");
-  await waitFor(() => heldModels.length > 0 && recentPoll >= pollsBeforeDated + 1, "the refresh's rows are answered and its model probe is held", 20000);
-  const rowsAt = lastRecentAnsweredAt;
+  await evaluate("window.__holdProbeDeadlines = true; document.querySelector('.monitor-refresh').click(); true");
+  await waitFor(() => heldModels.length > 0 && lastDatedRowsAt > 0, "the held refresh's rows are answered and its model probe is held", 20000);
+  const rowsAt = lastDatedRowsAt;
+  await sleep(4000);
+  datedTokens = 0;
   holdModels = false;
-  await sleep(3500);
   for (const respond of heldModels.splice(0)) respond();
-  await waitFor(() => evaluate(`window.__modelsReads > ${modelsReadsBefore}`), "the held probe is read", 20000);
-  await evaluate("new Promise((r) => setTimeout(r, 100))");
-  const dated = await evaluate(`(() => {
-    document.querySelector('.req-inspect[data-request="r-live"]').click();
-    const m = /This is the row Monitor showed at (\\d{1,2}):(\\d{2}):(\\d{2})/.exec(document.querySelector('#inspector-pane-request').textContent);
-    return m === null ? null : Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
-  })()`);
-  const rowsClock = new Date(rowsAt);
-  const expectedSeconds = rowsClock.getHours() * 3600 + rowsClock.getMinutes() * 60 + rowsClock.getSeconds();
-  const late = dated === null ? null : (dated - expectedSeconds + 86400) % 86400;
+  await evaluate("window.__holdProbeDeadlines = false; true");
+  const datedPane = await waitFor(() => evaluate(`(() => {
+    const row = document.querySelector('.req-inspect[data-request="r-live"]')?.closest('tr');
+    if (!row || !row.textContent.includes('4321')) return null;
+    row.querySelector('.req-inspect').click();
+    return document.querySelector('#inspector-pane-request').textContent;
+  })()`), "Monitor has drawn the row of the held refresh", 20000);
+  // The time is compared as the browser formats it: the row's own time, and the two seconds
+  // that the page may take to read the answer.
+  const datedExpected = JSON.parse(await evaluate(`JSON.stringify([0, 1000, 2000].map((ms) => new Date(${rowsAt} + ms).toLocaleTimeString()))`));
   check("a row Monitor received is dated by the fetch that carried it, not by the end of a slow refresh",
-    late !== null && late <= 2, `late=${late}s`);
+    datedExpected.some((time) => datedPane.includes('This is the row Monitor showed at ' + time)), `expected one of ${datedExpected.join(' / ')}`);
 
   // A request whose server start time is ahead of this device's clock: elapsed is unknown.
   aheadRow = true;
@@ -1969,6 +2029,22 @@ try {
   const pollsAfterChanged = recentPoll;
   await waitFor(() => recentPoll >= pollsAfterChanged + 2, "sweeps after the rows went back", 20000);
   await evaluate(`document.querySelector('.monitor-tab[data-tab="overview"]').click(); true`);
+  await pickOption("inspector-request", "r-live");
+  await waitFor(() => evaluate("window.__chosen('inspector-request') === 'r-live' && document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "the in-flight request is chosen from the list", 20000);
+  // The server pushes a request's finished row before it takes the request out of the in-flight
+  // list, and reads the two lists one after the other: a sweep can carry the same request as in
+  // flight and finished, and the next sweep can carry both again. That is one request
+  // finishing, not a new run: what was selected stays selected.
+  const OVERLAP = { ...ROW, request_id: "r-live", session: "web-live", started_at_ms: liveStartedAt };
+  sweepBody = { requests: [ROW, OVERLAP], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] };
+  const pollsBeforeOverlap = recentPoll;
+  await waitFor(() => recentPoll >= pollsBeforeOverlap + 2, "two sweeps that each carry the request twice", 20000);
+  const overlap = await evaluate(`(() => ({ chosen: window.__chosen('inspector-request'), rows: window.__rows('inspector-request'), pane: document.querySelector('#inspector-pane-request').textContent }))()`);
+  check("two sweeps that each carry a request as in flight and finished are one request, not a new run",
+    overlap.chosen === 'r-live' && overlap.rows.includes('r-live') && !overlap.pane.includes('Choose a request to see its lifecycle'), JSON.stringify(overlap));
+  sweepBody = null;
+  const pollsAfterOverlap = recentPoll;
+  await waitFor(() => recentPoll >= pollsAfterOverlap + 2, "sweeps after the overlap", 20000);
   await pickOption("inspector-request", "r-live");
   await waitFor(() => evaluate("window.__chosen('inspector-request') === 'r-live' && document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "the in-flight request is chosen from the list", 20000);
 

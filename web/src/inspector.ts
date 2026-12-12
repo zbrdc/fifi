@@ -507,7 +507,7 @@ export class Inspector {
           "panel-hint",
           finished
             ? `This is the row Monitor showed at ${at}, as Monitor received it. The request board does not hold the same row, so nothing is selected; if the board's next answer carries the same row, it is selected.`
-            : `This is the row Monitor showed at ${at}, when the request was in flight. The request board does not hold the same row, and an id and a start time do not say that two rows are the same request, so this page does not follow this request: nothing is selected, and what became of it is not known here.`
+            : `This is the row Monitor showed at ${at}, when the request was in flight. This page does not match a row Monitor shows in flight against the request board and does not follow it: an id and a start time do not say that two rows are the same request, and the row the board holds under that id may be a later look at the same request or another one. Nothing is selected, and what became of it is not known here.`
         )
       );
       return;

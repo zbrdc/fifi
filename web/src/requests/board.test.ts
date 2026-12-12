@@ -456,3 +456,53 @@ test("a finished row resolves only while its entry is the finished one", () => {
   // A row that differs in one recorded field is not the retained row.
   strictEqual(board.resolve(recent("r1", { started_at_ms: 1000, completion_tokens: 6 })), null);
 });
+
+test("sweeps that each carry a request as in flight and finished are one request, not a new run", () => {
+  // The server pushes the finished row before it takes the request out of the in-flight list,
+  // and reads the two lists one after the other: a sweep can carry both, and so can the next.
+  const board = new RequestBoard();
+  const finished = recent("r1", { started_at_ms: 1000 });
+  const inFlight = active("r1", { started_at_ms: 1000 });
+  const generation = board.snapshot().generation;
+  board.ingest({ requests: [finished], active: [inFlight] }, 100);
+  board.ingest({ requests: [finished], active: [inFlight] }, 200);
+  board.ingest({ requests: [finished], active: [inFlight] }, 300);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.generation, generation, "nothing here is a restart");
+  strictEqual(snapshot.entries.length, 1);
+  strictEqual(snapshot.entries[0]?.state, "finished");
+  strictEqual(snapshot.entries[0]?.active, null, "the finished row is what is shown");
+  deepStrictEqual(snapshot.activeKeys, [], "the request is not published as in flight");
+  strictEqual(board.resolve(finished), "r1");
+  // Once the in-flight row is gone, the finished row alone is the same row.
+  board.ingest({ requests: [finished], active: [] }, 400);
+  strictEqual(board.snapshot().generation, generation);
+  strictEqual(board.resolve(finished), "r1");
+});
+
+test("a request first seen in flight alone and then in both lists stays one request", () => {
+  // The first sweep caught the request in flight; the next ones catch the overlap while the
+  // server has pushed the finished row and has not yet taken the request out of the in-flight
+  // list. The entry goes from active to finished under one generation.
+  const board = new RequestBoard();
+  const finished = recent("r1", { started_at_ms: 1000 });
+  const inFlight = active("r1", { started_at_ms: 1000 });
+  const generation = board.snapshot().generation;
+  board.ingest({ requests: [], active: [inFlight] }, 100);
+  strictEqual(board.snapshot().entries[0]?.state, "active");
+  board.ingest({ requests: [finished], active: [inFlight] }, 200);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.generation, generation, "finishing is not a restart");
+  strictEqual(snapshot.entries.length, 1);
+  strictEqual(snapshot.entries[0]?.state, "finished");
+  deepStrictEqual(snapshot.activeKeys, []);
+  strictEqual(board.resolve(finished), "r1");
+});
+
+test("an overlap whose finished row differs from the retained one is a new server run", () => {
+  const board = new RequestBoard();
+  board.ingest({ requests: [recent("r1", { started_at_ms: 1000 })], active: [] }, 100);
+  const generation = board.snapshot().generation;
+  board.ingest({ requests: [recent("r1", { started_at_ms: 1000, completion_tokens: 6 })], active: [active("r1", { started_at_ms: 1000 })] }, 200);
+  strictEqual(board.snapshot().generation, generation + 1);
+});

@@ -171,14 +171,25 @@ export class Picker {
     this.setActive(this.value ?? this.options[0]?.value ?? null);
   }
 
-  /** Fits an open list into the window: under the button when there is room, above it when
-   *  there is not. A list that ran past the bottom of a short window would hide rows that
-   *  nobody could reach. */
+  /** Fits an open list into the room it can really cover: under the button when there is room,
+   *  above it when there is not. The room is the window, cut down to the part of every ancestor
+   *  that clips what it scrolls, because a list that ran under the inspector's header, or past
+   *  the bottom of a short window, would hide rows that nobody could reach. */
   private place(): void {
     const button = this.button.getBoundingClientRect();
+    let top = 0;
+    let bottom = window.innerHeight;
+    for (let node: HTMLElement | null = this.root.parentElement; node !== null; node = node.parentElement) {
+      const style = window.getComputedStyle(node);
+      if (style.overflowY === "visible" && style.overflowX === "visible") continue;
+      const rect = node.getBoundingClientRect();
+      const inner = rect.top + node.clientTop;
+      top = Math.max(top, inner);
+      bottom = Math.min(bottom, inner + node.clientHeight);
+    }
     const wanted = Math.min(240, this.list.scrollHeight);
-    const below = window.innerHeight - button.bottom - 8;
-    const above = button.top - 8;
+    const below = bottom - button.bottom - 8;
+    const above = button.top - top - 8;
     const up = below < wanted && above > below;
     this.list.classList.toggle("drop-up", up);
     this.list.style.maxHeight = `${Math.max(60, Math.floor(up ? above : below))}px`;

@@ -327,16 +327,29 @@ export class RequestBoard {
    *  in-flight row or a finished row that differs from it in any recorded field. A finished
    *  row is written once and does not change while the server runs, and a request that has
    *  one is not in flight again under the same id, so either is from another run of the
-   *  server. */
+   *  server.
+   *
+   *  One sweep can carry a request as in flight and finished at once: the server pushes the
+   *  finished row before it takes the request out of the in-flight list, and reads the two
+   *  lists one after the other. An in-flight row that comes with a finished row under its id is
+   *  that overlap, not another run, and the rules for the finished row decide. */
   private restarted(body: RecentRequestBody): boolean {
     const differs = (row: RecentRequest | ActiveRequest, entry: BoardEntry): boolean => {
       const now = startedOf(row);
       return now !== null && entry.startMs !== null && entry.startMs !== now;
     };
+    const finishedIds = new Set<string>();
+    for (const row of body.requests) {
+      const id = idOf(row);
+      if (id !== null) finishedIds.add(id);
+    }
     for (const row of body.active ?? []) {
       const id = idOf(row);
-      const entry = id === null ? undefined : this.entries.get(id);
-      if (entry !== undefined && (differs(row, entry) || entry.recent !== null)) return true;
+      if (id === null) continue;
+      const entry = this.entries.get(id);
+      if (entry === undefined) continue;
+      if (differs(row, entry)) return true;
+      if (entry.recent !== null && !finishedIds.has(id)) return true;
     }
     for (const row of body.requests) {
       const id = idOf(row);
