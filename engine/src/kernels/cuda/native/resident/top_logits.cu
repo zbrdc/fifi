@@ -73,6 +73,7 @@ __device__ __forceinline__ TopFive top_empty() {
 }
 
 __device__ __forceinline__ void top_insert(TopFive &t, float value, unsigned id) {
+    if (!warp_ranks_before(value, id, t.v4, t.i4)) return;
     if (warp_ranks_before(value, id, t.v0, t.i0)) {
         t.v4 = t.v3; t.i4 = t.i3;
         t.v3 = t.v2; t.i3 = t.i2;
