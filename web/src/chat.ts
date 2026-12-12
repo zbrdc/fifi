@@ -48,7 +48,7 @@ export interface ChatHooks {
   /** The user clicked an inline parameter chip and wants the inspector focused there. */
   onOpenInspector?(field?: InspectorField): void;
   /** The user asked to see the request behind a reply. */
-  onInspectRequest?(replyId: string): void;
+  onInspectRequest?(replyId: string, created: number): void;
   /** Reported after a completed reply with positive decode speed. */
   onReplySpeed?(tokPerSec: number): void;
 }
@@ -614,7 +614,12 @@ export class ChatView {
     if (m.role === "assistant" && m.replyId !== undefined && m.traceSegs !== undefined) {
       row.append(this.buildTraceButton(m));
     }
-    if (m.role === "assistant" && m.replyId !== undefined && this.hooks.onInspectRequest !== undefined) {
+    if (
+      m.role === "assistant" &&
+      m.replyId !== undefined &&
+      m.replyCreated !== undefined &&
+      this.hooks.onInspectRequest !== undefined
+    ) {
       row.append(this.buildInspectButton(m));
     }
     return row;
@@ -626,7 +631,7 @@ export class ChatView {
     btn.className = "msg-copy";
     btn.textContent = "Inspect request";
     btn.setAttribute("aria-label", "Show this reply's request in the inspector");
-    btn.addEventListener("click", () => this.hooks.onInspectRequest?.(m.replyId ?? ""));
+    btn.addEventListener("click", () => this.hooks.onInspectRequest?.(m.replyId ?? "", m.replyCreated ?? 0));
     return btn;
   }
 
@@ -923,9 +928,11 @@ export class ChatView {
           if (dom !== null) dom.waiting.textContent =
             "Admitted. Prefilling.";
         },
-        onReplyId: (id) => {
+        onReplyId: (id, created) => {
           const msg = this.streamMessage;
-          if (msg !== null) msg.replyId = id;
+          if (msg === null) return;
+          msg.replyId = id;
+          if (created !== null) msg.replyCreated = created;
         },
         onDelta: (delta) => {
           const msg = this.streamMessage;

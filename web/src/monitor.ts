@@ -1459,6 +1459,8 @@ export class MonitorView {
       id.className = "engine-id engine-select";
       id.textContent = engine.id;
       id.title = "Select this engine in the inspector";
+      // Selecting re-renders the overview; this is what keeps the focus on the same control.
+      id.dataset.keepFocus = "engine-select:" + engine.id;
       id.setAttribute("aria-pressed", String(this.hooks.selection?.snapshot().engineId === engine.id));
       id.addEventListener("click", () => this.hooks.selection?.selectEngine(engine.id));
       left.append(id);

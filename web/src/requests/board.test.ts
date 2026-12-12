@@ -206,7 +206,7 @@ test("identical rows without an id resolve to the one first seen", () => {
   // occurrence, which is the one first seen, comes first.
   const keys = board.snapshot().entries.map((entry) => entry.key);
   strictEqual(keys.length, 2);
-  ok(keys[0]?.endsWith("#0"));
+  ok(keys[0]?.endsWith("#1"));
   strictEqual(board.resolve(row), keys[0]);
   strictEqual(board.resolve({ ...row }), keys[0]);
 });
@@ -218,4 +218,117 @@ test("a sweep is parsed only when it is a body with a requests array", () => {
   strictEqual(parseBoardText("not json"), null);
   strictEqual(parseBoardText("null"), null);
   strictEqual(parseBoardText('{"requests":{}}'), null);
+});
+
+test("a finished row without an id keeps its entry across the sweeps that follow", () => {
+  const board = new RequestBoard();
+  board.ingest({ requests: [], active: [active("r1")] }, 100);
+  const row = recent(null);
+  board.ingest({ requests: [row], active: [] }, 200);
+  board.ingest({ requests: [{ ...row }], active: [] }, 300);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.entries.length, 1);
+  strictEqual(snapshot.entries[0]?.key, "r1");
+  strictEqual(snapshot.entries[0]?.state, "finished");
+  // The unchanged row is the same object, so a view drawn from it can tell.
+  strictEqual(board.get("r1")?.recent, row);
+});
+
+test("a failed sweep between the in-flight row and the finished row does not split the request", () => {
+  const board = new RequestBoard();
+  board.ingest({ requests: [], active: [active("r1")] }, 100);
+  board.fail(150, "network");
+  board.ingest({ requests: [recent(null)], active: [] }, 200);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.entries.length, 1);
+  strictEqual(snapshot.entries[0]?.key, "r1");
+  strictEqual(snapshot.entries[0]?.state, "finished");
+});
+
+test("a finished row without an id that was never seen in flight keeps its key across a failed sweep", () => {
+  const board = new RequestBoard();
+  const row = recent(null);
+  board.ingest({ requests: [row], active: [] }, 100);
+  const key = board.snapshot().entries[0]?.key ?? "";
+  board.fail(150, "network");
+  board.ingest({ requests: [{ ...row }], active: [] }, 200);
+  deepStrictEqual(board.snapshot().entries.map((entry) => entry.key), [key]);
+});
+
+test("a finished row without an id joins the in-flight row of the same sweep", () => {
+  const board = new RequestBoard();
+  board.ingest({ requests: [recent(null)], active: [active("r1")] }, 100);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.entries.length, 1);
+  strictEqual(snapshot.entries[0]?.key, "r1");
+  strictEqual(snapshot.entries[0]?.state, "finished");
+  deepStrictEqual(snapshot.activeKeys, []);
+  deepStrictEqual(snapshot.recentKeys, ["r1"]);
+});
+
+test("at capacity the current sweep is kept in preference to history", () => {
+  const board = new RequestBoard({ capacity: 2 });
+  board.ingest({ requests: [recent("old1"), recent("old2")], active: [] }, 100);
+  board.ingest({ requests: [recent("new1")], active: [active("live1")] }, 200);
+  const snapshot = board.snapshot();
+  deepStrictEqual(snapshot.entries.map((entry) => entry.key).sort(), ["live1", "new1"]);
+  deepStrictEqual(snapshot.activeKeys, ["live1"]);
+  deepStrictEqual(snapshot.recentKeys, ["new1"]);
+  strictEqual(snapshot.dropped, 2);
+});
+
+test("a sweep with more live rows than the capacity keeps the in-flight ones and lists only what it retained", () => {
+  const board = new RequestBoard({ capacity: 2 });
+  board.ingest({ requests: [recent("f1"), recent("f2")], active: [active("a1"), active("a2")] }, 100);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.entries.length, 2);
+  deepStrictEqual(snapshot.activeKeys, ["a1", "a2"]);
+  deepStrictEqual(snapshot.recentKeys, []);
+  for (const key of [...snapshot.activeKeys, ...snapshot.recentKeys]) ok(board.get(key) !== null);
+});
+
+test("a failed sweep ages out what it retains", () => {
+  const board = new RequestBoard({ ttlMs: 50 });
+  board.ingest({ requests: [recent("r1")], active: [] }, 100);
+  board.fail(200, "network");
+  strictEqual(board.snapshot().entries.length, 0);
+  strictEqual(board.snapshot().dropped, 1);
+});
+
+test("expire ages out what is retained without a sweep", () => {
+  const board = new RequestBoard({ ttlMs: 50 });
+  board.ingest({ requests: [recent("r1")], active: [] }, 100);
+  board.expire(140);
+  strictEqual(board.snapshot().entries.length, 1);
+  board.expire(151);
+  strictEqual(board.snapshot().entries.length, 0);
+});
+
+test("an id that comes back with another start time is a new server run", () => {
+  const board = new RequestBoard();
+  board.ingest({ requests: [recent("r1", { started_at_ms: 1000 })], active: [] }, 100);
+  strictEqual(board.snapshot().generation, 0);
+  board.ingest({ requests: [recent("r1", { started_at_ms: 5000 })], active: [] }, 200);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.generation, 1);
+  strictEqual(snapshot.entries.length, 1);
+  strictEqual(snapshot.entries[0]?.recent?.started_at_ms, 5000);
+});
+
+test("an id that comes back with the same start time is the same request", () => {
+  const board = new RequestBoard();
+  board.ingest({ requests: [recent("r1")], active: [] }, 100);
+  board.ingest({ requests: [recent("r1")], active: [] }, 200);
+  strictEqual(board.snapshot().generation, 0);
+  strictEqual(board.snapshot().entries.length, 1);
+});
+
+test("an in-flight row that reuses a finished id with another start time starts a new run", () => {
+  const board = new RequestBoard();
+  board.ingest({ requests: [recent("r1", { started_at_ms: 1000 })], active: [] }, 100);
+  board.ingest({ requests: [], active: [active("r1", { started_at_ms: 9000 })] }, 200);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.generation, 1);
+  strictEqual(snapshot.entries.length, 1);
+  strictEqual(snapshot.entries[0]?.state, "active");
 });

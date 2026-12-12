@@ -852,13 +852,15 @@ button, select, input, textarea {
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
+    /* Hidden only once the fade-out has finished; shown from the first instant of the fade-in. */
     transition: opacity var(--fifi-motion) var(--fifi-motion-curve),
-      visibility var(--fifi-motion);
+      visibility 0s linear var(--fifi-motion);
   }
   .inspector-backdrop.open {
     opacity: 1;
     visibility: visible;
     pointer-events: auto;
+    transition: opacity var(--fifi-motion) var(--fifi-motion-curve), visibility 0s;
   }
   .inspector {
     display: flex;
@@ -869,12 +871,16 @@ button, select, input, textarea {
     background: var(--fifi-content-bg);
     transform: translateX(100%);
     visibility: hidden;
+    /* The sheet stays visible while it slides out and is hidden when it has gone. Opening
+       must not animate visibility: a control in a sheet whose visibility is still at the
+       start of its transition cannot take the focus the panel moves into it. */
     transition: transform var(--fifi-motion) var(--fifi-motion-curve),
-      visibility var(--fifi-motion);
+      visibility 0s linear var(--fifi-motion);
   }
   .inspector.open {
     transform: translateX(0);
     visibility: visible;
+    transition: transform var(--fifi-motion) var(--fifi-motion-curve), visibility 0s;
   }
 }
 

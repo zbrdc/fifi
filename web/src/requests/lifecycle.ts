@@ -113,7 +113,7 @@ function finishedPhases(row: RecentRequest): PhaseView[] {
       measured: false,
       note:
         rate !== null
-          ? `${row.completion_tokens} tokens at ${rate.toFixed(1)} tok/s; the server reports the rate, not how long the decode took`
+          ? `the server reports ${rate.toFixed(1)} tok/s for the tokens after the first batch, not how long the decode took; the request produced ${row.completion_tokens} output tokens in all`
           : "not reported: the server recorded no decode batches with a measurable span",
     },
     {

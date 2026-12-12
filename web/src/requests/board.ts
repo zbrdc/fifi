@@ -13,7 +13,11 @@
  *   invented for it;
  * - retention is the same as the metrics store's: one hour plus a small
  *   margin, and a fixed capacity. A request that has aged out is simply
- *   no longer retained.
+ *   no longer retained;
+ * - the server numbers its requests from one when it starts, so an id
+ *   can name a different request after a restart. A row whose id is
+ *   already retained with another start time starts a new generation:
+ *   nothing from the previous run is kept.
  */
 
 import type { ActiveRequest, RecentRequest, RecentRequestBody } from "../api.js";
@@ -32,6 +36,9 @@ export interface BoardEntry {
   active: ActiveRequest | null;
   /** The finished row, once the server has written the log line. */
   recent: RecentRequest | null;
+  /** What says that a finished row without an id is this request: the identity of the in-flight
+   *  row this page saw. Kept after that row is gone, so the match survives the sweeps in between. */
+  activeIdentity: string | null;
   /** When this page first saw the request. */
   firstSeenMs: number;
   /** When this page last saw a row for it. */
@@ -52,6 +59,9 @@ export interface BoardSnapshot {
   error: string | null;
   /** Retained requests dropped by age or capacity since the board was created. */
   dropped: number;
+  /** How many times the board has been emptied because the server's ids started again. A
+   *  selection made before the change no longer names anything in the board. */
+  generation: number;
 }
 
 export type BoardListener = (snapshot: BoardSnapshot) => void;
@@ -97,6 +107,11 @@ function signatureOf(row: RecentRequest): string {
   return [identityOf(row), row.prompt_tokens, row.completion_tokens, row.status ?? ""].join("|");
 }
 
+/** The same recorded row, compared as the server sent it. */
+function sameRow(a: RecentRequest, b: RecentRequest): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 function startOf(entry: BoardEntry): number {
   const row = entry.recent ?? entry.active;
   return (row === null ? null : startedOf(row)) ?? entry.firstSeenMs;
@@ -109,6 +124,8 @@ export class RequestBoard {
   private checkedAt = 0;
   private error: string | null = null;
   private dropped = 0;
+  private generation = 0;
+  private synthetic = 0;
   private readonly ttlMs: number;
   private readonly capacity: number;
   private readonly listeners = new Set<BoardListener>();
@@ -120,15 +137,14 @@ export class RequestBoard {
 
   /** Replaces the live rows with one sweep taken at `at`. */
   ingest(body: RecentRequestBody, at: number): void {
+    // The server numbers its requests from one when it starts. A row whose id is already
+    // retained with another start time is a different request: the server was restarted, and
+    // nothing retained from its previous run may be merged with, or shown beside, the new one.
+    if (this.restarted(body)) this.reset();
     const seen = new Set<string>();
+    const seenActive = new Set<string>();
     const activeKeys: string[] = [];
     const recentKeys: string[] = [];
-    const occurrences = new Map<string, number>();
-    const nextOccurrence = (signature: string): number => {
-      const count = occurrences.get(signature) ?? 0;
-      occurrences.set(signature, count + 1);
-      return count;
-    };
 
     // In-flight rows first, so a finished row that follows can be matched to one.
     for (const row of body.active ?? []) {
@@ -142,36 +158,29 @@ export class RequestBoard {
         state: "active",
         active: row,
         recent: before?.recent ?? null,
+        activeIdentity: identityOf(row),
         firstSeenMs: before?.firstSeenMs ?? at,
         lastSeenMs: at,
         finishedAtMs: before?.finishedAtMs ?? null,
       });
       seen.add(id);
+      seenActive.add(id);
       activeKeys.push(id);
     }
 
     for (const row of body.requests) {
-      let key = idOf(row);
-      if (key === null) {
-        // Older builds send no id on the ring. A finished row is matched to the in-flight
-        // row it must have come from (same start, model, engine and session) when this page
-        // saw one and no finished row has claimed it yet; otherwise it gets a key of its own.
-        const identity = identityOf(row);
-        const match = [...this.entries.values()].find(
-          (entry) =>
-            !seen.has(entry.key) &&
-            entry.active !== null &&
-            identityOf(entry.active) === identity
-        );
-        const signature = signatureOf(row);
-        key = match !== undefined ? match.key : `r:${signature}#${nextOccurrence(signature)}`;
-      }
+      const key = this.keyForFinished(row, seen, seenActive);
       const before = this.entries.get(key);
+      const previous = before?.recent ?? null;
+      // A finished row the server sends again unchanged is the same row: the object is kept, so
+      // that what is drawn from it can tell an unchanged sweep from a changed one.
+      const unchanged = previous !== null && sameRow(previous, row);
       this.entries.set(key, {
         key,
         state: "finished",
         active: null,
-        recent: row,
+        recent: unchanged ? previous : row,
+        activeIdentity: before?.activeIdentity ?? null,
         firstSeenMs: before?.firstSeenMs ?? at,
         lastSeenMs: at,
         finishedAtMs: before?.finishedAtMs ?? at,
@@ -189,8 +198,10 @@ export class RequestBoard {
     }
 
     this.prune(at);
-    this.activeKeys = activeKeys;
-    this.recentKeys = recentKeys;
+    // What is published is what is retained: a row the capacity dropped is in neither list.
+    const finishedKeys = new Set(recentKeys);
+    this.activeKeys = activeKeys.filter((key) => !finishedKeys.has(key) && this.entries.has(key));
+    this.recentKeys = recentKeys.filter((key) => this.entries.has(key));
     this.checkedAt = at;
     this.error = null;
     this.emit();
@@ -198,16 +209,23 @@ export class RequestBoard {
 
   /** A sweep that failed: no live row is shown, and the retained history stays as history.
    *  A request that was in flight is no longer shown as in flight: the last answer did not
-   *  show it, so this page no longer knows that it is running. */
+   *  show it, so this page no longer knows that it is running. What is retained still ages out. */
   fail(at: number, error: string): void {
     for (const entry of [...this.entries.values()]) {
       if (entry.state === "active") this.entries.set(entry.key, { ...entry, state: "lost", active: null });
     }
+    this.prune(at);
     this.activeKeys = [];
     this.recentKeys = [];
     this.checkedAt = at;
     this.error = error;
     this.emit();
+  }
+
+  /** Ages out what is retained at `at`, without a sweep and without telling anyone: the
+   *  caller is about to read the board, and no poll is running to do it. */
+  expire(at: number): void {
+    this.prune(at);
   }
 
   get(key: string): BoardEntry | null {
@@ -242,6 +260,7 @@ export class RequestBoard {
       checkedAt: this.checkedAt,
       error: this.error,
       dropped: this.dropped,
+      generation: this.generation,
     };
   }
 
@@ -250,6 +269,61 @@ export class RequestBoard {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  /** The key a finished row belongs under. */
+  private keyForFinished(row: RecentRequest, seen: Set<string>, seenActive: Set<string>): string {
+    const id = idOf(row);
+    if (id !== null) return id;
+    // Older builds send no id on the ring. The row is matched to the request this page saw in
+    // flight (same start, model, engine and session; token counts are not part of it because
+    // they keep growing in flight) when no finished row has claimed that request yet. The
+    // identity is kept after the in-flight row is gone, so the match survives the sweeps
+    // between the two, and a failed one.
+    const identity = identityOf(row);
+    const fromActive = [...this.entries.values()].find(
+      (entry) =>
+        entry.recent === null &&
+        entry.activeIdentity === identity &&
+        (!seen.has(entry.key) || seenActive.has(entry.key))
+    );
+    if (fromActive !== undefined) return fromActive.key;
+    // Otherwise it is matched to the retained row that is the same recorded row, so that a
+    // sweep which brings it again does not make a second entry of it.
+    const content = JSON.stringify(row);
+    const same = [...this.entries.values()].find(
+      (entry) =>
+        !seen.has(entry.key) &&
+        entry.recent !== null &&
+        idOf(entry.recent) === null &&
+        JSON.stringify(entry.recent) === content
+    );
+    if (same !== undefined) return same.key;
+    this.synthetic += 1;
+    return `r:${signatureOf(row)}#${this.synthetic}`;
+  }
+
+  /** Whether this sweep carries a row whose id is already retained with another start time. */
+  private restarted(body: RecentRequestBody): boolean {
+    const differs = (row: RecentRequest | ActiveRequest, entry: BoardEntry): boolean => {
+      const before = startedOf(entry.recent ?? entry.active ?? row);
+      const now = startedOf(row);
+      return before !== null && now !== null && before !== now;
+    };
+    for (const row of [...(body.active ?? []), ...body.requests]) {
+      const id = idOf(row);
+      const entry = id === null ? undefined : this.entries.get(id);
+      if (entry !== undefined && differs(row, entry)) return true;
+    }
+    return false;
+  }
+
+  /** Empties the board: nothing retained from the server's previous run is kept. */
+  private reset(): void {
+    this.entries.clear();
+    this.activeKeys = [];
+    this.recentKeys = [];
+    this.generation += 1;
   }
 
   private prune(at: number): void {
@@ -261,8 +335,24 @@ export class RequestBoard {
       }
     }
     if (this.entries.size <= this.capacity) return;
-    const byAge = [...this.entries.values()].sort((a, b) => a.lastSeenMs - b.lastSeenMs);
-    for (const entry of byAge.slice(0, this.entries.size - this.capacity)) {
+    // What the current sweep carried is kept in preference to history, and a request that is
+    // in flight in preference to one that has finished; the oldest goes first within each.
+    const rank = (entry: BoardEntry): number[] => [
+      entry.lastSeenMs === at ? 1 : 0,
+      entry.state === "active" ? 1 : 0,
+      entry.lastSeenMs,
+      startOf(entry),
+    ];
+    const byRank = [...this.entries.values()].sort((a, b) => {
+      const ra = rank(a);
+      const rb = rank(b);
+      for (let i = 0; i < ra.length; i++) {
+        const d = ra[i]! - rb[i]!;
+        if (d !== 0) return d;
+      }
+      return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+    });
+    for (const entry of byRank.slice(0, this.entries.size - this.capacity)) {
       this.entries.delete(entry.key);
       this.dropped++;
     }

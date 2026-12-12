@@ -10,7 +10,7 @@ import { Inspector } from "./inspector";
 import type { MonitorInspectTarget } from "./monitor";
 import { MetricsController } from "./metrics/controller";
 import { MetricsPoller } from "./metrics/poller";
-import { RequestBoard, parseBoardText } from "./requests/board";
+import { RequestBoard, parseBoardText, type BoardEntry } from "./requests/board";
 import { SelectionStore } from "./selection";
 import {
   LiveStore,
@@ -105,6 +105,7 @@ function main(): void {
       syncBoardPolling();
     },
     onTabChange: () => syncBoardPolling(),
+    fallbackFocus: () => drawerButton,
   });
 
   const noticeHost = document.createElement("div");
@@ -246,19 +247,19 @@ function main(): void {
     const wanted = inspector.isOpen && inspector.activeTab === "request";
     if (wanted === boardWanted) return;
     boardWanted = wanted;
-    if (wanted) {
-      boardTerminal = false;
-      boardPoller.start();
-    } else {
+    if (!wanted) {
       boardPoller.stop();
+      return;
     }
+    // A terminal failure stays terminal across closing and reopening the panel and across
+    // tabs: it is started again only by what could fix it (see restartBoard).
+    if (!boardTerminal) boardPoller.start();
   }
   // A stopped board is started again only by what could fix it: a session the server has
-  // just accepted, or a different server build (see applySnapshot).
+  // just accepted, or a different server build (see applySnapshot and the auth bar).
   function restartBoard(): void {
-    if (!boardWanted) return;
     boardTerminal = false;
-    boardPoller.start();
+    if (boardWanted) boardPoller.start();
   }
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) boardPoller.invalidate();
@@ -348,26 +349,38 @@ function main(): void {
     return snap.system?.engines.find((e) => e.model === modelId) ?? snap.system?.engines[0];
   }
 
-  function syncEngineContext(snap: LiveSnapshot): void {
-    const modelId = loadSettings().model;
-    const engine = engineForModel(snap, modelId);
-    const ctx = {
+  function engineContext(snap: LiveSnapshot) {
+    const engine = engineForModel(snap, loadSettings().model);
+    return {
       defaults: engine?.sampling_defaults ?? null,
       sampleTraceAllowed: snap.system?.capabilities?.sample_trace ?? null,
       thinkingCapability: engine?.capabilities?.thinking ?? null,
     };
+  }
+
+  function selectedEngine(snap: LiveSnapshot) {
+    const selected = snap.system?.engines.find((e) => e.id === selection.snapshot().engineId) ?? null;
+    return selected === null ? null : { id: selected.id, model: selected.model, state: selected.state };
+  }
+
+  function syncEngineContext(snap: LiveSnapshot): void {
+    const engine = engineForModel(snap, loadSettings().model);
+    const ctx = engineContext(snap);
     // The engine selection starts at the picker's engine and then belongs to the reader:
     // a later sweep never takes it back.
     if (selection.snapshot().engineId === null && engine !== undefined) {
       selection.selectEngine(engine.id);
     }
-    const selected = snap.system?.engines.find((e) => e.id === selection.snapshot().engineId) ?? null;
-    inspector.setEngineContext({
-      ...ctx,
-      engine: selected === null ? null : { id: selected.id, model: selected.model, state: selected.state },
-    });
+    inspector.setEngineContext({ ...ctx, engine: selectedEngine(snap) });
     chat.setEngineContext(ctx);
   }
+
+  // The engine the panel names follows the selection at once, wherever the selection was made.
+  selection.subscribe(() => {
+    if (latestSnapshot !== null) {
+      inspector.setEngineContext({ ...engineContext(latestSnapshot), engine: selectedEngine(latestSnapshot) });
+    }
+  });
 
   function applySnapshot(snap: LiveSnapshot): void {
     latestSnapshot = snap;
@@ -449,7 +462,7 @@ function main(): void {
         showView("trace");
       },
       onOpenInspector: (field) => inspector.open({ tab: "sampling", focusField: field }),
-      onInspectRequest: (replyId) => inspector.open({ tab: "request", requestKey: replyId }),
+      onInspectRequest: inspectFromReply,
       onReplySpeed: (tokPerSec) => {
         lastReplyTokPerSec = tokPerSec;
         if (latestSnapshot !== null) renderTelemetryStrip(latestSnapshot);
@@ -509,8 +522,9 @@ function main(): void {
     syncAuthControls();
     closeAuthBar();
     // A key the server has just accepted is the one thing that can fix a
-    // metrics poll stopped by a refused key.
+    // metrics poll, or the request board, stopped by a refused key.
     metrics.retry("credentials");
+    restartBoard();
     void triggerRefresh(true);
     if (currentView === "models") void modelsView.refresh(true);
   });
@@ -734,14 +748,71 @@ function main(): void {
     about: "About",
   };
   // A finished row from an older build carries no id, so it cannot be named before the board
-  // has seen it. The row is kept until the next sweep, which is when it can be resolved.
-  let pendingRow: RecentRequest | null = null;
-  board.subscribe(() => {
-    if (pendingRow === null) return;
-    const row = pendingRow;
-    pendingRow = null;
-    selection.selectRequest(board.resolve(row));
+  // has seen it; a chat reply's id is this reply's only while the server's start time for the
+  // request is the reply's own, because the server numbers its requests from one when it
+  // starts. Either is held until the next successful sweep, which is when it can be resolved,
+  // and is dropped the moment the reader chooses something else.
+  type Pending = { kind: "row"; row: RecentRequest } | { kind: "reply"; id: string; created: number };
+  let pending: Pending | null = null;
+  let lastRequestKey = selection.snapshot().requestKey;
+  selection.subscribe((next) => {
+    if (next.requestKey === lastRequestKey) return;
+    lastRequestKey = next.requestKey;
+    pending = null;
   });
+  let boardGeneration = board.snapshot().generation;
+  board.subscribe((snapshot) => {
+    if (snapshot.generation !== boardGeneration) {
+      // The server's ids started again: nothing chosen before that names a request any more.
+      // What is held is still resolved, against the new run: it is held only while nothing is
+      // chosen, so clearing the choice does not cancel it.
+      boardGeneration = snapshot.generation;
+      selection.selectRequest(null);
+      selection.selectCompare(null);
+    }
+    if (pending === null || snapshot.error !== null) return;
+    const held = pending;
+    pending = null;
+    if (held.kind === "row") {
+      const key = board.resolve(held.row);
+      selection.selectRequest(key);
+      if (key === null) inspector.setNote("This request is no longer in the server's recent requests.");
+      return;
+    }
+    const entry = board.get(held.id);
+    if (replyIsRequest(entry, held.created)) {
+      selection.selectRequest(held.id);
+    } else {
+      selection.selectRequest(null);
+      inspector.setNote(
+        entry === null
+          ? "The server's recent requests do not include this reply's request."
+          : "The server has reused this reply's id for a different request since the reply was sent; that request is not this reply's."
+      );
+    }
+  });
+  // A reply belongs to the request whose server start time is its own creation time.
+  const REPLY_START_TOLERANCE_MS = 5_000;
+  function replyIsRequest(entry: BoardEntry | null, created: number): boolean {
+    const started = (entry?.recent ?? entry?.active ?? null)?.started_at_ms;
+    return typeof started === "number" && Math.abs(started - created * 1000) <= REPLY_START_TOLERANCE_MS;
+  }
+  function inspectFromReply(replyId: string, created: number): void {
+    const entry = board.get(replyId);
+    if (replyIsRequest(entry, created)) {
+      inspector.open({ tab: "request", requestKey: replyId });
+      return;
+    }
+    inspector.open({
+      tab: "request",
+      requestKey: null,
+      note:
+        entry === null
+          ? "The server has not shown this reply's request yet."
+          : "The server's id for this reply currently names a different request.",
+    });
+    pending = { kind: "reply", id: replyId, created };
+  }
   function inspectFromMonitor(target: MonitorInspectTarget): void {
     if (target.requestId !== null) {
       inspector.open({ tab: "request", requestKey: target.requestId });
@@ -754,10 +825,10 @@ function main(): void {
     const key = board.resolve(target.row);
     if (key !== null) {
       inspector.open({ tab: "request", requestKey: key });
-    } else {
-      pendingRow = target.row;
-      inspector.open({ tab: "request", requestKey: null });
+      return;
     }
+    inspector.open({ tab: "request", requestKey: null, note: "The server has not shown this request since the inspector was opened." });
+    pending = { kind: "row", row: target.row };
   }
   const monitor = new MonitorView(el<HTMLElement>("view-monitor"), {
     selection,

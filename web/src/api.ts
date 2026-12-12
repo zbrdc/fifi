@@ -685,7 +685,9 @@ export interface StreamCallbacks {
   onRole?: () => void;
   /** The reply id, once, from the first chunk that carries it. This is
    * the id that keys /v1/sampler-trace for the finished reply. */
-  onReplyId?: (id: string) => void;
+  /** The reply's id, and the server's creation time for it in Unix seconds (null when the
+   *  server sends none). Together they say which request the reply came from. */
+  onReplyId?: (id: string, created: number | null) => void;
   onDelta?: (delta: { content?: string; reasoning?: string; toolCall?: ToolCallDelta }) => void;
   onFinish?: (reason: FinishReason, usage: Usage | undefined) => void;
 }
@@ -744,7 +746,7 @@ export async function chatStream(
     }
     if (replyId === null && typeof chunk.id === "string" && chunk.id !== "") {
       replyId = chunk.id;
-      callbacks.onReplyId?.(chunk.id);
+      callbacks.onReplyId?.(chunk.id, typeof chunk.created === "number" ? chunk.created : null);
     }
     for (const choice of chunk.choices ?? []) {
       if (choice.delta.role !== undefined) callbacks.onRole?.();

@@ -49,6 +49,8 @@ export interface InspectorOptions {
   now?: () => number;
   onToggle?: (open: boolean) => void;
   onTabChange?: (tab: InspectorTab) => void;
+  /** Where the focus goes when the control that opened the panel is gone. */
+  fallbackFocus?: () => HTMLElement | null;
 }
 
 const NARROW = "(max-width: 1179px)";
@@ -114,8 +116,10 @@ export class Inspector {
   private readonly now: () => number;
   private readonly onToggle?: (open: boolean) => void;
   private readonly onTabChange?: (tab: InspectorTab) => void;
+  private readonly fallbackFocus?: () => HTMLElement | null;
   private tab: InspectorTab = "sampling";
-  private lastFocus: HTMLElement | null = null;
+  private lastFocus: { el: HTMLElement; request: string | null } | null = null;
+  private note: string | null = null;
   private engine: InspectorEngine | null = null;
   private readonly engineLine: HTMLElement;
   private readonly requestSelect: HTMLSelectElement;
@@ -125,6 +129,11 @@ export class Inspector {
   private readonly statusLine: HTMLElement;
   private pickerSignature = "";
   private compareSignature = "";
+  // True while the reader has a list open, from the click or key that opens it until they
+  // close it. Focus alone is not that: the panel moves the focus into the list when it opens,
+  // and a list that only has the focus must stay current.
+  private requestPicking = false;
+  private comparePicking = false;
   // What the request view and the comparison were last drawn from.
   private renderedKey: string | null = null;
   private renderedRecent: RecentRequest | null = null;
@@ -137,6 +146,7 @@ export class Inspector {
     this.now = options.now ?? Date.now;
     this.onToggle = options.onToggle;
     this.onTabChange = options.onTabChange;
+    this.fallbackFocus = options.fallbackFocus;
 
     this.backdrop = div("inspector-backdrop");
     this.panel = document.createElement("aside");
@@ -174,6 +184,26 @@ export class Inspector {
       this.tabButtons.set(id, button);
       tabs.append(button);
     }
+    // A tab list is driven with the arrow keys; the other tab is not in the tab order.
+    tabs.addEventListener("keydown", (e) => {
+      const order: InspectorTab[] = ["request", "sampling"];
+      const at = order.indexOf(this.tab);
+      const next =
+        e.key === "ArrowRight" || e.key === "ArrowDown"
+          ? (at + 1) % order.length
+          : e.key === "ArrowLeft" || e.key === "ArrowUp"
+            ? (at - 1 + order.length) % order.length
+            : e.key === "Home"
+              ? 0
+              : e.key === "End"
+                ? order.length - 1
+                : -1;
+      if (next < 0) return;
+      e.preventDefault();
+      const tab = order[next]!;
+      this.setTab(tab);
+      this.tabButtons.get(tab)?.focus();
+    });
 
     // The request tab.
     const requestPane = div("inspector-pane");
@@ -232,8 +262,32 @@ export class Inspector {
     this.panel.append(head, tabs, requestPane, samplingPane);
     options.host.append(this.backdrop, this.panel);
     this.backdrop.addEventListener("click", () => this.close());
+    // The backdrop belongs to the narrow sheet only; crossing the breakpoint puts it right.
+    window.matchMedia(NARROW).addEventListener("change", () => this.syncBackdrop());
+    // A list that was left alone while the reader had it open is brought up to date when it
+    // closes.
+    const watchPicking = (select: HTMLSelectElement, set: (picking: boolean) => void): void => {
+      select.addEventListener("pointerdown", () => set(true));
+      select.addEventListener("keydown", (e) => {
+        if (e.key === " " || e.key === "Enter" || e.key === "F4" || (e.altKey && e.key.startsWith("Arrow"))) set(true);
+      });
+      select.addEventListener("change", () => set(false));
+      select.addEventListener("blur", () => {
+        set(false);
+        this.refresh();
+      });
+    };
+    watchPicking(this.requestSelect, (picking) => {
+      this.requestPicking = picking;
+    });
+    watchPicking(this.compareSelect, (picking) => {
+      this.comparePicking = picking;
+    });
     this.setTab(this.tab, false);
-    this.selection.subscribe(() => this.refresh());
+    this.selection.subscribe(() => {
+      this.note = null;
+      this.refresh();
+    });
     this.board.subscribe(() => this.refresh());
     this.refresh();
   }
@@ -258,19 +312,22 @@ export class Inspector {
     this.form.sync();
     this.root.classList.add("inspector-open");
     this.panel.classList.add("open");
+    this.syncBackdrop();
     this.onToggle?.(true);
   }
 
-  open(opts: { tab?: InspectorTab; focusField?: InspectorField; requestKey?: string | null } = {}): void {
+  open(opts: { tab?: InspectorTab; focusField?: InspectorField; requestKey?: string | null; note?: string } = {}): void {
     if (opts.requestKey !== undefined) this.selection.selectRequest(opts.requestKey);
+    this.note = opts.note ?? null;
     if (opts.tab !== undefined) this.setTab(opts.tab, false);
     if (!this.isOpen) {
-      this.lastFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const active = document.activeElement;
+      this.lastFocus = active instanceof HTMLElement ? { el: active, request: active.dataset.request ?? null } : null;
     }
     this.form.sync();
     this.root.classList.add("inspector-open");
-    this.backdrop.classList.add("open");
     this.panel.classList.add("open");
+    this.syncBackdrop();
     this.persistOpen(true);
     this.onToggle?.(true);
     this.refresh();
@@ -285,8 +342,34 @@ export class Inspector {
     this.panel.classList.remove("open");
     this.persistOpen(false);
     this.onToggle?.(false);
-    this.lastFocus?.focus();
+    this.restoreFocus();
+  }
+
+  /** A sentence for the request tab when no request is selected, for example why a chosen one is not shown. */
+  setNote(note: string | null): void {
+    this.note = note;
+    this.refresh();
+  }
+
+  private syncBackdrop(): void {
+    this.backdrop.classList.toggle("open", this.isOpen && window.matchMedia(NARROW).matches);
+  }
+
+  /** The focus goes back to what opened the panel. Monitor replaces its rows as it refreshes,
+   *  so the control that was there may be gone: the row is looked up again by its request, and
+   *  failing that the focus goes to the control that toggles the panel. */
+  private restoreFocus(): void {
+    const saved = this.lastFocus;
     this.lastFocus = null;
+    if (saved === null) return;
+    const usable = (el: HTMLElement | null): el is HTMLElement =>
+      el !== null && el.isConnected && el.getClientRects().length > 0;
+    let target: HTMLElement | null = saved.el;
+    if (!usable(target) && saved.request !== null) {
+      target = document.querySelector<HTMLElement>(`.req-inspect[data-request="${CSS.escape(saved.request)}"]`);
+    }
+    if (!usable(target)) target = this.fallbackFocus?.() ?? null;
+    if (usable(target)) target.focus();
   }
 
   handleKeydown(e: KeyboardEvent): void {
@@ -304,7 +387,7 @@ export class Inspector {
     type Focusable = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | HTMLButtonElement;
     const focusables = Array.from(
       this.panel.querySelectorAll<Focusable>("input, select, textarea, button")
-    ).filter((el) => !el.disabled && !el.hidden);
+    ).filter((el) => !el.disabled && !el.hidden && el.getClientRects().length > 0);
     if (focusables.length === 0) return;
     const first = focusables[0]!;
     const last = focusables[focusables.length - 1]!;
@@ -336,13 +419,21 @@ export class Inspector {
 
   /** Repaints the request tab from the board and the selection. */
   refresh(): void {
+    // No poll may be running to age the board out (the tab was closed, or a failure was
+    // terminal); the limit is the same whenever the board is read.
+    this.board.expire(this.now());
     const snapshot = this.board.snapshot();
     const selection = this.selection.snapshot();
     const now = this.now();
+    // An engine chosen where the shell's last snapshot of the server has not seen it is named
+    // as chosen, not as "none": the snapshot is what is behind, not the selection.
+    const engineId = selection.engineId;
     this.engineLine.textContent =
-      this.engine === null
-        ? "Engine: none selected"
-        : `Engine: ${this.engine.id} · ${this.engine.model} · ${this.engine.state}`;
+      this.engine !== null
+        ? `Engine: ${this.engine.id} · ${this.engine.model} · ${this.engine.state}`
+        : engineId === null
+          ? "Engine: none selected"
+          : `Engine: ${engineId} · not in the server's last snapshot`;
     this.syncPickers(snapshot, selection, now);
     this.renderBody(selection, now);
     this.renderCompare(selection, now);
@@ -356,35 +447,44 @@ export class Inspector {
   }
 
   private syncPickers(snapshot: BoardSnapshot, selection: Selection, now: number): void {
-    // An open list is left alone while it has the focus: a sweep that arrives while the reader
-    // is choosing must not close the list under them.
+    const has = (select: HTMLSelectElement, key: string): boolean =>
+      Array.from(select.options).some((o) => o.value === key);
+    // A list the reader has open is left alone: a sweep that arrives while they are choosing
+    // must not close the list under them. It catches up when they close it.
     const options = snapshot.entries.map((entry) => [entry.key, this.labelOf(entry, now)] as const);
-    const signature = JSON.stringify(options);
-    if (signature !== this.pickerSignature && document.activeElement !== this.requestSelect) {
+    const signature = JSON.stringify([options, selection.requestKey]);
+    const requestInBoard = selection.requestKey !== null && options.some(([key]) => key === selection.requestKey);
+    if (signature !== this.pickerSignature && !this.requestPicking) {
       this.pickerSignature = signature;
       const nodes = [option("", snapshot.entries.length === 0 ? "No requests yet" : "Choose a request…")];
       for (const [key, text] of options) nodes.push(option(key, text));
       // A request selected elsewhere that the board does not have still needs a row of its own,
       // so that the list does not silently show "none" for a request that is selected.
-      if (selection.requestKey !== null && !options.some(([key]) => key === selection.requestKey)) {
+      if (selection.requestKey !== null && !requestInBoard) {
         nodes.push(option(selection.requestKey, "Selected request (not in the board)"));
       }
       this.requestSelect.replaceChildren(...nodes);
+    } else if (selection.requestKey !== null && !has(this.requestSelect, selection.requestKey)) {
+      // The list is open under the reader's hand: add the row rather than replace the list.
+      this.requestSelect.add(option(selection.requestKey, requestInBoard ? "Selected request" : "Selected request (not in the board)"));
     }
     this.requestSelect.value = selection.requestKey ?? "";
 
     const others = snapshot.entries
       .filter((entry) => entry.state === "finished" && entry.key !== selection.requestKey)
       .map((entry) => [entry.key, this.labelOf(entry, now)] as const);
-    const compareSignature = JSON.stringify(others);
-    if (compareSignature !== this.compareSignature && document.activeElement !== this.compareSelect) {
+    const compareSignature = JSON.stringify([others, selection.compareKey]);
+    const compareInBoard = selection.compareKey !== null && others.some(([key]) => key === selection.compareKey);
+    if (compareSignature !== this.compareSignature && !this.comparePicking) {
       this.compareSignature = compareSignature;
       const nodes = [option("", "None")];
       for (const [key, text] of others) nodes.push(option(key, text));
-      if (selection.compareKey !== null && !others.some(([key]) => key === selection.compareKey)) {
+      if (selection.compareKey !== null && !compareInBoard) {
         nodes.push(option(selection.compareKey, "Compared request (not in the board)"));
       }
       this.compareSelect.replaceChildren(...nodes);
+    } else if (selection.compareKey !== null && !has(this.compareSelect, selection.compareKey)) {
+      this.compareSelect.add(option(selection.compareKey, compareInBoard ? "Compared request" : "Compared request (not in the board)"));
     }
     this.compareSelect.value = selection.compareKey ?? "";
     this.compareSelect.disabled = others.length === 0 && selection.compareKey === null;
@@ -415,6 +515,7 @@ export class Inspector {
           "Choose a request to see its lifecycle. A reply in Chat, a row in Monitor and the list above all select the same request."
         )
       );
+      if (this.note !== null) this.body.append(div("panel-hint", this.note));
       return;
     }
     if (entry === null) {
@@ -500,14 +601,19 @@ export class Inspector {
 
     const measured = view.phases.filter((phase) => phase.ms !== null);
     const measuredMs = measured.reduce((sum, phase) => sum + (phase.ms ?? 0), 0);
-    const missing = view.phases.filter((phase) => phase.ms === null).map((phase) => phase.label);
+    // "To the first batch" is said only when both halves of it were measured.
+    const beforeBatch = view.phases.filter((phase) => phase.id === "queue" || phase.id === "prefill");
+    const toFirstBatch = beforeBatch.every((phase) => phase.ms !== null);
+    const missingBefore = beforeBatch.filter((phase) => phase.ms === null).map((phase) => phase.label);
     if (view.state === "finished" && measuredMs > 0) {
       const bar = div("lifecycle-bar");
       bar.setAttribute("role", "img");
       bar.setAttribute(
         "aria-label",
         measured.map((phase) => `${phase.label} ${formatMs(phase.ms)}`).join(", ") +
-          (missing.length > 0 ? `; no duration is reported for ${missing.join(" or ")}` : "")
+          (toFirstBatch
+            ? "; no duration is reported after the first batch"
+            : `; ${missingBefore.join(" and ")} not reported, so the time to the first batch is not known`)
       );
       for (const phase of measured) {
         const seg = div("lifecycle-seg lifecycle-seg-" + phase.id);
@@ -519,7 +625,9 @@ export class Inspector {
         bar,
         div(
           "inspector-note",
-          `Measured to the first batch: ${formatMs(measuredMs)}. The bar is drawn only from durations the server reports; nothing after the first batch has a reported duration.`
+          toFirstBatch
+            ? `Measured to the first batch: ${formatMs(measuredMs)} (queue wait and prefill). The bar is drawn only from durations the server reports; nothing after the first batch has a reported duration.`
+            : `Reported: ${measured.map((phase) => `${phase.label} ${formatMs(phase.ms)}`).join(", ")}. ${missingBefore.join(" and ")} ${missingBefore.length === 1 ? "was" : "were"} not reported, so the time to the first batch is not known. Nothing after the first batch has a reported duration.`
         )
       );
     } else if (view.state === "active") {
