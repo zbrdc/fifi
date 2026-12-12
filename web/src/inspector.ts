@@ -128,6 +128,17 @@ export class Inspector {
   private readonly compareHost: HTMLElement;
   private readonly statusLine: HTMLElement;
   private pickerSignature = "";
+  // Whether the browser can say if a list is open (`:open`). Where it can, that is the whole
+  // truth, including a list the reader dismissed without choosing anything. Where it cannot,
+  // the opening and closing events below stand in for it.
+  private static readonly tellsOpen: boolean = (() => {
+    try {
+      document.createElement("select").matches(":open");
+      return true;
+    } catch {
+      return false;
+    }
+  })();
   private compareSignature = "";
   // True while the reader has a list open, from the click or key that opens it until they
   // close it. Focus alone is not that: the panel moves the focus into the list when it opens,
@@ -265,24 +276,49 @@ export class Inspector {
     // The backdrop belongs to the narrow sheet only; crossing the breakpoint puts it right.
     window.matchMedia(NARROW).addEventListener("change", () => this.syncBackdrop());
     // A list that was left alone while the reader had it open is brought up to date when it
-    // closes.
-    const watchPicking = (select: HTMLSelectElement, set: (picking: boolean) => void): void => {
-      select.addEventListener("pointerdown", () => set(true));
-      select.addEventListener("keydown", (e) => {
-        if (e.key === " " || e.key === "Enter" || e.key === "F4" || (e.altKey && e.key.startsWith("Arrow"))) set(true);
-      });
-      select.addEventListener("change", () => set(false));
-      select.addEventListener("blur", () => {
+    // closes, whichever way it was closed. Where the browser reports `:open`, closing needs no
+    // event at all: the next refresh asks the list itself.
+    const watchPicking = (select: HTMLSelectElement, isPicking: () => boolean, set: (picking: boolean) => void): void => {
+      let closesOnClick = false;
+      const closed = (): void => {
         set(false);
         this.refresh();
+      };
+      select.addEventListener("pointerdown", () => {
+        // A press on a list that is open closes it; a press on a closed one opens it.
+        closesOnClick = isPicking();
+        set(true);
       });
+      select.addEventListener("click", () => {
+        if (!closesOnClick) return;
+        closesOnClick = false;
+        closed();
+      });
+      select.addEventListener("keydown", (e) => {
+        if (e.key === " " || e.key === "F4" || (e.altKey && e.key.startsWith("Arrow"))) set(true);
+        else if (e.key === "Escape") {
+          // Escape closes an open list and nothing else: the panel stays open behind it.
+          if (isPicking()) e.stopPropagation();
+          closed();
+        }
+      });
+      select.addEventListener("change", () => set(false));
+      select.addEventListener("blur", closed);
     };
-    watchPicking(this.requestSelect, (picking) => {
-      this.requestPicking = picking;
-    });
-    watchPicking(this.compareSelect, (picking) => {
-      this.comparePicking = picking;
-    });
+    watchPicking(
+      this.requestSelect,
+      () => this.isPicking(this.requestSelect, this.requestPicking),
+      (picking) => {
+        this.requestPicking = picking;
+      }
+    );
+    watchPicking(
+      this.compareSelect,
+      () => this.isPicking(this.compareSelect, this.comparePicking),
+      (picking) => {
+        this.comparePicking = picking;
+      }
+    );
     this.setTab(this.tab, false);
     this.selection.subscribe(() => {
       this.note = null;
@@ -440,6 +476,10 @@ export class Inspector {
     this.renderStatus(snapshot);
   }
 
+  private isPicking(select: HTMLSelectElement, remembered: boolean): boolean {
+    return Inspector.tellsOpen ? select.matches(":open") : remembered;
+  }
+
   private labelOf(entry: BoardEntry, now: number): string {
     const view = lifecycleOf(entry, now);
     const at = view.startedAtMs === null ? "" : clock(view.startedAtMs) + " · ";
@@ -451,10 +491,12 @@ export class Inspector {
       Array.from(select.options).some((o) => o.value === key);
     // A list the reader has open is left alone: a sweep that arrives while they are choosing
     // must not close the list under them. It catches up when they close it.
+    const requestPicking = this.isPicking(this.requestSelect, this.requestPicking);
+    const comparePicking = this.isPicking(this.compareSelect, this.comparePicking);
     const options = snapshot.entries.map((entry) => [entry.key, this.labelOf(entry, now)] as const);
     const signature = JSON.stringify([options, selection.requestKey]);
     const requestInBoard = selection.requestKey !== null && options.some(([key]) => key === selection.requestKey);
-    if (signature !== this.pickerSignature && !this.requestPicking) {
+    if (signature !== this.pickerSignature && !requestPicking) {
       this.pickerSignature = signature;
       const nodes = [option("", snapshot.entries.length === 0 ? "No requests yet" : "Choose a request…")];
       for (const [key, text] of options) nodes.push(option(key, text));
@@ -475,7 +517,7 @@ export class Inspector {
       .map((entry) => [entry.key, this.labelOf(entry, now)] as const);
     const compareSignature = JSON.stringify([others, selection.compareKey]);
     const compareInBoard = selection.compareKey !== null && others.some(([key]) => key === selection.compareKey);
-    if (compareSignature !== this.compareSignature && !this.comparePicking) {
+    if (compareSignature !== this.compareSignature && !comparePicking) {
       this.compareSignature = compareSignature;
       const nodes = [option("", "None")];
       for (const [key, text] of others) nodes.push(option(key, text));

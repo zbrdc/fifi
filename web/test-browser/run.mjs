@@ -14,6 +14,9 @@ import { stopChild } from "./cleanup.mjs";
 const PORT = 4319;
 const BASE = `http://127.0.0.1:${PORT}`;
 const failures = [];
+// Run with this set to take the pickers' fallback path: the browser is made to report no
+// `:open` state, so the panel goes by its opening and closing events instead.
+const noOpenState = process.env.FIFI_BROWSER_TEST_NO_OPEN_STATE === "1";
 const requests = new Set();
 const check = (name, ok, detail = "") => {
   console.log((ok ? "PASS " : "FAIL ") + name + (detail ? " :: " + detail : ""));
@@ -35,12 +38,16 @@ const ENGINE_E1 = { id: "e1", model: "fake", family: "qwen3_6_35b_a3b", state: "
           disk_bytes: 8 * 1024 ** 3, slots_per_layer: 8 } };
 const ENGINE_E2 = { ...ENGINE_E1, id: "e2", model: "fake2", queued: 0, scheduler: { ...ENGINE_E1.scheduler, live: 0, queued: 0 } };
 const systemEngines = () => (secondEngine ? [ENGINE_E1, ENGINE_E2] : [ENGINE_E1]);
+// The second the chat reply's head was created, as the server reports it.
+const createdSecond = Math.floor(now / 1000) * 1000;
+let liveStartedAt = now;
 const ACTIVE = {
   request_id: "r-live", model: "fake", engine: "e1", session: "web-live", phase: "decode",
   prompt_tokens: 50, completion_tokens: 7, started_at_ms: now,
 };
 const ROW = {
-  model: "fake", engine: "e1", session: "web-test", started_at_ms: now, stream: true,
+  // Started before the reply's second, so that the ring holds a request older than the reply.
+  model: "fake", engine: "e1", session: "web-test", started_at_ms: createdSecond - 7000, stream: true,
   status: 200, outcome: "ok", error_code: null, finish_reason: "stop",
   prompt_tokens: 100, completion_tokens: 20, reused_tokens: 10,
   queue_wait_ms: 3, prefill_ms: 40, time_to_first_token_ms: 120, decode_tokens_per_second: 55.5,
@@ -62,11 +69,22 @@ const CHAT_ROW = {
   prompt_tokens: 10, completion_tokens: 5, reused_tokens: 0,
   queue_wait_ms: 2, prefill_ms: 30, time_to_first_token_ms: 90, decode_tokens_per_second: 25,
 };
-// The same id on a request that started a minute ago: what the server's counter hands out
-// again after a restart, and not the reply's request.
-const CHAT_ROW_REUSED = { ...CHAT_ROW, session: "web-reused", started_at_ms: now - 60_000 };
+// The reply's id on requests the server handed it again after a restart. A fast restart reuses
+// the id inside the reply's own second, and the ring of a new run holds nothing older than the
+// reply; a slower one shows a request that started after the reply was created.
+const FAST_REUSE = { ...CHAT_ROW, session: "web-fast", started_at_ms: createdSecond + 200 };
+const LATE_REUSE = { ...CHAT_ROW, session: "web-late", started_at_ms: createdSecond + 5000 };
+// The reply's own request, logged half a minute before its head was created.
+const CHAT_ROW_DELAYED = { ...CHAT_ROW, session: "web-delayed", started_at_ms: createdSecond - 30_000 };
+// A third finished row, served only while the picker check is running.
+const THIRD_ROW = { ...ROW2, request_id: "r-third", session: "web-third", started_at_ms: createdSecond - 9000 };
 let chatRow = 0;
 let extraRow = false;
+let thirdRow = false;
+// While holdRequests is set, one board request is parked until the test releases it, so that a
+// request can stay in flight across a recovery.
+let holdRequests = false;
+let heldBoard = null;
 let requestsRefuse = false;
 let refusedPolls = 0;
 let pollsAtFirstRefusal = 0;
@@ -316,10 +334,16 @@ try {
           refusedPolls += 1;
           if (refusedPolls === 1) pollsAtFirstRefusal = recentPoll;
           respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
+        } else if (holdRequests && heldBoard === null) {
+          heldBoard = respond;
         } else {
-          const requests = chatRow === 2 ? [CHAT_ROW] : chatRow === 1 ? [CHAT_ROW_REUSED] : extraRow ? [ROW, ROW2] : [ROW];
-          respond(200, "application/json", JSON.stringify({ requests, active: [ACTIVE] }));
+          const requests = chatRow === 1 ? [FAST_REUSE] : chatRow === 2 ? [LATE_REUSE, ROW] : chatRow === 3 ? [CHAT_ROW, ROW]
+            : chatRow === 4 ? [CHAT_ROW_DELAYED, ROW] : chatRow === 5 ? [ROW] : extraRow ? [ROW, ROW2] : [ROW];
+          const rows = thirdRow ? [...requests, THIRD_ROW] : requests;
+          respond(200, "application/json", JSON.stringify({ requests: rows, active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] }));
         }
+      } else if (new URL(request.url).pathname === "/v1/web-session") {
+        respond(204, "application/json", "");
       } else {
         const hit = stub(request.url);
         if (hit) respond(200, "application/json", JSON.stringify(hit.body));
@@ -335,7 +359,8 @@ try {
   await send("Fetch.enable", { patterns: [{ urlPattern: BASE + "/v1/*" }, { urlPattern: BASE + "/health" }, { urlPattern: BASE + "/ready" }, { urlPattern: BASE + "/metrics" }] });
   await send("Page.addScriptToEvaluateOnNewDocument", {
     // The saved status-bar choice survives a reload, as it does in a real browser.
-    source: "(() => { const prev = JSON.parse(localStorage.getItem('fifi-settings') || '{}'); localStorage.setItem('fifi-settings', JSON.stringify({theme:'system', model:'fake', inspectorOpen:false, statusBar: prev.statusBar === true, drawer:{temperature:null,topP:null,topK:null,maxTokens:2048,thinking:'default',systemMessage:'',recordTrace:false}})); })();",
+    source: (noOpenState ? "(() => { const real = Element.prototype.matches; Element.prototype.matches = function (selector) { if (selector === ':open') throw new SyntaxError('unsupported'); return real.call(this, selector); }; })(); " : "")
+      + "(() => { const prev = JSON.parse(localStorage.getItem('fifi-settings') || '{}'); localStorage.setItem('fifi-settings', JSON.stringify({theme:'system', model:'fake', inspectorOpen:false, statusBar: prev.statusBar === true, drawer:{temperature:null,topP:null,topK:null,maxTokens:2048,thinking:'default',systemMessage:'',recordTrace:false}})); })();",
   });
   // Test-only probe, injected before the application loads:
   // - it records what the pipeline reports about itself (why a request was started, which
@@ -626,26 +651,34 @@ try {
   check("message copy action", await evaluate("[...document.querySelectorAll('.msg-copy')].some(b => b.textContent === 'Copy')"));
   check("regenerate action", await evaluate("[...document.querySelectorAll('.msg-copy')].some(b => b.textContent === 'Regenerate')"));
 
-  // The reply's request is the shell's request, and only while the server's start time for the
-  // request is the reply's own: the server numbers its requests from one when it starts.
-  chatRow = 1;
-  const firstLook = await evaluate(`(() => {
-    [...document.querySelectorAll('.msg-copy')].find(b => b.textContent === 'Inspect request').click();
-    return { value: document.querySelector('#inspector-request').value, pane: document.querySelector('#inspector-pane-request').textContent };
-  })()`);
-  check("a reply's request the server has not shown is named, not guessed",
-    firstLook.value === '' && firstLook.pane.includes("The server has not shown this reply's request yet."));
-  await waitFor(() => evaluate("document.querySelector('#inspector-pane-request').textContent.includes('reused this reply')"), "reused id", 20000);
-  check("an id the server has reused for another request is not shown as the reply's", await evaluate(`(() => {
-    return document.querySelector('#inspector-request').value === '' && document.querySelector('#inspector-pane-request .lifecycle-phases') === null;
-  })()`));
-  chatRow = 2;
-  await evaluate("[...document.querySelectorAll('.msg-copy')].find(b => b.textContent === 'Inspect request').click(); true");
-  await waitFor(() => evaluate("document.querySelector('#inspector-request').value === 'r-chat' && document.querySelector('#inspector-pane-request .lifecycle-phases') !== null"), "the reply's request arrives", 20000);
-  check("the reply's request arrives in the inspector with its measured phases", await evaluate(`(() => {
+  // A reply names its request only by an id the server numbers from one each time it starts,
+  // so the reply is held until a fresh sweep, and what that sweep's ring shows decides: a
+  // request from before the reply says the server has not restarted since.
+  const inspectReply = "[...document.querySelectorAll('.msg-copy')].find(b => b.textContent === 'Inspect request').click(); true";
+  const replyState = async (mode, wanted) => {
+    chatRow = mode;
+    // The click and the look at what it did are one evaluation, so that the sweep the click
+    // starts cannot land in between.
+    const first = await evaluate(`(() => { ${inspectReply}; return { value: document.querySelector('#inspector-request').value, pane: document.querySelector('#inspector-pane-request').textContent }; })()`);
+    await waitFor(() => evaluate(`document.querySelector('#inspector-pane-request').textContent.includes(${JSON.stringify(wanted)})`), "reply: " + wanted, 20000);
+    return { first, last: await evaluate("({ value: document.querySelector('#inspector-request').value, phases: document.querySelector('#inspector-pane-request .lifecycle-phases') !== null })") };
+  };
+  const heldFirst = (r) => r.first.value === '' && r.first.pane.includes("Waiting for the server's next answer to confirm this reply's request.");
+  const noneShown = (r) => heldFirst(r) && r.last.value === '' && !r.last.phases;
+
+  const fast = await replyState(1, "this page cannot tell");
+  check("a reply is held for the next sweep, and an id reused inside the reply's own second is not shown as the reply's request", noneShown(fast));
+  const late = await replyState(2, "started after the reply was created");
+  check("an id the server has reused for a request that started later is not shown as the reply's", noneShown(late));
+  const gone = await replyState(5, "do not include this reply's request");
+  check("a reply whose request the server's ring no longer holds is not shown from retained history", noneShown(gone));
+  const delayed = await replyState(4, "10 (0 reused)");
+  check("a reply head created long after its request was logged still resolves to that request", delayed.last.value === 'r-chat' && delayed.last.phases);
+  const normal = await replyState(3, "10 (0 reused)");
+  check("the reply's request arrives in the inspector with its measured phases", heldFirst(normal) && normal.last.value === 'r-chat' && normal.last.phases && await evaluate(`(() => {
     const pane = document.querySelector('#inspector-pane-request');
     return pane.textContent.includes('10 (0 reused)') && pane.textContent.includes('30 ms') && pane.textContent.includes('25.0 tok/s')
-      && !pane.textContent.includes('reused this reply');
+      && !pane.textContent.includes('cannot tell');
   })()`));
   chatRow = 0;
   await evaluate("document.querySelector('.inspector-head .btn-icon').click(); true");
@@ -1394,6 +1427,46 @@ try {
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
   await waitFor(() => evaluate(`!window.matchMedia('(max-width: 1179px)').matches && !document.querySelector('.inspector-backdrop').classList.contains('open')`), "wide again", 10000);
 
+  // A list the reader leaves open is not rebuilt under their hand; once they close it, however
+  // they close it, the sweeps it missed are applied without the list losing the focus.
+  const picker = "#inspector-compare";
+  const hasThird = `[...document.querySelector('${picker}').options].some((o) => o.value === 'r-third')`;
+  const pressPicker = async () => {
+    await evaluate(`document.querySelector('${picker}').scrollIntoView({ block: 'center' }); true`);
+    const r = JSON.parse(await evaluate(`(() => { const el = document.querySelector('${picker}'); const r = el.getBoundingClientRect(); const x = r.left + r.width / 2; const y = r.top + r.height / 2; return JSON.stringify({ x, y, hit: document.elementFromPoint(x, y) === el }); })()`));
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: r.x, y: r.y });
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: r.x, y: r.y, button: "left", buttons: 1, clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: r.x, y: r.y, button: "left", buttons: 0, clickCount: 1 });
+    await sleep(400);
+    return r.hit;
+  };
+  const pollsBeforePicker = recentPoll;
+  thirdRow = true;
+  if (noOpenState) {
+    await evaluate(`document.querySelector('${picker}').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); true`);
+    await waitFor(() => recentPoll >= pollsBeforePicker + 4, "sweeps while the list is open", 30000);
+    const leftAlone = !(await evaluate(hasThird));
+    await evaluate(`document.querySelector('${picker}').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); true`);
+    await waitFor(() => evaluate(hasThird), "the list catches up once it is closed", 20000);
+    check("with no :open state, a list closed with Escape is brought up to date", leftAlone);
+  } else {
+    const hit = await pressPicker();
+    const opened = await evaluate(`document.querySelector('${picker}').matches(':open')`);
+    await waitFor(() => recentPoll >= pollsBeforePicker + 4, "sweeps while the list is open", 30000);
+    const leftAlone = !(await evaluate(hasThird));
+    // Escape dismisses the list without choosing anything.
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await sleep(400);
+    const closed = !(await evaluate(`document.querySelector('${picker}').matches(':open')`));
+    const panelOpen = await evaluate("document.querySelector('#app').classList.contains('inspector-open')");
+    await waitFor(() => evaluate(hasThird), "the list catches up once it is closed", 20000);
+    check("a list dismissed with Escape is brought up to date, and keeps the focus and the panel",
+      hit && opened && leftAlone && closed && panelOpen && await evaluate(`document.activeElement === document.querySelector('${picker}')`),
+      `hit=${hit} opened=${opened} leftAlone=${leftAlone} closed=${closed} panel=${panelOpen}`);
+  }
+  thirdRow = false;
+
   // An in-flight request chosen in Monitor, by its server id.
   await evaluate(`document.querySelector('.monitor-tab[data-tab="overview"]').click(); true`);
   await waitFor(() => evaluate("!!document.querySelector('.req-inspect[data-request=\"r-live\"]')"), "active request row");
@@ -1404,6 +1477,23 @@ try {
     return pane.querySelectorAll('.lifecycle-seg').length === 1 && pane.querySelectorAll('.basis-measured').length === 0
       && pane.querySelectorAll('.basis-missing').length === 4;
   })()`));
+
+  // Monitor and the board do not sweep together, and the server hands ids out again when it
+  // restarts. A row whose id the board still reports with another start time is not selected
+  // from that stale answer: it waits for the next sweep, which shows the row's own request.
+  liveStartedAt = now + 60_000;
+  await waitFor(() => evaluate("document.querySelector('#inspector-request').value === ''"), "the board has seen the changed start", 20000);
+  await evaluate("document.querySelector('.inspector-head .btn-icon').click(); true");
+  liveStartedAt = now;
+  const monitorPolls = recentPoll;
+  await waitFor(() => recentPoll >= monitorPolls + 2, "Monitor has refreshed on the new row", 20000);
+  // The click and the look at what it did are one evaluation, so that the sweep the click
+  // starts cannot land in between.
+  const stale = await evaluate(`(() => { document.querySelector('.req-inspect[data-request="r-live"]').click(); return { value: document.querySelector('#inspector-request').value, pane: document.querySelector('#inspector-pane-request').textContent }; })()`);
+  check("a Monitor row whose id the board still reports with another start is not selected yet",
+    stale.value === '' && stale.pane.includes("Waiting for the server's next answer to confirm this row's request."));
+  await waitFor(() => evaluate("document.querySelector('#inspector-request').value === 'r-live' && document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "the row's own request", 20000);
+  check("the next sweep shows the row's own request", true);
 
   // A refused key is a terminal failure of the board: named, not retried in a loop, history kept.
   // Monitor fetches the same endpoint on its own refresh, so the two checks below leave it:
@@ -1418,8 +1508,10 @@ try {
     const status = document.querySelector('.inspector-status').textContent;
     const retained = document.querySelector('#inspector-request').options.length - 1;
     // The request that was in flight when the sweep failed is no longer drawn as in flight.
+    // What is retained is what the last sweep showed: the in-flight request, the row without
+    // a server id and the cancelled row.
     const pane = document.querySelector('#inspector-pane-request').textContent;
-    return status.includes('the API key was refused') && status.includes(retained + ' retained requests are history') && retained === 4
+    return status.includes('the API key was refused') && status.includes(retained + ' retained requests are history') && retained === 3
       && pane.includes('not visible') && !pane.includes('In flight in');
   })()`));
 
@@ -1437,15 +1529,47 @@ try {
   requestsRefuse = false;
   serverVersion = "test-2";
   await waitFor(() => evaluate("document.querySelector('.inspector-status')?.dataset.state === 'ok'"), "board restarted", 20000);
-  await sleep(1500);
-  const pollsAtClose = recentPoll;
   const statusAtClose = await evaluate("document.querySelector('.inspector-status').textContent");
   await evaluate("document.querySelector('.inspector-head .btn-icon').click(); true");
-  await sleep(6500);
+  // Any request that was already on its way when the panel closed is waited out first; the
+  // count must then stay put across more than a full polling interval.
+  let quiet = 0;
+  for (let i = 0; i < 60 && quiet < 3; i += 1) {
+    const seen = recentPoll;
+    await sleep(500);
+    quiet = recentPoll === seen ? quiet + 1 : 0;
+  }
+  const pollsAtClose = recentPoll;
+  await sleep(7000);
   check("the board is not polled while the inspector is closed", recentPoll === pollsAtClose && await evaluate(`(() => {
     return !document.querySelector('#app').classList.contains('inspector-open')
       && document.querySelector('.inspector-status').textContent === ${JSON.stringify(statusAtClose)};
   })()`));
+
+  // A recovery must not be lost behind an answer to a request that was sent before it: that
+  // request is abandoned, and its late answer does not stop the board. A key the server accepts
+  // is such a recovery, and it takes effect at once, while the board's request is still in
+  // flight; the refusal that answers that request comes back inside the poller's own timeout.
+  await evaluate("document.querySelector('#drawer-button').click(); true");
+  await evaluate("document.querySelector('#inspector-tab-request').click(); true");
+  holdRequests = true;
+  await waitFor(() => heldBoard !== null, "the board's request is parked", 20000);
+  const pollsWhenParked = recentPoll;
+  await evaluate(`(() => {
+    document.querySelector('#auth-trigger').click();
+    const input = document.querySelector('#auth-bar-input');
+    input.value = 'harness-key';
+    document.querySelector('#auth-bar').requestSubmit();
+    return true;
+  })()`);
+  holdRequests = false;
+  const askedAgain = await waitFor(() => recentPoll > pollsWhenParked, "the board has asked again", 2500).then(() => true, () => false);
+  const release = heldBoard;
+  heldBoard = null;
+  release(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
+  await sleep(7000);
+  check("a recovery is not lost behind an answer to a request that was sent before it",
+    askedAgain && recentPoll > pollsWhenParked + 1 && await evaluate("document.querySelector('.inspector-status')?.dataset.state === 'ok'"));
   await evaluate(`document.querySelector('.nav a[data-view="monitor"]').click(); true`);
   await waitFor(() => evaluate("!document.querySelector('#view-monitor').hidden"), "monitor view again");
 

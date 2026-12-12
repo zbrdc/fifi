@@ -332,3 +332,65 @@ test("an in-flight row that reuses a finished id with another start time starts 
   strictEqual(snapshot.entries.length, 1);
   strictEqual(snapshot.entries[0]?.state, "active");
 });
+
+test("an id that comes back with another start time after the request was lost is a new server run", () => {
+  const board = new RequestBoard();
+  board.ingest({ requests: [], active: [active("r1", { started_at_ms: 1000 })] }, 100);
+  // The request leaves the server's view: nothing is known about how it ended.
+  board.ingest({ requests: [], active: [] }, 200);
+  strictEqual(board.get("r1")?.state, "lost");
+  const before = board.snapshot().generation;
+  // The server was restarted and hands out the same id again.
+  board.ingest({ requests: [], active: [active("r1", { started_at_ms: 9000 })] }, 300);
+  ok(board.snapshot().generation > before);
+  strictEqual(board.get("r1")?.state, "active");
+  strictEqual(board.get("r1")?.startMs, 9000);
+});
+
+test("an id that comes back with another start time after a failed sweep is a new server run", () => {
+  const board = new RequestBoard();
+  board.ingest({ requests: [], active: [active("r1", { started_at_ms: 1000 })] }, 100);
+  board.fail(200, "network");
+  strictEqual(board.get("r1")?.state, "lost");
+  const before = board.snapshot().generation;
+  board.ingest({ requests: [], active: [active("r1", { started_at_ms: 9000 })] }, 300);
+  ok(board.snapshot().generation > before);
+  strictEqual(board.get("r1")?.startMs, 9000);
+});
+
+test("a lost request that comes back with the same start time is the same request", () => {
+  const board = new RequestBoard();
+  board.ingest({ requests: [], active: [active("r1", { started_at_ms: 1000 })] }, 100);
+  board.fail(200, "network");
+  const before = board.snapshot().generation;
+  board.ingest({ requests: [], active: [active("r1", { started_at_ms: 1000 })] }, 300);
+  strictEqual(board.snapshot().generation, before);
+  strictEqual(board.get("r1")?.state, "active");
+});
+
+test("a finished row without an id that is sent again does not take a second in-flight request", () => {
+  const board = new RequestBoard();
+  // Two requests in flight that nothing tells apart: same start, model, engine and session.
+  board.ingest({ requests: [], active: [active("r1"), active("r2")] }, 100);
+  const row = recent(null);
+  board.ingest({ requests: [row], active: [active("r2")] }, 200);
+  strictEqual(board.get("r1")?.state, "finished");
+  strictEqual(board.get("r2")?.state, "active");
+  // The same finished row again: it is the first request's, not the second's.
+  board.ingest({ requests: [row], active: [active("r2")] }, 300);
+  strictEqual(board.get("r1")?.state, "finished");
+  strictEqual(board.get("r2")?.state, "active");
+  strictEqual(board.snapshot().entries.length, 2);
+});
+
+test("expiry takes a request out of the published lists", () => {
+  const board = new RequestBoard({ ttlMs: 1000 });
+  board.ingest({ requests: [recent("r1")], active: [active("r2", { started_at_ms: 2000 })] }, 100);
+  strictEqual(board.snapshot().activeKeys.length, 1);
+  strictEqual(board.snapshot().recentKeys.length, 1);
+  board.expire(5000);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.entries.length, 0);
+  deepStrictEqual([...snapshot.activeKeys], []);
+  deepStrictEqual([...snapshot.recentKeys], []);
+});

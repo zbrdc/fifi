@@ -39,6 +39,10 @@ export interface BoardEntry {
   /** What says that a finished row without an id is this request: the identity of the in-flight
    *  row this page saw. Kept after that row is gone, so the match survives the sweeps in between. */
   activeIdentity: string | null;
+  /** The server's start time for the request, kept from the first row seen for it. It is not
+   *  lost when the live row is: a request that left the server's view and comes back under the
+   *  same id with another start time is another request. */
+  startMs: number | null;
   /** When this page first saw the request. */
   firstSeenMs: number;
   /** When this page last saw a row for it. */
@@ -113,8 +117,7 @@ function sameRow(a: RecentRequest, b: RecentRequest): boolean {
 }
 
 function startOf(entry: BoardEntry): number {
-  const row = entry.recent ?? entry.active;
-  return (row === null ? null : startedOf(row)) ?? entry.firstSeenMs;
+  return entry.startMs ?? entry.firstSeenMs;
 }
 
 export class RequestBoard {
@@ -159,6 +162,7 @@ export class RequestBoard {
         active: row,
         recent: before?.recent ?? null,
         activeIdentity: identityOf(row),
+        startMs: startedOf(row) ?? before?.startMs ?? null,
         firstSeenMs: before?.firstSeenMs ?? at,
         lastSeenMs: at,
         finishedAtMs: before?.finishedAtMs ?? null,
@@ -181,6 +185,7 @@ export class RequestBoard {
         active: null,
         recent: unchanged ? previous : row,
         activeIdentity: before?.activeIdentity ?? null,
+        startMs: before?.startMs ?? startedOf(row),
         firstSeenMs: before?.firstSeenMs ?? at,
         lastSeenMs: at,
         finishedAtMs: before?.finishedAtMs ?? at,
@@ -281,16 +286,10 @@ export class RequestBoard {
     // identity is kept after the in-flight row is gone, so the match survives the sweeps
     // between the two, and a failed one.
     const identity = identityOf(row);
-    const fromActive = [...this.entries.values()].find(
-      (entry) =>
-        entry.recent === null &&
-        entry.activeIdentity === identity &&
-        (!seen.has(entry.key) || seenActive.has(entry.key))
-    );
-    if (fromActive !== undefined) return fromActive.key;
-    // Otherwise it is matched to the retained row that is the same recorded row, so that a
-    // sweep which brings it again does not make a second entry of it.
     const content = JSON.stringify(row);
+    // A finished row that is already retained as the same recorded row is that request. This is
+    // checked first, so that a row the server sends again cannot be taken for the request of
+    // another row still in flight that happens to have the same identity.
     const same = [...this.entries.values()].find(
       (entry) =>
         !seen.has(entry.key) &&
@@ -299,6 +298,17 @@ export class RequestBoard {
         JSON.stringify(entry.recent) === content
     );
     if (same !== undefined) return same.key;
+    // Otherwise the row is matched to the request this page saw in flight (same start, model,
+    // engine and session; token counts are not part of it because they keep growing in flight)
+    // when no finished row has claimed that request yet. The identity is kept after the
+    // in-flight row is gone, so the match survives the sweeps between the two, and a failed one.
+    const fromActive = [...this.entries.values()].find(
+      (entry) =>
+        entry.recent === null &&
+        entry.activeIdentity === identity &&
+        (!seen.has(entry.key) || seenActive.has(entry.key))
+    );
+    if (fromActive !== undefined) return fromActive.key;
     this.synthetic += 1;
     return `r:${signatureOf(row)}#${this.synthetic}`;
   }
@@ -306,9 +316,8 @@ export class RequestBoard {
   /** Whether this sweep carries a row whose id is already retained with another start time. */
   private restarted(body: RecentRequestBody): boolean {
     const differs = (row: RecentRequest | ActiveRequest, entry: BoardEntry): boolean => {
-      const before = startedOf(entry.recent ?? entry.active ?? row);
       const now = startedOf(row);
-      return before !== null && now !== null && before !== now;
+      return now !== null && entry.startMs !== null && entry.startMs !== now;
     };
     for (const row of [...(body.active ?? []), ...body.requests]) {
       const id = idOf(row);
@@ -334,7 +343,7 @@ export class RequestBoard {
         this.dropped++;
       }
     }
-    if (this.entries.size <= this.capacity) return;
+    if (this.entries.size > this.capacity) {
     // What the current sweep carried is kept in preference to history, and a request that is
     // in flight in preference to one that has finished; the oldest goes first within each.
     const rank = (entry: BoardEntry): number[] => [
@@ -356,6 +365,10 @@ export class RequestBoard {
       this.entries.delete(entry.key);
       this.dropped++;
     }
+    }
+    // What is published is what is retained, whatever took a request out.
+    this.activeKeys = this.activeKeys.filter((key) => this.entries.has(key));
+    this.recentKeys = this.recentKeys.filter((key) => this.entries.has(key));
   }
 
   private emit(): void {

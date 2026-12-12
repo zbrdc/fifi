@@ -10,7 +10,7 @@ import { Inspector } from "./inspector";
 import type { MonitorInspectTarget } from "./monitor";
 import { MetricsController } from "./metrics/controller";
 import { MetricsPoller } from "./metrics/poller";
-import { RequestBoard, parseBoardText, type BoardEntry } from "./requests/board";
+import { RequestBoard, parseBoardText, type BoardSnapshot } from "./requests/board";
 import { SelectionStore } from "./selection";
 import {
   LiveStore,
@@ -259,7 +259,11 @@ function main(): void {
   // just accepted, or a different server build (see applySnapshot and the auth bar).
   function restartBoard(): void {
     boardTerminal = false;
-    if (boardWanted) boardPoller.start();
+    if (!boardWanted) return;
+    // An answer to a request sent before the recovery must not stop the board again: it is
+    // abandoned, and the next request carries the new key or goes to the new build.
+    boardPoller.stop();
+    boardPoller.start();
   }
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) boardPoller.invalidate();
@@ -747,18 +751,20 @@ function main(): void {
     trace: "Token trace",
     about: "About",
   };
-  // A finished row from an older build carries no id, so it cannot be named before the board
-  // has seen it; a chat reply's id is this reply's only while the server's start time for the
-  // request is the reply's own, because the server numbers its requests from one when it
-  // starts. Either is held until the next successful sweep, which is when it can be resolved,
-  // and is dropped the moment the reader chooses something else.
-  type Pending = { kind: "row"; row: RecentRequest } | { kind: "reply"; id: string; created: number };
-  let pending: Pending | null = null;
+  // What the reader asked for before the board could name it, held until the next successful
+  // sweep: a finished row from an older build that carries no id, a Monitor row whose id the
+  // board does not (yet) report with the row's start time, or a chat reply's id. It is dropped
+  // the moment the reader chooses something else, and only a sweep that succeeded resolves it.
+  type Held =
+    | { kind: "row"; row: RecentRequest }
+    | { kind: "target"; requestId: string; startedAtMs: number | null }
+    | { kind: "reply"; id: string; created: number };
+  let held: Held | null = null;
   let lastRequestKey = selection.snapshot().requestKey;
   selection.subscribe((next) => {
     if (next.requestKey === lastRequestKey) return;
     lastRequestKey = next.requestKey;
-    pending = null;
+    held = null;
   });
   let boardGeneration = board.snapshot().generation;
   board.subscribe((snapshot) => {
@@ -770,52 +776,90 @@ function main(): void {
       selection.selectRequest(null);
       selection.selectCompare(null);
     }
-    if (pending === null || snapshot.error !== null) return;
-    const held = pending;
-    pending = null;
-    if (held.kind === "row") {
-      const key = board.resolve(held.row);
-      selection.selectRequest(key);
-      if (key === null) inspector.setNote("This request is no longer in the server's recent requests.");
-      return;
-    }
-    const entry = board.get(held.id);
-    if (replyIsRequest(entry, held.created)) {
-      selection.selectRequest(held.id);
-    } else {
-      selection.selectRequest(null);
-      inspector.setNote(
-        entry === null
-          ? "The server's recent requests do not include this reply's request."
-          : "The server has reused this reply's id for a different request since the reply was sent; that request is not this reply's."
-      );
-    }
+    if (held === null || snapshot.error !== null) return;
+    const asked = held;
+    held = null;
+    const verdict = resolveHeld(asked, snapshot);
+    selection.selectRequest(verdict.key);
+    if (verdict.note !== null) inspector.setNote(verdict.note);
   });
-  // A reply belongs to the request whose server start time is its own creation time.
-  const REPLY_START_TOLERANCE_MS = 5_000;
-  function replyIsRequest(entry: BoardEntry | null, created: number): boolean {
-    const started = (entry?.recent ?? entry?.active ?? null)?.started_at_ms;
-    return typeof started === "number" && Math.abs(started - created * 1000) <= REPLY_START_TOLERANCE_MS;
-  }
-  function inspectFromReply(replyId: string, created: number): void {
-    const entry = board.get(replyId);
-    if (replyIsRequest(entry, created)) {
-      inspector.open({ tab: "request", requestKey: replyId });
-      return;
+
+  /** What the sweep that has just landed says about what was held. */
+  function resolveHeld(asked: Held, snapshot: BoardSnapshot): { key: string | null; note: string | null } {
+    if (asked.kind === "row") {
+      const key = board.resolve(asked.row);
+      return { key, note: key === null ? "This request is no longer in the server's recent requests." : null };
     }
-    inspector.open({
-      tab: "request",
-      requestKey: null,
-      note:
-        entry === null
-          ? "The server has not shown this reply's request yet."
-          : "The server's id for this reply currently names a different request.",
+    if (asked.kind === "target") {
+      const entry = board.get(asked.requestId);
+      if (entry !== null && asked.startedAtMs !== null && entry.startMs === asked.startedAtMs) {
+        return { key: asked.requestId, note: null };
+      }
+      if (entry === null) return { key: null, note: "The server's recent requests do not include this row's request." };
+      if (asked.startedAtMs === null || entry.startMs === null) {
+        return {
+          key: null,
+          note: "This row carries no start time, so this page cannot tell whether the request the server reports under its id is the row's.",
+        };
+      }
+      return {
+        key: null,
+        note: "The server now reports a different request under this row's id: the row is from before the server was restarted.",
+      };
+    }
+    // A reply's id names its request only within the server run that sent the reply, because
+    // the counter starts again when the server restarts. The sweep that has just landed says
+    // which run the server is in. If its ring still holds a request that started before the
+    // reply was created, the server has not restarted since: such a request could not be in
+    // the ring of a newer run. The reply and the ring are then from one run, where an id is
+    // never handed out twice, and the ring's row under the reply's id is the reply's request.
+    const entry = board.get(asked.id);
+    if (entry === null || !(snapshot.activeKeys.includes(asked.id) || snapshot.recentKeys.includes(asked.id))) {
+      return { key: null, note: "The server's recent requests do not include this reply's request." };
+    }
+    const started = entry.startMs;
+    if (started === null) {
+      return {
+        key: null,
+        note: "The server's row for this reply's id carries no start time, so this page cannot tell whether it is the reply's request.",
+      };
+    }
+    const createdMs = asked.created * 1000;
+    if (started >= createdMs + 1000) {
+      return {
+        key: null,
+        note: "The server's id for this reply now names a request that started after the reply was created. That is not this reply's request.",
+      };
+    }
+    const older = [...snapshot.activeKeys, ...snapshot.recentKeys].some((key) => {
+      const start = board.get(key)?.startMs ?? null;
+      return start !== null && start < createdMs;
     });
-    pending = { kind: "reply", id: replyId, created };
+    if (older) return { key: asked.id, note: null };
+    return {
+      key: null,
+      note: "The server's id for this reply names a request that started in the same second the reply was created, and the server's ring holds nothing older. It may be the reply's request, or one of a server that was restarted in that second; this page cannot tell, so nothing is selected.",
+    };
+  }
+
+  function inspectFromReply(replyId: string, created: number): void {
+    // Never resolved against what the board already holds: the server may have restarted since
+    // its last sweep, and only a fresh answer can say which run the id belongs to now.
+    inspector.open({ tab: "request", requestKey: null, note: "Waiting for the server's next answer to confirm this reply's request." });
+    held = { kind: "reply", id: replyId, created };
   }
   function inspectFromMonitor(target: MonitorInspectTarget): void {
     if (target.requestId !== null) {
-      inspector.open({ tab: "request", requestKey: target.requestId });
+      // The id alone does not say which request the row is: the server hands ids out again when
+      // it restarts, and Monitor and the board do not sweep together. It is selected at once
+      // only when the board's request under that id is the row's, start time included.
+      const entry = board.get(target.requestId);
+      if (entry !== null && target.startedAtMs !== null && entry.startMs === target.startedAtMs) {
+        inspector.open({ tab: "request", requestKey: target.requestId });
+        return;
+      }
+      inspector.open({ tab: "request", requestKey: null, note: "Waiting for the server's next answer to confirm this row's request." });
+      held = { kind: "target", requestId: target.requestId, startedAtMs: target.startedAtMs };
       return;
     }
     if (target.row === null) {
@@ -828,7 +872,7 @@ function main(): void {
       return;
     }
     inspector.open({ tab: "request", requestKey: null, note: "The server has not shown this request since the inspector was opened." });
-    pending = { kind: "row", row: target.row };
+    held = { kind: "row", row: target.row };
   }
   const monitor = new MonitorView(el<HTMLElement>("view-monitor"), {
     selection,

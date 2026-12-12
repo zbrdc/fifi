@@ -44,6 +44,10 @@ export type MonitorData = PanelData;
 export interface MonitorInspectTarget {
   /** The server's id for the request, when the row carries one. */
   requestId: string | null;
+  /** The server's start time for the request as Monitor received it, when the row carries one.
+   *  With the id it says which request the row is: the server hands ids out again when it
+   *  restarts. */
+  startedAtMs: number | null;
   /** The finished row as Monitor received it, for a row that carries no id. */
   row: RecentRequest | null;
 }
@@ -1130,7 +1134,13 @@ export class MonitorView {
   private activeRow(row: ActiveRequest): HTMLTableRowElement {
     const tr = document.createElement("tr");
     tr.className = "req-row-clickable";
-    tr.addEventListener("click", () => this.hooks.onInspectRequest?.({ requestId: row.request_id, row: null }));
+    tr.addEventListener("click", () =>
+      this.hooks.onInspectRequest?.({
+        requestId: row.request_id,
+        startedAtMs: typeof row.started_at_ms === "number" ? row.started_at_ms : null,
+        row: null,
+      })
+    );
     const phase = document.createElement("td");
     const inspect = document.createElement("button");
     inspect.type = "button";
@@ -1365,7 +1375,13 @@ export class MonitorView {
     const tr = document.createElement("tr");
     tr.className = "req-row-clickable";
     const key = row.request_id ?? JSON.stringify(row);
-    tr.addEventListener("click", () => this.hooks.onInspectRequest?.({ requestId: row.request_id ?? null, row }));
+    tr.addEventListener("click", () =>
+      this.hooks.onInspectRequest?.({
+        requestId: row.request_id ?? null,
+        startedAtMs: typeof row.started_at_ms === "number" ? row.started_at_ms : null,
+        row,
+      })
+    );
     const time = document.createElement("td");
     time.className = "num";
     time.textContent = row.started_at_ms === undefined ? "—" : formatClock(row.started_at_ms);
