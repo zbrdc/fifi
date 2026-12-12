@@ -34,7 +34,8 @@
 )]
 
 use super::bolt_graph::{
-    DecodeGraphFacts, DecodeGraphMode, check_decode_graph, decode_graph_wanted, parse_switch,
+    DecodeGraphFacts, DecodeGraphMode, check_decode_graph, decode_graph_explicit_single_session,
+    decode_graph_wanted, parse_switch,
 };
 use super::step::layer_buffers;
 use super::{
@@ -629,12 +630,14 @@ fn header_context(path: &std::path::Path) -> Option<usize> {
 }
 
 /// The sessions a start plans its cells for: the count the config names, else the most the
-/// planner would ever fund (one when the decode graph is asked for, which serves one session).
+/// planner would ever fund (one only when the caller explicitly sets `FIFI_BOLT_DECODE_GRAPH=1`/
+/// `on`; default-on decode graph keeps multi-session planning intact and graphs single-active-
+/// session decode ticks while running concurrent windows eagerly).
 fn planned_sessions(seqs: super::super::config::MaxSeqs) -> Result<usize, EngError> {
     use super::super::config::MaxSeqs;
     Ok(match seqs {
         MaxSeqs::Count(count) => count,
-        MaxSeqs::Auto if decode_graph_wanted()? => 1,
+        MaxSeqs::Auto if decode_graph_explicit_single_session()? => 1,
         MaxSeqs::Auto => Bolt::WINDOW_ROWS,
     })
 }
@@ -1364,7 +1367,16 @@ impl Bolt {
     /// kept: a session is resized only at the start of a request, before any prefix restore. A
     /// pool that cannot fund the growth refuses with a memory-plan error and leaves `seq` as it
     /// was.
-    pub(crate) fn resize_seq(&self, seq: &mut BoltSeq, cells: usize) -> Result<(), EngError> {
+    /// Drops any captured decode graph that baked `seq_id`'s device addresses before those planes
+    /// are freed or replaced.
+    pub(crate) fn invalidate_graph_for_seq(&mut self, seq_id: u64) {
+        if self.graph_seq == seq_id {
+            self.graph = None;
+            self.graph_seq = 0;
+        }
+    }
+
+    pub(crate) fn resize_seq(&mut self, seq: &mut BoltSeq, cells: usize) -> Result<(), EngError> {
         if let (Some(cow), Some(seq_cow)) = (&self.cow, &seq.cow) {
             if cells > self.cells {
                 return Err(EngError::ContextLimit(format!(
@@ -1384,6 +1396,7 @@ impl Bolt {
             return Ok(());
         }
         seq.lease.resize_for(cells, self.cells)?;
+        self.invalidate_graph_for_seq(seq.id);
         self.fill_seq(seq)
     }
 
@@ -1392,7 +1405,7 @@ impl Bolt {
     /// larger ones. A pool or a card that cannot fund it refuses with a memory-plan error and
     /// leaves `seq` as it was: its planes, its lease and its id. No other sequence is touched.
     pub(crate) fn make_room(
-        &self,
+        &mut self,
         seq: &mut BoltSeq,
         fed: usize,
         positions: usize,
@@ -1429,6 +1442,7 @@ impl Bolt {
             |cells| per_position.saturating_mul(cells as u64),
         )?;
         let began = std::time::Instant::now();
+        self.invalidate_graph_for_seq(who);
         match self.grow_planes(seq, cells, fed) {
             Ok(()) => {
                 eprintln!(
@@ -2504,6 +2518,9 @@ impl Bolt {
     /// by the first replay. A refusal propagates to the caller, which notes it
     /// sticky and runs the body eagerly.
     fn capture_decode_graph(&mut self, seq: &BoltSeq, pos: usize) -> Result<(), EngError> {
+        // Destroy any prior graph before capturing a replacement so old node addresses never linger.
+        self.graph = None;
+        self.graph_seq = 0;
         let plan = CapturePlan {
             pins: &[],
             holds: Vec::new(),

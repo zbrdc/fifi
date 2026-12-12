@@ -867,10 +867,12 @@ mod device {
                 let mut model = loaded?;
                 model.bind_cow_text_identity(&text_identity);
                 let first = model.new_seq_cells(INITIAL_CELLS)?;
+                let explicit_single_graph =
+                    super::resident::bolt_graph::decode_graph_explicit_single_session()?;
                 let ask = hybrid_kv::resolve_decode_graph_sessions(
                     "FIFI_BOLT_DECODE_GRAPH=1",
                     seqs.explicit(),
-                    model.graph_mode.active(),
+                    explicit_single_graph,
                 );
                 if let Some(note) = &ask.note {
                     eprintln!("gemma4 bolt: {note}");
@@ -884,11 +886,17 @@ mod device {
                 }
                 if plan.seqs > 1 {
                     model.reserve_window(plan.seqs)?;
-                    model.use_decode_graph(false);
-                    eprintln!(
-                        "gemma4 bolt: {} sessions share the model, so the decode graph is off",
-                        plan.seqs
-                    );
+                    if model.graph_mode.active() {
+                        eprintln!(
+                            "gemma4 bolt: {} sessions share the model; single-active-session decode uses the CUDA graph and concurrent windows run eagerly",
+                            plan.seqs
+                        );
+                    } else {
+                        eprintln!(
+                            "gemma4 bolt: {} sessions share the model, and the decode graph is disarmed",
+                            plan.seqs
+                        );
+                    }
                 }
                 // What names this load to an entry kept outside the process: the checkpoint, the
                 // pinned tokenizer and template, the layout of a snapshot and the numeric path.
@@ -1158,9 +1166,10 @@ mod device {
             let mut model: Bolt = bolt::load(&bolt_file()).expect("load");
             let seq = model.new_seq().expect("sequence");
             assert!(
-                !model.graph_mode.active(),
-                "the graph stays off without FIFI_BOLT_DECODE_GRAPH"
+                model.graph_mode.active(),
+                "the decode graph is armed by default when FIFI_BOLT_DECODE_GRAPH is unset"
             );
+            model.use_decode_graph(false);
             // 1,000 prompt rows and 96 more drawn: every decode reads past
             // the 512-position sliding window of the local layers (the spec's
             // sliding_window), so the windowed attention of a replay is

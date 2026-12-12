@@ -32,27 +32,54 @@
 
 use crate::EngError;
 
-/// The environment variable that arms the decode graph. Default off until the
-/// graph is qualified; the refusal messages name it.
+/// The environment variable that controls the decode graph. Qualified default-on for single-active-
+/// session decode (`0` or `off` rolls back to eager; explicit `1` or `on` also pins automatic
+/// session planning to one session).
 pub(crate) const DECODE_GRAPH_VAR: &str = "FIFI_BOLT_DECODE_GRAPH";
 
-/// Parses the arming value: absent, `0` and `off` disarm; `1` and `on` arm;
+/// Parses the arming value: absent, `1` and `on` arm; `0` and `off` disarm;
 /// anything else is an error, so a typo or an empty value refuses loudly
-/// instead of silently serving eager.
+/// instead of silently changing mode.
 pub(crate) fn parse_switch(value: Option<&str>, context: &str) -> Result<bool, EngError> {
     match value {
-        None | Some("0") | Some("off") => Ok(false),
-        Some("1") | Some("on") => Ok(true),
+        None | Some("1") | Some("on") => Ok(true),
+        Some("0") | Some("off") => Ok(false),
         Some(other) => Err(EngError::BadRequest(format!(
             "{context} accepts 1, on, 0 or off; got {other:?}"
         ))),
     }
 }
 
-/// Whether the environment asks for the decode graph; a bad value fails the
-/// load instead of arming or disarming by accident.
+/// Parses whether the caller explicitly pinned single-session decode-graph mode (`1` or `on`).
+/// Leaving the variable unset arms the decode graph by default without shrinking automatic
+/// multi-session planning.
+pub(crate) fn parse_explicit_single_session(
+    value: Option<&str>,
+    context: &str,
+) -> Result<bool, EngError> {
+    match value {
+        None => Ok(false),
+        Some("1") | Some("on") => Ok(true),
+        Some("0") | Some("off") => Ok(false),
+        Some(other) => Err(EngError::BadRequest(format!(
+            "{context} accepts 1, on, 0 or off; got {other:?}"
+        ))),
+    }
+}
+
+/// Whether the decode graph is armed (default on; `0` or `off` rolls back to eager). A bad value
+/// fails the load instead of arming or disarming by accident.
 pub(crate) fn decode_graph_wanted() -> Result<bool, EngError> {
     parse_switch(
+        std::env::var(DECODE_GRAPH_VAR).ok().as_deref(),
+        &format!("bolt decode graph: {DECODE_GRAPH_VAR}"),
+    )
+}
+
+/// Whether the caller explicitly requested `FIFI_BOLT_DECODE_GRAPH=1` / `on` to pin automatic
+/// session planning to one session.
+pub(crate) fn decode_graph_explicit_single_session() -> Result<bool, EngError> {
+    parse_explicit_single_session(
         std::env::var(DECODE_GRAPH_VAR).ok().as_deref(),
         &format!("bolt decode graph: {DECODE_GRAPH_VAR}"),
     )
@@ -208,18 +235,31 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_accepts_one_and_on_only() {
+    fn the_switch_defaults_on_and_accepts_explicit_flags() {
         let context = "bolt decode graph: FIFI_BOLT_DECODE_GRAPH";
-        assert!(!parse_switch(None, context).unwrap());
+        assert!(parse_switch(None, context).unwrap());
         assert!(!parse_switch(Some("0"), context).unwrap());
         assert!(!parse_switch(Some("off"), context).unwrap());
         assert!(parse_switch(Some("1"), context).unwrap());
         assert!(parse_switch(Some("on"), context).unwrap());
+        assert!(!parse_explicit_single_session(None, context).unwrap());
+        assert!(!parse_explicit_single_session(Some("0"), context).unwrap());
+        assert!(!parse_explicit_single_session(Some("off"), context).unwrap());
+        assert!(parse_explicit_single_session(Some("1"), context).unwrap());
+        assert!(parse_explicit_single_session(Some("on"), context).unwrap());
         for bad in ["", "false", "yes", "ON"] {
             let error = format!("{:?}", parse_switch(Some(bad), context).unwrap_err());
             assert!(
                 error.contains("got"),
                 "the refusal must quote the bad value {bad:?}"
+            );
+            let explicit_error = format!(
+                "{:?}",
+                parse_explicit_single_session(Some(bad), context).unwrap_err()
+            );
+            assert!(
+                explicit_error.contains("got"),
+                "explicit single-session refusal must quote {bad:?}"
             );
         }
     }
