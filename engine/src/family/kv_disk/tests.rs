@@ -2872,12 +2872,23 @@ fn shared_disk_budget_reopen_retains_unreclaimed_and_incompatible_files_against_
                 budget.try_reserve_write(SharedDiskTier::Honeycomb, req),
                 Err(DiskReservationErr::InsufficientHeadroom { .. })
             ));
-            // External cleanup of every retained foreign file is reconciled at the next lifecycle
+            // External cleanup of every retained foreign path is reconciled at the next lifecycle
             // budget sync: the stale charge must not survive.
-            std::fs::remove_file(&entry_path).unwrap();
-            let _ = std::fs::remove_file(&non_hex);
-            let _ = std::fs::remove_file(&sym_path);
-            let _ = std::fs::remove_dir_all(&extra_sub);
+            let retained: Vec<_> = reopened
+                .shared
+                .lock()
+                .retained_foreign
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect();
+            assert!(
+                !retained.is_empty(),
+                "the incompatible backing must be recorded for reconciliation"
+            );
+            for path in retained {
+                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_dir_all(&path);
+            }
             reopened.sync_shared_budget();
             let reconciled = budget.snapshot().kv_disk_used_bytes;
             assert!(
