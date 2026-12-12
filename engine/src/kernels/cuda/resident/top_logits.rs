@@ -164,12 +164,31 @@ impl CudaContext {
         n: usize,
         selected: u32,
     ) -> Result<RowScore, EngError> {
+        let upload_started = std::time::Instant::now();
         let out = self.upload(&[0u8; 60])?;
+        let upload_ns = upload_started.elapsed().as_nanos() as u64;
+        let launch_started = std::time::Instant::now();
         self.row_score_launch(stream, row, n, selected, out.range(0, 60)?)?;
+        let launch_ns = launch_started.elapsed().as_nanos() as u64;
+        let sync_started = std::time::Instant::now();
         stream.synchronize()?;
+        let sync_ns = sync_started.elapsed().as_nanos() as u64;
+        let download_started = std::time::Instant::now();
         let mut bytes = [0u8; 60];
         self.download(&out, &mut bytes)?;
-        decode_row_score(&bytes, n)
+        let download_ns = download_started.elapsed().as_nanos() as u64;
+        let decode_started = std::time::Instant::now();
+        let decoded = decode_row_score(&bytes, n);
+        let decode_ns = decode_started.elapsed().as_nanos() as u64;
+        crate::family::scoring::add_score_profile(|profile| {
+            profile.rows += 1;
+            profile.upload_ns += upload_ns;
+            profile.launch_ns += launch_ns;
+            profile.sync_ns += sync_ns;
+            profile.download_ns += download_ns;
+            profile.decode_ns += decode_ns;
+        });
+        decoded
     }
 }
 

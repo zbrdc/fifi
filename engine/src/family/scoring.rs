@@ -577,6 +577,35 @@ fn score_error(message: String) -> EngError {
     EngError::BadRequest(format!("score: {message}"))
 }
 
+/// Per-thread accumulated timing of the compact scoring path. The phases are measured around
+/// the device calls that produce one row; a request logs them once, so the overhead is a few
+/// clock reads per row rather than a log record per row.
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct ScoreProfile {
+    pub rows: u64,
+    pub upload_ns: u64,
+    pub launch_ns: u64,
+    pub sync_ns: u64,
+    pub download_ns: u64,
+    pub decode_ns: u64,
+}
+
+thread_local! {
+    static SCORE_PROFILE: std::cell::RefCell<ScoreProfile> =
+        std::cell::RefCell::new(ScoreProfile::default());
+}
+
+/// Adds one row's phase timings to the current thread's profile.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn add_score_profile(add: impl FnOnce(&mut ScoreProfile)) {
+    SCORE_PROFILE.with(|profile| add(&mut profile.borrow_mut()));
+}
+
+/// Takes the current thread's profile, leaving it empty for the next request.
+pub(crate) fn take_score_profile() -> ScoreProfile {
+    SCORE_PROFILE.with(|profile| std::mem::take(&mut *profile.borrow_mut()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

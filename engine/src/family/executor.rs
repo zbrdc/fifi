@@ -1265,11 +1265,17 @@ pub(crate) fn score_serial_rows(
         return Err(EngError::BadRequest("score: cancelled".into()));
     }
     if !request.include_prompt_logprobs && request.top_n <= 5 && step.supports_compact_scoring() {
+        let request_started = std::time::Instant::now();
+        let prefill_started = std::time::Instant::now();
         if request.prompt.len() > 1 {
             step.feed_rows(&request.prompt[..request.prompt.len() - 1])?;
         }
+        let prefill_ns = prefill_started.elapsed().as_nanos() as u64;
+        let mut row_ns = 0u64;
+        let mut build_ns = 0u64;
         let mut continuation = Vec::with_capacity(request.continuation.len());
         if let Some(&first) = request.continuation.first() {
+            let row_started = std::time::Instant::now();
             let mut row = Some(
                 step.compact_row(
                     request.prompt[request.prompt.len() - 1],
@@ -1283,29 +1289,44 @@ pub(crate) fn score_serial_rows(
                     )
                 })?,
             );
+            row_ns += row_started.elapsed().as_nanos() as u64;
             for (position, &token) in request.continuation.iter().enumerate() {
                 let current = row.take().ok_or_else(|| {
                     EngError::BadRequest("score: compact row went missing".into())
                 })?;
+                let build_started = std::time::Instant::now();
                 continuation.push(current.into_token_score(position, token, request.top_n)?);
+                build_ns += build_started.elapsed().as_nanos() as u64;
                 if let Some(&next) = request.continuation.get(position + 1) {
                     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                         return Err(EngError::BadRequest("score: cancelled".into()));
                     }
+                    let row_started = std::time::Instant::now();
                     row = Some(step.compact_row(token, next, sampler_vocab)?.ok_or_else(|| {
                         EngError::BadRequest(
                             "score: compact scoring is unavailable after its capability was reported"
                                 .into(),
                         )
                     })?);
+                    row_ns += row_started.elapsed().as_nanos() as u64;
                 }
             }
         }
+        let profile = crate::family::scoring::take_score_profile();
         tracing::info!(
-            rows = request.continuation.len(),
+            rows = profile.rows,
             readback_bytes = request.continuation.len().saturating_mul(60),
             synchronizations = request.continuation.len(),
             top_n = request.top_n,
+            prefill_us = prefill_ns / 1_000,
+            row_us = row_ns / 1_000,
+            build_us = build_ns / 1_000,
+            upload_us = profile.upload_ns / 1_000,
+            launch_us = profile.launch_ns / 1_000,
+            sync_us = profile.sync_ns / 1_000,
+            download_us = profile.download_ns / 1_000,
+            decode_us = profile.decode_ns / 1_000,
+            request_us = request_started.elapsed().as_micros() as u64,
             "score: compact device row path"
         );
         step.on_turn_end(false);
