@@ -10,6 +10,8 @@ pub(crate) mod model;
 pub(crate) mod report;
 pub(crate) mod shrink;
 
+#[cfg(feature = "native-cuda")]
+mod nvfp4_down_coop;
 mod resource_ledger;
 mod selfcheck;
 mod tier_plan;
