@@ -453,3 +453,336 @@ mod tests {
         assert!(summarize(&[]).is_err());
     }
 }
+
+/// Generated aggregation-conservation properties. The shared property harness
+/// has not landed on canonical main; the generator, reference model and
+/// predicate below are prepared to move into it unchanged. The reference uses
+/// deliberately different formulations: pooled BPB as a byte-weighted mean of
+/// document BPBs, macro BPB by explicit nested accumulation, and pooled
+/// perplexity through `exp2`.
+#[cfg(test)]
+mod aggregation_property_tests {
+    use super::*;
+
+    struct Input {
+        nll_nats: f64,
+        document_bytes: u64,
+        scored_bytes: u64,
+        tokens: u64,
+        scored_tokens: u64,
+        domain: &'static str,
+    }
+
+    /// Deterministic generated inputs: 1-6 domains, 1-8 documents each, with
+    /// valid denominator and token relations.
+    fn generated_inputs(seed: u64) -> Vec<Input> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let domains = [
+            "general_text",
+            "mathematics",
+            "private_code",
+            "multilingual",
+            "structured_data",
+            "long_context",
+        ];
+        let domain_count = 1 + (next() % domains.len() as u64) as usize;
+        let mut inputs = Vec::new();
+        for domain in &domains[..domain_count] {
+            let documents = 1 + (next() % 8) as usize;
+            for _ in 0..documents {
+                let scored_tokens = 1 + next() % 400;
+                let tokens = scored_tokens + 1 + next() % 5;
+                let document_bytes = 20 + next() % 20_000;
+                let scored_bytes = 1 + next() % document_bytes;
+                let nll_nats = 0.5 + (next() % 10_000) as f64 / 2.0;
+                inputs.push(Input {
+                    nll_nats,
+                    document_bytes,
+                    scored_bytes,
+                    tokens,
+                    scored_tokens,
+                    domain,
+                });
+            }
+        }
+        inputs
+    }
+
+    /// The independent reference, computed from the raw inputs.
+    struct Reference {
+        macro_bpb: f64,
+        macro_bpb_scored: f64,
+        macro_mean_nll_nats: f64,
+        pooled_bpb: f64,
+        pooled_bpb_scored: f64,
+        pooled_perplexity: f64,
+        bits: f64,
+        documents: usize,
+        tokens: u64,
+        scored_tokens: u64,
+        document_bytes: u64,
+        scored_bytes: u64,
+    }
+
+    fn reference(inputs: &[Input]) -> Reference {
+        let bits = |input: &Input| input.nll_nats / LN2;
+        let document_bpb = |input: &Input| bits(input) / input.document_bytes as f64;
+        let document_bpb_scored = |input: &Input| bits(input) / input.scored_bytes as f64;
+        let mut by_domain: std::collections::BTreeMap<&str, Vec<&Input>> =
+            std::collections::BTreeMap::new();
+        for input in inputs {
+            by_domain.entry(input.domain).or_default().push(input);
+        }
+        let domain_means: Vec<(f64, f64, f64)> = by_domain
+            .values()
+            .map(|documents| {
+                let count = documents.len() as f64;
+                (
+                    documents.iter().map(|d| document_bpb(d)).sum::<f64>() / count,
+                    documents
+                        .iter()
+                        .map(|d| document_bpb_scored(d))
+                        .sum::<f64>()
+                        / count,
+                    documents
+                        .iter()
+                        .map(|d| d.nll_nats / d.scored_tokens as f64)
+                        .sum::<f64>()
+                        / count,
+                )
+            })
+            .collect();
+        let domains = domain_means.len() as f64;
+        let total_bits: f64 = inputs.iter().map(bits).sum();
+        let total_document_bytes: u64 = inputs.iter().map(|d| d.document_bytes).sum::<u64>();
+        let total_scored_bytes: u64 = inputs.iter().map(|d| d.scored_bytes).sum::<u64>();
+        let pooled_numerator: f64 = inputs
+            .iter()
+            .map(|d| document_bpb(d) * d.document_bytes as f64)
+            .sum();
+        let pooled_scored_numerator: f64 = inputs
+            .iter()
+            .map(|d| document_bpb_scored(d) * d.scored_bytes as f64)
+            .sum();
+        let total_scored_tokens: u64 = inputs.iter().map(|d| d.scored_tokens).sum::<u64>();
+        Reference {
+            macro_bpb: domain_means.iter().map(|m| m.0).sum::<f64>() / domains,
+            macro_bpb_scored: domain_means.iter().map(|m| m.1).sum::<f64>() / domains,
+            macro_mean_nll_nats: domain_means.iter().map(|m| m.2).sum::<f64>() / domains,
+            pooled_bpb: pooled_numerator / total_document_bytes as f64,
+            pooled_bpb_scored: pooled_scored_numerator / total_scored_bytes as f64,
+            pooled_perplexity: 2f64.powf(total_bits / total_scored_tokens as f64),
+            bits: total_bits,
+            documents: inputs.len(),
+            tokens: inputs.iter().map(|d| d.tokens).sum::<u64>(),
+            scored_tokens: total_scored_tokens,
+            document_bytes: total_document_bytes,
+            scored_bytes: total_scored_bytes,
+        }
+    }
+
+    fn close(left: f64, right: f64) -> bool {
+        (left - right).abs() <= 1e-12 * left.abs().max(right.abs()).max(1.0)
+    }
+
+    /// The aggregation invariant, shared by the generated property and its
+    /// negative controls: unique documents, per-document conservation, corpus
+    /// conservation against the independent reference, and domain sums that
+    /// reconstruct the corpus totals.
+    fn check_aggregate(
+        summary: &CorpusSummary,
+        documents: &[DocumentMetrics],
+        inputs: &[Input],
+    ) -> Result<(), String> {
+        let mut ids = std::collections::BTreeSet::new();
+        for document in documents {
+            if !ids.insert(&document.document_id) {
+                return Err(format!("duplicate document {}", document.document_id));
+            }
+            let expected_bits = document.mean_nll_nats * document.scored_tokens as f64 / LN2;
+            if !close(expected_bits, document.bits) {
+                return Err(format!(
+                    "document {} loses token contributions between bits and mean NLL",
+                    document.document_id
+                ));
+            }
+            if !close(document.bits / document.document_bytes as f64, document.bpb) {
+                return Err(format!(
+                    "document {} computes bpb with the wrong denominator",
+                    document.document_id
+                ));
+            }
+            if let Some(scored) = document.bpb_scored
+                && !close(document.bits / document.scored_bytes as f64, scored)
+            {
+                return Err(format!(
+                    "document {} computes bpb_scored with the wrong denominator",
+                    document.document_id
+                ));
+            }
+        }
+        let expected = reference(inputs);
+        if !close(summary.overall_bpb, expected.macro_bpb) {
+            return Err("the corpus macro BPB does not match the reference".to_string());
+        }
+        if !close(summary.pooled_bpb, expected.pooled_bpb) {
+            return Err("the pooled BPB does not match the byte-weighted reference".to_string());
+        }
+        if !close(
+            summary.pooled_bpb_scored.unwrap_or(f64::NAN),
+            expected.pooled_bpb_scored,
+        ) {
+            return Err("the pooled scored BPB does not match the reference".to_string());
+        }
+        if !close(summary.pooled_perplexity, expected.pooled_perplexity) {
+            return Err("the pooled perplexity does not match exp2 of the pooled BPB".to_string());
+        }
+        if !close(
+            summary.overall_perplexity,
+            expected.macro_mean_nll_nats.exp(),
+        ) {
+            return Err("the corpus perplexity does not match the macro mean NLL".to_string());
+        }
+        if !close(summary.bits, expected.bits) {
+            return Err("the corpus bits do not match the sum of document bits".to_string());
+        }
+        if summary.documents != expected.documents
+            || summary.tokens != expected.tokens
+            || summary.scored_tokens != expected.scored_tokens
+            || summary.document_bytes != expected.document_bytes
+            || summary.scored_bytes != expected.scored_bytes
+        {
+            return Err("the corpus counts do not match the generated inputs".to_string());
+        }
+        if summary.documents
+            != summary
+                .domain_summaries
+                .iter()
+                .map(|d| d.documents)
+                .sum::<usize>()
+        {
+            return Err("an omitted or duplicated domain changed the document count".to_string());
+        }
+        if !close(
+            summary.bits,
+            summary.domain_summaries.iter().map(|d| d.bits).sum::<f64>(),
+        ) {
+            return Err("the domain bits do not reconstruct the corpus bits".to_string());
+        }
+        if summary.tokens
+            != summary
+                .domain_summaries
+                .iter()
+                .map(|d| d.tokens)
+                .sum::<u64>()
+            || summary.scored_tokens
+                != summary
+                    .domain_summaries
+                    .iter()
+                    .map(|d| d.scored_tokens)
+                    .sum::<u64>()
+            || summary.document_bytes
+                != summary
+                    .domain_summaries
+                    .iter()
+                    .map(|d| d.document_bytes)
+                    .sum::<u64>()
+            || summary.scored_bytes
+                != summary
+                    .domain_summaries
+                    .iter()
+                    .map(|d| d.scored_bytes)
+                    .sum::<u64>()
+        {
+            return Err("the domain counts do not reconstruct the corpus counts".to_string());
+        }
+        Ok(())
+    }
+
+    fn build(seed: u64) -> (Vec<Input>, Vec<DocumentMetrics>) {
+        let inputs = generated_inputs(seed);
+        let documents: Vec<DocumentMetrics> = inputs
+            .iter()
+            .enumerate()
+            .map(|(index, input)| {
+                DocumentMetrics::from_nll(
+                    format!("doc-{index:04}"),
+                    input.domain,
+                    "development",
+                    None,
+                    input.tokens,
+                    input.scored_tokens,
+                    input.document_bytes,
+                    input.scored_bytes,
+                    input.nll_nats,
+                    None,
+                    1,
+                )
+                .expect("a generated document")
+            })
+            .collect();
+        (inputs, documents)
+    }
+
+    #[test]
+    fn generated_aggregates_conserve_against_the_reference() {
+        for seed in 0..64u64 {
+            let (inputs, documents) = build(seed);
+            let summary = summarize(&documents).expect("a corpus summary");
+            check_aggregate(&summary, &documents, &inputs)
+                .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+        }
+    }
+
+    /// Negative controls: the same predicate must reject a wrong pooled
+    /// denominator, a duplicate document, an omitted token contribution and an
+    /// omitted domain, proving the generated property is not vacuous.
+    #[test]
+    fn the_aggregate_predicate_rejects_denominator_duplicate_and_omission_defects() {
+        let (inputs, documents) = build(7);
+        let summary = summarize(&documents).expect("a corpus summary");
+        check_aggregate(&summary, &documents, &inputs)
+            .expect("the production aggregate is consistent");
+
+        let mut wrong_denominator = summary.clone();
+        let pooled = wrong_denominator.pooled_bpb;
+        wrong_denominator.pooled_bpb = wrong_denominator.pooled_bpb_scored.unwrap();
+        wrong_denominator.pooled_bpb_scored = Some(pooled);
+        assert!(
+            check_aggregate(&wrong_denominator, &documents, &inputs).is_err(),
+            "a wrong pooled denominator must be rejected"
+        );
+
+        let mut duplicated = documents.clone();
+        duplicated.push(documents[0].clone());
+        let duplicated_summary = summarize(&duplicated).expect("a summary with a duplicate");
+        assert!(
+            check_aggregate(&duplicated_summary, &duplicated, &inputs).is_err(),
+            "a duplicate document must be rejected"
+        );
+
+        let mut omitted = documents.clone();
+        let dropped_share = (omitted[0].scored_tokens - 1) as f64 / omitted[0].scored_tokens as f64;
+        omitted[0].bits *= dropped_share;
+        omitted[0].bpb = omitted[0].bits / omitted[0].document_bytes as f64;
+        omitted[0].bpb_scored = Some(omitted[0].bits / omitted[0].scored_bytes as f64);
+        let omitted_summary = summarize(&omitted).expect("a summary with an omitted token");
+        assert!(
+            check_aggregate(&omitted_summary, &omitted, &inputs).is_err(),
+            "an omitted token contribution must be rejected"
+        );
+
+        let mut dropped_domain = summary.clone();
+        dropped_domain.domain_summaries.remove(0);
+        assert!(
+            check_aggregate(&dropped_domain, &documents, &inputs).is_err(),
+            "an omitted domain must be rejected"
+        );
+    }
+}
