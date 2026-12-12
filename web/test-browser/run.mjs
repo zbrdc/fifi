@@ -37,6 +37,26 @@ const ROW = {
   queue_wait_ms: 3, prefill_ms: 40, time_to_first_token_ms: 120, decode_tokens_per_second: 55.5,
   prefill_bank_passes: 4, prefill_bank_misses: 2, prefill_bank_upload_bytes: 1024,
 };
+// A second finished row, served only from the inspector section on. It carries a server id and
+// was cancelled before its first batch, so it has no prefill, no first token and no decode
+// rate: the inspector must leave those as holes and must not compare what one side lacks.
+const ROW2 = {
+  request_id: "r-done", model: "fake", engine: "e1", session: "web-done", started_at_ms: now - 5000, stream: true,
+  status: 499, outcome: "cancelled", error_code: null, finish_reason: null,
+  prompt_tokens: 80, completion_tokens: 0, reused_tokens: 0,
+  queue_wait_ms: 1, prefill_ms: null, time_to_first_token_ms: null, decode_tokens_per_second: null,
+};
+// The row behind the chat reply, served only while the reply's own check is running.
+const CHAT_ROW = {
+  request_id: "r-chat", model: "fake", engine: "e1", session: "web-chat", started_at_ms: now, stream: true,
+  status: 200, outcome: "ok", error_code: null, finish_reason: "stop",
+  prompt_tokens: 10, completion_tokens: 5, reused_tokens: 0,
+  queue_wait_ms: 2, prefill_ms: 30, time_to_first_token_ms: 90, decode_tokens_per_second: 25,
+};
+let chatRow = false;
+let extraRow = false;
+let requestsRefuse = false;
+let recentPoll = 0;
 let sample = 0;
 let logPoll = 0;
 let metricsPoll = 0;
@@ -154,7 +174,9 @@ const stub = (url) => {
   }
   if (url.includes("/v1/telemetry")) return { body: { gpus: [{ index: 0, name: "Test GPU", util_percent: 42, mem_used_bytes: 1073741824, mem_total_bytes: 8589934592, temp_c: 50, power_w: 100 }], source: "nvidia-smi", error: null } };
   if (url.includes("/v1/recent-requests")) return { body: { requests: [ROW], active: [ACTIVE] } };
-  if (url.includes("/v1/engines")) return { body: { engines: [] } };
+  if (url.includes("/v1/engines")) return { body: { engines: [
+    { id: "e1", model: "fake", model_dir: "/models/fake", state: "ready", context_limit: 4096, runtime_added: false, memory_held_until_restart: false },
+  ] } };
   if (url.includes("/v1/hf/cache")) return { body: { hub_dir: "/demo/cache", free_bytes: 50 * 2 ** 30, models: [
     {
       repo: "org/cached-model", bytes: 4 * 2 ** 30,
@@ -178,7 +200,7 @@ const stub = (url) => {
   return null;
 };
 const SSE = [
-  'data: {"choices":[{"delta":{"content":"```ts\\nconst x"}}]}\n\n',
+  'data: {"id":"r-chat","choices":[{"delta":{"content":"```ts\\nconst x"}}]}\n\n',
   'data: {"choices":[{"delta":{"content":" = \\"hi\\";\\n```\\nDone."}}]}\n\n',
   'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}\n\n',
   "data: [DONE]\n\n",
@@ -271,6 +293,10 @@ try {
           heldReplies.push({ ordinal: metricsRequests, pageRequest, interceptedAt, release: () => reply(markParkedReply) });
           onParked?.();
         } else reply();
+      } else if (new URL(request.url).pathname === "/v1/recent-requests") {
+        recentPoll += 1;
+        if (requestsRefuse) respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
+        else respond(200, "application/json", JSON.stringify({ requests: chatRow ? [CHAT_ROW] : extraRow ? [ROW, ROW2] : [ROW], active: [ACTIVE] }));
       } else {
         const hit = stub(request.url);
         if (hit) respond(200, "application/json", JSON.stringify(hit.body));
@@ -557,14 +583,15 @@ try {
     think.click();
     return [...document.querySelectorAll('.param-chip')].some(c => c.textContent === 'Thinking: on');
   })()`));
-  check("inspector gates sample trace off when server capability is false", await evaluate(`(() => {
+  check("shell inspector opens from the toolbar, gates sample trace off, and closes", await evaluate(`(() => {
     const btn = document.querySelector('#drawer-button');
     btn.click();
-    const opened = document.querySelector('#view-chat').classList.contains('inspector-open');
+    const opened = document.querySelector('#app').classList.contains('inspector-open') && document.querySelector('.inspector').classList.contains('open');
+    const sampling = !document.querySelector('#inspector-pane-sampling').hidden && document.querySelector('#inspector-pane-request').hidden;
     const traceDisabled = document.querySelector('#drawer-record-trace')?.disabled === true;
     btn.click();
-    const closed = !document.querySelector('#view-chat').classList.contains('inspector-open');
-    return opened && traceDisabled && closed;
+    const closed = !document.querySelector('#app').classList.contains('inspector-open') && !document.querySelector('.inspector').classList.contains('open');
+    return opened && sampling && traceDisabled && closed;
   })()`));
   await evaluate("(() => { const i = document.querySelector('#composer-input'); i.focus(); i.value = 'hello'; i.dispatchEvent(new Event('input', {bubbles: true})); return true; })()");
   await waitFor(() => evaluate("!document.querySelector('#send-button').disabled"), "chat send ready");
@@ -575,6 +602,25 @@ try {
   check("code copy button", await evaluate("!!document.querySelector('.code-block .code-copy')"));
   check("message copy action", await evaluate("[...document.querySelectorAll('.msg-copy')].some(b => b.textContent === 'Copy')"));
   check("regenerate action", await evaluate("[...document.querySelectorAll('.msg-copy')].some(b => b.textContent === 'Regenerate')"));
+
+  // The reply's request is the shell's request: the same id, shown in the same inspector.
+  await evaluate("[...document.querySelectorAll('.msg-copy')].find(b => b.textContent === 'Inspect request').click(); true");
+  await waitFor(() => evaluate("document.querySelector('#app').classList.contains('inspector-open') && !document.querySelector('#inspector-pane-request').hidden"), "inspector request tab");
+  check("a reply's request the server has not shown is named as a hole, not guessed", await evaluate(`(() => {
+    const select = document.querySelector('#inspector-request');
+    const pane = document.querySelector('#inspector-pane-request').textContent;
+    return select.value === 'r-chat' && [...select.options].some(o => o.value === 'r-chat' && o.textContent.includes('not in the board'))
+      && pane.includes('not in the board') && pane.includes('the server has not shown it');
+  })()`));
+  chatRow = true;
+  await waitFor(() => evaluate("document.querySelector('#inspector-pane-request .lifecycle-phases') !== null"), "the reply's request arrives", 20000);
+  check("the reply's request arrives in the inspector with its measured phases", await evaluate(`(() => {
+    const pane = document.querySelector('#inspector-pane-request');
+    return pane.textContent.includes('10 (0 reused)') && pane.textContent.includes('30 ms') && pane.textContent.includes('25.0 tok/s')
+      && [...document.querySelector('#inspector-request').options].every(o => o.value !== 'r-chat' || !o.textContent.includes('not in the board'));
+  })()`));
+  chatRow = false;
+  await evaluate("document.querySelector('.inspector-head .btn-icon').click(); true");
 
   // Status bar: off until it is turned on; then facts from /metrics, the
   // range selector, diagnostics, the coverage rules, and the saved toggle.
@@ -1198,13 +1244,89 @@ try {
     const row = document.querySelector('.req-inspect')?.closest('tr')?.textContent ?? '';
     return row.includes('100 (10 reused)') && row.includes('40 ms');
   })()`));
+  // The request is inspected in the shell's inspector, which every view shares.
+  extraRow = true;
   await evaluate("document.querySelector('.req-inspect').click(); true");
-  await waitFor(() => evaluate("document.querySelector('#monitor-request-detail').open"), "detail drawer");
-  check("request detail drawer shows request facts", await evaluate("document.querySelector('#monitor-request-detail').textContent.includes('Prompt tokens')"));
-  check("request detail shows measured prefill expert activity", await evaluate(
-    "document.querySelector('#monitor-request-detail').textContent.includes('4 admit passes · 2 experts moved · 1 KiB queued for copy')"
-  ));
-  await evaluate("document.querySelector('#monitor-request-detail button').click(); true");
+  await waitFor(() => evaluate("document.querySelector('#app').classList.contains('inspector-open') && !document.querySelector('#inspector-pane-request').hidden && document.querySelector('#inspector-pane-request .lifecycle-phases') !== null"), "shell inspector request tab");
+  check("shell inspector shows the request selected in Monitor", await evaluate(`(() => {
+    const pane = document.querySelector('#inspector-pane-request').textContent;
+    return pane.includes('Prompt tokens') && pane.includes('100 (10 reused)') && pane.includes('3 ms') && pane.includes('40 ms') && pane.includes('55.5 tok/s');
+  })()`));
+  check("shell inspector marks the phases the server does not measure and keeps the expert-bank activity", await evaluate(`(() => {
+    const pane = document.querySelector('#inspector-pane-request');
+    const missing = [...pane.querySelectorAll('.basis-missing')].map((n) => n.textContent);
+    const segs = [...pane.querySelectorAll('.lifecycle-seg')].map((n) => n.className);
+    return missing.length === 2 && missing.every((t) => t === 'not reported')
+      && segs.length === 2 && segs.every((c) => !c.includes('decode') && !c.includes('completion'))
+      && pane.textContent.includes('4 admit passes · 2 experts moved · 1 KiB queued for copy');
+  })()`));
+  check("Monitor no longer owns a request dialog", await evaluate("document.querySelector('#monitor-request-detail') === null"));
+  check("the inspector compares two retained requests and leaves a difference blank where one side is not measured", await evaluate(`(() => {
+    const pick = (sel, wanted) => {
+      const s = document.querySelector(sel);
+      const o = [...s.options].find((x) => x.value === wanted);
+      if (!o) return false;
+      s.value = o.value;
+      s.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    };
+    // The row without a server id is the one option that is neither the in-flight request nor
+    // one of the two identified rows (the chat reply's and the cancelled one).
+    const others = [...document.querySelector('#inspector-request').options].map((o) => o.value)
+      .filter((v) => v !== '' && v !== 'r-live' && v !== 'r-done' && v !== 'r-chat');
+    if (others.length !== 1 || !pick('#inspector-request', others[0]) || !pick('#inspector-compare', 'r-done')) return false;
+    const table = document.querySelector('.compare-table');
+    if (!table) return false;
+    const rows = [...table.querySelectorAll('tbody tr')].map((tr) => [...tr.children].map((c) => c.textContent).join('|'));
+    return rows.includes('Prompt tokens|100|80|-20') && rows.includes('Queue wait|3 ms|1 ms|-2 ms')
+      && rows.includes('Prefill|40 ms|—|—') && rows.includes('First token|120 ms|—|—') && rows.includes('Decode rate|55.5 tok/s|—|—');
+  })()`));
+  check("a request is never compared with itself", await evaluate(`(() => {
+    const s = document.querySelector('#inspector-request');
+    s.value = 'r-done';
+    s.dispatchEvent(new Event('change', { bubbles: true }));
+    return document.querySelector('#inspector-compare').value === '' && document.querySelector('.compare-table') === null;
+  })()`));
+
+  // An in-flight request chosen in Monitor, by its server id.
+  await evaluate(`document.querySelector('.monitor-tab[data-tab="overview"]').click(); true`);
+  await waitFor(() => evaluate("!!document.querySelector('.req-inspect[data-request=\"r-live\"]')"), "active request row");
+  await evaluate("document.querySelector('.req-inspect[data-request=\"r-live\"]').click(); true");
+  await waitFor(() => evaluate("document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "in-flight request in the inspector");
+  check("an in-flight request shows its phase and no phase duration", await evaluate(`(() => {
+    const pane = document.querySelector('#inspector-pane-request');
+    return pane.querySelectorAll('.lifecycle-seg').length === 1 && pane.querySelectorAll('.basis-measured').length === 0
+      && pane.querySelectorAll('.basis-missing').length === 4;
+  })()`));
+
+  // A refused key is a terminal failure of the board: named, not retried in a loop, history kept.
+  // Monitor fetches the same endpoint on its own refresh, so the two checks below leave it:
+  // from here the count is the board's alone.
+  await evaluate(`document.querySelector('.nav a[data-view="chat"]').click(); true`);
+  await waitFor(() => evaluate("!document.querySelector('#view-chat').hidden && document.querySelector('#view-monitor').hidden"), "chat view");
+  await sleep(1500);
+  const pollsBeforeRefusal = recentPoll;
+  requestsRefuse = true;
+  await waitFor(() => evaluate("document.querySelector('.inspector-status')?.dataset.state === 'error'"), "board failure");
+  const pollsAtRefusal = recentPoll;
+  await sleep(7000);
+  check("a refused key stops the board with a named failure and is not retried", pollsAtRefusal === pollsBeforeRefusal + 1 && recentPoll === pollsAtRefusal && await evaluate(`(() => {
+    const status = document.querySelector('.inspector-status').textContent;
+    const retained = document.querySelector('#inspector-request').options.length - 1;
+    // The request that was in flight when the sweep failed is no longer drawn as in flight.
+    const pane = document.querySelector('#inspector-pane-request').textContent;
+    return status.includes('the API key was refused') && status.includes(retained + ' retained requests are history') && retained === 4
+      && pane.includes('not visible') && !pane.includes('In flight in');
+  })()`));
+  requestsRefuse = false;
+
+  // Nothing polls the board while the inspector is closed: with the refusal lifted, a sweep
+  // would land and turn the board's status from the failure to a fresh one.
+  await evaluate("document.querySelector('.inspector-head .btn-icon').click(); true");
+  await sleep(6500);
+  check("the board is not polled while the inspector is closed", recentPoll === pollsAtRefusal && await evaluate("!document.querySelector('#app').classList.contains('inspector-open') && document.querySelector('.inspector-status').dataset.state === 'error'"));
+  await evaluate(`document.querySelector('.nav a[data-view="monitor"]').click(); true`);
+  await waitFor(() => evaluate("!document.querySelector('#view-monitor').hidden"), "monitor view again");
 
   // Switch to Monitor -> Events tab
   await evaluate(`document.querySelector('.monitor-tab[data-tab="events"]').click(); true`);
@@ -1254,6 +1376,14 @@ try {
     const headings = [...document.querySelectorAll(".models-top-band h2")];
     return ["Server capacity", "Running engines"].every(label =>
       headings.some(heading => heading.textContent === label && heading.getClientRects().length > 0));
+  })()`));
+  await waitFor(() => evaluate(`!!document.querySelector('#view-models button[aria-label="Show engine e1 in the inspector"]')`), "engine row");
+  check("Models selects an engine in the shell inspector", await evaluate(`(() => {
+    document.querySelector('#view-models button[aria-label="Show engine e1 in the inspector"]').click();
+    const line = document.querySelector('.inspector-line').textContent;
+    const opened = document.querySelector('#app').classList.contains('inspector-open') && !document.querySelector('#inspector-pane-request').hidden;
+    document.querySelector('.inspector-head .btn-icon').click();
+    return opened && line.includes('Engine: e1') && line.includes('fake') && line.includes('ready');
   })()`));
   await waitFor(() => evaluate('!document.querySelector("#models-downloads").hidden && document.querySelector("#models-downloads").textContent.includes("1 active")'), "inline downloads section");
   check("inline downloads clear finished entries and keep active entries", await evaluate(`(() => {
