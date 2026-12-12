@@ -4748,6 +4748,36 @@ struct FailedUnlinkCharge {
     ino: u64,
 }
 
+/// The physical filesystem and host reserve a [`SharedDiskBudget`] must respect in addition to its
+/// logical tier quota. `device` binds the guard to the recorded backing: a remount or a replaced
+/// path fails closed instead of admitting against a different filesystem's free space.
+#[derive(Debug, Clone)]
+struct FilesystemGuard {
+    dir: PathBuf,
+    reserve_bytes: u64,
+    device: u64,
+}
+
+impl FilesystemGuard {
+    /// Physical bytes still available to this budget, or zero when the path is gone, the
+    /// filesystem identity changed, or `statvfs` cannot answer.
+    fn headroom(&self) -> u64 {
+        let Ok(meta) = std::fs::symlink_metadata(&self.dir) else {
+            return 0;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.dev() != self.device {
+                return 0;
+            }
+        }
+        free_bytes(&self.dir)
+            .unwrap_or(0)
+            .saturating_sub(self.reserve_bytes)
+    }
+}
+
 #[derive(Default, Debug)]
 struct SharedDiskBudgetInner {
     total_quota_bytes: u64,
@@ -4759,6 +4789,7 @@ struct SharedDiskBudgetInner {
     /// when the spill file was opened. They are reconciled on admission and snapshot; the
     /// on-disk ledger never supplies a byte credit.
     failed_unlinks: Vec<FailedUnlinkCharge>,
+    filesystem_guard: Option<FilesystemGuard>,
 }
 
 impl SharedDiskBudgetInner {
@@ -4970,6 +5001,7 @@ impl SharedDiskBudget {
                 active_reader_refs: HashMap::new(),
                 kv_root_committed: HashMap::new(),
                 failed_unlinks: Vec::new(),
+                filesystem_guard: None,
             }),
         })
     }
@@ -4990,6 +5022,7 @@ impl SharedDiskBudget {
                 active_reader_refs: HashMap::new(),
                 kv_root_committed: HashMap::new(),
                 failed_unlinks: Vec::new(),
+                filesystem_guard: None,
             }),
         })
     }
@@ -5015,6 +5048,45 @@ impl SharedDiskBudget {
             dev: identity.0,
             ino: identity.1,
         });
+    }
+
+    /// Records the physical filesystem backing `dir` and the host reserve that must remain free
+    /// on it. Every later reservation is checked against that filesystem's actual free space in
+    /// addition to the logical tier quota, so external consumption cannot hide behind an unfilled
+    /// quota. A remount or a replaced path fails closed.
+    pub(crate) fn attach_filesystem_guard(
+        &self,
+        dir: impl Into<PathBuf>,
+        reserve_bytes: u64,
+    ) -> Result<(), EngError> {
+        let dir = dir.into();
+        let meta = std::fs::symlink_metadata(&dir).map_err(|e| {
+            EngError::MemoryPlan(format!(
+                "reading the filesystem identity of {}: {e}",
+                dir.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        let device = {
+            use std::os::unix::fs::MetadataExt;
+            meta.dev()
+        };
+        #[cfg(not(unix))]
+        let device = 0;
+        self.lock().filesystem_guard = Some(FilesystemGuard {
+            dir,
+            reserve_bytes,
+            device,
+        });
+        Ok(())
+    }
+
+    /// Physical headroom on the guarded filesystem, or `None` when no guard is attached.
+    pub(crate) fn filesystem_headroom_bytes(&self) -> Option<u64> {
+        self.lock()
+            .filesystem_guard
+            .as_ref()
+            .map(FilesystemGuard::headroom)
     }
 
     /// Atomically reserves `bytes` of in-flight write credit on `tier` after verifying both the
@@ -5068,6 +5140,15 @@ impl SharedDiskBudget {
                 requested_bytes: bytes,
                 available_bytes: available,
             });
+        }
+        if let Some(guard) = &inner.filesystem_guard {
+            let headroom = guard.headroom();
+            if bytes > headroom {
+                return Err(DiskReservationErr::InsufficientHeadroom {
+                    requested_bytes: bytes,
+                    available_bytes: headroom,
+                });
+            }
         }
         let acc = inner.tier_mut(tier);
         acc.in_flight_bytes = acc.in_flight_bytes.saturating_add(bytes);

@@ -37,6 +37,30 @@ fn slab_capacity_defaults_to_a_bounded_share_of_free_space() {
 }
 
 #[test]
+fn a_filesystem_guard_refuses_a_write_that_would_cross_the_reserve() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = SharedDiskBudget::shared_for_test(1 << 30);
+    budget
+        .attach_filesystem_guard(dir.path(), u64::MAX)
+        .unwrap();
+    assert_eq!(budget.filesystem_headroom_bytes(), Some(0));
+    assert!(matches!(
+        budget.try_reserve_write(SharedDiskTier::KvDisk, 1),
+        Err(DiskReservationErr::InsufficientHeadroom { .. })
+    ));
+}
+
+#[test]
+fn a_filesystem_guard_allows_a_write_within_headroom() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = SharedDiskBudget::shared_for_test(1 << 30);
+    budget.attach_filesystem_guard(dir.path(), 0).unwrap();
+    assert!(budget.filesystem_headroom_bytes().unwrap() > 0);
+    let reservation = budget.try_reserve_write(SharedDiskTier::KvDisk, 1).unwrap();
+    drop(reservation);
+}
+
+#[test]
 fn the_numeric_recipe_version_and_every_digest_enter_the_namespace() {
     let base = load("w").record().namespace();
     assert_eq!(load("w").record().namespace(), base);
