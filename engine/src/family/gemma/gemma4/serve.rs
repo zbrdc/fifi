@@ -1389,13 +1389,19 @@ mod device {
         }
 
         /// Fills the model's stated context, then decodes four steps, so the memory plan and the
-        /// thermals are measured at the limit. The prompt is prefilled in chunks of 64.
+        /// thermals are measured at the limit. The prompt is prefilled in chunks of 64. The bound
+        /// it verifies is the model's funded context: a prompt of that many tokens is refused at
+        /// admission.
         #[test]
         #[ignore = "requires BOLT_Q8_FILE, BOLT_TOKENIZER_JSON and a device; use --release --test-threads=1"]
         fn fills_the_stated_context() {
             let model: Bolt = bolt::load(&bolt_file()).expect("load");
             let cells = model.cells();
             let mut serve = serve_with(model, 1);
+            assert!(matches!(
+                serve.check_prompt(cells),
+                Err(crate::EngError::PromptTooLong { .. })
+            ));
             let body = cells - 4;
             let prompt: Vec<u32> = (0..body).map(|index| 2 + (index as u32 % 1000)).collect();
             let mut session = sized_session(&mut serve, body);

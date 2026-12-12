@@ -339,4 +339,46 @@ mod tests {
         let route = route(&sampler(0.7, 1.0, 0), 3, 64, VOCAB);
         assert!(matches!(route, DrawRoute::FullRow(p) if p.top_k == 0 && p.seed == 7));
     }
+
+    /// A non-zero status word from the device draw is a backend error, and the next draw is
+    /// valid. At a temperature whose reciprocal overflows f32 the kernel finds no positive
+    /// probability mass and leaves status 2 (empty) in the word; at temperature zero the same row
+    /// draws its peak. Without a device this test fails: it is run on one, one per process.
+    ///
+    /// Mutation check: in `DrawBuffers::draw`, drop the `status != 0` test. The refused draw then
+    /// returns a token, and this test fails.
+    #[test]
+    #[ignore = "requires a CUDA device; run with --ignored, one per process"]
+    fn a_device_draw_status_is_a_backend_error() {
+        assert!(crate::kernels::cuda::device_present(
+            "a_device_draw_status_is_a_backend_error"
+        ));
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let mut row = [-30.0_f32; 32];
+        row[0] = 30.0;
+        let bytes: Vec<u8> = row.into_iter().flat_map(f32::to_le_bytes).collect();
+        let logits = ctx.upload(&bytes).expect("logits");
+        // The device shortlist ranks 20 or 64 candidates (`kernels::cuda::resident::shortlist`).
+        let buffers = DrawBuffers::new(&ctx, 1, 32, 20).expect("draw buffers");
+        let refused = buffers.draw(
+            &ctx,
+            &stream,
+            &logits,
+            &[route(&sampler(1e-40, 1.0, 0), 0, 20, 32)],
+        );
+        assert!(
+            matches!(refused, Err(EngError::Backend { ref message, .. }) if message.contains("status 2")),
+            "expected the empty-row status 2, got {refused:?}"
+        );
+        let drawn = buffers
+            .draw(
+                &ctx,
+                &stream,
+                &logits,
+                &[route(&sampler(0.0, 1.0, 0), 0, 20, 32)],
+            )
+            .expect("the next draw is valid");
+        assert_eq!(drawn, vec![0]);
+    }
 }

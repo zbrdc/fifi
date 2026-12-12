@@ -3676,6 +3676,168 @@ mod tests {
         assert!(session.is_finished(), "finished");
     }
 
+    /// A scripted stepper for the tests that pin what a job must not do and what a finish must
+    /// carry: it hands out its scripted tokens in order and records every draw and every feed.
+    /// It has no logits row, because `next_token` is overridden.
+    #[derive(Default)]
+    struct Scripted {
+        /// The tokens fed, in call order.
+        fed: Vec<u32>,
+        resets: usize,
+        /// The tokens handed out by `next_token`, in call order.
+        drawn: Vec<u32>,
+        tokens: Vec<u32>,
+    }
+
+    impl TokenStepper for Scripted {
+        const OPERATION: &'static str = "scripted";
+
+        fn feed(&mut self, token: u32) -> Result<()> {
+            self.fed.push(token);
+            Ok(())
+        }
+
+        fn logits(&mut self, _token: u32) -> Result<Vec<f32>> {
+            panic!("the scripted stepper draws through next_token")
+        }
+
+        fn next_token(
+            &mut self,
+            _token: u32,
+            _sampler: &mut Sampler,
+            _sampler_vocab: usize,
+        ) -> Result<u32> {
+            let token = self.tokens[self.drawn.len()];
+            self.drawn.push(token);
+            Ok(token)
+        }
+
+        fn fed(&self) -> usize {
+            self.fed.len()
+        }
+
+        fn reset(&mut self) -> Result<()> {
+            self.fed.clear();
+            self.resets += 1;
+            Ok(())
+        }
+    }
+
+    // Mutation check: in `prepare_decode`, drop the cancellation test. A cancelled job then
+    // samples, and this test fails on `drawn`.
+    #[test]
+    fn a_cancelled_job_neither_samples_nor_feeds() {
+        let mut step = Scripted {
+            tokens: vec![4, 5],
+            ..Default::default()
+        };
+        let mut session = DecodeSession::default();
+        session.prefill(&mut step, &[1, 2, 3], LIMIT).unwrap();
+        let mut job = generation().with_max_tokens(4);
+        job.cancel.store(true, Ordering::SeqCst);
+        let batch = session
+            .decode(&mut step, &mut job, &limits(&EOS_NONE))
+            .unwrap();
+        assert!(step.drawn.is_empty(), "a cancelled job must not sample");
+        assert_eq!(step.resets, 1, "the session is reset");
+        assert!(
+            step.fed.is_empty(),
+            "the reset cleared the prompt and nothing was fed after it"
+        );
+        assert_eq!(batch.finish, Some(DecodeFinish::Cancelled));
+        assert!(batch.tokens.is_empty());
+        assert!(batch.text.is_empty());
+        assert!(session.history().is_empty());
+        assert_eq!(session.pending(), None);
+        assert!(!session.is_finished());
+        assert_eq!(job.remaining_tokens(), Some(4));
+    }
+
+    // Mutation check: in `prepare_decode`, drop the `before_step` test. A job with no tokens left
+    // then samples, and this test fails on `drawn`.
+    #[test]
+    fn a_zero_budget_job_neither_samples_nor_feeds() {
+        let mut step = Scripted {
+            tokens: vec![4],
+            ..Default::default()
+        };
+        let mut session = DecodeSession::default();
+        session.prefill(&mut step, &[1, 2, 3], LIMIT).unwrap();
+        let fed = step.fed.clone();
+        let mut job = generation().with_max_tokens(0);
+        let batch = session
+            .decode(&mut step, &mut job, &limits(&EOS_NONE))
+            .unwrap();
+        assert!(step.drawn.is_empty(), "a zero-budget job must not sample");
+        assert_eq!(step.fed, fed, "a zero-budget job must not feed");
+        assert_eq!(batch.finish, Some(DecodeFinish::Length));
+        assert!(batch.tokens.is_empty());
+        assert_eq!(session.history(), [1, 2, 3]);
+        assert!(session.is_finished());
+        assert_eq!(job.remaining_tokens(), Some(0));
+    }
+
+    // Mutation check: in `end`, drop the `decoder.finish()` tail. The buffered half of the
+    // character is then lost, and this test fails on the batch text.
+    #[test]
+    fn an_eos_token_flushes_the_buffered_tail() {
+        let split = Tokenizer::from_bytes(SPLIT_TOKENIZER_JSON.as_bytes()).unwrap();
+        let mut job = GenerationState::new(IncrementalDecoder::new(&split)).with_max_tokens(4);
+        // Id 0 is the first byte of a two-byte character: nothing is text until it completes.
+        assert_eq!(job.decoder.push(0).expect("half a character"), "");
+        let mut step = Scripted {
+            tokens: vec![4],
+            ..Default::default()
+        };
+        let mut session = DecodeSession::default();
+        session.prefill(&mut step, &[1, 2, 3], LIMIT).unwrap();
+        let fed = step.fed.clone();
+        let batch = session.decode(&mut step, &mut job, &limits(&[4])).unwrap();
+        assert_eq!(
+            batch.text, "\u{fffd}",
+            "the buffered half is flushed as the replacement character"
+        );
+        assert_eq!(batch.finish, Some(DecodeFinish::Stop));
+        assert_eq!(batch.tokens, vec![4], "the EOS token is in the batch");
+        assert_eq!(step.drawn, vec![4]);
+        assert_eq!(step.fed, fed, "the EOS token is not fed");
+        assert_eq!(job.decoder.finish().expect("already flushed"), "");
+        assert_eq!(job.remaining_tokens(), Some(4), "EOS does not count");
+        assert!(session.is_finished());
+    }
+
+    // Mutation check: in `end`, drop the `decoder.finish()` tail. The buffered half of the
+    // character is then lost, and this test fails on the batch text.
+    #[test]
+    fn a_length_finish_flushes_the_buffered_tail() {
+        let split = Tokenizer::from_bytes(SPLIT_TOKENIZER_JSON.as_bytes()).unwrap();
+        let mut job = GenerationState::new(IncrementalDecoder::new(&split)).with_max_tokens(1);
+        // Id 0 is the first byte of a two-byte character, and it is the only token the job draws.
+        let mut step = Scripted {
+            tokens: vec![0],
+            ..Default::default()
+        };
+        let mut session = DecodeSession::default();
+        session.prefill(&mut step, &[1, 2, 3], LIMIT).unwrap();
+        let fed = step.fed.clone();
+        let batch = session
+            .decode(&mut step, &mut job, &limits(&EOS_NONE))
+            .unwrap();
+        assert_eq!(
+            batch.text, "\u{fffd}",
+            "the half character the last token drew is flushed as the replacement character"
+        );
+        assert_eq!(batch.finish, Some(DecodeFinish::Length));
+        assert_eq!(batch.tokens, vec![0]);
+        assert_eq!(step.drawn, vec![0]);
+        assert_eq!(step.fed, fed, "the scripted stepper consumes nothing");
+        assert_eq!(session.history(), [1, 2, 3, 0]);
+        assert_eq!(session.pending(), Some(0), "the drawn token is held");
+        assert_eq!(job.decoder.finish().expect("already flushed"), "");
+        assert_eq!(job.remaining_tokens(), Some(0));
+        assert!(session.is_finished());
+    }
+
     /// The prefix store of the tests: the snapshot is the list of tokens that the fake has fed,
     /// and the numeric path is a small number.
     type Slot = PrefixStore<Vec<u32>, u8>;
