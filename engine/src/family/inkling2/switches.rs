@@ -28,6 +28,7 @@ crate::family::switch_table::switch_table! {
         ChainMlpExperts = "FIFI_INKLING_CUDA_CHAIN_MLP_EXPERTS", true;
         CudaDeviceOnlyKv = "FIFI_INKLING_CUDA_DEVICE_ONLY_KV", false;
         DecodeExactQ2Down = "FIFI_INKLING_CUDA_DECODE_EXACT_Q2_DOWN", false;
+        DecodeGlue = "FIFI_INKLING_CUDA_DECODE_GLUE", false;
         DecodeQ8Experts = "FIFI_INKLING_CUDA_DECODE_Q8_EXPERTS", false;
         DecodeSplit = "FIFI_INKLING_CUDA_DECODE_SPLIT", true;
         DenseStream = "FIFI_INKLING_CUDA_DENSE_STREAM", true;
@@ -113,6 +114,7 @@ mod tests {
             Switch::Profile,
             Switch::PrefillQ8RowReuseReport,
             Switch::PartialResidentAttention,
+            Switch::DecodeGlue,
         ] {
             assert_eq!(TABLE[switch as usize].2, Some(false), "{switch:?}");
         }

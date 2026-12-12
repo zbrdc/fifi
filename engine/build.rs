@@ -314,6 +314,7 @@ const CUDA_SOURCES: &[&str] = &[
     "src/kernels/cuda/native/resident/kv8_block_table.cu",
     "src/kernels/cuda/native/resident/relative_attention_h128.cu",
     "src/kernels/cuda/native/vmm.cu",
+    "src/kernels/cuda/native/resident/inkling_decode_controller.cu",
 ];
 
 /// Sparse decode kernels compiled with `-use_fast_math --extended-lambda` and warnings as errors.
@@ -493,6 +494,9 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/resident/inkling_gate_dot.cuh",
     "src/kernels/cuda/native/resident/inkling_gate_cached.cuh",
     "src/kernels/cuda/native/resident/inkling_q2_down.cuh",
+    "src/kernels/cuda/native/resident/inkling_decode_controller.h",
+    "src/kernels/cuda/native/resident/inkling_controller_norm.cuh",
+    "src/kernels/cuda/native/resident/inkling_warp_sum.cuh",
     "src/kernels/cuda/native/resident/depth_attention.h",
     "src/kernels/cuda/native/resident/word_rows.h",
     "src/kernels/cuda/native/resident/hyper.h",
