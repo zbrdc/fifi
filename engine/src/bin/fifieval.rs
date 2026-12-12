@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use fifi::eval::corpus::{self, DocumentRecord};
 use fifi::eval::metrics::{self, DocumentMetrics};
 use fifi::eval::provenance::{
-    CorpusRef, EngineRef, ModelRef, RunRecord, RunResults, ScoringPolicy, TokenizerRef,
+    CorpusRef, EngineRef, ModelRef, RunRecord, RunResults, ScoringPolicy, ShardRef, TokenizerRef,
 };
 use fifi::eval::scorecard::{self, ParetoPoint, Scorecard};
 use fifi::eval::stats;
@@ -60,6 +60,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "selftest" => selftest(),
         "corpus" => corpus_command(&args[1..]),
         "run" => run_command(&args[1..]),
+        "merge" => merge_command(&args[1..]),
         "compare" => compare_command(&args[1..]),
         "scorecard" => scorecard_command(&args[1..]),
         "pareto" => pareto_command(&args[1..]),
@@ -90,6 +91,8 @@ fn usage_text() -> &'static str {
              [--model-file PATH] [--tokenizer-file PATH]
              [--model-sha256 HASH] [--tokenizer-sha256 HASH] [--engine-commit HASH]
              [--run-id ID] [--concurrency N] [--note TEXT] [--verbose]
+             [--shard INDEX/COUNT] [--resume]
+  fifieval merge SHARD_DIR... --out DIR [--run-id ID]
   fifieval compare REF_DIR CAND_DIR --out FILE [--draws N] [--seed N]
              [--metric bpb|bpb_scored|mean_nll_nats|perplexity]
              [--margin X] [--alpha A]
@@ -447,6 +450,8 @@ struct RunOptions {
     concurrency: usize,
     note: String,
     verbose: bool,
+    shard: Option<(usize, usize)>,
+    resume: bool,
 }
 
 fn run_command(args: &[String]) -> Result<(), String> {
@@ -477,8 +482,9 @@ fn run_command(args: &[String]) -> Result<(), String> {
             "run-id",
             "concurrency",
             "note",
+            "shard",
         ],
-        &["verbose"],
+        &["verbose", "resume"],
     )?;
     let api_key_env = parsed
         .flags
@@ -540,6 +546,25 @@ fn run_command(args: &[String]) -> Result<(), String> {
         concurrency: optional_number(&parsed, "concurrency", 1usize)?,
         note: parsed.flags.get("note").cloned().unwrap_or_default(),
         verbose: parsed.switches.contains("verbose"),
+        shard: parsed
+            .flags
+            .get("shard")
+            .map(|value| {
+                let (index, count) = value
+                    .split_once('/')
+                    .ok_or_else(|| "--shard must be INDEX/COUNT".to_string())?;
+                let index = index
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| "--shard index must be a number".to_string())?;
+                let count = count
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| "--shard count must be a number".to_string())?;
+                Ok::<(usize, usize), String>((index, count))
+            })
+            .transpose()?,
+        resume: parsed.switches.contains("resume"),
     };
     validate_run_options(&options)?;
     run_evaluation(&options)
@@ -625,6 +650,7 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
     if let Some(limit) = options.limit {
         selected.truncate(limit);
     }
+    let shard = select_shard(&mut selected, options.shard, &options.split)?;
     if selected.is_empty() {
         return Err(format!(
             "the corpus has no documents in split '{}' after the domain filter",
@@ -739,11 +765,127 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
         config: engine.clone(),
         numerical_policy: numerical_policy_of(engine),
         scoring_policy,
+        shard: shard.clone(),
         environment,
     };
     run_record.verify().map_err(|error| error.to_string())?;
-    let (results, readback_bytes, synchronizations) =
-        score_documents(&client, &model, &selected, options, window)?;
+    let state = RunState {
+        schema_version: fifi::eval::SCHEMA_VERSION,
+        run_id: run_id.clone(),
+        corpus: run_record.corpus.clone(),
+        model_sha256: run_record.model.sha256.clone(),
+        tokenizer_sha256: run_record.tokenizer.sha256.clone(),
+        engine_commit: run_record.engine.commit.clone(),
+        policy: run_record.scoring_policy.clone(),
+        shard: shard.clone(),
+        selection: SelectionRef {
+            split: options.split.clone(),
+            domains: options.domains.clone(),
+            limit: options.limit,
+        },
+        selected_ids: selected.iter().map(|record| record.id.clone()).collect(),
+    };
+    let state_path = options.out.join(STATE_FILE);
+    let allowed: std::collections::HashSet<String> = state.selected_ids.iter().cloned().collect();
+    let mut completed: std::collections::BTreeMap<String, StoredDocument> = if options.resume {
+        if !state_path.exists() {
+            return Err(format!(
+                "--resume requires {}, which this directory does not hold",
+                state_path.display()
+            ));
+        }
+        let previous: RunState = read_json(&state_path)?;
+        validate_state(&previous, &state)?;
+        let completed = load_completed(&options.out, &allowed)?;
+        if options.verbose {
+            eprintln!(
+                "fifieval: resuming with {} of {} documents already stored",
+                completed.len(),
+                selected.len()
+            );
+        }
+        completed
+    } else {
+        if state_path.exists() {
+            return Err(format!(
+                "{} already holds a run state; pass --resume to continue it or remove the directory",
+                state_path.display()
+            ));
+        }
+        std::fs::create_dir_all(options.out.join(DOCUMENTS_DIR))
+            .map_err(|error| format!("cannot create the document store: {error}"))?;
+        write_json_atomic(
+            &state_path,
+            &serde_json::to_value(&state).map_err(|error| error.to_string())?,
+        )?;
+        std::collections::BTreeMap::new()
+    };
+    let pending: Vec<&DocumentRecord> = selected
+        .iter()
+        .copied()
+        .filter(|record| !completed.contains_key(&record.id))
+        .collect();
+    let stored: std::sync::Mutex<std::collections::BTreeMap<String, StoredDocument>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    {
+        let stored = &stored;
+        let documents_dir = options.out.join(DOCUMENTS_DIR);
+        score_documents(
+            &client,
+            &model,
+            &pending,
+            options,
+            window,
+            &|record, scored| {
+                let document = StoredDocument {
+                    metrics: scored.metrics,
+                    readback_bytes: scored.readback_bytes,
+                    synchronizations: scored.synchronizations,
+                };
+                write_json_atomic(
+                    &documents_dir.join(format!("{}.json", record.id)),
+                    &serde_json::to_value(&document).map_err(|error| error.to_string())?,
+                )?;
+                stored
+                    .lock()
+                    .expect("stored document lock")
+                    .insert(record.id.clone(), document);
+                Ok(())
+            },
+        )?;
+    }
+    completed.extend(stored.into_inner().expect("stored document lock"));
+    let mut results = Vec::with_capacity(selected.len());
+    let mut readback_bytes = 0u64;
+    let mut synchronizations = 0u64;
+    let mut missing = Vec::new();
+    for record in &selected {
+        match completed.remove(&record.id) {
+            Some(document) => {
+                readback_bytes += document.readback_bytes;
+                synchronizations += document.synchronizations;
+                results.push(document.metrics);
+            }
+            None => missing.push(record.id.clone()),
+        }
+    }
+    if !missing.is_empty() {
+        missing.sort();
+        return Err(format!(
+            "{} of {} documents have no stored result: {}",
+            missing.len(),
+            selected.len(),
+            missing.join(", ")
+        ));
+    }
+    if !completed.is_empty() {
+        let extra: Vec<String> = completed.keys().cloned().collect();
+        return Err(format!(
+            "{} stored documents are outside the selection: {}",
+            extra.len(),
+            extra.join(", ")
+        ));
+    }
     let summary = metrics::summarize(&results).map_err(|error| error.to_string())?;
     write_run(&options.out, &run_record, &results, &summary)?;
     if summary.scored_tokens == 0 {
@@ -879,10 +1021,184 @@ fn numerical_policy_of(engine: &Value) -> Value {
     Value::Object(policy)
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct ScoredDocument {
     metrics: DocumentMetrics,
     readback_bytes: u64,
     synchronizations: u64,
+}
+
+/// One atomically persisted document result.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct StoredDocument {
+    metrics: DocumentMetrics,
+    readback_bytes: u64,
+    synchronizations: u64,
+}
+
+/// The document selection a run resolved, kept so a resume or a merge can prove that the same
+/// documents were scored under the same configuration.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct SelectionRef {
+    split: String,
+    domains: Option<Vec<String>>,
+    limit: Option<usize>,
+}
+
+/// The resume state of one run shard.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct RunState {
+    schema_version: u32,
+    run_id: String,
+    corpus: CorpusRef,
+    model_sha256: Option<String>,
+    tokenizer_sha256: Option<String>,
+    engine_commit: Option<String>,
+    policy: ScoringPolicy,
+    shard: Option<ShardRef>,
+    selection: SelectionRef,
+    selected_ids: Vec<String>,
+}
+
+const STATE_FILE: &str = "state.json";
+const DOCUMENTS_DIR: &str = "documents";
+
+fn same_policy(a: &ScoringPolicy, b: &ScoringPolicy) -> bool {
+    a.representation == b.representation
+        && a.denominator == b.denominator
+        && a.window_tokens == b.window_tokens
+        && a.carry_tokens == b.carry_tokens
+        && a.top_n == b.top_n
+        && a.include_prompt_logprobs == b.include_prompt_logprobs
+        && a.split == b.split
+        && a.concurrency == b.concurrency
+}
+
+fn validate_state(previous: &RunState, current: &RunState) -> Result<(), String> {
+    let checks = [
+        (
+            "schema_version",
+            previous.schema_version == current.schema_version,
+        ),
+        ("corpus", previous.corpus == current.corpus),
+        (
+            "model_sha256",
+            previous.model_sha256 == current.model_sha256,
+        ),
+        (
+            "tokenizer_sha256",
+            previous.tokenizer_sha256 == current.tokenizer_sha256,
+        ),
+        (
+            "engine_commit",
+            previous.engine_commit == current.engine_commit,
+        ),
+        (
+            "scoring_policy",
+            same_policy(&previous.policy, &current.policy),
+        ),
+        ("shard", previous.shard == current.shard),
+        ("selection", previous.selection == current.selection),
+        (
+            "selected_documents",
+            previous.selected_ids == current.selected_ids,
+        ),
+    ];
+    for (field, same) in checks {
+        if !same {
+            return Err(format!(
+                "resume refused: {field} differs from the state stored in this directory"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    serde_json::from_str(&text)
+        .map_err(|error| format!("{} is not valid JSON: {error}", path.display()))
+}
+
+fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
+    let temporary = path.with_extension("json.tmp");
+    let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
+    std::fs::write(&temporary, text + "\n")
+        .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
+    std::fs::rename(&temporary, path)
+        .map_err(|error| format!("cannot replace {}: {error}", path.display()))
+}
+
+fn load_completed(
+    out: &Path,
+    allowed: &std::collections::HashSet<String>,
+) -> Result<std::collections::BTreeMap<String, StoredDocument>, String> {
+    let mut completed = std::collections::BTreeMap::new();
+    let entries = match std::fs::read_dir(out.join(DOCUMENTS_DIR)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(completed),
+        Err(error) => {
+            return Err(format!(
+                "cannot list {}: {error}",
+                out.join(DOCUMENTS_DIR).display()
+            ));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("cannot list a stored document: {error}"))?;
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        let document: StoredDocument = read_json(&path)?;
+        let id = document.metrics.document_id.clone();
+        if !allowed.contains(&id) {
+            return Err(format!(
+                "stored document {id} is outside the selection this run resolved"
+            ));
+        }
+        if completed.insert(id.clone(), document).is_some() {
+            return Err(format!("duplicate stored document {id}"));
+        }
+    }
+    Ok(completed)
+}
+
+/// Sorts the selection by document id and keeps one deterministic shard of it.
+///
+/// Sorting before sharding makes the partition depend only on the corpus and the selection
+/// filters, so independently admitted jobs reproduce the same shards on any device.
+fn select_shard(
+    selected: &mut Vec<&DocumentRecord>,
+    shard: Option<(usize, usize)>,
+    split: &str,
+) -> Result<Option<ShardRef>, String> {
+    selected.sort_by(|left, right| left.id.cmp(&right.id));
+    let Some((index, count)) = shard else {
+        return Ok(None);
+    };
+    if count == 0 || index >= count {
+        return Err(format!(
+            "--shard must be INDEX/COUNT with INDEX < COUNT; got {index}/{count}"
+        ));
+    }
+    let total = selected.len();
+    *selected = selected
+        .iter()
+        .enumerate()
+        .filter(|(position, _)| position % count == index)
+        .map(|(_, record)| *record)
+        .collect();
+    if selected.is_empty() {
+        return Err(format!(
+            "shard {index}/{count} selects no documents of the {total} selected for split '{split}'"
+        ));
+    }
+    Ok(Some(ShardRef {
+        index: index as u32,
+        count: count as u32,
+    }))
 }
 
 fn score_documents(
@@ -891,22 +1207,16 @@ fn score_documents(
     selected: &[&DocumentRecord],
     options: &RunOptions,
     window: usize,
-) -> Result<(Vec<DocumentMetrics>, u64, u64), String> {
+    store: &(dyn Fn(&DocumentRecord, ScoredDocument) -> Result<(), String> + Sync),
+) -> Result<(), String> {
     let total = selected.len();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let results: std::sync::Mutex<Vec<Option<DocumentMetrics>>> =
-        std::sync::Mutex::new(vec![None; total]);
-    let readback = std::sync::atomic::AtomicU64::new(0);
-    let synchronizations = std::sync::atomic::AtomicU64::new(0);
     let errors: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..options.concurrency {
             let client = client.clone();
-            let results = &results;
             let errors = &errors;
             let next = &next;
-            let readback = &readback;
-            let synchronizations = &synchronizations;
             scope.spawn(move || {
                 loop {
                     let index = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -915,15 +1225,9 @@ fn score_documents(
                     }
                     match score_document(&client, model, selected, index, options, window) {
                         Ok(scored) => {
-                            results.lock().expect("result lock")[index] = Some(scored.metrics);
-                            readback.fetch_add(
-                                scored.readback_bytes,
-                                std::sync::atomic::Ordering::SeqCst,
-                            );
-                            synchronizations.fetch_add(
-                                scored.synchronizations,
-                                std::sync::atomic::Ordering::SeqCst,
-                            );
+                            if let Err(error) = store(selected[index], scored) {
+                                errors.lock().expect("error lock").push(error);
+                            }
                             if options.verbose {
                                 eprintln!(
                                     "fifieval: scored {} ({}/{total})",
@@ -947,16 +1251,7 @@ fn score_documents(
             errors[0]
         ));
     }
-    let results = results.into_inner().expect("result lock");
-    let mut out = Vec::with_capacity(total);
-    for result in results {
-        out.push(result.ok_or_else(|| "a scored document went missing".to_string())?);
-    }
-    Ok((
-        out,
-        readback.load(std::sync::atomic::Ordering::SeqCst),
-        synchronizations.load(std::sync::atomic::Ordering::SeqCst),
-    ))
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1139,6 +1434,137 @@ fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
     std::fs::write(path, text + "\n")
         .map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+fn merge_command(args: &[String]) -> Result<(), String> {
+    let parsed = parse(args, &["out", "run-id"], &[])?;
+    let out = PathBuf::from(required(&parsed, "out")?);
+    let mut shard_dirs: Vec<PathBuf> = parsed.positional.iter().map(PathBuf::from).collect();
+    if shard_dirs.is_empty() {
+        return Err("merge requires at least one shard directory".to_string());
+    }
+    shard_dirs.sort();
+    let mut states = Vec::new();
+    for dir in &shard_dirs {
+        let state: RunState = read_json(&dir.join(STATE_FILE))
+            .map_err(|error| format!("{}: {error}", dir.display()))?;
+        states.push((dir.clone(), state));
+    }
+    let first = &states[0].1;
+    let count = first
+        .shard
+        .as_ref()
+        .map(|shard| shard.count)
+        .ok_or("merge requires sharded runs; an unsharded run has nothing to merge")?;
+    let mut indices = std::collections::BTreeSet::new();
+    for (dir, state) in &states {
+        let shard = state
+            .shard
+            .as_ref()
+            .ok_or_else(|| format!("{} is not a sharded run", dir.display()))?;
+        if shard.count != count {
+            return Err(format!(
+                "{} carries shard count {}, not {count}",
+                dir.display(),
+                shard.count
+            ));
+        }
+        if !indices.insert(shard.index) {
+            return Err(format!(
+                "shard {} appears in more than one directory",
+                shard.index
+            ));
+        }
+        if state.corpus != first.corpus
+            || state.model_sha256 != first.model_sha256
+            || state.tokenizer_sha256 != first.tokenizer_sha256
+            || state.engine_commit != first.engine_commit
+            || !same_policy(&state.policy, &first.policy)
+            || state.selection != first.selection
+        {
+            return Err(format!(
+                "{} is not compatible with {}: corpus, model, tokenizer, engine, policy or selection differs",
+                dir.display(),
+                shard_dirs[0].display()
+            ));
+        }
+    }
+    let expected: std::collections::BTreeSet<u32> = (0..count).collect();
+    if indices != expected {
+        let missing: Vec<u32> = expected.difference(&indices).copied().collect();
+        return Err(format!(
+            "the merge is missing {} shard(s): {:?}",
+            missing.len(),
+            missing
+        ));
+    }
+    let mut completed: std::collections::BTreeMap<String, StoredDocument> =
+        std::collections::BTreeMap::new();
+    for (dir, state) in &states {
+        let allowed: std::collections::HashSet<String> =
+            state.selected_ids.iter().cloned().collect();
+        for (id, document) in load_completed(dir, &allowed)? {
+            if completed.insert(id.clone(), document).is_some() {
+                return Err(format!("document {id} appears in more than one shard"));
+            }
+        }
+    }
+    let expected_ids: std::collections::HashSet<String> = states
+        .iter()
+        .flat_map(|(_, state)| state.selected_ids.iter().cloned())
+        .collect();
+    let mut missing: Vec<String> = expected_ids
+        .iter()
+        .filter(|id| !completed.contains_key(*id))
+        .cloned()
+        .collect();
+    missing.sort();
+    if !missing.is_empty() {
+        return Err(format!(
+            "{} document(s) are missing from the merged shards: {}",
+            missing.len(),
+            missing.join(", ")
+        ));
+    }
+    let mut ids: Vec<String> = completed.keys().cloned().collect();
+    ids.sort();
+    let mut results = Vec::with_capacity(ids.len());
+    let mut readback_bytes = 0u64;
+    let mut synchronizations = 0u64;
+    for id in &ids {
+        let document = completed.remove(id).expect("checked above");
+        readback_bytes += document.readback_bytes;
+        synchronizations += document.synchronizations;
+        results.push(document.metrics);
+    }
+    let summary = metrics::summarize(&results).map_err(|error| error.to_string())?;
+    let mut record: RunRecord = read_json(&shard_dirs[0].join(RUN_FILE))?;
+    record.run_id = parsed
+        .flags
+        .get("run-id")
+        .cloned()
+        .unwrap_or_else(|| format!("{}-merged", record.run_id));
+    record.created_at = iso8601_now();
+    record.corpus.documents = results.len() as u64;
+    record.shard = None;
+    record.verify().map_err(|error| error.to_string())?;
+    write_run(&out, &record, &results, &summary)?;
+    let transport = json!({
+        "scored_tokens": summary.scored_tokens,
+        "readback_bytes": readback_bytes,
+        "synchronizations": synchronizations,
+        "readback_bytes_per_scored_token": readback_bytes as f64 / summary.scored_tokens as f64,
+        "synchronizations_per_scored_token": synchronizations as f64 / summary.scored_tokens as f64,
+        "shards": states.len(),
+        "source": "compact-path contract: one fixed 60-byte report and one synchronization per scored token; not a device measurement",
+        "policy": "compact device row path; one fixed report per scored token",
+    });
+    write_json(&out.join("transport.json"), &transport)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).map_err(|error| error.to_string())?
+    );
+    Ok(())
 }
 
 fn compare_command(args: &[String]) -> Result<(), String> {
@@ -1614,5 +2040,304 @@ mod tests {
         );
         assert!(verification.contamination.violations.is_empty());
         assert_eq!(verification.corpus_id, "fifi-beam2-style");
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use fifi::eval::provenance::ShardRef;
+
+    fn record(id: &str) -> DocumentRecord {
+        DocumentRecord {
+            id: id.to_string(),
+            domain: "general_text".to_string(),
+            language: None,
+            split: "development".to_string(),
+            source: "test".to_string(),
+            license: None,
+            date: None,
+            notes: None,
+            text: "alpha beta".to_string(),
+        }
+    }
+
+    fn policy() -> ScoringPolicy {
+        ScoringPolicy {
+            representation: "raw".to_string(),
+            denominator: "full_document".to_string(),
+            window_tokens: 4096,
+            carry_tokens: 512,
+            top_n: 0,
+            include_prompt_logprobs: false,
+            split: "development".to_string(),
+            concurrency: 1,
+            note: String::new(),
+        }
+    }
+
+    fn state(ids: &[&str]) -> RunState {
+        RunState {
+            schema_version: fifi::eval::SCHEMA_VERSION,
+            run_id: "run-1".to_string(),
+            corpus: CorpusRef {
+                corpus_id: "corpus".to_string(),
+                version: "1.0.0".to_string(),
+                documents_digest: "a".repeat(64),
+                split: "development".to_string(),
+                documents: ids.len() as u64,
+            },
+            model_sha256: Some("b".repeat(64)),
+            tokenizer_sha256: Some("c".repeat(64)),
+            engine_commit: Some("ed623dea5c".to_string()),
+            policy: policy(),
+            shard: Some(ShardRef { index: 0, count: 1 }),
+            selection: SelectionRef {
+                split: "development".to_string(),
+                domains: None,
+                limit: None,
+            },
+            selected_ids: ids.iter().map(|id| id.to_string()).collect(),
+        }
+    }
+
+    fn stored(id: &str) -> StoredDocument {
+        StoredDocument {
+            metrics: serde_json::from_value(json!({
+                "document_id": id,
+                "domain": "general_text",
+                "split": "development",
+                "tokens": 3,
+                "scored_tokens": 2,
+                "document_bytes": 10,
+                "scored_bytes": 8,
+                "bits": 4.0,
+                "bpb": 0.4,
+                "bpb_scored": 0.5,
+                "mean_nll_nats": 1.386,
+                "perplexity": 4.0,
+                "chunks": 1
+            }))
+            .expect("a stored document"),
+            readback_bytes: 120,
+            synchronizations: 2,
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("fifieval-resume-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    #[test]
+    fn shards_partition_the_sorted_selection_without_overlap() {
+        let records: Vec<DocumentRecord> = (0..5)
+            .map(|index| record(&format!("doc-{index}")))
+            .collect();
+        let mut union: Vec<String> = Vec::new();
+        for index in 0..3 {
+            let mut docs: Vec<&DocumentRecord> = records.iter().collect();
+            let shard = select_shard(&mut docs, Some((index, 3)), "development")
+                .expect("a shard")
+                .expect("sharded");
+            assert_eq!((shard.index, shard.count), (index as u32, 3));
+            for document in &docs {
+                assert!(!union.contains(&document.id));
+                union.push(document.id.clone());
+            }
+        }
+        union.sort();
+        assert_eq!(union, vec!["doc-0", "doc-1", "doc-2", "doc-3", "doc-4"]);
+        let mut docs: Vec<&DocumentRecord> = records.iter().collect();
+        assert!(select_shard(&mut docs, Some((3, 3)), "development").is_err());
+        assert!(select_shard(&mut docs, Some((0, 0)), "development").is_err());
+    }
+
+    #[test]
+    fn resume_refuses_every_changed_identity_field() {
+        let base = state(&["a", "b"]);
+        assert!(validate_state(&base, &state(&["a", "b"])).is_ok());
+
+        let mut changed = state(&["a", "b"]);
+        changed.model_sha256 = Some("f".repeat(64));
+        assert!(
+            validate_state(&base, &changed)
+                .expect_err("a changed model must be refused")
+                .contains("model_sha256")
+        );
+
+        let mut changed = state(&["a", "b"]);
+        changed.policy.window_tokens += 1;
+        assert!(
+            validate_state(&base, &changed)
+                .expect_err("a changed policy must be refused")
+                .contains("scoring_policy")
+        );
+
+        let mut changed = state(&["a", "b"]);
+        changed.selected_ids.push("c".to_string());
+        assert!(
+            validate_state(&base, &changed)
+                .expect_err("a changed selection must be refused")
+                .contains("selected_documents")
+        );
+
+        let mut changed = state(&["a", "b"]);
+        changed.shard = Some(ShardRef { index: 1, count: 2 });
+        assert!(
+            validate_state(&base, &changed)
+                .expect_err("a changed shard must be refused")
+                .contains("shard")
+        );
+    }
+
+    #[test]
+    fn atomic_writes_and_completed_loads_are_exact() {
+        let dir = scratch("atomic");
+        let path = dir.join("documents/a.json");
+        std::fs::create_dir_all(path.parent().unwrap()).expect("document directory");
+        write_json_atomic(&path, &serde_json::to_value(stored("a")).unwrap())
+            .expect("an atomic write");
+        assert!(!path.with_extension("json.tmp").exists());
+        let allowed = std::collections::HashSet::from(["a".to_string(), "b".to_string()]);
+        let completed = load_completed(&dir, &allowed).expect("completed documents");
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed["a"].readback_bytes, 120);
+        assert_eq!(completed["a"].synchronizations, 2);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn completed_loads_refuse_outsiders_and_duplicates() {
+        let dir = scratch("outsider");
+        let documents = dir.join(DOCUMENTS_DIR);
+        std::fs::create_dir_all(&documents).expect("document directory");
+        write_json_atomic(
+            &documents.join("a.json"),
+            &serde_json::to_value(stored("outside")).unwrap(),
+        )
+        .expect("an atomic write");
+        let allowed = std::collections::HashSet::from(["a".to_string()]);
+        assert!(
+            load_completed(&dir, &allowed)
+                .expect_err("an outsider must be refused")
+                .contains("outside the selection")
+        );
+
+        let dir = scratch("duplicate");
+        let documents = dir.join(DOCUMENTS_DIR);
+        std::fs::create_dir_all(&documents).expect("document directory");
+        write_json_atomic(
+            &documents.join("one.json"),
+            &serde_json::to_value(stored("a")).unwrap(),
+        )
+        .expect("an atomic write");
+        write_json_atomic(
+            &documents.join("two.json"),
+            &serde_json::to_value(stored("a")).unwrap(),
+        )
+        .expect("an atomic write");
+        let allowed = std::collections::HashSet::from(["a".to_string()]);
+        assert!(
+            load_completed(&dir, &allowed)
+                .expect_err("a duplicate must be refused")
+                .contains("duplicate stored document")
+        );
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    fn write_shard(dir: &Path, index: u32, count: u32, ids: &[&str]) {
+        std::fs::create_dir_all(dir.join(DOCUMENTS_DIR)).expect("shard directory");
+        let mut shard_state = state(ids);
+        shard_state.shard = Some(ShardRef { index, count });
+        write_json_atomic(
+            &dir.join(STATE_FILE),
+            &serde_json::to_value(&shard_state).unwrap(),
+        )
+        .expect("a state write");
+        for id in ids {
+            write_json_atomic(
+                &dir.join(DOCUMENTS_DIR).join(format!("{id}.json")),
+                &serde_json::to_value(stored(id)).unwrap(),
+            )
+            .expect("a document write");
+        }
+        let run = json!({
+            "schema_version": fifi::eval::SCHEMA_VERSION,
+            "run_id": format!("shard-{index}"),
+            "created_at": "2026-12-12T00:00:00Z",
+            "corpus": shard_state.corpus,
+            "model": {"name": "model-a", "sha256": "b".repeat(64)},
+            "tokenizer": {"sha256": "c".repeat(64)},
+            "engine": {"commit": "ed623dea5c"},
+            "hardware": {},
+            "config": {},
+            "numerical_policy": {},
+            "scoring_policy": shard_state.policy,
+            "environment": {}
+        });
+        write_json_atomic(&dir.join(RUN_FILE), &run).expect("a run write");
+    }
+
+    #[test]
+    fn merge_reconstructs_the_full_selection_and_refuses_bad_shards() {
+        let root = scratch("merge");
+        let shard_zero = root.join("shard-0");
+        let shard_one = root.join("shard-1");
+        write_shard(&shard_zero, 0, 2, &["a"]);
+        write_shard(&shard_one, 1, 2, &["b"]);
+        let out = root.join("merged");
+        merge_command(&[
+            shard_zero.display().to_string(),
+            shard_one.display().to_string(),
+            "--out".to_string(),
+            out.display().to_string(),
+        ])
+        .expect("a compatible merge");
+        let documents = std::fs::read_to_string(out.join(DOCUMENTS_FILE)).expect("documents");
+        let ids: Vec<String> = documents
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).expect("a document")["document_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(ids, vec!["a", "b"]);
+        let summary: Value =
+            serde_json::from_str(&std::fs::read_to_string(out.join(SUMMARY_FILE)).unwrap())
+                .expect("a summary");
+        assert_eq!(summary["documents"], json!(2));
+
+        let only_zero = root.join("only-zero");
+        write_shard(&only_zero, 0, 2, &["a"]);
+        assert!(
+            merge_command(&[
+                only_zero.display().to_string(),
+                "--out".to_string(),
+                root.join("bad").display().to_string(),
+            ])
+            .expect_err("a missing shard must be refused")
+            .contains("missing 1 shard")
+        );
+
+        let duplicate_one = root.join("duplicate-one");
+        write_shard(&duplicate_one, 1, 2, &["a"]);
+        assert!(
+            merge_command(&[
+                shard_zero.display().to_string(),
+                duplicate_one.display().to_string(),
+                "--out".to_string(),
+                root.join("bad").display().to_string(),
+            ])
+            .expect_err("a duplicated document must be refused")
+            .contains("more than one shard")
+        );
+
+        std::fs::remove_dir_all(&root).expect("cleanup");
     }
 }

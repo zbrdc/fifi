@@ -87,6 +87,18 @@ pub struct ScoringPolicy {
     pub note: String,
 }
 
+/// One deterministic shard of an evaluation run.
+///
+/// Sharding partitions the selected documents by their sorted id, so a shard is reproducible
+/// from the corpus alone and independent jobs on compatible devices can be merged later.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShardRef {
+    /// Zero-based index of this shard.
+    pub index: u32,
+    /// Total number of shards the selection was partitioned into.
+    pub count: u32,
+}
+
 /// One evaluation run.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunRecord {
@@ -104,6 +116,9 @@ pub struct RunRecord {
     /// The numerical policy: precision, KV dtype, quantization and any execution switches.
     pub numerical_policy: serde_json::Value,
     pub scoring_policy: ScoringPolicy,
+    /// The shard this run scored, when the selection was partitioned across jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard: Option<ShardRef>,
     /// The environment the collector can name without secrets.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub environment: BTreeMap<String, String>,
@@ -260,6 +275,7 @@ mod tests {
                 concurrency: 1,
                 note: String::new(),
             },
+            shard: None,
             environment: BTreeMap::new(),
         }
     }
