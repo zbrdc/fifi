@@ -10,6 +10,8 @@ pub mod expert_tier;
 pub mod family;
 pub mod kernels;
 pub mod memory;
+#[cfg(test)]
+mod property;
 pub mod sched;
 pub mod server;
 pub mod storage_guard;
