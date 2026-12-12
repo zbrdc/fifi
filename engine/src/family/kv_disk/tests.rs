@@ -33,7 +33,7 @@ fn slab_capacity_defaults_to_a_bounded_share_of_free_space() {
     let error = slab_capacity_from_free(None, MIN_FREE_RESERVE / 2).unwrap_err();
     assert!(error.describe().contains("reserve"), "{error:?}");
     let error = slab_capacity_from_free(Some(0), free).unwrap_err();
-    assert!(error.describe().contains("capacity"), "{error:?}");
+    assert!(error.describe().contains("nonzero"), "{error:?}");
 }
 
 #[test]
