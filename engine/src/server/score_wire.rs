@@ -152,6 +152,9 @@ pub(super) fn score_reply(model: &str, output: ScoreOutput) -> Value {
         "mean_logprob": output.mean_logprob,
         "perplexity": output.perplexity,
         "entropy": output.entropy,
+        "bits": output.bits,
+        "continuation_bytes": output.continuation_bytes,
+        "bpb": output.bpb,
         "usage": {
             "prompt_tokens": output.prompt_tokens,
             "scored_tokens": output.continuation_tokens,
@@ -169,6 +172,7 @@ fn token_reply(record: &TokenScore) -> Value {
         "runner_up": record.runner_up,
         "margin": record.margin,
         "entropy": record.entropy,
+        "bytes": record.bytes,
         "top_logprobs": record.top_logprobs.iter().map(|entry| json!({
             "token": entry.token,
             "logprob": entry.logprob,

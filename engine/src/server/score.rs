@@ -90,6 +90,10 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
     let scored_tokens = continuation.len();
     let mut full = prompt.clone();
     full.extend_from_slice(&continuation);
+    // Prime the byte decoder with the last few prompt tokens: a carry window can begin in the
+    // middle of a multi-byte character, and the continuation's first token must be decoded with
+    // the bytes that precede it. The primer's text is discarded; only the decoder state is kept.
+    let primer: Vec<u32> = prompt.iter().rev().take(8).rev().copied().collect();
     let decoder = IncrementalDecoder::new(entry.bundle.tokenizer());
     let generation = GenerationState::new(decoder)
         .with_max_tokens(u32::try_from(scored_tokens).unwrap_or(u32::MAX));
@@ -104,7 +108,31 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
     if let Err(error) = entry.handle.try_submit(job) {
         return Err(refusal(error));
     }
-    let output = await_score(&mut handle, received).await?;
+    let mut output = await_score(&mut handle, received).await?;
+    // The executor scores without the tokenizer, so its records carry no byte lengths. Attach
+    // the UTF-8 bytes each continuation token emits, in sequence: a token that completes a
+    // multi-byte character carries the whole character. `bits` and `bpb` are recomputed from
+    // these lengths, so the byte denominator is exact and identical for every tokenizer.
+    let scored_ids: Vec<u32> = output
+        .continuation
+        .iter()
+        .map(|record| record.token)
+        .collect();
+    let byte_lengths = {
+        let bundle = Arc::clone(&entry.bundle);
+        blocking(move || {
+            let mut decoder = IncrementalDecoder::new(bundle.tokenizer());
+            for &id in &primer {
+                decoder.push(id)?;
+            }
+            scored_ids
+                .iter()
+                .map(|&id| decoder.push(id).map(|text| text.len()))
+                .collect::<Result<Vec<usize>, EngError>>()
+        })
+        .await?
+    };
+    output.attach_token_bytes(byte_lengths)?;
     log_served(state, &entry, prompt_tokens + scored_tokens, "/v1/score");
     Ok(Json(score_reply(&entry.model, output)).into_response())
 }

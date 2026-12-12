@@ -1,5 +1,5 @@
 {
- "x-source-sha256": "0df4e234684e8d0f3cc73c8bab390a3357eb4e34461598e70b6e261d8a593175",
+ "x-source-sha256": "363bce15fdf7c063eba20b25ca44ff3eec7f1cbe8492c3d54e9ed43390579c09",
  "components": {
   "securitySchemes": {
    "apiKey": {
@@ -3191,6 +3191,24 @@
       ],
       "description": "Mean full-vocabulary entropy over the continuation."
      },
+     "bits": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "description": "Negative log-likelihood of the continuation in bits (nll / ln 2); null when the continuation is empty."
+     },
+     "continuation_bytes": {
+      "type": "integer",
+      "description": "UTF-8 bytes emitted by the continuation tokens when decoded in sequence. This is the tokenizer-independent byte denominator of bpb."
+     },
+     "bpb": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "description": "bits / continuation_bytes; null when the continuation is empty or emits no bytes. Identical document text has the same byte count under every tokenizer, so bpb is comparable across tokenizers."
+     },
      "usage": {
       "type": "object",
       "required": [
@@ -3222,6 +3240,7 @@
      "runner_up",
      "margin",
      "entropy",
+     "bytes",
      "top_logprobs"
     ],
     "properties": {
@@ -3249,6 +3268,10 @@
      "entropy": {
       "type": "number",
       "description": "Full-vocabulary entropy in nats."
+     },
+     "bytes": {
+      "type": "integer",
+      "description": "UTF-8 bytes this token emits when decoded in sequence. Zero for a token that emits nothing; a token that completes a multi-byte character carries the whole character."
      },
      "top_logprobs": {
       "type": "array",

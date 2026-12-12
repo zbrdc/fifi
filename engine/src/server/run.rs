@@ -148,7 +148,7 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
         // `serve --help` (and `--model <path> --help`) prints the serve flags and stops, before
         // any resolution: asking what a flag means must never start a download.
         if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-            print!("{}", crate::server::model_serve::USAGE);
+            println!("{}", crate::server::model_serve::USAGE);
             return Ok(());
         }
         let parsed = crate::server::model_serve::parse_args(args)?;

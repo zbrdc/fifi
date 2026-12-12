@@ -20,6 +20,9 @@ use crate::EngError;
 
 type Result<T> = std::result::Result<T, EngError>;
 
+/// The natural-logarithm base of the bit: `bits = nats / ln 2`.
+const LN2: f64 = std::f64::consts::LN_2;
+
 /// The f64 log-probability of `token` and the full-row summary around it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TokenScore {
@@ -38,6 +41,10 @@ pub(crate) struct TokenScore {
     pub(crate) entropy: f64,
     /// The `top_n` entries, in falling order, ties to the lower id.
     pub(crate) top_logprobs: Vec<TopLogprob>,
+    /// The UTF-8 bytes this token contributes when it is decoded in sequence. Zero until the
+    /// tokenizer pass attaches them; a token that completes a multi-byte character carries the
+    /// whole character, and a token that emits nothing carries zero.
+    pub(crate) bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,6 +81,15 @@ pub(crate) struct ScoreOutput {
     pub(crate) perplexity: Option<f64>,
     /// The mean full-distribution entropy over the continuation, or `None` when it is empty.
     pub(crate) entropy: Option<f64>,
+    /// The UTF-8 bytes of the scored continuation, or zero before the tokenizer pass attaches
+    /// the per-token byte lengths.
+    pub(crate) continuation_bytes: usize,
+    /// `nll / ln 2`, or `None` when the continuation is empty.
+    pub(crate) bits: Option<f64>,
+    /// `bits / continuation_bytes`, or `None` when no scored byte is known. This is the
+    /// tokenizer-independent quality measure: the same text has the same byte count under every
+    /// tokenizer.
+    pub(crate) bpb: Option<f64>,
 }
 
 impl ScoreOutput {
@@ -116,6 +132,10 @@ impl ScoreOutput {
                 return Err(score_error(format!("{name} is not finite")));
             }
         }
+        let continuation_bytes = continuation.iter().map(|record| record.bytes).sum();
+        let bits = nll.map(|nll| nll / LN2);
+        let bpb = bits
+            .and_then(|bits| (continuation_bytes > 0).then(|| bits / continuation_bytes as f64));
         Ok(Self {
             prompt_tokens,
             continuation_tokens,
@@ -125,7 +145,38 @@ impl ScoreOutput {
             mean_logprob,
             perplexity,
             entropy,
+            continuation_bytes,
+            bits,
+            bpb,
         })
+    }
+
+    /// Attaches the UTF-8 byte length of every continuation token, in sequence order. The
+    /// executor cannot see the tokenizer, so its records carry zero until this pass; the byte
+    /// summary is recomputed from the attached lengths. A length that does not match the
+    /// continuation is refused rather than silently mis-attributing bytes.
+    pub(crate) fn attach_token_bytes(&mut self, bytes: Vec<usize>) -> Result<()> {
+        if bytes.len() != self.continuation.len() {
+            return Err(score_error(format!(
+                "the tokenizer returned {} byte lengths for {} scored tokens",
+                bytes.len(),
+                self.continuation.len()
+            )));
+        }
+        for (record, &count) in self.continuation.iter_mut().zip(&bytes) {
+            record.bytes = count;
+        }
+        self.refresh_byte_summary();
+        Ok(())
+    }
+
+    fn refresh_byte_summary(&mut self) {
+        let bytes = self.continuation.iter().map(|record| record.bytes).sum();
+        let bits = self.nll.map(|nll| nll / LN2);
+        let bpb = bits.and_then(|bits| (bytes > 0).then(|| bits / bytes as f64));
+        self.continuation_bytes = bytes;
+        self.bits = bits;
+        self.bpb = bpb;
     }
 }
 
@@ -460,6 +511,7 @@ impl CompactRow {
             margin: self.margin,
             entropy: self.entropy,
             top_logprobs: top,
+            bytes: 0,
         })
     }
 }
@@ -517,6 +569,7 @@ pub(crate) fn score_row(
         margin: argmax_logprob - logprob,
         entropy,
         top_logprobs,
+        bytes: 0,
     })
 }
 
@@ -541,6 +594,7 @@ mod tests {
                 token: 1,
                 logprob: top1.ln(),
             }],
+            bytes: 0,
         }
     }
 
@@ -761,5 +815,47 @@ mod tests {
         assert!(output.nll.is_none());
         assert!(output.perplexity.is_none());
         assert!(output.entropy.is_none());
+    }
+
+    #[test]
+    fn attaching_token_bytes_computes_bits_and_bits_per_byte() {
+        let row = [0.0_f32, 0.0];
+        let first = score_row(0, &row, 2, 0, 0).unwrap();
+        let second = score_row(1, &row, 2, 1, 0).unwrap();
+        let mut output =
+            ScoreOutput::from_records(2, 2, vec![None, None], vec![first, second]).unwrap();
+        assert_eq!(output.continuation_bytes, 0);
+        assert!(
+            output.bpb.is_none(),
+            "no byte denominator before the tokenizer pass"
+        );
+        let bits_before = output.bits.expect("bits");
+        output.attach_token_bytes(vec![3, 5]).expect("attach");
+        assert_eq!(output.continuation_bytes, 8);
+        assert_eq!(output.continuation[0].bytes, 3);
+        assert_eq!(output.continuation[1].bytes, 5);
+        assert!((output.bits.unwrap() - bits_before).abs() < 1e-12);
+        let bpb = output.bpb.expect("bpb");
+        assert!((bpb - bits_before / 8.0).abs() < 1e-12);
+        assert!((bpb - output.nll.unwrap() / std::f64::consts::LN_2 / 8.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn zero_scored_bytes_has_no_bits_per_byte() {
+        let row = [0.0_f32, 0.0];
+        let record = score_row(0, &row, 2, 0, 0).unwrap();
+        let mut output = ScoreOutput::from_records(1, 1, vec![None], vec![record]).unwrap();
+        output.attach_token_bytes(vec![0]).expect("attach");
+        assert!(output.bits.is_some());
+        assert!(output.bpb.is_none(), "zero bytes has no byte denominator");
+    }
+
+    #[test]
+    fn a_byte_length_mismatch_is_refused() {
+        let row = [0.0_f32, 0.0];
+        let record = score_row(0, &row, 2, 0, 0).unwrap();
+        let mut output = ScoreOutput::from_records(1, 1, vec![None], vec![record]).unwrap();
+        assert!(output.attach_token_bytes(vec![1, 2]).is_err());
+        assert_eq!(output.continuation_bytes, 0);
     }
 }

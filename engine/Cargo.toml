@@ -78,5 +78,9 @@ mlx-sys = { path = "vendor/mlx-sys" }
 name = "fifisrv"
 path = "src/main.rs"
 
+[[bin]]
+name = "fifieval"
+path = "src/bin/fifieval.rs"
+
 [lints.rust]
 unsafe_code = "deny"
