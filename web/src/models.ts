@@ -285,7 +285,10 @@ export class ModelsView {
   private refreshing = false;
   private refreshAgain = false;
 
-  constructor(section: HTMLElement) {
+  private readonly hooks: { onInspectEngine?: (id: string) => void };
+
+  constructor(section: HTMLElement, hooks: { onInspectEngine?: (id: string) => void } = {}) {
+    this.hooks = hooks;
     const header = el("div", "", "panel-head models-page-head");
     header.append(
       el("h2", "Models"),
@@ -1058,6 +1061,11 @@ export class ModelsView {
     node.classList.add("models-engine-item");
     if (engine.error ?? engine.load_stage) {
       node.append(el("p", engine.error?.message ?? engine.load_stage, "models-muted"));
+    }
+    if (this.hooks.onInspectEngine !== undefined) {
+      node.append(
+        button("Inspect", () => this.hooks.onInspectEngine?.(engine.id), `Show engine ${engine.id} in the inspector`)
+      );
     }
     if (engine.runtime_added && engine.state !== "stopped") {
       node.append(button("Stop", (control) => {

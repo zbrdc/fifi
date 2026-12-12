@@ -32,12 +32,27 @@ import {
   type PanelData,
 } from "./panel";
 import { InternalsView } from "./internals";
+import type { SelectionStore } from "./selection";
 import { fixture as routingFixture } from "./internals.fixture";
 import { byteRate, cpuUtilization, groupSpeed, speedSummary } from "./speed";
 import { appendPoint, HISTORY_KEY, parseHistory, serialize, values, type SparkPoint } from "./sparkstore";
 import { copyText, downloadText, flashCopied } from "./copy";
 
 export type MonitorData = PanelData;
+
+/** What Monitor takes from the shell: the one selection, and where a request is inspected. */
+export interface MonitorInspectTarget {
+  /** The server's id for the request, when the row carries one. */
+  requestId: string | null;
+  /** The finished row as Monitor received it, for a row that carries no id. */
+  row: RecentRequest | null;
+}
+
+export interface MonitorHooks {
+  selection?: SelectionStore;
+  /** The reader asked to inspect a request; the shell opens its inspector on it. */
+  onInspectRequest?: (target: MonitorInspectTarget) => void;
+}
 export type MonitorTab = "overview" | "requests" | "events" | "routing";
 type RateGroup = "model" | "engine" | "session";
 type OutcomeFilter = "all" | "ok" | "error" | "cancelled";
@@ -113,7 +128,7 @@ export class MonitorView {
   private activeSpeeds: Record<string, number> = {};
   private activeTotalPerSecond = 0;
   private readonly scroll = document.createElement("div");
-  private readonly requestDrawer = document.createElement("dialog");
+  private readonly hooks: MonitorHooks;
   private readonly routingHost = document.createElement("div");
   private readonly routingView: InternalsView;
   private activeTab: MonitorTab = "overview";
@@ -122,7 +137,6 @@ export class MonitorView {
   private requestQuery = "";
   private logFilter: LogFilter = "all";
   private logQuery = "";
-  private requestKey: string | null = null;
   private telemetry: TelemetryInfo | null = null;
   private telemetryError: string | null = null;
   private logs: LogEvent[] | null = null;
@@ -135,20 +149,14 @@ export class MonitorView {
   };
   private logOffset: number | null = null;
 
-  constructor(section: HTMLElement) {
+  constructor(section: HTMLElement, hooks: MonitorHooks = {}) {
+    this.hooks = hooks;
     this.scroll.className = "panel-scroll";
-    this.requestDrawer.className = "side-drawer monitor-request-drawer";
-    this.requestDrawer.id = "monitor-request-detail";
-    this.requestDrawer.setAttribute("aria-labelledby", "monitor-request-title");
-    this.requestDrawer.addEventListener("close", () => {
-      const key = this.requestKey;
-      this.requestKey = null;
-      if (section.hidden || this.activeTab !== "requests") return;
-      const trigger = Array.from(this.scroll.querySelectorAll<HTMLButtonElement>(".req-inspect"))
-        .find((button) => button.dataset.request === key);
-      (trigger ?? this.scroll.querySelector<HTMLButtonElement>(".monitor-refresh"))?.focus();
+    section.replaceChildren(this.scroll);
+    // The engine a row marks follows the shell's selection, wherever it was made.
+    this.hooks.selection?.subscribe(() => {
+      if (this.activeTab === "overview") this.render();
     });
-    section.replaceChildren(this.scroll, this.requestDrawer);
     this.routingHost.className = "monitor-routing-pane";
     this.routingView = new InternalsView(this.routingHost, routingFixture);
     try {
@@ -291,10 +299,6 @@ export class MonitorView {
     return this.data;
   }
 
-  closeRequestDetail(): void {
-    if (this.requestDrawer.open) this.requestDrawer.close();
-  }
-
   setTab(tab: MonitorTab): void {
     this.activeTab = tab;
     if (tab === "routing") this.routingView.activate();
@@ -303,7 +307,6 @@ export class MonitorView {
   }
 
   deactivate(): void {
-    this.closeRequestDetail();
     this.routingView.deactivate();
   }
 
@@ -1126,11 +1129,19 @@ export class MonitorView {
 
   private activeRow(row: ActiveRequest): HTMLTableRowElement {
     const tr = document.createElement("tr");
+    tr.className = "req-row-clickable";
+    tr.addEventListener("click", () => this.hooks.onInspectRequest?.({ requestId: row.request_id, row: null }));
     const phase = document.createElement("td");
+    const inspect = document.createElement("button");
+    inspect.type = "button";
+    inspect.className = "req-inspect";
+    inspect.dataset.request = row.request_id;
+    inspect.setAttribute("aria-label", `Show the in-flight request for ${row.model} in the inspector`);
     const chip = document.createElement("span");
     chip.className = "state-chip s-" + row.phase;
     chip.textContent = row.phase;
-    phase.append(chip);
+    inspect.append(chip);
+    phase.append(inspect);
     const model = document.createElement("td");
     const name = document.createElement("div");
     name.textContent = row.model;
@@ -1350,73 +1361,11 @@ export class MonitorView {
     return card;
   }
 
-  private openRequestDetail(row: RecentRequest, key: string): void {
-    this.requestKey = key;
-    const head = document.createElement("header");
-    head.className = "side-drawer-head";
-    const title = document.createElement("h2");
-    title.id = "monitor-request-title";
-    title.textContent = "Request detail";
-    const close = document.createElement("button");
-    close.type = "button";
-    close.className = "btn";
-    close.textContent = "Close";
-    close.autofocus = true;
-    close.addEventListener("click", () => this.closeRequestDetail());
-    head.append(title, close);
-    const host = document.createElement("div");
-    host.className = "monitor-detail-body";
-    const dl = document.createElement("dl");
-    dl.className = "fact-grid";
-    const copyJson = document.createElement("button");
-    copyJson.type = "button";
-    copyJson.className = "btn";
-    copyJson.textContent = "Copy JSON";
-    copyJson.addEventListener("click", () => {
-      void copyText(JSON.stringify(row, null, 2), this.requestDrawer).then((ok) => flashCopied(copyJson, ok));
-    });
-    host.append(dl, copyJson);
-    const facts: Array<[string, string]> = [
-      ["Time", row.started_at_ms === undefined ? "—" : new Date(row.started_at_ms).toLocaleString()],
-      ["Model", row.model],
-      ["Engine", row.engine ?? "—"],
-      ["Session", row.session ?? "—"],
-      ["Result", row.outcome + (row.error_code !== null ? " · " + row.error_code : "") + (row.finish_reason ? " · " + row.finish_reason : "")],
-      ["HTTP status", row.status === null ? "—" : String(row.status)],
-      ["Stream", row.stream ? "yes" : "no"],
-      ["Prompt tokens", String(row.prompt_tokens)],
-      ["Reused tokens", String(row.reused_tokens)],
-      ["Output tokens", String(row.completion_tokens)],
-      ["Queue wait", row.queue_wait_ms == null ? "—" : Math.round(row.queue_wait_ms) + " ms"],
-      ["Prefill", row.prefill_ms == null ? "—" : Math.round(row.prefill_ms) + " ms"],
-      ["First token", row.time_to_first_token_ms === null ? "—" : Math.round(row.time_to_first_token_ms) + " ms"],
-      ["Decode", row.decode_tokens_per_second === null ? "—" : row.decode_tokens_per_second.toFixed(1) + " tok/s"],
-    ];
-    if (row.prefill_bank_passes != null) {
-      const up = row.prefill_bank_upload_bytes;
-      facts.push([
-        "Prefill expert bank",
-        `${row.prefill_bank_passes} admit passes` +
-          (row.prefill_bank_misses != null ? ` · ${row.prefill_bank_misses} experts moved` : "") +
-          (up != null ? ` · ${formatBytes(up)} queued for copy` : ""),
-      ]);
-    }
-    for (const [name, value] of facts) {
-      const dt = document.createElement("dt");
-      dt.textContent = name;
-      const dd = document.createElement("dd");
-      dd.textContent = value;
-      dl.append(dt, dd);
-    }
-    this.requestDrawer.replaceChildren(head, host);
-    this.requestDrawer.showModal();
-  }
-
   private requestRow(row: RecentRequest): HTMLTableRowElement {
     const tr = document.createElement("tr");
     tr.className = "req-row-clickable";
-    const key = JSON.stringify(row);
-    tr.addEventListener("click", () => this.openRequestDetail(row, key));
+    const key = row.request_id ?? JSON.stringify(row);
+    tr.addEventListener("click", () => this.hooks.onInspectRequest?.({ requestId: row.request_id ?? null, row }));
     const time = document.createElement("td");
     time.className = "num";
     time.textContent = row.started_at_ms === undefined ? "—" : formatClock(row.started_at_ms);
@@ -1428,8 +1377,7 @@ export class MonitorView {
     inspect.className = "req-inspect";
     inspect.textContent = row.model;
     inspect.dataset.request = key;
-    inspect.setAttribute("aria-label", `Show request detail for ${row.model}`);
-    inspect.setAttribute("aria-haspopup", "dialog");
+    inspect.setAttribute("aria-label", `Show the request for ${row.model} in the inspector`);
     model.append(inspect);
     if (row.engine) {
       const engine = document.createElement("span");
@@ -1506,9 +1454,13 @@ export class MonitorView {
       row.className = "engine-row";
       const left = document.createElement("div");
       left.className = "engine-id-group";
-      const id = document.createElement("span");
-      id.className = "engine-id";
+      const id = document.createElement("button");
+      id.type = "button";
+      id.className = "engine-id engine-select";
       id.textContent = engine.id;
+      id.title = "Select this engine in the inspector";
+      id.setAttribute("aria-pressed", String(this.hooks.selection?.snapshot().engineId === engine.id));
+      id.addEventListener("click", () => this.hooks.selection?.selectEngine(engine.id));
       left.append(id);
       if (systemEngine?.family) {
         const fam = document.createElement("span");

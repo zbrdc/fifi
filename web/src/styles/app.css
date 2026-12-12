@@ -40,6 +40,10 @@ button, select, input, textarea {
   grid-template-columns: 224px minmax(0, 1fr);
   height: 100%;
 }
+/* The inspector is docked beside the content, whatever view is showing. */
+.app.inspector-open {
+  grid-template-columns: 224px minmax(0, 1fr) 340px;
+}
 
 .sidebar {
   display: flex;
@@ -344,9 +348,6 @@ button, select, input, textarea {
   padding: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-}
-.view-chat.inspector-open {
-  grid-template-columns: minmax(0, 1fr) 310px;
 }
 .chat-body {
   display: flex;
@@ -791,22 +792,22 @@ button, select, input, textarea {
   cursor: pointer;
 }
 
-.drawer-backdrop {
+.inspector-backdrop {
   display: none;
 }
 
-.drawer {
+.inspector {
   display: none;
+  flex-direction: column;
   min-width: 0;
   min-height: 0;
   background: var(--fifi-sidebar-bg);
   border-left: 1px solid var(--fifi-hairline);
-  padding: var(--fifi-space-4);
-  overflow-y: auto;
+  overflow: hidden;
 }
 
-.drawer.open {
-  display: block;
+.inspector.open {
+  display: flex;
 }
 
 .inspector-note {
@@ -838,11 +839,11 @@ button, select, input, textarea {
 .range-row input[data-unset="true"] { opacity: 0.45; }
 
 @media (max-width: 1179px) {
-  .view-chat.inspector-open {
-    grid-template-columns: minmax(0, 1fr);
+  .app.inspector-open {
+    grid-template-columns: 224px minmax(0, 1fr);
   }
   .telemetry-strip { display: none; }
-  .drawer-backdrop {
+  .inspector-backdrop {
     display: block;
     position: fixed;
     inset: 0;
@@ -854,13 +855,13 @@ button, select, input, textarea {
     transition: opacity var(--fifi-motion) var(--fifi-motion-curve),
       visibility var(--fifi-motion);
   }
-  .drawer-backdrop.open {
+  .inspector-backdrop.open {
     opacity: 1;
     visibility: visible;
     pointer-events: auto;
   }
-  .drawer {
-    display: block;
+  .inspector {
+    display: flex;
     position: fixed;
     top: 0; right: 0; bottom: 0;
     z-index: 8;
@@ -871,20 +872,132 @@ button, select, input, textarea {
     transition: transform var(--fifi-motion) var(--fifi-motion-curve),
       visibility var(--fifi-motion);
   }
-  .drawer.open {
+  .inspector.open {
     transform: translateX(0);
     visibility: visible;
   }
 }
 
-.drawer-head {
+.inspector-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: var(--fifi-space-2);
+  padding: var(--fifi-space-3) var(--fifi-space-4);
+  border-bottom: 1px solid var(--fifi-hairline);
 }
 
-.drawer-head h2 { margin: 0; font-size: var(--fifi-size-4); font-weight: 600; }
+.inspector-head h2 { margin: 0; font-size: var(--fifi-size-4); font-weight: 600; }
+
+.inspector-tabs {
+  display: flex;
+  gap: var(--fifi-space-1);
+  padding: 0 var(--fifi-space-3);
+  border-bottom: 1px solid var(--fifi-hairline);
+}
+.inspector-tab {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  padding: var(--fifi-space-2);
+  font: inherit;
+  font-size: var(--fifi-size-2);
+  color: var(--fifi-text-secondary);
+  cursor: pointer;
+}
+.inspector-tab[aria-selected="true"] { color: var(--fifi-text); border-bottom-color: var(--fifi-accent); }
+.inspector-pane {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--fifi-space-4);
+}
+.inspector-pane[hidden] { display: none; }
+.inspector-pane > .field-label { display: block; margin-top: var(--fifi-space-3); }
+.inspector-line {
+  font-size: var(--fifi-size-2);
+  color: var(--fifi-text-secondary);
+  overflow-wrap: anywhere;
+}
+.inspector-card {
+  margin-top: var(--fifi-space-3);
+  padding: var(--fifi-space-3);
+  border: 1px solid var(--fifi-hairline);
+  border-radius: var(--fifi-radius-m);
+}
+.inspector-card h3 { margin: 0 0 var(--fifi-space-2); font-size: var(--fifi-size-3); }
+.inspector-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fifi-space-2);
+  margin-bottom: var(--fifi-space-2);
+}
+.inspector-card-head h3 { margin: 0; overflow-wrap: anywhere; }
+.inspector-card .inspector-note { margin: var(--fifi-space-2) 0 0; }
+
+/* The lifecycle bar is drawn only from durations the server reports. */
+.lifecycle-bar {
+  display: flex;
+  gap: 2px;
+  height: 14px;
+  border-radius: var(--fifi-radius-s);
+  overflow: hidden;
+  background: var(--fifi-fill);
+}
+.lifecycle-seg { flex: 1 1 0; min-width: 4px; }
+.lifecycle-seg-queue { background: var(--fifi-offline); }
+.lifecycle-seg-prefill { background: var(--fifi-busy); }
+.lifecycle-seg-decode, .lifecycle-seg-queued { background: var(--fifi-ready); }
+.lifecycle-phases {
+  list-style: none;
+  margin: var(--fifi-space-3) 0;
+  padding: 0;
+  display: grid;
+  gap: var(--fifi-space-2);
+}
+.lifecycle-phases li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 2px var(--fifi-space-2);
+  align-items: baseline;
+}
+.lifecycle-phase-name { font-size: var(--fifi-size-2); font-weight: 600; }
+.lifecycle-phase-value { font-size: var(--fifi-size-2); font-variant-numeric: tabular-nums; }
+.lifecycle-phase-note {
+  grid-column: 1 / -1;
+  font-size: var(--fifi-size-1);
+  color: var(--fifi-text-tertiary);
+}
+.basis-tag {
+  font-size: var(--fifi-size-1);
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--fifi-separator);
+  color: var(--fifi-text-secondary);
+  white-space: nowrap;
+}
+.basis-measured { border-color: var(--fifi-ready); }
+.basis-missing { border-style: dashed; color: var(--fifi-text-tertiary); }
+.compare-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: var(--fifi-space-3);
+  font-size: var(--fifi-size-1);
+}
+.compare-table th, .compare-table td {
+  text-align: left;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--fifi-hairline);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.compare-table thead th { color: var(--fifi-text-secondary); font-weight: 600; }
+.inspector-status {
+  margin-top: var(--fifi-space-3);
+  font-size: var(--fifi-size-1);
+  color: var(--fifi-text-tertiary);
+}
+.inspector-status[data-state="error"] { color: var(--fifi-error); }
 
 .range-row { display: flex; align-items: center; gap: var(--fifi-space-2); }
 
@@ -907,9 +1020,9 @@ button, select, input, textarea {
   background: var(--fifi-content-bg);
 }
 
-.drawer textarea.text-field { resize: vertical; min-height: 72px; font-family: var(--fifi-mono); font-size: var(--fifi-size-2); }
+.inspector textarea.text-field { resize: vertical; min-height: 72px; font-family: var(--fifi-mono); font-size: var(--fifi-size-2); }
 
-.drawer-actions { display: flex; justify-content: flex-end; gap: var(--fifi-space-2); margin-top: var(--fifi-space-4); }
+.inspector-actions { display: flex; justify-content: flex-end; gap: var(--fifi-space-2); margin-top: var(--fifi-space-4); }
 
 /* Narrow layout: sidebar becomes an overlay panel */
 
@@ -923,7 +1036,7 @@ button, select, input, textarea {
 .only-narrow { display: none; }
 
 @media (max-width: 860px) {
-  .app { grid-template-columns: 1fr; }
+  .app, .app.inspector-open { grid-template-columns: 1fr; }
 
   .only-narrow { display: inline-flex; }
 
@@ -1007,13 +1120,13 @@ details.engine-settings[open] summary { margin-bottom: var(--fifi-space-1); }
 
 /* Sampler trace (per-reply token alternatives) */
 
-.drawer-check {
+.inspector-check {
   display: flex;
   align-items: center;
   gap: var(--fifi-space-2);
 }
 
-.drawer-check input {
+.inspector-check input {
   width: auto;
 }
 
@@ -1738,3 +1851,16 @@ details.engine-settings[open] summary { margin-bottom: var(--fifi-space-1); }
 .status-diag-controls { display: flex; align-items: center; gap: var(--fifi-space-2); margin-bottom: var(--fifi-space-3); }
 .status-diag-label { color: var(--fifi-text-secondary); }
 .status-diag .segmented button { min-height: 28px; padding: 0 var(--fifi-space-2); font-size: var(--fifi-size-1); color: var(--fifi-text); }
+
+/* An engine id in Monitor is the handle that selects the engine in the inspector. */
+.engine-select {
+  border: 0;
+  background: none;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.engine-select[aria-pressed="true"] { color: var(--fifi-accent); font-weight: 600; }
+.req-inspect .state-chip { pointer-events: none; }

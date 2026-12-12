@@ -96,7 +96,24 @@ The **Metrics** button in the status bar opens the pipeline's own cost: poll int
 
 History is bounded: only the families the bar reads are retained, each series keeps at most 732 samples (one hour at the shortest interval), a series unseen for an hour is dropped, at most 256 series are kept, and a scrape larger than 4 MiB is cancelled while it is being read. An error body is read up to 64 KiB and the rest is cancelled; the HTTP status decides what the failure means.
 
-## 5. Frontend development workflow
+## 5. Request inspector
+
+The **Inspector** button in the top bar opens one panel for the whole application. It is docked beside the content on a wide window and becomes a sheet over it on a narrow one. It opens on the **Sampling & prompt** tab; whether it was left open is saved in the browser. `Escape` closes it when the focus is inside it.
+
+**Sampling & prompt** holds the sampling parameters and the system prompt the chat composer sends. The inline parameter chips under the composer open this tab on the field they name.
+
+**Request** shows one request's lifecycle:
+
+- **Selecting a request.** A reply's **Inspect request** action in Chat, a row in Monitor (in flight or recent), and the list at the top of the tab all select the same request. An engine row's **Inspect** action in Models selects that engine and opens this tab. Rows that carry the server's request id are selected by it; a finished row from a build that sends none is matched by its recorded content.
+- **What is measured.** Queue wait (admission to engine start) and prefill (engine start to first batch) are the server's own durations. First token is admission to first batch and spans both, so it is shown as a figure and not as a third segment of the bar. Decode is shown as the rate the server reports (tokens after the first batch over the time from the first batch to the last), not as a duration. Prompt-processing and completion durations are not reported by the server: they are shown as `—` with the reason, and nothing is derived from token counts or rates.
+- **In flight.** The server publishes the current phase and the start time, so the panel shows the phase and the time elapsed on this device's clock at the last check. It does not show when each phase began.
+- **Not visible.** A request that was in flight and is not in the server's next answer is shown as a hole: this page knows neither how it ended nor whether it is still running.
+- **Comparing.** **Compare with** puts a second retained request beside the first. A difference is shown only where both sides are reported.
+- **Failures.** A refused API key and a server without the recent-requests route are terminal: the panel names the failure, stops asking, and keeps the retained requests as history. A new session or a different server build starts it again. The board is only polled while this tab is showing.
+
+The board keeps at most 256 requests for 61 minutes. A request that falls outside that is no longer in the list.
+
+## 6. Frontend development workflow
 
 During UI development, run `fifisrv` on `127.0.0.1:18791` and start Vite's dev server in a second terminal from the repository root:
 

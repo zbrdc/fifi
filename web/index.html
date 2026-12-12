@@ -74,7 +74,7 @@
           <h1 id="view-title" class="view-title">Chat</h1>
           <div class="toolbar-spacer"></div>
           <button id="telemetry-strip" class="telemetry-strip" type="button" hidden title="Open Monitor"></button>
-          <button id="drawer-button" class="btn-icon" type="button" title="Toggle sampling &amp; prompt inspector" aria-label="Sampling settings" aria-expanded="false">
+          <button id="drawer-button" class="btn-icon" type="button" title="Toggle inspector" aria-label="Inspector" aria-expanded="false">
             <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 8h10M18 8h2M4 16h2M10 16h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/><circle cx="16" cy="8" r="2.2" stroke="currentColor" stroke-width="1.8" fill="none"/><circle cx="8" cy="16" r="2.2" stroke="currentColor" stroke-width="1.8" fill="none"/></svg>
           </button>
           <select id="model-picker" class="model-picker" aria-label="Model"></select>
@@ -107,7 +107,6 @@
                 <div class="composer-hint">Enter sends. Shift+Enter adds a line. Pastes over 4,000 characters or 30 lines attach above the box.</div>
               </div>
             </div>
-            <div id="chat-inspector-host" class="inspector-host"></div>
           </section>
           <section id="view-models" class="view" aria-label="Models" hidden></section>
           <section id="view-monitor" class="view" aria-label="Monitor" hidden></section>
@@ -116,6 +115,7 @@
         </main>
         <footer id="status-bar" class="status-bar" role="region" aria-label="Live engine status" hidden></footer>
       </div>
+      <div id="inspector-host" class="inspector-host"></div>
     </div>
     <div id="live-region" class="sr-only" aria-live="polite"></div>
     <script type="module" src="/src/main.ts"></script>

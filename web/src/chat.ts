@@ -47,6 +47,8 @@ export interface ChatHooks {
   onShowTrace(message: UiMessage): void;
   /** The user clicked an inline parameter chip and wants the inspector focused there. */
   onOpenInspector?(field?: InspectorField): void;
+  /** The user asked to see the request behind a reply. */
+  onInspectRequest?(replyId: string): void;
   /** Reported after a completed reply with positive decode speed. */
   onReplySpeed?(tokPerSec: number): void;
 }
@@ -612,7 +614,20 @@ export class ChatView {
     if (m.role === "assistant" && m.replyId !== undefined && m.traceSegs !== undefined) {
       row.append(this.buildTraceButton(m));
     }
+    if (m.role === "assistant" && m.replyId !== undefined && this.hooks.onInspectRequest !== undefined) {
+      row.append(this.buildInspectButton(m));
+    }
     return row;
+  }
+
+  private buildInspectButton(m: UiMessage): HTMLButtonElement {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "msg-copy";
+    btn.textContent = "Inspect request";
+    btn.setAttribute("aria-label", "Show this reply's request in the inspector");
+    btn.addEventListener("click", () => this.hooks.onInspectRequest?.(m.replyId ?? ""));
+    return btn;
   }
 
   private buildTraceButton(m: UiMessage): HTMLButtonElement {

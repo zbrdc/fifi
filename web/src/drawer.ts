@@ -23,30 +23,23 @@ export interface InspectorEngineContext {
   thinkingCapability?: ThinkingCapability | null;
 }
 
-export class Drawer {
-  private readonly view: HTMLElement;
-  private readonly backdrop: HTMLElement;
-  private readonly panel: HTMLElement;
+/**
+ * The sampling & prompt settings the chat composer sends. This is the
+ * inspector's second tab: the shell's inspector owns the panel, the open
+ * state and the keyboard; this class owns the fields and their settings.
+ */
+export class SamplingForm {
+  private readonly host: HTMLElement;
   private readonly fieldFocus = new Map<InspectorField, HTMLElement>();
   private readonly syncOnOpen = new Map<string, () => void>();
-  private lastFocus: HTMLElement | null = null;
-  private onToggle?: (open: boolean) => void;
   private engineDefaults: EngineSamplingDefaults | null = null;
   private sampleTraceAllowed: boolean | null = null;
   private thinkingCapability: ThinkingCapability | null = null;
 
-  constructor(view: HTMLElement, host: HTMLElement, opts: { onToggle?: (open: boolean) => void } = {}) {
-    this.view = view;
-    this.onToggle = opts.onToggle;
-    this.backdrop = document.createElement("div");
-    this.backdrop.className = "drawer-backdrop";
-    this.panel = document.createElement("aside");
-    this.panel.className = "drawer";
-    this.panel.setAttribute("aria-label", "Chat inspector");
-    host.append(this.backdrop, this.panel);
+  constructor(host: HTMLElement) {
+    this.host = host;
     this.build();
-    this.backdrop.addEventListener("click", () => this.close());
-    onSettingsChange(() => this.syncFields());
+    onSettingsChange(() => this.sync());
   }
 
   /** Update authoritative model sampling defaults and server trace/thinking capabilities. */
@@ -54,85 +47,20 @@ export class Drawer {
     this.engineDefaults = ctx.defaults ?? null;
     this.sampleTraceAllowed = ctx.sampleTraceAllowed ?? null;
     this.thinkingCapability = ctx.thinkingCapability ?? null;
-    this.syncFields();
+    this.sync();
   }
 
-  get isOpen(): boolean {
-    return this.panel.classList.contains("open");
+  /** Re-reads every field from the saved settings and the engine's capabilities. */
+  sync(): void {
+    for (const sync of this.syncOnOpen.values()) sync();
   }
 
-  toggle(): void {
-    if (this.isOpen) this.close();
-    else this.open();
-  }
-
-  /** Restore docked state on desktop without stealing composer focus. */
-  restoreDocked(open: boolean): void {
-    if (!open || window.matchMedia("(max-width: 1179px)").matches) return;
-    this.syncFields();
-    this.view.classList.add("inspector-open");
-    this.panel.classList.add("open");
-    this.onToggle?.(true);
-  }
-
-  open(focusField?: InspectorField): void {
-    const wasOpen = this.isOpen;
-    if (!wasOpen) {
-      this.lastFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    }
-    this.syncFields();
-    this.view.classList.add("inspector-open");
-    this.backdrop.classList.add("open");
-    this.panel.classList.add("open");
-    this.persistOpen(true);
-    this.onToggle?.(true);
+  /** Moves focus to one field, or to the first control when none is named. */
+  focus(field?: InspectorField): void {
     const target =
-      (focusField !== undefined ? this.fieldFocus.get(focusField) : undefined) ??
-      this.panel.querySelector<HTMLElement>("input, select, textarea, button");
+      (field !== undefined ? this.fieldFocus.get(field) : undefined) ??
+      this.host.querySelector<HTMLElement>("input, select, textarea, button");
     target?.focus();
-  }
-
-  close(): void {
-    if (!this.isOpen) return;
-    this.view.classList.remove("inspector-open");
-    this.backdrop.classList.remove("open");
-    this.panel.classList.remove("open");
-    this.persistOpen(false);
-    this.onToggle?.(false);
-    this.lastFocus?.focus();
-    this.lastFocus = null;
-  }
-
-  handleKeydown(e: KeyboardEvent): void {
-    if (!this.isOpen) return;
-    if (e.key === "Escape") {
-      e.preventDefault();
-      this.close();
-      return;
-    }
-    // Focus trap applies only when acting as a narrow overlay sheet.
-    if (e.key !== "Tab" || !window.matchMedia("(max-width: 1179px)").matches) return;
-    type Focusable = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | HTMLButtonElement;
-    const focusables = Array.from(
-      this.panel.querySelectorAll<Focusable>("input, select, textarea, button")
-    ).filter((el) => !el.disabled && !el.hidden);
-    if (focusables.length === 0) return;
-    const first = focusables[0]!;
-    const last = focusables[focusables.length - 1]!;
-    if (e.shiftKey && document.activeElement === first) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault();
-      first.focus();
-    }
-  }
-
-  private persistOpen(open: boolean): void {
-    const settings = loadSettings();
-    if (settings.inspectorOpen !== open) {
-      saveSettings({ ...settings, inspectorOpen: open });
-    }
   }
 
   private update(patch: Partial<DrawerSettings>): void {
@@ -296,18 +224,6 @@ export class Drawer {
   }
 
   private build(): void {
-    const head = document.createElement("div");
-    head.className = "drawer-head";
-    const h2 = document.createElement("h2");
-    h2.textContent = "Sampling & prompt";
-    const close = document.createElement("button");
-    close.className = "btn-icon";
-    close.type = "button";
-    close.setAttribute("aria-label", "Close inspector");
-    close.textContent = "\u2715";
-    close.addEventListener("click", () => this.close());
-    head.append(h2, close);
-
     const note = document.createElement("p");
     note.className = "inspector-note";
     note.textContent = "Unset sampling fields are omitted so each engine uses its model defaults.";
@@ -472,12 +388,11 @@ export class Drawer {
     reset.addEventListener("click", () => {
       const settings = loadSettings();
       saveSettings({ ...settings, drawer: { ...defaultSettings.drawer } });
-      this.syncFields();
+      this.sync();
     });
     actions.append(reset);
 
-    this.panel.append(
-      head,
+    this.host.append(
       note,
       this.optionalRange("Temperature", "temperature", 0, 2, 0.1, 0.7),
       this.optionalRange("Top p", "topP", 0, 1, 0.01, 1),
@@ -489,9 +404,5 @@ export class Drawer {
       systemRow,
       actions
     );
-  }
-
-  private syncFields(): void {
-    for (const sync of this.syncOnOpen.values()) sync();
   }
 }

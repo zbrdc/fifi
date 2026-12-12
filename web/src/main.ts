@@ -3,11 +3,15 @@
  * live telemetry, inline authentication, the model picker, and the chat list.
  */
 
-import { createWebSession, deleteWebSession, type Model } from "./api";
+import { createWebSession, deleteWebSession, listRecentRequests, type Model, type RecentRequest } from "./api";
 import { AboutView, applyTheme } from "./about";
 import { ChatView } from "./chat";
-import { Drawer } from "./drawer";
+import { Inspector } from "./inspector";
+import type { MonitorInspectTarget } from "./monitor";
 import { MetricsController } from "./metrics/controller";
+import { MetricsPoller } from "./metrics/poller";
+import { RequestBoard, parseBoardText } from "./requests/board";
+import { SelectionStore } from "./selection";
 import {
   LiveStore,
   formatModelOption,
@@ -86,12 +90,21 @@ function main(): void {
   const statusBarOff = new URLSearchParams(window.location.search).get("statusbar") === "0";
 
   const about = new AboutView(el<HTMLElement>("view-about"));
-  const monitor = new MonitorView(el<HTMLElement>("view-monitor"));
-  const drawer = new Drawer(el<HTMLElement>("view-chat"), el<HTMLElement>("chat-inspector-host"), {
+  // One selection and one request board for the whole shell. Every view reads and writes
+  // these; the inspector shows what they hold.
+  const selection = new SelectionStore();
+  const board = new RequestBoard();
+  const inspector = new Inspector({
+    root: el<HTMLElement>("app"),
+    host: el<HTMLElement>("inspector-host"),
+    selection,
+    board,
     onToggle: (open) => {
       drawerButton.setAttribute("aria-expanded", String(open));
       drawerButton.classList.toggle("is-active", open);
+      syncBoardPolling();
     },
+    onTabChange: () => syncBoardPolling(),
   });
 
   const noticeHost = document.createElement("div");
@@ -194,6 +207,64 @@ function main(): void {
 
   const liveStore = new LiveStore();
 
+  // The request board is polled with the metrics poll's own lifecycle (one request at a
+  // time, a four-second deadline, nothing while the tab is hidden, a terminal failure
+  // stopped until what could fix it changes), and only while the inspector's request tab
+  // is showing: nothing else in the shell reads it.
+  const boardFailureText: Record<string, string> = {
+    unauthorized: "the API key was refused",
+    unsupported: "the server has no recent-requests route",
+    network: "the server is unreachable",
+    timeout: "the request timed out",
+  };
+  let boardTerminal = false;
+  let boardWanted = false;
+  const boardPoller = new MetricsPoller(
+    {
+      fetchText: async (signal) => ({ text: JSON.stringify(await listRecentRequests(signal)) }),
+      now: Date.now,
+      setTimer: (fn, ms) => window.setTimeout(fn, ms),
+      clearTimer: (id) => window.clearTimeout(id),
+      isHidden: () => document.hidden,
+      onScrape: (text, at) => {
+        const body = parseBoardText(text);
+        if (body === null) {
+          board.fail(at, "the server's answer could not be read");
+          return;
+        }
+        boardTerminal = false;
+        board.ingest(body, at);
+      },
+      onFailure: (kind, message) => {
+        if (kind === "unauthorized" || kind === "unsupported") boardTerminal = true;
+        board.fail(Date.now(), boardFailureText[kind] ?? message);
+      },
+    },
+    { intervalMs: 5000, maxChars: 4 * 1024 * 1024 }
+  );
+  function syncBoardPolling(): void {
+    const wanted = inspector.isOpen && inspector.activeTab === "request";
+    if (wanted === boardWanted) return;
+    boardWanted = wanted;
+    if (wanted) {
+      boardTerminal = false;
+      boardPoller.start();
+    } else {
+      boardPoller.stop();
+    }
+  }
+  // A stopped board is started again only by what could fix it: a session the server has
+  // just accepted, or a different server build (see applySnapshot).
+  function restartBoard(): void {
+    if (!boardWanted) return;
+    boardTerminal = false;
+    boardPoller.start();
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) boardPoller.invalidate();
+    else if (boardWanted && !boardTerminal) void boardPoller.pollNow("return");
+  });
+
   const metrics = new MetricsController({
     host: statusBarHost,
     enabled: loadSettings().statusBar && !statusBarOff,
@@ -273,27 +344,43 @@ function main(): void {
     }
   }
 
+  function engineForModel(snap: LiveSnapshot, modelId: string) {
+    return snap.system?.engines.find((e) => e.model === modelId) ?? snap.system?.engines[0];
+  }
+
   function syncEngineContext(snap: LiveSnapshot): void {
     const modelId = loadSettings().model;
-    const engine =
-      snap.system?.engines.find((e) => e.model === modelId) ?? snap.system?.engines[0];
+    const engine = engineForModel(snap, modelId);
     const ctx = {
       defaults: engine?.sampling_defaults ?? null,
       sampleTraceAllowed: snap.system?.capabilities?.sample_trace ?? null,
       thinkingCapability: engine?.capabilities?.thinking ?? null,
     };
-    drawer.setEngineContext(ctx);
+    // The engine selection starts at the picker's engine and then belongs to the reader:
+    // a later sweep never takes it back.
+    if (selection.snapshot().engineId === null && engine !== undefined) {
+      selection.selectEngine(engine.id);
+    }
+    const selected = snap.system?.engines.find((e) => e.id === selection.snapshot().engineId) ?? null;
+    inspector.setEngineContext({
+      ...ctx,
+      engine: selected === null ? null : { id: selected.id, model: selected.model, state: selected.state },
+    });
     chat.setEngineContext(ctx);
   }
 
   function applySnapshot(snap: LiveSnapshot): void {
     latestSnapshot = snap;
     const authOk = snap.healthOk && !snap.unauthorized;
-    if (authOk && lastAuthOk === false) metrics.retry("credentials");
+    if (authOk && lastAuthOk === false) {
+      metrics.retry("credentials");
+      restartBoard();
+    }
     lastAuthOk = authOk;
     const serverVersion = snap.system?.version ?? null;
     if (serverVersion !== null && lastServerVersion !== null && serverVersion !== lastServerVersion) {
       metrics.retry("server");
+      restartBoard();
     }
     if (serverVersion !== null) lastServerVersion = serverVersion;
     chat.setOffline(!snap.healthOk);
@@ -361,7 +448,8 @@ function main(): void {
         new TraceView(el<HTMLElement>("view-trace"), message, () => showView("chat"));
         showView("trace");
       },
-      onOpenInspector: (field) => drawer.open(field),
+      onOpenInspector: (field) => inspector.open({ tab: "sampling", focusField: field }),
+      onInspectRequest: (replyId) => inspector.open({ tab: "request", requestKey: replyId }),
       onReplySpeed: (tokPerSec) => {
         lastReplyTokPerSec = tokPerSec;
         if (latestSnapshot !== null) renderTelemetryStrip(latestSnapshot);
@@ -372,6 +460,8 @@ function main(): void {
   modelPicker.addEventListener("change", () => {
     saveSettings({ ...loadSettings(), model: modelPicker.value });
     if (latestSnapshot !== null) {
+      // Choosing a model chooses the engine that serves it.
+      selection.selectEngine(engineForModel(latestSnapshot, modelPicker.value)?.id ?? null);
       syncEngineContext(latestSnapshot);
       renderTelemetryStrip(latestSnapshot);
     }
@@ -643,7 +733,42 @@ function main(): void {
     trace: "Token trace",
     about: "About",
   };
-  const modelsView = new ModelsView(views.models);
+  // A finished row from an older build carries no id, so it cannot be named before the board
+  // has seen it. The row is kept until the next sweep, which is when it can be resolved.
+  let pendingRow: RecentRequest | null = null;
+  board.subscribe(() => {
+    if (pendingRow === null) return;
+    const row = pendingRow;
+    pendingRow = null;
+    selection.selectRequest(board.resolve(row));
+  });
+  function inspectFromMonitor(target: MonitorInspectTarget): void {
+    if (target.requestId !== null) {
+      inspector.open({ tab: "request", requestKey: target.requestId });
+      return;
+    }
+    if (target.row === null) {
+      inspector.open({ tab: "request", requestKey: null });
+      return;
+    }
+    const key = board.resolve(target.row);
+    if (key !== null) {
+      inspector.open({ tab: "request", requestKey: key });
+    } else {
+      pendingRow = target.row;
+      inspector.open({ tab: "request", requestKey: null });
+    }
+  }
+  const monitor = new MonitorView(el<HTMLElement>("view-monitor"), {
+    selection,
+    onInspectRequest: inspectFromMonitor,
+  });
+  const modelsView = new ModelsView(views.models, {
+    onInspectEngine: (id) => {
+      selection.selectEngine(id);
+      inspector.open({ tab: "request" });
+    },
+  });
 
   function showView(name: ViewName, monitorTab?: MonitorTab): void {
     currentView = name;
@@ -655,7 +780,6 @@ function main(): void {
       else link.removeAttribute("aria-current");
     }
     viewTitle.textContent = viewTitles[name];
-    drawerButton.hidden = name !== "chat";
     if (name === "monitor") {
       if (monitorTab !== undefined) monitor.setTab(monitorTab);
       void monitor.refresh();
@@ -696,8 +820,8 @@ function main(): void {
 
   window.addEventListener("hashchange", applyHashRoute);
 
-  drawerButton.addEventListener("click", () => drawer.toggle());
-  document.addEventListener("keydown", (e) => drawer.handleKeydown(e));
+  drawerButton.addEventListener("click", () => inspector.toggle());
+  document.addEventListener("keydown", (e) => inspector.handleKeydown(e));
 
   function closeSidebar(): void {
     document.body.classList.remove("sidebar-open");
@@ -729,7 +853,8 @@ function main(): void {
   metrics.start();
   syncStatusBarToggle();
   applyHashRoute();
-  drawer.restoreDocked(loadSettings().inspectorOpen);
+  inspector.restoreDocked(loadSettings().inspectorOpen);
+  syncBoardPolling();
   void renderChatList();
   void triggerRefresh(false);
   window.setInterval(() => {
