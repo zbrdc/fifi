@@ -1063,6 +1063,19 @@ pub(crate) enum Q36CudaStep {
     Cards(Box<CardSession>),
 }
 
+macro_rules! fwd_q36 {
+    ($(fn $name:ident(&mut self $(, $arg:ident: $ty:ty)* $(,)?) -> $ret:ty;)*) => {$(
+        fn $name(&mut self $(, $arg: $ty)*) -> $ret {
+            match self { Self::Single(s) => s.$name($($arg),*), Self::Cards(s) => s.$name($($arg),*) }
+        }
+    )*};
+    (ref $(fn $name:ident(&self $(, $arg:ident: $ty:ty)*) -> $ret:ty;)*) => {$(
+        fn $name(&self $(, $arg: $ty)*) -> $ret {
+            match self { Self::Single(s) => s.$name($($arg),*), Self::Cards(s) => s.$name($($arg),*) }
+        }
+    )*};
+}
+
 impl TokenStepper for Q36CudaStep {
     const OPERATION: &'static str = "qwen36_cuda";
 
@@ -1073,25 +1086,10 @@ impl TokenStepper for Q36CudaStep {
         }
     }
 
-    fn feed(&mut self, token: u32) -> Result<(), EngError> {
-        match self {
-            Self::Single(step) => step.feed(token),
-            Self::Cards(session) => session.feed(token),
-        }
-    }
-
-    fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
-        match self {
-            Self::Single(step) => step.feed_rows(tokens),
-            Self::Cards(session) => session.feed_rows(tokens),
-        }
-    }
-
-    fn set_request_budget(&mut self, prompt_tokens: usize, completion_limit: Option<u32>) {
-        match self {
-            Self::Single(step) => step.set_request_budget(prompt_tokens, completion_limit),
-            Self::Cards(session) => session.set_request_budget(prompt_tokens, completion_limit),
-        }
+    fwd_q36! {
+        fn feed(&mut self, token: u32) -> Result<(), EngError>;
+        fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError>;
+        fn set_request_budget(&mut self, prompt_tokens: usize, completion_limit: Option<u32>) -> ();
     }
 
     fn supports_compact_scoring(&self) -> bool {
@@ -1113,26 +1111,20 @@ impl TokenStepper for Q36CudaStep {
         }
     }
 
-    fn on_turn_end(&mut self, aborted: bool) {
-        match self {
-            Self::Single(step) => step.on_turn_end(aborted),
-            Self::Cards(session) => session.on_turn_end(aborted),
-        }
-    }
-
-    fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
-        match self {
-            Self::Single(step) => step.logits(token),
-            Self::Cards(session) => session.logits(token),
-        }
-    }
-
-    fn fed(&self) -> usize {
-        match self {
-            Self::Single(step) => step.fed(),
-            Self::Cards(session) => session.fed(),
-        }
-    }
+    fwd_q36!(ref
+        fn compact_batch_size(&self) -> usize;
+        fn fed(&self) -> usize;
+    );
+    fwd_q36!(
+        fn compact_rows_batch(
+            &mut self,
+            inputs: &[u32],
+            selected: &[u32],
+            sampler_vocab: usize,
+        ) -> Result<Option<Vec<crate::family::scoring::CompactRow>>, EngError>;
+        fn on_turn_end(&mut self, aborted: bool) -> ();
+        fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError>;
+    );
 
     fn reset(&mut self) -> Result<(), EngError> {
         match self {
@@ -1161,24 +1153,38 @@ impl ExecutorOps for Q36CudaStep {
         }
     }
 
-    fn check_prompt(&self, prompt_tokens: usize) -> Result<(), EngError> {
+    fn prefix_report(&self) -> Option<PrefixReport> {
         match self {
-            Self::Single(step) => step.check_prompt(prompt_tokens),
-            Self::Cards(session) => session.check_prompt(prompt_tokens),
+            Self::Cards(session) => session.prefix_report(),
+            Self::Single(step) => step.prefix_report(),
         }
     }
 
+    fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        match self {
+            Self::Cards(session) => session.set_tenant_scope(scope),
+            Self::Single(step) => step.set_tenant_scope(scope),
+        }
+    }
+
+    fwd_q36!(ref
+        fn check_prompt(&self, prompt_tokens: usize) -> Result<(), EngError>;
+        fn prefill_piece(&self) -> Option<usize>;
+        fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry>;
+        fn prefix_limits(&self) -> StoreLimits;
+    );
+
     fn history<'s>(&self, st: &'s DecodeSession) -> &'s [u32] {
         match self {
-            Self::Single(step) => step.history(st),
-            Self::Cards(session) => session.history(st),
+            Self::Single(s) => s.history(st),
+            Self::Cards(s) => s.history(st),
         }
     }
 
     fn reset(&mut self, st: &mut DecodeSession) -> Result<(), EngError> {
         match self {
-            Self::Single(step) => ExecutorOps::reset(step, st),
-            Self::Cards(session) => ExecutorOps::reset(&mut **session, st),
+            Self::Single(s) => ExecutorOps::reset(s, st),
+            Self::Cards(s) => ExecutorOps::reset(&mut **s, st),
         }
     }
 
@@ -1201,58 +1207,14 @@ impl ExecutorOps for Q36CudaStep {
         }
     }
 
-    fn prefill(&mut self, st: &mut DecodeSession, toks: &[u32]) -> Result<(), EngError> {
-        match self {
-            Self::Single(step) => step.prefill(st, toks),
-            Self::Cards(session) => session.prefill(st, toks),
-        }
-    }
-
-    fn prefill_piece(&self) -> Option<usize> {
-        match self {
-            Self::Single(step) => step.prefill_piece(),
-            Self::Cards(session) => session.prefill_piece(),
-        }
-    }
-
-    fn decode(
-        &mut self,
-        st: &mut DecodeSession,
-        generation: &mut GenerationState,
-    ) -> Result<crate::tokenizer::DecodeBatch, EngError> {
-        match self {
-            Self::Single(step) => step.decode(st, generation),
-            Self::Cards(session) => session.decode(st, generation),
-        }
-    }
-
-    fn prefix_report(&self) -> Option<PrefixReport> {
-        match self {
-            Self::Single(step) => step.prefix_report(),
-            Self::Cards(session) => session.prefix_report(),
-        }
-    }
-
-    fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
-        match self {
-            Self::Single(step) => step.prefix_catalog(),
-            Self::Cards(session) => session.prefix_catalog(),
-        }
-    }
-
-    fn prefix_limits(&self) -> StoreLimits {
-        match self {
-            Self::Single(step) => step.prefix_limits(),
-            Self::Cards(session) => session.prefix_limits(),
-        }
-    }
-
-    fn set_tenant_scope(&mut self, scope: Option<&str>) {
-        match self {
-            Self::Single(step) => step.set_tenant_scope(scope),
-            Self::Cards(session) => session.set_tenant_scope(scope),
-        }
-    }
+    fwd_q36!(
+        fn prefill(&mut self, st: &mut DecodeSession, toks: &[u32]) -> Result<(), EngError>;
+        fn decode(
+            &mut self,
+            st: &mut DecodeSession,
+            generation: &mut GenerationState,
+        ) -> Result<crate::tokenizer::DecodeBatch, EngError>;
+    );
 
     fn save_prefix(
         &mut self,

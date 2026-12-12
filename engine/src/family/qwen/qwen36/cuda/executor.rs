@@ -139,6 +139,19 @@ impl TokenStepper for QwenResidentStep<'_> {
         Ok(self.logits_values())
     }
 
+    fn compact_batch_size(&self) -> usize {
+        piece_of(&self.chunk_ready(), self.tokens(), self.prefill_sm_count()).unwrap_or(1)
+    }
+
+    fn compact_rows_batch(
+        &mut self,
+        inputs: &[u32],
+        selected: &[u32],
+        sampler_vocab: usize,
+    ) -> Result<Option<Vec<crate::family::scoring::CompactRow>>> {
+        self.compact_rows_device(inputs, selected, sampler_vocab)
+    }
+
     fn next_token(
         &mut self,
         token: u32,

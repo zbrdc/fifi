@@ -452,6 +452,50 @@ impl DeviceStep for CardDevice {
         self.step.decode(&row, pos)
     }
 
+    fn compact_batch_size(&self) -> usize {
+        self.step.prefill_piece_rows().unwrap_or(1).max(1)
+    }
+
+    fn compact_rows_batch(
+        &mut self,
+        inputs: &[u32],
+        selected: &[u32],
+        pos: usize,
+        sampler_vocab: usize,
+    ) -> Result<Option<Vec<crate::family::scoring::CompactRow>>, EngError> {
+        let piece = self.compact_batch_size();
+        if piece <= 1 || inputs.len() < 2 {
+            return Ok(None);
+        }
+        let mut cursor = pos;
+        let mut out = Vec::with_capacity(inputs.len());
+        for (in_chunk, sel_chunk) in inputs.chunks(piece).zip(selected.chunks(piece)) {
+            if in_chunk.len() == 1 {
+                self.decode_to_logits(in_chunk[0], cursor)?;
+                let io = self.step.shortlist_io();
+                out.push(crate::family::step::stepper::compact_row_from_device(
+                    io.ctx,
+                    io.stream,
+                    io.logits,
+                    io.vocab,
+                    sampler_vocab,
+                    sel_chunk[0],
+                )?);
+            } else {
+                let rows = self.projector.rows(&self.embd, in_chunk)?;
+                self.step.note_dormant_tokens(cursor, in_chunk)?;
+                out.extend(self.step.prefill_compact_rows(
+                    &rows,
+                    cursor,
+                    sel_chunk,
+                    sampler_vocab,
+                )?);
+            }
+            cursor = cursor.saturating_add(in_chunk.len());
+        }
+        Ok(Some(out))
+    }
+
     fn shortlist_io(&self) -> Option<ShortlistIo<'_>> {
         Some(self.step.shortlist_io())
     }

@@ -232,16 +232,7 @@ impl LoopStep<'_> {
         if let Some(d) = &self.dormant {
             d.expand_for_prefill(&self.ctx, &self.stream, &mut self.state, p0, embed_rows, h)?;
         }
-        // On the decoding routes a piece is as many rows as the attention that scores in f32
-        // takes in one launch and its scratch holds; otherwise the admitted geometry's piece.
-        let piece = if self.exact_chunks {
-            let one = self.attn_dims.row_part_bytes(1)?;
-            (self.rows.part.bytes() / one)
-                .clamp(1, attend::ROW_ATTENTION_ROWS)
-                .min(self.rows.piece_rows)
-        } else {
-            self.rows.piece_rows
-        };
+        let piece = self.prefill_piece_rows()?;
         let mut m = 0;
         for (chunk, rows) in embed_rows.chunks(piece * h).enumerate() {
             m = rows.len() / h;
@@ -257,6 +248,72 @@ impl LoopStep<'_> {
         }
         self.head(m - 1, false)?;
         self.finish_moe_heat_step(true)
+    }
+
+    /// Maximum rows per prefill chunk for the active attention geometry.
+    pub(crate) fn prefill_piece_rows(&self) -> Result<usize, EngError> {
+        if self.exact_chunks {
+            let one = self.attn_dims.row_part_bytes(1)?;
+            Ok((self.rows.part.bytes() / one)
+                .clamp(1, attend::ROW_ATTENTION_ROWS)
+                .min(self.rows.piece_rows))
+        } else {
+            Ok(self.rows.piece_rows)
+        }
+    }
+
+    /// Walks one prefill piece of `m` rows starting at `p0`, scores every row on the device for
+    /// `selected`, and reads back `m * 60` bytes in a single stream synchronization.
+    pub(crate) fn prefill_compact_rows(
+        &mut self,
+        embed_rows: &[f32],
+        p0: usize,
+        selected: &[u32],
+        sampler_vocab: usize,
+    ) -> Result<Vec<crate::family::scoring::CompactRow>, EngError> {
+        self.finish_moe_evict_mailbox_if_armed()?;
+        let h = self.shape.hidden;
+        if embed_rows.is_empty()
+            || !embed_rows.len().is_multiple_of(h)
+            || embed_rows.len() / h != selected.len()
+        {
+            return Err(EngError::BadRequest(
+                "score: embed rows do not match selected token count".to_owned(),
+            ));
+        }
+        let m = selected.len();
+        let piece = self.prefill_piece_rows()?;
+        if m > piece {
+            return Err(EngError::BadRequest(format!(
+                "score: chunk size {m} exceeds prefill piece {piece}"
+            )));
+        }
+        crate::family::step::stepper::check_compact_vocab(
+            self.shortlist_io().vocab,
+            sampler_vocab,
+        )?;
+        self.forget_records();
+        if let Some(d) = &self.dormant {
+            d.expand_for_prefill(&self.ctx, &self.stream, &mut self.state, p0, embed_rows, h)?;
+        }
+        ensure_rows(p0, m, self.cache_rows)?;
+        self.walk(&le_f32(embed_rows), m, p0, None)?;
+        if let Some(d) = &self.dormant {
+            d.note_prefill_chunk(p0, m);
+            d.seal_prefill(&self.ctx, &self.stream, &mut self.state, p0, m)?;
+        }
+        let rows = crate::family::step::stepper::score_chunk_rows(
+            &self.ctx,
+            &self.stream,
+            selected,
+            sampler_vocab,
+            |row| {
+                self.head(row, false)?;
+                self.rows.core.logits.range(0, sampler_vocab * 4)
+            },
+        )?;
+        self.finish_moe_heat_step(true)?;
+        Ok(rows)
     }
 
     /// The output norm of residual row `row` and the head, into the logits row.

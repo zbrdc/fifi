@@ -667,6 +667,20 @@ impl<D: PooledDeviceStep> TokenStepper for PooledStepHost<D> {
         self.stepper.compact_row(token, selected, sampler_vocab)
     }
 
+    fn compact_batch_size(&self) -> usize {
+        self.stepper.compact_batch_size()
+    }
+
+    fn compact_rows_batch(
+        &mut self,
+        inputs: &[u32],
+        selected: &[u32],
+        sampler_vocab: usize,
+    ) -> Result<Option<Vec<crate::family::scoring::CompactRow>>, EngError> {
+        self.stepper
+            .compact_rows_batch(inputs, selected, sampler_vocab)
+    }
+
     fn on_turn_end(&mut self, aborted: bool) {
         self.stepper.on_turn_end(aborted);
     }

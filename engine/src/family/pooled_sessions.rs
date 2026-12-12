@@ -5130,6 +5130,19 @@ impl<E: PartHost> TokenStepper for RowStep<'_, E> {
         TokenStepper::compact_row(self.0, token, selected, sampler_vocab)
     }
 
+    fn compact_batch_size(&self) -> usize {
+        TokenStepper::compact_batch_size(self.0)
+    }
+
+    fn compact_rows_batch(
+        &mut self,
+        inputs: &[u32],
+        selected: &[u32],
+        sampler_vocab: usize,
+    ) -> Result<Option<Vec<crate::family::scoring::CompactRow>>> {
+        TokenStepper::compact_rows_batch(self.0, inputs, selected, sampler_vocab)
+    }
+
     fn on_turn_end(&mut self, aborted: bool) {
         TokenStepper::on_turn_end(self.0, aborted);
     }

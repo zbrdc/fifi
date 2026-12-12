@@ -53,8 +53,7 @@ const SAMPLING_FIELDS: [&str; 20] = [
 /// Fields that would constrain the token distribution through a grammar. The score is the raw
 /// model distribution, so these are refused rather than ignored: a grammar-shaped request must
 /// not receive an unconstrained score labelled as if the grammar had run.
-const GRAMMAR_FIELDS: [&str; 8] = [
-    "response_format",
+const GRAMMAR_FIELDS: [&str; 7] = [
     "grammar",
     "grammar_json",
     "json_schema",
@@ -72,6 +71,18 @@ pub(super) fn parse_score(object: &Map<String, Value>) -> Result<ScoreInput, Ser
         return Err(bad(format!(
             "score reports raw model probabilities; sampling field '{field}' is not supported"
         )));
+    }
+    let response_format_constrains = match object.get("response_format") {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(fmt)) => {
+            !matches!(fmt.get("type"), Some(Value::String(kind)) if kind == "text")
+        }
+        Some(_) => true,
+    };
+    if response_format_constrains {
+        return Err(bad(
+            "score reports the raw model distribution; grammar field 'response_format' is not supported",
+        ));
     }
     if let Some(field) = GRAMMAR_FIELDS
         .iter()
@@ -207,7 +218,25 @@ mod tests {
 
     #[test]
     fn grammar_fields_are_refused_as_unconstrained_scoring() {
-        for field in ["response_format", "grammar", "guided_json"] {
+        assert!(
+            parse_score(&object(
+                json!({"prompt": "x", "response_format": {"type": "text"}})
+            ))
+            .is_ok()
+        );
+        for bad_rf in [
+            json!({}),
+            json!({"type": "json_object"}),
+            json!({"type": "json_schema"}),
+            json!("text"),
+        ] {
+            let error = parse_score(&object(json!({"prompt": "x", "response_format": bad_rf})))
+                .unwrap_err();
+            let text = format!("{error:?}");
+            assert!(text.contains("raw model distribution"), "{text}");
+            assert!(text.contains("response_format"), "{text}");
+        }
+        for field in ["grammar", "guided_json"] {
             let error = parse_score(&object(json!({"prompt": "x", field: {}}))).unwrap_err();
             let text = format!("{error:?}");
             assert!(text.contains("raw model distribution"), "{field}: {text}");

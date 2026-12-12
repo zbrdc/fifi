@@ -147,6 +147,67 @@ pub(crate) fn compact_row_from_device(
 /// The same reduction over a checked range of a resident row. Flash-Next holds its logits in a
 /// slot of a shared arena, so the row starts at a non-zero offset of the arena buffer.
 #[cfg(feature = "native-cuda")]
+pub(crate) fn check_compact_vocab(vocab: usize, sampler_vocab: usize) -> Result<(), EngError> {
+    if !(2..=vocab).contains(&sampler_vocab) {
+        return Err(EngError::BadRequest(format!(
+            "score: sampler vocabulary {sampler_vocab} is outside 2..={vocab}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) fn compact_row_from_score(
+    score: crate::kernels::cuda::resident::top_logits::RowScore,
+) -> CompactRow {
+    let top = score.top[..score.top_len]
+        .iter()
+        .map(|&(token, logprob)| TopLogprob {
+            token,
+            logprob: f64::from(logprob),
+        })
+        .collect();
+    CompactRow {
+        selected_logprob: f64::from(score.selected_logprob),
+        entropy: f64::from(score.entropy),
+        argmax: score.argmax,
+        runner_up: score.runner_up,
+        margin: f64::from(score.margin),
+        top,
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) fn score_chunk_rows<'a>(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    selected: &[u32],
+    sampler_vocab: usize,
+    mut head_logits: impl FnMut(usize) -> Result<DeviceRange<'a>, EngError>,
+) -> Result<Vec<CompactRow>, EngError> {
+    let m = selected.len();
+    let out = ctx.allocate(m * 60)?;
+    let bytes = sampler_vocab
+        .checked_mul(4)
+        .ok_or_else(|| EngError::BadRequest("score: vocabulary overflows bytes".into()))?;
+    for (row, &sel) in selected.iter().enumerate() {
+        let logits = head_logits(row)?;
+        ctx.row_score_launch(
+            stream,
+            logits.slice(0, bytes)?,
+            sampler_vocab,
+            sel,
+            out.range(row * 60, 60)?,
+        )?;
+    }
+    Ok(ctx
+        .row_score_batch_readback(stream, &out, m, sampler_vocab)?
+        .into_iter()
+        .map(compact_row_from_score)
+        .collect())
+}
+
+#[cfg(feature = "native-cuda")]
 pub(crate) fn compact_row_from_device_range(
     ctx: &CudaContext,
     stream: &DeviceStream,
@@ -155,30 +216,12 @@ pub(crate) fn compact_row_from_device_range(
     sampler_vocab: usize,
     selected: u32,
 ) -> Result<CompactRow, EngError> {
-    if !(2..=vocab).contains(&sampler_vocab) {
-        return Err(EngError::BadRequest(format!(
-            "score: sampler vocabulary {sampler_vocab} is outside 2..={vocab}"
-        )));
-    }
+    check_compact_vocab(vocab, sampler_vocab)?;
     let bytes = sampler_vocab
         .checked_mul(4)
         .ok_or_else(|| EngError::BadRequest("score: vocabulary overflows bytes".into()))?;
     let score = ctx.row_score(stream, logits.slice(0, bytes)?, sampler_vocab, selected)?;
-    let top = score.top[..score.top_len]
-        .iter()
-        .map(|&(token, logprob)| TopLogprob {
-            token,
-            logprob: f64::from(logprob),
-        })
-        .collect();
-    Ok(CompactRow {
-        selected_logprob: f64::from(score.selected_logprob),
-        entropy: f64::from(score.entropy),
-        argmax: score.argmax,
-        runner_up: score.runner_up,
-        margin: f64::from(score.margin),
-        top,
-    })
+    Ok(compact_row_from_score(score))
 }
 
 /// Model-specific device operations driven by [`DeviceStepper`].
@@ -200,6 +243,24 @@ pub(crate) trait DeviceStep {
         Err(EngError::BadRequest(
             "this device step does not implement decode_to_logits".into(),
         ))
+    }
+
+    /// Maximum batch size supported by [`Self::compact_rows_batch`].
+    fn compact_batch_size(&self) -> usize {
+        1
+    }
+
+    /// Feeds `inputs` starting at `pos` and scores each resulting row for `selected` without
+    /// reading vocabulary rows back to the host. Returning `Ok(None)` leaves state unchanged.
+    #[cfg(feature = "native-cuda")]
+    fn compact_rows_batch(
+        &mut self,
+        _inputs: &[u32],
+        _selected: &[u32],
+        _pos: usize,
+        _sampler_vocab: usize,
+    ) -> Result<Option<Vec<CompactRow>>, EngError> {
+        Ok(None)
     }
 
     /// Device context, stream, logits row and shortlist scratch of this step, when resident.
@@ -701,6 +762,51 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
         let post = self.device.after_decode_sync();
         self.checked(post)?;
         Ok(Some(score))
+    }
+
+    #[cfg(feature = "native-cuda")]
+    fn compact_batch_size(&self) -> usize {
+        self.device.compact_batch_size()
+    }
+
+    #[cfg(feature = "native-cuda")]
+    fn compact_rows_batch(
+        &mut self,
+        inputs: &[u32],
+        selected: &[u32],
+        sampler_vocab: usize,
+    ) -> Result<Option<Vec<CompactRow>>, EngError> {
+        if inputs.len() != selected.len() {
+            return Err(EngError::BadRequest(
+                "score: batch inputs and selected tokens have different lengths".into(),
+            ));
+        }
+        if inputs.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        self.begin();
+        let Some(vocab) = self.device.shortlist_io().map(|io| io.vocab) else {
+            return Ok(None);
+        };
+        check_compact_vocab(vocab, sampler_vocab)?;
+        if inputs.len() == 1 {
+            return self
+                .compact_row(inputs[0], selected[0], sampler_vocab)
+                .map(|row| row.map(|entry| vec![entry]));
+        }
+        let batch = self
+            .device
+            .compact_rows_batch(inputs, selected, self.pos, sampler_vocab);
+        if batch.is_err() {
+            let _ = self.device.after_decode_sync();
+        }
+        let Some(rows) = self.checked(batch)? else {
+            return Ok(None);
+        };
+        self.pos += inputs.len();
+        let post = self.device.after_decode_sync();
+        self.checked(post)?;
+        Ok(Some(rows))
     }
 
     /// A greedy pick is made on the device when the step holds the embedding table (after the

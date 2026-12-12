@@ -1266,16 +1266,78 @@ pub(crate) fn score_serial_rows(
     }
     if !request.include_prompt_logprobs && request.top_n <= 5 && step.supports_compact_scoring() {
         let request_started = std::time::Instant::now();
-        let prefill_started = std::time::Instant::now();
+        let prompt_started = std::time::Instant::now();
         if request.prompt.len() > 1 {
             step.feed_rows(&request.prompt[..request.prompt.len() - 1])?;
         }
-        let prefill_ns = prefill_started.elapsed().as_nanos() as u64;
-        let mut row_ns = 0u64;
-        let mut build_ns = 0u64;
-        let mut continuation = Vec::with_capacity(request.continuation.len());
-        if let Some(&first) = request.continuation.first() {
-            let row_started = std::time::Instant::now();
+        let prompt_elapsed = prompt_started.elapsed();
+        let prefill_ns = prompt_elapsed.as_nanos() as u64;
+        let prompt_ms = prompt_elapsed.as_secs_f64() * 1e3;
+        let cont_started = std::time::Instant::now();
+        let mut compact_rows = Vec::with_capacity(request.continuation.len());
+        let mut batches = 0usize;
+        let mut synchronizations = 0usize;
+        let mut readback_bytes = 0usize;
+        if request.continuation.len() > 1 && step.compact_batch_size() > 1 {
+            // Teacher-forcing alignment: position `i` scores `continuation[i]` from the row that
+            // follows `inputs[i]`, where `inputs[0]` is the last prompt token.
+            let mut inputs = Vec::with_capacity(request.continuation.len());
+            inputs.push(request.prompt[request.prompt.len() - 1]);
+            inputs.extend_from_slice(&request.continuation[..request.continuation.len() - 1]);
+            if inputs.len() != request.continuation.len() {
+                return Err(EngError::BadRequest(
+                    "score: compact batch input/continuation length mismatch".into(),
+                ));
+            }
+            let mut off = 0usize;
+            while off < request.continuation.len() {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(EngError::BadRequest("score: cancelled".into()));
+                }
+                let rem = request.continuation.len() - off;
+                let chunk_len = step.compact_batch_size().clamp(1, rem);
+                let in_chunk = &inputs[off..off + chunk_len];
+                let sel_chunk = &request.continuation[off..off + chunk_len];
+                if in_chunk.len() != sel_chunk.len() {
+                    return Err(EngError::BadRequest(
+                        "score: compact batch input/selected chunk length mismatch".into(),
+                    ));
+                }
+                if chunk_len >= 2
+                    && let Some(rows) =
+                        step.compact_rows_batch(in_chunk, sel_chunk, sampler_vocab)?
+                {
+                    if rows.len() != sel_chunk.len() {
+                        return Err(EngError::BadRequest(
+                            "score: compact batch row count mismatch".into(),
+                        ));
+                    }
+                    compact_rows.extend(rows);
+                    batches += 1;
+                    synchronizations += 1;
+                    readback_bytes =
+                        readback_bytes.saturating_add(sel_chunk.len().saturating_mul(60));
+                } else {
+                    for (&input, &selected) in in_chunk.iter().zip(sel_chunk.iter()) {
+                        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Err(EngError::BadRequest("score: cancelled".into()));
+                        }
+                        compact_rows.push(
+                            step.compact_row(input, selected, sampler_vocab)?
+                                .ok_or_else(|| {
+                                    EngError::BadRequest(
+                                        "score: compact scoring is unavailable after its capability was reported"
+                                            .into(),
+                                    )
+                                })?,
+                        );
+                        synchronizations += 1;
+                        readback_bytes = readback_bytes.saturating_add(60);
+                    }
+                }
+                off += chunk_len;
+            }
+        } else if let Some(&first) = request.continuation.first() {
             let mut row = Some(
                 step.compact_row(
                     request.prompt[request.prompt.len() - 1],
@@ -1289,34 +1351,52 @@ pub(crate) fn score_serial_rows(
                     )
                 })?,
             );
-            row_ns += row_started.elapsed().as_nanos() as u64;
+            synchronizations += 1;
+            readback_bytes = readback_bytes.saturating_add(60);
             for (position, &token) in request.continuation.iter().enumerate() {
                 let current = row.take().ok_or_else(|| {
                     EngError::BadRequest("score: compact row went missing".into())
                 })?;
-                let build_started = std::time::Instant::now();
-                continuation.push(current.into_token_score(position, token, request.top_n)?);
-                build_ns += build_started.elapsed().as_nanos() as u64;
+                compact_rows.push(current);
                 if let Some(&next) = request.continuation.get(position + 1) {
                     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                         return Err(EngError::BadRequest("score: cancelled".into()));
                     }
-                    let row_started = std::time::Instant::now();
                     row = Some(step.compact_row(token, next, sampler_vocab)?.ok_or_else(|| {
                         EngError::BadRequest(
                             "score: compact scoring is unavailable after its capability was reported"
                                 .into(),
                         )
                     })?);
-                    row_ns += row_started.elapsed().as_nanos() as u64;
+                    synchronizations += 1;
+                    readback_bytes = readback_bytes.saturating_add(60);
                 }
             }
         }
+        let cont_elapsed = cont_started.elapsed();
+        let row_ns = cont_elapsed.as_nanos() as u64;
+        let continuation_ms = cont_elapsed.as_secs_f64() * 1e3;
+        let post_started = std::time::Instant::now();
+        let mut continuation = Vec::with_capacity(compact_rows.len());
+        for (position, (current, &token)) in compact_rows
+            .into_iter()
+            .zip(request.continuation.iter())
+            .enumerate()
+        {
+            continuation.push(current.into_token_score(position, token, request.top_n)?);
+        }
+        let post_elapsed = post_started.elapsed();
+        let build_ns = post_elapsed.as_nanos() as u64;
+        let host_post_ms = post_elapsed.as_secs_f64() * 1e3;
         let profile = crate::family::scoring::take_score_profile();
         tracing::info!(
-            rows = profile.rows,
-            readback_bytes = request.continuation.len().saturating_mul(60),
-            synchronizations = request.continuation.len(),
+            rows = request.continuation.len(),
+            batches,
+            readback_bytes,
+            synchronizations,
+            prompt_ms,
+            continuation_ms,
+            host_post_ms,
             top_n = request.top_n,
             prefill_us = prefill_ns / 1_000,
             row_us = row_ns / 1_000,
@@ -5655,6 +5735,467 @@ mod tests {
             "prompt logprobs must use the full row"
         );
         assert!(out.prompt[0].is_none());
+    }
+
+    #[test]
+    fn batched_compact_scoring_chunks_continuations_and_handles_tail_and_fallback() {
+        use crate::family::{
+            executor::score_serial_rows,
+            scoring::{CompactRow, ScoreRequest, TopLogprob},
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BatchStep {
+            fed: Vec<u32>,
+            batched_calls: Vec<(Vec<u32>, Vec<u32>)>,
+            single_calls: Vec<(u32, u32)>,
+            batch_size: usize,
+            allow_batch: bool,
+            cancel_after_first_batch: Option<std::sync::Arc<AtomicBool>>,
+        }
+        impl BatchStep {
+            fn row_for(input: u32, selected: u32) -> CompactRow {
+                let base = -0.1 * f64::from(input + 1);
+                CompactRow {
+                    selected_logprob: base,
+                    entropy: 0.25 + 0.05 * f64::from(input),
+                    argmax: 0,
+                    runner_up: 1,
+                    margin: 0.1 + 0.01 * f64::from(selected),
+                    top: vec![
+                        TopLogprob {
+                            token: 0,
+                            logprob: base,
+                        },
+                        TopLogprob {
+                            token: selected,
+                            logprob: base - 0.5,
+                        },
+                    ],
+                }
+            }
+        }
+        impl TokenStepper for BatchStep {
+            const OPERATION: &'static str = "test_batch_compact";
+
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.fed.clear();
+                Ok(())
+            }
+            fn feed(&mut self, token: u32) -> Result<(), EngError> {
+                self.fed.push(token);
+                Ok(())
+            }
+            fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+                self.fed.extend_from_slice(tokens);
+                Ok(())
+            }
+            fn logits(&mut self, _token: u32) -> Result<Vec<f32>, EngError> {
+                panic!("full-row logits must not be called on compact batched path");
+            }
+            fn supports_compact_scoring(&self) -> bool {
+                true
+            }
+            fn compact_batch_size(&self) -> usize {
+                self.batch_size
+            }
+            fn compact_row(
+                &mut self,
+                token: u32,
+                selected: u32,
+                _sampler_vocab: usize,
+            ) -> Result<Option<CompactRow>, EngError> {
+                self.fed.push(token);
+                self.single_calls.push((token, selected));
+                Ok(Some(Self::row_for(token, selected)))
+            }
+            fn compact_rows_batch(
+                &mut self,
+                inputs: &[u32],
+                selected: &[u32],
+                _sampler_vocab: usize,
+            ) -> Result<Option<Vec<CompactRow>>, EngError> {
+                if !self.allow_batch {
+                    return Ok(None);
+                }
+                self.fed.extend_from_slice(inputs);
+                self.batched_calls
+                    .push((inputs.to_vec(), selected.to_vec()));
+                if let Some(cancel) = &self.cancel_after_first_batch {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                Ok(Some(
+                    inputs
+                        .iter()
+                        .zip(selected.iter())
+                        .map(|(&i, &s)| Self::row_for(i, s))
+                        .collect(),
+                ))
+            }
+            fn fed(&self) -> usize {
+                self.fed.len()
+            }
+        }
+
+        let req = ScoreRequest {
+            prompt: vec![7, 8, 9],
+            continuation: vec![1, 2, 3, 0, 2, 1, 3],
+            top_n: 2,
+            include_prompt_logprobs: false,
+        };
+        let cancel = AtomicBool::new(false);
+
+        let mut batched = BatchStep {
+            fed: Vec::new(),
+            batched_calls: Vec::new(),
+            single_calls: Vec::new(),
+            batch_size: 3,
+            allow_batch: true,
+            cancel_after_first_batch: None,
+        };
+        let got_batched = score_serial_rows(&mut batched, &req, &cancel, 4).unwrap();
+        assert_eq!(
+            batched.batched_calls,
+            vec![
+                (vec![9, 1, 2], vec![1, 2, 3]),
+                (vec![3, 0, 2], vec![0, 2, 1]),
+            ]
+        );
+        assert_eq!(batched.single_calls, vec![(1, 3)]);
+        assert_eq!(batched.fed, vec![7, 8, 9, 1, 2, 3, 0, 2, 1]);
+
+        let mut serial = BatchStep {
+            fed: Vec::new(),
+            batched_calls: Vec::new(),
+            single_calls: Vec::new(),
+            batch_size: 1,
+            allow_batch: false,
+            cancel_after_first_batch: None,
+        };
+        let got_serial = score_serial_rows(&mut serial, &req, &cancel, 4).unwrap();
+        assert_eq!(got_batched, got_serial);
+
+        let mut fallback = BatchStep {
+            fed: Vec::new(),
+            batched_calls: Vec::new(),
+            single_calls: Vec::new(),
+            batch_size: 3,
+            allow_batch: false,
+            cancel_after_first_batch: None,
+        };
+        let got_fallback = score_serial_rows(&mut fallback, &req, &cancel, 4).unwrap();
+        assert_eq!(got_fallback, got_serial);
+        assert!(fallback.batched_calls.is_empty());
+        assert_eq!(fallback.single_calls.len(), 7);
+
+        let cancel_flag = std::sync::Arc::new(AtomicBool::new(false));
+        let mut cancelled = BatchStep {
+            fed: Vec::new(),
+            batched_calls: Vec::new(),
+            single_calls: Vec::new(),
+            batch_size: 3,
+            allow_batch: true,
+            cancel_after_first_batch: Some(std::sync::Arc::clone(&cancel_flag)),
+        };
+        let err = score_serial_rows(&mut cancelled, &req, &cancel_flag, 4).unwrap_err();
+        assert!(format!("{err:?}").contains("cancelled"), "{err:?}");
+        assert_eq!(cancelled.batched_calls.len(), 1);
+        assert!(cancelled.single_calls.is_empty());
+    }
+
+    #[test]
+    fn compact_batch_scoring_property_matches_serial_and_rejects_contract_defects() {
+        use crate::family::{
+            executor::score_serial_rows,
+            scoring::{CompactRow, ScoreOutput, ScoreRequest, score_row},
+        };
+        use std::sync::atomic::AtomicBool;
+
+        #[derive(Clone, Copy)]
+        enum Defect {
+            None,
+            WrongRowCountDrop,
+            WrongRowCountExtra,
+            SwapAdjacentRows,
+            LeakFutureToken,
+            DeclineLeaveStateUntouched,
+        }
+
+        // Independent stateful causal + recurrent reference stepper over a 6-token vocabulary.
+        struct CausalRecurrentRefStep {
+            history: Vec<u32>,
+            recurrent_state: u64,
+            batch_size: usize,
+            defect: Defect,
+            vocab: usize,
+        }
+
+        impl CausalRecurrentRefStep {
+            fn new(batch_size: usize, defect: Defect) -> Self {
+                Self {
+                    history: Vec::new(),
+                    recurrent_state: 0x9e37_79b9_7f4a_7c15,
+                    batch_size,
+                    defect,
+                    vocab: 6,
+                }
+            }
+
+            fn advance_state(state: u64, history_len: usize, token: u32) -> u64 {
+                let mixed = state
+                    .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                    .wrapping_add(u64::from(token) * 31 + history_len as u64 + 7);
+                mixed ^ (mixed >> 29)
+            }
+
+            fn logits_for(
+                state: u64,
+                history: &[u32],
+                vocab: usize,
+                leak: Option<u32>,
+            ) -> Vec<f32> {
+                let last = history.last().copied().unwrap_or(0);
+                (0..vocab)
+                    .map(|tok| {
+                        let base = (((state >> ((tok * 7) % 32)) ^ u64::from(last)) & 0xff) as f32;
+                        let leak_bias = leak
+                            .map_or(0.0, |future| if tok as u32 == future { 4.5 } else { -1.0 });
+                        (base / 64.0) - 2.0 + leak_bias
+                    })
+                    .collect()
+            }
+
+            fn compact_from_logits(
+                logits: &[f32],
+                selected: u32,
+                vocab: usize,
+            ) -> Result<CompactRow, EngError> {
+                let scored = score_row(0, logits, vocab, selected, 3)?;
+                let mut sorted: Vec<(u32, f32)> = logits
+                    .iter()
+                    .take(vocab)
+                    .enumerate()
+                    .map(|(i, &v)| (i as u32, v))
+                    .collect();
+                sorted.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let argmax = sorted[0].0;
+                let runner_up = sorted[1].0;
+                let margin = f64::from(sorted[0].1 - sorted[1].1);
+                let max_l = f64::from(sorted[0].1);
+                let probs: Vec<f64> = logits
+                    .iter()
+                    .take(vocab)
+                    .map(|&v| (f64::from(v) - max_l).exp())
+                    .collect();
+                let sum: f64 = probs.iter().sum();
+                let entropy = -probs
+                    .iter()
+                    .map(|&p| {
+                        let q = p / sum;
+                        if q > 0.0 { q * q.ln() } else { 0.0 }
+                    })
+                    .sum::<f64>();
+                Ok(CompactRow {
+                    selected_logprob: scored.logprob,
+                    entropy,
+                    argmax,
+                    runner_up,
+                    margin,
+                    top: scored.top_logprobs,
+                })
+            }
+
+            fn expected_output(req: &ScoreRequest, vocab: usize) -> ScoreOutput {
+                let mut ref_step = Self::new(1, Defect::None);
+                score_serial_rows(&mut ref_step, req, &AtomicBool::new(false), vocab)
+                    .expect("serial reference score")
+            }
+        }
+
+        impl TokenStepper for CausalRecurrentRefStep {
+            const OPERATION: &'static str = "causal_recurrent_ref";
+
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.history.clear();
+                self.recurrent_state = 0x9e37_79b9_7f4a_7c15;
+                Ok(())
+            }
+            fn feed(&mut self, token: u32) -> Result<(), EngError> {
+                self.history.push(token);
+                self.recurrent_state =
+                    Self::advance_state(self.recurrent_state, self.history.len(), token);
+                Ok(())
+            }
+            fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+                self.feed(token)?;
+                Ok(Self::logits_for(
+                    self.recurrent_state,
+                    &self.history,
+                    self.vocab,
+                    None,
+                ))
+            }
+            fn supports_compact_scoring(&self) -> bool {
+                true
+            }
+            fn compact_batch_size(&self) -> usize {
+                self.batch_size
+            }
+            fn compact_row(
+                &mut self,
+                token: u32,
+                selected: u32,
+                sampler_vocab: usize,
+            ) -> Result<Option<CompactRow>, EngError> {
+                let logits = self.logits(token)?;
+                Self::compact_from_logits(&logits, selected, sampler_vocab).map(Some)
+            }
+            fn compact_rows_batch(
+                &mut self,
+                inputs: &[u32],
+                selected: &[u32],
+                sampler_vocab: usize,
+            ) -> Result<Option<Vec<CompactRow>>, EngError> {
+                assert_eq!(inputs.len(), selected.len(), "pre-call length contract");
+                if matches!(self.defect, Defect::DeclineLeaveStateUntouched) {
+                    return Ok(None);
+                }
+                let mut rows = Vec::with_capacity(inputs.len());
+                for (i, (&input, &sel)) in inputs.iter().zip(selected.iter()).enumerate() {
+                    self.feed(input)?;
+                    let leak = if matches!(self.defect, Defect::LeakFutureToken) {
+                        inputs.get(i + 1).copied()
+                    } else {
+                        None
+                    };
+                    let logits =
+                        Self::logits_for(self.recurrent_state, &self.history, self.vocab, leak);
+                    rows.push(Self::compact_from_logits(&logits, sel, sampler_vocab)?);
+                }
+                match self.defect {
+                    Defect::WrongRowCountDrop if !rows.is_empty() => {
+                        rows.pop();
+                    }
+                    Defect::WrongRowCountExtra => {
+                        rows.push(rows[0].clone());
+                    }
+                    Defect::SwapAdjacentRows if rows.len() >= 2 => {
+                        rows.swap(0, 1);
+                    }
+                    _ => {}
+                }
+                Ok(Some(rows))
+            }
+            fn fed(&self) -> usize {
+                self.history.len()
+            }
+        }
+
+        // Property campaign: randomized prompts/continuations (including partial tails and len=1)
+        // match serial compact_row and full-row host logits bit-for-bit.
+        let started = crate::property::report::started();
+        let seed = crate::property::report::seed_for("family.compact_batch_parity");
+        let mut rng = seed;
+        let mut next = || -> u32 {
+            rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) % 6) as u32
+        };
+        let mut digest = crate::property::digest::SequenceDigest::new();
+        let mut cases = 0u32;
+        let mut total_rows = 0u64;
+        for batch_size in [1usize, 2, 3, 4, 8] {
+            for cont_len in [1usize, 2, 3, 4, 5, 7, 11, 15] {
+                let prompt_len = ((next() as usize) % 4) + 1;
+                let prompt: Vec<u32> = (0..prompt_len).map(|_| next()).collect();
+                let continuation: Vec<u32> = (0..cont_len).map(|_| next()).collect();
+                let req = ScoreRequest {
+                    prompt,
+                    continuation,
+                    top_n: 3,
+                    include_prompt_logprobs: false,
+                };
+                digest.add(&(batch_size, &req.prompt, &req.continuation));
+
+                let mut batched = CausalRecurrentRefStep::new(batch_size, Defect::None);
+                let got = score_serial_rows(&mut batched, &req, &AtomicBool::new(false), 6)
+                    .expect("batched score");
+                let expected_serial = CausalRecurrentRefStep::expected_output(&req, 6);
+                assert_eq!(
+                    got, expected_serial,
+                    "batch_size={batch_size} cont_len={cont_len}"
+                );
+
+                // Compare against full-row logits path (compact disabled via top_n > 5? No, direct ref)
+                let mut full_ref = CausalRecurrentRefStep::new(1, Defect::None);
+                let full_req = ScoreRequest {
+                    top_n: 6,
+                    ..req.clone()
+                };
+                let got_full =
+                    score_serial_rows(&mut full_ref, &full_req, &AtomicBool::new(false), 6)
+                        .expect("full logits ref");
+                assert!((got.nll.unwrap() - got_full.nll.unwrap()).abs() < 1e-12);
+                for (a, b) in got.continuation.iter().zip(got_full.continuation.iter()) {
+                    assert_eq!(a.token, b.token);
+                    assert!((a.logprob - b.logprob).abs() < 1e-12);
+                    assert_eq!(a.top_logprobs, b.top_logprobs[..3]);
+                }
+                cases += 1;
+                total_rows += cont_len as u64;
+            }
+        }
+        let mut run = crate::property::report::PropertyRun::new(
+            "family.compact_batch_parity",
+            seed,
+            cases,
+            started.elapsed(),
+            vec![("scored_rows", total_rows)],
+        );
+        run.sequence_digest = digest.finish();
+        run.finish();
+
+        // Negative controls (§6): every batching contract violation must be detected.
+        let neg_req = ScoreRequest {
+            prompt: vec![1, 2],
+            continuation: vec![0, 3, 5, 2, 4],
+            top_n: 3,
+            include_prompt_logprobs: false,
+        };
+        let baseline = CausalRecurrentRefStep::expected_output(&neg_req, 6);
+
+        for defect in [Defect::WrongRowCountDrop, Defect::WrongRowCountExtra] {
+            let mut bad = CausalRecurrentRefStep::new(3, defect);
+            let err = score_serial_rows(&mut bad, &neg_req, &AtomicBool::new(false), 6)
+                .expect_err("wrong row count must be rejected");
+            assert!(format!("{err:?}").contains("mismatch"), "{err:?}");
+        }
+
+        let mut swapped = CausalRecurrentRefStep::new(3, Defect::SwapAdjacentRows);
+        let got_swapped = score_serial_rows(&mut swapped, &neg_req, &AtomicBool::new(false), 6)
+            .expect("returns mismatched rows");
+        assert_ne!(
+            got_swapped, baseline,
+            "reordered rows must break reference parity"
+        );
+
+        let mut leaky = CausalRecurrentRefStep::new(3, Defect::LeakFutureToken);
+        let got_leaky = score_serial_rows(&mut leaky, &neg_req, &AtomicBool::new(false), 6)
+            .expect("returns leaky rows");
+        assert_ne!(
+            got_leaky, baseline,
+            "broken causal mask must break reference parity"
+        );
+
+        let mut decline = CausalRecurrentRefStep::new(4, Defect::DeclineLeaveStateUntouched);
+        let got_decline = score_serial_rows(&mut decline, &neg_req, &AtomicBool::new(false), 6)
+            .expect("declining batch must fall back cleanly to compact_row");
+        assert_eq!(
+            got_decline, baseline,
+            "serial fallback must match pre-batch output"
+        );
     }
 
     #[test]

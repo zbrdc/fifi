@@ -596,6 +596,11 @@ fn read_staged_route(
     Ok(layer.collect())
 }
 
+struct NormRowArgs<'a> {
+    h: DeviceRange<'a>,
+    norm_out: DeviceRange<'a>,
+}
+
 impl<'a> QwenResidentStep<'a> {
     /// Builds the step: stream, event, pinned word, resident state, and every weight lookup. All
     /// allocation of a session happens here.
@@ -2324,9 +2329,15 @@ impl<'a> QwenResidentStep<'a> {
     }
 
     fn final_norm(&self) -> Result<(), EngError> {
-        let layers = self.res.table.len();
+        self.norm_row_with(NormRowArgs {
+            h: self.view(final_resid(self.res.table.len()))?,
+            norm_out: self.view(Slot::FinalNormRow)?,
+        })
+    }
+
+    fn norm_row_with(&self, args: NormRowArgs<'_>) -> Result<(), EngError> {
+        let NormRowArgs { h, norm_out } = args;
         let norm = self.globals.output_norm;
-        let h = self.view(final_resid(layers))?;
         let weight = norm.range(0, norm.bytes())?;
         match self.layout {
             WeightLayout::Tiled => self.context.add_norm_pack(
@@ -2361,7 +2372,7 @@ impl<'a> QwenResidentStep<'a> {
                     delta: None,
                     weight,
                     xf: self.view(Slot::XfFinal)?,
-                    norm_out: Some(self.view(Slot::FinalNormRow)?),
+                    norm_out: Some(norm_out),
                 },
             ),
             WeightLayout::Native => self.context.add_rmsnorm_q8(
@@ -2373,7 +2384,7 @@ impl<'a> QwenResidentStep<'a> {
                     h,
                     delta: None,
                     weight,
-                    norm_out: self.view(Slot::FinalNormRow)?,
+                    norm_out,
                     q8: self.view(Slot::Q8Final)?,
                 },
             ),
@@ -2602,6 +2613,50 @@ impl<'a> QwenResidentStep<'a> {
             .collect())
     }
 
+    pub(super) fn compact_rows_device(
+        &mut self,
+        inputs: &[u32],
+        selected: &[u32],
+        sampler_vocab: usize,
+    ) -> Result<Option<Vec<crate::family::scoring::CompactRow>>, EngError> {
+        let Some(limit) =
+            super::executor::piece_of(&self.chunk_ready(), self.tokens(), self.prefill_sm_count())
+        else {
+            return Ok(None);
+        };
+        if inputs.len() != selected.len() {
+            return Err(EngError::BadRequest(
+                "score: compact batch input/selected length mismatch".into(),
+            ));
+        }
+        if !(2..=limit).contains(&inputs.len()) {
+            return Ok(None);
+        }
+        crate::family::step::stepper::check_compact_vocab(
+            self.res.dims.shape.vocab,
+            sampler_vocab,
+        )?;
+        self.run_chunk(self.tokens(), inputs)?;
+        let arena = self.prefill.as_ref().expect("chunked arena checked");
+        let hidden = super::prefill::ChunkViews::new(arena.list(), arena.arena())?
+            .get(super::prefill_plan::ChunkSlot::Hidden)?;
+        let stride = self.res.geometry.hidden * F32;
+        crate::family::step::stepper::score_chunk_rows(
+            self.context,
+            &self.stream,
+            selected,
+            sampler_vocab,
+            |row| {
+                self.norm_row_with(NormRowArgs {
+                    h: hidden.slice(row * stride, stride)?,
+                    norm_out: self.view(Slot::FinalNormRow)?,
+                })?;
+                self.lm_head()?;
+                self.view(Slot::Logits)
+            },
+        )
+        .map(Some)
+    }
     /// The last logits row as values (a new vector). Needs a run with `want_logits`; otherwise
     /// it holds the bytes of an earlier run.
     pub(super) fn logits_values(&self) -> Vec<f32> {

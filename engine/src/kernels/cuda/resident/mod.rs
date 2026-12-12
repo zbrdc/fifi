@@ -164,7 +164,7 @@ mod gemma4_reference_tests;
 mod krow_attention_tests;
 
 #[cfg(feature = "native-cuda")]
-mod top_logits;
+pub(crate) mod top_logits;
 
 #[cfg(all(test, feature = "native-cuda"))]
 mod wrapper_completeness {

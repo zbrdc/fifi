@@ -68,6 +68,45 @@ pub(crate) trait TokenStepper {
         Ok(None)
     }
 
+    /// Maximum admitted continuation chunk size accepted by [`Self::compact_rows_batch`].
+    ///
+    /// Callers must treat this only as a hint and always bound chunks with
+    /// `compact_batch_size().clamp(1, rem)` (never `.max(1)` alone); it must never be interpreted
+    /// as guaranteeing that a row is scored in isolation.
+    fn compact_batch_size(&self) -> usize {
+        1
+    }
+
+    /// Feeds `inputs` in feed order and scores each resulting row on the device for `selected`
+    /// over the first `sampler_vocab` ids.
+    ///
+    /// Unified batching contract invariants:
+    /// - **Pre-call & post-call length parity**: callers validate `inputs.len() == selected.len()`
+    ///   before invocation and verify `rows.len() == selected.len()` on `Ok(Some(rows))`.
+    /// - **Partial tail batches**: tail chunks shorter than [`Self::compact_batch_size`] are
+    ///   first-class inputs.
+    /// - **Side-effect-free fallback**: returning `Ok(None)` must leave stepper and device state
+    ///   completely untouched so the caller can fall back cleanly to [`Self::compact_row`].
+    /// - **Teacher-forcing & implicit position metadata**: position is implicit in feed order;
+    ///   `inputs[0]` is the last prompt token (after any prefix fed via `feed_rows`), `inputs[i]`
+    ///   precedes `selected[i]`, and row `i` scores `selected[i]`.
+    /// - **Causal masking & recurrent-state order**: row `i` may attend only to positions `<= i`
+    ///   (never future tokens in the batch), and recurrent/GDN state must evolve in the exact
+    ///   order of `inputs.len()` serial steps.
+    /// - **Cancellation & session ownership**: on `Err` or cancellation, callers treat the
+    ///   session as dirty and invoke the owning reset path rather than returning uncleared state.
+    /// - **Path separation & resource backing**: reserved for compact 60-byte scoring
+    ///   (`!include_prompt_logprobs && top_n <= 5`), never conflated with full-row `logits`, with
+    ///   batch scratch governed by shared execution, `TierPlan`, and `ResourceLedger` contracts.
+    fn compact_rows_batch(
+        &mut self,
+        _inputs: &[u32],
+        _selected: &[u32],
+        _sampler_vocab: usize,
+    ) -> Result<Option<Vec<CompactRow>>> {
+        Ok(None)
+    }
+
     /// Feeds `token` and returns the next token. The default reads the full logits row through
     /// `logits`, hands the first `sampler_vocab` values to `sampler`, and returns its draw. A
     /// model that draws on its own device overrides it. A row narrower than `sampler_vocab` is a

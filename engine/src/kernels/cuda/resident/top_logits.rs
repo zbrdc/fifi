@@ -1,7 +1,7 @@
 //! Compact row reduction: log-softmax over the full row with a 60-byte readback.
 use crate::EngError;
 use crate::kernels::cuda::context::{
-    Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
+    Claim, CudaContext, DeviceBuffer, DeviceRange, DeviceStream, require_apart, require_fit,
 };
 use crate::kernels::cuda::native::resident::top_logits;
 
@@ -165,7 +165,7 @@ impl CudaContext {
         selected: u32,
     ) -> Result<RowScore, EngError> {
         let upload_started = std::time::Instant::now();
-        let out = self.upload(&[0u8; 60])?;
+        let out = self.allocate(60)?;
         let upload_ns = upload_started.elapsed().as_nanos() as u64;
         let launch_started = std::time::Instant::now();
         self.row_score_launch(stream, row, n, selected, out.range(0, 60)?)?;
@@ -189,6 +189,36 @@ impl CudaContext {
             profile.decode_ns += decode_ns;
         });
         decoded
+    }
+
+    /// Synchronizes `stream` once and downloads `count` contiguous 60-byte [`RowScore`] records
+    /// queued via [`Self::row_score_launch`].
+    pub(crate) fn row_score_batch_readback(
+        &self,
+        stream: &DeviceStream,
+        out: &DeviceBuffer,
+        count: usize,
+        n: usize,
+    ) -> Result<Vec<RowScore>, EngError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let total = count
+            .checked_mul(60)
+            .ok_or_else(|| EngError::BadRequest("row score batch overflows bytes".to_owned()))?;
+        if out.bytes() < total {
+            return Err(EngError::BadRequest(
+                "row score batch output buffer is too small".to_owned(),
+            ));
+        }
+        stream.synchronize()?;
+        let mut bytes = vec![0u8; total];
+        self.download(out, &mut bytes)?;
+        let mut scores = Vec::with_capacity(count);
+        for slot in bytes.as_chunks::<60>().0 {
+            scores.push(decode_row_score(slot, n)?);
+        }
+        Ok(scores)
     }
 }
 
@@ -264,6 +294,42 @@ mod tests {
             .expect("device score");
         assert_decoded_matches_host(got, values, selected, label);
         got
+    }
+
+    #[test]
+    fn row_score_batch_readback_matches_single_row_and_host() {
+        if !testkit::device_present("compact row score batch qualification") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let rows: [(&[f32], u32); 3] = [
+            (&[2.0, f32::NEG_INFINITY, 1.0, 0.5, -1.0], 2),
+            (&[-3.0, 4.0, 4.0, 1.5, f32::NEG_INFINITY], 1),
+            (&[0.25, -0.5, 1.25, 2.5, -2.0], 3),
+        ];
+        let n = 5;
+        let out = ctx.allocate(rows.len() * 60).expect("batch out");
+        let mut bufs = Vec::with_capacity(rows.len());
+        for (idx, &(vals, sel)) in rows.iter().enumerate() {
+            let buf = testkit::upload_f32(&ctx, vals);
+            ctx.row_score_launch(
+                &stream,
+                buf.range(0, n * 4).expect("row range"),
+                n,
+                sel,
+                out.range(idx * 60, 60).expect("slot range"),
+            )
+            .expect("launch");
+            bufs.push(buf);
+        }
+        let batch = ctx
+            .row_score_batch_readback(&stream, &out, rows.len(), n)
+            .expect("batch readback");
+        assert_eq!(batch.len(), rows.len());
+        for (idx, (&(vals, sel), got)) in rows.iter().zip(batch).enumerate() {
+            assert_decoded_matches_host(got, vals, sel, &format!("batch row {idx}"));
+        }
     }
 
     #[test]
