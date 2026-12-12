@@ -453,7 +453,8 @@ impl EngineHandle {
     /// Whether this engine's loaded executor implements token scoring. False while loading,
     /// failed, or for an executor that only inherits the explicit scoring refusal.
     pub(crate) fn supports_score(&self) -> bool {
-        self.state() == EngineState::Ready && self.shared.supports_score.load(Ordering::SeqCst)
+        matches!(self.state(), EngineState::Ready | EngineState::Busy)
+            && self.shared.supports_score.load(Ordering::SeqCst)
     }
     /// What the built executor has reported about output constraints: `None` until it has reported,
     /// `Some(false)` only when a loaded executor affirmatively says it does not enforce them. A
@@ -3336,6 +3337,26 @@ mod tests {
                 .supports_score
                 .load(std::sync::atomic::Ordering::SeqCst)
         );
+    }
+
+    #[test]
+    fn supports_score_remains_true_while_the_engine_is_busy() {
+        let (handle, _receiver) = queue_for_test(1);
+        handle
+            .shared
+            .supports_score
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!handle.supports_score(), "loading is not ready");
+        handle.shared.set_state(EngineState::Ready);
+        assert!(handle.supports_score());
+        handle.shared.set_state(EngineState::Busy);
+        assert!(handle.supports_score(), "busy engine still supports score");
+        handle.shared.set_state(EngineState::Error);
+        assert!(!handle.supports_score());
+        handle.shared.set_state(EngineState::NativeFailed);
+        assert!(!handle.supports_score());
+        handle.shared.set_state(EngineState::Stopped);
+        assert!(!handle.supports_score());
     }
 
     fn queue_for_test(capacity: usize) -> (EngineHandle, mpsc::Receiver<super::Message>) {
