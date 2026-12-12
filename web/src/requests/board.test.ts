@@ -412,3 +412,47 @@ test("expiry takes a request out of the published lists", () => {
   deepStrictEqual([...snapshot.activeKeys], []);
   deepStrictEqual([...snapshot.recentKeys], []);
 });
+
+test("an in-flight row that reuses a finished id with the same start time is a new server run", () => {
+  // The server restarted and its clock moved back far enough for the new run's first request
+  // to carry the same id and start time as a finished row the board retained. A request that
+  // has a finished row is not in flight again under its id, so this is another run whatever
+  // the clock says.
+  const board = new RequestBoard();
+  const finished = recent("r1", { started_at_ms: 1000 });
+  board.ingest({ requests: [finished], active: [] }, 100);
+  strictEqual(board.resolve(finished), "r1");
+  const generation = board.snapshot().generation;
+  board.ingest({ requests: [], active: [active("r1", { started_at_ms: 1000 })] }, 200);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.generation, generation + 1, "a new run: nothing from the previous one is kept");
+  strictEqual(snapshot.entries.length, 1);
+  strictEqual(snapshot.entries[0]?.state, "active");
+  strictEqual(snapshot.entries[0]?.recent, null, "the retained finished row is not carried into the in-flight one");
+  strictEqual(board.resolve(finished), null, "the finished row a reader clicked does not resolve to the in-flight row");
+});
+
+test("a request the server lists as in flight and finished in one sweep is its finished row", () => {
+  // A request that finishes while the server is building the two lists is in both. That is
+  // one request, not a restart.
+  const board = new RequestBoard();
+  const finished = recent("r1", { started_at_ms: 1000 });
+  const generation = board.snapshot().generation;
+  board.ingest({ requests: [finished], active: [active("r1", { started_at_ms: 1000 })] }, 100);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.generation, generation);
+  strictEqual(snapshot.entries.length, 1);
+  strictEqual(snapshot.entries[0]?.state, "finished");
+  strictEqual(board.resolve(finished), "r1");
+});
+
+test("a finished row resolves only while its entry is the finished one", () => {
+  const board = new RequestBoard();
+  const finished = recent("r1", { started_at_ms: 1000 });
+  board.ingest({ requests: [finished], active: [] }, 100);
+  // The same sweep again, unchanged: still the same row.
+  board.ingest({ requests: [finished], active: [] }, 200);
+  strictEqual(board.resolve(finished), "r1");
+  // A row that differs in one recorded field is not the retained row.
+  strictEqual(board.resolve(recent("r1", { started_at_ms: 1000, completion_tokens: 6 })), null);
+});

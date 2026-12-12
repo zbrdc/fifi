@@ -14,6 +14,7 @@ import type { RecentRequest } from "./api.js";
 import type { MonitorInspectTarget } from "./monitor.js";
 import { SamplingForm, type InspectorEngineContext, type InspectorField } from "./drawer.js";
 import { formatBytes } from "./format.js";
+import { Picker } from "./picker.js";
 import {
   BOARD_CAPACITY,
   BOARD_TTL_MS,
@@ -57,22 +58,10 @@ export interface InspectorOptions {
 }
 
 const NARROW = "(max-width: 1179px)";
-// How long a list is remembered open where the browser cannot say whether it is: three
-// polling intervals, long enough for a reader to choose from a list that is open, short enough
-// that rows which have left the board do not stay in it for long.
-const FALLBACK_OPEN_MS = 15_000;
-
 function div(cls: string, text?: string): HTMLElement {
   const node = document.createElement("div");
   node.className = cls;
   if (text !== undefined) node.textContent = text;
-  return node;
-}
-
-function option(value: string, text: string): HTMLOptionElement {
-  const node = document.createElement("option");
-  node.value = value;
-  node.textContent = text;
   return node;
 }
 
@@ -131,31 +120,11 @@ export class Inspector {
   private note: string | null = null;
   private engine: InspectorEngine | null = null;
   private readonly engineLine: HTMLElement;
-  private readonly requestSelect: HTMLSelectElement;
+  private readonly requestPicker: Picker;
   private readonly body: HTMLElement;
-  private readonly compareSelect: HTMLSelectElement;
+  private readonly comparePicker: Picker;
   private readonly compareHost: HTMLElement;
   private readonly statusLine: HTMLElement;
-  private pickerSignature = "";
-  // Whether the browser can say if a list is open (`:open`). Where it can, that is the whole
-  // truth, including a list the reader dismissed without choosing anything. Where it cannot,
-  // the opening and closing events below stand in for it.
-  private static readonly tellsOpen: boolean = (() => {
-    try {
-      document.createElement("select").matches(":open");
-      return true;
-    } catch {
-      return false;
-    }
-  })();
-  private compareSignature = "";
-  // True while the reader has a list open, from the click or key that opens it until they
-  // close it. Focus alone is not that: the panel moves the focus into the list when it opens,
-  // and a list that only has the focus must stay current.
-  private requestPicking = false;
-  private comparePicking = false;
-  // When a list was last remembered open, where the browser cannot say whether it is.
-  private pickingSince = 0;
   // The row a reader clicked in Monitor that the board does not hold as the same recorded row.
   // It is shown as the row Monitor received it, with nothing selected: an id and a start time
   // do not say that two rows are the same request.
@@ -243,22 +212,20 @@ export class Inspector {
     pickLabel.className = "field-label";
     pickLabel.htmlFor = "inspector-request";
     pickLabel.textContent = "Request";
-    this.requestSelect = document.createElement("select");
-    this.requestSelect.id = "inspector-request";
-    this.requestSelect.className = "select-field";
-    this.requestSelect.addEventListener("change", () => {
-      this.selection.selectRequest(this.requestSelect.value === "" ? null : this.requestSelect.value);
+    this.requestPicker = new Picker({
+      id: "inspector-request",
+      label: pickLabel,
+      onChoose: (value) => this.selection.selectRequest(value),
     });
     this.body = div("inspector-body");
     const compareLabel = document.createElement("label");
     compareLabel.className = "field-label";
     compareLabel.htmlFor = "inspector-compare";
     compareLabel.textContent = "Compare with";
-    this.compareSelect = document.createElement("select");
-    this.compareSelect.id = "inspector-compare";
-    this.compareSelect.className = "select-field";
-    this.compareSelect.addEventListener("change", () => {
-      this.selection.selectCompare(this.compareSelect.value === "" ? null : this.compareSelect.value);
+    this.comparePicker = new Picker({
+      id: "inspector-compare",
+      label: compareLabel,
+      onChoose: (value) => this.selection.selectCompare(value),
     });
     this.compareHost = div("inspector-compare");
     this.statusLine = div("inspector-status");
@@ -269,10 +236,10 @@ export class Inspector {
     requestPane.append(
       this.engineLine,
       pickLabel,
-      this.requestSelect,
+      this.requestPicker.root,
       this.body,
       compareLabel,
-      this.compareSelect,
+      this.comparePicker.root,
       this.compareHost,
       this.statusLine,
       retention
@@ -292,73 +259,6 @@ export class Inspector {
     this.backdrop.addEventListener("click", () => this.close());
     // The backdrop belongs to the narrow sheet only; crossing the breakpoint puts it right.
     window.matchMedia(NARROW).addEventListener("change", () => this.syncBackdrop());
-    // A list that was left alone while the reader had it open is brought up to date when it
-    // closes, whichever way it was closed. Where the browser reports `:open`, closing needs no
-    // event at all: the next refresh asks the list itself.
-    const watchPicking = (select: HTMLSelectElement, isPicking: () => boolean, set: (picking: boolean) => void): void => {
-      // True from the press that opens a list until the click that belongs to that same press.
-      let opening = false;
-      const closed = (): void => {
-        set(false);
-        this.refresh();
-      };
-      select.addEventListener("pointerdown", () => {
-        // A press on a list that is open closes it; a press on a closed one opens it.
-        opening = !isPicking();
-        set(true);
-      });
-      select.addEventListener("click", () => {
-        if (opening) {
-          opening = false;
-          return;
-        }
-        // Any later click on the list comes with choosing from it, whether or not the choice
-        // changed anything: the list is closed.
-        if (isPicking()) closed();
-      });
-      select.addEventListener("keydown", (e) => {
-        if (e.key === " " || (e.altKey && e.key === "ArrowDown")) set(true);
-        else if (e.altKey && e.key === "ArrowUp") {
-          // Alt+Up closes a list on the browsers that open one with Alt+Down.
-          if (isPicking()) closed();
-        } else if (e.key === "F4") {
-          // F4 opens a closed list and closes an open one.
-          if (isPicking()) closed();
-          else set(true);
-        } else if (e.key === "Escape") {
-          // Escape closes an open list and nothing else: the panel stays open behind it.
-          if (isPicking()) e.stopPropagation();
-          closed();
-        }
-      });
-      select.addEventListener("change", () => set(false));
-      select.addEventListener("blur", closed);
-    };
-    watchPicking(
-      this.requestSelect,
-      () => this.isPicking(this.requestSelect, this.requestPicking),
-      (picking) => {
-        this.requestPicking = picking;
-        if (picking) this.pickingSince = performance.now();
-      }
-    );
-    watchPicking(
-      this.compareSelect,
-      () => this.isPicking(this.compareSelect, this.comparePicking),
-      (picking) => {
-        this.comparePicking = picking;
-        if (picking) this.pickingSince = performance.now();
-      }
-    );
-    // A press that reaches the page from anywhere but a list is a press made with no list
-    // open: the page is only reached once a list has been dismissed.
-    document.addEventListener("pointerdown", (e) => {
-      if (e.target === this.requestSelect || e.target === this.compareSelect) return;
-      if (!this.requestPicking && !this.comparePicking) return;
-      this.requestPicking = false;
-      this.comparePicking = false;
-      this.refresh();
-    });
     this.setTab(this.tab, false);
     this.selection.subscribe(() => {
       this.note = null;
@@ -417,7 +317,7 @@ export class Inspector {
     this.onToggle?.(true);
     this.refresh();
     if (this.tab === "sampling") this.form.focus(opts.focusField);
-    else this.requestSelect.focus();
+    else this.requestPicker.focus();
   }
 
   close(): void {
@@ -539,28 +439,6 @@ export class Inspector {
     this.renderStatus(snapshot);
   }
 
-  private isPicking(select: HTMLSelectElement, remembered: boolean): boolean {
-    if (Inspector.tellsOpen) return select.matches(":open");
-    if (!remembered) return false;
-    if (performance.now() - this.pickingSince < FALLBACK_OPEN_MS) return true;
-    // Choosing the option that is already selected dismisses a list without any event reaching
-    // the page, so what the page remembers is only good for a while: after that the list is
-    // treated as closed, and rows that have left are taken out of it.
-    this.requestPicking = false;
-    this.comparePicking = false;
-    return false;
-  }
-
-  /** Brings a list that may be open up to date without rebuilding it: nothing is taken out. */
-  private refreshOptions(select: HTMLSelectElement, options: ReadonlyArray<readonly [string, string]>): void {
-    const known = new Map(Array.from(select.options, (o) => [o.value, o]));
-    for (const [key, text] of options) {
-      const existing = known.get(key);
-      if (existing === undefined) select.add(option(key, text));
-      else if (existing.textContent !== text) existing.textContent = text;
-    }
-  }
-
   private labelOf(entry: BoardEntry, now: number): string {
     const view = lifecycleOf(entry, now);
     const at = view.startedAtMs === null ? "" : clock(view.startedAtMs) + " · ";
@@ -568,60 +446,31 @@ export class Inspector {
   }
 
   private syncPickers(snapshot: BoardSnapshot, selection: Selection, now: number): void {
-    const has = (select: HTMLSelectElement, key: string): boolean =>
-      Array.from(select.options).some((o) => o.value === key);
-    // A list the reader has open is not rebuilt under their hand: a sweep that arrives while
-    // they are choosing must not close the list. Where the browser says whether the list is
-    // open, it catches up as soon as it is closed. Where it cannot, the list is brought up to
-    // date in place while it may be open (rows relabelled, new rows added), and rows that have
-    // left the board are taken out once the list is known to be closed.
-    const requestPicking = this.isPicking(this.requestSelect, this.requestPicking);
-    const comparePicking = this.isPicking(this.compareSelect, this.comparePicking);
-    this.requestPicking = requestPicking;
-    this.comparePicking = comparePicking;
-    const options = snapshot.entries.map((entry) => [entry.key, this.labelOf(entry, now)] as const);
-    const signature = JSON.stringify([options, selection.requestKey]);
-    const requestInBoard = selection.requestKey !== null && options.some(([key]) => key === selection.requestKey);
-    if (signature !== this.pickerSignature && requestPicking) {
-      this.refreshOptions(this.requestSelect, options);
-    } else if (signature !== this.pickerSignature) {
-      this.pickerSignature = signature;
-      const nodes = [option("", snapshot.entries.length === 0 ? "No requests yet" : "Choose a request…")];
-      for (const [key, text] of options) nodes.push(option(key, text));
-      // A request selected elsewhere that the board does not have still needs a row of its own,
-      // so that the list does not silently show "none" for a request that is selected.
-      if (selection.requestKey !== null && !requestInBoard) {
-        nodes.push(option(selection.requestKey, "Selected request (not in the board)"));
-      }
-      this.requestSelect.replaceChildren(...nodes);
-    } else if (selection.requestKey !== null && !has(this.requestSelect, selection.requestKey)) {
-      // The list is open under the reader's hand: add the row rather than replace the list.
-      this.requestSelect.add(option(selection.requestKey, requestInBoard ? "Selected request" : "Selected request (not in the board)"));
+    // The lists are drawn by this page (see picker.ts), so they are kept in step with the
+    // board on every refresh, open or closed: a row the server adds is there, a row that has
+    // left is gone, and the list a reader has open is not closed or rebuilt under their hand.
+    const requests = snapshot.entries.map((entry) => ({ value: entry.key, text: this.labelOf(entry, now) }));
+    const requestInBoard = selection.requestKey !== null && requests.some((option) => option.value === selection.requestKey);
+    // A request selected elsewhere that the board does not have still needs a row of its own,
+    // so that the list does not silently show "none" for a request that is selected.
+    if (selection.requestKey !== null && !requestInBoard) {
+      requests.push({ value: selection.requestKey, text: "Selected request (not in the board)" });
     }
-    this.requestSelect.value = selection.requestKey ?? "";
+    this.requestPicker.setOptions(
+      [{ value: "", text: snapshot.entries.length === 0 ? "No requests yet" : "Choose a request…" }, ...requests],
+      selection.requestKey,
+      false
+    );
 
     const others = snapshot.entries
       .filter((entry) => entry.state === "finished" && entry.key !== selection.requestKey)
-      .map((entry) => [entry.key, this.labelOf(entry, now)] as const);
-    const compareSignature = JSON.stringify([others, selection.compareKey]);
-    const compareInBoard = selection.compareKey !== null && others.some(([key]) => key === selection.compareKey);
-    if (compareSignature !== this.compareSignature && comparePicking) {
-      this.refreshOptions(this.compareSelect, others);
-    } else if (compareSignature !== this.compareSignature) {
-      this.compareSignature = compareSignature;
-      const nodes = [option("", "None")];
-      for (const [key, text] of others) nodes.push(option(key, text));
-      if (selection.compareKey !== null && !compareInBoard) {
-        nodes.push(option(selection.compareKey, "Compared request (not in the board)"));
-      }
-      this.compareSelect.replaceChildren(...nodes);
-    } else if (selection.compareKey !== null && !has(this.compareSelect, selection.compareKey)) {
-      this.compareSelect.add(option(selection.compareKey, compareInBoard ? "Compared request" : "Compared request (not in the board)"));
+      .map((entry) => ({ value: entry.key, text: this.labelOf(entry, now) }));
+    const nothingToCompare = others.length === 0 && selection.compareKey === null;
+    const compareInBoard = selection.compareKey !== null && others.some((option) => option.value === selection.compareKey);
+    if (selection.compareKey !== null && !compareInBoard) {
+      others.push({ value: selection.compareKey, text: "Compared request (not in the board)" });
     }
-    this.compareSelect.value = selection.compareKey ?? "";
-    // A list that may be open is not disabled under the reader's hand either: a sweep that
-    // leaves nothing to compare with must not close the list they are choosing from.
-    if (!comparePicking) this.compareSelect.disabled = others.length === 0 && selection.compareKey === null;
+    this.comparePicker.setOptions([{ value: "", text: "None" }, ...others], selection.compareKey, nothingToCompare);
   }
 
   private renderBody(selection: Selection, now: number): void {

@@ -17,6 +17,8 @@ export interface PanelData {
   recent: RecentRequest[] | null;
   recentError: string | null;
   active: ActiveRequest[] | null;
+  /** When the request rows were fetched. */
+  rowsCheckedAt: number;
   checkedAt: number;
 }
 
@@ -110,6 +112,8 @@ export interface ProbeOutcome {
   recent: RecentRequest[] | null;
   recentError: string | null;
   active: ActiveRequest[] | null;
+  /** When the request rows were fetched. */
+  rowsCheckedAt: number;
 }
 
 /** The merge: a probe FULLY REPLACES the panel data and stamps

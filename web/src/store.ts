@@ -228,9 +228,9 @@ export interface UiMessage {
   createdAt: number;
   /** The server reply id — the key for /v1/sampler-trace. */
   replyId?: string;
-  /** The server's creation time for the request behind this reply, Unix seconds. The server
-   *  numbers its requests from one when it starts, so the id alone can name a different
-   *  request after a restart; the creation time says which request the reply came from. */
+  /** The server's creation time for the request behind this reply, Unix seconds. Kept with
+   *  the reply for display. It does not identify the request: the server numbers requests
+   *  from one when it starts, so after a restart the same id and second can name another. */
   replyCreated?: number;
   /** Present only when capture was armed; see TraceSeg. */
   traceSegs?: TraceSeg[];

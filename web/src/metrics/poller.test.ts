@@ -198,6 +198,39 @@ test("a response that arrives after stop is dropped", async () => {
   strictEqual(h.scrapes.length, 1);
 });
 
+test("a refusal that reaches an abandoned request after a restart does not close the board", async () => {
+  // The abandoned request ignores its cancellation and is refused with 401 after the
+  // replacement has begun. A refusal only counts for the generation it was asked in.
+  let refuse: (reason: unknown) => void = () => {};
+  let signal: AbortSignal | null = null;
+  const h = harness((s) => {
+    if (signal === null) {
+      signal = s;
+      return new Promise<ScrapeText>((_resolve, reject) => {
+        refuse = reject;
+      });
+    }
+    return Promise.resolve({ text: "m 2\n" });
+  });
+  h.poller.start();
+  strictEqual(h.calls, 1);
+  h.poller.stop();
+  strictEqual(signal!.aborted, true, "the abandoned request was told to stop");
+  h.poller.start();
+  strictEqual(h.calls, 2, "the replacement began while the old one was still unanswered");
+  refuse(Object.assign(new Error("unauthorized"), { status: 401 }));
+  await flush();
+  deepStrictEqual(h.failures, [], "the old refusal is not the board's state");
+  strictEqual(h.scrapes.length, 1);
+  strictEqual(h.scrapes[0]!.text, "m 2\n");
+  strictEqual(h.settledInfos.at(-1)?.outcome, "dropped", "the abandoned request settled as dropped");
+  // The board is still running: the next interval asks again and that answer is kept.
+  h.clock.advance(5000);
+  await flush();
+  strictEqual(h.calls, 3);
+  strictEqual(h.scrapes.length, 2);
+});
+
 test("invalidating drops the answer in flight and clears the schedule", async () => {
   let release: (value: ScrapeText) => void = () => {};
   let pending = new Promise<ScrapeText>((resolve) => {

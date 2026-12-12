@@ -686,7 +686,8 @@ export interface StreamCallbacks {
   /** The reply id, once, from the first chunk that carries it. This is
    * the id that keys /v1/sampler-trace for the finished reply. */
   /** The reply's id, and the server's creation time for it in Unix seconds (null when the
-   *  server sends none). Together they say which request the reply came from. */
+   *  server sends none). Neither says which request the reply came from: the server numbers
+   *  requests from one when it starts and reports creation in whole seconds. */
   onReplyId?: (id: string, created: number | null) => void;
   onDelta?: (delta: { content?: string; reasoning?: string; toolCall?: ToolCallDelta }) => void;
   onFinish?: (reason: FinishReason, usage: Usage | undefined) => void;

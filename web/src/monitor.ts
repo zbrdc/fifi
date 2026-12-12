@@ -113,6 +113,7 @@ export class MonitorView {
     recent: null,
     recentError: null,
     active: null,
+    rowsCheckedAt: 0,
     checkedAt: 0,
   };
   private decodeHistory: (number | null)[] = [];
@@ -205,10 +206,11 @@ export class MonitorView {
     let modelsError: string | null = null;
     let system: SystemInfo | null = null;
     let systemError: string | null = null;
-    let panel: { recent: RecentRequest[] | null; recentError: string | null; active: ActiveRequest[] | null } = {
+    let panel: { recent: RecentRequest[] | null; recentError: string | null; active: ActiveRequest[] | null; checkedAt: number } = {
       recent: null,
       recentError: null,
       active: null,
+      checkedAt: 0,
     };
 
     if (healthOk) {
@@ -262,6 +264,7 @@ export class MonitorView {
       recent: panel.recent,
       recentError: panel.recentError,
       active: panel.active,
+      rowsCheckedAt: panel.checkedAt,
     });
 
     if (this.data.active !== null) {
@@ -1131,7 +1134,7 @@ export class MonitorView {
     const tr = document.createElement("tr");
     tr.className = "req-row-clickable";
     tr.addEventListener("click", () =>
-      this.hooks.onInspectRequest?.({ kind: "active", row, seenAtMs: this.data.checkedAt })
+      this.hooks.onInspectRequest?.({ kind: "active", row, seenAtMs: this.data.rowsCheckedAt })
     );
     const phase = document.createElement("td");
     const inspect = document.createElement("button");
@@ -1368,7 +1371,7 @@ export class MonitorView {
     tr.className = "req-row-clickable";
     const key = row.request_id ?? JSON.stringify(row);
     tr.addEventListener("click", () =>
-      this.hooks.onInspectRequest?.({ kind: "finished", row, seenAtMs: this.data.checkedAt })
+      this.hooks.onInspectRequest?.({ kind: "finished", row, seenAtMs: this.data.rowsCheckedAt })
     );
     const time = document.createElement("td");
     time.className = "num";

@@ -259,10 +259,11 @@ export class RequestBoard {
    *  whole recorded row is compared, as the server sent it, and nothing less: an id and a
    *  start time are not identity, because the server hands ids out again when it restarts and
    *  its clock can move back. When several retained rows are identical the one first seen is
-   *  returned. */
+   *  returned. Only an entry that is finished can answer: an entry that is in flight now shows
+   *  the in-flight row, which is not the finished row a reader clicked. */
   resolve(row: RecentRequest): string | null {
     for (const entry of this.entries.values()) {
-      if (entry.recent !== null && sameRow(entry.recent, row)) return entry.key;
+      if (entry.state === "finished" && entry.recent !== null && sameRow(entry.recent, row)) return entry.key;
     }
     return null;
   }
@@ -322,9 +323,11 @@ export class RequestBoard {
   }
 
   /** Whether this sweep carries a row under an id that is already retained for another request:
-   *  one with another start time, or, when the retained entry holds a finished row, a finished
-   *  row that differs from it in any recorded field. A finished row is written once and does
-   *  not change while the server runs, so a row that differs is from another run of the server. */
+   *  one with another start time, or, when the retained entry holds a finished row, an
+   *  in-flight row or a finished row that differs from it in any recorded field. A finished
+   *  row is written once and does not change while the server runs, and a request that has
+   *  one is not in flight again under the same id, so either is from another run of the
+   *  server. */
   private restarted(body: RecentRequestBody): boolean {
     const differs = (row: RecentRequest | ActiveRequest, entry: BoardEntry): boolean => {
       const now = startedOf(row);
@@ -333,7 +336,7 @@ export class RequestBoard {
     for (const row of body.active ?? []) {
       const id = idOf(row);
       const entry = id === null ? undefined : this.entries.get(id);
-      if (entry !== undefined && differs(row, entry)) return true;
+      if (entry !== undefined && (differs(row, entry) || entry.recent !== null)) return true;
     }
     for (const row of body.requests) {
       const id = idOf(row);

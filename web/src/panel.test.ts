@@ -148,6 +148,7 @@ test("a failed probe fully replaces the panel: no last-good ok survives a fresh 
     recent: [row(1)],
     recentError: null,
     active: [],
+    rowsCheckedAt: 1_000,
   });
   ok(wasHealthy.healthOk && wasHealthy.readyOk && wasHealthy.recent !== null);
   const now = applyProbe({
@@ -161,7 +162,9 @@ test("a failed probe fully replaces the panel: no last-good ok survives a fresh 
     recent: null,
     recentError: null,
     active: null,
+    rowsCheckedAt: 0,
   });
+  strictEqual(now.rowsCheckedAt, 0, "no rows were fetched, so there is no time for them");
   strictEqual(now.healthOk, false, "health is down, not the last good value");
   strictEqual(now.readyOk, false, "readiness is down, not the last good value");
   strictEqual(now.recent, null, "the ring card goes unavailable");
@@ -359,4 +362,22 @@ test("mlxExecutionLine and schedulerLines format unified engine facts without co
       "Capacity events (since start): 3 deferred · 1 preempted (recompute)",
     ]
   );
+});
+
+test("a row keeps the time of the fetch that carried it, not the time the probe ended", () => {
+  const data = applyProbe({
+    healthOk: true,
+    readyOk: true,
+    notReadyCode: null,
+    models: null,
+    modelsError: null,
+    system: null,
+    systemError: null,
+    recent: [row(1)],
+    recentError: null,
+    active: [],
+    rowsCheckedAt: 1_000,
+  });
+  strictEqual(data.rowsCheckedAt, 1_000, "the row's time is the one the sweep gave it");
+  ok(data.checkedAt >= 1_000, "the probe's own time is separate and not earlier");
 });

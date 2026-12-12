@@ -1027,6 +1027,19 @@ button, select, input, textarea {
   background: var(--fifi-content-bg);
 }
 
+/* A list the page draws (picker.ts): the button shows the choice, the list drops under it. */
+.picker { position: relative; }
+.picker-button { display: flex; align-items: center; justify-content: space-between; gap: var(--fifi-space-2); width: 100%; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+.picker-button:disabled { cursor: default; opacity: 0.6; }
+.picker-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-caret { flex: none; color: var(--fifi-text-secondary); }
+.picker-list { position: absolute; z-index: 30; top: calc(100% + 2px); left: 0; right: 0; max-height: 240px; margin: 0; padding: 4px 0; overflow-y: auto; list-style: none; background: var(--fifi-content-bg); border: 1px solid var(--fifi-separator); border-radius: var(--fifi-radius-s); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25); }
+.picker-list.drop-up { top: auto; bottom: calc(100% + 2px); }
+.picker-list[hidden] { display: none; }
+.picker-option { padding: 6px var(--fifi-space-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.picker-option[data-active="true"] { background: var(--fifi-fill-strong); }
+.picker-option[aria-selected="true"] { font-weight: 600; }
+
 .inspector textarea.text-field { resize: vertical; min-height: 72px; font-family: var(--fifi-mono); font-size: var(--fifi-size-2); }
 
 .inspector-actions { display: flex; justify-content: flex-end; gap: var(--fifi-space-2); margin-top: var(--fifi-space-4); }

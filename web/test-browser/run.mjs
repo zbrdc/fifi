@@ -15,13 +15,17 @@ import { stopChild } from "./cleanup.mjs";
 const PORT = 4319;
 const BASE = `http://127.0.0.1:${PORT}`;
 const failures = [];
-// Run with this set to take the pickers' fallback path: the browser is made to report no
-// `:open` state, so the panel goes by its opening and closing events instead.
-const noOpenState = process.env.FIFI_BROWSER_TEST_NO_OPEN_STATE === "1";
 const requests = new Set();
 const check = (name, ok, detail = "") => {
   console.log((ok ? "PASS " : "FAIL ") + name + (detail ? " :: " + detail : ""));
   if (!ok) failures.push(name);
+};
+// A check whose precondition this run could not establish is not a pass and not a product
+// failure either: it is unsettled, and a run with an unsettled check does not pass.
+const unsettled = [];
+const unsettle = (name, detail = "") => {
+  console.log("UNSETTLED " + name + (detail ? " :: " + detail : ""));
+  unsettled.push(name);
 };
 
 if (spawnSync("chromium", ["--version"], { stdio: "ignore" }).status !== 0) {
@@ -112,6 +116,11 @@ let requestsRefuse = false;
 let refusedPolls = 0;
 let pollsAtFirstRefusal = 0;
 let recentPoll = 0;
+// When the last recent-requests request was intercepted, and the model probe of one Monitor
+// refresh, which is held so that the refresh ends well after its rows were fetched.
+let lastRecentAnsweredAt = 0;
+let holdModels = false;
+const heldModels = [];
 let serverVersion = "test";
 let secondEngine = false;
 let systemCalls = 0;
@@ -310,21 +319,25 @@ let chrome = null;
 let ws;
 // Whatever ends the run, the preview server and the browser are stopped and the profile is
 // removed: an error thrown from an event handler does not reach a try/finally.
-let tornDown = false;
-const teardown = async () => {
-  if (tornDown) return;
-  tornDown = true;
-  try { ws?.close(); } catch { /* already closed */ }
-  const stopped = await Promise.allSettled([
-    chrome === null ? null : stopChild(chrome, { processGroup: true }),
-    vite === null ? null : stopChild(vite),
-  ]);
-  const left = stopped.filter((r) => r.status === "rejected").map((r) => String(r.reason));
-  try { rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (err) { left.push(String(err)); }
-  if (left.length > 0) {
-    console.error("test:browser could not clean up: " + left.join("; "));
-    process.exitCode = 1;
-  }
+// The cleanup runs once, however many callers ask for it, and every caller is given the same
+// promise: a second bail that arrived while the first was still stopping the children must
+// not end the process under it.
+let cleanup = null;
+const teardown = () => {
+  cleanup ??= (async () => {
+    try { ws?.close(); } catch { /* already closed */ }
+    const stopped = await Promise.allSettled([
+      chrome === null ? null : stopChild(chrome, { processGroup: true }),
+      vite === null ? null : stopChild(vite),
+    ]);
+    const left = stopped.filter((r) => r.status === "rejected").map((r) => String(r.reason));
+    try { rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (err) { left.push(String(err)); }
+    if (left.length > 0) {
+      console.error("test:browser could not clean up: " + left.join("; "));
+      process.exitCode = 1;
+    }
+  })();
+  return cleanup;
 };
 const bail = (what, err) => {
   console.error(`test:browser ${what}${err ? ": " + (err.stack ?? err) : ""}`);
@@ -402,6 +415,7 @@ try {
         } else reply();
       } else if (new URL(request.url).pathname === "/v1/recent-requests") {
         recentPoll += 1;
+        lastRecentAnsweredAt = Date.now();
         if (requestsRefuse) {
           refusedPolls += 1;
           if (refusedPolls === 1) pollsAtFirstRefusal = recentPoll;
@@ -420,6 +434,10 @@ try {
       } else if (new URL(request.url).pathname === "/v1/web-session") {
         if (request.method === "POST" && holdSession && heldSession === null) heldSession = respond;
         else respond(204, "application/json", "");
+      } else if (new URL(request.url).pathname === "/v1/models" && holdModels) {
+        const hit = stub(request.url);
+        if (hit) heldModels.push(() => respond(200, "application/json", JSON.stringify(hit.body)));
+        else ws.send(JSON.stringify({ id: ++nextId + 100000, method: "Fetch.continueRequest", sessionId, params: { requestId } }));
       } else {
         const hit = stub(request.url);
         if (hit) respond(200, "application/json", JSON.stringify(hit.body));
@@ -436,30 +454,62 @@ try {
   await send("Fetch.enable", { patterns: [{ urlPattern: BASE + "/v1/*" }, { urlPattern: BASE + "/health" }, { urlPattern: BASE + "/ready" }, { urlPattern: BASE + "/metrics" }] });
   await send("Page.addScriptToEvaluateOnNewDocument", {
     // The saved status-bar choice survives a reload, as it does in a real browser.
-    source: (noOpenState ? "(() => { const real = Element.prototype.matches; Element.prototype.matches = function (selector) { if (selector === ':open') throw new SyntaxError('unsupported'); return real.call(this, selector); }; })(); " : "")
-      + "(() => { const prev = JSON.parse(localStorage.getItem('fifi-settings') || '{}'); localStorage.setItem('fifi-settings', JSON.stringify({theme:'system', model:'fake', inspectorOpen:false, statusBar: prev.statusBar === true, drawer:{temperature:null,topP:null,topK:null,maxTokens:2048,thinking:'default',systemMessage:'',recordTrace:false}})); })();",
+    source: "(() => { const prev = JSON.parse(localStorage.getItem('fifi-settings') || '{}'); localStorage.setItem('fifi-settings', JSON.stringify({theme:'system', model:'fake', inspectorOpen:false, statusBar: prev.statusBar === true, drawer:{temperature:null,topP:null,topK:null,maxTokens:2048,thinking:'default',systemMessage:'',recordTrace:false}})); })();",
   });
   await send("Page.addScriptToEvaluateOnNewDocument", {
     // Test-only: while window.__fakeChat is set, the chat stream is a body the test feeds by
-    // hand, so that a sweep can be answered while the reply's stream is still open; and every
-    // recent-requests answer that has been read is counted.
+    // hand; every recent-requests answer that has been read is counted; one recent-requests
+    // request can be held by the page and answered late by hand with a refusal, ignoring its
+    // cancellation so that the answer really reaches the page; and the lists are driven the
+    // way a reader drives them, by pressing the button and then the row.
     source: `(() => {
       const real = window.fetch;
       window.__fakeChat = false;
       window.__chatStream = null;
+      window.__chatGen = 0;
       window.__boardReads = 0;
+      window.__modelsReads = 0;
+      window.__lateRefusal = false;
+      window.__late = null;
+      window.__lateAt = null;
+      window.__lateSignal = null;
+      window.__replacementAt = null;
       window.fetch = function (input, init) {
         const url = typeof input === "string" ? input : (input && input.url) || "";
         if (window.__fakeChat && url.includes("/v1/chat/completions")) {
-          const stream = new ReadableStream({ start(controller) { window.__chatStream = controller; } });
+          const stream = new ReadableStream({ start(controller) { window.__chatStream = controller; window.__chatGen += 1; } });
           return Promise.resolve(new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } }));
+        }
+        if (url.includes("/v1/recent-requests")) {
+          if (window.__late !== null) {
+            // The request that follows the held one: when the page made it.
+            if (window.__replacementAt === null) window.__replacementAt = performance.now();
+          } else if (window.__lateRefusal) {
+            window.__lateAt = performance.now();
+            window.__lateSignal = (init && init.signal) || null;
+            window.__late = new Promise((resolve) => { window.__lateResolve = resolve; });
+            return window.__late;
+          }
         }
         const result = real.call(this, input, init);
         if (url.includes("/v1/recent-requests")) {
           result.then((res) => { res.clone().text().then(() => { window.__boardReads += 1; }, () => {}); }, () => {});
+        } else if (url.includes("/v1/models")) {
+          result.then((res) => { res.clone().text().then(() => { window.__modelsReads += 1; }, () => {}); }, () => {});
         }
         return result;
       };
+      window.__pick = (id, wanted) => {
+        const b = document.querySelector('#' + id);
+        if (!b || b.disabled) return false;
+        if (b.getAttribute('aria-expanded') !== 'true') b.click();
+        const o = [...document.querySelectorAll('#' + id + '-list [role="option"]')].find((x) => x.dataset.value === wanted);
+        if (!o) return false;
+        o.click();
+        return true;
+      };
+      window.__rows = (id) => [...document.querySelectorAll('#' + id + '-list [role="option"]')].map((o) => o.dataset.value);
+      window.__chosen = (id) => document.querySelector('#' + id).dataset.value;
     })();`,
   });
   // Test-only probe, injected before the application loads:
@@ -768,7 +818,7 @@ try {
     if (index < 0) throw new Error('no Inspect request button: ' + [...document.querySelectorAll('.msg-copy')].map((b) => b.textContent).join('|'));
     all[index].click();
   })();`;
-  const requestState = `({ value: document.querySelector('#inspector-request').value, pane: document.querySelector('#inspector-pane-request').textContent, phases: document.querySelector('#inspector-pane-request .lifecycle-phases') !== null })`;
+  const requestState = `({ value: window.__chosen('inspector-request'), pane: document.querySelector('#inspector-pane-request').textContent, phases: document.querySelector('#inspector-pane-request .lifecycle-phases') !== null })`;
   const replyNote = "The server's request log does not say which reply a request belongs to";
   const unresolved = (r) => r.value === '' && !r.phases && r.pane.includes(replyNote);
   const sendMessage = async (text) => {
@@ -778,11 +828,14 @@ try {
   };
   const chunk = (obj) => "data: " + JSON.stringify(obj) + "\n\n";
   const feed = (text) => evaluate(`(() => { window.__chatStream.enqueue(new TextEncoder().encode(${JSON.stringify(text)})); return true; })()`);
-  const closeStream = () => evaluate("(() => { window.__chatStream.close(); return true; })()");
+  const closeStream = () => evaluate("(() => { window.__chatStream.close(); window.__chatStream = null; return true; })()");
   const streamReply = async (text, id) => {
-    await evaluate("window.__fakeChat = true; true");
+    // The controller of the previous reply is gone before this one is asked for, and the wait
+    // is on a new stream, so the reply is never fed into a closed stream.
+    await evaluate("window.__fakeChat = true; window.__chatStream = null; true");
+    const streamsBefore = await evaluate("window.__chatGen");
     await sendMessage(text);
-    await waitFor(() => evaluate("window.__chatStream !== null"), "the reply's stream is open", 10000);
+    await waitFor(() => evaluate(`window.__chatGen > ${streamsBefore} && window.__chatStream !== null`), "the reply's stream is open", 10000);
     await feed(chunk({ id, created: createdSecond / 1000, choices: [{ delta: { content: text } }] }));
     await feed(chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }) + "data: [DONE]\n\n");
     await closeStream();
@@ -800,7 +853,7 @@ try {
   // resolved to it.
   await streamReply("Second reply.", CHAT2_ID);
   chatRow = 6;
-  await waitFor(() => evaluate(`[...document.querySelector('#inspector-request').options].some((o) => o.value === '${CHAT2_ID}')`), "the board lists a request under the reply's id", 20000);
+  await waitFor(() => evaluate(`window.__rows('inspector-request').includes('${CHAT2_ID}')`), "the board lists a request under the reply's id", 20000);
   const secondReply = await evaluate(`(() => { ${clickInspect(-1)} return ${requestState}; })()`);
   check("a reply whose id the server's ring lists a request under is not resolved to it", unresolved(secondReply));
 
@@ -817,7 +870,7 @@ try {
   // time, which the board treats as a restart and drops everything it retained for it.
   liveStartedAt = now + 1;
   const keptReplyRows = await waitFor(
-    () => evaluate(`![...document.querySelector('#inspector-request').options].some((o) => o.value === '${CHAT2_ID}')`),
+    () => evaluate(`!window.__rows('inspector-request').includes('${CHAT2_ID}')`),
     "the board drops what the reply section retained", 20000
   ).then(() => false, () => true);
   liveStartedAt = now;
@@ -1495,22 +1548,15 @@ try {
   })()`));
   check("Monitor no longer owns a request dialog", await evaluate("document.querySelector('#monitor-request-detail') === null"));
   const compared = await evaluate(`(() => {
-    const pick = (sel, wanted) => {
-      const s = document.querySelector(sel);
-      const o = [...s.options].find((x) => x.value === wanted);
-      if (!o) return false;
-      s.value = o.value;
-      s.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    };
+    const pick = (id, wanted) => window.__pick(id, wanted);
     // The row without a server id is the one option that is neither the in-flight request nor
     // one of the two identified rows (the chat reply's and the cancelled one).
-    const others = [...document.querySelector('#inspector-request').options].map((o) => o.value)
+    const others = window.__rows('inspector-request')
       .filter((v) => v !== '' && v !== 'r-live' && v !== 'r-done' && v !== 'r-chat');
-    const pickedRequest = others.length === 1 && pick('#inspector-request', others[0]);
-    const pickedCompare = pick('#inspector-compare', 'r-done');
+    const pickedRequest = others.length === 1 && pick('inspector-request', others[0]);
+    const pickedCompare = pick('inspector-compare', 'r-done');
     const table = document.querySelector('.compare-table');
-    if (others.length !== 1 || !pickedRequest || !pickedCompare || !table) return { ok: false, why: 'setup', others, pickedRequest, pickedCompare, table: table !== null, requestOptions: [...document.querySelector('#inspector-request').options].map((o) => o.value), compareOptions: [...document.querySelector('#inspector-compare').options].map((o) => o.value) };
+    if (others.length !== 1 || !pickedRequest || !pickedCompare || !table) return { ok: false, why: 'setup', others, pickedRequest, pickedCompare, table: table !== null, requestOptions: window.__rows('inspector-request'), compareOptions: window.__rows('inspector-compare') };
     const rows = [...table.querySelectorAll('tbody tr')].map((tr) => [...tr.children].map((c) => c.textContent).join('|'));
     const ok = rows.includes('Prompt tokens|100|80|-20') && rows.includes('Queue wait|3 ms|1 ms|-2 ms')
       && rows.includes('Prefill|40 ms|—|—') && rows.includes('First token|120 ms|—|—') && rows.includes('Decode rate|55.5 tok/s|—|—');
@@ -1518,18 +1564,16 @@ try {
   })()`);
   check("the inspector compares two retained requests and leaves a difference blank where one side is not measured", compared.ok, JSON.stringify(compared));
   check("a request is never compared with itself", await evaluate(`(() => {
-    const s = document.querySelector('#inspector-request');
-    s.value = 'r-done';
-    s.dispatchEvent(new Event('change', { bubbles: true }));
-    return document.querySelector('#inspector-compare').value === '' && document.querySelector('.compare-table') === null;
+    const picked = window.__pick('inspector-request', 'r-done');
+    return picked && window.__chosen('inspector-compare') === '' && document.querySelector('.compare-table') === null;
   })()`));
   check("no comparison chosen is not reported as a comparison whose request is missing", await evaluate(`(() => {
-    return document.querySelector('#inspector-compare').value === '' && document.querySelector('.compare-table') === null
+    return window.__chosen('inspector-compare') === '' && document.querySelector('.compare-table') === null
       && document.querySelector('.inspector-compare').textContent === ''
       && !document.querySelector('#inspector-pane-request').textContent.includes('no longer in the board');
   })()`));
   check("a request with only one half of the time to the first batch does not claim that time", await evaluate(`(() => {
-    if (document.querySelector('#inspector-request').value !== 'r-done') return false;
+    if (window.__chosen('inspector-request') !== 'r-done') return false;
     const pane = document.querySelector('#inspector-pane-request');
     const notes = [...pane.querySelectorAll('.inspector-note')].map((n) => n.textContent).join(' ');
     return pane.querySelector('.lifecycle-bar') !== null && !pane.textContent.includes('Measured to the first batch')
@@ -1539,32 +1583,23 @@ try {
   // Two requests compared, and both then pruned by the board's capacity: the pane says that
   // a request of the comparison is missing, and choosing None clears that.
   const comparedAgain = await evaluate(`(() => {
-    const pick = (sel, wanted) => {
-      const s = document.querySelector(sel);
-      const o = [...s.options].find((x) => x.value === wanted);
-      if (!o) return false;
-      s.value = o.value;
-      s.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    };
-    const others = [...document.querySelector('#inspector-request').options].map((o) => o.value)
+    const pick = (id, wanted) => window.__pick(id, wanted);
+    const others = window.__rows('inspector-request')
       .filter((v) => v !== '' && v !== 'r-live' && v !== 'r-done');
-    const pickedRequest = others.length === 1 && pick('#inspector-request', others[0]);
-    const pickedCompare = pick('#inspector-compare', 'r-done');
+    const pickedRequest = others.length === 1 && pick('inspector-request', others[0]);
+    const pickedCompare = pick('inspector-compare', 'r-done');
     return { pickedRequest, pickedCompare, table: document.querySelector('.compare-table') !== null, others };
   })()`);
   flood = true;
   const missing = await waitFor(() => evaluate("document.querySelector('.inspector-compare').textContent.includes('no longer in the board')"), "the comparison's request is reported missing", 20000).then(() => true, () => false);
   flood = false;
   const cleared = await evaluate(`(() => {
-    const s = document.querySelector('#inspector-compare');
-    s.value = '';
-    s.dispatchEvent(new Event('change', { bubbles: true }));
+    const picked = window.__pick('inspector-compare', '');
     const host = document.querySelector('.inspector-compare');
-    return { value: s.value, missing: host.textContent.includes('no longer in the board'), table: document.querySelector('.compare-table') !== null };
+    return { picked, value: window.__chosen('inspector-compare'), missing: host.textContent.includes('no longer in the board'), table: document.querySelector('.compare-table') !== null };
   })()`);
   check("a comparison whose requests have both left the board is reported missing, and choosing None clears that",
-    comparedAgain.pickedRequest && comparedAgain.pickedCompare && comparedAgain.table && missing && cleared.value === '' && !cleared.missing && !cleared.table,
+    comparedAgain.pickedRequest && comparedAgain.pickedCompare && comparedAgain.table && missing && cleared.picked && cleared.value === '' && !cleared.missing && !cleared.table,
     JSON.stringify({ comparedAgain, missing, cleared }));
   // A restart empties the board: what the flood left in it is gone before the next checks.
   liveStartedAt = now + 1;
@@ -1622,23 +1657,33 @@ try {
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
   await waitFor(() => evaluate(`!window.matchMedia('(max-width: 1179px)').matches && !document.querySelector('.inspector-backdrop').classList.contains('open')`), "wide again", 10000);
 
-  // A list the reader leaves open is not rebuilt under their hand; once they close it, however
-  // they close it, the sweeps it missed are applied without the list losing the focus.
+  // The lists are drawn by the page, so the page knows when one is open. A list the reader
+  // leaves open follows the board's sweeps while it is open: rows the server adds are there,
+  // rows that left are gone, and it is neither closed nor disabled under their hand.
   const picker = "#inspector-compare";
-  const hasThird = `[...document.querySelector('${picker}').options].some((o) => o.value === 'r-third')`;
-  const pressPicker = async () => {
-    await evaluate(`document.querySelector('${picker}').scrollIntoView({ block: 'center' }); true`);
-    const r = JSON.parse(await evaluate(`(() => { const el = document.querySelector('${picker}'); const r = el.getBoundingClientRect(); const x = r.left + r.width / 2; const y = r.top + r.height / 2; return JSON.stringify({ x, y, hit: document.elementFromPoint(x, y) === el }); })()`));
+  const pickerId = "inspector-compare";
+  const hasThird = `window.__rows('${pickerId}').includes('r-third')`;
+  const noThird = `!window.__rows('${pickerId}').includes('r-third')`;
+  const isOpen = `document.querySelector('${picker}').getAttribute('aria-expanded') === 'true'`;
+  // A real press at the middle of an element: the page gets the pointer events and the click.
+  const pressAt = async (element, block = 'center') => {
+    await evaluate(`(${element}).scrollIntoView({ block: '${block}' }); true`);
+    const r = JSON.parse(await evaluate(`(() => { const el = ${element}; const r = el.getBoundingClientRect(); const x = r.left + r.width / 2; const y = r.top + r.height / 2; return JSON.stringify({ x, y, hit: document.elementFromPoint(x, y) === el }); })()`));
     await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: r.x, y: r.y });
     await send("Input.dispatchMouseEvent", { type: "mousePressed", x: r.x, y: r.y, button: "left", buttons: 1, clickCount: 1 });
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: r.x, y: r.y, button: "left", buttons: 0, clickCount: 1 });
     await sleep(400);
     return r.hit;
   };
+  const press = (selector) => pressAt(`document.querySelector('${selector}')`);
+  const key = async (name, code, virtualKey, modifiers = 0) => {
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key: name, code, windowsVirtualKeyCode: virtualKey, modifiers });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: name, code, windowsVirtualKeyCode: virtualKey, modifiers });
+    await sleep(200);
+  };
   const pollsBeforePicker = recentPoll;
-  const noThird = `![...document.querySelector('${picker}').options].some((o) => o.value === 'r-third')`;
   // The server's active row gets another start time: the board treats that as a restart and
-  // drops the third row, so a list that is known closed has to give it up.
+  // drops the third row.
   const restart = async (timeout = 20000) => {
     liveStartedAt = now + 1;
     const dropped = await waitFor(() => evaluate(noThird), "the list drops the row", timeout).then(() => true, () => false);
@@ -1647,151 +1692,148 @@ try {
     await waitFor(() => recentPoll >= from + 2, "sweeps after the restart", 20000);
     return dropped;
   };
-  thirdRow = true;
   const settle = async () => {
     const from = recentPoll;
     await waitFor(() => recentPoll >= from + 2, "sweeps after the restart", 20000);
   };
-  const escape = async () => {
-    await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-    await sleep(400);
-  };
-  if (noOpenState) {
-    // Without :open the page remembers that a press opened the list. While it is remembered
-    // open, rows that arrive are added and rows that left stay; once the list is known
-    // closed it is rebuilt.
-    // A real press is a pointerdown followed by the click that belongs to it.
-    const press = `(() => { const el = document.querySelector('${picker}'); el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); el.dispatchEvent(new MouseEvent('click', { bubbles: true })); return true; })()`;
-    const f4 = `document.querySelector('${picker}').dispatchEvent(new KeyboardEvent('keydown', { key: 'F4', bubbles: true })); true`;
-    const altDown = `document.querySelector('${picker}').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true, bubbles: true })); true`;
-    const altUp = `document.querySelector('${picker}').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', altKey: true, bubbles: true })); true`;
-    const chose = `document.querySelector('${picker}').dispatchEvent(new MouseEvent('click', { bubbles: true })); true`;
-    const elsewhere = `document.querySelector('#inspector-tab-request').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); true`;
-    const boardDropped = `![...document.querySelector('#inspector-request').options].some((o) => o.value === 'r-third')`;
-    // A row the server adds while the list is remembered open is there well before that
-    // memory lapses.
-    await evaluate(press);
-    thirdRow = true;
-    const addedWhileOpen = await waitFor(() => evaluate(hasThird), "the row is added while the list is open", 9000).then(() => true, () => false);
-    // F4 closes a list it opened: from here the list has to give up a row the server no
-    // longer reports.
-    await evaluate(f4);
-    thirdRow = false;
-    const droppedAfterF4 = await restart();
-    // Alt+Down opens it, and the row the server adds is there; a press elsewhere closes it,
-    // and it gives up the row that left.
-    await evaluate(altDown);
-    thirdRow = true;
-    const reopenedByAltDown = await waitFor(() => evaluate(hasThird), "the row is added after Alt+Down opened the list", 9000).then(() => true, () => false);
-    await evaluate(elsewhere);
-    thirdRow = false;
-    const droppedAfterPress = await restart();
-    // F4 opens it; Alt+Up closes it, and the row the board has dropped goes at once. While
-    // the list is remembered open, a row that has left the board stays in it.
-    thirdRow = true;
-    await waitFor(() => evaluate(hasThird), "the row is back in the list", 20000);
-    await evaluate(f4);
-    thirdRow = false;
-    liveStartedAt = now + 1;
-    const boardLostAfterF4 = await waitFor(() => evaluate(boardDropped), "the board has dropped the row", 20000).then(() => true, () => false);
-    const keptAfterF4 = await evaluate(hasThird);
-    await evaluate(altUp);
-    const droppedAfterAltUp = !(await evaluate(hasThird));
-    liveStartedAt = now;
-    await settle();
-    check("with no :open state, rows are added while a list may be open, and one closed with F4, Alt+Up or a press elsewhere is brought up to date",
-      addedWhileOpen && droppedAfterF4 && reopenedByAltDown && droppedAfterPress && boardLostAfterF4 && keptAfterF4 && droppedAfterAltUp,
-      `added=${addedWhileOpen} f4=${droppedAfterF4} altDown=${reopenedByAltDown} elsewhere=${droppedAfterPress} boardLost=${boardLostAfterF4} kept=${keptAfterF4} altUp=${droppedAfterAltUp}`);
+  // The row is in the list, and then the server stops reporting it, so that the list is opened
+  // with the row absent.
+  thirdRow = true;
+  await waitFor(() => evaluate(hasThird), "the row is in the list", 20000);
+  thirdRow = false;
+  const absentFirst = await restart();
+  const hit = await press(picker);
+  const opened = await evaluate(isOpen);
+  thirdRow = true;
+  const addedWhileOpen = await waitFor(() => evaluate(hasThird), "the row the server adds is in the open list", 20000).then(() => true, () => false);
+  await waitFor(() => recentPoll >= pollsBeforePicker + 4, "sweeps while the list is open", 30000);
+  // While it is open, the row the server no longer reports goes from under the reader at the
+  // next sweep: the list is not a snapshot taken when it was opened.
+  thirdRow = false;
+  const removedWhileOpen = await restart();
+  const openAfterRemoval = await evaluate(isOpen);
+  const focusAfterRemoval = await evaluate(`document.activeElement === document.querySelector('${picker}')`);
+  check("a list that is open follows the board: it gains the rows the server adds and gives up the rows that left, without closing or losing the focus",
+    absentFirst && hit && opened && addedWhileOpen && removedWhileOpen && openAfterRemoval && focusAfterRemoval,
+    `absent=${absentFirst} hit=${hit} opened=${opened} added=${addedWhileOpen} removed=${removedWhileOpen} open=${openAfterRemoval} focus=${focusAfterRemoval}`);
 
-    // Choosing an option closes the list, with the click the browser sends for it and with no
-    // change event at all: the row that left goes as soon as the page knows the list is closed.
-    thirdRow = true;
-    await waitFor(() => evaluate(hasThird), "the row is back in the list", 20000);
-    await evaluate(press);
-    thirdRow = false;
-    liveStartedAt = now + 1;
-    const boardLostRow = await waitFor(() => evaluate(boardDropped), "the board has dropped the row", 20000).then(() => true, () => false);
-    const keptWhileOpen = await evaluate(hasThird);
-    await evaluate(chose);
-    const droppedAfterChoice = !(await evaluate(hasThird));
-    liveStartedAt = now;
-    await settle();
-    check("with no :open state, the click that comes with choosing an option closes the list",
-      boardLostRow && keptWhileOpen && droppedAfterChoice,
-      `board=${boardLostRow} kept=${keptWhileOpen} dropped=${droppedAfterChoice}`);
+  // Escape closes an open list, and only the list: the panel stays open and the focus stays on
+  // the button, so that the next press opens it again.
+  await key("Escape", "Escape", 27);
+  const closedByEscape = !(await evaluate(isOpen));
+  const panelOpen = await evaluate("document.querySelector('#app').classList.contains('inspector-open')");
+  const focusKeptByEscape = await evaluate(`document.activeElement === document.querySelector('${picker}')`);
+  check("Escape closes an open list and leaves the panel open with the focus on the button", closedByEscape && panelOpen && focusKeptByEscape,
+    `closed=${closedByEscape} panel=${panelOpen} focus=${focusKeptByEscape}`);
 
-    // Choosing the option that is already selected dismisses a list without any event reaching
-    // the page. Nothing closes the list here: the page stops remembering that it is open
-    // after a while, and the row that left goes.
-    thirdRow = true;
-    await waitFor(() => evaluate(hasThird), "the row is back in the list", 20000);
-    await evaluate(press);
-    thirdRow = false;
-    liveStartedAt = now + 1;
-    const droppedAfterLapse = await waitFor(() => evaluate(noThird), "the list gives the row up once it stops being remembered as open", 30000).then(() => true, () => false);
-    liveStartedAt = now;
-    await settle();
-    check("with no :open state, a list dismissed without an event stops being remembered as open", droppedAfterLapse);
-  } else {
-    const hit = await pressPicker();
-    const opened = await evaluate(`document.querySelector('${picker}').matches(':open')`);
-    await waitFor(() => recentPoll >= pollsBeforePicker + 4, "sweeps while the list is open", 30000);
-    // While the list is open, a row the server adds shows up.
-    const addedWhileOpen = await evaluate(hasThird);
-    // Escape dismisses the list without choosing anything.
-    await escape();
-    const closed = !(await evaluate(`document.querySelector('${picker}').matches(':open')`));
-    const panelOpen = await evaluate("document.querySelector('#app').classList.contains('inspector-open')");
-    const focusKept = await evaluate(`document.activeElement === document.querySelector('${picker}')`);
-    thirdRow = false;
-    const droppedAfterClose = await restart();
-    check("a list that is open gains the rows the server adds, and one dismissed with Escape keeps the focus and the panel and gives up the rows that left",
-      hit && opened && addedWhileOpen && closed && panelOpen && focusKept && droppedAfterClose,
-      `hit=${hit} opened=${opened} added=${addedWhileOpen} closed=${closed} panel=${panelOpen} focus=${focusKept} dropped=${droppedAfterClose}`);
-  }
-
-  // A sweep that leaves nothing to compare with does not close a list the reader has open,
-  // nor disable the control under their hand: it is disabled once the list is known closed.
-  // The row has to be in the list before it is opened, for the list to be seen keeping it.
+  // The keyboard: F4 and Alt+Down open, Alt+Up closes, the arrows move the highlight and Enter
+  // chooses the highlighted row.
   thirdRow = true;
   await waitFor(() => evaluate(hasThird), "the row is back in the list", 20000);
-  let hitUsable = null;
-  let openedUsable = null;
-  if (noOpenState) await evaluate(`document.querySelector('${picker}').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); true`);
-  else {
-    hitUsable = await pressPicker();
-    openedUsable = await evaluate(`document.querySelector('${picker}').matches(':open')`);
-  }
+  const chosenBeforeKeys = await evaluate(`window.__chosen('${pickerId}')`);
+  await evaluate(`document.querySelector('${picker}').focus(); true`);
+  await key("F4", "F4", 115);
+  const openedByF4 = await evaluate(isOpen);
+  const activeBefore = await evaluate(`document.querySelector('${picker}').getAttribute('aria-activedescendant')`);
+  await key("ArrowDown", "ArrowDown", 40);
+  const activeAfter = await evaluate(`document.querySelector('${picker}').getAttribute('aria-activedescendant')`);
+  const highlighted = await evaluate(`(() => { const a = document.querySelector('${picker}').getAttribute('aria-activedescendant'); const el = a === null ? null : document.getElementById(a); return el !== null && el.getAttribute('data-active') === 'true' && el.getAttribute('role') === 'option'; })()`);
+  await key("ArrowUp", "ArrowUp", 38, 1);
+  const closedByAltUp = !(await evaluate(isOpen));
+  await key("ArrowDown", "ArrowDown", 40, 1);
+  const openedByAltDown = await evaluate(isOpen);
+  await key("ArrowDown", "ArrowDown", 40);
+  await key("Enter", "Enter", 13);
+  const chosenByEnter = (await evaluate(`window.__chosen('${pickerId}')`)) !== chosenBeforeKeys;
+  const closedByEnter = !(await evaluate(isOpen));
+  check("F4, Alt+Down and Alt+Up open and close a list, the arrows move the highlight and Enter chooses it",
+    openedByF4 && activeAfter !== null && activeAfter !== activeBefore && highlighted && closedByAltUp && openedByAltDown && chosenByEnter && closedByEnter,
+    `f4=${openedByF4} moved=${activeAfter !== activeBefore} highlighted=${highlighted} altUp=${closedByAltUp} altDown=${openedByAltDown} enter=${chosenByEnter} closed=${closedByEnter}`);
+  await evaluate(`window.__pick('${pickerId}', ${JSON.stringify(chosenBeforeKeys)}); true`);
+
+  // A row chosen with the pointer: a real press on the row chooses it and closes the list.
+  const openedForRow = (await press(picker)) && (await evaluate(isOpen));
+  const rowValue = await evaluate(`window.__rows('${pickerId}').find((v) => v !== '') ?? null`);
+  const rowHit = rowValue === null ? false : await pressAt(`[...document.querySelectorAll('#${pickerId}-list [role="option"]')].find((x) => x.dataset.value === ${JSON.stringify(rowValue)})`);
+  const chosenByRow = rowValue !== null && (await evaluate(`window.__chosen('${pickerId}')`)) === rowValue;
+  const closedByRow = !(await evaluate(isOpen));
+  check("a row pressed with the pointer is chosen and closes the list", openedForRow && rowHit && chosenByRow && closedByRow,
+    `opened=${openedForRow} hit=${rowHit} chosen=${chosenByRow} closed=${closedByRow} row=${rowValue}`);
+  await evaluate(`window.__pick('${pickerId}', ''); true`);
+
+  // A press elsewhere closes an open list without choosing anything.
+  const chosenBeforeOutside = await evaluate(`window.__chosen('${pickerId}')`);
+  const openedBeforeOutside = (await press(picker)) && (await evaluate(isOpen));
+  await press('#inspector-tab-request');
+  const closedByOutside = !(await evaluate(isOpen));
+  const unchangedByOutside = (await evaluate(`window.__chosen('${pickerId}')`)) === chosenBeforeOutside;
+  check("a press elsewhere closes an open list without choosing anything", openedBeforeOutside && closedByOutside && unchangedByOutside,
+    `opened=${openedBeforeOutside} closed=${closedByOutside} unchanged=${unchangedByOutside}`);
+
+  // A press that reaches the page from outside the list closes it even when it does not move
+  // the focus: a press on a scrollbar is one.
+  const openedBeforePointerOnly = (await press(picker)) && (await evaluate(isOpen));
+  await evaluate(`(() => { document.querySelector('.inspector-note').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); return true; })()`);
+  const closedByPointerOnly = !(await evaluate(isOpen));
+  const focusAfterPointerOnly = await evaluate(`document.activeElement === document.querySelector('${picker}')`);
+  check("a press that reaches the page from outside the list closes it even when the focus does not move",
+    openedBeforePointerOnly && closedByPointerOnly && focusAfterPointerOnly,
+    `opened=${openedBeforePointerOnly} closed=${closedByPointerOnly} focus=${focusAfterPointerOnly}`);
+
+  // On a short window a list that would run past the bottom opens upward instead, so that
+  // every row can be reached.
+  const sizeBefore = JSON.parse(await evaluate("JSON.stringify({ width: window.innerWidth, height: window.innerHeight })"));
+  await send("Emulation.setDeviceMetricsOverride", { width: sizeBefore.width, height: 420, deviceScaleFactor: 1, mobile: false });
+  await sleep(300);
+  const openedShort = (await pressAt(`document.querySelector('${picker}')`, 'end')) && (await evaluate(isOpen));
+  const shortState = await evaluate(`(() => {
+    const list = document.querySelector('#${pickerId}-list');
+    const rows = [...list.querySelectorAll('[role="option"]')];
+    const hit = (row) => { const r = row.getBoundingClientRect(); return r.top >= 0 && r.bottom <= window.innerHeight && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === row; };
+    const fits = list.scrollHeight <= list.clientHeight + 1;
+    let reachable;
+    if (fits) reachable = rows.every(hit);
+    else {
+      list.scrollTop = list.scrollHeight;
+      const last = hit(rows[rows.length - 1]);
+      list.scrollTop = 0;
+      reachable = hit(rows[0]) && last;
+    }
+    return { up: list.classList.contains('drop-up'), rows: rows.length, fits, reachable, scrollTop: list.scrollTop };
+  })()`);
+  await key("Escape", "Escape", 27);
+  await send("Emulation.setDeviceMetricsOverride", { width: sizeBefore.width, height: sizeBefore.height, deviceScaleFactor: 1, mobile: false });
+  await sleep(300);
+  check("on a short window a list that would run past the bottom opens upward, with every row reachable",
+    openedShort && shortState.up && shortState.rows >= 2 && shortState.reachable && shortState.scrollTop === 0, JSON.stringify(shortState));
+
+  // A sweep that leaves nothing to compare with does not close a list the reader has open, nor
+  // disable the control under their hand: it is disabled once the list is closed.
+  thirdRow = true;
+  await waitFor(() => evaluate(hasThird), "the row is back in the list", 20000);
+  const hitUsable = await press(picker);
+  const openedUsable = await evaluate(isOpen);
   noFinished = true;
   liveStartedAt = now + 1;
-  const onlyActive = await waitFor(() => evaluate("document.querySelector('#inspector-request').options.length === 2"), "the board holds only the in-flight request", 20000).then(() => true, () => false);
-  const usableState = await evaluate(`(() => { const s = document.querySelector('${picker}'); return { disabled: s.disabled, hasThird: ${hasThird}, open: (() => { try { return s.matches(':open'); } catch { return null; } })(), focus: document.activeElement === s, options: s.options.length }; })()`);
-  const keptUsable = !usableState.disabled && usableState.hasThird;
-  if (noOpenState) await evaluate(`document.querySelector('#inspector-tab-request').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); true`);
-  else await escape();
+  const onlyActive = await waitFor(() => evaluate("window.__rows('inspector-request').length === 2"), "the board holds only the in-flight request", 20000).then(() => true, () => false);
+  const usableState = await evaluate(`(() => { const s = document.querySelector('${picker}'); return { disabled: s.disabled, hasThird: ${hasThird}, open: s.getAttribute('aria-expanded') === 'true', focus: document.activeElement === s, rows: window.__rows('${pickerId}').length }; })()`);
+  const keptUsable = !usableState.disabled && usableState.open && usableState.focus && !usableState.hasThird && usableState.rows === 1;
+  await key("Escape", "Escape", 27);
   const disabledAfterClose = await waitFor(() => evaluate(`document.querySelector('${picker}').disabled`), "the control is disabled once the list is closed", 20000).then(() => true, () => false);
   noFinished = false;
   liveStartedAt = now;
   thirdRow = false;
   await settle();
   check("a sweep that leaves nothing to compare with does not close or disable a list the reader has open",
-    onlyActive && keptUsable && disabledAfterClose,
+    onlyActive && hitUsable && openedUsable && keptUsable && disabledAfterClose,
     `onlyActive=${onlyActive} usable=${keptUsable} disabledAfterClose=${disabledAfterClose} hit=${hitUsable} opened=${openedUsable} state=${JSON.stringify(usableState)}`);
 
   // A request the board holds is chosen from the list above, and follows the board's sweeps.
-  const pickOption = (selector, value) => `(() => {
-    const s = document.querySelector(${JSON.stringify(selector)});
-    const o = [...s.options].find((x) => x.value === ${JSON.stringify(value)});
-    if (!o) return false;
-    s.value = o.value;
-    s.dispatchEvent(new Event('change', { bubbles: true }));
-    return true;
-  })()`;
-  const listed = (value) => evaluate(`[...document.querySelector('#inspector-request').options].some((o) => o.value === ${JSON.stringify(value)})`);
+  const pickOption = (id, value) => evaluate(`window.__pick(${JSON.stringify(id)}, ${JSON.stringify(value)})`);
+  const listed = (value) => evaluate(`window.__rows('inspector-request').includes(${JSON.stringify(value)})`);
   await evaluate(`document.querySelector('.monitor-tab[data-tab="overview"]').click(); true`);
   await waitFor(() => evaluate("!!document.querySelector('.req-inspect[data-request=\"r-live\"]')"), "active request row");
-  await evaluate(pickOption("#inspector-request", "r-live"));
+  await pickOption("inspector-request", "r-live");
   await waitFor(() => evaluate("document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "in-flight request in the inspector");
   check("an in-flight request shows its phase and no phase duration", await evaluate(`(() => {
     const pane = document.querySelector('#inspector-pane-request');
@@ -1806,7 +1848,7 @@ try {
   const liveRecord = await evaluate(`(() => {
     document.querySelector('.req-inspect[data-request="r-live"]').click();
     const pane = document.querySelector('#inspector-pane-request');
-    return { value: document.querySelector('#inspector-request').value, pane: pane.textContent, segs: pane.querySelectorAll('.lifecycle-seg').length, missing: pane.querySelectorAll('.basis-missing').length };
+    return { value: window.__chosen('inspector-request'), pane: pane.textContent, segs: pane.querySelectorAll('.lifecycle-seg').length, missing: pane.querySelectorAll('.basis-missing').length };
   })()`);
   check("an in-flight row clicked in Monitor is shown as Monitor received it, with nothing selected",
     liveRecord.value === '' && liveRecord.segs === 0 && liveRecord.missing === 4
@@ -1814,15 +1856,42 @@ try {
     && liveRecord.pane.includes('last seen: decode') && liveRecord.pane.includes('Output tokens so far'),
     JSON.stringify(liveRecord));
 
+  // A row Monitor received is dated by the fetch that carried it, not by the end of the refresh
+  // it came in: a slow probe beside it must not date the row. The panel is closed, so Monitor
+  // is the only one asking for rows, and the model probe of one refresh is held for a while.
+  await evaluate("document.querySelector('.inspector-head .btn-icon').click(); true");
+  await sleep(1500);
+  const pollsBeforeDated = recentPoll;
+  const modelsReadsBefore = await evaluate("window.__modelsReads");
+  holdModels = true;
+  await evaluate("document.querySelector('.monitor-refresh').click(); true");
+  await waitFor(() => heldModels.length > 0 && recentPoll >= pollsBeforeDated + 1, "the refresh's rows are answered and its model probe is held", 20000);
+  const rowsAt = lastRecentAnsweredAt;
+  holdModels = false;
+  await sleep(3500);
+  for (const respond of heldModels.splice(0)) respond();
+  await waitFor(() => evaluate(`window.__modelsReads > ${modelsReadsBefore}`), "the held probe is read", 20000);
+  await evaluate("new Promise((r) => setTimeout(r, 100))");
+  const dated = await evaluate(`(() => {
+    document.querySelector('.req-inspect[data-request="r-live"]').click();
+    const m = /This is the row Monitor showed at (\\d{1,2}):(\\d{2}):(\\d{2})/.exec(document.querySelector('#inspector-pane-request').textContent);
+    return m === null ? null : Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+  })()`);
+  const rowsClock = new Date(rowsAt);
+  const expectedSeconds = rowsClock.getHours() * 3600 + rowsClock.getMinutes() * 60 + rowsClock.getSeconds();
+  const late = dated === null ? null : (dated - expectedSeconds + 86400) % 86400;
+  check("a row Monitor received is dated by the fetch that carried it, not by the end of a slow refresh",
+    late !== null && late <= 2, `late=${late}s`);
+
   // A request whose server start time is ahead of this device's clock: elapsed is unknown.
   aheadRow = true;
   await waitFor(() => evaluate("!!document.querySelector('.req-inspect[data-request=\"r-ahead\"]')"), "the row whose start is ahead of this clock", 20000);
   await waitFor(() => listed("r-ahead"), "the board holds the row whose start is ahead", 20000);
-  await evaluate(pickOption("#inspector-request", "r-ahead"));
+  await pickOption("inspector-request", "r-ahead");
   await waitFor(() => evaluate("document.querySelector('#inspector-pane-request').textContent.includes(\"This device's clock is behind the server's start time\")"), "the clock-ahead note", 20000);
   check("a request that started ahead of this device's clock shows no elapsed time rather than none", await evaluate(`(() => {
     const pane = document.querySelector('#inspector-pane-request');
-    return document.querySelector('#inspector-request').value === 'r-ahead' && pane.textContent.includes('Elapsed')
+    return window.__chosen('inspector-request') === 'r-ahead' && pane.textContent.includes('Elapsed')
       && !pane.textContent.includes('0 ms') && !pane.textContent.includes('600000') && !pane.textContent.includes('600,000');
   })()`));
   aheadRow = false;
@@ -1857,13 +1926,13 @@ try {
   const freshRecord = await evaluate(`(() => {
     document.querySelector('.req-inspect[data-request="r-fresh"]').click();
     const pane = document.querySelector('#inspector-pane-request');
-    return { value: document.querySelector('#inspector-request').value, pane: pane.textContent, phases: pane.querySelector('.lifecycle-phases') !== null };
+    return { value: window.__chosen('inspector-request'), pane: pane.textContent, phases: pane.querySelector('.lifecycle-phases') !== null };
   })()`);
   check("a finished row Monitor shows that the board does not hold is shown as Monitor received it, with nothing selected",
     freshRecord.value === '' && freshRecord.phases && freshRecord.pane.includes('This is the row Monitor showed at')
     && freshRecord.pane.includes('as Monitor received it') && freshRecord.pane.includes('web-fresh'),
     JSON.stringify(freshRecord));
-  const freshSelected = await waitFor(() => evaluate("document.querySelector('#inspector-request').value === 'r-fresh'"), "the same recorded row is selected", 20000).then(() => true, () => false);
+  const freshSelected = await waitFor(() => evaluate("window.__chosen('inspector-request') === 'r-fresh'"), "the same recorded row is selected", 20000).then(() => true, () => false);
   check("the same recorded row is selected once the board's answer carries it", freshSelected && await evaluate(`(() => {
     const pane = document.querySelector('#inspector-pane-request').textContent;
     return pane.includes('web-fresh') && !pane.includes('This is the row Monitor showed');
@@ -1881,11 +1950,13 @@ try {
   const pollsBeforeChanged = recentPoll;
   await waitFor(() => recentPoll >= pollsBeforeChanged + 1, "Monitor has refreshed", 20000);
   await sleep(400);
-  await waitFor(() => evaluate("!!document.querySelector('.req-inspect[data-request=\"r-done\"]')"), "Monitor shows the row", 20000);
+  // The row is clicked only once Monitor has drawn the changed row: a row still drawn from the
+  // previous refresh is not the row this check means.
+  await waitFor(() => evaluate(`(() => { const r = document.querySelector('.req-inspect[data-request="r-done"]')?.closest('tr'); return !!r && r.textContent.includes('12.0 tok/s'); })()`), "Monitor shows the changed row", 20000);
   const changedRecord = await evaluate(`(() => {
     document.querySelector('.req-inspect[data-request="r-done"]').click();
     const pane = document.querySelector('#inspector-pane-request');
-    return { value: document.querySelector('#inspector-request').value, pane: pane.textContent, phases: pane.querySelector('.lifecycle-phases') !== null };
+    return { value: window.__chosen('inspector-request'), pane: pane.textContent, phases: pane.querySelector('.lifecycle-phases') !== null };
   })()`);
   check("a row under an id and start time the board retains, with other recorded fields, is not taken for the board's request",
     changedRecord.value === '' && changedRecord.phases && changedRecord.pane.includes('This is the row Monitor showed at')
@@ -1893,13 +1964,13 @@ try {
     JSON.stringify(changedRecord));
   const afterNewRun = await waitFor(() => evaluate("!document.querySelector('#inspector-pane-request').textContent.includes('This is the row Monitor showed')"), "the record from before the new run is gone", 20000).then(() => true, () => false);
   check("a finished row that differs under a retained id starts a new run, and nothing from before it stays shown",
-    afterNewRun && await evaluate("document.querySelector('#inspector-request').value === '' && document.querySelector('#inspector-pane-request').textContent.includes('Choose a request to see its lifecycle')"));
+    afterNewRun && await evaluate("window.__chosen('inspector-request') === '' && document.querySelector('#inspector-pane-request').textContent.includes('Choose a request to see its lifecycle')"));
   sweepBody = null;
   const pollsAfterChanged = recentPoll;
   await waitFor(() => recentPoll >= pollsAfterChanged + 2, "sweeps after the rows went back", 20000);
   await evaluate(`document.querySelector('.monitor-tab[data-tab="overview"]').click(); true`);
-  await evaluate(pickOption("#inspector-request", "r-live"));
-  await waitFor(() => evaluate("document.querySelector('#inspector-request').value === 'r-live' && document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "the in-flight request is chosen from the list", 20000);
+  await pickOption("inspector-request", "r-live");
+  await waitFor(() => evaluate("window.__chosen('inspector-request') === 'r-live' && document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "the in-flight request is chosen from the list", 20000);
 
   // A refused key is a terminal failure of the board: named, not retried in a loop, history kept.
   // Monitor fetches the same endpoint on its own refresh, so the two checks below leave it:
@@ -1912,7 +1983,7 @@ try {
   await sleep(7000);
   check("a refused key stops the board with a named failure and is not retried", refusedPolls === 1 && recentPoll === pollsAtFirstRefusal && await evaluate(`(() => {
     const status = document.querySelector('.inspector-status').textContent;
-    const retained = document.querySelector('#inspector-request').options.length - 1;
+    const retained = window.__rows('inspector-request').length - 1;
     // The request that was in flight when the sweep failed is no longer drawn as in flight.
     // What is retained is what the last sweep showed: the in-flight request, the row without
     // a server id and the cancelled row.
@@ -1970,15 +2041,16 @@ try {
   })()`), `atClose=${pollsAtClose} after=${recentPoll}`);
 
   // A recovery must not be lost behind an answer to a request that was sent before it: that
-  // request is abandoned, and its late answer does not stop the board. A key the server accepts
-  // is such a recovery, and it takes effect at once, while the board's request is still in
-  // flight; the refusal that answers that request comes back inside the poller's own timeout.
+  // request is abandoned, and a refusal that reaches it late does not stop the board. A key the
+  // server accepts is such a recovery, and it takes effect at once, while the board's request
+  // is still in flight.
   await evaluate("document.querySelector('#drawer-button').click(); true");
   await evaluate("document.querySelector('#inspector-tab-request').click(); true");
-  parkAll = true;
-  await waitFor(() => parked.length >= 1, "the board's request is parked", 20000);
-  const inFlight = parked[0];
-  const pollsWhenParked = recentPoll;
+  // The board's next request is held by the page and ignores its cancellation, so that the late
+  // answer can really reach the page; the test refuses it once the replacement has begun.
+  await evaluate("window.__lateRefusal = true; true");
+  await waitFor(() => evaluate("window.__late !== null"), "the board's request is held", 20000);
+  const pollsWhenHeld = recentPoll;
   holdSession = true;
   await evaluate(`(() => {
     document.querySelector('#auth-trigger').click();
@@ -1991,25 +2063,28 @@ try {
   heldSession(204, "application/json", "");
   heldSession = null;
   holdSession = false;
-  // The board asks again as soon as the key is accepted, and the old request is cancelled.
-  // The ordering is waited for rather than assumed: the replacement request is observed, then
-  // the cancellation of the old one, and only then is the old request answered with a refusal.
-  const askedAgain = await waitFor(() => parked.length >= 2, "the board has asked again", 15000).then(() => true, () => false);
-  const oldCancelled = await waitFor(() => cancelled.has(inFlight.networkId), "the old request is cancelled", 15000).then(() => true, () => false);
-  const releasedAfter = Date.now() - inFlight.at;
-  // Whether the old request was still inside its own four-second deadline when it was
-  // answered is what makes its answer a late one. A run too slow to establish that ordering
-  // shows no defect; the recovery itself is still required.
-  const insideDeadline = releasedAfter < 3500;
-  if (parked[0] === inFlight) parked.shift();
-  inFlight.respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
-  while (parked.length > 0) parked.shift().respond(200, "application/json", JSON.stringify({ requests: [ROW], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] }));
-  parkAll = false;
+  const askedAgain = await waitFor(() => recentPoll >= pollsWhenHeld + 1, "the board has asked again", 15000).then(() => true, () => false);
+  const ordering = JSON.parse(await evaluate("JSON.stringify({ heldAt: window.__lateAt, replacementAt: window.__replacementAt, signalled: window.__lateSignal === null ? null : window.__lateSignal.aborted })"));
+  // The refusal reaches the page only now, after the replacement began.
+  await evaluate(`(() => {
+    window.__lateResolve(new Response(JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }), { status: 401, headers: { "Content-Type": "application/json" } }));
+    window.__lateRefused = true;
+    return true;
+  })()`);
   await sleep(7000);
-  const recovered = recentPoll > pollsWhenParked + 1 && await evaluate("document.querySelector('.inspector-status')?.dataset.state === 'ok'");
-  check("a recovery is not lost behind an answer to a request that was sent before it",
-    askedAgain && recovered && (!insideDeadline || oldCancelled),
-    `askedAgain=${askedAgain} releasedAfter=${releasedAfter}ms insideDeadline=${insideDeadline} cancelled=${oldCancelled} recovered=${recovered}`);
+  const afterRecovery = await evaluate(`(() => { const s = document.querySelector('.inspector-status'); return { state: s?.dataset.state ?? null, text: s?.textContent ?? '' }; })()`);
+  const recovered = recentPoll > pollsWhenHeld + 1 && afterRecovery.state === 'ok';
+  // The replacement began while the held request was still inside its own four-second
+  // deadline: that is what makes the refusal an answer to an abandoned request rather than to
+  // the current one. A run too slow to establish that ordering does not pass; it is unsettled.
+  const replacementAfter = ordering.replacementAt === null || ordering.heldAt === null ? null : Math.round(ordering.replacementAt - ordering.heldAt);
+  const established = replacementAfter !== null && replacementAfter < 3500;
+  const recoveryDetail = `askedAgain=${askedAgain} replacementAfter=${replacementAfter}ms signalled=${ordering.signalled} refused=${await evaluate("window.__lateRefused === true")} recovered=${recovered} state=${afterRecovery.state}`;
+  // A board that did not ask again within the wait did not recover at all: that is a failure
+  // of the product, not a run that was too slow to establish the ordering.
+  if (!askedAgain) check("a recovery is not lost behind a refusal that reaches a request sent before it", false, recoveryDetail);
+  else if (!established) unsettle("a recovery is not lost behind a refusal that reaches a request sent before it", recoveryDetail);
+  else check("a recovery is not lost behind a refusal that reaches a request sent before it", ordering.signalled === true && recovered, recoveryDetail);
   await evaluate(`document.querySelector('.nav a[data-view="monitor"]').click(); true`);
   await waitFor(() => evaluate("!document.querySelector('#view-monitor').hidden"), "monitor view again");
 
@@ -2186,5 +2261,7 @@ try {
 } finally {
   await teardown();
 }
-console.log(failures.length === 0 ? "ALL BROWSER CHECKS PASSED" : "FAILURES: " + failures.join(", "));
-process.exit(failures.length === 0 && process.exitCode !== 1 ? 0 : 1);
+console.log(failures.length > 0 ? "FAILURES: " + failures.join(", ")
+  : unsettled.length > 0 ? "UNSETTLED: " + unsettled.join(", ")
+  : "ALL BROWSER CHECKS PASSED");
+process.exit(failures.length === 0 && unsettled.length === 0 && process.exitCode !== 1 ? 0 : 1);
