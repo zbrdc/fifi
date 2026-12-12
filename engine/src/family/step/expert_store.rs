@@ -6956,6 +6956,98 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an admitted CUDA device; measures conventional constructor allocations"]
+    fn expert_store_refuses_unsupported_route_width_before_upload() {
+        use crate::kernels::cuda::{allocation_probe::AllocationProbe, live_device_bytes};
+
+        let name = "expert_store_refuses_unsupported_route_width_before_upload";
+        if !device_present(name) {
+            return;
+        }
+        let probe = AllocationProbe::start();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("routed.gguf");
+        write_synthetic_moe_gguf(&path, 1, 40, 256, 256);
+        let gguf = Arc::new(
+            GgufWeights::open_any_type(
+                &path,
+                GgufLimits {
+                    max_header_bytes: 1 << 20,
+                    max_tensor_bytes: 16 << 20,
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let ctx = CudaContext::new().unwrap();
+        let layer = Layer {
+            norms: [None, None],
+            site: crate::family::step::recipe::Site::Plain,
+            mixer: crate::family::step::recipe::Mixer::Attend {
+                scoring: crate::family::step::attend::Scoring::Rotary {
+                    norms: false,
+                    stem: "blk.0".into(),
+                    gate: None,
+                    sinks: None,
+                },
+                slot: 0,
+            },
+            forward: Forward::Routed(Names {
+                router: "blk.0.ffn_gate_inp.weight".into(),
+                rule: moe::Router::SoftmaxOnly,
+                stacks: ["gate", "up", "down"].map(|part| format!("blk.0.ffn_{part}_exps.weight")),
+                shared: Default::default(),
+            }),
+        };
+        let open = |experts, used| {
+            CompactedExpertStore::from_gguf_with_options(
+                &ctx,
+                gguf.clone(),
+                Some(&path),
+                std::slice::from_ref(&layer),
+                moe::Dims {
+                    hidden: 256,
+                    inner: 256,
+                    experts,
+                    used,
+                    gated_shared: false,
+                },
+                ffn::Join::Swiglu,
+                1,
+                1,
+                MoeEvictConfig::default(),
+                CompactedStoreOptions {
+                    raw_stage_pool: false,
+                    vmm: VmmSwitchConfig::explicit_disabled(),
+                    vmm_ledger: None,
+                },
+            )
+        };
+        let before = (live_device_bytes(), ctx.live_owners());
+        for (experts, used) in [(40, 0), (40, 33), (3, 4)] {
+            probe.checkpoint("constructor refusal baseline");
+            let err = open(experts, used)
+                .err()
+                .expect("invalid route width must refuse");
+            assert!(matches!(&err, EngError::BadRequest(message)
+                if message.contains(&format!("unsupported route width {used} for {experts} experts"))));
+            probe.assert_no_allocation_since_checkpoint();
+            assert_eq!((live_device_bytes(), ctx.live_owners()), before);
+            probe.checkpoint("constructor refusal complete");
+            eprintln!(
+                "clamp refusal: experts={experts} used={used} live_device_bytes={}",
+                before.0
+            );
+        }
+        let valid = open(40, 32).expect("top-32 must pass the constructor guard");
+        assert!(live_device_bytes() > before.0);
+        probe.checkpoint("positive constructor control");
+        drop(valid);
+        drop(ctx);
+        assert_eq!(live_device_bytes(), 0);
+    }
+
+    #[test]
     #[ignore = "requires admitted CUDA GPU; run via fifi-gpu-run with --ignored --test-threads=1"]
     fn physical_evict_restore_frees_real_vram_and_preserves_graph_and_parity() {
         if !device_present("physical_evict_restore_frees_real_vram_and_preserves_graph_and_parity")

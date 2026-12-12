@@ -56,6 +56,8 @@ use crate::weights::GgufType;
 use workspace::Workspace;
 
 mod alloc_cache;
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+pub(crate) mod allocation_probe;
 
 /// One device's capability record, from the static attributes a context reads once. The record
 /// is the shared representation (`family::execution_identity::DeviceRef`); this owner fills what
@@ -1862,6 +1864,8 @@ impl DeviceBuffer {
 
     fn from_raw(lease: &Rc<Lease>, raw: RawDevice) -> Self {
         LIVE_BYTES.fetch_add(raw.bytes(), Ordering::AcqRel);
+        #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+        allocation_probe::allocated(lease.device(), raw.bytes());
         Self {
             storage: BufferStorage::Device(raw),
             lease: Rc::clone(lease),
@@ -1970,6 +1974,8 @@ fn release_buffer(raw: RawDevice, device: c_int) {
     match native::free(raw) {
         Ok(()) => {
             LIVE_BYTES.fetch_sub(bytes, Ordering::AcqRel);
+            #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+            allocation_probe::freed(device, bytes);
         }
         Err(_) => TERMINAL.store(true, Ordering::Release),
     }
