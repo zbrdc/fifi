@@ -10469,6 +10469,154 @@ mod tests {
     }
 
     #[test]
+    fn generated_expert_transfer_commit_or_cancel_conserves_each_pool() {
+        for seed in [0x51a7_c4e2_9b3d_1047, 1, 0x1c39_8735_298d_976e, u64::MAX] {
+            replay_expert_transfer(seed, 4096);
+        }
+    }
+
+    // Failures identify a seed and prefix length. Replay a shorter prefix without changing
+    // the operation stream; arbitrary subsequence deletion is not equivalent to reseeding.
+    fn replay_expert_transfer(seed: u64, steps: usize) {
+        // Independent reference: a resident record is (physical pool, bytes).
+        // During migration both old and new backing must fit until commit.
+        let caps = [29, 43, 61];
+        let ledgers = [
+            Arc::new(ResourceLedger::discrete(caps[0], 0)),
+            Arc::new(ResourceLedger::discrete(caps[1], 0)),
+            Arc::new(ResourceLedger::discrete(0, caps[2])),
+        ];
+        let domains = [
+            PhysicalMemoryDomain::DiscreteDevice,
+            PhysicalMemoryDomain::DiscreteDevice,
+            PhysicalMemoryDomain::HostRam,
+        ];
+        let own = ledgers
+            .each_ref()
+            .map(|l| l.register_owner(ResourceOwnerKind::ExpertPool, "generated"));
+        let category = ResourceCategory::ExpertWeights;
+        let mut actual: [Option<CommittedAllocation>; 16] = std::array::from_fn(|_| None);
+        let mut model: [Option<(usize, u64)>; 16] = [None; 16];
+        let mut random = seed;
+        let mut partial_rollbacks = 0;
+        let mut smaller_commits = 0;
+        for step in 0..steps {
+            random = random
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let id = ((random >> 32) as usize) % model.len();
+            let pool = ((random >> 38) as usize) % caps.len();
+            let bytes = 1 + (random >> 44) % 17;
+            let current = model[id];
+            let used = |j: usize| {
+                model
+                    .iter()
+                    .flatten()
+                    .filter(|(p, _)| *p == j)
+                    .map(|(_, n)| n)
+                    .sum::<u64>()
+            };
+            let at = format!("seed={seed:#018x} prefix={} id={id} pool={pool}", step + 1);
+            match (random >> 52) % 6 {
+                0 => {
+                    drop(actual[id].take());
+                    model[id] = None;
+                }
+                op => {
+                    let bytes = current.map_or(bytes, |(_, n)| n);
+                    let before = used(pool);
+                    if current.is_some_and(|(p, _)| p == pool) {
+                        continue;
+                    }
+                    let candidate =
+                        ledgers[pool].try_reserve(own[pool], domains[pool], category, bytes);
+                    assert_eq!(candidate.is_ok(), before + bytes <= caps[pool], "{at}");
+                    if let Ok(mut res) = candidate {
+                        assert_eq!(
+                            ledgers[pool].domain_headroom(domains[pool]),
+                            caps[pool] - before - bytes,
+                            "{at}"
+                        );
+                        match op {
+                            1 => res.cancel(),
+                            2 => {
+                                assert!(res.split(bytes + 1).is_err(), "{at}");
+                                assert_eq!(res.reserved_bytes(), bytes, "{at}");
+                                res.cancel();
+                            }
+                            3 => {
+                                let commit = res.commit();
+                                // Refuse the second allocation of a two-part candidate by one
+                                // byte, after the first has already become physical backing.
+                                let extra = caps[pool] - before - bytes + 1;
+                                assert_eq!(
+                                    ledgers[pool]
+                                        .snapshot()
+                                        .category(domains[pool], category)
+                                        .backed_bytes,
+                                    before + bytes,
+                                    "{at}"
+                                );
+                                assert!(
+                                    ledgers[pool]
+                                        .try_reserve(own[pool], domains[pool], category, extra)
+                                        .is_err(),
+                                    "{at}"
+                                );
+                                drop(commit);
+                                partial_rollbacks += 1;
+                            }
+                            _ => {
+                                // New records can commit less than their initially reserved size.
+                                // Migrations preserve the source payload size.
+                                let committed = if op == 4 && current.is_none() {
+                                    bytes.div_ceil(2)
+                                } else {
+                                    bytes
+                                };
+                                let commit =
+                                    res.commit_bytes(committed, committed, committed).unwrap();
+                                smaller_commits += usize::from(committed < bytes);
+                                drop(actual[id].replace(commit));
+                                model[id] = Some((pool, committed));
+                            }
+                        }
+                    }
+                }
+            }
+            for j in 0..caps.len() {
+                let expected: u64 = model
+                    .iter()
+                    .flatten()
+                    .filter(|(p, _)| *p == j)
+                    .map(|(_, n)| n)
+                    .sum();
+                let snap = ledgers[j].snapshot().category(domains[j], category);
+                assert_eq!(snap.backed_bytes, expected, "observed_pool={j} {at}");
+                assert_eq!(snap.outstanding_credits, 0, "observed_pool={j} {at}");
+                assert_eq!(
+                    ledgers[j].domain_headroom(domains[j]),
+                    caps[j] - expected,
+                    "observed_pool={j} {at}"
+                );
+            }
+        }
+        eprintln!(
+            "transfer accounting seed={seed:#018x} steps={steps} partial_rollbacks={partial_rollbacks} smaller_commits={smaller_commits}"
+        );
+        if steps == 4096 {
+            assert!(
+                partial_rollbacks > 0 && smaller_commits > 0,
+                "seed={seed:#018x}"
+            );
+        }
+        drop(actual);
+        for j in 0..caps.len() {
+            assert_eq!(ledgers[j].domain_headroom(domains[j]), caps[j]);
+        }
+    }
+
+    #[test]
     fn shared_vmm_pooled_telemetry_isolates_owners_and_cleans_independently() {
         let ledger = Arc::new(ResourceLedger::discrete(24 * GIB, 32 * GIB));
         let ow1 = ledger.register_owner(ResourceOwnerKind::Engine, "vmm-pool-1");
