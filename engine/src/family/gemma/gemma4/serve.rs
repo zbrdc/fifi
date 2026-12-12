@@ -320,6 +320,7 @@ mod device {
         }
 
         fn new_session(&mut self) -> Result<Self::Session, EngError> {
+            self.model.reclaim_stale_graph();
             let session = BoltSession {
                 core: DecodeSession::default(),
                 pos: 0,
@@ -379,6 +380,7 @@ mod device {
         }
 
         fn reset(&mut self, st: &mut Self::Session) -> Result<(), EngError> {
+            self.model.reclaim_stale_graph();
             // The restore facts of the report do not survive a job.
             self.prefix_hit = PrefixHit::Miss;
             self.prefix_uncached = 0;
@@ -639,6 +641,36 @@ mod device {
             self.model.coalesce_qualified_default()
         }
 
+        fn resource_ledger_arc(
+            &self,
+        ) -> Option<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+            Some(self.model.resource_ledger())
+        }
+
+        fn session_capacity_bounds(
+            &self,
+        ) -> Option<crate::family::executor::SessionCapacityBounds> {
+            Some(crate::family::executor::SessionCapacityBounds {
+                total_cells: self.model.pool().total(),
+                max_session_cells: self.model.cells(),
+            })
+        }
+
+        fn park_idle_session(
+            &mut self,
+            st: &mut Self::Session,
+            _reason: crate::family::session_park::ParkReason,
+            _cancel: &std::sync::atomic::AtomicBool,
+        ) -> Result<(), EngError> {
+            self.model.invalidate_graph_for_seq(st.seq.id);
+            self.reset(st)?;
+            let min_cells = INITIAL_CELLS.min(self.model.cells());
+            if st.seq.cells() > min_cells {
+                self.model.resize_seq(&mut st.seq, min_cells)?;
+            }
+            Ok(())
+        }
+
         #[rustfmt::skip]        crate::family::executor::impl_serial_score!(BoltSession, |this, st, req, cancel| { this.model.make_room(&mut st.seq, st.pos, req.prompt.len() + req.continuation.len())?; crate::family::executor::score_serial_rows(&mut Step { model: &mut this.model, seq: &st.seq, pos: &mut st.pos }, req, cancel, VOCAB) });
     }
 
@@ -868,7 +900,7 @@ mod device {
                 model.bind_cow_text_identity(&text_identity);
                 let first = model.new_seq_cells(INITIAL_CELLS)?;
                 let explicit_single_graph =
-                    super::resident::bolt_graph::decode_graph_explicit_single_session()?;
+                    crate::family::gemma::gemma4::resident::bolt_graph::decode_graph_explicit_single_session()?;
                 let ask = hybrid_kv::resolve_decode_graph_sessions(
                     "FIFI_BOLT_DECODE_GRAPH=1",
                     seqs.explicit(),
@@ -1437,6 +1469,170 @@ mod device {
                 .iter()
                 .map(|value| value.to_bits())
                 .collect()
+        }
+
+        /// Verifies default-on multi-session graph promotion across every required transition:
+        /// single-active-session graph replay -> concurrent multi-session eager window ->
+        /// back to single-active-session graph replay -> backing growth (`make_room`) ->
+        /// Honeycomb snapshot + restore/migration to another session -> drop/cancellation
+        /// reclamation (`reclaim_stale_graph`) and shared `ResourceLedger` binding.
+        #[test]
+        #[ignore = "needs the Bolt GGUF file and a CUDA card (BOLT_Q8_FILE)"]
+        fn a_graphed_multi_session_model_transitions_across_concurrent_growth_restore_and_reclaim()
+        {
+            let Some(path) = std::env::var_os("BOLT_Q8_FILE").map(std::path::PathBuf::from) else {
+                return;
+            };
+            let mut model = bolt::load(&path).expect("load");
+            model.reserve_window(2).expect("reserve window");
+            let ledger = model.resource_ledger();
+            let _snap = ledger.snapshot();
+
+            let prompt_a: &[u32] = &[2, 236777, 108, 255999, 105, 2364, 107];
+            let prompt_b: &[u32] = &[2, 236777, 108, 105, 2364, 107, 108];
+
+            let mut eager_a = model.new_seq_cells(128).expect("eager a");
+            let eager_b = model.new_seq_cells(128).expect("eager b");
+            model.use_decode_graph(false);
+            feed(&mut model, &eager_a, &prompt_a[..prompt_a.len() - 1]);
+            feed(&mut model, &eager_b, &prompt_b[..prompt_b.len() - 1]);
+            let mut ea_tok = *prompt_a.last().unwrap();
+            let mut ea_pos = prompt_a.len() - 1;
+            let eb_tok = *prompt_b.last().unwrap();
+            let eb_pos = prompt_b.len() - 1;
+
+            let mut expected_single1 = Vec::new();
+            for _ in 0..4 {
+                ea_tok = greedy_step(&mut model, &eager_a, ea_tok, ea_pos);
+                ea_pos += 1;
+                expected_single1.push(ea_tok);
+            }
+            let rows = model
+                .decode_rows(&[&eager_a, &eager_b], &[ea_tok, eb_tok], &[ea_pos, eb_pos])
+                .expect("eager window");
+            ea_tok = rows[0]
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0 as u32;
+            let eb_next = rows[1]
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0 as u32;
+            ea_pos += 1;
+            let expected_win = (ea_tok, eb_next);
+
+            let mut expected_post_win = Vec::new();
+            for _ in 0..3 {
+                ea_tok = greedy_step(&mut model, &eager_a, ea_tok, ea_pos);
+                ea_pos += 1;
+                expected_post_win.push(ea_tok);
+            }
+            model
+                .make_room(&mut eager_a, ea_pos, 160)
+                .expect("eager grow");
+            let mut expected_post_grow = Vec::new();
+            for _ in 0..3 {
+                ea_tok = greedy_step(&mut model, &eager_a, ea_tok, ea_pos);
+                ea_pos += 1;
+                expected_post_grow.push(ea_tok);
+            }
+            let mut expected_post_migrate = Vec::new();
+            for _ in 0..3 {
+                ea_tok = greedy_step(&mut model, &eager_a, ea_tok, ea_pos);
+                ea_pos += 1;
+                expected_post_migrate.push(ea_tok);
+            }
+            drop(eager_a);
+            drop(eager_b);
+
+            model.use_decode_graph(true);
+            let mut seq_a = model.new_seq_cells(128).expect("seq a");
+            let seq_b = model.new_seq_cells(128).expect("seq b");
+            feed(&mut model, &seq_a, &prompt_a[..prompt_a.len() - 1]);
+            feed(&mut model, &seq_b, &prompt_b[..prompt_b.len() - 1]);
+            let mut a_tok = *prompt_a.last().unwrap();
+            let mut a_pos = prompt_a.len() - 1;
+            let b_tok = *prompt_b.last().unwrap();
+            let b_pos = prompt_b.len() - 1;
+
+            let mut got_single1 = Vec::new();
+            for _ in 0..4 {
+                a_tok = greedy_step(&mut model, &seq_a, a_tok, a_pos);
+                a_pos += 1;
+                got_single1.push(a_tok);
+            }
+            assert_eq!(got_single1, expected_single1);
+            assert!(model.graph_captured());
+            assert!(model.graph_mode.replays() > 0);
+
+            let rows = model
+                .decode_rows(&[&seq_a, &seq_b], &[a_tok, b_tok], &[a_pos, b_pos])
+                .expect("graphed model concurrent window");
+            a_tok = rows[0]
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0 as u32;
+            let b_next = rows[1]
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0 as u32;
+            a_pos += 1;
+            assert_eq!((a_tok, b_next), expected_win);
+
+            let replays_before = model.graph_mode.replays();
+            let mut got_post_win = Vec::new();
+            for _ in 0..3 {
+                a_tok = greedy_step(&mut model, &seq_a, a_tok, a_pos);
+                a_pos += 1;
+                got_post_win.push(a_tok);
+            }
+            assert_eq!(got_post_win, expected_post_win);
+            assert!(model.graph_mode.replays() > replays_before);
+
+            model.make_room(&mut seq_a, a_pos, 160).expect("grow seq_a");
+            assert!(
+                !model.graph_captured() || model.gpu_cow_enabled(),
+                "non-CoW plane growth must invalidate prior graph before reallocation"
+            );
+            let mut got_post_grow = Vec::new();
+            for _ in 0..3 {
+                a_tok = greedy_step(&mut model, &seq_a, a_tok, a_pos);
+                a_pos += 1;
+                got_post_grow.push(a_tok);
+            }
+            assert_eq!(got_post_grow, expected_post_grow);
+            assert!(model.graph_captured());
+
+            let snap = model.snapshot_seq(&seq_a, a_pos).expect("snapshot");
+            let seq_c = model.new_seq_cells(seq_a.cells()).expect("seq c");
+            model
+                .restore_seq(&seq_c, &snap)
+                .expect("restore into seq_c");
+            drop(seq_a);
+            drop(seq_b);
+            model.reclaim_stale_graph();
+            assert!(!model.graph_captured());
+
+            let mut got_post_migrate = Vec::new();
+            let mut c_tok = a_tok;
+            for c_pos in a_pos..a_pos + 3 {
+                c_tok = greedy_step(&mut model, &seq_c, c_tok, c_pos);
+                got_post_migrate.push(c_tok);
+            }
+            assert_eq!(got_post_migrate, expected_post_migrate);
+            assert!(model.graph_captured());
+
+            drop(seq_c);
+            model.reclaim_stale_graph();
+            assert!(!model.graph_captured());
         }
 
         /// A prefix saved by one session restores into a different, dirty session and the

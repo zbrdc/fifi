@@ -330,7 +330,7 @@ impl BoltLayer {
 /// the position and attention kernels read. A session owns one; the model owns none, so any
 /// number of sequences can step through the same weights.
 pub(crate) struct BoltSeq {
-    id: u64,
+    pub(crate) id: u64,
     /// The cells of each head's plane: what this session's request was sized to.
     cells: usize,
     /// The pool cells this session holds; they return when the session drops.
@@ -352,6 +352,9 @@ pub(crate) struct BoltSeq {
     /// Logical context ceiling when `cow` is active (shared physical blocks decouple logical
     /// context from `CellPool`).
     cow_reachable: Option<usize>,
+    /// Liveness witness paired with `Bolt::graph_seq_live` so dropping or evicting a sequence
+    /// lets `Bolt::reclaim_stale_graph` immediately release any captured graph executable.
+    live_token: Arc<()>,
 }
 
 /// A copy of the cache of one sequence below a position, in host memory. The planes of the 24
@@ -508,6 +511,12 @@ pub(crate) struct Bolt {
     graph: Option<GraphExec<'static>>,
     /// The sequence whose planes and words the captured body baked.
     graph_seq: u64,
+    /// Weak liveness witness for `graph_seq`'s `BoltSeq`; when strong count drops to 0 the
+    /// captured graph executable is immediately eligible for reclamation.
+    graph_seq_live: std::sync::Weak<()>,
+    /// Shared per-device physical resource ledger (`ResourceLedger::cuda_contexts_arc`), bound at
+    /// load and exposed through `ExecutorOps::resource_ledger_arc` without a separate graph manager.
+    ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     pub(crate) ctx: CudaContext,
     pub(crate) stream: DeviceStream,
     pub(crate) layers: Vec<BoltLayer>,
@@ -1111,6 +1120,9 @@ fn load_choosing_inner(
         local_window: NEMOTRON_BOLT_E4B.sliding_window as usize,
         local_ring: NEMOTRON_BOLT_E4B.kv_ring(AttentionKind::Sliding, rows),
         pool: CellPool::new(pool),
+        ledger: crate::family::mem::resource_ledger::ResourceLedger::cuda_contexts_arc(
+            std::slice::from_ref(&ctx),
+        ),
         ctx,
         stream,
         layers,
@@ -1127,6 +1139,7 @@ fn load_choosing_inner(
         graph_mode: DecodeGraphMode::new(decode_graph_wanted()?),
         graph: None,
         graph_seq: 0,
+        graph_seq_live: std::sync::Weak::new(),
         window: None,
         draw,
         weights_identity,
@@ -1354,6 +1367,7 @@ impl Bolt {
             step,
             cow: cow_seq,
             cow_reachable,
+            live_token: Arc::new(()),
         };
         self.fill_seq(&mut seq)?;
         if self.cow.is_some() {
@@ -1369,14 +1383,35 @@ impl Bolt {
     /// was.
     /// Drops any captured decode graph that baked `seq_id`'s device addresses before those planes
     /// are freed or replaced.
-    pub(crate) fn invalidate_graph_for_seq(&mut self, seq_id: u64) {
-        if self.graph_seq == seq_id {
+    /// Shared per-device physical resource ledger bound to this Bolt context.
+    pub(crate) fn resource_ledger(
+        &self,
+    ) -> Arc<crate::family::mem::resource_ledger::ResourceLedger> {
+        Arc::clone(&self.ledger)
+    }
+
+    /// Reclaims any captured decode graph whose owning `BoltSeq` has already been dropped or
+    /// evicted, tying graph-executable lifetime directly to existing session ownership.
+    pub(crate) fn reclaim_stale_graph(&mut self) {
+        if self.graph.is_some() && self.graph_seq_live.strong_count() == 0 {
             self.graph = None;
             self.graph_seq = 0;
+            self.graph_seq_live = std::sync::Weak::new();
+        }
+    }
+
+    pub(crate) fn invalidate_graph_for_seq(&mut self, seq_id: u64) {
+        if self.graph_seq == seq_id
+            || (self.graph.is_some() && self.graph_seq_live.strong_count() == 0)
+        {
+            self.graph = None;
+            self.graph_seq = 0;
+            self.graph_seq_live = std::sync::Weak::new();
         }
     }
 
     pub(crate) fn resize_seq(&mut self, seq: &mut BoltSeq, cells: usize) -> Result<(), EngError> {
+        self.reclaim_stale_graph();
         if let (Some(cow), Some(seq_cow)) = (&self.cow, &seq.cow) {
             if cells > self.cells {
                 return Err(EngError::ContextLimit(format!(
@@ -1410,6 +1445,7 @@ impl Bolt {
         fed: usize,
         positions: usize,
     ) -> Result<(), EngError> {
+        self.reclaim_stale_graph();
         if self.cow.is_some() {
             if positions > self.cells {
                 return Err(EngError::ContextLimit(format!(
@@ -1849,6 +1885,7 @@ impl Bolt {
         tokens: &[u32],
         positions: &[usize],
     ) -> Result<Vec<Vec<f32>>, EngError> {
+        self.reclaim_stale_graph();
         self.step_window(seqs, tokens, positions)?;
         let m = seqs.len();
         let window = self.window.as_ref().expect("checked above");
@@ -2045,6 +2082,7 @@ impl Bolt {
                 "a Bolt window needs one sampler per sequence".to_owned(),
             ));
         }
+        self.reclaim_stale_graph();
         self.step_window(seqs, tokens, positions)?;
         let routes: Vec<_> = positions
             .iter()
@@ -2066,6 +2104,11 @@ impl Bolt {
     /// Arms or disarms the decode graph for this model (the environment
     /// sets the load-time default; the tests flip it between runs).
     pub(crate) fn use_decode_graph(&mut self, on: bool) {
+        if !on {
+            self.graph = None;
+            self.graph_seq = 0;
+            self.graph_seq_live = std::sync::Weak::new();
+        }
         self.graph_mode.set_on(on);
     }
 
@@ -2336,6 +2379,7 @@ impl Bolt {
         pos: usize,
         logits: bool,
     ) -> Result<(), EngError> {
+        self.reclaim_stale_graph();
         let m = tokens.len();
         if pos.checked_add(m).is_none_or(|end| end > seq.cells) {
             return Err(EngError::ContextLimit(
@@ -2521,6 +2565,7 @@ impl Bolt {
         // Destroy any prior graph before capturing a replacement so old node addresses never linger.
         self.graph = None;
         self.graph_seq = 0;
+        self.graph_seq_live = std::sync::Weak::new();
         let plan = CapturePlan {
             pins: &[],
             holds: Vec::new(),
@@ -2532,6 +2577,7 @@ impl Bolt {
         exec.launch(&self.stream)?;
         self.graph = Some(exec);
         self.graph_seq = seq.id;
+        self.graph_seq_live = Arc::downgrade(&seq.live_token);
         Ok(())
     }
 
