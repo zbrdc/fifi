@@ -75,6 +75,15 @@ fn purge_kv_caches(config: &Config) -> Result<(), StartupError> {
             report.bytes,
             dir.display()
         );
+        if report.honeycomb_slabs > 0 {
+            eprintln!(
+                "kv cache purge: engine {}: {} Honeycomb slabs, {} B removed from {}",
+                engine.id,
+                report.honeycomb_slabs,
+                report.honeycomb_bytes,
+                dir.join(kv_cache::HONEYCOMB_PARK_SUBDIR).display()
+            );
+        }
         done.push(dir);
     }
     Ok(())

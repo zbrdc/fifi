@@ -86,6 +86,15 @@ use std::{
 /// Entries below this many committed positions are not written: a prefill of fewer tokens costs
 /// about what reading the fixed DeltaNet state does.
 pub(crate) const MIN_POSITIONS: usize = 1_024;
+/// Subdirectory under a resolved `--kv-cache` directory where Honeycomb spills evicted blocks
+/// when `FIFI_HONEYCOMB_NVME_DIR` is unset.
+pub(crate) const HONEYCOMB_PARK_SUBDIR: &str = "honeycomb-park";
+/// Prefix of the Honeycomb slab files in [`HONEYCOMB_PARK_SUBDIR`].
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) const HONEYCOMB_SLAB_PREFIX: &str = "fifi-session-park-";
+/// Sidecar lock that serializes slab-directory sweeps and opens.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) const SLAB_SWEEP_LOCK_FILE: &str = ".fifi-slab-sweep.lock";
 /// The largest share of the cache directory's free space the default quota takes, as a divisor.
 pub(crate) const QUOTA_FREE_DIVISOR: u64 = 4;
 /// The default quota never exceeds this many bytes.
@@ -2050,6 +2059,8 @@ impl KvDisk {
         if legacy.is_some_and(|l| !l.is_complete()) {
             return Err("the legacy load identity is incomplete".into());
         }
+        crate::storage_guard::require_local(dir, "the KV cache directory")
+            .map_err(|e| e.describe())?;
         let lock = lock_dir(dir)?;
         let dir =
             std::fs::canonicalize(dir).map_err(|e| io_err("resolving the cache directory", e))?;
@@ -4324,6 +4335,10 @@ fn build_manifest(shared: &Shared, job: &Current) -> Result<Manifest, String> {
 pub(crate) struct PurgeReport {
     pub(crate) entries: usize,
     pub(crate) bytes: u64,
+    /// Honeycomb slab files removed from the derived `honeycomb-park` subdirectory.
+    pub(crate) honeycomb_slabs: usize,
+    /// Bytes in those Honeycomb slab files.
+    pub(crate) honeycomb_bytes: u64,
 }
 
 /// Empties a cache directory. It refuses a directory that holds anything besides the cache's own
@@ -4332,6 +4347,7 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
     if !dir.exists() {
         return Ok(PurgeReport::default());
     }
+    crate::storage_guard::require_local(dir, "the KV cache directory").map_err(|e| e.describe())?;
     let marker = dir.join(MARKER_FILE);
     let empty = std::fs::read_dir(dir)
         .map_err(|e| io_err("reading the cache directory", e))?
@@ -4344,6 +4360,10 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
         ));
     }
     let _lock = lock_dir(dir)?;
+    // Validate the derived Honeycomb directory and take its sweep lock before any removal, so a
+    // foreign file or a live slab owner refuses the whole purge and leaves the KV entries intact.
+    #[cfg(unix)]
+    let honeycomb = inspect_honeycomb_park(dir)?;
     let mut report = PurgeReport::default();
     for name in ["entries", "objects", "staging"] {
         let sub = dir.join(name);
@@ -4362,6 +4382,15 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
         }
         std::fs::remove_dir_all(&sub).map_err(|e| io_err("removing a cache directory", e))?;
     }
+    #[cfg(unix)]
+    if let Some((_sweep, held, slabs, bytes)) = honeycomb {
+        std::fs::remove_dir_all(dir.join(HONEYCOMB_PARK_SUBDIR))
+            .map_err(|e| io_err("removing the Honeycomb cache directory", e))?;
+        drop(held);
+        drop(_sweep);
+        report.honeycomb_slabs = slabs;
+        report.honeycomb_bytes = bytes;
+    }
     if marker.exists() {
         std::fs::remove_file(&marker).map_err(|e| io_err("removing the cache marker", e))?;
     }
@@ -4369,6 +4398,95 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
     let _ = std::fs::remove_file(dir.join(PROBE_CACHE_FILE));
     let _ = std::fs::remove_file(dir.join(LOCK_FILE));
     Ok(report)
+}
+
+/// Validates the derived `honeycomb-park` directory and takes every slab's exclusive `flock`.
+/// A foreign entry, a symlink, or a slab held by a live process refuses the purge before the KV
+/// entries are touched. The sweep lock and the slab handles stay open until the caller removes
+/// the directory, so a concurrent opener cannot create or reclaim a slab in between.
+#[cfg(unix)]
+fn inspect_honeycomb_park(
+    dir: &Path,
+) -> Result<Option<(std::fs::File, Vec<std::fs::File>, usize, u64)>, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let park = dir.join(HONEYCOMB_PARK_SUBDIR);
+    let meta = match std::fs::symlink_metadata(&park) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_err("inspecting the Honeycomb cache directory", e)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("{} is a symlink and is left alone", park.display()));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "{} is not a directory and is left alone",
+            park.display()
+        ));
+    }
+    let sweep = crate::family::step::dormant_stage::acquire_dir_sweep_lock(
+        &park,
+        "the Honeycomb cache directory",
+    )
+    .map_err(|e| e.describe())?;
+    let uid = rustix::process::geteuid().as_raw();
+    let mut held = Vec::new();
+    let mut slabs = 0usize;
+    let mut bytes = 0u64;
+    for entry in
+        std::fs::read_dir(&park).map_err(|e| io_err("reading the Honeycomb cache directory", e))?
+    {
+        let entry = entry.map_err(|e| io_err("reading the Honeycomb cache directory", e))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(format!(
+                "{} holds a non-UTF-8 entry and is left alone",
+                park.display()
+            ));
+        };
+        if name == SLAB_SWEEP_LOCK_FILE {
+            continue;
+        }
+        if !(name.starts_with(HONEYCOMB_SLAB_PREFIX) && name.ends_with(".slab")) {
+            return Err(format!(
+                "{} holds {name}, which is not a Honeycomb slab; it is left alone",
+                park.display()
+            ));
+        }
+        let path = entry.path();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            )
+            .open(&path)
+            .map_err(|e| io_err("opening a Honeycomb slab for purge", e))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| io_err("inspecting a Honeycomb slab", e))?;
+        if !meta.is_file() || meta.uid() != uid {
+            return Err(format!(
+                "{} is not an owned regular slab file; it is left alone",
+                path.display()
+            ));
+        }
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {
+                slabs += 1;
+                bytes += meta.len();
+                held.push(file);
+            }
+            Err(_) => {
+                return Err(format!(
+                    "{} is held by a live process; the purge is refused",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(Some((sweep, held, slabs, bytes)))
 }
 
 /// The settings of the tier as the operator wrote them, before the host is probed.

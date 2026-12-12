@@ -451,6 +451,65 @@ fn a_purge_empties_the_directory_and_refuses_a_directory_that_is_not_a_cache() {
 }
 
 #[test]
+fn a_purge_removes_the_derived_honeycomb_park_and_reports_its_slabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    {
+        let (cache, _) = KvDisk::open(&root, 1 << 30, &load("w")).unwrap();
+        drop(cache);
+    }
+    let park = root.join(HONEYCOMB_PARK_SUBDIR);
+    std::fs::create_dir_all(&park).unwrap();
+    std::fs::write(park.join("fifi-session-park-1-0.slab"), b"abc").unwrap();
+    std::fs::write(park.join("fifi-session-park-1-1.slab"), b"de").unwrap();
+    let report = purge(&root).unwrap();
+    assert_eq!(report.honeycomb_slabs, 2);
+    assert_eq!(report.honeycomb_bytes, 5);
+    assert!(!park.exists(), "the derived Honeycomb directory is removed");
+}
+
+#[test]
+fn a_purge_leaves_a_foreign_honeycomb_park_and_the_kv_entries_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    {
+        let (mut cache, _) = KvDisk::open(&root, 1 << 30, &load("w")).unwrap();
+        store(&mut cache, &tokens(1_500, 1), Capture::Tip, &objects(0)).unwrap();
+    }
+    let park = root.join(HONEYCOMB_PARK_SUBDIR);
+    std::fs::create_dir_all(&park).unwrap();
+    std::fs::write(park.join("notes.txt"), b"keep").unwrap();
+    let error = purge(&root)
+        .err()
+        .expect("a foreign Honeycomb entry refuses the purge");
+    assert!(error.contains("not a Honeycomb slab"), "{error}");
+    assert!(park.join("notes.txt").exists());
+    assert!(
+        root.join("entries").is_dir(),
+        "the KV entries are left intact"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_open_and_a_purge_refuse_a_network_backed_cache_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    {
+        let (cache, _) = KvDisk::open(&root, 1 << 30, &load("w")).unwrap();
+        drop(cache);
+    }
+    let open_error = crate::storage_guard::seam::with_nfs_at(&root, || {
+        KvDisk::open(&root, 1 << 30, &load("w")).err()
+    })
+    .expect("an open refuses a network-backed cache directory");
+    assert!(open_error.contains("local storage"), "{open_error}");
+    let purge_error = crate::storage_guard::seam::with_nfs_at(&root, || purge(&root).err())
+        .expect("a purge refuses a network-backed cache directory");
+    assert!(purge_error.contains("local storage"), "{purge_error}");
+}
+
+#[test]
 fn a_manifest_that_lost_an_object_is_dropped_and_stray_objects_are_removed_at_open() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("c");

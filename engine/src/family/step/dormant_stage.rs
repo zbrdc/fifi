@@ -36,7 +36,7 @@ use crate::family::expert_bank::host_tier::{
 };
 #[cfg(unix)]
 use crate::family::kv_disk::{
-    DiskReservationErr, SharedDiskBudget, SharedDiskResource, SharedDiskTier,
+    DiskReservationErr, SLAB_SWEEP_LOCK_FILE, SharedDiskBudget, SharedDiskResource, SharedDiskTier,
 };
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::parking::ParkedPayload;
@@ -876,10 +876,8 @@ fn ensure_owner_only_spill_dir(dir: &Path, what: &str) -> Result<(), EngError> {
 static SPILL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(unix)]
-const SLAB_SWEEP_LOCK_FILE: &str = ".fifi-slab-sweep.lock";
-
 #[cfg(unix)]
-fn acquire_dir_sweep_lock(dir: &Path, what: &str) -> Result<File, EngError> {
+pub(crate) fn acquire_dir_sweep_lock(dir: &Path, what: &str) -> Result<File, EngError> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let lock_path = dir.join(SLAB_SWEEP_LOCK_FILE);
     let lock_file = OpenOptions::new()

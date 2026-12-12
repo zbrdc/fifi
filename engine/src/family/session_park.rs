@@ -41,8 +41,8 @@ use crate::family::kv_disk::cost_model::{
     StorageWorkloadLoad, estimate_restore_cost, shadow_observe_restore,
 };
 use crate::family::kv_disk::{
-    DiskReaderFence, DiskReservationErr, DiskWriteReservation, SharedDiskBudget,
-    SharedDiskResource, SharedDiskTier,
+    DiskReaderFence, DiskReservationErr, DiskWriteReservation, HONEYCOMB_PARK_SUBDIR,
+    HONEYCOMB_SLAB_PREFIX, SharedDiskBudget, SharedDiskResource, SharedDiskTier,
 };
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::mem::resource_cost::{
@@ -625,10 +625,6 @@ fn same_storage_device(a: &Path, b: &Path) -> bool {
         false
     }
 }
-
-/// Subdirectory under a resolved `--kv-cache` directory where Honeycomb spills evicted blocks
-/// when `FIFI_HONEYCOMB_NVME_DIR` is unset.
-pub(crate) const HONEYCOMB_PARK_SUBDIR: &str = "honeycomb-park";
 
 impl SessionParkConfig {
     /// Resolves Honeycomb NVMe spill directory and shared physical disk quota against an optional
@@ -3195,10 +3191,10 @@ impl FreelistSpillStore {
             let pid = std::process::id();
             let (file, path) = crate::family::step::dormant_stage::open_locked_slab(
                 dir,
-                &["fifi-session-park-"],
+                &[HONEYCOMB_SLAB_PREFIX],
                 || {
                     let seq = PARK_SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
-                    format!("fifi-session-park-{pid}-{seq}.slab")
+                    format!("{HONEYCOMB_SLAB_PREFIX}{pid}-{seq}.slab")
                 },
                 "session park NVMe spill directory",
             )?;
