@@ -175,13 +175,19 @@ test("listeners hear every sweep", () => {
   strictEqual(seen[1]?.error, "timeout");
 });
 
-test("a row resolves to its retained entry by id, and only while it is retained", () => {
+test("a row resolves only to the retained entry that holds the same recorded row", () => {
   const board = new RequestBoard();
   const row = recent("r1");
   strictEqual(board.resolve(row), null);
   board.ingest({ requests: [row], active: [] }, 100);
   strictEqual(board.resolve(row), "r1");
   strictEqual(board.resolve(recent("r2")), null);
+  // The same id and the same start time with one recorded field apart is not the same row:
+  // the server hands ids out again when it restarts, and its clock can move back.
+  strictEqual(board.resolve(recent("r1", { completion_tokens: 6 })), null);
+  // The same recorded row, with its fields arriving in another order, is the same row.
+  const reordered = Object.fromEntries(Object.entries(row).reverse()) as RecentRequest;
+  strictEqual(board.resolve(reordered), "r1");
 });
 
 test("a row without an id resolves by its recorded content, and never to a row with an id", () => {
@@ -313,6 +319,18 @@ test("an id that comes back with another start time is a new server run", () => 
   strictEqual(snapshot.generation, 1);
   strictEqual(snapshot.entries.length, 1);
   strictEqual(snapshot.entries[0]?.recent?.started_at_ms, 5000);
+});
+
+test("a finished row that differs in a recorded field under a retained id is a new server run", () => {
+  const board = new RequestBoard();
+  board.ingest({ requests: [recent("r1"), recent("r2", { started_at_ms: 900 })], active: [] }, 100);
+  // The same id and the same start time, as if the clock had moved back across a restart,
+  // but the server wrote another row: a finished row does not change while the server runs.
+  board.ingest({ requests: [recent("r1", { completion_tokens: 9 })], active: [] }, 200);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.generation, 1);
+  strictEqual(snapshot.entries.length, 1);
+  strictEqual(snapshot.entries[0]?.recent?.completion_tokens, 9);
 });
 
 test("an id that comes back with the same start time is the same request", () => {

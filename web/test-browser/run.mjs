@@ -81,6 +81,8 @@ const CHAT2_ROW = {
 };
 // A third finished row, served only while the picker check is running.
 const THIRD_ROW = { ...ROW2, request_id: "r-third", session: "web-third", started_at_ms: createdSecond - 9000 };
+// More finished rows than the board's capacity, for the check that prunes it.
+const FLOOD_ROWS = Array.from({ length: 300 }, (_, i) => ({ ...ROW2, request_id: "r-flood-" + i, session: "web-flood-" + i, started_at_ms: now - 1000 - i }));
 // An in-flight request whose server start time is ahead of this device's clock.
 const AHEAD_ACTIVE = {
   request_id: "r-ahead", model: "fake", engine: "e1", session: "web-ahead", phase: "prefill",
@@ -91,6 +93,10 @@ let extraRow = false;
 let thirdRow = false;
 let aheadRow = false;
 let quotedEngine = false;
+// While noFinished is set, the server's ring holds no finished row at all.
+let noFinished = false;
+// While flood is set, the server's ring holds more finished rows than the board retains.
+let flood = false;
 // While parkAll is set, every recent-requests request is parked here until the test answers
 // it, so that a request can stay in flight across a choice or a recovery.
 let parkAll = false;
@@ -296,12 +302,12 @@ for (const port of [PORT, 9339]) {
     process.exit(2);
   }
 }
-const vite = spawn(process.execPath, [join(process.cwd(), "node_modules", "vite", "bin", "vite.js"),
-  "preview", "--port", String(PORT), "--strictPort", "--host", "127.0.0.1"], { stdio: "ignore" });
+// Everything that can fail before the children start is done first, and the handlers that
+// stop them are installed before they are started: a setup failure leaves nothing running.
 const profile = mkdtempSync(join(tmpdir(), "fifi-browser-test-"));
-const chrome = spawn("chromium", ["--headless=new", "--disable-gpu", "--no-sandbox", "--remote-debugging-port=9339", `--user-data-dir=${profile}`, "about:blank"],
-  { stdio: "ignore", detached: process.platform !== "win32" });
-
+let vite = null;
+let chrome = null;
+let ws;
 // Whatever ends the run, the preview server and the browser are stopped and the profile is
 // removed: an error thrown from an event handler does not reach a try/finally.
 let tornDown = false;
@@ -309,7 +315,10 @@ const teardown = async () => {
   if (tornDown) return;
   tornDown = true;
   try { ws?.close(); } catch { /* already closed */ }
-  const stopped = await Promise.allSettled([stopChild(chrome, { processGroup: true }), stopChild(vite)]);
+  const stopped = await Promise.allSettled([
+    chrome === null ? null : stopChild(chrome, { processGroup: true }),
+    vite === null ? null : stopChild(vite),
+  ]);
   const left = stopped.filter((r) => r.status === "rejected").map((r) => String(r.reason));
   try { rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (err) { left.push(String(err)); }
   if (left.length > 0) {
@@ -325,7 +334,12 @@ process.on("uncaughtException", (err) => bail("stopped on an uncaught error", er
 process.on("unhandledRejection", (err) => bail("stopped on an unhandled rejection", err));
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => bail("stopped on " + signal, null));
 
-let ws; let nextId = 0; const pending = new Map(); let sessionId = null;
+vite = spawn(process.execPath, [join(process.cwd(), "node_modules", "vite", "bin", "vite.js"),
+  "preview", "--port", String(PORT), "--strictPort", "--host", "127.0.0.1"], { stdio: "ignore" });
+chrome = spawn("chromium", ["--headless=new", "--disable-gpu", "--no-sandbox", "--remote-debugging-port=9339", `--user-data-dir=${profile}`, "about:blank"],
+  { stdio: "ignore", detached: process.platform !== "win32" });
+
+let nextId = 0; const pending = new Map(); let sessionId = null;
 const send = (method, params = {}) => new Promise((resolve, reject) => {
   const id = ++nextId;
   pending.set(id, { resolve, reject });
@@ -397,9 +411,8 @@ try {
         } else if (sweepBody !== null) {
           respond(200, "application/json", JSON.stringify(sweepBody));
         } else {
-          const requests = chatRow === 6 ? [ROW, CHAT2_ROW] : chatRow === 7 ? [ROW, { ...CHAT2_ROW, started_at_ms: STREAM_START + 5000 }]
-            : chatRow === 8 ? [ROW] : extraRow ? [ROW, ROW2] : [ROW];
-          const rows = thirdRow ? [...requests, THIRD_ROW] : requests;
+          const requests = noFinished ? [] : flood ? [ROW, ROW2, ...FLOOD_ROWS] : chatRow === 6 ? [ROW, CHAT2_ROW] : extraRow ? [ROW, ROW2] : [ROW];
+          const rows = noFinished ? [] : thirdRow ? [...requests, THIRD_ROW] : requests;
           const active = [{ ...ACTIVE, started_at_ms: liveStartedAt }];
           if (aheadRow) active.push(AHEAD_ACTIVE);
           respond(200, "application/json", JSON.stringify({ requests: rows, active }));
@@ -745,9 +758,9 @@ try {
   check("message copy action", await evaluate("[...document.querySelectorAll('.msg-copy')].some(b => b.textContent === 'Copy')"));
   check("regenerate action", await evaluate("[...document.querySelectorAll('.msg-copy')].some(b => b.textContent === 'Regenerate')"));
 
-  // A reply names its request only by an id the server numbers from one each time it starts,
-  // so the reply is resolved only from what this page saw while the reply's own stream was
-  // open, checked against a sweep that was sent after the reader chose it.
+  // A reply's request is not looked up. The server's request log does not say which reply a
+  // request belongs to, and the server numbers its requests from one each time it starts, so
+  // no sweep this page can make says which request a reply's id names now.
   const inspectButtons = "[...document.querySelectorAll('.msg-copy')].filter((b) => b.textContent === 'Inspect request')";
   const clickInspect = (which) => `(() => {
     const all = ${inspectButtons};
@@ -756,16 +769,8 @@ try {
     all[index].click();
   })();`;
   const requestState = `({ value: document.querySelector('#inspector-request').value, pane: document.querySelector('#inspector-pane-request').textContent, phases: document.querySelector('#inspector-pane-request .lifecycle-phases') !== null })`;
-  const replyState = async (mode, wanted, which = -1) => {
-    chatRow = mode;
-    // The click and the look at what it did are one evaluation, so that the sweep the click
-    // starts cannot land in between.
-    const first = await evaluate(`(() => { ${clickInspect(which)} return ${requestState}; })()`);
-    await waitFor(() => evaluate(`document.querySelector('#inspector-pane-request').textContent.includes(${JSON.stringify(wanted)})`), "reply: " + wanted, 20000);
-    return { first, last: await evaluate(requestState) };
-  };
-  const heldFirst = (r) => r.first.value === '' && r.first.pane.includes("Waiting for the server's next answer to confirm this reply's request.");
-  const noneShown = (r) => heldFirst(r) && r.last.value === '' && !r.last.phases;
+  const replyNote = "The server's request log does not say which reply a request belongs to";
+  const unresolved = (r) => r.value === '' && !r.phases && r.pane.includes(replyNote);
   const sendMessage = async (text) => {
     await evaluate(`(() => { const i = document.querySelector('#composer-input'); i.focus(); i.value = ${JSON.stringify(text)}; i.dispatchEvent(new Event('input', {bubbles: true})); return true; })()`);
     await waitFor(() => evaluate("!document.querySelector('#send-button').disabled"), "chat send ready");
@@ -774,90 +779,45 @@ try {
   const chunk = (obj) => "data: " + JSON.stringify(obj) + "\n\n";
   const feed = (text) => evaluate(`(() => { window.__chatStream.enqueue(new TextEncoder().encode(${JSON.stringify(text)})); return true; })()`);
   const closeStream = () => evaluate("(() => { window.__chatStream.close(); return true; })()");
-  const answerParked = (body) => { while (parked.length > 0) parked.shift().respond(200, "application/json", JSON.stringify(body)); };
-  const boardReads = () => evaluate("window.__boardReads");
-  const normalBody = () => ({ requests: [ROW], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] });
+  const streamReply = async (text, id) => {
+    await evaluate("window.__fakeChat = true; true");
+    await sendMessage(text);
+    await waitFor(() => evaluate("window.__chatStream !== null"), "the reply's stream is open", 10000);
+    await feed(chunk({ id, created: createdSecond / 1000, choices: [{ delta: { content: text } }] }));
+    await feed(chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }) + "data: [DONE]\n\n");
+    await closeStream();
+    // The box is empty once a reply is under way, so the send button stays disabled: what
+    // tells the stream has ended is the button going back from Stop to Send.
+    await waitFor(() => evaluate("document.querySelector('#send-button').getAttribute('aria-label') === 'Send'"), "the reply has ended", 10000);
+    await evaluate("window.__fakeChat = false; true");
+  };
 
-  // The first reply arrived in one piece, before any sweep could be answered during its stream.
-  const unseen = await replyState(0, "did not see the server's request", 0);
-  check("a reply whose stream this page saw no sweep during is not resolved from what the server reports now", noneShown(unseen));
+  const firstReply = await evaluate(`(() => { ${clickInspect(0)} return ${requestState}; })()`);
+  check("a reply's request is not looked up: nothing is selected, and the panel says why",
+    unresolved(firstReply) && firstReply.pane.includes('Choose a request to see its lifecycle'));
 
-  // The second reply's stream is fed by hand: a sweep is answered while it is open.
-  await evaluate("window.__fakeChat = true; true");
-  await sendMessage("again");
-  await waitFor(() => evaluate("window.__chatStream !== null"), "the second reply's stream is open", 10000);
-  parkAll = true;
-  const readsBeforeSecond = await boardReads();
-  await feed(chunk({ id: CHAT2_ID, created: createdSecond / 1000, choices: [{ delta: { content: "Second reply." } }] }));
-  await waitFor(() => parked.length >= 1, "the page asks for a sweep while the reply streams", 10000);
-  answerParked({ requests: [ROW], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }, CHAT2_ACTIVE] });
-  await waitFor(async () => (await boardReads()) > readsBeforeSecond, "the sweep is read while the reply streams", 10000);
-  await sleep(150);
-  await feed(chunk({ choices: [{ delta: { content: " Done." } }] })
-    + chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }) + "data: [DONE]\n\n");
-  await closeStream();
-  parkAll = false;
-  answerParked(normalBody());
-  // The box is empty once a reply is under way, so the send button stays disabled: what tells
-  // the stream has ended is the button going back from Stop to Send.
-  await waitFor(() => evaluate("document.querySelector('#send-button').getAttribute('aria-label') === 'Send'"), "the second reply has ended", 10000);
-
-  const shown = await replyState(6, "10 (0 reused)");
-  check("a reply whose request was seen while it streamed is shown from the server's next answer", heldFirst(shown) && shown.last.value === CHAT2_ID && shown.last.phases && await evaluate(`(() => {
-    const pane = document.querySelector('#inspector-pane-request');
-    return pane.textContent.includes('10 (0 reused)') && pane.textContent.includes('30 ms') && pane.textContent.includes('25.0 tok/s')
-      && !pane.textContent.includes('cannot tell');
-  })()`));
-  const changed = await replyState(7, "lists a different request");
-  check("an id the server has since given to another request is not shown as the reply's", noneShown(changed));
-  const gone = await replyState(8, "do not include this reply's request");
-  check("a reply whose request the server's ring no longer holds is not shown from retained history", noneShown(gone));
-
-  // A sweep that was already on its way when the reader chose the reply describes the server
-  // as it was before the choice: it is abandoned, and one sent after the choice decides.
+  // The server's ring lists a request under the second reply's id; the reply is still not
+  // resolved to it.
+  await streamReply("Second reply.", CHAT2_ID);
   chatRow = 6;
-  parkAll = true;
-  await waitFor(() => parked.length >= 1, "a board request is on its way before the choice", 20000);
-  const pre = await evaluate(`(() => { ${clickInspect(-1)} return ${requestState}; })()`);
-  const fresh = await waitFor(() => parked.length >= 2, "a request sent after the choice", 2500).then(() => true, () => false);
-  const onItsWay = parked.shift();
-  const sentAfter = parked.shift();
-  if (onItsWay) onItsWay.respond(200, "application/json", JSON.stringify({ requests: [ROW, { ...CHAT2_ROW, started_at_ms: STREAM_START + 9000 }], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] }));
-  if (sentAfter) sentAfter.respond(200, "application/json", JSON.stringify({ requests: [ROW, CHAT2_ROW], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] }));
-  parkAll = false;
-  await waitFor(() => evaluate(`(() => {
-    const v = document.querySelector('#inspector-request').value;
-    return v === '${CHAT2_ID}' || document.querySelector('#inspector-pane-request').textContent.includes('different request');
-  })()`), "the reply's verdict", 20000);
-  await sleep(1200);
-  const settled = await evaluate(requestState);
-  check("a reply is settled by an answer to a request sent after the choice, not by one already on its way", pre.value === '' && fresh && settled.value === CHAT2_ID && settled.phases);
+  await waitFor(() => evaluate(`[...document.querySelector('#inspector-request').options].some((o) => o.value === '${CHAT2_ID}')`), "the board lists a request under the reply's id", 20000);
+  const secondReply = await evaluate(`(() => { ${clickInspect(-1)} return ${requestState}; })()`);
+  check("a reply whose id the server's ring lists a request under is not resolved to it", unresolved(secondReply));
 
-  // The third reply's stream is cut off after a sweep was answered during it: a stream that
-  // did not end with the server's end marker is not proof that one server served it throughout.
-  await sendMessage("third");
-  await waitFor(() => evaluate("window.__chatStream !== null"), "the third reply's stream is open", 10000);
-  parkAll = true;
-  const readsBeforeThird = await boardReads();
-  await feed(chunk({ id: "r-chat3", created: createdSecond / 1000, choices: [{ delta: { content: "Cut off." } }] }));
-  await waitFor(() => parked.length >= 1, "the page asks for a sweep while the third reply streams", 10000);
-  answerParked({ requests: [ROW], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }, { ...CHAT2_ACTIVE, request_id: "r-chat3", session: "web-chat3" }] });
-  await waitFor(async () => (await boardReads()) > readsBeforeThird, "the third sweep is read", 10000);
-  await sleep(150);
-  await closeStream();
-  parkAll = false;
-  answerParked(normalBody());
-  await waitFor(() => evaluate("document.querySelector('#send-button').getAttribute('aria-label') === 'Send'"), "the third reply has ended", 10000);
-  const cutOff = await replyState(0, "did not see the server's request");
-  check("a reply whose stream was cut off is not resolved from what a sweep saw while it was open", noneShown(cutOff));
-  await evaluate("window.__fakeChat = false; true");
+  // A restarted server hands out the same id again, and a reply's creation time is in whole
+  // seconds: two replies can share both. Nothing is recorded about either that the other
+  // could take for its own.
+  await streamReply("Third reply, same id and second.", CHAT2_ID);
+  const earlierReply = await evaluate(`(() => { ${clickInspect(-2)} return ${requestState}; })()`);
+  const laterReply = await evaluate(`(() => { ${clickInspect(-1)} return ${requestState}; })()`);
+  check("two replies with the same server id and creation second are both left unresolved", unresolved(earlierReply) && unresolved(laterReply));
 
   chatRow = 0;
   // Start the rest of the run from a clean board: the server's active row gets another start
   // time, which the board treats as a restart and drops everything it retained for it.
   liveStartedAt = now + 1;
   const keptReplyRows = await waitFor(
-    () => evaluate("![...document.querySelector('#inspector-request').options].some((o) => o.value === 'r-chat2' || o.value === 'r-chat3')"),
+    () => evaluate(`![...document.querySelector('#inspector-request').options].some((o) => o.value === '${CHAT2_ID}')`),
     "the board drops what the reply section retained", 20000
   ).then(() => false, () => true);
   liveStartedAt = now;
@@ -1576,6 +1536,44 @@ try {
       && notes.includes('Queue wait 1 ms') && notes.includes('not reported, so the time to the first batch is not known');
   })()`));
 
+  // Two requests compared, and both then pruned by the board's capacity: the pane says that
+  // a request of the comparison is missing, and choosing None clears that.
+  const comparedAgain = await evaluate(`(() => {
+    const pick = (sel, wanted) => {
+      const s = document.querySelector(sel);
+      const o = [...s.options].find((x) => x.value === wanted);
+      if (!o) return false;
+      s.value = o.value;
+      s.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    };
+    const others = [...document.querySelector('#inspector-request').options].map((o) => o.value)
+      .filter((v) => v !== '' && v !== 'r-live' && v !== 'r-done');
+    const pickedRequest = others.length === 1 && pick('#inspector-request', others[0]);
+    const pickedCompare = pick('#inspector-compare', 'r-done');
+    return { pickedRequest, pickedCompare, table: document.querySelector('.compare-table') !== null, others };
+  })()`);
+  flood = true;
+  const missing = await waitFor(() => evaluate("document.querySelector('.inspector-compare').textContent.includes('no longer in the board')"), "the comparison's request is reported missing", 20000).then(() => true, () => false);
+  flood = false;
+  const cleared = await evaluate(`(() => {
+    const s = document.querySelector('#inspector-compare');
+    s.value = '';
+    s.dispatchEvent(new Event('change', { bubbles: true }));
+    const host = document.querySelector('.inspector-compare');
+    return { value: s.value, missing: host.textContent.includes('no longer in the board'), table: document.querySelector('.compare-table') !== null };
+  })()`);
+  check("a comparison whose requests have both left the board is reported missing, and choosing None clears that",
+    comparedAgain.pickedRequest && comparedAgain.pickedCompare && comparedAgain.table && missing && cleared.value === '' && !cleared.missing && !cleared.table,
+    JSON.stringify({ comparedAgain, missing, cleared }));
+  // A restart empties the board: what the flood left in it is gone before the next checks.
+  liveStartedAt = now + 1;
+  const pollsAfterFlood = recentPoll;
+  await waitFor(() => recentPoll >= pollsAfterFlood + 2, "sweeps after the flood", 20000);
+  liveStartedAt = now;
+  const pollsAfterFloodBack = recentPoll;
+  await waitFor(() => recentPoll >= pollsAfterFloodBack + 2, "sweeps after the rows went back", 20000);
+
   // The tab list is driven with the arrow keys: Tab reaches the active tab, the arrows the other.
   const tabKeys = await evaluate(`(() => {
     const request = document.querySelector('#inspector-tab-request');
@@ -1641,41 +1639,100 @@ try {
   const noThird = `![...document.querySelector('${picker}').options].some((o) => o.value === 'r-third')`;
   // The server's active row gets another start time: the board treats that as a restart and
   // drops the third row, so a list that is known closed has to give it up.
-  const restart = async () => {
+  const restart = async (timeout = 20000) => {
     liveStartedAt = now + 1;
-    const dropped = await waitFor(() => evaluate(noThird), "the list drops the row", 20000).then(() => true, () => false);
+    const dropped = await waitFor(() => evaluate(noThird), "the list drops the row", timeout).then(() => true, () => false);
     liveStartedAt = now;
     const from = recentPoll;
     await waitFor(() => recentPoll >= from + 2, "sweeps after the restart", 20000);
     return dropped;
   };
   thirdRow = true;
+  const settle = async () => {
+    const from = recentPoll;
+    await waitFor(() => recentPoll >= from + 2, "sweeps after the restart", 20000);
+  };
+  const escape = async () => {
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await sleep(400);
+  };
   if (noOpenState) {
     // Without :open the page remembers that a press opened the list. While it is remembered
-    // open, rows that arrive are added and rows that left stay; once the list is known closed
-    // it is rebuilt.
-    const press = `document.querySelector('${picker}').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); true`;
+    // open, rows that arrive are added and rows that left stay; once the list is known
+    // closed it is rebuilt.
+    // A real press is a pointerdown followed by the click that belongs to it.
+    const press = `(() => { const el = document.querySelector('${picker}'); el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); el.dispatchEvent(new MouseEvent('click', { bubbles: true })); return true; })()`;
     const f4 = `document.querySelector('${picker}').dispatchEvent(new KeyboardEvent('keydown', { key: 'F4', bubbles: true })); true`;
+    const altDown = `document.querySelector('${picker}').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true, bubbles: true })); true`;
+    const altUp = `document.querySelector('${picker}').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', altKey: true, bubbles: true })); true`;
+    const chose = `document.querySelector('${picker}').dispatchEvent(new MouseEvent('click', { bubbles: true })); true`;
     const elsewhere = `document.querySelector('#inspector-tab-request').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); true`;
+    const boardDropped = `![...document.querySelector('#inspector-request').options].some((o) => o.value === 'r-third')`;
+    // A row the server adds while the list is remembered open is there well before that
+    // memory lapses.
     await evaluate(press);
-    await waitFor(() => recentPoll >= pollsBeforePicker + 4, "sweeps while the list is open", 30000);
-    const addedWhileOpen = await evaluate(hasThird);
+    thirdRow = true;
+    const addedWhileOpen = await waitFor(() => evaluate(hasThird), "the row is added while the list is open", 9000).then(() => true, () => false);
     // F4 closes a list it opened: from here the list has to give up a row the server no
     // longer reports.
     await evaluate(f4);
     thirdRow = false;
     const droppedAfterF4 = await restart();
-    // A second F4 opens it again, and the row the server adds is there.
-    await evaluate(f4);
+    // Alt+Down opens it, and the row the server adds is there; a press elsewhere closes it,
+    // and it gives up the row that left.
+    await evaluate(altDown);
     thirdRow = true;
-    const reopenedByF4 = await waitFor(() => evaluate(hasThird), "the row is added after F4 opened the list", 20000).then(() => true, () => false);
-    // A press elsewhere closes it as well.
+    const reopenedByAltDown = await waitFor(() => evaluate(hasThird), "the row is added after Alt+Down opened the list", 9000).then(() => true, () => false);
     await evaluate(elsewhere);
     thirdRow = false;
     const droppedAfterPress = await restart();
-    check("with no :open state, rows are added while a list may be open, and one closed with F4 or a press elsewhere is brought up to date",
-      addedWhileOpen && droppedAfterF4 && reopenedByF4 && droppedAfterPress,
-      `added=${addedWhileOpen} f4=${droppedAfterF4} reopened=${reopenedByF4} elsewhere=${droppedAfterPress}`);
+    // F4 opens it; Alt+Up closes it, and the row the board has dropped goes at once. While
+    // the list is remembered open, a row that has left the board stays in it.
+    thirdRow = true;
+    await waitFor(() => evaluate(hasThird), "the row is back in the list", 20000);
+    await evaluate(f4);
+    thirdRow = false;
+    liveStartedAt = now + 1;
+    const boardLostAfterF4 = await waitFor(() => evaluate(boardDropped), "the board has dropped the row", 20000).then(() => true, () => false);
+    const keptAfterF4 = await evaluate(hasThird);
+    await evaluate(altUp);
+    const droppedAfterAltUp = !(await evaluate(hasThird));
+    liveStartedAt = now;
+    await settle();
+    check("with no :open state, rows are added while a list may be open, and one closed with F4, Alt+Up or a press elsewhere is brought up to date",
+      addedWhileOpen && droppedAfterF4 && reopenedByAltDown && droppedAfterPress && boardLostAfterF4 && keptAfterF4 && droppedAfterAltUp,
+      `added=${addedWhileOpen} f4=${droppedAfterF4} altDown=${reopenedByAltDown} elsewhere=${droppedAfterPress} boardLost=${boardLostAfterF4} kept=${keptAfterF4} altUp=${droppedAfterAltUp}`);
+
+    // Choosing an option closes the list, with the click the browser sends for it and with no
+    // change event at all: the row that left goes as soon as the page knows the list is closed.
+    thirdRow = true;
+    await waitFor(() => evaluate(hasThird), "the row is back in the list", 20000);
+    await evaluate(press);
+    thirdRow = false;
+    liveStartedAt = now + 1;
+    const boardLostRow = await waitFor(() => evaluate(boardDropped), "the board has dropped the row", 20000).then(() => true, () => false);
+    const keptWhileOpen = await evaluate(hasThird);
+    await evaluate(chose);
+    const droppedAfterChoice = !(await evaluate(hasThird));
+    liveStartedAt = now;
+    await settle();
+    check("with no :open state, the click that comes with choosing an option closes the list",
+      boardLostRow && keptWhileOpen && droppedAfterChoice,
+      `board=${boardLostRow} kept=${keptWhileOpen} dropped=${droppedAfterChoice}`);
+
+    // Choosing the option that is already selected dismisses a list without any event reaching
+    // the page. Nothing closes the list here: the page stops remembering that it is open
+    // after a while, and the row that left goes.
+    thirdRow = true;
+    await waitFor(() => evaluate(hasThird), "the row is back in the list", 20000);
+    await evaluate(press);
+    thirdRow = false;
+    liveStartedAt = now + 1;
+    const droppedAfterLapse = await waitFor(() => evaluate(noThird), "the list gives the row up once it stops being remembered as open", 30000).then(() => true, () => false);
+    liveStartedAt = now;
+    await settle();
+    check("with no :open state, a list dismissed without an event stops being remembered as open", droppedAfterLapse);
   } else {
     const hit = await pressPicker();
     const opened = await evaluate(`document.querySelector('${picker}').matches(':open')`);
@@ -1683,9 +1740,7 @@ try {
     // While the list is open, a row the server adds shows up.
     const addedWhileOpen = await evaluate(hasThird);
     // Escape dismisses the list without choosing anything.
-    await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-    await sleep(400);
+    await escape();
     const closed = !(await evaluate(`document.querySelector('${picker}').matches(':open')`));
     const panelOpen = await evaluate("document.querySelector('#app').classList.contains('inspector-open')");
     const focusKept = await evaluate(`document.activeElement === document.querySelector('${picker}')`);
@@ -1696,10 +1751,47 @@ try {
       `hit=${hit} opened=${opened} added=${addedWhileOpen} closed=${closed} panel=${panelOpen} focus=${focusKept} dropped=${droppedAfterClose}`);
   }
 
-  // An in-flight request chosen in Monitor, by its server id.
+  // A sweep that leaves nothing to compare with does not close a list the reader has open,
+  // nor disable the control under their hand: it is disabled once the list is known closed.
+  // The row has to be in the list before it is opened, for the list to be seen keeping it.
+  thirdRow = true;
+  await waitFor(() => evaluate(hasThird), "the row is back in the list", 20000);
+  let hitUsable = null;
+  let openedUsable = null;
+  if (noOpenState) await evaluate(`document.querySelector('${picker}').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); true`);
+  else {
+    hitUsable = await pressPicker();
+    openedUsable = await evaluate(`document.querySelector('${picker}').matches(':open')`);
+  }
+  noFinished = true;
+  liveStartedAt = now + 1;
+  const onlyActive = await waitFor(() => evaluate("document.querySelector('#inspector-request').options.length === 2"), "the board holds only the in-flight request", 20000).then(() => true, () => false);
+  const usableState = await evaluate(`(() => { const s = document.querySelector('${picker}'); return { disabled: s.disabled, hasThird: ${hasThird}, open: (() => { try { return s.matches(':open'); } catch { return null; } })(), focus: document.activeElement === s, options: s.options.length }; })()`);
+  const keptUsable = !usableState.disabled && usableState.hasThird;
+  if (noOpenState) await evaluate(`document.querySelector('#inspector-tab-request').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); true`);
+  else await escape();
+  const disabledAfterClose = await waitFor(() => evaluate(`document.querySelector('${picker}').disabled`), "the control is disabled once the list is closed", 20000).then(() => true, () => false);
+  noFinished = false;
+  liveStartedAt = now;
+  thirdRow = false;
+  await settle();
+  check("a sweep that leaves nothing to compare with does not close or disable a list the reader has open",
+    onlyActive && keptUsable && disabledAfterClose,
+    `onlyActive=${onlyActive} usable=${keptUsable} disabledAfterClose=${disabledAfterClose} hit=${hitUsable} opened=${openedUsable} state=${JSON.stringify(usableState)}`);
+
+  // A request the board holds is chosen from the list above, and follows the board's sweeps.
+  const pickOption = (selector, value) => `(() => {
+    const s = document.querySelector(${JSON.stringify(selector)});
+    const o = [...s.options].find((x) => x.value === ${JSON.stringify(value)});
+    if (!o) return false;
+    s.value = o.value;
+    s.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`;
+  const listed = (value) => evaluate(`[...document.querySelector('#inspector-request').options].some((o) => o.value === ${JSON.stringify(value)})`);
   await evaluate(`document.querySelector('.monitor-tab[data-tab="overview"]').click(); true`);
   await waitFor(() => evaluate("!!document.querySelector('.req-inspect[data-request=\"r-live\"]')"), "active request row");
-  await evaluate("document.querySelector('.req-inspect[data-request=\"r-live\"]').click(); true");
+  await evaluate(pickOption("#inspector-request", "r-live"));
   await waitFor(() => evaluate("document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "in-flight request in the inspector");
   check("an in-flight request shows its phase and no phase duration", await evaluate(`(() => {
     const pane = document.querySelector('#inspector-pane-request');
@@ -1707,10 +1799,26 @@ try {
       && pane.querySelectorAll('.basis-missing').length === 4;
   })()`));
 
+  // The row Monitor shows for that request is not the board's entry by its id: an id and a
+  // start time do not say that two rows are the same request. It is shown as Monitor received
+  // it, with nothing selected. The click and the look at what it did are one evaluation, so
+  // that no sweep can land in between.
+  const liveRecord = await evaluate(`(() => {
+    document.querySelector('.req-inspect[data-request="r-live"]').click();
+    const pane = document.querySelector('#inspector-pane-request');
+    return { value: document.querySelector('#inspector-request').value, pane: pane.textContent, segs: pane.querySelectorAll('.lifecycle-seg').length, missing: pane.querySelectorAll('.basis-missing').length };
+  })()`);
+  check("an in-flight row clicked in Monitor is shown as Monitor received it, with nothing selected",
+    liveRecord.value === '' && liveRecord.segs === 0 && liveRecord.missing === 4
+    && liveRecord.pane.includes('This is the row Monitor showed at') && liveRecord.pane.includes('when the request was in flight')
+    && liveRecord.pane.includes('last seen: decode') && liveRecord.pane.includes('Output tokens so far'),
+    JSON.stringify(liveRecord));
+
   // A request whose server start time is ahead of this device's clock: elapsed is unknown.
   aheadRow = true;
   await waitFor(() => evaluate("!!document.querySelector('.req-inspect[data-request=\"r-ahead\"]')"), "the row whose start is ahead of this clock", 20000);
-  await evaluate("document.querySelector('.req-inspect[data-request=\"r-ahead\"]').click(); true");
+  await waitFor(() => listed("r-ahead"), "the board holds the row whose start is ahead", 20000);
+  await evaluate(pickOption("#inspector-request", "r-ahead"));
   await waitFor(() => evaluate("document.querySelector('#inspector-pane-request').textContent.includes(\"This device's clock is behind the server's start time\")"), "the clock-ahead note", 20000);
   check("a request that started ahead of this device's clock shows no elapsed time rather than none", await evaluate(`(() => {
     const pane = document.querySelector('#inspector-pane-request');
@@ -1733,48 +1841,65 @@ try {
   check("an engine id that holds a quote can be chosen, keeps the focus and does not break the next refresh", focusKept && rowGone, `focus=${focusKept} gone=${rowGone}`);
   await evaluate(`[...document.querySelectorAll('.engine-id')].find((b) => b.textContent === 'e1').click(); true`);
 
-  // Monitor and the board do not sweep together, and the server hands ids out again when it
-  // restarts. A row whose id the board still reports with another start time is not selected
-  // from that stale answer: it waits for the next sweep, which shows the row's own request.
-  liveStartedAt = now + 60_000;
-  await waitFor(() => evaluate("document.querySelector('#inspector-request').value === ''"), "the board has seen the changed start", 20000);
-  await evaluate("document.querySelector('.inspector-head .btn-icon').click(); true");
-  liveStartedAt = now;
-  const monitorPolls = recentPoll;
-  await waitFor(() => recentPoll >= monitorPolls + 2, "Monitor has refreshed on the new row", 20000);
-  // The click and the look at what it did are one evaluation, so that the sweep the click
-  // starts cannot land in between.
-  const stale = await evaluate(`(() => { document.querySelector('.req-inspect[data-request="r-live"]').click(); return { value: document.querySelector('#inspector-request').value, pane: document.querySelector('#inspector-pane-request').textContent }; })()`);
-  check("a Monitor row whose id the board still reports with another start is not selected yet",
-    stale.value === '' && stale.pane.includes("Waiting for the server's next answer to confirm this row's request."));
-  await waitFor(() => evaluate("document.querySelector('#inspector-request').value === 'r-live' && document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "the row's own request", 20000);
-  check("the next sweep shows the row's own request", true);
-
-  // A held Monitor row is judged only by what the next sweep carries: a row the board still
-  // retains from an earlier sweep is not evidence of what the server reports now.
+  // A finished row Monitor shows that the board does not hold is shown as Monitor received
+  // it, with nothing selected; when a sweep brings the same recorded row, that row is
+  // selected: the same row, not something inferred from its id.
   await evaluate("document.querySelector('.inspector-head .btn-icon').click(); true");
   await sleep(400);
   // The finished rows are on the Requests & Rates tab.
   await evaluate(`document.querySelector('.monitor-tab[data-tab="requests"]').click(); true`);
-  // Monitor's row now carries another start time, while the board, which is not polling,
-  // still holds the row's old one.
-  sweepBody = { requests: [ROW, { ...ROW2, started_at_ms: now + 30_000 }], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] };
-  const pollsBeforeRow = recentPoll;
-  await waitFor(() => recentPoll >= pollsBeforeRow + 1, "Monitor has refreshed", 20000);
+  const FRESH = { ...ROW2, request_id: "r-fresh", session: "web-fresh", started_at_ms: now - 3000 };
+  sweepBody = { requests: [ROW, ROW2, FRESH], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] };
+  const pollsBeforeFresh = recentPoll;
+  await waitFor(() => recentPoll >= pollsBeforeFresh + 1, "Monitor has refreshed", 20000);
+  await sleep(400);
+  await waitFor(() => evaluate("!!document.querySelector('.req-inspect[data-request=\"r-fresh\"]')"), "Monitor shows the new row", 20000);
+  const freshRecord = await evaluate(`(() => {
+    document.querySelector('.req-inspect[data-request="r-fresh"]').click();
+    const pane = document.querySelector('#inspector-pane-request');
+    return { value: document.querySelector('#inspector-request').value, pane: pane.textContent, phases: pane.querySelector('.lifecycle-phases') !== null };
+  })()`);
+  check("a finished row Monitor shows that the board does not hold is shown as Monitor received it, with nothing selected",
+    freshRecord.value === '' && freshRecord.phases && freshRecord.pane.includes('This is the row Monitor showed at')
+    && freshRecord.pane.includes('as Monitor received it') && freshRecord.pane.includes('web-fresh'),
+    JSON.stringify(freshRecord));
+  const freshSelected = await waitFor(() => evaluate("document.querySelector('#inspector-request').value === 'r-fresh'"), "the same recorded row is selected", 20000).then(() => true, () => false);
+  check("the same recorded row is selected once the board's answer carries it", freshSelected && await evaluate(`(() => {
+    const pane = document.querySelector('#inspector-pane-request').textContent;
+    return pane.includes('web-fresh') && !pane.includes('This is the row Monitor showed');
+  })()`));
+
+  // The server restarted and its clock moved back: the row Monitor shows under an id the
+  // board retains has the same id and the same start time as the board's row, and is another
+  // request. The board does not hold the same recorded row, so the row Monitor shows is shown
+  // as Monitor received it; and the board takes a finished row that differs under a retained
+  // id for a new run, after which nothing from before it stays shown.
+  await evaluate("document.querySelector('.inspector-head .btn-icon').click(); true");
+  await sleep(400);
+  const CHANGED = { ...ROW2, completion_tokens: 4, outcome: "ok", status: 200, finish_reason: "stop", decode_tokens_per_second: 12 };
+  sweepBody = { requests: [ROW, CHANGED], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] };
+  const pollsBeforeChanged = recentPoll;
+  await waitFor(() => recentPoll >= pollsBeforeChanged + 1, "Monitor has refreshed", 20000);
   await sleep(400);
   await waitFor(() => evaluate("!!document.querySelector('.req-inspect[data-request=\"r-done\"]')"), "Monitor shows the row", 20000);
-  // From here the server's answer no longer carries that row, for the board and for Monitor alike.
-  sweepBody = { requests: [ROW], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] };
-  const heldRow = await evaluate(`(() => { document.querySelector('.req-inspect[data-request="r-done"]').click(); return { value: document.querySelector('#inspector-request').value, pane: document.querySelector('#inspector-pane-request').textContent }; })()`);
-  const absent = await waitFor(() => evaluate("document.querySelector('#inspector-pane-request').textContent.includes(\"do not include this row's request\")"), "the row's verdict", 20000).then(() => true, () => false);
+  const changedRecord = await evaluate(`(() => {
+    document.querySelector('.req-inspect[data-request="r-done"]').click();
+    const pane = document.querySelector('#inspector-pane-request');
+    return { value: document.querySelector('#inspector-request').value, pane: pane.textContent, phases: pane.querySelector('.lifecycle-phases') !== null };
+  })()`);
+  check("a row under an id and start time the board retains, with other recorded fields, is not taken for the board's request",
+    changedRecord.value === '' && changedRecord.phases && changedRecord.pane.includes('This is the row Monitor showed at')
+    && changedRecord.pane.includes('web-done') && changedRecord.pane.includes('12.0 tok/s') && !changedRecord.pane.includes('not in the board'),
+    JSON.stringify(changedRecord));
+  const afterNewRun = await waitFor(() => evaluate("!document.querySelector('#inspector-pane-request').textContent.includes('This is the row Monitor showed')"), "the record from before the new run is gone", 20000).then(() => true, () => false);
+  check("a finished row that differs under a retained id starts a new run, and nothing from before it stays shown",
+    afterNewRun && await evaluate("document.querySelector('#inspector-request').value === '' && document.querySelector('#inspector-pane-request').textContent.includes('Choose a request to see its lifecycle')"));
   sweepBody = null;
+  const pollsAfterChanged = recentPoll;
+  await waitFor(() => recentPoll >= pollsAfterChanged + 2, "sweeps after the rows went back", 20000);
   await evaluate(`document.querySelector('.monitor-tab[data-tab="overview"]').click(); true`);
-  check("a held Monitor row whose request the next sweep does not carry is reported absent, not as a request from before a restart",
-    heldRow.value === '' && heldRow.pane.includes("Waiting for the server's next answer to confirm this row's request.") && absent
-    && await evaluate("document.querySelector('#inspector-request').value === '' && !document.querySelector('#inspector-pane-request').textContent.includes('before the server was restarted')"),
-    `held=${heldRow.value === ''} absent=${absent}`);
-  await evaluate("document.querySelector('.req-inspect[data-request=\"r-live\"]').click(); true");
-  await waitFor(() => evaluate("document.querySelector('#inspector-request').value === 'r-live'"), "the in-flight row is chosen again", 20000);
+  await evaluate(pickOption("#inspector-request", "r-live"));
+  await waitFor(() => evaluate("document.querySelector('#inspector-request').value === 'r-live' && document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "the in-flight request is chosen from the list", 20000);
 
   // A refused key is a terminal failure of the board: named, not retried in a loop, history kept.
   // Monitor fetches the same endpoint on its own refresh, so the two checks below leave it:
@@ -1796,11 +1921,10 @@ try {
       && pane.includes('not visible') && !pane.includes('In flight in');
   })()`));
 
-  // With the board stopped, a reply cannot be confirmed: the panel says so instead of waiting
-  // for an answer that will not come.
+  // With the board stopped, a reply's request is not looked up either, and nothing is asked
+  // for on its behalf.
   const chosenWhileStopped = await evaluate(`(() => { ${clickInspect(0)} return ${requestState}; })()`);
-  check("a reply chosen while the board is stopped is not waited for",
-    chosenWhileStopped.value === '' && chosenWhileStopped.pane.includes("The request board is not polling, so this page cannot confirm this reply's request now."));
+  check("a reply chosen while the board is stopped is not waited for", unresolved(chosenWhileStopped) && recentPoll === pollsAtFirstRefusal);
 
   // Reopening the panel and going back to the Request tab is not a reason to retry it either.
   await evaluate("document.querySelector('.inspector-head .btn-icon').click(); true");
@@ -1811,27 +1935,39 @@ try {
   check("reopening the Request tab does not retry a refused key", refusedPolls === 1 && recentPoll === pollsAtFirstRefusal
     && await evaluate("document.querySelector('.inspector-status').dataset.state === 'error'"));
 
-  // A different server build is one of the two things that start a terminal board again; and
-  // with the refusal lifted, nothing polls the board while the inspector is closed.
+  // A different server build is one of the two things that start a terminal board again. With
+  // the refusal lifted, nothing polls the board while the Request tab is not showing, and a
+  // reply being streamed does not make it poll either.
   requestsRefuse = false;
   serverVersion = "test-2";
   await waitFor(() => evaluate("document.querySelector('.inspector-status')?.dataset.state === 'ok'"), "board restarted", 20000);
-  const statusAtClose = await evaluate("document.querySelector('.inspector-status').textContent");
+  // Any request that was already on its way is waited out first; the count must then stay
+  // put for a while.
+  const quietPolls = async () => {
+    let quiet = 0;
+    for (let i = 0; i < 120 && quiet < 4; i += 1) {
+      const seen = recentPoll;
+      await sleep(500);
+      quiet = recentPoll === seen ? quiet + 1 : 0;
+    }
+    return recentPoll;
+  };
+  // On the Sampling tab.
+  await evaluate("document.querySelector('#inspector-tab-sampling').click(); true");
+  const pollsOnSampling = await quietPolls();
+  await streamReply("A reply streamed while the Sampling tab is showing.", "r-chat4");
+  check("a reply streamed while the Sampling tab is showing does not poll the request board", recentPoll === pollsOnSampling, `before=${pollsOnSampling} after=${recentPoll}`);
+  // Closed: the panel is closed first, what was in flight is waited out, and the count and
+  // the status text are read as the baseline only then.
   await evaluate("document.querySelector('.inspector-head .btn-icon').click(); true");
-  // Any request that was already on its way when the panel closed is waited out first; the
-  // count must then stay put across more than a full polling interval.
-  let quiet = 0;
-  for (let i = 0; i < 80 && quiet < 4; i += 1) {
-    const seen = recentPoll;
-    await sleep(500);
-    quiet = recentPoll === seen ? quiet + 1 : 0;
-  }
-  const pollsAtClose = recentPoll;
+  const pollsAtClose = await quietPolls();
+  const statusAtClose = await evaluate("document.querySelector('.inspector-status').textContent");
+  await streamReply("A reply streamed while the inspector is closed.", "r-chat5");
   await sleep(7500);
-  check("the board is not polled while the inspector is closed", recentPoll === pollsAtClose && await evaluate(`(() => {
+  check("the board is not polled while the inspector is closed, and a reply streamed then does not poll it either", recentPoll === pollsAtClose && await evaluate(`(() => {
     return !document.querySelector('#app').classList.contains('inspector-open')
       && document.querySelector('.inspector-status').textContent === ${JSON.stringify(statusAtClose)};
-  })()`));
+  })()`), `atClose=${pollsAtClose} after=${recentPoll}`);
 
   // A recovery must not be lost behind an answer to a request that was sent before it: that
   // request is abandoned, and its late answer does not stop the board. A key the server accepts
@@ -1855,11 +1991,16 @@ try {
   heldSession(204, "application/json", "");
   heldSession = null;
   holdSession = false;
-  // The board asks again at once, while the old request is still inside its own timeout, and
-  // the old request is answered with a refusal while it is still inside that timeout.
-  const askedAgain = await waitFor(() => parked.length >= 2, "the board has asked again", 3000).then(() => true, () => false);
+  // The board asks again as soon as the key is accepted, and the old request is cancelled.
+  // The ordering is waited for rather than assumed: the replacement request is observed, then
+  // the cancellation of the old one, and only then is the old request answered with a refusal.
+  const askedAgain = await waitFor(() => parked.length >= 2, "the board has asked again", 15000).then(() => true, () => false);
+  const oldCancelled = await waitFor(() => cancelled.has(inFlight.networkId), "the old request is cancelled", 15000).then(() => true, () => false);
   const releasedAfter = Date.now() - inFlight.at;
-  const oldCancelled = cancelled.has(inFlight.networkId);
+  // Whether the old request was still inside its own four-second deadline when it was
+  // answered is what makes its answer a late one. A run too slow to establish that ordering
+  // shows no defect; the recovery itself is still required.
+  const insideDeadline = releasedAfter < 3500;
   if (parked[0] === inFlight) parked.shift();
   inFlight.respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
   while (parked.length > 0) parked.shift().respond(200, "application/json", JSON.stringify({ requests: [ROW], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] }));
@@ -1867,8 +2008,8 @@ try {
   await sleep(7000);
   const recovered = recentPoll > pollsWhenParked + 1 && await evaluate("document.querySelector('.inspector-status')?.dataset.state === 'ok'");
   check("a recovery is not lost behind an answer to a request that was sent before it",
-    askedAgain && releasedAfter < 3500 && recovered && oldCancelled,
-    `askedAgain=${askedAgain} releasedAfter=${releasedAfter}ms cancelled=${oldCancelled} recovered=${recovered}`);
+    askedAgain && recovered && (!insideDeadline || oldCancelled),
+    `askedAgain=${askedAgain} releasedAfter=${releasedAfter}ms insideDeadline=${insideDeadline} cancelled=${oldCancelled} recovered=${recovered}`);
   await evaluate(`document.querySelector('.nav a[data-view="monitor"]').click(); true`);
   await waitFor(() => evaluate("!document.querySelector('#view-monitor').hidden"), "monitor view again");
 

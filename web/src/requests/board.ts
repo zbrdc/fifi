@@ -17,7 +17,14 @@
  * - the server numbers its requests from one when it starts, so an id
  *   can name a different request after a restart. A row whose id is
  *   already retained with another start time starts a new generation:
- *   nothing from the previous run is kept.
+ *   nothing from the previous run is kept. So does a finished row
+ *   under a retained id that differs in any recorded field from the
+ *   one retained, because a finished row is written once and does not
+ *   change while the server runs;
+ * - an id and a start time do not say that two rows are the same
+ *   request: the server's clock can move back across a restart. What
+ *   the board can say is that a row is the same recorded row as one it
+ *   holds, compared field by field, and that is all `resolve` says.
  */
 
 import type { ActiveRequest, RecentRequest, RecentRequestBody } from "../api.js";
@@ -111,9 +118,20 @@ function signatureOf(row: RecentRequest): string {
   return [identityOf(row), row.prompt_tokens, row.completion_tokens, row.status ?? ""].join("|");
 }
 
+/** A row as a string, with its fields in a fixed order, so that two rows are compared field by
+ *  field and not by the order the server happened to send the fields in. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+  if (typeof value === "object" && value !== null) {
+    const record = value as Record<string, unknown>;
+    return "{" + Object.keys(record).sort().map((key) => JSON.stringify(key) + ":" + canonical(record[key])).join(",") + "}";
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
 /** The same recorded row, compared as the server sent it. */
-function sameRow(a: RecentRequest, b: RecentRequest): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+function sameRow(a: RecentRequest | ActiveRequest, b: RecentRequest | ActiveRequest): boolean {
+  return canonical(a) === canonical(b);
 }
 
 function startOf(entry: BoardEntry): number {
@@ -237,19 +255,14 @@ export class RequestBoard {
     return this.entries.get(key) ?? null;
   }
 
-  /** The key of the retained entry that is the same finished request as `row`, or null.
-   *  A row with a server id resolves by it. A row without one (an older build) resolves by
-   *  its whole recorded content, compared as the server sent it, which does not change once
-   *  the line is written; when several retained rows are identical the one first seen is
+  /** The key of the retained entry that holds the same finished row as `row`, or null. The
+   *  whole recorded row is compared, as the server sent it, and nothing less: an id and a
+   *  start time are not identity, because the server hands ids out again when it restarts and
+   *  its clock can move back. When several retained rows are identical the one first seen is
    *  returned. */
   resolve(row: RecentRequest): string | null {
-    const id = idOf(row);
-    if (id !== null) return this.entries.has(id) ? id : null;
-    const content = JSON.stringify(row);
     for (const entry of this.entries.values()) {
-      if (entry.recent !== null && idOf(entry.recent) === null && JSON.stringify(entry.recent) === content) {
-        return entry.key;
-      }
+      if (entry.recent !== null && sameRow(entry.recent, row)) return entry.key;
     }
     return null;
   }
@@ -286,16 +299,11 @@ export class RequestBoard {
     // identity is kept after the in-flight row is gone, so the match survives the sweeps
     // between the two, and a failed one.
     const identity = identityOf(row);
-    const content = JSON.stringify(row);
     // A finished row that is already retained as the same recorded row is that request. This is
     // checked first, so that a row the server sends again cannot be taken for the request of
     // another row still in flight that happens to have the same identity.
     const same = [...this.entries.values()].find(
-      (entry) =>
-        !seen.has(entry.key) &&
-        entry.recent !== null &&
-        idOf(entry.recent) === null &&
-        JSON.stringify(entry.recent) === content
+      (entry) => !seen.has(entry.key) && entry.recent !== null && idOf(entry.recent) === null && sameRow(entry.recent, row)
     );
     if (same !== undefined) return same.key;
     // Otherwise the row is matched to the request this page saw in flight (same start, model,
@@ -313,16 +321,26 @@ export class RequestBoard {
     return `r:${signatureOf(row)}#${this.synthetic}`;
   }
 
-  /** Whether this sweep carries a row whose id is already retained with another start time. */
+  /** Whether this sweep carries a row under an id that is already retained for another request:
+   *  one with another start time, or, when the retained entry holds a finished row, a finished
+   *  row that differs from it in any recorded field. A finished row is written once and does
+   *  not change while the server runs, so a row that differs is from another run of the server. */
   private restarted(body: RecentRequestBody): boolean {
     const differs = (row: RecentRequest | ActiveRequest, entry: BoardEntry): boolean => {
       const now = startedOf(row);
       return now !== null && entry.startMs !== null && entry.startMs !== now;
     };
-    for (const row of [...(body.active ?? []), ...body.requests]) {
+    for (const row of body.active ?? []) {
       const id = idOf(row);
       const entry = id === null ? undefined : this.entries.get(id);
       if (entry !== undefined && differs(row, entry)) return true;
+    }
+    for (const row of body.requests) {
+      const id = idOf(row);
+      const entry = id === null ? undefined : this.entries.get(id);
+      if (entry === undefined) continue;
+      if (differs(row, entry)) return true;
+      if (entry.recent !== null && !sameRow(entry.recent, row)) return true;
     }
     return false;
   }

@@ -11,6 +11,7 @@
 
 import { copyText, flashCopied } from "./copy.js";
 import type { RecentRequest } from "./api.js";
+import type { MonitorInspectTarget } from "./monitor.js";
 import { SamplingForm, type InspectorEngineContext, type InspectorField } from "./drawer.js";
 import { formatBytes } from "./format.js";
 import {
@@ -22,8 +23,10 @@ import {
 } from "./requests/board.js";
 import {
   compareRequests,
+  finishedView,
   formatMs,
   formatRate,
+  lastSeenView,
   lifecycleOf,
   requestLabel,
   type LifecycleView,
@@ -54,6 +57,10 @@ export interface InspectorOptions {
 }
 
 const NARROW = "(max-width: 1179px)";
+// How long a list is remembered open where the browser cannot say whether it is: three
+// polling intervals, long enough for a reader to choose from a list that is open, short enough
+// that rows which have left the board do not stay in it for long.
+const FALLBACK_OPEN_MS = 15_000;
 
 function div(cls: string, text?: string): HTMLElement {
   const node = document.createElement("div");
@@ -99,7 +106,9 @@ function stateBadge(view: LifecycleView): HTMLElement {
           : "Stopped";
   } else {
     badge.className = "state-chip";
-    badge.textContent = "not visible";
+    // A request this page saw in flight and does not follow is named by what it last saw, not
+    // by what became of it: the page knows no more than that.
+    badge.textContent = view.phase === null ? "not visible" : `last seen: ${view.phase}`;
   }
   return badge;
 }
@@ -145,6 +154,14 @@ export class Inspector {
   // and a list that only has the focus must stay current.
   private requestPicking = false;
   private comparePicking = false;
+  // When a list was last remembered open, where the browser cannot say whether it is.
+  private pickingSince = 0;
+  // The row a reader clicked in Monitor that the board does not hold as the same recorded row.
+  // It is shown as the row Monitor received it, with nothing selected: an id and a start time
+  // do not say that two rows are the same request.
+  private record: MonitorInspectTarget | null = null;
+  private renderedRecord: string | null = null;
+  private generation = 0;
   // What the request view and the comparison were last drawn from.
   private renderedKey: string | null = null;
   private renderedRecent: RecentRequest | null = null;
@@ -279,24 +296,32 @@ export class Inspector {
     // closes, whichever way it was closed. Where the browser reports `:open`, closing needs no
     // event at all: the next refresh asks the list itself.
     const watchPicking = (select: HTMLSelectElement, isPicking: () => boolean, set: (picking: boolean) => void): void => {
-      let closesOnClick = false;
+      // True from the press that opens a list until the click that belongs to that same press.
+      let opening = false;
       const closed = (): void => {
         set(false);
         this.refresh();
       };
       select.addEventListener("pointerdown", () => {
         // A press on a list that is open closes it; a press on a closed one opens it.
-        closesOnClick = isPicking();
+        opening = !isPicking();
         set(true);
       });
       select.addEventListener("click", () => {
-        if (!closesOnClick) return;
-        closesOnClick = false;
-        closed();
+        if (opening) {
+          opening = false;
+          return;
+        }
+        // Any later click on the list comes with choosing from it, whether or not the choice
+        // changed anything: the list is closed.
+        if (isPicking()) closed();
       });
       select.addEventListener("keydown", (e) => {
-        if (e.key === " " || (e.altKey && e.key.startsWith("Arrow"))) set(true);
-        else if (e.key === "F4") {
+        if (e.key === " " || (e.altKey && e.key === "ArrowDown")) set(true);
+        else if (e.altKey && e.key === "ArrowUp") {
+          // Alt+Up closes a list on the browsers that open one with Alt+Down.
+          if (isPicking()) closed();
+        } else if (e.key === "F4") {
           // F4 opens a closed list and closes an open one.
           if (isPicking()) closed();
           else set(true);
@@ -314,6 +339,7 @@ export class Inspector {
       () => this.isPicking(this.requestSelect, this.requestPicking),
       (picking) => {
         this.requestPicking = picking;
+        if (picking) this.pickingSince = performance.now();
       }
     );
     watchPicking(
@@ -321,6 +347,7 @@ export class Inspector {
       () => this.isPicking(this.compareSelect, this.comparePicking),
       (picking) => {
         this.comparePicking = picking;
+        if (picking) this.pickingSince = performance.now();
       }
     );
     // A press that reaches the page from anywhere but a list is a press made with no list
@@ -335,9 +362,17 @@ export class Inspector {
     this.setTab(this.tab, false);
     this.selection.subscribe(() => {
       this.note = null;
+      this.record = null;
       this.refresh();
     });
-    this.board.subscribe(() => this.refresh());
+    this.board.subscribe((snapshot) => {
+      // The server's ids started again: a row Monitor showed before that is from another run.
+      if (snapshot.generation !== this.generation) {
+        this.generation = snapshot.generation;
+        this.record = null;
+      }
+      this.refresh();
+    });
     this.refresh();
   }
 
@@ -368,6 +403,7 @@ export class Inspector {
   open(opts: { tab?: InspectorTab; focusField?: InspectorField; requestKey?: string | null; note?: string } = {}): void {
     if (opts.requestKey !== undefined) this.selection.selectRequest(opts.requestKey);
     this.note = opts.note ?? null;
+    this.record = null;
     if (opts.tab !== undefined) this.setTab(opts.tab, false);
     if (!this.isOpen) {
       const active = document.activeElement;
@@ -398,6 +434,20 @@ export class Inspector {
   setNote(note: string | null): void {
     this.note = note;
     this.refresh();
+  }
+
+  /** Shows a row the reader clicked in Monitor that the board does not hold as the same
+   *  recorded row. Nothing is selected: the row is shown as Monitor received it. */
+  showRecord(target: MonitorInspectTarget): void {
+    this.record = target;
+    this.note = null;
+    this.refresh();
+  }
+
+  /** The finished row currently shown as a Monitor record, for the shell to match against the
+   *  board when a sweep brings the same row. */
+  shownFinishedRow(): RecentRequest | null {
+    return this.record !== null && this.record.kind === "finished" ? this.record.row : null;
   }
 
   private syncBackdrop(): void {
@@ -490,7 +540,15 @@ export class Inspector {
   }
 
   private isPicking(select: HTMLSelectElement, remembered: boolean): boolean {
-    return Inspector.tellsOpen ? select.matches(":open") : remembered;
+    if (Inspector.tellsOpen) return select.matches(":open");
+    if (!remembered) return false;
+    if (performance.now() - this.pickingSince < FALLBACK_OPEN_MS) return true;
+    // Choosing the option that is already selected dismisses a list without any event reaching
+    // the page, so what the page remembers is only good for a while: after that the list is
+    // treated as closed, and rows that have left are taken out of it.
+    this.requestPicking = false;
+    this.comparePicking = false;
+    return false;
   }
 
   /** Brings a list that may be open up to date without rebuilding it: nothing is taken out. */
@@ -519,6 +577,8 @@ export class Inspector {
     // left the board are taken out once the list is known to be closed.
     const requestPicking = this.isPicking(this.requestSelect, this.requestPicking);
     const comparePicking = this.isPicking(this.compareSelect, this.comparePicking);
+    this.requestPicking = requestPicking;
+    this.comparePicking = comparePicking;
     const options = snapshot.entries.map((entry) => [entry.key, this.labelOf(entry, now)] as const);
     const signature = JSON.stringify([options, selection.requestKey]);
     const requestInBoard = selection.requestKey !== null && options.some(([key]) => key === selection.requestKey);
@@ -559,7 +619,9 @@ export class Inspector {
       this.compareSelect.add(option(selection.compareKey, compareInBoard ? "Compared request" : "Compared request (not in the board)"));
     }
     this.compareSelect.value = selection.compareKey ?? "";
-    this.compareSelect.disabled = others.length === 0 && selection.compareKey === null;
+    // A list that may be open is not disabled under the reader's hand either: a sweep that
+    // leaves nothing to compare with must not close the list they are choosing from.
+    if (!comparePicking) this.compareSelect.disabled = others.length === 0 && selection.compareKey === null;
   }
 
   private renderBody(selection: Selection, now: number): void {
@@ -577,14 +639,35 @@ export class Inspector {
     ) {
       return;
     }
+    const record = key === null ? this.record : null;
+    const recordKey = record === null ? null : JSON.stringify(record);
+    if (recordKey !== null && recordKey === this.renderedRecord && this.body.childElementCount > 0) return;
+    this.renderedRecord = recordKey;
     this.renderedKey = key;
     this.renderedRecent = entry?.recent ?? null;
     this.body.replaceChildren();
+    if (record !== null) {
+      // The row as Monitor received it, with nothing selected and nothing inferred.
+      const finished = record.kind === "finished";
+      const view = finished ? finishedView(record.row) : lastSeenView(record.row);
+      const at = new Date(record.seenAtMs).toLocaleTimeString();
+      this.body.append(
+        this.summary(finished ? record.row : null, view),
+        this.lifecycle(view),
+        div(
+          "panel-hint",
+          finished
+            ? `This is the row Monitor showed at ${at}, as Monitor received it. The request board does not hold the same row, so nothing is selected; if the board's next answer carries the same row, it is selected.`
+            : `This is the row Monitor showed at ${at}, when the request was in flight. The request board does not hold the same row, and an id and a start time do not say that two rows are the same request, so this page does not follow this request: nothing is selected, and what became of it is not known here.`
+        )
+      );
+      return;
+    }
     if (key === null) {
       this.body.append(
         div(
           "panel-hint",
-          "Choose a request to see its lifecycle. A reply in Chat, a row in Monitor and the list above all select the same request."
+          "Choose a request to see its lifecycle. A row in Monitor and the list above select the same request."
         )
       );
       if (this.note !== null) this.body.append(div("panel-hint", this.note));
@@ -600,10 +683,10 @@ export class Inspector {
       return;
     }
     const view = lifecycleOf(entry, now);
-    this.body.append(this.summary(entry, view), this.lifecycle(view));
+    this.body.append(this.summary(entry.recent, view), this.lifecycle(view));
   }
 
-  private summary(entry: BoardEntry, view: LifecycleView): HTMLElement {
+  private summary(row: RecentRequest | null, view: LifecycleView): HTMLElement {
     const card = div("inspector-card");
     const head = div("inspector-card-head");
     const h3 = document.createElement("h3");
@@ -645,8 +728,12 @@ export class Inspector {
       }
       fact(dl, "Prompt tokens", view.promptTokens === null ? "—" : String(view.promptTokens));
       fact(dl, "Output tokens so far", view.completionTokens === null ? "—" : String(view.completionTokens));
+    } else if (view.state === "lost" && view.phase !== null) {
+      // What the row Monitor showed said, and nothing about what followed.
+      fact(dl, "Last seen in", view.phase);
+      fact(dl, "Prompt tokens", view.promptTokens === null ? "—" : String(view.promptTokens));
+      fact(dl, "Output tokens so far", view.completionTokens === null ? "—" : String(view.completionTokens));
     }
-    const row = entry.recent;
     if (row !== null && row.prefill_bank_passes != null) {
       const up = row.prefill_bank_upload_bytes;
       fact(
@@ -767,11 +854,10 @@ export class Inspector {
   private renderCompare(selection: Selection, now: number): void {
     if (selection.requestKey === null || selection.compareKey === null) {
       // No comparison is chosen. That is not a comparison whose request has gone missing:
-      // there is nothing to draw and nothing to remember.
-      if (this.renderedCompare[0] !== null || this.renderedCompare[1] !== null) {
-        this.renderedCompare = [null, null];
-        this.compareHost.replaceChildren();
-      }
+      // there is nothing to draw and nothing to remember. Whatever the pane still holds is
+      // cleared, a warning about a comparison that has gone missing included.
+      this.renderedCompare = [null, null];
+      this.compareHost.replaceChildren();
       return;
     }
     const a = this.board.get(selection.requestKey);

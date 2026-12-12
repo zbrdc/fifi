@@ -130,29 +130,51 @@ function finishedPhases(row: RecentRequest): PhaseView[] {
 }
 
 /** The lifecycle of one retained request, as this page can know it at `nowMs`. */
+/** What is known about a finished request, as the server's finished row reports it. */
+export function finishedView(row: RecentRequest): LifecycleView {
+  return {
+    ...EMPTY,
+    state: "finished",
+    phases: finishedPhases(row),
+    ttftMs: finite(row.time_to_first_token_ms),
+    decodeRate: finite(row.decode_tokens_per_second),
+    outcome: row.outcome,
+    errorCode: row.error_code,
+    status: row.status,
+    finishReason: row.finish_reason ?? null,
+    model: row.model,
+    engine: row.engine ?? null,
+    session: row.session ?? null,
+    startedAtMs: finite(row.started_at_ms),
+    stream: row.stream,
+    promptTokens: row.prompt_tokens,
+    reusedTokens: row.reused_tokens,
+    completionTokens: row.completion_tokens,
+  };
+}
+
+/** What is known about a request that was in flight when this page last saw it and that this
+ *  page does not follow: the facts of the row it last saw, and a hole for everything else.
+ *  The request may still be running, or may have ended since: nothing here says which. */
+export function lastSeenView(row: ActiveRequest): LifecycleView {
+  return {
+    ...EMPTY,
+    state: "lost",
+    phase: row.phase,
+    phases: holes("this page saw the request in flight and does not follow it, so no phase duration is known"),
+    model: row.model,
+    engine: row.engine ?? null,
+    session: row.session ?? null,
+    startedAtMs: finite(row.started_at_ms),
+    promptTokens: row.prompt_tokens,
+    completionTokens: row.completion_tokens,
+  };
+}
+
+/** The lifecycle of one retained request, as this page can know it at `nowMs`. */
 export function lifecycleOf(entry: BoardEntry, nowMs: number): LifecycleView {
   const row = entry.recent;
-  if (entry.state === "finished" && row !== null) {
-    return {
-      ...EMPTY,
-      state: "finished",
-      phases: finishedPhases(row),
-      ttftMs: finite(row.time_to_first_token_ms),
-      decodeRate: finite(row.decode_tokens_per_second),
-      outcome: row.outcome,
-      errorCode: row.error_code,
-      status: row.status,
-      finishReason: row.finish_reason ?? null,
-      model: row.model,
-      engine: row.engine ?? null,
-      session: row.session ?? null,
-      startedAtMs: finite(row.started_at_ms),
-      stream: row.stream,
-      promptTokens: row.prompt_tokens,
-      reusedTokens: row.reused_tokens,
-      completionTokens: row.completion_tokens,
-    };
-  }
+  if (entry.state === "finished" && row !== null) return finishedView(row);
   const active = entry.active;
   if (entry.state === "active" && active !== null) {
     const started = finite(active.started_at_ms);

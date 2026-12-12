@@ -4,8 +4,10 @@ import type { ActiveRequest, RecentRequest } from "../api.js";
 import type { BoardEntry } from "./board.js";
 import {
   compareRequests,
+  finishedView,
   formatMs,
   formatRate,
+  lastSeenView,
   lifecycleOf,
   requestLabel,
   type LifecycleView,
@@ -192,4 +194,30 @@ test("a request is named by what it is and how it ended", () => {
   strictEqual(requestLabel(stopped), "fake · cancelled");
   const lost: LifecycleView = lifecycleOf(finished(null), 5_000);
   strictEqual(requestLabel(lost), "request · no longer visible to this page");
+});
+
+test("a finished row's view is the same whether it comes from the board or on its own", () => {
+  const entry = { state: "finished", recent: row, active: null } as unknown as BoardEntry;
+  deepStrictEqual(finishedView(row), lifecycleOf(entry, 5_000));
+});
+
+test("a row this page saw in flight and does not follow shows what it last saw, and nothing more", () => {
+  const view = lastSeenView(inFlight);
+  strictEqual(view.state, "lost");
+  strictEqual(view.phase, inFlight.phase);
+  strictEqual(view.model, inFlight.model);
+  strictEqual(view.engine, inFlight.engine);
+  strictEqual(view.startedAtMs, inFlight.started_at_ms);
+  strictEqual(view.promptTokens, inFlight.prompt_tokens);
+  strictEqual(view.completionTokens, inFlight.completion_tokens);
+  // How it went on is not known: no duration, no outcome, no elapsed time.
+  for (const phase of view.phases) {
+    strictEqual(phase.ms, null);
+    strictEqual(phase.measured, false);
+  }
+  strictEqual(view.elapsedMs, null);
+  strictEqual(view.outcome, null);
+  strictEqual(view.status, null);
+  strictEqual(view.ttftMs, null);
+  strictEqual(view.decodeRate, null);
 });
