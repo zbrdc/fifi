@@ -134,6 +134,21 @@ function sameRow(a: RecentRequest | ActiveRequest, b: RecentRequest | ActiveRequ
   return canonical(a) === canonical(b);
 }
 
+/** Whether an in-flight row can be the in-flight row of a finished row: every field the two rows
+ *  both carry is equal. The server's in-flight row and its finished row come from one request
+ *  record, so the row that is still listed when the line is written carries the finished row's
+ *  model, engine, session, token counts and start time. */
+function lingers(row: ActiveRequest, recent: RecentRequest): boolean {
+  return (
+    row.model === recent.model &&
+    (row.engine ?? null) === (recent.engine ?? null) &&
+    (row.session ?? null) === (recent.session ?? null) &&
+    row.prompt_tokens === recent.prompt_tokens &&
+    row.completion_tokens === recent.completion_tokens &&
+    row.started_at_ms === (recent.started_at_ms ?? null)
+  );
+}
+
 function startOf(entry: BoardEntry): number {
   return entry.startMs ?? entry.firstSeenMs;
 }
@@ -141,6 +156,9 @@ function startOf(entry: BoardEntry): number {
 export class RequestBoard {
   private readonly entries = new Map<string, BoardEntry>();
   private activeKeys: string[] = [];
+  /** Ids under which the last sweep carried an in-flight row that could be the in-flight row of
+   *  the finished request retained under that id. */
+  private doubted = new Set<string>();
   private recentKeys: string[] = [];
   private checkedAt = 0;
   private error: string | null = null;
@@ -161,7 +179,11 @@ export class RequestBoard {
     // The server numbers its requests from one when it starts. A row whose id is already
     // retained with another start time is a different request: the server was restarted, and
     // nothing retained from its previous run may be merged with, or shown beside, the new one.
-    if (this.restarted(body)) this.reset();
+    const judged = this.judge(body);
+    if (judged.restart) this.reset();
+    // An id in doubt keeps the finished row it has: the in-flight row is not shown beside it,
+    // and the doubt does not outlive the sweep that raised it.
+    this.doubted = judged.restart ? new Set<string>() : judged.doubted;
     const seen = new Set<string>();
     const seenActive = new Set<string>();
     const activeKeys: string[] = [];
@@ -172,7 +194,7 @@ export class RequestBoard {
       const id = idOf(row);
       // The server never publishes an in-flight row without an id; such a row could not be
       // followed, so it is not shown.
-      if (id === null) continue;
+      if (id === null || this.doubted.has(id)) continue;
       const before = this.entries.get(id);
       this.entries.set(id, {
         key: id,
@@ -322,27 +344,35 @@ export class RequestBoard {
     return `r:${signatureOf(row)}#${this.synthetic}`;
   }
 
-  /** Whether this sweep carries a row under an id that is already retained for another request:
-   *  one with another start time, or, when the retained entry holds a finished row, an
-   *  in-flight row or a finished row that differs from it in any recorded field. A finished
-   *  row is written once and does not change while the server runs, and a request that has
-   *  one is not in flight again under the same id, so either is from another run of the
-   *  server.
+  /** Judges a sweep against what is retained: whether it carries a row under an id that is
+   *  already retained for another request, and which ids it leaves in doubt.
+   *
+   *  A row with another start time is another request: the server was restarted, and nothing
+   *  retained from its previous run may be merged with, or shown beside, the new one. So is a
+   *  finished row that differs from the retained one in any recorded field, since a finished
+   *  row is written once and does not change while the server runs.
    *
    *  One sweep can carry a request as in flight and finished at once: the server pushes the
    *  finished row before it takes the request out of the in-flight list, and reads the two
    *  lists one after the other. An in-flight row that comes with a finished row under its id is
    *  that overlap, not another run, and the rules for the finished row decide.
    *
-   *  The server takes the in-flight row out in the same call that pushes the finished line
-   *  (engine/src/server/reqlog.rs, `write`), so an in-flight row does not outlive the finished
-   *  row in the ring: a sweep that carries an in-flight row alone under an id whose finished row
-   *  this page retains is from another run. */
-  private restarted(body: RecentRequestBody): boolean {
+   *  An in-flight row alone under an id whose finished row this page retains is ambiguous. The
+   *  server pushes the finished line and takes the in-flight row out in two steps under two
+   *  locks (engine/src/server/reqlog.rs, `write`); a writer delayed between them leaves the
+   *  row in the in-flight list while other completions push its finished line out of the ring.
+   *  The page then sees that request's own in-flight row, with no finished row beside it. It
+   *  can also be a request of another run whose id, start time and recorded fields all
+   *  coincide. A row that differs from the retained finished row in a recorded field cannot be
+   *  that request's, and is another run at once. A row that matches it is held for one sweep:
+   *  the retained finished row stands and nothing is cleared; if the next sweep still carries
+   *  that row, it is another run, and the board empties itself. */
+  private judge(body: RecentRequestBody): { restart: boolean; doubted: Set<string> } {
     const differs = (row: RecentRequest | ActiveRequest, entry: BoardEntry): boolean => {
       const now = startedOf(row);
       return now !== null && entry.startMs !== null && entry.startMs !== now;
     };
+    const doubted = new Set<string>();
     const finishedIds = new Set<string>();
     for (const row of body.requests) {
       const id = idOf(row);
@@ -353,22 +383,25 @@ export class RequestBoard {
       if (id === null) continue;
       const entry = this.entries.get(id);
       if (entry === undefined) continue;
-      if (differs(row, entry)) return true;
-      if (entry.recent !== null && !finishedIds.has(id)) return true;
+      if (differs(row, entry)) return { restart: true, doubted };
+      if (entry.recent === null || finishedIds.has(id)) continue;
+      if (!lingers(row, entry.recent) || this.doubted.has(id)) return { restart: true, doubted };
+      doubted.add(id);
     }
     for (const row of body.requests) {
       const id = idOf(row);
       const entry = id === null ? undefined : this.entries.get(id);
       if (entry === undefined) continue;
-      if (differs(row, entry)) return true;
-      if (entry.recent !== null && !sameRow(entry.recent, row)) return true;
+      if (differs(row, entry)) return { restart: true, doubted };
+      if (entry.recent !== null && !sameRow(entry.recent, row)) return { restart: true, doubted };
     }
-    return false;
+    return { restart: false, doubted };
   }
 
   /** Empties the board: nothing retained from the server's previous run is kept. */
   private reset(): void {
     this.entries.clear();
+    this.doubted.clear();
     this.activeKeys = [];
     this.recentKeys = [];
     this.generation += 1;

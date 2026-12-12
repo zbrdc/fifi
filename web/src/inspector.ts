@@ -433,8 +433,11 @@ export class Inspector {
         : engineId === null
           ? "Engine: none selected"
           : `Engine: ${engineId} · not in the server's last snapshot`;
-    this.syncPickers(snapshot, selection, now);
+    // The body is rebuilt first: it stands above the comparison list, and a list that is open is
+    // fitted to where its button stands once the body has its new height, not to where it stood
+    // before.
     this.renderBody(selection, now);
+    this.syncPickers(snapshot, selection, now);
     this.renderCompare(selection, now);
     this.renderStatus(snapshot);
   }

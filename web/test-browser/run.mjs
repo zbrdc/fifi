@@ -121,6 +121,10 @@ let recentPoll = 0;
 let holdLogs = false;
 const heldLogs = [];
 let rowsWhileLogsHeld = false;
+// Answers the test releases by hand, so that one board sweep is taken at a time.
+let parkTag = null;
+let parkCount = 0;
+const parkedTagged = [];
 // One refresh is dated on purpose: its in-flight row carries a token count that no other
 // refresh reports, and its answer is marked.
 let datedTokens = 0;
@@ -439,7 +443,12 @@ try {
         // while one is running and nothing else asks for rows while the panel is closed.
         if (datedTokens > 0 && heldLogs.length > 0) rowsWhileLogsHeld = true;
         const mark = datedTokens > 0 ? [{ name: "X-Fifi-Test-Mark", value: String(datedTokens) }] : [];
-        if (requestsRefuse) {
+        if (parkTag !== null && sweepBody !== null) {
+          const tag = `${parkTag}-${(parkCount += 1)}`;
+          // The body is the one the sweep was parked with, whatever the test serves afterwards.
+          const parkedBody = sweepBody;
+          parkedTagged.push({ tag, release: () => respond(200, "application/json", JSON.stringify(parkedBody), [{ name: "X-Fifi-Test-Mark", value: tag }]) });
+        } else if (requestsRefuse) {
           refusedPolls += 1;
           if (refusedPolls === 1) pollsAtFirstRefusal = recentPoll;
           respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
@@ -504,9 +513,8 @@ try {
       window.__chatStream = null;
       window.__chatGen = 0;
       window.__boardReads = 0;
-      window.__rowsMark = '';
-      window.__rowsDeliveredAt = 0;
-      window.__rowsAckAt = 0;
+      window.__marks = [];
+      window.__parsedAt = {};
       window.__lateRefusal = false;
       window.__late = null;
       window.__lateAt = null;
@@ -534,12 +542,11 @@ try {
           result.then((res) => {
             const mark = res.headers.get("x-fifi-test-mark");
             if (mark) {
-              // When the marked answer reached the page, and that the page was not stalled
-              // right after it: the product dates the row between the two.
-              window.__rowsMark = mark;
-              window.__rowsDeliveredAt = Date.now();
-              window.__rowsAckAt = 0;
-              setTimeout(() => { window.__rowsAckAt = Date.now(); }, 0);
+              window.__marks.push(mark);
+              // When the product has parsed this answer: what it does with the answer, and the
+              // time it reads for a row, follow in the same task.
+              const realJson = res.json.bind(res);
+              res.json = () => realJson().then((body) => { window.__parsedAt[mark] = Date.now(); return body; });
             }
             res.clone().text().then(() => { window.__boardReads += 1; }, () => {});
           }, () => {});
@@ -1966,6 +1973,32 @@ try {
     && manyRowsState.open && manyRowsState.up && manyRowsState.rows > 100 && manyRowsState.inside && manyRowsState.first && manyRowsState.last,
     JSON.stringify({ underTop, wantedShort, shortRoom, fewRowsState, manyRowsState }));
   await waitFor(() => evaluate("window.__rows('inspector-compare').length > 100"), "the comparison list is long", 20000);
+  // An open list is fitted again when the page around it changes its shape with nothing
+  // scrolled: the request chosen above it is dropped when the board empties itself, the body
+  // under it collapses, and the comparison button moves up.
+  await send("Emulation.setDeviceMetricsOverride", { width: 780, height: 420, deviceScaleFactor: 1, mobile: false });
+  await sleep(400);
+  await ensureOpen();
+  // The board keeps its newest rows, so with the flood on the finished request to choose is one
+  // of the flood's, not the row that started the list.
+  const finishedKey = await evaluate("window.__rows('inspector-request').find((v) => v.startsWith('r-flood-')) ?? 'r-done'");
+  await evaluate(`window.__pick('inspector-request', ${JSON.stringify(finishedKey)})`);
+  await waitFor(() => evaluate(`window.__chosen('inspector-request') === ${JSON.stringify(finishedKey)} && !!document.querySelector('#inspector-pane-request .outcome-badge')`), "a finished request is chosen", 20000);
+  const openedBody = (await pressAt("document.querySelector('#inspector-compare')", 'end')) && (await evaluate("document.querySelector('#inspector-compare').getAttribute('aria-expanded') === 'true'"));
+  const beforeCollapse = await evaluate("window.__listState('inspector-compare')");
+  liveStartedAt = now + 1;
+  await waitFor(() => evaluate("window.__chosen('inspector-request') === '' && document.querySelector('#inspector-pane-request').textContent.includes('Choose a request to see its lifecycle')"), "the board emptied itself and the body collapsed", 20000);
+  await sleep(300);
+  const afterCollapse = await evaluate("window.__listState('inspector-compare')");
+  if (await evaluate("document.querySelector('#inspector-compare').getAttribute('aria-expanded') === 'true'")) await key("Escape", "Escape", 27);
+  liveStartedAt = now;
+  const fromCollapse = recentPoll;
+  await waitFor(() => recentPoll >= fromCollapse + 2, "sweeps after the collapse", 20000);
+  check("an open list is fitted again when the body above it changes its height with nothing scrolled",
+    openedBody && beforeCollapse.open && beforeCollapse.up && beforeCollapse.inside
+    && (!afterCollapse.open || (afterCollapse.inside && afterCollapse.first && afterCollapse.last)),
+    JSON.stringify({ beforeCollapse, afterCollapse }));
+
   // The window is short, so that the pane is short enough for its button to travel from the
   // bottom of the pane to its top. The list is opened with the button at the bottom, where it
   // opens upward; the pane is then scrolled toward its end with the wheel over the pane's own
@@ -2085,9 +2118,20 @@ try {
   // seconds, with that probe's deadline held so that a slow machine cannot turn the hold into a
   // timeout of the product's; and its in-flight row carries a token count that no other refresh
   // reports, so that the row drawn from that refresh, and only that row, is the one clicked.
-  // The row counts only if it was asked for while that refresh's log probe was held.
+  // The row counts only if it was asked for while that refresh's log probe was held. The page
+  // records when the product has parsed the answer (the time it reads for the row follows in
+  // the same task) and when that row is first drawn.
   await evaluate("document.querySelector('.inspector-head .btn-icon').click(); true");
   await sleep(1500);
+  await evaluate(`(() => {
+    window.__drawnAt = 0;
+    new MutationObserver(() => {
+      if (window.__drawnAt !== 0) return;
+      const row = document.querySelector('.req-inspect[data-request="r-live"]')?.closest('tr');
+      if (row && row.textContent.includes('4321')) window.__drawnAt = Date.now();
+    }).observe(document.body, { childList: true, subtree: true, characterData: true });
+    return true;
+  })()`);
   datedTokens = 4321;
   holdLogs = true;
   rowsWhileLogsHeld = false;
@@ -2102,23 +2146,15 @@ try {
     const row = document.querySelector('.req-inspect[data-request="r-live"]')?.closest('tr');
     if (!row || !row.textContent.includes('4321')) return null;
     row.querySelector('.req-inspect').click();
-    return {
-      at: Date.now(),
-      pane: document.querySelector('#inspector-pane-request').textContent,
-      mark: window.__rowsMark,
-      delivered: window.__rowsDeliveredAt,
-      ack: window.__rowsAckAt,
-    };
+    return { pane: document.querySelector('#inspector-pane-request').textContent, parsedAt: window.__parsedAt['4321'] ?? 0, drawnAt: window.__drawnAt };
   })()`), "Monitor has drawn the row of the held refresh", 20000);
-  // The row must have been drawn seconds after its answer reached the page (the refresh was
-  // held), and the page must not have been stalled when the answer arrived; else the time the
-  // product read for the row is not established, and the run is unsettled, not failed. The
-  // record's time is then the time of that answer: between its arrival and two seconds later,
-  // as the browser formats it.
-  const datedExpected = JSON.parse(await evaluate(`JSON.stringify([0, 1000, 2000].map((ms) => new Date(${dated.delivered} + ms).toLocaleTimeString()))`));
-  const datedSettled = dated.mark === '4321' && dated.delivered > 0 && dated.ack >= dated.delivered
-    && dated.ack - dated.delivered <= 1000 && dated.at - dated.delivered >= 3000;
+  // The refresh must have been drawn seconds after the answer was parsed, else the hold did not
+  // separate the two and the run is unsettled, not failed. The record's time is then the second
+  // in which the answer was parsed: the product reads the time in the task that parses it, so
+  // only a second boundary can fall between the two readings.
+  const datedSettled = dated.parsedAt > 0 && dated.drawnAt >= dated.parsedAt + 3000;
   if (!datedSettled) unsettle("the held refresh's row time", JSON.stringify(dated));
+  const datedExpected = JSON.parse(await evaluate(`JSON.stringify([0, 1000].map((ms) => new Date(${dated.parsedAt} + ms).toLocaleTimeString()))`));
   check("a row Monitor received is dated by the fetch that carried it, not by the end of a slow refresh",
     datedSettled && datedExpected.some((time) => dated.pane.includes('This is the row Monitor showed at ' + time)),
     `expected one of ${datedExpected.join(' / ')} :: ${JSON.stringify(dated)}`);
@@ -2214,31 +2250,192 @@ try {
   // The server pushes a request's finished row before it takes the request out of the in-flight
   // list, and reads the two lists one after the other: a sweep can carry the same request as in
   // flight and finished, and the next sweep can carry both again. That is one request finishing,
-  // not a new run. Monitor is paused, so that the only sweeps are the board's, and the page
-  // counts the row answers it has read; the chosen request must be shown as finished, and stay
-  // chosen through a third sweep.
+  // not a new run. Monitor is paused and a refresh that was already running has finished, so
+  // that every answer from here is the board's. Each answer is parked and released by hand, and
+  // the page says when the board has parsed it: that is one board sweep taken in.
   await evaluate(`document.querySelector('.monitor-pause').click(); true`);
   await waitFor(() => evaluate("document.querySelector('.monitor-pause').getAttribute('aria-pressed') === 'true'"), "Monitor is paused", 5000);
-  const OVERLAP = { ...ROW, request_id: "r-live", session: "web-live", started_at_ms: liveStartedAt };
-  sweepBody = { requests: [ROW, OVERLAP], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] };
-  const readsBeforeOverlap = await evaluate("window.__boardReads");
-  await waitFor(() => evaluate(`window.__boardReads >= ${readsBeforeOverlap} + 2`), "two board sweeps that each carry the request twice", 20000);
-  await waitFor(() => evaluate("window.__chosen('inspector-request') === 'r-live' && !!document.querySelector('#inspector-pane-request .outcome-badge')"), "the chosen request is shown as finished", 20000);
-  await waitFor(() => evaluate(`window.__boardReads >= ${readsBeforeOverlap} + 3`), "a third board sweep that carries the request twice", 20000);
-  const overlap = await evaluate(`(() => ({ chosen: window.__chosen('inspector-request'), rows: window.__rows('inspector-request'), finished: !!document.querySelector('#inspector-pane-request .outcome-badge'), pane: document.querySelector('#inspector-pane-request').textContent }))()`);
+  await sleep(3000);
+  parkTag = "overlap";
+  parkCount = 0;
+  parkedTagged.length = 0;
+  const takeSweep = async (label) => {
+    await waitFor(() => parkedTagged.length > 0, `the board asks for ${label}`, 20000);
+    const { tag, release } = parkedTagged.shift();
+    release();
+    await waitFor(() => evaluate(`(window.__parsedAt[${JSON.stringify(tag)}] ?? 0) > 0`), `the board has taken ${label} in`, 10000);
+    await sleep(150);
+    return tag;
+  };
+  const chosen = () => evaluate(`(() => ({ chosen: window.__chosen('inspector-request'), rows: window.__rows('inspector-request'), finished: !!document.querySelector('#inspector-pane-request .outcome-badge'), pane: document.querySelector('#inspector-pane-request').textContent }))()`);
+  const liveActive = { ...ACTIVE, started_at_ms: liveStartedAt };
+  // The finished row of the request the board has been following: one record with its in-flight
+  // row, so the two agree in every field they both carry.
+  const liveFinished = { ...ROW, request_id: "r-live", model: ACTIVE.model, engine: ACTIVE.engine, session: ACTIVE.session, prompt_tokens: ACTIVE.prompt_tokens, completion_tokens: ACTIVE.completion_tokens, started_at_ms: liveStartedAt };
+  sweepBody = { requests: [ROW, liveFinished], active: [liveActive] };
+  await takeSweep("the first overlapping sweep");
+  await waitFor(() => evaluate("window.__chosen('inspector-request') === 'r-live' && !!document.querySelector('#inspector-pane-request .outcome-badge')"), "the chosen request is shown as finished", 10000);
+  await takeSweep("the second overlapping sweep");
+  await takeSweep("the third overlapping sweep");
+  const overlap = await chosen();
   check("two sweeps that each carry a request as in flight and finished are one request, not a new run",
     overlap.chosen === 'r-live' && overlap.rows.includes('r-live') && overlap.finished
     && !overlap.pane.includes('Choose a request to see its lifecycle') && !overlap.pane.includes('In flight in decode'), JSON.stringify(overlap));
+  // The overlap is over, and the finished row has left the server's ring while the in-flight row
+  // is still listed: the page sees the request's own in-flight row with no finished row beside
+  // it. That is ambiguous, so nothing is cleared; when the row is gone in the next sweep, the
+  // retained finished row stands.
+  sweepBody = { requests: [ROW], active: [liveActive] };
+  await takeSweep("the sweep that carries the in-flight row alone");
+  const lingering = await chosen();
+  check("an in-flight row that can be the retained request's own row is held in doubt, and nothing is cleared",
+    lingering.chosen === 'r-live' && lingering.finished && lingering.rows.includes('r-live'), JSON.stringify(lingering));
+  sweepBody = { requests: [ROW], active: [] };
+  await takeSweep("the sweep in which the row is gone");
+  const stood = await chosen();
+  check("a request whose in-flight row was listed for one sweep after its finished row stands as finished",
+    stood.chosen === 'r-live' && stood.finished && stood.rows.includes('r-live'), JSON.stringify(stood));
+  // The same row in two consecutive sweeps is another run of the server: a request that has a
+  // finished row is not in flight under its id for longer than a writer's pause.
+  sweepBody = { requests: [ROW], active: [liveActive] };
+  await takeSweep("the first sweep of a row that stays");
+  const beforeRestart = await chosen();
+  await takeSweep("the second sweep of a row that stays");
+  await waitFor(() => evaluate("window.__chosen('inspector-request') === '' && document.querySelector('#inspector-pane-request').textContent.includes('Choose a request to see its lifecycle')"), "the board emptied itself", 10000);
+  const restarted = await chosen();
+  check("an in-flight row that matches the retained finished row in two consecutive sweeps is a new run",
+    beforeRestart.chosen === 'r-live' && restarted.chosen === '' && restarted.rows.includes('r-live'), JSON.stringify({ beforeRestart, restarted }));
+  // Nothing is left parked: an answer the board asked for after the last sweep taken by hand is
+  // released with the body it was parked with, and the board goes back to the server's own rows.
+  parkTag = null;
   sweepBody = null;
-  // The overlap is over: the next board sweep carries the request in flight alone under the
-  // finished row the board retains, which is another run, and the board empties itself and drops
-  // what was chosen. The choice is made again once that has happened. Monitor is still paused,
-  // so that the sweep which does it is the board's.
-  await waitFor(() => evaluate("window.__chosen('inspector-request') === '' && document.querySelector('#inspector-pane-request').textContent.includes('Choose a request to see its lifecycle')"), "the board emptied itself when the overlap ended", 20000);
+  for (const pending of parkedTagged.splice(0)) pending.release();
+  // The board sweeps the server's own rows again before the section is left: the last sweep taken
+  // by hand carried no cancelled row, and the checks that follow expect the board to hold it.
+  await waitFor(() => listed("r-done"), "the board has swept the server's own rows again", 20000);
   await pickOption("inspector-request", "r-live");
   await waitFor(() => evaluate("window.__chosen('inspector-request') === 'r-live' && document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "the in-flight request is chosen from the list", 20000);
   await evaluate(`document.querySelector('.monitor-pause').click(); true`);
   await waitFor(() => evaluate("document.querySelector('.monitor-pause').getAttribute('aria-pressed') === 'false'"), "Monitor is resumed", 5000);
+
+  // An open list is fitted to the room it has once the body above it has been rebuilt. The
+  // chosen request is in flight and its comparison list is open; the next sweep carries that
+  // request as finished, so the body is rebuilt at another height and the comparison button
+  // moves down with the list it carries. No sweep, scroll or resize follows to fit the list
+  // again, so a list fitted to the room it had before the body was rebuilt is left where the
+  // button was. The window is made a little shorter than the pane's content, so that the pane
+  // already scrolls a little and its scrollbar is already there: the button's move is then a
+  // change of the page's shape with nothing scrolled and nothing resized. Monitor is
+  // paused and a refresh that was already running has finished, so that the sweeps released by
+  // hand are the board's own.
+  await evaluate(`document.querySelector('.monitor-pause').click(); true`);
+  await waitFor(() => evaluate("document.querySelector('.monitor-pause').getAttribute('aria-pressed') === 'true'"), "Monitor is paused", 5000);
+  await sleep(3000);
+  parkTag = "fit";
+  parkCount = 0;
+  parkedTagged.length = 0;
+  const takeFit = async (label) => {
+    await waitFor(() => parkedTagged.length > 0, `the board asks for ${label}`, 20000);
+    const parked = parkedTagged.shift();
+    parked.release();
+    await waitFor(() => evaluate(`(window.__parsedAt[${JSON.stringify(parked.tag)}] ?? 0) > 0`), `the board has taken ${label} in`, 10000);
+    await sleep(150);
+    return parked.tag;
+  };
+  // The board is emptied and filled again with the rows this check serves: the in-flight request
+  // and one finished row, so that the comparison list has two rows.
+  liveStartedAt = now + 1;
+  sweepBody = { requests: [ROW], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] };
+  await takeFit("the sweep that empties the board");
+  liveStartedAt = now;
+  sweepBody = { requests: [ROW], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] };
+  await takeFit("the sweep that fills it again");
+  await waitFor(() => evaluate("window.__rows('inspector-request').includes('r-live') && !window.__rows('inspector-request').includes('r-done')"), "the board holds the in-flight request and one finished row", 10000);
+  await pickOption("inspector-request", "r-live");
+  await waitFor(() => evaluate("window.__chosen('inspector-request') === 'r-live' && document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "the in-flight request is chosen", 20000);
+  const underNow = async () => JSON.parse(await evaluate(`(() => {
+    const pane = document.querySelector('#inspector-compare').closest('.inspector-pane');
+    pane.scrollTop = 0;
+    const p = pane.getBoundingClientRect();
+    const b = document.querySelector('#inspector-compare').getBoundingClientRect();
+    return JSON.stringify({ under: Math.round(b.top - p.top), height: Math.round(b.height), paneTop: Math.round(p.top), content: Math.round(pane.scrollHeight), client: Math.round(pane.clientHeight) });
+  })()`));
+  const activeBody = await underNow();
+  const listHeight = JSON.parse(await evaluate(`(async () => {
+    const button = document.querySelector('#inspector-compare');
+    const pane = button.closest('.inspector-pane');
+    // The list can only be opened where its button is in sight: the pane is brought to it for
+    // the measure and brought back afterwards.
+    pane.scrollTop = pane.scrollHeight;
+    await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+    button.click();
+    await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+    const height = Math.round(document.querySelector('#inspector-compare-list').scrollHeight);
+    if (button.getAttribute('aria-expanded') === 'true') button.click();
+    pane.scrollTop = 0;
+    return JSON.stringify(height);
+  })()`));
+  let windowHeight = activeBody.paneTop + activeBody.content - 20;
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: windowHeight, deviceScaleFactor: 1, mobile: false });
+  await sleep(400);
+  let beforeHere = await underNow();
+  for (let round = 0; round < 3 && Math.abs(beforeHere.content - beforeHere.client - 20) > 2; round += 1) {
+    windowHeight += beforeHere.content - beforeHere.client - 20;
+    await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: windowHeight, deviceScaleFactor: 1, mobile: false });
+    await sleep(400);
+    beforeHere = await underNow();
+  }
+  // The room a list opened under the compare button has within the part of the pane that shows.
+  const room = beforeHere.client - (beforeHere.under + beforeHere.height) - 8;
+  const pressHere = async (selector) => {
+    const r = JSON.parse(await evaluate(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); const r = el.getBoundingClientRect(); const x = r.left + r.width / 2; const y = r.top + r.height / 2; return JSON.stringify({ x, y, hit: document.elementFromPoint(x, y) === el }); })()`));
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: r.x, y: r.y });
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: r.x, y: r.y, button: "left", buttons: 1, clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: r.x, y: r.y, button: "left", buttons: 0, clickCount: 1 });
+    await sleep(200);
+    return r.hit;
+  };
+  const hitHere = await pressHere("#inspector-compare");
+  const openedHere = await evaluate("window.__listState('inspector-compare')");
+  // The sweep that finishes the chosen request is released by hand, and the list is read in the
+  // task that first sees the body rebuilt: nothing after that fits it again.
+  const fitActive = { ...ACTIVE, started_at_ms: liveStartedAt };
+  const fitFinished = { ...ROW, request_id: "r-live", model: ACTIVE.model, engine: ACTIVE.engine, session: ACTIVE.session, prompt_tokens: ACTIVE.prompt_tokens, completion_tokens: ACTIVE.completion_tokens, started_at_ms: liveStartedAt };
+  sweepBody = { requests: [ROW, fitFinished], active: [fitActive] };
+  await takeFit("the sweep that finishes the chosen request");
+  const movedList = JSON.parse(await waitFor(() => evaluate(`(() => {
+    if (!document.querySelector('#inspector-pane-request .outcome-badge')) return null;
+    const pane = document.querySelector('#inspector-compare').closest('.inspector-pane');
+    const b = document.querySelector('#inspector-compare').getBoundingClientRect();
+    return JSON.stringify({ state: window.__listState('inspector-compare'), scrollTop: pane.scrollTop, under: Math.round(b.top - pane.getBoundingClientRect().top) });
+  })()`), "the body of the finished request is drawn", 10000));
+  if (await evaluate("document.querySelector('#inspector-compare').getAttribute('aria-expanded') === 'true'")) {
+    await evaluate("document.querySelector('#inspector-compare').click(); true");
+  }
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await sleep(300);
+  parkTag = null;
+  sweepBody = null;
+  for (const pending of parkedTagged.splice(0)) pending.release();
+  // The board goes back to the server's own rows: the chosen request is in flight again under the
+  // finished row it holds, which is a new run, and the cancelled row comes back with it.
+  await waitFor(() => evaluate("window.__chosen('inspector-request') === '' && window.__rows('inspector-request').includes('r-done')"), "the board holds the server's own rows again", 30000);
+  await pickOption("inspector-request", "r-live");
+  await waitFor(() => evaluate("window.__chosen('inspector-request') === 'r-live' && document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "the in-flight request is chosen again", 20000);
+  await evaluate(`document.querySelector('.monitor-pause').click(); true`);
+  await waitFor(() => evaluate("document.querySelector('.monitor-pause').getAttribute('aria-pressed') === 'false'"), "Monitor is resumed", 5000);
+  // The run is unsettled, not failed, unless the list really opened under its button, the pane
+  // really did not scroll, and the button's move would really have carried a list left where it
+  // was past the bottom of the part of the pane that shows.
+  const grew = movedList.under - beforeHere.under;
+  const wouldCross = grew + 2 + listHeight > room + 8;
+  if (!hitHere || !openedHere.open || openedHere.up || !openedHere.inside || room < listHeight
+    || movedList.scrollTop !== 0 || !wouldCross) {
+    unsettle("the comparison list before the body is rebuilt", JSON.stringify({ grew, hitHere, openedHere, beforeHere, activeBody, listHeight, room, movedList }));
+  }
+  check("an open list is fitted again when a sweep rebuilds the body above it at another height, with nothing scrolled",
+    movedList.state.open && movedList.state.inside && movedList.state.first && movedList.state.last,
+    JSON.stringify({ grew, listHeight, room, openedHere, movedList }));
 
   // A refused key is a terminal failure of the board: named, not retried in a loop, history kept.
   // Monitor fetches the same endpoint on its own refresh, so the two checks below leave it:
@@ -2249,16 +2446,20 @@ try {
   requestsRefuse = true;
   await waitFor(() => evaluate("document.querySelector('.inspector-status')?.dataset.state === 'error'"), "board failure");
   await sleep(7000);
-  check("a refused key stops the board with a named failure and is not retried", refusedPolls === 1 && recentPoll === pollsAtFirstRefusal && await evaluate(`(() => {
+  const refused = JSON.parse(await evaluate(`JSON.stringify((() => {
     const status = document.querySelector('.inspector-status').textContent;
     const retained = window.__rows('inspector-request').length - 1;
     // The request that was in flight when the sweep failed is no longer drawn as in flight.
     // What is retained is what the last sweep showed: the in-flight request, the row without
     // a server id and the cancelled row.
     const pane = document.querySelector('#inspector-pane-request').textContent;
-    return status.includes('the API key was refused') && status.includes(retained + ' retained requests are history') && retained === 3
-      && pane.includes('not visible') && !pane.includes('In flight in');
-  })()`));
+    return { status, retained, rows: window.__rows('inspector-request'), chosen: window.__chosen('inspector-request'), pane };
+  })())`));
+  check("a refused key stops the board with a named failure and is not retried",
+    refusedPolls === 1 && recentPoll === pollsAtFirstRefusal
+    && refused.status.includes('the API key was refused') && refused.status.includes(refused.retained + ' retained requests are history') && refused.retained === 3
+    && refused.pane.includes('not visible') && !refused.pane.includes('In flight in'),
+    JSON.stringify({ refusedPolls, recentPoll, pollsAtFirstRefusal, ...refused, pane: refused.pane.slice(0, 900) }));
 
   // With the board stopped, a reply's request is not looked up either, and nothing is asked
   // for on its behalf.

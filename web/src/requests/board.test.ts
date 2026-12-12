@@ -506,3 +506,64 @@ test("an overlap whose finished row differs from the retained one is a new serve
   board.ingest({ requests: [recent("r1", { started_at_ms: 1000, completion_tokens: 6 })], active: [active("r1", { started_at_ms: 1000 })] }, 200);
   strictEqual(board.snapshot().generation, generation + 1);
 });
+
+test("an in-flight row that matches the retained finished row is held for a sweep", () => {
+  // The server wrote the request's line and has not yet taken the row out of its in-flight
+  // list, and other completions have pushed the line out of the ring: the page sees the
+  // request's own in-flight row with no finished row beside it. It may also be a request of
+  // another run that coincides in every recorded field; nothing is cleared on one sweep.
+  const board = new RequestBoard();
+  const finished = recent("r1", { started_at_ms: 1000 });
+  const inFlight = active("r1", { started_at_ms: 1000, completion_tokens: 5 });
+  board.ingest({ requests: [finished], active: [] }, 100);
+  const generation = board.snapshot().generation;
+  board.ingest({ requests: [], active: [inFlight] }, 200);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.generation, generation, "one sweep in doubt is not a new run");
+  strictEqual(snapshot.entries.length, 1);
+  strictEqual(snapshot.entries[0]?.state, "finished");
+  strictEqual(snapshot.entries[0]?.active, null);
+  deepStrictEqual(snapshot.activeKeys, [], "the row is not published as in flight");
+  strictEqual(board.resolve(finished), "r1");
+  // The row is still listed in the next sweep: a request that has a finished row is not in
+  // flight under its id for longer than a writer's pause, so this is another run.
+  board.ingest({ requests: [], active: [inFlight] }, 300);
+  const after = board.snapshot();
+  strictEqual(after.generation, generation + 1);
+  strictEqual(after.entries.length, 1);
+  strictEqual(after.entries[0]?.state, "active");
+  strictEqual(after.entries[0]?.recent, null, "the retained finished row is not carried into the in-flight one");
+  strictEqual(board.resolve(finished), null);
+});
+
+test("an in-flight row that matches the retained finished row and is gone in the next sweep is that request", () => {
+  const board = new RequestBoard();
+  const finished = recent("r1", { started_at_ms: 1000 });
+  const inFlight = active("r1", { started_at_ms: 1000, completion_tokens: 5 });
+  board.ingest({ requests: [finished], active: [] }, 100);
+  const generation = board.snapshot().generation;
+  board.ingest({ requests: [], active: [inFlight] }, 200);
+  // The server took the row out; its finished line has left the ring.
+  board.ingest({ requests: [], active: [] }, 300);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.generation, generation);
+  strictEqual(snapshot.entries.length, 1);
+  strictEqual(snapshot.entries[0]?.state, "finished");
+  strictEqual(board.resolve(finished), "r1");
+  // A row that comes back after a sweep without it is in doubt again, not a new run at once.
+  board.ingest({ requests: [], active: [inFlight] }, 400);
+  strictEqual(board.snapshot().generation, generation);
+});
+
+test("an in-flight row that differs from the retained finished row in a recorded field is a new run at once", () => {
+  const board = new RequestBoard();
+  const finished = recent("r1", { started_at_ms: 1000 });
+  board.ingest({ requests: [finished], active: [] }, 100);
+  const generation = board.snapshot().generation;
+  board.ingest({ requests: [], active: [active("r1", { started_at_ms: 1000, completion_tokens: 3 })] }, 200);
+  strictEqual(board.snapshot().generation, generation + 1);
+  const sessionBoard = new RequestBoard();
+  sessionBoard.ingest({ requests: [recent("r1", { started_at_ms: 1000, session: "a" })], active: [] }, 100);
+  sessionBoard.ingest({ requests: [], active: [active("r1", { started_at_ms: 1000, completion_tokens: 5, session: "b" })] }, 200);
+  strictEqual(sessionBoard.snapshot().generation, 1);
+});
