@@ -66,6 +66,42 @@ __global__ void decode_nv_down(inference_cuda_dense_gemv_args a, DeviceSelectedW
     if (!lane) static_cast<float *>(a.y)[size_t(blockIdx.y)*a.ld_y+row]=sum;
 }
 
+// Experiment, `FIFI_CUDA_NVFP4_DOWN_COOP=1`: the arithmetic of decode_nv_down, but the eight rows
+// of a CTA are staged from global memory as one contiguous span before any lane decodes. The
+// existing kernel gives every warp its own row, so a CTA opens eight fine-grained streams and an
+// SM close to fifty; here a CTA opens one. Each warp still decodes its own row in the same order
+// and reduces the same way, so the result is bit-identical to decode_nv_down.
+__global__ void decode_nv_down_coop(inference_cuda_dense_gemv_args a, DeviceSelectedWeights idx) {
+    constexpr int kRowBytes = 18 * 36, kSpan = 8 * kRowBytes;  // 5,184 bytes, one 64-weight block per 36
+    __shared__ alignas(16) uint8_t span[kSpan];
+    const auto *base = matrix_base(a.w, idx, blockIdx.y) + size_t(blockIdx.x) * kSpan;
+    if ((reinterpret_cast<uintptr_t>(base) & 7u) == 0) {
+        const uint2 *src = reinterpret_cast<const uint2 *>(base);
+        uint2 *dst = reinterpret_cast<uint2 *>(span);
+        for (int i = threadIdx.x; i < kSpan / 8; i += 256) dst[i] = __ldg(src + i);
+    } else {
+        const uint *src = reinterpret_cast<const uint *>(base);
+        uint *dst = reinterpret_cast<uint *>(span);
+        for (int i = threadIdx.x; i < kSpan / 4; i += 256) dst[i] = __ldg(src + i);
+    }
+    __syncthreads();
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const uint8_t *w = span + warp * kRowBytes;
+    const auto *x = static_cast<const float *>(a.x) + size_t(blockIdx.y) * a.ld_x;
+    float sum = 0;
+#pragma unroll 3
+    for (int k = 0; k < 18; ++k) {
+        const uint8_t *b = w + k * 36;
+        float scale = gguf_scale(b[lane / 8]);
+        unsigned pair = b[4 + lane];
+        int c = k * 64 + lane / 8 * 16 + lane % 8;
+        sum = fmaf(decode_fp4_reg(pair & 15) * scale, x[c], sum);
+        sum = fmaf(decode_fp4_reg(pair >> 4) * scale, x[c + 8], sum);
+    }
+    sum = warp_sum(sum);
+    if (!lane) static_cast<float *>(a.y)[size_t(blockIdx.y) * a.ld_y + blockIdx.x * 8 + warp] = sum;
+}
+
 #include "resident/inkling_vocab_iq4.cuh"
 #include "resident/inkling_decode_q8_word.cuh"
 #include "resident/inkling_decode_kwindow.cuh"
@@ -76,7 +112,12 @@ bool launch_decode_split(const inference_cuda_dense_gemv_args &a, Index idx, cud
     const int type = a.weight_dtype == kDtypeGgufNvfp4 ? 40 : a.weight_dtype - fifi_gguf::kDtypeBase;
     if constexpr (std::is_same_v<Index, DeviceSelectedWeights>) {
         if (type == 40 && a.m == 8 && a.cols == 1152 && a.rows == 2304 && a.ld_x == 1152) {
-            decode_nv_down<<<dim3(a.rows/8,a.m),256,0,s>>>(a,idx);
+            static const bool coop = [] {
+                const char *v = std::getenv("FIFI_CUDA_NVFP4_DOWN_COOP");
+                return v != nullptr && v[0] == '1';
+            }();
+            if (coop) decode_nv_down_coop<<<dim3(a.rows/8,a.m),256,0,s>>>(a,idx);
+            else decode_nv_down<<<dim3(a.rows/8,a.m),256,0,s>>>(a,idx);
             return true;
         }
     }
