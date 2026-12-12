@@ -227,6 +227,13 @@ fn ring_enqueue_from_host_slice(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    // (packed experts to skip, slices to enqueue before refusing; 3 = queued row).
+    static PACKED_SWAP_FAULT: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    static FAIL_SWAP_VICTIM_READ: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Packs all 3 slices `[gate, up, down]` of one expert (plus optional trailing `slot_row_dev`
 /// bytes when they fit inside the `RING_BATCH * max_slice` pinned slot) at disjoint offsets into
 /// ONE `RingSlot`, issues the async H2D copies on `copy_stream`, and records a single completion
@@ -270,9 +277,34 @@ fn ring_enqueue_packed_expert(
         {
             return Err((0, err));
         }
+        #[cfg(test)]
+        let fail_after = PACKED_SWAP_FAULT.with(|v| match v.get() {
+            Some((0, point)) => {
+                v.set(None);
+                Some(point)
+            }
+            Some((skip, point)) => {
+                v.set(Some((skip - 1, point)));
+                None
+            }
+            None => None,
+        });
         let [d0, d1, d2] = dsts;
         let mut started = 0usize;
         for (dst, off) in [(d0, off0), (d1, off1), (d2, off2)] {
+            #[cfg(test)]
+            if fail_after == Some(started) {
+                if started != 0 {
+                    slot.pending = true;
+                    copy_stream
+                        .record(&slot.event)
+                        .map_err(|err| (started, err))?;
+                }
+                return Err((
+                    started,
+                    EngError::BadRequest(format!("injected packed swap before slice {started}")),
+                ));
+            }
             if let Err(err) = ctx.copy_from_pinned(copy_stream, &mut slot.buf, off, dst) {
                 if started > 0 {
                     slot.pending = true;
@@ -292,6 +324,15 @@ fn ring_enqueue_packed_expert(
             return Err((started, err));
         }
         slot.pending = true;
+        #[cfg(test)]
+        if fail_after == Some(3) {
+            assert!(pack_row, "publication fault requires a queued trailing row");
+            // Leave the old event marker in place, as if event recording had failed.
+            return Err((
+                started,
+                EngError::BadRequest("injected packed swap publication fence".into()),
+            ));
+        }
         if let Err(err) = copy_stream.record(&slot.event) {
             return Err((started, err));
         }
@@ -900,6 +941,8 @@ pub(crate) struct CompactedExpertStore {
     /// Set if an in-place `slot_row_dev` update ever fails after mutating `ExpertBank`,
     /// forcing `disables_graph()` so CUDA-graphed Mailbox never routes against stale device slots.
     slot_row_sync_failed: Cell<bool>,
+    // Recovery could not prove intact expert bytes. Only a rebuilt store may serve again.
+    swap_backing_unusable: Cell<bool>,
     adaptive_policy: bool,
     /// True when E2 double-buffered async `copy_stream` cold staging and async E1.2 swaps are
     /// enabled (`FIFI_MOE_EVICT_ASYNC_STAGE=1`, default ON; `=0` forces same-binary sync mode).
@@ -951,6 +994,19 @@ impl Drop for CompactedExpertStore {
         {
             let _ = uploader.finish();
         }
+    }
+}
+
+fn record_swap_failure(first: &mut Option<EngError>, phase: &'static str, err: EngError) {
+    if first.is_some() {
+        tracing::warn!(
+            operation = "moe_evict_swap",
+            phase,
+            ?err,
+            "swap cleanup also failed"
+        );
+    } else {
+        *first = Some(err);
     }
 }
 
@@ -1093,6 +1149,11 @@ fn finish_buf_vmm_lease(
         (Some(vmm), Some(l)) => vmm.record_lease_fence_if_not_capturing(ctx, l, stream),
         _ => Ok(None),
     };
+    if fence.is_err() && lease.is_some() {
+        // A failed event registration did not transfer the lease's lifetime
+        // to an async fence. Drain while the lease still protects the bytes.
+        let _ = stream.synchronize();
+    }
     drop(lease);
     fence.map(|_| ())
 }
@@ -1916,6 +1977,7 @@ impl CompactedExpertStore {
             mailbox_armed: Cell::new(false),
             last_mailbox_seq: Cell::new(0),
             slot_row_sync_failed: Cell::new(false),
+            swap_backing_unusable: Cell::new(false),
             adaptive_policy: cfg.policy != MoeEvictPolicy::Static,
             async_cold_staging: cfg.async_cold_staging,
             low_vram_shrink: cfg.low_vram_shrink,
@@ -2235,7 +2297,9 @@ impl CompactedExpertStore {
     /// for 0-ULP GPU-staged parity, unavailable on sharded GGUF / unsupported devices, or after a
     /// device `slot_row_dev` sync error).
     pub(crate) fn disables_graph(&self) -> bool {
-        (self.any_compacted() && self.mailbox.is_none()) || self.slot_row_sync_failed.get()
+        (self.any_compacted() && self.mailbox.is_none())
+            || self.slot_row_sync_failed.get()
+            || self.swap_backing_unusable.get()
     }
 
     pub(crate) fn report(&self) -> MoeEvictReport {
@@ -2594,6 +2658,14 @@ impl CompactedExpertStore {
         protected_commitments: u64,
         require_positive_net_recovery: bool,
     ) -> (Option<EvictPlan>, ReclaimDisposition) {
+        if self.swap_backing_unusable.get() {
+            return (
+                None,
+                ReclaimDisposition::ResourceConstrained {
+                    reason: MigrationInfeasibility::BackingQuarantined.reason_str(),
+                },
+            );
+        }
         let Some(ctx) = fit_ctx else {
             let plan = self.plan(heat, demand);
             if plan.is_noop() {
@@ -2801,6 +2873,7 @@ impl CompactedExpertStore {
         is_prefill: bool,
         prefill_chunk_tokens: usize,
     ) -> Result<usize, EngError> {
+        self.require_usable_swap_backing()?;
         if !self.adaptive_policy || !self.any_compacted() {
             return Ok(0);
         }
@@ -2860,7 +2933,12 @@ impl CompactedExpertStore {
                         continue;
                     }
                     let slot = slot_map[swap.evict_expert];
-                    if slot < 0 || slot_map[swap.promote_expert] >= 0 {
+                    if slot_map[swap.promote_expert] >= 0
+                        || !usize::try_from(slot)
+                            .ok()
+                            .and_then(|slot| table.slot_descriptor(slot))
+                            .is_some_and(|desc| desc.is_evictable())
+                    {
                         continue;
                     }
                     let needed = match host_cursor.checked_add(expert_total) {
@@ -2997,6 +3075,7 @@ impl CompactedExpertStore {
                 let mut table = block_table.borrow_mut();
                 let mut layer_swaps = Vec::new();
                 let mut row_flushed = false;
+                let mut repair_row = false;
                 let [s0, s1, s2] = layer.slice_bytes;
                 let expert_bytes = (s0 + s1 + s2) as u64;
                 let max_slice = s0.max(s1).max(s2);
@@ -3109,14 +3188,20 @@ impl CompactedExpertStore {
                             drop(lease);
                         }
                     }
+                    let enqueue_res = match (enqueue_res, fence_err) {
+                        (Err((started, cause)), Some(err)) => {
+                            tracing::warn!(
+                                operation = "moe_evict_swap",
+                                ?err,
+                                "copy lease fence also failed"
+                            );
+                            Err((started, cause))
+                        }
+                        (Ok(_), Some(err)) => Err((started_count, err)),
+                        (res, None) => res,
+                    };
                     match enqueue_res {
                         Ok(packed_row) => {
-                            if let Some(err) = fence_err {
-                                let _ = table.poison_slot(dst_slot);
-                                self.slot_row_sync_failed.set(true);
-                                gpu_err = Some(err);
-                                break;
-                            }
                             total_enqueued_bytes =
                                 total_enqueued_bytes.saturating_add(expert_bytes);
                             if let Err(err) = table.migrate_block_in_place(
@@ -3126,9 +3211,16 @@ impl CompactedExpertStore {
                                 0,
                                 plan.epoch,
                             ) {
-                                let _ = table.poison_slot(dst_slot);
-                                self.slot_row_sync_failed.set(true);
-                                gpu_err = Some(err);
+                                repair_row = true;
+                                gpu_err = Some(self.recover_swap_victim(
+                                    copy_stream,
+                                    layer,
+                                    bank,
+                                    &mut table,
+                                    item.swap.evict_expert,
+                                    dst_slot,
+                                    err,
+                                ));
                                 break;
                             }
                             layer_swaps.push(item.swap);
@@ -3137,22 +3229,33 @@ impl CompactedExpertStore {
                             }
                         }
                         Err((started_slices, err)) => {
-                            if started_slices > 0 {
-                                // Fail closed: poison torn victim slot so neither staged nor
-                                // Mailbox execution can read partial weights.
-                                let _ = table.poison_slot(dst_slot);
-                                self.slot_row_sync_failed.set(true);
-                            }
-                            gpu_err = Some(err);
+                            gpu_err = Some(if started_slices > 0 {
+                                repair_row = true;
+                                self.recover_swap_victim(
+                                    copy_stream,
+                                    layer,
+                                    bank,
+                                    &mut table,
+                                    item.swap.evict_expert,
+                                    dst_slot,
+                                    err,
+                                )
+                            } else {
+                                err
+                            });
                             break;
                         }
                     }
                 }
-                if !layer_swaps.is_empty() {
+                if !layer_swaps.is_empty() || repair_row {
                     committed.extend(layer_swaps);
-                    if !row_flushed {
+                    if !row_flushed || repair_row {
                         let row_bytes = encode_i32s(table.block_to_slot().unwrap_or(&[]));
-                        let row_res = if row_bytes.len() <= stage.ring_slot_bytes() {
+                        let row_res = if gpu_err.is_some() {
+                            // A trailing row may have reached the device even when its
+                            // completion marker failed. Publish only the committed prefix.
+                            slot_row_dev.write_at(copy_stream, 0, &row_bytes)
+                        } else if row_bytes.len() <= stage.ring_slot_bytes() {
                             slot_row_dev.range(0, row_bytes.len()).and_then(|dst| {
                                 stage.enqueue_from_host_slice(ctx, copy_stream, dst, &row_bytes)
                             })
@@ -3161,7 +3264,7 @@ impl CompactedExpertStore {
                         };
                         if let Err(err) = row_res {
                             self.slot_row_sync_failed.set(true);
-                            gpu_err = Some(err);
+                            record_swap_failure(&mut gpu_err, "slot_row", err);
                             break 'async_layers;
                         }
                     }
@@ -3171,13 +3274,11 @@ impl CompactedExpertStore {
                 }
             }
 
-            if started_timing
+            let complete_timing = gpu_err.is_none()
+                && pre_read_err.is_none()
+                && started_timing
                 && copy_stream.record_timing(&swap_calib.t_end).is_ok()
-                && copy_stream.record(&swap_calib.done).is_ok()
-            {
-                swap_calib.bytes = total_enqueued_bytes;
-                swap_calib.active = true;
-            }
+                && copy_stream.record(&swap_calib.done).is_ok();
             if total_enqueued_bytes > 0 {
                 // RAW fence: future compute on `stream` waits on GPU for `copy_stream` swaps +
                 // `slot_row_dev` update before reading the updated bank slots.
@@ -3185,8 +3286,20 @@ impl CompactedExpertStore {
                     .record(swap_ready)
                     .and_then(|()| stream.wait(swap_ready))
                 {
-                    gpu_err = Some(err);
+                    record_swap_failure(&mut gpu_err, "visibility_fence", err);
                 }
+            }
+            if complete_timing && gpu_err.is_none() {
+                swap_calib.bytes = total_enqueued_bytes;
+                swap_calib.active = true;
+            }
+            // The first swap can have queued a copy without incrementing the
+            // completed-swap byte counter. No error may return with that copy unfenced.
+            if gpu_err.is_some()
+                && let Err(err) = copy_stream.synchronize()
+            {
+                self.swap_backing_unusable.set(true);
+                record_swap_failure(&mut gpu_err, "copy_stream_drain", err);
             }
             drop(raw_opt);
             drop(stages);
@@ -3258,14 +3371,11 @@ impl CompactedExpertStore {
                     let started = Instant::now();
                     let mut copied = 0u64;
                     let mut swap_ok = true;
-                    for (started_slices, (which, buf, lease)) in [
+                    for (which, buf, lease) in [
                         (0usize, bank_bufs[0], l0),
                         (1usize, bank_bufs[1], l1),
                         (2usize, bank_bufs[2], l2),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
+                    ] {
                         let n = layer.slice_bytes[which];
                         let off = item.host_offsets[which];
                         let copy_res = (|| -> Result<(), EngError> {
@@ -3276,12 +3386,16 @@ impl CompactedExpertStore {
                         })();
                         let fence_res = finish_buf_vmm_lease(ctx, stream, buf, lease);
                         if let Err(err) = copy_res.and(fence_res) {
-                            if started_slices > 0 {
-                                // Fail closed: poison torn victim slot.
-                                let _ = table.poison_slot(dst_slot);
-                                self.slot_row_sync_failed.set(true);
-                            }
-                            gpu_err = Some(err);
+                            // Even the first slice may have enqueued before a fence failed.
+                            gpu_err = Some(self.recover_swap_victim(
+                                stream,
+                                layer,
+                                bank,
+                                &mut table,
+                                item.swap.evict_expert,
+                                dst_slot,
+                                err,
+                            ));
                             swap_ok = false;
                             break;
                         }
@@ -3298,9 +3412,15 @@ impl CompactedExpertStore {
                         0,
                         plan.epoch,
                     ) {
-                        let _ = table.poison_slot(dst_slot);
-                        self.slot_row_sync_failed.set(true);
-                        gpu_err = Some(err);
+                        gpu_err = Some(self.recover_swap_victim(
+                            stream,
+                            layer,
+                            bank,
+                            &mut table,
+                            item.swap.evict_expert,
+                            dst_slot,
+                            err,
+                        ));
                         break;
                     }
                     total_h2d_bytes = total_h2d_bytes.saturating_add(copied);
@@ -3312,7 +3432,7 @@ impl CompactedExpertStore {
                     let row_bytes = encode_i32s(table.block_to_slot().unwrap_or(&[]));
                     if let Err(err) = slot_row_dev.write_at(stream, 0, &row_bytes) {
                         self.slot_row_sync_failed.set(true);
-                        gpu_err = Some(err);
+                        record_swap_failure(&mut gpu_err, "slot_row", err);
                         break 'sync_layers;
                     }
                 }
@@ -3321,7 +3441,7 @@ impl CompactedExpertStore {
                 }
             }
 
-            if total_h2d_bytes > 0 {
+            if total_h2d_bytes > 0 && gpu_err.is_none() && pre_read_err.is_none() {
                 self.controller
                     .borrow_mut()
                     .record_pcie_bandwidth_sample(total_h2d_bytes, total_h2d_us);
@@ -3351,6 +3471,60 @@ impl CompactedExpertStore {
         Ok(swapped)
     }
 
+    fn require_usable_swap_backing(&self) -> Result<(), EngError> {
+        if self.swap_backing_unusable.get() {
+            return Err(EngError::Backend {
+                operation: "moe_evict_swap",
+                message: "expert swap backing is unverified; rebuild the store before reuse".into(),
+            });
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn recover_swap_victim(
+        &self,
+        stream: &DeviceStream,
+        layer: &LayerEntry,
+        bank: &ExpertBank,
+        table: &mut LayerBlockTable,
+        expert: usize,
+        slot: usize,
+        cause: EngError,
+    ) -> EngError {
+        let restored = (|| {
+            stream.synchronize()?;
+            #[cfg(test)]
+            if FAIL_SWAP_VICTIM_READ.replace(false) {
+                return Err(EngError::Checkpoint(
+                    "injected victim checkpoint read failure".into(),
+                ));
+            }
+            let mut bytes = Vec::new();
+            for (which, weight) in [bank.gate(), bank.up(), bank.down()]
+                .into_iter()
+                .enumerate()
+            {
+                let n = layer.slice_bytes[which];
+                bytes.resize(n, 0);
+                self.read_expert_slice(layer, which, expert, &mut bytes)?;
+                weight.buffer().write_at(stream, slot * n, &bytes)?;
+            }
+            Ok::<_, EngError>(())
+        })();
+        if let Err(err) = restored {
+            // Do not return physical credits, even for an unmapped logical slot.
+            self.swap_backing_unusable.set(true);
+            let _ = table.poison_slot(slot);
+            tracing::error!(
+                operation = "moe_evict_swap",
+                ?err,
+                "expert backing recovery failed"
+            );
+        }
+        cause
+    }
+
     pub(crate) fn is_mailbox_armed(&self) -> bool {
         self.mailbox_armed.get()
     }
@@ -3359,6 +3533,7 @@ impl CompactedExpertStore {
     /// least one layer is compacted. No-op when all layers are full.
     pub(crate) fn prepare_decode_step(&self) {
         if self.any_compacted()
+            && !self.swap_backing_unusable.get()
             && !self.slot_row_sync_failed.get()
             && !self.mailbox_armed.get()
             && let Some(server) = &self.mailbox_server
@@ -4020,6 +4195,7 @@ impl CompactedExpertStore {
         plan: &EvictPlan,
         protected_commitments: u64,
     ) -> Result<(AppliedMigration, Option<EngError>), EngError> {
+        self.require_usable_swap_backing()?;
         if plan.is_noop() {
             let rep = self.controller.borrow().report();
             return Ok((
@@ -4208,6 +4384,9 @@ impl CompactedExpertStore {
         protected_commitments: u64,
         require_positive_net_recovery: bool,
     ) -> Result<PlanFeasibilityReport, MigrationInfeasibility> {
+        if self.swap_backing_unusable.get() {
+            return Err(MigrationInfeasibility::BackingQuarantined);
+        }
         let free_vram_bytes = ctx
             .memory_info()
             .ok()
@@ -5617,6 +5796,7 @@ impl CompactedExpertStore {
         out: &DeviceBuffer,
         allow_mailbox_graph: bool,
     ) -> Result<(), EngError> {
+        self.require_usable_swap_backing()?;
         let layer = self.layers.get(routed_idx).ok_or_else(|| {
             EngError::BadRequest(format!(
                 "expert_store: routed layer {routed_idx} out of range 0..{}",
@@ -8850,14 +9030,273 @@ mod tests {
     #[test]
     #[ignore = "requires admitted CUDA GPU; run via fifi-gpu-run with --ignored --test-threads=1"]
     fn in_place_rebalance_swaps_experts_with_zero_vram_alloc_and_zero_ulp_parity() {
+        rebalance_witness(
+            "in_place_rebalance_swaps_experts_with_zero_vram_alloc_and_zero_ulp_parity",
+            None,
+        );
+    }
+
+    #[test]
+    #[ignore = "injects failures after real H2D copies on an admitted CUDA device"]
+    fn packed_swap_partial_copy_recovers_victim_and_retries() {
+        let name = "packed_swap_partial_copy_recovers_victim_and_retries";
+        rebalance_witness(name, Some((1, 1)));
+    }
+
+    #[test]
+    #[ignore = "injects cancellation with a committed prefix on an admitted CUDA device"]
+    fn packed_swap_cancellation_preserves_completed_prefix() {
+        let name = "packed_swap_cancellation_preserves_completed_prefix";
+        rebalance_witness(name, Some((1, 0)));
+    }
+
+    #[test]
+    #[ignore = "injects publication fence failure after real H2D on an admitted CUDA device"]
+    fn packed_swap_failed_publication_rebuilds_the_device_row() {
+        let name = "packed_swap_failed_publication_rebuilds_the_device_row";
+        rebalance_witness(name, Some((3, 3)));
+    }
+
+    #[test]
+    #[ignore = "injects backing reconstruction failure on an admitted CUDA device"]
+    fn packed_swap_poisoned_store_blocks_reuse_and_reopens() {
+        FAIL_SWAP_VICTIM_READ.set(true);
+        rebalance_witness(
+            "packed_swap_poisoned_store_blocks_reuse_and_reopens",
+            Some((0, 1)),
+        );
+        FAIL_SWAP_VICTIM_READ.set(false);
+    }
+
+    #[test]
+    #[ignore = "injects partial expert migration on an admitted VMM CUDA device"]
+    fn packed_swap_vmm_restores_backing_after_partial_copy() {
+        rebalance_witness(
+            "packed_swap_vmm_restores_backing_after_partial_copy",
+            Some((1, 1)),
+        );
+    }
+
+    fn verify_rebalance_failure(
+        store: &CompactedExpertStore,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        heat: &mut MoeHeatEpochTracker,
+        shifted: &[u32],
+        fault: (usize, usize),
+        check_forward: impl FnOnce(),
+    ) {
+        use crate::expert_tier::{BlockReaderKind, BlockSlotState};
+        use crate::kernels::cuda::live_device_bytes;
+
+        let unrecoverable = FAIL_SWAP_VICTIM_READ.get();
+        store.drain_cold_stages();
+        let samples_before = store.report().bandwidth_samples;
+        let layer = &store.layers[0];
+        let LayerResidency::Compacted {
+            bank,
+            slot_row_dev,
+            block_table,
+        } = &layer.residency
+        else {
+            panic!("expected compacted bank");
+        };
+        let kind = |slot| {
+            if slot % 2 == 0 {
+                BlockReaderKind::Compute
+            } else {
+                BlockReaderKind::CopySource
+            }
+        };
+        let occupied = bank.slots_of();
+        let baseline = (live_device_bytes(), ctx.live_owners().pinned);
+        let vmm_backing = || {
+            [bank.gate(), bank.up(), bank.down()].map(|w| {
+                w.buffer().vmm().map(|b| {
+                    (
+                        b.va_base(),
+                        b.backing_generation(),
+                        b.accounting().committed_physical_bytes,
+                    )
+                })
+            })
+        };
+        let initial_backing = vmm_backing();
+        for slot in 0..occupied {
+            block_table
+                .borrow_mut()
+                .acquire_slot_reader(slot, kind(slot), 0)
+                .unwrap();
+        }
+        let before = block_table.borrow().clone();
+        let zeros = vec![0; shifted.len()];
+        let plan = (0..12)
+            .find_map(|_| {
+                heat.ingest_epoch_deltas(&zeros, shifted);
+                let mut ctrl = store.controller.borrow_mut();
+                let context = store.rebalance_context(true, &ctrl);
+                if !ctrl.is_rebalance_epoch_due(heat) {
+                    return None;
+                }
+                let plan = ctrl.plan_rebalance_for_context(heat, context);
+                (!plan.swaps.is_empty()).then_some(plan)
+            })
+            .expect("a due hot/cold plan with victims");
+        assert!(plan.swaps.len() > 1, "the witness needs a multi-swap batch");
+        assert_eq!(
+            store
+                .maybe_rebalance_in_place(ctx, stream, heat, true, 512)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            *block_table.borrow(),
+            before,
+            "active readers cannot be overwritten"
+        );
+        for slot in 0..occupied {
+            block_table
+                .borrow_mut()
+                .release_slot_reader(slot, kind(slot))
+                .unwrap();
+        }
+
+        // The reader-conflict attempt consumed its epoch but committed nothing.
+        heat.ingest_epoch_deltas(&zeros, shifted);
+        let fault = if fault.1 == 3 {
+            (plan.swaps.len() - 1, 3)
+        } else {
+            fault
+        };
+        let before = block_table.borrow().clone();
+        PACKED_SWAP_FAULT.with(|v| v.set(Some(fault)));
+        let err = store
+            .maybe_rebalance_in_place(ctx, stream, heat, true, 512)
+            .unwrap_err();
+        assert!(
+            err.describe().contains("injected packed swap"),
+            "{}",
+            err.describe()
+        );
+        PACKED_SWAP_FAULT.with(|v| assert_eq!(v.get(), None));
+        assert_eq!(
+            store.report().bandwidth_samples,
+            samples_before,
+            "discard failed swap timing"
+        );
+        assert_eq!(vmm_backing(), initial_backing);
+        if unrecoverable {
+            assert!(
+                !FAIL_SWAP_VICTIM_READ.get(),
+                "failed the checkpoint read after real enqueue"
+            );
+            assert!(store.swap_backing_unusable.get());
+            assert!(store.disables_graph());
+            store.prepare_decode_step();
+            assert!(!store.is_mailbox_armed());
+            let (plan, disposition) = store.plan_and_assess_demand(
+                Some(ctx),
+                heat,
+                MemoryPressureDemand::default(),
+                0,
+                true,
+            );
+            assert!(plan.is_none());
+            assert!(matches!(
+                disposition,
+                ReclaimDisposition::ResourceConstrained {
+                    reason: "expert_backing_quarantined"
+                }
+            ));
+            assert_eq!((live_device_bytes(), ctx.live_owners().pinned), baseline);
+            let after = block_table.borrow();
+            let slot = (0..occupied)
+                .find(|&slot| {
+                    after.slot_descriptor(slot).unwrap().state == BlockSlotState::Poisoned
+                })
+                .expect("poison a single victim");
+            let victim = before.slot_descriptor(slot).unwrap();
+            assert_eq!(after.slot_of(victim.id.block), None);
+            assert_eq!(after.slot_descriptor(slot).unwrap().backing, victim.backing);
+            let mut raw = vec![0; layer.n_experts * 4];
+            slot_row_dev.read_at(stream, 0, &mut raw).unwrap();
+            assert_eq!(raw, encode_i32s(after.block_to_slot().unwrap()));
+            assert_eq!(store.report().swaps_committed_total, 0);
+            check_forward();
+            eprintln!(
+                "quarantine receipt: slot={slot} state=Poisoned retained_device_bytes={} retained_pinned_bytes={}",
+                baseline.0, baseline.1
+            );
+            return;
+        }
+        assert!(!store.swap_backing_unusable.get());
+        assert!(!store.slot_row_sync_failed.get());
+        assert_eq!(store.report().swaps_committed_total, fault.0 as u64);
+        assert_eq!((live_device_bytes(), ctx.live_owners().pinned), baseline);
+        {
+            let after = block_table.borrow();
+            after.check_invariants().unwrap();
+            let row = encode_i32s(after.block_to_slot().unwrap());
+            let mut device_row = vec![0; row.len()];
+            slot_row_dev.read_at(stream, 0, &mut device_row).unwrap();
+            assert_eq!(device_row, row);
+            let mut replaced = 0;
+            for slot in 0..occupied {
+                let old = before.slot_descriptor(slot).unwrap();
+                let new = after.slot_descriptor(slot).unwrap();
+                if old.id == new.id {
+                    assert_eq!(new.backing, old.backing);
+                } else {
+                    replaced += 1;
+                    assert_ne!(new.backing, old.backing);
+                }
+                assert!(
+                    !store
+                        .controller
+                        .borrow()
+                        .is_evicted(0, new.id.block as usize)
+                );
+                for (which, weight) in [bank.gate(), bank.up(), bank.down()]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let n = layer.slice_bytes[which];
+                    let mut want = vec![0; n];
+                    let mut got = vec![0; n];
+                    store
+                        .read_expert_slice(layer, which, new.id.block as usize, &mut want)
+                        .unwrap();
+                    weight.buffer().read_at(stream, slot * n, &mut got).unwrap();
+                    assert_eq!(got, want, "slot {slot}, projection {which}");
+                }
+            }
+            assert_eq!(replaced, fault.0);
+        }
+        check_forward();
+        for _ in 0..12 {
+            heat.ingest_epoch_deltas(&zeros, shifted);
+            store
+                .maybe_rebalance_in_place(ctx, stream, heat, true, 512)
+                .unwrap();
+        }
+        assert!(store.report().swaps_committed_total > fault.0 as u64);
+        assert_eq!((live_device_bytes(), ctx.live_owners().pinned), baseline);
+        eprintln!(
+            "packed swap receipt: fault={fault:?} committed_prefix={} retry_swaps={} live_device_bytes={} live_pinned_bytes={}",
+            fault.0,
+            store.report().swaps_committed_total,
+            baseline.0,
+            baseline.1
+        );
+    }
+
+    fn rebalance_witness(name: &str, fault: Option<(usize, usize)>) {
         use std::rc::Rc;
 
         use crate::family::project::cuda::BorrowedLoader;
         use crate::family::step::scratch::{Alloc, OnDevice};
 
-        if !crate::kernels::cuda::device_present(
-            "in_place_rebalance_swaps_experts_with_zero_vram_alloc_and_zero_ulp_parity",
-        ) {
+        if !crate::kernels::cuda::device_present(name) {
             return;
         }
         let tmp = std::env::temp_dir().join(format!(
@@ -8996,19 +9435,27 @@ mod tests {
             swap_payback_epochs: 4.0,
             max_swaps_per_layer_per_epoch: 4,
             staging_reserve_bytes: 512 << 10,
+            use_mailbox: FAIL_SWAP_VICTIM_READ.get(),
             ..MoeEvictConfig::default()
         };
-        let mut store = CompactedExpertStore::from_gguf(
-            &ctx,
-            Arc::clone(&gguf),
-            Some(&tmp),
-            &model_layers,
-            dims,
-            max_rows,
-            10_880,
-            cfg,
-        )
-        .expect("store");
+        let unrecoverable = FAIL_SWAP_VICTIM_READ.get();
+        let open_store = || {
+            CompactedExpertStore::from_gguf(
+                &ctx,
+                Arc::clone(&gguf),
+                Some(&tmp),
+                &model_layers,
+                dims,
+                max_rows,
+                10_880,
+                cfg,
+            )
+            .expect("store")
+        };
+        let mut store = open_store();
+        if name == "packed_swap_vmm_restores_backing_after_partial_copy" {
+            assert!(store.is_vmm_backed(), "VMM witness must not fall back");
+        }
 
         let alloc = OnDevice(&ctx);
         let sc = moe::Scratch::new(&alloc, dims, max_rows).expect("moe scratch");
@@ -9028,7 +9475,7 @@ mod tests {
             fixup: &fixup,
             exact: false,
         };
-        let run_n = |store: &CompactedExpertStore, n: usize| -> Vec<f32> {
+        let try_run_n = |store: &CompactedExpertStore, n: usize| -> Result<Vec<f32>, EngError> {
             let mut x_host = vec![0.0f32; n * hidden];
             for r in 0..n {
                 x_host[r * hidden] = 1.0;
@@ -9048,29 +9495,29 @@ mod tests {
             )
             .expect("quantize");
             let out_buf = alloc.floats(n * hidden).expect("out");
-            store
-                .forward_routed(
-                    &io,
-                    0,
-                    &moe_names,
-                    (dims, ffn::Join::Swiglu),
-                    &sc,
-                    None,
-                    Rows::both(&x_q8, &x_f32),
-                    n,
-                    &out_buf,
-                    false,
-                )
-                .expect("forward_routed");
+            store.forward_routed(
+                &io,
+                0,
+                &moe_names,
+                (dims, ffn::Join::Swiglu),
+                &sc,
+                None,
+                Rows::both(&x_q8, &x_f32),
+                n,
+                &out_buf,
+                false,
+            )?;
             stream.synchronize().expect("sync");
             let mut raw = vec![0u8; n * hidden * 4];
             out_buf.read_at(&stream, 0, &mut raw).expect("read");
-            raw.as_chunks::<4>()
+            Ok(raw
+                .as_chunks::<4>()
                 .0
                 .iter()
                 .map(|c| f32::from_le_bytes(*c))
-                .collect()
+                .collect())
         };
+        let run_n = |store: &CompactedExpertStore, n| try_run_n(store, n).expect("forward_routed");
 
         // 1. Capture exact Full-resident references.
         let ref_1 = run_n(&store, 1);
@@ -9144,6 +9591,55 @@ mod tests {
         shifted_pre[..16].fill(64);
         shifted_pre[24..28].fill(64);
         let zeros = vec![0u32; n_experts];
+        if let Some(fault) = fault {
+            if unrecoverable {
+                assert!(
+                    store.mailbox.is_some() && !store.disables_graph(),
+                    "real mailbox eligible before quarantine"
+                );
+            }
+            verify_rebalance_failure(
+                &store,
+                &ctx,
+                &stream,
+                &mut heat,
+                &shifted_pre,
+                fault,
+                || {
+                    if unrecoverable {
+                        assert!(
+                            try_run_n(&store, 1)
+                                .unwrap_err()
+                                .describe()
+                                .contains("rebuild the store")
+                        );
+                    } else {
+                        let got = run_n(&store, 1);
+                        crate::test_parity::assert_bits_eq_finite("before retry", &got, &ref_1);
+                    }
+                },
+            );
+            if unrecoverable {
+                use crate::kernels::cuda::live_device_bytes;
+                let before = (live_device_bytes(), ctx.live_owners().pinned);
+                drop(store);
+                let after = (live_device_bytes(), ctx.live_owners().pinned);
+                assert!(
+                    after.0 < before.0 && after.1 < before.1,
+                    "old owner releases after teardown"
+                );
+                store = open_store();
+                eprintln!("quarantine teardown: before={before:?} after={after:?}");
+            }
+            let got = run_n(&store, 1);
+            crate::test_parity::assert_bits_eq_finite(
+                "continued from recovered bank",
+                &got,
+                &ref_1,
+            );
+            std::fs::remove_file(&tmp).expect("remove witness GGUF");
+            return;
+        }
         let mut total_swaps = 0usize;
         let out_pre_swap = alloc.floats(12 * hidden).expect("out_pre_swap");
         let out_post_swap = alloc.floats(12 * hidden).expect("out_post_swap");

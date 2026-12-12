@@ -1449,6 +1449,7 @@ pub(crate) enum LayerMigrationMode {
 #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MigrationInfeasibility {
+    BackingQuarantined,
     InvalidTargetSlots {
         layer: usize,
         kept: usize,
@@ -1520,6 +1521,7 @@ impl MigrationInfeasibility {
     /// Machine-readable reason code for bounded allowlisted tracing.
     pub(crate) const fn reason_str(self) -> &'static str {
         match self {
+            Self::BackingQuarantined => "expert_backing_quarantined",
             Self::InvalidTargetSlots { .. } | Self::TargetSlotsExceedExperts { .. } => {
                 "invalid_target_slots"
             }
@@ -1543,6 +1545,9 @@ impl MigrationInfeasibility {
     #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
     pub(crate) fn into_error(self) -> EngError {
         match self {
+            Self::BackingQuarantined => EngError::MemoryPlan(
+                "expert_store: expert backing is quarantined; rebuild before migration".into(),
+            ),
             Self::InvalidTargetSlots { layer, kept, top_k } => EngError::BadRequest(format!(
                 "expert_store: layer {layer} kept {kept} < top_k {top_k}"
             )),
