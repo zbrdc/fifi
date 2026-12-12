@@ -45,6 +45,7 @@ crate::family::switch_table::switch_table! {
         Iq2Gate = "FIFI_INKLING_CUDA_IQ2_GATE", false;
         LoadPolicy = "FIFI_INKLING_CUDA_LOAD_POLICY", auto;
         MultirowControllers = "FIFI_INKLING_CUDA_MULTIROW_CONTROLLERS", true;
+        Nvfp4DownCoop = "FIFI_INKLING_CUDA_NVFP4_DOWN_COOP", false;
         PackedGguf = "FIFI_INKLING_CUDA_PACKED_GGUF", true;
         PartialResidentAttention = "FIFI_INKLING_CUDA_PARTIAL_RESIDENT_ATTENTION", false;
         PrefillAttentionSide = "FIFI_INKLING_CUDA_PREFILL_ATTENTION_SIDE", true;

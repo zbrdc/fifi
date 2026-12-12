@@ -1292,3 +1292,119 @@ fn dense_gemv_fp_tc_matches_fp64_reference_and_sentinels() {
         }
     }
 }
+
+/// The split decode path's cooperative NVFP4 down projection is bit-identical to the per-warp
+/// kernel on the served Inkling shape: eight rows, a 2304 x 1152 expert, eight device picks.
+#[test]
+fn nvfp4_down_coop_matches_the_per_warp_kernel_bit_for_bit() {
+    use super::{GgufMoeCall, GgufMoePicks, GgufMoeShape, GgufMoeWeights};
+    use crate::weights::GgufType;
+
+    if !testkit::device_present("nvfp4_down_coop_matches_the_per_warp_kernel_bit_for_bit") {
+        return;
+    }
+    let rig = Rig::new();
+    let shape = GgufMoeShape {
+        hidden: 2304,
+        middle: 1152,
+        experts: 8,
+    };
+    let [hidden, middle, experts] = [shape.hidden, shape.middle, shape.experts];
+    let kinds = [GgufType::Nvfp4, GgufType::Nvfp4];
+    let dtypes = kinds.map(|kind| DenseDtype::from_gguf(kind).unwrap());
+    // One NVFP4 row of `width` weights: 36 bytes per 64 weights, four scale bytes then weights.
+    let rows = |count: usize, width: usize| -> Vec<u8> {
+        (0..count)
+            .flat_map(|row| {
+                (0..width / 64).flat_map(move |block| {
+                    let scale = 0x16 + ((row + block) % 4) as u8;
+                    [scale; 4]
+                        .into_iter()
+                        .chain((0..32).map(move |j| (13 * row + 23 * block + 29 * j) as u8))
+                })
+            })
+            .collect()
+    };
+    let gate = rows(experts * 2 * middle, hidden);
+    let down = rows(experts * hidden, middle);
+    let picks = [3u32, 0, 2, 7, 1, 5, 6, 4];
+    let pick_weights = [0.25f32, 0.5, 0.125, 0.375, 0.0625, 0.75, 0.5, 0.25];
+    let gate_scales = (0..experts)
+        .map(|e| 0.5 + 0.125 * e as f32)
+        .collect::<Vec<_>>();
+    let down_scales = (0..experts)
+        .map(|e| 1.5 - 0.125 * e as f32)
+        .collect::<Vec<_>>();
+    let caps = [0.75, 1.25];
+    let input = (0..hidden)
+        .map(|i| (i % 7) as f32 / 8.0 - 0.375)
+        .collect::<Vec<_>>();
+    let w = [
+        Padded::new(&rig.ctx, &gate, 0),
+        Padded::new(&rig.ctx, &down, 0),
+    ];
+    let x = Padded::new(&rig.ctx, &f32_bytes(&input), 0);
+    let ids = Padded::new(
+        &rig.ctx,
+        &picks
+            .iter()
+            .flat_map(|id| id.to_le_bytes())
+            .collect::<Vec<_>>(),
+        0,
+    );
+    let weights = Padded::new(&rig.ctx, &f32_bytes(&pick_weights), 0);
+    let scales = [
+        Padded::new(&rig.ctx, &f32_bytes(&gate_scales), 0),
+        Padded::new(&rig.ctx, &f32_bytes(&down_scales), 0),
+    ];
+    let scratch = Padded::new(
+        &rig.ctx,
+        &sentinel(shape.scratch_bytes(picks.len()).unwrap()),
+        0,
+    );
+    let run = |down_coop| {
+        rig.ctx.set_dense_group_policy(super::DenseGroupPolicy {
+            decode_split: true,
+            nvfp4_down_coop: down_coop,
+            ..super::DenseGroupPolicy::default()
+        });
+        let y = Padded::new(&rig.ctx, &sentinel(hidden * 4), 0);
+        rig.ctx
+            .gguf_moe(
+                &rig.stream,
+                GgufMoeCall {
+                    shape,
+                    caps,
+                    dtypes,
+                    picks: GgufMoePicks::Device {
+                        count: picks.len(),
+                        ids: ids.all(),
+                        weights: weights.all(),
+                        scales: [scales[0].all(), scales[1].all()],
+                    },
+                    weights: GgufMoeWeights::Stacks([w[0].all(), w[1].all()]),
+                    x: x.all(),
+                    scratch: scratch.all(),
+                    y: y.all(),
+                },
+            )
+            .unwrap();
+        rig.stream.synchronize().unwrap();
+        y.read(&rig.ctx, "NVFP4 expert result")
+    };
+    let per_warp = run(false);
+    let coop = run(true);
+    assert_ne!(
+        per_warp,
+        sentinel(hidden * 4),
+        "the down projection wrote nothing"
+    );
+    assert_eq!(
+        per_warp, coop,
+        "the cooperative arm changed the result bits"
+    );
+    assert!(
+        testkit::floats(&per_warp).iter().any(|v| v.abs() > 0.0),
+        "the result is all zero"
+    );
+}

@@ -85,9 +85,10 @@ impl CudaContext {
                 ..GgufMoeSchedule::default()
             });
         }
-        let split = self.dense_group_policy().decode_split;
+        let policy = self.dense_group_policy();
+        let (split, down_coop) = (policy.decode_split, policy.nvfp4_down_coop);
         self.launch_on(stream, |stream_raw| {
-            launch_gguf_moe(stream_raw, raw, schedule, split)
+            launch_gguf_moe(stream_raw, raw, schedule, split, down_coop)
         })
     }
 

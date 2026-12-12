@@ -49,6 +49,7 @@ typedef struct inference_cuda_dense_gemv_args {
 enum {
     INFERENCE_CUDA_DENSE_GEMV_DECODE_SPLIT = 1,
     INFERENCE_CUDA_DENSE_GEMV_FP_TC = 2,
+    INFERENCE_CUDA_DENSE_GEMV_NVFP4_DOWN_COOP = 4,
 };
 
 int inference_cuda_dense_gemv_launch(const inference_cuda_dense_gemv_args *args, void *stream,
@@ -171,7 +172,8 @@ enum {
      * products a caller wrote at the start of the scratch, or only the weighted sum, which
      * reads down products a caller wrote after the middle rows. */
     INFERENCE_CUDA_GGUF_MOE_ACTIVATE_ONLY = 16,
-    INFERENCE_CUDA_GGUF_MOE_SUM_ONLY = 32
+    INFERENCE_CUDA_GGUF_MOE_SUM_ONLY = 32,
+    INFERENCE_CUDA_GGUF_MOE_NVFP4_DOWN_COOP = 64
 };
 int inference_cuda_gguf_moe_launch(const inference_cuda_gguf_moe_args *args,
                                   const inference_cuda_gguf_moe_matrices *matrices,

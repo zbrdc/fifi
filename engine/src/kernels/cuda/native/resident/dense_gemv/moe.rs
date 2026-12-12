@@ -165,6 +165,7 @@ impl GgufMoeSchedule {
     const DECODE_SPLIT: c_int = 8;
     const ACTIVATE_ONLY: c_int = 16;
     const SUM_ONLY: c_int = 32;
+    const NVFP4_DOWN_COOP: c_int = 64;
 
     fn bits(self) -> c_int {
         self.gate as c_int
@@ -216,10 +217,17 @@ pub(in crate::kernels::cuda) fn launch_gguf_moe(
     call: GgufMoeRaw<'_>,
     schedule: GgufMoeSchedule,
     decode_split: bool,
+    // The split path's NVFP4 down projection stages a block's rows as one span.
+    down_coop: bool,
 ) -> Result<GgufMoeSchedule, DeviceFailure> {
     let bits = schedule.bits()
         | if decode_split {
             GgufMoeSchedule::DECODE_SPLIT
+        } else {
+            0
+        }
+        | if down_coop {
+            GgufMoeSchedule::NVFP4_DOWN_COOP
         } else {
             0
         };

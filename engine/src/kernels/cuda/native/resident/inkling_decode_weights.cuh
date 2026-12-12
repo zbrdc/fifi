@@ -66,7 +66,7 @@ __global__ void decode_nv_down(inference_cuda_dense_gemv_args a, DeviceSelectedW
     if (!lane) static_cast<float *>(a.y)[size_t(blockIdx.y)*a.ld_y+row]=sum;
 }
 
-// Experiment, `FIFI_CUDA_NVFP4_DOWN_COOP=1`: the arithmetic of decode_nv_down, but the eight rows
+// Capability, `INFERENCE_CUDA_DENSE_GEMV_NVFP4_DOWN_COOP`: the arithmetic of decode_nv_down, but the eight rows
 // of a CTA are staged from global memory as one contiguous span before any lane decodes. The
 // existing kernel gives every warp its own row, so a CTA opens eight fine-grained streams and an
 // SM close to fifty; here a CTA opens one. Each warp still decodes its own row in the same order
@@ -112,12 +112,11 @@ bool launch_decode_split(const inference_cuda_dense_gemv_args &a, Index idx, cud
     const int type = a.weight_dtype == kDtypeGgufNvfp4 ? 40 : a.weight_dtype - fifi_gguf::kDtypeBase;
     if constexpr (std::is_same_v<Index, DeviceSelectedWeights>) {
         if (type == 40 && a.m == 8 && a.cols == 1152 && a.rows == 2304 && a.ld_x == 1152) {
-            static const bool coop = [] {
-                const char *v = std::getenv("FIFI_CUDA_NVFP4_DOWN_COOP");
-                return v != nullptr && v[0] == '1';
-            }();
-            if (coop) decode_nv_down_coop<<<dim3(a.rows/8,a.m),256,0,s>>>(a,idx);
-            else decode_nv_down<<<dim3(a.rows/8,a.m),256,0,s>>>(a,idx);
+            if ((a.flags & INFERENCE_CUDA_DENSE_GEMV_NVFP4_DOWN_COOP) != 0) {
+                decode_nv_down_coop<<<dim3(a.rows/8,a.m),256,0,s>>>(a,idx);
+            } else {
+                decode_nv_down<<<dim3(a.rows/8,a.m),256,0,s>>>(a,idx);
+            }
             return true;
         }
     }

@@ -889,6 +889,8 @@ void launch_moe(const inference_cuda_gguf_moe_args &a, Index gate, Index selecte
     const int gate_request = request & INFERENCE_CUDA_GGUF_MOE_GATE_MASK;
     const bool split = (request & INFERENCE_CUDA_GGUF_MOE_DECODE_SPLIT) != 0;
     const int flags = split ? INFERENCE_CUDA_DENSE_GEMV_DECODE_SPLIT : 0;
+    const int down_flags = flags |
+        ((request & INFERENCE_CUDA_GGUF_MOE_NVFP4_DOWN_COOP) != 0 ? INFERENCE_CUDA_DENSE_GEMV_NVFP4_DOWN_COOP : 0);
     int selected_gate = 0;
     if constexpr (DevicePicks) {
         if (gate_request == 2 && launch_inkling_gate_dot(a, gate, middle, split, stream, failure)) {
@@ -917,7 +919,7 @@ void launch_moe(const inference_cuda_gguf_moe_args &a, Index gate, Index selecte
     }
     if (!exact_down) {
         launch_packed({a.down, middle, down, a.count, a.hidden, a.middle,
-                       a.middle, a.hidden, a.down_dtype, flags}, stream, failure, selected_down);
+                       a.middle, a.hidden, a.down_dtype, down_flags}, stream, failure, selected_down);
     }
     if (!failure.ok()) return;
 
