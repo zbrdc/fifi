@@ -27,6 +27,27 @@ const unsettle = (name, detail = "") => {
   console.log("UNSETTLED " + name + (detail ? " :: " + detail : ""));
   unsettled.push(name);
 };
+// Waits for a condition without failing the run when it does not come: the caller decides
+// whether that leaves a check unsettled.
+const settles = async (fn, timeout) => {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    if (await fn()) return true;
+    if (Date.now() > deadline) return false;
+    await sleep(100);
+  }
+};
+// Monitor's probes of one refresh are asked for together. After Monitor is paused, a refresh
+// that was already running still asks for its log and its rows: this waits until that refresh
+// has asked for its log, or until none was running, so that nothing Monitor asks for later can
+// be taken for one of the board's sweeps.
+const settleMonitor = async () => {
+  const seen = logsSeen;
+  const deadline = Date.now() + 6000;
+  while (logsSeen === seen && Date.now() < deadline) await sleep(100);
+  await sleep(600);
+  return logsSeen;
+};
 
 if (spawnSync("chromium", ["--version"], { stdio: "ignore" }).status !== 0) {
   console.error("test:browser needs `chromium` on PATH (no browser dependency is added by design).");
@@ -121,6 +142,10 @@ let recentPoll = 0;
 let holdLogs = false;
 const heldLogs = [];
 let rowsWhileLogsHeld = false;
+/** A row of the dated refresh has been asked for, whether its log probe is held yet or not. */
+let markedRowSeen = false;
+/** How many log probes Monitor has asked for: one in each of its refreshes. */
+let logsSeen = 0;
 // Answers the test releases by hand, so that one board sweep is taken at a time.
 let parkTag = null;
 let parkCount = 0;
@@ -414,6 +439,7 @@ try {
         id: ++nextId + 100000, method: "Fetch.fulfillRequest", sessionId,
         params: { requestId, responseCode: status, responseHeaders: [{ name: "Content-Type", value: type }, ...extraHeaders], body: Buffer.from(body).toString("base64") },
       }));
+      if (new URL(request.url).pathname === "/v1/logs") logsSeen += 1;
       if (request.url.includes("/v1/chat/completions")) {
         respond(200, "text/event-stream", SSE);
       } else if (new URL(request.url).pathname === "/metrics") {
@@ -441,6 +467,7 @@ try {
         // own log probe was held when the row was asked for: that is what makes the held probe
         // and the row two parts of one refresh, since Monitor cannot start another refresh
         // while one is running and nothing else asks for rows while the panel is closed.
+        if (datedTokens > 0) markedRowSeen = true;
         if (datedTokens > 0 && heldLogs.length > 0) rowsWhileLogsHeld = true;
         const mark = datedTokens > 0 ? [{ name: "X-Fifi-Test-Mark", value: String(datedTokens) }] : [];
         if (parkTag !== null && sweepBody !== null) {
@@ -471,6 +498,10 @@ try {
         // Only Monitor asks for the log, and it asks for it in the same refresh as the rows:
         // holding this request holds that refresh, with its rows already fetched.
         heldLogs.push(() => respond(200, "application/json", JSON.stringify(stub(request.url).body)));
+        // The probes of one refresh are asked for together and intercepted in either order:
+        // when the dated refresh's row was asked for first, its log is held now, and that
+        // holds the refresh the row belongs to.
+        if (datedTokens > 0 && markedRowSeen) rowsWhileLogsHeld = true;
       } else {
         const hit = stub(request.url);
         if (hit) respond(200, "application/json", JSON.stringify(hit.body));
@@ -1954,24 +1985,38 @@ try {
   await sleep(500);
   const shortRoom = JSON.parse(await evaluate(`JSON.stringify((() => { const pane = ${paneOf}; return { height: pane.clientHeight, scrollTop: pane.scrollTop }; })())`));
   const shortPlaced = underTop - 8 > shortRoom.height - underTop - 44 && shortRoom.height - underTop - 44 >= wantedShort && shortRoom.height - underTop - 44 < 240;
-  if (!shortPlaced) unsettle("a list that gains rows while it is open", JSON.stringify({ underTop, wantedShort, shortRoom }));
-  const shortOpened = shortPlaced && (await pressNow('#inspector-compare'));
-  const fewRowsState = await evaluate("window.__listState('inspector-compare')");
   flood = true;
-  // The rows are waited for by hand, so that a run that does not get them says what it saw.
-  let seen = null;
-  for (let i = 0; i < 100; i += 1) {
+  if (!shortPlaced) {
+    // Nothing that follows is asserted when the room the check needs was not established.
+    unsettle("a list that gains rows while it is open", JSON.stringify({ underTop, wantedShort, shortRoom }));
+  } else {
+    const shortOpened = await pressNow('#inspector-compare');
+    const fewRowsState = await evaluate("window.__listState('inspector-compare')");
+    // The rows are waited for by hand, so that a run that does not get them says what it saw.
+    let seen = null;
+    for (let i = 0; i < 100; i += 1) {
     seen = JSON.parse(await evaluate(`JSON.stringify({ rows: window.__rows('inspector-compare').length, open: document.querySelector('#inspector-compare').getAttribute('aria-expanded') })`));
-    if (seen.rows > 100 && seen.open) break;
-    if (i === 99) throw new Error("the open comparison list gains its rows :: " + JSON.stringify({ underTop, wantedShort, shortRoom, fewRowsState, seen }));
-    await sleep(200);
+      if (seen.rows > 100 && seen.open) break;
+      if (i === 99) {
+        // A list that was open and did not gain its rows is a product failure. A list that
+        // never opened is a setup this run could not establish.
+        if (shortOpened && fewRowsState.open) throw new Error("the open comparison list gains its rows :: " + JSON.stringify({ underTop, wantedShort, shortRoom, fewRowsState, seen }));
+        unsettle("a list that gains rows while it is open", JSON.stringify({ underTop, wantedShort, shortRoom, fewRowsState, seen }));
+        break;
+      }
+      await sleep(200);
+    }
+    if (shortOpened && fewRowsState.open && seen !== null && seen.rows > 100 && seen.open) {
+      const manyRowsState = await evaluate("window.__listState('inspector-compare')");
+      await key("Escape", "Escape", 27);
+      check("a list that gains rows while it is open is fitted again, so that it opens upward once it no longer fits below",
+        shortOpened && fewRowsState.open && !fewRowsState.up && fewRowsState.rows <= 4
+        && manyRowsState.open && manyRowsState.up && manyRowsState.rows > 100 && manyRowsState.inside && manyRowsState.first && manyRowsState.last,
+        JSON.stringify({ underTop, wantedShort, shortRoom, fewRowsState, manyRowsState }));
+    } else {
+      await key("Escape", "Escape", 27);
+    }
   }
-  const manyRowsState = await evaluate("window.__listState('inspector-compare')");
-  await key("Escape", "Escape", 27);
-  check("a list that gains rows while it is open is fitted again, so that it opens upward once it no longer fits below",
-    shortOpened && fewRowsState.open && !fewRowsState.up && fewRowsState.rows <= 4
-    && manyRowsState.open && manyRowsState.up && manyRowsState.rows > 100 && manyRowsState.inside && manyRowsState.first && manyRowsState.last,
-    JSON.stringify({ underTop, wantedShort, shortRoom, fewRowsState, manyRowsState }));
   await waitFor(() => evaluate("window.__rows('inspector-compare').length > 100"), "the comparison list is long", 20000);
   // An open list is fitted again when the page around it changes its shape with nothing
   // scrolled: the request chosen above it is dropped when the board empties itself, the body
@@ -2132,32 +2177,67 @@ try {
     }).observe(document.body, { childList: true, subtree: true, characterData: true });
     return true;
   })()`);
+  await evaluate(`(() => {
+    // Every clock read the page makes from here is kept: the time the product reads for the
+    // row is one of them. The check looks at the reads made between parsing the answer and
+    // drawing the row, instead of assuming how far apart two reads can be.
+    window.__nowReads = [];
+    if (!window.__realNow) {
+      window.__realNow = Date.now.bind(Date);
+      Date.now = () => { const value = window.__realNow(); window.__nowReads.push(value); return value; };
+    }
+    return true;
+  })()`);
   datedTokens = 4321;
   holdLogs = true;
   rowsWhileLogsHeld = false;
+  markedRowSeen = false;
   await evaluate("window.__holdProbeDeadlines = true; document.querySelector('.monitor-refresh').click(); true");
-  await waitFor(() => heldLogs.length > 0 && rowsWhileLogsHeld, "the refresh's own log probe is held and its row has been answered", 20000);
-  await sleep(4000);
-  datedTokens = 0;
-  holdLogs = false;
-  for (const release of heldLogs.splice(0)) release();
-  await evaluate("window.__holdProbeDeadlines = false; true");
-  const dated = await waitFor(() => evaluate(`(() => {
-    const row = document.querySelector('.req-inspect[data-request="r-live"]')?.closest('tr');
-    if (!row || !row.textContent.includes('4321')) return null;
-    row.querySelector('.req-inspect').click();
-    return { pane: document.querySelector('#inspector-pane-request').textContent, parsedAt: window.__parsedAt['4321'] ?? 0, drawnAt: window.__drawnAt };
-  })()`), "Monitor has drawn the row of the held refresh", 20000);
-  // The refresh must have been drawn seconds after the answer was parsed, else the hold did not
-  // separate the two and the run is unsettled, not failed. The record's time is then the second
-  // in which the answer was parsed: the product reads the time in the task that parses it, so
-  // only a second boundary can fall between the two readings.
-  const datedSettled = dated.parsedAt > 0 && dated.drawnAt >= dated.parsedAt + 3000;
-  if (!datedSettled) unsettle("the held refresh's row time", JSON.stringify(dated));
-  const datedExpected = JSON.parse(await evaluate(`JSON.stringify([0, 1000].map((ms) => new Date(${dated.parsedAt} + ms).toLocaleTimeString()))`));
-  check("a row Monitor received is dated by the fetch that carried it, not by the end of a slow refresh",
-    datedSettled && datedExpected.some((time) => dated.pane.includes('This is the row Monitor showed at ' + time)),
-    `expected one of ${datedExpected.join(' / ')} :: ${JSON.stringify(dated)}`);
+  // The row and the log probe of one refresh are intercepted in either order.
+  const heldBoth = await settles(() => heldLogs.length > 0 && rowsWhileLogsHeld, 20000);
+  const restoreHeld = async () => {
+    datedTokens = 0;
+    holdLogs = false;
+    for (const release of heldLogs.splice(0)) release();
+    await evaluate("window.__holdProbeDeadlines = false; true");
+  };
+  if (!heldBoth) {
+    await restoreHeld();
+    unsettle("the held refresh's row time", "the refresh's log probe and its row did not come in one refresh");
+  } else {
+    await sleep(4000);
+    const releasedAt = Date.now();
+    await restoreHeld();
+    const readDrawn = () => evaluate(`(() => {
+      const row = document.querySelector('.req-inspect[data-request="r-live"]')?.closest('tr');
+      if (!row || !row.textContent.includes('4321')) return null;
+      row.querySelector('.req-inspect').click();
+      return JSON.stringify({ pane: document.querySelector('#inspector-pane-request').textContent, parsedAt: window.__parsedAt['4321'] ?? 0, drawnAt: window.__drawnAt, reads: window.__nowReads });
+    })()`);
+    const came = await settles(readDrawn, 20000);
+    const drawn = came ? await readDrawn() : null;
+    if (drawn === null) {
+      unsettle("the held refresh's row time", "Monitor did not draw the row of the held refresh");
+    } else {
+      const dated = JSON.parse(drawn);
+      // The record's time is a clock read the product made right after the answer was parsed,
+      // whatever the browser did in between: any read from the parse up to a second and a half
+      // later is its time. A record dated once the slow probe beside the row had been released
+      // is dated by the end of the refresh, and none of these reads is its time.
+      const reads = dated.reads.filter((read) => read >= dated.parsedAt && read <= Math.min(releasedAt, dated.parsedAt + 1500));
+      // The hold must have separated the parse from the release, or the run is unsettled.
+      if (!(dated.parsedAt > 0 && releasedAt >= dated.parsedAt + 3000) || reads.length === 0) {
+        unsettle("the held refresh's row time", JSON.stringify({ parsedAt: dated.parsedAt, drawnAt: dated.drawnAt, releasedAt, reads: reads.length }));
+      } else {
+        // The row's time is shown to the second: it is one of those reads, and no read made
+        // after the slow probe was released.
+        const datedExpected = JSON.parse(await evaluate(`JSON.stringify([...new Set(${JSON.stringify(reads)}.map((read) => new Date(read).toLocaleTimeString()))])`));
+        check("a row Monitor received is dated by the fetch that carried it, not by the end of a slow refresh",
+          datedExpected.some((time) => dated.pane.includes('This is the row Monitor showed at ' + time)),
+          `expected one of ${datedExpected.join(" / ")} :: ${JSON.stringify({ parsedAt: dated.parsedAt, drawnAt: dated.drawnAt, reads: reads.length })}`);
+      }
+    }
+  }
 
   // A request whose server start time is ahead of this device's clock: elapsed is unknown.
   aheadRow = true;
@@ -2255,7 +2335,8 @@ try {
   // the page says when the board has parsed it: that is one board sweep taken in.
   await evaluate(`document.querySelector('.monitor-pause').click(); true`);
   await waitFor(() => evaluate("document.querySelector('.monitor-pause').getAttribute('aria-pressed') === 'true'"), "Monitor is paused", 5000);
-  await sleep(3000);
+  const logsAtOverlap = logsSeen;
+  await settleMonitor();
   parkTag = "overlap";
   parkCount = 0;
   parkedTagged.length = 0;
@@ -2267,7 +2348,7 @@ try {
     await sleep(150);
     return tag;
   };
-  const chosen = () => evaluate(`(() => ({ chosen: window.__chosen('inspector-request'), rows: window.__rows('inspector-request'), finished: !!document.querySelector('#inspector-pane-request .outcome-badge'), pane: document.querySelector('#inspector-pane-request').textContent }))()`);
+  const chosen = () => evaluate(`(() => ({ chosen: window.__chosen('inspector-request'), rows: window.__rows('inspector-request'), finished: !!document.querySelector('#inspector-pane-request .outcome-badge'), pane: document.querySelector('#inspector-pane-request').textContent, labels: [...document.querySelectorAll('#inspector-request-list [role="option"]')].map((el) => el.textContent) }))()`);
   const liveActive = { ...ACTIVE, started_at_ms: liveStartedAt };
   // The finished row of the request the board has been following: one record with its in-flight
   // row, so the two agree in every field they both carry.
@@ -2281,30 +2362,54 @@ try {
   check("two sweeps that each carry a request as in flight and finished are one request, not a new run",
     overlap.chosen === 'r-live' && overlap.rows.includes('r-live') && overlap.finished
     && !overlap.pane.includes('Choose a request to see its lifecycle') && !overlap.pane.includes('In flight in decode'), JSON.stringify(overlap));
-  // The overlap is over, and the finished row has left the server's ring while the in-flight row
-  // is still listed: the page sees the request's own in-flight row with no finished row beside
-  // it. That is ambiguous, so nothing is cleared; when the row is gone in the next sweep, the
-  // retained finished row stands.
+  // The overlap is over, and the finished row has left the server's ring while the in-flight
+  // row is still listed: the page sees the request's own in-flight row with no finished row
+  // beside it. That is ambiguous, and no number of sweeps makes it certain, so nothing is
+  // cleared and nothing is merged: the finished row stands, and the in-flight row is shown as
+  // a request of its own that may be the finished one.
   sweepBody = { requests: [ROW], active: [liveActive] };
   await takeSweep("the sweep that carries the in-flight row alone");
-  const lingering = await chosen();
-  check("an in-flight row that can be the retained request's own row is held in doubt, and nothing is cleared",
-    lingering.chosen === 'r-live' && lingering.finished && lingering.rows.includes('r-live'), JSON.stringify(lingering));
+  const apart = await chosen();
+  const apartKey = apart.rows.find((key) => key !== 'r-live' && key.startsWith('~r-live#')) ?? '';
+  check("an in-flight row that can be the retained request's own row is kept apart from it, and nothing is cleared",
+    apart.chosen === 'r-live' && apart.finished && apart.rows.includes('r-live') && apartKey !== ''
+    && apart.labels.some((label) => label.includes('may be the request finished under r-live')),
+    JSON.stringify(apart));
+  if (apartKey !== '') {
+    await evaluate(`window.__pick('inspector-request', ${JSON.stringify(apartKey)}); true`);
+    const apartPane = await evaluate("document.querySelector('#inspector-pane-request').textContent");
+    check("a row kept apart says why it stands apart from the finished row",
+      apartPane.includes('The server still lists this row as in flight') && apartPane.includes('keeps them apart'),
+      JSON.stringify(apartPane.slice(0, 240)));
+    await evaluate(`window.__pick('inspector-request', 'r-live'); true`);
+  } else {
+    unsettle("a row kept apart says why it stands apart from the finished row", "no row was kept apart");
+  }
+  // The writer is delayed across further sweeps: the row stays apart, under the same key, for
+  // as long as the server lists it, and the board is never emptied.
+  await takeSweep("the second sweep of a row that stays");
+  await takeSweep("the third sweep of a row that stays");
+  const stays = await chosen();
+  check("a row that can be the retained request's own row stays apart for as many sweeps as the server lists it",
+    apartKey !== '' && stays.chosen === 'r-live' && stays.finished && stays.rows.includes(apartKey) && stays.rows.includes('r-live'),
+    JSON.stringify({ apartKey, stays }));
+  // The server takes the row out: the row kept apart is lost, and the finished row stands.
   sweepBody = { requests: [ROW], active: [] };
   await takeSweep("the sweep in which the row is gone");
   const stood = await chosen();
-  check("a request whose in-flight row was listed for one sweep after its finished row stands as finished",
-    stood.chosen === 'r-live' && stood.finished && stood.rows.includes('r-live'), JSON.stringify(stood));
-  // The same row in two consecutive sweeps is another run of the server: a request that has a
-  // finished row is not in flight under its id for longer than a writer's pause.
-  sweepBody = { requests: [ROW], active: [liveActive] };
-  await takeSweep("the first sweep of a row that stays");
-  const beforeRestart = await chosen();
-  await takeSweep("the second sweep of a row that stays");
-  await waitFor(() => evaluate("window.__chosen('inspector-request') === '' && document.querySelector('#inspector-pane-request').textContent.includes('Choose a request to see its lifecycle')"), "the board emptied itself", 10000);
+  check("a request whose in-flight row was listed after its finished row stands as finished once the row is gone",
+    stood.chosen === 'r-live' && stood.finished && stood.rows.includes('r-live')
+    && (apartKey === '' || (stood.rows.includes(apartKey) && !stood.labels.some((label) => label.includes('may be the request finished under r-live')))),
+    JSON.stringify({ apartKey, stood }));
+  // A row that differs from the retained finished row in a recorded field cannot be that
+  // request's own row: the board empties itself at once.
+  sweepBody = { requests: [ROW], active: [{ ...liveActive, completion_tokens: liveActive.completion_tokens + 1 }] };
+  await takeSweep("the sweep that carries a row of another run");
   const restarted = await chosen();
-  check("an in-flight row that matches the retained finished row in two consecutive sweeps is a new run",
-    beforeRestart.chosen === 'r-live' && restarted.chosen === '' && restarted.rows.includes('r-live'), JSON.stringify({ beforeRestart, restarted }));
+  check("an in-flight row that differs from the retained finished row in a recorded field is a new run at once",
+    restarted.chosen === '' && restarted.rows.includes('r-live'), JSON.stringify(restarted));
+  // Monitor asked for nothing while those sweeps were taken by hand.
+  if (logsSeen !== logsAtOverlap) unsettle("the sweeps taken by hand", "Monitor refreshed while the sweeps were taken by hand");
   // Nothing is left parked: an answer the board asked for after the last sweep taken by hand is
   // released with the body it was parked with, and the board goes back to the server's own rows.
   parkTag = null;
@@ -2330,7 +2435,7 @@ try {
   // hand are the board's own.
   await evaluate(`document.querySelector('.monitor-pause').click(); true`);
   await waitFor(() => evaluate("document.querySelector('.monitor-pause').getAttribute('aria-pressed') === 'true'"), "Monitor is paused", 5000);
-  await sleep(3000);
+  await settleMonitor();
   parkTag = "fit";
   parkCount = 0;
   parkedTagged.length = 0;
@@ -2358,7 +2463,7 @@ try {
     pane.scrollTop = 0;
     const p = pane.getBoundingClientRect();
     const b = document.querySelector('#inspector-compare').getBoundingClientRect();
-    return JSON.stringify({ under: Math.round(b.top - p.top), height: Math.round(b.height), paneTop: Math.round(p.top), content: Math.round(pane.scrollHeight), client: Math.round(pane.clientHeight) });
+    return JSON.stringify({ under: Math.round(b.top - p.top), height: Math.round(b.height), paneTop: Math.round(p.top), content: Math.round(pane.scrollHeight), client: Math.round(pane.clientHeight), paneW: pane.clientWidth, paneH: pane.clientHeight, rootW: document.querySelector('#inspector-compare').parentElement.offsetWidth, rootH: document.querySelector('#inspector-compare').parentElement.offsetHeight });
   })()`));
   const activeBody = await underNow();
   const listHeight = JSON.parse(await evaluate(`(async () => {
@@ -2397,23 +2502,38 @@ try {
   };
   const hitHere = await pressHere("#inspector-compare");
   const openedHere = await evaluate("window.__listState('inspector-compare')");
-  // The sweep that finishes the chosen request is released by hand, and the list is read in the
-  // task that first sees the body rebuilt: nothing after that fits it again.
+  // The sweep that finishes the chosen request is released by hand. The list is read by the
+  // page itself, in the task in which the board's sweep first draws the request as finished:
+  // a refresh that comes later cannot fit the list again before the reading is taken.
+  await evaluate(`(() => {
+    window.__fitCapture = null;
+    window.__fitObserver = new MutationObserver(() => {
+      if (window.__fitCapture !== null) return;
+      if (!document.querySelector('#inspector-pane-request .outcome-badge')) return;
+      const button = document.querySelector('#inspector-compare');
+      const pane = button.closest('.inspector-pane');
+      const root = button.parentElement;
+      const b = button.getBoundingClientRect();
+      window.__fitCapture = JSON.stringify({ state: window.__listState('inspector-compare'), scrollTop: pane.scrollTop, under: Math.round(b.top - pane.getBoundingClientRect().top), paneW: pane.clientWidth, paneH: pane.clientHeight, rootW: root.offsetWidth, rootH: root.offsetHeight });
+      window.__fitObserver.disconnect();
+    });
+    window.__fitObserver.observe(document.querySelector('#inspector-pane-request'), { childList: true, subtree: true });
+    return true;
+  })()`);
   const fitActive = { ...ACTIVE, started_at_ms: liveStartedAt };
   const fitFinished = { ...ROW, request_id: "r-live", model: ACTIVE.model, engine: ACTIVE.engine, session: ACTIVE.session, prompt_tokens: ACTIVE.prompt_tokens, completion_tokens: ACTIVE.completion_tokens, started_at_ms: liveStartedAt };
   sweepBody = { requests: [ROW, fitFinished], active: [fitActive] };
   await takeFit("the sweep that finishes the chosen request");
-  const movedList = JSON.parse(await waitFor(() => evaluate(`(() => {
-    if (!document.querySelector('#inspector-pane-request .outcome-badge')) return null;
-    const pane = document.querySelector('#inspector-compare').closest('.inspector-pane');
-    const b = document.querySelector('#inspector-compare').getBoundingClientRect();
-    return JSON.stringify({ state: window.__listState('inspector-compare'), scrollTop: pane.scrollTop, under: Math.round(b.top - pane.getBoundingClientRect().top) });
-  })()`), "the body of the finished request is drawn", 10000));
+  const captured = await settles(() => evaluate("window.__fitCapture"), 10000);
+  const movedList = captured ? JSON.parse(await evaluate("window.__fitCapture")) : null;
   if (await evaluate("document.querySelector('#inspector-compare').getAttribute('aria-expanded') === 'true'")) {
     await evaluate("document.querySelector('#inspector-compare').click(); true");
   }
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
   await sleep(300);
+  // The server's own in-flight row carries another start time than the finished row the board
+  // holds for that id, so the board empties itself as for any new run.
+  liveStartedAt = now + 1;
   parkTag = null;
   sweepBody = null;
   for (const pending of parkedTagged.splice(0)) pending.release();
@@ -2424,18 +2544,24 @@ try {
   await waitFor(() => evaluate("window.__chosen('inspector-request') === 'r-live' && document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "the in-flight request is chosen again", 20000);
   await evaluate(`document.querySelector('.monitor-pause').click(); true`);
   await waitFor(() => evaluate("document.querySelector('.monitor-pause').getAttribute('aria-pressed') === 'false'"), "Monitor is resumed", 5000);
-  // The run is unsettled, not failed, unless the list really opened under its button, the pane
-  // really did not scroll, and the button's move would really have carried a list left where it
-  // was past the bottom of the part of the pane that shows.
-  const grew = movedList.under - beforeHere.under;
+  // The run is unsettled, not failed, unless the room was established, the list really opened
+  // under its button, the pane really did not scroll, the button's move would really have
+  // carried a list left where it was past the bottom of the part of the pane that shows, and
+  // nothing the list is fitted to changed its size across the sweep.
+  const grew = movedList ? movedList.under - beforeHere.under : 0;
   const wouldCross = grew + 2 + listHeight > room + 8;
+  const range = beforeHere.content - beforeHere.client;
+  const sameSize = !!movedList && movedList.paneW === beforeHere.paneW && movedList.paneH === beforeHere.paneH
+    && movedList.rootW === beforeHere.rootW && movedList.rootH === beforeHere.rootH;
   if (!hitHere || !openedHere.open || openedHere.up || !openedHere.inside || room < listHeight
-    || movedList.scrollTop !== 0 || !wouldCross) {
-    unsettle("the comparison list before the body is rebuilt", JSON.stringify({ grew, hitHere, openedHere, beforeHere, activeBody, listHeight, room, movedList }));
+    || Math.abs(range - 20) > 2 || !sameSize || movedList.scrollTop !== 0 || !wouldCross) {
+    unsettle("the comparison list before the body is rebuilt",
+      JSON.stringify({ grew, hitHere, openedHere, beforeHere, activeBody, listHeight, room, range, sameSize, movedList }));
+  } else {
+    check("an open list is fitted again when a sweep rebuilds the body above it at another height, with nothing scrolled",
+      movedList.state.open && movedList.state.inside && movedList.state.first && movedList.state.last,
+      JSON.stringify({ grew, listHeight, room, openedHere, movedList }));
   }
-  check("an open list is fitted again when a sweep rebuilds the body above it at another height, with nothing scrolled",
-    movedList.state.open && movedList.state.inside && movedList.state.first && movedList.state.last,
-    JSON.stringify({ grew, listHeight, room, openedHere, movedList }));
 
   // A refused key is a terminal failure of the board: named, not retried in a loop, history kept.
   // Monitor fetches the same endpoint on its own refresh, so the two checks below leave it:

@@ -54,6 +54,7 @@ const finished = (recent: RecentRequest | null): BoardEntry => ({
   firstSeenMs: 0,
   lastSeenMs: 0,
   finishedAtMs: recent === null ? null : 0,
+  mayBeKey: null,
 });
 
 const running = (active: ActiveRequest | null): BoardEntry => ({
@@ -66,6 +67,7 @@ const running = (active: ActiveRequest | null): BoardEntry => ({
   firstSeenMs: 0,
   lastSeenMs: 0,
   finishedAtMs: null,
+  mayBeKey: null,
 });
 
 test("a finished request shows the durations the server measured and holes for the rest", () => {

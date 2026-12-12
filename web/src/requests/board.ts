@@ -56,6 +56,14 @@ export interface BoardEntry {
   lastSeenMs: number;
   /** When the finished row was first seen; null while in flight or lost. */
   finishedAtMs: number | null;
+  /** The key of a retained finished row that this in-flight row may be the in-flight row of,
+   *  or null. The server writes the finished line and takes the in-flight row out in two steps
+   *  under two locks; a writer delayed between them leaves that request's own row listed after
+   *  its finished line left the ring. Nothing in the rows tells that from a request of another
+   *  run whose id, start time and recorded fields all coincide, and no number of sweeps makes
+   *  it certain: the row is kept apart from the finished row, and neither is taken for the
+   *  other. */
+  mayBeKey: string | null;
 }
 
 export interface BoardSnapshot {
@@ -156,9 +164,10 @@ function startOf(entry: BoardEntry): number {
 export class RequestBoard {
   private readonly entries = new Map<string, BoardEntry>();
   private activeKeys: string[] = [];
-  /** Ids under which the last sweep carried an in-flight row that could be the in-flight row of
-   *  the finished request retained under that id. */
-  private doubted = new Set<string>();
+  /** Ids under which a sweep carried an in-flight row that could be the in-flight row of the
+   *  finished request retained under that id, with the key that row is kept under, apart from
+   *  the finished row. */
+  private ambiguous = new Map<string, string>();
   private recentKeys: string[] = [];
   private checkedAt = 0;
   private error: string | null = null;
@@ -181,9 +190,7 @@ export class RequestBoard {
     // nothing retained from its previous run may be merged with, or shown beside, the new one.
     const judged = this.judge(body);
     if (judged.restart) this.reset();
-    // An id in doubt keeps the finished row it has: the in-flight row is not shown beside it,
-    // and the doubt does not outlive the sweep that raised it.
-    this.doubted = judged.restart ? new Set<string>() : judged.doubted;
+    const ambiguous = judged.restart ? new Set<string>() : judged.ambiguous;
     const seen = new Set<string>();
     const seenActive = new Set<string>();
     const activeKeys: string[] = [];
@@ -194,7 +201,45 @@ export class RequestBoard {
       const id = idOf(row);
       // The server never publishes an in-flight row without an id; such a row could not be
       // followed, so it is not shown.
-      if (id === null || this.doubted.has(id)) continue;
+      if (id === null) continue;
+      if (ambiguous.has(id)) {
+        // The row could be the in-flight row of the finished request retained under the id. It
+        // is kept apart from that row, under a key of its own, and stays under that key for as
+        // long as the server lists it.
+        let apart = this.ambiguous.get(id);
+        if (apart === undefined) {
+          this.synthetic += 1;
+          apart = `~${id}#${this.synthetic}`;
+          this.ambiguous.set(id, apart);
+        }
+        const held = this.entries.get(apart);
+        this.entries.set(apart, {
+          key: apart,
+          state: "active",
+          active: row,
+          recent: null,
+          activeIdentity: identityOf(row),
+          startMs: startedOf(row) ?? held?.startMs ?? null,
+          firstSeenMs: held?.firstSeenMs ?? at,
+          lastSeenMs: at,
+          finishedAtMs: null,
+          mayBeKey: id,
+        });
+        seen.add(apart);
+        seenActive.add(apart);
+        activeKeys.push(apart);
+        continue;
+      }
+      // The row is shown under its id. If a row was kept apart under this id, it is this same
+      // row that moves here when the two are the same recorded row; otherwise the row kept
+      // apart is another row, and is left to be lost like any request the server no longer
+      // lists.
+      const apart = this.ambiguous.get(id);
+      if (apart !== undefined) {
+        this.ambiguous.delete(id);
+        const held = this.entries.get(apart);
+        if (held !== undefined && held.active !== null && sameRow(held.active, row)) this.entries.delete(apart);
+      }
       const before = this.entries.get(id);
       this.entries.set(id, {
         key: id,
@@ -206,6 +251,7 @@ export class RequestBoard {
         firstSeenMs: before?.firstSeenMs ?? at,
         lastSeenMs: at,
         finishedAtMs: before?.finishedAtMs ?? null,
+        mayBeKey: null,
       });
       seen.add(id);
       seenActive.add(id);
@@ -229,6 +275,7 @@ export class RequestBoard {
         firstSeenMs: before?.firstSeenMs ?? at,
         lastSeenMs: at,
         finishedAtMs: before?.finishedAtMs ?? at,
+        mayBeKey: null,
       });
       seen.add(key);
       recentKeys.push(key);
@@ -239,8 +286,13 @@ export class RequestBoard {
     // was written. Nothing is known about how it ended.
     for (const entry of [...this.entries.values()]) {
       if (seen.has(entry.key) || entry.state !== "active") continue;
-      this.entries.set(entry.key, { ...entry, state: "lost", active: null });
+      // A row kept apart is no longer listed by the server: what it may have been is no
+      // longer a question the page answers about a row in flight.
+      this.entries.set(entry.key, { ...entry, state: "lost", active: null, mayBeKey: null });
     }
+    // An id is no longer kept apart once no sweep carries a row under it that could be the
+    // finished request's own row.
+    for (const id of [...this.ambiguous.keys()]) if (!ambiguous.has(id)) this.ambiguous.delete(id);
 
     this.prune(at);
     // What is published is what is retained: a row the capacity dropped is in neither list.
@@ -257,8 +309,9 @@ export class RequestBoard {
    *  show it, so this page no longer knows that it is running. What is retained still ages out. */
   fail(at: number, error: string): void {
     for (const entry of [...this.entries.values()]) {
-      if (entry.state === "active") this.entries.set(entry.key, { ...entry, state: "lost", active: null });
+      if (entry.state === "active") this.entries.set(entry.key, { ...entry, state: "lost", active: null, mayBeKey: null });
     }
+    this.ambiguous.clear();
     this.prune(at);
     this.activeKeys = [];
     this.recentKeys = [];
@@ -363,16 +416,17 @@ export class RequestBoard {
    *  row in the in-flight list while other completions push its finished line out of the ring.
    *  The page then sees that request's own in-flight row, with no finished row beside it. It
    *  can also be a request of another run whose id, start time and recorded fields all
-   *  coincide. A row that differs from the retained finished row in a recorded field cannot be
-   *  that request's, and is another run at once. A row that matches it is held for one sweep:
-   *  the retained finished row stands and nothing is cleared; if the next sweep still carries
-   *  that row, it is another run, and the board empties itself. */
-  private judge(body: RecentRequestBody): { restart: boolean; doubted: Set<string> } {
+   *  coincide, and nothing in the rows, and no number of sweeps, tells the two apart: the
+   *  server sets no bound on the pause between its two steps. A row that differs from the
+   *  retained finished row in a recorded field cannot be that request's, and is another run at
+   *  once. A row that matches it is kept apart: it is shown as a request of its own, beside
+   *  the finished row that stays retained, and the board is not emptied. */
+  private judge(body: RecentRequestBody): { restart: boolean; ambiguous: Set<string> } {
     const differs = (row: RecentRequest | ActiveRequest, entry: BoardEntry): boolean => {
       const now = startedOf(row);
       return now !== null && entry.startMs !== null && entry.startMs !== now;
     };
-    const doubted = new Set<string>();
+    const ambiguous = new Set<string>();
     const finishedIds = new Set<string>();
     for (const row of body.requests) {
       const id = idOf(row);
@@ -383,25 +437,27 @@ export class RequestBoard {
       if (id === null) continue;
       const entry = this.entries.get(id);
       if (entry === undefined) continue;
-      if (differs(row, entry)) return { restart: true, doubted };
-      if (entry.recent === null || finishedIds.has(id)) continue;
-      if (!lingers(row, entry.recent) || this.doubted.has(id)) return { restart: true, doubted };
-      doubted.add(id);
+      if (differs(row, entry)) return { restart: true, ambiguous };
+      // A finished row under the id, or the retained finished row itself without its id, comes
+      // with the in-flight row: that is the overlap, and the rules for the finished row decide.
+      if (entry.recent === null || finishedIds.has(id) || body.requests.some((finished) => sameRow(finished, entry.recent as RecentRequest))) continue;
+      if (!lingers(row, entry.recent)) return { restart: true, ambiguous };
+      ambiguous.add(id);
     }
     for (const row of body.requests) {
       const id = idOf(row);
       const entry = id === null ? undefined : this.entries.get(id);
       if (entry === undefined) continue;
-      if (differs(row, entry)) return { restart: true, doubted };
-      if (entry.recent !== null && !sameRow(entry.recent, row)) return { restart: true, doubted };
+      if (differs(row, entry)) return { restart: true, ambiguous };
+      if (entry.recent !== null && !sameRow(entry.recent, row)) return { restart: true, ambiguous };
     }
-    return { restart: false, doubted };
+    return { restart: false, ambiguous };
   }
 
   /** Empties the board: nothing retained from the server's previous run is kept. */
   private reset(): void {
     this.entries.clear();
-    this.doubted.clear();
+    this.ambiguous.clear();
     this.activeKeys = [];
     this.recentKeys = [];
     this.generation += 1;

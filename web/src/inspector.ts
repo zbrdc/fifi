@@ -135,6 +135,10 @@ export class Inspector {
   private renderedKey: string | null = null;
   private renderedRecent: RecentRequest | null = null;
   private renderedCompare: Array<RecentRequest | null> = [null, null];
+  /** What the two compared requests were when the table was drawn: "finished", "active",
+   *  "lost" or "missing". A request that was in flight or lost has no finished row, and a
+   *  request that has left the board has none either: without this the two look alike. */
+  private renderedCompareState: [string, string] = ["", ""];
 
   constructor(options: InspectorOptions) {
     this.root = options.root;
@@ -445,7 +449,8 @@ export class Inspector {
   private labelOf(entry: BoardEntry, now: number): string {
     const view = lifecycleOf(entry, now);
     const at = view.startedAtMs === null ? "" : clock(view.startedAtMs) + " · ";
-    return at + requestLabel(view);
+    const mayBe = entry.mayBeKey === null ? "" : ` — may be the request finished under ${entry.mayBeKey}`;
+    return at + requestLabel(view) + mayBe;
   }
 
   private syncPickers(snapshot: BoardSnapshot, selection: Selection, now: number): void {
@@ -536,6 +541,14 @@ export class Inspector {
     }
     const view = lifecycleOf(entry, now);
     this.body.append(this.summary(entry.recent, view), this.lifecycle(view));
+    if (entry.mayBeKey !== null) {
+      this.body.append(
+        div(
+          "panel-hint",
+          `The server still lists this row as in flight, and the board keeps a finished row under the same id with the same start time and the same recorded fields. The two may be one request whose in-flight row has not been taken out yet, or two requests of different runs. Nothing in the rows tells them apart, so the board keeps them apart and has not emptied itself.`
+        )
+      );
+    }
   }
 
   private summary(row: RecentRequest | null, view: LifecycleView): HTMLElement {
@@ -709,6 +722,7 @@ export class Inspector {
       // there is nothing to draw and nothing to remember. Whatever the pane still holds is
       // cleared, a warning about a comparison that has gone missing included.
       this.renderedCompare = [null, null];
+      this.renderedCompareState = ["", ""];
       this.compareHost.replaceChildren();
       return;
     }
@@ -717,10 +731,20 @@ export class Inspector {
     // Drawn again only when one of the two rows is a different row, or is still in flight.
     const drawn: Array<RecentRequest | null> = [a?.recent ?? null, b?.recent ?? null];
     const stable = (entry: BoardEntry | null): boolean => entry === null || entry.state === "finished";
-    if (stable(a) && stable(b) && this.renderedCompare[0] === drawn[0] && this.renderedCompare[1] === drawn[1]) {
+    const state = (entry: BoardEntry | null): string => (entry === null ? "missing" : entry.state);
+    const drawnState: [string, string] = [state(a), state(b)];
+    if (
+      stable(a) &&
+      stable(b) &&
+      this.renderedCompare[0] === drawn[0] &&
+      this.renderedCompare[1] === drawn[1] &&
+      this.renderedCompareState[0] === drawnState[0] &&
+      this.renderedCompareState[1] === drawnState[1]
+    ) {
       return;
     }
     this.renderedCompare = drawn;
+    this.renderedCompareState = drawnState;
     this.compareHost.replaceChildren();
     if (a === null || b === null) {
       this.compareHost.append(div("panel-hint", "One of the two requests is no longer in the board."));
