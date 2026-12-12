@@ -332,7 +332,12 @@ export class RequestBoard {
    *  One sweep can carry a request as in flight and finished at once: the server pushes the
    *  finished row before it takes the request out of the in-flight list, and reads the two
    *  lists one after the other. An in-flight row that comes with a finished row under its id is
-   *  that overlap, not another run, and the rules for the finished row decide. */
+   *  that overlap, not another run, and the rules for the finished row decide.
+   *
+   *  The server takes the in-flight row out in the same call that pushes the finished line
+   *  (engine/src/server/reqlog.rs, `write`), so an in-flight row does not outlive the finished
+   *  row in the ring: a sweep that carries an in-flight row alone under an id whose finished row
+   *  this page retains is from another run. */
   private restarted(body: RecentRequestBody): boolean {
     const differs = (row: RecentRequest | ActiveRequest, entry: BoardEntry): boolean => {
       const now = startedOf(row);

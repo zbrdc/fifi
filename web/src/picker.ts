@@ -32,6 +32,9 @@ export class Picker {
   private readonly elements = new Map<string, HTMLLIElement>();
   private nextId = 0;
   private wantDisabled = false;
+  /** Watches the sizes an open list depends on, where the browser can. */
+  private readonly observer: ResizeObserver | null =
+    typeof ResizeObserver === "function" ? new ResizeObserver(() => this.refit()) : null;
 
   constructor(options: { id: string; label: HTMLLabelElement; onChoose: (value: string | null) => void }) {
     this.id = options.id;
@@ -92,9 +95,18 @@ export class Picker {
     document.addEventListener("pointerdown", (e) => {
       if (this.open && e.target instanceof Node && !this.root.contains(e.target)) this.close();
     });
-    window.addEventListener("resize", () => {
-      if (this.open) this.place();
-    });
+    // The room an open list has changes under the reader: the pane it sits in scrolls, the
+    // window changes size, the pane changes shape, the rows change. The list is fitted again
+    // at each of those, so that it never keeps a height or a side that hides rows.
+    window.addEventListener("resize", () => this.refit());
+    // Scroll does not bubble, so the pane's scrolls are caught as they pass down to it. The
+    // list's own scrolling changes nothing it is fitted to.
+    document.addEventListener("scroll", (e) => {
+      if (e.target !== this.list) this.refit();
+    }, { capture: true, passive: true });
+    document.addEventListener("wheel", (e) => {
+      if (e.target !== this.list) this.refit();
+    }, { capture: true, passive: true });
   }
 
   get isOpen(): boolean {
@@ -155,6 +167,8 @@ export class Picker {
     const chosen = this.elements.get(value ?? "");
     const text = this.button.firstElementChild;
     if (text !== null) text.textContent = chosen?.textContent ?? "";
+    // Rows came or went: the room the list needs is not the room it needed.
+    if (this.open) this.place();
   }
 
   toggle(): void {
@@ -167,25 +181,24 @@ export class Picker {
     this.open = true;
     this.list.hidden = false;
     this.button.setAttribute("aria-expanded", "true");
+    const { clippers } = this.room();
     this.place();
+    if (!this.open) return;
+    this.observer?.observe(this.root);
+    for (const node of clippers) this.observer?.observe(node);
     this.setActive(this.value ?? this.options[0]?.value ?? null);
   }
 
   /** Fits an open list into the room it can really cover: under the button when there is room,
-   *  above it when there is not. The room is the window, cut down to the part of every ancestor
-   *  that clips what it scrolls, because a list that ran under the inspector's header, or past
-   *  the bottom of a short window, would hide rows that nobody could reach. */
+   *  above it when there is not. */
   private place(): void {
+    const { top, bottom } = this.room();
     const button = this.button.getBoundingClientRect();
-    let top = 0;
-    let bottom = window.innerHeight;
-    for (let node: HTMLElement | null = this.root.parentElement; node !== null; node = node.parentElement) {
-      const style = window.getComputedStyle(node);
-      if (style.overflowY === "visible" && style.overflowX === "visible") continue;
-      const rect = node.getBoundingClientRect();
-      const inner = rect.top + node.clientTop;
-      top = Math.max(top, inner);
-      bottom = Math.min(bottom, inner + node.clientHeight);
+    if (button.bottom <= top || button.top >= bottom) {
+      // The reader has scrolled the button out of sight. Nothing in the list can be reached
+      // from where it stands, so the list goes down with it.
+      this.close();
+      return;
     }
     const wanted = Math.min(240, this.list.scrollHeight);
     const below = bottom - button.bottom - 8;
@@ -195,9 +208,34 @@ export class Picker {
     this.list.style.maxHeight = `${Math.max(60, Math.floor(up ? above : below))}px`;
   }
 
+  /** The room an open list can cover: the window, cut down to the part of every ancestor that
+   *  clips what it scrolls, because a list that ran under the inspector's header, or past the
+   *  bottom of a short window, would hide rows that nobody could reach. */
+  private room(): { top: number; bottom: number; clippers: HTMLElement[] } {
+    let top = 0;
+    let bottom = window.innerHeight;
+    const clippers: HTMLElement[] = [];
+    for (let node: HTMLElement | null = this.root.parentElement; node !== null; node = node.parentElement) {
+      const style = window.getComputedStyle(node);
+      if (style.overflowY === "visible" && style.overflowX === "visible") continue;
+      const rect = node.getBoundingClientRect();
+      const inner = rect.top + node.clientTop;
+      top = Math.max(top, inner);
+      bottom = Math.min(bottom, inner + node.clientHeight);
+      clippers.push(node);
+    }
+    return { top, bottom, clippers };
+  }
+
+  /** Fits an open list again after something moved or its rows changed. */
+  private refit(): void {
+    if (this.open) this.place();
+  }
+
   close(): void {
     if (!this.open) return;
     this.open = false;
+    this.observer?.disconnect();
     this.list.hidden = true;
     this.button.setAttribute("aria-expanded", "false");
     this.button.removeAttribute("aria-activedescendant");

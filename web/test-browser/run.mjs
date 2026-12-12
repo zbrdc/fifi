@@ -118,12 +118,12 @@ let pollsAtFirstRefusal = 0;
 let recentPoll = 0;
 // When the last recent-requests request was intercepted, and the model probe of one Monitor
 // refresh, which is held so that the refresh ends well after its rows were fetched.
-let holdModels = false;
-const heldModels = [];
+let holdLogs = false;
+const heldLogs = [];
+let rowsWhileLogsHeld = false;
 // One refresh is dated on purpose: its in-flight row carries a token count that no other
-// refresh reports, and the time its rows were answered is kept.
+// refresh reports, and its answer is marked.
 let datedTokens = 0;
-let lastDatedRowsAt = 0;
 let serverVersion = "test";
 let secondEngine = false;
 let systemCalls = 0;
@@ -385,7 +385,15 @@ try {
     try { return await (await fetch("http://127.0.0.1:9339/json/version")).json(); } catch { return null; }
   }, "chromium CDP");
   ws = new WebSocket(version.webSocketDebuggerUrl);
-  await new Promise((r) => ws.addEventListener("open", r, { once: true }));
+  // The connection can fail or close before it opens, or right after: the run must end and
+  // stop the preview server, not wait for ever.
+  const connectionOpened = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("the browser connection did not open")), 30000);
+    const settle = (fn, value) => { clearTimeout(timer); fn(value); };
+    ws.addEventListener("open", () => settle(resolve, undefined), { once: true });
+    ws.addEventListener("error", () => settle(reject, new Error("the browser connection failed")), { once: true });
+    ws.addEventListener("close", () => settle(reject, new Error("the browser connection closed before it opened")), { once: true });
+  });
   ws.addEventListener("message", (ev) => {
     const msg = JSON.parse(String(ev.data));
     if (msg.id && pending.has(msg.id)) {
@@ -398,9 +406,9 @@ try {
     if (msg.method === "Fetch.requestPaused" && (msg.sessionId === sessionId || msg.params)) {
       const { requestId, request } = msg.params;
       requests.add(request.url);
-      const respond = (status, type, body) => ws.send(JSON.stringify({
+      const respond = (status, type, body, extraHeaders = []) => ws.send(JSON.stringify({
         id: ++nextId + 100000, method: "Fetch.fulfillRequest", sessionId,
-        params: { requestId, responseCode: status, responseHeaders: [{ name: "Content-Type", value: type }], body: Buffer.from(body).toString("base64") },
+        params: { requestId, responseCode: status, responseHeaders: [{ name: "Content-Type", value: type }, ...extraHeaders], body: Buffer.from(body).toString("base64") },
       }));
       if (request.url.includes("/v1/chat/completions")) {
         respond(200, "text/event-stream", SSE);
@@ -425,7 +433,12 @@ try {
         } else reply();
       } else if (new URL(request.url).pathname === "/v1/recent-requests") {
         recentPoll += 1;
-        if (datedTokens > 0) lastDatedRowsAt = Date.now();
+        // The refresh whose record is dated on purpose. Its row counts only if the refresh's
+        // own log probe was held when the row was asked for: that is what makes the held probe
+        // and the row two parts of one refresh, since Monitor cannot start another refresh
+        // while one is running and nothing else asks for rows while the panel is closed.
+        if (datedTokens > 0 && heldLogs.length > 0) rowsWhileLogsHeld = true;
+        const mark = datedTokens > 0 ? [{ name: "X-Fifi-Test-Mark", value: String(datedTokens) }] : [];
         if (requestsRefuse) {
           refusedPolls += 1;
           if (refusedPolls === 1) pollsAtFirstRefusal = recentPoll;
@@ -433,22 +446,22 @@ try {
         } else if (parkAll) {
           parked.push({ respond, networkId: msg.params.networkId, at: Date.now() });
         } else if (sweepBody !== null) {
-          respond(200, "application/json", JSON.stringify(sweepBody));
+          respond(200, "application/json", JSON.stringify(sweepBody), mark);
         } else {
           const requests = noFinished ? [] : flood ? [ROW, ROW2, ...FLOOD_ROWS] : chatRow === 6 ? [ROW, CHAT2_ROW] : extraRow ? [ROW, ROW2] : [ROW];
           const rows = noFinished ? [] : thirdRow ? [...requests, THIRD_ROW] : requests;
           const active = [{ ...ACTIVE, started_at_ms: liveStartedAt }];
           if (datedTokens > 0) active[0].completion_tokens = datedTokens;
           if (aheadRow) active.push(AHEAD_ACTIVE);
-          respond(200, "application/json", JSON.stringify({ requests: rows, active }));
+          respond(200, "application/json", JSON.stringify({ requests: rows, active }), mark);
         }
       } else if (new URL(request.url).pathname === "/v1/web-session") {
         if (request.method === "POST" && holdSession && heldSession === null) heldSession = respond;
         else respond(204, "application/json", "");
-      } else if (new URL(request.url).pathname === "/v1/models" && holdModels) {
-        const hit = stub(request.url);
-        if (hit) heldModels.push(() => respond(200, "application/json", JSON.stringify(hit.body)));
-        else ws.send(JSON.stringify({ id: ++nextId + 100000, method: "Fetch.continueRequest", sessionId, params: { requestId } }));
+      } else if (new URL(request.url).pathname === "/v1/logs" && holdLogs) {
+        // Only Monitor asks for the log, and it asks for it in the same refresh as the rows:
+        // holding this request holds that refresh, with its rows already fetched.
+        heldLogs.push(() => respond(200, "application/json", JSON.stringify(stub(request.url).body)));
       } else {
         const hit = stub(request.url);
         if (hit) respond(200, "application/json", JSON.stringify(hit.body));
@@ -462,6 +475,7 @@ try {
     for (const { reject } of pending.values()) reject(new Error("the browser connection closed"));
     pending.clear();
   });
+  await connectionOpened;
   const target = await send("Target.createTarget", { url: "about:blank" });
   const attached = await send("Target.attachToTarget", { targetId: target.targetId, flatten: true });
   sessionId = attached.sessionId;
@@ -490,6 +504,9 @@ try {
       window.__chatStream = null;
       window.__chatGen = 0;
       window.__boardReads = 0;
+      window.__rowsMark = '';
+      window.__rowsDeliveredAt = 0;
+      window.__rowsAckAt = 0;
       window.__lateRefusal = false;
       window.__late = null;
       window.__lateAt = null;
@@ -514,7 +531,18 @@ try {
         }
         const result = real.call(this, input, init);
         if (url.includes("/v1/recent-requests")) {
-          result.then((res) => { res.clone().text().then(() => { window.__boardReads += 1; }, () => {}); }, () => {});
+          result.then((res) => {
+            const mark = res.headers.get("x-fifi-test-mark");
+            if (mark) {
+              // When the marked answer reached the page, and that the page was not stalled
+              // right after it: the product dates the row between the two.
+              window.__rowsMark = mark;
+              window.__rowsDeliveredAt = Date.now();
+              window.__rowsAckAt = 0;
+              setTimeout(() => { window.__rowsAckAt = Date.now(); }, 0);
+            }
+            res.clone().text().then(() => { window.__boardReads += 1; }, () => {});
+          }, () => {});
         }
         return result;
       };
@@ -529,6 +557,22 @@ try {
       };
       window.__rows = (id) => [...document.querySelectorAll('#' + id + '-list [role="option"]')].map((o) => o.dataset.value);
       window.__chosen = (id) => document.querySelector('#' + id).dataset.value;
+      // What a list covers and whether its first and last rows can be pressed for, by the
+      // page's own hit test against the pane that clips it.
+      window.__listState = (id) => {
+        const list = document.querySelector('#' + id + '-list');
+        if (!list) return null;
+        const paneBox = list.closest('.inspector-pane').getBoundingClientRect();
+        const rows = [...list.querySelectorAll('[role="option"]')];
+        const box = list.getBoundingClientRect();
+        const hit = (row) => { const r = row.getBoundingClientRect(); return r.top >= paneBox.top && r.bottom <= paneBox.bottom && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === row; };
+        list.scrollTop = 0;
+        const first = hit(rows[0]);
+        list.scrollTop = list.scrollHeight;
+        const last = hit(rows[rows.length - 1]);
+        list.scrollTop = 0;
+        return { open: document.querySelector('#' + id).getAttribute('aria-expanded') === 'true', rows: rows.length, up: list.classList.contains('drop-up'), inside: box.top >= paneBox.top - 1 && box.bottom <= paneBox.bottom + 1, first, last, scrollTop: list.scrollTop, paneTop: Math.round(paneBox.top), listTop: Math.round(box.top) };
+      };
     })();`,
   });
   // Test-only probe, injected before the application loads:
@@ -1847,30 +1891,143 @@ try {
     onlyActive && hitUsable && openedUsable && keptUsable && disabledAfterClose,
     `onlyActive=${onlyActive} usable=${keptUsable} disabledAfterClose=${disabledAfterClose} hit=${hitUsable} opened=${openedUsable} state=${JSON.stringify(usableState)}`);
 
-  // A long list in a short window, with its button partway down the pane: the list is fitted to
-  // what the pane shows, not to the window, so that no row ends up behind the inspector's
-  // header. The first and the last row are pressed for real, through the page's own hit test.
+  // A long list in a short window, with its button at the bottom of the pane: the list is fitted
+  // to what the pane shows, not to the window, so that no row ends up behind the inspector's
+  // header. A request is chosen first, so that the pane has a body to scroll.
   const sizeBeforeLong = JSON.parse(await evaluate("JSON.stringify({ width: window.innerWidth, height: window.innerHeight })"));
-  await send("Emulation.setDeviceMetricsOverride", { width: sizeBeforeLong.width, height: 420, deviceScaleFactor: 1, mobile: false });
-  flood = true;
-  await waitFor(() => evaluate("window.__rows('inspector-compare').length > 100"), "the comparison list is long", 20000);
-  // The button is scrolled to the bottom of the pane, so that a list fitted to the window
-  // instead of the pane would run up behind the inspector's header.
-  const openedLong = (await pressAt("document.querySelector('#inspector-compare')", 'end')) && (await evaluate("document.querySelector('#inspector-compare').getAttribute('aria-expanded') === 'true'"));
-  const longState = await evaluate(`(() => {
-    const list = document.querySelector('#inspector-compare-list');
-    const paneBox = list.closest('.inspector-pane').getBoundingClientRect();
-    const rows = [...list.querySelectorAll('[role="option"]')];
-    const box = list.getBoundingClientRect();
-    const hit = (row) => { const r = row.getBoundingClientRect(); return r.top >= paneBox.top && r.bottom <= paneBox.bottom && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === row; };
-    list.scrollTop = 0;
-    const first = hit(rows[0]);
-    list.scrollTop = list.scrollHeight;
-    const last = hit(rows[rows.length - 1]);
-    list.scrollTop = 0;
-    return { rows: rows.length, up: list.classList.contains('drop-up'), inside: box.top >= paneBox.top - 1 && box.bottom <= paneBox.bottom + 1, first, last, scrollTop: list.scrollTop, paneTop: Math.round(paneBox.top), listTop: Math.round(box.top) };
-  })()`);
+  const paneOf = "document.querySelector('#inspector-compare').closest('.inspector-pane')";
+  // How far the button stands under the top of the pane's own visible part.
+  const under = `(() => { const pane = ${paneOf}; const p = pane.getBoundingClientRect(); const b = document.querySelector('#inspector-compare').getBoundingClientRect(); return b.top - (p.top + pane.clientTop); })()`;
+  const panelIsOpen = () => evaluate("document.querySelector('#app').classList.contains('inspector-open') && !document.querySelector('#inspector-pane-request').hidden");
+  const ensureOpen = async () => {
+    if (!(await panelIsOpen())) {
+      await evaluate("document.querySelector('.req-inspect').click(); true");
+      await waitFor(panelIsOpen, "the inspector is open on the Request tab", 5000);
+    }
+    await evaluate("window.__pick('inspector-request', 'r-live')");
+    await waitFor(() => evaluate("window.__chosen('inspector-request') === 'r-live' && document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "a request is chosen, so that the pane has a body to scroll", 20000);
+  };
+  // A press on a control where it stands, without scrolling it into place first.
+  const pressNow = async (selector) => {
+    const r = JSON.parse(await evaluate(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); const r = el.getBoundingClientRect(); const x = r.left + r.width / 2; const y = r.top + r.height / 2; return JSON.stringify({ x, y, hit: document.elementFromPoint(x, y) === el }); })()`));
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: r.x, y: r.y });
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: r.x, y: r.y, button: "left", buttons: 1, clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: r.x, y: r.y, button: "left", buttons: 0, clickCount: 1 });
+    await sleep(400);
+    return r.hit;
+  };
+  // A list that gains rows while it is open is fitted again. With its button partway down the
+  // pane a short list opens downward; once it no longer fits below, it opens upward. The board
+  // keeps the finished rows it has seen, so a short list takes a new run of the server.
+  await send("Emulation.setDeviceMetricsOverride", { width: 780, height: 900, deviceScaleFactor: 1, mobile: false });
+  await sleep(400);
+  liveStartedAt = now + 1;
+  const fromShort = recentPoll;
+  await waitFor(() => recentPoll >= fromShort + 2, "sweeps of the new run", 20000);
+  liveStartedAt = now;
+  const fromShortAgain = recentPoll;
+  await waitFor(() => recentPoll >= fromShortAgain + 2, "sweeps after the rows went back", 20000);
+  await ensureOpen();
+  await waitFor(() => evaluate("window.__rows('inspector-compare').length <= 4 && !document.querySelector('#inspector-compare').disabled"), "the comparison list is short and can be used", 20000);
+  // How far down the pane the button stands is measured with nothing scrolled. The window is
+  // then made tall enough for the button to have 400 px of room below it, and the list is opened
+  // and closed once to see how much room the short list needs.
+  await evaluate(`${paneOf}.scrollTop = 0; true`);
+  await sleep(200);
+  const underTop = await evaluate(under);
+  const paneTopShort = await evaluate(`(() => { const pane = ${paneOf}; const p = pane.getBoundingClientRect(); return p.top + pane.clientTop; })()`);
+  await send("Emulation.setDeviceMetricsOverride", { width: 780, height: Math.ceil(paneTopShort + underTop + 44 + 400), deviceScaleFactor: 1, mobile: false });
+  await sleep(500);
+  await pressNow('#inspector-compare');
+  const wantedShort = await evaluate(`document.querySelector('#inspector-compare-list').getBoundingClientRect().height`);
   await key("Escape", "Escape", 27);
+  // The window is then made as tall as gives the button 60 px more room below it than the short
+  // list needs, and more room above it than below.
+  await send("Emulation.setDeviceMetricsOverride", { width: 780, height: Math.ceil(paneTopShort + underTop + 44 + wantedShort + 60), deviceScaleFactor: 1, mobile: false });
+  await sleep(500);
+  const shortRoom = JSON.parse(await evaluate(`JSON.stringify((() => { const pane = ${paneOf}; return { height: pane.clientHeight, scrollTop: pane.scrollTop }; })())`));
+  const shortPlaced = underTop - 8 > shortRoom.height - underTop - 44 && shortRoom.height - underTop - 44 >= wantedShort && shortRoom.height - underTop - 44 < 240;
+  if (!shortPlaced) unsettle("a list that gains rows while it is open", JSON.stringify({ underTop, wantedShort, shortRoom }));
+  const shortOpened = shortPlaced && (await pressNow('#inspector-compare'));
+  const fewRowsState = await evaluate("window.__listState('inspector-compare')");
+  flood = true;
+  // The rows are waited for by hand, so that a run that does not get them says what it saw.
+  let seen = null;
+  for (let i = 0; i < 100; i += 1) {
+    seen = JSON.parse(await evaluate(`JSON.stringify({ rows: window.__rows('inspector-compare').length, open: document.querySelector('#inspector-compare').getAttribute('aria-expanded') })`));
+    if (seen.rows > 100 && seen.open) break;
+    if (i === 99) throw new Error("the open comparison list gains its rows :: " + JSON.stringify({ underTop, wantedShort, shortRoom, fewRowsState, seen }));
+    await sleep(200);
+  }
+  const manyRowsState = await evaluate("window.__listState('inspector-compare')");
+  await key("Escape", "Escape", 27);
+  check("a list that gains rows while it is open is fitted again, so that it opens upward once it no longer fits below",
+    shortOpened && fewRowsState.open && !fewRowsState.up && fewRowsState.rows <= 4
+    && manyRowsState.open && manyRowsState.up && manyRowsState.rows > 100 && manyRowsState.inside && manyRowsState.first && manyRowsState.last,
+    JSON.stringify({ underTop, wantedShort, shortRoom, fewRowsState, manyRowsState }));
+  await waitFor(() => evaluate("window.__rows('inspector-compare').length > 100"), "the comparison list is long", 20000);
+  // The window is short, so that the pane is short enough for its button to travel from the
+  // bottom of the pane to its top. The list is opened with the button at the bottom, where it
+  // opens upward; the pane is then scrolled toward its end with the wheel over the pane's own
+  // edge (where the list does not cover it), until the button is near the top of the pane, where
+  // the list must open downward; and then the button is scrolled out of sight. Every state is
+  // read through the page's own hit test.
+  const scrollCheck = async () => {
+    const opened = (await pressAt("document.querySelector('#inspector-compare')", 'end')) && (await evaluate("document.querySelector('#inspector-compare').getAttribute('aria-expanded') === 'true'"));
+    const atBottom = await evaluate("window.__listState('inspector-compare')");
+    const edge = JSON.parse(await evaluate(`(() => { const pane = ${paneOf}; const b = pane.getBoundingClientRect(); return JSON.stringify({ x: Math.round(b.left + pane.clientLeft + 3), y: Math.round(b.top + b.height / 2) }); })()`));
+    // A wheel turn is waited out before the next one, so that the pane is never scrolled by
+    // more than one turn at a time: a turn is over when the pane has stood still for a while.
+    const wheel = async (deltaY) => {
+      await send("Input.dispatchMouseEvent", { type: "mouseWheel", x: edge.x, y: edge.y, deltaX: 0, deltaY });
+      await sleep(120);
+      let last = await evaluate(`${paneOf}.scrollTop`);
+      let still = 0;
+      for (let i = 0; i < 80 && still < 3; i += 1) {
+        await sleep(50);
+        const now = await evaluate(`${paneOf}.scrollTop`);
+        still = now === last ? still + 1 : 0;
+        last = now;
+      }
+    };
+    let near = false;
+    for (let i = 0; i < 200 && !near; i += 1) {
+      const d = await evaluate(under);
+      if (d >= 0 && d < 60) { near = true; break; }
+      if (d < 0) break;
+      await wheel(20);
+    }
+    // The pane is then set where the button stands 20 px under its top: a scroll like any other.
+    await evaluate(`(() => { const pane = ${paneOf}; const p = pane.getBoundingClientRect(); const b = document.querySelector('#inspector-compare').getBoundingClientRect(); const d = b.top - (p.top + pane.clientTop) - 20; if (d > 15 || d < -15) pane.scrollTop += d; return true; })()`);
+    await sleep(300);
+    const d = await evaluate(under);
+    near = d >= 0 && d < 40 && (await evaluate("document.querySelector('#inspector-compare').getAttribute('aria-expanded') === 'true'"));
+    const atTop = await evaluate("window.__listState('inspector-compare')");
+    let closed = false;
+    for (let i = 0; i < 12 && !closed; i += 1) {
+      closed = await evaluate("document.querySelector('#inspector-compare').getAttribute('aria-expanded') === 'false'");
+      if (closed) break;
+      // Back toward the start of the pane, where there is a long way to go: the button passes
+      // the bottom of the pane and leaves it.
+      await wheel(-200);
+    }
+    // Escape only when a list is still open: with none open it would close the panel.
+    if (!(await evaluate("document.querySelector('#inspector-compare').getAttribute('aria-expanded') === 'false'"))) await key("Escape", "Escape", 27);
+    return { opened, atBottom, near, atTop, closed, edge };
+  };
+  await send("Emulation.setDeviceMetricsOverride", { width: 780, height: 220, deviceScaleFactor: 1, mobile: false });
+  await sleep(600);
+  await waitFor(() => evaluate("window.matchMedia('(max-width: 1179px)').matches"), "the panel is the narrow sheet", 5000);
+  await ensureOpen();
+  const sheetScroll = await scrollCheck();
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 220, deviceScaleFactor: 1, mobile: false });
+  await sleep(600);
+  const dockedState = JSON.parse(await evaluate(`JSON.stringify((() => { const pane = ${paneOf}; const b = pane.getBoundingClientRect(); return { left: Math.round(b.left), width: Math.round(b.width), innerWidth: window.innerWidth, innerHeight: window.innerHeight, narrow: window.matchMedia('(max-width: 1179px)').matches }; })())`));
+  let dockedScroll = { dockedState };
+  if (dockedState.left > 500 && !dockedState.narrow) {
+    await ensureOpen();
+    dockedScroll = await scrollCheck();
+  }
   flood = false;
   await send("Emulation.setDeviceMetricsOverride", { width: sizeBeforeLong.width, height: sizeBeforeLong.height, deviceScaleFactor: 1, mobile: false });
   await sleep(300);
@@ -1881,8 +2038,17 @@ try {
   liveStartedAt = now;
   const fromAfterFlood = recentPoll;
   await waitFor(() => recentPoll >= fromAfterFlood + 2, "sweeps after the rows went back", 20000);
-  check("a long list in a short window is fitted to what the pane shows, so that its first and last rows can be reached",
-    openedLong && longState.rows > 100 && longState.inside && longState.first && longState.last && longState.scrollTop === 0, JSON.stringify(longState));
+  const reachable = (state) => state !== null && state.open && state.rows > 100 && state.inside && state.first && state.last && state.scrollTop === 0;
+  for (const [label, result] of [["the narrow sheet", sheetScroll], ["the docked panel", dockedScroll]]) {
+    if (result === null || !result.opened || !result.near) {
+      unsettle(`the long list's placement in ${label}`, JSON.stringify(result));
+      continue;
+    }
+    check(`in ${label}, a long list is fitted to what the pane shows, and fitted again when the pane is scrolled under it`,
+      reachable(result.atBottom) && result.atBottom.up && reachable(result.atTop) && !result.atTop.up, JSON.stringify(result));
+    check(`in ${label}, a list closes when its button is scrolled out of sight, where no row could be reached`,
+      result.closed, JSON.stringify(result));
+  }
 
   // A request the board holds is chosen from the list above, and follows the board's sweeps.
   const pickOption = (id, value) => evaluate(`window.__pick(${JSON.stringify(id)}, ${JSON.stringify(value)})`);
@@ -1915,33 +2081,47 @@ try {
 
   // A row Monitor received is dated by the fetch that carried it, not by the end of the refresh
   // it came in: a slow probe beside it must not date the row. The panel is closed, so Monitor is
-  // the only one asking for rows. One refresh is held: its model probe is held for four seconds,
-  // with that probe's deadline held so that a slow machine cannot turn the hold into a timeout
-  // of the product's; and its in-flight row carries a token count that no other refresh reports,
-  // so that the row drawn from that refresh, and only that row, is the one clicked.
+  // the only one asking for rows. One refresh is held: its own log probe is held for four
+  // seconds, with that probe's deadline held so that a slow machine cannot turn the hold into a
+  // timeout of the product's; and its in-flight row carries a token count that no other refresh
+  // reports, so that the row drawn from that refresh, and only that row, is the one clicked.
+  // The row counts only if it was asked for while that refresh's log probe was held.
   await evaluate("document.querySelector('.inspector-head .btn-icon').click(); true");
   await sleep(1500);
   datedTokens = 4321;
-  holdModels = true;
+  holdLogs = true;
+  rowsWhileLogsHeld = false;
   await evaluate("window.__holdProbeDeadlines = true; document.querySelector('.monitor-refresh').click(); true");
-  await waitFor(() => heldModels.length > 0 && lastDatedRowsAt > 0, "the held refresh's rows are answered and its model probe is held", 20000);
-  const rowsAt = lastDatedRowsAt;
+  await waitFor(() => heldLogs.length > 0 && rowsWhileLogsHeld, "the refresh's own log probe is held and its row has been answered", 20000);
   await sleep(4000);
   datedTokens = 0;
-  holdModels = false;
-  for (const respond of heldModels.splice(0)) respond();
+  holdLogs = false;
+  for (const release of heldLogs.splice(0)) release();
   await evaluate("window.__holdProbeDeadlines = false; true");
-  const datedPane = await waitFor(() => evaluate(`(() => {
+  const dated = await waitFor(() => evaluate(`(() => {
     const row = document.querySelector('.req-inspect[data-request="r-live"]')?.closest('tr');
     if (!row || !row.textContent.includes('4321')) return null;
     row.querySelector('.req-inspect').click();
-    return document.querySelector('#inspector-pane-request').textContent;
+    return {
+      at: Date.now(),
+      pane: document.querySelector('#inspector-pane-request').textContent,
+      mark: window.__rowsMark,
+      delivered: window.__rowsDeliveredAt,
+      ack: window.__rowsAckAt,
+    };
   })()`), "Monitor has drawn the row of the held refresh", 20000);
-  // The time is compared as the browser formats it: the row's own time, and the two seconds
-  // that the page may take to read the answer.
-  const datedExpected = JSON.parse(await evaluate(`JSON.stringify([0, 1000, 2000].map((ms) => new Date(${rowsAt} + ms).toLocaleTimeString()))`));
+  // The row must have been drawn seconds after its answer reached the page (the refresh was
+  // held), and the page must not have been stalled when the answer arrived; else the time the
+  // product read for the row is not established, and the run is unsettled, not failed. The
+  // record's time is then the time of that answer: between its arrival and two seconds later,
+  // as the browser formats it.
+  const datedExpected = JSON.parse(await evaluate(`JSON.stringify([0, 1000, 2000].map((ms) => new Date(${dated.delivered} + ms).toLocaleTimeString()))`));
+  const datedSettled = dated.mark === '4321' && dated.delivered > 0 && dated.ack >= dated.delivered
+    && dated.ack - dated.delivered <= 1000 && dated.at - dated.delivered >= 3000;
+  if (!datedSettled) unsettle("the held refresh's row time", JSON.stringify(dated));
   check("a row Monitor received is dated by the fetch that carried it, not by the end of a slow refresh",
-    datedExpected.some((time) => datedPane.includes('This is the row Monitor showed at ' + time)), `expected one of ${datedExpected.join(' / ')}`);
+    datedSettled && datedExpected.some((time) => dated.pane.includes('This is the row Monitor showed at ' + time)),
+    `expected one of ${datedExpected.join(' / ')} :: ${JSON.stringify(dated)}`);
 
   // A request whose server start time is ahead of this device's clock: elapsed is unknown.
   aheadRow = true;
@@ -2033,20 +2213,32 @@ try {
   await waitFor(() => evaluate("window.__chosen('inspector-request') === 'r-live' && document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "the in-flight request is chosen from the list", 20000);
   // The server pushes a request's finished row before it takes the request out of the in-flight
   // list, and reads the two lists one after the other: a sweep can carry the same request as in
-  // flight and finished, and the next sweep can carry both again. That is one request
-  // finishing, not a new run: what was selected stays selected.
+  // flight and finished, and the next sweep can carry both again. That is one request finishing,
+  // not a new run. Monitor is paused, so that the only sweeps are the board's, and the page
+  // counts the row answers it has read; the chosen request must be shown as finished, and stay
+  // chosen through a third sweep.
+  await evaluate(`document.querySelector('.monitor-pause').click(); true`);
+  await waitFor(() => evaluate("document.querySelector('.monitor-pause').getAttribute('aria-pressed') === 'true'"), "Monitor is paused", 5000);
   const OVERLAP = { ...ROW, request_id: "r-live", session: "web-live", started_at_ms: liveStartedAt };
   sweepBody = { requests: [ROW, OVERLAP], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] };
-  const pollsBeforeOverlap = recentPoll;
-  await waitFor(() => recentPoll >= pollsBeforeOverlap + 2, "two sweeps that each carry the request twice", 20000);
-  const overlap = await evaluate(`(() => ({ chosen: window.__chosen('inspector-request'), rows: window.__rows('inspector-request'), pane: document.querySelector('#inspector-pane-request').textContent }))()`);
+  const readsBeforeOverlap = await evaluate("window.__boardReads");
+  await waitFor(() => evaluate(`window.__boardReads >= ${readsBeforeOverlap} + 2`), "two board sweeps that each carry the request twice", 20000);
+  await waitFor(() => evaluate("window.__chosen('inspector-request') === 'r-live' && !!document.querySelector('#inspector-pane-request .outcome-badge')"), "the chosen request is shown as finished", 20000);
+  await waitFor(() => evaluate(`window.__boardReads >= ${readsBeforeOverlap} + 3`), "a third board sweep that carries the request twice", 20000);
+  const overlap = await evaluate(`(() => ({ chosen: window.__chosen('inspector-request'), rows: window.__rows('inspector-request'), finished: !!document.querySelector('#inspector-pane-request .outcome-badge'), pane: document.querySelector('#inspector-pane-request').textContent }))()`);
   check("two sweeps that each carry a request as in flight and finished are one request, not a new run",
-    overlap.chosen === 'r-live' && overlap.rows.includes('r-live') && !overlap.pane.includes('Choose a request to see its lifecycle'), JSON.stringify(overlap));
+    overlap.chosen === 'r-live' && overlap.rows.includes('r-live') && overlap.finished
+    && !overlap.pane.includes('Choose a request to see its lifecycle') && !overlap.pane.includes('In flight in decode'), JSON.stringify(overlap));
   sweepBody = null;
-  const pollsAfterOverlap = recentPoll;
-  await waitFor(() => recentPoll >= pollsAfterOverlap + 2, "sweeps after the overlap", 20000);
+  // The overlap is over: the next board sweep carries the request in flight alone under the
+  // finished row the board retains, which is another run, and the board empties itself and drops
+  // what was chosen. The choice is made again once that has happened. Monitor is still paused,
+  // so that the sweep which does it is the board's.
+  await waitFor(() => evaluate("window.__chosen('inspector-request') === '' && document.querySelector('#inspector-pane-request').textContent.includes('Choose a request to see its lifecycle')"), "the board emptied itself when the overlap ended", 20000);
   await pickOption("inspector-request", "r-live");
   await waitFor(() => evaluate("window.__chosen('inspector-request') === 'r-live' && document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "the in-flight request is chosen from the list", 20000);
+  await evaluate(`document.querySelector('.monitor-pause').click(); true`);
+  await waitFor(() => evaluate("document.querySelector('.monitor-pause').getAttribute('aria-pressed') === 'false'"), "Monitor is resumed", 5000);
 
   // A refused key is a terminal failure of the board: named, not retried in a loop, history kept.
   // Monitor fetches the same endpoint on its own refresh, so the two checks below leave it:
