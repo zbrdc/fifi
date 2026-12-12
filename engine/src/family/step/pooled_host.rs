@@ -649,6 +649,28 @@ impl<D: PooledDeviceStep> TokenStepper for PooledStepHost<D> {
         self.stepper.logits(token)
     }
 
+    fn set_request_budget(&mut self, prompt_tokens: usize, completion_limit: Option<u32>) {
+        self.stepper
+            .set_request_budget(prompt_tokens, completion_limit);
+    }
+
+    fn supports_compact_scoring(&self) -> bool {
+        self.stepper.supports_compact_scoring()
+    }
+
+    fn compact_row(
+        &mut self,
+        token: u32,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<crate::family::scoring::CompactRow>, EngError> {
+        self.stepper.compact_row(token, selected, sampler_vocab)
+    }
+
+    fn on_turn_end(&mut self, aborted: bool) {
+        self.stepper.on_turn_end(aborted);
+    }
+
     fn next_token(
         &mut self,
         token: u32,
@@ -718,6 +740,15 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
     fn reset(&mut self, st: &mut DecodeSession) -> Result<(), EngError> {
         st.reset(self)
     }
+
+    #[cfg(any(
+        all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    crate::family::executor::impl_serial_score!(DecodeSession, |this, _st, req, cancel| {
+        let vocab = this.sampler_vocab;
+        crate::family::executor::score_serial_rows(&mut this.stepper, req, cancel, vocab)
+    });
 
     fn prefill(&mut self, st: &mut DecodeSession, toks: &[u32]) -> Result<(), EngError> {
         let context = self.stepper.device().context_cells();

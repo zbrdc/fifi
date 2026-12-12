@@ -894,6 +894,11 @@ impl ExecutorOps for CardSession {
         st.reset(self)
     }
 
+    crate::family::executor::impl_serial_score!(DecodeSession, |this, _st, req, cancel| {
+        let vocab = this.sampler_vocab;
+        crate::family::executor::score_serial_rows(this, req, cancel, vocab)
+    });
+
     fn prefill(&mut self, st: &mut DecodeSession, toks: &[u32]) -> Result<(), EngError> {
         let out = st.prefill(self, toks, self.context_limit);
         let stack = self.stack;
@@ -1075,6 +1080,46 @@ impl TokenStepper for Q36CudaStep {
         }
     }
 
+    fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+        match self {
+            Self::Single(step) => step.feed_rows(tokens),
+            Self::Cards(session) => session.feed_rows(tokens),
+        }
+    }
+
+    fn set_request_budget(&mut self, prompt_tokens: usize, completion_limit: Option<u32>) {
+        match self {
+            Self::Single(step) => step.set_request_budget(prompt_tokens, completion_limit),
+            Self::Cards(session) => session.set_request_budget(prompt_tokens, completion_limit),
+        }
+    }
+
+    fn supports_compact_scoring(&self) -> bool {
+        match self {
+            Self::Single(step) => TokenStepper::supports_compact_scoring(step),
+            Self::Cards(session) => TokenStepper::supports_compact_scoring(&**session),
+        }
+    }
+
+    fn compact_row(
+        &mut self,
+        token: u32,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<crate::family::scoring::CompactRow>, EngError> {
+        match self {
+            Self::Single(step) => step.compact_row(token, selected, sampler_vocab),
+            Self::Cards(session) => session.compact_row(token, selected, sampler_vocab),
+        }
+    }
+
+    fn on_turn_end(&mut self, aborted: bool) {
+        match self {
+            Self::Single(step) => step.on_turn_end(aborted),
+            Self::Cards(session) => session.on_turn_end(aborted),
+        }
+    }
+
     fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
         match self {
             Self::Single(step) => step.logits(token),
@@ -1134,6 +1179,25 @@ impl ExecutorOps for Q36CudaStep {
         match self {
             Self::Single(step) => ExecutorOps::reset(step, st),
             Self::Cards(session) => ExecutorOps::reset(&mut **session, st),
+        }
+    }
+
+    fn supports_score(&self) -> bool {
+        match self {
+            Self::Single(step) => step.supports_score(),
+            Self::Cards(session) => session.supports_score(),
+        }
+    }
+
+    fn score(
+        &mut self,
+        st: &mut DecodeSession,
+        request: &crate::family::scoring::ScoreRequest,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<crate::family::scoring::ScoreOutput, EngError> {
+        match self {
+            Self::Single(step) => step.score(st, request, cancel),
+            Self::Cards(session) => session.score(st, request, cancel),
         }
     }
 

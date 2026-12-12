@@ -4159,8 +4159,37 @@ impl<E: PartHost> PooledSessions<E> {
 impl<E: PartHost> ExecutorOps for PooledSessions<E> {
     type Session = PooledSession<E::Part>;
 
-    /// Scoring needs an exclusive lease over one session and a reset that cannot disturb peers.
-    /// The pool has neither, so it refuses explicitly rather than inheriting an accidental default.
+    // One session is scored through the pool's own reset and activation: the session's slot is
+    // leased for the call, and peers keep their parts because scoring runs on the shared step
+    // only while that one slot is active.
+    #[cfg(any(
+        all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    crate::family::executor::impl_serial_score!(PooledSession<E::Part>, |this, st, req, cancel| {
+        let total = req.prompt.len().saturating_add(req.continuation.len());
+        this.make_room(st, total)?;
+        this.activate(&st.slot)?;
+        let vocab = this.sampler_vocab;
+        let out = crate::family::executor::score_serial_rows(
+            &mut RowStep(&mut this.step),
+            req,
+            cancel,
+            vocab,
+        );
+        // Scoring leaves the step holding the prompt rows. Clear the session before it returns to
+        // the worker, so the next job cannot inherit rows its history does not name.
+        let reset = this.reset(st);
+        match out {
+            Ok(output) => reset.map(|()| output),
+            Err(error) => Err(error),
+        }
+    });
+
+    #[cfg(not(any(
+        all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    )))]
     fn supports_score(&self) -> bool {
         false
     }
@@ -5070,6 +5099,27 @@ impl<E: PartHost> TokenStepper for RowStep<'_, E> {
         TokenStepper::logits(self.0, token)
     }
 
+    fn set_request_budget(&mut self, prompt_tokens: usize, completion_limit: Option<u32>) {
+        TokenStepper::set_request_budget(self.0, prompt_tokens, completion_limit);
+    }
+
+    fn supports_compact_scoring(&self) -> bool {
+        TokenStepper::supports_compact_scoring(self.0)
+    }
+
+    fn compact_row(
+        &mut self,
+        token: u32,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<crate::family::scoring::CompactRow>> {
+        TokenStepper::compact_row(self.0, token, selected, sampler_vocab)
+    }
+
+    fn on_turn_end(&mut self, aborted: bool) {
+        TokenStepper::on_turn_end(self.0, aborted);
+    }
+
     fn next_token(
         &mut self,
         token: u32,
@@ -5242,8 +5292,12 @@ mod tests {
         assert!(pooled.enforces_output_constraints());
     }
 
-    /// Scoring is refused before the pool touches a session: the pooled step has no
-    /// exclusive scoring lease and must not advertise a capability it cannot serve.
+    /// Without a native backend the pool has no shared scoring step, so it refuses before it
+    /// touches a session rather than advertising a capability it cannot serve.
+    #[cfg(not(any(
+        all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    )))]
     #[test]
     fn pooled_sessions_refuse_scoring_without_mutating_the_session() {
         use crate::family::scoring::ScoreRequest;
@@ -5267,6 +5321,41 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(pooled.history(&session), before);
+    }
+
+    /// The pooled host scores one session through the same shared row walk as a serial
+    /// executor, then resets it so the scored prompt cannot leak into the next job.
+    #[cfg(any(
+        all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    #[test]
+    fn pooled_sessions_score_one_session_and_reset_it() {
+        use crate::family::scoring::ScoreRequest;
+        use std::sync::atomic::AtomicBool;
+
+        let (mut pooled, mut session) =
+            PooledSessions::new(Fake::new(false), DecodeSession::default(), 2, false)
+                .expect("engine");
+        assert!(pooled.supports_score());
+        let request = ScoreRequest {
+            prompt: vec![1],
+            continuation: vec![2],
+            top_n: 2,
+            include_prompt_logprobs: false,
+        };
+        let cancel = AtomicBool::new(false);
+        let output = pooled
+            .score(&mut session, &request, &cancel)
+            .expect("pooled score");
+        assert_eq!(output.prompt_tokens, 1);
+        assert_eq!(output.continuation_tokens, 1);
+        assert_eq!(output.continuation.len(), 1);
+        assert!(output.continuation[0].logprob.is_finite());
+        assert!(
+            pooled.history(&session).is_empty(),
+            "a scored session must return to the worker without prompt rows"
+        );
     }
 
     use crate::tokenizer::{DecodeFinish, IncrementalDecoder, Tokenizer};

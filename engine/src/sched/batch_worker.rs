@@ -19,8 +19,8 @@ use crate::family::executor::ExecutorOps;
 use crate::family::session::SaveKind;
 use crate::family::session_park::{AnchorKind, ParkReason, SessionParkReport};
 use crate::sched::job::{
-    Job, JobEvent, JobState, JobUsage, PrefillPieces, QUEUE_CAPACITY, send_cancelled, send_data,
-    send_terminal,
+    Job, JobEvent, JobState, JobUsage, PrefillPieces, QUEUE_CAPACITY, ScoreJob, send_cancelled,
+    send_data, send_terminal,
 };
 use crate::tokenizer::{DecodeBatch, DecodeFinish};
 use std::collections::VecDeque;
@@ -446,7 +446,11 @@ fn register(shared: &Shared, job: &Job) {
 }
 
 fn unregister(shared: &Shared, job: &Job) {
-    lock(&shared.active).retain(|entry| !Arc::ptr_eq(&entry.cancel, &job.generation.cancel));
+    unregister_cancel(shared, &job.generation.cancel);
+}
+
+fn unregister_cancel(shared: &Shared, cancel: &Arc<std::sync::atomic::AtomicBool>) {
+    lock(&shared.active).retain(|entry| !Arc::ptr_eq(&entry.cancel, cancel));
 }
 
 fn copy_error(error: &EngError) -> EngError {
@@ -1031,6 +1035,49 @@ fn window_failed<S>(slots: &mut Vec<Slot<S>>, shared: &Shared, error: &EngError)
     });
 }
 
+/// Runs one scoring job on a pooled session. The caller guarantees that no decode slot is live.
+/// A session comes from the idle pool when possible; a reset failure drops it instead of
+/// returning an untrusted session to the pool.
+fn dispatch_pooled_score<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    job: Job,
+    score: ScoreJob,
+    shared: &Shared,
+) -> EngineState {
+    let mut session = match pool.take() {
+        Some(session) => session,
+        None => match executor.new_session() {
+            Ok(session) => session,
+            Err(error) => {
+                unregister(shared, &job);
+                let _ = job
+                    .state
+                    .send(JobState::at_job_end(&job.generation.sampler, None, None));
+                let _ = score.reply.send(Err(error.clone()));
+                send_terminal(&job.events, JobEvent::Error(error));
+                return EngineState::Ready;
+            }
+        },
+    };
+    let cancel = Arc::clone(&job.generation.cancel);
+    executor.set_tenant_scope(job.tenant_scope.as_deref());
+    let state = super::run_score_job(
+        executor,
+        &mut session,
+        score,
+        &job.generation,
+        &job.events,
+        job.state,
+        shared,
+    );
+    unregister_cancel(shared, &cancel);
+    if matches!(state, EngineState::Ready) {
+        pool.give(session);
+    }
+    state
+}
+
 pub(super) fn work<E: ExecutorOps>(
     executor: &mut E,
     session: E::Session,
@@ -1063,10 +1110,9 @@ fn work_loop<E: ExecutorOps>(
     iteration_rows: usize,
     max_seqs: usize,
 ) {
-    // This worker multiplexes sessions and has no score dispatch. The single-session builder may
-    // have advertised the executor's score support, so withdraw it before the engine reports
-    // ready; `/v1/score` and `/v1/engines` must agree with what this route can execute.
-    shared.withdraw_score_capability();
+    // Score jobs run on one pooled session while no decode slot is live. The single-session
+    // builder publishes the executor's own `supports_score`; this worker either serves a score
+    // through that session or refuses it before it takes a slot.
     let share = executor.prompt_rows_per_tick();
     let policy = executor.batch_policy();
     let mut pool = Pool::new(session, &shared.ticks, policy.idle_trim);
@@ -1078,6 +1124,8 @@ fn work_loop<E: ExecutorOps>(
     let mut disk_promoting: Vec<DiskPromoting> = Vec::new();
     let mut disk_wait_queue: VecDeque<DiskPromoting> = VecDeque::new();
     let mut promoted_ready: VecDeque<DiskPromoting> = VecDeque::new();
+    let mut score_waiting: VecDeque<(Job, QueueTicket, crate::sched::slo::PrefillReserve)> =
+        VecDeque::new();
     let mut h2d_restoring: Option<H2dRestoring<E::Session>> = None;
     // The cold slot that is dealt the first piece of the tick; it moves on every tick that has a
     // cold slot, so slots take turns when the budget buys fewer pieces than there are slots.
@@ -1099,6 +1147,57 @@ fn work_loop<E: ExecutorOps>(
         if shared.stop.load(Ordering::SeqCst) {
             break;
         }
+        // Sweep cancelled score waiters every tick even while decode slots are active.
+        let mut sw_idx = 0;
+        while sw_idx < score_waiting.len() {
+            if score_waiting[sw_idx]
+                .0
+                .generation
+                .cancel
+                .load(Ordering::SeqCst)
+            {
+                let (job, ticket, reserve) = score_waiting.remove(sw_idx).expect("index in bounds");
+                unregister(shared, &job);
+                cancel_unstarted(job);
+                drop(ticket);
+                drop(reserve);
+            } else {
+                sw_idx += 1;
+            }
+        }
+        // A score needs the whole engine: run it only when no decode slot or async restore is
+        // live, then hand the session back to the pool. A score that arrived while decoders were
+        // active waits here instead of being refused.
+        if slots.is_empty() && h2d_restoring.is_none() && !score_waiting.is_empty() {
+            while let Some((mut job, ticket, reserve)) = score_waiting.pop_front() {
+                if shared.stop.load(Ordering::SeqCst)
+                    || job.generation.cancel.load(Ordering::SeqCst)
+                {
+                    unregister(shared, &job);
+                    cancel_unstarted(job);
+                    drop(ticket);
+                    drop(reserve);
+                    continue;
+                }
+                let Some(score) = job.score.take() else {
+                    continue;
+                };
+                let state = dispatch_pooled_score(executor, &mut pool, job, score, shared);
+                drop(ticket);
+                drop(reserve);
+                if matches!(state, EngineState::NativeFailed) {
+                    shared.set_state(EngineState::NativeFailed);
+                    for (wjob, wticket, wreserve) in score_waiting.drain(..) {
+                        unregister(shared, &wjob);
+                        cancel_unstarted(wjob);
+                        drop(wticket);
+                        drop(wreserve);
+                    }
+                    drain(jobs, reject);
+                    return;
+                }
+            }
+        }
         let now_tick = Instant::now();
         if slots.is_empty()
             || capacity_dirty
@@ -1117,6 +1216,7 @@ fn work_loop<E: ExecutorOps>(
             || !promoted_ready.is_empty()
             || !coalesce_waiting.is_empty()
             || !coalesce_ready.is_empty()
+            || !score_waiting.is_empty()
             || h2d_restoring.is_some();
         // Pooled sessions that have idled for the trim interval go, even while other streams
         // run; an idle engine keeps one.
@@ -1568,6 +1668,7 @@ fn work_loop<E: ExecutorOps>(
                     || !promoted_ready.is_empty()
                     || !coalesce_waiting.is_empty()
                     || !coalesce_ready.is_empty()
+                    || !score_waiting.is_empty()
                     || h2d_restoring.is_some();
                 let message = if slots.is_empty() && has_async_pending {
                     match jobs.recv_timeout(ASYNC_RESTORE_IDLE_POLL) {
@@ -1644,22 +1745,45 @@ fn work_loop<E: ExecutorOps>(
                 drop(reserve);
                 continue;
             }
-            // Pooled executors have no score dispatch: a scoring job must fail closed before it
-            // takes a slot, mutates a session or prefix entry, or consumes GPU work. The route
-            // also checks the published capability; this gate covers a load transition and any
-            // pooled executor that advertises scoring through its wrapped host.
+            // A score takes no decode slot. It runs immediately on an idle pool or waits for
+            // the live slots to drain; a refusal is still made before any session is touched.
             if let Some(score) = job.score.take() {
-                let error = EngError::BadRequest(
-                    "score: this pooled executor does not support token scoring".to_string(),
-                );
-                if !fresh {
-                    unregister(shared, &job);
+                if !executor.supports_score() {
+                    let error = EngError::BadRequest(
+                        "score: this pooled executor does not support token scoring".to_string(),
+                    );
+                    if !fresh {
+                        unregister(shared, &job);
+                    }
+                    shared.admission.record_rejected();
+                    let _ = score.reply.send(Err(error.clone()));
+                    send_terminal(&job.events, JobEvent::Error(error));
+                    drop(ticket);
+                    drop(reserve);
+                    continue;
                 }
-                shared.admission.record_rejected();
-                let _ = score.reply.send(Err(error.clone()));
-                send_terminal(&job.events, JobEvent::Error(error));
-                drop(ticket);
-                drop(reserve);
+                if fresh {
+                    register(shared, &job);
+                }
+                if slots.is_empty() && h2d_restoring.is_none() {
+                    let state = dispatch_pooled_score(executor, &mut pool, job, score, shared);
+                    drop(ticket);
+                    drop(reserve);
+                    if matches!(state, EngineState::NativeFailed) {
+                        shared.set_state(EngineState::NativeFailed);
+                        for (wjob, wticket, wreserve) in score_waiting.drain(..) {
+                            unregister(shared, &wjob);
+                            cancel_unstarted(wjob);
+                            drop(wticket);
+                            drop(wreserve);
+                        }
+                        drain(jobs, reject);
+                        return;
+                    }
+                } else {
+                    job.score = Some(score);
+                    score_waiting.push_back((job, ticket, reserve));
+                }
                 continue;
             }
             // A constraint this executor does not enforce is refused before the job takes a slot:
@@ -2766,6 +2890,10 @@ fn work_loop<E: ExecutorOps>(
     for ready in coalesce_ready.drain(..) {
         unregister(shared, &ready.job);
         cancel_unstarted(ready.job);
+    }
+    for (job, _ticket, _reserve) in score_waiting.drain(..) {
+        unregister(shared, &job);
+        cancel_unstarted(job);
     }
     for mut slot in slots {
         cancelled(&mut slot);

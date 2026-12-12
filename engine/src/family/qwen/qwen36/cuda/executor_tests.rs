@@ -589,3 +589,55 @@ fn served_executors_wire_set_tenant_scope() {
         );
     }
 }
+
+#[test]
+fn served_peer_executor_forwards_scoring() {
+    let source = include_str!("card_session.rs");
+    let (stepper_part, ops_part) = source
+        .split_once("impl ExecutorOps for Q36CudaStep")
+        .unwrap();
+    let (_, stepper) = stepper_part
+        .split_once("impl TokenStepper for Q36CudaStep")
+        .unwrap();
+    let supports_compact = pinned(section_of(
+        stepper,
+        "card_session.rs",
+        "fn supports_compact_scoring(",
+    ));
+    assert!(
+        supports_compact.contains("TokenStepper::supports_compact_scoring(step)"),
+        "{supports_compact}"
+    );
+    assert!(
+        supports_compact.contains("TokenStepper::supports_compact_scoring(&**session)"),
+        "{supports_compact}"
+    );
+    let compact_row = pinned(section_of(stepper, "card_session.rs", "fn compact_row("));
+    assert!(
+        compact_row.contains("step.compact_row(token,selected,sampler_vocab)"),
+        "{compact_row}"
+    );
+    assert!(
+        compact_row.contains("session.compact_row(token,selected,sampler_vocab)"),
+        "{compact_row}"
+    );
+    let supports_score = pinned(section_of(
+        ops_part,
+        "card_session.rs",
+        "fn supports_score(",
+    ));
+    assert!(
+        supports_score.contains("step.supports_score()"),
+        "{supports_score}"
+    );
+    assert!(
+        supports_score.contains("session.supports_score()"),
+        "{supports_score}"
+    );
+    let score = pinned(section_of(ops_part, "card_session.rs", "fn score("));
+    assert!(score.contains("step.score(st,request,cancel)"), "{score}");
+    assert!(
+        score.contains("session.score(st,request,cancel)"),
+        "{score}"
+    );
+}

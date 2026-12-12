@@ -170,6 +170,7 @@ struct WindowFake {
     async_h2d_steps_left: usize,
     async_h2d_steps_per_job: usize,
     async_restore_cover: usize,
+    score_supported: bool,
 }
 
 impl WindowFake {
@@ -230,7 +231,13 @@ impl WindowFake {
             async_h2d_steps_left: 0,
             async_h2d_steps_per_job: 0,
             async_restore_cover: 0,
+            score_supported: false,
         }
+    }
+
+    fn with_score(mut self) -> Self {
+        self.score_supported = true;
+        self
     }
 
     fn note(&self, call: &str) {
@@ -268,6 +275,49 @@ impl WindowFake {
 
 impl ExecutorOps for WindowFake {
     type Session = Row;
+
+    fn supports_score(&self) -> bool {
+        self.score_supported
+    }
+
+    fn score(
+        &mut self,
+        row: &mut Row,
+        request: &ScoreRequest,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<crate::family::scoring::ScoreOutput, EngError> {
+        if !self.score_supported {
+            return Err(EngError::BadRequest(
+                "score: this executor does not support token scoring".into(),
+            ));
+        }
+        crate::family::executor::score_serial_session(
+            self,
+            row,
+            request,
+            cancel,
+            |this, row, req, _cancel| {
+                this.note("score");
+                let mut row_logits = vec![0.0f32; 4];
+                row_logits[1] = 2.0;
+                let continuation = req
+                    .continuation
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, &tok)| {
+                        crate::family::scoring::score_row(pos, &row_logits, 4, tok, req.top_n)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                row.fake.reset(&mut row.state)?;
+                crate::family::scoring::ScoreOutput::from_records(
+                    req.prompt.len(),
+                    req.continuation.len(),
+                    vec![None; req.prompt.len()],
+                    continuation,
+                )
+            },
+        )
+    }
 
     fn prefill_piece(&self) -> Option<usize> {
         Some(4)
@@ -5419,4 +5469,144 @@ fn a_pooled_score_is_refused_before_admission_and_returns_the_score_error() {
     let trace = lock(&log);
     assert!(trace.windows.is_empty(), "the score took a decode slot");
     assert!(trace.fed.is_empty(), "the score mutated a session");
+}
+
+#[test]
+fn a_pooled_score_runs_when_the_executor_supports_scoring() {
+    let log = Log::default();
+    let (engine, release) = start(WindowFake::new(&log).with_score());
+    let (job, events, mut reply) = Job::new_score(
+        vec![0, 1],
+        generation(1),
+        ScoreRequest {
+            prompt: vec![0],
+            continuation: vec![1],
+            top_n: 1,
+            include_prompt_logprobs: false,
+        },
+    )
+    .expect("score job");
+    engine.handle().try_submit(job).expect("submit score");
+    release.send(()).expect("load");
+    let seen = collect(events);
+    assert!(
+        matches!(seen.last(), Some(JobEvent::Finished(usage)) if usage.prompt_tokens == 1 && usage.completion_tokens == 1),
+        "expected Finished for pooled score: {seen:?}"
+    );
+    let output = reply
+        .try_recv()
+        .expect("score reply")
+        .expect("pooled score ok");
+    assert_eq!(output.prompt_tokens, 1);
+    assert_eq!(output.continuation_tokens, 1);
+    let trace = lock(&log);
+    assert!(trace.calls.iter().any(|c| c == "score"));
+    assert!(
+        trace.windows.is_empty(),
+        "score must not enter decode windows"
+    );
+}
+
+#[test]
+fn a_pooled_score_waits_for_active_decode_slots_without_disturbing_them() {
+    let log = Log::default();
+    let (entered_win, release_win) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let fake = WindowFake::new(&log).with_score();
+    let mut fake = fake;
+    fake.hold = Some((entered_win, gate_rx));
+    let (engine, release) = start(fake);
+    release.send(()).expect("load");
+
+    let (dec_job, dec_events) = Job::new(vec![0], generation(1)).expect("decode job");
+    engine.handle().try_submit(dec_job).expect("submit decode");
+    release_win
+        .recv_timeout(WAIT)
+        .expect("decode entered window");
+
+    let (score_job, score_events, mut reply) = Job::new_score(
+        vec![0, 1],
+        generation(1),
+        ScoreRequest {
+            prompt: vec![0],
+            continuation: vec![1],
+            top_n: 1,
+            include_prompt_logprobs: false,
+        },
+    )
+    .expect("score job");
+    engine.handle().try_submit(score_job).expect("submit score");
+    std::thread::sleep(Duration::from_millis(25));
+    assert!(
+        reply.try_recv().is_err(),
+        "score must wait while a decode slot holds the step"
+    );
+
+    gate_tx.send(()).expect("release decode window");
+    let dec_seen = collect(dec_events);
+    assert!(
+        matches!(dec_seen.last(), Some(JobEvent::Finished(_))),
+        "decode must finish cleanly: {dec_seen:?}"
+    );
+    let score_seen = collect(score_events);
+    assert!(
+        matches!(score_seen.last(), Some(JobEvent::Finished(_))),
+        "score must run once decode drains: {score_seen:?}"
+    );
+    let output = reply
+        .try_recv()
+        .expect("score reply")
+        .expect("pooled score ok");
+    assert_eq!(output.continuation_tokens, 1);
+}
+
+#[test]
+fn a_cancelled_pooled_score_is_dropped_while_decode_slots_run() {
+    let log = Log::default();
+    let (entered_win, release_win) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let mut fake = WindowFake::new(&log).with_score();
+    fake.hold = Some((entered_win, gate_rx));
+    let (engine, release) = start(fake);
+    release.send(()).expect("load");
+
+    let (dec_job, dec_events) = Job::new(vec![0], generation(1)).expect("decode job");
+    engine.handle().try_submit(dec_job).expect("submit decode");
+    release_win
+        .recv_timeout(WAIT)
+        .expect("decode entered window");
+
+    let score_gen = generation(1);
+    let cancel = Arc::clone(&score_gen.cancel);
+    let (score_job, score_events, mut reply) = Job::new_score(
+        vec![0, 1],
+        score_gen,
+        ScoreRequest {
+            prompt: vec![0],
+            continuation: vec![1],
+            top_n: 1,
+            include_prompt_logprobs: false,
+        },
+    )
+    .expect("score job");
+    engine.handle().try_submit(score_job).expect("submit score");
+    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    gate_tx.send(()).expect("release decode window");
+    let dec_seen = collect(dec_events);
+    assert!(matches!(dec_seen.last(), Some(JobEvent::Finished(_))));
+    let score_seen = collect(score_events);
+    assert!(
+        score_seen.iter().any(|ev| matches!(
+            ev,
+            JobEvent::Batch(batch) if matches!(batch.finish, Some(crate::tokenizer::DecodeFinish::Cancelled))
+        )) && matches!(score_seen.last(), Some(JobEvent::Finished(_))),
+        "cancelled score waiter must report DecodeFinish::Cancelled and Finished: {score_seen:?}"
+    );
+    assert!(reply.try_recv().is_err());
+    let trace = lock(&log);
+    assert!(
+        !trace.calls.iter().any(|c| c == "score"),
+        "cancelled waiter must never invoke executor.score"
+    );
 }

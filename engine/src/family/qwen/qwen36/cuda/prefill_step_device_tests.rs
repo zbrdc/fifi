@@ -670,3 +670,56 @@ fn wide_stage_admits_under_the_real_card_free() {
         "the wide stage must win under the real card free"
     );
 }
+
+/// The compact device reduction and the host full-row reduction must agree on the same
+/// resident row: selected log-probability, entropy, argmax/runner-up, margin, and top entries.
+/// This is the numerical parity the Qwen3.6 serial score path relies on when it takes the
+/// `top_n <= 5` compact branch.
+#[test]
+#[ignore = "the 3090, held exclusively: loads the real model; run by name"]
+fn a_compact_row_matches_the_full_row() {
+    use crate::family::scoring::score_row;
+    use crate::family::session::TokenStepper;
+
+    let (projector, weights) = load().expect("load");
+    let (mut step, _free) = build(projector, weights).expect("step");
+    let ids: Vec<u32> = (0..48).map(|i| 1_000 + (i * 7919) % 200_000).collect();
+    let last = *ids.last().expect("prompt");
+    let selected = ids[7];
+    let head = &ids[..ids.len() - 1];
+
+    step.feed_rows(head).expect("feed full-row prompt");
+    step.run_token(last, true).expect("full-row token");
+    let full = step.logits_values();
+    let expected = score_row(0, &full, SAMPLER_VOCAB, selected, 5).expect("host reduction");
+
+    TokenStepper::reset(&mut step).expect("reset");
+    step.feed_rows(head).expect("feed compact prompt");
+    let compact = step
+        .compact_row_device(last, selected, SAMPLER_VOCAB)
+        .expect("compact row");
+    let got = compact
+        .into_token_score(0, selected, 5)
+        .expect("compact reduction");
+
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-5;
+    assert!(
+        close(got.logprob, expected.logprob),
+        "{got:?} vs {expected:?}"
+    );
+    assert!(
+        close(got.entropy, expected.entropy),
+        "{got:?} vs {expected:?}"
+    );
+    assert!(
+        close(got.margin, expected.margin),
+        "{got:?} vs {expected:?}"
+    );
+    assert_eq!(got.argmax, expected.argmax);
+    assert_eq!(got.runner_up, expected.runner_up);
+    assert_eq!(got.top_logprobs.len(), expected.top_logprobs.len());
+    for (a, b) in got.top_logprobs.iter().zip(&expected.top_logprobs) {
+        assert_eq!(a.token, b.token, "{got:?} vs {expected:?}");
+        assert!(close(a.logprob, b.logprob), "{got:?} vs {expected:?}");
+    }
+}

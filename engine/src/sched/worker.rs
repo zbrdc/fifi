@@ -329,6 +329,7 @@ impl Shared {
 
     /// Withdraws the load-time scoring advertisement when the batch worker takes over: that
     /// worker has no `ExecutorOps::score` dispatch and refuses every scoring job.
+    #[cfg(test)]
     pub(super) fn withdraw_score_capability(&self) {
         self.supports_score.store(false, Ordering::SeqCst);
     }
