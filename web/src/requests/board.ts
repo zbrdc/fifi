@@ -193,6 +193,7 @@ export class RequestBoard {
     const ambiguous = judged.restart ? new Set<string>() : judged.ambiguous;
     const seen = new Set<string>();
     const seenActive = new Set<string>();
+    const keptApart = new Set<string>();
     const activeKeys: string[] = [];
     const recentKeys: string[] = [];
 
@@ -234,13 +235,35 @@ export class RequestBoard {
       // row that moves here when the two are the same recorded row; otherwise the row kept
       // apart is another row, and is left to be lost like any request the server no longer
       // lists.
+      const before = this.entries.get(id);
       const apart = this.ambiguous.get(id);
+      const held = apart === undefined ? undefined : this.entries.get(apart);
+      // Nothing is retained under the id, and the row kept apart under it is this same request:
+      // the row keeps the key it was shown under for as long as the server lists it, so that a
+      // reader who chose it does not lose it. Its finished row joins it under that key. Any
+      // other row kept apart under the id is left to be lost like any request the server no
+      // longer lists.
+      if (before === undefined && apart !== undefined && held !== undefined && held.state === "active" && held.recent === null
+        && held.activeIdentity !== null && held.activeIdentity === identityOf(row)
+        && (startedOf(row) === null || held.startMs === null || startedOf(row) === held.startMs)) {
+        this.entries.set(apart, {
+          ...held,
+          active: row,
+          activeIdentity: identityOf(row),
+          startMs: startedOf(row) ?? held.startMs,
+          lastSeenMs: at,
+          mayBeKey: null,
+        });
+        seen.add(apart);
+        seenActive.add(apart);
+        activeKeys.push(apart);
+        keptApart.add(id);
+        continue;
+      }
       if (apart !== undefined) {
         this.ambiguous.delete(id);
-        const held = this.entries.get(apart);
         if (held !== undefined && held.active !== null && sameRow(held.active, row)) this.entries.delete(apart);
       }
-      const before = this.entries.get(id);
       this.entries.set(id, {
         key: id,
         state: "active",
@@ -292,7 +315,7 @@ export class RequestBoard {
     }
     // An id is no longer kept apart once no sweep carries a row under it that could be the
     // finished request's own row.
-    for (const id of [...this.ambiguous.keys()]) if (!ambiguous.has(id)) this.ambiguous.delete(id);
+    for (const id of [...this.ambiguous.keys()]) if (!ambiguous.has(id) && !keptApart.has(id)) this.ambiguous.delete(id);
 
     this.prune(at);
     // What is published is what is retained: a row the capacity dropped is in neither list.
@@ -368,7 +391,18 @@ export class RequestBoard {
   /** The key a finished row belongs under. */
   private keyForFinished(row: RecentRequest, seen: Set<string>, seenActive: Set<string>): string {
     const id = idOf(row);
-    if (id !== null) return id;
+    if (id !== null) {
+      // A row that was kept apart from a finished row under this id keeps the key it was shown
+      // under: the finished row of that request joins it here, under that key.
+      const apart = this.ambiguous.get(id);
+      const held = apart === undefined ? undefined : this.entries.get(apart);
+      if (apart !== undefined && held !== undefined) {
+        if (held.recent !== null && sameRow(held.recent, row)) return apart;
+        if (held.recent === null && held.activeIdentity !== null && held.activeIdentity === identityOf(row)
+          && (startedOf(row) === null || held.startMs === null || startedOf(row) === held.startMs)) return apart;
+      }
+      return id;
+    }
     // Older builds send no id on the ring. The row is matched to the request this page saw in
     // flight (same start, model, engine and session; token counts are not part of it because
     // they keep growing in flight) when no finished row has claimed that request yet. The
@@ -379,7 +413,10 @@ export class RequestBoard {
     // checked first, so that a row the server sends again cannot be taken for the request of
     // another row still in flight that happens to have the same identity.
     const same = [...this.entries.values()].find(
-      (entry) => !seen.has(entry.key) && entry.recent !== null && idOf(entry.recent) === null && sameRow(entry.recent, row)
+      // A key seen as in flight in this sweep is the request's own: the sweep carries the
+      // in-flight row and the finished row of one request, and the finished row is the one the
+      // entry already holds.
+      (entry) => (!seen.has(entry.key) || seenActive.has(entry.key)) && entry.recent !== null && idOf(entry.recent) === null && sameRow(entry.recent, row)
     );
     if (same !== undefined) return same.key;
     // Otherwise the row is matched to the request this page saw in flight (same start, model,
@@ -497,6 +534,13 @@ export class RequestBoard {
     // What is published is what is retained, whatever took a request out.
     this.activeKeys = this.activeKeys.filter((key) => this.entries.has(key));
     this.recentKeys = this.recentKeys.filter((key) => this.entries.has(key));
+    // A row kept apart names the finished row it may be. Once no finished row is retained under
+    // that id, nothing is kept for the row to be: the row no longer names it.
+    for (const entry of [...this.entries.values()]) {
+      if (entry.mayBeKey === null) continue;
+      const named = this.entries.get(entry.mayBeKey);
+      if (named === undefined || named.recent === null) this.entries.set(entry.key, { ...entry, mayBeKey: null });
+    }
   }
 
   private emit(): void {

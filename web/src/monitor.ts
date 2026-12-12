@@ -179,11 +179,19 @@ export class MonitorView {
     if (this.paused && !manual) return this.data;
     if (this.refreshing) return this.data;
     this.refreshing = true;
+    this.sayRefreshing(true);
     try {
       return await this.sweep();
     } finally {
       this.refreshing = false;
+      this.sayRefreshing(false);
     }
+  }
+
+  /** Says on the refresh button whether a refresh is running, so that the page can tell an
+   *  outstanding refresh from none. */
+  private sayRefreshing(running: boolean): void {
+    this.scroll?.querySelector(".monitor-refresh")?.setAttribute("data-refreshing", running ? "true" : "false");
   }
 
   private async sweep(): Promise<MonitorData> {
@@ -615,6 +623,7 @@ export class MonitorView {
 
     const refresh = document.createElement("button");
     refresh.className = "btn monitor-refresh";
+    refresh.setAttribute("data-refreshing", "false");
     refresh.type = "button";
     refresh.textContent = "Refresh";
     refresh.addEventListener("click", () => void this.refresh(true));

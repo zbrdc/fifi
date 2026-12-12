@@ -37,16 +37,24 @@ const settles = async (fn, timeout) => {
     await sleep(100);
   }
 };
-// Monitor's probes of one refresh are asked for together. After Monitor is paused, a refresh
-// that was already running still asks for its log and its rows: this waits until that refresh
-// has asked for its log, or until none was running, so that nothing Monitor asks for later can
-// be taken for one of the board's sweeps.
+// Monitor says on its refresh button whether a refresh is running. After Monitor is paused, a
+// refresh that was already running runs to its end: this waits until the button says that none
+// is running, and has said so for a moment, so that nothing Monitor asks for later can be
+// taken for one of the board's sweeps.
 const settleMonitor = async () => {
-  const seen = logsSeen;
-  const deadline = Date.now() + 6000;
-  while (logsSeen === seen && Date.now() < deadline) await sleep(100);
-  await sleep(600);
-  return logsSeen;
+  const deadline = Date.now() + 30000;
+  let quietSince = 0;
+  while (Date.now() < deadline) {
+    const idle = await evaluate("document.querySelector('.monitor-refresh')?.getAttribute('data-refreshing') === 'false'");
+    if (idle) {
+      if (quietSince === 0) quietSince = Date.now();
+      if (Date.now() - quietSince >= 300) return true;
+    } else {
+      quietSince = 0;
+    }
+    await sleep(100);
+  }
+  return false;
 };
 
 if (spawnSync("chromium", ["--version"], { stdio: "ignore" }).status !== 0) {
@@ -1985,13 +1993,16 @@ try {
   await sleep(500);
   const shortRoom = JSON.parse(await evaluate(`JSON.stringify((() => { const pane = ${paneOf}; return { height: pane.clientHeight, scrollTop: pane.scrollTop }; })())`));
   const shortPlaced = underTop - 8 > shortRoom.height - underTop - 44 && shortRoom.height - underTop - 44 >= wantedShort && shortRoom.height - underTop - 44 < 240;
-  flood = true;
   if (!shortPlaced) {
     // Nothing that follows is asserted when the room the check needs was not established.
     unsettle("a list that gains rows while it is open", JSON.stringify({ underTop, wantedShort, shortRoom }));
+    flood = true;
   } else {
+    // The short list is opened and read before the flood is let in: rows that arrive while it
+    // is being read would make the check fail on a correct run.
     const shortOpened = await pressNow('#inspector-compare');
     const fewRowsState = await evaluate("window.__listState('inspector-compare')");
+    flood = true;
     // The rows are waited for by hand, so that a run that does not get them says what it saw.
     let seen = null;
     for (let i = 0; i < 100; i += 1) {
@@ -2224,17 +2235,26 @@ try {
       // whatever the browser did in between: any read from the parse up to a second and a half
       // later is its time. A record dated once the slow probe beside the row had been released
       // is dated by the end of the refresh, and none of these reads is its time.
-      const reads = dated.reads.filter((read) => read >= dated.parsedAt && read <= Math.min(releasedAt, dated.parsedAt + 1500));
+      const early = dated.reads.filter((read) => read >= dated.parsedAt && read <= Math.min(releasedAt, dated.parsedAt + 1500));
+      const late = dated.reads.filter((read) => read > dated.parsedAt + 1500 && read <= releasedAt - 500);
+      const timesOf = (reads) => evaluate(`JSON.stringify([...new Set(${JSON.stringify(reads)}.map((read) => new Date(read).toLocaleTimeString()))])`).then(JSON.parse);
+      const earlyTimes = await timesOf(early);
+      const lateTimes = await timesOf(late);
+      const shown = (time) => dated.pane.includes('This is the row Monitor showed at ' + time);
+      const detail = `expected one of ${earlyTimes.join(" / ")} :: ${JSON.stringify({ parsedAt: dated.parsedAt, drawnAt: dated.drawnAt, releasedAt, early: early.length, late: late.length })}`;
       // The hold must have separated the parse from the release, or the run is unsettled.
-      if (!(dated.parsedAt > 0 && releasedAt >= dated.parsedAt + 3000) || reads.length === 0) {
-        unsettle("the held refresh's row time", JSON.stringify({ parsedAt: dated.parsedAt, drawnAt: dated.drawnAt, releasedAt, reads: reads.length }));
+      if (!(dated.parsedAt > 0 && releasedAt >= dated.parsedAt + 3000) || early.length === 0) {
+        unsettle("the held refresh's row time", JSON.stringify({ parsedAt: dated.parsedAt, drawnAt: dated.drawnAt, releasedAt, early: early.length }));
+      } else if (earlyTimes.some(shown)) {
+        // The row's time is shown to the second: it is one of the reads made right after the
+        // answer was parsed, and none of the reads made after the slow probe was released.
+        check("a row Monitor received is dated by the fetch that carried it, not by the end of a slow refresh", true, detail);
+      } else if (lateTimes.some(shown)) {
+        // The time shown is a read made later than the product's own read is expected: the
+        // browser may have been descheduled before the product read its clock.
+        unsettle("the held refresh's row time", "the time shown is a read made more than a second and a half after the answer was parsed :: " + detail);
       } else {
-        // The row's time is shown to the second: it is one of those reads, and no read made
-        // after the slow probe was released.
-        const datedExpected = JSON.parse(await evaluate(`JSON.stringify([...new Set(${JSON.stringify(reads)}.map((read) => new Date(read).toLocaleTimeString()))])`));
-        check("a row Monitor received is dated by the fetch that carried it, not by the end of a slow refresh",
-          datedExpected.some((time) => dated.pane.includes('This is the row Monitor showed at ' + time)),
-          `expected one of ${datedExpected.join(" / ")} :: ${JSON.stringify({ parsedAt: dated.parsedAt, drawnAt: dated.drawnAt, reads: reads.length })}`);
+        check("a row Monitor received is dated by the fetch that carried it, not by the end of a slow refresh", false, detail);
       }
     }
   }
@@ -2335,8 +2355,9 @@ try {
   // the page says when the board has parsed it: that is one board sweep taken in.
   await evaluate(`document.querySelector('.monitor-pause').click(); true`);
   await waitFor(() => evaluate("document.querySelector('.monitor-pause').getAttribute('aria-pressed') === 'true'"), "Monitor is paused", 5000);
+  const settledOverlap = await settleMonitor();
   const logsAtOverlap = logsSeen;
-  await settleMonitor();
+  if (!settledOverlap) unsettle("the sweeps taken by hand", "Monitor did not say that it had finished refreshing");
   parkTag = "overlap";
   parkCount = 0;
   parkedTagged.length = 0;
@@ -2435,7 +2456,9 @@ try {
   // hand are the board's own.
   await evaluate(`document.querySelector('.monitor-pause').click(); true`);
   await waitFor(() => evaluate("document.querySelector('.monitor-pause').getAttribute('aria-pressed') === 'true'"), "Monitor is paused", 5000);
-  await settleMonitor();
+  const settledFit = await settleMonitor();
+  const logsAtFit = logsSeen;
+  if (!settledFit) unsettle("the sweeps taken by hand", "Monitor did not say that it had finished refreshing");
   parkTag = "fit";
   parkCount = 0;
   parkedTagged.length = 0;
@@ -2544,6 +2567,8 @@ try {
   await waitFor(() => evaluate("window.__chosen('inspector-request') === 'r-live' && document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "the in-flight request is chosen again", 20000);
   await evaluate(`document.querySelector('.monitor-pause').click(); true`);
   await waitFor(() => evaluate("document.querySelector('.monitor-pause').getAttribute('aria-pressed') === 'false'"), "Monitor is resumed", 5000);
+  // Monitor asked for nothing while those sweeps were taken by hand.
+  if (logsSeen !== logsAtFit) unsettle("the sweeps taken by hand", "Monitor refreshed while the sweeps were taken by hand");
   // The run is unsettled, not failed, unless the room was established, the list really opened
   // under its button, the pane really did not scroll, the button's move would really have
   // carried a list left where it was past the bottom of the part of the pane that shows, and

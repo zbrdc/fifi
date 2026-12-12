@@ -574,23 +574,61 @@ test("a row kept apart that the server stops listing is lost, and the finished r
   strictEqual(board.snapshot().entries.filter((entry) => entry.state === "active").length, 1);
 });
 
-test("a row kept apart moves under its id when the finished row it may be is no longer retained", () => {
+test("a row kept apart keeps its key when the finished row it may be is no longer retained", () => {
   const board = new RequestBoard({ capacity: 1 });
   const finished = recent("r1", { started_at_ms: 1000 });
   const inFlight = active("r1", { started_at_ms: 1000, completion_tokens: 5 });
   board.ingest({ requests: [finished], active: [] }, 100);
   board.ingest({ requests: [], active: [inFlight] }, 200);
+  const apart = board.snapshot().entries[0]?.key ?? "";
   strictEqual(board.snapshot().entries.length, 1, "the finished row is dropped for room");
-  strictEqual(board.snapshot().entries[0]?.mayBeKey, "r1");
+  strictEqual(board.get(apart)?.mayBeKey, null, "the row no longer names a finished row the board does not keep");
   const generation = board.snapshot().generation;
-  board.ingest({ requests: [], active: [inFlight] }, 300);
+  // The server still lists the row, with more tokens: it stays under the key it was shown under.
+  const grown = active("r1", { started_at_ms: 1000, completion_tokens: 9 });
+  board.ingest({ requests: [], active: [grown] }, 300);
   const snapshot = board.snapshot();
   strictEqual(snapshot.generation, generation);
   strictEqual(snapshot.entries.length, 1, "the same row is not kept twice");
-  strictEqual(snapshot.entries[0]?.key, "r1");
+  strictEqual(snapshot.entries[0]?.key, apart);
   strictEqual(snapshot.entries[0]?.state, "active");
-  strictEqual(snapshot.entries[0]?.mayBeKey, null);
-  deepStrictEqual(snapshot.activeKeys, ["r1"]);
+  deepStrictEqual(snapshot.activeKeys, [apart]);
+  // Its finished row joins it under that key.
+  const finishedRow = recent("r1", { started_at_ms: 1000, completion_tokens: 9 });
+  board.ingest({ requests: [finishedRow], active: [] }, 400);
+  strictEqual(board.snapshot().entries.length, 1);
+  strictEqual(board.get(apart)?.state, "finished");
+  strictEqual(board.resolve(finishedRow), apart);
+});
+
+test("a row kept apart stops naming a finished row that has aged out", () => {
+  const board = new RequestBoard();
+  const finished = recent("r1", { started_at_ms: 1000 });
+  const inFlight = active("r1", { started_at_ms: 1000, completion_tokens: 5 });
+  board.ingest({ requests: [finished], active: [] }, 100);
+  board.ingest({ requests: [], active: [inFlight] }, 200);
+  const apart = board.snapshot().entries.find((entry) => entry.key !== "r1")?.key ?? "";
+  strictEqual(board.get(apart)?.mayBeKey, "r1");
+  board.expire(200 + BOARD_TTL_MS - 1);
+  strictEqual(board.get("r1"), null, "the finished row has aged out");
+  strictEqual(board.get(apart)?.state, "active");
+  strictEqual(board.get(apart)?.mayBeKey, null);
+});
+
+test("an id-less finished row that comes with its in-flight row in consecutive sweeps stays one request", () => {
+  const board = new RequestBoard();
+  const finished = recent(null, { started_at_ms: 1000 });
+  const inFlight = active("r1", { started_at_ms: 1000, completion_tokens: 5 });
+  board.ingest({ requests: [], active: [inFlight] }, 100);
+  const generation = board.snapshot().generation;
+  for (const at of [200, 300, 400]) board.ingest({ requests: [finished], active: [inFlight] }, at);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.generation, generation);
+  strictEqual(snapshot.entries.length, 1, "one request, not a second entry for the same row");
+  strictEqual(snapshot.entries[0]?.key, "r1");
+  strictEqual(snapshot.entries[0]?.state, "finished");
+  deepStrictEqual(snapshot.activeKeys, []);
+  strictEqual(board.resolve(finished), "r1");
 });
 
 test("an in-flight row that comes with the retained finished row, which carries no id, is one request finishing", () => {
