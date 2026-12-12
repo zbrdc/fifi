@@ -1457,7 +1457,9 @@ fn fixed_seed_replay_reproduces_operation_digest() {
             device: 1024,
             host: 2048,
         },
-        bounded_cases(),
+        // Replay identity is a function of the seed and the case count. Pin the qualified
+        // 256-case budget so an extended surface cannot change the digest under this test.
+        256,
         17655755745650239764,
     );
     assert_eq!(
