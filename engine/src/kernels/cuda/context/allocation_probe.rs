@@ -22,6 +22,10 @@ impl AllocationProbe {
     /// Start before creating contexts, in a dedicated test process.
     pub(crate) fn start() -> Self {
         assert_eq!(super::live_device_bytes(), 0);
+        Self::start_local()
+    }
+
+    fn start_local() -> Self {
         ACTIVE.with_borrow_mut(|a| {
             assert!(a.is_none());
             *a = Some(BTreeMap::new());
@@ -45,10 +49,14 @@ impl AllocationProbe {
     /// Reconcile with CUDA's existing process-wide buffer counter. This does
     /// not reconcile driver allocations or NVML samples.
     pub(crate) fn checkpoint(&self, phase: &str) {
+        self.checkpoint_with_live(phase, super::live_device_bytes());
+    }
+
+    fn checkpoint_with_live(&self, phase: &str, expected_live: usize) {
         ACTIVE.with_borrow_mut(|a| {
             let cards = a.as_mut().unwrap();
             let live: usize = cards.values().map(|b| b.live).sum();
-            assert_eq!(live, super::live_device_bytes());
+            assert_eq!(live, expected_live);
             for (card, b) in cards {
                 eprintln!(
                     "allocation probe: phase={phase} card={card} live_bytes={} phase_peak_bytes={}",
@@ -86,7 +94,7 @@ pub(super) fn freed(card: c_int, bytes: usize) {
 
 #[test]
 fn overlapping_backing_retains_peak_per_device_and_resets_at_phase_boundary() {
-    let _probe = AllocationProbe::start();
+    let probe = AllocationProbe::start_local();
     allocated(0, 100);
     allocated(1, 20);
     allocated(0, 48);
@@ -104,6 +112,6 @@ fn overlapping_backing_retains_peak_per_device_and_resets_at_phase_boundary() {
     });
     freed(0, 48);
     freed(1, 20);
-    _probe.checkpoint("released");
+    probe.checkpoint_with_live("released", 0);
     ACTIVE.with_borrow(|a| assert!(a.as_ref().unwrap().values().all(|b| *b == Bytes::default())));
 }
