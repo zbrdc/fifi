@@ -3,7 +3,10 @@
     "target": "ES2022",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "lib": ["ES2022", "DOM"],
+    "lib": [
+      "ES2022",
+      "DOM"
+    ],
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "isolatedModules": true,
@@ -57,6 +60,12 @@
     "src/speed.test.ts",
     "src/store.ts",
     "src/store.test.ts",
-    "src/test-globals.d.ts"
+    "src/test-globals.d.ts",
+    "src/selection.ts",
+    "src/selection.test.ts",
+    "src/requests/board.ts",
+    "src/requests/board.test.ts",
+    "src/requests/lifecycle.ts",
+    "src/requests/lifecycle.test.ts"
   ]
 }

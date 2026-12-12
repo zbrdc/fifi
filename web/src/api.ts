@@ -503,6 +503,9 @@ export function listLogs(signal?: AbortSignal): Promise<{ events: LogEvent[] }> 
  * this panel reads. The request/metadata keys (request_id, method,
  * endpoint) stay off the wire type. */
 export interface RecentRequest {
+  /** The server's id for the request; the same id the active board and the
+   * chat stream carry. Absent on rows from builds that do not send it. */
+  request_id?: string | null;
   model: string;
   /** The engine that took the job; null on rows from older builds. */
   engine?: string | null;
