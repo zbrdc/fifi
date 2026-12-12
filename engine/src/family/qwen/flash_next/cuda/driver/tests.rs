@@ -227,3 +227,58 @@ fn greedy_draws_within_the_sampler_vocabulary_not_from_the_padded_head() {
     let narrow = sample_logits("t", &row[..2], &mut Sampler::greedy(), SAMPLER_VOCAB);
     assert!(matches!(narrow, Err(EngError::Backend { .. })));
 }
+
+#[test]
+fn a_compact_token_scores_the_device_row_without_reading_it() {
+    let mut driver = driver();
+    driver.device.compact = true;
+    assert!(driver.supports_compact_scoring());
+    let row = driver.compact_row(3, 1, SAMPLER_VOCAB).unwrap().unwrap();
+    assert_eq!(row.argmax, 1);
+    assert_eq!(row.top.len(), 2);
+    assert_eq!(driver.device.compact_calls, [(1, SAMPLER_VOCAB)]);
+    let log = &driver.device().log;
+    assert_eq!(
+        &log[log.len() - 3..],
+        ["head", "compact_row 1 6", "health"].map(String::from)
+    );
+    assert!(!log.iter().any(|line| line == "read_logits"), "{log:?}");
+    assert_eq!(driver.fed(), 1);
+}
+
+#[test]
+fn a_compact_token_refuses_the_vocabulary_before_any_device_write() {
+    let mut driver = driver();
+    driver.device.compact = true;
+    for sampler_vocab in [1, super::fakes::LOGITS + 1] {
+        let error = driver.compact_row(3, 1, sampler_vocab).unwrap_err();
+        assert!(matches!(error, EngError::BadRequest(_)), "{error:?}");
+        assert!(driver.device().log.is_empty());
+        assert_eq!(driver.fed(), 0);
+    }
+    driver.compact_row(3, 1, SAMPLER_VOCAB).unwrap().unwrap();
+    assert_eq!(driver.fed(), 1);
+}
+
+#[test]
+fn a_device_without_the_compact_capability_returns_none() {
+    let mut driver = driver();
+    assert!(!driver.supports_compact_scoring());
+    assert!(driver.compact_row(3, 1, SAMPLER_VOCAB).unwrap().is_none());
+    assert!(driver.device().log.is_empty());
+    assert_eq!(driver.fed(), 0);
+}
+
+#[test]
+fn a_compact_device_that_returns_none_is_refused_and_poisons() {
+    let mut driver = driver();
+    driver.device.compact = true;
+    driver.device.compact_none = true;
+    let error = driver.compact_row(3, 1, SAMPLER_VOCAB).unwrap_err();
+    assert!(matches!(error, EngError::BadRequest(_)), "{error:?}");
+    assert_eq!(driver.fed(), 0);
+    assert!(driver.compact_row(3, 1, SAMPLER_VOCAB).is_err());
+    driver.reset().unwrap();
+    driver.device.compact_none = false;
+    driver.compact_row(3, 1, SAMPLER_VOCAB).unwrap().unwrap();
+}

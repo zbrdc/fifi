@@ -35,6 +35,7 @@ use std::{
 use super::feeds::{StartShape, StartSink, write_start};
 use super::phases::Phases;
 use super::ple_feed::PleKeyValue;
+use crate::family::scoring::CompactRow;
 use crate::{EngError, family::session::TokenStepper};
 
 type Result<T> = std::result::Result<T, EngError>;
@@ -316,6 +317,28 @@ pub(in super::super) trait ResumesState: StepperPositions {
     fn resume_host_bytes(&self) -> u64;
 }
 
+/// What the head of one token should produce. `None` is a plain feed, `Logits` is the host
+/// readback path, and `Compact` is the shared device reduction.
+#[derive(Clone, Copy)]
+enum HeadRequest {
+    None,
+    Logits,
+    Compact { selected: u32, sampler_vocab: usize },
+}
+
+impl HeadRequest {
+    fn runs_head(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// What the head produced. The caller's mode decides which variant is expected.
+enum HeadResult {
+    None,
+    Logits(Vec<f32>),
+    Compact(CompactRow),
+}
+
 /// The device side of a token. It is the sink of the token start.
 pub(in crate::family::qwen::flash_next) trait TokenDevice:
     StartSink
@@ -333,6 +356,22 @@ pub(in crate::family::qwen::flash_next) trait TokenDevice:
     fn head(&mut self) -> Result<()>;
     /// The logits row of the last head, behind the queued work.
     fn read_logits(&mut self) -> Result<Vec<f32>>;
+    /// The width of the resident logits row when this device can score it without a readback.
+    /// The default is `None`: a device without a resident row reports no compact capability.
+    fn compact_vocab(&self) -> Option<usize> {
+        None
+    }
+    /// Whether [`Self::compact_row`] can report the shared reduction. A device reports it only
+    /// when its logits slot and the shared row-score kernel are both available.
+    fn supports_compact_scoring(&self) -> bool {
+        self.compact_vocab().is_some()
+    }
+    /// Scores the resident row after [`Self::head`] for `selected` over the first
+    /// `sampler_vocab` ids. The default is `None`; a caller chooses this path only after
+    /// [`Self::supports_compact_scoring`] says yes.
+    fn compact_row(&mut self, _selected: u32, _sampler_vocab: usize) -> Result<Option<CompactRow>> {
+        Ok(None)
+    }
     /// Reads the status word and the arithmetic flag; refuses a token that set either.
     fn check_health(&mut self) -> Result<()>;
     /// Zeroes the persistent state: a new sequence.
@@ -443,8 +482,8 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
         &self.feeds
     }
 
-    /// One token. `want_logits` runs the head and returns the row.
-    fn run_token(&mut self, token: u32, want_logits: bool) -> Result<Option<Vec<f32>>> {
+    /// One token. `head` selects a plain feed, a full logits readback, or the device reduction.
+    fn run_token(&mut self, token: u32, head: HeadRequest) -> Result<HeadResult> {
         if self.poisoned {
             return Err(EngError::BadRequest(
                 "Flash-Next driver: the state needs a reset after a failed step".into(),
@@ -478,11 +517,11 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
             rows: opened.elapsed(),
             ..TokenTimes::default()
         };
-        let outcome = self.queue(token, &start, want_logits);
+        let outcome = self.queue(token, &start, head);
         match outcome {
-            Ok(logits) => {
+            Ok(output) => {
                 self.pos += 1;
-                Ok(logits)
+                Ok(output)
             }
             Err(error) => {
                 self.poisoned = true;
@@ -492,15 +531,10 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
     }
 
     /// Everything after the first write to the card.
-    fn queue(
-        &mut self,
-        token: u32,
-        start: &StartVectors,
-        want_logits: bool,
-    ) -> Result<Option<Vec<f32>>> {
+    fn queue(&mut self, token: u32, start: &StartVectors, head: HeadRequest) -> Result<HeadResult> {
         let pos = self.pos;
         let shape = self.shape;
-        self.device.step_kind(want_logits);
+        self.device.step_kind(head.runs_head());
         let mut clock = Instant::now();
         let mut lap = || {
             let spent = clock.elapsed();
@@ -542,20 +576,39 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
         self.times.ple_write = lap();
         self.device.layers(shape.ple_layer..shape.layers, pos)?;
         self.times.layers_after = lap();
-        let logits = if want_logits {
-            self.device.mark(Phases::Head.index())?;
-            self.device.head()?;
-            self.device.mark(Phases::Logits.index())?;
-            let row = self.device.read_logits()?;
-            self.times.head = lap();
-            Some(row)
-        } else {
-            None
+        let output = match head {
+            HeadRequest::None => HeadResult::None,
+            HeadRequest::Logits => {
+                self.device.mark(Phases::Head.index())?;
+                self.device.head()?;
+                self.device.mark(Phases::Logits.index())?;
+                let row = self.device.read_logits()?;
+                self.times.head = lap();
+                HeadResult::Logits(row)
+            }
+            HeadRequest::Compact {
+                selected,
+                sampler_vocab,
+            } => {
+                self.device.mark(Phases::Head.index())?;
+                self.device.head()?;
+                self.device.mark(Phases::Logits.index())?;
+                let row = self
+                    .device
+                    .compact_row(selected, sampler_vocab)?
+                    .ok_or_else(|| {
+                        EngError::BadRequest(
+                            "score: the Flash-Next device returned no compact row".to_string(),
+                        )
+                    })?;
+                self.times.head = lap();
+                HeadResult::Compact(row)
+            }
         };
         self.device.mark(Phases::Health.index())?;
         self.device.check_health()?;
         self.times.health = lap();
-        Ok(logits)
+        Ok(output)
     }
 }
 
@@ -575,15 +628,49 @@ impl<D: TokenDevice, F: TokenFeeds> TokenStepper for TokenDriver<D, F> {
     const OPERATION: &'static str = "flash_next_cuda";
 
     fn feed(&mut self, token: u32) -> Result<()> {
-        self.run_token(token, false).map(|_| ())
+        self.run_token(token, HeadRequest::None).map(|_| ())
     }
 
     fn logits(&mut self, token: u32) -> Result<Vec<f32>> {
-        self.run_token(token, true)?
-            .ok_or_else(|| EngError::Backend {
+        match self.run_token(token, HeadRequest::Logits)? {
+            HeadResult::Logits(row) => Ok(row),
+            _ => Err(EngError::Backend {
                 operation: Self::OPERATION,
                 message: "the logits step returned no logits".to_string(),
-            })
+            }),
+        }
+    }
+
+    fn supports_compact_scoring(&self) -> bool {
+        self.device.supports_compact_scoring()
+    }
+
+    fn compact_row(
+        &mut self,
+        token: u32,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<CompactRow>> {
+        let Some(vocab) = self.device.compact_vocab() else {
+            return Ok(None);
+        };
+        if !(2..=vocab).contains(&sampler_vocab) {
+            return Err(EngError::BadRequest(format!(
+                "score: sampler vocabulary {sampler_vocab} is outside 2..={vocab}"
+            )));
+        }
+        match self.run_token(
+            token,
+            HeadRequest::Compact {
+                selected,
+                sampler_vocab,
+            },
+        )? {
+            HeadResult::Compact(row) => Ok(Some(row)),
+            _ => Err(EngError::BadRequest(
+                "score: the Flash-Next device returned no compact row".to_string(),
+            )),
+        }
     }
 
     fn fed(&self) -> usize {

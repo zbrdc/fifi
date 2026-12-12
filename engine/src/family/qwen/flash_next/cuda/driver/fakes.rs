@@ -12,7 +12,10 @@ use crate::family::qwen::flash_next::cuda::bank_source::DecodeMisses;
 use crate::family::qwen::flash_next::cuda::ple_feed::PleKeyValue;
 use crate::{
     EngError,
-    family::qwen::flash_next::cuda::feeds::{StartShape, StartSink},
+    family::{
+        qwen::flash_next::cuda::feeds::{StartShape, StartSink},
+        scoring::{CompactRow, TopLogprob},
+    },
 };
 
 pub(in super::super) const LAYERS: usize = 4;
@@ -48,6 +51,12 @@ pub(in super::super) struct FakeDevice {
     /// The call that fails (its log name), once.
     pub(in super::super) fail: Option<&'static str>,
     pub(in super::super) resets: usize,
+    /// Whether the fake advertises and answers the compact device reduction.
+    pub(in super::super) compact: bool,
+    /// Return `None` from `compact_row` despite advertising the capability.
+    pub(in super::super) compact_none: bool,
+    /// Compact reductions requested, in order.
+    pub(in super::super) compact_calls: Vec<(u32, usize)>,
     /// The rung's decode miss counter. When set, `layers` observes the
     /// card device's pattern — one count per layer, misses equal to the
     /// layer index — so driver-level tests see the turn line.
@@ -118,6 +127,39 @@ impl TokenDevice for FakeDevice {
     fn read_logits(&mut self) -> Result<Vec<f32>, EngError> {
         self.step("read_logits", String::new())?;
         Ok((0..LOGITS).map(|i| self.stream[0] * i as f32).collect())
+    }
+
+    fn compact_vocab(&self) -> Option<usize> {
+        self.compact.then_some(LOGITS)
+    }
+
+    fn compact_row(
+        &mut self,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<CompactRow>, EngError> {
+        self.compact_calls.push((selected, sampler_vocab));
+        self.step("compact_row", format!("{selected} {sampler_vocab}"))?;
+        if self.compact_none {
+            return Ok(None);
+        }
+        Ok(Some(CompactRow {
+            selected_logprob: -1.0,
+            entropy: 0.5,
+            argmax: 1,
+            runner_up: 2,
+            margin: 1.0,
+            top: vec![
+                TopLogprob {
+                    token: 1,
+                    logprob: -1.0,
+                },
+                TopLogprob {
+                    token: 2,
+                    logprob: -2.0,
+                },
+            ],
+        }))
     }
 
     fn check_health(&mut self) -> Result<(), EngError> {

@@ -15,7 +15,7 @@ use crate::family::sampler::Sampler;
 use crate::family::scoring::{CompactRow, TopLogprob};
 use crate::family::session::{DecodeSession, Kept, StoreLimits, TokenStepper, sample_logits};
 use crate::family::step::tail::{can_shortlist_sample, read_logits_row, sample_shortlist};
-use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
+use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 use std::sync::Arc;
 
 /// Builds the shared [`SerialDecode`] executor with prompt reuse and its initial [`DecodeSession`]
@@ -131,6 +131,30 @@ pub(crate) fn compact_row_from_device(
     sampler_vocab: usize,
     selected: u32,
 ) -> Result<CompactRow, EngError> {
+    let bytes = sampler_vocab
+        .checked_mul(4)
+        .ok_or_else(|| EngError::BadRequest("score: vocabulary overflows bytes".into()))?;
+    compact_row_from_device_range(
+        ctx,
+        stream,
+        logits.range(0, bytes)?,
+        vocab,
+        sampler_vocab,
+        selected,
+    )
+}
+
+/// The same reduction over a checked range of a resident row. Flash-Next holds its logits in a
+/// slot of a shared arena, so the row starts at a non-zero offset of the arena buffer.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn compact_row_from_device_range(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    logits: DeviceRange<'_>,
+    vocab: usize,
+    sampler_vocab: usize,
+    selected: u32,
+) -> Result<CompactRow, EngError> {
     if !(2..=vocab).contains(&sampler_vocab) {
         return Err(EngError::BadRequest(format!(
             "score: sampler vocabulary {sampler_vocab} is outside 2..={vocab}"
@@ -139,7 +163,7 @@ pub(crate) fn compact_row_from_device(
     let bytes = sampler_vocab
         .checked_mul(4)
         .ok_or_else(|| EngError::BadRequest("score: vocabulary overflows bytes".into()))?;
-    let score = ctx.row_score(stream, logits.range(0, bytes)?, sampler_vocab, selected)?;
+    let score = ctx.row_score(stream, logits.slice(0, bytes)?, sampler_vocab, selected)?;
     let top = score.top[..score.top_len]
         .iter()
         .map(|&(token, logprob)| TopLogprob {
@@ -1440,6 +1464,40 @@ mod compact_device_tests {
                 vocab: self.vocab,
             })
         }
+    }
+
+    #[test]
+    fn compact_row_reads_a_nonzero_offset_range() {
+        if !crate::kernels::cuda::device_present("compact range adapter") {
+            return;
+        }
+        let values: Vec<f32> = (0..32)
+            .map(|i| ((i as f32) * 0.37 - 4.0).sin() * 2.0 + i as f32 * 0.03)
+            .collect();
+        let sampler_vocab = 24usize;
+        let selected = 7u32;
+        let prefix = 64usize;
+        let ctx = CudaContext::new().expect("cuda context");
+        let stream = ctx.stream().expect("cuda stream");
+        let mut bytes = vec![0u8; prefix];
+        for value in &values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let arena = ctx.upload(&bytes).expect("arena");
+        let row = arena.range(prefix, sampler_vocab * 4).expect("row range");
+        let got = compact_row_from_device_range(
+            &ctx,
+            &stream,
+            row,
+            values.len(),
+            sampler_vocab,
+            selected,
+        )
+        .expect("compact row");
+        let want = score_row(0, &values, sampler_vocab, selected, 5).expect("host score");
+        assert_eq!((got.argmax, got.runner_up), (want.argmax, want.runner_up));
+        assert_eq!(got.top.len(), want.top_logprobs.len());
+        assert!((got.selected_logprob - want.logprob).abs() < 1e-6);
     }
 
     #[test]

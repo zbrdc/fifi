@@ -22,7 +22,12 @@ use super::{
 };
 use crate::family::qwen::flash_next::cuda::feeds::device::DevicePle;
 use crate::{
-    EngError, family::exl3_tensors::f32_le_bytes, kernels::cuda::resident::step_params::StepParams,
+    EngError,
+    family::{
+        exl3_tensors::f32_le_bytes, scoring::CompactRow,
+        step::stepper::compact_row_from_device_range,
+    },
+    kernels::cuda::resident::step_params::StepParams,
 };
 
 pub(super) struct CardDevice {
@@ -149,6 +154,27 @@ impl TokenDevice for CardDevice {
     fn read_logits(&mut self) -> Result<Vec<f32>, EngError> {
         self.step
             .read_f32(self.step.slot(Slot::Logits)?, self.logits_width)
+    }
+
+    fn compact_vocab(&self) -> Option<usize> {
+        Some(self.logits_width)
+    }
+
+    fn compact_row(
+        &mut self,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<CompactRow>, EngError> {
+        let logits = self.step.slot(Slot::Logits)?;
+        let score = compact_row_from_device_range(
+            &self.step.ctx,
+            &self.step.stream,
+            logits,
+            self.logits_width,
+            sampler_vocab,
+            selected,
+        )?;
+        Ok(Some(score))
     }
 
     /// Drains the token's work and refuses a nonzero status word or EXL3 flag (the step poisons

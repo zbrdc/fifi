@@ -570,3 +570,25 @@ fn flash_next_cuda_executor_enforces_output_constraints_and_masks_logits() {
     assert_eq!(emitted, [3, 3, 3]);
     assert_eq!(executor.history(&session), [1, 2, 3, 3, 3]);
 }
+
+#[test]
+fn the_executor_stepper_delegates_the_compact_device_row() {
+    let (mut executor, _session) = build(&[]);
+    executor.stepper().device_mut().compact = true;
+    assert!(executor.step_mut().supports_compact_scoring());
+    let row = executor
+        .step_mut()
+        .compact_row(1, 2, SAMPLER_VOCAB)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.argmax, 1);
+    assert_eq!(executor.stepper_ref().fed(), 1);
+    assert!(
+        !executor
+            .stepper_ref()
+            .device()
+            .log
+            .iter()
+            .any(|line| line == "read_logits")
+    );
+}

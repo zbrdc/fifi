@@ -30,7 +30,9 @@ use crate::{
             placement::{ExpertSetup, LayerStacks, layer_stacks},
             trunk::gguf_trunk,
         },
+        scoring::CompactRow,
         step::phase_clock::Marks,
+        step::stepper::compact_row_from_device_range,
     },
     kernels::cuda::{
         CudaContext, DeviceStream, prefill::gdn_scan_seq::GdnForm,
@@ -295,6 +297,28 @@ impl TokenDevice for GgufDevice {
         let run = self.owner.step();
         run.step
             .read_f32(run.step.slot(Slot::Logits)?, run.logits_width)
+    }
+
+    fn compact_vocab(&self) -> Option<usize> {
+        Some(self.owner.step().logits_width)
+    }
+
+    fn compact_row(
+        &mut self,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<CompactRow>, EngError> {
+        let run = self.owner.step();
+        let logits = run.step.slot(Slot::Logits)?;
+        let score = compact_row_from_device_range(
+            &run.step.ctx,
+            &run.step.stream,
+            logits,
+            run.logits_width,
+            sampler_vocab,
+            selected,
+        )?;
+        Ok(Some(score))
     }
 
     fn check_health(&mut self) -> Result<(), EngError> {

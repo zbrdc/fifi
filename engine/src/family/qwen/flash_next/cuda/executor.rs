@@ -11,6 +11,7 @@ use crate::{
     family::{
         executor::SerialDecode,
         sampler::Sampler,
+        scoring::CompactRow,
         session::{DecodeSession, Kept, PrefixIdentity, StoreLimits, TokenStepper},
     },
 };
@@ -95,6 +96,19 @@ impl<S: ResumesState> TokenStepper for FlashStepper<S> {
 
     fn logits(&mut self, token: u32) -> Result<Vec<f32>> {
         self.driver.logits(token)
+    }
+
+    fn supports_compact_scoring(&self) -> bool {
+        self.driver.supports_compact_scoring()
+    }
+
+    fn compact_row(
+        &mut self,
+        token: u32,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<CompactRow>> {
+        self.driver.compact_row(token, selected, sampler_vocab)
     }
 
     fn next_token(
