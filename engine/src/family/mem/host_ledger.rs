@@ -2242,3 +2242,251 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Stateful property campaign for the admission window's promise arithmetic.
+///
+/// The model tracks the window's largest need, its device figure, the largest materialized
+/// report, and the need that was current when the promise was last published (the materialized
+/// credit is capped by that figure, not by a later larger need). An observer ledger with a
+/// different live pid reads the promise file after every operation and must see exactly the
+/// modeled outstanding bytes.
+#[cfg(test)]
+mod property_window {
+    use std::cell::RefCell;
+
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, RngSeed, TestCaseError, TestError, TestRunner};
+
+    use super::*;
+    use crate::property::digest::SequenceDigest;
+    use crate::property::model::run_sequence;
+    use crate::property::report::{PropertyRun, bounded_cases, replay_hint, seed_for, started};
+
+    const WINDOW_OP_NAMES: [&str; 6] = [
+        "open",
+        "promise",
+        "device",
+        "materialized",
+        "close",
+        "observe",
+    ];
+
+    #[derive(Clone, Debug)]
+    enum Op {
+        Open,
+        Promise(u64),
+        Device(u64),
+        Materialized(u64),
+        Close,
+        Observe,
+    }
+
+    struct WindowWorld {
+        owner: HostLedger,
+        observer: HostLedger,
+        open: bool,
+        need: u64,
+        device: u64,
+        materialized_raw: u64,
+        credit_need: u64,
+        op_counts: [u64; 6],
+        _dir: tempfile::TempDir,
+    }
+
+    impl WindowWorld {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("host ledger property tempdir");
+            let owner = HostLedger::new(dir.path().to_path_buf(), std::process::id());
+            let observer = HostLedger::new(dir.path().to_path_buf(), 1);
+            Self {
+                owner,
+                observer,
+                open: false,
+                need: 0,
+                device: 0,
+                materialized_raw: 0,
+                credit_need: 0,
+                op_counts: [0; 6],
+                _dir: dir,
+            }
+        }
+
+        fn expected(&self) -> u64 {
+            if !self.open {
+                return 0;
+            }
+            self.need
+                .saturating_add(self.device)
+                .saturating_sub(self.materialized_raw.min(self.credit_need))
+        }
+
+        fn apply(&mut self, op: &Op) -> Result<(), String> {
+            match op {
+                Op::Open => {
+                    self.op_counts[0] += 1;
+                    if !self.open {
+                        self.owner.open_window();
+                        self.open = true;
+                        self.need = 0;
+                        self.device = 0;
+                        self.materialized_raw = 0;
+                        self.credit_need = 0;
+                    }
+                }
+                Op::Promise(bytes) => {
+                    self.op_counts[1] += 1;
+                    if self.open {
+                        let old_need = self.need;
+                        self.owner.promise(*bytes, "property window");
+                        self.need = self.need.max(*bytes);
+                        self.credit_need = old_need;
+                    }
+                }
+                Op::Device(bytes) => {
+                    self.op_counts[2] += 1;
+                    if self.open {
+                        self.owner.device(*bytes, "property window");
+                        self.device = self.device.max(*bytes);
+                        self.credit_need = self.need;
+                    }
+                }
+                Op::Materialized(bytes) => {
+                    self.op_counts[3] += 1;
+                    if self.open {
+                        HostLedger::materialized(*bytes, "property window");
+                        self.materialized_raw = self.materialized_raw.max(*bytes);
+                        self.credit_need = self.need;
+                    }
+                }
+                Op::Close => {
+                    self.op_counts[4] += 1;
+                    if self.open {
+                        self.owner.close_window();
+                        self.open = false;
+                        self.need = 0;
+                        self.device = 0;
+                        self.materialized_raw = 0;
+                        self.credit_need = 0;
+                    }
+                }
+                Op::Observe => {
+                    self.op_counts[5] += 1;
+                }
+            }
+            Ok(())
+        }
+
+        fn check(&self) -> Result<(), String> {
+            let actual = self.observer.others_promised();
+            let expected = self.expected();
+            if actual != expected {
+                return Err(format!(
+                    "observer promised {actual}, model expected {expected} \
+                     (open={} need={} device={} materialized_raw={} credit_need={})",
+                    self.open, self.need, self.device, self.materialized_raw, self.credit_need
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for WindowWorld {
+        fn drop(&mut self) {
+            if self.open {
+                self.owner.close_window();
+            }
+        }
+    }
+
+    impl crate::property::model::SequenceModel for WindowWorld {
+        type Op = Op;
+
+        fn apply(&mut self, op: &Self::Op) -> Result<(), String> {
+            WindowWorld::apply(self, op)
+        }
+
+        fn check(&self) -> Result<(), String> {
+            WindowWorld::check(self)
+        }
+    }
+
+    fn op_strategy() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            Just(Op::Open),
+            (0..=8u64 << 30).prop_map(Op::Promise),
+            (0..=8u64 << 30).prop_map(Op::Device),
+            (0..=8u64 << 30).prop_map(Op::Materialized),
+            Just(Op::Close),
+            Just(Op::Observe),
+        ]
+    }
+
+    fn run_window_campaign(cases: u32) -> [u64; 6] {
+        let name = "host_ledger.window";
+        let seed = seed_for(name);
+        let started = started();
+        let config = Config {
+            cases,
+            rng_seed: RngSeed::Fixed(seed),
+            failure_persistence: None,
+            max_shrink_iters: 4096,
+            ..Config::default()
+        };
+        let mut runner = TestRunner::new(config);
+        let counts = std::cell::Cell::new([0u64; 6]);
+        let digest = RefCell::new(SequenceDigest::new());
+        let result = runner.run(&proptest::collection::vec(op_strategy(), 4..24), |ops| {
+            digest.borrow_mut().add(&ops);
+            let mut world = WindowWorld::new();
+            run_sequence(&mut world, &ops).map_err(TestCaseError::fail)?;
+            let mut tally = counts.get();
+            for (index, count) in world.op_counts.iter().enumerate() {
+                if *count > 0 {
+                    tally[index] += 1;
+                }
+            }
+            counts.set(tally);
+            Ok(())
+        });
+        let elapsed = started.elapsed();
+        let tally = counts.get();
+        let digest = digest.into_inner().finish();
+        let mut run = PropertyRun::new(
+            name,
+            seed,
+            cases,
+            elapsed,
+            WINDOW_OP_NAMES
+                .iter()
+                .zip(tally)
+                .filter(|(_, count)| *count > 0)
+                .map(|(name, count)| (*name, count))
+                .collect(),
+        );
+        run.sequence_digest = digest;
+        run.result = if result.is_ok() { "ok" } else { "fail" };
+        run.finish();
+        match result {
+            Ok(()) => tally,
+            Err(TestError::Abort(reason)) => panic!("property {name} aborted: {reason}"),
+            Err(TestError::Fail(reason, minimal)) => panic!(
+                "property {name} failed: {reason}\nminimal input: {minimal:#?}\n{}",
+                replay_hint(name, seed, &minimal)
+            ),
+        }
+    }
+
+    #[test]
+    fn host_ledger_window_promises_are_exact_and_withdrawn() {
+        let _serialized = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let counts = run_window_campaign(bounded_cases());
+        for (index, name) in WINDOW_OP_NAMES.iter().enumerate() {
+            assert!(
+                counts[index] > 0,
+                "window operation {name} was never applied"
+            );
+        }
+    }
+}

@@ -5,6 +5,7 @@
 //! reference model, and reduces any failure to a literal replayable sequence. Nothing here
 //! changes production policy, capacity arithmetic, or admission behavior.
 
+pub(crate) mod c5_attachment;
 pub(crate) mod digest;
 pub(crate) mod model;
 pub(crate) mod report;
