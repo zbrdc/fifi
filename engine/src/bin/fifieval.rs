@@ -650,6 +650,7 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
     if let Some(limit) = options.limit {
         selected.truncate(limit);
     }
+    let corpus_documents = selected.len() as u64;
     let shard = select_shard(&mut selected, options.shard, &options.split)?;
     if selected.is_empty() {
         return Err(format!(
@@ -730,7 +731,7 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
             version: manifest.version.clone(),
             documents_digest: manifest.documents_digest.clone(),
             split: options.split.clone(),
-            documents: selected.len() as u64,
+            documents: corpus_documents,
         },
         model: ModelRef {
             name: model.clone(),
@@ -1063,6 +1064,15 @@ struct RunState {
 const STATE_FILE: &str = "state.json";
 const DOCUMENTS_DIR: &str = "documents";
 
+/// The corpus identity: id, version, digest and split. The document count is
+/// informational and may differ between shards of one corpus.
+fn same_corpus(a: &CorpusRef, b: &CorpusRef) -> bool {
+    a.corpus_id == b.corpus_id
+        && a.version == b.version
+        && a.documents_digest == b.documents_digest
+        && a.split == b.split
+}
+
 fn same_policy(a: &ScoringPolicy, b: &ScoringPolicy) -> bool {
     a.representation == b.representation
         && a.denominator == b.denominator
@@ -1080,7 +1090,7 @@ fn validate_state(previous: &RunState, current: &RunState) -> Result<(), String>
             "schema_version",
             previous.schema_version == current.schema_version,
         ),
-        ("corpus", previous.corpus == current.corpus),
+        ("corpus", same_corpus(&previous.corpus, &current.corpus)),
         (
             "model_sha256",
             previous.model_sha256 == current.model_sha256,
@@ -1475,7 +1485,7 @@ fn merge_command(args: &[String]) -> Result<(), String> {
                 shard.index
             ));
         }
-        if state.corpus != first.corpus
+        if !same_corpus(&state.corpus, &first.corpus)
             || state.model_sha256 != first.model_sha256
             || state.tokenizer_sha256 != first.tokenizer_sha256
             || state.engine_commit != first.engine_commit
@@ -2337,6 +2347,29 @@ mod resume_tests {
             .expect_err("a duplicated document must be refused")
             .contains("more than one shard")
         );
+
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn merge_accepts_uneven_shards_of_one_corpus() {
+        let root = scratch("merge-uneven");
+        let shard_zero = root.join("shard-0");
+        let shard_one = root.join("shard-1");
+        write_shard(&shard_zero, 0, 2, &["a", "b"]);
+        write_shard(&shard_one, 1, 2, &["c"]);
+        let out = root.join("merged");
+        merge_command(&[
+            shard_zero.display().to_string(),
+            shard_one.display().to_string(),
+            "--out".to_string(),
+            out.display().to_string(),
+        ])
+        .expect("uneven shards of one corpus merge");
+        let summary: Value =
+            serde_json::from_str(&std::fs::read_to_string(out.join(SUMMARY_FILE)).unwrap())
+                .expect("a summary");
+        assert_eq!(summary["documents"], json!(3));
 
         std::fs::remove_dir_all(&root).expect("cleanup");
     }

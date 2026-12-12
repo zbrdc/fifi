@@ -25,6 +25,8 @@ pub struct CorpusRef {
     /// SHA-256 of the corpus document records, from the manifest.
     pub documents_digest: String,
     pub split: String,
+    /// Documents in the scored selection. Informational: the digest, not this
+    /// count, is the corpus identity, so shards of one corpus may differ here.
     pub documents: u64,
 }
 
