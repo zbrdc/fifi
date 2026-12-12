@@ -664,3 +664,63 @@ test("an in-flight row that differs from the retained finished row in a recorded
   sessionBoard.ingest({ requests: [], active: [active("r1", { started_at_ms: 1000, completion_tokens: 5, session: "b" })] }, 200);
   strictEqual(sessionBoard.snapshot().generation, 1);
 });
+
+test("a row kept apart that has finished stays one entry when the server sends its finished row again", () => {
+  const board = new RequestBoard({ capacity: 1 });
+  const finished = recent("r1", { started_at_ms: 1000 });
+  const inFlight = active("r1", { started_at_ms: 1000, completion_tokens: 5 });
+  board.ingest({ requests: [finished], active: [] }, 100);
+  board.ingest({ requests: [], active: [inFlight] }, 200);
+  const apart = board.snapshot().entries[0]?.key ?? "";
+  const finishedRow = recent("r1", { started_at_ms: 1000, completion_tokens: 9 });
+  board.ingest({ requests: [finishedRow], active: [] }, 300);
+  strictEqual(board.get(apart)?.state, "finished");
+  const generation = board.snapshot().generation;
+  board.ingest({ requests: [finishedRow], active: [] }, 400);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.generation, generation);
+  strictEqual(snapshot.entries.length, 1, "the same finished row is not kept twice");
+  strictEqual(snapshot.entries[0]?.key, apart);
+  strictEqual(board.resolve(finishedRow), apart);
+  // The finished row comes again with the in-flight row of the same request: one request.
+  const grown = active("r1", { started_at_ms: 1000, completion_tokens: 9 });
+  board.ingest({ requests: [finishedRow], active: [grown] }, 500);
+  strictEqual(board.snapshot().generation, generation);
+  strictEqual(board.snapshot().entries.length, 1);
+  strictEqual(board.get(apart)?.state, "finished");
+  deepStrictEqual(board.snapshot().activeKeys, []);
+});
+
+test("a row under an id retained only as a row kept apart, with another start time, is a new run", () => {
+  const board = new RequestBoard({ capacity: 1 });
+  const finished = recent("r1", { started_at_ms: 1000 });
+  const inFlight = active("r1", { started_at_ms: 1000, completion_tokens: 5 });
+  board.ingest({ requests: [finished], active: [] }, 100);
+  board.ingest({ requests: [], active: [inFlight] }, 200);
+  const generation = board.snapshot().generation;
+  const other = active("r1", { started_at_ms: 2000, completion_tokens: 0 });
+  board.ingest({ requests: [], active: [other] }, 300);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.generation, generation + 1, "the board empties itself");
+  strictEqual(snapshot.entries.length, 1);
+  strictEqual(snapshot.entries[0]?.key, "r1");
+  strictEqual(snapshot.entries[0]?.startMs, 2000);
+});
+
+test("a finished row under an id retained only as a row kept apart, with other fields, is a new run", () => {
+  const board = new RequestBoard({ capacity: 1 });
+  const finished = recent("r1", { started_at_ms: 1000 });
+  const inFlight = active("r1", { started_at_ms: 1000, completion_tokens: 5 });
+  board.ingest({ requests: [finished], active: [] }, 100);
+  board.ingest({ requests: [], active: [inFlight] }, 200);
+  const apart = board.snapshot().entries[0]?.key ?? "";
+  const finishedRow = recent("r1", { started_at_ms: 1000, completion_tokens: 9 });
+  board.ingest({ requests: [finishedRow], active: [] }, 300);
+  strictEqual(board.get(apart)?.state, "finished");
+  const generation = board.snapshot().generation;
+  const other = recent("r1", { started_at_ms: 1000, completion_tokens: 3 });
+  board.ingest({ requests: [other], active: [] }, 400);
+  strictEqual(board.snapshot().generation, generation + 1, "the board empties itself");
+  strictEqual(board.snapshot().entries.length, 1);
+  strictEqual(board.snapshot().entries[0]?.key, "r1");
+});

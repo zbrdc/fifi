@@ -260,6 +260,14 @@ export class RequestBoard {
         keptApart.add(id);
         continue;
       }
+      // The row kept apart has finished under its key, and the sweep carries that finished row
+      // again with the in-flight row of the same request: one request finishing, under its key.
+      if (before === undefined && apart !== undefined && held !== undefined && held.state === "finished" && held.recent !== null
+        && body.requests.some((finished) => sameRow(finished, held.recent as RecentRequest))) {
+        seen.add(apart);
+        keptApart.add(id);
+        continue;
+      }
       if (apart !== undefined) {
         this.ambiguous.delete(id);
         if (held !== undefined && held.active !== null && sameRow(held.active, row)) this.entries.delete(apart);
@@ -315,7 +323,15 @@ export class RequestBoard {
     }
     // An id is no longer kept apart once no sweep carries a row under it that could be the
     // finished request's own row.
-    for (const id of [...this.ambiguous.keys()]) if (!ambiguous.has(id) && !keptApart.has(id)) this.ambiguous.delete(id);
+    for (const id of [...this.ambiguous.keys()]) {
+      if (ambiguous.has(id) || keptApart.has(id)) continue;
+      const apart = this.ambiguous.get(id);
+      // The mapping outlives the finished row it was made for while the row kept apart is still
+      // carried by the server, in flight or finished: a finished row the server sends again is
+      // that entry's own row, and a row under the id with another start time is another run.
+      if (apart !== undefined && seen.has(apart)) continue;
+      this.ambiguous.delete(id);
+    }
 
     this.prune(at);
     // What is published is what is retained: a row the capacity dropped is in neither list.
@@ -386,6 +402,12 @@ export class RequestBoard {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  /** The entry retained for an id that is kept apart from a finished row under it, if any. */
+  private apartEntry(id: string): BoardEntry | undefined {
+    const apart = this.ambiguous.get(id);
+    return apart === undefined ? undefined : this.entries.get(apart);
   }
 
   /** The key a finished row belongs under. */
@@ -473,7 +495,13 @@ export class RequestBoard {
       const id = idOf(row);
       if (id === null) continue;
       const entry = this.entries.get(id);
-      if (entry === undefined) continue;
+      if (entry === undefined) {
+        // The id is retained only as a row kept apart from a finished row that is gone: a row
+        // under it with another start time is another run of the server.
+        const apart = this.apartEntry(id);
+        if (apart !== undefined && differs(row, apart)) return { restart: true, ambiguous };
+        continue;
+      }
       if (differs(row, entry)) return { restart: true, ambiguous };
       // A finished row under the id, or the retained finished row itself without its id, comes
       // with the in-flight row: that is the overlap, and the rules for the finished row decide.
@@ -484,7 +512,13 @@ export class RequestBoard {
     for (const row of body.requests) {
       const id = idOf(row);
       const entry = id === null ? undefined : this.entries.get(id);
-      if (entry === undefined) continue;
+      if (entry === undefined) {
+        const apart = id === null ? undefined : this.apartEntry(id);
+        if (apart === undefined) continue;
+        if (differs(row, apart)) return { restart: true, ambiguous };
+        if (apart.recent !== null && !sameRow(apart.recent, row)) return { restart: true, ambiguous };
+        continue;
+      }
       if (differs(row, entry)) return { restart: true, ambiguous };
       if (entry.recent !== null && !sameRow(entry.recent, row)) return { restart: true, ambiguous };
     }

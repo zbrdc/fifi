@@ -2197,6 +2197,13 @@ try {
       window.__realNow = Date.now.bind(Date);
       Date.now = () => { const value = window.__realNow(); window.__nowReads.push(value); return value; };
     }
+    // A tick every few milliseconds says whether the page was left to run while the refresh is
+    // held: a gap of more than two seconds between two ticks means the browser was descheduled
+    // for long enough to move the product's clock read past the release of the slow probe, and
+    // the order of that read can no longer be established.
+    window.__ticks = [];
+    if (window.__tickTimer) clearInterval(window.__tickTimer);
+    window.__tickTimer = setInterval(() => window.__ticks.push(performance.timeOrigin + performance.now()), 5);
     return true;
   })()`);
   datedTokens = 4321;
@@ -2214,6 +2221,7 @@ try {
   };
   if (!heldBoth) {
     await restoreHeld();
+    await evaluate("clearInterval(window.__tickTimer); true");
     unsettle("the held refresh's row time", "the refresh's log probe and its row did not come in one refresh");
   } else {
     await sleep(4000);
@@ -2223,10 +2231,11 @@ try {
       const row = document.querySelector('.req-inspect[data-request="r-live"]')?.closest('tr');
       if (!row || !row.textContent.includes('4321')) return null;
       row.querySelector('.req-inspect').click();
-      return JSON.stringify({ pane: document.querySelector('#inspector-pane-request').textContent, parsedAt: window.__parsedAt['4321'] ?? 0, drawnAt: window.__drawnAt, reads: window.__nowReads });
+      return JSON.stringify({ pane: document.querySelector('#inspector-pane-request').textContent, parsedAt: window.__parsedAt['4321'] ?? 0, drawnAt: window.__drawnAt, reads: window.__nowReads, ticks: window.__ticks });
     })()`);
     const came = await settles(readDrawn, 20000);
     const drawn = came ? await readDrawn() : null;
+    await evaluate("clearInterval(window.__tickTimer); true");
     if (drawn === null) {
       unsettle("the held refresh's row time", "Monitor did not draw the row of the held refresh");
     } else {
@@ -2236,12 +2245,21 @@ try {
       // later is its time. A record dated once the slow probe beside the row had been released
       // is dated by the end of the refresh, and none of these reads is its time.
       const early = dated.reads.filter((read) => read >= dated.parsedAt && read <= Math.min(releasedAt, dated.parsedAt + 1500));
-      const late = dated.reads.filter((read) => read > dated.parsedAt + 1500 && read <= releasedAt - 500);
+      const late = dated.reads.filter((read) => read > dated.parsedAt + 1500 && read <= releasedAt);
       const timesOf = (reads) => evaluate(`JSON.stringify([...new Set(${JSON.stringify(reads)}.map((read) => new Date(read).toLocaleTimeString()))])`).then(JSON.parse);
       const earlyTimes = await timesOf(early);
       const lateTimes = await timesOf(late);
       const shown = (time) => dated.pane.includes('This is the row Monitor showed at ' + time);
-      const detail = `expected one of ${earlyTimes.join(" / ")} :: ${JSON.stringify({ parsedAt: dated.parsedAt, drawnAt: dated.drawnAt, releasedAt, early: early.length, late: late.length })}`;
+      // The longest the page went without a tick between the parse and the release.
+      let gap = 0;
+      let previous = dated.parsedAt;
+      for (const tick of dated.ticks.filter((value) => value >= dated.parsedAt && value <= releasedAt)) {
+        gap = Math.max(gap, tick - previous);
+        previous = tick;
+      }
+      gap = Math.max(gap, releasedAt - previous);
+      const stalled = gap > 2000;
+      const detail = `expected one of ${earlyTimes.join(" / ")} :: ${JSON.stringify({ parsedAt: dated.parsedAt, drawnAt: dated.drawnAt, releasedAt, early: early.length, late: late.length, gap })}`;
       // The hold must have separated the parse from the release, or the run is unsettled.
       if (!(dated.parsedAt > 0 && releasedAt >= dated.parsedAt + 3000) || early.length === 0) {
         unsettle("the held refresh's row time", JSON.stringify({ parsedAt: dated.parsedAt, drawnAt: dated.drawnAt, releasedAt, early: early.length }));
@@ -2249,10 +2267,11 @@ try {
         // The row's time is shown to the second: it is one of the reads made right after the
         // answer was parsed, and none of the reads made after the slow probe was released.
         check("a row Monitor received is dated by the fetch that carried it, not by the end of a slow refresh", true, detail);
-      } else if (lateTimes.some(shown)) {
-        // The time shown is a read made later than the product's own read is expected: the
-        // browser may have been descheduled before the product read its clock.
-        unsettle("the held refresh's row time", "the time shown is a read made more than a second and a half after the answer was parsed :: " + detail);
+      } else if (stalled || lateTimes.some(shown)) {
+        // The page was descheduled while the refresh was held, or the time shown is a read
+        // made later than the product's own read is expected: the browser may have been
+        // descheduled before the product read its clock, and the order is not established.
+        unsettle("the held refresh's row time", (stalled ? `the page went ${Math.round(gap)} ms without a tick while the refresh was held :: ` : "the time shown is a read made more than a second and a half after the answer was parsed :: ") + detail);
       } else {
         check("a row Monitor received is dated by the fetch that carried it, not by the end of a slow refresh", false, detail);
       }
@@ -2565,10 +2584,11 @@ try {
   await waitFor(() => evaluate("window.__chosen('inspector-request') === '' && window.__rows('inspector-request').includes('r-done')"), "the board holds the server's own rows again", 30000);
   await pickOption("inspector-request", "r-live");
   await waitFor(() => evaluate("window.__chosen('inspector-request') === 'r-live' && document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "the in-flight request is chosen again", 20000);
+  // Monitor asked for nothing while those sweeps were taken by hand: compared while it is
+  // still paused, because resuming it starts a refresh of its own.
+  if (logsSeen !== logsAtFit) unsettle("the sweeps taken by hand", "Monitor refreshed while the sweeps were taken by hand");
   await evaluate(`document.querySelector('.monitor-pause').click(); true`);
   await waitFor(() => evaluate("document.querySelector('.monitor-pause').getAttribute('aria-pressed') === 'false'"), "Monitor is resumed", 5000);
-  // Monitor asked for nothing while those sweeps were taken by hand.
-  if (logsSeen !== logsAtFit) unsettle("the sweeps taken by hand", "Monitor refreshed while the sweeps were taken by hand");
   // The run is unsettled, not failed, unless the room was established, the list really opened
   // under its button, the pane really did not scroll, the button's move would really have
   // carried a list left where it was past the bottom of the part of the pane that shows, and

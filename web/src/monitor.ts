@@ -623,7 +623,7 @@ export class MonitorView {
 
     const refresh = document.createElement("button");
     refresh.className = "btn monitor-refresh";
-    refresh.setAttribute("data-refreshing", "false");
+    refresh.setAttribute("data-refreshing", this.refreshing ? "true" : "false");
     refresh.type = "button";
     refresh.textContent = "Refresh";
     refresh.addEventListener("click", () => void this.refresh(true));
