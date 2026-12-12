@@ -5164,6 +5164,11 @@ pub(crate) fn slab_capacity_from_free(max_bytes: Option<u64>, free: u64) -> Resu
         )));
     }
     let requested = match max_bytes {
+        Some(0) => {
+            return Err(EngError::BadRequest(
+                "NVMe spill max_bytes must be nonzero".to_owned(),
+            ));
+        }
         Some(bytes) => bytes,
         None => (usable / QUOTA_FREE_DIVISOR).min(QUOTA_CAP_BYTES),
     };
