@@ -506,9 +506,7 @@ fn a_purge_leaves_a_foreign_honeycomb_park_and_the_kv_entries_intact() {
     let park = root.join(HONEYCOMB_PARK_SUBDIR);
     std::fs::create_dir_all(&park).unwrap();
     std::fs::write(park.join("notes.txt"), b"keep").unwrap();
-    let error = purge(&root)
-        .err()
-        .expect("a foreign Honeycomb entry refuses the purge");
+    let error = purge(&root).expect_err("a foreign Honeycomb entry refuses the purge");
     assert!(error.contains("not a Honeycomb slab"), "{error}");
     assert!(park.join("notes.txt").exists());
     assert!(
@@ -549,9 +547,7 @@ fn a_purge_refuses_a_honeycomb_park_symlink_and_leaves_the_target_alone() {
     std::fs::create_dir(&elsewhere).unwrap();
     std::fs::write(elsewhere.join("keep.slab"), b"keep").unwrap();
     std::os::unix::fs::symlink(&elsewhere, root.join(HONEYCOMB_PARK_SUBDIR)).unwrap();
-    let error = purge(&root)
-        .err()
-        .expect("a symlinked Honeycomb park refuses the purge");
+    let error = purge(&root).expect_err("a symlinked Honeycomb park refuses the purge");
     assert!(error.contains("symlink"), "{error}");
     assert!(elsewhere.join("keep.slab").exists());
     assert!(
@@ -606,9 +602,7 @@ fn a_purge_refuses_a_slab_held_by_an_independent_process() {
             Err(_) => break,
         }
     }
-    let error = purge(&root)
-        .err()
-        .expect("a live slab owner refuses the purge");
+    let error = purge(&root).expect_err("a live slab owner refuses the purge");
     assert!(error.contains("held by a live process"), "{error}");
     assert!(
         slab.exists(),
