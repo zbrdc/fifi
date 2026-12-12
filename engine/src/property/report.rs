@@ -24,7 +24,7 @@ impl PropertyRun {
             }
             ops.push_str(&format!("{name}={count}"));
         }
-        println!(
+        eprintln!(
             "property {} seed={} cases={} elapsed_ms={} result={} ops=[{}]",
             self.name,
             self.seed,
