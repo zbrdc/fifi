@@ -98,7 +98,7 @@ pub(crate) const HONEYCOMB_SLAB_PREFIX: &str = "fifi-session-park-";
 pub(crate) const SLAB_SWEEP_LOCK_FILE: &str = ".fifi-slab-sweep.lock";
 /// Ledger of slab files a process failed to unlink; the next open retries it before sweeping.
 #[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) const SLAB_UNLINK_LEDGER_FILE: &str = ".fifi-unreclaimed.json";
+pub(crate) const SLAB_UNLINK_LEDGER_FILE: &str = ".fifi-unreclaimed.tsv";
 /// The largest share of the cache directory's free space the default quota takes, as a divisor.
 pub(crate) const QUOTA_FREE_DIVISOR: u64 = 4;
 /// The default quota never exceeds this many bytes.

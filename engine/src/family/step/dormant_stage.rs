@@ -1015,22 +1015,48 @@ pub(crate) fn open_locked_slab(
 }
 
 #[cfg(unix)]
-/// A slab file this process could not unlink. The inode still holds physical blocks, and a
-/// budget that was attached keeps its committed charge until the unlink succeeds. The ledger is a
-/// line-oriented `<bytes>\t<path>` file written with rename+fsync; the next open retries it before
-/// sweeping orphan slabs. A corrupt ledger fails the open closed rather than silently leaking.
+/// One slab file this process could not unlink, bound to the backing identity it had when the
+/// unlink failed. The inode still holds physical blocks, and a budget that was attached keeps its
+/// committed charge until the unlink succeeds. The ledger is a line-oriented
+/// `<bytes>\t<dev>\t<ino>\t<path>` file written with rename+fsync; the next open retries it before
+/// sweeping orphan slabs. A retry that finds a different inode at the path drops the stale
+/// obligation instead of unlinking a reused path. A corrupt ledger fails the open closed rather
+/// than silently leaking.
+#[cfg(unix)]
+struct UnlinkObligation {
+    bytes: u64,
+    dev: u64,
+    ino: u64,
+    path: PathBuf,
+}
+
+/// Records a slab file this process could not unlink. The directory sweep lock serializes
+/// concurrent publications so two dropping stores cannot lose each other's entry.
 #[cfg(unix)]
 pub(crate) fn record_unlink_obligation(
     dir: &Path,
     path: &Path,
     bytes: u64,
 ) -> Result<(), EngError> {
+    let _lock = acquire_dir_sweep_lock(dir, "the unlink ledger")?;
     let ledger = dir.join(SLAB_UNLINK_LEDGER_FILE);
     let mut entries = read_unlink_ledger(&ledger)?;
-    if let Some(entry) = entries.iter_mut().find(|(recorded, _)| recorded == path) {
-        entry.1 = entry.1.max(bytes);
+    let identity = backing_identity(path).unwrap_or((0, 0));
+    if let Some(entry) = entries.iter_mut().find(|entry| entry.path == path) {
+        if identity == (0, 0) || (entry.dev == identity.0 && entry.ino == identity.1) {
+            entry.bytes = entry.bytes.max(bytes);
+        } else {
+            entry.bytes = bytes;
+            entry.dev = identity.0;
+            entry.ino = identity.1;
+        }
     } else {
-        entries.push((path.to_path_buf(), bytes));
+        entries.push(UnlinkObligation {
+            bytes,
+            dev: identity.0,
+            ino: identity.1,
+            path: path.to_path_buf(),
+        });
     }
     write_unlink_ledger(&ledger, &entries)
 }
@@ -1038,21 +1064,23 @@ pub(crate) fn record_unlink_obligation(
 /// Removes a ledger entry after a successful unlink or a verified-absent file.
 #[cfg(unix)]
 pub(crate) fn clear_unlink_obligation(dir: &Path, path: &Path) -> Result<(), EngError> {
+    let _lock = acquire_dir_sweep_lock(dir, "the unlink ledger")?;
     let ledger = dir.join(SLAB_UNLINK_LEDGER_FILE);
     if !ledger.exists() {
         return Ok(());
     }
     let mut entries = read_unlink_ledger(&ledger)?;
     let before = entries.len();
-    entries.retain(|(recorded, _)| recorded != path);
+    entries.retain(|entry| entry.path != path);
     if entries.len() != before {
         write_unlink_ledger(&ledger, &entries)?;
     }
     Ok(())
 }
 
-/// Retries every recorded unlink. Entries whose file is gone or becomes gone are dropped; the
-/// rest stay for the next attempt. Returns the bytes reclaimed.
+/// Retries every recorded unlink. Entries whose backing is gone are dropped; a path that now
+/// holds a different inode is treated as reused and dropped without unlinking. The rest stay for
+/// the next attempt. Returns the bytes reclaimed. The caller must hold the directory sweep lock.
 #[cfg(unix)]
 pub(crate) fn retry_unlink_obligations(dir: &Path) -> Result<u64, EngError> {
     let ledger = dir.join(SLAB_UNLINK_LEDGER_FILE);
@@ -1062,11 +1090,34 @@ pub(crate) fn retry_unlink_obligations(dir: &Path) -> Result<u64, EngError> {
     let entries = read_unlink_ledger(&ledger)?;
     let mut kept = Vec::new();
     let mut reclaimed = 0u64;
-    for (path, bytes) in entries {
-        match std::fs::remove_file(&path) {
-            Ok(()) => reclaimed += bytes,
-            Err(_) if !path.exists() => reclaimed += bytes,
-            Err(_) => kept.push((path, bytes)),
+    for entry in entries {
+        match backing_identity(&entry.path) {
+            Some((dev, ino)) => {
+                if entry.dev == 0 && entry.ino == 0 {
+                    // The identity was unavailable when the obligation was recorded. Refusing to
+                    // unlink is safer than deleting a path that may have been reused.
+                    kept.push(entry);
+                } else if dev != entry.dev || ino != entry.ino {
+                    // The path was reused by a different backing. Do not unlink the live file;
+                    // the original obligation no longer has a pathname to reclaim.
+                    continue;
+                } else {
+                    match std::fs::remove_file(&entry.path) {
+                        Ok(()) => reclaimed += entry.bytes,
+                        Err(_) if !entry.path.exists() => reclaimed += entry.bytes,
+                        Err(_) => kept.push(entry),
+                    }
+                }
+            }
+            None => {
+                if !entry.path.exists() {
+                    reclaimed += entry.bytes;
+                } else {
+                    // The file exists but its identity is unavailable; refusing to unlink is
+                    // safer than deleting a path that may have been reused.
+                    kept.push(entry);
+                }
+            }
         }
     }
     if kept.is_empty() {
@@ -1077,8 +1128,17 @@ pub(crate) fn retry_unlink_obligations(dir: &Path) -> Result<u64, EngError> {
     Ok(reclaimed)
 }
 
+/// The device and inode of the backing at `path`, or `None` when it cannot be read.
 #[cfg(unix)]
-fn read_unlink_ledger(path: &Path) -> Result<Vec<(PathBuf, u64)>, EngError> {
+fn backing_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()))
+}
+
+#[cfg(unix)]
+fn read_unlink_ledger(path: &Path) -> Result<Vec<UnlinkObligation>, EngError> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1091,7 +1151,10 @@ fn read_unlink_ledger(path: &Path) -> Result<Vec<(PathBuf, u64)>, EngError> {
     };
     let mut entries = Vec::new();
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        let Some((bytes, recorded)) = line.split_once('\t') else {
+        let mut fields = line.splitn(4, '\t');
+        let (Some(bytes), Some(dev), Some(ino), Some(recorded)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
             return Err(EngError::Checkpoint(format!(
                 "the unlink ledger {} is corrupt",
                 path.display()
@@ -1103,13 +1166,30 @@ fn read_unlink_ledger(path: &Path) -> Result<Vec<(PathBuf, u64)>, EngError> {
                 path.display()
             ))
         })?;
-        entries.push((PathBuf::from(recorded), bytes));
+        let dev = dev.parse().map_err(|_| {
+            EngError::Checkpoint(format!(
+                "the unlink ledger {} holds an invalid device id",
+                path.display()
+            ))
+        })?;
+        let ino = ino.parse().map_err(|_| {
+            EngError::Checkpoint(format!(
+                "the unlink ledger {} holds an invalid inode",
+                path.display()
+            ))
+        })?;
+        entries.push(UnlinkObligation {
+            bytes,
+            dev,
+            ino,
+            path: PathBuf::from(recorded),
+        });
     }
     Ok(entries)
 }
 
 #[cfg(unix)]
-fn write_unlink_ledger(path: &Path, entries: &[(PathBuf, u64)]) -> Result<(), EngError> {
+fn write_unlink_ledger(path: &Path, entries: &[UnlinkObligation]) -> Result<(), EngError> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -1123,8 +1203,16 @@ fn write_unlink_ledger(path: &Path, entries: &[(PathBuf, u64)]) -> Result<(), En
         .map_err(|e| {
             EngError::Checkpoint(format!("writing the unlink ledger {}: {e}", tmp.display()))
         })?;
-    for (recorded, bytes) in entries {
-        writeln!(file, "{bytes}\t{}", recorded.display()).map_err(|e| {
+    for entry in entries {
+        writeln!(
+            file,
+            "{}\t{}\t{}\t{}",
+            entry.bytes,
+            entry.dev,
+            entry.ino,
+            entry.path.display()
+        )
+        .map_err(|e| {
             EngError::Checkpoint(format!("writing the unlink ledger {}: {e}", tmp.display()))
         })?;
     }
@@ -4686,6 +4774,64 @@ mod tests {
         assert!(
             !ledger.exists(),
             "the ledger clears when the obligation is gone"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_unlink_ledger_publication_keeps_every_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let handles: Vec<_> = (0..8)
+            .map(|index| {
+                let root = root.to_path_buf();
+                std::thread::spawn(move || {
+                    let path = root.join(format!("s{index}.slab"));
+                    std::fs::write(&path, vec![0u8; 16]).expect("slab");
+                    record_unlink_obligation(&root, &path, 16).expect("record");
+                })
+            })
+            .collect();
+        for handle in handles {
+            if handle.join().is_err() {
+                panic!("ledger publication thread panicked");
+            }
+        }
+        let entries =
+            read_unlink_ledger(&root.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE))
+                .expect("ledger");
+        assert_eq!(
+            entries.len(),
+            8,
+            "every concurrent publication must survive"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlink_retry_does_not_remove_a_reused_slab_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let path = root.join("s.slab");
+        let moved = root.join("old.slab");
+        std::fs::write(&path, vec![1u8; 32]).expect("slab");
+        record_unlink_obligation(root, &path, 32).expect("record");
+        // The original backing keeps its inode under a new name, so the reused path is guaranteed
+        // to carry a different inode.
+        std::fs::rename(&path, &moved).expect("rename");
+        std::fs::write(&path, vec![2u8; 64]).expect("reused slab");
+        let _lock = acquire_dir_sweep_lock(root, "test").expect("lock");
+        assert_eq!(retry_unlink_obligations(root).expect("retry"), 0);
+        assert!(path.exists(), "a reused slab path must survive");
+        assert!(
+            moved.exists(),
+            "the original backing is not unlinked by a stale obligation"
+        );
+        assert!(
+            !root
+                .join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE)
+                .exists(),
+            "the stale obligation is dropped"
         );
     }
 
