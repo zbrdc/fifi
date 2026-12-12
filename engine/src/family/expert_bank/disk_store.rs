@@ -1505,7 +1505,12 @@ pub(crate) type ChunkSink<'a> = dyn FnMut(u64, &[u8]) -> Result<(), DiskMiss> + 
 /// The files of one directory the root recognises as `(id, modified time, bytes)`, and the number
 /// of items it does not.
 pub(crate) type Listing = (Vec<(H64, std::time::SystemTime, u64)>, usize);
-pub(crate) type DetailedListing = (Vec<(H64, std::time::SystemTime, u64)>, usize, u64);
+pub(crate) type DetailedListing = (
+    Vec<(H64, std::time::SystemTime, u64)>,
+    usize,
+    u64,
+    Vec<(PathBuf, u64)>,
+);
 
 /// Verifies one dependency end-to-end through the O_DIRECT ring — the
 /// same read path a restore will use — by streaming its exact bytes in
@@ -1856,7 +1861,7 @@ impl DiskRoot {
     /// Every entry file under `entries/` as `(manifest digest, modified time, file bytes)`, and
     /// the number of items that are not a `<64 hex>.json` regular file of this root's owner.
     pub(crate) fn list_entries(&self) -> Result<Listing, DiskMiss> {
-        let (found, unknown, _) = self.list_named_detailed("entries", ".json")?;
+        let (found, unknown, _, _) = self.list_named_detailed("entries", ".json")?;
         Ok((found, unknown))
     }
 
@@ -1867,7 +1872,7 @@ impl DiskRoot {
     /// Every object under `objects/` as `(content digest, modified time, file bytes)`, and the
     /// number of items that are not a `<64 hex>.bin` regular file of this root's owner.
     pub(crate) fn list_objects(&self) -> Result<Listing, DiskMiss> {
-        let (found, unknown, _) = self.list_named_detailed("objects", ".bin")?;
+        let (found, unknown, _, _) = self.list_named_detailed("objects", ".bin")?;
         Ok((found, unknown))
     }
 
@@ -1886,6 +1891,7 @@ impl DiskRoot {
         let mut found = Vec::new();
         let mut unknown = 0usize;
         let mut unknown_bytes = 0u64;
+        let mut unknown_paths = Vec::new();
         let listing = std::fs::read_dir(self.path.join(dir))
             .map_err(|e| DiskMiss::Refused(format!("{dir} listing: {e}")))?;
         for item in listing {
@@ -1916,15 +1922,17 @@ impl DiskRoot {
                 }
                 _ => {
                     unknown += 1;
-                    if meta.is_dir() {
-                        unknown_bytes = unknown_bytes.saturating_add(dir_tree_bytes(&item.path())?);
+                    let bytes = if meta.is_dir() {
+                        dir_tree_bytes(&item.path())?
                     } else {
-                        unknown_bytes = unknown_bytes.saturating_add(meta.len().max(1));
-                    }
+                        meta.len().max(1)
+                    };
+                    unknown_bytes = unknown_bytes.saturating_add(bytes);
+                    unknown_paths.push((item.path(), bytes));
                 }
             }
         }
-        Ok((found, unknown, unknown_bytes))
+        Ok((found, unknown, unknown_bytes, unknown_paths))
     }
 
     #[cfg(test)]

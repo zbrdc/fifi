@@ -580,8 +580,10 @@ struct State {
     /// Manifest or object files whose unlink failed during eviction, abort, or purge. Retains their
     /// on-disk byte charges in `State::used()` and [`SharedDiskBudget`] until a later unlink succeeds.
     unreclaimed_files: std::collections::HashMap<(UnreclaimedKind, [u8; 32]), u64>,
-    /// Unattributable regular bytes present at open (incompatible/unreadable manifests, objects
-    /// shielded by incompatible manifests, or non-standard files) retained on disk.
+    /// Paths and sizes of unattributable backing present at open (incompatible/unreadable
+    /// manifests, objects shielded by incompatible manifests, or non-standard files), retained on
+    /// disk and reconciled against the filesystem at lifecycle points.
+    retained_foreign: Vec<(PathBuf, u64)>,
     retained_foreign_bytes: u64,
     /// Staging files whose unlink failed during abort/finish/publish/open; refreshed from `DiskRoot`.
     staging_unreclaimed_bytes: u64,
@@ -643,6 +645,23 @@ impl State {
     fn tick(&mut self) -> u64 {
         self.clock += 1;
         self.clock
+    }
+
+    /// Drops retained foreign backing whose file an external cleanup removed and recomputes the
+    /// charge. Called at open and at lifecycle budget reconciliation, not on the read/write path.
+    fn reconcile_retained_foreign(&mut self) {
+        let mut kept = Vec::new();
+        let mut bytes = 0u64;
+        for (path, size) in self.retained_foreign.drain(..) {
+            // `symlink_metadata` does not follow a retained symlink: a dangling symlink still
+            // occupies a directory entry and must keep its charge until it is removed.
+            if std::fs::symlink_metadata(&path).is_ok() {
+                bytes = bytes.saturating_add(size);
+                kept.push((path, size));
+            }
+        }
+        self.retained_foreign = kept;
+        self.retained_foreign_bytes = bytes;
     }
 }
 
@@ -2111,9 +2130,9 @@ impl KvDisk {
             quota_bytes,
             ..OpenReport::default()
         };
-        let (entries, _unknown_entries, unknown_entry_bytes) =
+        let (entries, _unknown_entries, _unknown_entry_bytes, unknown_entry_paths) =
             root.list_entries_detailed().map_err(|e| e.to_string())?;
-        let (objects, _unknown_objects, unknown_object_bytes) =
+        let (objects, _unknown_objects, _unknown_object_bytes, unknown_object_paths) =
             root.list_objects_detailed().map_err(|e| e.to_string())?;
         let object_sizes: std::collections::HashMap<[u8; 32], u64> =
             objects.iter().map(|(id, _, size)| (id.0, *size)).collect();
@@ -2122,7 +2141,7 @@ impl KvDisk {
         let mut records = Vec::new();
         let mut incompatible = false;
         let mut unreclaimed_files = std::collections::HashMap::new();
-        let mut retained_foreign_bytes = 0u64;
+        let mut retained_foreign: Vec<(PathBuf, u64)> = Vec::new();
         for (sha, _modified, file_bytes) in ordered {
             match root.read_entry(&sha) {
                 Ok(manifest) => {
@@ -2163,7 +2182,7 @@ impl KvDisk {
                     // A manifest of another envelope version: stays on disk and counts against
                     // physical capacity, and its unattributable objects cannot be orphan-removed.
                     incompatible = true;
-                    retained_foreign_bytes = retained_foreign_bytes.saturating_add(file_bytes);
+                    retained_foreign.push((root.entry_path(&sha), file_bytes));
                     report.foreign += 1;
                 }
                 Err(DiskMiss::Corrupt(_) | DiskMiss::Absent) => {
@@ -2175,7 +2194,7 @@ impl KvDisk {
                 Err(DiskMiss::Refused(_)) => {
                     // Unreadable now (permissions, scope): left on disk, counted in physical usage.
                     incompatible = true;
-                    retained_foreign_bytes = retained_foreign_bytes.saturating_add(file_bytes);
+                    retained_foreign.push((root.entry_path(&sha), file_bytes));
                     report.foreign += 1;
                 }
             }
@@ -2196,13 +2215,13 @@ impl KvDisk {
         } else {
             for (id, _, size) in &objects {
                 if !named.contains(&id.0) {
-                    retained_foreign_bytes = retained_foreign_bytes.saturating_add(*size);
+                    retained_foreign.push((root.object_path(id), *size));
                 }
             }
         }
-        retained_foreign_bytes = retained_foreign_bytes
-            .saturating_add(unknown_entry_bytes)
-            .saturating_add(unknown_object_bytes);
+        retained_foreign.extend(unknown_entry_paths);
+        retained_foreign.extend(unknown_object_paths);
+        let retained_foreign_bytes = retained_foreign.iter().map(|(_, bytes)| *bytes).sum();
         let staging_unreclaimed_bytes = root.unreclaimed_staging_bytes();
         let root_key = root.root_key();
         let clock = records.len() as u64;
@@ -2221,6 +2240,7 @@ impl KvDisk {
             pinned_retained: std::collections::HashMap::new(),
             pinned_bytes: std::collections::HashMap::new(),
             unreclaimed_files,
+            retained_foreign,
             retained_foreign_bytes,
             staging_unreclaimed_bytes,
             root_key,
@@ -2242,6 +2262,7 @@ impl KvDisk {
         {
             let mut state = shared.lock();
             shared.evict_for(&mut state, 0);
+            state.reconcile_retained_foreign();
             report.evicted = state.evicted;
             report.used_bytes = state.used();
         }
@@ -2306,6 +2327,7 @@ impl KvDisk {
     pub(crate) fn attach_shared_budget(&mut self, budget: Arc<SharedDiskBudget>) {
         let kv_quota = budget.kv_disk_quota_bytes();
         let mut state = self.shared.lock();
+        state.reconcile_retained_foreign();
         let root_key = state.root_key;
         state.quota = state.quota.min(kv_quota);
         self.shared.evict_for(&mut state, 0);
@@ -2333,6 +2355,7 @@ impl KvDisk {
 
     pub(crate) fn sync_shared_budget(&self) {
         let mut state = self.shared.lock();
+        state.reconcile_retained_foreign();
         self.shared.drain_deferred_corrupt_purges(&mut state);
         self.shared.sync_budget_usage(&mut state);
     }
@@ -3849,6 +3872,7 @@ impl Drop for KvDisk {
         {
             let mut state = self.shared.lock();
             self.shared.drain_deferred_corrupt_purges(&mut state);
+            state.reconcile_retained_foreign();
             self.shared.sync_budget_usage(&mut state);
             let root_key = state.root_key;
             let tracked = state.tracked_committed_bytes;
