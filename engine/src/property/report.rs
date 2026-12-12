@@ -6,13 +6,49 @@ pub(crate) const DEFAULT_BOUNDED_CASES: u32 = 256;
 pub(crate) const DEFAULT_EXTENDED_CASES: u32 = 10_000;
 
 #[derive(Debug, Clone)]
+pub(crate) struct ShrinkReceipt {
+    pub attempts: usize,
+    pub minimal_len: usize,
+    pub one_minimal: bool,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct PropertyRun {
     pub name: &'static str,
     pub seed: u64,
     pub cases: u32,
     pub elapsed: Duration,
     pub coverage: Vec<(&'static str, u64)>,
+    pub transitions: Vec<(String, u64)>,
+    pub categories: Vec<(String, u64)>,
+    pub rejections: Vec<(&'static str, u64)>,
+    pub sequence_digest: String,
+    pub shrink: Option<ShrinkReceipt>,
     pub result: &'static str,
+}
+
+impl PropertyRun {
+    pub(crate) fn new(
+        name: &'static str,
+        seed: u64,
+        cases: u32,
+        elapsed: Duration,
+        coverage: Vec<(&'static str, u64)>,
+    ) -> Self {
+        Self {
+            name,
+            seed,
+            cases,
+            elapsed,
+            coverage,
+            transitions: Vec::new(),
+            categories: Vec::new(),
+            rejections: Vec::new(),
+            sequence_digest: String::new(),
+            shrink: None,
+            result: "ok",
+        }
+    }
 }
 
 impl PropertyRun {
@@ -24,14 +60,47 @@ impl PropertyRun {
             }
             ops.push_str(&format!("{name}={count}"));
         }
+        let transitions = self
+            .transitions
+            .iter()
+            .map(|(name, count)| format!("{name}={count}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let categories = self
+            .categories
+            .iter()
+            .map(|(name, count)| format!("{name}={count}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let rejections = self
+            .rejections
+            .iter()
+            .map(|(name, count)| format!("{name}={count}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let shrink = self
+            .shrink
+            .as_ref()
+            .map(|shrink| {
+                format!(
+                    "attempts={} minimal_len={} one_minimal={}",
+                    shrink.attempts, shrink.minimal_len, shrink.one_minimal
+                )
+            })
+            .unwrap_or_default();
         eprintln!(
-            "property {} seed={} cases={} elapsed_ms={} result={} ops=[{}]",
+            "property {} seed={} cases={} elapsed_ms={} result={} digest={} ops=[{}] transitions=[{}] categories=[{}] rejections=[{}] shrink=[{}]",
             self.name,
             self.seed,
             self.cases,
             self.elapsed.as_millis(),
             self.result,
-            ops
+            self.sequence_digest,
+            ops,
+            transitions,
+            categories,
+            rejections,
+            shrink
         );
         if let Ok(dir) = std::env::var("FIFI_PROPERTY_RECEIPT_DIR")
             && !dir.is_empty()
@@ -87,6 +156,19 @@ pub(crate) fn stable_seed(name: &str) -> u64 {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
+}
+
+pub(crate) fn rotating_seed(name: &str, index: u64) -> u64 {
+    stable_seed(&format!("{name}#rotating={index}"))
+}
+
+pub(crate) fn rotating_seed_count() -> u32 {
+    match std::env::var("FIFI_PROPERTY_ROTATE_SEEDS") {
+        Ok(raw) => raw.trim().parse::<u32>().unwrap_or_else(|_| {
+            panic!("FIFI_PROPERTY_ROTATE_SEEDS must be a decimal u32, got {raw:?}")
+        }),
+        Err(_) => 0,
+    }
 }
 
 pub(crate) fn bounded_cases() -> u32 {

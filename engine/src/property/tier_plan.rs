@@ -5,6 +5,8 @@
 //! chosen KV bytes) instead of reusing the production division arithmetic. Structural budget
 //! invariants are checked independently of the reference plan.
 
+use std::cell::RefCell;
+
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestError, TestRunner};
 
@@ -14,6 +16,7 @@ use crate::family::tier_budget::{
     plan_tiered_banks_and_staging, plan_vram,
 };
 
+use super::digest::SequenceDigest;
 use super::report::{PropertyRun, bounded_cases, replay_hint, seed_for, started};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -596,7 +599,9 @@ fn run_vram_campaign(cases: u32) -> [u64; 4] {
     };
     let mut runner = TestRunner::new(config);
     let outcomes = std::cell::Cell::new([0u64; 4]);
+    let digest = RefCell::new(SequenceDigest::new());
     let result = runner.run(&plan_input_strategy(), |input| {
+        digest.borrow_mut().add(&input);
         let production = plan_vram(
             &VramBudget {
                 usable: input.usable,
@@ -660,12 +665,13 @@ fn run_vram_campaign(cases: u32) -> [u64; 4] {
     });
     let elapsed = started.elapsed();
     let counts = outcomes.get();
-    PropertyRun {
+    let digest = digest.into_inner().finish();
+    let mut run = PropertyRun::new(
         name,
         seed,
         cases,
         elapsed,
-        coverage: [
+        [
             ("ok", counts[0]),
             ("overcommitted", counts[1]),
             ("kv_does_not_fit", counts[2]),
@@ -673,9 +679,10 @@ fn run_vram_campaign(cases: u32) -> [u64; 4] {
         ]
         .into_iter()
         .collect(),
-        result: if result.is_ok() { "ok" } else { "fail" },
-    }
-    .finish();
+    );
+    run.sequence_digest = digest;
+    run.result = if result.is_ok() { "ok" } else { "fail" };
+    run.finish();
     match result {
         Ok(()) => counts,
         Err(TestError::Abort(reason)) => panic!("property {name} aborted: {reason}"),
@@ -699,6 +706,7 @@ fn run_tiered_campaign(cases: u32) -> [u64; 3] {
     };
     let mut runner = TestRunner::new(config);
     let coverage = std::cell::Cell::new([0u64; 3]);
+    let digest = RefCell::new(SequenceDigest::new());
     let result = runner.run(&(tiered_input_strategy(), 0u8..3), |(input, mode_byte)| {
         let mode = match mode_byte % 3 {
             0 => JointTieredMode::Legacy,
@@ -710,6 +718,7 @@ fn run_tiered_campaign(cases: u32) -> [u64; 3] {
             counts[mode_byte as usize % 3] += 1;
             coverage.set(counts);
         }
+        digest.borrow_mut().add(&(&input, mode));
         let production = plan_tiered_banks_and_staging(&input, mode);
         let reference = reference_tiered(&input, mode);
         match (production, reference) {
@@ -737,21 +746,23 @@ fn run_tiered_campaign(cases: u32) -> [u64; 3] {
     });
     let elapsed = started.elapsed();
     let counts = coverage.get();
-    PropertyRun {
+    let digest = digest.into_inner().finish();
+    let mut run = PropertyRun::new(
         name,
         seed,
         cases,
         elapsed,
-        coverage: [
+        [
             ("legacy", counts[0]),
             ("hot_first", counts[1]),
             ("cold_target", counts[2]),
         ]
         .into_iter()
         .collect(),
-        result: if result.is_ok() { "ok" } else { "fail" },
-    }
-    .finish();
+    );
+    run.sequence_digest = digest;
+    run.result = if result.is_ok() { "ok" } else { "fail" };
+    run.finish();
     match result {
         Ok(()) => counts,
         Err(TestError::Abort(reason)) => panic!("property {name} aborted: {reason}"),
@@ -788,4 +799,188 @@ fn extended_tier_plan_campaign_is_opt_in() {
     }
     let _ = run_vram_campaign(super::report::extended_cases());
     let _ = run_tiered_campaign(super::report::extended_cases());
+}
+
+#[test]
+fn directed_tier_plan_arithmetic_boundaries_are_covered() {
+    let cases = [
+        // Minimum bank cannot fit at all.
+        PlanInput {
+            usable: 0,
+            non_expert: 0,
+            state: 0,
+            arena: 0,
+            desktop_reserve: 0,
+            positions: 0,
+            bytes_per_position: 1,
+            expert_bytes: 1,
+            layers: 1,
+            min_slots: 1,
+            host_kv_allowed: 0,
+        },
+        // One byte of free VRAM fits exactly one one-byte slot.
+        PlanInput {
+            usable: 1,
+            non_expert: 0,
+            state: 0,
+            arena: 0,
+            desktop_reserve: 0,
+            positions: 0,
+            bytes_per_position: 1,
+            expert_bytes: 1,
+            layers: 1,
+            min_slots: 1,
+            host_kv_allowed: 0,
+        },
+        // KV byte product overflows u64.
+        PlanInput {
+            usable: 8,
+            non_expert: 0,
+            state: 0,
+            arena: 0,
+            desktop_reserve: 0,
+            positions: 2,
+            bytes_per_position: u64::MAX,
+            expert_bytes: 1,
+            layers: 1,
+            min_slots: 1,
+            host_kv_allowed: 0,
+        },
+        // Slot cost overflows u64.
+        PlanInput {
+            usable: 8,
+            non_expert: 0,
+            state: 0,
+            arena: 0,
+            desktop_reserve: 0,
+            positions: 0,
+            bytes_per_position: 1,
+            expert_bytes: u64::MAX,
+            layers: 2,
+            min_slots: 1,
+            host_kv_allowed: 0,
+        },
+        // Commitment sum overflows u64.
+        PlanInput {
+            usable: u64::MAX,
+            non_expert: u64::MAX,
+            state: 1,
+            arena: 0,
+            desktop_reserve: 0,
+            positions: 0,
+            bytes_per_position: 1,
+            expert_bytes: 1,
+            layers: 1,
+            min_slots: 1,
+            host_kv_allowed: 0,
+        },
+        // Spill exceeds the host allowance.
+        PlanInput {
+            usable: 2,
+            non_expert: 0,
+            state: 0,
+            arena: 0,
+            desktop_reserve: 0,
+            positions: 2,
+            bytes_per_position: 1,
+            expert_bytes: 1,
+            layers: 1,
+            min_slots: 1,
+            host_kv_allowed: 0,
+        },
+        // plan_vram allows a zero minimum bank; the reference must agree.
+        PlanInput {
+            usable: 4,
+            non_expert: 0,
+            state: 0,
+            arena: 0,
+            desktop_reserve: 0,
+            positions: 2,
+            bytes_per_position: 1,
+            expert_bytes: 1,
+            layers: 1,
+            min_slots: 0,
+            host_kv_allowed: 0,
+        },
+    ];
+
+    for input in cases {
+        let production = plan_vram(
+            &VramBudget {
+                usable: input.usable,
+                non_expert: input.non_expert,
+                state: input.state,
+                arena: input.arena,
+                desktop_reserve: input.desktop_reserve,
+            },
+            &KvPlan {
+                positions: input.positions,
+                bytes_per_position: input.bytes_per_position,
+            },
+            &ExpertSize {
+                bytes: input.expert_bytes,
+                layers: input.layers,
+            },
+            input.min_slots,
+            input.host_kv_allowed,
+        );
+        let reference = reference_vram(&input);
+        match (production, reference) {
+            (Ok(plan), Ok(expected)) => {
+                assert_eq!(
+                    plan,
+                    VramPlan {
+                        kv_vram_positions: expected.kv_vram_positions,
+                        kv_host_positions: expected.kv_host_positions,
+                        bank_slots_per_layer: expected.bank_slots_per_layer,
+                        bank_bytes: expected.bank_bytes,
+                        vram_left: expected.vram_left,
+                    },
+                    "directed boundary mismatch for {input:?}"
+                );
+                check_vram_plan(&input, &plan)
+                    .unwrap_or_else(|reason| panic!("directed plan broke an invariant: {reason}"));
+            }
+            (Err(actual), Err(expected)) => {
+                assert!(
+                    errors_equivalent(&actual, &expected),
+                    "directed error mismatch for {input:?}: {actual:?} vs {expected:?}"
+                );
+            }
+            (production, reference) => {
+                panic!("directed outcome mismatch for {input:?}: {production:?} vs {reference:?}")
+            }
+        }
+    }
+
+    let base = TieredFitInput {
+        free_bytes: 1024,
+        reserve_bytes: 0,
+        slot_bytes_per_layer: 1,
+        layers: 1,
+        min_slots: 1,
+        max_experts: 2,
+        exact_slots: false,
+        cold_unit_bytes: 1,
+        legacy_cold_unit_bytes: 1,
+        cold_min_slots: 0,
+        cold_target_slots: 0,
+    };
+    let zero_min = TieredFitInput {
+        min_slots: 0,
+        ..base
+    };
+    assert!(matches!(
+        plan_tiered_banks_and_staging(&zero_min, JointTieredMode::Legacy),
+        Err(BudgetError::BadInput(_))
+    ));
+    let over_max = TieredFitInput {
+        min_slots: 3,
+        max_experts: 2,
+        ..base
+    };
+    assert!(matches!(
+        plan_tiered_banks_and_staging(&over_max, JointTieredMode::HotFirst),
+        Err(BudgetError::BadInput(_))
+    ));
 }

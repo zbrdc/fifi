@@ -5,7 +5,7 @@
 //! every operation. Failed admission and transfer operations must leave the entire snapshot
 //! untouched, which is checked by comparing `ResourceLedgerSnapshot` values directly.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use proptest::prelude::*;
@@ -16,8 +16,11 @@ use crate::family::mem::resource_ledger::{
     ResourceLedger, ResourceMetrics, ResourceOwnerId, ResourceOwnerKind,
 };
 
+use super::digest::SequenceDigest;
 use super::model::{SequenceModel, run_sequence};
-use super::report::{PropertyRun, bounded_cases, replay_hint, seed_for, started};
+use super::report::{
+    PropertyRun, bounded_cases, replay_hint, rotating_seed, rotating_seed_count, seed_for, started,
+};
 use super::shrink::ddmin;
 
 const OWNERS: usize = 6;
@@ -564,6 +567,10 @@ pub(super) struct LedgerWorld {
     reservations: Vec<Option<LedgerReservation>>,
     allocations: Vec<Option<CommittedAllocation>>,
     coverage: [u64; OP_COUNT],
+    transitions: Vec<u64>,
+    categories: Vec<u64>,
+    rejections: [u64; 5],
+    last_op: Option<usize>,
     defect: Defect,
 }
 
@@ -591,6 +598,10 @@ impl LedgerWorld {
             reservations: Vec::new(),
             allocations: Vec::new(),
             coverage: [0; OP_COUNT],
+            transitions: vec![0; OP_COUNT * OP_COUNT],
+            categories: vec![0; PhysicalMemoryDomain::COUNT * ResourceCategory::COUNT],
+            rejections: [0; 5],
+            last_op: None,
             defect,
         }
     }
@@ -849,6 +860,10 @@ impl SequenceModel for LedgerWorld {
 
     fn apply(&mut self, op: &Op) -> Result<(), String> {
         self.coverage[op.index()] += 1;
+        if let Some(previous) = self.last_op {
+            self.transitions[previous * OP_COUNT + op.index()] += 1;
+        }
+        self.last_op = Some(op.index());
         match *op {
             Op::Reserve {
                 owner,
@@ -857,6 +872,8 @@ impl SequenceModel for LedgerWorld {
                 bytes,
             } => {
                 let owner = self.owner(owner)?;
+                self.categories
+                    [usize::from(cat.0) * PhysicalMemoryDomain::COUNT + usize::from(dom.0)] += 1;
                 let bytes = u64::from(bytes);
                 let headroom = self.model.headroom(dom);
                 let predicted = bytes <= headroom;
@@ -876,6 +893,7 @@ impl SequenceModel for LedgerWorld {
                         self.reservations.push(Some(reservation));
                     }
                     Err(error) => {
+                        self.rejections[0] += 1;
                         if predicted {
                             return Err(format!(
                                 "reserve refused {bytes} bytes with model headroom {headroom}: {error}"
@@ -933,6 +951,7 @@ impl SequenceModel for LedgerWorld {
                         self.allocations.push(Some(allocation));
                     }
                     Err((handle, error)) => {
+                        self.rejections[1] += 1;
                         if predicted {
                             return Err(format!(
                                 "commit refused {backed} bytes (extra {extra}) with headroom {}: {error}",
@@ -985,15 +1004,18 @@ impl SequenceModel for LedgerWorld {
                                 model_res.bytes
                             ));
                         }
-                        self.model.split_reservation(res, bytes);
                         self.reservations[res] = Some(handle);
                         if bytes == 0 {
+                            // Production returns an inactive child and dropping it is a
+                            // no-op; the reference model must not gain a handle either.
                             drop(child);
                         } else {
+                            self.model.split_reservation(res, bytes);
                             self.reservations.push(Some(child));
                         }
                     }
                     Err(error) => {
+                        self.rejections[2] += 1;
                         if predicted {
                             return Err(format!(
                                 "split refused {bytes} bytes from reservation of {}: {error}",
@@ -1048,6 +1070,7 @@ impl SequenceModel for LedgerWorld {
                         self.reservations[res] = Some(handle);
                     }
                     Err(error) => {
+                        self.rejections[3] += 1;
                         if predicted {
                             return Err(format!(
                                 "reservation transfer refused {} bytes to {:?}: {error}",
@@ -1105,6 +1128,7 @@ impl SequenceModel for LedgerWorld {
                         self.allocations[alloc] = Some(handle);
                     }
                     Err(error) => {
+                        self.rejections[4] += 1;
                         if predicted {
                             return Err(format!(
                                 "allocation transfer refused {} bytes to {:?}: {error}",
@@ -1204,8 +1228,94 @@ fn op_strategy() -> impl Strategy<Value = Op> {
     ]
 }
 
-fn run_campaign(name: &'static str, topology: Topology, cases: u32) -> [u64; OP_COUNT] {
-    let seed = seed_for(name);
+const REJECTION_NAMES: [&str; 5] = [
+    "reserve",
+    "commit",
+    "split",
+    "transfer_reservation",
+    "transfer_allocation",
+];
+
+#[derive(Clone)]
+struct LedgerCoverage {
+    transitions: Vec<u64>,
+    categories: Vec<u64>,
+    rejections: [u64; 5],
+}
+
+impl LedgerCoverage {
+    fn new() -> Self {
+        Self {
+            transitions: vec![0; OP_COUNT * OP_COUNT],
+            categories: vec![0; PhysicalMemoryDomain::COUNT * ResourceCategory::COUNT],
+            rejections: [0; 5],
+        }
+    }
+
+    fn merge(&mut self, world: &LedgerWorld) {
+        for (destination, source) in self.transitions.iter_mut().zip(&world.transitions) {
+            *destination = destination.saturating_add(*source);
+        }
+        for (destination, source) in self.categories.iter_mut().zip(&world.categories) {
+            *destination = destination.saturating_add(*source);
+        }
+        for (destination, source) in self.rejections.iter_mut().zip(&world.rejections) {
+            *destination = destination.saturating_add(*source);
+        }
+    }
+
+    fn transition_report(&self) -> Vec<(String, u64)> {
+        let mut report = Vec::new();
+        for (index, count) in self.transitions.iter().enumerate() {
+            if *count > 0 {
+                report.push((
+                    format!(
+                        "{}>{}",
+                        OP_NAMES[index / OP_COUNT],
+                        OP_NAMES[index % OP_COUNT]
+                    ),
+                    *count,
+                ));
+            }
+        }
+        report
+    }
+
+    fn category_report(&self) -> Vec<(String, u64)> {
+        let mut report = Vec::new();
+        for (index, count) in self.categories.iter().enumerate() {
+            if *count > 0 {
+                report.push((format!("cat{}dom{}", index / 4, index % 4), *count));
+            }
+        }
+        report
+    }
+
+    fn rejection_report(&self) -> Vec<(&'static str, u64)> {
+        REJECTION_NAMES
+            .iter()
+            .zip(self.rejections)
+            .filter(|(_, count)| *count > 0)
+            .map(|(name, count)| (*name, count))
+            .collect()
+    }
+}
+
+struct CampaignOutcome {
+    coverage: [u64; OP_COUNT],
+    digest: String,
+}
+
+fn run_campaign(name: &'static str, topology: Topology, cases: u32) -> CampaignOutcome {
+    run_campaign_with_seed(name, topology, cases, seed_for(name))
+}
+
+fn run_campaign_with_seed(
+    name: &'static str,
+    topology: Topology,
+    cases: u32,
+    seed: u64,
+) -> CampaignOutcome {
     let started = started();
     let config = Config {
         cases,
@@ -1216,20 +1326,27 @@ fn run_campaign(name: &'static str, topology: Topology, cases: u32) -> [u64; OP_
     };
     let mut runner = TestRunner::new(config);
     let coverage = Cell::new([0u64; OP_COUNT]);
+    let extra = RefCell::new(LedgerCoverage::new());
+    let digest = RefCell::new(SequenceDigest::new());
     let result = runner.run(&prop::collection::vec(op_strategy(), 0..=40), |ops| {
         for op in &ops {
             let mut counts = coverage.get();
             counts[op.index()] += 1;
             coverage.set(counts);
         }
+        digest.borrow_mut().add(&ops);
         let mut world = LedgerWorld::new(topology, Defect::None);
-        match run_sequence(&mut world, &ops) {
+        let outcome = run_sequence(&mut world, &ops);
+        extra.borrow_mut().merge(&world);
+        match outcome {
             Ok(()) => Ok(()),
             Err(reason) => Err(TestCaseError::fail(reason)),
         }
     });
     let elapsed = started.elapsed();
     let counts = coverage.get();
+    let digest = digest.into_inner().finish();
+    let extra = extra.into_inner();
     let run = PropertyRun {
         name,
         seed,
@@ -1240,11 +1357,19 @@ fn run_campaign(name: &'static str, topology: Topology, cases: u32) -> [u64; OP_
             .zip(counts.iter())
             .map(|(name, count)| (*name, *count))
             .collect(),
+        transitions: extra.transition_report(),
+        categories: extra.category_report(),
+        rejections: extra.rejection_report(),
+        sequence_digest: digest.clone(),
+        shrink: None,
         result: if result.is_ok() { "ok" } else { "fail" },
     };
     run.finish();
     match result {
-        Ok(()) => counts,
+        Ok(()) => CampaignOutcome {
+            coverage: counts,
+            digest,
+        },
         Err(TestError::Abort(reason)) => panic!("property {name} aborted: {reason}"),
         Err(TestError::Fail(reason, minimal)) => {
             let shrunk = ddmin(&minimal, |candidate| {
@@ -1257,7 +1382,8 @@ fn run_campaign(name: &'static str, topology: Topology, cases: u32) -> [u64; OP_
             };
             panic!(
                 "property {name} failed: {reason}\nproptest minimal: {minimal:#?}\n\
-                 ddmin minimal ({} attempts): {:?}\nstill fails: {still_fails:?}\n{}",
+                 ddmin minimal ({} attempts): {:?}\nstill fails: {still_fails:?}\n\
+                 digest: {digest}\n{}",
                 shrunk.attempts,
                 shrunk.value,
                 replay_hint(name, seed, &shrunk.value)
@@ -1268,7 +1394,7 @@ fn run_campaign(name: &'static str, topology: Topology, cases: u32) -> [u64; OP_
 
 #[test]
 fn discrete_ledger_sequences_preserve_conservation_ownership_and_atomicity() {
-    let coverage = run_campaign(
+    let outcome = run_campaign(
         "resource_ledger.discrete",
         Topology::Discrete {
             device: 1024,
@@ -1277,13 +1403,16 @@ fn discrete_ledger_sequences_preserve_conservation_ownership_and_atomicity() {
         bounded_cases(),
     );
     for (index, name) in OP_NAMES.iter().enumerate() {
-        assert!(coverage[index] > 0, "operation {name} was never generated");
+        assert!(
+            outcome.coverage[index] > 0,
+            "operation {name} was never generated"
+        );
     }
 }
 
 #[test]
 fn unified_ledger_sequences_preserve_pool_and_accelerator_ceilings() {
-    let coverage = run_campaign(
+    let outcome = run_campaign(
         "resource_ledger.unified",
         Topology::Unified {
             capacity: 4096,
@@ -1292,7 +1421,10 @@ fn unified_ledger_sequences_preserve_pool_and_accelerator_ceilings() {
         bounded_cases(),
     );
     for (index, name) in OP_NAMES.iter().enumerate() {
-        assert!(coverage[index] > 0, "operation {name} was never generated");
+        assert!(
+            outcome.coverage[index] > 0,
+            "operation {name} was never generated"
+        );
     }
 }
 
@@ -1301,7 +1433,7 @@ fn extended_ledger_campaign_is_opt_in() {
     if std::env::var_os("FIFI_PROPERTY_EXTENDED").is_none() {
         return;
     }
-    let coverage = run_campaign(
+    let outcome = run_campaign(
         "resource_ledger.extended",
         Topology::Discrete {
             device: 2048,
@@ -1310,6 +1442,249 @@ fn extended_ledger_campaign_is_opt_in() {
         super::report::extended_cases(),
     );
     for (index, name) in OP_NAMES.iter().enumerate() {
-        assert!(coverage[index] > 0, "operation {name} was never generated");
+        assert!(
+            outcome.coverage[index] > 0,
+            "operation {name} was never generated"
+        );
     }
+}
+
+#[test]
+fn fixed_seed_replay_reproduces_operation_digest() {
+    let outcome = run_campaign_with_seed(
+        "resource_ledger.discrete",
+        Topology::Discrete {
+            device: 1024,
+            host: 2048,
+        },
+        bounded_cases(),
+        17655755745650239764,
+    );
+    assert_eq!(
+        outcome.digest, "ab61d349d2d34fee87e7b8e37a479155ec2afc121d79c95dcdfa26a205d671b9",
+        "a fixed seed must reproduce the exact generated operation-sequence digest"
+    );
+}
+
+#[test]
+fn rotating_seed_exploration_is_opt_in() {
+    let seeds = rotating_seed_count();
+    if seeds == 0 {
+        return;
+    }
+    for index in 0..seeds {
+        let outcome = run_campaign_with_seed(
+            "resource_ledger.rotating",
+            Topology::Discrete {
+                device: 1024,
+                host: 2048,
+            },
+            bounded_cases(),
+            rotating_seed("resource_ledger.rotating", u64::from(index)),
+        );
+        for (index, name) in OP_NAMES.iter().enumerate() {
+            assert!(
+                outcome.coverage[index] > 0,
+                "rotating seed generated no {name} operations"
+            );
+        }
+    }
+}
+
+fn directed_world(topology: Topology) -> LedgerWorld {
+    LedgerWorld::new(topology, Defect::None)
+}
+
+fn directed_apply(world: &mut LedgerWorld, op: Op) {
+    world
+        .apply(&op)
+        .unwrap_or_else(|reason| panic!("directed {op:?} failed: {reason}"));
+    world
+        .check()
+        .unwrap_or_else(|reason| panic!("directed {op:?} broke an invariant: {reason}"));
+}
+
+#[test]
+fn directed_ledger_arithmetic_boundaries_are_covered() {
+    // Exact capacity, capacity + 1, and the one-byte commit boundary.
+    let mut world = directed_world(Topology::Discrete {
+        device: 1024,
+        host: 2048,
+    });
+    directed_apply(
+        &mut world,
+        Op::Reserve {
+            owner: 0,
+            dom: Dom(0),
+            cat: Cat(0),
+            bytes: 1024,
+        },
+    );
+    directed_apply(&mut world, Op::CommitFull { res: 0 });
+    directed_apply(&mut world, Op::DropAllocation { alloc: 0 });
+    directed_apply(
+        &mut world,
+        Op::Reserve {
+            owner: 1,
+            dom: Dom(0),
+            cat: Cat(0),
+            bytes: 1025,
+        },
+    );
+    assert_eq!(world.rejections[0], 1, "capacity + 1 must be refused");
+
+    // Commit exactly the remaining headroom, then one byte past it.
+    let mut world = directed_world(Topology::Discrete {
+        device: 1024,
+        host: 2048,
+    });
+    directed_apply(
+        &mut world,
+        Op::Reserve {
+            owner: 0,
+            dom: Dom(0),
+            cat: Cat(0),
+            bytes: 512,
+        },
+    );
+    directed_apply(
+        &mut world,
+        Op::Commit {
+            res: 0,
+            backed: 1024,
+            occupied: 0,
+            live: 0,
+        },
+    );
+    directed_apply(&mut world, Op::DropAllocation { alloc: 0 });
+    directed_apply(
+        &mut world,
+        Op::Reserve {
+            owner: 0,
+            dom: Dom(0),
+            cat: Cat(0),
+            bytes: 512,
+        },
+    );
+    directed_apply(
+        &mut world,
+        Op::Commit {
+            res: 1,
+            backed: 1025,
+            occupied: 0,
+            live: 0,
+        },
+    );
+    assert_eq!(
+        world.rejections[1], 1,
+        "headroom + 1 commit must be refused"
+    );
+    directed_apply(&mut world, Op::CancelReservation { res: 1 });
+
+    // Split zero, full, and one byte past the reservation.
+    let mut world = directed_world(Topology::Discrete {
+        device: 1024,
+        host: 2048,
+    });
+    directed_apply(
+        &mut world,
+        Op::Reserve {
+            owner: 0,
+            dom: Dom(0),
+            cat: Cat(0),
+            bytes: 512,
+        },
+    );
+    directed_apply(&mut world, Op::Split { res: 0, bytes: 0 });
+    directed_apply(&mut world, Op::Split { res: 0, bytes: 512 });
+    directed_apply(&mut world, Op::Split { res: 0, bytes: 513 });
+    assert_eq!(
+        world.rejections[2], 1,
+        "split past the reservation must be refused"
+    );
+    directed_apply(&mut world, Op::CancelReservation { res: 0 });
+    directed_apply(&mut world, Op::CancelReservation { res: 1 });
+
+    // Transfer into a full destination pool is refused.
+    let mut world = directed_world(Topology::Discrete {
+        device: 1024,
+        host: 2048,
+    });
+    directed_apply(
+        &mut world,
+        Op::Reserve {
+            owner: 0,
+            dom: Dom(0),
+            cat: Cat(0),
+            bytes: 1024,
+        },
+    );
+    directed_apply(
+        &mut world,
+        Op::Reserve {
+            owner: 1,
+            dom: Dom(1),
+            cat: Cat(0),
+            bytes: 1024,
+        },
+    );
+    directed_apply(
+        &mut world,
+        Op::TransferReservation {
+            res: 1,
+            owner: 0,
+            dom: Dom(0),
+            cat: Cat(0),
+        },
+    );
+    assert_eq!(
+        world.rejections[3], 1,
+        "transfer into a full device pool must be refused"
+    );
+
+    // Unified: the accelerator working-set ceiling is independent of the pool.
+    let mut world = directed_world(Topology::Unified {
+        capacity: 4096,
+        accel: 2048,
+    });
+    directed_apply(
+        &mut world,
+        Op::Reserve {
+            owner: 0,
+            dom: Dom(0),
+            cat: Cat(0),
+            bytes: 2048,
+        },
+    );
+    directed_apply(
+        &mut world,
+        Op::Reserve {
+            owner: 1,
+            dom: Dom(1),
+            cat: Cat(0),
+            bytes: 2048,
+        },
+    );
+    directed_apply(
+        &mut world,
+        Op::TransferReservation {
+            res: 1,
+            owner: 0,
+            dom: Dom(0),
+            cat: Cat(0),
+        },
+    );
+    assert_eq!(
+        world.rejections[3], 1,
+        "transfer into a full accelerator ceiling must be refused"
+    );
+    directed_apply(
+        &mut world,
+        Op::TransferReservation {
+            res: 1,
+            owner: 0,
+            dom: Dom(2),
+            cat: Cat(0),
+        },
+    );
 }
