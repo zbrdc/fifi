@@ -31,6 +31,28 @@ static_assert(sizeof(inference_cuda_row_score_args) == 24 &&
 #endif
 int inference_cuda_row_score_launch(const inference_cuda_row_score_args *args,
                                     void *stream, int *out_stage);
+
+#define INFERENCE_CUDA_ROW_SCORE_BATCH_MAX 64
+
+/* Batched compact row score: `count` contiguous rows (stride `row_stride >= n` floats) reduced in
+ * parallel (one CTA per row) into `count` contiguous 60-byte records. Selected ids ride by value
+ * in CUDA kernel constant memory, avoiding any H2D upload or extra device buffer. */
+typedef struct inference_cuda_row_score_batch_args {
+    void *out;
+    const void *x;
+    int n;
+    int row_stride;
+    int count;
+    int pad;
+    unsigned selected[INFERENCE_CUDA_ROW_SCORE_BATCH_MAX];
+} inference_cuda_row_score_batch_args;
+#ifdef __cplusplus
+static_assert(sizeof(inference_cuda_row_score_batch_args) == 32 + 4 * INFERENCE_CUDA_ROW_SCORE_BATCH_MAX &&
+              offsetof(inference_cuda_row_score_batch_args, selected) == 32,
+              "row score batch layout");
+#endif
+int inference_cuda_row_score_batch_launch(const inference_cuda_row_score_batch_args *args,
+                                          void *stream, int *out_stage);
 #ifdef __cplusplus
 }
 #endif

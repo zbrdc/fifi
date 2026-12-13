@@ -596,11 +596,6 @@ fn read_staged_route(
     Ok(layer.collect())
 }
 
-struct NormRowArgs<'a> {
-    h: DeviceRange<'a>,
-    norm_out: DeviceRange<'a>,
-}
-
 impl<'a> QwenResidentStep<'a> {
     /// Builds the step: stream, event, pinned word, resident state, and every weight lookup. All
     /// allocation of a session happens here.
@@ -2329,14 +2324,11 @@ impl<'a> QwenResidentStep<'a> {
     }
 
     fn final_norm(&self) -> Result<(), EngError> {
-        self.norm_row_with(NormRowArgs {
-            h: self.view(final_resid(self.res.table.len()))?,
-            norm_out: self.view(Slot::FinalNormRow)?,
-        })
+        self.norm_row_with(self.view(final_resid(self.res.table.len()))?)
     }
 
-    fn norm_row_with(&self, args: NormRowArgs<'_>) -> Result<(), EngError> {
-        let NormRowArgs { h, norm_out } = args;
+    fn norm_row_with(&self, h: DeviceRange<'_>) -> Result<(), EngError> {
+        let norm_out = self.view(Slot::FinalNormRow)?;
         let norm = self.globals.output_norm;
         let weight = norm.range(0, norm.bytes())?;
         match self.layout {
@@ -2640,17 +2632,27 @@ impl<'a> QwenResidentStep<'a> {
         let arena = self.prefill.as_ref().expect("chunked arena checked");
         let hidden = super::prefill::ChunkViews::new(arena.list(), arena.arena())?
             .get(super::prefill_plan::ChunkSlot::Hidden)?;
-        let stride = self.res.geometry.hidden * F32;
+        let (d, eps) = (self.res.geometry.hidden, self.res.geometry.eps);
+        let io = (self.context, &self.stream, arena.arena());
+        if let HeadWeight::Native(head) = self.globals.head
+            && let Some(rows) = crate::family::step::stepper::score_arena_native_head_rows(
+                io,
+                hidden,
+                (d, eps),
+                (self.globals.output_norm, head),
+                (selected, sampler_vocab),
+            )?
+        {
+            return Ok(Some(rows));
+        }
+        let stride = d * F32;
         crate::family::step::stepper::score_chunk_rows(
             self.context,
             &self.stream,
             selected,
             sampler_vocab,
             |row| {
-                self.norm_row_with(NormRowArgs {
-                    h: hidden.slice(row * stride, stride)?,
-                    norm_out: self.view(Slot::FinalNormRow)?,
-                })?;
+                self.norm_row_with(hidden.slice(row * stride, stride)?)?;
                 self.lm_head()?;
                 self.view(Slot::Logits)
             },

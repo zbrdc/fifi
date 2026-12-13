@@ -191,6 +191,103 @@ impl CudaContext {
         decoded
     }
 
+    /// Maximum rows reduced in one [`Self::row_score_batch_launch`] kernel launch.
+    pub(crate) const ROW_SCORE_BATCH_MAX: usize = top_logits::ROW_SCORE_BATCH_MAX;
+
+    /// Queues a parallel multi-row compact score reduction (one CTA per row, up to
+    /// [`Self::ROW_SCORE_BATCH_MAX`] rows) without allocating, copying, or synchronizing.
+    ///
+    /// `rows` holds `selected.len()` contiguous f32 rows spaced by `row_stride` floats
+    /// (`row_stride >= n`), and `out` holds `selected.len() * 60` bytes disjoint from `rows`.
+    /// Each CTA executes the exact warp reduction of [`Self::row_score_launch`], preserving
+    /// bit-for-bit parity while reading selected token ids from kernel constant memory.
+    pub(crate) fn row_score_batch_launch(
+        &self,
+        stream: &DeviceStream,
+        rows: DeviceRange<'_>,
+        row_stride: usize,
+        n: usize,
+        selected: &[u32],
+        out: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let count = selected.len();
+        if !(2..=4_194_304).contains(&n) {
+            return Err(EngError::BadRequest(
+                "row score requires 2 to 4194304 logits".to_owned(),
+            ));
+        }
+        if !(n..=4_194_304).contains(&row_stride) {
+            return Err(EngError::BadRequest(
+                "row score batch stride must be at least n and at most 4194304".to_owned(),
+            ));
+        }
+        if !(1..=Self::ROW_SCORE_BATCH_MAX).contains(&count) {
+            return Err(EngError::BadRequest(format!(
+                "row score batch requires 1 to {} rows",
+                Self::ROW_SCORE_BATCH_MAX
+            )));
+        }
+        for &token in selected {
+            if usize::try_from(token).map_or(true, |t| t >= n) {
+                return Err(EngError::BadRequest(
+                    "row score selected token is outside the row".to_owned(),
+                ));
+            }
+        }
+        let in_bytes = (count - 1)
+            .checked_mul(row_stride)
+            .and_then(|s| s.checked_add(n))
+            .and_then(|e| e.checked_mul(4))
+            .ok_or_else(|| {
+                EngError::BadRequest("row score batch input overflows bytes".to_owned())
+            })?;
+        let out_bytes = count
+            .checked_mul(60)
+            .ok_or_else(|| EngError::BadRequest("row score batch overflows bytes".to_owned()))?;
+        require_fit("logits", &rows, in_bytes, 4)?;
+        require_fit("row score output", &out, out_bytes, 4)?;
+        require_apart(
+            &Claim::of("logits", &rows, in_bytes),
+            &Claim::of("row score output", &out, out_bytes),
+        )?;
+        let x = self.raw_range(&rows)?;
+        let raw = self.raw_range(&out)?;
+        self.launch_on(stream, |s| {
+            top_logits::launch_score_batch(s, raw, x, n, row_stride, selected)
+        })
+    }
+
+    /// Synchronizes `stream` once and downloads `count` contiguous 60-byte [`RowScore`] records
+    /// from `out` without allocating device memory.
+    pub(crate) fn row_score_batch_readback_range(
+        &self,
+        stream: &DeviceStream,
+        out: DeviceRange<'_>,
+        count: usize,
+        n: usize,
+    ) -> Result<Vec<RowScore>, EngError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let total = count
+            .checked_mul(60)
+            .ok_or_else(|| EngError::BadRequest("row score batch overflows bytes".to_owned()))?;
+        if out.bytes() < total {
+            return Err(EngError::BadRequest(
+                "row score batch output buffer is too small".to_owned(),
+            ));
+        }
+        stream.synchronize()?;
+        let mut bytes = vec![0u8; total];
+        self.download_range(out.slice(0, total)?, &mut bytes)?;
+        let mut scores = Vec::with_capacity(count);
+        for slot in bytes.as_chunks::<60>().0 {
+            scores.push(decode_row_score(slot, n)?);
+        }
+        Ok(scores)
+    }
+
     /// Synchronizes `stream` once and downloads `count` contiguous 60-byte [`RowScore`] records
     /// queued via [`Self::row_score_launch`].
     pub(crate) fn row_score_batch_readback(
@@ -211,14 +308,7 @@ impl CudaContext {
                 "row score batch output buffer is too small".to_owned(),
             ));
         }
-        stream.synchronize()?;
-        let mut bytes = vec![0u8; total];
-        self.download(out, &mut bytes)?;
-        let mut scores = Vec::with_capacity(count);
-        for slot in bytes.as_chunks::<60>().0 {
-            scores.push(decode_row_score(slot, n)?);
-        }
-        Ok(scores)
+        self.row_score_batch_readback_range(stream, out.range(0, total)?, count, n)
     }
 }
 
@@ -882,5 +972,133 @@ mod tests {
             );
             assert_decoded_matches_host(got, &case.values, 2, label);
         }
+    }
+
+    #[test]
+    fn row_score_batch_kernel_matches_single_row_with_stride_and_offset() {
+        if !testkit::device_present("compact row score multi-row batch kernel qualification") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let n = 8usize;
+        let row_stride = 12usize; // padded stride > n; tail values carry NaN to prove stride ignores > n
+        let count = 16usize;
+        let mut flat = Vec::with_capacity(count * row_stride);
+        let mut rows_vec = Vec::with_capacity(count);
+        let mut selected = Vec::with_capacity(count);
+        for r in 0..count {
+            let mut vals = [0.0f32; 8];
+            for (c, slot) in vals.iter_mut().enumerate() {
+                *slot = ((r as f32) * 0.37 - (c as f32) * 0.29).sin() * 4.0;
+            }
+            if r % 3 == 0 {
+                vals[1] = f32::NEG_INFINITY;
+                vals[5] = f32::NEG_INFINITY;
+            }
+            if r % 4 == 1 {
+                vals[2] = 5.0;
+                vals[6] = 5.0; // tie: lower id 2 must win
+            }
+            let sel = if r % 3 == 0 { 3u32 } else { (r % n) as u32 };
+            flat.extend_from_slice(&vals);
+            flat.extend_from_slice(&[f32::NAN; 4]);
+            rows_vec.push(vals);
+            selected.push(sel);
+        }
+        let in_buf = testkit::upload_f32(&ctx, &flat);
+        // Place output at a non-zero offset (256 B) to exercise download_range + slice offset.
+        let out_buf = testkit::upload_filled(&ctx, 0xFF, 256 + count * 60);
+        let out_range = out_buf.range(256, count * 60).expect("out range");
+        ctx.row_score_batch_launch(
+            &stream,
+            in_buf.range(0, flat.len() * 4).expect("in range"),
+            row_stride,
+            n,
+            &selected,
+            out_range,
+        )
+        .expect("batch launch");
+        let batch = ctx
+            .row_score_batch_readback_range(&stream, out_range, count, n)
+            .expect("batch readback");
+        assert_eq!(batch.len(), count);
+        for (r, ((vals, &sel), got)) in rows_vec.iter().zip(selected.iter()).zip(batch).enumerate()
+        {
+            let single = assert_row_score_parity(&ctx, &stream, vals, sel, &format!("single[{r}]"));
+            assert_eq!(
+                got, single,
+                "row {r}: batch kernel must be bit-identical to single-row kernel"
+            );
+        }
+    }
+
+    #[test]
+    fn row_score_batch_kernel_refuses_overlap_short_output_and_bad_middle_row() {
+        if !testkit::device_present("compact row score multi-row batch refusal qualification") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let shared = testkit::upload_filled(&ctx, 0, 512);
+        let rows = shared.range(0, 64).expect("rows");
+        // 2 rows * 4 floats * 4 B = 32 B ([0..32)); [16..136) partially overlaps.
+        let overlap_out = shared.range(16, 120).expect("overlap");
+        assert!(
+            ctx.row_score_batch_launch(&stream, rows, 4, 4, &[0, 1], overlap_out)
+                .is_err(),
+            "overlapping input and output must be refused"
+        );
+        let short_out = shared.range(128, 116).expect("short");
+        assert!(
+            ctx.row_score_batch_launch(&stream, rows, 4, 4, &[0, 1], short_out)
+                .is_err(),
+            "short output must be refused"
+        );
+        assert!(
+            ctx.row_score_batch_launch(
+                &stream,
+                rows,
+                4,
+                4,
+                &[0, 4],
+                shared.range(128, 120).unwrap()
+            )
+            .is_err(),
+            "out-of-range selected token must be refused"
+        );
+        // Middle row carries NaN: readback must report status != 0 error.
+        let bad_rows: [f32; 12] = [
+            1.0,
+            2.0,
+            0.0,
+            -1.0, // row 0 valid
+            1.0,
+            f32::NAN,
+            0.0,
+            -1.0, // row 1 NaN
+            1.0,
+            2.0,
+            3.0,
+            4.0, // row 2 valid
+        ];
+        let in_buf = testkit::upload_f32(&ctx, &bad_rows);
+        let out_buf = testkit::upload_filled(&ctx, 0, 3 * 60);
+        ctx.row_score_batch_launch(
+            &stream,
+            in_buf.range(0, 48).expect("in"),
+            4,
+            4,
+            &[0, 0, 0],
+            out_buf.range(0, 180).expect("out"),
+        )
+        .expect("launch bad middle row");
+        let err = ctx
+            .row_score_batch_readback_range(&stream, out_buf.range(0, 180).expect("out"), 3, 4)
+            .unwrap_err();
+        assert!(
+            err.describe().contains("NaN"),
+            "middle-row NaN must surface error: {err:?}"
+        );
     }
 }

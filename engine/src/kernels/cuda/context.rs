@@ -835,6 +835,26 @@ impl CudaContext {
         native::download(raw, out).map_err(device_error)
     }
 
+    /// Copies the first `out.len()` bytes of `range` into host memory.
+    pub(crate) fn download_range(
+        &self,
+        range: DeviceRange<'_>,
+        out: &mut [u8],
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        graph::ensure_closed("a download")?;
+        let raw = self.owned(range.buffer())?;
+        if out.is_empty() || out.len() > range.bytes() {
+            return Err(EngError::BadRequest(format!(
+                "cuda download of {} bytes from a range of {} bytes",
+                out.len(),
+                range.bytes()
+            )));
+        }
+        let _dispatch = self.enter()?;
+        native::download_at(raw, range.offset(), out).map_err(device_error)
+    }
+
     /// Reads a Q4_K, Q6_K, Q8_0 or Q5_0 tensor through `read` in chunks of whole
     /// 8-row groups, repacks each chunk on the host and uploads its tiles.
     ///

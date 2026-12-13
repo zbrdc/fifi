@@ -302,16 +302,35 @@ impl LoopStep<'_> {
             d.note_prefill_chunk(p0, m);
             d.seal_prefill(&self.ctx, &self.stream, &mut self.state, p0, m)?;
         }
-        let rows = crate::family::step::stepper::score_chunk_rows(
-            &self.ctx,
-            &self.stream,
-            selected,
-            sampler_vocab,
-            |row| {
-                self.head(row, false)?;
-                self.rows.core.logits.range(0, sampler_vocab * 4)
-            },
-        )?;
+        let hidden = self.rows.core.resid[self.rows.core.cur.get()].range(0, m * h * F32)?;
+        let rows = if let Some(batched) =
+            crate::family::step::stepper::score_native_head_rows_batched(
+                crate::family::step::stepper::BatchedNativeHead {
+                    ctx: &self.ctx,
+                    stream: &self.stream,
+                    hidden,
+                    d: h,
+                    eps: self.shape.eps,
+                    output_norm: self.output_norm.range(0, h * F32)?,
+                    head: self.head,
+                    scratch: self.rows.gu.range(0, self.rows.gu.bytes())?,
+                    selected,
+                    sampler_vocab,
+                },
+            )? {
+            batched
+        } else {
+            crate::family::step::stepper::score_chunk_rows(
+                &self.ctx,
+                &self.stream,
+                selected,
+                sampler_vocab,
+                |row| {
+                    self.head(row, false)?;
+                    self.rows.core.logits.range(0, sampler_vocab * 4)
+                },
+            )?
+        };
         self.finish_moe_heat_step(true)?;
         Ok(rows)
     }

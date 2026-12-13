@@ -146,9 +146,9 @@ __device__ __forceinline__ void combine_stats(float &max_value, double &z,
     max_value = merged_max;
 }
 
-__global__ void row_score_warp_kernel(const float *x, int n, unsigned selected,
-                                     unsigned *ids, float *lp, float *summary,
-                                     unsigned *count, unsigned *status) {
+__device__ __forceinline__ void row_score_warp_body(const float *x, int n, unsigned selected,
+                                                    unsigned *ids, float *lp, float *summary,
+                                                    unsigned *count, unsigned *status) {
     __shared__ float warp_best[kMaxWarps][kRowScoreTop];
     __shared__ unsigned warp_id[kMaxWarps][kRowScoreTop];
     __shared__ int warp_unmasked[kMaxWarps];
@@ -274,6 +274,26 @@ __global__ void row_score_warp_kernel(const float *x, int n, unsigned selected,
     WRITE_TOP(4, merged.v4, merged.i4);
 #undef WRITE_TOP
 }
+
+__global__ void row_score_warp_kernel(const float *x, int n, unsigned selected,
+                                     unsigned *ids, float *lp, float *summary,
+                                     unsigned *count, unsigned *status) {
+    row_score_warp_body(x, n, selected, ids, lp, summary, count, status);
+}
+
+struct RowScoreSelectedBatch {
+    unsigned ids[INFERENCE_CUDA_ROW_SCORE_BATCH_MAX];
+};
+
+__global__ void row_score_batch_kernel(const float *x, int n, int row_stride,
+                                       RowScoreSelectedBatch selected, unsigned char *out) {
+    const int row = blockIdx.x;
+    const float *row_x = x + (size_t)row * (size_t)row_stride;
+    unsigned char *row_out = out + (size_t)row * 60u;
+    row_score_warp_body(row_x, n, selected.ids[row], (unsigned *)row_out,
+                        (float *)row_out + 5, (float *)row_out + 10, (unsigned *)row_out + 13,
+                        (unsigned *)row_out + 14);
+}
 }
 
 extern "C" int inference_cuda_row_score_launch(const inference_cuda_row_score_args *a,
@@ -294,6 +314,38 @@ extern "C" int inference_cuda_row_score_launch(const inference_cuda_row_score_ar
             (const float *)a->x, a->n, (unsigned)a->selected, (unsigned *)a->out,
             (float *)a->out + 5, (float *)a->out + 10, (unsigned *)a->out + 13,
             (unsigned *)a->out + 14);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) { return INFERENCE_CUDA_NATIVE_EXCEPTION; }
+}
+
+extern "C" int inference_cuda_row_score_batch_launch(const inference_cuda_row_score_batch_args *a,
+                                                     void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (!a || !stream || !a->out || !a->x || a->n < 2 || a->n > 4194304)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (a->row_stride < a->n || a->row_stride > 4194304)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (a->count < 1 || a->count > INFERENCE_CUDA_ROW_SCORE_BATCH_MAX)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const uintptr_t out = (uintptr_t)a->out, x = (uintptr_t)a->x;
+        if (out % 4 || x % 4) return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const size_t out_bytes = (size_t)a->count * 60u;
+        const size_t in_bytes =
+            ((size_t)(a->count - 1) * (size_t)a->row_stride + (size_t)a->n) * 4u;
+        if (!(out <= x ? out_bytes <= x - out : in_bytes <= out - x))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        RowScoreSelectedBatch selected{};
+        for (int i = 0; i < a->count; ++i) {
+            if (a->selected[i] >= (unsigned)a->n) return INFERENCE_CUDA_INVALID_ARGUMENT;
+            selected.ids[i] = a->selected[i];
+        }
+        Failure failure;
+        row_score_batch_kernel<<<(unsigned)a->count, kWarpRowScoreThreads, 0,
+                                 (cudaStream_t)stream>>>(
+            (const float *)a->x, a->n, a->row_stride, selected, (unsigned char *)a->out);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;

@@ -178,6 +178,181 @@ pub(crate) fn compact_row_from_score(
 }
 
 #[cfg(feature = "native-cuda")]
+pub(crate) struct BatchedNativeHead<'a> {
+    pub(crate) ctx: &'a CudaContext,
+    pub(crate) stream: &'a DeviceStream,
+    pub(crate) hidden: DeviceRange<'a>,
+    pub(crate) d: usize,
+    pub(crate) eps: f32,
+    pub(crate) output_norm: DeviceRange<'a>,
+    pub(crate) head: &'a crate::kernels::cuda::NativeWeight,
+    pub(crate) scratch: DeviceRange<'a>,
+    pub(crate) selected: &'a [u32],
+    pub(crate) sampler_vocab: usize,
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) fn disjoint_arena_scratch<'a>(
+    arena: &'a crate::kernels::cuda::DeviceArena,
+    keep: DeviceRange<'a>,
+) -> Result<Option<DeviceRange<'a>>, EngError> {
+    const ALIGN: usize = 256;
+    let keep_start = keep.offset();
+    let keep_end = keep
+        .offset()
+        .checked_add(keep.bytes())
+        .and_then(|end| end.checked_next_multiple_of(ALIGN))
+        .unwrap_or(arena.bytes());
+    let prefix_len = keep_start & !(ALIGN - 1);
+    let suffix_len = arena.bytes().saturating_sub(keep_end);
+    if prefix_len >= suffix_len {
+        if prefix_len == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(arena.view(0, prefix_len)?))
+        }
+    } else if suffix_len == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(arena.view(keep_end, suffix_len)?))
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) fn score_arena_native_head_rows(
+    (ctx, stream, arena): (
+        &CudaContext,
+        &DeviceStream,
+        &crate::kernels::cuda::DeviceArena,
+    ),
+    hidden: DeviceRange<'_>,
+    (d, eps): (usize, f32),
+    (output_norm, head): (&DeviceBuffer, &crate::kernels::cuda::NativeWeight),
+    (selected, sampler_vocab): (&[u32], usize),
+) -> Result<Option<Vec<CompactRow>>, EngError> {
+    let Some(scratch) = disjoint_arena_scratch(arena, hidden)? else {
+        return Ok(None);
+    };
+    let stride = d
+        .checked_mul(4)
+        .ok_or_else(|| EngError::BadRequest("score: hidden stride overflows".into()))?;
+    score_native_head_rows_batched(BatchedNativeHead {
+        ctx,
+        stream,
+        hidden: hidden.slice(0, selected.len() * stride)?,
+        d,
+        eps,
+        output_norm: output_norm.range(0, stride)?,
+        head,
+        scratch,
+        selected,
+        sampler_vocab,
+    })
+}
+
+/// Scores `m` contiguous hidden rows through a native block-quantized LM head using multi-row
+/// RMSNorm (`add_rmsnorm_q8`), column-invariant batched `matvec_native_invariant`, and parallel
+/// multi-CTA `row_score_batch_launch` entirely inside caller-owned `scratch` (zero per-chunk
+/// `cudaMalloc`). Returns `Ok(None)` without touching device state if `scratch` cannot fit at
+/// least one batched tile.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn score_native_head_rows_batched(
+    args: BatchedNativeHead<'_>,
+) -> Result<Option<Vec<CompactRow>>, EngError> {
+    use crate::kernels::cuda::resident::{
+        add_rmsnorm_q8::AddNormQ8Call, quantize_q8_1::q8_1_bytes,
+    };
+    const ALIGN: usize = 256;
+    let align_up = |n: usize| n.checked_next_multiple_of(ALIGN);
+    let m = args.selected.len();
+    if m == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let vocab = args.head.n_rows();
+    check_compact_vocab(vocab, args.sampler_vocab)?;
+    let row_bytes = args
+        .d
+        .checked_mul(4)
+        .ok_or_else(|| EngError::BadRequest("score: hidden row overflows bytes".into()))?;
+    let logits_row_bytes = vocab
+        .checked_mul(4)
+        .ok_or_else(|| EngError::BadRequest("score: vocabulary overflows bytes".into()))?;
+    let Some(compact_span) = m.checked_mul(60).and_then(align_up) else {
+        return Ok(None);
+    };
+    let avail = args.scratch.bytes();
+    if compact_span >= avail {
+        return Ok(None);
+    }
+    let max_b = m.min(CudaContext::ROW_SCORE_BATCH_MAX);
+    let mut b = max_b;
+    while b >= 1 {
+        let fit = (|| -> Option<usize> {
+            let norm_span = align_up(b.checked_mul(row_bytes)?)?;
+            let q8_span = align_up(q8_1_bytes(args.d, b)?)?;
+            let logits_span = b.checked_mul(logits_row_bytes)?;
+            compact_span
+                .checked_add(norm_span)?
+                .checked_add(q8_span)?
+                .checked_add(logits_span)
+        })();
+        if fit.is_some_and(|need| need <= avail) {
+            break;
+        }
+        b /= 2;
+    }
+    if b == 0 {
+        return Ok(None);
+    }
+    let compact_out = args.scratch.slice(0, m * 60)?;
+    let norm_off = compact_span;
+    let norm_span = align_up(b * row_bytes).expect("checked");
+    let q8_off = norm_off + norm_span;
+    let q8_span = align_up(q8_1_bytes(args.d, b).expect("checked")).expect("checked");
+    let logits_off = q8_off + q8_span;
+
+    for off in (0..m).step_by(b) {
+        let take = b.min(m - off);
+        let h_slice = args.hidden.slice(off * row_bytes, take * row_bytes)?;
+        let norm_slice = args.scratch.slice(norm_off, take * row_bytes)?;
+        let q8_bytes = q8_1_bytes(args.d, take)
+            .ok_or_else(|| EngError::BadRequest("score: q8 batch overflows bytes".into()))?;
+        let q8_slice = args.scratch.slice(q8_off, q8_bytes)?;
+        let logits_slice = args.scratch.slice(logits_off, take * logits_row_bytes)?;
+        args.ctx.add_rmsnorm_q8(
+            args.stream,
+            AddNormQ8Call {
+                n: args.d,
+                eps: args.eps,
+                h: h_slice,
+                delta: None,
+                weight: args.output_norm,
+                norm_out: norm_slice,
+                q8: q8_slice,
+                rows: take,
+            },
+        )?;
+        args.ctx
+            .matvec_native_invariant(args.stream, args.head, q8_slice, logits_slice, take)?;
+        args.ctx.row_score_batch_launch(
+            args.stream,
+            logits_slice,
+            vocab,
+            args.sampler_vocab,
+            &args.selected[off..off + take],
+            compact_out.slice(off * 60, take * 60)?,
+        )?;
+    }
+    Ok(Some(
+        args.ctx
+            .row_score_batch_readback_range(args.stream, compact_out, m, args.sampler_vocab)?
+            .into_iter()
+            .map(compact_row_from_score)
+            .collect(),
+    ))
+}
+
+#[cfg(feature = "native-cuda")]
 pub(crate) fn score_chunk_rows<'a>(
     ctx: &CudaContext,
     stream: &DeviceStream,

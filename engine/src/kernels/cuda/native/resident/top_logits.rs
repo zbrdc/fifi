@@ -93,3 +93,80 @@ pub(in crate::kernels::cuda) fn launch_score(
     let status = unsafe { inference_cuda_row_score_launch(&args, stream.0.as_ptr(), &mut stage) };
     checked(status, stage)
 }
+
+pub(in crate::kernels::cuda) const ROW_SCORE_BATCH_MAX: usize = 64;
+
+#[repr(C)]
+struct ScoreBatchArgs {
+    out: *mut c_void,
+    x: *const c_void,
+    n: c_int,
+    row_stride: c_int,
+    count: c_int,
+    pad: c_int,
+    selected: [u32; ROW_SCORE_BATCH_MAX],
+}
+const _: () = assert!(
+    size_of::<ScoreBatchArgs>() == 32 + 4 * ROW_SCORE_BATCH_MAX
+        && std::mem::offset_of!(ScoreBatchArgs, selected) == 32
+);
+unsafe extern "C" {
+    fn inference_cuda_row_score_batch_launch(
+        a: *const ScoreBatchArgs,
+        stream: *mut c_void,
+        stage: *mut c_int,
+    ) -> c_int;
+}
+
+pub(in crate::kernels::cuda) fn launch_score_batch(
+    stream: &RawStream,
+    out: RawRange<'_>,
+    x: RawRange<'_>,
+    n: usize,
+    row_stride: usize,
+    selected: &[u32],
+) -> Result<(), DeviceFailure> {
+    let count = selected.len();
+    if !(2..=4_194_304).contains(&n)
+        || !(n..=4_194_304).contains(&row_stride)
+        || !(1..=ROW_SCORE_BATCH_MAX).contains(&count)
+    {
+        return Err(invalid_argument());
+    }
+    let out_bytes = count.checked_mul(60).ok_or_else(invalid_argument)?;
+    let in_bytes = (count - 1)
+        .checked_mul(row_stride)
+        .and_then(|s| s.checked_add(n))
+        .and_then(|e| e.checked_mul(4))
+        .ok_or_else(invalid_argument)?;
+    if out.bytes < out_bytes
+        || x.bytes < in_bytes
+        || !out.offset.is_multiple_of(4)
+        || !x.offset.is_multiple_of(4)
+        || !Span::of(&out, out_bytes).apart(&Span::of(&x, in_bytes))
+    {
+        return Err(invalid_argument());
+    }
+    let mut ids = [0u32; ROW_SCORE_BATCH_MAX];
+    for (dst, &token) in ids.iter_mut().zip(selected.iter()) {
+        if usize::try_from(token).map_or(true, |t| t >= n) {
+            return Err(invalid_argument());
+        }
+        *dst = token;
+    }
+    let args = ScoreBatchArgs {
+        out: out.address(),
+        x: x.address().cast_const(),
+        n: n as c_int,
+        row_stride: row_stride as c_int,
+        count: count as c_int,
+        pad: 0,
+        selected: ids,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: The checks above prove live, aligned, disjoint input and output extents and valid
+    // selected token ids. The adapter repeats them.
+    let status =
+        unsafe { inference_cuda_row_score_batch_launch(&args, stream.0.as_ptr(), &mut stage) };
+    checked(status, stage)
+}

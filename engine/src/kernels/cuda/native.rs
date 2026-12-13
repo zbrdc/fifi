@@ -1108,15 +1108,27 @@ pub(super) fn upload_at(
 
 /// Copies the first `host.len()` bytes of `device` into `host`.
 pub(super) fn download(device: &RawDevice, host: &mut [u8]) -> Result<(), DeviceFailure> {
-    if host.is_empty() || host.len() > device.bytes {
+    download_at(device, 0, host)
+}
+
+/// Copies `host.len()` bytes starting at `offset` in `device` into `host`.
+pub(super) fn download_at(
+    device: &RawDevice,
+    offset: usize,
+    host: &mut [u8],
+) -> Result<(), DeviceFailure> {
+    let in_range = offset
+        .checked_add(host.len())
+        .is_some_and(|end| end <= device.bytes);
+    if host.is_empty() || !in_range {
         return Err(invalid_argument());
     }
     let mut stage = STAGE_NONE;
-    // SAFETY: `device` is a live allocation of `device.bytes >= host.len()`
-    // bytes, and `host` is an exclusive, writable slice of `host.len()` bytes.
+    // SAFETY: `device` is a live allocation of `device.bytes` bytes, `offset + host.len()` stays
+    // inside it, and `host` is an exclusive, writable slice of `host.len()` bytes.
     let status = unsafe {
         download_raw(
-            device.ptr.as_ptr(),
+            device.ptr.as_ptr().cast::<u8>().add(offset).cast(),
             host.as_mut_ptr().cast(),
             host.len(),
             &mut stage,
