@@ -691,6 +691,12 @@ mod aggregation_property_tests {
         if !close(summary.overall_bpb, expected.macro_bpb) {
             return Err("the corpus macro BPB does not match the reference".to_string());
         }
+        if !close(
+            summary.overall_bpb_scored.unwrap_or(f64::NAN),
+            expected.macro_bpb_scored,
+        ) {
+            return Err("the scored macro BPB does not match the reference".to_string());
+        }
         if !close(summary.pooled_bpb, expected.pooled_bpb) {
             return Err("the pooled BPB does not match the byte-weighted reference".to_string());
         }
