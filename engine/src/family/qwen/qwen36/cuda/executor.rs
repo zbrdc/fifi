@@ -139,22 +139,6 @@ impl TokenStepper for QwenResidentStep<'_> {
         Ok(self.logits_values())
     }
 
-    /// The resident logits slot and the shared row-score kernel are both present on this step,
-    /// so the compact path is always available.
-    fn supports_compact_scoring(&self) -> bool {
-        true
-    }
-
-    fn compact_row(
-        &mut self,
-        token: u32,
-        selected: u32,
-        sampler_vocab: usize,
-    ) -> Result<Option<crate::family::scoring::CompactRow>> {
-        self.compact_row_device(token, selected, sampler_vocab)
-            .map(Some)
-    }
-
     fn next_token(
         &mut self,
         token: u32,
@@ -227,11 +211,6 @@ impl ExecutorOps for QwenResidentStep<'_> {
         self.log_prefill_job();
         st.reset(self)
     }
-
-    crate::family::executor::impl_serial_score!(DecodeSession, |this, _st, req, cancel| {
-        let vocab = this.rules.sampler_vocab;
-        crate::family::executor::score_serial_rows(this, req, cancel, vocab)
-    });
 
     fn prefill(&mut self, st: &mut DecodeSession, toks: &[u32]) -> Result<()> {
         let context_limit = self.context_limit();

@@ -1676,6 +1676,7 @@ impl<'a> QwenResidentStep<'a> {
     /// Feeds `token` without reading the row back and scores the device row for `selected`
     /// through the shared compact row-score kernel. One 60-byte readback and one synchronization,
     /// the same contract as every other compact stepper; the vocabulary row stays on the card.
+    /// Refuses a sampler width outside `2..=vocab` before the token has any device effect.
     pub(super) fn compact_score_row(
         &mut self,
         token: u32,
@@ -1683,6 +1684,11 @@ impl<'a> QwenResidentStep<'a> {
         sampler_vocab: usize,
     ) -> Result<Option<crate::family::scoring::CompactRow>, EngError> {
         let vocab = self.res.dims.shape.vocab;
+        if !(2..=vocab).contains(&sampler_vocab) {
+            return Err(EngError::BadRequest(format!(
+                "score: sampler vocabulary {sampler_vocab} is outside 2..={vocab}"
+            )));
+        }
         self.run_token(token, false)?;
         let row = self.view(Slot::Logits)?;
         crate::family::step::stepper::compact_row_from_device_range(
@@ -2594,33 +2600,6 @@ impl<'a> QwenResidentStep<'a> {
                 )
             })
             .collect())
-    }
-
-    /// Feeds `token`, runs the head, and scores the resulting row on the device for `selected`
-    /// over the first `sampler_vocab` ids. The vocabulary row stays on the card: only the shared
-    /// 60-byte compact report is read back. Refuses a sampler width outside `2..=vocab` before
-    /// the token has any device effect.
-    pub(super) fn compact_row_device(
-        &mut self,
-        token: u32,
-        selected: u32,
-        sampler_vocab: usize,
-    ) -> Result<crate::family::scoring::CompactRow, EngError> {
-        let vocab = self.res.dims.shape.vocab;
-        if !(2..=vocab).contains(&sampler_vocab) {
-            return Err(EngError::BadRequest(format!(
-                "score: sampler vocabulary {sampler_vocab} is outside 2..={vocab}"
-            )));
-        }
-        self.run_token(token, false)?;
-        crate::family::step::stepper::compact_row_from_device_range(
-            self.context,
-            &self.stream,
-            self.view(Slot::Logits)?,
-            vocab,
-            sampler_vocab,
-            selected,
-        )
     }
 
     /// The last logits row as values (a new vector). Needs a run with `want_logits`; otherwise

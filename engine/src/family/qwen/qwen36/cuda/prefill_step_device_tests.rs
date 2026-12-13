@@ -696,8 +696,9 @@ fn a_compact_row_matches_the_full_row() {
     TokenStepper::reset(&mut step).expect("reset");
     step.feed_rows(head).expect("feed compact prompt");
     let compact = step
-        .compact_row_device(last, selected, SAMPLER_VOCAB)
-        .expect("compact row");
+        .compact_score_row(last, selected, SAMPLER_VOCAB)
+        .expect("compact row")
+        .expect("compact row present");
     let got = compact
         .into_token_score(0, selected, 5)
         .expect("compact reduction");
