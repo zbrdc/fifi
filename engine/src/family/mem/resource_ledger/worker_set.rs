@@ -149,11 +149,11 @@ impl ResourceLedger {
                 for j in 0..i {
                     let old = stages[j].ledger.local_physical_state_locked(&books[j]);
                     if let Err(e) = bridges[j].publish_state_locked(&lock, &old) {
-                        failures.push(e.to_string());
+                        failures.push(e.describe());
                     }
                 }
                 if !failures.is_empty() {
-                    return Err(refuse(&format!("{err}; rollback failed: {failures:?}")));
+                    return Err(refuse(&format!("{err:?}; rollback failed: {failures:?}")));
                 }
                 return Err(err);
             }
@@ -341,7 +341,7 @@ fn device_set_admission_is_indivisible() {
     assert_eq!(stages[0].ledger.domain_headroom(DiscreteDevice), 90);
     assert_eq!(stages[1].ledger.domain_headroom(DiscreteDevice), 20);
     assert_eq!(stages[1].ledger.domain_headroom(HostRam), 26);
-    assert!(issue().unwrap_err().to_string().contains("pin headroom"));
+    assert!(issue().unwrap_err().describe().contains("pin headroom"));
     let other = ResourceLedger::try_reserve_worker_set(&stages, 3, 2, 5).unwrap();
     bad[1] = other[1].worker_grant_spec();
     assert!(ResourceLedger::check_worker_set(&bad, &keys).is_err());

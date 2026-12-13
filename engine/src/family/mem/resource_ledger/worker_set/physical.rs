@@ -147,7 +147,7 @@ fn physical_worker_set_lifecycle() {
         stages[0].bytes = a;
         stages[1].bytes = b;
         let err = ResourceLedger::try_reserve_worker_set(&stages, page, pin, PIN).unwrap_err();
-        println!("SET_REFUSED {err}");
+        println!("SET_REFUSED {err:?}");
         for s in &stages {
             assert_eq!(s.ledger.lock_book().next_grant_id, 1);
         }
