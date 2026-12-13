@@ -136,6 +136,32 @@ let parkAll = false;
 const parked = [];
 // While sweepBody is set, every recent-requests request is answered with it, whoever asked.
 let sweepBody = null;
+// The sweep taken for a step is the one parked with the body that step serves. A sweep parked
+// before that body was assigned carries an older body: it is released at once, in the order it
+// was asked for, so that it cannot be taken for the step's own sweep or sit past the board's
+// own deadline. A sweep held for close to that deadline is unsettled, not asserted.
+const takeParkedSweep = async (label) => {
+  const deadline = Date.now() + 20000;
+  for (;;) {
+    for (const stale of parkedTagged.filter((parked) => parked.body !== sweepBody)) {
+      parkedTagged.splice(parkedTagged.indexOf(stale), 1);
+      if (Date.now() - stale.at > 3000) unsettle(label, `a sweep with an older body was parked for ${Date.now() - stale.at} ms`);
+      stale.release();
+    }
+    const index = parkedTagged.findIndex((parked) => parked.body === sweepBody);
+    if (index !== -1) {
+      const parked = parkedTagged.splice(index, 1)[0];
+      if (Date.now() - parked.at > 3000) unsettle(label, `the sweep was parked for ${Date.now() - parked.at} ms`);
+      parked.release();
+      await waitFor(() => evaluate(`(window.__parsedAt[${JSON.stringify(parked.tag)}] ?? 0) > 0`), `the board has taken ${label} in`, 10000);
+      await sleep(150);
+      return parked.tag;
+    }
+    if (Date.now() > deadline) throw new Error(`timeout waiting for: the board asks for ${label}`);
+    await sleep(50);
+  }
+};
+
 // While holdSession is set, the key form's exchange is parked until the test answers it.
 let holdSession = false;
 let heldSession = null;
@@ -482,7 +508,7 @@ try {
           const tag = `${parkTag}-${(parkCount += 1)}`;
           // The body is the one the sweep was parked with, whatever the test serves afterwards.
           const parkedBody = sweepBody;
-          parkedTagged.push({ tag, release: () => respond(200, "application/json", JSON.stringify(parkedBody), [{ name: "X-Fifi-Test-Mark", value: tag }]) });
+          parkedTagged.push({ tag, body: parkedBody, at: Date.now(), release: () => respond(200, "application/json", JSON.stringify(parkedBody), [{ name: "X-Fifi-Test-Mark", value: tag }]) });
         } else if (requestsRefuse) {
           refusedPolls += 1;
           if (refusedPolls === 1) pollsAtFirstRefusal = recentPoll;
@@ -2206,13 +2232,16 @@ try {
     window.__tickTimer = setInterval(() => window.__ticks.push(performance.timeOrigin + performance.now()), 5);
     return true;
   })()`);
+  // No refresh may be running when the scenario starts: the row that is marked and the log
+  // probe that is held must be those of the one refresh that follows.
+  const settledForHeld = await settleMonitor();
   datedTokens = 4321;
   holdLogs = true;
   rowsWhileLogsHeld = false;
   markedRowSeen = false;
   await evaluate("window.__holdProbeDeadlines = true; document.querySelector('.monitor-refresh').click(); true");
   // The row and the log probe of one refresh are intercepted in either order.
-  const heldBoth = await settles(() => heldLogs.length > 0 && rowsWhileLogsHeld, 20000);
+  const heldBoth = settledForHeld && await settles(() => heldLogs.length > 0 && rowsWhileLogsHeld, 20000);
   const restoreHeld = async () => {
     datedTokens = 0;
     holdLogs = false;
@@ -2260,8 +2289,10 @@ try {
       gap = Math.max(gap, releasedAt - previous);
       const stalled = gap > 2000;
       const detail = `expected one of ${earlyTimes.join(" / ")} :: ${JSON.stringify({ parsedAt: dated.parsedAt, drawnAt: dated.drawnAt, releasedAt, early: early.length, late: late.length, gap })}`;
-      // The hold must have separated the parse from the release, or the run is unsettled.
-      if (!(dated.parsedAt > 0 && releasedAt >= dated.parsedAt + 3000) || early.length === 0) {
+      // The hold must have separated the parse from the release, and the marked row must have
+      // been drawn after that hold, or the run is unsettled: a row drawn before the hold was
+      // released is not the row of the refresh whose log probe was held.
+      if (!(dated.parsedAt > 0 && releasedAt >= dated.parsedAt + 3000 && dated.drawnAt >= dated.parsedAt + 3000) || early.length === 0) {
         unsettle("the held refresh's row time", JSON.stringify({ parsedAt: dated.parsedAt, drawnAt: dated.drawnAt, releasedAt, early: early.length }));
       } else if (earlyTimes.some(shown)) {
         // The row's time is shown to the second: it is one of the reads made right after the
@@ -2380,14 +2411,7 @@ try {
   parkTag = "overlap";
   parkCount = 0;
   parkedTagged.length = 0;
-  const takeSweep = async (label) => {
-    await waitFor(() => parkedTagged.length > 0, `the board asks for ${label}`, 20000);
-    const { tag, release } = parkedTagged.shift();
-    release();
-    await waitFor(() => evaluate(`(window.__parsedAt[${JSON.stringify(tag)}] ?? 0) > 0`), `the board has taken ${label} in`, 10000);
-    await sleep(150);
-    return tag;
-  };
+  const takeSweep = async (label) => takeParkedSweep(label);
   const chosen = () => evaluate(`(() => ({ chosen: window.__chosen('inspector-request'), rows: window.__rows('inspector-request'), finished: !!document.querySelector('#inspector-pane-request .outcome-badge'), pane: document.querySelector('#inspector-pane-request').textContent, labels: [...document.querySelectorAll('#inspector-request-list [role="option"]')].map((el) => el.textContent) }))()`);
   const liveActive = { ...ACTIVE, started_at_ms: liveStartedAt };
   // The finished row of the request the board has been following: one record with its in-flight
@@ -2481,14 +2505,7 @@ try {
   parkTag = "fit";
   parkCount = 0;
   parkedTagged.length = 0;
-  const takeFit = async (label) => {
-    await waitFor(() => parkedTagged.length > 0, `the board asks for ${label}`, 20000);
-    const parked = parkedTagged.shift();
-    parked.release();
-    await waitFor(() => evaluate(`(window.__parsedAt[${JSON.stringify(parked.tag)}] ?? 0) > 0`), `the board has taken ${label} in`, 10000);
-    await sleep(150);
-    return parked.tag;
-  };
+  const takeFit = async (label) => takeParkedSweep(label);
   // The board is emptied and filled again with the rows this check serves: the in-flight request
   // and one finished row, so that the comparison list has two rows.
   liveStartedAt = now + 1;

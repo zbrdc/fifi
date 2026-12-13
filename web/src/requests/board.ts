@@ -209,9 +209,11 @@ export class RequestBoard {
         // long as the server lists it.
         let apart = this.ambiguous.get(id);
         const kept = apart === undefined ? undefined : this.entries.get(apart);
-        if (apart === undefined || (kept !== undefined && kept.recent !== null)) {
-          // A row kept apart under this id that has finished stays as it is: a row that may be
-          // its own in-flight row is kept apart from it, under a key of its own.
+        if (apart === undefined || (kept !== undefined && kept.recent !== null)
+          || this.apartEntries(id).some((entry) => entry.key !== apart && entry.recent !== null)) {
+          // A row kept apart under this id that has finished stays as it is, and so does a row
+          // kept apart beside it: a row that may be the in-flight row of that finished row is
+          // kept apart from it, under a key of its own.
           this.synthetic += 1;
           apart = `~${id}#${this.synthetic}`;
           this.ambiguous.set(id, apart);
@@ -407,25 +409,43 @@ export class RequestBoard {
     };
   }
 
-  /** The entry retained for an id that is kept apart from a finished row under it, if any. */
-  private apartEntry(id: string): BoardEntry | undefined {
-    const apart = this.ambiguous.get(id);
-    return apart === undefined ? undefined : this.entries.get(apart);
+  /** The entries retained for an id that is kept apart from a finished row under it: the one
+   *  the id is mapped to, and any other that is still retained under a key of that id. */
+  private apartEntries(id: string): BoardEntry[] {
+    const found: BoardEntry[] = [];
+    const mapped = this.ambiguous.get(id);
+    if (mapped !== undefined) {
+      const entry = this.entries.get(mapped);
+      if (entry !== undefined) found.push(entry);
+    }
+    const prefix = `~${id}#`;
+    for (const [key, entry] of this.entries) if (key !== mapped && key.startsWith(prefix)) found.push(entry);
+    return found;
   }
 
   /** The key a finished row belongs under. */
   private keyForFinished(row: RecentRequest, seen: Set<string>, seenActive: Set<string>): string {
     const id = idOf(row);
     if (id !== null) {
+      const aparts = this.apartEntries(id);
+      const isRequest = (entry: BoardEntry): boolean =>
+        entry.recent === null && entry.activeIdentity !== null && entry.activeIdentity === identityOf(row)
+        && (startedOf(row) === null || entry.startMs === null || startedOf(row) === entry.startMs);
+      // A finished row already retained as a row kept apart for this id is that entry's own
+      // row. An entry still in flight for the same request, under the id or kept apart, is that
+      // request finishing: it is taken into the finished entry rather than kept beside it.
+      const same = aparts.find((entry) => entry.recent !== null && sameRow(entry.recent, row));
+      if (same !== undefined) {
+        for (const entry of [this.entries.get(id), ...aparts]) {
+          if (entry !== undefined && entry.key !== same.key && isRequest(entry)) this.entries.delete(entry.key);
+        }
+        return same.key;
+      }
       // A row that was kept apart from a finished row under this id keeps the key it was shown
       // under: the finished row of that request joins it here, under that key.
       const apart = this.ambiguous.get(id);
       const held = apart === undefined ? undefined : this.entries.get(apart);
-      if (apart !== undefined && held !== undefined) {
-        if (held.recent !== null && sameRow(held.recent, row)) return apart;
-        if (held.recent === null && held.activeIdentity !== null && held.activeIdentity === identityOf(row)
-          && (startedOf(row) === null || held.startMs === null || startedOf(row) === held.startMs)) return apart;
-      }
+      if (apart !== undefined && held !== undefined && isRequest(held)) return apart;
       return id;
     }
     // Older builds send no id on the ring. The row is matched to the request this page saw in
@@ -499,10 +519,16 @@ export class RequestBoard {
       if (id === null) continue;
       const entry = this.entries.get(id);
       if (entry === undefined) {
-        // The id is retained only as a row kept apart from a finished row that is gone: a row
-        // under it with another start time is another run of the server.
-        const apart = this.apartEntry(id);
-        if (apart !== undefined && differs(row, apart)) return { restart: true, ambiguous };
+        // The id is retained only as rows kept apart from a finished row that is gone. Each is
+        // judged as an entry under the id would be: a row with another start time is another
+        // run of the server, and a row that can be the in-flight row of a finished row kept
+        // apart is kept apart from it.
+        for (const apart of this.apartEntries(id)) {
+          if (differs(row, apart)) return { restart: true, ambiguous };
+          if (apart.recent === null || finishedIds.has(id) || body.requests.some((finished) => sameRow(finished, apart.recent as RecentRequest))) continue;
+          if (!lingers(row, apart.recent)) return { restart: true, ambiguous };
+          ambiguous.add(id);
+        }
         continue;
       }
       if (differs(row, entry)) return { restart: true, ambiguous };
@@ -516,10 +542,10 @@ export class RequestBoard {
       const id = idOf(row);
       const entry = id === null ? undefined : this.entries.get(id);
       if (entry === undefined) {
-        const apart = id === null ? undefined : this.apartEntry(id);
-        if (apart === undefined) continue;
-        if (differs(row, apart)) return { restart: true, ambiguous };
-        if (apart.recent !== null && !sameRow(apart.recent, row)) return { restart: true, ambiguous };
+        for (const apart of id === null ? [] : this.apartEntries(id)) {
+          if (differs(row, apart)) return { restart: true, ambiguous };
+          if (apart.recent !== null && !sameRow(apart.recent, row)) return { restart: true, ambiguous };
+        }
         continue;
       }
       if (differs(row, entry)) return { restart: true, ambiguous };
@@ -575,7 +601,8 @@ export class RequestBoard {
     // that id, nothing is kept for the row to be: the row no longer names it.
     for (const entry of [...this.entries.values()]) {
       if (entry.mayBeKey === null) continue;
-      const named = this.entries.get(entry.mayBeKey);
+      const named = this.entries.get(entry.mayBeKey)
+        ?? this.apartEntries(entry.mayBeKey).find((other) => other.recent !== null);
       if (named === undefined || named.recent === null) this.entries.set(entry.key, { ...entry, mayBeKey: null });
     }
   }

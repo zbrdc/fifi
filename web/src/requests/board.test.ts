@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import { deepStrictEqual, ok, strictEqual } from "node:assert";
 import type { ActiveRequest, RecentRequest } from "../api.js";
-import { BOARD_TTL_MS, RequestBoard, parseBoardText, type BoardSnapshot } from "./board.js";
+import { BOARD_CAPACITY, BOARD_TTL_MS, RequestBoard, parseBoardText, type BoardSnapshot } from "./board.js";
 
 const active = (id: string, over: Partial<ActiveRequest> = {}): ActiveRequest => ({
   request_id: id,
@@ -779,6 +779,85 @@ test("a row kept apart that disappears and comes back keeps its key, and a later
   strictEqual(board.get(apart)?.state, "active");
   deepStrictEqual(board.snapshot().activeKeys, [apart]);
   board.ingest({ requests: [], active: [active("r1", { started_at_ms: 2000 })] }, 500);
+  strictEqual(board.snapshot().generation, generation + 1, "the board empties itself");
+  strictEqual(board.snapshot().entries.length, 1);
+  strictEqual(board.snapshot().entries[0]?.key, "r1");
+});
+
+test("a finished row kept apart is judged as the finished row of its id", () => {
+  const board = new RequestBoard({ capacity: 1 });
+  const finished = recent("r1", { started_at_ms: 1000 });
+  const inFlight = active("r1", { started_at_ms: 1000, completion_tokens: 5 });
+  board.ingest({ requests: [finished], active: [] }, 100);
+  board.ingest({ requests: [], active: [inFlight] }, 200);
+  const apart = board.snapshot().entries[0]?.key ?? "";
+  const finishedRow = recent("r1", { started_at_ms: 1000, completion_tokens: 9 });
+  board.ingest({ requests: [finishedRow], active: [] }, 300);
+  strictEqual(board.get(apart)?.state, "finished");
+  const generation = board.snapshot().generation;
+  // An in-flight row under the id that differs from the finished row kept apart is another run.
+  board.ingest({ requests: [], active: [active("r1", { started_at_ms: 1000, completion_tokens: 4 })] }, 400);
+  strictEqual(board.snapshot().generation, generation + 1, "the board empties itself");
+  strictEqual(board.snapshot().entries.length, 1);
+  strictEqual(board.snapshot().entries[0]?.key, "r1");
+});
+
+test("an in-flight row that can be the finished row kept apart is kept apart from it, and a later differing finished row is a new run", () => {
+  const board = new RequestBoard({ capacity: 2 });
+  const finished = recent("r1", { started_at_ms: 1000 });
+  const inFlight = active("r1", { started_at_ms: 1000, completion_tokens: 5 });
+  board.ingest({ requests: [finished], active: [] }, 100);
+  board.ingest({ requests: [], active: [inFlight] }, 200);
+  const apart = board.snapshot().entries.find((entry) => entry.key !== "r1")?.key ?? "";
+  board.expire(200 + BOARD_TTL_MS - 1);
+  strictEqual(board.get("r1"), null, "the finished row under the id has aged out");
+  const finishedRow = recent("r1", { started_at_ms: 1000, completion_tokens: 9 });
+  board.ingest({ requests: [finishedRow], active: [] }, 300);
+  strictEqual(board.get(apart)?.state, "finished");
+  const generation = board.snapshot().generation;
+  // The in-flight row of that request is still listed: it is kept apart, and says which id it
+  // may be the finished request of.
+  const lingering = active("r1", { started_at_ms: 1000, completion_tokens: 9 });
+  board.ingest({ requests: [], active: [lingering] }, 400);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.generation, generation);
+  strictEqual(snapshot.entries.length, 2);
+  strictEqual(board.get(apart)?.state, "finished");
+  const kept = snapshot.entries.find((entry) => entry.key !== apart);
+  strictEqual(kept?.state, "active");
+  strictEqual(kept?.mayBeKey, "r1");
+  // The finished row of that request comes again with that row: one request, the finished entry.
+  board.ingest({ requests: [finishedRow], active: [lingering] }, 500);
+  strictEqual(board.snapshot().generation, generation);
+  strictEqual(board.snapshot().entries.length, 1);
+  strictEqual(board.get(apart)?.state, "finished");
+  // A finished row under the id that differs from the one kept apart is another run.
+  board.ingest({ requests: [recent("r1", { started_at_ms: 1000, completion_tokens: 3 })], active: [] }, 600);
+  strictEqual(board.snapshot().generation, generation + 1, "the board empties itself");
+  strictEqual(board.snapshot().entries.length, 1);
+  strictEqual(board.snapshot().entries[0]?.key, "r1");
+});
+
+test("at the production capacity, a finished row kept apart is judged as the finished row of its id", () => {
+  const board = new RequestBoard();
+  const finished = recent("r1", { started_at_ms: 1000 });
+  const inFlight = active("r1", { started_at_ms: 1000, completion_tokens: 5 });
+  board.ingest({ requests: [finished], active: [] }, 100);
+  board.ingest({ requests: [], active: [inFlight] }, 200);
+  const apart = board.snapshot().entries.find((entry) => entry.key !== "r1")?.key ?? "";
+  strictEqual(board.snapshot().entries.length, 2);
+  // The sweep that still lists the row kept apart, with a full board of newer rows, pushes the
+  // finished row under the id out and nothing else.
+  const flood = Array.from({ length: BOARD_CAPACITY }, (_, i) => active(`f${i}`, { started_at_ms: 500, completion_tokens: 1 }));
+  board.ingest({ requests: [], active: [inFlight, ...flood] }, 300);
+  strictEqual(board.get("r1"), null, "the finished row under the id has gone");
+  strictEqual(board.get(apart)?.state, "active", "the row kept apart is still listed");
+  strictEqual(board.snapshot().entries.length, BOARD_CAPACITY);
+  const finishedRow = recent("r1", { started_at_ms: 1000, completion_tokens: 9 });
+  board.ingest({ requests: [finishedRow], active: [] }, 400);
+  strictEqual(board.get(apart)?.state, "finished");
+  const generation = board.snapshot().generation;
+  board.ingest({ requests: [], active: [active("r1", { started_at_ms: 1000, completion_tokens: 4 })] }, 500);
   strictEqual(board.snapshot().generation, generation + 1, "the board empties itself");
   strictEqual(board.snapshot().entries.length, 1);
   strictEqual(board.snapshot().entries[0]?.key, "r1");
