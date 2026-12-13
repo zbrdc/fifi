@@ -25,13 +25,13 @@ import {
   newUiMessage,
   putChat,
   type ChatRecord,
+  type Settings,
   type TraceSeg,
   type UiMessage,
 } from "./store";
 import type { InspectorField } from "./drawer";
 import { formatDuration, formatSpeed, formatTokens } from "./format";
 import { DeadChats } from "./deadchats";
-import { SendGate } from "./sendgate";
 import { renderMarkdown, renderMarkdownIncremental } from "./markdown";
 import { copyText, downloadText, flashCopied } from "./copy";
 import { composeOutgoing, isLargePaste, isLongMessage, looksTextual, pasteSummary } from "./paste";
@@ -83,6 +83,31 @@ interface StreamDom {
   actions: HTMLElement;
 }
 
+/** One generation: the request, the reply it writes, and the elements it
+ * streams into while its chat is the one on screen. */
+interface Run {
+  chat: ChatRecord;
+  /** What the request is made with, taken when the send was pressed: the
+   *  settings and the engine capabilities of that moment, not of the moment
+   *  the stream starts. */
+  settings: Settings;
+  sampleTraceAllowed: boolean | null;
+  thinkingCapability: ThinkingCapability | null;
+  /** The reply being written; set when the stream starts. */
+  message: UiMessage | null;
+  controller: AbortController;
+  started: boolean;
+  /** The server admitted the request; the waiting line says so. */
+  admitted: boolean;
+  dom: StreamDom | null;
+  pendingContent: string;
+  pendingReasoning: string;
+  flushHandle: number;
+  startedAt: number;
+  credentialEpoch: number;
+  toolCalls: Map<number, { name: string; args: string }>;
+}
+
 export class ChatView {
   private readonly column: HTMLElement;
   private readonly scroll: HTMLElement;
@@ -93,20 +118,11 @@ export class ChatView {
   private readonly hooks: ChatHooks;
 
   private chat: ChatRecord | null = null;
-  private controller: AbortController | null = null;
-  private readonly sendGate = new SendGate();
   private offline = false;
   private readonly deadChats = new DeadChats();
-
-  private pendingContent = "";
-  private pendingReasoning = "";
-  private flushHandle = 0;
-  private streamDom: StreamDom | null = null;
-  private startedAt = 0;
-  private replyCredentialEpoch = 0;
-  private streamChat: ChatRecord | null = null;
-  private streamMessage: UiMessage | null = null;
-  private toolCalls = new Map<number, { name: string; args: string }>();
+  /** One generation per chat, by chat id: a chat that is not on screen keeps
+   * generating, and the chat on screen streams into its own elements. */
+  private readonly runs = new Map<string, Run>();
   /** Large pastes held as composer attachments until Send. */
   private pendingPastes: string[] = [];
   private pasteTray: HTMLElement | null = null;
@@ -164,7 +180,8 @@ export class ChatView {
     this.buildAttachButton();
     onSettingsChange(() => this.renderParamBar());
     this.sendButton.addEventListener("click", () => {
-      if (this.controller !== null) this.controller.abort();
+      const run = this.currentRun();
+      if (run !== null) run.controller.abort();
       else void this.send();
     });
     this.renderEmpty();
@@ -191,7 +208,7 @@ export class ChatView {
 
   private updateSendEnabled(): void {
     const hasText = this.input.value.trim() !== "" || this.pendingPastes.length > 0 || this.pendingFiles.length > 0;
-    const streaming = this.controller !== null;
+    const streaming = this.currentRun() !== null;
     this.sendButton.disabled = !streaming && (!hasText || this.offline);
     // Exactly one icon at a time: the class drives CSS, `hidden` is the
     // no-CSS fallback. Both together fix the both-icons-visible state.
@@ -461,9 +478,16 @@ export class ChatView {
     this.input.focus();
   }
 
-  /** The partial reply is kept. */
-  abort(): void {
-    if (this.controller !== null) this.controller.abort();
+  /** Stop the generation of the chat named, or of the chat on screen when
+   * none is named. The partial reply is kept. */
+  abort(id?: string): void {
+    const run = id === undefined ? this.currentRun() : this.runs.get(id) ?? null;
+    if (run !== null) run.controller.abort();
+  }
+
+  /** The ids of the chats that are generating. */
+  activeChatIds(): string[] {
+    return [...this.runs.keys()];
   }
 
   /** Mark a chat id as deleted so a finishing stream cannot write it back. */
@@ -477,7 +501,8 @@ export class ChatView {
   }
 
   async openChat(id: string): Promise<void> {
-    this.abort();
+    // A chat that is generating keeps generating: the view moves, the
+    // generation does not.
     let record: ChatRecord | undefined;
     try {
       record = await getChat(id);
@@ -486,15 +511,20 @@ export class ChatView {
       this.hooks.onNotice("Could not open this chat: " + reasonOf(err));
       return;
     }
-    this.chat = record ?? null;
+    this.detach();
+    const run = this.runs.get(id);
+    // The generation's own record is ahead of the stored one: it holds the
+    // reply so far.
+    this.chat = run !== undefined ? run.chat : record ?? null;
     this.renderAll();
   }
 
   newChat(): void {
-    this.abort();
+    this.detach();
     this.chat = null;
     this.clearPastes();
     this.renderEmpty();
+    this.updateSendEnabled();
     this.input.focus();
   }
 
@@ -515,11 +545,15 @@ export class ChatView {
   private renderAll(): void {
     this.column.textContent = "";
     const messages = this.chat?.messages ?? [];
+    const run = this.currentRun();
+    this.updateSendEnabled();
     if (messages.length === 0) {
       this.renderEmpty();
       return;
     }
-    for (const m of messages) this.column.append(this.renderMessage(m));
+    // The reply that is still streaming is drawn by its generation, below.
+    for (const m of messages) if (m !== run?.message) this.column.append(this.renderMessage(m));
+    if (run !== null && run.message !== null && messages.includes(run.message)) this.attach(run);
     this.scrollToEnd();
   }
 
@@ -725,19 +759,19 @@ export class ChatView {
     this.scroll.scrollTop = this.scroll.scrollHeight;
   }
 
-  private buildBody(chat: ChatRecord): ChatRequestBody {
-    const settings = loadSettings();
+  private buildBody(run: Run): ChatRequestBody {
+    const settings = run.settings;
     const body = buildChatBody(
       settings,
-      buildMessages(settings.drawer.systemMessage, chat.messages),
+      buildMessages(settings.drawer.systemMessage, run.chat.messages),
       {
-        sampleTraceAllowed: this.sampleTraceAllowed,
-        thinkingCapability: this.thinkingCapability,
+        sampleTraceAllowed: run.sampleTraceAllowed,
+        thinkingCapability: run.thinkingCapability,
       }
     );
     // One named session per chat: turns stick to one engine, and the
     // monitor groups this chat's rates under its id.
-    body["x-session"] = "web-" + chat.id;
+    body["x-session"] = "web-" + run.chat.id;
     return body;
   }
 
@@ -753,18 +787,21 @@ export class ChatView {
       this.hooks.onNotice(noModel);
       return;
     }
-    // Close the gate and hold the controller before the first await, so a
-    // second send, a chat switch, or a delete cannot start a second stream.
-    if (!this.sendGate.tryBegin()) return;
-    const controller = new AbortController();
-    this.controller = controller;
-    this.updateSendEnabled();
+    // A chat answers one message at a time; other chats are not held up.
+    if (this.currentRun() !== null) return;
+    if (this.chat === null) {
+      this.chat = newChatRecord(loadSettings().model);
+    }
+    const chat = this.chat;
+    // The generation is registered before the first await, so a second send
+    // in this chat cannot start another, and a switch away does not end it.
+    const run = this.beginRun(chat);
+    // The composer belongs to the view, not to the chat: what was typed is
+    // sent now, whether or not this chat is still on screen once it is saved.
+    this.input.value = "";
+    this.clearPastes();
+    this.autosize();
     try {
-      if (this.chat === null) {
-        this.chat = newChatRecord(loadSettings().model);
-      }
-      const chat = this.chat;
-
       const userMsg = newUiMessage("user", text);
       chat.messages.push(userMsg);
       chat.title = chat.messages.some((m) => m.role === "user")
@@ -778,63 +815,58 @@ export class ChatView {
         this.hooks.onNotice("Could not save this chat: " + reasonOf(err));
       }
       this.hooks.onChatsChanged();
-      // A switch, a delete, or a stop click aborted the pending send.
-      if (controller.signal.aborted) {
-        this.endPendingSend(controller);
+      // A stop, or the deletion of this chat, ended the send before it started. The message
+      // itself was accepted and saved; only its reply was stopped, so the turn is drawn.
+      if (run.controller.signal.aborted) {
+        if (this.chat === chat) this.renderTurn(chat, userMsg);
+        this.endRun(run);
+        this.hooks.onAnnounce("Stopped");
         return;
       }
-
-      this.input.value = "";
-      this.clearPastes();
-      this.autosize();
-      if (chat.messages.length <= 2) this.renderAll();
-      else this.column.append(this.renderMessage(userMsg));
-      this.scrollToEnd();
-
-      this.launchAssistant(chat, controller);
+      if (this.chat === chat) this.renderTurn(chat, userMsg);
+      this.launchAssistant(run);
     } catch (err) {
       // The stream never started; drop the busy state instead of wedging it.
-      this.endPendingSend(controller);
+      this.endRun(run);
       this.hooks.onNotice("Could not send the message: " + reasonOf(err));
     }
   }
 
-  /** Push a fresh assistant message and start its stream. The send
-   * gate and controller must already be held by the caller. */
-  private launchAssistant(chat: ChatRecord, controller: AbortController): void {
+  /** Push a fresh assistant message and start its stream. The chat's
+   * generation must already be registered by the caller. */
+  private launchAssistant(run: Run): void {
     const assistant = newUiMessage("assistant", "");
     assistant.state = "streaming";
+    run.message = assistant;
     // The record joins the chat at stream start, so a reload, a chat switch,
     // and the next request all see it. buildMessages skips its empty content.
-    chat.messages.push(assistant);
-    this.startStream(chat, assistant, controller);
+    run.chat.messages.push(assistant);
+    this.startStream(run);
   }
 
   /** Re-run the turn of an assistant message: drop it and everything
    * after it, then stream a fresh reply to the same history. */
   private regenerate(m: UiMessage): void {
     const chat = this.chat;
-    if (chat === null || this.controller !== null || this.offline) return;
+    if (chat === null || this.currentRun() !== null || this.offline) return;
     const idx = chat.messages.indexOf(m);
     if (idx < 0) return;
-    if (!this.sendGate.tryBegin()) return;
-    const controller = new AbortController();
-    this.controller = controller;
-    this.updateSendEnabled();
+    const run = this.beginRun(chat);
     chat.messages.splice(idx);
     chat.updatedAt = Date.now();
     void putChat(chat).catch((err: unknown) =>
       this.hooks.onNotice("Could not save this chat: " + reasonOf(err))
     );
+    this.hooks.onChatsChanged();
     this.renderAll();
-    this.launchAssistant(chat, controller);
+    this.launchAssistant(run);
   }
 
   /** Load a user message back into the composer and drop it and
    * everything after it, so Send creates the revised turn. */
   private editUserMessage(m: UiMessage): void {
     const chat = this.chat;
-    if (chat === null || this.controller !== null) return;
+    if (chat === null || this.currentRun() !== null) return;
     const idx = chat.messages.indexOf(m);
     if (idx < 0) return;
     chat.messages.splice(idx);
@@ -848,33 +880,111 @@ export class ChatView {
     this.input.focus();
   }
 
-  private endPendingSend(controller: AbortController): void {
-    if (this.controller === controller) this.controller = null;
-    this.sendGate.end();
-    this.updateSendEnabled();
+  /** The generation of the chat on screen, if it has one. */
+  private currentRun(): Run | null {
+    if (this.chat === null) return null;
+    return this.runs.get(this.chat.id) ?? null;
   }
 
-  private startStream(chat: ChatRecord, assistant: UiMessage, controller: AbortController): void {
-    const body = this.buildBody(chat);
+  /** Register one generation for a chat, before anything is awaited. */
+  private beginRun(chat: ChatRecord): Run {
+    const run: Run = {
+      chat,
+      settings: loadSettings(),
+      sampleTraceAllowed: this.sampleTraceAllowed,
+      thinkingCapability: this.thinkingCapability,
+      message: null,
+      controller: new AbortController(),
+      started: false,
+      admitted: false,
+      dom: null,
+      pendingContent: "",
+      pendingReasoning: "",
+      flushHandle: 0,
+      startedAt: 0,
+      credentialEpoch: 0,
+      toolCalls: new Map(),
+    };
+    this.runs.set(chat.id, run);
+    this.syncBusy();
+    return run;
+  }
+
+  /** A generation that was ended before its stream started. */
+  private endRun(run: Run): void {
+    if (this.runs.get(run.chat.id) === run) this.runs.delete(run.chat.id);
+    this.syncBusy();
+  }
+
+  /** The view's busy state follows the generations: every registration and
+   *  every removal goes through here, so it cannot be left on or off. */
+  private syncBusy(): void {
+    this.updateSendEnabled();
+    this.hooks.onBusyChange(this.runs.size > 0);
+  }
+
+  /** A chat that is generating keeps its own copy of the record, which is
+   *  saved when the reply ends: a rename has to reach that copy too. */
+  renameActive(id: string, title: string): void {
+    const run = this.runs.get(id);
+    if (run !== undefined) run.chat.title = title;
+  }
+
+  /** Draw the turn that was just accepted in the chat on screen. */
+  private renderTurn(chat: ChatRecord, message: UiMessage): void {
+    if (chat.messages.length <= 2) this.renderAll();
+    else this.column.append(this.renderMessage(message));
+    this.scrollToEnd();
+  }
+
+  /** The view leaves a chat that is generating: its elements go with the
+   * view, the generation goes on and writes into the reply. */
+  private detach(): void {
+    const run = this.currentRun();
+    if (run === null) return;
+    if (run.flushHandle !== 0) {
+      cancelAnimationFrame(run.flushHandle);
+      run.flushHandle = 0;
+    }
+    run.pendingContent = "";
+    run.pendingReasoning = "";
+    run.dom = null;
+  }
+
+  /** The chat of a generation is on screen: its reply gets elements that
+   * show what has streamed so far, and streaming goes on in them. */
+  private attach(run: Run): void {
+    const dom = this.createStreamDom();
+    run.dom = dom;
+    if (run.admitted) dom.waiting.textContent = "Admitted. Prefilling.";
+    const msg = run.message;
+    if (msg === null) return;
+    run.pendingReasoning = msg.reasoning ?? "";
+    run.pendingContent = msg.content;
+    this.flushNow(run);
+    this.renderToolsNow(run);
+  }
+
+  private startStream(run: Run): void {
+    const chat = run.chat;
+    const assistant = run.message;
+    if (assistant === null) return;
+    const body = this.buildBody(run);
     // Arming is pre-generation: the segment map is recorded only for
     // replies the server was asked to trace.
     if (body["x-sample-trace"] === true) {
       assistant.traceSegs = [];
       assistant.traceModel = body.model;
     }
-    this.controller = controller;
-    this.streamDom = this.createStreamDom();
-    this.streamChat = chat;
-    this.streamMessage = assistant;
-    this.toolCalls.clear();
-    this.startedAt = performance.now();
-    this.replyCredentialEpoch = this.hooks.getCredentialEpoch?.() ?? 0;
-    this.updateSendEnabled();
-    this.hooks.onBusyChange(true);
+    run.started = true;
+    run.startedAt = performance.now();
+    run.credentialEpoch = this.hooks.getCredentialEpoch?.() ?? 0;
+    if (this.chat === chat && run.dom === null) this.attach(run);
+    this.syncBusy();
     this.hooks.onAnnounce("Answering");
 
     const finish = (state: "complete" | "stopped" | "error", errorMessage?: string, usage?: Usage) => {
-      const dom = this.streamDom;
+      const dom = run.dom;
       if (dom !== null) {
         dom.waiting.remove();
         dom.textHost.classList.remove("caret");
@@ -895,14 +1005,14 @@ export class ChatView {
       assistant.state = state;
       assistant.errorMessage = errorMessage;
       if (usage !== undefined) assistant.usage = usage;
-      assistant.durationMs = performance.now() - this.startedAt;
+      assistant.durationMs = performance.now() - run.startedAt;
       if (
         state === "complete" &&
         assistant.usage !== undefined &&
         assistant.usage.completion_tokens > 0 &&
         assistant.durationMs > 0
       ) {
-        this.hooks.onReplySpeed?.((assistant.usage.completion_tokens / assistant.durationMs) * 1000, this.replyCredentialEpoch);
+        this.hooks.onReplySpeed?.((assistant.usage.completion_tokens / assistant.durationMs) * 1000, run.credentialEpoch);
       }
       if (dom !== null) dom.meta.textContent = this.buildMeta(assistant).textContent;
       if (!this.deadChats.has(chat.id)) {
@@ -913,13 +1023,14 @@ export class ChatView {
             this.hooks.onNotice("Could not save this chat: " + reasonOf(err))
           );
       }
-      this.controller = null;
-      this.sendGate.end();
-      this.streamDom = null;
-      this.streamChat = null;
-      this.streamMessage = null;
-      this.updateSendEnabled();
-      this.hooks.onBusyChange(false);
+      if (run.flushHandle !== 0) {
+        cancelAnimationFrame(run.flushHandle);
+        run.flushHandle = 0;
+      }
+      if (this.runs.get(chat.id) === run) this.runs.delete(chat.id);
+      this.syncBusy();
+      // The list's generating mark goes with the generation, whether or not the save lands.
+      this.hooks.onChatsChanged();
       this.hooks.onAnnounce(
         state === "complete" ? "Reply finished" : state === "stopped" ? "Stopped" : "Reply failed"
       );
@@ -929,27 +1040,28 @@ export class ChatView {
       body,
       {
         onRole: () => {
-          const dom = this.streamDom;
+          run.admitted = true;
+          const dom = run.dom;
           if (dom !== null) dom.waiting.textContent =
             "Admitted. Prefilling.";
         },
         onReplyId: (id, created) => {
-          const msg = this.streamMessage;
+          const msg = run.message;
           if (msg === null) return;
           msg.replyId = id;
           if (created !== null) msg.replyCreated = created;
         },
         onDelta: (delta) => {
-          const msg = this.streamMessage;
+          const msg = run.message;
           if (msg === null) return;
           if (delta.reasoning !== undefined) {
             msg.reasoning = (msg.reasoning ?? "") + delta.reasoning;
-            this.pendingReasoning += delta.reasoning;
+            run.pendingReasoning += delta.reasoning;
             if (msg.traceSegs !== undefined) appendSeg(msg.traceSegs, "reasoning", delta.reasoning);
           }
           if (delta.content !== undefined) {
             msg.content += delta.content;
-            this.pendingContent += delta.content;
+            run.pendingContent += delta.content;
             if (msg.traceSegs !== undefined) appendSeg(msg.traceSegs, "content", delta.content);
           }
           if (delta.toolCall !== undefined) {
@@ -966,57 +1078,57 @@ export class ChatView {
                 (delta.toolCall.function?.name ?? "") + (delta.toolCall.function?.arguments ?? "")
               );
             }
-            this.mergeToolCall(delta.toolCall);
+            this.mergeToolCall(run, delta.toolCall);
           }
-          this.scheduleFlush();
+          this.scheduleFlush(run);
         },
         onFinish: (reason, usage) => {
-          const msg = this.streamMessage;
+          const msg = run.message;
           if (msg === null) return;
           if (usage !== undefined) msg.usage = usage;
           msg.finishReason = reason;
         },
       },
-      controller.signal
+      run.controller.signal
     )
       .then((end) => {
-        this.flushNow();
+        this.flushNow(run);
         // A stream that ends without [DONE] was cancelled by disconnect.
         finish(end === "done" ? "complete" : "stopped");
       })
       .catch((err: unknown) => {
-        this.flushNow();
+        this.flushNow(run);
         if (err instanceof Error && err.name === "AbortError") {
           finish("stopped");
           return;
         }
         if (err instanceof ApiError) {
           if (err.code === "unauthorized") this.hooks.onUnauthorized();
-          finish("error", describeError(err), this.streamMessage?.usage);
+          finish("error", describeError(err), run.message?.usage);
           return;
         }
         finish("error", "The stream ended unexpectedly.");
       });
   }
 
-  private mergeToolCall(frag: ToolCallDelta): void {
+  private mergeToolCall(run: Run, frag: ToolCallDelta): void {
     const name = frag.function?.name;
     const args = frag.function?.arguments ?? "";
-    const existing = this.toolCalls.get(frag.index);
+    const existing = run.toolCalls.get(frag.index);
     if (existing === undefined) {
-      this.toolCalls.set(frag.index, { name: name ?? "", args });
+      run.toolCalls.set(frag.index, { name: name ?? "", args });
     } else {
       if (name !== undefined) existing.name = name;
       existing.args += args;
     }
-    const msg = this.streamMessage;
+    const msg = run.message;
     if (msg !== null) {
-      msg.toolCalls = [...this.toolCalls.values()].map((c) => ({
+      msg.toolCalls = [...run.toolCalls.values()].map((c) => ({
         name: c.name,
         arguments: c.args,
       }));
     }
-    this.renderToolsNow();
+    this.renderToolsNow(run);
   }
 
   private createStreamDom(): StreamDom {
@@ -1037,27 +1149,33 @@ export class ChatView {
     return { root, waiting, thinking: null, thinkingText: null, textHost: textEl, renderedText: "", tools: null, meta, actions };
   }
 
-  private scheduleFlush(): void {
-    if (this.flushHandle !== 0) return;
-    this.flushHandle = requestAnimationFrame(() => {
-      this.flushHandle = 0;
-      this.flushNow();
+  private scheduleFlush(run: Run): void {
+    if (run.dom === null) {
+      // Nothing on screen to draw into: the reply itself holds the text.
+      run.pendingContent = "";
+      run.pendingReasoning = "";
+      return;
+    }
+    if (run.flushHandle !== 0) return;
+    run.flushHandle = requestAnimationFrame(() => {
+      run.flushHandle = 0;
+      this.flushNow(run);
     });
   }
 
-  private flushNow(): void {
-    if (this.flushHandle !== 0) {
-      cancelAnimationFrame(this.flushHandle);
-      this.flushHandle = 0;
+  private flushNow(run: Run): void {
+    if (run.flushHandle !== 0) {
+      cancelAnimationFrame(run.flushHandle);
+      run.flushHandle = 0;
     }
-    const dom = this.streamDom;
-    const msg = this.streamMessage;
+    const dom = run.dom;
+    const msg = run.message;
     if (dom === null || msg === null) {
-      this.pendingContent = "";
-      this.pendingReasoning = "";
+      run.pendingContent = "";
+      run.pendingReasoning = "";
       return;
     }
-    if (this.pendingReasoning !== "") {
+    if (run.pendingReasoning !== "") {
       if (dom.thinking === null) {
         const details = this.buildThinking("", false);
         dom.waiting.remove();
@@ -1067,12 +1185,12 @@ export class ChatView {
         dom.thinkingText = body !== null ? document.createTextNode("") : null;
         body?.prepend(dom.thinkingText ?? "");
       }
-      dom.thinkingText?.insertData(dom.thinkingText.length, this.pendingReasoning);
-      this.pendingReasoning = "";
+      dom.thinkingText?.insertData(dom.thinkingText.length, run.pendingReasoning);
+      run.pendingReasoning = "";
     }
-    if (this.pendingContent !== "") {
+    if (run.pendingContent !== "") {
       dom.waiting.remove();
-      this.pendingContent = "";
+      run.pendingContent = "";
       // Re-render the markdown built so far. This runs at most once per
       // animation frame, so code fences and emphasis settle as they stream.
       renderMarkdownIncremental(dom.textHost, dom.renderedText, msg.content, {
@@ -1083,8 +1201,8 @@ export class ChatView {
     }
   }
 
-  private renderToolsNow(): void {
-    const dom = this.streamDom;
+  private renderToolsNow(run: Run): void {
+    const dom = run.dom;
     if (dom === null) return;
     if (dom.tools === null) {
       dom.tools = document.createElement("div");
@@ -1092,7 +1210,7 @@ export class ChatView {
       dom.root.insertBefore(dom.tools, dom.actions);
     }
     dom.tools.textContent = "";
-    for (const call of this.toolCalls.values()) {
+    for (const call of run.toolCalls.values()) {
       dom.tools.append(this.buildToolBlock(call.name, call.args));
     }
   }

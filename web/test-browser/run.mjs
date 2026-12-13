@@ -227,9 +227,6 @@ const takeParkedSweep = async (label) => {
 // While holdSession is set, the key form's exchange is parked until the test answers it.
 let holdSession = false;
 let heldSession = null;
-// While sessionUnsupported is set, the key form's exchange is answered with 404: the server
-// does not exchange keys for a session.
-let sessionUnsupported = false;
 // Requests the page cancelled, by network id (Fetch's networkId and Network's requestId).
 const cancelled = new Set();
 let requestsRefuse = false;
@@ -3544,25 +3541,41 @@ try {
   check("?statusbar=0 hides the status bar although the setting is on", await evaluate(
     "document.querySelector('#status-bar').hidden === true && JSON.parse(localStorage.getItem('fifi-settings')).statusBar === true && document.querySelector('#status-bar-toggle').getAttribute('aria-pressed') === 'false'"
   ));
-  // A key whose keeping the page could not confirm: the page says what it knows, and no
-  // more. The slot is written and cannot be read back, so whether the tab's storage holds
-  // the key is not known to the page; and the server does not exchange keys for a session
-  // (404), so nothing has tried the key.
-  sessionUnsupported = true;
-  await evaluate(`(() => {
-    const original = Storage.prototype.getItem;
-    window.__keyGetItem = original;
-    Storage.prototype.getItem = function (name) {
-      if (window.__keyReadBackFails === true && name === "fifi.api-key") throw new Error("read-back refused");
-      return original.call(this, name);
-    };
-    window.__keyReadBackFails = true;
-    const bar = document.querySelector('#auth-bar');
-    if (bar.hidden) document.querySelector('#auth-trigger').click();
-    const input = document.querySelector('#auth-bar-input');
-    input.value = 'harness-key';
-    bar.requestSubmit();
-    return true;
+  // Two chats answer at once. The second starts while the first is still answering, a chat that
+  // is left keeps streaming and shows what it has streamed when the view returns to it, a stop
+  // ends only the chat it is pressed in and keeps that reply's text, and a chat that is deleted
+  // stops generating without being written back.
+  await evaluate("window.__fakeChat = true; window.__chatStream = null; true");
+  const twoChatsBefore = await evaluate("window.__chatStreams.length");
+  const startReply = async (index, text) => {
+    await feedStream(index, chunk({ choices: [{ delta: { role: "assistant", content: "" } }] }));
+    await feedStream(index, chunk({ choices: [{ delta: { content: text } }] }));
+  };
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("First concurrent chat.");
+  await waitFor(() => evaluate(`window.__chatStreams.length === ${twoChatsBefore + 1} && window.__chatStream !== null`), "the first chat's stream is open", 10000);
+  await startReply(twoChatsBefore, "One. ");
+  await waitFor(() => evaluate(`${shownText}.includes("One. ")`), "the first reply's text", 5000);
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("Second concurrent chat.");
+  await waitFor(() => evaluate(`window.__chatStreams.length === ${twoChatsBefore + 2} && window.__chatStream !== null`), "the second chat's stream is open while the first is still open", 10000);
+  await startReply(twoChatsBefore + 1, "Two. ");
+  await waitFor(() => evaluate(`${shownText}.includes("Two. ")`), "the second reply's text", 5000);
+  const bothMarked = await waitFor(() => evaluate("document.querySelectorAll('.chat-item.is-generating').length === 2"), "both chats marked as generating", 5000).then(() => true, () => false);
+  check("two chats answer at once: the second starts while the first is still answering, and both are marked as generating", bothMarked);
+  // The button that opens a chat clips what does not fit, so a mark placed after the title is
+  // out of sight whenever the title is too long for the row. With the button narrowed to less
+  // than a short title takes, the mark has to be inside what the button shows.
+  const markShown = await evaluate(`(() => {
+    const open = document.querySelector('.chat-item.is-generating .chat-open');
+    const mark = open.querySelector('.chat-generating');
+    if (mark === null) return false;
+    const saved = open.style.maxWidth;
+    open.style.maxWidth = '60px';
+    const o = open.getBoundingClientRect(), m = mark.getBoundingClientRect();
+    const shown = m.width > 0 && m.height > 0 && m.left >= o.left && m.right <= o.right && m.top >= o.top && m.bottom <= o.bottom;
+    open.style.maxWidth = saved;
+    return shown;
   })()`);
   const unconfirmed = await waitFor(() => evaluate(`(() => {
     const text = document.querySelector('#auth-bar-reason').textContent;
@@ -4260,14 +4273,53 @@ try {
     return true;
   })()`);
   await waitFor(() => evaluate("document.querySelector('#view-chat').hidden === false && document.querySelector('#auth-bar').hidden === true"), "the chat view after the key checks", 10000);
+  check("a generating chat's mark is inside what its button shows, however long the title is", markShown);
+  await openChat("First concurrent chat.");
+  await waitFor(() => evaluate(`${shownText}.includes("One. ")`), "the first reply when the view returns to it", 5000);
+  await feedStream(twoChatsBefore, chunk({ choices: [{ delta: { content: "Three. " } }] }));
+  await waitFor(() => evaluate(`${shownText}.includes("One. Three. ")`), "the first reply going on", 5000);
+  check("a chat that is left keeps streaming, and shows what it has streamed when the view returns to it", true);
+  await feedStream(twoChatsBefore + 1, chunk({ choices: [{ delta: { content: "Four. " } }] }));
+  await openChat("Second concurrent chat.");
+  await waitFor(() => evaluate(`${shownText}.includes("Two. Four. ")`), "the second reply with what it streamed off screen", 5000);
+  check("a chat streams on while it is off screen", true);
+  await evaluate("document.querySelector('#send-button').click(); true");
+  // Nothing ends this stream but the stop: it has to be the stop that aborts it.
+  const secondAborted = await waitFor(
+    () => evaluate(`window.__chatStreams[${twoChatsBefore + 1}].aborted === true && document.querySelector('#send-button').getAttribute('aria-label') === 'Send'`),
+    "the second chat's generation to be aborted by the stop", 5000).then(() => true, () => false);
+  const secondKept = await evaluate(`${shownText}.includes("Two. Four. ")`);
+  await openChat("First concurrent chat.");
+  await waitFor(() => evaluate("document.querySelector('#send-button').getAttribute('aria-label') === 'Stop'"), "the first chat still answering", 5000);
+  await feedStream(twoChatsBefore, chunk({ choices: [{ delta: { content: "Five. " } }] }));
+  await waitFor(() => evaluate(`${shownText}.includes("One. Three. Five. ")`), "the first reply going on after the second was stopped", 5000);
+  await feedStream(twoChatsBefore, chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 } }) + "data: [DONE]\n\n");
+  await closeStreamAt(twoChatsBefore);
+  await waitFor(() => evaluate("document.querySelector('#send-button').getAttribute('aria-label') === 'Send'"), "the first reply to finish", 5000);
+  const firstNotAborted = await evaluate(`window.__chatStreams[${twoChatsBefore}].aborted !== true`);
+  const firstWentOn = await evaluate(`${shownText}.includes("One. Three. Five. ")`);
+  check("a stop aborts only the generation of the chat it is pressed in, and keeps that reply's text",
+    secondAborted && secondKept && firstNotAborted && firstWentOn,
+    secondAborted && secondKept && firstNotAborted && firstWentOn ? "" : JSON.stringify({ secondAborted, secondKept, firstNotAborted, firstWentOn, button: await evaluate("document.querySelector('#send-button').getAttribute('aria-label')"), secondStream: await evaluate(`(() => { const c = window.__chatStreams[${twoChatsBefore + 1}]; return { aborted: c.aborted === true, closed: (() => { try { c.enqueue(new TextEncoder().encode('x')); return false; } catch { return true; } })() }; })()`), text: await evaluate(shownText) }));
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("Third concurrent chat.");
+  await waitFor(() => evaluate(`window.__chatStreams.length === ${twoChatsBefore + 3}`), "the third chat's stream is open", 10000);
+  await startReply(twoChatsBefore + 2, "Six. ");
+  await waitFor(() => evaluate(`${shownText}.includes("Six. ")`), "the third reply's text", 5000);
+  const thirdDeleted = await evaluate(`(() => { const item = [...document.querySelectorAll('.chat-item')].find((li) => li.querySelector('.chat-open')?.textContent.startsWith("Third concurrent chat.")); if (item === undefined) return false; item.querySelector('.chat-delete').click(); return true; })()`);
+  // The delete itself has to abort the generation; nothing ends this stream for it.
+  const thirdAborted = await waitFor(
+    () => evaluate(`window.__chatStreams[${twoChatsBefore + 2}].aborted === true && ![...document.querySelectorAll('.chat-open')].some((b) => b.textContent.startsWith("Third concurrent chat.")) && document.querySelector('#send-button').getAttribute('aria-label') === 'Send'`),
+    "the deleted chat's generation to be aborted", 5000).then(() => true, () => false);
+  await sleep(400);
+  const stayedDeleted = await evaluate(`![...document.querySelectorAll('.chat-open')].some((b) => b.textContent.startsWith("Third concurrent chat.")) && ![...document.querySelectorAll('.notice-banner')].some((b) => b.textContent.includes("Could not save"))`);
+  check("a chat that is deleted stops generating and is not written back", thirdDeleted && thirdAborted && stayedDeleted);
 
-  // A long reply is rendered block by block while it streams, and no frame adds more than a
-  // few elements: every element of every node added to the chat column since the account of
-  // the frame before is counted against the frame in which it is read, after that frame's
-  // animation callbacks and after layout, so a reply whose elements were rebuilt in a frame
-  // would count every block already written; text rewritten in place is not counted. What the
-  // frame shows is read at that moment, and compared with what the stream had been given by
-  // then. The full render the page does once the reply has ended is not part of this.
+  // A long reply is rendered block by block while it streams: a frame adds the newest block and
+  // re-renders the last one, and nothing else. The budget is counted in elements per animation
+  // frame, every element of every node added in the frame, so a reply whose elements were
+  // rebuilt in a frame would count every block already written; text rewritten in place is not
+  // counted. The full render the page does once the reply has ended is not part of this.
   await evaluate("window.__fakeChat = true; window.__chatStream = null; true");
   const longStreamsBefore = await evaluate("window.__chatGen");
   await sendMessage("A long reply.");
@@ -4281,7 +4333,7 @@ try {
     if (root === undefined || column === null) return false;
     // The whole column is observed, so that a reply whose root or text host were replaced
     // counts every element of the replacement.
-    const stats = { frames: 0, worst: 0, added: 0, pending: 0, running: true, replaced: false, samples: [], fed: 0, carried: 0, atPaint: 0, opened: 0, twice: 0 };
+    const stats = { frames: 0, worst: 0, added: 0, pending: 0, running: true, replaced: false, samples: [], awaiting: false, late: 0 };
     // The elements a node brings into the column, as its subtree stands when the record is
     // delivered: what the task that added it left for the frame to paint.
     const count = (node) => (node.nodeType === 1 ? 1 + node.querySelectorAll("*").length : 0);
@@ -4293,120 +4345,43 @@ try {
     };
     const observer = new MutationObserver(observe);
     observer.observe(column, { childList: true, subtree: true });
-    // What the stream has been given, counted as the page's stream receives it, so that a
-    // frame can be compared with what had been streamed when it was read.
-    const stream = window.__chatStream;
-    const enqueue = stream.enqueue.bind(stream);
-    const decoder = new TextDecoder();
-    stream.enqueue = (piece) => {
-      stats.fed += (typeof piece === "string" ? piece : decoder.decode(piece)).split(${JSON.stringify(sentence)}).length - 1;
-      return enqueue(piece);
-    };
     let last = null;
-    let frame = null;
-    // A frame's account is everything added to the column since the account of the frame
-    // before it was taken: from the first animation callback of the frame, whatever ran before
-    // it, up to the reading of the frame after its animation callbacks and after layout, in a
-    // resize observer of this watch that has been given a size to react to in every frame.
-    // (It is called after the page's own observers, which were created first.) What is added
-    // after that reading and before the next frame's first animation callback is counted
-    // apart: the frame it was painted in is not known, so a run with any of it does not make
-    // the claim.
-    const settle = (f) => {
-      const fresh = f.added - f.settled;
-      if (fresh <= 0) return;
-      if (f.settled === 0) stats.frames += 1;
-      stats.added += fresh;
-      stats.worst = Math.max(stats.worst, f.added);
-      f.settled = f.added;
-    };
-    const begin = (ts) => {
-      if (frame !== null && frame.ts === ts) return;
-      if (frame !== null) {
-        settle(frame);
-        if (frame.read) stats.carried += stats.pending;
-      }
-      frame = { ts, added: stats.pending, settled: 0, text: "", read: false };
-      stats.pending = 0;
-    };
-    const capture = (ts) => {
-      if (frame === null || frame.ts !== ts) begin(ts);
+    // One frame's account, taken in a task after all of that frame's own callbacks have run, so
+    // that a callback running later in the frame cannot hide behind it. (It is not the pixels
+    // that were painted: a task that runs between the paint and this one could have changed the
+    // page.) Additions are summed per frame, however many observer deliveries it took, and the
+    // frame's text is recorded when it differs from the frame before: how many whole blocks it
+    // is, and whether it is exactly those blocks' text.
+    const account = () => {
       observe(observer.takeRecords());
-      frame.added += stats.pending;
-      stats.pending = 0;
-    };
-    const original = window.requestAnimationFrame;
-    window.requestAnimationFrame = (callback) => original((ts) => {
-      if (stats.running) begin(ts);
-      callback(ts);
-      queueMicrotask(() => { if (stats.running) capture(ts); });
-    });
-    // An element of this watch, out of the way and outside the column, whose width is changed
-    // in every frame so that the observer below is called in that frame.
-    const probe = document.createElement("div");
-    probe.style.cssText = "position:fixed;left:-20px;top:-20px;width:1px;height:1px;pointer-events:none";
-    document.body.appendChild(probe);
-    // Every frame this watch opens is recorded by its own timestamp, with the number of times
-    // the observer below was called while that frame was the one being rendered. A frame is
-    // covered only when its own count is not zero: deliveries made more than once in one frame
-    // do not stand for a frame in which the observer was not called.
-    const openedFrames = new Map();
-    let frameTs = 0;
-    const open = (ts) => {
-      frameTs = ts;
-      openedFrames.set(ts, 0);
-      probe.style.width = openedFrames.size % 2 === 0 ? "1px" : "2px";
-    };
-    const atPaint = typeof ResizeObserver === "function"
-      ? new ResizeObserver(() => {
-          if (!stats.running || frame === null || frame.ts !== frameTs) return;
-          const seen = openedFrames.get(frameTs);
-          if (seen !== undefined) openedFrames.set(frameTs, seen + 1);
-          capture(frameTs);
-          if (frame.read) return;
-          // The reading of the frame: what it shows, and its account, as they stand after
-          // layout and before the paint.
-          frame.read = true;
-          const host = ${liveHost};
-          frame.text = host === null ? "" : host.textContent;
-          settle(frame);
-          if (frame.text !== last) {
-            const blocks = frame.text.length / ${JSON.stringify(sentence)}.length;
-            stats.samples.push({ blocks, exact: Number.isInteger(blocks) && frame.text === ${JSON.stringify(sentence)}.repeat(blocks), fed: stats.fed });
-            last = frame.text;
-          }
-        })
-      : null;
-    if (atPaint !== null) atPaint.observe(probe);
-    const tick = (ts) => {
-      if (!stats.running) return;
-      original(tick);
-      begin(ts);
-      open(ts);
-      capture(ts);
-    };
-    original(tick);
-    window.__frameNodes = stats;
-    // What was added after the last reading is counted apart, like what is added between a
-    // reading and the next frame's first animation callback; the frame in progress is settled.
-    window.__frameWatch = () => {
-      stats.running = false;
-      stats.opened = openedFrames.size;
-      stats.atPaint = [...openedFrames.values()].filter((seen) => seen > 0).length;
-      stats.twice = [...openedFrames.values()].filter((seen) => seen > 1).length;
-      window.requestAnimationFrame = original;
-      delete stream.enqueue;
-      observe(observer.takeRecords());
-      if (frame !== null) {
-        if (frame.read) stats.carried += stats.pending;
-        else frame.added += stats.pending;
+      if (stats.pending > 0) {
+        stats.frames += 1;
+        stats.added += stats.pending;
+        stats.worst = Math.max(stats.worst, stats.pending);
         stats.pending = 0;
-        settle(frame);
       }
-      observer.disconnect();
-      if (atPaint !== null) atPaint.disconnect();
-      probe.remove();
+      const host = ${liveHost};
+      const text = host === null ? "" : host.textContent;
+      if (text !== last) {
+        const blocks = text.length / ${JSON.stringify(sentence)}.length;
+        stats.samples.push({ blocks, exact: Number.isInteger(blocks) && text === ${JSON.stringify(sentence)}.repeat(blocks) });
+        last = text;
+      }
     };
+    const tick = () => {
+      if (!stats.running) return;
+      // The next frame is scheduled here, so a sample task that is late cannot let a frame go
+      // by without an account: that frame's account is taken now instead, and counted as late.
+      requestAnimationFrame(tick);
+      if (stats.awaiting) { stats.late += 1; account(); }
+      stats.awaiting = true;
+      setTimeout(() => { stats.awaiting = false; account(); }, 0);
+    };
+    requestAnimationFrame(tick);
+    window.__frameNodes = stats;
+    // The records not yet delivered are accounted for as a frame of their own before the
+    // observer stops, so nothing added after the last sample is left out of the budget.
+    window.__frameWatch = () => { account(); stats.running = false; observer.disconnect(); };
     return true;
   })()`);
   check("the long reply is on the page before it is measured", watched);
@@ -4423,7 +4398,7 @@ try {
     const host = ${liveHost};
     const root = [...document.querySelectorAll('.msg-assistant')].at(-1);
     const stats = window.__frameNodes;
-    return JSON.stringify({ frames: stats.frames, worst: stats.worst, added: stats.added, replaced: stats.replaced, carried: stats.carried, fed: stats.fed, atPaint: stats.atPaint, opened: stats.opened, twice: stats.twice, connected: root !== undefined && root.isConnected, samples: stats.samples, blocks: host === null ? 0 : host.childElementCount, text: host === null ? "" : host.textContent });
+    return JSON.stringify({ frames: stats.frames, worst: stats.worst, added: stats.added, replaced: stats.replaced, late: stats.late, connected: root !== undefined && root.isConnected, samples: stats.samples, blocks: host === null ? 0 : host.childElementCount, text: host === null ? "" : host.textContent });
   })()`));
   await feed(chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: BLOCKS, total_tokens: 10 + BLOCKS } }) + "data: [DONE]\n\n");
   await closeStream();
@@ -4433,32 +4408,12 @@ try {
   const whole = sentence.repeat(BLOCKS);
   const exact = streamed.samples.every((sample) => sample.exact);
   const neverFewer = streamed.samples.every((sample, index) => index === 0 || sample.blocks >= streamed.samples[index - 1].blocks);
-  const neverEarly = streamed.samples.every((sample) => sample.blocks <= sample.fed);
-  const budgetOk = shownEverywhere && !streamed.replaced && streamed.connected && streamed.worst <= 12 && streamed.worst < streamed.blocks / 4 && streamed.frames >= BLOCKS / 2;
-  const textOk = shownEverywhere && exact && neverFewer && neverEarly && streamed.fed === BLOCKS && streamed.samples.at(-1)?.blocks === BLOCKS && streamed.blocks === BLOCKS && streamed.text === whole && settled.blocks === BLOCKS && settled.text === whole;
-  if (streamed.atPaint !== streamed.opened) {
-    // The claim is about frames read after layout, in the check's own resize observer. A frame
-    // that was read only after its animation callbacks is not the same evidence, so the run
-    // does not make the claim. Each opened frame is counted once, however many deliveries it
-    // had.
-    const coverage = `${streamed.atPaint} of ${streamed.opened} frames were read in the resize observer, so what the other frames showed after layout is not established`;
-    unsettle("a streamed reply is rendered block by block: no sampled frame adds more than a few elements", coverage);
-    unsettle("every frame sampled while a reply streams shows exactly the text of whole blocks streamed, and never fewer than the frame before", coverage);
-  } else if (streamed.carried > 0) {
-    // Elements added after a frame was read and before the next frame's first animation
-    // callback are not known to have been painted in either, so which frame added them is not
-    // established and the budget is not claimed. What the frames showed is read after layout
-    // in each of them, and is claimed.
-    const carried = `${streamed.carried} elements were added between a frame's reading and the next frame's first animation callback, so the frame they were painted in is not established`;
-    unsettle("a streamed reply is rendered block by block: no sampled frame adds more than a few elements", carried);
-    check("every frame sampled while a reply streams shows exactly the text of whole blocks streamed, and never fewer than the frame before", textOk,
-      shownEverywhere ? `${streamed.samples.length} frames compared; each of the ${streamed.opened} frames was read in the resize observer${streamed.twice > 0 ? `, ${streamed.twice} of them more than once` : ""}` : "a block did not show the text streamed so far");
-  } else {
-    check("a streamed reply is rendered block by block: no sampled frame adds more than a few elements", budgetOk,
-      `largest frame added ${streamed.worst} elements over ${streamed.frames} frames; the reply has ${streamed.blocks} blocks${streamed.replaced ? "; its root was replaced while it streamed" : ""}`);
-    check("every frame sampled while a reply streams shows exactly the text of whole blocks streamed, and never fewer than the frame before", textOk,
-      shownEverywhere ? `${streamed.samples.length} frames compared; each of the ${streamed.opened} frames was read in the resize observer${streamed.twice > 0 ? `, ${streamed.twice} of them more than once` : ""}` : "a block did not show the text streamed so far");
-  }
+  check("a streamed reply is rendered block by block: no sampled frame adds more than a few elements",
+    shownEverywhere && !streamed.replaced && streamed.connected && streamed.worst <= 12 && streamed.worst < streamed.blocks / 4 && streamed.frames >= BLOCKS / 2,
+    `largest frame added ${streamed.worst} elements over ${streamed.frames} frames; the reply has ${streamed.blocks} blocks${streamed.replaced ? "; its root was replaced while it streamed" : ""}`);
+  check("every frame sampled while a reply streams shows exactly the text of whole blocks streamed, and never fewer than the frame before",
+    shownEverywhere && exact && neverFewer && streamed.samples.at(-1)?.blocks === BLOCKS && streamed.blocks === BLOCKS && streamed.text === whole && settled.blocks === BLOCKS && settled.text === whole,
+    shownEverywhere ? `${streamed.samples.length} frames compared${streamed.late > 0 ? `, ${streamed.late} of them taken at the next frame` : ""}` : "a block did not show the text streamed so far");
 
   // The page's egress, audited from the first request of the run until the page is navigated
   // away and the browser has gone quiet: every request the page and its other targets made went

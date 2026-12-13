@@ -881,6 +881,16 @@ function main(): void {
       open.type = "button";
       open.className = "chat-open";
       open.textContent = record.title;
+      if (chat.activeChatIds().includes(record.id)) {
+        item.classList.add("is-generating");
+        const mark = document.createElement("span");
+        mark.className = "chat-generating";
+        mark.setAttribute("role", "img");
+        mark.setAttribute("aria-label", "Generating");
+        // Before the title: the button clips what does not fit, and a long title would push a
+        // mark that came after it out of sight.
+        open.prepend(mark);
+      }
       open.addEventListener("click", () => {
         chat.openChat(record.id).catch(() => {
           // openChat reports read failures through its own notice hook.
@@ -903,6 +913,8 @@ function main(): void {
           done = true;
           if (save && editor.value.trim() !== "") {
             record.title = editor.value.trim();
+            // A chat that is generating is saved from its own copy when the reply ends.
+            chat.renameActive(record.id, record.title);
             void putChat(record).catch(() => showNotice("Could not rename this chat."));
           }
           void renderChatList();
@@ -939,7 +951,7 @@ function main(): void {
       del.setAttribute("aria-label", "Delete chat: " + record.title);
       del.textContent = "\u2715";
       del.addEventListener("click", async () => {
-        chat.abort();
+        chat.abort(record.id);
         chat.forgetChat(record.id);
         try {
           await deleteChat(record.id);
