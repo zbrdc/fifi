@@ -2918,7 +2918,31 @@ impl ResourceLedger {
                 peer_snap.peers.retain(|peer| peer.instance_id != prev_id);
             }
             let mut book = self.lock_book();
+            if let Some(grant) = claim_grant.as_ref().or(book.claim_grant.as_ref()) {
+                self.check_worker_grant_device(&new_bridge, grant.device_key.as_deref())?;
+                if grant.directory != new_bridge.directory() {
+                    return Err(EngError::MemoryPlan(
+                        "worker grant directory mismatch".to_owned(),
+                    ));
+                }
+            }
             if let Some(grant) = claim_grant {
+                // An attached child may outlive its parent. A new claim needs a live issuer.
+                let matches = peer_snap.peers.iter().any(|parent| {
+                    parent.instance_id == grant.parent_instance_id
+                        && parent.pid == grant.parent_pid
+                        && parent.device_key == grant.device_key
+                        && parent.state.issued_grants.iter().any(|issued| {
+                            issued.grant_id == grant.grant_id
+                                && issued.device_key == grant.device_key
+                                && issued.strict_ceiling == grant.strict_ceiling
+                        })
+                });
+                if !matches {
+                    return Err(EngError::MemoryPlan(
+                        "worker grant does not match a live parent grant".to_owned(),
+                    ));
+                }
                 book.claim_grant = Some(grant);
             }
             {
@@ -3052,6 +3076,28 @@ impl ResourceLedger {
         })
     }
 
+    fn check_worker_grant_device(
+        &self,
+        bridge: &HostPhysicalBridge,
+        key: Option<&str>,
+    ) -> Result<(), EngError> {
+        // Host-only ledgers can share a worker's host budget without owning a CUDA context.
+        if matches!(
+            self.topology,
+            MemoryTopology::Discrete {
+                device_capacity_bytes: 1..,
+                ..
+            }
+        ) && key != bridge.device_key()
+        {
+            return Err(EngError::MemoryPlan(format!(
+                "worker grant device {key:?} does not match attached device {:?}",
+                bridge.device_key()
+            )));
+        }
+        Ok(())
+    }
+
     /// Issues an explicit parent-to-worker budget grant without creating new reservations in the
     /// parent ledger (suitable when caller already reserved/committed backing in parent or wants a
     /// strict dynamic ceiling on child allocations).
@@ -3072,6 +3118,7 @@ impl ResourceLedger {
                     CrossProcessLock::Locked { .. } => unreachable!(),
                 });
             };
+            self.check_worker_grant_device(bridge, input.device_key.as_deref())?;
             let grant_id = book.next_grant_id;
             book.next_grant_id = book.next_grant_id.saturating_add(1);
             let spec = IssuedGrantSpec {
@@ -3133,6 +3180,7 @@ impl ResourceLedger {
                     CrossProcessLock::Locked { .. } => unreachable!(),
                 });
             };
+            self.check_worker_grant_device(bridge, device_key.as_deref())?;
             // Check per-pool cumulative demand atomically against cross-process headroom before mutating.
             let mut per_dom_sum = [0u64; PhysicalMemoryDomain::COUNT];
             let mut unified_pool_sum = 0u64;
@@ -11557,7 +11605,7 @@ mod tests {
         let reserved =
             parent.try_reserve_and_issue_worker_grant(owner, &demand, b.clone(), true, 1);
         let issued = parent.issue_worker_grant(IssueWorkerGrantInput {
-            device_key: b,
+            device_key: b.clone(),
             authorized_bytes: [3 * GIB, GIB, 0, 0],
             strict_ceiling: true,
             ..Default::default()
@@ -11570,12 +11618,27 @@ mod tests {
         );
         assert_eq!(parent.domain_headroom(device), 8 * GIB);
         assert_eq!(parent.domain_headroom(host), 16 * GIB);
+        // A's slack cannot fund B, even when B is short by a single byte.
+        let other = Arc::new(ResourceLedger::discrete(3 * GIB - 1, 16 * GIB));
+        other
+            .attach_host_ledger(dir.path().into(), b.clone(), None)
+            .unwrap();
+        let other_owner = other.register_owner(ResourceOwnerKind::Engine, "other");
+        assert!(
+            other
+                .try_reserve_and_issue_worker_grant(other_owner, &demand, b, true, 1)
+                .is_err()
+        );
+        assert_eq!(other.domain_headroom(device), 3 * GIB - 1);
+        assert_eq!(parent.domain_headroom(host), 16 * GIB);
         let retry = parent
             .try_reserve_and_issue_worker_grant(owner, &demand, a, true, 1)
             .unwrap();
         assert_eq!(retry.grant_id(), 1);
         assert_eq!(parent.domain_headroom(device), 5 * GIB);
         assert_eq!(parent.domain_headroom(host), 15 * GIB);
+        assert_eq!(other.domain_headroom(host), 15 * GIB);
+        assert_eq!(other.domain_headroom(device), 3 * GIB - 1);
         drop(retry);
         assert_eq!(parent.domain_headroom(device), 8 * GIB);
         assert_eq!(parent.domain_headroom(host), 16 * GIB);
@@ -11621,10 +11684,27 @@ mod tests {
         );
         assert!(!child.has_cross_process_ledger());
         assert!(!parent.has_cross_process_peers().unwrap());
+        let spec = grant.worker_grant_spec();
         child
-            .attach_host_ledger(dir.path().into(), a, Some(grant.worker_grant_spec()))
+            .attach_host_ledger(dir.path().into(), a.clone(), Some(spec.clone()))
             .unwrap();
         assert!(parent.has_cross_process_peers().unwrap());
+        let child_owner = child.register_owner(ResourceOwnerKind::Engine, "child");
+        let backing = child
+            .try_reserve(child_owner, device, ResourceCategory::DenseWeights, GIB)
+            .unwrap()
+            .commit();
+        drop(grant);
+        assert_eq!(parent.domain_headroom(device), 7 * GIB);
+        let stale = ResourceLedger::discrete(8 * GIB, 16 * GIB);
+        assert!(
+            stale
+                .attach_host_ledger(dir.path().into(), a, Some(spec))
+                .is_err()
+        );
+        assert!(!stale.has_cross_process_ledger());
+        drop(backing);
+        assert_eq!(parent.domain_headroom(device), 8 * GIB);
     }
 
     #[test]

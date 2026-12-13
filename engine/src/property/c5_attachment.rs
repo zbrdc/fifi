@@ -215,13 +215,22 @@ impl C5World {
 
     fn spawn_child(&mut self, spec: WorkerGrantSpec, claim_live: bool) {
         let child = Arc::new(ResourceLedger::discrete(CAPACITY, HOST_CAPACITY));
-        child
-            .attach_host_ledger(
-                self._dir.path().to_path_buf(),
-                Some(DEVICE_KEY.to_owned()),
-                Some(spec.clone()),
-            )
-            .expect("attach replacement c5 child");
+        let attached = child.attach_host_ledger(
+            self._dir.path().to_path_buf(),
+            Some(DEVICE_KEY.to_owned()),
+            Some(spec.clone()),
+        );
+        if !claim_live {
+            // The ledger refuses a new claim whose issuing grant is retired: an inherited
+            // payload cannot authorize a replacement child, so the orphan leaves no child.
+            assert!(
+                attached.is_err(),
+                "a retired grant's payload attached a replacement c5 child"
+            );
+            self.child = None;
+            return;
+        }
+        attached.expect("attach replacement c5 child");
         self.child_owner = child.register_owner(ResourceOwnerKind::Engine, "c5-replacement");
         self.child = Some(child);
         self.claim_authorized = spec.authorized_bytes[0];

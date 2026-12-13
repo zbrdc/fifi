@@ -7613,7 +7613,11 @@ mod production_reclamation_tests {
         let ledger = Arc::clone(manager.resource_ledger_arc());
         // A parent grant is a cross-process promise, so the ledger needs its shared directory.
         ledger
-            .attach_host_ledger(dir.path().join("host-ledger"), None, None)
+            .attach_host_ledger(
+                dir.path().join("host-ledger"),
+                manager.device_key.clone(),
+                None,
+            )
             .expect("attach the host ledger");
 
         // The parent reserved conservatively and committed it, then finalized a smaller
@@ -7644,7 +7648,7 @@ mod production_reclamation_tests {
             .commit();
         let grant = ledger
             .issue_worker_grant(IssueWorkerGrantInput {
-                device_key: None,
+                device_key: manager.device_key.clone(),
                 strict_ceiling: false,
                 authorized_bytes: [0; PhysicalMemoryDomain::COUNT],
                 parent_backed_bytes: [0; PhysicalMemoryDomain::COUNT],
@@ -7988,7 +7992,11 @@ httpd.serve_forever()
         );
         let ledger = manager.resource_ledger_arc();
         ledger
-            .attach_host_ledger(dir.path().join("host-ledger"), None, None)
+            .attach_host_ledger(
+                dir.path().join("host-ledger"),
+                manager.device_key.clone(),
+                None,
+            )
             .expect("attach the host ledger");
         let dev = ledger.canonical_device_domain();
 
@@ -8504,7 +8512,11 @@ httpd.serve_forever()
         );
         let ledger = manager.resource_ledger_arc();
         ledger
-            .attach_host_ledger(dir.path().join("host-ledger"), None, None)
+            .attach_host_ledger(
+                dir.path().join("host-ledger"),
+                manager.device_key.clone(),
+                None,
+            )
             .expect("attach the host ledger");
         let dev = ledger.canonical_device_domain();
 
@@ -8631,7 +8643,11 @@ httpd.serve_forever()
         .expect("create the residency manager");
         let ledger = Arc::clone(manager.resource_ledger_arc());
         ledger
-            .attach_host_ledger(dir.path().join("host-ledger"), None, None)
+            .attach_host_ledger(
+                dir.path().join("host-ledger"),
+                manager.device_key.clone(),
+                None,
+            )
             .expect("attach the host ledger");
         let owner = ledger.register_owner(ResourceOwnerKind::Engine, "a");
         let allocation = ledger
@@ -8640,7 +8656,7 @@ httpd.serve_forever()
             .commit();
         let grant = ledger
             .issue_worker_grant(IssueWorkerGrantInput {
-                device_key: None,
+                device_key: manager.device_key.clone(),
                 strict_ceiling: false,
                 authorized_bytes: [0; PhysicalMemoryDomain::COUNT],
                 parent_backed_bytes: [0; PhysicalMemoryDomain::COUNT],
@@ -8925,7 +8941,11 @@ httpd.serve_forever()
         .expect("create the residency manager");
         let ledger = Arc::clone(manager.resource_ledger_arc());
         ledger
-            .attach_host_ledger(dir.path().join("host-ledger"), None, None)
+            .attach_host_ledger(
+                dir.path().join("host-ledger"),
+                manager.device_key.clone(),
+                None,
+            )
             .expect("attach the host ledger");
         let owner = ledger.register_owner(ResourceOwnerKind::Engine, "qwen-e2e");
         let reserved_bytes = global
@@ -8938,7 +8958,7 @@ httpd.serve_forever()
             .commit();
         let grant = ledger
             .issue_worker_grant(IssueWorkerGrantInput {
-                device_key: None,
+                device_key: manager.device_key.clone(),
                 strict_ceiling: false,
                 authorized_bytes: [0; PhysicalMemoryDomain::COUNT],
                 parent_backed_bytes: [0; PhysicalMemoryDomain::COUNT],
