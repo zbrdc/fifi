@@ -232,14 +232,22 @@ pub struct RunResults {
 
 /// The declared comparison mode of the governed comparison entry point.
 ///
-/// A same-model engine comparison must share the model and tokenizer identity,
-/// because a silent mismatch there is most easily mistaken for a real engine
-/// difference. A cross-model comparison is legal but must be declared, and its
-/// token-denominated metrics are defined only over one tokenizer. There is no
-/// default mode: an undeclared comparison is not valid.
+/// - `SameModel` (`same-model`): strict engine/kernel comparison on the same checkpoint,
+///   same tokenizer, and identical `numerical_policy`; any undeclared precision or KV-cache
+///   difference is refused.
+/// - `CrossPrecision` (`cross-precision`): declared precision comparison on the same
+///   checkpoint and tokenizer (e.g., Hadamard INT8 vs FP16 KV cache, or FP32 vs FP16
+///   activations), requiring explicit non-empty `numerical_policy` on both runs and exact
+///   same-tokenizer coverage.
+/// - `CrossModel` (`cross-model`): declared comparison across different checkpoints or
+///   quantization files; token-denominated metrics and `bpb_scored` are refused across
+///   different tokenizers.
+///
+/// There is no default mode: an undeclared comparison is not valid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComparisonMode {
     SameModel,
+    CrossPrecision,
     CrossModel,
 }
 
@@ -248,9 +256,10 @@ impl ComparisonMode {
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "same-model" => Ok(Self::SameModel),
+            "cross-precision" => Ok(Self::CrossPrecision),
             "cross-model" => Ok(Self::CrossModel),
             other => Err(format!(
-                "--mode must be same-model or cross-model, got '{other}'; an undeclared comparison is not a valid default"
+                "--mode must be same-model, cross-precision, or cross-model, got '{other}'; an undeclared comparison is not a valid default"
             )),
         }
     }
@@ -259,9 +268,87 @@ impl ComparisonMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::SameModel => "same-model",
+            Self::CrossPrecision => "cross-precision",
             Self::CrossModel => "cross-model",
         }
     }
+}
+
+/// Validates and enforces `numerical_policy` compatibility for the declared comparison mode.
+fn check_numerical_policy_compatibility(
+    reference: &RunResults,
+    candidate: &RunResults,
+    mode: ComparisonMode,
+) -> Result<(), String> {
+    let ref_obj = reference
+        .run
+        .numerical_policy
+        .as_object()
+        .filter(|obj| !obj.is_empty())
+        .ok_or_else(|| {
+            "the reference run must record a non-empty numerical_policy object".to_string()
+        })?;
+    let cand_obj = candidate
+        .run
+        .numerical_policy
+        .as_object()
+        .filter(|obj| !obj.is_empty())
+        .ok_or_else(|| {
+            "the candidate run must record a non-empty numerical_policy object".to_string()
+        })?;
+    if matches!(mode, ComparisonMode::SameModel) && ref_obj != cand_obj {
+        let mut keys: Vec<&str> = ref_obj
+            .keys()
+            .chain(cand_obj.keys())
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let differing: Vec<&str> = keys
+            .into_iter()
+            .filter(|key| ref_obj.get(*key) != cand_obj.get(*key))
+            .collect();
+        return Err(format!(
+            "a same-model comparison requires matching numerical_policy (differs on: {}); declare --mode cross-precision to compare precision or KV-cache configurations on the same checkpoint",
+            differing.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn require_same_model_and_tokenizer(
+    reference: &RunResults,
+    candidate: &RunResults,
+    mode: ComparisonMode,
+) -> Result<(), String> {
+    let label = mode.as_str();
+    let (Some(left), Some(right)) = (
+        reference.run.model.sha256.as_deref(),
+        candidate.run.model.sha256.as_deref(),
+    ) else {
+        return Err(format!(
+            "a {label} comparison requires both runs to record the model sha256; it is missing on one side"
+        ));
+    };
+    if left != right {
+        return Err(format!(
+            "a {label} comparison requires the same model: the reference model is {left} and the candidate model is {right}"
+        ));
+    }
+    let (Some(left), Some(right)) = (
+        reference.run.tokenizer.sha256.as_deref(),
+        candidate.run.tokenizer.sha256.as_deref(),
+    ) else {
+        return Err(format!(
+            "a {label} comparison requires both runs to record the tokenizer sha256; it is missing on one side"
+        ));
+    };
+    if left != right {
+        return Err(format!(
+            "a {label} comparison requires the same tokenizer: the reference tokenizer is {left} and the candidate tokenizer is {right}"
+        ));
+    }
+    Ok(())
 }
 
 /// Whether the paired metric is denominated in tokens rather than bytes.
@@ -353,36 +440,10 @@ pub fn check_comparison_compatibility(
                 .to_string(),
         );
     }
+    check_numerical_policy_compatibility(reference, candidate, mode)?;
     let coverage_mode = match mode {
-        ComparisonMode::SameModel => {
-            let (Some(left), Some(right)) = (
-                reference.run.model.sha256.as_deref(),
-                candidate.run.model.sha256.as_deref(),
-            ) else {
-                return Err(
-                    "a same-model comparison requires both runs to record the model sha256; it is missing on one side"
-                        .to_string(),
-                );
-            };
-            if left != right {
-                return Err(format!(
-                    "a same-model comparison requires the same model: the reference model is {left} and the candidate model is {right}"
-                ));
-            }
-            let (Some(left), Some(right)) = (
-                reference.run.tokenizer.sha256.as_deref(),
-                candidate.run.tokenizer.sha256.as_deref(),
-            ) else {
-                return Err(
-                    "a same-model comparison requires both runs to record the tokenizer sha256; it is missing on one side"
-                        .to_string(),
-                );
-            };
-            if left != right {
-                return Err(format!(
-                    "a same-model comparison requires the same tokenizer: the reference tokenizer is {left} and the candidate tokenizer is {right}"
-                ));
-            }
+        ComparisonMode::SameModel | ComparisonMode::CrossPrecision => {
+            require_same_model_and_tokenizer(reference, candidate, mode)?;
             super::stats::CoverageMode::SameTokenizer
         }
         ComparisonMode::CrossModel => {
@@ -564,12 +625,99 @@ mod tests {
             ComparisonMode::SameModel
         );
         assert_eq!(
+            ComparisonMode::parse("cross-precision").expect("mode"),
+            ComparisonMode::CrossPrecision
+        );
+        assert_eq!(
             ComparisonMode::parse("cross-model").expect("mode"),
             ComparisonMode::CrossModel
         );
         let error = ComparisonMode::parse("auto").expect_err("there is no default mode");
         assert!(error.contains("undeclared"), "{error}");
         assert!(ComparisonMode::parse("").is_err());
+    }
+
+    /// Undeclared numerical-policy differences (e.g., KV dtype or activation dtype)
+    /// are refused in `same-model` mode and require explicit `cross-precision` mode
+    /// on the same checkpoint and tokenizer; empty or non-object policies are refused.
+    #[test]
+    fn numerical_policy_differences_require_declared_precision_mode() {
+        let reference = results(record());
+        let mut hadamard_kv = results(record());
+        hadamard_kv.run.numerical_policy =
+            serde_json::json!({"activation_dtype": "f32", "kv_dtype": "int8_hadamard"});
+
+        let error = check_comparison_compatibility(
+            &reference,
+            &hadamard_kv,
+            "bpb",
+            ComparisonMode::SameModel,
+        )
+        .expect_err("undeclared numerical_policy diff must refuse in same-model mode");
+        assert!(error.contains("kv_dtype"), "{error}");
+        assert!(error.contains("cross-precision"), "{error}");
+
+        // Declared cross-precision comparison on identical checkpoint and tokenizer succeeds
+        // for all metrics (same tokenizer -> exact coverage).
+        for metric in ["bpb", "bpb_scored", "mean_nll_nats", "perplexity"] {
+            check_comparison_compatibility(
+                &reference,
+                &hadamard_kv,
+                metric,
+                ComparisonMode::CrossPrecision,
+            )
+            .expect("declared cross-precision comparison must succeed");
+        }
+        // A/A control with matching numerical_policy also succeeds in cross-precision mode.
+        check_comparison_compatibility(
+            &reference,
+            &results(record()),
+            "bpb",
+            ComparisonMode::CrossPrecision,
+        )
+        .expect("matching numerical_policy A/A control must succeed");
+
+        // cross-precision still requires identical model and tokenizer sha256.
+        let mut other_model = hadamard_kv.clone();
+        other_model.run.model.sha256 = Some("d".repeat(64));
+        assert!(
+            check_comparison_compatibility(
+                &reference,
+                &other_model,
+                "bpb",
+                ComparisonMode::CrossPrecision,
+            )
+            .is_err(),
+            "cross-precision must refuse a different model checkpoint"
+        );
+        let mut other_tokenizer = hadamard_kv.clone();
+        other_tokenizer.run.tokenizer.sha256 = Some("e".repeat(64));
+        assert!(
+            check_comparison_compatibility(
+                &reference,
+                &other_tokenizer,
+                "bpb",
+                ComparisonMode::CrossPrecision,
+            )
+            .is_err(),
+            "cross-precision must refuse a different tokenizer"
+        );
+
+        // Empty or non-object numerical_policy must refuse across every mode.
+        for bad_policy in [serde_json::json!({}), serde_json::json!("fp16")] {
+            let mut bad = results(record());
+            bad.run.numerical_policy = bad_policy;
+            for mode in [
+                ComparisonMode::SameModel,
+                ComparisonMode::CrossPrecision,
+                ComparisonMode::CrossModel,
+            ] {
+                assert!(
+                    check_comparison_compatibility(&reference, &bad, "bpb", mode).is_err(),
+                    "empty or non-object numerical_policy must refuse in {mode:?}"
+                );
+            }
+        }
     }
 
     /// A same-model comparison is the strict mode: model and tokenizer identity
@@ -843,12 +991,16 @@ mod tests {
         struct ComparisonModel {
             ref_run: RunResults,
             same_model_cand: RunResults,
+            cross_precision_cand: RunResults,
             cross_tok_cand: RunResults,
         }
 
         impl ComparisonModel {
             fn new() -> Self {
                 let base = record();
+                let mut cross_prec = base.clone();
+                cross_prec.numerical_policy =
+                    serde_json::json!({"activation_dtype": "f32", "kv_dtype": "int8_hadamard"});
                 let mut cross = base.clone();
                 cross.model.sha256 = Some("d".repeat(64));
                 cross.tokenizer.sha256 = Some("e".repeat(64));
@@ -859,6 +1011,10 @@ mod tests {
                     },
                     same_model_cand: RunResults {
                         run: base,
+                        documents: Vec::new(),
+                    },
+                    cross_precision_cand: RunResults {
+                        run: cross_prec,
                         documents: Vec::new(),
                     },
                     cross_tok_cand: RunResults {
@@ -936,13 +1092,15 @@ mod tests {
                 })
                 .map_err(|e| e.to_string())?;
                 self.ref_run.documents.push(ref_doc);
-                self.same_model_cand.documents.push(same_doc);
+                self.same_model_cand.documents.push(same_doc.clone());
+                self.cross_precision_cand.documents.push(same_doc);
                 self.cross_tok_cand.documents.push(cross_doc);
                 Ok(())
             }
 
             fn check(&self) -> Result<(), String> {
-                // Positive: same-model succeeds on all metrics.
+                // Positive: same-model succeeds on all metrics when numerical_policy matches,
+                // and declared cross-precision succeeds on all metrics when numerical_policy differs.
                 for metric in ["bpb", "bpb_scored", "mean_nll_nats", "perplexity"] {
                     check_comparison_compatibility(
                         &self.ref_run,
@@ -950,6 +1108,41 @@ mod tests {
                         metric,
                         ComparisonMode::SameModel,
                     )?;
+                    check_comparison_compatibility(
+                        &self.ref_run,
+                        &self.cross_precision_cand,
+                        metric,
+                        ComparisonMode::CrossPrecision,
+                    )?;
+                }
+                // Negative control: undeclared numerical_policy difference must refuse in SameModel.
+                if check_comparison_compatibility(
+                    &self.ref_run,
+                    &self.cross_precision_cand,
+                    "bpb",
+                    ComparisonMode::SameModel,
+                )
+                .is_ok()
+                {
+                    return Err(
+                        "negative control failed: undeclared numerical_policy diff was accepted in SameModel"
+                            .to_string(),
+                    );
+                }
+                // Negative control: empty numerical_policy must refuse.
+                let mut empty_policy = self.same_model_cand.clone();
+                empty_policy.run.numerical_policy = serde_json::json!({});
+                if check_comparison_compatibility(
+                    &self.ref_run,
+                    &empty_policy,
+                    "bpb",
+                    ComparisonMode::CrossPrecision,
+                )
+                .is_ok()
+                {
+                    return Err(
+                        "negative control failed: empty numerical_policy was accepted".to_string(),
+                    );
                 }
                 // Positive: cross-tokenizer succeeds on full-document bpb despite differing
                 // scored_tokens and unscored first-token scored_bytes, and paired deltas match

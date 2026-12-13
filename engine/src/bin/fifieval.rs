@@ -8,7 +8,7 @@
 //!   fifieval corpus verify DIR [--json]
 //!   fifieval corpus decontaminate TARGET_DIR --against DIR [--width N] [--threshold T]
 //!   fifieval run --base-url URL --model NAME --corpus DIR --out DIR [options]
-//!   fifieval compare REF_DIR CAND_DIR --out FILE --mode same-model|cross-model
+//!   fifieval compare REF_DIR CAND_DIR --out FILE --mode same-model|cross-precision|cross-model
 //!                          [--draws N] [--seed N] [--metric bpb] [--margin X] [--alpha A]
 //!   fifieval scorecard RUN_DIR... --out FILE [--markdown FILE]
 //!   fifieval pareto POINTS_JSON --out FILE
@@ -94,7 +94,7 @@ fn usage_text() -> &'static str {
              [--run-id ID] [--concurrency N] [--note TEXT] [--verbose]
              [--shard INDEX/COUNT] [--resume]
   fifieval merge SHARD_DIR... --out DIR [--run-id ID]
-  fifieval compare REF_DIR CAND_DIR --out FILE --mode same-model|cross-model
+  fifieval compare REF_DIR CAND_DIR --out FILE --mode same-model|cross-precision|cross-model
              [--draws N] [--seed N] [--metric bpb|bpb_scored|mean_nll_nats|perplexity]
              [--margin X] [--alpha A]
   fifieval scorecard RUN_DIR... --out FILE [--markdown FILE]
@@ -1674,6 +1674,9 @@ fn compare_command(args: &[String]) -> Result<(), String> {
         "mode": mode.as_str(),
         "reference_scoring_policy": reference.run.scoring_policy,
         "candidate_scoring_policy": candidate.run.scoring_policy,
+        "reference_numerical_policy": reference.run.numerical_policy,
+        "candidate_numerical_policy": candidate.run.numerical_policy,
+        "numerical_policy_match": reference.run.numerical_policy == candidate.run.numerical_policy,
         "documents": comparison.documents,
         "reference_mean": comparison.reference_mean,
         "candidate_mean": comparison.candidate_mean,
