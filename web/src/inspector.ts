@@ -449,15 +449,22 @@ export class Inspector {
   private labelOf(entry: BoardEntry, now: number): string {
     const view = lifecycleOf(entry, now);
     const at = view.startedAtMs === null ? "" : clock(view.startedAtMs) + " · ";
-    const mayBe = entry.mayBeKey === null ? "" : ` — may be the request finished under ${entry.mayBeKey}`;
-    return at + requestLabel(view) + mayBe;
+    return at + requestLabel(view);
+  }
+
+  /** The row of a list for one entry. Why a row stands apart from a finished row is a line of
+   *  its own, so that a long label cannot push it out of what the row shows. */
+  private optionOf(entry: BoardEntry, now: number): { value: string; text: string; note?: string } {
+    const text = this.labelOf(entry, now);
+    if (entry.mayBeKey === null) return { value: entry.key, text };
+    return { value: entry.key, text, note: `— may be the request finished under ${entry.mayBeKey}` };
   }
 
   private syncPickers(snapshot: BoardSnapshot, selection: Selection, now: number): void {
     // The lists are drawn by this page (see picker.ts), so they are kept in step with the
     // board on every refresh, open or closed: a row the server adds is there, a row that has
     // left is gone, and the list a reader has open is not closed or rebuilt under their hand.
-    const requests = snapshot.entries.map((entry) => ({ value: entry.key, text: this.labelOf(entry, now) }));
+    const requests = snapshot.entries.map((entry) => this.optionOf(entry, now));
     const requestInBoard = selection.requestKey !== null && requests.some((option) => option.value === selection.requestKey);
     // A request selected elsewhere that the board does not have still needs a row of its own,
     // so that the list does not silently show "none" for a request that is selected.
@@ -472,7 +479,7 @@ export class Inspector {
 
     const others = snapshot.entries
       .filter((entry) => entry.state === "finished" && entry.key !== selection.requestKey)
-      .map((entry) => ({ value: entry.key, text: this.labelOf(entry, now) }));
+      .map((entry) => this.optionOf(entry, now));
     const nothingToCompare = others.length === 0 && selection.compareKey === null;
     const compareInBoard = selection.compareKey !== null && others.some((option) => option.value === selection.compareKey);
     if (selection.compareKey !== null && !compareInBoard) {

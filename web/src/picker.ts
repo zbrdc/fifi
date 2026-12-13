@@ -16,6 +16,8 @@
 export interface PickerOption {
   value: string;
   text: string;
+  /** A line of its own under the text, shown in full however long the text is. */
+  note?: string;
 }
 
 export class Picker {
@@ -88,7 +90,9 @@ export class Picker {
     });
     this.list.addEventListener("mousemove", (e) => {
       const row = e.target instanceof Element ? e.target.closest<HTMLElement>('[role="option"]') : null;
-      if (row !== null && row.dataset.value !== undefined) this.setActive(row.dataset.value);
+      // The pointer is already on the row: scrolling to show all of it could put another row
+      // under the pointer before the press. Scrolling is for the keyboard.
+      if (row !== null && row.dataset.value !== undefined) this.setActive(row.dataset.value, false);
     });
     // A press that reaches the page from anywhere but the list is a press made with no list
     // open: the list is closed.
@@ -148,7 +152,24 @@ export class Picker {
         element.id = `${this.id}-opt-${(this.nextId += 1)}`;
         this.elements.set(option.value, element);
       }
-      if (element.textContent !== option.text) element.textContent = option.text;
+      let label = element.firstElementChild;
+      if (label === null) {
+        label = document.createElement("span");
+        label.className = "picker-option-label";
+        element.append(label);
+      }
+      if (label.textContent !== option.text) label.textContent = option.text;
+      let note = element.querySelector<HTMLElement>(".picker-option-note");
+      if (option.note === undefined || option.note === "") {
+        note?.remove();
+      } else {
+        if (note === null) {
+          note = document.createElement("span");
+          note.className = "picker-option-note";
+          element.append(note);
+        }
+        if (note.textContent !== option.note) note.textContent = option.note;
+      }
       element.setAttribute("aria-selected", String(option.value === (value ?? "")));
       nodes.push(element);
     }
@@ -169,7 +190,7 @@ export class Picker {
     this.button.dataset.value = value ?? "";
     const chosen = this.elements.get(value ?? "");
     const text = this.button.firstElementChild;
-    if (text !== null) text.textContent = chosen?.textContent ?? "";
+    if (text !== null) text.textContent = chosen?.querySelector(".picker-option-label")?.textContent ?? chosen?.textContent ?? "";
     // Rows came or went: the room the list needs is not the room it needed.
     if (this.open) {
       this.place();

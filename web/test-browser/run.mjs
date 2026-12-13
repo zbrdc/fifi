@@ -145,6 +145,12 @@ let boardTags = 0;
 // it, so that a request can stay in flight across a choice or a recovery.
 let parkAll = false;
 const parked = [];
+// The shell's own probes (health, ready, models, system): how many were asked for, how many
+// answered, and, while parkShell is set, the ones held.
+let shellStarted = 0;
+let shellFinished = 0;
+let parkShell = false;
+const parkedShell = [];
 // While sweepBody is set, every recent-requests request is answered with it, whoever asked.
 let sweepBody = null;
 // The sweep taken for a step is the one parked with the body that step serves. A sweep parked
@@ -165,6 +171,10 @@ const takeParkedSweep = async (label) => {
       if (Date.now() - parked.at > 3000) unsettle(label, `the sweep was parked for ${Date.now() - parked.at} ms`);
       parked.release();
       await waitFor(() => evaluate(`(window.__parsedAt[${JSON.stringify(parked.tag)}] ?? 0) > 0`), `the board has taken ${label} in`, 10000);
+      // The answer was parsed, and the board takes it in only if its own deadline had not passed
+      // by then: the whole request, from the page's fetch to the parse, must have fitted.
+      const took = await evaluate(`window.__requestTook[${JSON.stringify(parked.tag)}] ?? -1`);
+      if (took < 0 || took > 3000) unsettle(label, `the sweep took ${took} ms from the request to the parse, too near the board's deadline to say it was taken in`);
       await sleep(150);
       return parked.tag;
     }
@@ -480,12 +490,20 @@ try {
     if (msg.method === "Fetch.requestPaused" && (msg.sessionId === sessionId || msg.params)) {
       const { requestId, request } = msg.params;
       requests.add(request.url);
-      const respond = (status, type, body, extraHeaders = []) => ws.send(JSON.stringify({
-        id: ++nextId + 100000, method: "Fetch.fulfillRequest", sessionId,
-        params: { requestId, responseCode: status, responseHeaders: [{ name: "Content-Type", value: type }, ...extraHeaders], body: Buffer.from(body).toString("base64") },
-      }));
+      const path = new URL(request.url).pathname;
+      const shellProbe = path.startsWith("/v1/") && path !== "/v1/recent-requests" && path !== "/v1/chat/completions" && path !== "/v1/web-session" && path !== "/metrics";
+      if (shellProbe) shellStarted += 1;
+      const respond = (status, type, body, extraHeaders = []) => {
+        if (shellProbe) shellFinished += 1;
+        ws.send(JSON.stringify({
+          id: ++nextId + 100000, method: "Fetch.fulfillRequest", sessionId,
+          params: { requestId, responseCode: status, responseHeaders: [{ name: "Content-Type", value: type }, ...extraHeaders], body: Buffer.from(body).toString("base64") },
+        }));
+      };
       if (new URL(request.url).pathname === "/v1/logs") logsSeen += 1;
-      if (request.url.includes("/v1/chat/completions")) {
+      if (shellProbe && parkShell) {
+        parkedShell.push(() => respond(200, "application/json", JSON.stringify(stub(request.url).body)));
+      } else if (request.url.includes("/v1/chat/completions")) {
         respond(200, "text/event-stream", SSE);
       } else if (new URL(request.url).pathname === "/metrics") {
         metricsRequests += 1;
@@ -592,12 +610,14 @@ try {
       window.__boardReads = 0;
       window.__marks = [];
       window.__parsedAt = {};
+      window.__requestTook = {};
       window.__lateRefusal = false;
       window.__late = null;
       window.__lateAt = null;
       window.__lateSignal = null;
       window.__replacementAt = null;
       window.fetch = function (input, init) {
+        const startedAt = Date.now();
         const url = typeof input === "string" ? input : (input && input.url) || "";
         if (window.__fakeChat && url.includes("/v1/chat/completions")) {
           const stream = new ReadableStream({ start(controller) { window.__chatStream = controller; window.__chatGen += 1; } });
@@ -623,7 +643,7 @@ try {
               // When the product has parsed this answer: what it does with the answer, and the
               // time it reads for a row, follow in the same task.
               const realJson = res.json.bind(res);
-              res.json = () => realJson().then((body) => { window.__parsedAt[mark] = Date.now(); return body; });
+              res.json = () => realJson().then((body) => { window.__parsedAt[mark] = Date.now(); window.__requestTook[mark] = Date.now() - startedAt; return body; });
             }
             res.clone().text().then(() => { window.__boardReads += 1; }, () => {});
           }, () => {});
@@ -649,7 +669,7 @@ try {
         const paneBox = list.closest('.inspector-pane').getBoundingClientRect();
         const rows = [...list.querySelectorAll('[role="option"]')];
         const box = list.getBoundingClientRect();
-        const hit = (row) => { const r = row.getBoundingClientRect(); return r.top >= paneBox.top && r.bottom <= paneBox.bottom && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === row; };
+        const hit = (row) => { const r = row.getBoundingClientRect(); return r.top >= paneBox.top && r.bottom <= paneBox.bottom && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest('[role="option"]') === row; };
         list.scrollTop = 0;
         const first = hit(rows[0]);
         list.scrollTop = list.scrollHeight;
@@ -850,6 +870,7 @@ try {
         probe.domEvents.push({ states, figures, labels, dom: snapshot() });
       }).observe(document, { subtree: true, attributes: true, attributeOldValue: true, childList: true, characterData: true, characterDataOldValue: true });
       window.fetch = function (input, init) {
+        const startedAt = Date.now();
         const url = typeof input === 'string' ? input : input instanceof URL ? input.href : String(input && input.url);
         if (!isMetrics(url)) return realFetch.call(this, input, init);
         const request = probe.requests.length > 0 ? probe.requests[probe.requests.length - 1] : null;
@@ -1815,7 +1836,7 @@ try {
   // A real press at the middle of an element: the page gets the pointer events and the click.
   const pressAt = async (element, block = 'center') => {
     await evaluate(`(${element}).scrollIntoView({ block: '${block}' }); true`);
-    const r = JSON.parse(await evaluate(`(() => { const el = ${element}; const r = el.getBoundingClientRect(); const x = r.left + r.width / 2; const y = r.top + r.height / 2; return JSON.stringify({ x, y, hit: document.elementFromPoint(x, y) === el }); })()`));
+    const r = JSON.parse(await evaluate(`(() => { const el = ${element}; const r = el.getBoundingClientRect(); const x = r.left + r.width / 2; const y = r.top + r.height / 2; return JSON.stringify({ x, y, hit: (() => { const at = document.elementFromPoint(x, y); return at !== null && (at === el || el.contains(at)); })() }); })()`));
     await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: r.x, y: r.y });
     await send("Input.dispatchMouseEvent", { type: "mousePressed", x: r.x, y: r.y, button: "left", buttons: 1, clickCount: 1 });
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: r.x, y: r.y, button: "left", buttons: 0, clickCount: 1 });
@@ -1936,7 +1957,7 @@ try {
   const shortState = await evaluate(`(() => {
     const list = document.querySelector('#${pickerId}-list');
     const rows = [...list.querySelectorAll('[role="option"]')];
-    const hit = (row) => { const r = row.getBoundingClientRect(); return r.top >= 0 && r.bottom <= window.innerHeight && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === row; };
+    const hit = (row) => { const r = row.getBoundingClientRect(); return r.top >= 0 && r.bottom <= window.innerHeight && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest('[role="option"]') === row; };
     const fits = list.scrollHeight <= list.clientHeight + 1;
     let reachable;
     if (fits) reachable = rows.every(hit);
@@ -1993,7 +2014,7 @@ try {
   };
   // A press on a control where it stands, without scrolling it into place first.
   const pressNow = async (selector) => {
-    const r = JSON.parse(await evaluate(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); const r = el.getBoundingClientRect(); const x = r.left + r.width / 2; const y = r.top + r.height / 2; return JSON.stringify({ x, y, hit: document.elementFromPoint(x, y) === el }); })()`));
+    const r = JSON.parse(await evaluate(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); const r = el.getBoundingClientRect(); const x = r.left + r.width / 2; const y = r.top + r.height / 2; return JSON.stringify({ x, y, hit: (() => { const at = document.elementFromPoint(x, y); return at !== null && (at === el || el.contains(at)); })() }); })()`));
     await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: r.x, y: r.y });
     await send("Input.dispatchMouseEvent", { type: "mousePressed", x: r.x, y: r.y, button: "left", buttons: 1, clickCount: 1 });
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: r.x, y: r.y, button: "left", buttons: 0, clickCount: 1 });
@@ -2173,9 +2194,15 @@ try {
     const { opened } = await openRequestList();
     await waitFor(() => evaluate("window.__rows('inspector-request').length > 100"), "the request list is long", 20000);
     await key("End", "End", 35);
+    // The shell's own refresh must be over before the window changes: a probe still on its way
+    // would bring the inspector up to date after the resize and fit the list again.
+    await waitFor(() => shellStarted === shellFinished, "the shell's probes have settled", 10000);
+    await sleep(300);
     await evaluate(`(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); return true; })()`);
     parkAll = true;
+    parkShell = true;
     const pollsAtHide = recentPoll;
+    const shellAtHide = shellStarted;
     await sleep(1500);
     const beforeResize = await highlightOf('inspector-request');
     const height = await evaluate("window.innerHeight");
@@ -2183,19 +2210,60 @@ try {
     const fitted = await settles(() => evaluate(`document.querySelector('#inspector-request-list').getBoundingClientRect().height < ${beforeResize.listHeight} - 1`), 5000);
     const afterResize = await highlightOf('inspector-request');
     const pollsDuring = recentPoll - pollsAtHide;
+    const shellDuring = shellStarted - shellAtHide;
     for (const held of parked.splice(0)) held.respond(200, "application/json", JSON.stringify({ requests: [ROW, ROW2, ...FLOOD_ROWS], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] }));
+    for (const held of parkedShell.splice(0)) held();
     parkAll = false;
+    parkShell = false;
     await evaluate(`(() => { Object.defineProperty(document, 'hidden', { get: () => false, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); return true; })()`);
     if (await evaluate("document.querySelector('#inspector-request').getAttribute('aria-expanded') === 'true'")) await key("Escape", "Escape", 27);
     await evaluate(`${paneOf}.scrollTop = 0; true`);
     // The row stood below the part of the list that is left, unless the list scrolled.
     const wouldHide = beforeResize.rowBottom > afterResize.listHeight + 1;
-    if (!opened || !beforeResize.visible || !fitted || pollsDuring !== 0 || !wouldHide || afterResize.listHeight >= beforeResize.listHeight - 1) {
-      unsettle("a shorter window leaves the highlighted row shown", JSON.stringify({ opened, beforeResize, afterResize, fitted, pollsDuring, wouldHide, height }));
+    if (!opened || !beforeResize.visible || !fitted || pollsDuring !== 0 || shellDuring !== 0 || shellStarted !== shellFinished || !wouldHide || afterResize.listHeight >= beforeResize.listHeight - 1) {
+      unsettle("a shorter window leaves the highlighted row shown", JSON.stringify({ opened, beforeResize, afterResize, fitted, pollsDuring, shellDuring, shell: [shellStarted, shellFinished], wouldHide, height }));
     } else {
       check("a shorter window leaves the highlighted row in view, with nothing refreshed to put it back",
         afterResize.value === beforeResize.value && afterResize.visible && afterResize.scrollTop > beforeResize.scrollTop,
         JSON.stringify({ beforeResize, afterResize, height }));
+    }
+  }
+  // Moving the pointer onto a row that is cut off by the edge of the list does not scroll the
+  // list: the row under the pointer stays the row under the pointer, and a press chooses it.
+  {
+    const { opened } = await openRequestList();
+    await waitFor(() => evaluate("window.__rows('inspector-request').length > 100"), "the request list is long", 20000);
+    const chosenBefore = await evaluate("window.__chosen('inspector-request')");
+    // A row is placed so that only its top twelve pixels stand above the bottom edge of the
+    // list: the rest of it is cut off.
+    const target = JSON.parse(await evaluate(`JSON.stringify((() => {
+      const list = document.querySelector('#inspector-request-list');
+      const rows = [...list.querySelectorAll('[role="option"]')];
+      const row = rows[Math.min(40, rows.length - 1)];
+      const box = list.getBoundingClientRect();
+      list.scrollTop += (row.getBoundingClientRect().top - box.top) - (box.height - 12);
+      const r = row.getBoundingClientRect();
+      return { value: row.dataset.value, x: r.left + r.width / 2, y: r.top + 4, scrollTop: list.scrollTop, cut: r.bottom > box.bottom + 1 };
+    })())`));
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: target.x, y: target.y });
+    await sleep(300);
+    const moved = JSON.parse(await evaluate(`JSON.stringify((() => {
+      const list = document.querySelector('#inspector-request-list');
+      const under = document.elementFromPoint(${target.x}, ${target.y});
+      const row = under === null ? null : under.closest('[role="option"]');
+      return { scrollTop: list.scrollTop, under: row === null ? null : row.dataset.value };
+    })())`));
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: target.x, y: target.y, button: "left", buttons: 1, clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: target.x, y: target.y, button: "left", buttons: 0, clickCount: 1 });
+    await sleep(300);
+    const chosenAfter = await evaluate("window.__chosen('inspector-request')");
+    await evaluate(`window.__pick('inspector-request', ${JSON.stringify(chosenBefore)}); true`);
+    if (!opened || !target.cut) {
+      unsettle("moving the pointer onto a row cut off by the edge of the list does not scroll the list", JSON.stringify({ opened, target, moved, chosenAfter }));
+    } else {
+      check("moving the pointer onto a row cut off by the edge of the list does not scroll the list, and a press chooses that row",
+        moved.scrollTop === target.scrollTop && moved.under === target.value && chosenAfter === target.value,
+        JSON.stringify({ target, moved, chosenAfter }));
     }
   }
   await evaluate(`document.querySelector('.nav a[data-view="monitor"]').click(); true`);
@@ -2612,11 +2680,11 @@ try {
   const apart = await chosen();
   const apartKey = apart.rows.find((key) => key !== 'r-live' && key.startsWith('~r-live#')) ?? '';
   // The label is read from the option that carries the key kept apart, not from any option.
-  const labelOf = (key) => evaluate(`(() => { const option = [...document.querySelectorAll('#inspector-request-list [role="option"]')].find((node) => node.dataset.value === ${JSON.stringify(key)}); return option === undefined ? null : option.textContent; })()`);
+  const labelOf = (key) => evaluate(`(() => { const option = [...document.querySelectorAll('#inspector-request-list [role="option"]')].find((node) => node.dataset.value === ${JSON.stringify(key)}); return option === undefined ? null : { text: option.textContent, hasNote: option.querySelector('.picker-option-note') !== null }; })()`);
   const apartLabel = apartKey === '' ? null : await labelOf(apartKey);
   check("an in-flight row that can be the retained request's own row is kept apart from it, and nothing is cleared",
     apart.chosen === 'r-live' && apart.finished && apart.rows.includes('r-live') && apartKey !== ''
-    && apartLabel !== null && apartLabel.includes('may be the request finished under r-live'),
+    && apartLabel !== null && apartLabel.hasNote && apartLabel.text.includes('may be the request finished under r-live'),
     JSON.stringify({ ...apart, apartLabel }));
   if (apartKey !== '') {
     await evaluate(`window.__pick('inspector-request', ${JSON.stringify(apartKey)}); true`);
@@ -2636,7 +2704,7 @@ try {
   const staysLabel = apartKey === '' ? null : await labelOf(apartKey);
   check("a row that can be the retained request's own row stays apart for as many sweeps as the server lists it",
     apartKey !== '' && stays.chosen === 'r-live' && stays.finished && stays.rows.includes(apartKey) && stays.rows.includes('r-live')
-    && staysLabel !== null && staysLabel.includes('may be the request finished under r-live'),
+    && staysLabel !== null && staysLabel.hasNote && staysLabel.text.includes('may be the request finished under r-live'),
     JSON.stringify({ apartKey, stays, staysLabel }));
   // The server takes the row out: the row kept apart is lost, and the finished row stands.
   sweepBody = { requests: [ROW], active: [] };
@@ -2645,7 +2713,7 @@ try {
   const stoodLabel = apartKey === '' ? null : await labelOf(apartKey);
   check("a request whose in-flight row was listed after its finished row stands as finished once the row is gone",
     stood.chosen === 'r-live' && stood.finished && stood.rows.includes('r-live')
-    && (apartKey === '' || (stood.rows.includes(apartKey) && stoodLabel !== null && !stoodLabel.includes('may be the request finished under r-live'))),
+    && (apartKey === '' || (stood.rows.includes(apartKey) && stoodLabel !== null && !stoodLabel.hasNote && !stoodLabel.text.includes('may be the request finished under r-live'))),
     JSON.stringify({ apartKey, stood, stoodLabel }));
   // A row that differs from the retained finished row in a recorded field cannot be that
   // request's own row: the board empties itself at once.
@@ -2654,6 +2722,37 @@ try {
   const restarted = await chosen();
   check("an in-flight row that differs from the retained finished row in a recorded field is a new run at once",
     restarted.chosen === '' && restarted.rows.includes('r-live'), JSON.stringify(restarted));
+  // A long model name does not hide why a row stands apart: the note is a line of its own in
+  // the row, and it is shown in full.
+  const LONG_MODEL = "a-model-name-long-enough-to-fill-a-narrow-row-of-the-list-and-more-0123456789";
+  const longFinished = { ...liveFinished, model: LONG_MODEL };
+  const longActive = { ...liveActive, model: LONG_MODEL };
+  sweepBody = { requests: [ROW, longFinished], active: [longActive] };
+  await takeSweep("the overlapping sweep of the long-named request");
+  sweepBody = { requests: [ROW], active: [longActive] };
+  await takeSweep("the sweep that carries the long-named row alone");
+  const longKey = (await chosen()).rows.find((key) => key !== 'r-live' && key.startsWith('~r-live#')) ?? '';
+  await evaluate("document.querySelector('#inspector-request').click(); true");
+  await sleep(300);
+  const longNote = longKey === '' ? null : JSON.parse(await evaluate(`JSON.stringify((() => {
+    const option = [...document.querySelectorAll('#inspector-request-list [role="option"]')].find((node) => node.dataset.value === ${JSON.stringify(longKey)});
+    const note = option === undefined ? null : option.querySelector('.picker-option-note');
+    if (note === null) return { shown: false, text: null };
+    const box = option.getBoundingClientRect();
+    const r = note.getBoundingClientRect();
+    const style = getComputedStyle(note);
+    return { shown: r.height > 0 && r.top >= box.top - 1 && r.bottom <= box.bottom + 1 && note.scrollWidth <= note.clientWidth + 1 && note.scrollHeight <= note.clientHeight + 1 && style.whiteSpace !== 'nowrap' && style.display !== 'none', text: note.textContent };
+  })())`));
+  await key("Escape", "Escape", 27);
+  if (longKey === '' || longNote === null) {
+    // No row was kept apart, or the list has no row for it: the setup could not be established.
+    unsettle("a long model name does not hide why a row stands apart", JSON.stringify({ longKey, longNote }));
+  } else {
+    // The row is there and its note is missing or cut off: that is a failure of the product.
+    check("a long model name does not hide why a row stands apart: the note is a line of its own and is shown in full",
+      longNote.shown && longNote.text !== null && longNote.text.includes('may be the request finished under r-live'),
+      JSON.stringify({ longKey, longNote }));
+  }
   // Monitor asked for nothing while those sweeps were taken by hand.
   if (logsSeen !== logsAtOverlap) unsettle("the sweeps taken by hand", "Monitor refreshed while the sweeps were taken by hand");
   // Nothing is left parked: an answer the board asked for after the last sweep taken by hand is
@@ -2734,7 +2833,7 @@ try {
   // The room a list opened under the compare button has within the part of the pane that shows.
   const room = beforeHere.client - (beforeHere.under + beforeHere.height) - 8;
   const pressHere = async (selector) => {
-    const r = JSON.parse(await evaluate(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); const r = el.getBoundingClientRect(); const x = r.left + r.width / 2; const y = r.top + r.height / 2; return JSON.stringify({ x, y, hit: document.elementFromPoint(x, y) === el }); })()`));
+    const r = JSON.parse(await evaluate(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); const r = el.getBoundingClientRect(); const x = r.left + r.width / 2; const y = r.top + r.height / 2; return JSON.stringify({ x, y, hit: (() => { const at = document.elementFromPoint(x, y); return at !== null && (at === el || el.contains(at)); })() }); })()`));
     await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: r.x, y: r.y });
     await send("Input.dispatchMouseEvent", { type: "mousePressed", x: r.x, y: r.y, button: "left", buttons: 1, clickCount: 1 });
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: r.x, y: r.y, button: "left", buttons: 0, clickCount: 1 });

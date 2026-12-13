@@ -1036,7 +1036,9 @@ button, select, input, textarea {
 .picker-list { position: absolute; z-index: 30; top: calc(100% + 2px); left: 0; right: 0; max-height: 240px; margin: 0; padding: 4px 0; overflow-y: auto; list-style: none; background: var(--fifi-content-bg); border: 1px solid var(--fifi-separator); border-radius: var(--fifi-radius-s); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25); }
 .picker-list.drop-up { top: auto; bottom: calc(100% + 2px); }
 .picker-list[hidden] { display: none; }
-.picker-option { padding: 6px var(--fifi-space-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.picker-option { padding: 6px var(--fifi-space-2); overflow: hidden; cursor: pointer; }
+.picker-option-label { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-option-note { display: block; margin-top: 2px; font-size: 0.85em; white-space: normal; overflow-wrap: anywhere; }
 .picker-option[data-active="true"] { background: var(--fifi-fill-strong); }
 .picker-option[aria-selected="true"] { font-weight: 600; }
 
