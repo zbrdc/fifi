@@ -543,16 +543,17 @@ fn build_cuda() {
     {
         println!("cargo:rerun-if-changed={path}");
     }
+    let archs = cuda_archs();
     let toolkit = CudaToolkit::locate();
-    toolkit.check_nvcc_major();
+    let (cuda_major, cuda_minor) = toolkit.check_nvcc_compatibility(&archs);
+    println!("cargo:rustc-env=FIFI_BUILD_CUDA_RELEASE={cuda_major}.{cuda_minor}");
     toolkit.check_cc_runs_this_nvcc();
     let mut build = cc::Build::new();
     build
         .cuda(true)
         // cc would otherwise emit its own cudart link line. link_static_cudart emits it instead.
         .cudart("none")
-        // The in-house quantized GEMM kernels need C++17 (if constexpr); nvcc takes its default
-        // dialect from the host compiler, which is C++14 under the Xavier's g++ 9.
+        // The in-house quantized GEMM kernels require C++17 (`if constexpr`).
         .flag("-std=c++17")
         .include("src/kernels/cuda/native")
         .include("vendor/xavier-qwen/src")
@@ -592,7 +593,6 @@ fn build_cuda() {
     if std::env::var_os("CARGO_FEATURE_CUDA_GDN_MUTANTS").is_some() {
         build.define("INFERENCE_CUDA_GDN_MUTANTS", None);
     }
-    let archs = cuda_archs();
     let cuda_archives = ["inference_cuda_sparse_fast_math", "inference_cuda_native"];
     let cuda_fp = cuda_native_fingerprint(&toolkit, &archs);
     if let Some(ref fp) = cuda_fp
@@ -719,10 +719,13 @@ impl CudaToolkit {
         }
     }
 
-    /// Stops the build unless `nvcc` reports CUDA 12.x.
+    /// Validates that `nvcc` satisfies the minimum CUDA toolkit requirement (`>= 12.1`) and
+    /// supports every requested target architecture in `archs`.
     ///
-    /// CUDA 13 dropped sm_72, which Jetson Xavier needs. CUDA 12 is the tested set.
-    fn check_nvcc_major(&self) {
+    /// Active modern targets (`sm_75`, `sm_86`, `sm_89`, and newer) build on both CUDA 12.1+
+    /// (rollback) and CUDA 13.x+. Legacy pre-Turing targets (`< sm_75`, such as Jetson Xavier
+    /// `sm_72`) remain gated to CUDA 12.x because CUDA 13 dropped pre-Turing code generation.
+    fn check_nvcc_compatibility(&self, archs: &[String]) -> (u32, u32) {
         let nvcc = self.nvcc.display();
         let output = std::process::Command::new(&self.nvcc)
             .arg("--version")
@@ -738,33 +741,41 @@ impl CudaToolkit {
         );
         let text = String::from_utf8_lossy(&output.stdout);
         let release = text.lines().find_map(|line| line.split("release ").nth(1));
-        let major = release
-            .and_then(|rest| rest.split('.').next())
-            .and_then(|digits| digits.parse::<u32>().ok());
-        assert!(
-            major == Some(12),
-            "native-cuda requires CUDA 12.x (sm_72 needs it); `{nvcc}` reports release {}; \
-             set CUDA_PATH or NVCC to a CUDA 12 toolkit",
-            release.unwrap_or("unknown")
-        );
-        // The codebook matvec and GEMM pass their lookup tables (up to 16 KiB) as by-value kernel
-        // arguments. The 4 KiB argument limit became 32764 bytes in CUDA 12.1, on Volta and newer.
-        let minor = release
-            .and_then(|rest| rest.split('.').nth(1))
-            .and_then(|digits| {
-                digits
-                    .chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect::<String>()
-                    .parse::<u32>()
-                    .ok()
-            });
-        assert!(
-            minor.is_some_and(|minor| minor >= 1),
-            "native-cuda requires CUDA 12.1 or newer (kernel arguments up to 32764 bytes carry the \
-             quantization lookup tables); `{nvcc}` reports release {}",
-            release.unwrap_or("unknown")
-        );
+        let (major, minor) = parse_nvcc_release(&text).unwrap_or_else(|| {
+            panic!(
+                "native-cuda: cannot parse CUDA release from `{nvcc} --version` output ({})",
+                release.unwrap_or("unknown")
+            )
+        });
+        let supported = self.query_supported_gpu_archs();
+        if let Err(msg) = validate_cuda_toolkit_for_archs(
+            major,
+            minor,
+            archs,
+            supported.as_deref(),
+            &nvcc.to_string(),
+        ) {
+            panic!("{msg}");
+        }
+        (major, minor)
+    }
+
+    /// Queries `nvcc --list-gpu-arch` for the exact `compute_XX` architectures this toolkit emits.
+    fn query_supported_gpu_archs(&self) -> Option<Vec<String>> {
+        let output = std::process::Command::new(&self.nvcc)
+            .arg("--list-gpu-arch")
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let archs: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("compute_"))
+            .filter(|sm| !sm.is_empty() && sm.bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_owned)
+            .collect();
+        (!archs.is_empty()).then_some(archs)
     }
 
     /// Links the static CUDA runtime from this toolkit.
@@ -823,6 +834,7 @@ fn cuda_archs() -> Vec<String> {
         }
         Err(error) => panic!("INFERENCE_CUDA_ARCHS: {error}"),
     };
+    let mut seen = std::collections::BTreeSet::new();
     requested
         .split(',')
         .map(|entry| {
@@ -832,16 +844,93 @@ fn cuda_archs() -> Vec<String> {
                 "INFERENCE_CUDA_ARCHS entry {arch:?} must be a decimal SM number such as 86"
             );
             // Kernel arguments above 4 KiB (the codebook lookup tables) exist on Volta (sm_70)
-            // and newer with CUDA 12.1.
+            // and newer with CUDA 12.1+.
             let sm = arch.parse::<u32>().expect("checked as digits above");
             assert!(
                 sm >= 70,
                 "INFERENCE_CUDA_ARCHS entry {arch} is below sm_70: the codebook matvec passes its \
                  lookup tables as kernel arguments of up to 16 KiB, which need Volta or newer"
             );
+            assert!(
+                seen.insert(arch.to_owned()),
+                "INFERENCE_CUDA_ARCHS contains duplicate architecture sm_{arch}"
+            );
             arch.to_owned()
         })
         .collect()
+}
+
+/// Parses `(major, minor)` from `nvcc --version` output.
+fn parse_nvcc_release(text: &str) -> Option<(u32, u32)> {
+    let release = text
+        .lines()
+        .find_map(|line| line.split("release ").nth(1))?;
+    let mut parts = release.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor_digits: String = parts
+        .next()?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let minor = minor_digits.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+/// Pure architecture-aware CUDA toolkit compatibility rule shared by `build.rs`.
+fn validate_cuda_toolkit_for_archs(
+    major: u32,
+    minor: u32,
+    archs: &[String],
+    supported_archs: Option<&[String]>,
+    nvcc_display: &str,
+) -> Result<(), String> {
+    if major < 12 || (major == 12 && minor < 1) {
+        return Err(format!(
+            "native-cuda requires CUDA 12.1 or newer (kernel arguments up to 32764 bytes carry \
+             quantization lookup tables); `{nvcc_display}` reports release {major}.{minor}"
+        ));
+    }
+    let legacy_pre_turing: Vec<&str> = archs
+        .iter()
+        .map(String::as_str)
+        .filter(|sm| sm.parse::<u32>().is_ok_and(|n| n < 75))
+        .collect();
+    if major >= 13 && !legacy_pre_turing.is_empty() {
+        return Err(format!(
+            "native-cuda: `{nvcc_display}` reports CUDA {major}.{minor}, which dropped pre-Turing \
+             architectures ({}); use CUDA 12.x for legacy sm_72/sm_70 builds, or set \
+             INFERENCE_CUDA_ARCHS=86,89 (or 75,86,89) for modern CUDA 13+ targets",
+            legacy_pre_turing
+                .iter()
+                .map(|sm| format!("sm_{sm}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if let Some(supported) = supported_archs {
+        let unsupported: Vec<&str> = archs
+            .iter()
+            .map(String::as_str)
+            .filter(|sm| !supported.iter().any(|s| s == *sm))
+            .collect();
+        if !unsupported.is_empty() {
+            return Err(format!(
+                "native-cuda: requested architecture(s) {} are not supported by `{nvcc_display}` \
+                 (CUDA {major}.{minor}; supported: {})",
+                unsupported
+                    .iter()
+                    .map(|sm| format!("sm_{sm}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                supported
+                    .iter()
+                    .map(|sm| format!("sm_{sm}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The variables `cc` reads for `nvcc`, in its lookup order.
