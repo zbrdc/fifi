@@ -28,7 +28,7 @@ __device__ inline void d128_load_q_smem(const Args &a, int tile0, int kvh, unsig
     constexpr int kRowStep = (kWarps * 32) / 16;  // 16 threads per 128-dim row (8-elem chunks)
     const int chunk = threadIdx.x & 15;
     const int t0 = tile0 * kQTile;
-#pragma unroll
+#pragma unroll 1
     for (int r = threadIdx.x >> 4; r < kTotalRows; r += kRowStep) {
         const int t = t0 + r / kGroup;
         const int hg = r % kGroup;
@@ -52,14 +52,14 @@ __device__ inline void d128_load_q_smem(const Args &a, int tile0, int kvh, unsig
 }
 
 template <int kWarps>
-__device__ inline void d128_issue_f16_plane(const Args &a, int kvh, int pos_base, int loop_pos_end,
-                                            int loop_max_p, bool is_v, unsigned plane_smem) {
+__device__ inline void d128_issue_f16_plane(const Args &a, int kvh, int pos_base, int loop_stop,
+                                            bool is_v, unsigned plane_smem) {
     const __half *src = is_v ? a.v_cache : a.k_cache;
 #pragma unroll
     for (int i = threadIdx.x; i < kTile * (kD128 / 8); i += kWarps * 32) {
         const int key = i >> 4, chunk = i & 15;
         const int pos = pos_base + key;
-        const bool valid = pos < loop_pos_end && pos <= loop_max_p;
+        const bool valid = pos < loop_stop;
         const size_t row = (size_t)d128_cache_row(a, valid ? pos : pos_base);
         const size_t at = (row * a.n_kv_head + kvh) * kD128 + chunk * 8;
         cp_async16(plane_smem + swz<kD128>(key, chunk), src + at, valid ? 16 : 0);
@@ -76,7 +76,7 @@ struct D128Q8Raw {
 
 template <int kWarps, int kSteps, bool FastSignedF16>
 __device__ inline void d128_load_q8_plane(const Args &a, const inference_cuda_attn_kv_view &view,
-                                          int kvh, int pos_base, int loop_pos_end, int loop_max_p,
+                                          int kvh, int pos_base, int loop_stop,
                                           D128Q8Raw<kSteps, FastSignedF16> &r) {
     const int j0 = threadIdx.x >> 4, chunk = threadIdx.x & 15, group = chunk >> 2;
     const int key_stride = kWarps * 2;  // 16 keys for kWarps=8, 32 keys for kWarps=16
@@ -85,8 +85,7 @@ __device__ inline void d128_load_q8_plane(const Args &a, const inference_cuda_at
     const unsigned char *sp = (const unsigned char *)view.scales +
                               (size_t)kvh * view.scale_head_stride_bytes +
                               (size_t)group * view.scale_group_stride_bytes;
-    if (a.mode == 0 && a.ring == 0 && pos_base + kTile <= loop_pos_end &&
-        pos_base + kTile - 1 <= loop_max_p) {
+    if (a.mode == 0 && a.ring == 0 && pos_base + kTile <= loop_stop) {
 #pragma unroll
         for (int t = 0; t < kSteps; ++t) {
             const size_t row = (size_t)(pos_base + j0 + key_stride * t);
@@ -106,7 +105,7 @@ __device__ inline void d128_load_q8_plane(const Args &a, const inference_cuda_at
 #pragma unroll
     for (int t = 0; t < kSteps; ++t) {
         const int pos = pos_base + j0 + key_stride * t;
-        if (pos >= loop_pos_end || pos > loop_max_p) {
+        if (pos >= loop_stop) {
             r.codes[t] = make_uint2(0, 0);
             if constexpr (FastSignedF16)
                 r.scales_f16[t] = 0;
@@ -130,16 +129,46 @@ __device__ inline void d128_load_q8_plane(const Args &a, const inference_cuda_at
 
 template <int kWarps, int kSteps, bool FastSignedF16>
 __device__ inline void d128_store_q8_plane_step(const D128Q8Raw<kSteps, FastSignedF16> &r,
-                                                bool is_signed, unsigned char *plane_smem, int t) {
+                                                bool is_signed, unsigned plane_smem_addr, int t) {
     const int j0 = threadIdx.x >> 4, chunk = threadIdx.x & 15;
     const int key_stride = kWarps * 2;
-    const unsigned off = swz<kD128>(j0 + key_stride * t, chunk);
-    if constexpr (FastSignedF16) {
-        *reinterpret_cast<uint4 *>(plane_smem + off) =
-            q8_dequant8_signed_f16(r.codes[t], r.scales_f16[t]);
-    } else {
-        *reinterpret_cast<uint4 *>(plane_smem + off) =
-            d512_dequant8(r.codes[t], r.scales_f32[t], is_signed);
+    const unsigned addr = plane_smem_addr + swz<kD128>(j0 + key_stride * t, chunk);
+    const uint4 v = [&]() {
+        if constexpr (FastSignedF16)
+            return q8_dequant8_signed_f16(r.codes[t], r.scales_f16[t]);
+        else
+            return d512_dequant8(r.codes[t], r.scales_f32[t], is_signed);
+    }();
+    asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(addr), "r"(v.x), "r"(v.y),
+                 "r"(v.z), "r"(v.w));
+}
+
+template <int kWarps, int kSteps>
+__device__ inline void d128_load_store_q8_generic(const Args &a,
+                                                  const inference_cuda_attn_kv_view &view, int kvh,
+                                                  int pos_base, int loop_stop,
+                                                  unsigned plane_smem_addr) {
+    const int j0 = threadIdx.x >> 4, chunk = threadIdx.x & 15, group = chunk >> 2;
+    const int key_stride = kWarps * 2;
+#pragma unroll 1
+    for (int t = 0; t < kSteps; ++t) {
+        const int pos = pos_base + j0 + key_stride * t;
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (pos < loop_stop) {
+            const size_t row = (size_t)d128_cache_row(a, pos);
+            const uint2 codes = *reinterpret_cast<const uint2 *>(
+                (const unsigned char *)view.payload +
+                (size_t)kvh * view.payload_head_stride_bytes + 8 * chunk +
+                row * view.payload_time_stride_bytes);
+            const float scale = affine_scalar(view.scales, view.scale_dtype,
+                                              row * view.scale_time_stride_bytes +
+                                                  (size_t)kvh * view.scale_head_stride_bytes +
+                                                  (size_t)group * view.scale_group_stride_bytes);
+            v = d512_dequant8(codes, scale, view.q8_signed != 0);
+        }
+        const unsigned addr = plane_smem_addr + swz<kD128>(j0 + key_stride * t, chunk);
+        asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(addr), "r"(v.x), "r"(v.y),
+                     "r"(v.z), "r"(v.w));
     }
 }
 #endif
@@ -177,31 +206,28 @@ __global__ void __launch_bounds__(kWarps * 32, kWarps == 8 ? 2 : 1)
     const int loop_pos_begin = (act0 && act1) ? min(p0_lo, p1_lo) : (act0 ? p0_lo : p1_lo);
     const int loop_pos_end = (act0 && act1) ? max(p0_hi, p1_hi) : (act0 ? p0_hi : p1_hi);
     const int loop_max_p = act1 ? b1.max_p : b0.max_p;
+    const int loop_stop = min(loop_pos_end, loop_max_p + 1);
 
-    unsigned char *const q_smem = dsmem;
-    unsigned char *const k_smem = dsmem + kQBytes;
-    unsigned char *const v_smem = k_smem + kD128PlaneBytes;
-    const unsigned q_smem_addr = smem_addr(q_smem);
-    const unsigned k_smem_addr = smem_addr(k_smem);
-    const unsigned v_smem_addr = smem_addr(v_smem);
+    const unsigned q_smem_addr = smem_addr(dsmem);
 
-    d128_load_q_smem<kWarps, kGroup>(a, tile0, kvh, q_smem);
+    d128_load_q_smem<kWarps, kGroup>(a, tile0, kvh, dsmem);
 
     D128Q8Raw<kQ8Steps, FastSignedF16> raw_plane;
-    const bool k_signed = IsQ8 ? (views.k.q8_signed != 0) : false;
-    const bool v_signed = IsQ8 ? (views.v.q8_signed != 0) : false;
-    const bool has_tile = loop_pos_begin < loop_pos_end && loop_pos_begin <= loop_max_p;
+    const bool has_tile = loop_pos_begin < loop_stop;
     if (has_tile) {
-        if constexpr (IsQ8) {
-            d128_load_q8_plane<kWarps, kQ8Steps, FastSignedF16>(
-                a, views.k, kvh, loop_pos_begin, loop_pos_end, loop_max_p, raw_plane);
+        if constexpr (IsQ8 && FastSignedF16) {
+            d128_load_q8_plane<kWarps, kQ8Steps, true>(
+                a, views.k, kvh, loop_pos_begin, loop_stop, raw_plane);
 #pragma unroll
             for (int st = 0; st < kQ8Steps; ++st)
-                d128_store_q8_plane_step<kWarps, kQ8Steps, FastSignedF16>(
-                    raw_plane, k_signed, k_smem, st);
+                d128_store_q8_plane_step<kWarps, kQ8Steps, true>(
+                    raw_plane, true, q_smem_addr + kQBytes, st);
+        } else if constexpr (IsQ8) {
+            d128_load_store_q8_generic<kWarps, kQ8Steps>(
+                a, views.k, kvh, loop_pos_begin, loop_stop, q_smem_addr + kQBytes);
         } else {
-            d128_issue_f16_plane<kWarps>(a, kvh, loop_pos_begin, loop_pos_end, loop_max_p, false,
-                                         k_smem_addr);
+            d128_issue_f16_plane<kWarps>(a, kvh, loop_pos_begin, loop_stop, false,
+                                         q_smem_addr + kQBytes);
             cp_async_wait_all();
         }
     }
@@ -209,14 +235,14 @@ __global__ void __launch_bounds__(kWarps * 32, kWarps == 8 ? 2 : 1)
 
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, c = (lane & 3) * 2;
-    const int r0_in_blk = 16 * warp + g, r1_in_blk = r0_in_blk + 8;
-    const int t0_rel = r0_in_blk / kGroup, t1_rel = r1_in_blk / kGroup;
+    const int r0_in_blk = 16 * warp + g;
+    const int t0_rel = r0_in_blk / kGroup;
     const int cell_idx = (kCellsPerBlk == 1) ? 0 : (t0_rel / kQTile);
     const bool my_act = (cell_idx == 0) ? act0 : act1;
     const int my_pos_begin = (cell_idx == 0) ? p0_lo : p1_lo;
     const int my_pos_end = (cell_idx == 0) ? p0_hi : p1_hi;
     const int p_row0 = a.p0 + tile0 * kQTile + t0_rel;
-    const int p_row1 = a.p0 + tile0 * kQTile + t1_rel;
+    const int p_row1 = p_row0 + (8 / kGroup);
     const float score_scale = a.scale;
 
     const int mi = lane >> 3, rr = lane & 7;
@@ -235,14 +261,16 @@ __global__ void __launch_bounds__(kWarps * 32, kWarps == 8 ? 2 : 1)
     }
     float m_run[2] = {-INFINITY, -INFINITY}, l_run[2] = {0.f, 0.f};
 
-    for (int pos_base = loop_pos_begin; pos_base < loop_pos_end && pos_base <= loop_max_p;
-         pos_base += kTile) {
-        if constexpr (IsQ8) {
-            d128_load_q8_plane<kWarps, kQ8Steps, FastSignedF16>(
-                a, views.v, kvh, pos_base, loop_pos_end, loop_max_p, raw_plane);
+    for (int pos_base = loop_pos_begin; pos_base < loop_stop; pos_base += kTile) {
+        if constexpr (IsQ8 && FastSignedF16) {
+            d128_load_q8_plane<kWarps, kQ8Steps, true>(a, views.v, kvh, pos_base, loop_stop,
+                                                       raw_plane);
+        } else if constexpr (IsQ8) {
+            d128_load_store_q8_generic<kWarps, kQ8Steps>(
+                a, views.v, kvh, pos_base, loop_stop, q_smem_addr + kQBytes + kD128PlaneBytes);
         } else {
-            d128_issue_f16_plane<kWarps>(a, kvh, pos_base, loop_pos_end, loop_max_p, true,
-                                         v_smem_addr);
+            d128_issue_f16_plane<kWarps>(a, kvh, pos_base, loop_stop, true,
+                                         q_smem_addr + kQBytes + kD128PlaneBytes);
         }
 
         float sq[4][4];
@@ -260,16 +288,17 @@ __global__ void __launch_bounds__(kWarps * 32, kWarps == 8 ? 2 : 1)
 #pragma unroll
             for (int np = 0; np < 2; ++np) {
                 unsigned kb[4];
-                ldsm_x4(k_smem_addr + swz<kD128>(16 * np + k_key, 2 * ks + k_c_off), kb);
+                ldsm_x4((q_smem_addr + kQBytes) + swz<kD128>(16 * np + k_key, 2 * ks + k_c_off),
+                        kb);
                 mma_16816(sq[2 * np], qf, kb[0], kb[1]);
                 mma_16816(sq[2 * np + 1], qf, kb[2], kb[3]);
             }
-            if constexpr (IsQ8) {
+            if constexpr (IsQ8 && FastSignedF16) {
                 if (ks >= 4 && ((ks - 4) & 1) == 0) {
                     const int st = (ks - 4) >> 1;
                     if (st < kQ8Steps) {
-                        d128_store_q8_plane_step<kWarps, kQ8Steps, FastSignedF16>(
-                            raw_plane, v_signed, v_smem, st);
+                        d128_store_q8_plane_step<kWarps, kQ8Steps, true>(
+                            raw_plane, true, q_smem_addr + kQBytes + kD128PlaneBytes, st);
                     }
                 }
             }
@@ -383,14 +412,14 @@ __global__ void __launch_bounds__(kWarps * 32, kWarps == 8 ? 2 : 1)
         __syncthreads();
 
         const int next = pos_base + kTile;
-        const bool more = next < loop_pos_end && next <= loop_max_p;
+        const bool more = next < loop_stop;
         if (more) {
-            if constexpr (IsQ8) {
-                d128_load_q8_plane<kWarps, kQ8Steps, FastSignedF16>(
-                    a, views.k, kvh, next, loop_pos_end, loop_max_p, raw_plane);
-            } else {
-                d128_issue_f16_plane<kWarps>(a, kvh, next, loop_pos_end, loop_max_p, false,
-                                             k_smem_addr);
+            if constexpr (IsQ8 && FastSignedF16) {
+                d128_load_q8_plane<kWarps, kQ8Steps, true>(a, views.k, kvh, next, loop_stop,
+                                                           raw_plane);
+            } else if constexpr (!IsQ8) {
+                d128_issue_f16_plane<kWarps>(a, kvh, next, loop_stop, false,
+                                             q_smem_addr + kQBytes);
             }
         }
 
@@ -399,15 +428,17 @@ __global__ void __launch_bounds__(kWarps * 32, kWarps == 8 ? 2 : 1)
 #pragma unroll
             for (int jp = 0; jp < 8; ++jp) {
                 unsigned vb[4];
-                ldsm_x4_trans(v_smem_addr + swz<kD128>(16 * ks + v_key, 2 * jp + v_c_off), vb);
+                ldsm_x4_trans((q_smem_addr + kQBytes + kD128PlaneBytes) +
+                                  swz<kD128>(16 * ks + v_key, 2 * jp + v_c_off),
+                              vb);
                 mma_16816(o[2 * jp], pa[ks], vb[0], vb[1]);
                 mma_16816(o[2 * jp + 1], pa[ks], vb[2], vb[3]);
-                if constexpr (IsQ8) {
+                if constexpr (IsQ8 && FastSignedF16) {
                     if (more && ks == 1 && (jp & 3) == 0) {
                         const int st = jp >> 2;
                         if (st < kQ8Steps) {
-                            d128_store_q8_plane_step<kWarps, kQ8Steps, FastSignedF16>(
-                                raw_plane, k_signed, k_smem, st);
+                            d128_store_q8_plane_step<kWarps, kQ8Steps, true>(
+                                raw_plane, true, q_smem_addr + kQBytes, st);
                         }
                     }
                 }
@@ -415,16 +446,29 @@ __global__ void __launch_bounds__(kWarps * 32, kWarps == 8 ? 2 : 1)
         }
 
         if (more) {
+            if constexpr (IsQ8 && !FastSignedF16) {
+                d128_load_store_q8_generic<kWarps, kQ8Steps>(
+                    a, views.k, kvh, next, loop_stop, q_smem_addr + kQBytes);
+            }
             if constexpr (!IsQ8) cp_async_wait_all();
             __syncthreads();
         }
     }
 
     if (!my_act) return;
-    float *const mb_stats = (cell_idx == 0) ? b0.stats : b1.stats;
-    float *const mb_accs = (cell_idx == 0) ? b0.accs : b1.accs;
-    const int rr0 = (t0_rel % kQTile) * kGroup + (r0_in_blk % kGroup);
-    const int rr1 = (t1_rel % kQTile) * kGroup + (r1_in_blk % kGroup);
+    const int e_qtiles = (a.m + kQTile - 1) / kQTile;
+    const int e_blks = kCellsPerBlk == 1 ? e_qtiles : (e_qtiles + 1) / 2;
+    const int e_tile0 = kCellsPerBlk * (e_blks - 1 - (int)blockIdx.x);
+    const int e_r0 = 16 * (threadIdx.x >> 5) + ((threadIdx.x & 31) >> 2);
+    const int e_r1 = e_r0 + 8;
+    const int e_t0 = e_r0 / kGroup, e_t1 = e_r1 / kGroup;
+    const int e_cell = (kCellsPerBlk == 1) ? 0 : (e_t0 / kQTile);
+    Block mb = {};
+    block_of<kD128, kGroup>(a, blockIdx.z, blockIdx.y, e_tile0 + e_cell, mb);
+    float *const mb_stats = mb.stats;
+    float *const mb_accs = mb.accs;
+    const int rr0 = (e_t0 % kQTile) * kGroup + (e_r0 % kGroup);
+    const int rr1 = (e_t1 % kQTile) * kGroup + (e_r1 % kGroup);
     if ((lane & 3) == 0) {
         mb_stats[rr0 * 2] = m_run[0];
         mb_stats[rr0 * 2 + 1] = l_run[0];

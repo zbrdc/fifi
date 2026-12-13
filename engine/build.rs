@@ -666,6 +666,21 @@ fn compile_cuda_archive(build: &mut cc::Build, sources: &[&str], lib_name: &str)
         })
         .collect();
 
+    let expected_objs: std::collections::BTreeSet<std::ffi::OsString> = objs
+        .iter()
+        .filter_map(|p| p.file_name().map(std::ffi::OsStr::to_os_string))
+        .collect();
+    if let Ok(entries) = std::fs::read_dir(&wp_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("o")
+                && !expected_objs.contains(&entry.file_name())
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
     let jobs = std::env::var("NUM_JOBS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -675,6 +690,7 @@ fn compile_cuda_archive(build: &mut cc::Build, sources: &[&str], lib_name: &str)
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::atomic::AtomicBool::new(false);
     let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let warn_lock: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     std::thread::scope(|scope| {
         for _ in 0..jobs {
@@ -692,7 +708,16 @@ fn compile_cuda_archive(build: &mut cc::Build, sources: &[&str], lib_name: &str)
                     let mut cmd = tool.to_command();
                     cmd.arg("-c").arg("-o").arg(obj).arg(src);
                     match cmd.output() {
-                        Ok(out) if out.status.success() => {}
+                        Ok(out) if out.status.success() => {
+                            if !out.stderr.is_empty() {
+                                let _guard = warn_lock.lock().unwrap_or_else(|e| e.into_inner());
+                                for line in String::from_utf8_lossy(&out.stderr).lines() {
+                                    if !line.is_empty() {
+                                        println!("cargo:warning={line}");
+                                    }
+                                }
+                            }
+                        }
                         Ok(out) => {
                             failed.store(true, std::sync::atomic::Ordering::Release);
                             let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
