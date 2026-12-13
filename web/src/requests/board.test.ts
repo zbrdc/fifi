@@ -460,9 +460,11 @@ test("a finished row resolves only while its entry is the finished one", () => {
 test("sweeps that each carry a request as in flight and finished are one request, not a new run", () => {
   // The server pushes the finished row before it takes the request out of the in-flight list,
   // and reads the two lists one after the other: a sweep can carry both, and so can the next.
+  // The in-flight row listed beside the finished row is the same record, and carries the
+  // finished row's token counts.
   const board = new RequestBoard();
   const finished = recent("r1", { started_at_ms: 1000 });
-  const inFlight = active("r1", { started_at_ms: 1000 });
+  const inFlight = active("r1", { started_at_ms: 1000, completion_tokens: 5 });
   const generation = board.snapshot().generation;
   board.ingest({ requests: [finished], active: [inFlight] }, 100);
   board.ingest({ requests: [finished], active: [inFlight] }, 200);
@@ -913,4 +915,23 @@ test("a finished row without an id is not the request of an in-flight row whose 
   strictEqual(kept?.state, "finished");
   strictEqual(kept?.recent?.model, "a");
   strictEqual(kept?.recent?.engine, "b|c");
+});
+
+test("a copy of the retained finished row under its id does not make a different in-flight row the same request", () => {
+  // The sweep carries the retained finished row again, under its id, beside an in-flight row
+  // under that id that differs from it in a recorded field: the server has started again.
+  for (const [label, over] of [
+    ["another model", { model: "other" }],
+    ["another token count", { completion_tokens: 4 }],
+  ] as const) {
+    const board = new RequestBoard();
+    board.ingest({ requests: [recent("r1")], active: [] }, 100);
+    const before = board.snapshot().generation;
+    board.ingest({ requests: [recent("r1")], active: [active("r1", over)] }, 200);
+    const after = board.snapshot();
+    ok(after.generation > before, `${label}: the board starts a new generation at once`);
+    strictEqual(after.entries.length, 1, `${label}: nothing of the run before is retained`);
+    strictEqual(after.entries[0]?.key, "r1");
+    strictEqual(after.entries[0]?.state, "finished", `${label}: the sweep's finished row is what is shown`);
+  }
 });
