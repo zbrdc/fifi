@@ -1,6 +1,15 @@
 //! Two-card accounting witness, not a model worker. Run only under a two-UUID lease.
 use super::*;
+use crate::family::decode_step::{
+    state::{
+        ResidentState,
+        grow_tests::{grant_fixture, grant_prefix},
+    },
+    state_layout::StateLayout,
+};
 use crate::family::mem::canonical_gpu_device_key;
+use crate::family::mem::host_ledger::FAIL_PUBLICATION;
+use crate::family::step_dims::KvMode;
 use crate::kernels::cuda::{
     CudaContext, device_present, record_device_test_passed, resident::row_scale::RowScaleCall,
 };
@@ -13,6 +22,64 @@ const PIN: u64 = 2 * MIB;
 const PAGE: u64 = MIB;
 const HOST: u64 = 8 * MIB;
 const TEST: &str = "physical_worker_set_lifecycle";
+
+const MODES: [KvMode; 2] = [KvMode::Fp16, KvMode::Int8G32];
+
+fn state_peak(mode: KvMode) -> u64 {
+    let (d, first, next) = grant_fixture(mode);
+    [first, next]
+        .iter()
+        .map(|o| StateLayout::new(&d, o).unwrap().bytes().unwrap() as u64)
+        .sum()
+}
+
+fn grow_under_grant(ctx: &CudaContext, mode: KvMode) -> (ResidentState, ResidentState) {
+    let (d, first, next) = grant_fixture(mode);
+    let ledger = ResourceLedger::cuda_arc(ctx).unwrap();
+    let domain = ledger.canonical_device_domain();
+    let budget = ledger.domain_headroom(domain);
+    let stream = ctx.stream().unwrap();
+    let mut old = ResidentState::allocate(ctx, &stream, &d, &first).unwrap();
+    old.bind_post_allocation_ledger(&ledger);
+    let prefix = grant_prefix(&old);
+    old.import_state(&stream, &prefix).unwrap();
+    let owner = ledger.register_owner(ResourceOwnerKind::Engine, "growth pressure");
+    let pressure = ledger
+        .try_reserve(
+            owner,
+            domain,
+            ExecutionWorkspace,
+            budget - state_peak(mode) + 1,
+        )
+        .unwrap();
+    let before = ctx.buffer_requests().allocations;
+    let refused = old.grown(ctx, &stream, &d, &next);
+    if let Ok(grown) = &refused {
+        grown.bind_post_allocation_ledger(&ledger);
+    }
+    assert!(
+        matches!(refused, Err(EngError::MemoryPlan(_))),
+        "one-byte-short growth was accepted; before={before:?}, after={:?}",
+        ctx.buffer_requests().allocations
+    );
+    assert_eq!(ctx.buffer_requests().allocations, before);
+    assert_eq!(old.export_state(&stream).unwrap(), prefix);
+    drop(pressure);
+    let held = ledger.domain_headroom(domain);
+    FAIL_PUBLICATION.set(2);
+    assert!(matches!(
+        old.grown(ctx, &stream, &d, &next),
+        Err(EngError::MemoryPlan(_))
+    ));
+    assert_eq!(ledger.domain_headroom(domain), held);
+    assert_eq!(old.export_state(&stream).unwrap(), prefix);
+    let grown = old.grown(ctx, &stream, &d, &next).unwrap();
+    grown.bind_post_allocation_ledger(&ledger);
+    assert_eq!(ledger.domain_headroom(domain), budget - state_peak(mode));
+    assert_eq!(grown.export_state(&stream).unwrap(), prefix);
+    assert_eq!(old.export_state(&stream).unwrap(), prefix);
+    (old, grown)
+}
 
 fn child() {
     let mut input = std::io::stdin().lock().lines();
@@ -46,6 +113,11 @@ fn child() {
         );
     }
     assert_eq!(pin, PIN);
+    let states = [0, 1].map(|i| grow_under_grant(&contexts[i], MODES[i]));
+    println!("STATE_LIVE");
+    std::io::stdout().flush().unwrap();
+    assert_eq!(input.next().unwrap().unwrap(), "retire");
+    drop(states);
     let owners = [0, 1].map(|i| ledgers[i].register_owner(ResourceOwnerKind::Engine, "set worker"));
     let credits = [0, 1].map(|i| {
         let bytes = ledgers[i].domain_headroom(DiscreteDevice);
@@ -203,10 +275,6 @@ fn physical_worker_set_lifecycle() {
         let mut lines = BufReader::new(worker.stdout.take().unwrap())
             .lines()
             .map(Result::unwrap);
-        let ready = lines
-            .find(|l| l.contains("SET_READY"))
-            .expect("child did not publish");
-        println!("mode={mode} pid={} order={order} {ready}", worker.id());
         let reader = HostPhysicalBridge::new(
             dir.path().into(),
             std::process::id(),
@@ -218,6 +286,31 @@ fn physical_worker_set_lifecycle() {
                 .snapshot_peers_locked(&reader.lock_exclusive().unwrap())
                 .unwrap()
         };
+        assert!(
+            lines.any(|l| l.contains("STATE_LIVE")),
+            "child did not publish state"
+        );
+        let peak = snapshot();
+        for (i, s) in stages.iter().enumerate() {
+            let record = peak
+                .peers
+                .iter()
+                .find(|p| p.pid == worker.id() && p.state.claim_grant == Some(ids[i]))
+                .unwrap();
+            let bytes = state_peak(MODES[i]);
+            assert_eq!(record.device_key.as_ref(), Some(&s.key));
+            assert_eq!(record.state.healthy_backed_bytes, [bytes, 0, 0, 0]);
+            assert_eq!(record.state.outstanding_credits, [0; 4]);
+            println!(
+                "STATE_LIVE mode={mode} key={} kv={:?} backing={bytes} shortage_refused=true publish_rollback=true prefix_preserved=true",
+                s.key, MODES[i]
+            );
+        }
+        writeln!(stdin, "retire").unwrap();
+        let ready = lines
+            .find(|l| l.contains("SET_READY"))
+            .expect("child did not publish");
+        println!("mode={mode} pid={} order={order} {ready}", worker.id());
         let live = snapshot();
         for (i, s) in stages.iter().enumerate() {
             let record = live

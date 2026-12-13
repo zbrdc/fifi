@@ -56,7 +56,7 @@ pub(crate) mod pinned;
 pub(crate) mod prefix;
 
 #[cfg(all(test, feature = "native-cuda"))]
-mod grow_tests;
+pub(in crate::family) mod grow_tests;
 #[cfg(all(test, feature = "native-cuda"))]
 mod paged_prefix_tests;
 #[cfg(all(test, feature = "native-cuda"))]

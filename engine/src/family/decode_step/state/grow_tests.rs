@@ -100,6 +100,17 @@ fn noisy(
 /// Growth keeps the committed state, for one cache form: import a noisy state at `tokens`
 /// positions into a small state, grow it twice (the second time past the first growth's cells),
 /// and the export is what was imported each time.
+pub(in crate::family) fn grant_fixture(mode: KvMode) -> (StepDims, StepOptions, StepOptions) {
+    use crate::family::AttentionKind::{DeltaNet, Full};
+    let mut d = dims().unwrap();
+    d.shape.kinds = vec![DeltaNet, Full];
+    (d, options(mode, 16), options(mode, 32))
+}
+
+pub(in crate::family) fn grant_prefix(state: &ResidentState) -> ExportedState {
+    noisy(state, 11, &mut Noise(0x6d52_0501)).unwrap()
+}
+
 fn grown_phase(mode: KvMode, tokens: usize) -> Result<(), EngError> {
     let ctx = CudaContext::new()?;
     let stream = ctx.stream()?;
