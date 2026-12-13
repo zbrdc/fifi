@@ -645,7 +645,13 @@ try {
               const realJson = res.json.bind(res);
               res.json = () => realJson().then((body) => { window.__parsedAt[mark] = Date.now(); window.__requestTook[mark] = Date.now() - startedAt; return body; });
             }
-            res.clone().text().then(() => { window.__boardReads += 1; }, () => {});
+            // A board read is the page's own reading of a recent-requests answer, marked or
+            // not: a copy the harness reads on the side is not a read by the page, and a sweep
+            // the page took in must not be missed because the answer carried no mark.
+            for (const name of ["json", "text", "arrayBuffer", "blob"]) {
+              const realRead = res[name].bind(res);
+              res[name] = () => realRead().then((body) => { window.__boardReads += 1; return body; });
+            }
           }, () => {});
         }
         return result;
