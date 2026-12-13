@@ -197,6 +197,50 @@ pub fn q4k_matvec(
     Ok(())
 }
 
+/// The shape and length contract of the Q4_K x Q8 matvecs: `k` a positive multiple of
+/// [`Q4K_BLOCK_VALUES`], `rows` nonzero, `w` exactly `rows * k / 256 * 144` bytes, `out`
+/// exactly `rows` long. `label` names the matvec in the zero-rows message, and `xq` is the
+/// caller's own length error for its activation row, checked after the overflow check and
+/// before `out` and `w`. Every violation is reported before any output byte is touched, in
+/// that order.
+#[inline]
+pub(crate) fn check_q8_matvec_shape(
+    rows: usize,
+    k: usize,
+    label: &str,
+    xq: Option<ExpertCpuError>,
+    out_len: usize,
+    w_len: usize,
+) -> Result<(), ExpertCpuError> {
+    if k == 0 || !k.is_multiple_of(Q4K_BLOCK_VALUES) {
+        return Err(ExpertCpuError::BadShape(format!(
+            "k = {k} is not a positive multiple of {Q4K_BLOCK_VALUES}"
+        )));
+    }
+    if rows == 0 {
+        return Err(ExpertCpuError::BadShape(format!(
+            "rows = 0 in a {rows}x{k} {label} matvec"
+        )));
+    }
+    let want = (k / Q4K_BLOCK_VALUES)
+        .checked_mul(Q4K_BLOCK_BYTES)
+        .and_then(|row_bytes| rows.checked_mul(row_bytes))
+        .ok_or_else(|| ExpertCpuError::BadShape(format!("{rows} rows of {k} values overflow")))?;
+    if let Some(err) = xq {
+        return Err(err);
+    }
+    for (what, got, want_len) in [("out", out_len, rows), ("w", w_len, want)] {
+        if got != want_len {
+            return Err(ExpertCpuError::BadLength {
+                what,
+                got,
+                want: want_len,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Geometry of one routed expert: rows/columns of its three matrices.
 ///
 /// `hidden` is the model hidden size (input of gate/up, rows of down) and `inter` the

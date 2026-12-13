@@ -28,8 +28,8 @@
 //! involved, so any correct SIMD arrangement gives the same bits.
 
 use super::expert_cpu::{
-    ExpertCpuError, ExpertShape, ExpertSlices, Q4K_BLOCK_BYTES, Q4K_BLOCK_VALUES, f16_bits_to_f32,
-    scale_min,
+    ExpertCpuError, ExpertShape, ExpertSlices, Q4K_BLOCK_BYTES, Q4K_BLOCK_VALUES,
+    check_q8_matvec_shape, f16_bits_to_f32, scale_min,
 };
 use super::expert_cpu_q8k::DotBackend;
 
@@ -349,32 +349,14 @@ pub fn q4k_q8g_matvec(
     xq: &Q8gRow,
     out: &mut [f32],
 ) -> Result<(), ExpertCpuError> {
-    if k == 0 || !k.is_multiple_of(Q4K_BLOCK_VALUES) {
-        return Err(ExpertCpuError::BadShape(format!(
-            "k = {k} is not a positive multiple of {Q4K_BLOCK_VALUES}"
-        )));
-    }
-    if rows == 0 {
-        return Err(ExpertCpuError::BadShape(format!(
-            "rows = 0 in a {rows}x{k} Q4_K x Q8 matvec"
-        )));
-    }
-    let want = (k / Q4K_BLOCK_VALUES)
-        .checked_mul(Q4K_BLOCK_BYTES)
-        .and_then(|row_bytes| rows.checked_mul(row_bytes))
-        .ok_or_else(|| ExpertCpuError::BadShape(format!("{rows} rows of {k} values overflow")))?;
-    if let Some(err) = xq_bad_length(xq, k) {
-        return Err(err);
-    }
-    for (what, got, want_len) in [("out", out.len(), rows), ("w", w.len(), want)] {
-        if got != want_len {
-            return Err(ExpertCpuError::BadLength {
-                what,
-                got,
-                want: want_len,
-            });
-        }
-    }
+    check_q8_matvec_shape(
+        rows,
+        k,
+        "Q4_K x Q8",
+        xq_bad_length(xq, k),
+        out.len(),
+        w.len(),
+    )?;
     matvec_rows(backend, w, k, xq, out);
     Ok(())
 }
