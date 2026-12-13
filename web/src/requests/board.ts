@@ -525,17 +525,27 @@ export class RequestBoard {
         // apart is kept apart from it.
         for (const apart of this.apartEntries(id)) {
           if (differs(row, apart)) return { restart: true, ambiguous };
-          if (apart.recent === null || finishedIds.has(id) || body.requests.some((finished) => sameRow(finished, apart.recent as RecentRequest))) continue;
+          if (apart.recent === null || finishedIds.has(id)) continue;
+          // A row that differs in a recorded field from the retained finished row is another run
+          // at once, whatever else the sweep carries: a copy of the retained row that comes with
+          // it does not say that the two rows are one request.
           if (!lingers(row, apart.recent)) return { restart: true, ambiguous };
+          // The retained finished row itself, carried again, comes with the in-flight row it can
+          // be the in-flight row of: that is the overlap, and the rules for the finished row decide.
+          if (body.requests.some((finished) => sameRow(finished, apart.recent as RecentRequest))) continue;
           ambiguous.add(id);
         }
         continue;
       }
       if (differs(row, entry)) return { restart: true, ambiguous };
-      // A finished row under the id, or the retained finished row itself without its id, comes
-      // with the in-flight row: that is the overlap, and the rules for the finished row decide.
-      if (entry.recent === null || finishedIds.has(id) || body.requests.some((finished) => sameRow(finished, entry.recent as RecentRequest))) continue;
+      if (entry.recent === null || finishedIds.has(id)) continue;
+      // A row that differs in a recorded field from the retained finished row is another run at
+      // once, whatever else the sweep carries: a copy of the retained row that comes with it does
+      // not say that the two rows are one request.
       if (!lingers(row, entry.recent)) return { restart: true, ambiguous };
+      // The retained finished row itself, carried again, comes with the in-flight row it can be
+      // the in-flight row of: that is the overlap, and the rules for the finished row decide.
+      if (body.requests.some((finished) => sameRow(finished, entry.recent as RecentRequest))) continue;
       ambiguous.add(id);
     }
     for (const row of body.requests) {

@@ -652,6 +652,27 @@ test("an in-flight row that comes with the retained finished row, which carries 
   strictEqual(board.snapshot().entries.find((entry) => entry.key !== "r1")?.mayBeKey, "r1");
 });
 
+test("a copy of the retained finished row does not make a different in-flight row the same request", () => {
+  // The page saw id 1 in flight and retained its finished row, which carries no id. After a
+  // restart the new id 1 has the same start time and another model, and another request sends a
+  // finished row without an id that is the retained row field for field. The copy does not say
+  // that the in-flight row is the retained row's: a row that differs from it in a recorded field
+  // is another run at once, and the new request is shown as in flight.
+  const board = new RequestBoard();
+  const finished = recent(null, { started_at_ms: 1000 });
+  board.ingest({ requests: [], active: [active("r1", { started_at_ms: 1000, completion_tokens: 5 })] }, 100);
+  board.ingest({ requests: [finished], active: [] }, 200);
+  const generation = board.snapshot().generation;
+  strictEqual(board.get("r1")?.state, "finished");
+  board.ingest({ requests: [finished], active: [active("r1", { started_at_ms: 1000, completion_tokens: 5, model: "other" })] }, 300);
+  const snapshot = board.snapshot();
+  strictEqual(snapshot.generation, generation + 1, "the differing in-flight row is another run");
+  strictEqual(board.get("r1")?.state, "active");
+  strictEqual(board.get("r1")?.active?.model, "other");
+  strictEqual(snapshot.entries.length, 2, "nothing of the previous run is kept, and the row the sweep carried is retained");
+  ok(board.resolve(finished) !== null);
+});
+
 test("an in-flight row that differs from the retained finished row in a recorded field is a new run at once", () => {
   const board = new RequestBoard();
   const finished = recent("r1", { started_at_ms: 1000 });
