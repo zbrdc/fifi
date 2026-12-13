@@ -2993,3 +2993,66 @@ fn shared_disk_budget_reopen_retains_unreclaimed_and_incompatible_files_against_
         }
     });
 }
+
+#[test]
+fn retained_path_present_keeps_charge_on_permission_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let parent = dir.path().join("locked");
+    std::fs::create_dir(&parent).expect("parent");
+    let entry = parent.join("entry");
+    std::fs::write(&entry, b"x").expect("entry");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000)).expect("lock parent");
+    assert!(
+        retained_path_present(&entry),
+        "a permission error must keep the charge"
+    );
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))
+        .expect("unlock parent");
+    assert!(retained_path_present(&entry));
+    std::fs::remove_file(&entry).expect("remove entry");
+    assert!(
+        !retained_path_present(&entry),
+        "only NotFound releases the charge"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn purge_keeps_the_root_lock_when_slabs_survive() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("cache");
+    let park = root.join(HONEYCOMB_PARK_SUBDIR);
+    std::fs::create_dir_all(&park).expect("park");
+    std::fs::write(root.join(MARKER_FILE), b"{}").expect("marker");
+    let sweep_lock = park.join(SLAB_SWEEP_LOCK_FILE);
+    std::fs::write(&sweep_lock, b"").expect("sweep lock");
+    std::fs::set_permissions(&sweep_lock, std::fs::Permissions::from_mode(0o600))
+        .expect("sweep lock mode");
+    let slab = park.join("fifi-session-park-test.slab");
+    std::fs::write(&slab, vec![0u8; 16]).expect("slab");
+    std::fs::set_permissions(&park, std::fs::Permissions::from_mode(0o500))
+        .expect("read-only park");
+
+    let report = purge(&root).expect("first purge reports");
+    assert!(!report.errors.is_empty(), "the failed removal is reported");
+    assert!(
+        root.join(LOCK_FILE).exists(),
+        "the root lock must survive a partial purge"
+    );
+    assert!(
+        root.join(MARKER_FILE).exists(),
+        "the cache marker must survive a partial purge"
+    );
+
+    std::fs::set_permissions(&park, std::fs::Permissions::from_mode(0o755)).expect("restore park");
+    let report = purge(&root).expect("second purge");
+    assert_eq!(report.honeycomb_slabs, 1);
+    assert!(
+        !root.join(LOCK_FILE).exists(),
+        "a completed purge removes the root lock"
+    );
+}

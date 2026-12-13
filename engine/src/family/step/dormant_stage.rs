@@ -797,6 +797,8 @@ pub(crate) struct NvmeSpillFile {
     slots: std::collections::BTreeMap<(usize, ChunkId), NvmeSpillSlot>,
     budget: Option<Arc<SharedDiskBudget>>,
     tracked_committed_bytes: u64,
+    /// `(st_dev, st_ino)` of the slab captured from the open file handle.
+    identity: (u64, u64),
     write_bytes: u64,
     read_bytes: u64,
     write_amplification_bytes: u64,
@@ -942,7 +944,7 @@ pub(crate) fn open_locked_slab(
     ensure_owner_only_spill_dir(dir, what)?;
     crate::storage_guard::require_local(dir, what)?;
     let _dir_lock = acquire_dir_sweep_lock(dir, what)?;
-    retry_unlink_obligations(dir)?;
+    retry_unlink_obligations(dir, sweep_prefixes)?;
     let uid = rustix::process::geteuid().as_raw();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -1039,6 +1041,15 @@ pub(crate) fn record_unlink_obligation(
     bytes: u64,
 ) -> Result<(), EngError> {
     let _lock = acquire_dir_sweep_lock(dir, "the unlink ledger")?;
+    record_unlink_obligation_locked(dir, path, bytes)
+}
+
+/// [`record_unlink_obligation`] for a caller that already holds the directory sweep lock.
+pub(crate) fn record_unlink_obligation_locked(
+    dir: &Path,
+    path: &Path,
+    bytes: u64,
+) -> Result<(), EngError> {
     let ledger = dir.join(SLAB_UNLINK_LEDGER_FILE);
     let mut entries = read_unlink_ledger(&ledger)?;
     let identity = backing_identity(path).unwrap_or((0, 0));
@@ -1078,46 +1089,125 @@ pub(crate) fn clear_unlink_obligation(dir: &Path, path: &Path) -> Result<(), Eng
     Ok(())
 }
 
-/// Retries every recorded unlink. Entries whose backing is gone are dropped; a path that now
-/// holds a different inode is treated as reused and dropped without unlinking. The rest stay for
-/// the next attempt. Returns the bytes reclaimed. The caller must hold the directory sweep lock.
+/// Whether `name` is an owned slab candidate for one of `sweep_prefixes`.
 #[cfg(unix)]
-pub(crate) fn retry_unlink_obligations(dir: &Path) -> Result<u64, EngError> {
+fn is_owned_slab_name(name: &str, sweep_prefixes: &[&str]) -> bool {
+    name.ends_with(".slab") && sweep_prefixes.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// Retries recorded unlinks. Only an owned, no-follow, exclusively locked directory entry whose
+/// name matches `sweep_prefixes` can be a deletion candidate; the ledger supplies the expected
+/// identity and byte charge, never a deletion path. An entry whose path is outside `dir`, is not
+/// an owned slab name, or names a different inode is dropped without touching the path. A path
+/// held by another process stays recorded for the next attempt. Returns the bytes reclaimed.
+/// The caller must hold the directory sweep lock.
+#[cfg(unix)]
+pub(crate) fn retry_unlink_obligations(
+    dir: &Path,
+    sweep_prefixes: &[&str],
+) -> Result<u64, EngError> {
+    use std::collections::HashMap;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
     let ledger = dir.join(SLAB_UNLINK_LEDGER_FILE);
     if !ledger.exists() {
         return Ok(0);
     }
     let entries = read_unlink_ledger(&ledger)?;
-    let mut kept = Vec::new();
-    let mut reclaimed = 0u64;
+    if entries.is_empty() {
+        let _ = std::fs::remove_file(&ledger);
+        return Ok(0);
+    }
+
+    // The ledger is only a veto: discard every record that cannot name an owned slab directly
+    // inside `dir`. Such a record must never be able to select a path for deletion.
+    let mut pending: HashMap<PathBuf, UnlinkObligation> = HashMap::new();
     for entry in entries {
-        match backing_identity(&entry.path) {
-            Some((dev, ino)) => {
-                if entry.dev == 0 && entry.ino == 0 {
-                    // The identity was unavailable when the obligation was recorded. Refusing to
-                    // unlink is safer than deleting a path that may have been reused.
-                    kept.push(entry);
-                } else if dev != entry.dev || ino != entry.ino {
-                    // The path was reused by a different backing. Do not unlink the live file;
-                    // the original obligation no longer has a pathname to reclaim.
-                    continue;
-                } else {
-                    match std::fs::remove_file(&entry.path) {
-                        Ok(()) => reclaimed += entry.bytes,
-                        Err(_) if !entry.path.exists() => reclaimed += entry.bytes,
-                        Err(_) => kept.push(entry),
-                    }
-                }
+        let name_ok = entry
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| is_owned_slab_name(name, sweep_prefixes));
+        if entry.path.parent() == Some(dir) && name_ok {
+            pending.insert(entry.path.clone(), entry);
+        }
+    }
+
+    let mut reclaimed = 0u64;
+    let uid = rustix::process::geteuid().as_raw();
+    let directory = match std::fs::read_dir(dir) {
+        Ok(directory) => directory,
+        Err(e) => {
+            return Err(EngError::Checkpoint(format!(
+                "reading the slab directory {}: {e}",
+                dir.display()
+            )));
+        }
+    };
+    for entry in directory.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name == SLAB_SWEEP_LOCK_FILE || name == SLAB_UNLINK_LEDGER_FILE {
+            continue;
+        }
+        if !is_owned_slab_name(name, sweep_prefixes) {
+            continue;
+        }
+        let path = entry.path();
+        let Some(obligation) = pending.remove(&path) else {
+            continue;
+        };
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            )
+            .open(&path)
+        else {
+            pending.insert(path, obligation);
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            pending.insert(path, obligation);
+            continue;
+        };
+        if !meta.is_file() || meta.uid() != uid {
+            pending.insert(path, obligation);
+            continue;
+        }
+        if rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
+            // A live owner holds this slab. The obligation stays; the next retry rechecks it.
+            pending.insert(path, obligation);
+            continue;
+        }
+        if obligation.dev == 0 && obligation.ino == 0 {
+            // The original identity was unavailable; refuse to unlink a path that may be reused.
+            pending.insert(path, obligation);
+            continue;
+        }
+        if (meta.dev(), meta.ino()) != (obligation.dev, obligation.ino) {
+            // The path was reused by a different backing. Drop the stale obligation; the live
+            // file is not a deletion candidate.
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => reclaimed = reclaimed.saturating_add(obligation.bytes),
+            Err(_) => {
+                pending.insert(path, obligation);
             }
-            None => {
-                if !entry.path.exists() {
-                    reclaimed += entry.bytes;
-                } else {
-                    // The file exists but its identity is unavailable; refusing to unlink is
-                    // safer than deleting a path that may have been reused.
-                    kept.push(entry);
-                }
+        }
+    }
+
+    let mut kept = Vec::new();
+    for (path, obligation) in pending {
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                reclaimed = reclaimed.saturating_add(obligation.bytes);
             }
+            _ => kept.push(obligation),
         }
     }
     if kept.is_empty() {
@@ -1126,6 +1216,26 @@ pub(crate) fn retry_unlink_obligations(dir: &Path) -> Result<u64, EngError> {
         write_unlink_ledger(&ledger, &kept)?;
     }
     Ok(reclaimed)
+}
+
+/// Validates the unlink ledger without changing it. A corrupt ledger, or one that names a path
+/// outside `dir`, fails closed so a purge cannot act on an unowned record.
+#[cfg(unix)]
+pub(crate) fn validate_unlink_ledger(dir: &Path) -> Result<(), EngError> {
+    let ledger = dir.join(SLAB_UNLINK_LEDGER_FILE);
+    if !ledger.exists() {
+        return Ok(());
+    }
+    for entry in read_unlink_ledger(&ledger)? {
+        if entry.path.parent() != Some(dir) {
+            return Err(EngError::Checkpoint(format!(
+                "the unlink ledger {} names a path outside {}",
+                ledger.display(),
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The device and inode of the backing at `path`, or `None` when it cannot be read.
@@ -1375,6 +1485,12 @@ impl NvmeSpillFile {
             },
             "dormant NVMe spill directory",
         )?;
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            file.metadata()
+                .map(|meta| (meta.dev(), meta.ino()))
+                .unwrap_or((0, 0))
+        };
         let (mut direct_file, mut direct_io_report) =
             open_slab_direct_rw(&path, &file, direct_io_req);
         let aligned_slot_stride_bytes = if direct_file.is_some() && direct_io_report.active {
@@ -1439,6 +1555,7 @@ impl NvmeSpillFile {
             slots: std::collections::BTreeMap::new(),
             budget,
             tracked_committed_bytes: 0,
+            identity,
             write_bytes: 0,
             read_bytes: 0,
             write_amplification_bytes: 0,
@@ -2138,6 +2255,17 @@ impl Drop for NvmeSpillFile {
             if unlinked {
                 let _ = clear_unlink_obligation(dir, &self.path);
             } else {
+                if let Some(ref budget) = self.budget
+                    && self.tracked_committed_bytes > 0
+                {
+                    // Keep the charge until an admission or snapshot observes that this exact
+                    // backing is gone. The ledger only records the path, never a byte credit.
+                    budget.record_failed_unlink(
+                        &self.path,
+                        self.tracked_committed_bytes,
+                        self.identity,
+                    );
+                }
                 let _ = record_unlink_obligation(dir, &self.path, file_bytes);
             }
         }
@@ -4821,7 +4949,7 @@ mod tests {
         std::fs::rename(&path, &moved).expect("rename");
         std::fs::write(&path, vec![2u8; 64]).expect("reused slab");
         let _lock = acquire_dir_sweep_lock(root, "test").expect("lock");
-        assert_eq!(retry_unlink_obligations(root).expect("retry"), 0);
+        assert_eq!(retry_unlink_obligations(root, &["s"]).expect("retry"), 0);
         assert!(path.exists(), "a reused slab path must survive");
         assert!(
             moved.exists(),
@@ -4997,6 +5125,108 @@ mod tests {
             );
             let _ = std::fs::remove_file(&leaked_path);
         }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unlink_retry_never_removes_a_path_outside_the_spill_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("spill");
+        std::fs::create_dir_all(&root).expect("spill dir");
+        let outside = dir.path().join("outside.slab");
+        std::fs::write(&outside, vec![7u8; 64]).expect("outside slab");
+        record_unlink_obligation(&root, &outside, 64).expect("record");
+        let _lock = acquire_dir_sweep_lock(&root, "test").expect("lock");
+        assert_eq!(
+            retry_unlink_obligations(&root, &["fifi-dormant-"]).expect("retry"),
+            0
+        );
+        assert!(
+            outside.exists(),
+            "a ledger record must never select a path outside the spill directory"
+        );
+        assert!(
+            !root
+                .join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE)
+                .exists(),
+            "the unowned record is dropped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlink_retry_does_not_remove_a_live_locked_slab() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let path = root.join("fifi-dormant-live.slab");
+        std::fs::write(&path, vec![0u8; 32]).expect("slab");
+        record_unlink_obligation(root, &path, 32).expect("record");
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .expect("holder");
+        rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive).expect("holder lock");
+        let _lock = acquire_dir_sweep_lock(root, "test").expect("lock");
+        assert_eq!(
+            retry_unlink_obligations(root, &["fifi-dormant-"]).expect("retry"),
+            0
+        );
+        assert!(path.exists(), "a slab held by a live owner must survive");
+        assert!(
+            root.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE)
+                .exists(),
+            "the obligation stays recorded for the next attempt"
+        );
+        drop(holder);
+        assert_eq!(
+            retry_unlink_obligations(root, &["fifi-dormant-"]).expect("retry"),
+            32
+        );
+        assert!(!path.exists(), "the unlocked slab is reclaimed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_unlink_charge_is_released_after_the_backing_disappears() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("spill");
+        let budget = SharedDiskBudget::partition(1 << 20, Some(1 << 20), false);
+        let path = {
+            let mut spill = NvmeSpillFile::open_with_budget(
+                &root,
+                9,
+                4096,
+                None,
+                Some(budget.clone()),
+                DirectIoRequest::DefaultOff,
+            )
+            .expect("spill");
+            spill
+                .write_block(0, [1u8; 32], 1, &[0u8; 64], &[2u8; 32])
+                .expect("write");
+            let path = spill.path().to_path_buf();
+            spill.set_inject_unlink_failure(true);
+            path
+        };
+        assert!(path.exists(), "the failed unlink leaves the slab in place");
+        let charged = budget.snapshot().honeycomb_used_bytes;
+        assert!(charged > 0, "the failed unlink retains its budget charge");
+        assert_eq!(
+            budget.snapshot().honeycomb_used_bytes,
+            charged,
+            "the charge stays while the backing is present"
+        );
+        std::fs::remove_file(&path).expect("external cleanup");
+        assert_eq!(
+            budget.snapshot().honeycomb_used_bytes,
+            0,
+            "a later snapshot releases the charge once the backing is gone"
+        );
     }
 }
 

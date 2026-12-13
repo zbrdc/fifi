@@ -654,14 +654,24 @@ impl State {
         let mut bytes = 0u64;
         for (path, size) in self.retained_foreign.drain(..) {
             // `symlink_metadata` does not follow a retained symlink: a dangling symlink still
-            // occupies a directory entry and must keep its charge until it is removed.
-            if std::fs::symlink_metadata(&path).is_ok() {
+            // occupies a directory entry and must keep its charge until it is removed. Only
+            // `NotFound` proves the path is gone; permission and I/O errors keep the charge.
+            if retained_path_present(&path) {
                 bytes = bytes.saturating_add(size);
                 kept.push((path, size));
             }
         }
         self.retained_foreign = kept;
         self.retained_foreign_bytes = bytes;
+    }
+}
+
+/// Whether a retained foreign path still occupies a directory entry. Only `NotFound` proves it
+/// is gone; permission and I/O errors retain the charge rather than silently dropping it.
+fn retained_path_present(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
 }
 
@@ -4419,34 +4429,61 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
         }
     }
     #[cfg(unix)]
+    let park_path = dir.join(HONEYCOMB_PARK_SUBDIR);
+    #[cfg(unix)]
+    let mut park_holds_payload = false;
+    #[cfg(unix)]
     if let Some(park) = honeycomb.take() {
         let HoneycombPurge { sweep, slabs } = park;
         for (path, file, bytes) in slabs {
-            match std::fs::remove_file(&path) {
+            let removal = std::fs::remove_file(&path);
+            drop(file);
+            match removal {
                 Ok(()) => {
                     report.honeycomb_slabs += 1;
                     report.honeycomb_bytes += bytes;
                 }
-                Err(e) => report
-                    .errors
-                    .push(format!("removing {}: {e}", path.display())),
+                Err(e) => {
+                    report
+                        .errors
+                        .push(format!("removing {}: {e}", path.display()));
+                    // The file still holds physical blocks. Publish the obligation while the
+                    // sweep lock is held; a publication failure is reported separately and never
+                    // replaces the per-file removal error.
+                    if let Err(record) =
+                        crate::family::step::dormant_stage::record_unlink_obligation_locked(
+                            &park_path, &path, bytes,
+                        )
+                    {
+                        report.errors.push(format!(
+                            "recording the unlink obligation for {}: {}",
+                            path.display(),
+                            record.describe()
+                        ));
+                    }
+                }
             }
-            drop(file);
-        }
-        // Clear ledger entries whose files the removal loop just deleted; entries whose files
-        // survived stay recorded for the next open.
-        let park_path = dir.join(HONEYCOMB_PARK_SUBDIR);
-        if let Err(e) = crate::family::step::dormant_stage::retry_unlink_obligations(&park_path) {
-            report.errors.push(format!(
-                "retrying unlink obligations in {}: {}",
-                park_path.display(),
-                e.describe()
-            ));
         }
         // Keep the sweep-lock inode and the directory: they remain the authoritative
         // synchronization point for a concurrent slab opener. Removing the lock file while
         // holding it would let a new process create a different lock and race the deletion.
+        park_holds_payload = std::fs::read_dir(&park_path)
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else {
+                        return true;
+                    };
+                    name != SLAB_SWEEP_LOCK_FILE && name != SLAB_UNLINK_LEDGER_FILE
+                })
+            })
+            .unwrap_or(true);
         drop(sweep);
+    }
+    if park_holds_payload {
+        // Slabs survived this purge. Keep the cache marker and the root lock so a second purge
+        // can take the root lock and retry after the operator restores permissions.
+        return Ok(report);
     }
     if marker.exists() {
         std::fs::remove_file(&marker).map_err(|e| io_err("removing the cache marker", e))?;
@@ -4493,8 +4530,7 @@ fn inspect_honeycomb_park(dir: &Path) -> Result<Option<HoneycombPurge>, String> 
         "the Honeycomb cache directory",
     )
     .map_err(|e| e.describe())?;
-    crate::family::step::dormant_stage::retry_unlink_obligations(&park)
-        .map_err(|e| e.describe())?;
+    crate::family::step::dormant_stage::validate_unlink_ledger(&park).map_err(|e| e.describe())?;
     let uid = rustix::process::geteuid().as_raw();
     let mut slabs = Vec::new();
     for entry in
@@ -4655,6 +4691,14 @@ impl TierDiskAccounting {
     }
 }
 
+#[derive(Debug)]
+struct FailedUnlinkCharge {
+    path: PathBuf,
+    bytes: u64,
+    dev: u64,
+    ino: u64,
+}
+
 #[derive(Default, Debug)]
 struct SharedDiskBudgetInner {
     total_quota_bytes: u64,
@@ -4662,6 +4706,10 @@ struct SharedDiskBudgetInner {
     honeycomb: TierDiskAccounting,
     active_reader_refs: HashMap<SharedDiskResource, usize>,
     kv_root_committed: HashMap<[u8; 32], u64>,
+    /// Honeycomb charges retained after a failed unlink, keyed by the backing identity captured
+    /// when the spill file was opened. They are reconciled on admission and snapshot; the
+    /// on-disk ledger never supplies a byte credit.
+    failed_unlinks: Vec<FailedUnlinkCharge>,
 }
 
 impl SharedDiskBudgetInner {
@@ -4676,6 +4724,37 @@ impl SharedDiskBudgetInner {
         self.kv_disk
             .total_reserved_or_used()
             .saturating_add(self.honeycomb.total_reserved_or_used())
+    }
+
+    /// Releases failed-unlink charges whose original backing is observably gone. A reused path
+    /// or an unreadable path keeps its charge: only `NotFound` proves the original inode was
+    /// removed from the directory.
+    fn reconcile_failed_unlinks(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+
+        if self.failed_unlinks.is_empty() {
+            return;
+        }
+        let mut kept = Vec::new();
+        let mut release = 0u64;
+        for charge in self.failed_unlinks.drain(..) {
+            match std::fs::symlink_metadata(&charge.path) {
+                Ok(meta) if (meta.dev(), meta.ino()) == (charge.dev, charge.ino) => {
+                    kept.push(charge);
+                }
+                // A different inode at the path does not prove the original inode is gone (it
+                // may have been renamed), so the charge stays.
+                Ok(_) => kept.push(charge),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    release = release.saturating_add(charge.bytes);
+                }
+                Err(_) => kept.push(charge),
+            }
+        }
+        self.failed_unlinks = kept;
+        if release > 0 {
+            self.honeycomb.release_committed(release);
+        }
     }
 }
 
@@ -4837,6 +4916,7 @@ impl SharedDiskBudget {
                 },
                 active_reader_refs: HashMap::new(),
                 kv_root_committed: HashMap::new(),
+                failed_unlinks: Vec::new(),
             }),
         })
     }
@@ -4856,6 +4936,7 @@ impl SharedDiskBudget {
                 },
                 active_reader_refs: HashMap::new(),
                 kv_root_committed: HashMap::new(),
+                failed_unlinks: Vec::new(),
             }),
         })
     }
@@ -4866,6 +4947,21 @@ impl SharedDiskBudget {
 
     pub(crate) fn honeycomb_quota_bytes(&self) -> u64 {
         self.lock().honeycomb.quota_bytes
+    }
+
+    /// Records a Honeycomb charge retained after a failed unlink. The identity comes from the
+    /// file handle captured at open, so a later reconciliation cannot credit a reused path.
+    pub(crate) fn record_failed_unlink(&self, path: &Path, bytes: u64, identity: (u64, u64)) {
+        if bytes == 0 || identity == (0, 0) {
+            return;
+        }
+        let mut inner = self.lock();
+        inner.failed_unlinks.push(FailedUnlinkCharge {
+            path: path.to_path_buf(),
+            bytes,
+            dev: identity.0,
+            ino: identity.1,
+        });
     }
 
     /// Atomically reserves `bytes` of in-flight write credit on `tier` after verifying both the
@@ -4893,6 +4989,7 @@ impl SharedDiskBudget {
         bytes: u64,
     ) -> Result<DiskWriteReservation, DiskReservationErr> {
         let mut inner = self.lock();
+        inner.reconcile_failed_unlinks();
         let total_quota = inner.total_quota_bytes;
         let combined_used = inner.combined_used_and_inflight();
         let tier_quota = match tier {
@@ -5093,7 +5190,8 @@ impl SharedDiskBudget {
     }
 
     pub(crate) fn snapshot(&self) -> SharedDiskBudgetSnapshot {
-        let inner = self.lock();
+        let mut inner = self.lock();
+        inner.reconcile_failed_unlinks();
         SharedDiskBudgetSnapshot {
             total_quota_bytes: inner.total_quota_bytes,
             kv_disk_quota_bytes: inner.kv_disk.quota_bytes,
