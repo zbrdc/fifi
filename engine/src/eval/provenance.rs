@@ -230,6 +230,179 @@ pub struct RunResults {
     pub documents: Vec<super::metrics::DocumentMetrics>,
 }
 
+/// The declared comparison mode of the governed comparison entry point.
+///
+/// A same-model engine comparison must share the model and tokenizer identity,
+/// because a silent mismatch there is most easily mistaken for a real engine
+/// difference. A cross-model comparison is legal but must be declared, and its
+/// token-denominated metrics are defined only over one tokenizer. There is no
+/// default mode: an undeclared comparison is not valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComparisonMode {
+    SameModel,
+    CrossModel,
+}
+
+impl ComparisonMode {
+    /// Parses the `--mode` value; there is no default.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "same-model" => Ok(Self::SameModel),
+            "cross-model" => Ok(Self::CrossModel),
+            other => Err(format!(
+                "--mode must be same-model or cross-model, got '{other}'; an undeclared comparison is not a valid default"
+            )),
+        }
+    }
+
+    /// The wire name of the mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SameModel => "same-model",
+            Self::CrossModel => "cross-model",
+        }
+    }
+}
+
+/// Whether the paired metric is denominated in tokens rather than bytes.
+fn is_token_denominated(metric: &str) -> bool {
+    matches!(metric, "mean_nll_nats" | "perplexity")
+}
+
+/// The compatibility boundary of the governed comparison entry point.
+///
+/// Every check here is a refusal, not a repair: two runs are comparable only
+/// when they scored the same corpus with the same scoring policy over the same
+/// effective per-document coverage, and their declared mode states what may
+/// differ. The policy's numeric fields and `include_prompt_logprobs` determine
+/// which bytes are scored, so they are compared and not merely reported.
+pub fn check_comparison_compatibility(
+    reference: &RunResults,
+    candidate: &RunResults,
+    metric: &str,
+    mode: ComparisonMode,
+) -> Result<(), String> {
+    let matched = [
+        (
+            "corpus id",
+            reference.run.corpus.corpus_id.clone(),
+            candidate.run.corpus.corpus_id.clone(),
+        ),
+        (
+            "corpus version",
+            reference.run.corpus.version.clone(),
+            candidate.run.corpus.version.clone(),
+        ),
+        (
+            "corpus documents digest",
+            reference.run.corpus.documents_digest.clone(),
+            candidate.run.corpus.documents_digest.clone(),
+        ),
+        (
+            "split",
+            reference.run.corpus.split.clone(),
+            candidate.run.corpus.split.clone(),
+        ),
+        (
+            "representation",
+            reference.run.scoring_policy.representation.clone(),
+            candidate.run.scoring_policy.representation.clone(),
+        ),
+        (
+            "denominator",
+            reference.run.scoring_policy.denominator.clone(),
+            candidate.run.scoring_policy.denominator.clone(),
+        ),
+    ];
+    for (name, left, right) in matched {
+        if left != right {
+            return Err(format!(
+                "the runs are not matched: the {name} is '{left}' in the reference and '{right}' in the candidate"
+            ));
+        }
+    }
+    let policy = [
+        (
+            "window_tokens",
+            reference.run.scoring_policy.window_tokens,
+            candidate.run.scoring_policy.window_tokens,
+        ),
+        (
+            "carry_tokens",
+            reference.run.scoring_policy.carry_tokens,
+            candidate.run.scoring_policy.carry_tokens,
+        ),
+        (
+            "top_n",
+            reference.run.scoring_policy.top_n,
+            candidate.run.scoring_policy.top_n,
+        ),
+    ];
+    for (name, left, right) in policy {
+        if left != right {
+            return Err(format!(
+                "the runs are not matched: the scoring policy {name} is {left} in the reference and {right} in the candidate; these fields determine which bytes are scored"
+            ));
+        }
+    }
+    if reference.run.scoring_policy.include_prompt_logprobs
+        != candidate.run.scoring_policy.include_prompt_logprobs
+    {
+        return Err(
+            "the runs are not matched: include_prompt_logprobs differs between the reference and the candidate; it changes which tokens are scored"
+                .to_string(),
+        );
+    }
+    match mode {
+        ComparisonMode::SameModel => {
+            let (Some(left), Some(right)) = (
+                reference.run.model.sha256.as_deref(),
+                candidate.run.model.sha256.as_deref(),
+            ) else {
+                return Err(
+                    "a same-model comparison requires both runs to record the model sha256; it is missing on one side"
+                        .to_string(),
+                );
+            };
+            if left != right {
+                return Err(format!(
+                    "a same-model comparison requires the same model: the reference model is {left} and the candidate model is {right}"
+                ));
+            }
+            let (Some(left), Some(right)) = (
+                reference.run.tokenizer.sha256.as_deref(),
+                candidate.run.tokenizer.sha256.as_deref(),
+            ) else {
+                return Err(
+                    "a same-model comparison requires both runs to record the tokenizer sha256; it is missing on one side"
+                        .to_string(),
+                );
+            };
+            if left != right {
+                return Err(format!(
+                    "a same-model comparison requires the same tokenizer: the reference tokenizer is {left} and the candidate tokenizer is {right}"
+                ));
+            }
+        }
+        ComparisonMode::CrossModel => {
+            let same_tokenizer = match (
+                reference.run.tokenizer.sha256.as_deref(),
+                candidate.run.tokenizer.sha256.as_deref(),
+            ) {
+                (Some(left), Some(right)) => left == right,
+                _ => false,
+            };
+            if is_token_denominated(metric) && !same_tokenizer {
+                return Err(format!(
+                    "the metric '{metric}' is denominated in tokens and the runs do not share a tokenizer; a token-denominated comparison across tokenizers is not defined — compare a byte-denominated metric (bpb, bpb_scored) or declare a same-model comparison over one tokenizer"
+                ));
+            }
+        }
+    }
+    super::stats::check_scoring_coverage(&reference.documents, &candidate.documents)
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +485,196 @@ mod tests {
         let mut missing_policy = record();
         missing_policy.numerical_policy = serde_json::Value::Null;
         assert!(missing_policy.verify().is_err());
+    }
+
+    use crate::eval::metrics::DocumentMetrics;
+
+    fn results(record: RunRecord) -> RunResults {
+        RunResults {
+            run: record,
+            documents: vec![
+                DocumentMetrics::from_nll(
+                    "doc-1",
+                    "general_text",
+                    "qualification",
+                    None,
+                    21,
+                    20,
+                    120,
+                    110,
+                    10.0,
+                    None,
+                    1,
+                )
+                .expect("document"),
+                DocumentMetrics::from_nll(
+                    "doc-2",
+                    "general_text",
+                    "qualification",
+                    None,
+                    31,
+                    30,
+                    220,
+                    210,
+                    20.0,
+                    None,
+                    1,
+                )
+                .expect("document"),
+            ],
+        }
+    }
+
+    /// The mode is declared and has no default: an undeclared comparison is
+    /// not a valid comparison.
+    #[test]
+    fn comparison_modes_are_declared_and_have_no_default() {
+        assert_eq!(
+            ComparisonMode::parse("same-model").expect("mode"),
+            ComparisonMode::SameModel
+        );
+        assert_eq!(
+            ComparisonMode::parse("cross-model").expect("mode"),
+            ComparisonMode::CrossModel
+        );
+        let error = ComparisonMode::parse("auto").expect_err("there is no default mode");
+        assert!(error.contains("undeclared"), "{error}");
+        assert!(ComparisonMode::parse("").is_err());
+    }
+
+    /// A same-model comparison is the strict mode: model and tokenizer identity
+    /// are enforced, and a missing identity cannot establish it.
+    #[test]
+    fn a_same_model_comparison_requires_model_and_tokenizer_identity() {
+        let reference = results(record());
+        let candidate = results(record());
+        check_comparison_compatibility(&reference, &candidate, "bpb", ComparisonMode::SameModel)
+            .expect("the same model and tokenizer compare");
+
+        let mut other_model = results(record());
+        other_model.run.model.sha256 = Some("d".repeat(64));
+        let error = check_comparison_compatibility(
+            &reference,
+            &other_model,
+            "bpb",
+            ComparisonMode::SameModel,
+        )
+        .expect_err("a different model must refuse");
+        assert!(error.contains("same model"), "{error}");
+
+        let mut other_tokenizer = results(record());
+        other_tokenizer.run.tokenizer.sha256 = Some("e".repeat(64));
+        assert!(
+            check_comparison_compatibility(
+                &reference,
+                &other_tokenizer,
+                "bpb",
+                ComparisonMode::SameModel
+            )
+            .is_err(),
+            "a different tokenizer must refuse"
+        );
+
+        let mut unknown_model = results(record());
+        unknown_model.run.model.sha256 = None;
+        assert!(
+            check_comparison_compatibility(
+                &reference,
+                &unknown_model,
+                "bpb",
+                ComparisonMode::SameModel
+            )
+            .is_err(),
+            "a missing model identity must refuse"
+        );
+    }
+
+    /// A cross-model comparison is legal once declared, but a token-denominated
+    /// metric is not defined across tokenizers; byte-denominated metrics are.
+    #[test]
+    fn a_cross_model_comparison_refuses_token_metrics_across_tokenizers() {
+        let reference = results(record());
+        let mut other = results(record());
+        other.run.model.sha256 = Some("d".repeat(64));
+        other.run.tokenizer.sha256 = Some("e".repeat(64));
+        let error = check_comparison_compatibility(
+            &reference,
+            &other,
+            "perplexity",
+            ComparisonMode::CrossModel,
+        )
+        .expect_err("a token metric across tokenizers must refuse");
+        assert!(error.contains("token"), "{error}");
+        check_comparison_compatibility(&reference, &other, "bpb", ComparisonMode::CrossModel)
+            .expect("a byte metric across models is legal once declared");
+    }
+
+    /// Every policy field that determines which bytes are scored is compared,
+    /// not merely reported.
+    #[test]
+    fn the_comparison_gate_enforces_every_scoring_policy_field() {
+        let mutate = |field: &str| -> RunResults {
+            let mut candidate = results(record());
+            match field {
+                "window_tokens" => candidate.run.scoring_policy.window_tokens = 4096,
+                "carry_tokens" => candidate.run.scoring_policy.carry_tokens = 0,
+                "top_n" => candidate.run.scoring_policy.top_n = 5,
+                "include_prompt_logprobs" => {
+                    candidate.run.scoring_policy.include_prompt_logprobs = true
+                }
+                _ => unreachable!(),
+            }
+            candidate
+        };
+        for field in [
+            "window_tokens",
+            "carry_tokens",
+            "top_n",
+            "include_prompt_logprobs",
+        ] {
+            let reference = results(record());
+            let candidate = mutate(field);
+            let error = check_comparison_compatibility(
+                &reference,
+                &candidate,
+                "bpb",
+                ComparisonMode::CrossModel,
+            )
+            .expect_err("a differing policy field must refuse");
+            assert!(error.contains(field), "{field}: {error}");
+        }
+    }
+
+    /// The effective per-document coverage is compared: a different scored byte
+    /// count is refused even when every denominator label matches.
+    #[test]
+    fn the_comparison_gate_compares_effective_per_document_coverage() {
+        let reference = results(record());
+        let mut candidate = results(record());
+        candidate.documents[1].scored_bytes -= 1;
+        let error = check_comparison_compatibility(
+            &reference,
+            &candidate,
+            "bpb",
+            ComparisonMode::SameModel,
+        )
+        .expect_err("a different scored byte count must refuse");
+        assert!(error.contains("coverage"), "{error}");
+    }
+
+    /// An incompatible provenance field is refused at the boundary.
+    #[test]
+    fn an_incompatible_provenance_field_is_refused() {
+        let reference = results(record());
+        let mut candidate = results(record());
+        candidate.run.corpus.documents_digest = "f".repeat(64);
+        let error = check_comparison_compatibility(
+            &reference,
+            &candidate,
+            "bpb",
+            ComparisonMode::SameModel,
+        )
+        .expect_err("a different corpus digest must refuse");
+        assert!(error.contains("corpus documents digest"), "{error}");
     }
 }

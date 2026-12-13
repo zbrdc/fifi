@@ -11,6 +11,8 @@
 //!   share of flipped means at least as extreme as the observed one.
 //! - [`holm`] adjusts a family of p-values for multiple comparisons.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::metrics::DocumentMetrics;
@@ -179,6 +181,65 @@ pub fn paired_deltas(
 }
 
 /// Resamples the document deltas and returns the percentile bootstrap of their mean.
+/// The effective scoring coverage of two paired runs: every document must have
+/// been scored over the same bytes and tokens on both sides.
+///
+/// Matching denominator strings or policy fields do not establish this; the
+/// per-document counts do. A document present on one side only, a duplicated id
+/// within one run, or any difference in scored bytes, scored tokens or document
+/// bytes is refused, naming the document.
+pub fn check_scoring_coverage(
+    reference: &[DocumentMetrics],
+    candidate: &[DocumentMetrics],
+) -> EvalResult<()> {
+    fn index(documents: &[DocumentMetrics]) -> EvalResult<BTreeMap<&str, &DocumentMetrics>> {
+        let mut index = BTreeMap::new();
+        for document in documents {
+            if index
+                .insert(document.document_id.as_str(), document)
+                .is_some()
+            {
+                return Err(EvalError(format!(
+                    "document {} appears more than once in one run",
+                    document.document_id
+                )));
+            }
+        }
+        Ok(index)
+    }
+    let left = index(reference)?;
+    let right = index(candidate)?;
+    for (id, document) in &left {
+        let Some(other) = right.get(id) else {
+            return Err(EvalError(format!(
+                "document {id} was scored by the reference but not by the candidate"
+            )));
+        };
+        if document.scored_bytes != other.scored_bytes
+            || document.scored_tokens != other.scored_tokens
+            || document.document_bytes != other.document_bytes
+        {
+            return Err(EvalError(format!(
+                "document {id} was scored over {} of {} bytes in {} scored tokens by the reference and {} of {} bytes in {} scored tokens by the candidate; the effective scoring coverage differs",
+                document.scored_bytes,
+                document.document_bytes,
+                document.scored_tokens,
+                other.scored_bytes,
+                other.document_bytes,
+                other.scored_tokens
+            )));
+        }
+    }
+    for id in right.keys() {
+        if !left.contains_key(id) {
+            return Err(EvalError(format!(
+                "document {id} was scored by the candidate but not by the reference"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn bootstrap(deltas: &[f64], draws: usize, seed: u64) -> EvalResult<Bootstrap> {
     if deltas.is_empty() {
         return Err(EvalError(
@@ -369,6 +430,48 @@ mod tests {
             1,
         )
         .expect("document")
+    }
+
+    /// The effective coverage check compares the scored bytes and tokens per
+    /// document, not the denominator label: matching labels with different
+    /// scored sets are refused, and so is a document present on one side only.
+    #[test]
+    fn the_coverage_check_refuses_unequal_scored_sets_and_one_sided_documents() {
+        let reference = vec![document("a", 0.5, 100), document("b", 0.7, 100)];
+        let candidate = vec![document("a", 0.5, 100), document("b", 0.7, 100)];
+        check_scoring_coverage(&reference, &candidate).expect("equal coverage");
+
+        let unequal_bytes = vec![document("a", 0.5, 100), document("b", 0.7, 101)];
+        let error = check_scoring_coverage(&reference, &unequal_bytes)
+            .expect_err("a different scored byte count must refuse");
+        assert!(error.to_string().contains("document b"), "{error}");
+
+        let same_bytes_fewer_tokens = DocumentMetrics::new(
+            "b",
+            "code",
+            "qualification",
+            Some("en".to_string()),
+            100,
+            98,
+            100,
+            99,
+            7.0,
+            None,
+            1,
+        )
+        .expect("document");
+        let fewer_tokens = vec![document("a", 0.5, 100), same_bytes_fewer_tokens];
+        assert!(
+            check_scoring_coverage(&reference, &fewer_tokens).is_err(),
+            "a different scored token count must refuse"
+        );
+
+        let one_sided = vec![document("a", 0.5, 100)];
+        assert!(check_scoring_coverage(&reference, &one_sided).is_err());
+        assert!(check_scoring_coverage(&one_sided, &reference).is_err());
+
+        let duplicated = vec![document("a", 0.5, 100), document("a", 0.5, 100)];
+        assert!(check_scoring_coverage(&duplicated, &reference).is_err());
     }
 
     #[test]

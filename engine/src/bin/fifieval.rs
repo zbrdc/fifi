@@ -8,8 +8,8 @@
 //!   fifieval corpus verify DIR [--json]
 //!   fifieval corpus decontaminate TARGET_DIR --against DIR [--width N] [--threshold T]
 //!   fifieval run --base-url URL --model NAME --corpus DIR --out DIR [options]
-//!   fifieval compare REF_DIR CAND_DIR --out FILE [--draws N] [--seed N]
-//!                          [--metric bpb] [--margin X] [--alpha A]
+//!   fifieval compare REF_DIR CAND_DIR --out FILE --mode same-model|cross-model
+//!                          [--draws N] [--seed N] [--metric bpb] [--margin X] [--alpha A]
 //!   fifieval scorecard RUN_DIR... --out FILE [--markdown FILE]
 //!   fifieval pareto POINTS_JSON --out FILE
 //!   fifieval hash FILE...
@@ -28,7 +28,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use fifi::eval::corpus::{self, DocumentRecord};
 use fifi::eval::metrics::{self, DocumentMetrics};
 use fifi::eval::provenance::{
-    CorpusRef, EngineRef, ModelRef, RunRecord, RunResults, ScoringPolicy, ShardRef, TokenizerRef,
+    ComparisonMode, CorpusRef, EngineRef, ModelRef, RunRecord, RunResults, ScoringPolicy, ShardRef,
+    TokenizerRef, check_comparison_compatibility,
 };
 use fifi::eval::scorecard::{self, ParetoPoint, Scorecard};
 use fifi::eval::stats;
@@ -93,8 +94,8 @@ fn usage_text() -> &'static str {
              [--run-id ID] [--concurrency N] [--note TEXT] [--verbose]
              [--shard INDEX/COUNT] [--resume]
   fifieval merge SHARD_DIR... --out DIR [--run-id ID]
-  fifieval compare REF_DIR CAND_DIR --out FILE [--draws N] [--seed N]
-             [--metric bpb|bpb_scored|mean_nll_nats|perplexity]
+  fifieval compare REF_DIR CAND_DIR --out FILE --mode same-model|cross-model
+             [--draws N] [--seed N] [--metric bpb|bpb_scored|mean_nll_nats|perplexity]
              [--margin X] [--alpha A]
   fifieval scorecard RUN_DIR... --out FILE [--markdown FILE]
   fifieval pareto POINTS_JSON --out FILE
@@ -1580,7 +1581,7 @@ fn merge_command(args: &[String]) -> Result<(), String> {
 fn compare_command(args: &[String]) -> Result<(), String> {
     let parsed = parse(
         args,
-        &["out", "draws", "seed", "metric", "margin", "alpha"],
+        &["out", "draws", "seed", "metric", "margin", "alpha", "mode"],
         &[],
     )?;
     let reference_dir = positional_dir(&parsed, 0)?;
@@ -1604,49 +1605,8 @@ fn compare_command(args: &[String]) -> Result<(), String> {
     let candidate = load_run(&candidate_dir)?;
     reference.run.verify().map_err(|error| error.to_string())?;
     candidate.run.verify().map_err(|error| error.to_string())?;
-    let matched = [
-        (
-            "corpus id",
-            reference.run.corpus.corpus_id.clone(),
-            candidate.run.corpus.corpus_id.clone(),
-        ),
-        (
-            "corpus version",
-            reference.run.corpus.version.clone(),
-            candidate.run.corpus.version.clone(),
-        ),
-        (
-            "corpus documents digest",
-            reference.run.corpus.documents_digest.clone(),
-            candidate.run.corpus.documents_digest.clone(),
-        ),
-        (
-            "split",
-            reference.run.corpus.split.clone(),
-            candidate.run.corpus.split.clone(),
-        ),
-        (
-            "representation",
-            reference.run.scoring_policy.representation.clone(),
-            candidate.run.scoring_policy.representation.clone(),
-        ),
-        (
-            "denominator",
-            reference.run.scoring_policy.denominator.clone(),
-            candidate.run.scoring_policy.denominator.clone(),
-        ),
-    ];
-    for (name, left, right) in matched {
-        if left != right {
-            return Err(format!(
-                "the runs are not matched: the {name} is '{left}' in the reference and '{right}' in the candidate"
-            ));
-        }
-    }
-    let policy_matches = reference.run.scoring_policy.window_tokens
-        == candidate.run.scoring_policy.window_tokens
-        && reference.run.scoring_policy.carry_tokens == candidate.run.scoring_policy.carry_tokens
-        && reference.run.scoring_policy.top_n == candidate.run.scoring_policy.top_n;
+    let mode = ComparisonMode::parse(required(&parsed, "mode")?)?;
+    check_comparison_compatibility(&reference, &candidate, &metric, mode)?;
     let deltas = stats::paired_deltas(&reference.documents, &candidate.documents, &metric)
         .map_err(|error| error.to_string())?;
     let comparison = stats::compare(
@@ -1689,7 +1649,7 @@ fn compare_command(args: &[String]) -> Result<(), String> {
         "metric": metric,
         "draws": draws,
         "seed": seed,
-        "policy_match": policy_matches,
+        "mode": mode.as_str(),
         "reference_scoring_policy": reference.run.scoring_policy,
         "candidate_scoring_policy": candidate.run.scoring_policy,
         "documents": comparison.documents,
