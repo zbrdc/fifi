@@ -50,25 +50,7 @@ struct VmmDriverTable {
 
 template <typename Fn>
 bool resolve_driver_entry(const char *symbol, Fn &out) {
-    out = nullptr;
-    void *raw = nullptr;
-    cudaDriverEntryPointQueryResult query_status = cudaDriverEntryPointSymbolNotFound;
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12050
-    const cudaError_t err = cudaGetDriverEntryPointByVersion(
-        symbol, &raw, kVmmDriverAbiVersion, cudaEnableDefault, &query_status);
-#else
-    const cudaError_t err =
-        cudaGetDriverEntryPoint(symbol, &raw, cudaEnableDefault, &query_status);
-#endif
-    /* Drain any per-thread runtime error so probing on a driverless host never leaves a pending
-     * error for subsequent unrelated CUDA runtime entries. */
-    (void)cudaGetLastError();
-    if (err != cudaSuccess || query_status != cudaDriverEntryPointSuccess || raw == nullptr) {
-        return false;
-    }
-    static_assert(sizeof(Fn) == sizeof(void *), "function pointer width");
-    __builtin_memcpy(&out, &raw, sizeof(Fn));
-    return true;
+    return resolve_cuda_driver_entry(symbol, out, kVmmDriverAbiVersion) == cudaSuccess;
 }
 
 std::once_flag g_vmm_once;

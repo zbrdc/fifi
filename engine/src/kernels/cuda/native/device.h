@@ -120,4 +120,39 @@ static inline bool sticky_prior(cudaError_t pending, int *out_stage) {
     return true;
 }
 
+/* Stable CUDA 12.0 Driver ABI requested via cudaGetDriverEntryPointByVersion on CUDA 12.5+,
+ * keeping binary portability across CUDA 12.0+ host drivers while avoiding the CUDA 13.0
+ * deprecation of cudaGetDriverEntryPoint. */
+constexpr unsigned int kCudaDriverEntryAbiVersion = 12000u;
+
+/* Resolve a CUDA Driver API symbol dynamically through the runtime without linking libcuda.
+ * Drains any per-thread runtime error so probing on a driverless host never leaves a pending
+ * error for subsequent CUDA runtime calls. */
+template <typename Fn>
+static inline cudaError_t
+resolve_cuda_driver_entry(const char *symbol, Fn &out,
+                          unsigned int abi_version = kCudaDriverEntryAbiVersion) {
+    out = nullptr;
+    void *raw = nullptr;
+    cudaDriverEntryPointQueryResult query_status = cudaDriverEntryPointSymbolNotFound;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12050
+    const cudaError_t err = cudaGetDriverEntryPointByVersion(
+        symbol, &raw, abi_version, cudaEnableDefault, &query_status);
+#else
+    (void)abi_version;
+    const cudaError_t err =
+        cudaGetDriverEntryPoint(symbol, &raw, cudaEnableDefault, &query_status);
+#endif
+    (void)cudaGetLastError();
+    if (err != cudaSuccess) {
+        return err;
+    }
+    if (query_status != cudaDriverEntryPointSuccess || raw == nullptr) {
+        return cudaErrorSymbolNotFound;
+    }
+    static_assert(sizeof(Fn) == sizeof(void *), "function pointer width");
+    __builtin_memcpy(&out, &raw, sizeof(Fn));
+    return cudaSuccess;
+}
+
 #endif /* INFERENCE_CUDA_DEVICE_H */

@@ -14,7 +14,7 @@ Internal diagnostics, tracing, and experimental kernel flags are not part of thi
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `INFERENCE_CUDA_ARCHS` | `75,86,89` (`72` on aarch64) | GPU architecture targets of CUDA kernels for `cargo build --features native-cuda`. The default covers RTX 20, 30, and 40 series. A single target such as `86` builds faster and smaller. Native `120` for RTX 50 series needs CUDA 12.8 or newer. |
+| `INFERENCE_CUDA_ARCHS` | `75,86,89` (`72` on aarch64) | GPU architecture targets of CUDA kernels for `cargo build --features native-cuda`. The default covers RTX 20, 30, and 40 series. A single target such as `86` builds faster and smaller. Modern targets (`75` and newer) build on CUDA 12.1+ and CUDA 13+; legacy `72` (Jetson Xavier) requires CUDA 12.x. Native `120` for RTX 50 series needs CUDA 12.8 or newer. |
 | `FIFI_CUDA_LINEINFO` | unset (off) | Adds `-lineinfo` to `nvcc` flags during `cargo build --features native-cuda` for `compute-sanitizer` and profilers. Leave unset for standard builds. Rebuild to change. |
 
 NVIDIA documents [GPU compute capabilities](https://developer.nvidia.com/cuda/gpus), [PTX compatibility rules](https://docs.nvidia.com/cuda/archive/12.8.1/blackwell-compatibility-guide/index.html), and [CUDA 12.8 compiler support for SM 120](https://docs.nvidia.com/cuda/archive/12.8.2/cuda-features-archive/index.html).

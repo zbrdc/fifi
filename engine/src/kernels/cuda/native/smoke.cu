@@ -205,16 +205,16 @@ extern "C" const char *inference_cuda_status_message(int status) {
 
 /* Writes the driver's module loading mode to *out_mode: the CUmoduleLoadingMode of cuda.h
  * (CU_MODULE_EAGER_LOADING 1, CU_MODULE_LAZY_LOADING 2), read through cuModuleGetLoadingMode
- * resolved with cudaGetDriverEntryPoint, so the adapter keeps linking the runtime only. It
- * observes the eager module loading that set_eager_module_loading asks for. */
+ * resolved via resolve_cuda_driver_entry (cudaGetDriverEntryPointByVersion on CUDA 12.5+,
+ * cudaGetDriverEntryPoint on older toolkits), so the adapter keeps linking the runtime only.
+ * It observes the eager module loading that set_eager_module_loading asks for. */
 extern "C" int inference_cuda_module_loading_mode(int *out_mode) {
     try {
         if (out_mode == NULL) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
-        CUresult (*get_mode)(CUmoduleLoadingMode *);
-        cudaError_t err = cudaGetDriverEntryPoint("cuModuleGetLoadingMode",
-                                                 (void **)&get_mode, cudaEnableDefault);
+        CUresult (*get_mode)(CUmoduleLoadingMode *) = nullptr;
+        cudaError_t err = resolve_cuda_driver_entry("cuModuleGetLoadingMode", get_mode);
         if (err != cudaSuccess) {
             return (int)err;
         }

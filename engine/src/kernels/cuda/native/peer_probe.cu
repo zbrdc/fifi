@@ -136,27 +136,33 @@ extern "C" int inference_cuda_device_profile(
             *out_total = (unsigned long long)prop.totalGlobalMem;
             *out_multiprocessors = prop.multiProcessorCount;
             *out_bus_width = prop.memoryBusWidth;
-            *out_memory_clock_hz = (unsigned long long)prop.memoryClockRate * 1000ULL;
-            // The free figure needs the device current; select it, read, and
-            // restore the thread's previous device so the caller's selection
-            // cache stays true.
-            int saved = 0;
-            err = cudaGetDevice(&saved);
-            if (err == cudaSuccess && saved != device) {
-                err = cudaSetDevice(device);
+            int mem_clock_khz = 0;
+            err = cudaDeviceGetAttribute(&mem_clock_khz, cudaDevAttrMemoryClockRate, device);
+            if (err == cudaSuccess && mem_clock_khz > 0) {
+                *out_memory_clock_hz = (unsigned long long)mem_clock_khz * 1000ULL;
             }
             if (err == cudaSuccess) {
-                size_t free_bytes = 0;
-                size_t total_bytes = 0;
-                err = cudaMemGetInfo(&free_bytes, &total_bytes);
-                if (err == cudaSuccess) {
-                    *out_free = (unsigned long long)free_bytes;
-                    *out_total = (unsigned long long)total_bytes;
+                // The free figure needs the device current; select it, read, and
+                // restore the thread's previous device so the caller's selection
+                // cache stays true.
+                int saved = 0;
+                err = cudaGetDevice(&saved);
+                if (err == cudaSuccess && saved != device) {
+                    err = cudaSetDevice(device);
                 }
-                if (saved != device) {
-                    const cudaError_t restore = cudaSetDevice(saved);
-                    if (err == cudaSuccess && restore != cudaSuccess) {
-                        err = restore;
+                if (err == cudaSuccess) {
+                    size_t free_bytes = 0;
+                    size_t total_bytes = 0;
+                    err = cudaMemGetInfo(&free_bytes, &total_bytes);
+                    if (err == cudaSuccess) {
+                        *out_free = (unsigned long long)free_bytes;
+                        *out_total = (unsigned long long)total_bytes;
+                    }
+                    if (saved != device) {
+                        const cudaError_t restore = cudaSetDevice(saved);
+                        if (err == cudaSuccess && restore != cudaSuccess) {
+                            err = restore;
+                        }
                     }
                 }
             }
