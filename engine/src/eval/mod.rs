@@ -24,6 +24,7 @@ pub mod corpus;
 pub mod metrics;
 pub mod provenance;
 pub mod scorecard;
+pub mod sharding;
 pub mod stats;
 
 /// An evaluation error. The message is the complete, actionable statement.
