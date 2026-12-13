@@ -17,13 +17,13 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::policy::LayerLru;
-use super::{BankGeometry, PassPlan, SlotPolicy, SlotTable, bank_error};
+use super::{BankGeometry, HeterogeneousBankGeometry, PassPlan, SlotPolicy, SlotTable, bank_error};
 use crate::EngError;
 
 /// Per-layer LRU slot policy with selective cross-pass pinning of pass 0 experts.
 #[derive(Debug, Clone)]
 pub(crate) struct SelectiveCrossPassLru {
-    geometry: BankGeometry,
+    geometry: HeterogeneousBankGeometry,
     num_passes: usize,
     pinned_layers: Vec<bool>,
     layers: Vec<LayerLru>,
@@ -42,33 +42,51 @@ impl SelectiveCrossPassLru {
         num_passes: usize,
         pinned_layers: Vec<bool>,
     ) -> Result<Self, EngError> {
+        Self::new_heterogeneous(geometry.to_heterogeneous()?, num_passes, pinned_layers)
+    }
+
+    /// Generalizes [`Self::new`] to heterogeneous per-layer slot capacities
+    /// (`geometry.layer_slots[layer]`).
+    pub(crate) fn new_heterogeneous(
+        geometry: HeterogeneousBankGeometry,
+        num_passes: usize,
+        pinned_layers: Vec<bool>,
+    ) -> Result<Self, EngError> {
+        let num_layers = geometry.layers();
+        let experts = geometry.experts;
         if num_passes == 0 {
             return Err(bank_error("num_passes must be at least 1".into()));
         }
-        if pinned_layers.len() != geometry.layers {
+        if pinned_layers.len() != num_layers {
             return Err(bank_error(format!(
-                "pinned_layers length {} does not match {} layers",
+                "pinned_layers length {} does not match {num_layers} layers",
                 pinned_layers.len(),
-                geometry.layers
             )));
         }
-        let layers = (0..geometry.layers)
-            .map(|_| LayerLru::from_identity(geometry.experts, geometry.slots))
+        let layers = (0..num_layers)
+            .map(|l| LayerLru::from_identity(experts, geometry.layer_slots[l]))
             .collect();
-        let identity_row: Vec<i32> = (0..geometry.slots as i32)
-            .chain(std::iter::repeat_n(-1, geometry.experts - geometry.slots))
+        let slot_rows = (0..num_layers)
+            .map(|l| {
+                let slots = geometry.layer_slots[l];
+                (0..slots as i32)
+                    .chain(std::iter::repeat_n(-1, experts - slots))
+                    .collect()
+            })
             .collect();
-        let identity_res: Vec<u16> = (0..geometry.slots as u16).collect();
+        let residents = (0..num_layers)
+            .map(|l| (0..geometry.layer_slots[l] as u16).collect())
+            .collect();
         Ok(Self {
             geometry,
             num_passes,
             pinned_layers,
             layers,
-            slot_rows: vec![identity_row; geometry.layers],
-            residents: vec![identity_res; geometry.layers],
-            pass_cursor: vec![0; geometry.layers],
-            pass0_pins: vec![vec![false; geometry.experts]; geometry.layers],
-            pass0_pin_order: vec![Vec::new(); geometry.layers],
+            slot_rows,
+            residents,
+            pass_cursor: vec![0; num_layers],
+            pass0_pins: vec![vec![false; experts]; num_layers],
+            pass0_pin_order: vec![Vec::new(); num_layers],
         })
     }
 
@@ -89,7 +107,7 @@ impl SelectiveCrossPassLru {
     }
 
     fn check_layer(&self, layer: usize) -> Result<(), EngError> {
-        if layer >= self.geometry.layers {
+        if layer >= self.geometry.layers() {
             return Err(bank_error(format!("layer {layer} is outside the bank")));
         }
         Ok(())
@@ -110,18 +128,18 @@ impl SelectiveCrossPassLru {
         demanded: &[bool],
         apply_pins: bool,
     ) -> Result<(LayerLru, PassPlan), EngError> {
+        let layer_slots = self.geometry.layer_slots[layer];
         let base_protected = demanded.iter().filter(|&&flag| flag).count();
-        if base_protected > self.geometry.slots {
+        if base_protected > layer_slots {
             return Err(bank_error(format!(
-                "{base_protected} protected experts exceed the {} slots",
-                self.geometry.slots
+                "{base_protected} protected experts exceed the {layer_slots} slots"
             )));
         }
 
         let current = &self.layers[layer];
         let mut protected = demanded.to_vec();
         if apply_pins {
-            let pin_budget = self.geometry.slots - base_protected;
+            let pin_budget = layer_slots - base_protected;
             let mut added = 0usize;
             // Iterate newest-first so tight slot counts gracefully yield the oldest pass 0 pins.
             for &pinned in self.pass0_pin_order[layer].iter().rev() {
@@ -215,9 +233,10 @@ impl SlotPolicy for SelectiveCrossPassLru {
         self.check_layer(layer)?;
         let mut demanded = vec![false; self.geometry.experts];
         let mut newest_first = Vec::new();
+        let layer_slots = self.geometry.layer_slots[layer];
         for &expert in experts_by_use.iter().rev() {
             self.check_expert(i32::from(expert))?;
-            if newest_first.len() < self.geometry.slots
+            if newest_first.len() < layer_slots
                 && !std::mem::replace(&mut demanded[usize::from(expert)], true)
             {
                 newest_first.push(expert);

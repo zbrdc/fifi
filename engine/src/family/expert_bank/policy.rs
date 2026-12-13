@@ -10,7 +10,9 @@
 //! trait-served policies sits the tick-stamp sticky LRU (`LayerSlots`), which runs its own
 //! assign protocol and publishes its slot row without the `SlotPolicy` trait.
 
-use super::{BankGeometry, PassPlan, SlotMove, SlotPolicy, SlotTable, bank_error};
+use super::{
+    BankGeometry, HeterogeneousBankGeometry, PassPlan, SlotMove, SlotPolicy, SlotTable, bank_error,
+};
 use crate::EngError;
 
 #[cfg(test)]
@@ -195,7 +197,7 @@ impl LayerLru {
 /// geometry. Every miss is admitted; there is no swap limit.
 #[derive(Debug, Clone)]
 pub(crate) struct ReplaceOnMissLru {
-    geometry: BankGeometry,
+    geometry: HeterogeneousBankGeometry,
     layers: Vec<LayerLru>,
     /// Per-layer pick counts, written to `usage_out` on drop so a run can produce the popularity
     /// profile of its own workload (the read side is the profile path the owning family
@@ -230,15 +232,30 @@ impl ReplaceOnMissLru {
         counts: &[Vec<u64>],
         usage_out: Option<&std::path::Path>,
     ) -> Result<Self, EngError> {
-        if rows.len() != geometry.layers || counts.len() != geometry.layers {
+        Self::from_heterogeneous_fill(geometry.to_heterogeneous()?, rows, counts, usage_out)
+    }
+
+    /// Generalizes [`Self::from_fill`] to heterogeneous per-layer slot capacities
+    /// (`geometry.layer_slots[layer]`).
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "heterogeneous layer-capacity contract")
+    )]
+    pub(crate) fn from_heterogeneous_fill(
+        geometry: HeterogeneousBankGeometry,
+        rows: &[&[i32]],
+        counts: &[Vec<u64>],
+        usage_out: Option<&std::path::Path>,
+    ) -> Result<Self, EngError> {
+        let num_layers = geometry.layers();
+        if rows.len() != num_layers || counts.len() != num_layers {
             return Err(bank_error(format!(
-                "{} rows and {} count rows for {} layers",
+                "{} rows and {} count rows for {num_layers} layers",
                 rows.len(),
                 counts.len(),
-                geometry.layers
             )));
         }
-        let mut layers = Vec::with_capacity(geometry.layers);
+        let mut layers = Vec::with_capacity(num_layers);
         for (layer, (row, count)) in rows.iter().zip(counts).enumerate() {
             if row.len() != geometry.experts || count.len() != geometry.experts {
                 return Err(bank_error(format!(
@@ -248,7 +265,8 @@ impl ReplaceOnMissLru {
                     geometry.experts
                 )));
             }
-            let mut resident = vec![u16::MAX; geometry.slots];
+            let layer_slots = geometry.layer_slots[layer];
+            let mut resident = vec![u16::MAX; layer_slots];
             for (expert, &slot) in row.iter().enumerate() {
                 if slot < 0 {
                     continue;
@@ -264,7 +282,7 @@ impl ReplaceOnMissLru {
             if resident.contains(&u16::MAX) {
                 return Err(bank_error(format!("layer {layer}: a slot is not filled")));
             }
-            let mut recency: Vec<u16> = (0..geometry.slots as u16).collect();
+            let mut recency: Vec<u16> = (0..layer_slots as u16).collect();
             recency.sort_by_key(|&slot| {
                 let expert = resident[usize::from(slot)];
                 (count[usize::from(expert)], std::cmp::Reverse(expert))
@@ -278,8 +296,8 @@ impl ReplaceOnMissLru {
         let usage_out = usage_out.map(std::path::Path::to_path_buf);
         let usage = usage_out
             .as_ref()
-            .map(|_| vec![vec![0u64; geometry.experts]; geometry.layers]);
-        let miss_counts = vec![0u64; geometry.layers];
+            .map(|_| vec![vec![0u64; geometry.experts]; num_layers]);
+        let miss_counts = vec![0u64; num_layers];
         Ok(Self {
             geometry,
             layers,
@@ -382,11 +400,11 @@ impl SlotPolicy for ReplaceOnMissLru {
             // The filler: slot 0 is read by the resident pass while the copies run.
             demanded[usize::from(current.resident[0])] = true;
         }
+        let layer_slots = self.geometry.layer_slots[layer];
         let protected = demanded.iter().filter(|&&flag| flag).count();
-        if protected > self.geometry.slots {
+        if protected > layer_slots {
             return Err(bank_error(format!(
-                "{protected} protected experts exceed the {} slots",
-                self.geometry.slots
+                "{protected} protected experts exceed the {layer_slots} slots"
             )));
         }
         let mut next = current.clone();
@@ -406,9 +424,10 @@ impl SlotPolicy for ReplaceOnMissLru {
         let current = self.layer(layer)?;
         let mut demanded = vec![false; self.geometry.experts];
         let mut newest_first = Vec::new();
+        let layer_slots = self.geometry.layer_slots[layer];
         for &expert in experts_by_use.iter().rev() {
             self.check_expert(i32::from(expert))?;
-            if newest_first.len() < self.geometry.slots
+            if newest_first.len() < layer_slots
                 && !std::mem::replace(&mut demanded[usize::from(expert)], true)
             {
                 newest_first.push(expert);

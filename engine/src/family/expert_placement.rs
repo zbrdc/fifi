@@ -28,4 +28,7 @@ pub(crate) struct ExpertPlacement {
     pub(crate) disk_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) slots_per_layer: Option<usize>,
+    /// Inclusive `(min_slots, max_slots)` range when layers hold heterogeneous slot counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) layer_slots_min_max: Option<(usize, usize)>,
 }

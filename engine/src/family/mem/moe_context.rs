@@ -23,9 +23,12 @@ use crate::{
         },
         device_budget::KvPlan,
         expert_bank::{
-            BankGeometry, HostMode,
+            BankGeometry, HeterogeneousBankGeometry, HostMode,
             bank_tier::{TierBudget, TierChoice, choose_tier},
-            plan_error, rank_hot_experts,
+            layer_adaptive::{
+                LayerCapacityPlan, LayerResponseCurves, solve_static_marginal_per_byte,
+            },
+            plan_error, rank_hot_experts_per_layer,
         },
         expert_placement::{ExpertPlacement, ExpertPlacementMode},
         plan_decision::{PlanDecision, PlanFixity},
@@ -131,7 +134,44 @@ impl HostPinPlan {
                 None
             },
             slots_per_layer: Some(geometry.slots),
+            layer_slots_min_max: None,
         }
+    }
+
+    /// Reports placement for a [`HeterogeneousBankGeometry`] with exact summed physical device
+    /// bytes, omitting `slots_per_layer` and populating `layer_slots_min_max` whenever layers
+    /// hold distinct slot counts.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "heterogeneous layer-capacity contract")
+    )]
+    pub(crate) fn expert_placement_heterogeneous(
+        &self,
+        geometry: &HeterogeneousBankGeometry,
+        tier: TierChoice,
+        disk_source_bytes: Option<u64>,
+    ) -> Result<ExpertPlacement, EngError> {
+        let all_resident = geometry.layer_slots.iter().all(|&s| s == geometry.experts);
+        let mode = if all_resident {
+            ExpertPlacementMode::Resident
+        } else if tier == TierChoice::Disk {
+            ExpertPlacementMode::DiskStreamed
+        } else {
+            ExpertPlacementMode::HostStreamed
+        };
+        let uniform = geometry.is_uniform();
+        Ok(ExpertPlacement {
+            mode,
+            vram_bytes: Some(geometry.total_device_bytes()?),
+            ram_bytes: Some(self.store_bytes),
+            disk_bytes: if mode == ExpertPlacementMode::DiskStreamed {
+                disk_source_bytes
+            } else {
+                None
+            },
+            slots_per_layer: uniform,
+            layer_slots_min_max: uniform.is_none().then(|| geometry.slot_bounds()),
+        })
     }
 
     pub(crate) fn new(
@@ -679,13 +719,75 @@ impl TierPlan {
         self.shape
     }
 
-    pub(crate) fn hot_set(&self, counts: &[Vec<u64>]) -> Result<HotSet, EngError> {
+    /// Computes a regularized per-layer slot allocation strictly bounded by `self.bank_bytes()`.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "layer-adaptive TierPlan extension")
+    )]
+    pub(crate) fn plan_layer_capacities(
+        &self,
+        curves: &LayerResponseCurves,
+        shrink_toward_uniform: f64,
+    ) -> Result<(LayerCapacityPlan, HeterogeneousBankGeometry), EngError> {
+        let plan =
+            solve_static_marginal_per_byte(curves, self.bank_bytes(), shrink_toward_uniform)?;
+        let geom = self.validate_layer_capacities(&plan, &curves.record_bytes)?;
+        Ok((plan, geom))
+    }
+
+    /// Validates that a heterogeneous [`LayerCapacityPlan`] strictly conserves this [`TierPlan`]'s
+    /// settled physical VRAM bank budget and layer/expert bounds.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "layer-adaptive TierPlan extension")
+    )]
+    pub(crate) fn validate_layer_capacities(
+        &self,
+        plan: &LayerCapacityPlan,
+        layer_record_bytes: &[u64],
+    ) -> Result<HeterogeneousBankGeometry, EngError> {
+        if plan.layer_slots.len() != self.shape.layers
+            || layer_record_bytes.len() != self.shape.layers
+        {
+            return Err(refuse_tier(format!(
+                "layer capacity plan has {} layers, expected {}",
+                plan.layer_slots.len(),
+                self.shape.layers
+            )));
+        }
+        let geom = HeterogeneousBankGeometry::new(
+            self.shape.experts,
+            self.shape.top_k,
+            plan.layer_slots.clone(),
+            layer_record_bytes.to_vec(),
+        )?;
+        let exact_bytes = geom.total_device_bytes()?;
+        if exact_bytes > self.bank_bytes() {
+            return Err(refuse_tier(format!(
+                "heterogeneous layer capacities need {exact_bytes} B, exceeding TierPlan bank budget {} B",
+                self.bank_bytes()
+            )));
+        }
+        Ok(geom)
+    }
+
+    /// Builds a [`HotSet`] honoring per-layer slot capacities `layer_slots` (generalizing
+    /// [`Self::hot_set`]).
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "layer-adaptive TierPlan extension")
+    )]
+    pub(crate) fn hot_set_for_layers(
+        &self,
+        layer_slots: &[usize],
+        counts: &[Vec<u64>],
+    ) -> Result<HotSet, EngError> {
         let shape = self.shape;
-        if shape.layers == 0 || shape.experts == 0 || self.slots_per_layer > shape.experts {
-            return Err(refuse_tier("invalid hot-set geometry".into()));
+        if shape.layers == 0 || shape.experts == 0 || layer_slots.len() != shape.layers {
+            return Err(refuse_tier("invalid heterogeneous hot-set geometry".into()));
         }
         let held_by_layer =
-            rank_hot_experts(shape.layers, shape.experts, self.slots_per_layer, counts)
+            rank_hot_experts_per_layer(shape.layers, shape.experts, layer_slots, counts)
                 .map_err(refuse_tier)?;
         let experts = u32::try_from(shape.experts)
             .map_err(|_| refuse_tier("the expert count does not fit u32".into()))?;
@@ -712,11 +814,20 @@ impl TierPlan {
         }
         Ok(HotSet {
             table: SlotTable {
-                slots: self.slots_per_layer,
+                slots: layer_slots.iter().copied().max().unwrap_or(0),
                 rows,
             },
             residency,
         })
+    }
+
+    pub(crate) fn hot_set(&self, counts: &[Vec<u64>]) -> Result<HotSet, EngError> {
+        let shape = self.shape;
+        if shape.layers == 0 || shape.experts == 0 || self.slots_per_layer > shape.experts {
+            return Err(refuse_tier("invalid hot-set geometry".into()));
+        }
+        let uniform = vec![self.slots_per_layer; shape.layers];
+        self.hot_set_for_layers(&uniform, counts)
     }
 }
 
@@ -1333,6 +1444,74 @@ mod host_tests {
             load_q8.context.plan.slots_per_layer() > load_f32.context.plan.slots_per_layer(),
             "282 MiB saved at 256K must unlock extra expert slots in TierPlan"
         );
+    }
+
+    #[test]
+    fn tier_plan_layer_capacities_conserve_bytes_and_refuse_over_budget() {
+        let shape = TierShape {
+            layers: 4,
+            experts: 64,
+            top_k: 4,
+            expert_bytes: 2_000_000,
+        };
+        let host = HostMemory::with_floor(64 << 30, 48 << 30, 0);
+        let inputs = TierInputs::measured(
+            shape,
+            (1 << 30, 0),
+            KvPlan {
+                positions: 1,
+                bytes_per_position: 1,
+            },
+            4 << 30,
+            HostFrame::new(host, HostTerms::DEFAULT),
+            16 << 20,
+        );
+        let tier = TierPlan::new(&inputs).expect("tier plan");
+        let record_bytes = vec![1_971_200u64, 2_176_000, 2_176_000, 2_662_400];
+        let step = 4;
+        let min_slots = 8;
+        let max_slots = 64;
+        let grid_len = (max_slots - min_slots) / step + 1;
+        let curves = LayerResponseCurves {
+            experts: 64,
+            step,
+            min_slots,
+            max_slots,
+            record_bytes: record_bytes.clone(),
+            exposed_us: (0..4)
+                .map(|l| {
+                    (0..grid_len)
+                        .map(|i| {
+                            let c = min_slots + i * step;
+                            let knee = if l == 0 || l == 3 { 52.0 } else { 20.0 };
+                            ((knee - c as f64).max(0.0)).powi(2)
+                        })
+                        .collect()
+                })
+                .collect(),
+        };
+        let (plan, geom) = tier
+            .plan_layer_capacities(&curves, 0.25)
+            .expect("heterogeneous plan");
+        assert!(geom.total_device_bytes().unwrap() <= tier.bank_bytes());
+        assert_eq!(geom.layers(), 4);
+        assert!(geom.slots_for_layer(0).unwrap() > geom.slots_for_layer(1).unwrap());
+
+        // Negative control: explicitly refuse any plan exceeding TierPlan::bank_bytes().
+        let mut over = plan.clone();
+        over.layer_slots = vec![64; 4];
+        let huge_rb = vec![tier.bank_bytes(); 4];
+        assert!(tier.validate_layer_capacities(&over, &huge_rb).is_err());
+
+        // Hot-set builder respects per-layer heterogeneous slot counts.
+        let counts = vec![vec![1u64; 64]; 4];
+        let hot = tier
+            .hot_set_for_layers(&geom.layer_slots, &counts)
+            .expect("hot set");
+        for l in 0..4 {
+            let resident = hot.table.rows[l].iter().filter(|&&s| s >= 0).count();
+            assert_eq!(resident, geom.layer_slots[l]);
+        }
     }
 }
 

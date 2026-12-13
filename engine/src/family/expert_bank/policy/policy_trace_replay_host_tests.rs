@@ -373,3 +373,241 @@ fn the_mirrored_row_equals_the_served_row_on_protection_free_calls() {
         "mirror validated on {checked} protection-free calls; {layers_diverged} layers diverged as designed"
     );
 }
+
+fn belady_layer_stats(
+    calls: &[Call],
+    experts: usize,
+    cap: usize,
+    record_bytes: u64,
+    cost: super::super::layer_adaptive::ReloadCostModel,
+) -> (usize, f64) {
+    if cap >= experts {
+        return (0, 0.0);
+    }
+    let t_len = calls.len();
+    let mut next_use: Vec<Vec<(usize, usize)>> = Vec::with_capacity(t_len);
+    let mut last = vec![usize::MAX; experts];
+    for call in calls.iter().rev() {
+        let row: Vec<(usize, usize)> = call.picks.iter().map(|&e| (e, last[e])).collect();
+        next_use.push(row);
+        for &e in &call.picks {
+            last[e] = calls.len() - next_use.len();
+        }
+    }
+    next_use.reverse();
+    let mut in_cache = vec![false; experts];
+    let mut resident = Vec::with_capacity(cap);
+    let mut cur_next = vec![usize::MAX; experts];
+    for e in 0..cap {
+        in_cache[e] = true;
+        resident.push(e);
+        cur_next[e] = last[e];
+    }
+    let mut misses = 0usize;
+    let mut exposed_us = 0.0f64;
+    let mut demanded = vec![false; experts];
+    for (t, call) in calls.iter().enumerate() {
+        for &e in &call.picks {
+            demanded[e] = true;
+        }
+        let mut m = 0usize;
+        for &e in &call.picks {
+            if !in_cache[e] {
+                m += 1;
+                let (victim_idx, _) = resident
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| !demanded[**r])
+                    .max_by_key(|(_, r)| cur_next[**r])
+                    .expect("belady victim");
+                let ev = resident[victim_idx];
+                in_cache[ev] = false;
+                resident[victim_idx] = e;
+                in_cache[e] = true;
+            }
+        }
+        misses += m;
+        exposed_us += cost.exposed_pass_us(m, record_bytes);
+        for &(e, nxt) in &next_use[t] {
+            cur_next[e] = nxt;
+        }
+        for &e in &call.picks {
+            demanded[e] = false;
+        }
+    }
+    (misses, exposed_us)
+}
+
+fn lru_layer_stats(
+    calls: &[Call],
+    experts: usize,
+    cap: usize,
+    record_bytes: u64,
+    cost: super::super::layer_adaptive::ReloadCostModel,
+) -> (usize, f64) {
+    if cap >= experts {
+        return (0, 0.0);
+    }
+    let mut lru = LayerLru::from_identity(experts, cap);
+    let mut demanded = vec![false; experts];
+    let mut misses = 0usize;
+    let mut exposed_us = 0.0f64;
+    for call in calls {
+        let order: Vec<u16> = call.picks.iter().map(|&e| e as u16).collect();
+        for &e in &call.picks {
+            demanded[e] = true;
+        }
+        let plan = lru
+            .apply(&order, &demanded)
+            .unwrap_or_else(|e| panic!("layer {} apply: {e}", call.layer));
+        for &e in &call.picks {
+            demanded[e] = false;
+        }
+        misses += plan.moves.len();
+        exposed_us += cost.exposed_pass_us(plan.moves.len(), record_bytes);
+    }
+    (misses, exposed_us)
+}
+
+/// Compares uniform LRU, uniform sticky-LRU, static layer-adaptive (marginal exposed reload
+/// latency per byte, fit on the first decode trace and evaluated out-of-sample on subsequent
+/// traces), dynamic online shadow-stack-distance reallocation, and offline Belady oracle under
+/// identical physical byte budgets. Skipped when `FIFI_EXL3_TRACE_DIR` is unset.
+#[test]
+fn layer_adaptive_policies_compare_under_identical_byte_budgets() {
+    use super::super::layer_adaptive::{
+        LayerCapacityPlan, LayerResponseCurves, OnlineShadowCapacityTracker, ReloadCostModel,
+        solve_static_marginal_per_byte,
+    };
+    let Some(phases) = phase_files() else {
+        eprintln!("FIFI_EXL3_TRACE_DIR unset: skipping layer-adaptive replay comparison");
+        return;
+    };
+    let decodes: Vec<std::path::PathBuf> = phases
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "decode"))
+        .collect();
+    if decodes.is_empty() {
+        return;
+    }
+    let uniform_slots = env_usize("FIFI_EXL3_REPLAY_SLOTS", 96);
+    let sticky_pct = 80usize;
+    let overlap_hidden = 1usize;
+    let default_rb = std::env::var("FIFI_EXL3_RECORD_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(2_000_000);
+    let cost = ReloadCostModel::new(25.0, overlap_hidden).expect("cost model");
+
+    let train = parse(&decodes[0]);
+    let layers = train.len();
+    let experts = experts_of(&train);
+    let record_bytes = vec![default_rb; layers];
+
+    let min_slots = 16.min(uniform_slots);
+    let max_slots = experts;
+    let step = 8;
+    let grid_len = (max_slots - min_slots) / step + 1;
+    let mut exposed_us = Vec::with_capacity(layers);
+    for l in 0..layers {
+        let mut row = Vec::with_capacity(grid_len);
+        for i in 0..grid_len {
+            let cap = (min_slots + i * step).min(max_slots);
+            let (_, e_us) = lru_layer_stats(&train[l], experts, cap, record_bytes[l], cost);
+            row.push(e_us);
+        }
+        exposed_us.push(row);
+    }
+    let curves = LayerResponseCurves {
+        experts,
+        step,
+        min_slots,
+        max_slots,
+        record_bytes: record_bytes.clone(),
+        exposed_us,
+    };
+    let uniform_alloc = vec![uniform_slots; layers];
+    let budget = LayerCapacityPlan::bytes_for(&uniform_alloc, &record_bytes).expect("budget");
+    let static_plan = solve_static_marginal_per_byte(&curves, budget, 0.25).expect("static plan");
+    assert!(static_plan.total_vram_bytes <= budget);
+
+    for path in &decodes {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let calls = parse(path);
+        let (mut unif_m, mut unif_us) = (0usize, 0.0f64);
+        let (mut sticky_m, mut sticky_us) = (0usize, 0.0f64);
+        let (mut stat_m, mut stat_us) = (0usize, 0.0f64);
+        let (mut bel_unif_m, mut bel_unif_us) = (0usize, 0.0f64);
+        let (mut bel_stat_m, mut bel_stat_us) = (0usize, 0.0f64);
+        for l in 0..layers {
+            let (m, us) = lru_layer_stats(&calls[l], experts, uniform_slots, record_bytes[l], cost);
+            unif_m += m;
+            unif_us += us;
+
+            let sticky = (uniform_slots * sticky_pct / 100).min(experts.saturating_sub(1));
+            let mut tbl = LayerSlots::new(experts, uniform_slots, sticky);
+            for call in &calls[l] {
+                let (_, ms) = tbl.assign(&call.picks).expect("sticky assign");
+                sticky_m += ms.len();
+                sticky_us += cost.exposed_pass_us(ms.len(), record_bytes[l]);
+            }
+
+            let (m, us) = lru_layer_stats(
+                &calls[l],
+                experts,
+                static_plan.layer_slots[l],
+                record_bytes[l],
+                cost,
+            );
+            stat_m += m;
+            stat_us += us;
+
+            let (m, us) =
+                belady_layer_stats(&calls[l], experts, uniform_slots, record_bytes[l], cost);
+            bel_unif_m += m;
+            bel_unif_us += us;
+
+            let (m, us) = belady_layer_stats(
+                &calls[l],
+                experts,
+                static_plan.layer_slots[l],
+                record_bytes[l],
+                cost,
+            );
+            bel_stat_m += m;
+            bel_stat_us += us;
+        }
+        let mut tracker = OnlineShadowCapacityTracker::new(
+            experts,
+            min_slots,
+            max_slots,
+            step,
+            uniform_alloc.clone(),
+            record_bytes.clone(),
+            budget,
+            cost,
+            32,
+            cost.reload_us(default_rb) * 4.0,
+        )
+        .expect("tracker");
+        let n_tokens = calls[0].len();
+        let mut dyn_shifts = 0usize;
+        for t in 0..n_tokens {
+            for (l, layer_calls) in calls.iter().enumerate().take(layers) {
+                let picks_u16: Vec<u16> = layer_calls[t].picks.iter().map(|&e| e as u16).collect();
+                tracker.observe_layer(l, &picks_u16, true);
+            }
+            dyn_shifts += tracker.maybe_plan_epoch_shifts(4).len();
+        }
+        assert!(tracker.used_bytes() <= budget);
+        println!(
+            "adaptive-replay {name} (budget={budget} B, unif={uniform_slots}): \
+             unif_lru=({unif_m}m, {unif_us:.0}us) sticky=({sticky_m}m, {sticky_us:.0}us) \
+             static_adapt=({stat_m}m, {stat_us:.0}us) belady_unif=({bel_unif_m}m, {bel_unif_us:.0}us) \
+             belady_adapt=({bel_stat_m}m, {bel_stat_us:.0}us) dyn_shifts={dyn_shifts}"
+        );
+    }
+}

@@ -366,6 +366,9 @@ pub(crate) struct TierPlanRecord {
     pub(crate) top_k: usize,
     pub(crate) expert_bytes: u64,
     pub(crate) slots_per_layer: usize,
+    /// Per-layer slot capacities when layers hold heterogeneous counts (`None` for uniform plans).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) layer_slots: Option<Vec<usize>>,
     pub(crate) bank_bytes: u64,
     pub(crate) cold_bytes: u64,
     pub(crate) host_spare_bytes: u64,
@@ -400,12 +403,38 @@ impl From<&crate::family::mem::moe_context::TierPlan> for TierPlanRecord {
             top_k: shape.top_k,
             expert_bytes: shape.expert_bytes,
             slots_per_layer: plan.slots_per_layer(),
+            layer_slots: None,
             bank_bytes: plan.bank_bytes(),
             cold_bytes: plan.cold_bytes(),
             host_spare_bytes: plan.host_spare_bytes(),
             vram_left_bytes: plan.vram_left(),
             store_tier,
         }
+    }
+}
+
+#[allow(dead_code)]
+impl TierPlanRecord {
+    /// Builds a [`TierPlanRecord`] for a validated [`HeterogeneousBankGeometry`] strictly bounded
+    /// by `plan.bank_bytes()`, reporting exact summed physical device/cold bytes and per-layer
+    /// slot counts.
+    pub(crate) fn from_heterogeneous(
+        plan: &crate::family::mem::moe_context::TierPlan,
+        geom: &crate::family::expert_bank::HeterogeneousBankGeometry,
+    ) -> Result<Self, crate::EngError> {
+        let mut record = Self::from(plan);
+        let bank_bytes = geom.total_device_bytes()?;
+        if bank_bytes > plan.bank_bytes() {
+            return Err(crate::EngError::MemoryPlan(format!(
+                "heterogeneous TierPlanRecord bytes {bank_bytes} exceed settled bank_bytes {}",
+                plan.bank_bytes()
+            )));
+        }
+        record.bank_bytes = bank_bytes;
+        record.cold_bytes = geom.total_cold_bytes()?;
+        record.slots_per_layer = geom.slot_bounds().0;
+        record.layer_slots = Some(geom.layer_slots.clone());
+        Ok(record)
     }
 }
 
@@ -1329,6 +1358,7 @@ mod tests {
                 ram_bytes: None,
                 disk_bytes: None,
                 slots_per_layer: Some(1),
+                layer_slots_min_max: None,
             }),
             headroom: Some(HeadroomAtAdmission::from(&headroom_in)),
             ..Default::default()

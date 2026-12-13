@@ -3002,6 +3002,7 @@ mod tests {
             ram_bytes: Some(96),
             disk_bytes: None,
             slots_per_layer: Some(3),
+            layer_slots_min_max: None,
         };
         let (release, hold) = mpsc::channel::<()>();
         let engine = spawn_engine(8, move |_| {

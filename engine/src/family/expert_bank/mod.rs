@@ -14,6 +14,7 @@ pub(crate) mod dense_stream;
 pub(crate) mod doorbell;
 pub(crate) mod extent_read;
 pub(crate) mod host_tier;
+pub(crate) mod layer_adaptive;
 pub(crate) mod layer_stream;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) mod layer_stream_card;
@@ -44,10 +45,22 @@ pub(crate) fn rank_hot_experts(
     slots_per_layer: usize,
     counts: &[Vec<u64>],
 ) -> Result<Vec<Vec<u16>>, String> {
-    if counts.len() != layers {
+    let per_layer = vec![slots_per_layer; layers];
+    rank_hot_experts_per_layer(layers, experts, &per_layer, counts)
+}
+
+/// Generalizes [`rank_hot_experts`] to heterogeneous per-layer slot counts `layer_slots[layer]`.
+pub(crate) fn rank_hot_experts_per_layer(
+    layers: usize,
+    experts: usize,
+    layer_slots: &[usize],
+    counts: &[Vec<u64>],
+) -> Result<Vec<Vec<u16>>, String> {
+    if counts.len() != layers || layer_slots.len() != layers {
         return Err(format!(
-            "static profile: {} rows for {} layers",
+            "static profile: {} count rows / {} slot entries for {} layers",
             counts.len(),
+            layer_slots.len(),
             layers
         ));
     }
@@ -58,16 +71,21 @@ pub(crate) fn rank_hot_experts(
         ));
     }
     let mut held = Vec::with_capacity(layers);
-    for (layer, row) in counts.iter().enumerate() {
+    for (layer, (row, &cap)) in counts.iter().zip(layer_slots.iter()).enumerate() {
         if row.len() != experts {
             return Err(format!(
                 "static profile: layer {layer} has {} counts",
                 row.len()
             ));
         }
+        if cap > experts {
+            return Err(format!(
+                "static profile: layer {layer} slots {cap} exceed {experts} experts"
+            ));
+        }
         let mut ids: Vec<u16> = (0..experts as u16).collect();
         ids.sort_by(|&a, &b| row[b as usize].cmp(&row[a as usize]).then(a.cmp(&b)));
-        ids.truncate(slots_per_layer);
+        ids.truncate(cap);
         ids.sort_unstable();
         held.push(ids);
     }
@@ -147,6 +165,147 @@ impl BankGeometry {
     pub(crate) fn device_bytes_per_layer(&self) -> u64 {
         self.slots as u64 * self.record_bytes as u64
     }
+
+    /// Lifts a uniform [`BankGeometry`] into a [`HeterogeneousBankGeometry`] with identical slot
+    /// counts and record sizes across all layers.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "heterogeneous layer-capacity contract")
+    )]
+    pub(crate) fn to_heterogeneous(self) -> Result<HeterogeneousBankGeometry, EngError> {
+        HeterogeneousBankGeometry::new(
+            self.experts,
+            self.top_k,
+            vec![self.slots; self.layers],
+            vec![self.record_bytes as u64; self.layers],
+        )
+    }
+}
+
+/// Heterogeneous per-layer extension of [`BankGeometry`]: permits distinct physical slot counts
+/// and distinct per-layer expert record byte sizes (`IQ2_S`, `IQ3_XXS`, `Q4_K`, `Q6_K`, `Q8_0`,
+/// `BF16`, etc.) under one authoritative physical VRAM budget.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "heterogeneous layer-capacity contract")
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeterogeneousBankGeometry {
+    pub(crate) experts: usize,
+    pub(crate) top_k: usize,
+    pub(crate) layer_slots: Vec<usize>,
+    pub(crate) layer_record_bytes: Vec<u64>,
+}
+
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "heterogeneous layer-capacity contract")
+)]
+impl HeterogeneousBankGeometry {
+    pub(crate) fn new(
+        experts: usize,
+        top_k: usize,
+        layer_slots: Vec<usize>,
+        layer_record_bytes: Vec<u64>,
+    ) -> Result<Self, EngError> {
+        let layers = layer_slots.len();
+        if layers == 0 || layer_record_bytes.len() != layers || top_k == 0 {
+            return Err(plan_error(
+                "heterogeneous bank geometry requires matching non-empty layer vectors".into(),
+            ));
+        }
+        if experts == 0 || experts > usize::from(u16::MAX) {
+            return Err(plan_error(format!(
+                "{experts} experts do not fit a 16-bit expert number below the sentinel"
+            )));
+        }
+        for (layer, (&slots, &rb)) in layer_slots
+            .iter()
+            .zip(layer_record_bytes.iter())
+            .enumerate()
+        {
+            if rb == 0 || !rb.is_multiple_of(4) {
+                return Err(plan_error(format!(
+                    "layer {layer} record bytes {rb} must be a positive multiple of 4"
+                )));
+            }
+            if slots <= top_k || slots > experts {
+                return Err(plan_error(format!(
+                    "layer {layer} slots {slots} outside {}..={experts}",
+                    top_k + 1
+                )));
+            }
+        }
+        Ok(Self {
+            experts,
+            top_k,
+            layer_slots,
+            layer_record_bytes,
+        })
+    }
+
+    pub(crate) fn layers(&self) -> usize {
+        self.layer_slots.len()
+    }
+
+    pub(crate) fn slots_for_layer(&self, layer: usize) -> Option<usize> {
+        self.layer_slots.get(layer).copied()
+    }
+
+    pub(crate) fn record_bytes_for_layer(&self, layer: usize) -> Option<u64> {
+        self.layer_record_bytes.get(layer).copied()
+    }
+
+    pub(crate) fn total_device_bytes(&self) -> Result<u64, EngError> {
+        layer_adaptive::LayerCapacityPlan::bytes_for(&self.layer_slots, &self.layer_record_bytes)
+    }
+
+    /// Returns `Some(slots)` if every layer has the same slot count, `None` when heterogeneous.
+    pub(crate) fn is_uniform(&self) -> Option<usize> {
+        let first = *self.layer_slots.first()?;
+        self.layer_slots
+            .iter()
+            .all(|&s| s == first)
+            .then_some(first)
+    }
+
+    /// Returns `(min_slots, max_slots)` across all layers.
+    pub(crate) fn slot_bounds(&self) -> (usize, usize) {
+        let min = self.layer_slots.iter().copied().min().unwrap_or(0);
+        let max = self.layer_slots.iter().copied().max().unwrap_or(0);
+        (min, max)
+    }
+
+    /// Summarizes a heterogeneous geometry as a backwards-compatible [`BankGeometry`] using
+    /// `min_slots` and `max_record_bytes` (aligned to 4 bytes). Callers requiring exact per-layer
+    /// capacities must read [`Self::layer_slots`] and [`Self::layer_record_bytes`] directly.
+    pub(crate) fn summary_uniform(&self) -> Result<BankGeometry, EngError> {
+        let min_slots = self.layer_slots.iter().copied().min().unwrap_or(0);
+        let max_rb = self.layer_record_bytes.iter().copied().max().unwrap_or(0);
+        let record_bytes = usize::try_from(max_rb)
+            .map_err(|_| plan_error("heterogeneous max record_bytes overflows usize".into()))?;
+        BankGeometry::new(
+            self.layers(),
+            self.experts,
+            self.top_k,
+            min_slots,
+            record_bytes,
+        )
+    }
+
+    pub(crate) fn total_cold_bytes(&self) -> Result<u64, EngError> {
+        let mut total = 0u64;
+        for (&slots, &rb) in self.layer_slots.iter().zip(self.layer_record_bytes.iter()) {
+            let cold = (self.experts - slots) as u64;
+            let bytes = cold
+                .checked_mul(rb)
+                .ok_or_else(|| plan_error("cold expert byte total overflows".into()))?;
+            total = total
+                .checked_add(bytes)
+                .ok_or_else(|| plan_error("cold expert byte sum overflows".into()))?;
+        }
+        Ok(total)
+    }
 }
 
 /// Which experts the pinned store holds.
@@ -170,6 +329,24 @@ impl HostMode {
             Self::Inclusive => geometry.experts,
             Self::Disk => 0,
         }
+    }
+
+    /// Per-layer pinned host places for a [`HeterogeneousBankGeometry`].
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "heterogeneous layer-capacity contract")
+    )]
+    pub(crate) fn places_for_layer(
+        self,
+        geometry: &HeterogeneousBankGeometry,
+        layer: usize,
+    ) -> Option<usize> {
+        let slots = geometry.slots_for_layer(layer)?;
+        Some(match self {
+            Self::Exclusive => geometry.experts - slots + 1,
+            Self::Inclusive => geometry.experts,
+            Self::Disk => 0,
+        })
     }
 }
 
@@ -239,20 +416,20 @@ pub(crate) struct HostPlaces {
 impl HostPlaces {
     /// `rows[layer][expert]` is the slot of the expert or -1. Exclusive: the experts without a slot
     /// take places 0.. in id order and one place stays free. Inclusive: place = expert.
-    fn new(geometry: &BankGeometry, mode: HostMode, rows: &[&[i32]]) -> Self {
+    fn new_for_experts(experts: usize, mode: HostMode, rows: &[&[i32]]) -> Self {
         let layers = rows
             .iter()
             .map(|row| match mode {
                 HostMode::Inclusive => LayerPlaces {
-                    place_of: (0..geometry.experts as u32).collect(),
+                    place_of: (0..experts as u32).collect(),
                     free: Vec::new(),
                 },
                 HostMode::Disk => LayerPlaces {
-                    place_of: vec![NO_PLACE; geometry.experts],
+                    place_of: vec![NO_PLACE; experts],
                     free: Vec::new(),
                 },
                 HostMode::Exclusive => {
-                    let mut place_of = vec![NO_PLACE; geometry.experts];
+                    let mut place_of = vec![NO_PLACE; experts];
                     let mut next = 0u32;
                     for (expert, &slot) in row.iter().enumerate() {
                         if slot < 0 {
@@ -405,6 +582,7 @@ impl BankStats {
 /// The host owner of the bank: the policy, the host places, the counters.
 pub(crate) struct ExpertBankState<P: SlotPolicy> {
     geometry: BankGeometry,
+    heterogeneous: HeterogeneousBankGeometry,
     mode: HostMode,
     policy: P,
     places: HostPlaces,
@@ -426,24 +604,60 @@ impl<P: SlotPolicy> ExpertBankState<P> {
         mode: HostMode,
         policy: P,
     ) -> Result<Self, EngError> {
-        let rows: Vec<&[i32]> = (0..geometry.layers)
-            .map(|layer| policy.slot_row(layer))
-            .collect();
-        if rows.iter().any(|row| row.len() != geometry.experts) {
+        let heterogeneous = geometry.to_heterogeneous()?;
+        let mut state = Self::with_heterogeneous_policy(heterogeneous, mode, policy)?;
+        state.geometry = geometry;
+        Ok(state)
+    }
+
+    /// Builds an [`ExpertBankState`] around a policy whose per-layer slot capacities and physical
+    /// record byte sizes follow [`HeterogeneousBankGeometry`]. Validates that every layer's initial
+    /// `slot_row` holds exact bijection `0..layer_slots[layer]` with no duplicates or out-of-range
+    /// indices.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "heterogeneous layer-capacity contract")
+    )]
+    pub(crate) fn with_heterogeneous_policy(
+        heterogeneous: HeterogeneousBankGeometry,
+        mode: HostMode,
+        policy: P,
+    ) -> Result<Self, EngError> {
+        let layers = heterogeneous.layers();
+        let rows: Vec<&[i32]> = (0..layers).map(|layer| policy.slot_row(layer)).collect();
+        if rows.iter().any(|row| row.len() != heterogeneous.experts) {
             return Err(bank_error("the policy has no slot row for a layer".into()));
         }
         for (layer, row) in rows.iter().enumerate() {
-            let held = row.iter().filter(|&&slot| slot >= 0).count();
-            if held != geometry.slots {
+            let expected_slots = heterogeneous.layer_slots[layer];
+            let mut seen = vec![false; expected_slots];
+            let mut held = 0usize;
+            for &slot in *row {
+                if slot < 0 {
+                    continue;
+                }
+                let Some(flag) = usize::try_from(slot).ok().and_then(|s| seen.get_mut(s)) else {
+                    return Err(bank_error(format!(
+                        "layer {layer}: slot {slot} is outside 0..{expected_slots}"
+                    )));
+                };
+                if *flag {
+                    return Err(bank_error(format!("layer {layer}: duplicate slot {slot}")));
+                }
+                *flag = true;
+                held += 1;
+            }
+            if held != expected_slots {
                 return Err(bank_error(format!(
-                    "layer {layer}: the policy holds {held} experts, the bank has {} slots",
-                    geometry.slots
+                    "layer {layer}: the policy holds {held} experts, the bank has {expected_slots} slots"
                 )));
             }
         }
-        let places = HostPlaces::new(&geometry, mode, &rows);
+        let geometry = heterogeneous.summary_uniform()?;
+        let places = HostPlaces::new_for_experts(heterogeneous.experts, mode, &rows);
         Ok(Self {
             geometry,
+            heterogeneous,
             mode,
             policy,
             places,
@@ -454,6 +668,30 @@ impl<P: SlotPolicy> ExpertBankState<P> {
 
     pub(crate) fn geometry(&self) -> &BankGeometry {
         &self.geometry
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "heterogeneous layer-capacity contract")
+    )]
+    pub(crate) fn heterogeneous_geometry(&self) -> &HeterogeneousBankGeometry {
+        &self.heterogeneous
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "heterogeneous layer-capacity contract")
+    )]
+    pub(crate) fn slots_for_layer(&self, layer: usize) -> Option<usize> {
+        self.heterogeneous.slots_for_layer(layer)
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "heterogeneous layer-capacity contract")
+    )]
+    pub(crate) fn total_device_bytes(&self) -> Result<u64, EngError> {
+        self.heterogeneous.total_device_bytes()
     }
 
     pub(crate) fn mode(&self) -> HostMode {
@@ -565,5 +803,221 @@ impl<P: SlotPolicy> ExpertBankState<P> {
             hits: plan.hits,
             ops,
         })
+    }
+}
+
+#[cfg(test)]
+mod heterogeneous_bank_tests {
+    use super::cross_pass_pin::SelectiveCrossPassLru;
+    use super::layer_adaptive::LayerResponseCurves;
+    use super::*;
+    use crate::family::device_budget::KvPlan;
+    use crate::family::execution_identity::TierPlanRecord;
+    use crate::family::expert_bank::bank_tier::TierChoice;
+    use crate::family::mem::moe_context::{
+        HostFrame, HostMemory, HostPinPlan, HostTerms, TierInputs, TierPlan, TierShape,
+    };
+
+    fn identity_rows(experts: usize, layer_slots: &[usize]) -> Vec<Vec<i32>> {
+        layer_slots
+            .iter()
+            .map(|&slots| {
+                (0..slots as i32)
+                    .chain(std::iter::repeat_n(-1, experts - slots))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn heterogeneous_expert_bank_state_and_replace_on_miss_work_across_all_host_modes() {
+        let layer_slots = vec![12usize, 6, 8, 10];
+        let layer_rb = vec![1_561_600u64, 1_971_200, 2_176_000, 2_662_400];
+        let geom =
+            HeterogeneousBankGeometry::new(32, 4, layer_slots.clone(), layer_rb.clone()).unwrap();
+        assert_eq!(geom.is_uniform(), None);
+        assert_eq!(geom.slot_bounds(), (6, 12));
+        let expected_bytes = 12 * 1_561_600u64 + 6 * 1_971_200 + 8 * 2_176_000 + 10 * 2_662_400;
+        assert_eq!(geom.total_device_bytes().unwrap(), expected_bytes);
+
+        let rows_owned = identity_rows(32, &layer_slots);
+        let rows: Vec<&[i32]> = rows_owned.iter().map(Vec::as_slice).collect();
+        let counts = vec![vec![1u64; 32]; 4];
+
+        for mode in [HostMode::Exclusive, HostMode::Inclusive, HostMode::Disk] {
+            let policy =
+                ReplaceOnMissLru::from_heterogeneous_fill(geom.clone(), &rows, &counts, None)
+                    .expect("policy");
+            let mut state = ExpertBankState::with_heterogeneous_policy(geom.clone(), mode, policy)
+                .expect("state");
+            assert_eq!(state.total_device_bytes().unwrap(), expected_bytes);
+            assert_eq!(state.slots_for_layer(0), Some(12));
+            assert_eq!(state.slots_for_layer(1), Some(6));
+            if mode == HostMode::Exclusive {
+                assert_eq!(mode.places_for_layer(&geom, 0), Some(32 - 12 + 1));
+                assert_eq!(mode.places_for_layer(&geom, 1), Some(32 - 6 + 1));
+            }
+            // Layer 0: experts 10, 11 are resident hits (slots 0..12); expert 20 is a miss.
+            let c0 = state.begin_pass(0, &[0, 10, 11, 20]).expect("pass L0");
+            assert_eq!(c0.hits, 3);
+            assert_eq!(c0.ops.len(), 1);
+            assert!(usize::from(c0.ops[0].slot) < 12);
+
+            // Layer 1 (only 6 slots): experts 6, 7, 25 are misses; 1 is hit.
+            let c1 = state.begin_pass(1, &[1, 6, 7, 25]).expect("pass L1");
+            assert_eq!(c1.hits, 1);
+            assert_eq!(c1.ops.len(), 3);
+            for op in &c1.ops {
+                assert!(usize::from(op.slot) < 6);
+                if mode == HostMode::Exclusive {
+                    assert!(op.demote.is_some());
+                    assert_ne!(op.src_place, NO_PLACE);
+                } else if mode == HostMode::Disk {
+                    assert!(op.demote.is_none());
+                    assert_eq!(op.src_place, NO_PLACE);
+                }
+            }
+
+            // Prefill admit respects per-layer capacity: admitting 10 experts into 6-slot layer 1
+            // keeps the newest 6 experts without overflowing layer 1's slots.
+            let adm = state
+                .admit(1, &[10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
+                .expect("admit L1");
+            assert!(adm.ops.iter().all(|op| usize::from(op.slot) < 6));
+            let res_count = state.slot_row(1).iter().filter(|&&s| s >= 0).count();
+            assert_eq!(res_count, 6);
+        }
+    }
+
+    #[test]
+    fn heterogeneous_cross_pass_pin_and_uniform_parity_hold() {
+        // 1. Uniform parity: `with_policy` and `with_heterogeneous_policy(geom.to_heterogeneous())`
+        // produce bit-identical copy plans and slot rows.
+        let unif = BankGeometry::new(3, 24, 4, 8, 1_024_000).unwrap();
+        let rows_owned = identity_rows(24, &[8, 8, 8]);
+        let rows: Vec<&[i32]> = rows_owned.iter().map(Vec::as_slice).collect();
+        let counts = vec![vec![0u64; 24]; 3];
+        let p_a = ReplaceOnMissLru::from_fill(unif, &rows, &counts, None).unwrap();
+        let p_b = ReplaceOnMissLru::from_heterogeneous_fill(
+            unif.to_heterogeneous().unwrap(),
+            &rows,
+            &counts,
+            None,
+        )
+        .unwrap();
+        let mut s_a = ExpertBankState::with_policy(unif, HostMode::Exclusive, p_a).unwrap();
+        let mut s_b = ExpertBankState::with_heterogeneous_policy(
+            unif.to_heterogeneous().unwrap(),
+            HostMode::Exclusive,
+            p_b,
+        )
+        .unwrap();
+        for (layer, picks) in [
+            (0, [0, 9, 10, 11]),
+            (1, [2, 3, 15, 16]),
+            (2, [19, 20, 21, 22]),
+        ] {
+            assert_eq!(
+                s_a.begin_pass(layer, &picks).unwrap(),
+                s_b.begin_pass(layer, &picks).unwrap()
+            );
+            assert_eq!(s_a.slot_row(layer), s_b.slot_row(layer));
+        }
+
+        // 2. Heterogeneous SelectiveCrossPassLru works inside ExpertBankState across 2 passes.
+        let het = HeterogeneousBankGeometry::new(
+            24,
+            4,
+            vec![10, 6, 8],
+            vec![4_423_680, 6_451_200, 8_355_840],
+        )
+        .unwrap();
+        let cp = SelectiveCrossPassLru::new_heterogeneous(het.clone(), 2, vec![true, true, false])
+            .expect("cross-pass het");
+        let mut cp_state =
+            ExpertBankState::with_heterogeneous_policy(het, HostMode::Disk, cp).expect("state");
+        let p0 = cp_state.begin_pass(1, &[0, 1, 10, 11]).expect("pass0 L1");
+        assert!(p0.ops.iter().all(|op| usize::from(op.slot) < 6));
+        let p1 = cp_state.begin_pass(1, &[12, 13, 14, 15]).expect("pass1 L1");
+        assert!(p1.ops.iter().all(|op| usize::from(op.slot) < 6));
+        assert_eq!(cp_state.slot_row(1).iter().filter(|&&s| s >= 0).count(), 6);
+    }
+
+    #[test]
+    fn heterogeneous_state_refuses_mismatched_counts_oob_slots_and_reports_tier_record() {
+        let het =
+            HeterogeneousBankGeometry::new(16, 2, vec![6, 4], vec![4_423_680, 6_451_200]).unwrap();
+        // Mismatched row count (layer 1 has 6 instead of 4) must be refused.
+        let bad_rows = identity_rows(16, &[6, 6]);
+        let refs: Vec<&[i32]> = bad_rows.iter().map(Vec::as_slice).collect();
+        let counts = vec![vec![0u64; 16]; 2];
+        assert!(
+            ReplaceOnMissLru::from_heterogeneous_fill(het.clone(), &refs, &counts, None).is_err()
+        );
+
+        // End-to-end TierPlan -> HeterogeneousBankGeometry -> TierPlanRecord & ExpertPlacement.
+        let shape = TierShape {
+            layers: 4,
+            experts: 64,
+            top_k: 4,
+            expert_bytes: 2_000_000,
+        };
+        let host = HostMemory::with_floor(64 << 30, 48 << 30, 0);
+        let inputs = TierInputs::measured(
+            shape,
+            (1 << 30, 0),
+            KvPlan {
+                positions: 1,
+                bytes_per_position: 1,
+            },
+            4 << 30,
+            HostFrame::new(host, HostTerms::DEFAULT),
+            16 << 20,
+        );
+        let tier = TierPlan::new(&inputs).unwrap();
+        let rb = vec![1_561_600u64, 1_971_200, 2_176_000, 2_662_400];
+        let curves = LayerResponseCurves {
+            experts: 64,
+            step: 4,
+            min_slots: 8,
+            max_slots: 64,
+            record_bytes: rb,
+            exposed_us: (0..4)
+                .map(|l| {
+                    (0..15)
+                        .map(|i| {
+                            let c = 8 + i * 4;
+                            let knee = if l == 0 || l == 3 { 52.0 } else { 20.0 };
+                            ((knee - c as f64).max(0.0)).powi(2)
+                        })
+                        .collect()
+                })
+                .collect(),
+        };
+        let (_plan, geom) = tier.plan_layer_capacities(&curves, 0.25).unwrap();
+        let rec = TierPlanRecord::from_heterogeneous(&tier, &geom).unwrap();
+        assert_eq!(rec.bank_bytes, geom.total_device_bytes().unwrap());
+        assert_eq!(rec.cold_bytes, geom.total_cold_bytes().unwrap());
+        assert_eq!(
+            rec.layer_slots.as_deref(),
+            Some(geom.layer_slots.as_slice())
+        );
+
+        let pin_plan = HostPinPlan::new(
+            &geom.summary_uniform().unwrap(),
+            HostMode::Disk,
+            &host,
+            &HostTerms::DEFAULT,
+        )
+        .unwrap();
+        let placement = pin_plan
+            .expert_placement_heterogeneous(&geom, TierChoice::Disk, Some(500_000_000))
+            .unwrap();
+        assert_eq!(
+            placement.vram_bytes,
+            Some(geom.total_device_bytes().unwrap())
+        );
+        assert_eq!(placement.slots_per_layer, None);
+        assert_eq!(placement.layer_slots_min_max, Some(geom.slot_bounds()));
     }
 }
