@@ -87,22 +87,15 @@ impl ResourceLedger {
                 bridge,
                 guard: &lock,
             };
-            let check = |domain, bytes| {
+            let check = |domain, category, bytes| {
                 ledger
-                    .check_headroom_with_cp_locked(
-                        cp,
-                        book,
-                        stage.owner,
-                        domain,
-                        ExecutionWorkspace,
-                        bytes,
-                    )
+                    .check_headroom_with_cp_locked(cp, book, stage.owner, domain, category, bytes)
                     .map_err(|e| refuse(&format!("{}: {e}", stage.key)))
             };
-            check(DiscreteDevice, stage.bytes)?;
+            check(DiscreteDevice, ExecutionWorkspace, stage.bytes)?;
             let mut state = ledger.local_physical_state_locked(book);
             if i == 0 {
-                check(HostRam, host)?;
+                check(HostRam, StagingBuffers, host)?;
                 let available = bridge.snapshot_peers_locked(&lock)?.headroom_for_self(
                     bridge.instance_id(),
                     bridge.device_key(),
@@ -350,4 +343,31 @@ fn device_set_admission_is_indivisible() {
     assert_eq!(before(), empty);
     assert!(ResourceLedger::check_worker_set(&specs, &keys).is_err());
     drop(issue().unwrap());
+
+    // Race a different manager taking the same physical pools in reverse order.
+    let rival = [
+        stage(dir.path(), &keys[1], 30, 21, 32),
+        stage(dir.path(), &keys[0], 100, 10, 32),
+    ];
+    let start = std::sync::Barrier::new(2);
+    let compete = |set: &[StageDemand]| {
+        start.wait();
+        ResourceLedger::try_reserve_worker_set(set, 1, 1, 5)
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| compete(&stages));
+        let b = compete(&rival);
+        (a.join().unwrap(), b)
+    });
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert_eq!(stages[0].ledger.domain_headroom(DiscreteDevice), 90);
+    assert_eq!(
+        rival[0].ledger.domain_headroom(DiscreteDevice),
+        if a.is_ok() { 20 } else { 9 }
+    );
+    assert_eq!(rival[1].ledger.domain_headroom(HostRam), 30);
+    drop((a, b));
+    assert_eq!(rival[0].ledger.domain_headroom(DiscreteDevice), 30);
+    assert_eq!(rival[1].ledger.domain_headroom(DiscreteDevice), 100);
+    assert_eq!(rival[1].ledger.domain_headroom(HostRam), 32);
 }

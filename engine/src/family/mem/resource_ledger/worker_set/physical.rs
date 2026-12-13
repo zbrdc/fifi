@@ -19,6 +19,9 @@ fn child(lead: WorkerGrantSpec) {
     let specs = [lead, other];
     let contexts = [0, 1].map(|i| CudaContext::peer_storage_on(i).unwrap());
     let keys = contexts.each_ref().map(CudaContext::physical_device_key);
+    let mut reversed = keys.clone();
+    reversed.reverse();
+    assert!(ResourceLedger::check_worker_set(&specs, &reversed).is_err());
     let pin = ResourceLedger::check_worker_set(&specs, &keys).unwrap();
     assert_eq!(pin, PIN);
     let ledgers = specs.each_ref().map(|g| {
@@ -105,6 +108,8 @@ fn child(lead: WorkerGrantSpec) {
     ledgers[0].sub_pinned_bytes(HostRam, StagingBuffers, pin);
     drop((host_alloc, device_alloc));
     println!("SET_DRAINED");
+    std::io::stdout().flush().unwrap();
+    assert_eq!(input.next().unwrap().unwrap(), "exit");
 }
 
 #[test]
@@ -148,6 +153,7 @@ fn physical_worker_set_lifecycle() {
         stages[1].bytes = b;
         let err = ResourceLedger::try_reserve_worker_set(&stages, page, pin, PIN).unwrap_err();
         println!("SET_REFUSED {err:?}");
+        assert_eq!(stages[0].ledger.domain_headroom(HostRam), HOST);
         for s in &stages {
             assert_eq!(s.ledger.lock_book().next_grant_id, 1);
         }
@@ -239,8 +245,35 @@ fn physical_worker_set_lifecycle() {
                     s.ledger.topology.accelerator_budget_bytes() - s.bytes
                 );
             }
+            // The parent can disappear before its child drains. A new 1-byte pin
+            // must still be refused even though both device and host pools have slack.
+            let probe = stages.each_ref().map(|s| StageDemand {
+                ledger: Arc::clone(&s.ledger),
+                owner: s.owner,
+                key: s.key.clone(),
+                bytes: 1,
+            });
+            let denied = ResourceLedger::try_reserve_worker_set(&probe, 0, 1, PIN).unwrap_err();
+            assert!(denied.describe().contains("pin headroom"));
             writeln!(stdin, "drain").unwrap();
             assert!(lines.any(|l| l.contains("SET_DRAINED")));
+            let drained = snapshot();
+            let child_records: Vec<_> = drained
+                .peers
+                .iter()
+                .filter(|p| p.pid == worker.id())
+                .collect();
+            assert_eq!(child_records.len(), 2);
+            for record in child_records {
+                assert_eq!(record.state.healthy_backed_bytes, [0; 4]);
+                assert_eq!(record.state.pinned_host_bytes, 0);
+                assert_eq!(record.state.outstanding_credits, [0; 4]);
+            }
+            if retained.is_none() {
+                drop(ResourceLedger::try_reserve_worker_set(&probe, 0, PIN, PIN).unwrap());
+            }
+            println!("SET_DRAINED mode={mode} child_alive=true pin_refused_before_drain=true");
+            writeln!(stdin, "exit").unwrap();
             assert!(worker.wait().unwrap().success());
             drop(retained);
         }
