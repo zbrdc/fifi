@@ -23,7 +23,8 @@ macro_rules! default_value {
 pub(crate) use default_value;
 
 /// Declares a fieldless enum with one variant per row, the `TABLE` of its names and defaults,
-/// and `on()` and `value()`, which answer from the environment as the module header describes.
+/// and `name()`, `on()` and `value()`: the row's environment name, and the answers from the
+/// environment as the module header describes.
 macro_rules! switch_table {
     ($(#[$meta:meta])* $vis:vis enum $switch:ident {
         $($variant:ident = $name:literal, $default:tt;)*
@@ -42,8 +43,8 @@ macro_rules! switch_table {
 
         impl $switch {
             /// The environment name of the path.
-            #[cfg(test)]
-            fn name(self) -> &'static str {
+            #[allow(dead_code, reason = "a table may use its names in tests alone")]
+            $vis fn name(self) -> &'static str {
                 TABLE[self as usize].1
             }
 
