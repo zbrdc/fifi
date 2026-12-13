@@ -2062,6 +2062,16 @@ impl ResourceLedger {
             .saturating_sub(unified_accel_quar);
         let unified_accel_credits = self.unified_accel_reserved.load(Ordering::Relaxed);
         LocalPhysicalState {
+            #[cfg(test)]
+            pinned_host_bytes: self.slots[self.canonical_host_domain().index()]
+                .iter()
+                .map(|s| s.pinned_bytes.load(Ordering::Relaxed))
+                .chain(
+                    book.issued_grants
+                        .values()
+                        .filter_map(|g| g.device_set.map(|set| set.3)),
+                )
+                .fold(0, u64::saturating_add),
             healthy_backed_bytes,
             outstanding_credits,
             unified_accel_healthy_backed,
@@ -3148,6 +3158,8 @@ impl ResourceLedger {
                 parent_backed_bytes: input.parent_backed_bytes,
                 unified_accel_authorized: input.unified_accel_authorized,
                 unified_accel_parent_backed: input.unified_accel_parent_backed,
+                #[cfg(test)]
+                device_set: None,
             };
             book.issued_grants.insert(grant_id, spec);
             if let Err(err) =
@@ -3281,6 +3293,8 @@ impl ResourceLedger {
                 parent_backed_bytes: parent_backed,
                 unified_accel_authorized: accel_backed,
                 unified_accel_parent_backed: accel_backed,
+                #[cfg(test)]
+                device_set: None,
             };
             book.issued_grants.insert(grant_id, spec);
             if let Err(err) =
@@ -7924,6 +7938,10 @@ mod alloc_probe {
         }
     }
 }
+
+// Not enabled for serving until the supervisor and specialist publication path qualify.
+#[cfg(test)]
+mod worker_set;
 
 #[cfg(test)]
 mod tests {

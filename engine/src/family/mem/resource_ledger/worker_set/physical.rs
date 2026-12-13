@@ -1,0 +1,258 @@
+//! Two-card accounting witness, not a model worker. Run only under a two-UUID lease.
+use super::*;
+use crate::family::mem::{HOST_LEDGER_WORKER_GRANT_ENV, canonical_gpu_device_key};
+use crate::kernels::cuda::{
+    CudaContext, device_present, record_device_test_passed, resident::row_scale::RowScaleCall,
+};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+const MIB: u64 = 1 << 20;
+const PIN: u64 = 2 * MIB;
+const PAGE: u64 = MIB;
+const HOST: u64 = 8 * MIB;
+const TEST: &str = "physical_worker_set_lifecycle";
+
+fn child(lead: WorkerGrantSpec) {
+    let mut input = std::io::stdin().lock().lines();
+    let other: WorkerGrantSpec = serde_json::from_str(&input.next().unwrap().unwrap()).unwrap();
+    let specs = [lead, other];
+    let contexts = [0, 1].map(|i| CudaContext::peer_storage_on(i).unwrap());
+    let keys = contexts.each_ref().map(CudaContext::physical_device_key);
+    let pin = ResourceLedger::check_worker_set(&specs, &keys).unwrap();
+    assert_eq!(pin, PIN);
+    let ledgers = specs.each_ref().map(|g| {
+        let ledger = Arc::new(ResourceLedger::discrete(16 * MIB, HOST));
+        ledger
+            .attach_host_ledger(g.directory.clone(), g.device_key.clone(), Some(g.clone()))
+            .unwrap();
+        ledger
+    });
+    let owners = ledgers
+        .each_ref()
+        .map(|l| l.register_owner(ResourceOwnerKind::Engine, "set worker"));
+    let credits = [0, 1].map(|i| {
+        let bytes = specs[i].authorized_bytes[0];
+        assert_eq!(ledgers[i].domain_headroom(DiscreteDevice), bytes);
+        assert!(
+            ledgers[i]
+                .try_reserve(owners[i], DiscreteDevice, ExecutionWorkspace, bytes + 1)
+                .is_err()
+        );
+        ledgers[i]
+            .try_reserve(owners[i], DiscreteDevice, ExecutionWorkspace, bytes)
+            .unwrap()
+    });
+    assert_eq!(ledgers[1].domain_headroom(HostRam), 0);
+    let host = ledgers[0]
+        .try_reserve(owners[0], HostRam, StagingBuffers, PAGE + pin)
+        .unwrap();
+    let mut pageable = vec![0u8; PAGE as usize];
+    let mut bounce = contexts
+        .each_ref()
+        .map(|ctx| ctx.pinned_buf(pin as usize / 2).unwrap());
+    let buffers = [0, 1].map(|i| {
+        contexts[i]
+            .allocate(credits[i].reserved_bytes() as usize)
+            .unwrap()
+    });
+    let actual = buffers.each_ref().map(|b| b.physical_device_bytes() as u64);
+    assert_eq!(
+        actual,
+        credits.each_ref().map(LedgerReservation::reserved_bytes)
+    );
+    assert_eq!(bounce.iter().map(|b| b.len() as u64).sum::<u64>(), pin);
+    let device_alloc = credits.map(LedgerReservation::commit);
+    ledgers[0].add_pinned_bytes(HostRam, StagingBuffers, pin);
+    let host_alloc = host.commit();
+    let streams = contexts.each_ref().map(|ctx| ctx.stream().unwrap());
+    for i in 0..2 {
+        let len = bounce[i].len();
+        let buf = &buffers[i];
+        for word in pageable.chunks_exact_mut(4) {
+            word.copy_from_slice(&(i as f32 + 1.).to_ne_bytes());
+        }
+        bounce[i].write(0, &pageable).unwrap();
+        let stream = &streams[i];
+        let ctx = &contexts[i];
+        ctx.copy_from_pinned(stream, &mut bounce[i], 0, buf.range(0, len).unwrap())
+            .unwrap();
+        ctx.row_scale(
+            stream,
+            RowScaleCall {
+                x: buf.range(0, len).unwrap(),
+                out: buf.range(len, len).unwrap(),
+                scale: 2.,
+                m: 1,
+                n: len / 4,
+            },
+        )
+        .unwrap();
+        ctx.copy_to_pinned(stream, buf.range(len, len).unwrap(), &mut bounce[i], 0)
+            .unwrap();
+        assert!(bounce[i].is_pending());
+    }
+    println!("SET_READY keys={keys:?} physical={actual:?} pageable={PAGE} pinned={pin}");
+    std::io::stdout().flush().unwrap();
+    assert_eq!(input.next().unwrap().unwrap(), "drain");
+    for i in 0..2 {
+        bounce[i].synchronize(&streams[i]).unwrap();
+        bounce[i].read(0, &mut pageable).unwrap();
+        let expected = ((i as f32 + 1.) * 2.).to_ne_bytes();
+        assert!(pageable.chunks_exact(4).all(|w| w == expected));
+    }
+    drop((bounce, pageable, buffers));
+    ledgers[0].sub_pinned_bytes(HostRam, StagingBuffers, pin);
+    drop((host_alloc, device_alloc));
+    println!("SET_DRAINED");
+}
+
+#[test]
+#[ignore = "requires exactly two leased discrete GPU UUIDs"]
+fn physical_worker_set_lifecycle() {
+    if let Some(lead) = HostLedger::worker_grant_from_env().unwrap() {
+        return child(lead);
+    }
+    let visible = std::env::var("CUDA_VISIBLE_DEVICES").unwrap();
+    let uuids: [&str; 2] = visible.split(',').collect::<Vec<_>>().try_into().unwrap();
+    assert_ne!(uuids[0], uuids[1]);
+    let keys = uuids.map(|uuid| {
+        assert!(uuid.starts_with("GPU-") && uuid.len() == 40);
+        let out = Command::new("nvidia-smi")
+            .args([
+                "-i",
+                uuid,
+                "--query-gpu=uuid,pci.bus_id",
+                "--format=csv,noheader",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let line = String::from_utf8(out.stdout).unwrap();
+        let (got, bus) = line.trim().split_once(',').unwrap();
+        assert_eq!(got, uuid);
+        canonical_gpu_device_key(Some(bus), 0)
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut stages = [
+        stage(dir.path(), &keys[0], 12 * MIB, 8 * MIB, HOST),
+        stage(dir.path(), &keys[1], 8 * MIB, 6 * MIB, HOST),
+    ];
+    for (a, b, page, pin) in [
+        (8 * MIB, 8 * MIB + 1, PAGE, PIN),
+        (12 * MIB + 1, 6 * MIB, PAGE, PIN),
+        (8 * MIB, 6 * MIB, HOST - PIN + 1, PIN),
+        (8 * MIB, 6 * MIB, PAGE, PIN + 1),
+    ] {
+        stages[0].bytes = a;
+        stages[1].bytes = b;
+        let err = ResourceLedger::try_reserve_worker_set(&stages, page, pin, PIN).unwrap_err();
+        println!("SET_REFUSED {err}");
+        for s in &stages {
+            assert_eq!(s.ledger.lock_book().next_grant_id, 1);
+        }
+    }
+    assert!(device_present(TEST));
+    for mode in ["orphan", "terminate", "retry"] {
+        if mode == "terminate" {
+            stages.reverse();
+        }
+        let grants = ResourceLedger::try_reserve_worker_set(&stages, PAGE, PIN, PIN).unwrap();
+        let ids = grants
+            .iter()
+            .map(|g| (g.parent_instance_id(), g.grant_id()))
+            .collect::<Vec<_>>();
+        let order = if mode == "orphan" {
+            visible.clone()
+        } else {
+            format!("{},{}", uuids[1], uuids[0])
+        };
+        let mut worker = Command::new(std::env::current_exe().unwrap())
+            .args([TEST, "--ignored", "--test-threads=1", "--nocapture"])
+            .env(
+                HOST_LEDGER_WORKER_GRANT_ENV,
+                grants[0].encoded_env().unwrap(),
+            )
+            .env("CUDA_VISIBLE_DEVICES", &order)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = worker.stdin.take().unwrap();
+        writeln!(stdin, "{}", grants[1].encoded_env().unwrap()).unwrap();
+        let mut lines = BufReader::new(worker.stdout.take().unwrap())
+            .lines()
+            .map(Result::unwrap);
+        let ready = lines
+            .find(|l| l.contains("SET_READY"))
+            .expect("child did not publish");
+        println!("mode={mode} pid={} order={order} {ready}", worker.id());
+        let reader = HostPhysicalBridge::new(
+            dir.path().into(),
+            std::process::id(),
+            None,
+            CrossProcessTopologyKind::Discrete,
+        );
+        let snapshot = || {
+            reader
+                .snapshot_peers_locked(&reader.lock_exclusive().unwrap())
+                .unwrap()
+        };
+        let live = snapshot();
+        for (i, s) in stages.iter().enumerate() {
+            let record = live
+                .peers
+                .iter()
+                .find(|p| p.pid == worker.id() && p.state.claim_grant == Some(ids[i]))
+                .unwrap();
+            assert_eq!(record.device_key.as_ref(), Some(&s.key));
+            assert_eq!(
+                record.state.healthy_backed_bytes,
+                [s.bytes, if i == 0 { PAGE + PIN } else { 0 }, 0, 0]
+            );
+            assert_eq!(record.state.pinned_host_bytes, if i == 0 { PIN } else { 0 });
+            assert_eq!(record.state.outstanding_credits, [0; 4]);
+            assert_eq!(s.ledger.domain_headroom(HostRam), HOST - PAGE - PIN);
+            assert_eq!(
+                s.ledger.domain_headroom(DiscreteDevice),
+                s.ledger.topology.accelerator_budget_bytes() - s.bytes
+            );
+            println!("SET_LIVE {:?}", record);
+        }
+        if mode == "terminate" {
+            worker.kill().unwrap();
+            assert!(!worker.wait().unwrap().success());
+            assert_eq!(snapshot().peers.len(), 2);
+            assert_eq!(stages[0].ledger.domain_headroom(HostRam), HOST - PAGE - PIN);
+            drop(grants);
+        } else {
+            let retained = if mode == "orphan" {
+                drop(grants);
+                None
+            } else {
+                Some(grants)
+            };
+            assert_eq!(stages[1].ledger.domain_headroom(HostRam), HOST - PAGE - PIN);
+            for s in &stages {
+                assert_eq!(
+                    s.ledger.domain_headroom(DiscreteDevice),
+                    s.ledger.topology.accelerator_budget_bytes() - s.bytes
+                );
+            }
+            writeln!(stdin, "drain").unwrap();
+            assert!(lines.any(|l| l.contains("SET_DRAINED")));
+            assert!(worker.wait().unwrap().success());
+            drop(retained);
+        }
+        assert_eq!(snapshot().peers.len(), 2);
+        for s in &stages {
+            assert_eq!(s.ledger.domain_headroom(HostRam), HOST);
+            assert_eq!(
+                s.ledger.domain_headroom(DiscreteDevice),
+                s.ledger.topology.accelerator_budget_bytes()
+            );
+        }
+        println!("SET_SETTLED mode={mode}");
+    }
+    record_device_test_passed(TEST);
+}

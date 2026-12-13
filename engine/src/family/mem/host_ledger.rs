@@ -91,6 +91,8 @@ pub(crate) enum CrossProcessTopologyKind {
 pub(crate) enum CrossProcessPool {
     DiscreteDevice,
     HostRam,
+    #[cfg(test)]
+    PinnedHost,
     UnifiedMemory,
     UnifiedAccel,
     LocalNvme,
@@ -106,6 +108,10 @@ pub(crate) struct IssuedGrantSpec {
     pub(crate) parent_backed_bytes: [u64; PHYSICAL_DOMAIN_COUNT],
     pub(crate) unified_accel_authorized: u64,
     pub(crate) unified_accel_parent_backed: u64,
+    // (lead instance, lead grant, member count, reserved pin subset of host bytes)
+    #[cfg(test)]
+    #[serde(default)]
+    pub(crate) device_set: Option<(u64, u64, usize, u64)>,
 }
 
 /// Serialized worker grant payload passed from `ResidencyManager` or `WorkerSupervisor` to a
@@ -129,6 +135,9 @@ pub(crate) struct WorkerGrantSpec {
 /// Per-instance physical commitments published by one `ResourceLedger` instance.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LocalPhysicalState {
+    #[cfg(test)]
+    #[serde(default)]
+    pub(crate) pinned_host_bytes: u64,
     pub(crate) healthy_backed_bytes: [u64; PHYSICAL_DOMAIN_COUNT],
     pub(crate) outstanding_credits: [u64; PHYSICAL_DOMAIN_COUNT],
     pub(crate) unified_accel_healthy_backed: u64,
@@ -263,6 +272,8 @@ impl CrossProcessPool {
                     0
                 }
             }
+            #[cfg(test)]
+            Self::PinnedHost => state.pinned_host_bytes,
             Self::HostRam | Self::UnifiedMemory => state.healthy_backed_bytes[1]
                 .saturating_add(cr(1))
                 .saturating_add(state.healthy_backed_bytes[2])
@@ -299,6 +310,11 @@ impl CrossProcessPool {
                     (0, 0)
                 }
             }
+            #[cfg(test)]
+            Self::PinnedHost => {
+                let bytes = grant.device_set.map_or(0, |set| set.3);
+                (bytes, bytes)
+            }
             Self::HostRam | Self::UnifiedMemory => (
                 grant.authorized_bytes[1].saturating_add(grant.authorized_bytes[2]),
                 grant.parent_backed_bytes[1].saturating_add(grant.parent_backed_bytes[2]),
@@ -330,6 +346,8 @@ impl CrossProcessPool {
                     0
                 }
             }
+            #[cfg(test)]
+            Self::PinnedHost => 0, // no new pinned allocations on an orphaned set
             Self::HostRam | Self::UnifiedMemory => {
                 grant.authorized_bytes[1].saturating_add(grant.authorized_bytes[2])
             }
@@ -359,6 +377,8 @@ impl CrossProcessPool {
                     0
                 }
             }
+            #[cfg(test)]
+            Self::PinnedHost => 0, // VMM quarantines are not host pin reservations
             Self::HostRam | Self::UnifiedMemory => {
                 if rec.slot_dom == 1 || rec.slot_dom == 2 {
                     rec.bytes
