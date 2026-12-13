@@ -17,6 +17,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # Hosted-runner disk ran out during the test build. Measured here, Clippy plus
+  # the test build is about 11.5 GB with full debuginfo and about 1.5 GB without
+  # it. Panic messages keep their file and line.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   rust:
@@ -44,3 +49,9 @@ jobs:
           TEMP: ${{ runner.temp }}
         # This job runs the tests directly and reports pass or fail.
         run: cargo test --locked --no-fail-fast
+      # Show the headroom left, pass or fail, so the next run can be compared.
+      - name: Report disk headroom
+        if: always()
+        run: |
+          df -h /
+          du -sh target || true
