@@ -491,7 +491,7 @@ try {
       const { requestId, request } = msg.params;
       requests.add(request.url);
       const path = new URL(request.url).pathname;
-      const shellProbe = path.startsWith("/v1/") && path !== "/v1/recent-requests" && path !== "/v1/chat/completions" && path !== "/v1/web-session" && path !== "/metrics";
+      const shellProbe = (path === "/health" || path === "/ready" || path.startsWith("/v1/")) && path !== "/v1/recent-requests" && path !== "/v1/chat/completions" && path !== "/v1/web-session" && path !== "/metrics";
       if (shellProbe) shellStarted += 1;
       const respond = (status, type, body, extraHeaders = []) => {
         if (shellProbe) shellFinished += 1;
@@ -929,6 +929,42 @@ try {
           }
         );
       };
+    })();`,
+  });
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    // What the page itself has asked for and has not yet had: a request counts from the fetch
+    // until its answer has arrived, and again while its body is being read. Every refresh of
+    // the inspector redraws its engine line and its body; that is what counts a refresh here,
+    // from the page's own side.
+    source: `(() => {
+      window.__fetchStarted = 0;
+      window.__fetchPending = 0;
+      const tracked = window.fetch;
+      window.fetch = function (input, init) {
+        window.__fetchStarted += 1;
+        window.__fetchPending += 1;
+        return tracked.call(this, input, init).then((res) => {
+          window.__fetchPending -= 1;
+          for (const name of ["json", "text"]) {
+            const real = res[name].bind(res);
+            res[name] = () => { window.__fetchPending += 1; return real().finally(() => { window.__fetchPending -= 1; }); };
+          }
+          return res;
+        }, (err) => { window.__fetchPending -= 1; throw err; });
+      };
+      window.__inspectorRefreshes = 0;
+      const watch = () => {
+        const panel = document.querySelector('.inspector');
+        if (panel === null) { setTimeout(watch, 50); return; }
+        new MutationObserver((records) => {
+          for (const record of records) {
+            if (record.type !== 'childList') continue;
+            const target = record.target;
+            if (target instanceof Element && (target.classList.contains('inspector-line') || target.classList.contains('inspector-body'))) window.__inspectorRefreshes += 1;
+          }
+        }).observe(panel, { childList: true, subtree: true });
+      };
+      watch();
     })();`,
   });
   await send("Page.navigate", { url: BASE + "/" });
@@ -2194,15 +2230,22 @@ try {
     const { opened } = await openRequestList();
     await waitFor(() => evaluate("window.__rows('inspector-request').length > 100"), "the request list is long", 20000);
     await key("End", "End", 35);
-    // The shell's own refresh must be over before the window changes: a probe still on its way
-    // would bring the inspector up to date after the resize and fit the list again.
-    await waitFor(() => shellStarted === shellFinished, "the shell's probes have settled", 10000);
-    await sleep(300);
+    // The shell's own refresh must be over before the window changes, and nothing may refresh
+    // the inspector while it does: a refresh that came to its end after the resize would fit
+    // the list again. The tab is hidden first, so that nothing new is started. Then the page's
+    // own requests are waited for; what follows the last answer (the snapshot, and the
+    // inspector's refresh) runs in the turns after it. From then on every answer is held,
+    // whatever its path, and the page's own count of inspector refreshes is read on both sides.
     await evaluate(`(() => { Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); return true; })()`);
+    await waitFor(() => evaluate("window.__fetchPending === 0"), "the page's own requests have settled", 10000);
+    await evaluate("new Promise((done) => setTimeout(() => setTimeout(done, 0), 0))");
+    await waitFor(() => evaluate("window.__fetchPending === 0"), "the page's own requests have settled", 10000);
     parkAll = true;
     parkShell = true;
     const pollsAtHide = recentPoll;
     const shellAtHide = shellStarted;
+    const fetchesAtHide = await evaluate("window.__fetchStarted");
+    const refreshesAtHide = await evaluate("window.__inspectorRefreshes");
     await sleep(1500);
     const beforeResize = await highlightOf('inspector-request');
     const height = await evaluate("window.innerHeight");
@@ -2211,6 +2254,9 @@ try {
     const afterResize = await highlightOf('inspector-request');
     const pollsDuring = recentPoll - pollsAtHide;
     const shellDuring = shellStarted - shellAtHide;
+    const fetchesDuring = (await evaluate("window.__fetchStarted")) - fetchesAtHide;
+    const refreshesDuring = (await evaluate("window.__inspectorRefreshes")) - refreshesAtHide;
+    const pendingAtEnd = await evaluate("window.__fetchPending");
     for (const held of parked.splice(0)) held.respond(200, "application/json", JSON.stringify({ requests: [ROW, ROW2, ...FLOOD_ROWS], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] }));
     for (const held of parkedShell.splice(0)) held();
     parkAll = false;
@@ -2220,12 +2266,12 @@ try {
     await evaluate(`${paneOf}.scrollTop = 0; true`);
     // The row stood below the part of the list that is left, unless the list scrolled.
     const wouldHide = beforeResize.rowBottom > afterResize.listHeight + 1;
-    if (!opened || !beforeResize.visible || !fitted || pollsDuring !== 0 || shellDuring !== 0 || shellStarted !== shellFinished || !wouldHide || afterResize.listHeight >= beforeResize.listHeight - 1) {
-      unsettle("a shorter window leaves the highlighted row shown", JSON.stringify({ opened, beforeResize, afterResize, fitted, pollsDuring, shellDuring, shell: [shellStarted, shellFinished], wouldHide, height }));
+    if (!opened || !beforeResize.visible || !fitted || pollsDuring !== 0 || shellDuring !== 0 || fetchesDuring !== 0 || refreshesDuring !== 0 || pendingAtEnd !== 0 || !wouldHide || afterResize.listHeight >= beforeResize.listHeight - 1) {
+      unsettle("a shorter window leaves the highlighted row shown", JSON.stringify({ opened, beforeResize, afterResize, fitted, pollsDuring, shellDuring, fetchesDuring, refreshesDuring, refreshesAtHide, pendingAtEnd, shell: [shellStarted, shellFinished], wouldHide, height }));
     } else {
       check("a shorter window leaves the highlighted row in view, with nothing refreshed to put it back",
         afterResize.value === beforeResize.value && afterResize.visible && afterResize.scrollTop > beforeResize.scrollTop,
-        JSON.stringify({ beforeResize, afterResize, height }));
+        JSON.stringify({ beforeResize, afterResize, height, refreshesAtHide, refreshesDuring, fetchesDuring }));
     }
   }
   // Moving the pointer onto a row that is cut off by the edge of the list does not scroll the
