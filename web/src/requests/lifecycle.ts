@@ -178,7 +178,9 @@ export function lifecycleOf(entry: BoardEntry, nowMs: number): LifecycleView {
   const active = entry.active;
   if (entry.state === "active" && active !== null) {
     const started = finite(active.started_at_ms);
-    const elapsed = started === null ? null : nowMs - started;
+    // The time elapsed is the time at the check that carried this row, not the time of this
+    // render: the row says nothing about what the request did after the server sent it.
+    const elapsed = started === null ? null : entry.lastSeenMs - started;
     // The two clocks are not the same clock. When this device's is behind the server's start
     // time, the difference says nothing about the time elapsed: it is a hole, not a zero.
     const elapsedKnown = elapsed !== null && elapsed >= 0;

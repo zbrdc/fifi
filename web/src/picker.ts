@@ -126,6 +126,8 @@ export class Picker {
     this.options = options;
     this.value = value;
     this.wantDisabled = disabled;
+    // Whether the row the reader is on is shown, before anything is moved.
+    const shownBefore = this.activeShown();
     const wanted = new Set(options.map((option) => option.value));
     // Where the highlighted row stands before anything is taken out.
     const activeRow = this.active === null ? null : (this.elements.get(this.active) ?? null);
@@ -171,9 +173,19 @@ export class Picker {
     if (this.open) {
       this.place();
       // Rows that arrived above the one the reader is on can push it below the part of the
-      // list that is shown: the list scrolls, and nothing else, to bring it back into view.
-      if (this.open && this.active !== null && this.elements.has(this.active)) this.revealActive();
+      // list that is shown. It is brought back into view only when it was shown before: a
+      // reader who scrolled away from it keeps the place they scrolled to.
+      if (shownBefore && this.open && !this.activeShown()) this.revealActive();
     }
+  }
+
+  /** Whether the highlighted row is shown in the part of the list that is visible. */
+  private activeShown(): boolean {
+    const element = this.active === null ? null : (this.elements.get(this.active) ?? null);
+    if (element === null || this.list.hidden) return false;
+    const list = this.list.getBoundingClientRect();
+    const row = element.getBoundingClientRect();
+    return row.top >= list.top - 1 && row.bottom <= list.bottom + 1;
   }
 
   /** Scrolls the list, and nothing else, so that the highlighted row is shown. */
@@ -244,7 +256,12 @@ export class Picker {
 
   /** Fits an open list again after something moved or its rows changed. */
   private refit(): void {
-    if (this.open) this.place();
+    if (!this.open) return;
+    const shown = this.activeShown();
+    this.place();
+    // The room the list has can shrink under the row the reader is on. It is brought back
+    // into view when it was shown before the change, and left alone when it was not.
+    if (shown && this.open && !this.activeShown()) this.revealActive();
   }
 
   close(): void {

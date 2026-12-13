@@ -785,6 +785,9 @@ function main(): void {
     // row is shown as Monitor received it, with nothing selected: an id and a start time do
     // not say that two rows are the same request, because the server hands ids out again when
     // it restarts and its clock can move back.
+    // What the board holds is what it retains now: a row that has aged out since the page last
+    // read the board is not resolved, and is shown as Monitor received it.
+    board.expire(Date.now());
     const key = target.kind === "finished" ? board.resolve(target.row) : null;
     if (key !== null) {
       inspector.open({ tab: "request", requestKey: key });

@@ -57,7 +57,7 @@ const finished = (recent: RecentRequest | null): BoardEntry => ({
   mayBeKey: null,
 });
 
-const running = (active: ActiveRequest | null): BoardEntry => ({
+const running = (active: ActiveRequest | null, lastSeenMs = 0): BoardEntry => ({
   key: "r2",
   state: active === null ? "lost" : "active",
   active,
@@ -65,7 +65,7 @@ const running = (active: ActiveRequest | null): BoardEntry => ({
   activeIdentity: active === null ? null : "1000|m|e1|",
   startMs: active?.started_at_ms ?? 1_000,
   firstSeenMs: 0,
-  lastSeenMs: 0,
+  lastSeenMs,
   finishedAtMs: null,
   mayBeKey: null,
 });
@@ -126,10 +126,13 @@ test("timings the server did not report stay holes, never zeros", () => {
 });
 
 test("an in-flight request shows its phase and elapsed time, and no phase durations", () => {
-  const view = lifecycleOf(running(inFlight), 4_000);
+  const view = lifecycleOf(running(inFlight, 4_000), 4_000);
   strictEqual(view.state, "active");
   strictEqual(view.phase, "prefill");
   strictEqual(view.elapsedMs, 3_000);
+  // The time elapsed is the time at the check that carried the row: a render minutes later
+  // does not add minutes to it.
+  strictEqual(lifecycleOf(running(inFlight, 4_000), 304_000).elapsedMs, 3_000);
   for (const phase of view.phases) strictEqual(phase.ms, null);
   strictEqual(view.ttftMs, null);
   strictEqual(view.outcome, null);
@@ -137,7 +140,7 @@ test("an in-flight request shows its phase and elapsed time, and no phase durati
   strictEqual(view.completionTokens, 0);
   strictEqual(requestLabel(view), "fake · prefill");
   // A clock behind the server's start time gives a hole, not a negative time and not a zero.
-  const behind = lifecycleOf(running(inFlight), 500);
+  const behind = lifecycleOf(running(inFlight, 500), 500);
   strictEqual(behind.elapsedMs, null);
   strictEqual(behind.elapsedNote, "This device's clock is behind the server's start time, so the time elapsed is not known.");
 });

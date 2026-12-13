@@ -2061,8 +2061,7 @@ try {
   await waitFor(() => evaluate("window.__rows('inspector-compare').length > 100"), "the comparison list is long", 20000);
   // A row the reader is on stays in view when newer rows arrive above it: the list scrolls to
   // it, so that Enter still chooses a row the reader can see.
-  {
-    const highlightOf = async (id) => JSON.parse(await evaluate(`JSON.stringify((() => {
+  const highlightOf = async (id) => JSON.parse(await evaluate(`JSON.stringify((() => {
       const button = document.querySelector('#${id}');
       const list = document.querySelector('#${id}-list');
       const active = button.getAttribute('aria-activedescendant');
@@ -2073,6 +2072,7 @@ try {
       const r = row.getBoundingClientRect();
       return { value: row.dataset.value, visible: r.top >= box.top - 1 && r.bottom <= box.bottom + 1, scrollTop: list.scrollTop };
     })())`));
+  {
     await ensureOpen();
     await waitFor(() => evaluate("window.__rows('inspector-request').length >= 3"), "the request list has rows", 20000);
     // The button is brought into the part of the pane that is shown, and it is waited for until
@@ -2101,14 +2101,62 @@ try {
     // the new rows are known by their names.
     const gained = await settles(() => evaluate("window.__rows('inspector-request').some((value) => value.startsWith('r-new-'))"), 20000);
     const afterHighlight = await highlightOf('inspector-request');
-    await key("Escape", "Escape", 27);
-    newerRows = false;
     if (!openedForHighlight || beforeHighlight.value === null || beforeHighlight.value === '' || !beforeHighlight.visible || !gained) {
+      await key("Escape", "Escape", 27);
+      newerRows = false;
       unsettle("the highlighted row stays in view when newer rows arrive above it", JSON.stringify({ openedForHighlight, hit, alreadyOpen, afterPress, beforeHighlight, gained }));
     } else {
       check("the row the reader is on stays in view when newer rows arrive above it",
         afterHighlight.value === beforeHighlight.value && afterHighlight.visible && afterHighlight.scrollTop > beforeHighlight.scrollTop,
         JSON.stringify({ beforeHighlight, afterHighlight }));
+      // A reader who scrolls the list away from that row keeps the place they scrolled to: a
+      // refresh that changes no row does not bring the row back into view.
+      const wheelAt = JSON.parse(await evaluate(`JSON.stringify((() => { const r = document.querySelector('#inspector-request-list').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })())`));
+      await send("Input.dispatchMouseEvent", { type: "mouseWheel", x: wheelAt.x, y: wheelAt.y, deltaX: 0, deltaY: -600 });
+      await sleep(400);
+      const scrolled = await highlightOf('inspector-request');
+      const pollsAtScroll = recentPoll;
+      await waitFor(() => recentPoll >= pollsAtScroll + 2, "two sweeps with the same rows", 20000);
+      const afterSweeps = await highlightOf('inspector-request');
+      await key("Escape", "Escape", 27);
+      newerRows = false;
+      if (scrolled.visible || scrolled.scrollTop >= afterHighlight.scrollTop) {
+        unsettle("a list the reader scrolled keeps its place through an unchanged refresh", JSON.stringify({ scrolled, afterHighlight }));
+      } else {
+        check("a list the reader scrolled away from the highlighted row keeps its place through an unchanged refresh",
+          afterSweeps.value === beforeHighlight.value && !afterSweeps.visible && afterSweeps.scrollTop === scrolled.scrollTop,
+          JSON.stringify({ scrolled, afterSweeps }));
+      }
+    }
+  }
+  // The room a list has can shrink under the row the reader is on: a shorter window leaves the
+  // row shown. The sweeps are held while the window changes, so that no refresh can put the row
+  // back into view.
+  {
+    await ensureOpen();
+    await waitFor(() => evaluate("window.__rows('inspector-request').length > 100"), "the request list is long", 20000);
+    await evaluate("document.querySelector('#inspector-request').scrollIntoView({ block: 'center' }); true");
+    await waitFor(() => evaluate("(() => { const el = document.querySelector('#inspector-request'); const b = el.getBoundingClientRect(); const at = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2); return at !== null && (at === el || el.contains(at)); })()"), "the request button can be pressed", 10000);
+    if (!(await evaluate("document.querySelector('#inspector-request').getAttribute('aria-expanded') === 'true'"))) await pressNow('#inspector-request');
+    await key("End", "End", 35);
+    const beforeResize = await highlightOf('inspector-request');
+    parkAll = true;
+    await sleep(300);
+    const height = await evaluate("window.innerHeight");
+    await send("Emulation.setDeviceMetricsOverride", { width: 780, height: Math.max(500, height - 150), deviceScaleFactor: 1, mobile: false });
+    await sleep(600);
+    const afterResize = await highlightOf('inspector-request');
+    const stillOpen = await evaluate("document.querySelector('#inspector-request').getAttribute('aria-expanded') === 'true'");
+    for (const held of parked.splice(0)) held.respond(200, "application/json", JSON.stringify({ requests: [ROW, ROW2, ...FLOOD_ROWS], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] }));
+    parkAll = false;
+    if (stillOpen) await key("Escape", "Escape", 27);
+    await evaluate(`${paneOf}.scrollTop = 0; true`);
+    if (!beforeResize.visible || !stillOpen) {
+      unsettle("a shorter window leaves the highlighted row shown", JSON.stringify({ beforeResize, afterResize, stillOpen, height }));
+    } else {
+      check("a shorter window leaves the highlighted row in view, with no refresh to put it back",
+        afterResize.value === beforeResize.value && afterResize.visible,
+        JSON.stringify({ beforeResize, afterResize, height }));
     }
   }
   // An open list is fitted again when the page around it changes its shape with nothing
@@ -2419,6 +2467,37 @@ try {
     const pane = document.querySelector('#inspector-pane-request').textContent;
     return pane.includes('web-fresh') && !pane.includes('This is the row Monitor showed');
   })()`));
+
+  // A row the board held when the page last read it, clicked after its retention has run out,
+  // is shown as Monitor received it: the board no longer holds it. The board is stopped when
+  // it is clicked, so no sweep can bring it back.
+  await waitFor(() => evaluate("window.__rows('inspector-request').includes('r-done')"), "the board holds the row Monitor shows", 20000);
+  requestsRefuse = true;
+  await waitFor(() => evaluate("document.querySelector('.inspector-status')?.dataset.state === 'error'"), "the board stops", 20000);
+  requestsRefuse = false;
+  await waitFor(() => evaluate("!!document.querySelector('.req-inspect[data-request=\"r-done\"]')"), "Monitor shows the row", 20000);
+  const aged = await evaluate(`(() => {
+    const real = Date.now.bind(Date);
+    Date.now = () => real() + 62 * 60 * 1000;
+    document.querySelector('.req-inspect[data-request="r-done"]').click();
+    Date.now = real;
+    const pane = document.querySelector('#inspector-pane-request');
+    return { value: window.__chosen('inspector-request'), pane: pane.textContent, phases: pane.querySelector('.lifecycle-phases') !== null };
+  })()`);
+  await sleep(1500);
+  const agedLater = await evaluate(`(() => { const pane = document.querySelector('#inspector-pane-request'); return { value: window.__chosen('inspector-request'), pane: pane.textContent }; })()`);
+  check("a row clicked after its retention has run out is shown as Monitor received it, and stays so while the board is stopped",
+    aged.value === '' && aged.phases && aged.pane.includes('This is the row Monitor showed at') && aged.pane.includes('as Monitor received it') && aged.pane.includes('web-done')
+    && agedLater.value === '' && agedLater.pane.includes('as Monitor received it'),
+    JSON.stringify({ aged: { value: aged.value, phases: aged.phases, pane: aged.pane.slice(0, 240) }, agedLater: { value: agedLater.value, pane: agedLater.pane.slice(0, 240) } }));
+  // The board is started again the way a changed server build starts it.
+  serverVersion = "test-2";
+  await waitFor(() => evaluate("document.querySelector('.inspector-status')?.dataset.state === 'ok'"), "the board starts again", 20000);
+  serverVersion = "test";
+  await waitFor(() => evaluate("window.__rows('inspector-request').includes('r-done')"), "the board holds the row again", 20000);
+  // The refusals this check caused are not the ones the later checks count.
+  refusedPolls = 0;
+  pollsAtFirstRefusal = -1;
 
   // The server restarted and its clock moved back: the row Monitor shows under an id the
   // board retains has the same id and the same start time as the board's row, and is another
