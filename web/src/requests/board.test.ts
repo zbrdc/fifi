@@ -826,6 +826,18 @@ test("an in-flight row that can be the finished row kept apart is kept apart fro
   const kept = snapshot.entries.find((entry) => entry.key !== apart);
   strictEqual(kept?.state, "active");
   strictEqual(kept?.mayBeKey, "r1");
+  // The same row listed again, sweep after sweep: it stays under the same key, apart from the
+  // finished row, and keeps saying which id it may be.
+  const key = kept?.key ?? "";
+  for (const at of [450, 460, 470]) {
+    board.ingest({ requests: [], active: [lingering] }, at);
+    const again = board.snapshot();
+    strictEqual(again.generation, generation);
+    strictEqual(again.entries.length, 2, "no entry is added beside the row kept apart");
+    strictEqual(board.get(key)?.state, "active");
+    strictEqual(board.get(key)?.mayBeKey, "r1");
+    strictEqual(board.get(apart)?.state, "finished");
+  }
   // The finished row of that request comes again with that row: one request, the finished entry.
   board.ingest({ requests: [finishedRow], active: [lingering] }, 500);
   strictEqual(board.snapshot().generation, generation);

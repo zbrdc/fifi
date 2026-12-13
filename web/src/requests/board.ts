@@ -207,17 +207,17 @@ export class RequestBoard {
         // The row could be the in-flight row of the finished request retained under the id. It
         // is kept apart from that row, under a key of its own, and stays under that key for as
         // long as the server lists it.
-        let apart = this.ambiguous.get(id);
-        const kept = apart === undefined ? undefined : this.entries.get(apart);
-        if (apart === undefined || (kept !== undefined && kept.recent !== null)
-          || this.apartEntries(id).some((entry) => entry.key !== apart && entry.recent !== null)) {
-          // A row kept apart under this id that has finished stays as it is, and so does a row
-          // kept apart beside it: a row that may be the in-flight row of that finished row is
-          // kept apart from it, under a key of its own.
-          this.synthetic += 1;
-          apart = `~${id}#${this.synthetic}`;
-          this.ambiguous.set(id, apart);
-        }
+        const mapped = this.ambiguous.get(id);
+        const kept = mapped === undefined ? undefined : this.entries.get(mapped);
+        // The row kept apart under this id can stand for this row when it is in flight or lost
+        // and holds the same request (the same identity and start time): it then stays under
+        // its key for as long as the server lists the row. A row kept apart that has finished,
+        // or that holds another request, stays as it is, and this row gets a key of its own.
+        const stands = kept !== undefined && kept.recent === null && kept.activeIdentity !== null
+          && kept.activeIdentity === identityOf(row)
+          && (startedOf(row) === null || kept.startMs === null || startedOf(row) === kept.startMs);
+        const apart = stands && mapped !== undefined ? mapped : `~${id}#${(this.synthetic += 1)}`;
+        if (!stands) this.ambiguous.set(id, apart);
         const held = this.entries.get(apart);
         this.entries.set(apart, {
           key: apart,

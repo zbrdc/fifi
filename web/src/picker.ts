@@ -168,7 +168,22 @@ export class Picker {
     const text = this.button.firstElementChild;
     if (text !== null) text.textContent = chosen?.textContent ?? "";
     // Rows came or went: the room the list needs is not the room it needed.
-    if (this.open) this.place();
+    if (this.open) {
+      this.place();
+      // Rows that arrived above the one the reader is on can push it below the part of the
+      // list that is shown: the list scrolls, and nothing else, to bring it back into view.
+      if (this.open && this.active !== null && this.elements.has(this.active)) this.revealActive();
+    }
+  }
+
+  /** Scrolls the list, and nothing else, so that the highlighted row is shown. */
+  private revealActive(): void {
+    const element = this.active === null ? null : (this.elements.get(this.active) ?? null);
+    if (element === null) return;
+    const list = this.list.getBoundingClientRect();
+    const row = element.getBoundingClientRect();
+    if (row.top < list.top) this.list.scrollTop -= list.top - row.top;
+    else if (row.bottom > list.bottom) this.list.scrollTop += row.bottom - list.bottom;
   }
 
   toggle(): void {

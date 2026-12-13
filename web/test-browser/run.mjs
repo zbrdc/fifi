@@ -130,6 +130,10 @@ let quotedEngine = false;
 let noFinished = false;
 // While flood is set, the server's ring holds more finished rows than the board retains.
 let flood = false;
+// Finished rows newer than every row the board holds, for the check that rows arriving above
+// the row the reader is on leave it in view.
+const NEWER_ROWS = Array.from({ length: 60 }, (_, i) => ({ ...ROW2, request_id: "r-new-" + i, session: "web-new-" + i, started_at_ms: now + 1 + i }));
+let newerRows = false;
 // While parkAll is set, every recent-requests request is parked here until the test answers
 // it, so that a request can stay in flight across a choice or a recovery.
 let parkAll = false;
@@ -523,7 +527,7 @@ try {
           const active = [{ ...ACTIVE, started_at_ms: liveStartedAt }];
           if (datedTokens > 0) active[0].completion_tokens = datedTokens;
           if (aheadRow) active.push(AHEAD_ACTIVE);
-          respond(200, "application/json", JSON.stringify({ requests: rows, active }), mark);
+          respond(200, "application/json", JSON.stringify({ requests: [...rows, ...(newerRows ? NEWER_ROWS : [])], active }), mark);
         }
       } else if (new URL(request.url).pathname === "/v1/web-session") {
         if (request.method === "POST" && holdSession && heldSession === null) heldSession = respond;
@@ -2055,6 +2059,58 @@ try {
     }
   }
   await waitFor(() => evaluate("window.__rows('inspector-compare').length > 100"), "the comparison list is long", 20000);
+  // A row the reader is on stays in view when newer rows arrive above it: the list scrolls to
+  // it, so that Enter still chooses a row the reader can see.
+  {
+    const highlightOf = async (id) => JSON.parse(await evaluate(`JSON.stringify((() => {
+      const button = document.querySelector('#${id}');
+      const list = document.querySelector('#${id}-list');
+      const active = button.getAttribute('aria-activedescendant');
+      const row = active === null ? null : document.getElementById(active);
+      const open = button.getAttribute('aria-expanded') === 'true';
+      if (!list || !row || !open) return { value: row === null ? null : row.dataset.value, visible: false, scrollTop: -1 };
+      const box = list.getBoundingClientRect();
+      const r = row.getBoundingClientRect();
+      return { value: row.dataset.value, visible: r.top >= box.top - 1 && r.bottom <= box.bottom + 1, scrollTop: list.scrollTop };
+    })())`));
+    await ensureOpen();
+    await waitFor(() => evaluate("window.__rows('inspector-request').length >= 3"), "the request list has rows", 20000);
+    // The button is brought into the part of the pane that is shown, and it is waited for until
+    // a press at its middle reaches it.
+    await evaluate("document.querySelector('#inspector-request').scrollIntoView({ block: 'center' }); true");
+    await waitFor(() => evaluate("(() => { const el = document.querySelector('#inspector-request'); const b = el.getBoundingClientRect(); const at = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2); return at !== null && (at === el || el.contains(at)); })()"), "the request button can be pressed", 10000);
+    const alreadyOpen = await evaluate("document.querySelector('#inspector-request').getAttribute('aria-expanded') === 'true'");
+    const hit = alreadyOpen ? true : await pressNow('#inspector-request');
+    // Whether the press reached the button is told by the list's own state: the harness's hit
+    // flag is strict about the element at the middle, which is the button's own text.
+    const openedForHighlight = await evaluate("document.querySelector('#inspector-request').getAttribute('aria-expanded') === 'true'");
+    const afterPress = JSON.parse(await evaluate(`JSON.stringify((() => {
+      const b = document.querySelector('#inspector-request');
+      const r = b.getBoundingClientRect();
+      const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      const list = document.querySelector('#inspector-request-list');
+      const pane = b.closest('.inspector-pane');
+      const pr = pane.getBoundingClientRect();
+      return { expanded: b.getAttribute('aria-expanded'), disabled: b.disabled, hidden: list.hidden, at: at === null ? null : (at.id || at.className || at.tagName), pane: { top: pr.top, bottom: pr.bottom, scrollTop: pane.scrollTop }, button: { top: r.top, bottom: r.bottom } };
+    })())`));
+    await key("Home", "Home", 36);
+    await key("ArrowDown", "ArrowDown", 40);
+    const beforeHighlight = await highlightOf('inspector-request');
+    newerRows = true;
+    // The board keeps its newest rows, so with a full board the count of rows does not change:
+    // the new rows are known by their names.
+    const gained = await settles(() => evaluate("window.__rows('inspector-request').some((value) => value.startsWith('r-new-'))"), 20000);
+    const afterHighlight = await highlightOf('inspector-request');
+    await key("Escape", "Escape", 27);
+    newerRows = false;
+    if (!openedForHighlight || beforeHighlight.value === null || beforeHighlight.value === '' || !beforeHighlight.visible || !gained) {
+      unsettle("the highlighted row stays in view when newer rows arrive above it", JSON.stringify({ openedForHighlight, hit, alreadyOpen, afterPress, beforeHighlight, gained }));
+    } else {
+      check("the row the reader is on stays in view when newer rows arrive above it",
+        afterHighlight.value === beforeHighlight.value && afterHighlight.visible && afterHighlight.scrollTop > beforeHighlight.scrollTop,
+        JSON.stringify({ beforeHighlight, afterHighlight }));
+    }
+  }
   // An open list is fitted again when the page around it changes its shape with nothing
   // scrolled: the request chosen above it is dropped when the board empties itself, the body
   // under it collapses, and the comparison button moves up.
