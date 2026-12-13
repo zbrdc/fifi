@@ -16,6 +16,9 @@
 //! - `mean_nll_nats = nll_nats / scored_tokens` and `perplexity = exp(mean_nll_nats)` are
 //!   tokenizer-dependent and are never compared across models with different vocabularies.
 //!
+//! Non-finite aggregates are refused, never published: an overflowing perplexity
+//! would otherwise serialize as a JSON `null` and read as a missing value.
+//!
 //! Domain and corpus summaries weight every document equally. The overall score is the
 //! equal-weight mean of the domain scores, matching the pretraining-validation convention:
 //! a domain with longer documents must not dominate the corpus score. Pooled figures
@@ -283,14 +286,21 @@ pub fn summarize(documents: &[DocumentMetrics]) -> EvalResult<CorpusSummary> {
         .map(|domain| domain.mean_nll_nats)
         .sum::<f64>()
         / domains;
+    let overall_perplexity = overall_mean_nll_nats.exp();
+    let pooled_perplexity = (bits * LN2 / (scored_tokens as f64)).exp();
+    if !overall_perplexity.is_finite() || !pooled_perplexity.is_finite() {
+        return Err(EvalError(format!(
+            "the corpus aggregate perplexity is not finite (macro mean NLL {overall_mean_nll_nats} nats); the run is refused instead of publishing a null"
+        )));
+    }
     Ok(CorpusSummary {
         overall_bpb,
         overall_bpb_scored,
         overall_mean_nll_nats,
-        overall_perplexity: overall_mean_nll_nats.exp(),
+        overall_perplexity,
         pooled_bpb: bits / document_bytes as f64,
         pooled_bpb_scored: (scored_bytes > 0).then(|| bits / scored_bytes as f64),
-        pooled_perplexity: (bits * LN2 / (scored_tokens as f64)).exp(),
+        pooled_perplexity,
         documents: documents_count,
         domains: domain_summaries.len(),
         tokens,
@@ -348,16 +358,23 @@ pub fn summarize_domain(documents: &[&DocumentMetrics]) -> EvalResult<DomainSumm
             .map(|document| document.mean_nll_nats)
             .collect(),
     );
+    let perplexity = mean_nll_nats.exp();
+    let pooled_perplexity = (bits * LN2 / (scored_tokens as f64)).exp();
+    if !perplexity.is_finite() || !pooled_perplexity.is_finite() {
+        return Err(EvalError(format!(
+            "domain {domain}: the aggregate perplexity is not finite (mean NLL {mean_nll_nats} nats over {scored_tokens} scored tokens); the run is refused instead of publishing a null"
+        )));
+    }
     Ok(DomainSummary {
         domain,
         documents: documents.len(),
         mean_bpb: mean(documents.iter().map(|document| document.bpb).collect()),
         mean_bpb_scored,
         mean_nll_nats,
-        perplexity: mean_nll_nats.exp(),
+        perplexity,
         pooled_bpb: bits / document_bytes as f64,
         pooled_bpb_scored: (scored_bytes > 0).then(|| bits / scored_bytes as f64),
-        pooled_perplexity: (bits * LN2 / (scored_tokens as f64)).exp(),
+        pooled_perplexity,
         tokens,
         scored_tokens,
         document_bytes,
@@ -500,7 +517,11 @@ mod aggregation_property_tests {
                 let tokens = scored_tokens + 1 + next() % 5;
                 let document_bytes = 20 + next() % 20_000;
                 let scored_bytes = 1 + next() % document_bytes;
-                let nll_nats = 0.5 + (next() % 10_000) as f64 / 2.0;
+                // Realistic per-token NLL (0.01..=12 nats) scaled by the scored
+                // count, so generated aggregates stay finite; the explicit
+                // overflow refusal has its own regression below.
+                let mean_nll = 0.01 + (next() % 1_200) as f64 / 100.0;
+                let nll_nats = mean_nll * scored_tokens as f64;
                 inputs.push(Input {
                     nll_nats,
                     document_bytes,
@@ -539,7 +560,8 @@ mod aggregation_property_tests {
         let tokens = scored_tokens + 1 + next!() % 5;
         let document_bytes = 20 + next!() % 20_000;
         let scored_bytes = 1 + next!() % document_bytes;
-        let nll_nats = 0.5 + (next!() % 10_000) as f64 / 2.0;
+        let mean_nll = 0.01 + (next!() % 1_200) as f64 / 100.0;
+        let nll_nats = mean_nll * scored_tokens as f64;
         Input {
             nll_nats,
             document_bytes,
@@ -626,8 +648,7 @@ mod aggregation_property_tests {
     fn close(left: f64, right: f64) -> bool {
         // Exact equality first: an overflowing perplexity is infinite on both
         // sides, and `inf - inf` would be NaN.
-        left == right
-            || (left - right).abs() <= 1e-12 * left.abs().max(right.abs()).max(1.0)
+        left == right || (left - right).abs() <= 1e-12 * left.abs().max(right.abs()).max(1.0)
     }
 
     /// The aggregation invariant, shared by the generated property and its
@@ -777,6 +798,47 @@ mod aggregation_property_tests {
             check_aggregate(&summary, &documents, &inputs)
                 .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
         }
+    }
+
+    /// An overflowing perplexity is refused explicitly, never published as a
+    /// JSON null. This is a production guard, not a predicate artefact: the
+    /// shared-harness campaign first surfaced the infinity case.
+    #[test]
+    fn an_overflowing_perplexity_is_refused_instead_of_published_as_null() {
+        let input = Input {
+            nll_nats: 1.0e6,
+            document_bytes: 100,
+            scored_bytes: 90,
+            tokens: 2,
+            scored_tokens: 1,
+            domain: "general_text",
+        };
+        let document = DocumentMetrics::from_nll(
+            "overflow",
+            input.domain,
+            "development",
+            None,
+            input.tokens,
+            input.scored_tokens,
+            input.document_bytes,
+            input.scored_bytes,
+            input.nll_nats,
+            None,
+            1,
+        )
+        .expect("the document itself is finite");
+        let domain_error = summarize_domain(&[&document])
+            .expect_err("an overflowing domain perplexity must be refused");
+        assert!(
+            domain_error.to_string().contains("not finite"),
+            "{domain_error}"
+        );
+        let corpus_error =
+            summarize(&[document]).expect_err("an overflowing corpus perplexity must be refused");
+        assert!(
+            corpus_error.to_string().contains("not finite"),
+            "{corpus_error}"
+        );
     }
 
     /// Negative controls: the same predicate must reject a wrong pooled
