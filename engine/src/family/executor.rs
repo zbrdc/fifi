@@ -1390,7 +1390,7 @@ pub(crate) fn score_serial_rows(
         let host_post_ms = post_elapsed.as_secs_f64() * 1e3;
         let profile = crate::family::scoring::take_score_profile();
         tracing::info!(
-            rows = request.continuation.len(),
+            rows = request.continuation.len().max(profile.rows as usize),
             batches,
             readback_bytes,
             synchronizations,
