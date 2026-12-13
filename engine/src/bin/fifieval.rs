@@ -766,7 +766,7 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
         },
         hardware: hardware_of(&system),
         config: engine.clone(),
-        numerical_policy: numerical_policy_of(engine),
+        numerical_policy: fifi::eval::provenance::numerical_policy_from_system_engine(engine),
         scoring_policy,
         shard: shard.clone(),
         environment,
@@ -988,40 +988,6 @@ fn hardware_of(system: &Value) -> Value {
         hardware.insert("backends_compiled".to_string(), backends.clone());
     }
     Value::Object(hardware)
-}
-
-fn numerical_policy_of(engine: &Value) -> Value {
-    let mut policy = serde_json::Map::new();
-    if let Some(settings) = engine.get("settings").and_then(Value::as_object) {
-        for (key, value) in settings {
-            let lower = key.to_lowercase();
-            if [
-                "dtype",
-                "quant",
-                "precision",
-                "activation",
-                "kv",
-                "fp16",
-                "bf16",
-                "f16",
-                "q8",
-                "q4",
-                "compile",
-            ]
-            .iter()
-            .any(|needle| lower.contains(needle))
-            {
-                policy.insert(key.clone(), value.clone());
-            }
-        }
-    }
-    if let Some(context_limit) = engine.get("context_limit") {
-        policy.insert("context_limit".to_string(), context_limit.clone());
-    }
-    if let Some(kv_dtypes) = engine.pointer("/capabilities/kv_dtypes") {
-        policy.insert("kv_dtypes".to_string(), kv_dtypes.clone());
-    }
-    Value::Object(policy)
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]

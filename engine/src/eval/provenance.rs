@@ -484,6 +484,114 @@ pub fn check_comparison_compatibility(
         .map_err(|error| error.to_string())
 }
 
+fn is_numerical_policy_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "compile"
+            | "weight_format"
+            | "kv_dtype"
+            | "kv_format"
+            | "kv_transform"
+            | "kv_mode"
+            | "kv_quant"
+            | "kv_precision"
+            | "kv_hadamard"
+            | "activation_dtype"
+            | "accumulation_dtype"
+            | "residual_dtype"
+            | "recurrent_dtype"
+            | "precision"
+            | "quantization"
+            | "hadamard"
+            | "fifi_step_kv_format"
+            | "fifi_kv_hadamard"
+    ) {
+        return true;
+    }
+    if lower.ends_with("_dtype")
+        || lower.ends_with("_precision")
+        || lower.ends_with("_quant")
+        || lower.ends_with("_quantization")
+        || lower.ends_with("_transform")
+        || lower.ends_with("_hadamard")
+    {
+        return true;
+    }
+    lower.split('_').any(|token| {
+        matches!(
+            token,
+            "fp16"
+                | "bf16"
+                | "f16"
+                | "fp8"
+                | "mxfp8"
+                | "fp4"
+                | "nvfp4"
+                | "mxfp4"
+                | "q8"
+                | "q4"
+                | "int8"
+                | "int4"
+        )
+    })
+}
+
+/// Extracts a run's resolved numerical policy from an engine row returned by `GET /v1/system`.
+///
+/// Consumes the authoritative `/v1/system` `settings` array (`Vec<EffectiveSetting>` with
+/// `{key, value, origin}` rows, skipping `ignored_on_this_backend` entries) without duplicating
+/// the server schema, while retaining support for map-shaped `settings` payloads.
+pub fn numerical_policy_from_system_engine(engine: &serde_json::Value) -> serde_json::Value {
+    let mut policy = serde_json::Map::new();
+    match engine.get("settings") {
+        Some(serde_json::Value::Array(rows)) => {
+            for row in rows {
+                if row.get("origin").and_then(serde_json::Value::as_str)
+                    == Some("ignored_on_this_backend")
+                {
+                    continue;
+                }
+                if let (Some(key), Some(value)) = (
+                    row.get("key").and_then(serde_json::Value::as_str),
+                    row.get("value"),
+                ) && !value.is_null()
+                    && is_numerical_policy_key(key)
+                {
+                    policy.insert(key.to_string(), value.clone());
+                }
+            }
+        }
+        Some(serde_json::Value::Object(settings)) => {
+            for (key, value) in settings {
+                if !value.is_null() && is_numerical_policy_key(key) {
+                    policy.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(context_limit) = engine.get("context_limit")
+        && !context_limit.is_null()
+    {
+        policy.insert("context_limit".to_string(), context_limit.clone());
+    }
+    if let Some(kv_dtypes) = engine.pointer("/capabilities/kv_dtypes")
+        && !kv_dtypes.is_null()
+    {
+        policy.insert("kv_dtypes".to_string(), kv_dtypes.clone());
+    }
+    for key in ["kv_format", "kv_transform"] {
+        if !policy.contains_key(key)
+            && let Some(value) = engine.get(key)
+            && !value.is_null()
+        {
+            policy.insert(key.to_string(), value.clone());
+        }
+    }
+    serde_json::Value::Object(policy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1307,5 +1415,191 @@ mod tests {
             vec![("documents", checks_run)],
         )
         .finish();
+    }
+
+    #[test]
+    fn numerical_policy_extracts_v1_system_effective_setting_rows_and_enforces_comparison_modes() {
+        use crate::capability::effective::{EffectiveSetting, Origin};
+
+        let make_engine = |kv_dtype: &str, kv_transform: &str, program_limit_origin: Origin| {
+            let rows = vec![
+                EffectiveSetting {
+                    key: "weight_format",
+                    value: "gguf".to_string(),
+                    origin: Origin::ConfigFile,
+                },
+                EffectiveSetting {
+                    key: "kv_dtype",
+                    value: kv_dtype.to_string(),
+                    origin: Origin::ConfigFile,
+                },
+                EffectiveSetting {
+                    key: "kv_transform",
+                    value: kv_transform.to_string(),
+                    origin: Origin::Derived,
+                },
+                EffectiveSetting {
+                    key: "activation_dtype",
+                    value: "bf16".to_string(),
+                    origin: Origin::Default,
+                },
+                EffectiveSetting {
+                    key: "compile",
+                    value: "false".to_string(),
+                    origin: Origin::Default,
+                },
+                EffectiveSetting {
+                    key: "compile_program_limit",
+                    value: "8".to_string(),
+                    origin: program_limit_origin,
+                },
+                EffectiveSetting {
+                    key: "mlx_capacity_kv",
+                    value: "auto".to_string(),
+                    origin: Origin::Default,
+                },
+                EffectiveSetting {
+                    key: "mlx_compact_kv",
+                    value: "true".to_string(),
+                    origin: Origin::Default,
+                },
+                EffectiveSetting {
+                    key: "mlx_request_kv",
+                    value: "true".to_string(),
+                    origin: Origin::Default,
+                },
+                EffectiveSetting {
+                    key: "prefill_chunk",
+                    value: "1024".to_string(),
+                    origin: Origin::Default,
+                },
+                EffectiveSetting {
+                    key: "max_seqs",
+                    value: "1".to_string(),
+                    origin: Origin::ConfigFile,
+                },
+            ];
+            serde_json::json!({
+                "id": "q36",
+                "model": "qwen3_6_35b_a3b",
+                "context_limit": 8192,
+                "settings": serde_json::to_value(rows).expect("serialize EffectiveSetting rows"),
+                "capabilities": {
+                    "kv_dtypes": ["f32", "bf16", "q8"],
+                },
+            })
+        };
+
+        let f16_policy = numerical_policy_from_system_engine(&make_engine(
+            "f32",
+            "none",
+            Origin::IgnoredOnThisBackend,
+        ));
+        let q8_plain_policy =
+            numerical_policy_from_system_engine(&make_engine("q8", "none", Origin::Default));
+        let q8_hadamard_policy = numerical_policy_from_system_engine(&make_engine(
+            "q8",
+            "fwht256/sm64v1",
+            Origin::Default,
+        ));
+
+        assert_eq!(f16_policy["weight_format"], serde_json::json!("gguf"));
+        assert_eq!(f16_policy["kv_dtype"], serde_json::json!("f32"));
+        assert_eq!(f16_policy["kv_transform"], serde_json::json!("none"));
+        assert_eq!(f16_policy["activation_dtype"], serde_json::json!("bf16"));
+        assert_eq!(f16_policy["compile"], serde_json::json!("false"));
+        assert_eq!(f16_policy["context_limit"], serde_json::json!(8192));
+        assert_eq!(
+            f16_policy["kv_dtypes"],
+            serde_json::json!(["f32", "bf16", "q8"])
+        );
+        // Non-numerical cache/allocation/LRU switches must be excluded even with Origin::Default.
+        for excluded in [
+            "compile_program_limit",
+            "mlx_capacity_kv",
+            "mlx_compact_kv",
+            "mlx_request_kv",
+            "prefill_chunk",
+            "max_seqs",
+        ] {
+            assert!(
+                q8_plain_policy.get(excluded).is_none(),
+                "{excluded} must be excluded from numerical_policy"
+            );
+        }
+
+        let make_run = |id: &str, policy: serde_json::Value| {
+            let mut r = record();
+            r.run_id = id.to_string();
+            r.numerical_policy = policy;
+            results(r)
+        };
+        let f16_run = make_run("f16", f16_policy);
+        let q8_plain_run = make_run("q8-plain", q8_plain_policy);
+        let q8_hadamard_run = make_run("q8-hadamard", q8_hadamard_policy);
+
+        // Real /v1/system kv_dtype difference must be refused under same-model and allowed under cross-precision.
+        let err = check_comparison_compatibility(
+            &f16_run,
+            &q8_plain_run,
+            "bpb",
+            ComparisonMode::SameModel,
+        )
+        .expect_err("f16 vs q8 must fail same-model");
+        assert!(err.contains("kv_dtype"), "{err}");
+        check_comparison_compatibility(
+            &f16_run,
+            &q8_plain_run,
+            "bpb",
+            ComparisonMode::CrossPrecision,
+        )
+        .expect("f16 vs q8 allowed under cross-precision");
+
+        // KV transform difference (plain vs Hadamard) must also be refused under same-model.
+        let err = check_comparison_compatibility(
+            &q8_plain_run,
+            &q8_hadamard_run,
+            "bpb",
+            ComparisonMode::SameModel,
+        )
+        .expect_err("plain vs hadamard must fail same-model");
+        assert!(err.contains("kv_transform"), "{err}");
+        check_comparison_compatibility(
+            &q8_plain_run,
+            &q8_hadamard_run,
+            "bpb",
+            ComparisonMode::CrossPrecision,
+        )
+        .expect("plain vs hadamard allowed under cross-precision");
+
+        // Legacy object-shaped settings remain supported and still exclude non-numerical keys and nulls.
+        let legacy = numerical_policy_from_system_engine(&serde_json::json!({
+            "context_limit": 4096,
+            "settings": {
+                "kv_dtype": "q8",
+                "kv_cache": true,
+                "kv_disk": "/tmp/kv",
+                "log_format": "json",
+                "weight_prefetch_bytes": 4096,
+                "fp8_enabled": true,
+                "null_dtype": null,
+                "unrelated": true
+            }
+        }));
+        assert_eq!(legacy["kv_dtype"], serde_json::json!("q8"));
+        assert_eq!(legacy["fp8_enabled"], serde_json::json!(true));
+        for excluded in [
+            "kv_cache",
+            "kv_disk",
+            "log_format",
+            "weight_prefetch_bytes",
+            "null_dtype",
+            "unrelated",
+        ] {
+            assert!(
+                legacy.get(excluded).is_none(),
+                "legacy {excluded} must be excluded from numerical_policy"
+            );
+        }
     }
 }
