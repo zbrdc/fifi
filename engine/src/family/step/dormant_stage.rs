@@ -1097,7 +1097,11 @@ pub(crate) fn record_unlink_obligation_locked(
 
 /// Removes a ledger entry after a successful unlink or a verified-absent file.
 #[cfg(unix)]
-pub(crate) fn clear_unlink_obligation(dir: &Path, path: &Path) -> Result<(), EngError> {
+pub(crate) fn clear_unlink_obligation(
+    dir: &Path,
+    path: &Path,
+    identity: (u64, u64),
+) -> Result<(), EngError> {
     let _lock = acquire_dir_sweep_lock(dir, "the unlink ledger")?;
     let ledger = dir.join(SLAB_UNLINK_LEDGER_FILE);
     if !ledger.exists() {
@@ -1105,7 +1109,9 @@ pub(crate) fn clear_unlink_obligation(dir: &Path, path: &Path) -> Result<(), Eng
     }
     let mut entries = read_unlink_ledger(&ledger)?;
     let before = entries.len();
-    entries.retain(|entry| entry.path != path);
+    // Only the obligation for the backing that was actually removed may be cleared. A
+    // replacement's entry at the same path belongs to another owner.
+    entries.retain(|entry| !(entry.path == path && (entry.dev, entry.ino) == identity));
     if entries.len() != before {
         write_unlink_ledger(&ledger, &entries)?;
     }
@@ -1208,7 +1214,7 @@ pub(crate) fn retry_unlink_obligations(
             pending.insert(path, obligation);
             continue;
         }
-        if rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
+        if !try_lock_exclusive_with_retry(&file) {
             // A live owner holds this slab. The obligation stays; the next retry rechecks it.
             pending.insert(path, obligation);
             continue;
@@ -1310,13 +1316,39 @@ fn backing_identity(path: &Path) -> Option<(u64, u64)> {
 #[cfg(unix)]
 pub(crate) fn ensure_no_unresolved_staging(dir: &Path) -> Result<(), EngError> {
     let staging = dir.join(SLAB_UNLINK_LEDGER_FILE).with_extension("tmp");
-    if staging.exists() {
-        return Err(EngError::Checkpoint(format!(
-            "the unlink ledger has an unresolved staging file {}",
-            staging.display()
-        )));
+    match std::fs::symlink_metadata(&staging) {
+        Ok(_) => {
+            return Err(EngError::Checkpoint(format!(
+                "the unlink ledger has an unresolved staging file {}",
+                staging.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(EngError::Checkpoint(format!(
+                "inspecting the unlink ledger staging file {}: {e}",
+                staging.display()
+            )));
+        }
     }
     Ok(())
+}
+
+/// Takes the exclusive flock with a short bounded wait. A store that just closed may still be
+/// releasing its descriptor; an owner that stays live makes the bounded wait expire and the
+/// obligation remains recorded.
+#[cfg(unix)]
+fn try_lock_exclusive_with_retry(file: &File) -> bool {
+    for _ in 0..8 {
+        match rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return true,
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// Removes `path` only when it still names the open-time `identity`. A moved-aside original or a
@@ -2335,7 +2367,7 @@ impl Drop for NvmeSpillFile {
         }
         if let Some(dir) = self.path.parent() {
             if unlinked {
-                let _ = clear_unlink_obligation(dir, &self.path);
+                let _ = clear_unlink_obligation(dir, &self.path, self.identity);
             } else {
                 if let Some(ref budget) = self.budget
                     && self.tracked_committed_bytes > 0

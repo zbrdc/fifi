@@ -4694,8 +4694,11 @@ impl Drop for FreelistSpillStore {
         #[cfg(unix)]
         if let Some(dir) = self.path.parent() {
             if unlinked {
-                let _ =
-                    crate::family::step::dormant_stage::clear_unlink_obligation(dir, &self.path);
+                let _ = crate::family::step::dormant_stage::clear_unlink_obligation(
+                    dir,
+                    &self.path,
+                    self.identity,
+                );
             } else {
                 if let Some(ref budget) = self.budget {
                     let charge = self
