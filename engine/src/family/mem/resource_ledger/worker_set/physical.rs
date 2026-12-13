@@ -72,9 +72,10 @@ fn child(lead: WorkerGrantSpec) {
     for i in 0..2 {
         let len = bounce[i].len();
         let buf = &buffers[i];
-        for word in pageable.chunks_exact_mut(4) {
-            word.copy_from_slice(&(i as f32 + 1.).to_ne_bytes());
-        }
+        pageable
+            .as_chunks_mut::<4>()
+            .0
+            .fill((i as f32 + 1.).to_ne_bytes());
         bounce[i].write(0, &pageable).unwrap();
         let stream = &streams[i];
         let ctx = &contexts[i];
@@ -102,7 +103,7 @@ fn child(lead: WorkerGrantSpec) {
         bounce[i].synchronize(&streams[i]).unwrap();
         bounce[i].read(0, &mut pageable).unwrap();
         let expected = ((i as f32 + 1.) * 2.).to_ne_bytes();
-        assert!(pageable.chunks_exact(4).all(|w| w == expected));
+        assert!(pageable.as_chunks::<4>().0.iter().all(|w| *w == expected));
     }
     drop((bounce, pageable, buffers));
     ledgers[0].sub_pinned_bytes(HostRam, StagingBuffers, pin);
