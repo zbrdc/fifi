@@ -366,13 +366,7 @@ impl Suffix {
     }
 }
 
-/// One expected tensor: the name, the exact GGUF type, and the exact dims.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Expected {
-    pub name: String,
-    pub ty: GgufType,
-    pub dims: Vec<u64>,
-}
+pub use crate::family::gguf_inventory::Expected;
 
 impl Expected {
     /// Source bytes of this tensor in the file's own type, or the error a wrong
@@ -543,53 +537,8 @@ fn check_metadata(header: &GgufHeader, spec: Raon1Spec) -> Result<(), EngError> 
     Ok(())
 }
 
-/// A quantized role takes any type a kernel reads, so other quantizations and fine-tunes open;
-/// a float role takes only its own type.
-fn type_accepted(published: GgufType, found: GgufType) -> bool {
-    if published.is_tiled_block_quant() {
-        found.is_tiled_block_quant()
-    } else {
-        found == published
-    }
-}
-
 fn check_tensors(header: &GgufHeader, spec: Raon1Spec) -> Result<(), EngError> {
-    let inventory = spec.inventory();
-    for tensor in header.tensors() {
-        if !inventory
-            .iter()
-            .any(|expected| expected.name == tensor.name())
-        {
-            return Err(reject(format!(
-                "tensor {} is not in the raon1 inventory",
-                tensor.name()
-            )));
-        }
-    }
-    for expected in &inventory {
-        let tensor = header
-            .tensor(&expected.name)
-            .ok_or_else(|| reject(format!("tensor {} is missing", expected.name)))?;
-        let ty = tensor.ggml_type();
-        if !type_accepted(expected.ty, ty) {
-            return Err(reject(format!(
-                "tensor {} has type {}, which no kernel route takes for this role (the published \
-                 file has {}; a quantized role takes Q4_K, Q5_0, Q6_K or Q8_0)",
-                expected.name,
-                ty.name(),
-                expected.ty.name()
-            )));
-        }
-        if tensor.dims() != expected.dims.as_slice() {
-            return Err(reject(format!(
-                "tensor {} has dims {:?}, expected {:?}",
-                expected.name,
-                tensor.dims(),
-                expected.dims
-            )));
-        }
-    }
-    Ok(())
+    crate::family::gguf_inventory::check_tensors(header, "raon1", &spec.inventory(), reject)
 }
 
 /// The looped-depth core: layers 12 to 22 (the coda, 23 and 24, is visited once).

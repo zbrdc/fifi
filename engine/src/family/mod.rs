@@ -49,6 +49,7 @@ pub(crate) mod expert_group_plan;
 pub(crate) mod expert_placement;
 pub mod flint;
 pub mod gemma;
+pub(crate) mod gguf_inventory;
 pub mod gguf_model;
 pub(crate) mod gguf_select;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
