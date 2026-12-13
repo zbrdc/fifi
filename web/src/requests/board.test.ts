@@ -895,3 +895,22 @@ test("at the production capacity, a finished row kept apart is judged as the fin
   strictEqual(board.snapshot().entries.length, 1);
   strictEqual(board.snapshot().entries[0]?.key, "r1");
 });
+
+test("a finished row without an id is not the request of an in-flight row whose fields only look the same", () => {
+  // Model "a|b" with engine "c" and model "a" with engine "b|c" are two requests: no encoding
+  // of the fields may read one as the other.
+  const board = new RequestBoard();
+  board.ingest({ requests: [], active: [active("r1", { model: "a|b", engine: "c" })] }, 100);
+  board.ingest({ requests: [recent(null, { model: "a", engine: "b|c" })] }, 200);
+  const after = board.snapshot();
+  const gone = board.get("r1");
+  ok(gone !== null);
+  strictEqual(gone?.state, "lost", "the request that left both lists is lost, not finished");
+  strictEqual(gone?.recent, null, "another request's finished row is not this request's");
+  strictEqual(after.entries.length, 2, "the finished row of another request is kept apart from the one that was in flight");
+  strictEqual(after.recentKeys.length, 1);
+  const kept = board.get(after.recentKeys[0]!);
+  strictEqual(kept?.state, "finished");
+  strictEqual(kept?.recent?.model, "a");
+  strictEqual(kept?.recent?.engine, "b|c");
+});

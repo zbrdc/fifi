@@ -115,15 +115,19 @@ function startedOf(row: RecentRequest | ActiveRequest): number | null {
 
 /** What says that an in-flight row and a finished row are the same request when neither
  * carries an id: when it started, and what it was for. Token counts are not part of it:
- * they keep growing while the request is in flight. */
+ * they keep growing while the request is in flight.
+ *
+ * The fields are encoded as a JSON array, so that no two different requests can read as the
+ * same one: a model that contains a separator must not read as another model followed by
+ * another engine. */
 function identityOf(row: RecentRequest | ActiveRequest): string {
-  return [startedOf(row) ?? "?", row.model, row.engine ?? "", row.session ?? ""].join("|");
+  return JSON.stringify([startedOf(row) ?? null, row.model, row.engine ?? null, row.session ?? null]);
 }
 
 /** A key for a finished row this page cannot tie to anything else: its identity, its counts,
  * and its position among identical rows in the same sweep. */
 function signatureOf(row: RecentRequest): string {
-  return [identityOf(row), row.prompt_tokens, row.completion_tokens, row.status ?? ""].join("|");
+  return JSON.stringify([identityOf(row), row.prompt_tokens, row.completion_tokens, row.status ?? null]);
 }
 
 /** A row as a string, with its fields in a fixed order, so that two rows are compared field by
