@@ -369,6 +369,7 @@ pub fn verify_corpus(dir: &Path) -> EvalResult<CorpusVerification> {
             manifest.document_count
         )));
     }
+    let mut seen_ids: HashSet<&str> = HashSet::new();
     let mut total_bytes = 0u64;
     let mut splits: HashMap<String, u64> = HashMap::new();
     let mut domains: HashMap<String, u64> = HashMap::new();
@@ -376,6 +377,12 @@ pub fn verify_corpus(dir: &Path) -> EvalResult<CorpusVerification> {
     for record in &records {
         if record.id.trim().is_empty() {
             return Err(EvalError("a document has an empty id".to_string()));
+        }
+        if !seen_ids.insert(record.id.as_str()) {
+            return Err(EvalError(format!(
+                "document id {} appears more than once in the corpus",
+                record.id
+            )));
         }
         if record.domain.trim().is_empty() {
             return Err(EvalError(format!("document {} has no domain", record.id)));
@@ -673,6 +680,29 @@ mod tests {
             error.to_string().contains("split isolation failed"),
             "{error}"
         );
+    }
+
+    /// The corpus-level guarantee: two records sharing an id are refused at the
+    /// source, before any selection or merge could treat them as one document.
+    #[test]
+    fn a_duplicate_document_id_is_refused_at_the_source() {
+        let records = vec![
+            record(
+                "doc-0001",
+                "general_text",
+                "development",
+                "alpha beta gamma",
+            ),
+            record(
+                "doc-0001",
+                "general_text",
+                "development",
+                "delta epsilon zeta",
+            ),
+        ];
+        let error = write_and_verify(&records).expect_err("a duplicate id must refuse");
+        assert!(error.to_string().contains("doc-0001"), "{error}");
+        assert!(error.to_string().contains("more than once"), "{error}");
     }
 
     #[test]
