@@ -14,31 +14,37 @@ const PAGE: u64 = MIB;
 const HOST: u64 = 8 * MIB;
 const TEST: &str = "physical_worker_set_lifecycle";
 
-fn child(raw: String) {
+fn child() {
     let mut input = std::io::stdin().lock().lines();
     assert!(
         HostLedger::worker_grant_from_env().is_err(),
         "a scalar reader must refuse the array"
     );
-    let contexts = [0, 1].map(|i| CudaContext::peer_storage_on(i).unwrap());
+    let mut contexts = [0, 1].map(|i| CudaContext::peer_storage_on(i).unwrap());
     let keys = contexts.each_ref().map(CudaContext::physical_device_key);
-    let mut devices = contexts.each_ref().map(|ctx| {
-        assert!(!ctx.is_integrated().unwrap());
-        let info = ctx.memory_info().unwrap();
-        WorkerDevice {
-            key: ctx.physical_device_key(),
-            total: info.total as u64,
-            free: info.free as u64,
-        }
-    });
-    devices.reverse();
-    assert!(ResourceLedger::claim_worker_set(&raw, &devices, HOST).is_err());
-    devices.reverse();
-    let (ledgers, pin) = ResourceLedger::claim_worker_set(&raw, &devices, HOST).unwrap();
+    assert!(ResourceLedger::cuda_arc(&contexts[0]).is_err());
+    contexts.reverse();
+    assert!(ResourceLedger::claim_cuda_worker_set(&contexts, HOST).is_err());
+    contexts.reverse();
+    let (ledgers, pin) = ResourceLedger::claim_cuda_worker_set(&contexts, HOST).unwrap();
     assert!(
-        ResourceLedger::claim_worker_set(&raw, &devices, HOST).is_err(),
+        ResourceLedger::claim_cuda_worker_set(&contexts, HOST).is_err(),
         "live claim replay"
     );
+    assert!(ResourceLedger::cuda_contexts_arc(&contexts).is_err());
+    for i in 0..2 {
+        let from_load = ResourceLedger::cuda_arc(&contexts[i]).unwrap();
+        assert!(Arc::ptr_eq(&ledgers[i], &from_load));
+        let (from_stepper, created) =
+            ResourceLedger::shared_or_insert_for_device(&keys[i], || unreachable!()).unwrap();
+        assert!(!created && Arc::ptr_eq(&ledgers[i], &from_stepper));
+        from_stepper.check_stepper_worker_grant(&keys[i]).unwrap();
+        assert!(
+            from_stepper
+                .check_stepper_worker_grant(&keys[1 - i])
+                .is_err()
+        );
+    }
     assert_eq!(pin, PIN);
     let owners = [0, 1].map(|i| ledgers[i].register_owner(ResourceOwnerKind::Engine, "set worker"));
     let credits = [0, 1].map(|i| {
@@ -106,7 +112,9 @@ fn child(raw: String) {
             .unwrap();
         assert!(bounce[i].is_pending());
     }
-    println!("SET_READY keys={keys:?} physical={actual:?} pageable={PAGE} pinned={pin}");
+    println!(
+        "SET_READY keys={keys:?} physical={actual:?} pageable={PAGE} pinned={pin} cuda_load_and_stepper_reuse=true"
+    );
     std::io::stdout().flush().unwrap();
     assert_eq!(input.next().unwrap().unwrap(), "drain");
     for i in 0..2 {
@@ -126,8 +134,8 @@ fn child(raw: String) {
 #[test]
 #[ignore = "requires exactly two leased discrete GPU UUIDs"]
 fn physical_worker_set_lifecycle() {
-    if let Some(raw) = HostLedger::worker_grant_raw().unwrap() {
-        return child(raw);
+    if HostLedger::worker_grant_raw().unwrap().is_some() {
+        return child();
     }
     let visible = std::env::var("CUDA_VISIBLE_DEVICES").unwrap();
     let uuids: [&str; 2] = visible.split(',').collect::<Vec<_>>().try_into().unwrap();

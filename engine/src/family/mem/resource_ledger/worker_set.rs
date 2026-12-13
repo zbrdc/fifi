@@ -14,10 +14,10 @@ pub(crate) struct StageDemand {
     pub(crate) bytes: u64,
 }
 
-pub(crate) struct WorkerDevice {
-    pub(crate) key: String,
-    pub(crate) total: u64,
-    pub(crate) free: u64,
+struct WorkerDevice {
+    key: String,
+    total: u64,
+    free: u64,
 }
 
 fn refuse(reason: &str) -> EngError {
@@ -258,6 +258,51 @@ impl ResourceLedger {
         Ok(grants)
     }
 
+    /// Resolve physical identities from the actual contexts, not logical ordinals.
+    /// Install all keys together so later CUDA loads and steppers reuse the same books.
+    #[cfg(feature = "native-cuda")]
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "multi-device serving is not enabled")
+    )]
+    pub(crate) fn claim_cuda_worker_set(
+        contexts: &[crate::kernels::cuda::CudaContext],
+        host_capacity: u64,
+    ) -> Result<(Vec<Arc<Self>>, u64), EngError> {
+        let raw =
+            HostLedger::worker_grant_raw()?.ok_or_else(|| refuse("missing worker payload"))?;
+        if HostLedger::env_override() == Some(false) {
+            return Err(refuse("cross-process accounting disabled"));
+        }
+        let mut devices = Vec::with_capacity(contexts.len());
+        for ctx in contexts {
+            if ctx.is_integrated()? {
+                return Err(refuse("expected discrete CUDA devices"));
+            }
+            let info = ctx.memory_info()?;
+            devices.push(WorkerDevice {
+                key: ctx.physical_device_key(),
+                total: info.total as u64,
+                free: info.free as u64,
+            });
+        }
+        let (ledgers, pin) = Self::claim_worker_set(&raw, &devices, host_capacity)?;
+        let mut cache = SHARED_DEVICE_LEDGERS
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if devices
+            .iter()
+            .any(|d| cache.get(&d.key).is_some_and(|w| w.strong_count() > 0))
+        {
+            return Err(refuse("device already has a shared ledger"));
+        }
+        for (device, ledger) in devices.into_iter().zip(&ledgers) {
+            cache.insert(device.key, Arc::downgrade(ledger));
+        }
+        Ok((ledgers, pin))
+    }
+
     /// Claim all stages under the issuing directory lock. No caller-supplied shared
     /// ledger is mutated on error, and no stage escapes before the last write.
     #[cfg_attr(
@@ -267,7 +312,7 @@ impl ResourceLedger {
             reason = "serving still refuses unqualified multi-device plans"
         )
     )]
-    pub(crate) fn claim_worker_set(
+    fn claim_worker_set(
         raw: &str,
         devices: &[WorkerDevice],
         host_capacity: u64,
@@ -351,6 +396,7 @@ impl ResourceLedger {
             pinned += member.pinned;
         }
 
+        let payload: Arc<str> = Arc::from(raw);
         let mut ledgers = Vec::with_capacity(devices.len());
         for (i, (device, claim)) in devices.iter().zip(specs).enumerate() {
             let ledger = Arc::new(Self::discrete_with_device_snapshot(
@@ -363,7 +409,7 @@ impl ResourceLedger {
             {
                 let mut book = ledger.lock_book();
                 book.claim_grant = Some(claim);
-                book.set_member = true;
+                book.set_payload = Some(Arc::clone(&payload));
                 ledger.reconcile_external_with_peers_locked(
                     &mut book,
                     &snapshot,

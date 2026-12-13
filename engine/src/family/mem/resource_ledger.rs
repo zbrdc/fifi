@@ -1014,7 +1014,7 @@ struct ReservationBook {
     snapshot_unattributed_rss: [u64; PhysicalMemoryDomain::COUNT],
     issued_grants: BTreeMap<u64, IssuedGrantSpec>,
     claim_grant: Option<WorkerGrantSpec>,
-    set_member: bool,
+    set_payload: Option<Arc<str>>,
 }
 
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
@@ -1997,7 +1997,7 @@ impl ResourceLedger {
                 snapshot_unattributed_rss: [0; PhysicalMemoryDomain::COUNT],
                 issued_grants: BTreeMap::new(),
                 claim_grant: None,
-                set_member: false,
+                set_payload: None,
             }),
         }
     }
@@ -2967,7 +2967,9 @@ impl ResourceLedger {
                 peer_snap.peers.retain(|peer| peer.instance_id != prev_id);
             }
             let mut book = self.lock_book();
-            if book.set_member || book.issued_grants.values().any(|g| g.device_set.is_some()) {
+            if book.set_payload.is_some()
+                || book.issued_grants.values().any(|g| g.device_set.is_some())
+            {
                 return Err(EngError::MemoryPlan(
                     "cannot reattach a worker set member".into(),
                 ));
@@ -3155,13 +3157,27 @@ impl ResourceLedger {
     /// Cached and caller-supplied ledgers skip startup attachment. Check before adopting backing.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn check_stepper_worker_grant(&self, key: &str) -> Result<(), EngError> {
-        let Some(grant) = HostLedger::worker_grant_from_env()? else {
+        let Some(raw) = HostLedger::worker_grant_raw()? else {
+            if self.lock_book().set_payload.is_some() {
+                return Err(EngError::MemoryPlan("missing worker set payload".into()));
+            }
             return Ok(());
+        };
+        let scalar = if raw.trim_start().starts_with('[') {
+            None
+        } else {
+            Some(super::host_ledger::decode_worker_grant_env(&raw)?)
         };
         self.with_cross_process_book_lock(|cp, book| match cp {
             CrossProcessLock::Locked { bridge, .. }
-                if book.claim_grant.as_ref() == Some(&grant)
-                    && (self.topology.is_unified() || bridge.device_key() == Some(key)) =>
+                if bridge.pid() == std::process::id()
+                    && (self.topology.is_unified() || bridge.device_key() == Some(key))
+                    && match &scalar {
+                        Some(grant) => {
+                            book.set_payload.is_none() && book.claim_grant.as_ref() == Some(grant)
+                        }
+                        None => book.set_payload.as_deref() == Some(raw.as_str()),
+                    } =>
             {
                 Ok(())
             }
@@ -4907,7 +4923,7 @@ impl ResourceLedger {
         self.with_cross_process_book_lock(|cp, book| {
             let domain = self.canonical_host_domain();
             let category = ResourceCategory::StagingBuffers;
-            if book.set_member {
+            if book.set_payload.is_some() {
                 let CrossProcessLock::Locked { bridge, guard } = cp else {
                     return Err(EngError::MemoryPlan(
                         "no live worker set pin authority".into(),
@@ -6265,6 +6281,21 @@ impl ResourceLedger {
     pub(crate) fn cuda_contexts_arc(
         contexts: &[crate::kernels::cuda::CudaContext],
     ) -> Result<Arc<Self>, EngError> {
+        if HostLedger::worker_grant_raw()?.is_some_and(|s| s.trim_start().starts_with('[')) {
+            let [context] = contexts else {
+                return Err(EngError::MemoryPlan(
+                    "worker set cannot use an aggregate CUDA ledger".into(),
+                ));
+            };
+            let key = context.physical_device_key();
+            let (ledger, _) = Self::shared_or_insert_for_device(&key, || {
+                Err(EngError::MemoryPlan(
+                    "CUDA worker set must be claimed before loading".into(),
+                ))
+            })?;
+            ledger.check_stepper_worker_grant(&key)?;
+            return Ok(ledger);
+        }
         let mut total = 0u64;
         let mut free = 0u64;
         for ctx in contexts {
