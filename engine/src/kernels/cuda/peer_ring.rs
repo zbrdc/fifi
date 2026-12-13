@@ -571,9 +571,10 @@ impl PeerRing {
         let host_staging = if budget.active_edges == 0 {
             None
         } else {
-            let shared_ledger = ledger
-                .cloned()
-                .unwrap_or_else(|| ResourceLedger::cuda_contexts_arc(contexts));
+            let shared_ledger = match ledger {
+                Some(existing) => Arc::clone(existing),
+                None => ResourceLedger::cuda_contexts_arc(contexts)?,
+            };
             Some(HostStaging::acquire(
                 contexts,
                 &routes,
@@ -1394,9 +1395,10 @@ impl PeerTransportGroup {
             streams.push(context.stream()?);
             contexts.push(context);
         }
-        let ledger = shared_ledger
-            .cloned()
-            .unwrap_or_else(|| ResourceLedger::cuda_contexts_arc(&contexts));
+        let ledger = match shared_ledger {
+            Some(existing) => Arc::clone(existing),
+            None => ResourceLedger::cuda_contexts_arc(&contexts)?,
+        };
         let ring =
             PeerRing::new_with_routes_and_ledger(&contexts, ring_payload, routes, Some(&ledger))?;
         let broadcast_events = if async_broadcasts {
@@ -2858,7 +2860,7 @@ mod device_tests {
         let ca = 2051usize;
         let cb = 513usize;
         let cap = PeerRing::pair_payload_values(ca, cb).expect("pair cap");
-        let ledger = ResourceLedger::cuda_contexts_arc(contexts);
+        let ledger = ResourceLedger::cuda_contexts_arc(contexts).unwrap();
         let ring = PeerRing::new_with_routes_and_ledger(contexts, cap, routes, Some(&ledger))
             .expect("route ring");
         let expected_budget =

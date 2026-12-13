@@ -1024,7 +1024,7 @@ mod cuda_vmm_tests {
     use crate::kernels::cuda::device_present;
 
     fn test_vmm_hooks(ctx: &CudaContext) -> (Arc<ResourceLedger>, ResourceLedgerVmmHooks) {
-        let ledger = ResourceLedger::cuda_arc(ctx);
+        let ledger = ResourceLedger::cuda_arc(ctx).unwrap();
         let owner = ledger.register_owner(ResourceOwnerKind::PagedKv, "cuda_vmm_test");
         let hooks = ledger.device_vmm_hooks(owner, ResourceCategory::GlobalKv);
         (ledger, hooks)

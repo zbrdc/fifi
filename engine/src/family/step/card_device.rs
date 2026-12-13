@@ -1049,13 +1049,13 @@ pub(crate) fn open_minicpm5_device_step(
         },
         None,
     )?);
-    Ok(DeviceStepper::over(CardDevice::new_for_shape(
+    DeviceStepper::over(CardDevice::new_for_shape(
         step,
         &gguf,
         spec.vocab as usize,
         spec.hidden as usize,
         0,
-    )?))
+    )?)
 }
 
 fn load_minicpm5_step(

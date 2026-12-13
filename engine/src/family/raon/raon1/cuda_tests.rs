@@ -1300,7 +1300,7 @@ fn a_reused_turn_has_the_bits_of_its_cold_start_with_the_same_boundary_mark() {
     let engine = spawn_engine(CHUNK, move |_| {
         let device = Raon1Device::load(&load_path, Some(cache), &mut |_| {})?;
         let tap = Tap {
-            step: RaonStep::over(device),
+            step: RaonStep::over(device).unwrap(),
             ran: thread_ran,
         };
         let executor = SerialDecode::new(tap, Vec::new(), vocab, cache).with_reuse(
@@ -1474,7 +1474,7 @@ fn device_sampled_requests_match_host_sampler_token_for_token() {
     let device = Raon1Device::load(&path, Some(2048), &mut |_| {}).expect("device load");
     let vocab = device.vocab();
     let narrow_vocab = vocab - 17;
-    let mut step = RaonStep::over(device);
+    let mut step = RaonStep::over(device).unwrap();
     let prompt = &PROMPT[..];
     let steps = 16usize;
 
@@ -4243,7 +4243,7 @@ fn compact_rows_batch_matches_serial_and_preserves_state() {
         .loop_account()
         .and_then(|v| v["passes"].as_u64())
         .unwrap_or(1);
-    let mut step = DeviceStepper::over(device);
+    let mut step = DeviceStepper::over(device).expect("device stepper");
     let tokens: Vec<u32> = (0..40u32).map(|i| 100 + ((i * 7919) % 4096)).collect();
     let prompt_len = 8usize;
     let inputs = &tokens[prompt_len - 1..tokens.len() - 2];

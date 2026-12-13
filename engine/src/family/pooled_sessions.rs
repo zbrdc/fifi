@@ -953,9 +953,9 @@ impl<E: PartHost> PooledSessions<E> {
                 let free = step.free_device_bytes().unwrap_or(0);
                 (
                     Arc::new(
-                        crate::family::mem::resource_ledger::ResourceLedger::from_current_host(
-                            total, free, 0,
-                        ),
+                        crate::family::mem::resource_ledger::ResourceLedger::try_from_current_host_with_device_key(
+                            total, free, 0, None,
+                        )?,
                     ),
                     true,
                 )

@@ -116,7 +116,7 @@ pub(in crate::family::qwen::flash_next) fn gguf_driver_with_index(
     let clock = phases::clock(&ctx, layers)?;
     step.set_phase_clock(clock.clone());
     let receipt = memory_receipt(&ctx, &model, &stacks, &setup);
-    let ledger = ExpertCache::adopt_receipt(cache.as_mut(), &ctx, receipt.as_ref().ok());
+    let ledger = ExpertCache::adopt_receipt(cache.as_mut(), &ctx, receipt.as_ref().ok())?;
     let mut moe = GgufMoe::new(
         &ctx,
         Handle::Shared(Rc::clone(&weights)),

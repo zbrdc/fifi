@@ -655,7 +655,7 @@ impl<'a> QwenResidentStep<'a> {
             Some(paged) => ResidentState::allocate_from_plan(context, &stream, &paged.state)?,
             None => ResidentState::allocate(context, &stream, &res.dims, options)?,
         };
-        let ledger = crate::family::mem::resource_ledger::ResourceLedger::cuda_arc(context);
+        let ledger = crate::family::mem::resource_ledger::ResourceLedger::cuda_arc(context)?;
         state.bind_resource_ledger(&ledger);
         let (event, word) = (context.host_sync_event()?, context.pinned_word()?);
         let layers: Vec<usize> = (0..res.table.len()).collect();

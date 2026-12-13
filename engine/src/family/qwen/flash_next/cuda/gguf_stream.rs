@@ -368,7 +368,7 @@ impl ExpertCache {
         cache: Option<&mut Self>,
         ctx: &CudaContext,
         receipt: Option<&crate::family::mem::fill::TierReceipt>,
-    ) -> Arc<crate::family::mem::ResourceLedger> {
+    ) -> Result<Arc<crate::family::mem::ResourceLedger>, EngError> {
         let arg = cache.map(|c| {
             let occ = c.occupancy_summary();
             (&mut c.stager, occ, c.store.as_slice())

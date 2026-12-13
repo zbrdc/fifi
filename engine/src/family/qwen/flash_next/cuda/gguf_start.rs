@@ -188,7 +188,7 @@ fn make(
         device_expert_bytes,
         host_staging_bytes,
     );
-    let ledger = ResourceLedger::adopt_cuda_load(ctx, &adopted, dev, host);
+    let ledger = ResourceLedger::adopt_cuda_load(ctx, &adopted, dev, host)?;
     let device = FlashDeviceStep::new(driver)?;
     let shape = device.snapshot_shape();
     let (executor, session) = finish_pooled_step_host_with_ledger(

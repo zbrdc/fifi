@@ -530,7 +530,7 @@ pub(crate) fn start_with_sessions(
         }
         let card = CardStep::over(
             CardDevice::new_with_reserve(step, &gguf, &model, 0)?.with_dense_blocks(dense_blocks),
-        );
+        )?;
         announce(u32::try_from(rows).unwrap_or(u32::MAX));
         let (prefix_line, plain, session) = match plain_reuse {
             Some(kept) => {
@@ -881,9 +881,7 @@ impl CardStep {
         file: &Arc<GgufWeights>,
         model: &Model,
     ) -> Result<Self, EngError> {
-        Ok(Self::over(CardDevice::new_with_reserve(
-            step, file, model, 0,
-        )?))
+        Self::over(CardDevice::new_with_reserve(step, file, model, 0)?)
     }
 
     #[cfg(test)]
@@ -894,13 +892,13 @@ impl CardStep {
         hidden: usize,
         extra_reserve: u64,
     ) -> Result<Self, EngError> {
-        Ok(Self::over(CardDevice::new_for_shape(
+        Self::over(CardDevice::new_for_shape(
             step,
             file,
             vocab,
             hidden,
             extra_reserve,
-        )?))
+        )?)
     }
 }
 

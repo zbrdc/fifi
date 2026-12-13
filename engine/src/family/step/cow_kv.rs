@@ -4239,7 +4239,7 @@ mod tests {
         let state_b =
             State::from_layout_external_kv(&Zeroed(OnDevice(&ctx)), &layout).expect("state b");
 
-        let ledger = ResourceLedger::cuda_arc(&ctx);
+        let ledger = ResourceLedger::cuda_arc(&ctx).unwrap();
         let dom = ledger.canonical_device_domain();
         let before_adopted = ledger.snapshot().domain(dom);
         adopt_step_initial_ledger(&state_a, Some(&pool), &ledger);
@@ -5003,7 +5003,7 @@ mod tests {
                     .expect("chmod park");
 
                 let shared_budget = SharedDiskBudget::partition(32 << 20, None, false);
-                let ledger = ResourceLedger::cuda_arc(&ctx);
+                let ledger = ResourceLedger::cuda_arc(&ctx).unwrap();
 
                 // Small HostRam park budget (300 KiB) forces cold blocks onto NVMe spill.
                 let dormant_cfg = DormantExecConfig {

@@ -1610,11 +1610,14 @@ pub(crate) fn resolve_shared_vmm_ledger(
     }
     if vmm_switch_cfg.enabled && kv_vmm_eligible {
         let info = ctx.memory_info()?;
-        return Ok(Some(Arc::new(ResourceLedger::from_current_host(
-            u64::try_from(info.total).unwrap_or(0),
-            u64::try_from(info.free).unwrap_or(0),
-            crate::family::mem::DEVICE.runtime_overhead_floor,
-        ))));
+        return Ok(Some(Arc::new(
+            ResourceLedger::try_from_current_host_with_device_key(
+                u64::try_from(info.total).unwrap_or(0),
+                u64::try_from(info.free).unwrap_or(0),
+                crate::family::mem::DEVICE.runtime_overhead_floor,
+                Some(ctx.physical_device_key()),
+            )?,
+        )));
     }
     Ok(None)
 }
@@ -1774,11 +1777,12 @@ impl CompactedExpertStore {
                     Some(existing) => existing,
                     None => {
                         let info = ctx.memory_info()?;
-                        Arc::new(ResourceLedger::from_current_host(
+                        Arc::new(ResourceLedger::try_from_current_host_with_device_key(
                             u64::try_from(info.total).unwrap_or(0),
                             u64::try_from(info.free).unwrap_or(0),
                             crate::family::mem::DEVICE.runtime_overhead_floor,
-                        ))
+                            Some(ctx.physical_device_key()),
+                        )?)
                     }
                 };
                 let owner_id =

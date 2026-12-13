@@ -11216,7 +11216,8 @@ fn loopstep_pooled_window_and_stepper_honor_grammar_and_modifiers_on_device() {
             step,
             fix: f,
             device_greedy_picks: 0,
-        });
+        })
+        .unwrap();
         assert!(stepper.enforces_output_constraints());
         SerialDecode::new(
             stepper,

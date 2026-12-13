@@ -78,11 +78,12 @@ pub(crate) fn serial_reuse_gguf_disk<D: DeviceStep>(
     };
     if !prefix_reuse {
         return Ok((
-            SerialDecode::new(DeviceStepper::over(device), eos, vocab, context),
+            SerialDecode::new(DeviceStepper::over(device)?, eos, vocab, context),
             DecodeSession::default(),
         ));
     }
-    let (mut exec, session) = serial_reuse(DeviceStepper::over(device), eos, vocab, context, chunk);
+    let (mut exec, session) =
+        serial_reuse(DeviceStepper::over(device)?, eos, vocab, context, chunk);
     if let Some(tier) = tier {
         exec = exec.with_disk_tier(tier);
     }
@@ -1671,17 +1672,14 @@ pub(crate) struct DeviceStepper<D> {
 }
 
 impl<D: DeviceStep> DeviceStepper<D> {
-    pub(crate) fn over(device: D) -> Self {
+    pub(crate) fn over(device: D) -> Result<Self, EngError> {
         Self::over_with_ledger_opt(device, None)
     }
 
-    /// Constructs a [`DeviceStepper`] explicitly attached to a pre-constructed shared
-    /// [`ResourceLedger`] with its own isolated [`ResourceOwnerId`].
-    pub(crate) fn over_with_ledger(device: D, ledger: Arc<ResourceLedger>) -> Self {
-        Self::over_with_ledger_opt(device, Some(ledger))
-    }
-
-    fn over_with_ledger_opt(device: D, ledger_override: Option<Arc<ResourceLedger>>) -> Self {
+    pub(super) fn over_with_ledger_opt(
+        device: D,
+        ledger_override: Option<Arc<ResourceLedger>>,
+    ) -> Result<Self, EngError> {
         let dev_key = device.device_ledger_key();
         let (ledger, is_new_shared, from_existing) = match ledger_override {
             Some(explicit) => (explicit, false, false),
@@ -1691,31 +1689,26 @@ impl<D: DeviceStep> DeviceStepper<D> {
                     let bounds = device.device_memory_bounds();
                     let build = || {
                         let (total, free, reserve) = bounds.unwrap_or((0, 0, 0));
-                        match ResourceLedger::try_from_current_host_with_device_key(
+                        ResourceLedger::try_from_current_host_with_device_key(
                             total,
                             free,
                             reserve,
                             dev_key.clone(),
-                        ) {
-                            Ok(l) => Arc::new(l),
-                            Err(err) => {
-                                eprintln!(
-                                    "resource_ledger: fail-closed DeviceStepper ledger error: {}",
-                                    err.describe()
-                                );
-                                Arc::new(ResourceLedger::from_current_host(0, 0, 0))
-                            }
-                        }
+                        )
+                        .map(Arc::new)
                     };
                     if let Some(ref key) = dev_key {
-                        let (l, is_new) = ResourceLedger::shared_or_insert_for_device(key, build);
+                        let (l, is_new) = ResourceLedger::shared_or_insert_for_device(key, build)?;
                         (l, is_new, false)
                     } else {
-                        (build(), true, false)
+                        (build()?, true, false)
                     }
                 }
             },
         };
+        if let Some(key) = dev_key.as_deref() {
+            ledger.check_stepper_worker_grant(key)?;
+        }
         let owner_id = ledger.register_owner(ResourceOwnerKind::Engine, D::OPERATION);
         if from_existing {
             device.adopt_initial_ledger(&ledger);
@@ -1727,7 +1720,7 @@ impl<D: DeviceStep> DeviceStepper<D> {
             device.adopt_initial_ledger_for_owner(&ledger, owner_id, is_new_shared);
         }
         device.bind_resource_ledger(&ledger);
-        Self {
+        Ok(Self {
             device,
             pos: 0,
             generation: 0,
@@ -1738,7 +1731,7 @@ impl<D: DeviceStep> DeviceStepper<D> {
             },
             owner_id,
             ledger,
-        }
+        })
     }
 }
 
@@ -2242,7 +2235,7 @@ mod tests {
 
     #[test]
     fn memory_plan_on_keep_or_put_back_does_not_latch_failure() {
-        let mut step = DeviceStepper::over(FakeDevice::default());
+        let mut step = DeviceStepper::over(FakeDevice::default()).unwrap();
         step.feed_rows(&[1, 2, 3]).unwrap();
         assert_eq!(step.kept_generation(), 1);
         assert_eq!(step.fed(), 3);
@@ -2273,7 +2266,7 @@ mod tests {
 
     #[test]
     fn backend_errors_on_keep_put_back_and_reset_running_latch_full_reset() {
-        let mut step = DeviceStepper::over(FakeDevice::default());
+        let mut step = DeviceStepper::over(FakeDevice::default()).unwrap();
         step.feed_rows(&[1, 2]).unwrap();
         let gen0 = step.kept_generation();
 
@@ -2312,7 +2305,8 @@ mod tests {
         let mut step = DeviceStepper::over(FakeDevice {
             fail_feed: true,
             ..FakeDevice::default()
-        });
+        })
+        .unwrap();
         assert!(step.feed_rows(&[1]).is_err());
         let gen_before = step.kept_generation();
         step.reset().unwrap();
@@ -2328,7 +2322,8 @@ mod tests {
         let mut step = DeviceStepper::over(FakeDevice {
             takes_tokens: true,
             ..FakeDevice::default()
-        });
+        })
+        .unwrap();
         let mut greedy = Sampler::greedy();
         assert_eq!(step.next_token(0, &mut greedy, 3).unwrap(), 1);
         assert_eq!(step.device().host_logits, 1);
@@ -2355,7 +2350,8 @@ mod tests {
         let mut step = DeviceStepper::over(FakeDevice {
             takes_shortlist: true,
             ..FakeDevice::default()
-        });
+        })
+        .unwrap();
         // Bounded top_k in 1..=20 takes shortlist even on token 0 (and latches margin).
         let mut bounded = Sampler::new(SamplingParams::new(0.8, 0.9, 20).unwrap(), 42);
         let mut bounded_ref = Sampler::new(SamplingParams::new(0.8, 0.9, 20).unwrap(), 42);
@@ -2424,7 +2420,8 @@ mod tests {
             takes_tokens: true,
             takes_shortlist: true,
             ..FakeDevice::default()
-        });
+        })
+        .unwrap();
         let cfg = LazyGrammarConfig::new(3, 2, vec![1, 1]);
         let ctrl =
             LazyGrammarController::new(cfg, AllowedTokenSet::new(vec![0], vec![])).into_boxed();
@@ -2522,7 +2519,7 @@ mod tests {
     #[test]
     fn wrong_worker_grant_fails_stepper_construction() {
         use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
-        use crate::family::mem::{HOST_LEDGER_WORKER_GRANT_ENV, HostLedger};
+        use crate::family::mem::{HOST_LEDGER_VAR, HOST_LEDGER_WORKER_GRANT_ENV, HostLedger};
         let a = "cuda:pci:0000:01:00.0";
         let b = "cuda:pci:0000:02:00.0";
         let device = PhysicalMemoryDomain::DiscreteDevice;
@@ -2530,16 +2527,26 @@ mod tests {
         if let Some(spec) = HostLedger::worker_grant_from_env().unwrap() {
             assert_eq!(spec.device_key.as_deref(), Some(a));
             let make = |key: &str| {
-                Ok::<_, EngError>(DeviceStepper::over(KeyedFakeDevice {
+                DeviceStepper::over(KeyedFakeDevice {
                     key: key.to_owned(),
                     bounds: Some((capacity, capacity, 0)),
-                }))
+                })
             };
             let host = ResourceLedger::host_arc();
             assert!(host.has_cross_process_ledger());
             assert!(
                 matches!(make(b), Err(EngError::MemoryPlan(message)) if message.contains("worker grant device"))
             );
+            // A caller-supplied ledger must not convert the same rejection into success.
+            for key in [a, b] {
+                let wrong = KeyedFakeDevice {
+                    key: key.into(),
+                    bounds: Some((capacity, capacity, 0)),
+                };
+                assert!(
+                    DeviceStepper::over_with_ledger_opt(wrong, Some(Arc::clone(&host))).is_err()
+                );
+            }
             let step = make(a).unwrap();
             assert!(step.ledger.has_cross_process_ledger());
             assert_eq!(step.ledger.domain_capacity(device), capacity);
@@ -2572,7 +2579,7 @@ mod tests {
                 "--test-threads=1",
                 "--nocapture",
             ])
-            .env_remove("FIFI_HOST_LEDGER")
+            .env_remove(HOST_LEDGER_VAR)
             .env(HOST_LEDGER_WORKER_GRANT_ENV, grant.encoded_env().unwrap())
             .output()
             .unwrap();
@@ -2590,7 +2597,7 @@ mod tests {
     fn shared_device_steppers_share_ledger_serialize_concurrent_reserves_and_clean_on_drop() {
         use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
         // Unprobed device_memory_bounds == None stays fail-closed (0 device capacity).
-        let unprobed = DeviceStepper::over(FakeDevice::default());
+        let unprobed = DeviceStepper::over(FakeDevice::default()).unwrap();
         let unprobed_ledger = unprobed.resource_ledger_arc().unwrap();
         assert_eq!(
             unprobed_ledger.domain_capacity(PhysicalMemoryDomain::DiscreteDevice),
@@ -2606,17 +2613,20 @@ mod tests {
         let shared_key = format!("cuda:pci:0000:fc:{:02x}.0", std::process::id() & 0xff);
         let shared_backing = Arc::new(ResourceLedger::discrete(10 * GIB, 16 * GIB));
         let (s1, new1) = ResourceLedger::shared_or_insert_for_device(&shared_key, || {
-            Arc::clone(&shared_backing)
-        });
+            Ok(Arc::clone(&shared_backing))
+        })
+        .unwrap();
         assert!(new1);
         let step1 = DeviceStepper::over(KeyedFakeDevice {
             key: shared_key.clone(),
             bounds: Some((10 * GIB, 10 * GIB, 0)),
-        });
+        })
+        .unwrap();
         let step2 = DeviceStepper::over(KeyedFakeDevice {
             key: shared_key.clone(),
             bounds: Some((10 * GIB, 10 * GIB, 0)),
-        });
+        })
+        .unwrap();
         let l1 = step1.resource_ledger_arc().unwrap();
         let l2 = step2.resource_ledger_arc().unwrap();
         assert!(Arc::ptr_eq(&s1, &l1));
@@ -2673,7 +2683,8 @@ mod tests {
             takes_tokens: true,
             disable_output_constraints: true,
             ..FakeDevice::default()
-        });
+        })
+        .unwrap();
         assert!(!step.enforces_output_constraints());
         step.device_mut().disable_output_constraints = false;
         assert!(step.enforces_output_constraints());
@@ -3041,7 +3052,7 @@ mod compact_device_tests {
             scratch,
             vocab: values.len(),
         };
-        let mut step = DeviceStepper::over(device);
+        let mut step = DeviceStepper::over(device).unwrap();
         assert!(step.supports_compact_scoring());
         let selected = 7u32;
         let got = step

@@ -2006,10 +2006,7 @@ fn finish_pooled_step_host_inner<D: PooledDeviceStep>(
             coalesce_qualified,
         );
     }
-    let mut stepper = match ledger_override {
-        Some(explicit) => DeviceStepper::over_with_ledger(device, explicit),
-        None => DeviceStepper::over(device),
-    };
+    let mut stepper = DeviceStepper::over_with_ledger_opt(device, ledger_override)?;
     let ledger = stepper.resource_ledger_arc().unwrap_or_else(|| {
         Arc::new(crate::family::mem::resource_ledger::ResourceLedger::from_current_host(0, 0, 0))
     });
@@ -6339,7 +6336,7 @@ mod tests {
         .expect("coord");
 
         let mut host = PooledStepHost {
-            stepper: DeviceStepper::over(dev),
+            stepper: DeviceStepper::over(dev).unwrap(),
             eos: Arc::from([1u32]),
             sampler_vocab: 32,
             prefill_piece: 512,

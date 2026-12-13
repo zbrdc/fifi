@@ -1183,7 +1183,7 @@ fn load_choosing_inner(
         pool: CellPool::new(pool),
         ledger: crate::family::mem::resource_ledger::ResourceLedger::cuda_contexts_arc(
             std::slice::from_ref(&ctx),
-        ),
+        )?,
         ctx,
         stream,
         layers,

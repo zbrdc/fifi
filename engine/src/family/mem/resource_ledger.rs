@@ -3082,13 +3082,12 @@ impl ResourceLedger {
         key: Option<&str>,
     ) -> Result<(), EngError> {
         // Host-only ledgers can share a worker's host budget without owning a CUDA context.
-        if matches!(
-            self.topology,
-            MemoryTopology::Discrete {
-                device_capacity_bytes: 1..,
-                ..
-            }
-        ) && key != bridge.device_key()
+        if let MemoryTopology::Discrete {
+            device_capacity_bytes,
+            ..
+        } = self.topology
+            && (device_capacity_bytes > 0 || bridge.device_key().is_some())
+            && key != bridge.device_key()
         {
             return Err(EngError::MemoryPlan(format!(
                 "worker grant device {key:?} does not match attached device {:?}",
@@ -3096,6 +3095,26 @@ impl ResourceLedger {
             )));
         }
         Ok(())
+    }
+
+    /// Cached and caller-supplied ledgers skip startup attachment. Check before adopting backing.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn check_stepper_worker_grant(&self, key: &str) -> Result<(), EngError> {
+        let Some(grant) = HostLedger::worker_grant_from_env()? else {
+            return Ok(());
+        };
+        self.with_cross_process_book_lock(|cp, book| match cp {
+            CrossProcessLock::Locked { bridge, .. }
+                if book.claim_grant.as_ref() == Some(&grant)
+                    && (self.topology.is_unified() || bridge.device_key() == Some(key)) =>
+            {
+                Ok(())
+            }
+            CrossProcessLock::Failed { error, .. } => Err(EngError::MemoryPlan(error.describe())),
+            _ => Err(EngError::MemoryPlan(format!(
+                "device {key} has no matching worker grant"
+            ))),
+        })
     }
 
     /// Issues an explicit parent-to-worker budget grant without creating new reservations in the
@@ -6157,41 +6176,45 @@ impl ResourceLedger {
             reason = "called by native CUDA DeviceStepper construction and tests"
         )
     )]
-    pub(crate) fn shared_or_insert_for_device<F>(device_key: &str, build: F) -> (Arc<Self>, bool)
+    pub(crate) fn shared_or_insert_for_device<F>(
+        device_key: &str,
+        build: F,
+    ) -> Result<(Arc<Self>, bool), EngError>
     where
-        F: FnOnce() -> Arc<Self>,
+        F: FnOnce() -> Result<Arc<Self>, EngError>,
     {
         let map = SHARED_DEVICE_LEDGERS.get_or_init(|| Mutex::new(BTreeMap::new()));
         {
             let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
             guard.retain(|_, weak| weak.strong_count() > 0);
             if let Some(existing) = guard.get(device_key).and_then(Weak::upgrade) {
-                return (existing, false);
+                return Ok((existing, false));
             }
         }
-        let candidate = build();
+        let candidate = build()?;
         let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, weak| weak.strong_count() > 0);
         if let Some(existing) = guard.get(device_key).and_then(Weak::upgrade) {
-            return (existing, false);
+            return Ok((existing, false));
         }
         guard.insert(device_key.to_owned(), Arc::downgrade(&candidate));
-        (candidate, true)
+        Ok((candidate, true))
     }
 
     /// Convenience shared CUDA + host ledger reading live device memory info across one or more
     /// `contexts` without duplicating host memory reads. Uses unified physical accounting when all
     /// attached CUDA contexts report integrated/UMA topology (e.g., NVIDIA Jetson/Tegra).
     #[cfg(feature = "native-cuda")]
-    pub(crate) fn cuda_contexts_arc(contexts: &[crate::kernels::cuda::CudaContext]) -> Arc<Self> {
-        let (total, free) = contexts.iter().fold((0u64, 0u64), |acc, ctx| {
-            ctx.memory_info().ok().map_or(acc, |info| {
-                (
-                    acc.0.saturating_add(info.total as u64),
-                    acc.1.saturating_add(info.free as u64),
-                )
-            })
-        });
+    pub(crate) fn cuda_contexts_arc(
+        contexts: &[crate::kernels::cuda::CudaContext],
+    ) -> Result<Arc<Self>, EngError> {
+        let mut total = 0u64;
+        let mut free = 0u64;
+        for ctx in contexts {
+            let info = ctx.memory_info()?;
+            total = total.saturating_add(info.total as u64);
+            free = free.saturating_add(info.free as u64);
+        }
         let integrated = !contexts.is_empty()
             && contexts
                 .iter()
@@ -6218,30 +6241,17 @@ impl ResourceLedger {
                 working_set_ceiling_bytes: (total > 0).then_some(total),
                 accelerator_static_reserve_bytes: 0,
             });
-            if let Err(err) = ledger.apply_startup_cross_process_config(dev_key, total > 0) {
-                eprintln!(
-                    "resource_ledger: fail-closed startup cross-process host ledger error: {}",
-                    err.describe()
-                );
-                return Arc::new(Self::fail_closed_startup_ledger(total));
-            }
-            return Arc::new(ledger);
+            ledger.apply_startup_cross_process_config(dev_key, total > 0)?;
+            return Ok(Arc::new(ledger));
         }
-        match Self::try_from_current_host_with_device_key(total, free, 0, dev_key) {
-            Ok(ledger) => Arc::new(ledger),
-            Err(err) => {
-                eprintln!(
-                    "resource_ledger: fail-closed startup cross-process host ledger error: {}",
-                    err.describe()
-                );
-                Arc::new(Self::fail_closed_startup_ledger(total))
-            }
-        }
+        Self::try_from_current_host_with_device_key(total, free, 0, dev_key).map(Arc::new)
     }
 
     /// Convenience shared CUDA + host ledger reading live device memory info from `context`.
     #[cfg(feature = "native-cuda")]
-    pub(crate) fn cuda_arc(context: &crate::kernels::cuda::CudaContext) -> Arc<Self> {
+    pub(crate) fn cuda_arc(
+        context: &crate::kernels::cuda::CudaContext,
+    ) -> Result<Arc<Self>, EngError> {
         Self::cuda_contexts_arc(std::slice::from_ref(context))
     }
 
@@ -6255,8 +6265,8 @@ impl ResourceLedger {
         load: &crate::family::mem::moe_context::LoadPlan,
         (device_expert_bytes, device_staging_bytes): (Option<u64>, u64),
         (host_expert_bytes, host_staging_bytes): (u64, u64),
-    ) -> Arc<Self> {
-        let ledger = Self::cuda_arc(context);
+    ) -> Result<Arc<Self>, EngError> {
+        let ledger = Self::cuda_arc(context)?;
         ledger.adopt_tier_plan(TierPlanAdoption {
             plan: &load.context.plan,
             dense_bytes: load.trunk_bytes,
@@ -6266,7 +6276,7 @@ impl ResourceLedger {
             host_expert_bytes: Some(host_expert_bytes),
             host_staging_bytes,
         });
-        ledger
+        Ok(ledger)
     }
 
     /// Initializes a shared CUDA + host ledger across `contexts` and binds every per-card
@@ -6275,12 +6285,12 @@ impl ResourceLedger {
     pub(crate) fn cuda_contexts_for_states(
         contexts: &[crate::kernels::cuda::CudaContext],
         states: &[crate::family::decode_step::state::ResidentState],
-    ) -> Arc<Self> {
-        let ledger = Self::cuda_contexts_arc(contexts);
+    ) -> Result<Arc<Self>, EngError> {
+        let ledger = Self::cuda_contexts_arc(contexts)?;
         for state in states {
             state.bind_resource_ledger(&ledger);
         }
-        ledger
+        Ok(ledger)
     }
 
     fn apply_tier_plan(&self, input: TierPlanAdoption<'_>, adopt_preallocated: bool) {
@@ -6943,8 +6953,8 @@ impl ResourceLedger {
         occupancy: Option<crate::expert_tier::LayerOccupancySnapshot>,
         host_pinned_expert_bytes: u64,
         host_pinned_staging_bytes: u64,
-    ) -> Arc<Self> {
-        let ledger = Self::cuda_arc(context);
+    ) -> Result<Arc<Self>, EngError> {
+        let ledger = Self::cuda_arc(context)?;
         let dev = ledger.canonical_device_domain();
         if let Some(r) = receipt {
             let mut book = ledger.lock_book();
@@ -7003,7 +7013,7 @@ impl ResourceLedger {
             transient_migration_bytes: 0,
             adopt_preallocated: true,
         });
-        ledger
+        Ok(ledger)
     }
 }
 
@@ -11499,17 +11509,19 @@ mod tests {
     fn shared_or_insert_for_device_shares_ledger_and_isolates_owner_overlays() {
         let key = format!("cuda:pci:0000:fe:{:02x}.0", std::process::id() & 0xff);
         let (l1, new1) = ResourceLedger::shared_or_insert_for_device(&key, || {
-            Arc::new(ResourceLedger::discrete_with_device_snapshot(
+            Ok(Arc::new(ResourceLedger::discrete_with_device_snapshot(
                 24 * GIB,
                 20 * GIB,
                 0,
                 32 * GIB,
-            ))
-        });
+            )))
+        })
+        .unwrap();
         assert!(new1);
         let (l2, new2) = ResourceLedger::shared_or_insert_for_device(&key, || {
             panic!("second construction for same device key must reuse existing shared ledger")
-        });
+        })
+        .unwrap();
         assert!(!new2);
         assert!(Arc::ptr_eq(&l1, &l2));
 
@@ -11581,8 +11593,9 @@ mod tests {
         drop(l1);
         drop(l2);
         let (_, recreated) = ResourceLedger::shared_or_insert_for_device(&key, || {
-            Arc::new(ResourceLedger::discrete(24 * GIB, 32 * GIB))
-        });
+            Ok(Arc::new(ResourceLedger::discrete(24 * GIB, 32 * GIB)))
+        })
+        .unwrap();
         assert!(recreated, "Weak entry must clear after all Arcs drop");
     }
 

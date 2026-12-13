@@ -619,7 +619,8 @@ fn cuda_session_parking_exact_resume_think_strip_vram_reclaim_dedup_and_nvme_fal
         stepper: DeviceStepper::over(SynthDevice {
             step,
             embeds: Arc::clone(&embeds),
-        }),
+        })
+        .unwrap(),
         eos: Arc::from(vec![EOS]),
         park: Some(park),
     };

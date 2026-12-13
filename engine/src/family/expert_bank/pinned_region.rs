@@ -200,7 +200,7 @@ impl PinnedMissStager {
         )>,
         ctx: &crate::kernels::cuda::CudaContext,
         receipt: Option<&crate::family::mem::fill::TierReceipt>,
-    ) -> std::sync::Arc<crate::family::mem::ResourceLedger> {
+    ) -> Result<std::sync::Arc<crate::family::mem::ResourceLedger>, EngError> {
         let (occ, store_pinned, stager_pinned) = match stager.as_ref() {
             Some((s, o, store)) => {
                 let sp: u64 = store
@@ -216,14 +216,14 @@ impl PinnedMissStager {
             occ,
             store_pinned,
             stager_pinned,
-        );
+        )?;
         if let Some((s, o, store)) = stager {
             let logical = receipt.map_or(0, |r| r.bytes_on_card.saturating_add(r.bytes_streamed));
             s.ledger = Some(std::sync::Arc::clone(&ledger));
             s.logical_expert_bytes = logical;
             s.sync_ledger(o, store, false);
         }
-        ledger
+        Ok(ledger)
     }
 
     pub(crate) fn sync_ledger(
