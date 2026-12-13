@@ -2422,7 +2422,12 @@ mod workspace;
 
 pub(crate) use device_arena::{ArenaHold, DeviceArena};
 pub(crate) use expert_bank::{ExpertBank, ExpertBankGeometry};
-pub(crate) use graph::{CapturePlan, GraphExec, is_capture_refusal};
+#[cfg(test)]
+pub(crate) use graph::resolve_graph_device_gate;
+pub(crate) use graph::{
+    CapturePlan, CudaGraphDeviceGate, GraphExec, is_capture_refusal, parse_graph_override,
+    resolve_graph_device_gate_env,
+};
 pub(crate) use launch::{Claim, require_apart, require_fit};
 pub(crate) use launch::{MatmulIo, PackCall, Projection};
 pub(crate) use mailbox::{Mailbox, MailboxPort};

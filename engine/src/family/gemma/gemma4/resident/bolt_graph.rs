@@ -32,56 +32,29 @@
 
 use crate::EngError;
 
-/// The environment variable that controls the decode graph. Qualified default-on for single-active-
-/// session decode (`0` or `off` rolls back to eager; explicit `1` or `on` also pins automatic
-/// session planning to one session).
+/// The environment variable that controls the decode graph. Qualified default-on for `sm_86`
+/// single-active-session decode (`0`/`false`/`off`/`no` rolls back to eager; explicit
+/// `1`/`true`/`on` on `sm_86` also pins automatic session planning to one session; unqualified
+/// hardware always stays eager).
 pub(crate) const DECODE_GRAPH_VAR: &str = "FIFI_BOLT_DECODE_GRAPH";
 
-/// Parses the arming value: absent, `1` and `on` arm; `0` and `off` disarm;
-/// anything else is an error, so a typo or an empty value refuses loudly
-/// instead of silently changing mode.
+/// Physically qualified compute capability for Bolt decode-graph activation (`sm_86`).
+pub(crate) const QUALIFIED_DECODE_GRAPH_CC: (u32, u32) = (8, 6);
+
+/// Parses the arming value via shared `graph::parse_graph_override` (default `true` for tests).
 pub(crate) fn parse_switch(value: Option<&str>, context: &str) -> Result<bool, EngError> {
-    match value {
-        None | Some("1") | Some("on") => Ok(true),
-        Some("0") | Some("off") => Ok(false),
-        Some(other) => Err(EngError::BadRequest(format!(
-            "{context} accepts 1, on, 0 or off; got {other:?}"
-        ))),
-    }
+    Ok(crate::kernels::cuda::parse_graph_override(value, context)?.unwrap_or(true))
 }
 
-/// Parses whether the caller explicitly pinned single-session decode-graph mode (`1` or `on`).
-/// Leaving the variable unset arms the decode graph by default without shrinking automatic
-/// multi-session planning.
-pub(crate) fn parse_explicit_single_session(
-    value: Option<&str>,
-    context: &str,
-) -> Result<bool, EngError> {
-    match value {
-        None => Ok(false),
-        Some("1") | Some("on") => Ok(true),
-        Some("0") | Some("off") => Ok(false),
-        Some(other) => Err(EngError::BadRequest(format!(
-            "{context} accepts 1, on, 0 or off; got {other:?}"
-        ))),
-    }
-}
-
-/// Whether the decode graph is armed (default on; `0` or `off` rolls back to eager). A bad value
-/// fails the load instead of arming or disarming by accident.
-pub(crate) fn decode_graph_wanted() -> Result<bool, EngError> {
-    parse_switch(
-        std::env::var(DECODE_GRAPH_VAR).ok().as_deref(),
-        &format!("bolt decode graph: {DECODE_GRAPH_VAR}"),
-    )
-}
-
-/// Whether the caller explicitly requested `FIFI_BOLT_DECODE_GRAPH=1` / `on` to pin automatic
-/// session planning to one session.
-pub(crate) fn decode_graph_explicit_single_session() -> Result<bool, EngError> {
-    parse_explicit_single_session(
-        std::env::var(DECODE_GRAPH_VAR).ok().as_deref(),
-        &format!("bolt decode graph: {DECODE_GRAPH_VAR}"),
+/// Resolves the load-time Bolt decode-graph gate against the device compute capability.
+pub(crate) fn decode_graph_gate(
+    cc: Result<(u32, u32), String>,
+) -> Result<crate::kernels::cuda::CudaGraphDeviceGate, EngError> {
+    crate::kernels::cuda::resolve_graph_device_gate_env(
+        DECODE_GRAPH_VAR,
+        "bolt decode graph: FIFI_BOLT_DECODE_GRAPH",
+        cc,
+        QUALIFIED_DECODE_GRAPH_CC,
     )
 }
 
@@ -89,8 +62,8 @@ fn refuse(why: &str) -> EngError {
     EngError::BadRequest(format!("bolt decode graph: {why}"))
 }
 
-/// What the arming of the decode graph knows. The step builds it from its own state so the
-/// check runs per step, not only at load.
+/// Step-level arming facts checked per step; load-time hardware qualification is enforced once by
+/// [`decode_graph_gate`] into [`DecodeGraphMode`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DecodeGraphFacts {
     /// `BOLT_TRACE_DIR` is set: the body would read vectors back mid-step.
@@ -101,7 +74,7 @@ pub(crate) struct DecodeGraphFacts {
     pub(crate) hidden: bool,
 }
 
-/// The arming rules. `Ok` means this step may run the captured body.
+/// The step-level arming rules. `Ok` means this step's shape may run the captured body.
 pub(crate) fn check_decode_graph(facts: DecodeGraphFacts) -> Result<(), EngError> {
     if facts.trace_armed {
         return Err(refuse(
@@ -200,6 +173,7 @@ impl DecodeGraphMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::cuda::{CudaGraphDeviceGate, resolve_graph_device_gate};
 
     fn facts(trace_armed: bool, multi_token: bool, hidden: bool) -> DecodeGraphFacts {
         DecodeGraphFacts {
@@ -212,6 +186,18 @@ mod tests {
     #[test]
     fn a_clean_single_token_logits_step_is_admitted() {
         assert!(check_decode_graph(facts(false, false, false)).is_ok());
+    }
+
+    #[test]
+    fn a_device_other_than_sm_86_runs_eagerly_with_a_named_reason() {
+        for override_val in [None, Some(true)] {
+            let gate =
+                resolve_graph_device_gate(override_val, Ok((8, 9)), QUALIFIED_DECODE_GRAPH_CC);
+            assert!(!gate.is_on());
+            let desc = gate.describe(DECODE_GRAPH_VAR);
+            assert!(desc.contains("sm_86"));
+            assert!(desc.contains("sm_89"));
+        }
     }
 
     #[test]
@@ -242,24 +228,12 @@ mod tests {
         assert!(!parse_switch(Some("off"), context).unwrap());
         assert!(parse_switch(Some("1"), context).unwrap());
         assert!(parse_switch(Some("on"), context).unwrap());
-        assert!(!parse_explicit_single_session(None, context).unwrap());
-        assert!(!parse_explicit_single_session(Some("0"), context).unwrap());
-        assert!(!parse_explicit_single_session(Some("off"), context).unwrap());
-        assert!(parse_explicit_single_session(Some("1"), context).unwrap());
-        assert!(parse_explicit_single_session(Some("on"), context).unwrap());
-        for bad in ["", "false", "yes", "ON"] {
+        assert!(parse_switch(Some("ON"), context).unwrap());
+        for bad in ["", "yes", "flase", "2"] {
             let error = format!("{:?}", parse_switch(Some(bad), context).unwrap_err());
             assert!(
                 error.contains("got"),
                 "the refusal must quote the bad value {bad:?}"
-            );
-            let explicit_error = format!(
-                "{:?}",
-                parse_explicit_single_session(Some(bad), context).unwrap_err()
-            );
-            assert!(
-                explicit_error.contains("got"),
-                "explicit single-session refusal must quote {bad:?}"
             );
         }
     }
@@ -322,5 +296,93 @@ mod tests {
         mode.note_eager();
         assert_eq!(mode.replays(), 2);
         assert_eq!(mode.eager_steps(), 1);
+    }
+
+    #[test]
+    fn decode_graph_gate_arms_automatically_only_on_qualified_sm86() {
+        let gate = resolve_graph_device_gate(
+            None,
+            Ok(QUALIFIED_DECODE_GRAPH_CC),
+            QUALIFIED_DECODE_GRAPH_CC,
+        );
+        assert_eq!(gate, CudaGraphDeviceGate::On(8, 6));
+        assert!(gate.is_on());
+        assert!(gate.describe(DECODE_GRAPH_VAR).contains("sm_86"));
+    }
+
+    #[test]
+    fn decode_graph_gate_stays_eager_with_named_reason_on_unsupported_or_unqueryable_device() {
+        let unsup = resolve_graph_device_gate(None, Ok((8, 9)), QUALIFIED_DECODE_GRAPH_CC);
+        assert!(!unsup.is_on());
+        let udesc = unsup.describe(DECODE_GRAPH_VAR);
+        assert!(udesc.contains("sm_89") && udesc.contains("sm_86"));
+        assert!(!udesc.contains("opt in"));
+
+        let unquery = resolve_graph_device_gate(
+            None,
+            Err("cudaDeviceGetAttribute failed".to_owned()),
+            QUALIFIED_DECODE_GRAPH_CC,
+        );
+        assert!(!unquery.is_on());
+        assert!(
+            unquery
+                .describe(DECODE_GRAPH_VAR)
+                .contains("cudaDeviceGetAttribute failed")
+        );
+
+        // Direct production entrypoint smoke (uses QUALIFIED_DECODE_GRAPH_CC) when unset.
+        if std::env::var_os(DECODE_GRAPH_VAR).is_none() {
+            assert!(
+                decode_graph_gate(Ok(QUALIFIED_DECODE_GRAPH_CC))
+                    .unwrap()
+                    .is_on()
+            );
+            assert!(!decode_graph_gate(Ok((7, 5))).unwrap().is_on());
+            assert!(
+                !decode_graph_gate(Err("query failed".to_owned()))
+                    .unwrap()
+                    .is_on()
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_opt_in_cannot_bypass_unqualified_or_unqueryable_hardware() {
+        // Explicit 1/true/on arms only on the qualified device (sm_86).
+        let qual_on = resolve_graph_device_gate(
+            Some(true),
+            Ok(QUALIFIED_DECODE_GRAPH_CC),
+            QUALIFIED_DECODE_GRAPH_CC,
+        );
+        assert_eq!(qual_on, CudaGraphDeviceGate::EnvOn);
+        assert!(qual_on.is_on());
+        assert!(qual_on.is_explicit_on());
+
+        // Unqualified capabilities stay eager even under explicit 1/true/on.
+        for cc in [(6, 1), (7, 5), (8, 0), (8, 9), (9, 0)] {
+            let refused = resolve_graph_device_gate(Some(true), Ok(cc), QUALIFIED_DECODE_GRAPH_CC);
+            assert_eq!(
+                refused,
+                CudaGraphDeviceGate::DeviceCannot {
+                    actual: cc,
+                    qualified: QUALIFIED_DECODE_GRAPH_CC,
+                    explicit_request: true,
+                }
+            );
+            assert!(!refused.is_on());
+            assert!(!refused.is_explicit_on());
+            let desc = refused.describe(DECODE_GRAPH_VAR);
+            assert!(desc.contains(&format!("sm_{}{}", cc.0, cc.1)));
+            assert!(desc.contains("sm_86"));
+        }
+
+        // Failed capability query is never enabled under explicit 1/true/on.
+        let qfail = resolve_graph_device_gate(
+            Some(true),
+            Err("cudaDeviceGetAttribute failed".to_owned()),
+            QUALIFIED_DECODE_GRAPH_CC,
+        );
+        assert!(matches!(qfail, CudaGraphDeviceGate::QueryFailed(_)));
+        assert!(!qfail.is_on());
     }
 }

@@ -34,8 +34,8 @@
 )]
 
 use super::bolt_graph::{
-    DecodeGraphFacts, DecodeGraphMode, check_decode_graph, decode_graph_explicit_single_session,
-    decode_graph_wanted, parse_switch,
+    DECODE_GRAPH_VAR, DecodeGraphFacts, DecodeGraphMode, check_decode_graph, decode_graph_gate,
+    parse_switch,
 };
 use super::step::layer_buffers;
 use super::{
@@ -531,10 +531,12 @@ pub(crate) struct Bolt {
     pub(crate) logits: Vector,
     pub(crate) logits_capped: Vector,
     pub(crate) eps: f32,
-    /// The sticky decode-graph mode: wanted from the environment, refused on
-    /// the first reason, always counted. Every capture refusal pins the mode
-    /// to eager; the eager body stays the reference.
+    /// The sticky decode-graph mode: wanted from the load-time hardware gate,
+    /// refused on the first reason, always counted. Every capture refusal pins
+    /// the mode to eager; the eager body stays the reference.
     pub(crate) graph_mode: DecodeGraphMode,
+    /// True when the load-time gate resolved to explicit single-session enable (`EnvOn`).
+    graph_explicit_single_session: bool,
     /// The logits rows of a window, present once `reserve_window` ran.
     window: Option<WindowBuffers>,
     draw: crate::family::decode_step::draw::DrawBuffers,
@@ -639,16 +641,29 @@ fn header_context(path: &std::path::Path) -> Option<usize> {
 }
 
 /// The sessions a start plans its cells for: the count the config names, else the most the
-/// planner would ever fund (one only when the caller explicitly sets `FIFI_BOLT_DECODE_GRAPH=1`/
-/// `on`; default-on decode graph keeps multi-session planning intact and graphs single-active-
-/// session decode ticks while running concurrent windows eagerly).
-fn planned_sessions(seqs: super::super::config::MaxSeqs) -> Result<usize, EngError> {
+/// planner would ever fund (one only when the load-time gate resolved to explicit single-session
+/// `FIFI_BOLT_DECODE_GRAPH=1`/`true`/`on` on qualified hardware; default-on keeps multi-session
+/// planning intact and graphs single-active-session decode ticks while running windows eagerly).
+fn planned_sessions(seqs: super::super::config::MaxSeqs, explicit_single_session: bool) -> usize {
     use super::super::config::MaxSeqs;
-    Ok(match seqs {
+    match seqs {
         MaxSeqs::Count(count) => count,
-        MaxSeqs::Auto if decode_graph_explicit_single_session()? => 1,
+        MaxSeqs::Auto if explicit_single_session => 1,
         MaxSeqs::Auto => Bolt::WINDOW_ROWS,
-    })
+    }
+}
+
+/// Queries the device compute capability first — failing model load before graph resolution if
+/// the driver query fails — then resolves the load-time decode-graph gate once via `Ok(cc)`.
+fn resolve_bolt_load_gate<F>(
+    query_cc: F,
+) -> Result<((u32, u32), crate::kernels::cuda::CudaGraphDeviceGate), EngError>
+where
+    F: FnOnce() -> Result<(u32, u32), EngError>,
+{
+    let cc = query_cc()?;
+    let gate = decode_graph_gate(Ok(cc))?;
+    Ok((cc, gate))
 }
 
 pub(crate) fn load(path: &std::path::Path) -> Result<Bolt, EngError> {
@@ -698,10 +713,11 @@ fn load_choosing_inner(
     gpu_cow_override: Option<bool>,
     planned: &dyn Fn(usize),
 ) -> Result<Bolt, EngError> {
-    let sessions = planned_sessions(seqs)?;
     let ctx = CudaContext::with_admission(&crate::family::project::cuda::served_admission())?;
     let stream = ctx.stream()?;
-    let cc = ctx.device_attributes()?.compute_capability;
+    let (cc, graph_gate) =
+        resolve_bolt_load_gate(|| Ok(ctx.device_attributes()?.compute_capability))?;
+    let sessions = planned_sessions(seqs, graph_gate.is_explicit_on());
     // Admit the device budget before allocating: weights + KV cache + scratch
     // plus headroom against free device memory, through the shared plan::admit
     // the other resident executors use. An exact fit of the allocations alone
@@ -1113,6 +1129,10 @@ fn load_choosing_inner(
     } else {
         (None, cells.min(pool))
     };
+    eprintln!(
+        "bolt: decode graph: {}",
+        graph_gate.describe(DECODE_GRAPH_VAR)
+    );
     Ok(Bolt {
         cells: effective_cells,
         attn_splits,
@@ -1136,7 +1156,8 @@ fn load_choosing_inner(
         logits,
         logits_capped,
         eps,
-        graph_mode: DecodeGraphMode::new(decode_graph_wanted()?),
+        graph_mode: DecodeGraphMode::new(graph_gate.is_on()),
+        graph_explicit_single_session: graph_gate.is_explicit_on(),
         graph: None,
         graph_seq: 0,
         graph_seq_live: std::sync::Weak::new(),
@@ -1376,13 +1397,6 @@ impl Bolt {
         Ok(seq)
     }
 
-    /// Resizes `seq` to `cells` per head: its planes are released first and the new ones
-    /// allocated and zeroed, so the peak is one session's planes, not two. The contents are not
-    /// kept: a session is resized only at the start of a request, before any prefix restore. A
-    /// pool that cannot fund the growth refuses with a memory-plan error and leaves `seq` as it
-    /// was.
-    /// Drops any captured decode graph that baked `seq_id`'s device addresses before those planes
-    /// are freed or replaced.
     /// Shared per-device physical resource ledger bound to this Bolt context.
     pub(crate) fn resource_ledger(
         &self,
@@ -1390,26 +1404,40 @@ impl Bolt {
         Arc::clone(&self.ledger)
     }
 
+    /// True when the single load-time gate read resolved to explicit single-session enable.
+    pub(crate) fn graph_explicit_single_session(&self) -> bool {
+        self.graph_explicit_single_session
+    }
+
+    fn clear_graph(&mut self) {
+        self.graph = None;
+        self.graph_seq = 0;
+        self.graph_seq_live = std::sync::Weak::new();
+    }
+
     /// Reclaims any captured decode graph whose owning `BoltSeq` has already been dropped or
     /// evicted, tying graph-executable lifetime directly to existing session ownership.
     pub(crate) fn reclaim_stale_graph(&mut self) {
         if self.graph.is_some() && self.graph_seq_live.strong_count() == 0 {
-            self.graph = None;
-            self.graph_seq = 0;
-            self.graph_seq_live = std::sync::Weak::new();
+            self.clear_graph();
         }
     }
 
+    /// Drops any captured decode graph that baked `seq_id`'s device addresses before those planes
+    /// are freed or replaced.
     pub(crate) fn invalidate_graph_for_seq(&mut self, seq_id: u64) {
         if self.graph_seq == seq_id
             || (self.graph.is_some() && self.graph_seq_live.strong_count() == 0)
         {
-            self.graph = None;
-            self.graph_seq = 0;
-            self.graph_seq_live = std::sync::Weak::new();
+            self.clear_graph();
         }
     }
 
+    /// Resizes `seq` to `cells` per head: its planes are released first and the new ones
+    /// allocated and zeroed, so the peak is one session's planes, not two. The contents are not
+    /// kept: a session is resized only at the start of a request, before any prefix restore. A
+    /// pool that cannot fund the growth refuses with a memory-plan error and leaves `seq` as it
+    /// was.
     pub(crate) fn resize_seq(&mut self, seq: &mut BoltSeq, cells: usize) -> Result<(), EngError> {
         self.reclaim_stale_graph();
         if let (Some(cow), Some(seq_cow)) = (&self.cow, &seq.cow) {
@@ -2105,9 +2133,7 @@ impl Bolt {
     /// sets the load-time default; the tests flip it between runs).
     pub(crate) fn use_decode_graph(&mut self, on: bool) {
         if !on {
-            self.graph = None;
-            self.graph_seq = 0;
-            self.graph_seq_live = std::sync::Weak::new();
+            self.clear_graph();
         }
         self.graph_mode.set_on(on);
     }
@@ -2563,9 +2589,7 @@ impl Bolt {
     /// sticky and runs the body eagerly.
     fn capture_decode_graph(&mut self, seq: &BoltSeq, pos: usize) -> Result<(), EngError> {
         // Destroy any prior graph before capturing a replacement so old node addresses never linger.
-        self.graph = None;
-        self.graph_seq = 0;
-        self.graph_seq_live = std::sync::Weak::new();
+        self.clear_graph();
         let plan = CapturePlan {
             pins: &[],
             holds: Vec::new(),
@@ -5131,5 +5155,35 @@ mod discovery_refusal_tests {
             "device.multiprocessors refused".to_owned(),
         ));
         assert!(attn_splits_from_discovery(refused).is_err());
+    }
+
+    /// Production-path regression: on Bolt's load path (`resolve_bolt_load_gate`, called directly
+    /// by `load_choosing_inner`), a failed device-capability query fails model loading BEFORE
+    /// graph resolution is ever invoked; a qualified `sm_86` capability arms the graph when unset,
+    /// while an unqualified capability loads eagerly with the graph disarmed.
+    #[test]
+    fn a_refused_capability_query_fails_the_bolt_load_before_graph_resolution() {
+        let err = resolve_bolt_load_gate(|| {
+            Err(EngError::BadRequest(
+                "cudaDeviceGetAttribute refused".to_owned(),
+            ))
+        })
+        .unwrap_err();
+        assert!(
+            err.describe().contains("cudaDeviceGetAttribute refused"),
+            "Bolt load must propagate the capability-query failure directly: {err:?}"
+        );
+
+        if std::env::var_os(DECODE_GRAPH_VAR).is_none() {
+            let (cc_ok, gate_ok) = resolve_bolt_load_gate(|| Ok((8, 6))).unwrap();
+            assert_eq!(cc_ok, (8, 6));
+            assert!(gate_ok.is_on());
+
+            let (cc_other, gate_other) = resolve_bolt_load_gate(|| Ok((8, 9))).unwrap();
+            assert_eq!(cc_other, (8, 9));
+            assert!(!gate_other.is_on());
+            let desc = gate_other.describe(DECODE_GRAPH_VAR);
+            assert!(desc.contains("sm_89") && desc.contains("sm_86"));
+        }
     }
 }

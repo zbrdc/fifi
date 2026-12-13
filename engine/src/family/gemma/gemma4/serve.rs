@@ -899,12 +899,10 @@ mod device {
                 let mut model = loaded?;
                 model.bind_cow_text_identity(&text_identity);
                 let first = model.new_seq_cells(INITIAL_CELLS)?;
-                let explicit_single_graph =
-                    crate::family::gemma::gemma4::resident::bolt_graph::decode_graph_explicit_single_session()?;
                 let ask = hybrid_kv::resolve_decode_graph_sessions(
                     "FIFI_BOLT_DECODE_GRAPH=1",
                     seqs.explicit(),
-                    explicit_single_graph,
+                    model.graph_explicit_single_session(),
                 );
                 if let Some(note) = &ask.note {
                     eprintln!("gemma4 bolt: {note}");

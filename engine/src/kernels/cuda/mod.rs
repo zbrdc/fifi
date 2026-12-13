@@ -93,12 +93,13 @@ pub(crate) use context::{
     )
 )]
 pub(crate) use context::{
-    ArenaHold, CapturePlan, Claim, DeviceArena, DeviceEvent, DeviceRange, DeviceStream, ExpertBank,
-    ExpertBankGeometry, GraphExec, Mailbox, MailboxPort, MatmulIo, PackCall, PinnedWord,
-    Projection, TimingEvent, WordValue, is_capture_refusal, require_apart, require_fit,
+    ArenaHold, CapturePlan, Claim, CudaGraphDeviceGate, DeviceArena, DeviceEvent, DeviceRange,
+    DeviceStream, ExpertBank, ExpertBankGeometry, GraphExec, Mailbox, MailboxPort, MatmulIo,
+    PackCall, PinnedWord, Projection, TimingEvent, WordValue, is_capture_refusal,
+    parse_graph_override, require_apart, require_fit, resolve_graph_device_gate_env,
 };
 #[cfg(test)]
-pub(crate) use context::{Nvfp4GroupedPlan, Nvfp4LaunchStatus};
+pub(crate) use context::{Nvfp4GroupedPlan, Nvfp4LaunchStatus, resolve_graph_device_gate};
 pub(crate) use load_policy::{
     LoadMode, LoadPolicy, LoadRequirement, decide, evict_model, recover_files, retry_on_oom,
 };

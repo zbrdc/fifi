@@ -26,7 +26,7 @@
 )]
 
 pub(crate) mod bolt;
-pub(crate) mod bolt_graph;
+mod bolt_graph;
 mod step;
 #[cfg(test)]
 mod tests;

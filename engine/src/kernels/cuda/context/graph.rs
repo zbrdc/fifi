@@ -349,3 +349,255 @@ impl Drop for GraphExec<'_> {
 
 #[cfg(test)]
 mod tests;
+
+/// What load-time capability gating decided for an automatic CUDA decode graph, and why.
+///
+/// Hardware qualification is a mandatory precondition: automatic activation and explicit enable
+/// (`1`/`true`/`on`) arm the graph only when the device matches `qualified`, explicit disable
+/// (`0`/`false`/`off`/`no`) always rolls back to eager, and malformed or non-UTF-8 values fail
+/// closed with `EngError::BadRequest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CudaGraphDeviceGate {
+    /// Automatic default armed on a physically qualified compute capability.
+    On(u32, u32),
+    /// Explicit environment enable (`1`/`true`/`on`) on a physically qualified device.
+    EnvOn,
+    /// Explicit environment rollback (`0`/`false`/`off`/`no`).
+    EnvOff,
+    /// Unqualified CUDA compute capability stayed eager (whether unset or explicitly requested).
+    DeviceCannot {
+        actual: (u32, u32),
+        qualified: (u32, u32),
+        explicit_request: bool,
+    },
+    /// Device capability query failed; never enabled for any override setting.
+    QueryFailed(String),
+}
+
+impl CudaGraphDeviceGate {
+    pub(crate) fn is_on(&self) -> bool {
+        matches!(self, Self::On(_, _) | Self::EnvOn)
+    }
+
+    pub(crate) fn is_explicit_on(&self) -> bool {
+        matches!(self, Self::EnvOn)
+    }
+
+    /// One line for the start log naming why the decode graph is armed or eager.
+    pub(crate) fn describe(&self, env_var: &str) -> String {
+        match self {
+            Self::On(maj, min) => format!("on (qualified default on sm_{maj}{min})"),
+            Self::EnvOn => format!("on ({env_var} explicitly enabled on qualified device)"),
+            Self::EnvOff => format!("off ({env_var} turned it off)"),
+            Self::DeviceCannot {
+                actual,
+                qualified,
+                explicit_request: false,
+            } => format!(
+                "off (sm_{}{} is outside qualified scope sm_{}{})",
+                actual.0, actual.1, qualified.0, qualified.1
+            ),
+            Self::DeviceCannot {
+                actual,
+                qualified,
+                explicit_request: true,
+            } => format!(
+                "off ({env_var} requested graph, but sm_{}{} is outside qualified scope sm_{}{})",
+                actual.0, actual.1, qualified.0, qualified.1
+            ),
+            Self::QueryFailed(why) => format!("off (the device query failed: {why})"),
+        }
+    }
+}
+
+/// Parses a strict tri-state graph override: `None` when unset, `Some(true)` for `1`/`true`/`on`,
+/// `Some(false)` for `0`/`false`/`off`/`no`; any other token fails closed with
+/// `EngError::BadRequest`.
+pub(crate) fn parse_graph_override(
+    value: Option<&str>,
+    context: &str,
+) -> Result<Option<bool>, EngError> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    crate::env_switch::parse_bool_word(raw, true)
+        .map(Some)
+        .ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "{context} accepts 1, true, on, 0, false, off or no; got {raw:?}"
+            ))
+        })
+}
+
+/// Resolves a load-time CUDA graph gate from a parsed override, device compute capability, and
+/// the physically qualified compute capability.
+///
+/// Explicit rollback (`Some(false)`) always wins. Hardware qualification (`actual == qualified`)
+/// is a mandatory precondition for activation: neither unset nor explicit `Some(true)` can arm on
+/// an unqualified compute capability or when the capability query failed.
+pub(crate) fn resolve_graph_device_gate(
+    override_val: Option<bool>,
+    cc: Result<(u32, u32), String>,
+    qualified: (u32, u32),
+) -> CudaGraphDeviceGate {
+    match override_val {
+        Some(false) => CudaGraphDeviceGate::EnvOff,
+        Some(true) => match cc {
+            Ok(actual) if actual == qualified => CudaGraphDeviceGate::EnvOn,
+            Ok(actual) => CudaGraphDeviceGate::DeviceCannot {
+                actual,
+                qualified,
+                explicit_request: true,
+            },
+            Err(why) => CudaGraphDeviceGate::QueryFailed(why),
+        },
+        None => match cc {
+            Ok(actual) if actual == qualified => CudaGraphDeviceGate::On(actual.0, actual.1),
+            Ok(actual) => CudaGraphDeviceGate::DeviceCannot {
+                actual,
+                qualified,
+                explicit_request: false,
+            },
+            Err(why) => CudaGraphDeviceGate::QueryFailed(why),
+        },
+    }
+}
+
+/// Reads `var_name` from the environment once and resolves the load-time CUDA graph device gate.
+pub(crate) fn resolve_graph_device_gate_env(
+    var_name: &str,
+    context: &str,
+    cc: Result<(u32, u32), String>,
+    qualified: (u32, u32),
+) -> Result<CudaGraphDeviceGate, EngError> {
+    let raw = match std::env::var_os(var_name) {
+        None => None,
+        Some(v) => Some(v.into_string().map_err(|_| {
+            EngError::BadRequest(format!("{context}: invalid non-UTF-8 switch value"))
+        })?),
+    };
+    let ov = parse_graph_override(raw.as_deref(), context)?;
+    Ok(resolve_graph_device_gate(ov, cc, qualified))
+}
+
+#[cfg(test)]
+mod graph_device_gate_tests {
+    use super::*;
+
+    #[test]
+    fn automatic_activation_gates_strictly_to_qualified_cc_and_preserves_overrides() {
+        let var = "FIFI_BOLT_DECODE_GRAPH";
+        let ctx = "bolt decode graph: FIFI_BOLT_DECODE_GRAPH";
+        let qualified = (8, 6);
+
+        let sm86 = resolve_graph_device_gate(
+            parse_graph_override(None, ctx).unwrap(),
+            Ok((8, 6)),
+            qualified,
+        );
+        assert_eq!(sm86, CudaGraphDeviceGate::On(8, 6));
+        assert!(sm86.is_on());
+        assert!(!sm86.is_explicit_on());
+        assert!(sm86.describe(var).contains("sm_86"));
+
+        for (major, minor) in [(7, 2), (7, 5), (8, 0), (8, 9), (9, 0)] {
+            let gate = resolve_graph_device_gate(None, Ok((major, minor)), qualified);
+            assert_eq!(
+                gate,
+                CudaGraphDeviceGate::DeviceCannot {
+                    actual: (major, minor),
+                    qualified,
+                    explicit_request: false,
+                }
+            );
+            assert!(!gate.is_on());
+            let desc = gate.describe(var);
+            assert!(desc.contains(&format!("sm_{major}{minor}")));
+            assert!(desc.contains("sm_86"));
+            assert!(
+                !desc.contains("opt in"),
+                "refusal line must not invite an override: {desc}"
+            );
+        }
+
+        let qfail = resolve_graph_device_gate(None, Err("cuda error 999".to_owned()), qualified);
+        assert!(!qfail.is_on());
+        assert!(qfail.describe(var).contains("cuda error 999"));
+
+        for off in ["0", "false", "off", "no"] {
+            let gate = resolve_graph_device_gate(
+                parse_graph_override(Some(off), ctx).unwrap(),
+                Ok((8, 6)),
+                qualified,
+            );
+            assert_eq!(gate, CudaGraphDeviceGate::EnvOff);
+            assert!(!gate.is_on());
+            assert!(!gate.is_explicit_on());
+            assert!(gate.describe(var).contains(var));
+        }
+
+        // Explicit enable on the qualified capability preserves EnvOn.
+        for on in ["1", "true", "on", " ON "] {
+            let gate = resolve_graph_device_gate(
+                parse_graph_override(Some(on), ctx).unwrap(),
+                Ok((8, 6)),
+                qualified,
+            );
+            assert_eq!(gate, CudaGraphDeviceGate::EnvOn);
+            assert!(gate.is_on());
+            assert!(gate.is_explicit_on());
+            assert!(gate.describe(var).contains(var));
+        }
+
+        for bad in ["", "yes", "flase", "2"] {
+            assert!(parse_graph_override(Some(bad), ctx).is_err());
+        }
+    }
+
+    #[test]
+    fn explicit_opt_in_cannot_bypass_unqualified_or_unqueryable_hardware() {
+        let var = "FIFI_BOLT_DECODE_GRAPH";
+        let qualified = (8, 6);
+
+        let qfail = resolve_graph_device_gate(
+            Some(true),
+            Err("cudaDeviceGetAttribute failed".to_owned()),
+            qualified,
+        );
+        assert!(matches!(qfail, CudaGraphDeviceGate::QueryFailed(_)));
+        assert!(!qfail.is_on());
+        assert!(!qfail.is_explicit_on());
+        assert!(
+            qfail
+                .describe(var)
+                .contains("cudaDeviceGetAttribute failed")
+        );
+
+        for (major, minor) in [(6, 1), (7, 5), (8, 0), (8, 9), (9, 0)] {
+            let refused = resolve_graph_device_gate(Some(true), Ok((major, minor)), qualified);
+            assert_eq!(
+                refused,
+                CudaGraphDeviceGate::DeviceCannot {
+                    actual: (major, minor),
+                    qualified,
+                    explicit_request: true,
+                }
+            );
+            assert!(!refused.is_on());
+            assert!(!refused.is_explicit_on());
+            let desc = refused.describe(var);
+            assert!(desc.contains(var));
+            assert!(desc.contains(&format!("sm_{major}{minor}")));
+            assert!(desc.contains("sm_86"));
+        }
+
+        // Explicit disable on query failure still resolves cleanly to EnvOff (never enabled).
+        let qfail_off = resolve_graph_device_gate(
+            Some(false),
+            Err("cudaDeviceGetAttribute failed".to_owned()),
+            qualified,
+        );
+        assert_eq!(qfail_off, CudaGraphDeviceGate::EnvOff);
+        assert!(!qfail_off.is_on());
+    }
+}
