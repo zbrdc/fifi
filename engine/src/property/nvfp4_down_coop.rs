@@ -1668,4 +1668,4 @@ fn rotating_seed_exploration_is_opt_in() {
 
 /// The digest of the fixed-seed campaign, pinned once the campaign has run on the qualified
 /// binary.
-const PINNED_DIGEST: &str = "";
+const PINNED_DIGEST: &str = "c92adcdce381d096083020cfecd44453f9f4c9f197de150df6e7247c22e37574";
