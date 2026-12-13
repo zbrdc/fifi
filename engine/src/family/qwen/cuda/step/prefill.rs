@@ -303,6 +303,15 @@ impl LoopStep<'_> {
             d.seal_prefill(&self.ctx, &self.stream, &mut self.state, p0, m)?;
         }
         let hidden = self.rows.core.resid[self.rows.core.cur.get()].range(0, m * h * F32)?;
+        // Pick the largest idle post-walk scratch buffer (disjoint from `resid`) so wide-vocab
+        // models with small FFN `gu` (e.g. Qwen3.6 shared_ff=512 -> 4 MiB) still reach full
+        // batched-head tile width (`b=64` inside the 64 MiB `part` buffer) with zero extra VRAM.
+        let scratch_candidates = [&self.rows.part, &self.rows.gu, &self.rows.core.proj];
+        let scratch_sizes = scratch_candidates.map(|buf| buf.bytes());
+        let scratch_idx =
+            crate::family::step::stepper::select_largest_scratch_index(&scratch_sizes)
+                .expect("non-empty scratch candidates");
+        let scratch_buf = scratch_candidates[scratch_idx];
         let rows = if let Some(batched) =
             crate::family::step::stepper::score_native_head_rows_batched(
                 crate::family::step::stepper::BatchedNativeHead {
@@ -313,7 +322,7 @@ impl LoopStep<'_> {
                     eps: self.shape.eps,
                     output_norm: self.output_norm.range(0, h * F32)?,
                     head: self.head,
-                    scratch: self.rows.gu.range(0, self.rows.gu.bytes())?,
+                    scratch: scratch_buf.range(0, scratch_buf.bytes())?,
                     selected,
                     sampler_vocab,
                 },

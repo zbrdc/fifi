@@ -199,6 +199,24 @@ pub(crate) fn compact_row_from_score(
     }
 }
 
+/// Selects the index of the largest candidate scratch buffer (breaking ties in favor of the
+/// earliest entry) so callers with small FFN scratch (e.g. Qwen3.6 `gu` = 4 MiB) reuse wider idle
+/// post-walk buffers (e.g. `part` = 64 MiB) for batched LM-head scoring without extra VRAM.
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+pub(crate) fn select_largest_scratch_index(sizes: &[usize]) -> Option<usize> {
+    sizes
+        .iter()
+        .enumerate()
+        .fold(
+            None,
+            |best: Option<(usize, usize)>, (idx, &bytes)| match best {
+                Some((_, best_bytes)) if best_bytes >= bytes => best,
+                _ => Some((idx, bytes)),
+            },
+        )
+        .map(|(idx, _)| idx)
+}
+
 #[cfg(feature = "native-cuda")]
 pub(crate) struct BatchedNativeHead<'a> {
     pub(crate) ctx: &'a CudaContext,
@@ -1698,6 +1716,26 @@ mod tests {
         assert_eq!(step.device().host_logits, 2);
         assert_eq!(step.device().device_picks, 0);
         assert_eq!(with_lp.take_logprobs().len(), 1);
+    }
+
+    #[test]
+    fn select_largest_scratch_index_picks_widest_idle_buffer() {
+        assert_eq!(select_largest_scratch_index(&[]), None);
+        // Qwen3.6 LoopStep: part=64 MiB, gu=4 MiB, proj=48 MiB -> selects part (0).
+        assert_eq!(
+            select_largest_scratch_index(&[64 << 20, 4 << 20, 48 << 20]),
+            Some(0)
+        );
+        // Wide dense FFN LoopStep: part=64 MiB, gu=96 MiB, proj=48 MiB -> selects gu (1).
+        assert_eq!(
+            select_largest_scratch_index(&[64 << 20, 96 << 20, 48 << 20]),
+            Some(1)
+        );
+        // Ties prefer the earliest candidate deterministically.
+        assert_eq!(
+            select_largest_scratch_index(&[64 << 20, 64 << 20, 32 << 20]),
+            Some(0)
+        );
     }
 }
 
