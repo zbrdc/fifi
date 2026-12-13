@@ -945,6 +945,13 @@ pub(crate) fn open_locked_slab(
     crate::storage_guard::require_local(dir, what)?;
     let _dir_lock = acquire_dir_sweep_lock(dir, what)?;
     retry_unlink_obligations(dir, sweep_prefixes)?;
+    // A surviving ledger entry vetoes the orphan sweep: a reused path must survive until the
+    // recorded backing is gone, even when its current inode no longer matches the record.
+    let vetoed: std::collections::HashSet<PathBuf> =
+        read_unlink_ledger(&dir.join(SLAB_UNLINK_LEDGER_FILE))?
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
     let uid = rustix::process::geteuid().as_raw();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -956,6 +963,9 @@ pub(crate) fn open_locked_slab(
                 continue;
             }
             let candidate = entry.path();
+            if vetoed.contains(&candidate) {
+                continue;
+            }
             let Ok(cand_file) = OpenOptions::new()
                 .read(true)
                 .custom_flags(
@@ -1189,8 +1199,19 @@ pub(crate) fn retry_unlink_obligations(
             continue;
         }
         if (meta.dev(), meta.ino()) != (obligation.dev, obligation.ino) {
-            // The path was reused by a different backing. Drop the stale obligation; the live
-            // file is not a deletion candidate.
+            // The path was reused by a different backing. Keep the original identity as a veto
+            // until the path is absent; the live replacement is not a deletion candidate.
+            pending.insert(path, obligation);
+            continue;
+        }
+        // Recheck the path immediately before unlink: the directory entry may have been replaced
+        // after the locked handle was opened.
+        let Ok(current) = std::fs::symlink_metadata(&path) else {
+            pending.insert(path, obligation);
+            continue;
+        };
+        if (current.dev(), current.ino()) != (obligation.dev, obligation.ino) {
+            pending.insert(path, obligation);
             continue;
         }
         match std::fs::remove_file(&path) {
@@ -1216,6 +1237,22 @@ pub(crate) fn retry_unlink_obligations(
         write_unlink_ledger(&ledger, &kept)?;
     }
     Ok(reclaimed)
+}
+
+/// The recorded `(dev, ino)` for `path` in `dir`'s unlink ledger, if any.
+#[cfg(unix)]
+pub(crate) fn unlink_obligation_identity(
+    dir: &Path,
+    path: &Path,
+) -> Result<Option<(u64, u64)>, EngError> {
+    let ledger = dir.join(SLAB_UNLINK_LEDGER_FILE);
+    if !ledger.exists() {
+        return Ok(None);
+    }
+    Ok(read_unlink_ledger(&ledger)?
+        .into_iter()
+        .find(|entry| entry.path == path)
+        .map(|entry| (entry.dev, entry.ino)))
 }
 
 /// Validates the unlink ledger without changing it. A corrupt ledger, or one that names a path
@@ -4956,10 +4993,9 @@ mod tests {
             "the original backing is not unlinked by a stale obligation"
         );
         assert!(
-            !root
-                .join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE)
+            root.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE)
                 .exists(),
-            "the stale obligation is dropped"
+            "the stale obligation stays as a veto until the path is absent"
         );
     }
 
@@ -5226,6 +5262,40 @@ mod tests {
             budget.snapshot().honeycomb_used_bytes,
             0,
             "a later snapshot releases the charge once the backing is gone"
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn orphan_sweep_spares_a_replacement_vetoed_by_the_ledger() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("spill");
+        std::fs::create_dir_all(&root).expect("spill dir");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                .expect("owner-only spill dir");
+        }
+        let path = root.join("fifi-dormant-reused.slab");
+        std::fs::write(&path, vec![1u8; 32]).expect("original");
+        record_unlink_obligation(&root, &path, 32).expect("record");
+        let moved = root.join("original-backing");
+        std::fs::rename(&path, &moved).expect("rename");
+        std::fs::write(&path, vec![2u8; 64]).expect("replacement");
+
+        let _first = NvmeSpillFile::open(&root, 1, 4096).expect("first open");
+        let _second = NvmeSpillFile::open(&root, 2, 4096).expect("second open");
+        assert!(
+            path.exists(),
+            "the replacement at a ledger-vetoed slab name must survive both sweeps"
+        );
+        assert!(
+            moved.exists(),
+            "the original backing is not unlinked by the orphan sweep"
+        );
+        assert!(
+            root.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE)
+                .exists(),
+            "the veto stays until the path is absent"
         );
     }
 }

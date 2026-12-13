@@ -3134,6 +3134,9 @@ pub(crate) struct FreelistSpillStore {
     direct_file: Option<File>,
     #[cfg(unix)]
     path: PathBuf,
+    /// `(st_dev, st_ino)` captured from the open slab handle.
+    #[cfg(unix)]
+    identity: (u64, u64),
     #[cfg(unix)]
     writer_tx: Option<mpsc::SyncSender<SpillMsg>>,
     #[cfg(unix)]
@@ -3190,7 +3193,7 @@ impl FreelistSpillStore {
             dir, max_bytes,
         )?);
         #[cfg(unix)]
-        let (file, direct_file, path, direct_io_report, aligned_slot_stride_bytes) = {
+        let (file, direct_file, path, direct_io_report, aligned_slot_stride_bytes, identity) = {
             let pid = std::process::id();
             let (file, path) = crate::family::step::dormant_stage::open_locked_slab(
                 dir,
@@ -3201,6 +3204,12 @@ impl FreelistSpillStore {
                 },
                 "session park NVMe spill directory",
             )?;
+            let identity = {
+                use std::os::unix::fs::MetadataExt;
+                file.metadata()
+                    .map(|meta| (meta.dev(), meta.ino()))
+                    .unwrap_or((0, 0))
+            };
             #[cfg(target_os = "linux")]
             try_set_nocow(&path);
             let (mut direct_file, mut report) = open_slab_direct_rw(&path, &file, direct_io_req);
@@ -3224,7 +3233,7 @@ impl FreelistSpillStore {
             } else {
                 slot_stride_bytes
             };
-            (file, direct_file, path, report, aligned_stride)
+            (file, direct_file, path, report, aligned_stride, identity)
         };
         #[cfg(not(unix))]
         let (direct_io_report, aligned_slot_stride_bytes) = {
@@ -3325,6 +3334,8 @@ impl FreelistSpillStore {
             direct_file,
             #[cfg(unix)]
             path,
+            #[cfg(unix)]
+            identity,
             #[cfg(unix)]
             writer_tx,
             #[cfg(unix)]
@@ -4687,6 +4698,16 @@ impl Drop for FreelistSpillStore {
                 let _ =
                     crate::family::step::dormant_stage::clear_unlink_obligation(dir, &self.path);
             } else {
+                if let Some(ref budget) = self.budget {
+                    let charge = self
+                        .shared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .tracked_committed_bytes;
+                    if charge > 0 {
+                        budget.record_failed_unlink(&self.path, charge, self.identity);
+                    }
+                }
                 let _ = crate::family::step::dormant_stage::record_unlink_obligation(
                     dir, &self.path, file_bytes,
                 );
@@ -18597,6 +18618,18 @@ mod tests {
             budget2.snapshot().honeycomb_used_bytes,
             1024,
             "failed Drop unlink must retain slab charge until file disappears"
+        );
+        let _ = std::fs::remove_file(&slab_path);
+        assert_eq!(
+            budget2.snapshot().honeycomb_used_bytes,
+            0,
+            "a later snapshot releases the failed-unlink charge after cleanup"
+        );
+        assert!(
+            budget2
+                .try_reserve_write(SharedDiskTier::KvDisk, 2048)
+                .is_ok(),
+            "the released charge restores cross-tier headroom"
         );
         let _ = std::fs::remove_dir_all(&dir2);
     }

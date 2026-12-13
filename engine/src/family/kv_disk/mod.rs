@@ -4435,8 +4435,20 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
     #[cfg(unix)]
     if let Some(park) = honeycomb.take() {
         let HoneycombPurge { sweep, slabs } = park;
-        for (path, file, bytes) in slabs {
-            let removal = std::fs::remove_file(&path);
+        for (path, file, bytes, identity) in slabs {
+            // Recheck the locked backing immediately before unlink. A replacement created after
+            // preflight is not ours to remove.
+            let identity_ok = std::fs::symlink_metadata(&path)
+                .map(|meta| {
+                    use std::os::unix::fs::MetadataExt;
+                    (meta.dev(), meta.ino()) == identity
+                })
+                .unwrap_or(false);
+            let removal = if identity_ok {
+                std::fs::remove_file(&path)
+            } else {
+                Err(std::io::Error::other("slab identity changed during purge"))
+            };
             drop(file);
             match removal {
                 Ok(()) => {
@@ -4450,10 +4462,11 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
                     // The file still holds physical blocks. Publish the obligation while the
                     // sweep lock is held; a publication failure is reported separately and never
                     // replaces the per-file removal error.
-                    if let Err(record) =
-                        crate::family::step::dormant_stage::record_unlink_obligation_locked(
-                            &park_path, &path, bytes,
-                        )
+                    if identity_ok
+                        && let Err(record) =
+                            crate::family::step::dormant_stage::record_unlink_obligation_locked(
+                                &park_path, &path, bytes,
+                            )
                     {
                         report.errors.push(format!(
                             "recording the unlink obligation for {}: {}",
@@ -4467,17 +4480,10 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
         // Keep the sweep-lock inode and the directory: they remain the authoritative
         // synchronization point for a concurrent slab opener. Removing the lock file while
         // holding it would let a new process create a different lock and race the deletion.
-        park_holds_payload = std::fs::read_dir(&park_path)
-            .map(|entries| {
-                entries.flatten().any(|entry| {
-                    let name = entry.file_name();
-                    let Some(name) = name.to_str() else {
-                        return true;
-                    };
-                    name != SLAB_SWEEP_LOCK_FILE && name != SLAB_UNLINK_LEDGER_FILE
-                })
-            })
-            .unwrap_or(true);
+        // The park directory and its sweep lock survive every purge. Preserve the root cache
+        // identifiers whenever the park exists so a repeated purge is admitted and returns an
+        // empty report instead of refusing a directory that still holds the lock.
+        park_holds_payload = park_path.exists();
         drop(sweep);
     }
     if park_holds_payload {
@@ -4499,7 +4505,7 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
 #[cfg(unix)]
 struct HoneycombPurge {
     sweep: std::fs::File,
-    slabs: Vec<(PathBuf, std::fs::File, u64)>,
+    slabs: Vec<(PathBuf, std::fs::File, u64, (u64, u64))>,
 }
 
 /// Validates the derived `honeycomb-park` directory and takes every slab's exclusive `flock`.
@@ -4571,8 +4577,18 @@ fn inspect_honeycomb_park(dir: &Path) -> Result<Option<HoneycombPurge>, String> 
                 path.display()
             ));
         }
+        let identity = (meta.dev(), meta.ino());
+        // A ledger entry vetoes a replacement at the same slab name. Only the recorded backing
+        // may be purged; a different inode is left for the retry path.
+        if let Some(recorded) =
+            crate::family::step::dormant_stage::unlink_obligation_identity(&park, &path)
+                .map_err(|e| e.describe())?
+            && recorded != identity
+        {
+            continue;
+        }
         match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => slabs.push((path, file, meta.len())),
+            Ok(()) => slabs.push((path, file, meta.len(), identity)),
             Err(_) => {
                 return Err(format!(
                     "{} is held by a live process; the purge is refused",

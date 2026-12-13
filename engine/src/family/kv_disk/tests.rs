@@ -3052,7 +3052,51 @@ fn purge_keeps_the_root_lock_when_slabs_survive() {
     let report = purge(&root).expect("second purge");
     assert_eq!(report.honeycomb_slabs, 1);
     assert!(
-        !root.join(LOCK_FILE).exists(),
-        "a completed purge removes the root lock"
+        root.join(LOCK_FILE).exists(),
+        "the park sweep lock survives, so the root lock stays"
+    );
+    assert!(
+        root.join(MARKER_FILE).exists(),
+        "the cache marker stays while the park exists"
+    );
+    let again = purge(&root).expect("repeated purge");
+    assert_eq!(
+        again,
+        PurgeReport::default(),
+        "a repeated purge is admitted and returns an empty report"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn purge_leaves_a_replacement_vetoed_by_the_ledger() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("cache");
+    let park = root.join(HONEYCOMB_PARK_SUBDIR);
+    std::fs::create_dir_all(&park).expect("park");
+    std::fs::write(root.join(MARKER_FILE), b"{}").expect("marker");
+    let sweep_lock = park.join(SLAB_SWEEP_LOCK_FILE);
+    std::fs::write(&sweep_lock, b"").expect("sweep lock");
+    std::fs::set_permissions(&sweep_lock, std::fs::Permissions::from_mode(0o600))
+        .expect("sweep lock mode");
+    let slab = park.join("fifi-session-park-test.slab");
+    std::fs::write(&slab, vec![1u8; 16]).expect("original slab");
+    crate::family::step::dormant_stage::record_unlink_obligation(&park, &slab, 16).expect("record");
+    let original = root.join("original-backing");
+    std::fs::rename(&slab, &original).expect("move original");
+    std::fs::write(&slab, vec![2u8; 32]).expect("replacement");
+
+    let report = purge(&root).expect("purge");
+    assert_eq!(
+        report.honeycomb_slabs, 0,
+        "a ledger-vetoed replacement is not a purge candidate"
+    );
+    assert!(slab.exists(), "the replacement survives purge preflight");
+    assert!(original.exists(), "the original backing is untouched");
+    assert!(
+        root.join(LOCK_FILE).exists(),
+        "the root lock stays while the park exists"
     );
 }
