@@ -536,10 +536,6 @@ fn served_peer_executor_forwards_the_prefix_report() {
         report.contains("Self::Cards(session)=>session.prefix_report()"),
         "{report}"
     );
-    assert!(
-        report.contains("Self::Single(step)=>step.prefix_report()"),
-        "{report}"
-    );
 }
 
 #[test]
@@ -554,10 +550,6 @@ fn served_executors_wire_set_tenant_scope() {
     ));
     assert!(
         scope_fn.contains("Self::Cards(session)=>session.set_tenant_scope(scope)"),
-        "{scope_fn}"
-    );
-    assert!(
-        scope_fn.contains("Self::Single(step)=>step.set_tenant_scope(scope)"),
         "{scope_fn}"
     );
     for (name, src) in [
@@ -605,18 +597,10 @@ fn served_peer_executor_forwards_scoring() {
         "fn supports_compact_scoring(",
     ));
     assert!(
-        supports_compact.contains("TokenStepper::supports_compact_scoring(step)"),
-        "{supports_compact}"
-    );
-    assert!(
         supports_compact.contains("TokenStepper::supports_compact_scoring(&**session)"),
         "{supports_compact}"
     );
     let compact_row = pinned(section_of(stepper, "card_session.rs", "fn compact_row("));
-    assert!(
-        compact_row.contains("step.compact_row(token,selected,sampler_vocab)"),
-        "{compact_row}"
-    );
     assert!(
         compact_row.contains("session.compact_row(token,selected,sampler_vocab)"),
         "{compact_row}"
@@ -627,15 +611,10 @@ fn served_peer_executor_forwards_scoring() {
         "fn supports_score(",
     ));
     assert!(
-        supports_score.contains("step.supports_score()"),
-        "{supports_score}"
-    );
-    assert!(
         supports_score.contains("session.supports_score()"),
         "{supports_score}"
     );
     let score = pinned(section_of(ops_part, "card_session.rs", "fn score("));
-    assert!(score.contains("step.score(st,request,cancel)"), "{score}");
     assert!(
         score.contains("session.score(st,request,cancel)"),
         "{score}"

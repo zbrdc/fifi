@@ -1052,26 +1052,21 @@ impl ExecutorOps for CardSession {
     }
 }
 
-/// The one CUDA executor type of the start: the single-device resident step
-/// or the multi-device card session, switched once at `make`.
-// The single-device step is the fat variant by nature (it carries every
-// per-layer weight view inline); one instance lives per engine open, so
-// the size difference buys nothing by boxing it too.
-#[allow(clippy::large_enum_variant)]
+/// The multi-device CUDA executor of the start: the card session behind the same
+/// `DecodeSession` seam. The single-device start serves `QwenResidentStep` itself.
 pub(crate) enum Q36CudaStep {
-    Single(super::step::QwenResidentStep<'static>),
     Cards(Box<CardSession>),
 }
 
 macro_rules! fwd_q36 {
     ($(fn $name:ident(&mut self $(, $arg:ident: $ty:ty)* $(,)?) -> $ret:ty;)*) => {$(
         fn $name(&mut self $(, $arg: $ty)*) -> $ret {
-            match self { Self::Single(s) => s.$name($($arg),*), Self::Cards(s) => s.$name($($arg),*) }
+            match self { Self::Cards(s) => s.$name($($arg),*) }
         }
     )*};
     (ref $(fn $name:ident(&self $(, $arg:ident: $ty:ty)*) -> $ret:ty;)*) => {$(
         fn $name(&self $(, $arg: $ty)*) -> $ret {
-            match self { Self::Single(s) => s.$name($($arg),*), Self::Cards(s) => s.$name($($arg),*) }
+            match self { Self::Cards(s) => s.$name($($arg),*) }
         }
     )*};
 }
@@ -1081,7 +1076,6 @@ impl TokenStepper for Q36CudaStep {
 
     fn enforces_output_constraints(&self) -> bool {
         match self {
-            Self::Single(step) => TokenStepper::enforces_output_constraints(step),
             Self::Cards(session) => TokenStepper::enforces_output_constraints(&**session),
         }
     }
@@ -1094,7 +1088,6 @@ impl TokenStepper for Q36CudaStep {
 
     fn supports_compact_scoring(&self) -> bool {
         match self {
-            Self::Single(step) => TokenStepper::supports_compact_scoring(step),
             Self::Cards(session) => TokenStepper::supports_compact_scoring(&**session),
         }
     }
@@ -1106,7 +1099,6 @@ impl TokenStepper for Q36CudaStep {
         sampler_vocab: usize,
     ) -> Result<Option<crate::family::scoring::CompactRow>, EngError> {
         match self {
-            Self::Single(step) => step.compact_row(token, selected, sampler_vocab),
             Self::Cards(session) => session.compact_row(token, selected, sampler_vocab),
         }
     }
@@ -1128,7 +1120,6 @@ impl TokenStepper for Q36CudaStep {
 
     fn reset(&mut self) -> Result<(), EngError> {
         match self {
-            Self::Single(step) => TokenStepper::reset(step),
             Self::Cards(session) => TokenStepper::reset(&mut **session),
         }
     }
@@ -1137,7 +1128,6 @@ impl TokenStepper for Q36CudaStep {
         &self,
     ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
         match self {
-            Self::Single(step) => TokenStepper::resource_ledger_arc(step),
             Self::Cards(session) => TokenStepper::resource_ledger_arc(&**session),
         }
     }
@@ -1148,7 +1138,6 @@ impl ExecutorOps for Q36CudaStep {
 
     fn enforces_output_constraints(&self) -> bool {
         match self {
-            Self::Single(step) => ExecutorOps::enforces_output_constraints(step),
             Self::Cards(session) => ExecutorOps::enforces_output_constraints(&**session),
         }
     }
@@ -1156,14 +1145,12 @@ impl ExecutorOps for Q36CudaStep {
     fn prefix_report(&self) -> Option<PrefixReport> {
         match self {
             Self::Cards(session) => session.prefix_report(),
-            Self::Single(step) => step.prefix_report(),
         }
     }
 
     fn set_tenant_scope(&mut self, scope: Option<&str>) {
         match self {
             Self::Cards(session) => session.set_tenant_scope(scope),
-            Self::Single(step) => step.set_tenant_scope(scope),
         }
     }
 
@@ -1176,21 +1163,18 @@ impl ExecutorOps for Q36CudaStep {
 
     fn history<'s>(&self, st: &'s DecodeSession) -> &'s [u32] {
         match self {
-            Self::Single(s) => s.history(st),
             Self::Cards(s) => s.history(st),
         }
     }
 
     fn reset(&mut self, st: &mut DecodeSession) -> Result<(), EngError> {
         match self {
-            Self::Single(s) => ExecutorOps::reset(s, st),
             Self::Cards(s) => ExecutorOps::reset(&mut **s, st),
         }
     }
 
     fn supports_score(&self) -> bool {
         match self {
-            Self::Single(step) => step.supports_score(),
             Self::Cards(session) => session.supports_score(),
         }
     }
@@ -1202,7 +1186,6 @@ impl ExecutorOps for Q36CudaStep {
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<crate::family::scoring::ScoreOutput, EngError> {
         match self {
-            Self::Single(step) => step.score(st, request, cancel),
             Self::Cards(session) => session.score(st, request, cancel),
         }
     }
@@ -1223,7 +1206,6 @@ impl ExecutorOps for Q36CudaStep {
         kind: SaveKind,
     ) -> Result<bool, EngError> {
         match self {
-            Self::Single(step) => step.save_prefix(st, key, kind),
             Self::Cards(session) => session.save_prefix(st, key, kind),
         }
     }
@@ -1234,56 +1216,48 @@ impl ExecutorOps for Q36CudaStep {
         prompt: &[u32],
     ) -> Result<usize, EngError> {
         match self {
-            Self::Single(step) => step.restore_prefix(st, prompt),
             Self::Cards(session) => session.restore_prefix(st, prompt),
         }
     }
 
     fn boundary(&mut self, st: &mut DecodeSession) {
         match self {
-            Self::Single(step) => step.boundary(st),
             Self::Cards(session) => session.boundary(st),
         }
     }
 
     fn after_emit(&mut self) -> Result<(), EngError> {
         match self {
-            Self::Single(step) => step.after_emit(),
             Self::Cards(session) => session.after_emit(),
         }
     }
 
     fn background_pending(&self) -> bool {
         match self {
-            Self::Single(step) => step.background_pending(),
             Self::Cards(session) => session.background_pending(),
         }
     }
 
     fn background_step(&mut self) {
         match self {
-            Self::Single(step) => step.background_step(),
             Self::Cards(session) => session.background_step(),
         }
     }
 
     fn background_step_phase(&mut self, phase: crate::family::executor::BackgroundPhase) {
         match self {
-            Self::Single(step) => step.background_step_phase(phase),
             Self::Cards(session) => session.background_step_phase(phase),
         }
     }
 
     fn background_drain(&mut self) {
         match self {
-            Self::Single(step) => step.background_drain(),
             Self::Cards(session) => session.background_drain(),
         }
     }
 
     fn has_disk_tier(&self) -> bool {
         match self {
-            Self::Single(step) => step.has_disk_tier(),
             Self::Cards(session) => session.has_disk_tier(),
         }
     }
@@ -1292,7 +1266,6 @@ impl ExecutorOps for Q36CudaStep {
         &self,
     ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
         match self {
-            Self::Single(step) => ExecutorOps::resource_ledger_arc(step),
             Self::Cards(session) => ExecutorOps::resource_ledger_arc(&**session),
         }
     }
