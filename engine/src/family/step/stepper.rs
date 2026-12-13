@@ -2520,6 +2520,11 @@ mod tests {
     fn wrong_worker_grant_fails_stepper_construction() {
         use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
         use crate::family::mem::{HOST_LEDGER_VAR, HOST_LEDGER_WORKER_GRANT_ENV, HostLedger};
+        // The subprocess detects the real host topology; this fixture requires separate GPU pools.
+        if crate::family::mem::unified::is_integrated_uma_host() {
+            eprintln!("wrong_worker_grant_fails_stepper_construction: skipped on unified memory");
+            return;
+        }
         let a = "cuda:pci:0000:01:00.0";
         let b = "cuda:pci:0000:02:00.0";
         let device = PhysicalMemoryDomain::DiscreteDevice;
