@@ -637,16 +637,9 @@ mod tests {
     }
 
     fn write_and_verify(records: &[DocumentRecord]) -> EvalResult<CorpusVerification> {
-        let dir = std::env::temp_dir().join(format!(
-            "fifi-eval-corpus-test-{}-{}",
-            std::process::id(),
-            records.len()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        write_corpus(&dir, &manifest(records), records)?;
-        let result = verify_corpus(&dir);
-        let _ = std::fs::remove_dir_all(&dir);
-        result
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_corpus(dir.path(), &manifest(records), records)?;
+        verify_corpus(dir.path())
     }
 
     #[test]
@@ -751,18 +744,15 @@ mod tests {
     #[test]
     fn a_tampered_manifest_is_refused() {
         let records = vec![record("a", "code", "qualification", "alpha beta gamma")];
-        let dir =
-            std::env::temp_dir().join(format!("fifi-eval-corpus-tamper-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        write_corpus(&dir, &manifest(&records), &records).expect("write");
-        let path = dir.join(MANIFEST_FILE);
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_corpus(dir.path(), &manifest(&records), &records).expect("write");
+        let path = dir.path().join(MANIFEST_FILE);
         let text = std::fs::read_to_string(&path).expect("read");
         std::fs::write(
             &path,
             text.replace("\"document_count\": 1", "\"document_count\": 2"),
         )
         .expect("write");
-        assert!(verify_corpus(&dir).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(verify_corpus(dir.path()).is_err());
     }
 }

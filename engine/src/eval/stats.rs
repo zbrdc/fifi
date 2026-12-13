@@ -15,8 +15,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::metrics::DocumentMetrics;
+use super::metrics::{DocumentMetrics, SourceSpan};
 use super::{EvalError, EvalResult};
+
+/// Upper bound (UTF-8 bytes) for a single unscored first token when verifying
+/// full-document source-span compatibility across different tokenizers.
+pub const MAX_UNSCORED_FIRST_TOKEN_BYTES: u64 = 64;
 
 /// A small deterministic generator (SplitMix64). No global state, no dependency.
 #[derive(Clone, Debug)]
@@ -169,6 +173,12 @@ pub fn paired_deltas(
         }
         let reference_value = value(other)?;
         let candidate_value = value(document)?;
+        if !reference_value.is_finite() || !candidate_value.is_finite() {
+            return Err(EvalError(format!(
+                "document {} carries a non-finite {metric} value (reference={reference_value}, candidate={candidate_value})",
+                document.document_id
+            )));
+        }
         out.push(DocumentDelta {
             document_id: document.document_id.clone(),
             domain: document.domain.clone(),
@@ -180,17 +190,93 @@ pub fn paired_deltas(
     Ok(out)
 }
 
-/// Resamples the document deltas and returns the percentile bootstrap of their mean.
-/// The effective scoring coverage of two paired runs: every document must have
-/// been scored over the same bytes and tokens on both sides.
+/// Whether two runs share a tokenizer when verifying per-document scoring coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoverageMode {
+    /// Both runs share a tokenizer: every document must match in `document_bytes`,
+    /// `scored_bytes`, and `scored_tokens`.
+    SameTokenizer,
+    /// Runs use different tokenizers and compare full-document byte-normalized `bpb`:
+    /// every document must match in `document_bytes` (full UTF-8 source bytes) with valid
+    /// finite coverage, while `scored_tokens` and `scored_bytes` may differ across
+    /// vocabularies and unscored first-token boundaries. Under `raw_representation`, each
+    /// run must leave only the single first token unscored (`tokens - scored_tokens == 1`).
+    CrossTokenizer { raw_representation: bool },
+}
+
+fn validate_document_coverage(document: &DocumentMetrics, side: &str) -> EvalResult<()> {
+    if document.document_bytes == 0 {
+        return Err(EvalError(format!(
+            "document {} in the {side} has zero document bytes",
+            document.document_id
+        )));
+    }
+    if document.scored_tokens == 0 || document.scored_tokens >= document.tokens {
+        return Err(EvalError(format!(
+            "document {} in the {side} has invalid token coverage ({} scored of {} tokens)",
+            document.document_id, document.scored_tokens, document.tokens
+        )));
+    }
+    if document.scored_bytes == 0 || document.scored_bytes > document.document_bytes {
+        return Err(EvalError(format!(
+            "document {} in the {side} has invalid byte coverage ({} scored of {} bytes)",
+            document.document_id, document.scored_bytes, document.document_bytes
+        )));
+    }
+    if !document.bits.is_finite()
+        || document.bits < 0.0
+        || !document.bpb.is_finite()
+        || document.bpb < 0.0
+    {
+        return Err(EvalError(format!(
+            "document {} in the {side} carries invalid or non-finite bits/bpb evidence",
+            document.document_id
+        )));
+    }
+    Ok(())
+}
+
+fn validate_source_span(
+    document: &DocumentMetrics,
+    span: SourceSpan,
+    side: &str,
+) -> EvalResult<()> {
+    if span.start_byte >= span.end_byte || span.end_byte > document.document_bytes {
+        return Err(EvalError(format!(
+            "document {} in the {side} has invalid source span [{}..{}) for {}-byte document",
+            document.document_id, span.start_byte, span.end_byte, document.document_bytes
+        )));
+    }
+    if span.end_byte - span.start_byte != document.scored_bytes {
+        return Err(EvalError(format!(
+            "document {} in the {side} has source span [{}..{}) covering {} bytes, not {} scored bytes",
+            document.document_id,
+            span.start_byte,
+            span.end_byte,
+            span.end_byte - span.start_byte,
+            document.scored_bytes
+        )));
+    }
+    Ok(())
+}
+
+/// The effective scoring coverage of two paired runs.
 ///
-/// Matching denominator strings or policy fields do not establish this; the
-/// per-document counts do. A document present on one side only, a duplicated id
-/// within one run, or any difference in scored bytes, scored tokens or document
-/// bytes is refused, naming the document.
+/// Matching denominator strings or policy fields do not establish comparable coverage;
+/// per-document evidence does. A document present on one side only, a duplicated id within
+/// one run, invalid or non-finite document metrics, or a mismatch in `document_bytes` is
+/// always refused. Under [`CoverageMode::SameTokenizer`], `scored_bytes` and `scored_tokens`
+/// must also match identically (and any recorded `source_span` must match). Under
+/// [`CoverageMode::CrossTokenizer`], different tokenizers are not required to produce
+/// identical `scored_tokens` or `scored_bytes`, but both sides must provide explicit
+/// `source_span` evidence proving contiguous full-tail coverage (`end_byte == document_bytes`,
+/// `end_byte - start_byte == scored_bytes`) with at most one unscored first token
+/// (`start_byte <= MAX_UNSCORED_FIRST_TOKEN_BYTES`, and `tokens - scored_tokens == 1` in
+/// `raw` representation).
 pub fn check_scoring_coverage(
     reference: &[DocumentMetrics],
     candidate: &[DocumentMetrics],
+    mode: CoverageMode,
 ) -> EvalResult<()> {
     fn index(documents: &[DocumentMetrics]) -> EvalResult<BTreeMap<&str, &DocumentMetrics>> {
         let mut index = BTreeMap::new();
@@ -215,19 +301,92 @@ pub fn check_scoring_coverage(
                 "document {id} was scored by the reference but not by the candidate"
             )));
         };
-        if document.scored_bytes != other.scored_bytes
-            || document.scored_tokens != other.scored_tokens
-            || document.document_bytes != other.document_bytes
-        {
-            return Err(EvalError(format!(
-                "document {id} was scored over {} of {} bytes in {} scored tokens by the reference and {} of {} bytes in {} scored tokens by the candidate; the effective scoring coverage differs",
-                document.scored_bytes,
-                document.document_bytes,
-                document.scored_tokens,
-                other.scored_bytes,
-                other.document_bytes,
-                other.scored_tokens
-            )));
+        validate_document_coverage(document, "reference")?;
+        validate_document_coverage(other, "candidate")?;
+        match mode {
+            CoverageMode::SameTokenizer => {
+                if document.scored_bytes != other.scored_bytes
+                    || document.scored_tokens != other.scored_tokens
+                    || document.document_bytes != other.document_bytes
+                {
+                    return Err(EvalError(format!(
+                        "document {id} was scored over {} of {} bytes in {} scored tokens by the reference and {} of {} bytes in {} scored tokens by the candidate; the effective scoring coverage differs",
+                        document.scored_bytes,
+                        document.document_bytes,
+                        document.scored_tokens,
+                        other.scored_bytes,
+                        other.document_bytes,
+                        other.scored_tokens
+                    )));
+                }
+                if let Some(span) = document.source_span {
+                    validate_source_span(document, span, "reference")?;
+                }
+                if let Some(span) = other.source_span {
+                    validate_source_span(other, span, "candidate")?;
+                }
+                if let (Some(left_span), Some(right_span)) =
+                    (document.source_span, other.source_span)
+                    && left_span != right_span
+                {
+                    return Err(EvalError(format!(
+                        "document {id} scored source span [{}..{}) in the reference and [{}..{}) in the candidate",
+                        left_span.start_byte,
+                        left_span.end_byte,
+                        right_span.start_byte,
+                        right_span.end_byte
+                    )));
+                }
+            }
+            CoverageMode::CrossTokenizer { raw_representation } => {
+                if document.document_bytes != other.document_bytes {
+                    return Err(EvalError(format!(
+                        "document {id} has {} document bytes in the reference and {} in the candidate; cross-tokenizer byte-normalized comparisons require identical full-document byte counts",
+                        document.document_bytes, other.document_bytes
+                    )));
+                }
+                let ref_span = document.source_span.ok_or_else(|| {
+                    EvalError(format!(
+                        "document {id} in the reference does not record its scored source_span; cross-tokenizer comparisons require explicit source-span evidence"
+                    ))
+                })?;
+                let cand_span = other.source_span.ok_or_else(|| {
+                    EvalError(format!(
+                        "document {id} in the candidate does not record its scored source_span; cross-tokenizer comparisons require explicit source-span evidence"
+                    ))
+                })?;
+                validate_source_span(document, ref_span, "reference")?;
+                validate_source_span(other, cand_span, "candidate")?;
+                if ref_span.end_byte != document.document_bytes
+                    || cand_span.end_byte != other.document_bytes
+                {
+                    return Err(EvalError(format!(
+                        "document {id} does not cover through the end of the {}-byte source text (reference ends at {}, candidate ends at {}); truncated source spans are refused",
+                        document.document_bytes, ref_span.end_byte, cand_span.end_byte
+                    )));
+                }
+                if ref_span.start_byte > MAX_UNSCORED_FIRST_TOKEN_BYTES
+                    || cand_span.start_byte > MAX_UNSCORED_FIRST_TOKEN_BYTES
+                {
+                    return Err(EvalError(format!(
+                        "document {id} skips too much unscored source prefix (reference starts at byte {}, candidate at byte {}, limit {MAX_UNSCORED_FIRST_TOKEN_BYTES}); cross-tokenizer comparisons require full-document suffix coverage after the unscored first token",
+                        ref_span.start_byte, cand_span.start_byte
+                    )));
+                }
+                if raw_representation {
+                    let ref_unscored = document.tokens - document.scored_tokens;
+                    let cand_unscored = other.tokens - other.scored_tokens;
+                    if ref_unscored != 1 || cand_unscored != 1 {
+                        return Err(EvalError(format!(
+                            "document {id} left {ref_unscored} unscored tokens in the reference ({}/{}) and {cand_unscored} in the candidate ({}/{}); raw-representation coverage allows only the single unscored first token",
+                            document.scored_tokens,
+                            document.tokens,
+                            other.scored_tokens,
+                            other.tokens
+                        )));
+                    }
+                }
+            }
         }
     }
     for id in right.keys() {
@@ -432,17 +591,20 @@ mod tests {
         .expect("document")
     }
 
-    /// The effective coverage check compares the scored bytes and tokens per
-    /// document, not the denominator label: matching labels with different
-    /// scored sets are refused, and so is a document present on one side only.
+    /// The effective coverage check compares per-document coverage: under
+    /// `SameTokenizer`, scored bytes, scored tokens and document bytes must match;
+    /// under `CrossTokenizer`, different tokenizers may differ in `scored_tokens`
+    /// and first-token `scored_bytes`, while `document_bytes`, valid bounds, and
+    /// `raw`-mode single-first-token coverage remain enforced.
     #[test]
     fn the_coverage_check_refuses_unequal_scored_sets_and_one_sided_documents() {
         let reference = vec![document("a", 0.5, 100), document("b", 0.7, 100)];
         let candidate = vec![document("a", 0.5, 100), document("b", 0.7, 100)];
-        check_scoring_coverage(&reference, &candidate).expect("equal coverage");
+        check_scoring_coverage(&reference, &candidate, CoverageMode::SameTokenizer)
+            .expect("equal coverage");
 
         let unequal_bytes = vec![document("a", 0.5, 100), document("b", 0.7, 101)];
-        let error = check_scoring_coverage(&reference, &unequal_bytes)
+        let error = check_scoring_coverage(&reference, &unequal_bytes, CoverageMode::SameTokenizer)
             .expect_err("a different scored byte count must refuse");
         assert!(error.to_string().contains("document b"), "{error}");
 
@@ -462,16 +624,233 @@ mod tests {
         .expect("document");
         let fewer_tokens = vec![document("a", 0.5, 100), same_bytes_fewer_tokens];
         assert!(
-            check_scoring_coverage(&reference, &fewer_tokens).is_err(),
-            "a different scored token count must refuse"
+            check_scoring_coverage(&reference, &fewer_tokens, CoverageMode::SameTokenizer).is_err(),
+            "a different scored token count must refuse under SameTokenizer"
         );
 
         let one_sided = vec![document("a", 0.5, 100)];
-        assert!(check_scoring_coverage(&reference, &one_sided).is_err());
-        assert!(check_scoring_coverage(&one_sided, &reference).is_err());
+        assert!(
+            check_scoring_coverage(&reference, &one_sided, CoverageMode::SameTokenizer).is_err()
+        );
+        assert!(
+            check_scoring_coverage(&one_sided, &reference, CoverageMode::SameTokenizer).is_err()
+        );
 
         let duplicated = vec![document("a", 0.5, 100), document("a", 0.5, 100)];
-        assert!(check_scoring_coverage(&duplicated, &reference).is_err());
+        assert!(
+            check_scoring_coverage(&duplicated, &reference, CoverageMode::SameTokenizer).is_err()
+        );
+    }
+
+    #[test]
+    fn cross_tokenizer_coverage_allows_different_token_and_first_token_byte_counts() {
+        // Real Qwen3.6 vs Bolt geometry on mathematics-2278aa319a5223d6 (1227 bytes)
+        // and mathematics-f3edfe2e6db42cfe (1518 bytes): same document_bytes, different
+        // scored_tokens and different unscored first-token byte lengths.
+        let qwen = vec![
+            DocumentMetrics::new(
+                "math-1",
+                "mathematics",
+                "development",
+                Some("en".to_string()),
+                330,
+                329,
+                1227,
+                1219,
+                800.0,
+                None,
+                1,
+            )
+            .expect("qwen doc 1")
+            .with_source_span(SourceSpan {
+                start_byte: 8,
+                end_byte: 1227,
+            })
+            .expect("qwen span 1"),
+            DocumentMetrics::new(
+                "math-2",
+                "mathematics",
+                "development",
+                Some("en".to_string()),
+                426,
+                425,
+                1518,
+                1516,
+                1000.0,
+                None,
+                1,
+            )
+            .expect("qwen doc 2")
+            .with_source_span(SourceSpan {
+                start_byte: 2,
+                end_byte: 1518,
+            })
+            .expect("qwen span 2"),
+        ];
+        let bolt = vec![
+            DocumentMetrics::new(
+                "math-1",
+                "mathematics",
+                "development",
+                Some("en".to_string()),
+                301,
+                300,
+                1227,
+                1214,
+                2700.0,
+                None,
+                1,
+            )
+            .expect("bolt doc 1")
+            .with_source_span(SourceSpan {
+                start_byte: 13,
+                end_byte: 1227,
+            })
+            .expect("bolt span 1"),
+            DocumentMetrics::new(
+                "math-2",
+                "mathematics",
+                "development",
+                Some("en".to_string()),
+                404,
+                403,
+                1518,
+                1508,
+                3300.0,
+                None,
+                1,
+            )
+            .expect("bolt doc 2")
+            .with_source_span(SourceSpan {
+                start_byte: 10,
+                end_byte: 1518,
+            })
+            .expect("bolt span 2"),
+        ];
+        check_scoring_coverage(
+            &qwen,
+            &bolt,
+            CoverageMode::CrossTokenizer {
+                raw_representation: true,
+            },
+        )
+        .expect("cross-tokenizer full-document comparison must succeed");
+
+        // Negative control: missing source_span must refuse in CrossTokenizer mode.
+        let mut missing_span = bolt.clone();
+        missing_span[0].source_span = None;
+        let error = check_scoring_coverage(
+            &qwen,
+            &missing_span,
+            CoverageMode::CrossTokenizer {
+                raw_representation: true,
+            },
+        )
+        .expect_err("missing source_span must refuse cross-tokenizer comparison");
+        assert!(error.to_string().contains("source_span"), "{error}");
+
+        // Negative control: tail-truncated source_span must refuse.
+        let mut truncated_tail = bolt.clone();
+        truncated_tail[0].scored_bytes = 600;
+        truncated_tail[0].source_span = Some(SourceSpan {
+            start_byte: 13,
+            end_byte: 613,
+        });
+        let error = check_scoring_coverage(
+            &qwen,
+            &truncated_tail,
+            CoverageMode::CrossTokenizer {
+                raw_representation: true,
+            },
+        )
+        .expect_err("tail-truncated source span must refuse");
+        assert!(error.to_string().contains("truncated"), "{error}");
+
+        // Negative control: skipped large source prefix must refuse.
+        let mut skipped_prefix = bolt.clone();
+        skipped_prefix[0].scored_bytes = 1227 - 200;
+        skipped_prefix[0].source_span = Some(SourceSpan {
+            start_byte: 200,
+            end_byte: 1227,
+        });
+        let error = check_scoring_coverage(
+            &qwen,
+            &skipped_prefix,
+            CoverageMode::CrossTokenizer {
+                raw_representation: true,
+            },
+        )
+        .expect_err("excessive unscored source prefix must refuse");
+        assert!(error.to_string().contains("prefix"), "{error}");
+
+        // Negative control: interior gap (span width != scored_bytes) must refuse.
+        let mut gapped_span = bolt.clone();
+        gapped_span[0].scored_bytes -= 10;
+        assert!(
+            check_scoring_coverage(
+                &qwen,
+                &gapped_span,
+                CoverageMode::CrossTokenizer {
+                    raw_representation: true,
+                },
+            )
+            .is_err()
+        );
+
+        // SameTokenizer still refuses differing scored_tokens / scored_bytes.
+        assert!(check_scoring_coverage(&qwen, &bolt, CoverageMode::SameTokenizer).is_err());
+
+        // Under raw representation, leaving more than 1 token unscored must refuse.
+        let mut dropped_tokens = bolt.clone();
+        dropped_tokens[0].scored_tokens -= 1;
+        let error = check_scoring_coverage(
+            &qwen,
+            &dropped_tokens,
+            CoverageMode::CrossTokenizer {
+                raw_representation: true,
+            },
+        )
+        .expect_err("raw mode with >1 unscored tokens must refuse");
+        assert!(error.to_string().contains("unscored tokens"), "{error}");
+
+        // Non-raw representation (e.g., path_prefixed) allows masked prefix tokens.
+        check_scoring_coverage(
+            &qwen,
+            &dropped_tokens,
+            CoverageMode::CrossTokenizer {
+                raw_representation: false,
+            },
+        )
+        .expect("non-raw representation permits masked prefix tokens");
+
+        // Differing document_bytes still refuses in CrossTokenizer mode.
+        let mut wrong_doc_bytes = bolt.clone();
+        wrong_doc_bytes[0].document_bytes += 1;
+        assert!(
+            check_scoring_coverage(
+                &qwen,
+                &wrong_doc_bytes,
+                CoverageMode::CrossTokenizer {
+                    raw_representation: true,
+                },
+            )
+            .is_err()
+        );
+
+        // Non-finite or out-of-range evidence still refuses.
+        let mut non_finite = bolt.clone();
+        non_finite[0].bpb = f64::NAN;
+        assert!(
+            check_scoring_coverage(
+                &qwen,
+                &non_finite,
+                CoverageMode::CrossTokenizer {
+                    raw_representation: true,
+                },
+            )
+            .is_err()
+        );
+        assert!(paired_deltas(&qwen, &non_finite, "bpb").is_err());
     }
 
     #[test]

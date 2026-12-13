@@ -26,7 +26,7 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fifi::eval::corpus::{self, DocumentRecord};
-use fifi::eval::metrics::{self, DocumentMetrics};
+use fifi::eval::metrics::{self, DocumentMetrics, SourceSpan};
 use fifi::eval::provenance::{
     ComparisonMode, CorpusRef, EngineRef, ModelRef, RunRecord, RunResults, ScoringPolicy, ShardRef,
     TokenizerRef, check_comparison_compatibility,
@@ -1335,6 +1335,13 @@ fn score_document(
     if scored_tokens == 0 {
         return Err(format!("document {} scored no tokens", record.id));
     }
+    let expected_scored_tokens = (document_ids.len() - 1) as u64;
+    if scored_tokens != expected_scored_tokens {
+        return Err(format!(
+            "document {} scored {scored_tokens} tokens, expected {expected_scored_tokens} (every token after token 0)",
+            record.id
+        ));
+    }
     let tokens = (prefix_len + document_ids.len()) as u64;
     let entropy_nats = (entropy_weighted != 0.0).then(|| entropy_weighted / scored_tokens as f64);
     let denominator_bytes = match options.denominator.as_str() {
@@ -1347,7 +1354,7 @@ fn score_document(
             record.id
         );
     }
-    let metrics = DocumentMetrics::from_nll(
+    let mut metrics = DocumentMetrics::from_nll(
         &record.id,
         &record.domain,
         &record.split,
@@ -1361,6 +1368,21 @@ fn score_document(
         chunks.len() as u32,
     )
     .map_err(|error| error.to_string())?;
+    if options.denominator == "full_document" {
+        let start_byte = record.bytes().checked_sub(scored_bytes).ok_or_else(|| {
+            format!(
+                "document {}: scored bytes ({scored_bytes}) exceed document bytes ({})",
+                record.id,
+                record.bytes()
+            )
+        })?;
+        metrics = metrics
+            .with_source_span(SourceSpan {
+                start_byte,
+                end_byte: record.bytes(),
+            })
+            .map_err(|error| error.to_string())?;
+    }
     Ok(ScoredDocument {
         metrics,
         readback_bytes,

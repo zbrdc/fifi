@@ -31,6 +31,18 @@ use super::{EvalError, EvalResult};
 /// `ln 2`: the conversion between nats and bits.
 pub const LN2: f64 = std::f64::consts::LN_2;
 
+/// The exact UTF-8 byte span `[start_byte, end_byte)` of the corpus document that was scored.
+///
+/// Under full-document scoring (`plan_chunks`), every token after the single unscored first
+/// token is scored through the end of the document, so `start_byte` is the UTF-8 byte length
+/// of the unscored first token, `end_byte == document_bytes`, and
+/// `end_byte - start_byte == scored_bytes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSpan {
+    pub start_byte: u64,
+    pub end_byte: u64,
+}
+
 /// The quality measures of one scored document.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DocumentMetrics {
@@ -49,6 +61,10 @@ pub struct DocumentMetrics {
     pub document_bytes: u64,
     /// UTF-8 bytes emitted by the scored tokens.
     pub scored_bytes: u64,
+    /// Exact UTF-8 byte span `[start_byte, end_byte)` of the source document that was scored,
+    /// when recorded by full-document scoring. Required for cross-tokenizer comparisons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_span: Option<SourceSpan>,
     /// `nll_nats / ln 2`.
     pub bits: f64,
     /// `bits / document_bytes`.
@@ -139,6 +155,7 @@ impl DocumentMetrics {
             scored_tokens,
             document_bytes,
             scored_bytes,
+            source_span: None,
             bits,
             bpb: bits / document_bytes as f64,
             bpb_scored: Some(bits / scored_bytes as f64),
@@ -177,6 +194,28 @@ impl DocumentMetrics {
             entropy_nats,
             chunks,
         )
+    }
+
+    /// Attaches and validates the scored UTF-8 source byte span `[start_byte, end_byte)`.
+    pub fn with_source_span(mut self, span: SourceSpan) -> EvalResult<Self> {
+        if span.start_byte >= span.end_byte || span.end_byte > self.document_bytes {
+            return Err(EvalError(format!(
+                "document {}: invalid source span [{}..{}) for {}-byte document",
+                self.document_id, span.start_byte, span.end_byte, self.document_bytes
+            )));
+        }
+        if span.end_byte - span.start_byte != self.scored_bytes {
+            return Err(EvalError(format!(
+                "document {}: source span [{}..{}) covers {} bytes, not {} scored bytes",
+                self.document_id,
+                span.start_byte,
+                span.end_byte,
+                span.end_byte - span.start_byte,
+                self.scored_bytes
+            )));
+        }
+        self.source_span = Some(span);
+        Ok(self)
     }
 }
 

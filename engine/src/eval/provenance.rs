@@ -353,7 +353,7 @@ pub fn check_comparison_compatibility(
                 .to_string(),
         );
     }
-    match mode {
+    let coverage_mode = match mode {
         ComparisonMode::SameModel => {
             let (Some(left), Some(right)) = (
                 reference.run.model.sha256.as_deref(),
@@ -383,6 +383,7 @@ pub fn check_comparison_compatibility(
                     "a same-model comparison requires the same tokenizer: the reference tokenizer is {left} and the candidate tokenizer is {right}"
                 ));
             }
+            super::stats::CoverageMode::SameTokenizer
         }
         ComparisonMode::CrossModel => {
             let same_tokenizer = match (
@@ -392,14 +393,33 @@ pub fn check_comparison_compatibility(
                 (Some(left), Some(right)) => left == right,
                 _ => false,
             };
-            if is_token_denominated(metric) && !same_tokenizer {
-                return Err(format!(
-                    "the metric '{metric}' is denominated in tokens and the runs do not share a tokenizer; a token-denominated comparison across tokenizers is not defined — compare a byte-denominated metric (bpb, bpb_scored) or declare a same-model comparison over one tokenizer"
-                ));
+            if same_tokenizer {
+                super::stats::CoverageMode::SameTokenizer
+            } else {
+                if is_token_denominated(metric) {
+                    return Err(format!(
+                        "the metric '{metric}' is denominated in tokens and the runs do not share a tokenizer; a token-denominated comparison across tokenizers is not defined — compare full-document bpb or declare a same-model comparison over one tokenizer"
+                    ));
+                }
+                if metric == "bpb_scored" {
+                    return Err(
+                        "the metric 'bpb_scored' uses scored_bytes, which depends on each tokenizer's unscored first token; cross-tokenizer ranking requires full-document 'bpb'"
+                            .to_string(),
+                    );
+                }
+                if reference.run.scoring_policy.denominator != "full_document" {
+                    return Err(format!(
+                        "a cross-tokenizer comparison requires denominator 'full_document' (got '{}'), because 'scored_tokens' makes the byte denominator tokenizer-dependent",
+                        reference.run.scoring_policy.denominator
+                    ));
+                }
+                super::stats::CoverageMode::CrossTokenizer {
+                    raw_representation: reference.run.scoring_policy.representation == "raw",
+                }
             }
         }
-    }
-    super::stats::check_scoring_coverage(&reference.documents, &candidate.documents)
+    };
+    super::stats::check_scoring_coverage(&reference.documents, &candidate.documents, coverage_mode)
         .map_err(|error| error.to_string())
 }
 
@@ -487,7 +507,7 @@ mod tests {
         assert!(missing_policy.verify().is_err());
     }
 
-    use crate::eval::metrics::DocumentMetrics;
+    use crate::eval::metrics::{DocumentMetrics, SourceSpan};
 
     fn results(record: RunRecord) -> RunResults {
         RunResults {
@@ -506,7 +526,12 @@ mod tests {
                     None,
                     1,
                 )
-                .expect("document"),
+                .expect("document")
+                .with_source_span(SourceSpan {
+                    start_byte: 10,
+                    end_byte: 120,
+                })
+                .expect("span"),
                 DocumentMetrics::from_nll(
                     "doc-2",
                     "general_text",
@@ -520,7 +545,12 @@ mod tests {
                     None,
                     1,
                 )
-                .expect("document"),
+                .expect("document")
+                .with_source_span(SourceSpan {
+                    start_byte: 10,
+                    end_byte: 220,
+                })
+                .expect("span"),
             ],
         }
     }
@@ -589,24 +619,105 @@ mod tests {
         );
     }
 
-    /// A cross-model comparison is legal once declared, but a token-denominated
-    /// metric is not defined across tokenizers; byte-denominated metrics are.
+    /// A cross-model comparison across different tokenizers refuses token-denominated
+    /// metrics and tokenizer-dependent scored-byte metrics, and accepts full-document
+    /// `bpb` even when `scored_tokens` and unscored first-token `scored_bytes` differ.
     #[test]
     fn a_cross_model_comparison_refuses_token_metrics_across_tokenizers() {
         let reference = results(record());
         let mut other = results(record());
         other.run.model.sha256 = Some("d".repeat(64));
         other.run.tokenizer.sha256 = Some("e".repeat(64));
+        // Real cross-tokenizer behavior: different token counts and first-token byte lengths,
+        // same full-document UTF-8 bytes (120 and 220), raw representation (tokens - scored == 1).
+        other.documents = vec![
+            DocumentMetrics::from_nll(
+                "doc-1",
+                "general_text",
+                "qualification",
+                None,
+                18,
+                17,
+                120,
+                114,
+                9.5,
+                None,
+                1,
+            )
+            .expect("doc-1")
+            .with_source_span(SourceSpan {
+                start_byte: 6,
+                end_byte: 120,
+            })
+            .expect("span-1"),
+            DocumentMetrics::from_nll(
+                "doc-2",
+                "general_text",
+                "qualification",
+                None,
+                39,
+                38,
+                220,
+                215,
+                19.0,
+                None,
+                1,
+            )
+            .expect("doc-2")
+            .with_source_span(SourceSpan {
+                start_byte: 5,
+                end_byte: 220,
+            })
+            .expect("span-2"),
+        ];
+        for metric in ["perplexity", "mean_nll_nats"] {
+            let error = check_comparison_compatibility(
+                &reference,
+                &other,
+                metric,
+                ComparisonMode::CrossModel,
+            )
+            .expect_err("a token metric across tokenizers must refuse");
+            assert!(error.contains("token"), "{metric}: {error}");
+        }
         let error = check_comparison_compatibility(
             &reference,
             &other,
-            "perplexity",
+            "bpb_scored",
             ComparisonMode::CrossModel,
         )
-        .expect_err("a token metric across tokenizers must refuse");
-        assert!(error.contains("token"), "{error}");
+        .expect_err("bpb_scored across tokenizers must refuse");
+        assert!(error.contains("bpb_scored"), "{error}");
+
+        let mut scored_denom_ref = reference.clone();
+        let mut scored_denom_other = other.clone();
+        scored_denom_ref.run.scoring_policy.denominator = "scored_tokens".to_string();
+        scored_denom_other.run.scoring_policy.denominator = "scored_tokens".to_string();
+        let error = check_comparison_compatibility(
+            &scored_denom_ref,
+            &scored_denom_other,
+            "bpb",
+            ComparisonMode::CrossModel,
+        )
+        .expect_err("scored_tokens denominator across tokenizers must refuse");
+        assert!(error.contains("full_document"), "{error}");
+
         check_comparison_compatibility(&reference, &other, "bpb", ComparisonMode::CrossModel)
-            .expect("a byte metric across models is legal once declared");
+            .expect("full-document bpb across tokenizers is legal despite different token counts");
+
+        // Cross-model with the SAME tokenizer keeps strict token and scored-byte equality.
+        let mut same_tok_other = other.clone();
+        same_tok_other.run.tokenizer.sha256 = reference.run.tokenizer.sha256.clone();
+        assert!(
+            check_comparison_compatibility(
+                &reference,
+                &same_tok_other,
+                "bpb",
+                ComparisonMode::CrossModel,
+            )
+            .is_err(),
+            "cross-model with identical tokenizer must still enforce identical scored tokens/bytes"
+        );
     }
 
     /// Every policy field that determines which bytes are scored is compared,
@@ -676,5 +787,332 @@ mod tests {
         )
         .expect_err("a different corpus digest must refuse");
         assert!(error.contains("corpus documents digest"), "{error}");
+    }
+
+    /// Canonical shared property campaign over the production comparison boundary:
+    /// `SequenceModel` builds paired runs across same-model, cross-model same-tokenizer,
+    /// and cross-model cross-tokenizer modes and checks positive compatibility, paired
+    /// comparison deltas, and negative controls after every step, with rotating seeds,
+    /// `ddmin` shrinking on failure, and a `PropertyRun` receipt.
+    #[test]
+    fn comparison_compatibility_shared_property_campaign() {
+        use crate::property::model::{SequenceModel, run_sequence};
+        use crate::property::report::{
+            PropertyRun, bounded_cases, replay_hint, rotating_seed, stable_seed, started,
+        };
+        use crate::property::shrink::ddmin;
+
+        #[derive(Clone, Debug)]
+        struct DocOp {
+            doc_bytes: u64,
+            ref_tokens: u64,
+            ref_first_token_bytes: u64,
+            cand_tokens: u64,
+            cand_first_token_bytes: u64,
+            ref_nll: f64,
+            cand_nll: f64,
+        }
+
+        fn make_op(raw: u64) -> DocOp {
+            let mut s = raw ^ 0x9e37_79b9_7f4a_7c15;
+            let mut next = || -> u64 {
+                s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = s;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            };
+            let doc_bytes = 256 + (next() % 4096);
+            let ref_tokens = 20 + (next() % 400);
+            let cand_tokens = 20 + (next() % 400);
+            let ref_first_token_bytes = 1 + (next() % 12);
+            let cand_first_token_bytes = 1 + (next() % 12);
+            let ref_nll = 5.0 + (next() % 2000) as f64 * 0.05;
+            let cand_nll = 5.0 + (next() % 2000) as f64 * 0.05;
+            DocOp {
+                doc_bytes,
+                ref_tokens,
+                ref_first_token_bytes,
+                cand_tokens,
+                cand_first_token_bytes,
+                ref_nll,
+                cand_nll,
+            }
+        }
+
+        struct ComparisonModel {
+            ref_run: RunResults,
+            same_model_cand: RunResults,
+            cross_tok_cand: RunResults,
+        }
+
+        impl ComparisonModel {
+            fn new() -> Self {
+                let base = record();
+                let mut cross = base.clone();
+                cross.model.sha256 = Some("d".repeat(64));
+                cross.tokenizer.sha256 = Some("e".repeat(64));
+                Self {
+                    ref_run: RunResults {
+                        run: base.clone(),
+                        documents: Vec::new(),
+                    },
+                    same_model_cand: RunResults {
+                        run: base,
+                        documents: Vec::new(),
+                    },
+                    cross_tok_cand: RunResults {
+                        run: cross,
+                        documents: Vec::new(),
+                    },
+                }
+            }
+        }
+
+        impl SequenceModel for ComparisonModel {
+            type Op = u64;
+
+            fn apply(&mut self, op: &u64) -> Result<(), String> {
+                let d = make_op(*op);
+                let id = format!("doc-{:04}", self.ref_run.documents.len());
+                let ref_doc = DocumentMetrics::from_nll(
+                    &id,
+                    "general_text",
+                    "qualification",
+                    None,
+                    d.ref_tokens,
+                    d.ref_tokens - 1,
+                    d.doc_bytes,
+                    d.doc_bytes - d.ref_first_token_bytes,
+                    d.ref_nll,
+                    None,
+                    1,
+                )
+                .and_then(|doc| {
+                    doc.with_source_span(SourceSpan {
+                        start_byte: d.ref_first_token_bytes,
+                        end_byte: d.doc_bytes,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+                let same_doc = DocumentMetrics::from_nll(
+                    &id,
+                    "general_text",
+                    "qualification",
+                    None,
+                    d.ref_tokens,
+                    d.ref_tokens - 1,
+                    d.doc_bytes,
+                    d.doc_bytes - d.ref_first_token_bytes,
+                    d.cand_nll,
+                    None,
+                    1,
+                )
+                .and_then(|doc| {
+                    doc.with_source_span(SourceSpan {
+                        start_byte: d.ref_first_token_bytes,
+                        end_byte: d.doc_bytes,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+                let cross_doc = DocumentMetrics::from_nll(
+                    &id,
+                    "general_text",
+                    "qualification",
+                    None,
+                    d.cand_tokens,
+                    d.cand_tokens - 1,
+                    d.doc_bytes,
+                    d.doc_bytes - d.cand_first_token_bytes,
+                    d.cand_nll,
+                    None,
+                    1,
+                )
+                .and_then(|doc| {
+                    doc.with_source_span(SourceSpan {
+                        start_byte: d.cand_first_token_bytes,
+                        end_byte: d.doc_bytes,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+                self.ref_run.documents.push(ref_doc);
+                self.same_model_cand.documents.push(same_doc);
+                self.cross_tok_cand.documents.push(cross_doc);
+                Ok(())
+            }
+
+            fn check(&self) -> Result<(), String> {
+                // Positive: same-model succeeds on all metrics.
+                for metric in ["bpb", "bpb_scored", "mean_nll_nats", "perplexity"] {
+                    check_comparison_compatibility(
+                        &self.ref_run,
+                        &self.same_model_cand,
+                        metric,
+                        ComparisonMode::SameModel,
+                    )?;
+                }
+                // Positive: cross-tokenizer succeeds on full-document bpb despite differing
+                // scored_tokens and unscored first-token scored_bytes, and paired deltas match
+                // independent mean_delta oracle.
+                check_comparison_compatibility(
+                    &self.ref_run,
+                    &self.cross_tok_cand,
+                    "bpb",
+                    ComparisonMode::CrossModel,
+                )?;
+                let cmp = super::super::stats::compare(
+                    &self.ref_run.documents,
+                    &self.cross_tok_cand.documents,
+                    "bpb",
+                    32,
+                    7,
+                )
+                .map_err(|e| e.to_string())?;
+                let expected_mean_delta: f64 = self
+                    .ref_run
+                    .documents
+                    .iter()
+                    .zip(&self.cross_tok_cand.documents)
+                    .map(|(r, c)| c.bpb - r.bpb)
+                    .sum::<f64>()
+                    / self.ref_run.documents.len() as f64;
+                if (cmp.mean_delta - expected_mean_delta).abs() > 1e-12 {
+                    return Err(format!(
+                        "mean_delta mismatch: got {}, expected {expected_mean_delta}",
+                        cmp.mean_delta
+                    ));
+                }
+                // Negative controls:
+                // 1. Cross-tokenizer token & scored-byte metrics must refuse.
+                for bad_metric in ["mean_nll_nats", "perplexity", "bpb_scored"] {
+                    if check_comparison_compatibility(
+                        &self.ref_run,
+                        &self.cross_tok_cand,
+                        bad_metric,
+                        ComparisonMode::CrossModel,
+                    )
+                    .is_ok()
+                    {
+                        return Err(format!(
+                            "negative control failed: cross-tokenizer {bad_metric} was accepted"
+                        ));
+                    }
+                }
+                // 2. Dropped token under raw representation must refuse in cross-tokenizer mode.
+                let mut dropped = self.cross_tok_cand.clone();
+                dropped.documents[0].scored_tokens -= 1;
+                if check_comparison_compatibility(
+                    &self.ref_run,
+                    &dropped,
+                    "bpb",
+                    ComparisonMode::CrossModel,
+                )
+                .is_ok()
+                {
+                    return Err(
+                        "negative control failed: dropped raw token was accepted".to_string()
+                    );
+                }
+                // 3. Duplicate document id must refuse.
+                let mut dup = self.cross_tok_cand.clone();
+                dup.documents.push(dup.documents[0].clone());
+                if check_comparison_compatibility(
+                    &self.ref_run,
+                    &dup,
+                    "bpb",
+                    ComparisonMode::CrossModel,
+                )
+                .is_ok()
+                {
+                    return Err("negative control failed: duplicate id was accepted".to_string());
+                }
+                // 4. Non-finite bpb must refuse.
+                let mut nan_run = self.cross_tok_cand.clone();
+                nan_run.documents[0].bpb = f64::NAN;
+                if check_comparison_compatibility(
+                    &self.ref_run,
+                    &nan_run,
+                    "bpb",
+                    ComparisonMode::CrossModel,
+                )
+                .is_ok()
+                {
+                    return Err("negative control failed: non-finite bpb was accepted".to_string());
+                }
+                // 5. Missing or tail-truncated source_span must refuse in cross-tokenizer mode.
+                let mut missing_span = self.cross_tok_cand.clone();
+                missing_span.documents[0].source_span = None;
+                if check_comparison_compatibility(
+                    &self.ref_run,
+                    &missing_span,
+                    "bpb",
+                    ComparisonMode::CrossModel,
+                )
+                .is_ok()
+                {
+                    return Err(
+                        "negative control failed: missing source_span was accepted".to_string()
+                    );
+                }
+                let mut truncated = self.cross_tok_cand.clone();
+                let doc0 = &mut truncated.documents[0];
+                let old_span = doc0.source_span.expect("span");
+                if doc0.scored_bytes > 10 {
+                    doc0.scored_bytes -= 10;
+                    doc0.source_span = Some(SourceSpan {
+                        start_byte: old_span.start_byte,
+                        end_byte: old_span.end_byte - 10,
+                    });
+                    if check_comparison_compatibility(
+                        &self.ref_run,
+                        &truncated,
+                        "bpb",
+                        ComparisonMode::CrossModel,
+                    )
+                    .is_ok()
+                    {
+                        return Err(
+                            "negative control failed: tail-truncated source_span was accepted"
+                                .to_string(),
+                        );
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let seed = stable_seed("eval.comparison.compatibility");
+        let cases = bounded_cases();
+        let started = started();
+        let mut checks_run = 0u64;
+        for case in 0..cases {
+            let mut model = ComparisonModel::new();
+            let ops: Vec<u64> = (0..6)
+                .map(|index| {
+                    rotating_seed("eval.comparison.compatibility", u64::from(case) * 6 + index)
+                })
+                .collect();
+            if let Err(failure) = run_sequence(&mut model, &ops) {
+                let minimized = ddmin(&ops, |sequence| {
+                    let mut fresh = ComparisonModel::new();
+                    run_sequence(&mut fresh, sequence).is_err()
+                });
+                panic!(
+                    "{failure}; minimized {:?} (attempts {}); {}",
+                    minimized.value,
+                    minimized.attempts,
+                    replay_hint("eval.comparison.compatibility", seed, &minimized.value)
+                );
+            }
+            checks_run += model.ref_run.documents.len() as u64;
+        }
+        PropertyRun::new(
+            "eval.comparison.compatibility",
+            seed,
+            cases,
+            started.elapsed(),
+            vec![("documents", checks_run)],
+        )
+        .finish();
     }
 }
