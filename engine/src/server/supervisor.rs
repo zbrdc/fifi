@@ -109,26 +109,110 @@ struct Worker {
     model_dir: PathBuf,
     key: String,
     addr: Mutex<Option<String>>,
-    child: Arc<Mutex<Option<Child>>>,
+    process: Mutex<Option<WorkerProcess>>,
     status: Mutex<WorkerStatus>,
     /// The configuration file the child was started from. The child
     /// reads it once, so it goes when the last handle to the worker
     /// does.
     config_path: Option<PathBuf>,
-    // Declared after `child` so `Worker::drop` kills and waits for the child process BEFORE
-    // releasing the parent's `IssuedWorkerGrantGuard` and reservations.
-    grant: Mutex<Option<IssuedWorkerGrantGuard>>,
+}
+
+// Keep all grants with the process, even between spawn and installing its pipe readers.
+pub(crate) struct WorkerProcess {
+    pub(crate) child: Child,
+    grants: Vec<IssuedWorkerGrantGuard>,
+}
+
+impl WorkerProcess {
+    pub(crate) fn spawn(
+        cmd: &mut Command,
+        grants: Vec<IssuedWorkerGrantGuard>,
+    ) -> Result<Self, String> {
+        let encoded = match grants.as_slice() {
+            [] => None,
+            [single] => Some(single.encoded_env().map_err(|e| {
+                format!(
+                    "memory_plan: failed to encode supervised worker grant: {}",
+                    e.describe()
+                )
+            })?),
+            set => Some(
+                serde_json::to_string(
+                    &set.iter()
+                        .map(IssuedWorkerGrantGuard::worker_grant_spec)
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(|err| format!("memory_plan: encode worker device grants: {err}"))?,
+            ),
+        };
+        if let Some(payload) = encoded {
+            cmd.env(HOST_LEDGER_WORKER_GRANT_ENV, payload);
+            if HostLedger::enabled() {
+                cmd.env(HOST_LEDGER_VAR, "1");
+            }
+        } else {
+            cmd.env_remove(HOST_LEDGER_WORKER_GRANT_ENV);
+        }
+        let mut child = None;
+        let mut launch = || {
+            let spawned = cmd
+                .spawn()
+                .map_err(|error| format!("the supervised worker failed to start: {error}"))?;
+            let pid = spawned.id();
+            child = Some(spawned);
+            Ok(pid)
+        };
+        let result = if grants.len() > 1 {
+            grants[0].bind_worker_set(grants.len(), launch)
+        } else {
+            launch().map(|_| ())
+        };
+        let Some(child) = child else {
+            return Err(result.expect_err("spawn did not return a child"));
+        };
+        let process = Self { child, grants };
+        result?;
+        Ok(process)
+    }
+
+    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn detach_grants_for_orphan_test(&mut self) {
+        self.grants.clear();
+    }
+}
+
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            if let Err(error) = self.child.wait() {
+                // An unconfirmed exit is not permission to return the worker's capacity.
+                tracing::error!(%error, pid=self.child.id(), "worker reap failed; retaining grants");
+                std::mem::forget(std::mem::take(&mut self.grants));
+            }
+        }
+    }
+}
+
+impl Worker {
+    fn reap_if_exited(&self) -> bool {
+        let mut slot = self.process.lock().unwrap_or_else(poison);
+        if slot
+            .as_mut()
+            .is_some_and(|p| !matches!(p.child.try_wait(), Ok(Some(_))))
+        {
+            return false;
+        }
+        let exited = slot.take();
+        drop(slot);
+        drop(exited);
+        true
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        // A child still attached here was never stopped, as when the
-        // front goes down without `stop_all`: it must not outlive the
-        // front with its memory on the card.
-        if let Some(child) = self.child.lock().unwrap_or_else(poison).as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        drop(self.process.get_mut().unwrap_or_else(poison).take());
         if let Some(path) = &self.config_path {
             let _ = std::fs::remove_file(path);
         }
@@ -144,8 +228,9 @@ fn poison<T>(error: std::sync::PoisonError<T>) -> T {
 /// period passes. The process is reaped here, so a later drop of the
 /// record finds nothing left to end.
 fn terminate(worker: &Worker) {
-    let mut child = worker.child.lock().unwrap_or_else(poison).take();
-    if let Some(child) = child.as_mut() {
+    let mut process = worker.process.lock().unwrap_or_else(poison).take();
+    if let Some(process) = process.as_mut() {
+        let child = &mut process.child;
         let pid = child.id();
         let _ = Command::new("kill")
             .arg(pid.to_string())
@@ -153,26 +238,17 @@ fn terminate(worker: &Worker) {
             .stderr(Stdio::null())
             .status();
         let deadline = std::time::Instant::now() + TERM_GRACE;
-        let mut exited = false;
         loop {
             match child.try_wait() {
-                Ok(Some(_)) => {
-                    exited = true;
-                    break;
-                }
+                Ok(Some(_)) => break,
                 Ok(None) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 _ => break,
             }
         }
-        if !exited {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
     }
-    let released_grant = worker.grant.lock().unwrap_or_else(poison).take();
-    drop(released_grant);
+    // Drop escalates to kill + wait if the grace period expired.
 }
 
 pub(crate) struct WorkerSupervisor {
@@ -291,26 +367,16 @@ impl WorkerSupervisor {
     }
 
     fn reap_dead_worker_grants(&self) {
-        let dead_grants: Vec<IssuedWorkerGrantGuard> = {
-            let workers = self.workers.lock().unwrap_or_else(poison);
-            workers
-                .values()
-                .filter_map(|worker| {
-                    let exited = worker
-                        .child
-                        .lock()
-                        .unwrap_or_else(poison)
-                        .as_mut()
-                        .is_none_or(|child| matches!(child.try_wait(), Ok(Some(_))));
-                    if exited {
-                        worker.grant.lock().unwrap_or_else(poison).take()
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        };
-        drop(dead_grants);
+        let workers: Vec<_> = self
+            .workers
+            .lock()
+            .unwrap_or_else(poison)
+            .values()
+            .cloned()
+            .collect();
+        for worker in workers {
+            worker.reap_if_exited();
+        }
     }
 
     pub(crate) fn count(&self) -> usize {
@@ -396,8 +462,7 @@ impl WorkerSupervisor {
             return Err("the derived configuration carries no engine".to_string());
         }
         self.reap_dead_worker_grants();
-        let mut grant: Option<IssuedWorkerGrantGuard> = None;
-        let mut grant_env: Option<String> = None;
+        let mut grants = Vec::new();
         if let Some((ledger, backend)) = self.resolve_ledger()?
             && ledger.has_cross_process_ledger()
         {
@@ -443,15 +508,9 @@ impl WorkerSupervisor {
                         err.describe()
                     )
                 })?;
-            let encoded = issued.encoded_env().map_err(|err| {
-                format!(
-                    "memory_plan: failed to encode supervised worker grant for {id}: {}",
-                    err.describe()
-                )
-            })?;
-            grant_env = Some(encoded);
-            grant = Some(issued);
+            grants.push(issued);
         }
+
         let binary = match &self.binary {
             Some(binary) => binary.clone(),
             None => std::env::current_exe().map_err(|error| {
@@ -480,30 +539,11 @@ impl WorkerSupervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(ref env_val) = grant_env {
-            cmd.env(HOST_LEDGER_WORKER_GRANT_ENV, env_val);
-            if HostLedger::enabled() {
-                cmd.env(HOST_LEDGER_VAR, "1");
-            }
-        } else {
-            cmd.env_remove(HOST_LEDGER_WORKER_GRANT_ENV);
-        }
-        let child = cmd
-            .spawn()
-            .map_err(|error| format!("the supervised worker failed to start: {error}"));
-        let mut child = match child {
-            Ok(child) => child,
-            Err(error) => {
-                drop(grant);
-                let _ = std::fs::remove_file(&config_path);
-                return Err(error);
-            }
-        };
-        let stdout = child.stdout.take().expect("stdout is piped above");
-        let stderr = child.stderr.take().expect("stderr is piped above");
-        // Both pipes drain on their own threads; a full pipe would
-        // otherwise stall the worker. The tail keeps the last lines
-        // for a death the loader state never explained.
+        let mut process = WorkerProcess::spawn(&mut cmd, grants).inspect_err(|_| {
+            let _ = std::fs::remove_file(&config_path);
+        })?;
+        let stdout = process.child.stdout.take().expect("stdout is piped above");
+        let stderr = process.child.stderr.take().expect("stderr is piped above");
         let (addr_sender, addr_receiver) = mpsc::channel();
         let tail = Arc::new(Mutex::new(Vec::new()));
         let stdout_tail = Arc::clone(&tail);
@@ -544,7 +584,7 @@ impl WorkerSupervisor {
             model_dir,
             key,
             addr: Mutex::new(None),
-            child: Arc::new(Mutex::new(Some(child))),
+            process: Mutex::new(Some(process)),
             status: Mutex::new(WorkerStatus {
                 state: "starting".to_string(),
                 load_stage: None,
@@ -555,7 +595,6 @@ impl WorkerSupervisor {
                 accounting: None,
             }),
             config_path: Some(config_path),
-            grant: Mutex::new(grant),
         });
         let mut workers = self.workers.lock().unwrap_or_else(poison);
         if workers.contains_key(id) {
@@ -620,7 +659,7 @@ impl WorkerSupervisor {
             model_dir: PathBuf::new(),
             key: key.to_string(),
             addr: Mutex::new(Some(addr.to_string())),
-            child: Arc::new(Mutex::new(None)),
+            process: Mutex::new(None),
             status: Mutex::new(WorkerStatus {
                 state: "ready".to_string(),
                 load_stage: None,
@@ -631,7 +670,6 @@ impl WorkerSupervisor {
                 accounting: None,
             }),
             config_path: None,
-            grant: Mutex::new(None),
         });
         self.workers
             .lock()
@@ -734,15 +772,7 @@ fn observe(url: &str, key: &str, worker: &Worker, tail: &Mutex<Vec<String>>) -> 
     if worker.status.lock().unwrap_or_else(poison).state == "stopped" {
         return false;
     }
-    let exited = worker
-        .child
-        .lock()
-        .unwrap_or_else(poison)
-        .as_mut()
-        .is_none_or(|child| matches!(child.try_wait(), Ok(Some(_))));
-    if exited {
-        let released_grant = worker.grant.lock().unwrap_or_else(poison).take();
-        drop(released_grant);
+    if worker.reap_if_exited() {
         let mut status = worker.status.lock().unwrap_or_else(poison);
         status.state = "failed".to_string();
         status.error = Some(format!(
@@ -1471,7 +1501,10 @@ mod tests {
             model_dir: PathBuf::new(),
             key: String::new(),
             addr: Mutex::new(None),
-            child: Arc::new(Mutex::new(Some(child))),
+            process: Mutex::new(Some(WorkerProcess {
+                child,
+                grants: Vec::new(),
+            })),
             status: Mutex::new(WorkerStatus {
                 state: "ready".to_string(),
                 load_stage: None,
@@ -1482,7 +1515,6 @@ mod tests {
                 accounting: None,
             }),
             config_path: Some(config_path.clone()),
-            grant: Mutex::new(None),
         });
         (worker, config_path, pid)
     }
@@ -2277,9 +2309,9 @@ mod tests {
         {
             let workers = supervisor.workers.lock().unwrap_or_else(poison);
             let w1 = workers.get("w1").expect("w1");
-            if let Some(child) = w1.child.lock().unwrap_or_else(poison).as_mut() {
-                let _ = child.kill();
-                let _ = child.wait();
+            if let Some(process) = w1.process.lock().unwrap_or_else(poison).as_mut() {
+                let _ = process.child.kill();
+                let _ = process.child.wait();
             }
         }
         supervisor

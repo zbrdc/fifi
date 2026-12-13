@@ -91,7 +91,6 @@ pub(crate) enum CrossProcessTopologyKind {
 pub(crate) enum CrossProcessPool {
     DiscreteDevice,
     HostRam,
-    #[cfg(test)]
     PinnedHost,
     UnifiedMemory,
     UnifiedAccel,
@@ -108,10 +107,19 @@ pub(crate) struct IssuedGrantSpec {
     pub(crate) parent_backed_bytes: [u64; PHYSICAL_DOMAIN_COUNT],
     pub(crate) unified_accel_authorized: u64,
     pub(crate) unified_accel_parent_backed: u64,
-    // (lead instance, lead grant, member count, reserved pin subset of host bytes)
-    #[cfg(test)]
-    #[serde(default)]
-    pub(crate) device_set: Option<(u64, u64, usize, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) device_set: Option<DeviceSetMember>,
+}
+
+/// Durable membership in one admission; pinned bytes are part of the lead's host budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeviceSetMember {
+    pub(crate) lead_instance: u64,
+    pub(crate) lead_grant: u64,
+    pub(crate) worker_pid: Option<u32>,
+    pub(crate) index: usize,
+    pub(crate) count: usize,
+    pub(crate) pinned: u64,
 }
 
 /// Serialized worker grant payload passed from `ResidencyManager` or `WorkerSupervisor` to a
@@ -135,7 +143,6 @@ pub(crate) struct WorkerGrantSpec {
 /// Per-instance physical commitments published by one `ResourceLedger` instance.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LocalPhysicalState {
-    #[cfg(test)]
     #[serde(default)]
     pub(crate) pinned_host_bytes: u64,
     pub(crate) healthy_backed_bytes: [u64; PHYSICAL_DOMAIN_COUNT],
@@ -207,6 +214,11 @@ pub(crate) fn encode_worker_grant_env(spec: &WorkerGrantSpec) -> Result<String, 
 
 /// Decodes and validates [`WorkerGrantSpec`] from [`HOST_LEDGER_WORKER_GRANT_ENV`].
 pub(crate) fn decode_worker_grant_env(raw: &str) -> Result<WorkerGrantSpec, crate::EngError> {
+    if raw.trim_start().starts_with('[') {
+        return Err(crate::EngError::MemoryPlan(
+            "scalar worker cannot claim a device set".to_owned(),
+        ));
+    }
     let spec: WorkerGrantSpec = serde_json::from_str(raw).map_err(|err| {
         crate::EngError::BadRequest(format!(
             "host ledger: malformed {HOST_LEDGER_WORKER_GRANT_ENV} JSON: {err}"
@@ -272,7 +284,6 @@ impl CrossProcessPool {
                     0
                 }
             }
-            #[cfg(test)]
             Self::PinnedHost => state.pinned_host_bytes,
             Self::HostRam | Self::UnifiedMemory => state.healthy_backed_bytes[1]
                 .saturating_add(cr(1))
@@ -310,9 +321,8 @@ impl CrossProcessPool {
                     (0, 0)
                 }
             }
-            #[cfg(test)]
             Self::PinnedHost => {
-                let bytes = grant.device_set.map_or(0, |set| set.3);
+                let bytes = grant.device_set.map_or(0, |set| set.pinned);
                 (bytes, bytes)
             }
             Self::HostRam | Self::UnifiedMemory => (
@@ -346,7 +356,6 @@ impl CrossProcessPool {
                     0
                 }
             }
-            #[cfg(test)]
             Self::PinnedHost => 0, // no new pinned allocations on an orphaned set
             Self::HostRam | Self::UnifiedMemory => {
                 grant.authorized_bytes[1].saturating_add(grant.authorized_bytes[2])
@@ -377,7 +386,6 @@ impl CrossProcessPool {
                     0
                 }
             }
-            #[cfg(test)]
             Self::PinnedHost => 0, // VMM quarantines are not host pin reservations
             Self::HostRam | Self::UnifiedMemory => {
                 if rec.slot_dom == 1 || rec.slot_dom == 2 {
@@ -648,6 +656,11 @@ pub(crate) struct HostPhysicalBridge {
     dir_mutex: Arc<Mutex<()>>,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static FAIL_PUBLICATION: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl HostPhysicalBridge {
     pub(crate) fn new(
         directory: PathBuf,
@@ -720,6 +733,12 @@ impl HostPhysicalBridge {
         _lock: &BridgeLockGuard<'_>,
         state: &LocalPhysicalState,
     ) -> Result<(), crate::EngError> {
+        #[cfg(test)]
+        if FAIL_PUBLICATION.with(|n| n.replace(n.get().saturating_sub(1)) == 1) {
+            return Err(crate::EngError::MemoryPlan(
+                "injected publication failure".into(),
+            ));
+        }
         let record = PeerPhysicalRecord {
             pid: self.pid,
             instance_id: self.instance_id,
@@ -733,6 +752,10 @@ impl HostPhysicalBridge {
             ))
         })?;
         atomic_write_file(&self.directory, &self.record_path(), self.pid, &bytes)
+    }
+
+    pub(crate) fn remove_claim_locked(&self, _lock: &BridgeLockGuard<'_>) -> std::io::Result<()> {
+        std::fs::remove_file(self.record_path())
     }
 
     /// Atomically persists an owner-independent quarantine file (`quar.<instance>.<handle>.json`).
@@ -1137,6 +1160,13 @@ impl HostLedger {
     /// Decodes an optional worker budget grant from [`HOST_LEDGER_WORKER_GRANT_ENV`].
     /// Fails closed on malformed JSON or invalid grant identity.
     pub(crate) fn worker_grant_from_env() -> Result<Option<WorkerGrantSpec>, crate::EngError> {
+        Self::worker_grant_raw()?
+            .as_deref()
+            .map(decode_worker_grant_env)
+            .transpose()
+    }
+
+    pub(crate) fn worker_grant_raw() -> Result<Option<String>, crate::EngError> {
         let raw = match std::env::var(HOST_LEDGER_WORKER_GRANT_ENV) {
             Ok(val) => val,
             Err(std::env::VarError::NotPresent) => return Ok(None),
@@ -1150,7 +1180,7 @@ impl HostLedger {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        decode_worker_grant_env(trimmed).map(Some)
+        Ok(Some(raw))
     }
 
     /// Reads all active owner-independent cross-process quarantine records in `directory`

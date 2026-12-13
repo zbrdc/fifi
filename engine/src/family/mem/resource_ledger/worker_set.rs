@@ -1,25 +1,70 @@
-//! Qualification path only. One HostLedger directory lock covers every discrete device.
+//! One HostLedger directory lock covers every discrete device.
 //! Each member is an ordinary strict worker grant. Host bytes belong to the lead only.
 use super::*;
 
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod physical;
 use PhysicalMemoryDomain::{DiscreteDevice, HostRam};
 use ResourceCategory::{ExecutionWorkspace, StagingBuffers};
 
-struct StageDemand {
-    ledger: Arc<ResourceLedger>,
-    owner: ResourceOwnerId,
-    key: String,
-    bytes: u64,
+pub(crate) struct StageDemand {
+    pub(crate) ledger: Arc<ResourceLedger>,
+    pub(crate) owner: ResourceOwnerId,
+    pub(crate) key: String,
+    pub(crate) bytes: u64,
+}
+
+pub(crate) struct WorkerDevice {
+    pub(crate) key: String,
+    pub(crate) total: u64,
+    pub(crate) free: u64,
 }
 
 fn refuse(reason: &str) -> EngError {
     EngError::MemoryPlan(format!("worker device set: {reason}"))
 }
 
+impl IssuedWorkerGrantGuard {
+    /// Hold the directory lock through spawn: the child cannot claim until the
+    /// lead record names its PID. Inherited payloads cannot authorize descendants.
+    pub(crate) fn bind_worker_set(
+        &self,
+        count: usize,
+        spawn: impl FnOnce() -> Result<u32, String>,
+    ) -> Result<(), String> {
+        self.ledger.with_cross_process_book_lock(|cp, book| {
+            let CrossProcessLock::Locked { bridge, .. } = cp else {
+                return Err("worker set requires a locked parent".into());
+            };
+            let member = book
+                .issued_grants
+                .get_mut(&self.grant_id)
+                .and_then(|g| g.device_set.as_mut())
+                .ok_or("missing lead grant")?;
+            if bridge.instance_id() != self.parent_instance_id
+                || member.index != 0
+                || member.count != count
+                || member.worker_pid.is_some()
+            {
+                return Err("invalid or already bound worker set".into());
+            }
+            member.worker_pid = Some(spawn()?);
+            self.ledger
+                .publish_cross_process_locked(cp, book)
+                .map_err(|e| e.describe())
+        })
+    }
+}
+
 impl ResourceLedger {
-    fn try_reserve_worker_set(
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "serving still refuses unqualified multi-device plans"
+        )
+    )]
+    pub(crate) fn try_reserve_worker_set(
         stages: &[StageDemand],
         pageable: u64,
         pinned: u64,
@@ -123,12 +168,14 @@ impl ResourceLedger {
                 strict_ceiling: true,
                 authorized_bytes: bytes,
                 parent_backed_bytes: bytes,
-                device_set: Some((
-                    lead.0,
-                    lead.1,
-                    stages.len(),
-                    if i == 0 { pinned } else { 0 },
-                )),
+                device_set: Some(super::super::host_ledger::DeviceSetMember {
+                    lead_instance: lead.0,
+                    lead_grant: lead.1,
+                    worker_pid: None,
+                    index: i,
+                    count: stages.len(),
+                    pinned: if i == 0 { pinned } else { 0 },
+                }),
                 ..Default::default()
             });
             records.push(state);
@@ -211,26 +258,57 @@ impl ResourceLedger {
         Ok(grants)
     }
 
-    // Verify the entire set against one live snapshot, not two individually valid grants.
-    fn check_worker_set(specs: &[WorkerGrantSpec], keys: &[String]) -> Result<u64, EngError> {
-        if specs.len() < 2 || specs.len() != keys.len() {
+    /// Claim all stages under the issuing directory lock. No caller-supplied shared
+    /// ledger is mutated on error, and no stage escapes before the last write.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "serving still refuses unqualified multi-device plans"
+        )
+    )]
+    pub(crate) fn claim_worker_set(
+        raw: &str,
+        devices: &[WorkerDevice],
+        host_capacity: u64,
+    ) -> Result<(Vec<Arc<Self>>, u64), EngError> {
+        let specs: Vec<WorkerGrantSpec> =
+            serde_json::from_str(raw).map_err(|_| refuse("invalid grant array"))?;
+        if specs.len() < 2 || specs.len() != devices.len() {
             return Err(refuse("incomplete grant set"));
         }
         let lead = &specs[0];
-        let reader = HostPhysicalBridge::new(
-            lead.directory.clone(),
-            std::process::id(),
-            None,
-            CrossProcessTopologyKind::Discrete,
-        );
-        let lock = reader.lock_exclusive()?;
-        let snapshot = reader.snapshot_peers_locked(&lock)?;
+        if lead.directory.as_os_str().is_empty() || lead.parent_pid == 0 {
+            return Err(refuse("missing grant authority"));
+        }
+        let bridges: Vec<_> = devices
+            .iter()
+            .map(|d| {
+                Arc::new(HostPhysicalBridge::new(
+                    lead.directory.clone(),
+                    std::process::id(),
+                    Some(d.key.clone()),
+                    CrossProcessTopologyKind::Discrete,
+                ))
+            })
+            .collect();
+        let lock = bridges[0].lock_exclusive()?;
+        let snapshot = bridges[0].snapshot_peers_locked(&lock)?;
         let mut pinned = 0;
         for (i, spec) in specs.iter().enumerate() {
             if spec.directory != lead.directory
                 || spec.parent_pid != lead.parent_pid
-                || spec.device_key.as_ref() != Some(&keys[i])
-                || keys[..i].contains(&keys[i])
+                || spec.device_key.as_ref() != Some(&devices[i].key)
+                || devices[..i].iter().any(|prior| prior.key == devices[i].key)
+                || spec.parent_instance_id == 0
+                || spec.grant_id == 0
+                || devices[i].free > devices[i].total
+                || spec.authorized_bytes[0] > devices[i].free
+                || spec.authorized_bytes[1] > host_capacity
+                || snapshot
+                    .peers
+                    .iter()
+                    .any(|p| p.state.claim_grant == Some((spec.parent_instance_id, spec.grant_id)))
                 || !spec.strict_ceiling
                 || spec.unified_accel_authorized != 0
             {
@@ -251,25 +329,69 @@ impl ResourceLedger {
                         .find(|g| g.grant_id == spec.grant_id)
                 })
                 .ok_or_else(|| refuse("missing parent"))?;
-            let Some((parent, grant, count, pin)) = issued.device_set else {
+            let Some(member) = issued.device_set else {
                 return Err(refuse("scalar grant"));
             };
-            if (parent, grant, count) != (lead.parent_instance_id, lead.grant_id, specs.len())
+            if (
+                member.lead_instance,
+                member.lead_grant,
+                member.count,
+                member.index,
+            ) != (lead.parent_instance_id, lead.grant_id, specs.len(), i)
+                || (i == 0 && member.worker_pid != Some(std::process::id()))
                 || !issued.strict_ceiling
                 || issued.authorized_bytes != spec.authorized_bytes
                 || issued.device_key != spec.device_key
                 || issued.parent_backed_bytes != spec.authorized_bytes
-                || pin > spec.authorized_bytes[1]
+                || member.pinned > spec.authorized_bytes[1]
                 || (i != 0 && spec.authorized_bytes[1] != 0)
             {
                 return Err(refuse("grant set or amount mismatch"));
             }
-            pinned += pin;
+            pinned += member.pinned;
         }
-        Ok(pinned)
+
+        let mut ledgers = Vec::with_capacity(devices.len());
+        for (i, (device, claim)) in devices.iter().zip(specs).enumerate() {
+            let ledger = Arc::new(Self::discrete_with_device_snapshot(
+                device.total,
+                device.free,
+                0,
+                host_capacity,
+            ));
+            let bridge = &bridges[i];
+            {
+                let mut book = ledger.lock_book();
+                book.claim_grant = Some(claim);
+                book.set_member = true;
+                ledger.reconcile_external_with_peers_locked(
+                    &mut book,
+                    &snapshot,
+                    bridge.device_key(),
+                );
+                if let Err(err) =
+                    bridge.publish_state_locked(&lock, &ledger.local_physical_state_locked(&book))
+                {
+                    for previous in &bridges[..i] {
+                        previous
+                            .remove_claim_locked(&lock)
+                            .map_err(|e| refuse(&format!("{err:?}; claim rollback: {e}")))?;
+                    }
+                    return Err(err);
+                }
+            }
+            *ledger
+                .cross_process
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(bridge));
+            ledger.cross_process_active.store(true, Ordering::Release);
+            ledgers.push(ledger);
+        }
+        Ok((ledgers, pinned))
     }
 }
 
+#[cfg(test)]
 fn stage(dir: &std::path::Path, key: &str, capacity: u64, bytes: u64, host: u64) -> StageDemand {
     let ledger = Arc::new(ResourceLedger::discrete(capacity, host));
     ledger
@@ -321,27 +443,122 @@ fn device_set_admission_is_indivisible() {
     }
     stages[1].bytes = 10;
     let issue = || ResourceLedger::try_reserve_worker_set(&stages, 3, 3, 5);
+    use super::super::host_ledger::FAIL_PUBLICATION;
+    FAIL_PUBLICATION.set(2);
+    assert!(
+        issue()
+            .unwrap_err()
+            .describe()
+            .contains("injected publication failure")
+    );
+    assert_eq!(before(), empty);
+    for s in &stages {
+        assert_eq!(s.ledger.lock_book().next_grant_id, 1);
+    }
     let grants = issue().unwrap();
     let specs: Vec<_> = grants
         .iter()
         .map(IssuedWorkerGrantGuard::worker_grant_spec)
         .collect();
-    assert_eq!(ResourceLedger::check_worker_set(&specs, &keys).unwrap(), 3);
+    for (i, grant) in grants.iter().enumerate() {
+        assert_eq!(specs[i].commitment_version, 1);
+        assert_eq!(grant.reservation_version(), 0);
+        let mut expected = vec![CategoryCommitment {
+            domain: DiscreteDevice,
+            category: ExecutionWorkspace,
+            requirement_bytes: stages[i].bytes,
+            outstanding_credit_bytes: 0,
+        }];
+        if i == 0 {
+            expected.push(CategoryCommitment {
+                domain: HostRam,
+                category: StagingBuffers,
+                requirement_bytes: 6,
+                outstanding_credit_bytes: 0,
+            });
+        }
+        assert_eq!(grant.category_commitments(), expected);
+    }
+    let claim = |items: &[WorkerGrantSpec], keys: &[String]| {
+        let devices: Vec<_> = keys
+            .iter()
+            .map(|k| WorkerDevice {
+                key: k.clone(),
+                total: 100,
+                free: 100,
+            })
+            .collect();
+        ResourceLedger::claim_worker_set(&serde_json::to_string(items).unwrap(), &devices, 32)
+    };
+    assert!(claim(&specs, &keys).is_err());
+    grants[0]
+        .bind_worker_set(2, || Ok(std::process::id()))
+        .unwrap();
+    assert!(grants[0].bind_worker_set(2, || unreachable!()).is_err());
+    assert!(grants[0].update_budgets([99; 4], [99; 4], 0, 0).is_err());
+    let issued = before();
+    let scalar = ResourceLedger::discrete(100, 32);
+    assert!(
+        scalar
+            .attach_host_ledger(
+                dir.path().into(),
+                Some(keys[0].clone()),
+                Some(specs[0].clone())
+            )
+            .is_err()
+    );
+    assert!(claim(&specs[..1], &keys[..1]).is_err());
+    assert!(claim(&specs, &keys[..1]).is_err());
+    assert_eq!(before(), issued);
+    FAIL_PUBLICATION.set(2);
+    assert!(
+        claim(&specs, &keys)
+            .err()
+            .unwrap()
+            .describe()
+            .contains("injected publication failure")
+    );
+    assert_eq!(before(), issued);
+    let (children, pinned) = claim(&specs, &keys).unwrap();
+    assert_eq!(pinned, 3);
+    for child in &children {
+        assert_eq!(child.domain_headroom(DiscreteDevice), 10);
+    }
+    assert!(children[0].try_pin_staging(4).is_err());
+    assert!(children[1].try_pin_staging(1).is_err());
+    FAIL_PUBLICATION.set(1);
+    assert!(children[0].try_pin_staging(3).is_err());
+    let pin = children[0].try_pin_staging(3).unwrap();
+    assert!(children[0].try_pin_staging(1).is_err());
+    drop(pin);
+    drop(children[0].try_pin_staging(3).unwrap());
+    let claimed = before();
+    assert!(claim(&specs, &keys).is_err());
+    assert_eq!(before(), claimed);
+    drop(children);
+    assert_eq!(before(), issued);
     let mut bad = specs.clone();
     bad[1].authorized_bytes[0] += 1;
-    assert!(ResourceLedger::check_worker_set(&bad, &keys).is_err());
-    assert!(ResourceLedger::check_worker_set(&specs, &[keys[1].clone(), keys[0].clone()]).is_err());
+    assert!(claim(&bad, &keys).is_err());
+    assert!(claim(&specs, &[keys[1].clone(), keys[0].clone()]).is_err());
+    assert_eq!(before(), issued);
     assert_eq!(stages[0].ledger.domain_headroom(DiscreteDevice), 90);
     assert_eq!(stages[1].ledger.domain_headroom(DiscreteDevice), 20);
     assert_eq!(stages[1].ledger.domain_headroom(HostRam), 26);
     assert!(issue().unwrap_err().describe().contains("pin headroom"));
     let other = ResourceLedger::try_reserve_worker_set(&stages, 3, 2, 5).unwrap();
+    other[0].bind_worker_set(2, || Ok(u32::MAX)).unwrap();
+    let foreign: Vec<_> = other
+        .iter()
+        .map(IssuedWorkerGrantGuard::worker_grant_spec)
+        .collect();
+    assert!(claim(&foreign, &keys).is_err());
     bad[1] = other[1].worker_grant_spec();
-    assert!(ResourceLedger::check_worker_set(&bad, &keys).is_err());
+    assert!(claim(&bad, &keys).is_err());
     drop(other);
     drop(grants);
     assert_eq!(before(), empty);
-    assert!(ResourceLedger::check_worker_set(&specs, &keys).is_err());
+    assert!(claim(&specs, &keys).is_err());
     drop(issue().unwrap());
 
     // Race a different manager taking the same physical pools in reverse order.

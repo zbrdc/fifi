@@ -1,9 +1,10 @@
 //! Two-card accounting witness, not a model worker. Run only under a two-UUID lease.
 use super::*;
-use crate::family::mem::{HOST_LEDGER_WORKER_GRANT_ENV, canonical_gpu_device_key};
+use crate::family::mem::canonical_gpu_device_key;
 use crate::kernels::cuda::{
     CudaContext, device_present, record_device_test_passed, resident::row_scale::RowScaleCall,
 };
+use crate::server::supervisor::WorkerProcess;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
@@ -13,30 +14,36 @@ const PAGE: u64 = MIB;
 const HOST: u64 = 8 * MIB;
 const TEST: &str = "physical_worker_set_lifecycle";
 
-fn child(lead: WorkerGrantSpec) {
+fn child(raw: String) {
     let mut input = std::io::stdin().lock().lines();
-    let other: WorkerGrantSpec = serde_json::from_str(&input.next().unwrap().unwrap()).unwrap();
-    let specs = [lead, other];
+    assert!(
+        HostLedger::worker_grant_from_env().is_err(),
+        "a scalar reader must refuse the array"
+    );
     let contexts = [0, 1].map(|i| CudaContext::peer_storage_on(i).unwrap());
     let keys = contexts.each_ref().map(CudaContext::physical_device_key);
-    let mut reversed = keys.clone();
-    reversed.reverse();
-    assert!(ResourceLedger::check_worker_set(&specs, &reversed).is_err());
-    let pin = ResourceLedger::check_worker_set(&specs, &keys).unwrap();
-    assert_eq!(pin, PIN);
-    let ledgers = specs.each_ref().map(|g| {
-        let ledger = Arc::new(ResourceLedger::discrete(16 * MIB, HOST));
-        ledger
-            .attach_host_ledger(g.directory.clone(), g.device_key.clone(), Some(g.clone()))
-            .unwrap();
-        ledger
+    let mut devices = contexts.each_ref().map(|ctx| {
+        assert!(!ctx.is_integrated().unwrap());
+        let info = ctx.memory_info().unwrap();
+        WorkerDevice {
+            key: ctx.physical_device_key(),
+            total: info.total as u64,
+            free: info.free as u64,
+        }
     });
-    let owners = ledgers
-        .each_ref()
-        .map(|l| l.register_owner(ResourceOwnerKind::Engine, "set worker"));
+    devices.reverse();
+    assert!(ResourceLedger::claim_worker_set(&raw, &devices, HOST).is_err());
+    devices.reverse();
+    let (ledgers, pin) = ResourceLedger::claim_worker_set(&raw, &devices, HOST).unwrap();
+    assert!(
+        ResourceLedger::claim_worker_set(&raw, &devices, HOST).is_err(),
+        "live claim replay"
+    );
+    assert_eq!(pin, PIN);
+    let owners = [0, 1].map(|i| ledgers[i].register_owner(ResourceOwnerKind::Engine, "set worker"));
     let credits = [0, 1].map(|i| {
-        let bytes = specs[i].authorized_bytes[0];
-        assert_eq!(ledgers[i].domain_headroom(DiscreteDevice), bytes);
+        let bytes = ledgers[i].domain_headroom(DiscreteDevice);
+        assert!(matches!(bytes, 6_291_456 | 8_388_608));
         assert!(
             ledgers[i]
                 .try_reserve(owners[i], DiscreteDevice, ExecutionWorkspace, bytes + 1)
@@ -50,6 +57,10 @@ fn child(lead: WorkerGrantSpec) {
     let host = ledgers[0]
         .try_reserve(owners[0], HostRam, StagingBuffers, PAGE + pin)
         .unwrap();
+    assert!(ledgers[0].try_pin_staging(pin + 1).is_err());
+    assert!(ledgers[1].try_pin_staging(1).is_err());
+    let pin_guard = ledgers[0].try_pin_staging(pin).unwrap();
+    assert!(ledgers[0].try_pin_staging(1).is_err());
     let mut pageable = vec![0u8; PAGE as usize];
     let mut bounce = contexts
         .each_ref()
@@ -66,7 +77,6 @@ fn child(lead: WorkerGrantSpec) {
     );
     assert_eq!(bounce.iter().map(|b| b.len() as u64).sum::<u64>(), pin);
     let device_alloc = credits.map(LedgerReservation::commit);
-    ledgers[0].add_pinned_bytes(HostRam, StagingBuffers, pin);
     let host_alloc = host.commit();
     let streams = contexts.each_ref().map(|ctx| ctx.stream().unwrap());
     for i in 0..2 {
@@ -106,7 +116,7 @@ fn child(lead: WorkerGrantSpec) {
         assert!(pageable.as_chunks::<4>().0.iter().all(|w| *w == expected));
     }
     drop((bounce, pageable, buffers));
-    ledgers[0].sub_pinned_bytes(HostRam, StagingBuffers, pin);
+    drop(pin_guard);
     drop((host_alloc, device_alloc));
     println!("SET_DRAINED");
     std::io::stdout().flush().unwrap();
@@ -116,8 +126,8 @@ fn child(lead: WorkerGrantSpec) {
 #[test]
 #[ignore = "requires exactly two leased discrete GPU UUIDs"]
 fn physical_worker_set_lifecycle() {
-    if let Some(lead) = HostLedger::worker_grant_from_env().unwrap() {
-        return child(lead);
+    if let Some(raw) = HostLedger::worker_grant_raw().unwrap() {
+        return child(raw);
     }
     let visible = std::env::var("CUDA_VISIBLE_DEVICES").unwrap();
     let uuids: [&str; 2] = visible.split(',').collect::<Vec<_>>().try_into().unwrap();
@@ -174,19 +184,14 @@ fn physical_worker_set_lifecycle() {
         } else {
             format!("{},{}", uuids[1], uuids[0])
         };
-        let mut worker = Command::new(std::env::current_exe().unwrap())
-            .args([TEST, "--ignored", "--test-threads=1", "--nocapture"])
-            .env(
-                HOST_LEDGER_WORKER_GRANT_ENV,
-                grants[0].encoded_env().unwrap(),
-            )
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([TEST, "--ignored", "--test-threads=1", "--nocapture"])
             .env("CUDA_VISIBLE_DEVICES", &order)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stdout(Stdio::piped());
+        let mut process = WorkerProcess::spawn(&mut cmd, grants).unwrap();
+        let worker = &mut process.child;
         let mut stdin = worker.stdin.take().unwrap();
-        writeln!(stdin, "{}", grants[1].encoded_env().unwrap()).unwrap();
         let mut lines = BufReader::new(worker.stdout.take().unwrap())
             .lines()
             .map(Result::unwrap);
@@ -231,14 +236,11 @@ fn physical_worker_set_lifecycle() {
             assert!(!worker.wait().unwrap().success());
             assert_eq!(snapshot().peers.len(), 2);
             assert_eq!(stages[0].ledger.domain_headroom(HostRam), HOST - PAGE - PIN);
-            drop(grants);
         } else {
-            let retained = if mode == "orphan" {
-                drop(grants);
-                None
-            } else {
-                Some(grants)
-            };
+            if mode == "orphan" {
+                process.detach_grants_for_orphan_test();
+            }
+            let worker = &mut process.child;
             assert_eq!(stages[1].ledger.domain_headroom(HostRam), HOST - PAGE - PIN);
             for s in &stages {
                 assert_eq!(
@@ -270,14 +272,14 @@ fn physical_worker_set_lifecycle() {
                 assert_eq!(record.state.pinned_host_bytes, 0);
                 assert_eq!(record.state.outstanding_credits, [0; 4]);
             }
-            if retained.is_none() {
+            if mode == "orphan" {
                 drop(ResourceLedger::try_reserve_worker_set(&probe, 0, PIN, PIN).unwrap());
             }
             println!("SET_DRAINED mode={mode} child_alive=true pin_refused_before_drain=true");
             writeln!(stdin, "exit").unwrap();
             assert!(worker.wait().unwrap().success());
-            drop(retained);
         }
+        drop(process);
         assert_eq!(snapshot().peers.len(), 2);
         for s in &stages {
             assert_eq!(s.ledger.domain_headroom(HostRam), HOST);

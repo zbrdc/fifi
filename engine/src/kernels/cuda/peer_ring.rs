@@ -46,6 +46,7 @@ use crate::family::mem::HostFacts;
 use crate::family::mem::resource_cost::{HardwareClass, PcieLinkState, resolve_cuda_context_link};
 use crate::family::mem::resource_ledger::{
     CommittedAllocation, ResourceCategory, ResourceLedger, ResourceOwnerId, ResourceOwnerKind,
+    StagingPin,
 };
 use crate::kernels::cuda::DeviceRange;
 
@@ -302,7 +303,7 @@ struct HostStagingBuffers {
 /// before releasing commitments on drop.
 struct HostStaging {
     buffers: RefCell<HostStagingBuffers>,
-    ledger: Arc<ResourceLedger>,
+    pin: Option<StagingPin>,
     _owner: ResourceOwnerId,
     pinned_bytes: u64,
     host_alloc: Option<CommittedAllocation>,
@@ -339,6 +340,7 @@ impl HostStaging {
             )
             .map_err(|err| EngError::MemoryPlan(format!("peer ring device staging: {err}")))?;
 
+        let pin = ledger.try_pin_staging(budget.pinned_bytes)?;
         let cards = contexts.len();
         let mut src_stages = Vec::with_capacity(cards);
         for (source, row) in routes.iter().enumerate() {
@@ -388,11 +390,6 @@ impl HostStaging {
             .map_err(|(_, err)| {
                 EngError::MemoryPlan(format!("peer ring device staging commit: {err}"))
             })?;
-        ledger.add_pinned_bytes(
-            host_domain,
-            ResourceCategory::StagingBuffers,
-            budget.total_host_bytes,
-        );
         tracing::info!(
             operation = "peer_ring_host_staging",
             stage = "acquired",
@@ -405,9 +402,9 @@ impl HostStaging {
                 src_stages,
                 dst_edges,
             }),
-            ledger,
+            pin: Some(pin),
             _owner: owner,
-            pinned_bytes: budget.total_host_bytes,
+            pinned_bytes: budget.pinned_bytes,
             host_alloc: Some(host_alloc),
             dev_alloc: Some(dev_alloc),
         })
@@ -434,12 +431,7 @@ impl Drop for HostStaging {
             buffers.src_stages.clear();
             buffers.dst_edges.clear();
         }
-        let host_domain = self.ledger.canonical_host_domain();
-        self.ledger.sub_pinned_bytes(
-            host_domain,
-            ResourceCategory::StagingBuffers,
-            self.pinned_bytes,
-        );
+        drop(self.pin.take());
         drop(self.host_alloc.take());
         drop(self.dev_alloc.take());
         tracing::info!(

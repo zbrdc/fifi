@@ -1014,6 +1014,30 @@ struct ReservationBook {
     snapshot_unattributed_rss: [u64; PhysicalMemoryDomain::COUNT],
     issued_grants: BTreeMap<u64, IssuedGrantSpec>,
     claim_grant: Option<WorkerGrantSpec>,
+    set_member: bool,
+}
+
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) struct StagingPin {
+    ledger: Arc<ResourceLedger>,
+    bytes: u64,
+}
+
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+impl Drop for StagingPin {
+    fn drop(&mut self) {
+        let ledger = &self.ledger;
+        ledger.with_cross_process_book_lock(|cp, book| {
+            let _pub = ledger.publish_guard(book);
+            ledger.adjust_additive_locked(
+                book,
+                ledger.canonical_host_domain(),
+                ResourceCategory::StagingBuffers,
+                |s| s.pinned_bytes -= self.bytes,
+            );
+            ledger.publish_cross_process_best_effort(cp, book);
+        });
+    }
 }
 
 /// What the parent admitted for one category, and what it still owes it. Both are the parent's
@@ -1274,6 +1298,11 @@ impl IssuedWorkerGrantGuard {
                 .ok_or_else(|| {
                     EngError::BadRequest(format!("unknown worker grant {}", self.grant_id))
                 })?;
+            if prev.device_set.is_some() {
+                return Err(EngError::MemoryPlan(
+                    "cannot resize a single member of a worker set".into(),
+                ));
+            }
             if let Some(entry) = book.issued_grants.get_mut(&self.grant_id) {
                 entry.authorized_bytes = authorized_bytes;
                 entry.parent_backed_bytes = parent_backed_bytes;
@@ -1968,6 +1997,7 @@ impl ResourceLedger {
                 snapshot_unattributed_rss: [0; PhysicalMemoryDomain::COUNT],
                 issued_grants: BTreeMap::new(),
                 claim_grant: None,
+                set_member: false,
             }),
         }
     }
@@ -2062,14 +2092,13 @@ impl ResourceLedger {
             .saturating_sub(unified_accel_quar);
         let unified_accel_credits = self.unified_accel_reserved.load(Ordering::Relaxed);
         LocalPhysicalState {
-            #[cfg(test)]
             pinned_host_bytes: self.slots[self.canonical_host_domain().index()]
                 .iter()
                 .map(|s| s.pinned_bytes.load(Ordering::Relaxed))
                 .chain(
                     book.issued_grants
                         .values()
-                        .filter_map(|g| g.device_set.map(|set| set.3)),
+                        .filter_map(|g| g.device_set.map(|set| set.pinned)),
                 )
                 .fold(0, u64::saturating_add),
             healthy_backed_bytes,
@@ -2577,6 +2606,16 @@ impl ResourceLedger {
             .domain_headroom_with_cp_locked(cp, book, slot_dom)
             .unwrap_or(0);
         let net_extra = if let Some(entry) = book.issued_grants.get(&gid) {
+            if entry.device_set.is_some() {
+                return Err(ResourceReserveError {
+                    owner,
+                    domain,
+                    category,
+                    requested_bytes: total_requested_bytes,
+                    available_bytes: 0,
+                    reason: "cannot grow a single member of a worker set",
+                });
+            }
             let old_p = entry.parent_backed_bytes[slot_dom.index()];
             let child_sum = peer_snap.children_sum_for_grant(
                 bridge.instance_id(),
@@ -2928,6 +2967,11 @@ impl ResourceLedger {
                 peer_snap.peers.retain(|peer| peer.instance_id != prev_id);
             }
             let mut book = self.lock_book();
+            if book.set_member || book.issued_grants.values().any(|g| g.device_set.is_some()) {
+                return Err(EngError::MemoryPlan(
+                    "cannot reattach a worker set member".into(),
+                ));
+            }
             if let Some(grant) = claim_grant.as_ref().or(book.claim_grant.as_ref()) {
                 self.check_worker_grant_device(&new_bridge, grant.device_key.as_deref())?;
                 if grant.directory != new_bridge.directory() {
@@ -2943,7 +2987,8 @@ impl ResourceLedger {
                         && parent.pid == grant.parent_pid
                         && parent.device_key == grant.device_key
                         && parent.state.issued_grants.iter().any(|issued| {
-                            issued.grant_id == grant.grant_id
+                            issued.device_set.is_none()
+                                && issued.grant_id == grant.grant_id
                                 && issued.device_key == grant.device_key
                                 && issued.strict_ceiling == grant.strict_ceiling
                         })
@@ -3158,7 +3203,6 @@ impl ResourceLedger {
                 parent_backed_bytes: input.parent_backed_bytes,
                 unified_accel_authorized: input.unified_accel_authorized,
                 unified_accel_parent_backed: input.unified_accel_parent_backed,
-                #[cfg(test)]
                 device_set: None,
             };
             book.issued_grants.insert(grant_id, spec);
@@ -3293,7 +3337,6 @@ impl ResourceLedger {
                 parent_backed_bytes: parent_backed,
                 unified_accel_authorized: accel_backed,
                 unified_accel_parent_backed: accel_backed,
-                #[cfg(test)]
                 device_set: None,
             };
             book.issued_grants.insert(grant_id, spec);
@@ -4857,51 +4900,51 @@ impl ResourceLedger {
     }
 
     /// Domain-normalized additive increment of `pinned_bytes` (returns combined value).
-    #[cfg_attr(
-        not(all(feature = "native-cuda", target_os = "linux")),
-        allow(
-            dead_code,
-            reason = "CUDA host-staging ledger accounting compiles under native-cuda"
-        )
-    )]
-    #[inline]
-    pub(crate) fn add_pinned_bytes(
-        &self,
-        domain: PhysicalMemoryDomain,
-        category: ResourceCategory,
-        delta: u64,
-    ) -> u64 {
-        let mut book = self.lock_book();
-        let _pub = self.publish_guard(&book);
-        let slot_dom = self.slot_domain(domain);
-        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
-            slot.pinned_bytes = slot.pinned_bytes.saturating_add(delta);
+    /// Reserve the pinned subset before allocating buffers. The host reservation
+    /// already pays for the RAM; this guard only consumes the tighter pin allowance.
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) fn try_pin_staging(self: &Arc<Self>, bytes: u64) -> Result<StagingPin, EngError> {
+        self.with_cross_process_book_lock(|cp, book| {
+            let domain = self.canonical_host_domain();
+            let category = ResourceCategory::StagingBuffers;
+            if book.set_member {
+                let CrossProcessLock::Locked { bridge, guard } = cp else {
+                    return Err(EngError::MemoryPlan(
+                        "no live worker set pin authority".into(),
+                    ));
+                };
+                let state = self.local_physical_state_locked(book);
+                let available = bridge.snapshot_peers_locked(guard)?.headroom_for_self(
+                    bridge.instance_id(),
+                    bridge.device_key(),
+                    &state,
+                    book.claim_grant.as_ref(),
+                    CrossProcessPool::PinnedHost,
+                    u64::MAX,
+                    0,
+                    0,
+                );
+                if bytes > available {
+                    return Err(EngError::MemoryPlan(format!(
+                        "worker set pin headroom: requested={bytes}, available={available}"
+                    )));
+                }
+            }
+            let total = book.additive_slots[domain.index()][category.index()]
+                .pinned_bytes
+                .checked_add(bytes)
+                .ok_or_else(|| EngError::MemoryPlan("pin overflow".into()))?;
+            let _pub = self.publish_guard(book);
+            self.adjust_additive_locked(book, domain, category, |s| s.pinned_bytes = total);
+            if let Err(err) = self.publish_cross_process_locked(cp, book) {
+                self.adjust_additive_locked(book, domain, category, |s| s.pinned_bytes -= bytes);
+                return Err(err);
+            }
+            Ok(StagingPin {
+                ledger: Arc::clone(self),
+                bytes,
+            })
         })
-        .pinned_bytes
-    }
-
-    /// Domain-normalized additive decrement of `pinned_bytes` (returns combined value).
-    #[cfg_attr(
-        not(all(feature = "native-cuda", target_os = "linux")),
-        allow(
-            dead_code,
-            reason = "CUDA host-staging ledger accounting compiles under native-cuda"
-        )
-    )]
-    #[inline]
-    pub(crate) fn sub_pinned_bytes(
-        &self,
-        domain: PhysicalMemoryDomain,
-        category: ResourceCategory,
-        delta: u64,
-    ) -> u64 {
-        let mut book = self.lock_book();
-        let _pub = self.publish_guard(&book);
-        let slot_dom = self.slot_domain(domain);
-        self.adjust_additive_locked(&mut book, slot_dom, category, |slot| {
-            slot.pinned_bytes = slot.pinned_bytes.saturating_sub(delta);
-        })
-        .pinned_bytes
     }
 
     #[inline]
@@ -7939,9 +7982,7 @@ mod alloc_probe {
     }
 }
 
-// Not enabled for serving until the supervisor and specialist publication path qualify.
-#[cfg(test)]
-mod worker_set;
+pub(crate) mod worker_set;
 
 #[cfg(test)]
 mod tests {
@@ -8783,7 +8824,7 @@ mod tests {
 
     #[test]
     fn local_nvme_domain_pinned_host_bytes_and_host_ledger_promises_isolate_from_ram_vram_totals() {
-        let ledger = ResourceLedger::discrete(24 * GIB, 64 * GIB);
+        let ledger = Arc::new(ResourceLedger::discrete(24 * GIB, 64 * GIB));
         ledger.set_category(
             PhysicalMemoryDomain::DiscreteDevice,
             ResourceCategory::DenseWeights,
@@ -8808,16 +8849,7 @@ mod tests {
             ResourceCategory::StagingBuffers,
             128 * MIB,
         );
-        ledger.add_pinned_bytes(
-            PhysicalMemoryDomain::HostRam,
-            ResourceCategory::StagingBuffers,
-            64 * MIB,
-        );
-        ledger.sub_pinned_bytes(
-            PhysicalMemoryDomain::HostRam,
-            ResourceCategory::StagingBuffers,
-            64 * MIB,
-        );
+        drop(ledger.try_pin_staging(64 * MIB).unwrap());
         ledger.record_host_ledger_promises(512 * MIB);
 
         // Local NVMe budget accounting must stay isolated from RAM+VRAM effective_physical sums.
@@ -9033,12 +9065,15 @@ mod tests {
         let first_alloc = first_res
             .commit_bytes(32 * MIB, 32 * MIB, 32 * MIB)
             .expect("commit first staging");
+        let pin = ledger.try_pin_staging(32 * MIB).unwrap();
         assert_eq!(
-            ledger.add_pinned_bytes(
-                PhysicalMemoryDomain::HostRam,
-                ResourceCategory::StagingBuffers,
-                32 * MIB,
-            ),
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers
+                )
+                .pinned_bytes,
             32 * MIB
         );
 
@@ -9077,12 +9112,15 @@ mod tests {
             32 * MIB
         );
 
+        drop(pin);
         assert_eq!(
-            ledger.sub_pinned_bytes(
-                PhysicalMemoryDomain::HostRam,
-                ResourceCategory::StagingBuffers,
-                32 * MIB,
-            ),
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers
+                )
+                .pinned_bytes,
             0
         );
         drop(first_alloc);
