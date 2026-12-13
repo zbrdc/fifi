@@ -949,6 +949,25 @@ try {
             const real = res[name].bind(res);
             res[name] = () => { window.__fetchPending += 1; return real().finally(() => { window.__fetchPending -= 1; }); };
           }
+          // A body read as a stream (the status bar's metrics text is one) is pending from the
+          // reader it is read with until that reader is done, cancelled or released.
+          const body = res.body;
+          if (body !== null && typeof body.getReader === "function") {
+            const realGetReader = body.getReader.bind(body);
+            body.getReader = (...args) => {
+              const reader = realGetReader(...args);
+              const realRead = reader.read.bind(reader);
+              const realCancel = reader.cancel.bind(reader);
+              const realRelease = reader.releaseLock.bind(reader);
+              let open = true;
+              window.__fetchPending += 1;
+              const settle = () => { if (open) { open = false; window.__fetchPending -= 1; } };
+              reader.read = (...readArgs) => realRead(...readArgs).then((chunk) => { if (chunk.done) settle(); return chunk; }, (err) => { settle(); throw err; });
+              reader.cancel = (...cancelArgs) => { settle(); return realCancel(...cancelArgs); };
+              reader.releaseLock = (...releaseArgs) => { settle(); return realRelease(...releaseArgs); };
+              return reader;
+            };
+          }
           return res;
         }, (err) => { window.__fetchPending -= 1; throw err; });
       };
@@ -2277,6 +2296,17 @@ try {
   // Moving the pointer onto a row that is cut off by the edge of the list does not scroll the
   // list: the row under the pointer stays the row under the pointer, and a press chooses it.
   {
+    // The rows the list is to hold while the pointer is used: a sweep that carries them is
+    // taken in first, every answer after it is held until the press is over, and a sweep that
+    // is taken in meanwhile makes the scenario unsettled rather than a failure.
+    const SETTLED = { requests: [ROW, ROW2, ...FLOOD_ROWS], active: [{ ...ACTIVE, started_at_ms: liveStartedAt }] };
+    sweepBody = SETTLED;
+    parkTag = "pointer";
+    await takeParkedSweep("the settled rows before the pointer check");
+    sweepBody = null;
+    parkTag = null;
+    parkAll = true;
+    const readsAtStart = await evaluate("window.__boardReads");
     const { opened } = await openRequestList();
     await waitFor(() => evaluate("window.__rows('inspector-request').length > 100"), "the request list is long", 20000);
     const chosenBefore = await evaluate("window.__chosen('inspector-request')");
@@ -2303,9 +2333,12 @@ try {
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: target.x, y: target.y, button: "left", buttons: 0, clickCount: 1 });
     await sleep(300);
     const chosenAfter = await evaluate("window.__chosen('inspector-request')");
+    const readsAtEnd = await evaluate("window.__boardReads");
+    for (const held of parked.splice(0)) held.respond(200, "application/json", JSON.stringify(SETTLED));
+    parkAll = false;
     await evaluate(`window.__pick('inspector-request', ${JSON.stringify(chosenBefore)}); true`);
-    if (!opened || !target.cut) {
-      unsettle("moving the pointer onto a row cut off by the edge of the list does not scroll the list", JSON.stringify({ opened, target, moved, chosenAfter }));
+    if (!opened || !target.cut || readsAtEnd !== readsAtStart) {
+      unsettle("moving the pointer onto a row cut off by the edge of the list does not scroll the list", JSON.stringify({ opened, target, moved, chosenAfter, readsAtStart, readsAtEnd }));
     } else {
       check("moving the pointer onto a row cut off by the edge of the list does not scroll the list, and a press chooses that row",
         moved.scrollTop === target.scrollTop && moved.under === target.value && chosenAfter === target.value,
