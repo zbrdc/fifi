@@ -91,6 +91,17 @@ crate::family::switch_table::switch_table! {
     }
 }
 
+/// The environment name of the NVFP4 down-coop row, for the production policy's strict read
+/// through `env_switch::rollback_default_on`. The table keeps the name; nothing else repeats it.
+#[cfg(all(
+    feature = "native-cuda",
+    target_os = "linux",
+    target_pointer_width = "64"
+))]
+pub(crate) fn nvfp4_down_coop_name() -> &'static str {
+    TABLE[Switch::Nvfp4DownCoop as usize].1
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Switch, TABLE};

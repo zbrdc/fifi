@@ -119,7 +119,9 @@ pub(super) fn dense_group_policy() -> crate::kernels::cuda::resident::dense_gemv
     crate::kernels::cuda::resident::dense_gemv::DenseGroupPolicy {
         decode_split: Switch::DecodeSplit.on(),
         weight_visit: Switch::PrefillQ8Visit.on(),
-        nvfp4_down_coop: crate::env_switch::rollback_default_on(Switch::Nvfp4DownCoop.name()),
+        nvfp4_down_coop: crate::env_switch::rollback_default_on(
+            crate::family::inkling2::switches::nvfp4_down_coop_name(),
+        ),
     }
 }
 
