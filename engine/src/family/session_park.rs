@@ -4656,11 +4656,10 @@ impl Drop for FreelistSpillStore {
             let unlinked = if forced_fail {
                 false
             } else {
-                match std::fs::remove_file(&self.path) {
-                    Ok(()) => true,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-                    Err(_) => false,
-                }
+                crate::family::step::dormant_stage::remove_file_if_identity(
+                    &self.path,
+                    self.identity,
+                )
             };
             // Close our last slab file descriptors before releasing budget credits so kernel
             // blocks held by this unlinked inode are actually freed prior to returning headroom.
@@ -4708,8 +4707,11 @@ impl Drop for FreelistSpillStore {
                         budget.record_failed_unlink(&self.path, charge, self.identity);
                     }
                 }
-                let _ = crate::family::step::dormant_stage::record_unlink_obligation(
-                    dir, &self.path, file_bytes,
+                let _ = crate::family::step::dormant_stage::record_unlink_obligation_with_identity(
+                    dir,
+                    &self.path,
+                    file_bytes,
+                    self.identity,
                 );
             }
         }

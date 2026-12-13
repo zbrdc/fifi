@@ -4465,7 +4465,7 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
                     if identity_ok
                         && let Err(record) =
                             crate::family::step::dormant_stage::record_unlink_obligation_locked(
-                                &park_path, &path, bytes,
+                                &park_path, &path, bytes, identity,
                             )
                     {
                         report.errors.push(format!(

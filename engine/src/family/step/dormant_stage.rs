@@ -1051,7 +1051,19 @@ pub(crate) fn record_unlink_obligation(
     bytes: u64,
 ) -> Result<(), EngError> {
     let _lock = acquire_dir_sweep_lock(dir, "the unlink ledger")?;
-    record_unlink_obligation_locked(dir, path, bytes)
+    record_unlink_obligation_locked(dir, path, bytes, backing_identity(path).unwrap_or((0, 0)))
+}
+
+/// Records an obligation for the backing identity captured when the slab was opened. The
+/// caller must not derive identity from the path: a replacement may already be there.
+pub(crate) fn record_unlink_obligation_with_identity(
+    dir: &Path,
+    path: &Path,
+    bytes: u64,
+    identity: (u64, u64),
+) -> Result<(), EngError> {
+    let _lock = acquire_dir_sweep_lock(dir, "the unlink ledger")?;
+    record_unlink_obligation_locked(dir, path, bytes, identity)
 }
 
 /// [`record_unlink_obligation`] for a caller that already holds the directory sweep lock.
@@ -1059,10 +1071,11 @@ pub(crate) fn record_unlink_obligation_locked(
     dir: &Path,
     path: &Path,
     bytes: u64,
+    identity: (u64, u64),
 ) -> Result<(), EngError> {
+    ensure_no_unresolved_staging(dir)?;
     let ledger = dir.join(SLAB_UNLINK_LEDGER_FILE);
     let mut entries = read_unlink_ledger(&ledger)?;
-    let identity = backing_identity(path).unwrap_or((0, 0));
     if let Some(entry) = entries.iter_mut().find(|entry| entry.path == path) {
         if identity == (0, 0) || (entry.dev == identity.0 && entry.ino == identity.1) {
             entry.bytes = entry.bytes.max(bytes);
@@ -1119,6 +1132,7 @@ pub(crate) fn retry_unlink_obligations(
     use std::collections::HashMap;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
+    ensure_no_unresolved_staging(dir)?;
     let ledger = dir.join(SLAB_UNLINK_LEDGER_FILE);
     if !ledger.exists() {
         return Ok(0);
@@ -1129,9 +1143,10 @@ pub(crate) fn retry_unlink_obligations(
         return Ok(0);
     }
 
-    // The ledger is only a veto: discard every record that cannot name an owned slab directly
-    // inside `dir`. Such a record must never be able to select a path for deletion.
+    // The ledger is only a veto. Records outside this sweep's prefix are retained untouched:
+    // dropping them would let another store's orphan sweep delete a replacement they veto.
     let mut pending: HashMap<PathBuf, UnlinkObligation> = HashMap::new();
+    let mut kept: Vec<UnlinkObligation> = Vec::new();
     for entry in entries {
         let name_ok = entry
             .path
@@ -1140,6 +1155,8 @@ pub(crate) fn retry_unlink_obligations(
             .is_some_and(|name| is_owned_slab_name(name, sweep_prefixes));
         if entry.path.parent() == Some(dir) && name_ok {
             pending.insert(entry.path.clone(), entry);
+        } else {
+            kept.push(entry);
         }
     }
 
@@ -1222,7 +1239,6 @@ pub(crate) fn retry_unlink_obligations(
         }
     }
 
-    let mut kept = Vec::new();
     for (path, obligation) in pending {
         match std::fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1259,6 +1275,7 @@ pub(crate) fn unlink_obligation_identity(
 /// outside `dir`, fails closed so a purge cannot act on an unowned record.
 #[cfg(unix)]
 pub(crate) fn validate_unlink_ledger(dir: &Path) -> Result<(), EngError> {
+    ensure_no_unresolved_staging(dir)?;
     let ledger = dir.join(SLAB_UNLINK_LEDGER_FILE);
     if !ledger.exists() {
         return Ok(());
@@ -1282,6 +1299,36 @@ fn backing_identity(path: &Path) -> Option<(u64, u64)> {
     std::fs::metadata(path)
         .ok()
         .map(|meta| (meta.dev(), meta.ino()))
+}
+
+#[cfg(unix)]
+/// Refuses cleanup while an interrupted ledger publication left its staging file behind. The
+/// staging path is never truncated: an unresolved publication must be inspected, not overwritten.
+#[cfg(unix)]
+pub(crate) fn ensure_no_unresolved_staging(dir: &Path) -> Result<(), EngError> {
+    let staging = dir.join(SLAB_UNLINK_LEDGER_FILE).with_extension("tmp");
+    if staging.exists() {
+        return Err(EngError::Checkpoint(format!(
+            "the unlink ledger has an unresolved staging file {}",
+            staging.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Removes `path` only when it still names the open-time `identity`. A moved-aside original or a
+/// replacement at the same name is left untouched.
+#[cfg(unix)]
+pub(crate) fn remove_file_if_identity(path: &Path, identity: (u64, u64)) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    if identity == (0, 0) {
+        return false;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if (meta.dev(), meta.ino()) == identity => std::fs::remove_file(path).is_ok(),
+        _ => false,
+    }
 }
 
 #[cfg(unix)]
@@ -1343,8 +1390,7 @@ fn write_unlink_ledger(path: &Path, entries: &[UnlinkObligation]) -> Result<(), 
     let tmp = path.with_extension("tmp");
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&tmp)
         .map_err(|e| {
@@ -2272,11 +2318,7 @@ impl Drop for NvmeSpillFile {
         let unlinked = if forced_fail {
             false
         } else {
-            match std::fs::remove_file(&self.path) {
-                Ok(()) => true,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-                Err(_) => false,
-            }
+            remove_file_if_identity(&self.path, self.identity)
         };
         drop(self.direct_file.take());
         drop(self.file.take());
@@ -2303,7 +2345,12 @@ impl Drop for NvmeSpillFile {
                         self.identity,
                     );
                 }
-                let _ = record_unlink_obligation(dir, &self.path, file_bytes);
+                let _ = record_unlink_obligation_with_identity(
+                    dir,
+                    &self.path,
+                    file_bytes,
+                    self.identity,
+                );
             }
         }
     }
@@ -5181,10 +5228,9 @@ mod tests {
             "a ledger record must never select a path outside the spill directory"
         );
         assert!(
-            !root
-                .join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE)
+            root.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE)
                 .exists(),
-            "the unowned record is dropped"
+            "an out-of-scope record is retained as a veto, never used for deletion"
         );
     }
 
@@ -5297,6 +5343,108 @@ mod tests {
                 .exists(),
             "the veto stays until the path is absent"
         );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn drop_does_not_unlink_a_replacement_at_the_original_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("spill");
+        std::fs::create_dir_all(&root).expect("spill dir");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                .expect("owner-only spill dir");
+        }
+        let path = {
+            let spill = NvmeSpillFile::open(&root, 3, 4096).expect("spill");
+            let path = spill.path().to_path_buf();
+            let original = root.join("original-backing");
+            std::fs::rename(&path, &original).expect("move original");
+            std::fs::write(&path, vec![2u8; 64]).expect("replacement");
+            path
+        };
+        assert!(
+            path.exists(),
+            "drop must not unlink a replacement at the original slab name"
+        );
+        assert!(
+            root.join("original-backing").exists(),
+            "the original backing is left in place"
+        );
+        assert!(
+            root.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE)
+                .exists(),
+            "the obligation is recorded with the open-time identity"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interleaved_store_sweep_keeps_another_prefixes_veto() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("spill");
+        std::fs::create_dir_all(&root).expect("spill dir");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                .expect("owner-only spill dir");
+        }
+        let path = root.join("fifi-dormant-shared.slab");
+        std::fs::write(&path, vec![1u8; 16]).expect("original");
+        record_unlink_obligation(&root, &path, 16).expect("record");
+        std::fs::rename(&path, root.join("original-backing")).expect("move original");
+        std::fs::write(&path, vec![2u8; 32]).expect("replacement");
+
+        {
+            let _park =
+                crate::family::session_park::FreelistSpillStore::open(&root, 1024, Some(1024))
+                    .expect("freelist store");
+        }
+        let _dormant = NvmeSpillFile::open(&root, 4, 4096).expect("dormant store");
+        assert!(
+            path.exists(),
+            "another prefix's sweep must not drop the dormant veto"
+        );
+        assert!(
+            root.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE)
+                .exists(),
+            "the dormant veto survives the freelist sweep"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unresolved_ledger_staging_fails_closed_before_cleanup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("spill");
+        std::fs::create_dir_all(&root).expect("spill dir");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                .expect("owner-only spill dir");
+        }
+        let staging = root
+            .join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE)
+            .with_extension("tmp");
+        std::fs::write(&staging, b"interrupted publication").expect("staging");
+        let slab = root.join("fifi-dormant-live.slab");
+        std::fs::write(&slab, vec![3u8; 16]).expect("slab");
+
+        let err = match NvmeSpillFile::open(&root, 5, 4096) {
+            Ok(_) => panic!("an unresolved ledger publication must fail closed"),
+            Err(err) => err,
+        };
+        assert!(
+            err.describe().contains("unresolved staging"),
+            "unexpected error: {}",
+            err.describe()
+        );
+        assert_eq!(
+            std::fs::read(&staging).expect("staging still readable"),
+            b"interrupted publication",
+            "staging is never truncated"
+        );
+        assert!(slab.exists(), "cleanup did not run before the refusal");
     }
 }
 
