@@ -11539,6 +11539,95 @@ mod tests {
     }
 
     #[test]
+    fn cross_process_grant_identity_rejects_misdirected_parent_backing() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Some("cuda:pci:0000:01:00.0".to_owned());
+        let b = Some("cuda:pci:0000:02:00.0".to_owned());
+        let parent = Arc::new(ResourceLedger::discrete(8 * GIB, 16 * GIB));
+        parent
+            .attach_host_ledger(dir.path().into(), a.clone(), None)
+            .unwrap();
+        let owner = parent.register_owner(ResourceOwnerKind::Engine, "parent");
+        let device = PhysicalMemoryDomain::DiscreteDevice;
+        let host = PhysicalMemoryDomain::HostRam;
+        let demand = [
+            (device, ResourceCategory::DenseWeights, 3 * GIB),
+            (host, ResourceCategory::DenseWeights, GIB),
+        ];
+        let reserved =
+            parent.try_reserve_and_issue_worker_grant(owner, &demand, b.clone(), true, 1);
+        let issued = parent.issue_worker_grant(IssueWorkerGrantInput {
+            device_key: b,
+            authorized_bytes: [3 * GIB, GIB, 0, 0],
+            strict_ceiling: true,
+            ..Default::default()
+        });
+        assert!(
+            reserved.is_err() && issued.is_err(),
+            "wrong key accepted: reserve={}, issue={}",
+            reserved.is_ok(),
+            issued.is_ok()
+        );
+        assert_eq!(parent.domain_headroom(device), 8 * GIB);
+        assert_eq!(parent.domain_headroom(host), 16 * GIB);
+        let retry = parent
+            .try_reserve_and_issue_worker_grant(owner, &demand, a, true, 1)
+            .unwrap();
+        assert_eq!(retry.grant_id(), 1);
+        assert_eq!(parent.domain_headroom(device), 5 * GIB);
+        assert_eq!(parent.domain_headroom(host), 15 * GIB);
+        drop(retry);
+        assert_eq!(parent.domain_headroom(device), 8 * GIB);
+        assert_eq!(parent.domain_headroom(host), 16 * GIB);
+    }
+
+    #[test]
+    fn cross_process_grant_identity_rejects_wrong_device_before_child_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Some("cuda:pci:0000:01:00.0".to_owned());
+        let b = Some("cuda:pci:0000:02:00.0".to_owned());
+        let parent = Arc::new(ResourceLedger::discrete(8 * GIB, 16 * GIB));
+        parent
+            .attach_host_ledger(dir.path().into(), a.clone(), None)
+            .unwrap();
+        let owner = parent.register_owner(ResourceOwnerKind::Engine, "parent");
+        let device = PhysicalMemoryDomain::DiscreteDevice;
+        let grant = parent
+            .try_reserve_and_issue_worker_grant(
+                owner,
+                &[(device, ResourceCategory::DenseWeights, 3 * GIB)],
+                a.clone(),
+                false,
+                1,
+            )
+            .unwrap();
+        let child = Arc::new(ResourceLedger::discrete(4 * GIB, 16 * GIB));
+        let result = child.attach_host_ledger(
+            dir.path().into(),
+            b.clone(),
+            Some(grant.worker_grant_spec()),
+        );
+        assert!(
+            result.is_err(),
+            "wrong-device child attached with {} B headroom",
+            child.domain_headroom(device)
+        );
+        let mut relabeled = grant.worker_grant_spec();
+        relabeled.device_key = b.clone();
+        assert!(
+            child
+                .attach_host_ledger(dir.path().into(), b, Some(relabeled))
+                .is_err()
+        );
+        assert!(!child.has_cross_process_ledger());
+        assert!(!parent.has_cross_process_peers().unwrap());
+        child
+            .attach_host_ledger(dir.path().into(), a, Some(grant.worker_grant_spec()))
+            .unwrap();
+        assert!(parent.has_cross_process_peers().unwrap());
+    }
+
+    #[test]
     fn cross_process_discrete_races_grants_quarantine_and_dead_pid_reaping() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ledger_dir = dir.path().to_path_buf();
