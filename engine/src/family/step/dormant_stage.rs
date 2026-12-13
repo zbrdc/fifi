@@ -1133,6 +1133,9 @@ pub(crate) fn retry_unlink_obligations(
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     ensure_no_unresolved_staging(dir)?;
+    // A renamed directory keeps ledger records with the old full path. Refuse before any
+    // cleanup rather than letting the orphan sweep compare new paths against stale records.
+    validate_unlink_ledger(dir)?;
     let ledger = dir.join(SLAB_UNLINK_LEDGER_FILE);
     if !ledger.exists() {
         return Ok(0);
@@ -5219,9 +5222,9 @@ mod tests {
         std::fs::write(&outside, vec![7u8; 64]).expect("outside slab");
         record_unlink_obligation(&root, &outside, 64).expect("record");
         let _lock = acquire_dir_sweep_lock(&root, "test").expect("lock");
-        assert_eq!(
-            retry_unlink_obligations(&root, &["fifi-dormant-"]).expect("retry"),
-            0
+        assert!(
+            retry_unlink_obligations(&root, &["fifi-dormant-"]).is_err(),
+            "an out-of-directory record must fail closed before cleanup"
         );
         assert!(
             outside.exists(),
@@ -5445,6 +5448,45 @@ mod tests {
             "staging is never truncated"
         );
         assert!(slab.exists(), "cleanup did not run before the refusal");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn renamed_spill_directory_with_stale_ledger_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("spill");
+        std::fs::create_dir_all(&root).expect("spill dir");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                .expect("owner-only spill dir");
+        }
+        let path = root.join("fifi-dormant-rename.slab");
+        std::fs::write(&path, vec![1u8; 16]).expect("original");
+        record_unlink_obligation(&root, &path, 16).expect("record");
+        std::fs::rename(&path, root.join("original-backing")).expect("move original");
+        std::fs::write(&path, vec![2u8; 32]).expect("replacement");
+        let moved = dir.path().join("moved");
+        std::fs::rename(&root, &moved).expect("move directory");
+
+        let err = match NvmeSpillFile::open(&moved, 6, 4096) {
+            Ok(_) => panic!("a stale ledger must fail closed after a directory rename"),
+            Err(err) => err,
+        };
+        assert!(
+            err.describe().contains("outside"),
+            "unexpected error: {}",
+            err.describe()
+        );
+        assert!(
+            moved.join("fifi-dormant-rename.slab").exists(),
+            "the replacement is not swept under a stale ledger"
+        );
+        assert!(
+            moved
+                .join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE)
+                .exists(),
+            "the stale ledger is retained for inspection"
+        );
     }
 }
 

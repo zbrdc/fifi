@@ -3100,3 +3100,34 @@ fn purge_leaves_a_replacement_vetoed_by_the_ledger() {
         "the root lock stays while the park exists"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn purge_mismatch_publishes_the_preflight_identity() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("cache");
+    let park = root.join(HONEYCOMB_PARK_SUBDIR);
+    std::fs::create_dir_all(&park).expect("park");
+    let sweep_lock = park.join(SLAB_SWEEP_LOCK_FILE);
+    std::fs::write(&sweep_lock, b"").expect("sweep lock");
+    std::fs::set_permissions(&sweep_lock, std::fs::Permissions::from_mode(0o600))
+        .expect("sweep lock mode");
+    let slab = park.join("fifi-session-park-preflight.slab");
+    std::fs::write(&slab, vec![1u8; 16]).expect("original");
+    let meta = std::fs::symlink_metadata(&slab).expect("identity");
+    let identity = (meta.dev(), meta.ino());
+    std::fs::rename(&slab, root.join("original-backing")).expect("move original");
+    std::fs::write(&slab, vec![2u8; 32]).expect("replacement");
+
+    let result = remove_honeycomb_slab(&slab, identity, 16, &park);
+    assert!(result.is_err(), "a replacement is not removed");
+    assert!(slab.exists(), "the replacement survives");
+    assert_eq!(
+        crate::family::step::dormant_stage::unlink_obligation_identity(&park, &slab)
+            .expect("ledger"),
+        Some(identity),
+        "the preflight identity vetoes the replacement on the next purge"
+    );
+}

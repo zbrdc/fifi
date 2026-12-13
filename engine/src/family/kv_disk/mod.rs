@@ -4436,45 +4436,14 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
     if let Some(park) = honeycomb.take() {
         let HoneycombPurge { sweep, slabs } = park;
         for (path, file, bytes, identity) in slabs {
-            // Recheck the locked backing immediately before unlink. A replacement created after
-            // preflight is not ours to remove.
-            let identity_ok = std::fs::symlink_metadata(&path)
-                .map(|meta| {
-                    use std::os::unix::fs::MetadataExt;
-                    (meta.dev(), meta.ino()) == identity
-                })
-                .unwrap_or(false);
-            let removal = if identity_ok {
-                std::fs::remove_file(&path)
-            } else {
-                Err(std::io::Error::other("slab identity changed during purge"))
-            };
             drop(file);
-            match removal {
-                Ok(()) => {
+            match remove_honeycomb_slab(&path, identity, bytes, &park_path) {
+                Ok(true) => {
                     report.honeycomb_slabs += 1;
                     report.honeycomb_bytes += bytes;
                 }
-                Err(e) => {
-                    report
-                        .errors
-                        .push(format!("removing {}: {e}", path.display()));
-                    // The file still holds physical blocks. Publish the obligation while the
-                    // sweep lock is held; a publication failure is reported separately and never
-                    // replaces the per-file removal error.
-                    if identity_ok
-                        && let Err(record) =
-                            crate::family::step::dormant_stage::record_unlink_obligation_locked(
-                                &park_path, &path, bytes, identity,
-                            )
-                    {
-                        report.errors.push(format!(
-                            "recording the unlink obligation for {}: {}",
-                            path.display(),
-                            record.describe()
-                        ));
-                    }
-                }
+                Ok(false) => {}
+                Err(error) => report.errors.push(error),
             }
         }
         // Keep the sweep-lock inode and the directory: they remain the authoritative
@@ -4498,6 +4467,44 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
     let _ = std::fs::remove_file(dir.join(PROBE_CACHE_FILE));
     let _ = std::fs::remove_file(dir.join(LOCK_FILE));
     Ok(report)
+}
+
+/// Removes one locked Honeycomb slab only if the path still names the preflight identity. On a
+/// mismatch or removal failure it publishes the preflight identity in the ledger so the next
+/// purge vetoes a replacement. Returns `Ok(true)` when removed, `Ok(false)` when left alone.
+#[cfg(unix)]
+fn remove_honeycomb_slab(
+    path: &Path,
+    identity: (u64, u64),
+    bytes: u64,
+    park_path: &Path,
+) -> Result<bool, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let identity_ok = std::fs::symlink_metadata(path)
+        .map(|meta| (meta.dev(), meta.ino()) == identity)
+        .unwrap_or(false);
+    let removal = if identity_ok {
+        std::fs::remove_file(path)
+    } else {
+        Err(std::io::Error::other("slab identity changed during purge"))
+    };
+    match removal {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            let mut error = format!("removing {}: {e}", path.display());
+            // Publish the preflight identity even when the path now names a replacement.
+            if let Err(record) = crate::family::step::dormant_stage::record_unlink_obligation_locked(
+                park_path, path, bytes, identity,
+            ) {
+                error.push_str(&format!(
+                    "; recording the unlink obligation: {}",
+                    record.describe()
+                ));
+            }
+            Err(error)
+        }
+    }
 }
 
 /// A validated Honeycomb slab directory held for purge. The sweep-lock file is deliberately left
