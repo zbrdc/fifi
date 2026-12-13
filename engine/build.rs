@@ -528,6 +528,7 @@ fn build_cuda() {
         "CXX",
         "FIFI_CUDA_DEVICE_DEBUG",
         "FIFI_CUDA_LINEINFO",
+        "FIFI_CUDA_RDC",
         "INFERENCE_CUDA_ARCHS",
         "PATH",
     ] {
@@ -557,7 +558,6 @@ fn build_cuda() {
         .flag("-std=c++17")
         .include("src/kernels/cuda/native")
         .include("vendor/xavier-qwen/src")
-        .files(CUDA_SOURCES)
         .warnings_into_errors(true);
     device_code_profile(&mut build);
     // The fault entry points exist only in builds that qualify fault handling.
@@ -611,12 +611,124 @@ fn build_cuda() {
     // then the runtime; the Xavier lib-test link failed with undefined cudart symbols when the
     // runtime came first.
     build_sparse_fast_math(&archs);
-    build.compile("inference_cuda_native");
+    compile_cuda_archive(&mut build, CUDA_SOURCES, "inference_cuda_native");
     if let Some(ref fp) = cuda_fp {
         record_native_archives("fifi_cuda_native", &cuda_archives, fp);
     }
     write_native_mode("fifi_cuda_native", "compiled");
     toolkit.link_static_cudart();
+}
+
+/// Whether to force legacy relocatable device code (`--device-c` + `--device-link`).
+///
+/// Default off: every CUDA translation unit in this crate is self-contained (zero cross-TU
+/// `__device__` calls or symbols), so whole-program `nvcc -c` lets `ptxas` inline and optimize
+/// across the full TU without RDC register caps or spills, and skips the archive-wide
+/// `--device-link` pass. Set `FIFI_CUDA_RDC=1` (or `true`/`on`) to roll back to `cc`'s default
+/// multi-file `--device-c` + `--device-link` path.
+fn cuda_rdc_enabled() -> bool {
+    matches!(
+        std::env::var("FIFI_CUDA_RDC").as_deref(),
+        Ok("1" | "true" | "on")
+    )
+}
+
+/// Compiles `sources` into static archive `lib<lib_name>.a`.
+///
+/// When `FIFI_CUDA_RDC` is unset/off, compiles each `.cu` translation unit in whole-program mode
+/// (`nvcc -c`, without `cc`'s automatic `--device-c` for multi-file builds) using the exact
+/// compiler, flags, defines, includes, and environment resolved by `cc::Build`, bounded by Cargo's
+/// `NUM_JOBS`, then archives the resulting objects in exact `sources` order through `cc::Build`
+/// without invoking `--device-link`.
+fn compile_cuda_archive(build: &mut cc::Build, sources: &[&str], lib_name: &str) {
+    if cuda_rdc_enabled() {
+        build.files(sources);
+        build.compile(lib_name);
+        return;
+    }
+    let tool = build.get_compiler();
+    let out_dir = out_dir_path().expect("cargo sets OUT_DIR");
+    let wp_dir = out_dir.join("cuda_wp").join(lib_name);
+    std::fs::create_dir_all(&wp_dir)
+        .unwrap_or_else(|error| panic!("native-cuda: cannot create {}: {error}", wp_dir.display()));
+
+    let objs: Vec<std::path::PathBuf> = sources
+        .iter()
+        .map(|src| {
+            let mut h = Sha256::new();
+            h.update(src.as_bytes());
+            let digest = h.finish_hex();
+            let stem = std::path::Path::new(src)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unit");
+            wp_dir.join(format!("{}-{stem}.o", &digest[..16]))
+        })
+        .collect();
+
+    let jobs = std::env::var("NUM_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, sources.len().max(1));
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| {
+                loop {
+                    if failed.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= sources.len() {
+                        return;
+                    }
+                    let src = sources[idx];
+                    let obj = &objs[idx];
+                    let mut cmd = tool.to_command();
+                    cmd.arg("-c").arg("-o").arg(obj).arg(src);
+                    match cmd.output() {
+                        Ok(out) if out.status.success() => {}
+                        Ok(out) => {
+                            failed.store(true, std::sync::atomic::Ordering::Release);
+                            let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(format!(
+                                    "native-cuda: whole-program compile failed for `{src}` ({}):\nstdout:\n{}\nstderr:\n{}",
+                                    out.status,
+                                    String::from_utf8_lossy(&out.stdout),
+                                    String::from_utf8_lossy(&out.stderr),
+                                ));
+                            }
+                            return;
+                        }
+                        Err(error) => {
+                            failed.store(true, std::sync::atomic::Ordering::Release);
+                            let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(format!(
+                                    "native-cuda: cannot spawn nvcc for `{src}`: {error}"
+                                ));
+                            }
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(msg) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        panic!("{msg}");
+    }
+
+    let mut archive = cc::Build::new();
+    archive.cuda(true).cudart("none").objects(&objs);
+    archive.compile(lib_name);
 }
 
 /// Device code is compiled the same way in every cargo profile. `cc` adds nvcc's `-G` to a debug
@@ -659,13 +771,16 @@ fn build_sparse_fast_math(archs: &[String]) {
         .cudart("none")
         .flag("-std=c++17")
         .include("src/kernels/cuda/native")
-        .files(SPARSE_FAST_MATH_SOURCES)
         .flag("-use_fast_math")
         .flag("--extended-lambda")
         .warnings_into_errors(true);
     device_code_profile(&mut sparse);
     gencode(&mut sparse, archs);
-    sparse.compile("inference_cuda_sparse_fast_math");
+    compile_cuda_archive(
+        &mut sparse,
+        SPARSE_FAST_MATH_SOURCES,
+        "inference_cuda_sparse_fast_math",
+    );
 }
 
 /// One CUDA toolkit: the `nvcc` that compiles and the root whose runtime links.
@@ -1162,6 +1277,7 @@ fn cuda_native_fingerprint(toolkit: &CudaToolkit, archs: &[String]) -> Option<St
         "CRATE_CC_NO_DEFAULTS",
         "FIFI_CUDA_DEVICE_DEBUG",
         "FIFI_CUDA_LINEINFO",
+        "FIFI_CUDA_RDC",
         "INFERENCE_NATIVE_COVERAGE",
         "CARGO_FEATURE_CUDA_FAULT_QUALIFICATION",
         "CARGO_FEATURE_CUDA_Q8_REFERENCE",
