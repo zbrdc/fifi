@@ -1310,6 +1310,9 @@ impl ResidencyManager {
             else {
                 return Err(format!("unknown managed engine {target_id}"));
             };
+            if self.policy.max_resident > 1 || self.ledger.has_cross_process_ledger() {
+                super::admission::check_scalar_worker_device_set(&target_engine)?;
+            }
             inner.switching_target = Some(target_id.to_string());
             let mut dead_victims = Vec::new();
             for slot in &mut inner.slots {
@@ -5485,6 +5488,75 @@ httpd.serve_forever()
                 total_mib,
             })
         })
+    }
+
+    #[tokio::test]
+    async fn scalar_worker_refuses_multi_device_before_draining_the_resident() {
+        if !python3_available() {
+            eprintln!(
+                "SKIPPED scalar_worker_refuses_multi_device_before_draining_the_resident: no python3 in PATH"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let vram_dir = dir.path().join("vram");
+        let script = write_vram_tracked_mock_worker(
+            dir.path(),
+            &vram_dir,
+            r#"{"resident": 512}"#,
+            None,
+            None,
+        );
+        let path = dir.path().join("front.json");
+        std::fs::write(
+            &path,
+            json!({
+                "listen": "127.0.0.1:0",
+                "api_key_env": "ENGINESRV_KEY",
+                "residency": {"max_resident": 1},
+                "engines": [
+                    {"id": "resident", "family": "fake", "model_dir": dir.path(), "tokenizer_dir": dir.path()},
+                    {
+                        "id": "paired",
+                        "family": "qwen3_6_35b_a3b",
+                        "model_dir": dir.path().join("no-checkpoint"),
+                        "tokenizer_dir": dir.path(),
+                        "qwen36": {"cuda_devices": [0, 1], "capture": false}
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let config = Config::from_file(&path).unwrap();
+        let manager = Arc::new(
+            ResidencyManager::from_config_with_host_ledger_dir(
+                &config,
+                config.residency.clone().unwrap(),
+                Some(script),
+                make_vram_dir_probe(vram_dir, 1000, 24576),
+                dir.path().join("ledger"),
+            )
+            .unwrap(),
+        );
+        drop(manager.ensure_resident("resident").await.unwrap());
+        let before = manager.resource_ledger_arc().snapshot();
+        let refusal = manager
+            .ensure_resident("paired")
+            .await
+            .err()
+            .expect("unsupported worker");
+        let (_, status) = manager.snapshot();
+        assert_eq!(status.resident_engines, ["resident"], "{refusal:?}");
+        assert!(
+            refusal
+                .message
+                .contains("requires per-device worker grants"),
+            "{refusal:?}"
+        );
+        let after = manager.resource_ledger_arc().snapshot();
+        assert_eq!(before.effective_physical, after.effective_physical);
+        drop(manager.ensure_resident("resident").await.unwrap());
     }
 
     #[tokio::test]

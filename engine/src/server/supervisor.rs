@@ -401,6 +401,10 @@ impl WorkerSupervisor {
         if let Some((ledger, backend)) = self.resolve_ledger()?
             && ledger.has_cross_process_ledger()
         {
+            config
+                .engines
+                .iter()
+                .try_for_each(super::admission::check_scalar_worker_device_set)?;
             let demand = super::admission::plan_runtime_memory_demand(&config.engines[0])?;
             let dev_domain = ledger.canonical_device_domain();
             let host_domain = ledger.canonical_host_domain();
@@ -2096,6 +2100,45 @@ mod tests {
             "a front with its switch off forwarded a receipt"
         );
     }
+
+    #[test]
+    fn scalar_worker_refuses_multi_device_before_reservations_or_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("front.json");
+        std::fs::write(
+            &config_path,
+            json!({
+                "listen": "127.0.0.1:0",
+                "api_key_env": "ENGINESRV_KEY",
+                "engines": [{
+                    "id": "paired",
+                    "family": "qwen3_6_35b_a3b",
+                    "model_dir": dir.path().join("no-checkpoint"),
+                    "tokenizer_dir": dir.path(),
+                    "qwen36": {"cuda_devices": [0, 1], "capture": false}
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ledger = Arc::new(ResourceLedger::discrete(512 * MIB_BYTES, 512 * MIB_BYTES));
+        let supervisor = WorkerSupervisor::with_worker_binary(dir.path().join("no-worker"))
+            .with_ledger(Arc::clone(&ledger))
+            .with_host_ledger_dir(dir.path().join("ledger"));
+        let config = Config::from_file(&config_path).unwrap();
+        let err = supervisor.spawn("paired", config, None).unwrap_err();
+        assert!(err.contains("requires per-device worker grants"), "{err}");
+        assert!(!supervisor.contains("paired"));
+        assert_eq!(
+            ledger.domain_headroom(ledger.canonical_device_domain()),
+            512 * MIB_BYTES
+        );
+        assert_eq!(
+            ledger.domain_headroom(ledger.canonical_host_domain()),
+            512 * MIB_BYTES
+        );
+    }
+
 
     #[tokio::test]
     async fn supervisor_reserves_enforces_strict_grants_and_cleans_dead_workers() {

@@ -315,6 +315,24 @@ pub(crate) fn resolved_checkpoint_files(engine: &EngineConfig) -> Result<Vec<Pat
     Ok(plan_runtime_memory_demand(engine)?.referenced_files)
 }
 
+/// Refuses explicit multi-device CUDA plans at callers that can fund only a scalar device pool.
+pub(super) fn check_scalar_worker_device_set(engine: &EngineConfig) -> Result<(), String> {
+    if matches!(
+        engine.family.as_str(),
+        qwen36::factory::FAMILY | qwen36::factory::DENSE_FAMILY
+    ) && let Some(devices) = engine.qwen36.as_ref().and_then(|q| q.cuda_devices.as_ref())
+        && devices.len() > 1
+    {
+        return Err(refuse_plan(
+            engine,
+            format!(
+                "cuda_devices {devices:?} requires per-device worker grants; scalar worker admission cannot fund the device set"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Resolves checkpoint shards via the active family's loader rules and computes its
 /// runtime device memory demand before spawning a worker process.
 pub(crate) fn plan_runtime_memory_demand(
