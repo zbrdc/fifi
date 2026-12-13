@@ -2473,55 +2473,122 @@ mod tests {
         assert_eq!(step.device().host_logits, 3);
     }
 
+    struct KeyedFakeDevice {
+        key: String,
+        bounds: Option<(u64, u64, u64)>,
+    }
+    impl DeviceStep for KeyedFakeDevice {
+        const OPERATION: &'static str = "keyed_fake";
+        fn feed_rows(&mut self, _tokens: &[u32], _pos: usize) -> Result<(), EngError> {
+            Ok(())
+        }
+        fn takes_tokens(&self) -> bool {
+            false
+        }
+        fn decode_token(
+            &mut self,
+            _token: u32,
+            _pos: usize,
+            _sampler_vocab: usize,
+        ) -> Result<u32, EngError> {
+            Ok(0)
+        }
+        fn reset(&mut self) -> Result<(), EngError> {
+            Ok(())
+        }
+        fn reset_running(&mut self) -> Result<(), EngError> {
+            Ok(())
+        }
+        fn kept_bytes(&self) -> u64 {
+            0
+        }
+        fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+            Ok(Kept {
+                rows,
+                parts: Vec::new(),
+            })
+        }
+        fn put_back(&mut self, _kept: &Kept) -> Result<(), EngError> {
+            Ok(())
+        }
+        fn device_memory_bounds(&self) -> Option<(u64, u64, u64)> {
+            self.bounds
+        }
+        fn device_ledger_key(&self) -> Option<String> {
+            Some(self.key.clone())
+        }
+    }
+
+    #[test]
+    fn wrong_worker_grant_fails_stepper_construction() {
+        use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
+        use crate::family::mem::{HOST_LEDGER_WORKER_GRANT_ENV, HostLedger};
+        let a = "cuda:pci:0000:01:00.0";
+        let b = "cuda:pci:0000:02:00.0";
+        let device = PhysicalMemoryDomain::DiscreteDevice;
+        let capacity = 4 << 30;
+        if let Some(spec) = HostLedger::worker_grant_from_env().unwrap() {
+            assert_eq!(spec.device_key.as_deref(), Some(a));
+            let make = |key: &str| {
+                Ok::<_, EngError>(DeviceStepper::over(KeyedFakeDevice {
+                    key: key.to_owned(),
+                    bounds: Some((capacity, capacity, 0)),
+                }))
+            };
+            let host = ResourceLedger::host_arc();
+            assert!(host.has_cross_process_ledger());
+            assert!(
+                matches!(make(b), Err(EngError::MemoryPlan(message)) if message.contains("worker grant device"))
+            );
+            let step = make(a).unwrap();
+            assert!(step.ledger.has_cross_process_ledger());
+            assert_eq!(step.ledger.domain_capacity(device), capacity);
+            return;
+        }
+
+        // Isolate the grant environment from other libtest threads.
+        let dir = tempfile::tempdir().unwrap();
+        let parent = Arc::new(ResourceLedger::discrete(capacity, capacity));
+        parent
+            .attach_host_ledger(dir.path().into(), Some(a.into()), None)
+            .unwrap();
+        let peer = ResourceLedger::discrete(capacity, capacity);
+        peer.attach_host_ledger(dir.path().into(), Some(b.into()), None)
+            .unwrap();
+        let owner = parent.register_owner(ResourceOwnerKind::Engine, "parent");
+        let grant = parent
+            .try_reserve_and_issue_worker_grant(
+                owner,
+                &[(device, ResourceCategory::DenseWeights, 1 << 30)],
+                Some(a.into()),
+                false,
+                1,
+            )
+            .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "family::step::stepper::tests::wrong_worker_grant_fails_stepper_construction",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env_remove("FIFI_HOST_LEDGER")
+            .env(HOST_LEDGER_WORKER_GRANT_ENV, grant.encoded_env().unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+            "child: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(peer.domain_headroom(device), capacity);
+    }
+
     #[test]
     fn shared_device_steppers_share_ledger_serialize_concurrent_reserves_and_clean_on_drop() {
         use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
-        struct KeyedFakeDevice {
-            key: String,
-            bounds: Option<(u64, u64, u64)>,
-        }
-        impl DeviceStep for KeyedFakeDevice {
-            const OPERATION: &'static str = "keyed_fake";
-            fn feed_rows(&mut self, _tokens: &[u32], _pos: usize) -> Result<(), EngError> {
-                Ok(())
-            }
-            fn takes_tokens(&self) -> bool {
-                false
-            }
-            fn decode_token(
-                &mut self,
-                _token: u32,
-                _pos: usize,
-                _sampler_vocab: usize,
-            ) -> Result<u32, EngError> {
-                Ok(0)
-            }
-            fn reset(&mut self) -> Result<(), EngError> {
-                Ok(())
-            }
-            fn reset_running(&mut self) -> Result<(), EngError> {
-                Ok(())
-            }
-            fn kept_bytes(&self) -> u64 {
-                0
-            }
-            fn keep(&self, rows: usize) -> Result<Kept, EngError> {
-                Ok(Kept {
-                    rows,
-                    parts: Vec::new(),
-                })
-            }
-            fn put_back(&mut self, _kept: &Kept) -> Result<(), EngError> {
-                Ok(())
-            }
-            fn device_memory_bounds(&self) -> Option<(u64, u64, u64)> {
-                self.bounds
-            }
-            fn device_ledger_key(&self) -> Option<String> {
-                Some(self.key.clone())
-            }
-        }
-
         // Unprobed device_memory_bounds == None stays fail-closed (0 device capacity).
         let unprobed = DeviceStepper::over(FakeDevice::default());
         let unprobed_ledger = unprobed.resource_ledger_arc().unwrap();
