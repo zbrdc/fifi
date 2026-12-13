@@ -208,7 +208,10 @@ export class RequestBoard {
         // is kept apart from that row, under a key of its own, and stays under that key for as
         // long as the server lists it.
         let apart = this.ambiguous.get(id);
-        if (apart === undefined) {
+        const kept = apart === undefined ? undefined : this.entries.get(apart);
+        if (apart === undefined || (kept !== undefined && kept.recent !== null)) {
+          // A row kept apart under this id that has finished stays as it is: a row that may be
+          // its own in-flight row is kept apart from it, under a key of its own.
           this.synthetic += 1;
           apart = `~${id}#${this.synthetic}`;
           this.ambiguous.set(id, apart);
@@ -238,16 +241,17 @@ export class RequestBoard {
       const before = this.entries.get(id);
       const apart = this.ambiguous.get(id);
       const held = apart === undefined ? undefined : this.entries.get(apart);
-      // Nothing is retained under the id, and the row kept apart under it is this same request:
-      // the row keeps the key it was shown under for as long as the server lists it, so that a
-      // reader who chose it does not lose it. Its finished row joins it under that key. Any
-      // other row kept apart under the id is left to be lost like any request the server no
-      // longer lists.
-      if (before === undefined && apart !== undefined && held !== undefined && held.state === "active" && held.recent === null
+      // Nothing is retained under the id, and the row kept apart under it is this same request,
+      // listed again after a sweep that did not carry it or that failed: the row keeps the key
+      // it was shown under, so that a reader who chose it does not lose it. Its finished row
+      // joins it under that key. Any other row kept apart under the id is left to be lost like
+      // any request the server no longer lists.
+      if (before === undefined && apart !== undefined && held !== undefined && (held.state === "active" || held.state === "lost") && held.recent === null
         && held.activeIdentity !== null && held.activeIdentity === identityOf(row)
         && (startedOf(row) === null || held.startMs === null || startedOf(row) === held.startMs)) {
         this.entries.set(apart, {
           ...held,
+          state: "active",
           active: row,
           activeIdentity: identityOf(row),
           startMs: startedOf(row) ?? held.startMs,
@@ -321,15 +325,15 @@ export class RequestBoard {
       // longer a question the page answers about a row in flight.
       this.entries.set(entry.key, { ...entry, state: "lost", active: null, mayBeKey: null });
     }
-    // An id is no longer kept apart once no sweep carries a row under it that could be the
-    // finished request's own row.
+    // An id is no longer kept apart once the row kept apart under it is no longer retained.
     for (const id of [...this.ambiguous.keys()]) {
       if (ambiguous.has(id) || keptApart.has(id)) continue;
       const apart = this.ambiguous.get(id);
-      // The mapping outlives the finished row it was made for while the row kept apart is still
-      // carried by the server, in flight or finished: a finished row the server sends again is
-      // that entry's own row, and a row under the id with another start time is another run.
-      if (apart !== undefined && seen.has(apart)) continue;
+      // The mapping outlives the finished row it was made for while the row kept apart is
+      // retained, in flight, finished or lost, and through a sweep that failed: a row the server
+      // sends again under that id is that entry's own row unless it is another run, and is
+      // judged against it.
+      if (apart !== undefined && this.entries.has(apart)) continue;
       this.ambiguous.delete(id);
     }
 
@@ -350,7 +354,6 @@ export class RequestBoard {
     for (const entry of [...this.entries.values()]) {
       if (entry.state === "active") this.entries.set(entry.key, { ...entry, state: "lost", active: null, mayBeKey: null });
     }
-    this.ambiguous.clear();
     this.prune(at);
     this.activeKeys = [];
     this.recentKeys = [];
