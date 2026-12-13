@@ -50,6 +50,18 @@ mod serve;
 #[cfg(target_pointer_width = "64")]
 mod switches;
 
+/// The dense matvec policy the production CUDA context takes, for tests outside this module.
+#[cfg(all(
+    test,
+    feature = "native-cuda",
+    target_os = "linux",
+    target_pointer_width = "64"
+))]
+pub(crate) fn production_dense_group_policy()
+-> crate::kernels::cuda::resident::dense_gemv::DenseGroupPolicy {
+    cuda_projection::dense_group_policy()
+}
+
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use cpu_forward::CpuForward;
 #[cfg(target_pointer_width = "64")]

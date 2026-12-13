@@ -1293,17 +1293,12 @@ fn dense_gemv_fp_tc_matches_fp64_reference_and_sentinels() {
     }
 }
 
-/// The split decode path's cooperative NVFP4 down projection is bit-identical to the per-warp
-/// kernel on the served Inkling shape: eight rows, a 2304 x 1152 expert, eight device picks.
-#[test]
-fn nvfp4_down_coop_matches_the_per_warp_kernel_bit_for_bit() {
+/// One NVFP4 expert call at the guarded geometry (eight rows, a 2304 x 1152 expert, eight
+/// device picks) with `nvfp4_down_coop` set as asked; the result bytes.
+fn nvfp4_down_coop_call(rig: &Rig, down_coop: bool) -> Vec<u8> {
     use super::{GgufMoeCall, GgufMoePicks, GgufMoeShape, GgufMoeWeights};
     use crate::weights::GgufType;
 
-    if !testkit::device_present("nvfp4_down_coop_matches_the_per_warp_kernel_bit_for_bit") {
-        return;
-    }
-    let rig = Rig::new();
     let shape = GgufMoeShape {
         hidden: 2304,
         middle: 1152,
@@ -1362,41 +1357,49 @@ fn nvfp4_down_coop_matches_the_per_warp_kernel_bit_for_bit() {
         &sentinel(shape.scratch_bytes(picks.len()).unwrap()),
         0,
     );
-    let run = |down_coop| {
-        rig.ctx.set_dense_group_policy(super::DenseGroupPolicy {
-            decode_split: true,
-            nvfp4_down_coop: down_coop,
-            ..super::DenseGroupPolicy::default()
-        });
-        let y = Padded::new(&rig.ctx, &sentinel(hidden * 4), 0);
-        rig.ctx
-            .gguf_moe(
-                &rig.stream,
-                GgufMoeCall {
-                    shape,
-                    caps,
-                    dtypes,
-                    picks: GgufMoePicks::Device {
-                        count: picks.len(),
-                        ids: ids.all(),
-                        weights: weights.all(),
-                        scales: [scales[0].all(), scales[1].all()],
-                    },
-                    weights: GgufMoeWeights::Stacks([w[0].all(), w[1].all()]),
-                    x: x.all(),
-                    scratch: scratch.all(),
-                    y: y.all(),
+    rig.ctx.set_dense_group_policy(super::DenseGroupPolicy {
+        decode_split: true,
+        nvfp4_down_coop: down_coop,
+        ..super::DenseGroupPolicy::default()
+    });
+    let y = Padded::new(&rig.ctx, &sentinel(hidden * 4), 0);
+    rig.ctx
+        .gguf_moe(
+            &rig.stream,
+            GgufMoeCall {
+                shape,
+                caps,
+                dtypes,
+                picks: GgufMoePicks::Device {
+                    count: picks.len(),
+                    ids: ids.all(),
+                    weights: weights.all(),
+                    scales: [scales[0].all(), scales[1].all()],
                 },
-            )
-            .unwrap();
-        rig.stream.synchronize().unwrap();
-        y.read(&rig.ctx, "NVFP4 expert result")
-    };
-    let per_warp = run(false);
-    let coop = run(true);
+                weights: GgufMoeWeights::Stacks([w[0].all(), w[1].all()]),
+                x: x.all(),
+                scratch: scratch.all(),
+                y: y.all(),
+            },
+        )
+        .unwrap();
+    rig.stream.synchronize().unwrap();
+    y.read(&rig.ctx, "NVFP4 expert result")
+}
+
+/// The split decode path's cooperative NVFP4 down projection is bit-identical to the per-warp
+/// kernel on the served Inkling shape: eight rows, a 2304 x 1152 expert, eight device picks.
+#[test]
+fn nvfp4_down_coop_matches_the_per_warp_kernel_bit_for_bit() {
+    if !testkit::device_present("nvfp4_down_coop_matches_the_per_warp_kernel_bit_for_bit") {
+        return;
+    }
+    let rig = Rig::new();
+    let per_warp = nvfp4_down_coop_call(&rig, false);
+    let coop = nvfp4_down_coop_call(&rig, true);
     assert_ne!(
         per_warp,
-        sentinel(hidden * 4),
+        sentinel(2304 * 4),
         "the down projection wrote nothing"
     );
     assert_eq!(
@@ -1406,5 +1409,124 @@ fn nvfp4_down_coop_matches_the_per_warp_kernel_bit_for_bit() {
     assert!(
         testkit::floats(&per_warp).iter().any(|v| v.abs() > 0.0),
         "the result is all zero"
+    );
+}
+
+/// Child of `the_down_coop_switch_selects_the_kernel_the_environment_asks_for`: one environment
+/// value of `FIFI_INKLING_CUDA_NVFP4_DOWN_COOP`, read through the policy function the production
+/// context takes. It prints the flag and a digest of the result.
+#[test]
+fn down_coop_environment_child() {
+    if std::env::var_os("FIFI_DOWN_COOP_ENV_CHILD").is_none() {
+        return;
+    }
+    let rig = Rig::new();
+    let coop = crate::family::inkling2::production_dense_group_policy().nvfp4_down_coop;
+    let result = nvfp4_down_coop_call(&rig, coop);
+    let digest = result.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    println!("down coop environment child: flag={coop} digest={digest:016x}");
+}
+
+/// The environment decides which down-projection kernel the production path launches: an unset
+/// name keeps the cooperative kernel, `1`, `true` and `on` keep it, `0`, `false`, `off` and `no`
+/// roll back to the per-warp kernel, and every other value (`auto`, `yes`, a malformed value, an
+/// empty value and a non-UTF-8 value) rolls back too; the result bits are the same in every case.
+/// Each value runs in its own process, because the environment is read once per process. The
+/// kernel is read from the preload launch witness, so this test needs
+/// `LD_PRELOAD=libfifi_launch_witness.so` and `FIFI_WITNESS_LOG`; it fails without them.
+#[test]
+fn the_down_coop_switch_selects_the_kernel_the_environment_asks_for() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::Command;
+
+    const NAME: &str = "kernels::cuda::resident::dense_gemv::tests::the_down_coop_switch_selects_the_kernel_the_environment_asks_for";
+    if !testkit::device_present(NAME) {
+        return;
+    }
+    let log = std::env::var_os("FIFI_WITNESS_LOG")
+        .expect("the launch witness must be preloaded (FIFI_WITNESS_LOG)");
+    let exe = std::env::current_exe().expect("the test binary path");
+    let dir = std::path::PathBuf::from(&log)
+        .parent()
+        .expect("the witness log directory")
+        .to_path_buf();
+    let cases: [(Option<&OsStr>, bool); 14] = [
+        (None, true),
+        (Some(OsStr::new("auto")), false),
+        (Some(OsStr::new("1")), true),
+        (Some(OsStr::new("true")), true),
+        (Some(OsStr::new("on")), true),
+        (Some(OsStr::new(" On ")), true),
+        (Some(OsStr::new("0")), false),
+        (Some(OsStr::new("false")), false),
+        (Some(OsStr::new("off")), false),
+        (Some(OsStr::new("no")), false),
+        (Some(OsStr::new("yes")), false),
+        (Some(OsStr::new("maybe")), false),
+        (Some(OsStr::new("")), false),
+        (Some(OsStr::from_bytes(&[0xff, 0xfe])), false),
+    ];
+    let mut digests = Vec::new();
+    for (index, (value, expected)) in cases.iter().enumerate() {
+        let child_log = dir.join(format!("witness-env-{index}.log"));
+        let _ = std::fs::remove_file(&child_log);
+        let mut command = Command::new(&exe);
+        command
+            .args([
+                "--exact",
+                "kernels::cuda::resident::dense_gemv::tests::down_coop_environment_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("FIFI_DOWN_COOP_ENV_CHILD", "1")
+            .env("FIFI_WITNESS_LOG", &child_log)
+            .env("FIFI_WITNESS_PREFIX", "decode_nv_down");
+        match value {
+            Some(raw) => command.env("FIFI_INKLING_CUDA_NVFP4_DOWN_COOP", raw),
+            None => command.env_remove("FIFI_INKLING_CUDA_NVFP4_DOWN_COOP"),
+        };
+        let output = command.output().expect("the child test process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "value {value:?}: the child failed\n{stdout}"
+        );
+        let line = stdout
+            .lines()
+            .find(|line| line.starts_with("down coop environment child:"))
+            .unwrap_or_else(|| panic!("value {value:?}: the child printed no result\n{stdout}"));
+        let flag = line.contains("flag=true");
+        let digest = line
+            .rsplit_once("digest=")
+            .map(|(_, digest)| digest.trim().to_owned())
+            .unwrap_or_else(|| panic!("value {value:?}: no digest in {line:?}"));
+        assert_eq!(
+            flag, *expected,
+            "value {value:?}: the switch row gave {flag}"
+        );
+        let witness = std::fs::read_to_string(&child_log)
+            .unwrap_or_else(|error| panic!("value {value:?}: no witness log: {error}"));
+        let launches: Vec<&str> = witness
+            .lines()
+            .map(|line| line.split(' ').next().unwrap_or(""))
+            .collect();
+        let wanted = if *expected {
+            "decode_nv_down_coop"
+        } else {
+            "decode_nv_down"
+        };
+        assert_eq!(
+            launches,
+            [wanted],
+            "value {value:?}: witnessed launches {launches:?}"
+        );
+        digests.push(digest);
+    }
+    assert!(
+        digests.windows(2).all(|pair| pair[0] == pair[1]),
+        "the result bits depend on the switch value: {digests:?}"
     );
 }
