@@ -13,6 +13,8 @@
 //!   frontiers.
 //! - [`provenance`] records and verifies the identity of one evaluation run: model and tokenizer
 //!   hashes, corpus version, engine commit, hardware, configuration and numerical policy.
+//! - [`resume`] persists per-document results and shard identity atomically for resumable and
+//!   cancellation-safe evaluation.
 //!
 //! The primary cross-tokenizer measure is bits per byte (bpb): `(-sum log2 p(token)) /
 //! UTF-8 bytes of the scored text`. The byte count is a property of the text, not of the
@@ -23,6 +25,7 @@
 pub mod corpus;
 pub mod metrics;
 pub mod provenance;
+pub mod resume;
 pub mod scorecard;
 pub mod sharding;
 pub mod stats;

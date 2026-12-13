@@ -28,8 +28,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use fifi::eval::corpus::{self, DocumentRecord};
 use fifi::eval::metrics::{self, DocumentMetrics, SourceSpan};
 use fifi::eval::provenance::{
-    ComparisonMode, CorpusRef, EngineRef, ModelRef, RunRecord, RunResults, ScoringPolicy, ShardRef,
+    ComparisonMode, CorpusRef, EngineRef, ModelRef, RunRecord, RunResults, ScoringPolicy,
     TokenizerRef, check_comparison_compatibility,
+};
+use fifi::eval::resume::{
+    DOCUMENTS_DIR, RunState, STATE_FILE, SelectionRef, StoredDocument, load_completed, read_json,
+    same_corpus, same_policy, validate_state, write_json_atomic,
 };
 use fifi::eval::scorecard::{self, ParetoPoint, Scorecard};
 use fifi::eval::sharding::select_shard;
@@ -995,152 +999,6 @@ struct ScoredDocument {
     metrics: DocumentMetrics,
     readback_bytes: u64,
     synchronizations: u64,
-}
-
-/// One atomically persisted document result.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct StoredDocument {
-    metrics: DocumentMetrics,
-    readback_bytes: u64,
-    synchronizations: u64,
-}
-
-/// The document selection a run resolved, kept so a resume or a merge can prove that the same
-/// documents were scored under the same configuration.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-struct SelectionRef {
-    split: String,
-    domains: Option<Vec<String>>,
-    limit: Option<usize>,
-}
-
-/// The resume state of one run shard.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct RunState {
-    schema_version: u32,
-    run_id: String,
-    corpus: CorpusRef,
-    model_sha256: Option<String>,
-    tokenizer_sha256: Option<String>,
-    engine_commit: Option<String>,
-    policy: ScoringPolicy,
-    shard: Option<ShardRef>,
-    selection: SelectionRef,
-    selected_ids: Vec<String>,
-}
-
-const STATE_FILE: &str = "state.json";
-const DOCUMENTS_DIR: &str = "documents";
-
-/// The corpus identity: id, version, digest and split. The document count is
-/// informational and may differ between shards of one corpus.
-fn same_corpus(a: &CorpusRef, b: &CorpusRef) -> bool {
-    a.corpus_id == b.corpus_id
-        && a.version == b.version
-        && a.documents_digest == b.documents_digest
-        && a.split == b.split
-}
-
-fn same_policy(a: &ScoringPolicy, b: &ScoringPolicy) -> bool {
-    a.representation == b.representation
-        && a.denominator == b.denominator
-        && a.window_tokens == b.window_tokens
-        && a.carry_tokens == b.carry_tokens
-        && a.top_n == b.top_n
-        && a.include_prompt_logprobs == b.include_prompt_logprobs
-        && a.split == b.split
-        && a.concurrency == b.concurrency
-}
-
-fn validate_state(previous: &RunState, current: &RunState) -> Result<(), String> {
-    let checks = [
-        (
-            "schema_version",
-            previous.schema_version == current.schema_version,
-        ),
-        ("corpus", same_corpus(&previous.corpus, &current.corpus)),
-        (
-            "model_sha256",
-            previous.model_sha256 == current.model_sha256,
-        ),
-        (
-            "tokenizer_sha256",
-            previous.tokenizer_sha256 == current.tokenizer_sha256,
-        ),
-        (
-            "engine_commit",
-            previous.engine_commit == current.engine_commit,
-        ),
-        (
-            "scoring_policy",
-            same_policy(&previous.policy, &current.policy),
-        ),
-        ("shard", previous.shard == current.shard),
-        ("selection", previous.selection == current.selection),
-        (
-            "selected_documents",
-            previous.selected_ids == current.selected_ids,
-        ),
-    ];
-    for (field, same) in checks {
-        if !same {
-            return Err(format!(
-                "resume refused: {field} differs from the state stored in this directory"
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    serde_json::from_str(&text)
-        .map_err(|error| format!("{} is not valid JSON: {error}", path.display()))
-}
-
-fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
-    let temporary = path.with_extension("json.tmp");
-    let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
-    std::fs::write(&temporary, text + "\n")
-        .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
-    std::fs::rename(&temporary, path)
-        .map_err(|error| format!("cannot replace {}: {error}", path.display()))
-}
-
-fn load_completed(
-    out: &Path,
-    allowed: &std::collections::HashSet<String>,
-) -> Result<std::collections::BTreeMap<String, StoredDocument>, String> {
-    let mut completed = std::collections::BTreeMap::new();
-    let entries = match std::fs::read_dir(out.join(DOCUMENTS_DIR)) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(completed),
-        Err(error) => {
-            return Err(format!(
-                "cannot list {}: {error}",
-                out.join(DOCUMENTS_DIR).display()
-            ));
-        }
-    };
-    for entry in entries {
-        let entry = entry.map_err(|error| format!("cannot list a stored document: {error}"))?;
-        let path = entry.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
-            continue;
-        }
-        let document: StoredDocument = read_json(&path)?;
-        let id = document.metrics.document_id.clone();
-        if !allowed.contains(&id) {
-            return Err(format!(
-                "stored document {id} is outside the selection this run resolved"
-            ));
-        }
-        if completed.insert(id.clone(), document).is_some() {
-            return Err(format!("duplicate stored document {id}"));
-        }
-    }
-    Ok(completed)
 }
 
 fn score_documents(
