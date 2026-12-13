@@ -156,6 +156,28 @@ pub(crate) fn check_compact_vocab(vocab: usize, sampler_vocab: usize) -> Result<
     Ok(())
 }
 
+/// Validates a multi-row compact scoring batch (`inputs == selected`, `sampler_vocab` in bounds)
+/// and reports whether `inputs` falls in the batched window `2..=limit`.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn check_compact_batch(
+    inputs: usize,
+    selected: usize,
+    vocab: usize,
+    sampler_vocab: usize,
+    limit: usize,
+) -> Result<bool, EngError> {
+    if inputs != selected {
+        return Err(EngError::BadRequest(
+            "score: compact batch input/selected length mismatch".into(),
+        ));
+    }
+    if !(2..=limit).contains(&inputs) {
+        return Ok(false);
+    }
+    check_compact_vocab(vocab, sampler_vocab)?;
+    Ok(true)
+}
+
 #[cfg(feature = "native-cuda")]
 pub(crate) fn compact_row_from_score(
     score: crate::kernels::cuda::resident::top_logits::RowScore,

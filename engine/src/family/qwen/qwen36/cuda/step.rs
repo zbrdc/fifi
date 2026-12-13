@@ -596,6 +596,11 @@ fn read_staged_route(
     Ok(layer.collect())
 }
 
+struct NormRowArgs<'a> {
+    h: DeviceRange<'a>,
+    norm_out: DeviceRange<'a>,
+}
+
 impl<'a> QwenResidentStep<'a> {
     /// Builds the step: stream, event, pinned word, resident state, and every weight lookup. All
     /// allocation of a session happens here.
@@ -2324,11 +2329,14 @@ impl<'a> QwenResidentStep<'a> {
     }
 
     fn final_norm(&self) -> Result<(), EngError> {
-        self.norm_row_with(self.view(final_resid(self.res.table.len()))?)
+        self.norm_row_with(NormRowArgs {
+            h: self.view(final_resid(self.res.table.len()))?,
+            norm_out: self.view(Slot::FinalNormRow)?,
+        })
     }
 
-    fn norm_row_with(&self, h: DeviceRange<'_>) -> Result<(), EngError> {
-        let norm_out = self.view(Slot::FinalNormRow)?;
+    fn norm_row_with(&self, args: NormRowArgs<'_>) -> Result<(), EngError> {
+        let NormRowArgs { h, norm_out } = args;
         let norm = self.globals.output_norm;
         let weight = norm.range(0, norm.bytes())?;
         match self.layout {
@@ -2611,23 +2619,17 @@ impl<'a> QwenResidentStep<'a> {
         selected: &[u32],
         sampler_vocab: usize,
     ) -> Result<Option<Vec<crate::family::scoring::CompactRow>>, EngError> {
+        use crate::family::step::stepper;
         let Some(limit) =
             super::executor::piece_of(&self.chunk_ready(), self.tokens(), self.prefill_sm_count())
         else {
             return Ok(None);
         };
-        if inputs.len() != selected.len() {
-            return Err(EngError::BadRequest(
-                "score: compact batch input/selected length mismatch".into(),
-            ));
-        }
-        if !(2..=limit).contains(&inputs.len()) {
+        let vocab = self.res.dims.shape.vocab;
+        if !stepper::check_compact_batch(inputs.len(), selected.len(), vocab, sampler_vocab, limit)?
+        {
             return Ok(None);
         }
-        crate::family::step::stepper::check_compact_vocab(
-            self.res.dims.shape.vocab,
-            sampler_vocab,
-        )?;
         self.run_chunk(self.tokens(), inputs)?;
         let arena = self.prefill.as_ref().expect("chunked arena checked");
         let hidden = super::prefill::ChunkViews::new(arena.list(), arena.arena())?
@@ -2635,7 +2637,7 @@ impl<'a> QwenResidentStep<'a> {
         let (d, eps) = (self.res.geometry.hidden, self.res.geometry.eps);
         let io = (self.context, &self.stream, arena.arena());
         if let HeadWeight::Native(head) = self.globals.head
-            && let Some(rows) = crate::family::step::stepper::score_arena_native_head_rows(
+            && let Some(rows) = stepper::score_arena_native_head_rows(
                 io,
                 hidden,
                 (d, eps),
@@ -2646,17 +2648,14 @@ impl<'a> QwenResidentStep<'a> {
             return Ok(Some(rows));
         }
         let stride = d * F32;
-        crate::family::step::stepper::score_chunk_rows(
-            self.context,
-            &self.stream,
-            selected,
-            sampler_vocab,
-            |row| {
-                self.norm_row_with(hidden.slice(row * stride, stride)?)?;
-                self.lm_head()?;
-                self.view(Slot::Logits)
-            },
-        )
+        stepper::score_chunk_rows(self.context, &self.stream, selected, sampler_vocab, |row| {
+            self.norm_row_with(NormRowArgs {
+                h: hidden.slice(row * stride, stride)?,
+                norm_out: self.view(Slot::FinalNormRow)?,
+            })?;
+            self.lm_head()?;
+            self.view(Slot::Logits)
+        })
         .map(Some)
     }
     /// The last logits row as values (a new vector). Needs a run with `want_logits`; otherwise
