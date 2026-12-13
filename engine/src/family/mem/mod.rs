@@ -375,7 +375,7 @@ mod tests {
         // The admission reads the process-global test window credit. Hold the ledger
         // test lock so a concurrent window test cannot lend this assertion its
         // materialized bytes and relax the one-byte-over refusal.
-        let _serialized = super::host_ledger::HostLedger::TEST_LOCK
+        let _serialized = super::host_ledger::TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let text = "MemTotal: 67108864 kB\nMemAvailable: 62914560 kB\n";
