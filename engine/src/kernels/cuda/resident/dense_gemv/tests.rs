@@ -1494,9 +1494,11 @@ fn the_down_coop_switch_selects_the_kernel_the_environment_asks_for() {
             output.status.success(),
             "value {value:?}: the child failed\n{stdout}"
         );
+        // The harness prints `test <name> ... ` ahead of the child's first line.
         let line = stdout
             .lines()
-            .find(|line| line.starts_with("down coop environment child:"))
+            .find_map(|line| line.split_once("down coop environment child:"))
+            .map(|(_, rest)| rest)
             .unwrap_or_else(|| panic!("value {value:?}: the child printed no result\n{stdout}"));
         let flag = line.contains("flag=true");
         let digest = line
@@ -1509,18 +1511,19 @@ fn the_down_coop_switch_selects_the_kernel_the_environment_asks_for() {
         );
         let witness = std::fs::read_to_string(&child_log)
             .unwrap_or_else(|error| panic!("value {value:?}: no witness log: {error}"));
+        // The library writes `witness-loaded` first, then one line per launch, `<symbol> <args>`.
         let launches: Vec<&str> = witness
             .lines()
-            .map(|line| line.split(' ').next().unwrap_or(""))
+            .filter(|line| !line.starts_with("witness-loaded"))
             .collect();
-        let wanted = if *expected {
-            "decode_nv_down_coop"
-        } else {
-            "decode_nv_down"
-        };
+        let coop = launches
+            .iter()
+            .filter(|line| line.contains("decode_nv_down_coop"))
+            .count();
+        let (wanted, other) = if *expected { (1, 0) } else { (0, 1) };
         assert_eq!(
-            launches,
-            [wanted],
+            (coop, launches.len() - coop),
+            (wanted, other),
             "value {value:?}: witnessed launches {launches:?}"
         );
         digests.push(digest);
