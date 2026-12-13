@@ -158,8 +158,9 @@ export class Picker {
     }
     if (activeIndex !== -1 && this.active !== null && !this.elements.has(this.active)) {
       // The row under the reader left: the highlight goes to the row that now stands where
-      // it was, or to the last row when it was the last one.
-      this.setActive(nodes[Math.min(activeIndex, nodes.length - 1)]?.dataset.value ?? null);
+      // it was, or to the last row when it was the last one. It is not scrolled to here: a
+      // reader who had scrolled away from the row that left keeps the place they scrolled to.
+      this.setActive(nodes[Math.min(activeIndex, nodes.length - 1)]?.dataset.value ?? null, false);
     }
     // A control that must not be used is disabled only once its list is closed: a reader who
     // has it open is choosing from what is there.
@@ -286,7 +287,7 @@ export class Picker {
     this.onChoose(value === null || value === "" ? null : value);
   }
 
-  private setActive(value: string | null): void {
+  private setActive(value: string | null, scroll = true): void {
     this.active = value;
     for (const [key, element] of this.elements) {
       if (key === value) element.setAttribute("data-active", "true");
@@ -298,7 +299,7 @@ export class Picker {
       return;
     }
     this.button.setAttribute("aria-activedescendant", element.id);
-    element.scrollIntoView({ block: "nearest" });
+    if (scroll) element.scrollIntoView({ block: "nearest" });
   }
 
   private onKeydown(e: KeyboardEvent): void {
