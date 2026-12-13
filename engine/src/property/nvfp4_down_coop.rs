@@ -489,7 +489,7 @@ fn fp4_value(code: u8) -> f64 {
 fn row_dot(row: &[u8], x: &[f64]) -> (f64, f64) {
     let mut sum = 0.0f64;
     let mut absolute = 0.0f64;
-    for (block, bytes) in row.chunks_exact(36).enumerate() {
+    for (block, bytes) in row.as_chunks::<36>().0.iter().enumerate() {
         for group in 0..4usize {
             let scale = fp4_scale(bytes[group]);
             for index in 0..8usize {
@@ -511,7 +511,7 @@ fn row_dot_bound(row: &[u8], middle: &[f64], middle_error: &[f64]) -> (f64, f64,
     let mut sum = 0.0f64;
     let mut absolute = 0.0f64;
     let mut propagated = 0.0f64;
-    for (block, bytes) in row.chunks_exact(36).enumerate() {
+    for (block, bytes) in row.as_chunks::<36>().0.iter().enumerate() {
         for group in 0..4usize {
             let scale = fp4_scale(bytes[group]);
             for index in 0..8usize {
@@ -1002,9 +1002,7 @@ impl<'a> World<'a> {
         };
         data.inputs_unchanged(rig)?;
         let refused = matches!(outcome, CallOutcome::Refused(_));
-        let dispatch = if refused {
-            Dispatch::Other
-        } else if matches!(self.defect, Defect::WrongDispatchModel) {
+        let dispatch = if refused || matches!(self.defect, Defect::WrongDispatchModel) {
             Dispatch::Other
         } else {
             dispatch_model(spec, &self.policy)
@@ -1056,7 +1054,7 @@ impl<'a> World<'a> {
                     } else {
                         f64::INFINITY
                     };
-                    if !(ratio <= 1.0) {
+                    if ratio > 1.0 || ratio.is_nan() {
                         return Err(format!(
                             "case {index} under {:?}: element {element} is {got:e}, the f64 reference is {:e} with bound {:e}",
                             self.policy, check.y[element], check.bound[element]
@@ -1128,6 +1126,7 @@ impl SequenceModel for World<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn property_run(
     name: &'static str,
     seed: u64,
