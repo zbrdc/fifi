@@ -83,8 +83,6 @@ pub(crate) struct CardSession {
     vocab: usize,
     eps: f32,
     context_limit: usize,
-    #[cfg(all(test, target_os = "linux"))]
-    growth: Option<(StepDims, StepOptions)>,
     poisoned: bool,
     /// The least free VRAM seen on any card while serving (a throttled reading).
     marks: crate::family::mem::fill::FreeMarks,
@@ -109,6 +107,8 @@ pub(crate) struct CardSession {
     compact_greedy: bool,
     #[cfg(test)]
     pub(super) compact_draws: usize,
+    #[cfg(all(test, target_os = "linux"))]
+    growth: Option<(StepDims, StepOptions)>,
     eos: Arc<[u32]>,
     sampler_vocab: usize,
     /// The start-time score capability of this device set: a heterogeneous (mixed
@@ -321,8 +321,6 @@ impl CardSession {
             vocab,
             eps: dims.shape.eps,
             context_limit,
-            #[cfg(all(test, target_os = "linux"))]
-            growth: None,
             poisoned: false,
             marks: crate::family::mem::fill::FreeMarks::default(),
             skip_prefill_head: std::env::var_os("Q36_P2P_SKIP_PREFILL_HEAD")
@@ -331,6 +329,8 @@ impl CardSession {
                 .is_some_and(|value| value == "1"),
             #[cfg(test)]
             compact_draws: 0,
+            #[cfg(all(test, target_os = "linux"))]
+            growth: None,
             prefix: PrefixSlot::with_limits(effective_limits),
             prefix_path: CudaPrefillPath::Steps(options.kv_mode),
             identity,

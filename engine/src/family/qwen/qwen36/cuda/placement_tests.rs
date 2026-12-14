@@ -968,6 +968,38 @@ fn physical_checkpoint_capacity_matrix() {
             let result = match plan_placement(&req) {
                 Ok(plan) => {
                     assert_no_overcommit(&plan);
+                    // Waterfill can pick a different split. Rebuild the actual
+                    // upload, scratch and state requirements for those runs;
+                    // the placement policy's reserve is not the loader floor.
+                    let selected = checkpoint_card_loads(&plan.table, &weights).unwrap();
+                    let plans = selected
+                        .iter()
+                        .enumerate()
+                        .map(|(i, l)| card_upload_plan(l, i))
+                        .collect::<Vec<_>>();
+                    let startup = CardStack::startup_demand(
+                        &dims,
+                        &options,
+                        &plan.table,
+                        &["chosen:lead".into(), "chosen:peer".into()],
+                        &uniform_routes(2, RingTransport::HostStaged),
+                        &model.weights,
+                        &plans,
+                        None,
+                    )
+                    .unwrap();
+                    for (i, d) in startup.devices().iter().enumerate() {
+                        let free = profiles[i].free_bytes;
+                        let fits = d.peak.checked_add(d.free_floor).unwrap() <= free;
+                        println!(
+                            "CAPACITY_CHOSEN rows={rows} lead={} peer={} card={i} free={free} peak={} floor={} fits={fits} pin={}",
+                            order[0],
+                            order[1],
+                            d.peak,
+                            d.free_floor,
+                            startup.pinned_bytes()
+                        );
+                    }
                     format!("startup_pending {}", plan.receipt.reason)
                 }
                 Err(e) => {
