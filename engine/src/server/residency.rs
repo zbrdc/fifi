@@ -582,6 +582,13 @@ pub(crate) struct ResidencyManager {
     inflight_zero: Notify,
 }
 
+
+/// A test-only seam between the reconciliation's category decisions and its releases, so a
+/// regression can invalidate the commitment at exactly the point the original defect could.
+#[cfg(test)]
+pub(crate) static BEFORE_RELEASE_HOOK: std::sync::Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
 impl ResidencyManager {
     pub(crate) fn from_config(config: &Config) -> Result<Self, StartupError> {
         let policy = config
@@ -7446,6 +7453,14 @@ impl ResidencyManager {
                     plan.push((category, excess));
                 }
             }
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_RELEASE_HOOK
+                .lock()
+                .unwrap_or_else(poison)
+                .as_ref()
+            {
+                hook(id);
+            }
             // An eligibility decision taken against an earlier commitment releases nothing at
             // all, not even the categories already decided.
             if grant.reservation_version() != version {
@@ -7738,9 +7753,14 @@ mod production_reclamation_tests {
         RepeatedObservation,
         /// A matching snapshot, then a fresh one carrying the same figures.
         FreshObservation,
+        /// A matching snapshot whose commitment is invalidated between the category decisions
+        /// and the release, then the same observation against the commitment the parent holds.
+        InvalidatedBeforeRelease,
     }
 
     struct ObservationOutcome {
+        /// The backing after the first refresh, when the case runs more than one.
+        after_first: Option<Vec<(ResourceCategory, u64)>>,
         resident: bool,
         before: Vec<(ResourceCategory, u64)>,
         after: Vec<(ResourceCategory, u64)>,
@@ -7752,9 +7772,9 @@ mod production_reclamation_tests {
 
     /// Loads a real-plan engine whose worker publishes an accounting row from a file, then
     /// reconciles it through the production `ensure_resident` peer refresh of a co-resident load.
-    async fn run_observation_case(case: ObservationCase) -> ObservationOutcome {
+    async fn run_observation_case(case: ObservationCase, engine_id: &str) -> ObservationOutcome {
         let dir = tempfile::tempdir().expect("tempdir");
-        let accounting_path = dir.path().join("accounting-a.json");
+        let accounting_path = dir.path().join(format!("accounting-{engine_id}.json"));
         let script = dir.path().join("mock-accounting-worker.py");
         std::fs::write(
             &script,
@@ -7816,7 +7836,7 @@ httpd.serve_forever()
         super::tests::write_test_flint_gguf(&model_dir.join("model.gguf"), 1, 256);
 
         let mut engines = vec![json!({
-            "id": "a",
+            "id": engine_id,
             "family": "flint",
             "model": "a",
             "model_dir": model_dir.to_string_lossy(),
@@ -7883,6 +7903,7 @@ httpd.serve_forever()
 
         fn state_of(
             manager: &ResidencyManager,
+            id: &str,
         ) -> (
             bool,
             Vec<(ResourceCategory, u64)>,
@@ -7894,8 +7915,8 @@ httpd.serve_forever()
             let slot = inner
                 .slots
                 .iter()
-                .find(|slot| slot.spec.id == "a")
-                .expect("slot a");
+                .find(|slot| slot.spec.id == id)
+                .expect("the engine under test has a slot");
             let resident = matches!(slot.phase, SlotPhase::Resident(_));
             let allocs = slot
                 .resident_allocs
@@ -7915,8 +7936,8 @@ httpd.serve_forever()
         // A resident peer makes this a co-resident load, which is the path that reserves and
         // finalizes per category.
         let _lease_z = manager.ensure_resident("z").await.expect("load z");
-        let _lease_a = manager.ensure_resident("a").await.expect("load a");
-        let (_, before, commitments, (identity, version), settled) = state_of(&manager);
+        let _lease_a = manager.ensure_resident(engine_id).await.expect("load the engine under test");
+        let (_, before, commitments, (identity, version), settled) = state_of(&manager, engine_id);
         assert!(
             !before.is_empty() && !commitments.is_empty(),
             "a real plan reserves and finalizes per category (allocs={before:?})"
@@ -7966,6 +7987,7 @@ httpd.serve_forever()
         };
 
         let outstanding_before = ledger.snapshot().domain(dev).outstanding_credits;
+        let mut after_first: Option<Vec<(ResourceCategory, u64)>> = None;
         let mut triggers = ["b", "c"].into_iter();
         macro_rules! trigger {
             () => {{
@@ -8024,6 +8046,33 @@ httpd.serve_forever()
                 publish(settled + 1, Some(identity), version, rows_of(&honest));
                 trigger!();
             }
+            ObservationCase::InvalidatedBeforeRelease => {
+                publish(settled + 1, Some(identity.clone()), version, rows_of(&honest));
+                let grant = {
+                    let inner = manager.inner.lock().unwrap_or_else(poison);
+                    inner
+                        .slots
+                        .iter()
+                        .find(|slot| slot.spec.id == engine_id)
+                        .and_then(|slot| slot.worker_grant.clone())
+                        .expect("parent grant")
+                };
+                let target = engine_id.to_owned();
+                *BEFORE_RELEASE_HOOK.lock().unwrap_or_else(poison) =
+                    Some(Box::new(move |id: &str| {
+                        if id == target {
+                            grant.bump_reservation_version();
+                        }
+                    }));
+                trigger!();
+                *BEFORE_RELEASE_HOOK.lock().unwrap_or_else(poison) = None;
+                after_first = Some(state_of(&manager, engine_id).1);
+                // The snapshot was never settled, so against the commitment the parent now holds
+                // the same observation releases what the invalidated attempt could not.
+                let (_, _, _, (_, current_version), _) = state_of(&manager, engine_id);
+                publish(settled + 1, Some(identity), current_version, rows_of(&honest));
+                trigger!();
+            }
             ObservationCase::RepeatedObservation => {
                 publish(
                     settled + 1,
@@ -8048,8 +8097,9 @@ httpd.serve_forever()
             }
         }
 
-        let (resident, after, obligations_after, _, _) = state_of(&manager);
+        let (resident, after, obligations_after, _, _) = state_of(&manager, engine_id);
         ObservationOutcome {
+            after_first,
             resident,
             before,
             after,
@@ -8058,6 +8108,58 @@ httpd.serve_forever()
             outstanding_before,
             outstanding_after: ledger.snapshot().domain(dev).outstanding_credits,
         }
+    }
+
+    /// The original defect: a reconciliation whose commitment moved on could already have
+    /// returned backing for earlier categories while reporting itself withheld. The commitment
+    /// is invalidated at exactly that point, so nothing may be released and the observation must
+    /// stay eligible for the commitment the parent now holds.
+    #[tokio::test]
+    async fn a_commitment_invalidated_before_release_releases_nothing() {
+        if Command::new("python3").arg("--version").output().is_err() {
+            eprintln!(
+                "SKIPPED a_commitment_invalidated_before_release_releases_nothing: no python3"
+            );
+            return;
+        }
+        let outcome = run_observation_case(ObservationCase::InvalidatedBeforeRelease, "r").await;
+        let requirement_of = |category: ResourceCategory| {
+            outcome
+                .commitments
+                .iter()
+                .find(|commitment| commitment.category == category)
+                .map(|commitment| commitment.requirement_bytes)
+                .unwrap_or(0)
+        };
+        let reclaimable = outcome
+            .before
+            .iter()
+            .filter(|(category, backed)| requirement_of(*category) < *backed)
+            .count();
+        assert!(
+            reclaimable >= 2,
+            "the fixture must make a partial release possible (before={:?})",
+            outcome.before
+        );
+        assert!(outcome.resident, "the worker stays resident");
+        assert_eq!(
+            outcome.after_first.as_ref().expect("the first refresh ran"),
+            &outcome.before,
+            "an invalidated commitment releases nothing at all, not even the categories already decided"
+        );
+        let expected = outcome
+            .before
+            .iter()
+            .map(|(category, backed)| (*category, requirement_of(*category).max(backed / 2)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            outcome.after, expected,
+            "the observation stayed eligible and released only the excess on the retry"
+        );
+        assert!(
+            outcome.obligations_unchanged,
+            "the parent's obligations are untouched"
+        );
     }
 
     /// A running worker that publishes its own accounting row reconciles through the production
@@ -8080,7 +8182,7 @@ httpd.serve_forever()
             ObservationCase::IncompleteRow,
             ObservationCase::ContradictoryRow,
         ] {
-            let outcome = run_observation_case(case).await;
+            let outcome = run_observation_case(case, "a").await;
             assert!(outcome.resident, "{case:?}: the worker stays resident");
             assert_eq!(
                 outcome.after, outcome.before,
@@ -8092,7 +8194,7 @@ httpd.serve_forever()
             );
         }
 
-        let outcome = run_observation_case(ObservationCase::Matching).await;
+        let outcome = run_observation_case(ObservationCase::Matching, "a").await;
         assert!(
             outcome.resident,
             "the worker is still running after the release"
@@ -8135,14 +8237,14 @@ httpd.serve_forever()
             "reclaiming physical backing does not reclaim admission credit"
         );
 
-        let repeated = run_observation_case(ObservationCase::RepeatedObservation).await;
+        let repeated = run_observation_case(ObservationCase::RepeatedObservation, "a").await;
         assert!(repeated.resident, "the worker is still running");
         assert_eq!(
             repeated.after, outcome.after,
             "repeating the same observation cannot release twice"
         );
 
-        let fresh = run_observation_case(ObservationCase::FreshObservation).await;
+        let fresh = run_observation_case(ObservationCase::FreshObservation, "a").await;
         assert!(fresh.resident, "the worker is still running");
         assert_eq!(
             fresh.after, outcome.after,
