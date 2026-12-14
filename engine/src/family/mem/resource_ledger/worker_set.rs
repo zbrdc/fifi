@@ -14,6 +14,14 @@ pub(crate) struct StageDemand {
     pub(crate) bytes: u64,
 }
 
+#[derive(Debug)]
+pub(super) struct ClaimedMember {
+    #[cfg(feature = "native-cuda")]
+    pub(super) payload: Arc<str>,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    state_owner: ResourceOwnerId,
+}
+
 struct WorkerDevice {
     key: String,
     total: u64,
@@ -57,6 +65,57 @@ impl IssuedWorkerGrantGuard {
 }
 
 impl ResourceLedger {
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn cuda_worker_set_arc(
+        contexts: &[crate::kernels::cuda::CudaContext],
+    ) -> Result<Option<Arc<Self>>, EngError> {
+        if !HostLedger::worker_grant_raw()?.is_some_and(|s| s.trim_start().starts_with('[')) {
+            // A removed or replaced environment must not downgrade a claimed device.
+            if let Some(cache) = SHARED_DEVICE_LEDGERS.get() {
+                for ctx in contexts {
+                    let key = ctx.physical_device_key();
+                    let existing = cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&key)
+                        .and_then(Weak::upgrade);
+                    if existing.is_some_and(|ledger| ledger.lock_book().worker_set.is_some()) {
+                        return Err(refuse("missing or replaced worker set payload"));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        let [context] = contexts else {
+            return Err(EngError::MemoryPlan(
+                "worker set cannot use an aggregate CUDA ledger".into(),
+            ));
+        };
+        let key = context.physical_device_key();
+        let (ledger, _) = Self::shared_or_insert_for_device(&key, || {
+            Err(EngError::MemoryPlan(
+                "CUDA worker set must be claimed before loading".into(),
+            ))
+        })?;
+        ledger.check_stepper_worker_grant(&key)?;
+        Ok(Some(ledger))
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn reserve_worker_state(
+        self: &Arc<Self>,
+        bytes: u64,
+    ) -> Result<LedgerReservation, EngError> {
+        let owner = self
+            .lock_book()
+            .worker_set
+            .as_ref()
+            .ok_or_else(|| refuse("missing state owner"))?
+            .state_owner;
+        self.try_reserve(owner, DiscreteDevice, ResourceCategory::GlobalKv, bytes)
+            .map_err(|e| refuse(&format!("resident state: {e}")))
+    }
+
     #[cfg_attr(
         not(test),
         allow(
@@ -396,6 +455,7 @@ impl ResourceLedger {
             pinned += member.pinned;
         }
 
+        #[cfg(feature = "native-cuda")]
         let payload: Arc<str> = Arc::from(raw);
         let mut ledgers = Vec::with_capacity(devices.len());
         for (i, (device, claim)) in devices.iter().zip(specs).enumerate() {
@@ -406,10 +466,16 @@ impl ResourceLedger {
                 host_capacity,
             ));
             let bridge = &bridges[i];
+            let member = ClaimedMember {
+                #[cfg(feature = "native-cuda")]
+                payload: Arc::clone(&payload),
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                state_owner: ledger.register_owner(ResourceOwnerKind::PagedKv, "resident state"),
+            };
             {
                 let mut book = ledger.lock_book();
                 book.claim_grant = Some(claim);
-                book.set_payload = Some(Arc::clone(&payload));
+                book.worker_set = Some(member);
                 ledger.reconcile_external_with_peers_locked(
                     &mut book,
                     &snapshot,

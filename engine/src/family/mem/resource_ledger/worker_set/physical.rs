@@ -10,6 +10,7 @@ use crate::family::decode_step::{
 use crate::family::mem::canonical_gpu_device_key;
 use crate::family::mem::host_ledger::FAIL_PUBLICATION;
 use crate::family::step_dims::KvMode;
+use crate::kernels::cuda::{CapturePlan, live_device_bytes};
 use crate::kernels::cuda::{
     CudaContext, device_present, record_device_test_passed, resident::row_scale::RowScaleCall,
 };
@@ -39,11 +40,25 @@ fn grow_under_grant(ctx: &CudaContext, mode: KvMode) -> (ResidentState, Resident
     let domain = ledger.canonical_device_domain();
     let budget = ledger.domain_headroom(domain);
     let stream = ctx.stream().unwrap();
+    let initial = StateLayout::new(&d, &first).unwrap().bytes().unwrap() as u64;
+    let before = ctx.buffer_requests().allocations;
+    let owner = ledger.register_owner(ResourceOwnerKind::Engine, "state pressure");
+    let pressure = ledger
+        .try_reserve(owner, domain, ExecutionWorkspace, budget - initial + 1)
+        .unwrap();
+    assert!(matches!(
+        ResidentState::allocate(ctx, &stream, &d, &first),
+        Err(EngError::MemoryPlan(_))
+    ));
+    assert_eq!(ctx.buffer_requests().allocations, before);
+    drop(pressure);
+    let baseline = live_device_bytes();
     let mut old = ResidentState::allocate(ctx, &stream, &d, &first).unwrap();
+    assert_eq!(ledger.domain_headroom(domain), budget - initial);
+    assert_eq!((live_device_bytes() - baseline) as u64, initial);
     old.bind_post_allocation_ledger(&ledger);
     let prefix = grant_prefix(&old);
     old.import_state(&stream, &prefix).unwrap();
-    let owner = ledger.register_owner(ResourceOwnerKind::Engine, "growth pressure");
     let pressure = ledger
         .try_reserve(
             owner,
@@ -72,8 +87,11 @@ fn grow_under_grant(ctx: &CudaContext, mode: KvMode) -> (ResidentState, Resident
         Err(EngError::MemoryPlan(_))
     ));
     assert_eq!(ledger.domain_headroom(domain), held);
+    assert_eq!((live_device_bytes() - baseline) as u64, initial);
     assert_eq!(old.export_state(&stream).unwrap(), prefix);
     let grown = old.grown(ctx, &stream, &d, &next).unwrap();
+    assert_eq!((live_device_bytes() - baseline) as u64, state_peak(mode));
+    assert_eq!(ledger.domain_headroom(domain), budget - state_peak(mode));
     grown.bind_post_allocation_ledger(&ledger);
     assert_eq!(ledger.domain_headroom(domain), budget - state_peak(mode));
     assert_eq!(grown.export_state(&stream).unwrap(), prefix);
@@ -113,11 +131,39 @@ fn child() {
         );
     }
     assert_eq!(pin, PIN);
+    let baseline = live_device_bytes();
     let states = [0, 1].map(|i| grow_under_grant(&contexts[i], MODES[i]));
     println!("STATE_LIVE");
     std::io::stdout().flush().unwrap();
     assert_eq!(input.next().unwrap().unwrap(), "retire");
-    drop(states);
+    for (i, (old, grown)) in states.into_iter().enumerate() {
+        let ctx = &contexts[i];
+        let stream = ctx.stream().unwrap();
+        let held = ledgers[i].domain_headroom(DiscreteDevice);
+        let live = live_device_bytes();
+        let bytes = old.layout().bytes().unwrap();
+        let result = ctx.capture(
+            &stream,
+            CapturePlan {
+                pins: &[],
+                holds: Vec::new(),
+            },
+            || {
+                drop(old);
+                assert_eq!(live_device_bytes(), live);
+                assert_eq!(ledgers[i].domain_headroom(DiscreteDevice), held);
+                Err::<(), _>(EngError::BadRequest("cancel state capture".into()))
+            },
+        );
+        assert!(matches!(result,Err(EngError::BadRequest(msg)) if msg=="cancel state capture"));
+        assert_eq!(live_device_bytes(), live - bytes);
+        assert_eq!(
+            ledgers[i].domain_headroom(DiscreteDevice),
+            held + bytes as u64
+        );
+        drop(grown);
+    }
+    assert_eq!(live_device_bytes(), baseline);
     let owners = [0, 1].map(|i| ledgers[i].register_owner(ResourceOwnerKind::Engine, "set worker"));
     let credits = [0, 1].map(|i| {
         let bytes = ledgers[i].domain_headroom(DiscreteDevice);
@@ -185,7 +231,7 @@ fn child() {
         assert!(bounce[i].is_pending());
     }
     println!(
-        "SET_READY keys={keys:?} physical={actual:?} pageable={PAGE} pinned={pin} cuda_load_and_stepper_reuse=true"
+        "SET_READY keys={keys:?} physical={actual:?} pageable={PAGE} pinned={pin} cuda_load_and_stepper_reuse=true state_capture_retired=true"
     );
     std::io::stdout().flush().unwrap();
     assert_eq!(input.next().unwrap().unwrap(), "drain");

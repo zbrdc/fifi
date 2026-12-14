@@ -32,7 +32,10 @@ use super::{
 };
 use crate::family::{
     kv_format::KvTransformMeta,
-    mem::paging_plan::PagingPlan,
+    mem::{
+        paging_plan::PagingPlan,
+        resource_ledger::{CommittedAllocation, LedgerReservation, ResourceLedger},
+    },
     state_words::Word,
     step_dims::{KvMode, StepDims, StepOptions},
 };
@@ -263,6 +266,22 @@ enum KvStorage {
     },
 }
 
+enum StateFunding {
+    Late(OnceLock<Option<CommittedAllocation>>),
+    Reserved(Option<LedgerReservation>),
+    Funded(Option<CommittedAllocation>),
+}
+
+impl Drop for StateFunding {
+    fn drop(&mut self) {
+        match self {
+            Self::Late(_) => {}
+            Self::Reserved(charge) => CudaContext::retire_after_device_frees(charge.take()),
+            Self::Funded(charge) => CudaContext::retire_after_device_frees(charge.take()),
+        }
+    }
+}
+
 /// The logical state and its selected physical KV owner. Paged serving/snapshots are staged.
 pub(crate) struct ResidentState {
     // Declaration order is drop order: the larger KV pool goes first.
@@ -275,7 +294,8 @@ pub(crate) struct ResidentState {
     instance: Rc<()>,
     book: StateBook,
     resident_tip: Option<device_tip::DeviceTipKey>,
-    ledger_alloc: OnceLock<Option<crate::family::mem::resource_ledger::CommittedAllocation>>,
+    // Drop after the three device buffers, including when initialization fails.
+    funding: StateFunding,
 }
 
 impl ResidentState {
@@ -320,12 +340,44 @@ impl ResidentState {
                 "the family needs both DeltaNet and attention layers".to_owned(),
             ));
         }
+        let mut funding = if let Some(ledger) =
+            ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(context))?
+        {
+            context.require_uncached_state()?;
+            context.check_launch_stream(stream)?;
+            StateFunding::Reserved(Some(ledger.reserve_worker_state(layout.bytes()? as u64)?))
+        } else {
+            StateFunding::Late(OnceLock::new())
+        };
         let delta = context.allocate(layout.delta.total)?;
-        let kv = KvStorage::Resident(context.allocate(layout.kv.total)?);
+        let kv = context.allocate(layout.kv.total)?;
         let words = context.allocate(layout.words.total)?;
+        if let StateFunding::Reserved(slot) = &mut funding {
+            let backed = [&delta, &kv, &words]
+                .iter()
+                .map(|buf| buf.physical_device_bytes() as u64)
+                .sum::<u64>();
+            if backed != layout.bytes()? as u64 {
+                return Err(EngError::MemoryPlan(
+                    "resident backing differs from the reserved layout".into(),
+                ));
+            }
+            let credit = slot
+                .take()
+                .expect("new resident state owns its reservation");
+            match credit.commit_bytes(backed, backed, backed) {
+                Ok(allocation) => funding = StateFunding::Funded(Some(allocation)),
+                Err((credit, err)) => {
+                    *slot = Some(credit);
+                    return Err(EngError::MemoryPlan(format!(
+                        "resident state commit: {err}"
+                    )));
+                }
+            }
+        }
         let book = StateBook::new(layout.kv.capacity, stream.id());
         let mut state = Self {
-            kv,
+            kv: KvStorage::Resident(kv),
             delta,
             words,
             layout,
@@ -338,7 +390,7 @@ impl ResidentState {
             instance: Rc::new(()),
             book,
             resident_tip: None,
-            ledger_alloc: OnceLock::new(),
+            funding,
         };
         if matches!(options.kv_mode, KvMode::Int8G32) {
             state.clear_kv(stream)?;
@@ -425,7 +477,10 @@ impl ResidentState {
             KvStorage::Cached { store, .. } => store.borrow().bind_resource_ledger(ledger),
             KvStorage::Resident(_) => {}
         }
-        let _ = self.ledger_alloc.get_or_init(|| {
+        let StateFunding::Late(allocation) = &self.funding else {
+            return;
+        };
+        let _ = allocation.get_or_init(|| {
             let dev = ledger.canonical_device_domain();
             if ledger.domain_capacity(dev) == 0 {
                 return None;
@@ -883,6 +938,11 @@ impl ResidentState {
     ) -> Result<Self, EngError> {
         context.ensure_uncaptured("paged state construction")?;
         context.check_launch_stream(stream)?;
+        if ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(context))?.is_some() {
+            return Err(EngError::MemoryPlan(
+                "worker sets do not fund paged state".into(),
+            ));
+        }
         let kv = match &plan.cache {
             Some(cache) => KvStorage::Cached {
                 store: Box::new(RefCell::new(DeviceFirstKv::allocate(
@@ -910,7 +970,7 @@ impl ResidentState {
             instance: Rc::new(()),
             book: StateBook::new(plan.capacity(), stream.id()),
             resident_tip: None,
-            ledger_alloc: OnceLock::new(),
+            funding: StateFunding::Late(OnceLock::new()),
         };
         state.reset(stream)?;
         Ok(state)

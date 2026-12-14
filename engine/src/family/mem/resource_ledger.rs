@@ -1014,7 +1014,7 @@ struct ReservationBook {
     snapshot_unattributed_rss: [u64; PhysicalMemoryDomain::COUNT],
     issued_grants: BTreeMap<u64, IssuedGrantSpec>,
     claim_grant: Option<WorkerGrantSpec>,
-    set_payload: Option<Arc<str>>,
+    worker_set: Option<worker_set::ClaimedMember>,
 }
 
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
@@ -1997,7 +1997,7 @@ impl ResourceLedger {
                 snapshot_unattributed_rss: [0; PhysicalMemoryDomain::COUNT],
                 issued_grants: BTreeMap::new(),
                 claim_grant: None,
-                set_payload: None,
+                worker_set: None,
             }),
         }
     }
@@ -2967,7 +2967,7 @@ impl ResourceLedger {
                 peer_snap.peers.retain(|peer| peer.instance_id != prev_id);
             }
             let mut book = self.lock_book();
-            if book.set_payload.is_some()
+            if book.worker_set.is_some()
                 || book.issued_grants.values().any(|g| g.device_set.is_some())
             {
                 return Err(EngError::MemoryPlan(
@@ -3158,7 +3158,7 @@ impl ResourceLedger {
     #[cfg(feature = "native-cuda")]
     pub(crate) fn check_stepper_worker_grant(&self, key: &str) -> Result<(), EngError> {
         let Some(raw) = HostLedger::worker_grant_raw()? else {
-            if self.lock_book().set_payload.is_some() {
+            if self.lock_book().worker_set.is_some() {
                 return Err(EngError::MemoryPlan("missing worker set payload".into()));
             }
             return Ok(());
@@ -3174,9 +3174,12 @@ impl ResourceLedger {
                     && (self.topology.is_unified() || bridge.device_key() == Some(key))
                     && match &scalar {
                         Some(grant) => {
-                            book.set_payload.is_none() && book.claim_grant.as_ref() == Some(grant)
+                            book.worker_set.is_none() && book.claim_grant.as_ref() == Some(grant)
                         }
-                        None => book.set_payload.as_deref() == Some(raw.as_str()),
+                        None => book
+                            .worker_set
+                            .as_ref()
+                            .is_some_and(|member| member.payload.as_ref() == raw),
                     } =>
             {
                 Ok(())
@@ -4923,7 +4926,7 @@ impl ResourceLedger {
         self.with_cross_process_book_lock(|cp, book| {
             let domain = self.canonical_host_domain();
             let category = ResourceCategory::StagingBuffers;
-            if book.set_payload.is_some() {
+            if book.worker_set.is_some() {
                 let CrossProcessLock::Locked { bridge, guard } = cp else {
                     return Err(EngError::MemoryPlan(
                         "no live worker set pin authority".into(),
@@ -6281,19 +6284,7 @@ impl ResourceLedger {
     pub(crate) fn cuda_contexts_arc(
         contexts: &[crate::kernels::cuda::CudaContext],
     ) -> Result<Arc<Self>, EngError> {
-        if HostLedger::worker_grant_raw()?.is_some_and(|s| s.trim_start().starts_with('[')) {
-            let [context] = contexts else {
-                return Err(EngError::MemoryPlan(
-                    "worker set cannot use an aggregate CUDA ledger".into(),
-                ));
-            };
-            let key = context.physical_device_key();
-            let (ledger, _) = Self::shared_or_insert_for_device(&key, || {
-                Err(EngError::MemoryPlan(
-                    "CUDA worker set must be claimed before loading".into(),
-                ))
-            })?;
-            ledger.check_stepper_worker_grant(&key)?;
+        if let Some(ledger) = Self::cuda_worker_set_arc(contexts)? {
             return Ok(ledger);
         }
         let mut total = 0u64;

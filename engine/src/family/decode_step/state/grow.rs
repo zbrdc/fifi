@@ -75,6 +75,10 @@ impl ResidentState {
                 )?;
             }
         }
+        // A pre-funded replacement must be complete before the old grant can retire.
+        if matches!(grown.funding, super::StateFunding::Funded(_)) {
+            stream.synchronize()?;
+        }
         grown.book.finish_overwrite(tokens);
         Ok(grown)
     }

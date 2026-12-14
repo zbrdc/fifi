@@ -514,6 +514,28 @@ impl CudaContext {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn require_uncached_state(&self) -> Result<(), EngError> {
+        if self.alloc_cache.is_some() {
+            return Err(EngError::MemoryPlan(
+                "worker state requires uncached device backing".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Queue accounting behind device frees. A terminal or abandoned capture
+    /// leaves the backing charged until the worker is reaped.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retire_after_device_frees<T: 'static>(charge: T) {
+        let charge = std::mem::ManuallyDrop::new(charge);
+        graph::run_or_defer(move || {
+            if !TERMINAL.load(Ordering::Acquire) {
+                drop(std::mem::ManuallyDrop::into_inner(charge));
+            }
+        });
+    }
+
     pub(crate) fn ensure_usable(&self) -> Result<(), EngError> {
         super::ensure_usable(&TERMINAL)
     }
