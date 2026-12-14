@@ -327,14 +327,14 @@ async function end(storage: FakeStorage, kind: Op["kind"], outcome: Outcome): Pr
 async function run(
   storage: FakeStorage,
   keep: (op: Op) => boolean = () => false,
-  outcome: Outcome = "ok",
+  outcome: Outcome | ((op: Op) => Outcome) = "ok",
   wait: () => Promise<void> = drain,
   patient = true
 ): Promise<void> {
   for (let ended = 0; ended < 100000; ended += 1) {
     const next = storage.releasable().find((op) => !keep(op));
     if (next !== undefined) {
-      next.settle(outcome);
+      next.settle(typeof outcome === "function" ? outcome(next) : outcome);
       await wait();
       continue;
     }
@@ -1598,7 +1598,9 @@ class Scenario {
         throw new Error("the model left something unanswered" + (owed === undefined ? "" : ": the operation of a " + owed.turn.kind + " whose turn had come, for " + owed.id));
       }
       const before = seen;
-      await run(this.storage, undefined, "ok", flush, false);
+      // What is still in flight when the sequence ends is answered as it would have been during
+      // it: a list read fails one time in five, whatever the pace of the implementation.
+      await run(this.storage, undefined, (op) => (op.kind === "list" && this.random() < 0.2 ? "fail" : "ok"), flush, false);
       await flush();
       if (before === seen) {
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -2090,8 +2092,8 @@ test("the model keeps its guarantees over seeded sequences of held, failed and r
   ok(total.shown > 200, "too few chats were opened: " + total.shown);
   ok(total.ignored > 1000, "too few stale or deleted opens were ignored: " + total.ignored);
   ok(total.lists > 2000, "too few list reads: " + total.lists);
-  // How many list reads failed depends on how many were still in flight when the run was
-  // settled — those are answered — so only a floor is asked for.
+  // One list read in five fails, whether it is answered during the sequence or when the
+  // sequence is settled, so the count does not depend on how many were still in flight then.
   ok(total.unreadableLists > 20, "too few list reads failed: " + total.unreadableLists);
   ok(total.deleted > 200 && total.deleted < 800, "chats were not kept and deleted in a fair share: " + total.deleted);
 });
