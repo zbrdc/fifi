@@ -493,7 +493,51 @@ pub(crate) struct AttnQ8CombineCall<'b> {
     pub(crate) out: DeviceRange<'b>,
 }
 
+/// Multi-split range partial over `[first_key .. first_key + key_count)` of a KV buffer with
+/// `shape.cells` physical rows per KV head, populating partial slots
+/// `[group_offset .. group_offset + active_splits)`.
+pub(crate) struct AttnQ8PartialRangeCall<'b> {
+    pub(crate) shape: AttnQ8Shape,
+    pub(crate) first_key: usize,
+    pub(crate) key_count: usize,
+    pub(crate) group_offset: usize,
+    pub(crate) num_splits: usize,
+    pub(crate) min_keys: usize,
+    pub(crate) scale: f32,
+    pub(crate) q: DeviceRange<'b>,
+    pub(crate) k_codes: DeviceRange<'b>,
+    pub(crate) k_scales: DeviceRange<'b>,
+    pub(crate) v_codes: DeviceRange<'b>,
+    pub(crate) v_scales: DeviceRange<'b>,
+    pub(crate) part: DeviceRange<'b>,
+}
+
+/// Combines `[0 .. num_groups)` partial slots in index order and applies the optional gate once.
+pub(crate) struct AttnQ8CombineGroupsCall<'b> {
+    pub(crate) shape: AttnQ8Shape,
+    pub(crate) num_groups: usize,
+    pub(crate) part: DeviceRange<'b>,
+    pub(crate) proj: Option<DeviceRange<'b>>,
+    pub(crate) out: DeviceRange<'b>,
+}
+
 pub(crate) const PAGED_SPLITS: usize = 128;
+
+/// Exact host mirror of `split_plan` in `attn_decode_q8_paged.cu`: returns active partial slots
+/// written by a range partial over `key_count` keys with `num_splits` and `min_keys`.
+pub(crate) fn paged_range_active_splits(
+    key_count: usize,
+    num_splits: usize,
+    min_keys: usize,
+) -> usize {
+    if key_count == 0 || num_splits == 0 || min_keys == 0 {
+        return 0;
+    }
+    let want = key_count.div_ceil(min_keys);
+    let n_split = want.clamp(1, num_splits);
+    let chunk = key_count.div_ceil(n_split).div_ceil(TILE_KEYS) * TILE_KEYS;
+    key_count.div_ceil(chunk)
+}
 
 fn paged_ints(
     shape: &AttnQ8Shape,
@@ -639,6 +683,152 @@ impl CudaContext {
         };
         self.launch_on(stream, |stream| {
             attn_decode_q8::attn_q8_combine_launch(stream, io)
+        })
+    }
+
+    /// Queues a multi-split partial over `[first_key .. first_key + key_count)` of a KV buffer
+    /// (direct hot pool or staged cold wave), returning the exact number of partial slots written.
+    pub(super) fn attn_decode_q8_partial_range(
+        &self,
+        stream: &DeviceStream,
+        call: AttnQ8PartialRangeCall<'_>,
+    ) -> Result<usize, EngError> {
+        self.ensure_usable()?;
+        self.ensure_uncaptured("paged attention")?;
+        let shape = &call.shape;
+        if shape.m != 1
+            || !(1..=MAX_KV_HEADS).contains(&shape.n_kv_head)
+            || shape.n_head != GROUP * shape.n_kv_head
+            || !matches!(shape.head_dim, 128 | 256)
+            || shape.cells == 0
+            || !(TILE_KEYS..=MAX_MIN_KEYS).contains(&call.min_keys)
+            || !call.min_keys.is_multiple_of(TILE_KEYS)
+            || call.key_count == 0
+            || call.first_key.saturating_add(call.key_count) > shape.cells
+            || !(1..=PAGED_SPLITS).contains(&call.num_splits)
+            || !(call.scale.is_finite() && call.scale > 0.0 && call.scale < SCALE_LIMIT)
+        {
+            return Err(rule(
+                "paged partial range",
+                "invalid geometry, range or split",
+            ));
+        }
+        let active = paged_range_active_splits(call.key_count, call.num_splits, call.min_keys);
+        if active == 0 || call.group_offset.saturating_add(active) > PAGED_SPLITS {
+            return Err(rule(
+                "paged partial range",
+                "split slots exceed PAGED_SPLITS",
+            ));
+        }
+        let codes = product(&[shape.n_kv_head, shape.cells, shape.head_dim])?;
+        let scales = product(&[shape.n_kv_head, shape.cells, shape.head_dim / 32, 2])?;
+        let q = product(&[shape.n_head, shape.head_dim, 4])?;
+        let part = attn_q8_part_bytes_for(1, shape.n_head, shape.head_dim, PAGED_SPLITS)?;
+        require_fit("part", &call.part, part, 16)?;
+        let written = Claim::of("part", &call.part, part);
+        for (name, range, bytes, alignment) in [
+            ("q", &call.q, q, 16),
+            ("k_codes", &call.k_codes, codes, 4),
+            ("k_scales", &call.k_scales, scales, 4),
+            ("v_codes", &call.v_codes, codes, 4),
+            ("v_scales", &call.v_scales, scales, 4),
+        ] {
+            require_fit(name, range, bytes, alignment)?;
+            require_apart(&written, &Claim::of(name, range, bytes))?;
+        }
+        let ints = AttnQ8Ints {
+            m: 1,
+            n_head: to_int("n_head", shape.n_head)?,
+            n_kv_head: to_int("n_kv_head", shape.n_kv_head)?,
+            head_dim: to_int("head_dim", shape.head_dim)?,
+            ld: 0,
+            cells: to_int("cells", shape.cells)?,
+            max_splits: PAGED_SPLITS as c_int,
+            min_keys: to_int("min_keys", call.min_keys)?,
+            window: 0,
+            ring: 0,
+        };
+        let io = attn_decode_q8::AttnQ8PartialRangeRaw {
+            q: self.raw_range(&call.q)?,
+            k_codes: self.raw_range(&call.k_codes)?,
+            k_scales: self.raw_range(&call.k_scales)?,
+            v_codes: self.raw_range(&call.v_codes)?,
+            v_scales: self.raw_range(&call.v_scales)?,
+            part: self.raw_range(&call.part)?,
+            ints,
+            first_key: to_int("first_key", call.first_key)?,
+            key_count: to_int("key_count", call.key_count)?,
+            group_offset: to_int("group_offset", call.group_offset)?,
+            num_splits: to_int("num_splits", call.num_splits)?,
+            scale: call.scale,
+        };
+        self.launch_on(stream, |stream| {
+            attn_decode_q8::attn_q8_partial_range_launch(stream, io)
+        })?;
+        Ok(active)
+    }
+
+    /// Combines `[0 .. num_groups)` populated partial slots in index order.
+    pub(super) fn attn_decode_q8_combine_groups(
+        &self,
+        stream: &DeviceStream,
+        call: AttnQ8CombineGroupsCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        self.ensure_uncaptured("paged attention")?;
+        let shape = &call.shape;
+        let has_proj = call.proj.is_some();
+        if shape.m != 1
+            || !(1..=MAX_KV_HEADS).contains(&shape.n_kv_head)
+            || shape.n_head != GROUP * shape.n_kv_head
+            || !matches!(shape.head_dim, 128 | 256)
+            || !(1..=PAGED_SPLITS).contains(&call.num_groups)
+            || (has_proj && shape.ld < shape.n_head * 2 * shape.head_dim)
+        {
+            return Err(rule(
+                "paged combine groups",
+                "invalid geometry or group count",
+            ));
+        }
+        let out = product(&[shape.n_head, shape.head_dim, 4])?;
+        let part = attn_q8_part_bytes_for(1, shape.n_head, shape.head_dim, PAGED_SPLITS)?;
+        require_fit("part", &call.part, part, 16)?;
+        require_fit("out", &call.out, out, 4)?;
+        let output = Claim::of("out", &call.out, out);
+        let scratch = Claim::of("part", &call.part, part);
+        require_apart(&output, &scratch)?;
+        if let Some(proj) = &call.proj {
+            let bytes = product(&[shape.n_head, shape.head_dim, 2, 4])?;
+            require_fit("proj", proj, bytes, 4)?;
+            let gate = Claim::of("proj", proj, bytes);
+            require_apart(&output, &gate)?;
+            require_apart(&scratch, &gate)?;
+        }
+        let ints = AttnQ8Ints {
+            m: 1,
+            n_head: to_int("n_head", shape.n_head)?,
+            n_kv_head: to_int("n_kv_head", shape.n_kv_head)?,
+            head_dim: to_int("head_dim", shape.head_dim)?,
+            ld: if has_proj { to_int("ld", shape.ld)? } else { 0 },
+            cells: 1,
+            max_splits: PAGED_SPLITS as c_int,
+            min_keys: TILE_KEYS as c_int,
+            window: 0,
+            ring: 0,
+        };
+        let io = attn_decode_q8::AttnQ8CombineGroupsRaw {
+            part: self.raw_range(&call.part)?,
+            proj: call
+                .proj
+                .as_ref()
+                .map(|range| self.raw_range(range))
+                .transpose()?,
+            out: self.raw_range(&call.out)?,
+            ints,
+            num_groups: to_int("num_groups", call.num_groups)?,
+        };
+        self.launch_on(stream, |stream| {
+            attn_decode_q8::attn_q8_combine_groups_launch(stream, io)
         })
     }
 }

@@ -523,6 +523,23 @@ pub(in crate::kernels::cuda) struct AttnQ8PartialRaw<'a> {
     pub(in crate::kernels::cuda) scale: f32,
 }
 
+/// Multi-split range partial over `[first_key .. first_key + key_count)` of a KV buffer of
+/// arbitrary `cells` (e.g. direct hot-pool VRAM or staged cold-wave buffer).
+pub(in crate::kernels::cuda) struct AttnQ8PartialRangeRaw<'a> {
+    pub(in crate::kernels::cuda) q: RawRange<'a>,
+    pub(in crate::kernels::cuda) k_codes: RawRange<'a>,
+    pub(in crate::kernels::cuda) k_scales: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_codes: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_scales: RawRange<'a>,
+    pub(in crate::kernels::cuda) part: RawRange<'a>,
+    pub(in crate::kernels::cuda) ints: AttnQ8Ints,
+    pub(in crate::kernels::cuda) first_key: c_int,
+    pub(in crate::kernels::cuda) key_count: c_int,
+    pub(in crate::kernels::cuda) group_offset: c_int,
+    pub(in crate::kernels::cuda) num_splits: c_int,
+    pub(in crate::kernels::cuda) scale: f32,
+}
+
 /// Actual inputs/output of the final merge; no unused query or KV allocations.
 pub(in crate::kernels::cuda) struct AttnQ8CombineRaw<'a> {
     pub(in crate::kernels::cuda) part: RawRange<'a>,
@@ -530,6 +547,15 @@ pub(in crate::kernels::cuda) struct AttnQ8CombineRaw<'a> {
     pub(in crate::kernels::cuda) out: RawRange<'a>,
     pub(in crate::kernels::cuda) ints: AttnQ8Ints,
     pub(in crate::kernels::cuda) visible: c_int,
+}
+
+/// Final merge over an explicit count `num_groups` (`1..=128`) of populated partial slots.
+pub(in crate::kernels::cuda) struct AttnQ8CombineGroupsRaw<'a> {
+    pub(in crate::kernels::cuda) part: RawRange<'a>,
+    pub(in crate::kernels::cuda) proj: Option<RawRange<'a>>,
+    pub(in crate::kernels::cuda) out: RawRange<'a>,
+    pub(in crate::kernels::cuda) ints: AttnQ8Ints,
+    pub(in crate::kernels::cuda) num_groups: c_int,
 }
 
 unsafe extern "C" {
@@ -540,9 +566,24 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    fn inference_cuda_attn_decode_q8_partial_range_launch(
+        args: *const AttnDecodeQ8ArgsRaw,
+        first_key: c_int,
+        key_count: c_int,
+        group_offset: c_int,
+        num_splits: c_int,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
     fn inference_cuda_attn_decode_q8_combine_launch(
         args: *const AttnDecodeQ8ArgsRaw,
         visible: c_int,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    fn inference_cuda_attn_decode_q8_combine_groups_launch(
+        args: *const AttnDecodeQ8ArgsRaw,
+        num_groups: c_int,
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
@@ -689,6 +730,132 @@ pub(in crate::kernels::cuda) fn attn_q8_combine_launch(
         inference_cuda_attn_decode_q8_combine_launch(
             &raw const args,
             io.visible,
+            stream.0.as_ptr(),
+            &mut stage,
+        )
+    };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) fn attn_q8_partial_range_launch(
+    stream: &RawStream,
+    io: AttnQ8PartialRangeRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let i = &io.ints;
+    if i.m != 1
+        || !(1..=64).contains(&i.n_kv_head)
+        || i.n_head != 8 * i.n_kv_head
+        || !matches!(i.head_dim, 128 | 256)
+        || i.max_splits != 128
+        || !(64..=(1 << 20)).contains(&i.min_keys)
+        || i.min_keys % 64 != 0
+        || i.cells < 1
+        || i.window != 0
+        || i.ring != 0
+        || io.first_key < 0
+        || io.key_count < 1
+        || i64::from(io.first_key) + i64::from(io.key_count) > i64::from(i.cells)
+        || !(1..=128).contains(&io.num_splits)
+        || !(0..128).contains(&io.group_offset)
+        || !(io.scale.is_finite() && io.scale > 0.0 && io.scale < 1e30)
+    {
+        return Err(invalid_argument());
+    }
+    let need = needs(&io.ints, false)?;
+    let scratch = Span::of(&io.part, need.part);
+    let reads = [
+        (&io.q, need.q, 16),
+        (&io.k_codes, need.codes, 4),
+        (&io.k_scales, need.scales, 4),
+        (&io.v_codes, need.codes, 4),
+        (&io.v_scales, need.scales, 4),
+    ];
+    if io.part.bytes < need.part
+        || !io.part.offset.is_multiple_of(16)
+        || !reads.iter().all(|(r, n, a)| {
+            r.bytes >= *n && r.offset.is_multiple_of(*a) && scratch.apart(&Span::of(r, *n))
+        })
+    {
+        return Err(invalid_argument());
+    }
+    let args = AttnDecodeQ8ArgsRaw {
+        q: io.q.address().cast_const(),
+        k_codes: io.k_codes.address().cast_const(),
+        k_scales: io.k_scales.address().cast_const(),
+        v_codes: io.v_codes.address().cast_const(),
+        v_scales: io.v_scales.address().cast_const(),
+        part: io.part.address(),
+        scale: io.scale,
+        ..paged_arguments(&io.ints)
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: checked live extents/alignment, bounds `[first_key..first_key+key_count) <= cells`,
+    // and scratch disjointness; the selective entry copies this ABI-checked struct and never reads
+    // unused null fields.
+    let status = unsafe {
+        inference_cuda_attn_decode_q8_partial_range_launch(
+            &raw const args,
+            io.first_key,
+            io.key_count,
+            io.group_offset,
+            io.num_splits,
+            stream.0.as_ptr(),
+            &mut stage,
+        )
+    };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) fn attn_q8_combine_groups_launch(
+    stream: &RawStream,
+    io: AttnQ8CombineGroupsRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let i = &io.ints;
+    if i.m != 1
+        || !(1..=64).contains(&i.n_kv_head)
+        || i.n_head != 8 * i.n_kv_head
+        || !matches!(i.head_dim, 128 | 256)
+        || i.max_splits != 128
+        || i.window != 0
+        || i.ring != 0
+        || !(1..=128).contains(&io.num_groups)
+        || (io.proj.is_some() && i.ld < i.n_head * 2 * i.head_dim)
+    {
+        return Err(invalid_argument());
+    }
+    let need = needs(&io.ints, io.proj.is_some())?;
+    let output = Span::of(&io.out, need.out);
+    let scratch = Span::of(&io.part, need.part);
+    let gate_ok = io.proj.as_ref().is_none_or(|r| {
+        r.bytes >= need.proj
+            && r.offset.is_multiple_of(4)
+            && output.apart(&Span::of(r, need.proj))
+            && scratch.apart(&Span::of(r, need.proj))
+    });
+    if io.part.bytes < need.part
+        || !io.part.offset.is_multiple_of(16)
+        || io.out.bytes < need.out
+        || !io.out.offset.is_multiple_of(4)
+        || !output.apart(&scratch)
+        || !gate_ok
+    {
+        return Err(invalid_argument());
+    }
+    let args = AttnDecodeQ8ArgsRaw {
+        proj: io
+            .proj
+            .as_ref()
+            .map_or(std::ptr::null(), |r| r.address().cast_const()),
+        part: io.part.address(),
+        out: io.out.address(),
+        ..paged_arguments(&io.ints)
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: checked live extents/alignment, output disjointness, ABI mirror, and live stream.
+    let status = unsafe {
+        inference_cuda_attn_decode_q8_combine_groups_launch(
+            &raw const args,
+            io.num_groups,
             stream.0.as_ptr(),
             &mut stage,
         )

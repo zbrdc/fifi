@@ -1,7 +1,7 @@
 //! Operation-scoped page composition; one scratch owner, one stream and one immutable query.
 use super::{
-    AttnQ8CombineCall, AttnQ8PartialCall, AttnQ8Shape, PAGED_SPLITS, attn_q8_part_bytes,
-    paged_ints, product, rule,
+    AttnQ8CombineCall, AttnQ8CombineGroupsCall, AttnQ8PartialCall, AttnQ8PartialRangeCall,
+    AttnQ8Shape, PAGED_SPLITS, attn_q8_part_bytes, paged_ints, product, rule,
 };
 use crate::EngError;
 use crate::kernels::cuda::context::{
@@ -28,6 +28,21 @@ pub(crate) struct PagedQ8Input<'a> {
 /// Producers must finish on the pass stream or be explicitly joined before push.
 pub(crate) struct PagedQ8Page<'a> {
     pub(crate) group: usize,
+    pub(crate) k_codes: DeviceRange<'a>,
+    pub(crate) k_scales: DeviceRange<'a>,
+    pub(crate) v_codes: DeviceRange<'a>,
+    pub(crate) v_scales: DeviceRange<'a>,
+}
+
+/// A ready KV buffer slice `[first_key .. first_key + key_count)` of physical stride `cells`
+/// attended across up to `num_splits` parallel CTAs per KV head (e.g. direct hot-pool VRAM
+/// without D2D copy or a multi-split staged cold wave).
+pub(crate) struct PagedQ8Range<'a> {
+    pub(crate) cells: usize,
+    pub(crate) first_key: usize,
+    pub(crate) key_count: usize,
+    pub(crate) num_splits: usize,
+    pub(crate) min_keys: usize,
     pub(crate) k_codes: DeviceRange<'a>,
     pub(crate) k_scales: DeviceRange<'a>,
     pub(crate) v_codes: DeviceRange<'a>,
@@ -191,6 +206,33 @@ impl PagedQ8Pass<'_> {
         Ok(())
     }
 
+    /// Queues a multi-split range partial directly over a KV buffer slice, advancing the pass
+    /// cursor by the exact number of partial slots populated (`<= range.num_splits`).
+    pub(crate) fn push_range(&mut self, range: PagedQ8Range<'_>) -> Result<usize, EngError> {
+        let mut shape = self.scratch.shape;
+        shape.cells = range.cells;
+        let active = self.ctx.attn_decode_q8_partial_range(
+            self.stream,
+            AttnQ8PartialRangeCall {
+                shape,
+                first_key: range.first_key,
+                key_count: range.key_count,
+                group_offset: self.next,
+                num_splits: range.num_splits,
+                min_keys: range.min_keys,
+                scale: self.input.scale,
+                q: self.input.q,
+                k_codes: range.k_codes,
+                k_scales: range.k_scales,
+                v_codes: range.v_codes,
+                v_scales: range.v_scales,
+                part: self.scratch.buffer.range(0, self.scratch.buffer.bytes())?,
+            },
+        )?;
+        self.next += active;
+        Ok(active)
+    }
+
     /// Consumes a complete generation; output is valid after the stream drains.
     /// No other writer may modify the query until the queued work completes.
     pub(crate) fn finish(
@@ -211,6 +253,31 @@ impl PagedQ8Pass<'_> {
                 shape,
                 page_cells: self.scratch.page_cells,
                 visible_keys: self.input.visible_keys,
+                part: self.scratch.buffer.range(0, self.scratch.buffer.bytes())?,
+                proj,
+                out,
+            },
+        )
+    }
+
+    /// Combines all partial slots populated by `push_range` calls in index order.
+    pub(crate) fn finish_ranges(
+        self,
+        proj: Option<DeviceRange<'_>>,
+        out: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        if self.next == 0 || self.next > PAGED_SPLITS {
+            return Err(rule("paged pass", "empty or oversized range generation"));
+        }
+        let mut shape = self.scratch.shape;
+        if proj.is_some() {
+            shape.ld = product(&[shape.n_head, shape.head_dim, 2])?;
+        }
+        self.ctx.attn_decode_q8_combine_groups(
+            self.stream,
+            AttnQ8CombineGroupsCall {
+                shape,
+                num_groups: self.next,
                 part: self.scratch.buffer.range(0, self.scratch.buffer.bytes())?,
                 proj,
                 out,

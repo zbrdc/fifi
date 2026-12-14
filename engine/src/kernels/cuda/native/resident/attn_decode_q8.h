@@ -93,8 +93,13 @@ int inference_cuda_attn_decode_q8_with_q8_launch(const inference_cuda_attn_decod
 // do not track group coverage or data provenance; the checked Rust pass enforces composition.
 int inference_cuda_attn_decode_q8_partial_launch(const inference_cuda_attn_decode_q8_args *args,
     int visible_keys, int group, void *stream, int *out_stage);
+int inference_cuda_attn_decode_q8_partial_range_launch(
+    const inference_cuda_attn_decode_q8_args *args, int first_key, int key_count,
+    int group_offset, int num_splits, void *stream, int *out_stage);
 int inference_cuda_attn_decode_q8_combine_launch(const inference_cuda_attn_decode_q8_args *args,
     int visible_keys, void *stream, int *out_stage);
+int inference_cuda_attn_decode_q8_combine_groups_launch(
+    const inference_cuda_attn_decode_q8_args *args, int num_groups, void *stream, int *out_stage);
 
 #ifdef __cplusplus
 static_assert(sizeof(inference_cuda_attn_decode_q8_args) == 120 && offsetof(inference_cuda_attn_decode_q8_args, proj) == 8 && offsetof(inference_cuda_attn_decode_q8_args, k_scales) == 24 && offsetof(inference_cuda_attn_decode_q8_args, kv_len) == 48 && offsetof(inference_cuda_attn_decode_q8_args, part) == 56 && offsetof(inference_cuda_attn_decode_q8_args, out) == 64 && offsetof(inference_cuda_attn_decode_q8_args, ld) == 72,

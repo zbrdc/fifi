@@ -47,6 +47,8 @@ use crate::family::parking::{
     StagingChunk,
 };
 #[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::context::PinnedPingPong;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceEvent, DeviceStream, PinnedBuf};
 #[cfg(feature = "native-cuda")]
 use crate::sched::dormant_recall::{
@@ -3981,9 +3983,117 @@ impl DormantRecallStage {
         Ok(meta.valid_tokens)
     }
 
+    /// Packs a contiguous run of `dst_phys_block` entries (`run[i]` at `start_phys + i`, where all
+    /// preceding entries are full `block_tokens` blocks) into `pinned` in slab-major
+    /// `(plane_idx, head_idx)` order so every `(plane, head)` across the entire run is one single
+    /// contiguous H2D copy. Returns the exact `total_bytes` written starting at `pinned_offset`.
+    fn pack_slab_major_run(
+        dev_layout: &BlockPlaneLayout,
+        run: &[(usize, Arc<ParkedPayload>)],
+        dst: &mut [u8],
+    ) -> Result<usize, EngError> {
+        let n_kv_head = dev_layout.n_kv_head();
+        let planes_spec = dev_layout.planes();
+        let total_tokens: usize = run.iter().map(|(vt, _)| *vt).sum();
+        let total_bytes = total_tokens
+            .checked_mul(dev_layout.token_bytes())
+            .ok_or_else(|| bad_request("slab-major pack byte length overflow"))?;
+        if dst.len() < total_bytes {
+            return Err(bad_request(format!(
+                "slab-major pack buffer {} B < required {total_bytes} B",
+                dst.len()
+            )));
+        }
+        // Precompute per-plane prefix cell_bytes so we index straight into each block's packed
+        // `(plane_idx, head_idx)` payload without per-block Vec allocations.
+        let mut plane_prefix_cells = Vec::with_capacity(planes_spec.len());
+        let mut acc_cells = 0usize;
+        for plane in planes_spec {
+            plane_prefix_cells.push(acc_cells);
+            acc_cells = acc_cells
+                .checked_add(plane.cell_bytes)
+                .ok_or_else(|| bad_request("plane cell_bytes overflow"))?;
+        }
+        let mut out_off = 0usize;
+        for (plane_idx, plane) in planes_spec.iter().enumerate() {
+            let prefix_cells = plane_prefix_cells[plane_idx];
+            for head_idx in 0..n_kv_head {
+                for (valid_tokens, payload) in run {
+                    let slice_len = valid_tokens * plane.cell_bytes;
+                    let src_off =
+                        (prefix_cells * n_kv_head + head_idx * plane.cell_bytes) * *valid_tokens;
+                    let src = payload
+                        .kv_rows
+                        .get(src_off..src_off + slice_len)
+                        .ok_or_else(|| {
+                            EngError::Checkpoint(format!(
+                                "dormant_stage: slab pack out-of-bounds src [{src_off}..{}) on {} B payload",
+                                src_off + slice_len,
+                                payload.kv_rows.len()
+                            ))
+                        })?;
+                    dst[out_off..out_off + slice_len].copy_from_slice(src);
+                    out_off += slice_len;
+                }
+            }
+        }
+        debug_assert_eq!(out_off, total_bytes);
+        Ok(total_bytes)
+    }
+
+    /// Issues `planes.len() * n_kv_head` bulk `copy_from_pinned` H2D transfers for a slab-major
+    /// packed contiguous run placed at `dst_start_phys_block` (`total_tokens` contiguous rows).
+    #[allow(clippy::too_many_arguments)]
+    fn copy_slab_major_run_from_pinned(
+        ctx: &CudaContext,
+        copy_stream: &DeviceStream,
+        pinned: &mut PinnedBuf,
+        pinned_offset: usize,
+        dev_layout: &BlockPlaneLayout,
+        planes: &[(&DeviceBuffer, usize)],
+        dst_start_phys_block: usize,
+        total_tokens: usize,
+    ) -> Result<usize, EngError> {
+        let n_kv_head = dev_layout.n_kv_head();
+        let device_capacity = dev_layout.capacity();
+        let start_cell = dst_start_phys_block
+            .checked_mul(dev_layout.block_tokens())
+            .ok_or_else(|| bad_request("slab-major dst start_cell overflow"))?;
+        if total_tokens == 0
+            || start_cell
+                .checked_add(total_tokens)
+                .is_none_or(|end| end > device_capacity)
+        {
+            return Err(bad_request(format!(
+                "slab-major copy span [{start_cell}..+{total_tokens}) exceeds device_capacity {device_capacity}"
+            )));
+        }
+        let mut cur_pinned = pinned_offset;
+        for (plane_idx, plane) in dev_layout.planes().iter().enumerate() {
+            let slab_bytes = total_tokens
+                .checked_mul(plane.cell_bytes)
+                .ok_or_else(|| bad_request("slab-major slab_bytes overflow"))?;
+            let (buf, base) = planes[plane_idx];
+            for head_idx in 0..n_kv_head {
+                let cell_idx = head_idx
+                    .checked_mul(device_capacity)
+                    .and_then(|v| v.checked_add(start_cell))
+                    .ok_or_else(|| bad_request("slab-major cell_idx overflow"))?;
+                let byte_offset = cell_idx
+                    .checked_mul(plane.cell_bytes)
+                    .ok_or_else(|| bad_request("slab-major byte_offset overflow"))?;
+                let dst = buf.range(base + byte_offset, slab_bytes)?;
+                ctx.copy_from_pinned(copy_stream, pinned, cur_pinned, dst)?;
+                cur_pinned += slab_bytes;
+            }
+        }
+        Ok(cur_pinned - pinned_offset)
+    }
+
     /// Stages a batch of cold parked blocks `(logical_block_idx, chunk_id, dst_phys_block)` into
     /// `planes` (a wave-staging device buffer of capacity `device_capacity`) using `self.pinned`
-    /// and `self.copy_stream`, without evicting entries from RAM/NVMe or mutating residency state.
+    /// and `self.copy_stream`, coalescing contiguous `dst_phys_block` runs into slab-major bulk
+    /// H2D transfers without evicting entries from RAM/NVMe or mutating residency state.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn stage_parked_blocks_readonly(
         &mut self,
@@ -4000,11 +4110,16 @@ impl DormantRecallStage {
         Self::validate_planes_at(&dev_layout, planes)?;
         self.drain_pinned_if_pending()?;
 
-        struct StagedReadonlyBlock {
-            slices: Vec<BlockSlice>,
-            payload: Arc<ParkedPayload>,
+        let bt = self.layout.block_tokens();
+        struct SlabRun {
+            start_phys: usize,
+            total_tokens: usize,
+            total_bytes: usize,
+            entries: Vec<(usize, Arc<ParkedPayload>)>,
         }
-        let mut restored = Vec::with_capacity(blocks.len());
+        let mut runs: Vec<SlabRun> = Vec::new();
+        let mut total_blocks = 0usize;
+        let mut total_bytes = 0usize;
         for &(block_idx, chunk_id, dst_phys_block) in blocks {
             let (valid_tokens, payload) = self.read_parked_payload_readonly(block_idx, chunk_id)?;
             let expected_len = self.layout.block_payload_bytes(valid_tokens)?;
@@ -4014,35 +4129,136 @@ impl DormantRecallStage {
                     payload.kv_rows.len()
                 )));
             }
-            let slices = dev_layout.slice_ranges(dst_phys_block, valid_tokens)?;
-            restored.push(StagedReadonlyBlock { slices, payload });
+            let can_extend = runs.last().is_some_and(|r| {
+                r.total_tokens.is_multiple_of(bt)
+                    && r.start_phys + (r.total_tokens / bt) == dst_phys_block
+            });
+            if can_extend {
+                let r = runs.last_mut().expect("checked non-empty");
+                r.total_tokens += valid_tokens;
+                r.total_bytes += expected_len;
+                r.entries.push((valid_tokens, payload));
+            } else {
+                runs.push(SlabRun {
+                    start_phys: dst_phys_block,
+                    total_tokens: valid_tokens,
+                    total_bytes: expected_len,
+                    entries: vec![(valid_tokens, payload)],
+                });
+            }
+            total_blocks += 1;
+            total_bytes += expected_len;
         }
-        let total_bytes: usize = restored.iter().map(|r| r.payload.kv_rows.len()).sum();
         if self.pinned.len() < total_bytes {
             self.pinned = ctx.pinned_buf(total_bytes)?;
         }
-        let mut pinned_off = 0;
-        for entry in &restored {
-            self.pinned.write(pinned_off, &entry.payload.kv_rows)?;
-            pinned_off += entry.payload.kv_rows.len();
-        }
+        self.pinned.fill(total_bytes, |dst| {
+            let mut off = 0usize;
+            for run in &runs {
+                let written = Self::pack_slab_major_run(
+                    &dev_layout,
+                    &run.entries,
+                    &mut dst[off..off + run.total_bytes],
+                )?;
+                off += written;
+            }
+            Ok(())
+        })?;
         compute_stream.record(&self.sync_event)?;
         self.copy_stream.wait(&self.sync_event)?;
-        let mut pinned_off = 0;
-        for entry in &restored {
-            let mut slice_off = pinned_off;
-            for slice in &entry.slices {
-                let (buf, base) = planes[slice.plane_idx];
-                let dst = buf.range(base + slice.byte_offset, slice.byte_len)?;
-                ctx.copy_from_pinned(&self.copy_stream, &mut self.pinned, slice_off, dst)?;
-                slice_off += slice.byte_len;
-            }
-            pinned_off += entry.payload.kv_rows.len();
+        let mut pinned_off = 0usize;
+        for run in &runs {
+            let copied = Self::copy_slab_major_run_from_pinned(
+                ctx,
+                &self.copy_stream,
+                &mut self.pinned,
+                pinned_off,
+                &dev_layout,
+                planes,
+                run.start_phys,
+                run.total_tokens,
+            )?;
+            pinned_off += copied;
         }
         self.copy_stream.record(&self.sync_event)?;
         compute_stream.wait(&self.sync_event)?;
         self.pinned.wait(&self.sync_event)?;
-        Ok((restored.len(), total_bytes))
+        Ok((total_blocks, total_bytes))
+    }
+
+    /// Enqueues a contiguous cold wave (`blocks` placed at `dst_phys_block = 0..blocks.len()`)
+    /// into `planes` on `copy_stream` using a caller-owned double-buffered [`PinnedPingPong`].
+    ///
+    /// Performs ZERO CPU synchronization on `compute_stream`: only awaits `ping_pong`'s own slot
+    /// DMA event if that slot is still in flight from 2+ waves ago, GPU-waits `prev_compute_done`
+    /// on `copy_stream`, packs slab-major, issues `planes.len() * n_kv_head` bulk H2D copies, and
+    /// records `ping_pong`'s slot event on `copy_stream` for the caller to join via
+    /// `compute_stream.wait(ev)` right before launching the cold attention kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_contiguous_blocks_readonly_async(
+        &mut self,
+        ctx: &CudaContext,
+        copy_stream: &DeviceStream,
+        ping_pong: &mut PinnedPingPong,
+        slot_idx: usize,
+        prev_compute_done: Option<&DeviceEvent>,
+        planes: &[(&DeviceBuffer, usize)],
+        device_capacity: usize,
+        blocks: &[(usize, ChunkId)],
+    ) -> Result<(usize, usize, usize), EngError> {
+        if blocks.is_empty() {
+            return Ok((0, 0, 0));
+        }
+        let dev_layout = self.layout.with_capacity(device_capacity)?;
+        Self::validate_planes_at(&dev_layout, planes)?;
+        let bt = self.layout.block_tokens();
+        let mut entries = Vec::with_capacity(blocks.len());
+        let mut total_tokens = 0usize;
+        let mut total_bytes = 0usize;
+        for (i, &(block_idx, chunk_id)) in blocks.iter().enumerate() {
+            let (valid_tokens, payload) = self.read_parked_payload_readonly(block_idx, chunk_id)?;
+            if i + 1 < blocks.len() && valid_tokens != bt {
+                return Err(EngError::Checkpoint(format!(
+                    "dormant_stage: non-final cold wave block {block_idx} has partial valid_tokens={valid_tokens} != {bt}"
+                )));
+            }
+            let expected_len = self.layout.block_payload_bytes(valid_tokens)?;
+            if payload.kv_rows.len() != expected_len {
+                return Err(EngError::Checkpoint(format!(
+                    "dormant_stage: cold wave block {block_idx} byte length {} != expected {expected_len}",
+                    payload.kv_rows.len()
+                )));
+            }
+            total_tokens += valid_tokens;
+            total_bytes += expected_len;
+            entries.push((valid_tokens, payload));
+        }
+        ping_pong.wait_if_pending(slot_idx)?;
+        let (pinned, copy_done_ev) = ping_pong.slot_pair_mut(slot_idx);
+        pinned.fill(total_bytes, |dst| {
+            let _ = Self::pack_slab_major_run(&dev_layout, &entries, dst)?;
+            Ok(())
+        })?;
+        if let Some(ev) = prev_compute_done {
+            copy_stream.wait(ev)?;
+        }
+        if let Err(err) = Self::copy_slab_major_run_from_pinned(
+            ctx,
+            copy_stream,
+            pinned,
+            0,
+            &dev_layout,
+            planes,
+            0,
+            total_tokens,
+        ) {
+            if pinned.pending_stream().is_some() {
+                let _ = copy_stream.record(copy_done_ev);
+            }
+            return Err(err);
+        }
+        copy_stream.record(copy_done_ev)?;
+        Ok((entries.len(), total_bytes, total_tokens))
     }
 
     /// Reads a cold parked block payload from RAM `ParkStore` (O(1) zero-copy borrow of the

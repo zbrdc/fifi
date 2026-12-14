@@ -38,6 +38,7 @@ use crate::family::engine_announce::{ContextBudget, plan_context};
 #[cfg(unix)]
 use crate::family::kv_disk::SharedDiskBudget;
 use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
+use crate::kernels::cuda::context::PinnedPingPong;
 use crate::kernels::cuda::prefill::attn_prefill::{
     AttnKvStorage, AttnPrefillCall, AttnPrefillSegment, AttnPrefillShape, CPF_ATTN_MAX_SPLITS,
     CPF_ATTN_MIN_KEYS, CPF_ATTN_PART_CAP, CPF_ATTN_Q_TILE, CpfAttnGeometry, CpfAttnPlan,
@@ -49,10 +50,11 @@ use crate::kernels::cuda::prefill::attn_prep_chunk::{
 use crate::kernels::cuda::prefill::gemm_q::{gemm_q_act_bytes, gemm_q_fixup_bytes_for_sm};
 use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
 use crate::kernels::cuda::resident::attn_decode_q8::paged::{
-    PagedQ8Input, PagedQ8Page, PagedQ8Scratch,
+    PagedQ8Input, PagedQ8Page, PagedQ8Range, PagedQ8Scratch,
 };
 use crate::kernels::cuda::resident::attn_decode_q8::{
     AttnDecodeQ8Call, AttnQ8Shape, PAGED_SPLITS, attn_q8_part_bytes, attn_q8_part_bytes_for,
+    paged_range_active_splits,
 };
 use crate::kernels::cuda::resident::attn_prep::{
     AttnPrepRowsCall, AttnPrepShape, RopeParams, SlotMode,
@@ -62,7 +64,7 @@ use crate::kernels::cuda::resident::sparse_decode::{SparseDecodeData, SparseDeco
 use crate::kernels::cuda::resident::sparse_score::{SparseScoreData, SparseScoreShape};
 use crate::kernels::cuda::resident::sparse_sketch::{SparseSketchData, SparseSketchShape};
 use crate::kernels::cuda::resident::sparse_topk::{SparseTopkData, SparseTopkShape};
-use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
+use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream};
 use crate::sched::dormant_recall::{BlockResidency, DormantBlockConfig, DormantBlockTracker};
 use crate::weights::GgufHeader;
 
@@ -426,6 +428,34 @@ impl CompactSlot {
     fn phys_of(&self, logical_block: usize) -> Option<usize> {
         self.logical_to_phys.get(logical_block).copied().flatten()
     }
+
+    /// Returns `true` iff `logical_block` is already mapped linearly (`phys == logical_block`) or
+    /// physical slot `logical_block` is currently free and available to claim linearly.
+    fn can_claim_linear_phys(&self, logical_block: usize) -> bool {
+        match self.logical_to_phys.get(logical_block).copied() {
+            Some(Some(p)) => p == logical_block,
+            Some(None) => self.phys_to_logical.get(logical_block) == Some(&None),
+            None => false,
+        }
+    }
+
+    /// Maps `logical_block -> logical_block` (removing `logical_block` from `free_phys` even if
+    /// `put_back` previously pushed higher physical indices on top of the LIFO free list).
+    fn claim_linear_phys(&mut self, logical_block: usize) -> bool {
+        if !self.can_claim_linear_phys(logical_block) {
+            return false;
+        }
+        if self.logical_to_phys[logical_block] == Some(logical_block) {
+            return true;
+        }
+        let Some(pos) = self.free_phys.iter().rposition(|&p| p == logical_block) else {
+            return false;
+        };
+        self.free_phys.swap_remove(pos);
+        self.logical_to_phys[logical_block] = Some(logical_block);
+        self.phys_to_logical[logical_block] = Some(logical_block);
+        true
+    }
 }
 
 struct SlotScratch {
@@ -438,9 +468,13 @@ struct BoundedHotExec {
     hot_pool_blocks: usize,
     hot_pool_rows: usize,
     page_cells: usize,
-    stage_k: DeviceBuffer,
-    stage_v: DeviceBuffer,
+    stage_k: [DeviceBuffer; 2],
+    stage_v: [DeviceBuffer; 2],
     stage_scales_offset: usize,
+    stage_copy_stream: DeviceStream,
+    stage_compute_done: [DeviceEvent; 2],
+    stage_in_use: Cell<[bool; 2]>,
+    cold_ping_pong: RefCell<PinnedPingPong>,
     paged_scratches: RefCell<Vec<PagedQ8Scratch>>,
     phys_pos_buf: DeviceBuffer,
 }
@@ -774,9 +808,22 @@ impl StepDormantExecutor {
                 wave_q_batch,
             }) => {
                 let stage_plane_bytes = plane_bytes(page_cells, heads_kv, head_dim, true);
-                let stage_k = ctx.allocate(stage_plane_bytes)?;
-                let stage_v = ctx.allocate(stage_plane_bytes)?;
+                let stage_k = [
+                    ctx.allocate(stage_plane_bytes)?,
+                    ctx.allocate(stage_plane_bytes)?,
+                ];
+                let stage_v = [
+                    ctx.allocate(stage_plane_bytes)?,
+                    ctx.allocate(stage_plane_bytes)?,
+                ];
                 let stage_scales_offset = plane_scales_offset(page_cells, heads_kv, head_dim);
+                let stage_copy_stream = ctx.stream()?;
+                let stage_compute_done = [ctx.event()?, ctx.event()?];
+                let cold_slot_bytes = page_cells
+                    .checked_mul(stages[0].layout().token_bytes())
+                    .ok_or_else(|| bad_request("cold ping-pong byte size overflow"))?
+                    .max(1);
+                let cold_ping_pong = PinnedPingPong::new(ctx, cold_slot_bytes)?;
                 let paged_shape = AttnQ8Shape {
                     m: 1,
                     n_head: heads_q,
@@ -810,6 +857,10 @@ impl StepDormantExecutor {
                         stage_k,
                         stage_v,
                         stage_scales_offset,
+                        stage_copy_stream,
+                        stage_compute_done,
+                        stage_in_use: Cell::new([false, false]),
+                        cold_ping_pong: RefCell::new(cold_ping_pong),
                         paged_scratches: RefCell::new(paged_scratches),
                         phys_pos_buf,
                     }),
@@ -894,17 +945,38 @@ impl StepDormantExecutor {
         self.shared_disk_budget.as_ref()
     }
 
+    fn has_any_cold_blocks(&self) -> bool {
+        self.stages
+            .borrow()
+            .iter()
+            .any(|s| s.tracker().capped_blocks() > 0)
+    }
+
     pub(crate) fn can_capture_graph(&self, pos: usize) -> bool {
+        if let Some(bounded) = &self.bounded {
+            // Preserve the GPU-resident CUDA Graph fast path whenever all positions fit linearly
+            // inside the bounded hot pool (`0` cold blocks); stop one token before `hot_pool_rows`
+            // so eager eviction takes over cleanly at the hot-pool boundary.
+            if pos + 1 >= bounded.hot_pool_rows || self.has_any_cold_blocks() {
+                return false;
+            }
+            let bt = self.config.block_tokens;
+            let num_blocks = pos.div_ceil(bt);
+            let append_blk = pos / bt;
+            let compact = self.compact.borrow();
+            let Some(slots) = compact.as_ref() else {
+                return false;
+            };
+            return slots.iter().all(|cs| {
+                (0..num_blocks).all(|b| cs.phys_of(b) == Some(b))
+                    && cs.can_claim_linear_phys(append_blk)
+            });
+        }
         pos < self.config.sink + self.config.recent && !self.has_capped_blocks()
     }
 
     pub(crate) fn has_capped_blocks(&self) -> bool {
-        self.compact.borrow().is_some()
-            || self
-                .stages
-                .borrow()
-                .iter()
-                .any(|s| s.tracker().capped_blocks() > 0)
+        self.compact.borrow().is_some() || self.has_any_cold_blocks()
     }
 
     pub(crate) fn is_compacted(&self) -> bool {
@@ -921,6 +993,7 @@ impl StepDormantExecutor {
         state: &State,
         bounded: &BoundedHotExec,
     ) -> Result<(), EngError> {
+        bounded.cold_ping_pong.borrow_mut().drain_pending()?;
         let bt = self.config.block_tokens;
         let full_blocks = self.full_cache_rows.div_ceil(bt);
         let hot_plane_bytes =
@@ -1533,37 +1606,81 @@ impl StepDormantExecutor {
             if n == 1 {
                 let bt = self.config.block_tokens;
                 let logical_block = p0 / bt;
-                let phys_pos = self.ensure_append_slot_compacted_excluding(
-                    io.ctx,
-                    io.stream,
-                    cache.slot,
-                    cache.k,
-                    cache.v,
-                    p0,
-                    p0 + 1,
-                    Some((logical_block, logical_block)),
-                )?;
-                bounded.phys_pos_buf.write_at_enqueue(
-                    io.stream,
-                    0,
-                    &(phys_pos as i32).to_le_bytes(),
-                )?;
                 let code_bytes = hot_cells * hkv * hd;
                 let scale_bytes = hot_cells * hkv * (hd / 32) * 2;
-                io.ctx.kv8_append(
-                    io.stream,
-                    Kv8Shape::linear(1, hkv, hd, hot_cells, Kv8CodeScale::StoredHalf),
-                    Kv8Data {
-                        k: k_rows,
-                        v: v_rows,
-                        k_codes: cache.k.range(0, code_bytes)?,
-                        k_scales: cache.k.range(hot_scales_offset, scale_bytes)?,
-                        v_codes: cache.v.range(0, code_bytes)?,
-                        v_scales: cache.v.range(hot_scales_offset, scale_bytes)?,
-                    },
-                    bounded.phys_pos_buf.range(0, 4)?,
-                    status_word,
-                )?;
+                let linear_hot_append = p0 < hot_cells
+                    && !self.has_any_cold_blocks()
+                    && self.is_linear_hot_prefix(cache.slot, p0)
+                    && self
+                        .compact
+                        .borrow()
+                        .as_ref()
+                        .and_then(|v| v.get(cache.slot))
+                        .is_some_and(|cs| cs.can_claim_linear_phys(logical_block));
+                if linear_hot_append {
+                    // Claim `logical_block -> phys == logical_block` explicitly (immune to LIFO
+                    // `free_phys` order after `put_back`) without any host-to-device `phys_pos`
+                    // write so CUDA Graph capture & replay stay sound while `0` blocks are cold.
+                    let claimed = {
+                        let mut compact = self.compact.borrow_mut();
+                        compact
+                            .as_mut()
+                            .and_then(|v| v.get_mut(cache.slot))
+                            .is_some_and(|cs| cs.claim_linear_phys(logical_block))
+                    };
+                    if !claimed {
+                        return Err(EngError::Checkpoint(format!(
+                            "bounded hot pool failed to claim linear physical block {logical_block}"
+                        )));
+                    }
+                    self.stages.borrow_mut()[cache.slot]
+                        .tracker_mut()
+                        .ensure_hot_block(logical_block, p0 + 1);
+                    io.ctx.kv8_append(
+                        io.stream,
+                        Kv8Shape::linear(1, hkv, hd, hot_cells, Kv8CodeScale::StoredHalf),
+                        Kv8Data {
+                            k: k_rows,
+                            v: v_rows,
+                            k_codes: cache.k.range(0, code_bytes)?,
+                            k_scales: cache.k.range(hot_scales_offset, scale_bytes)?,
+                            v_codes: cache.v.range(0, code_bytes)?,
+                            v_scales: cache.v.range(hot_scales_offset, scale_bytes)?,
+                        },
+                        pos_word,
+                        status_word,
+                    )?;
+                } else {
+                    let phys_pos = self.ensure_append_slot_compacted_excluding(
+                        io.ctx,
+                        io.stream,
+                        cache.slot,
+                        cache.k,
+                        cache.v,
+                        p0,
+                        p0 + 1,
+                        Some((logical_block, logical_block)),
+                    )?;
+                    bounded.phys_pos_buf.write_at_enqueue(
+                        io.stream,
+                        0,
+                        &(phys_pos as i32).to_le_bytes(),
+                    )?;
+                    io.ctx.kv8_append(
+                        io.stream,
+                        Kv8Shape::linear(1, hkv, hd, hot_cells, Kv8CodeScale::StoredHalf),
+                        Kv8Data {
+                            k: k_rows,
+                            v: v_rows,
+                            k_codes: cache.k.range(0, code_bytes)?,
+                            k_scales: cache.k.range(hot_scales_offset, scale_bytes)?,
+                            v_codes: cache.v.range(0, code_bytes)?,
+                            v_scales: cache.v.range(hot_scales_offset, scale_bytes)?,
+                        },
+                        bounded.phys_pos_buf.range(0, 4)?,
+                        status_word,
+                    )?;
+                }
             } else {
                 self.append_chunk_into_bounded_hot_pool(
                     io.ctx,
@@ -2080,14 +2197,12 @@ impl StepDormantExecutor {
                 })
                 .transpose()?;
             let part_sub = part.range(0, part_bytes)?;
-            let k_codes = bounded.stage_k.range(0, stage_code_bytes)?;
-            let k_scales = bounded
-                .stage_k
-                .range(bounded.stage_scales_offset, stage_scale_bytes)?;
-            let v_codes = bounded.stage_v.range(0, stage_code_bytes)?;
-            let v_scales = bounded
-                .stage_v
-                .range(bounded.stage_scales_offset, stage_scale_bytes)?;
+            let k_codes = bounded.stage_k[0].range(0, stage_code_bytes)?;
+            let k_scales =
+                bounded.stage_k[0].range(bounded.stage_scales_offset, stage_scale_bytes)?;
+            let v_codes = bounded.stage_v[0].range(0, stage_code_bytes)?;
+            let v_scales =
+                bounded.stage_v[0].range(bounded.stage_scales_offset, stage_scale_bytes)?;
             let kv_views = Some([
                 kv8_plane_view(k_codes, k_scales, page_cells, hd),
                 kv8_plane_view(v_codes, v_scales, page_cells, hd),
@@ -2133,6 +2248,10 @@ impl StepDormantExecutor {
                         part_index: group,
                     },
                 )?;
+                io.stream.record(&bounded.stage_compute_done[0])?;
+                let mut in_use = bounded.stage_in_use.get();
+                in_use[0] = true;
+                bounded.stage_in_use.set(in_use);
             }
             io.ctx.attn_prefill_combine(
                 io.stream,
@@ -2243,12 +2362,14 @@ impl StepDormantExecutor {
         wave_start: usize,
         wave_end: usize,
     ) -> Result<(), EngError> {
+        // Ensure no prior async cold-decode DMA is still writing `stage[0]`.
+        bounded.cold_ping_pong.borrow_mut().wait_if_pending(0)?;
         let bt = self.config.block_tokens;
         let blk_start = wave_start / bt;
         let blk_end = wave_end.div_ceil(bt);
         let stage_planes = kv_planes_with_bases(
-            &bounded.stage_k,
-            &bounded.stage_v,
+            &bounded.stage_k[0],
+            &bounded.stage_v[0],
             bounded.stage_scales_offset,
         );
         let mut cold_blocks = Vec::new();
@@ -2335,6 +2456,253 @@ impl StepDormantExecutor {
         Ok(())
     }
 
+    /// Fast multi-split decode path for `BoundedHotExec` (`n == 1`) with cold blocks:
+    /// - Attends ALL hot physical blocks directly in-place in `cache.k`/`cache.v` across
+    ///   coalesced contiguous physical ranges (ZERO D2D copy, saturating all GPU SMs).
+    /// - Streams ONLY cold blocks into double-buffered `stage_k[0..2]`/`stage_v[0..2]` on
+    ///   `stage_copy_stream` using slab-major bulk H2D transfers (`8` calls/wave) overlapped
+    ///   with hot-pool and prior-wave GPU attention (ZERO CPU `compute_stream` drains).
+    #[allow(clippy::too_many_arguments)]
+    fn run_bounded_tiered_decode_attention(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        cache: Cache<'_, Cuda>,
+        bounded: &BoundedHotExec,
+        p0: usize,
+        has_gate: bool,
+        proj: DeviceRange<'_>,
+        query: DeviceRange<'_>,
+        attended: DeviceRange<'_>,
+    ) -> Result<bool, EngError> {
+        let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+        let bt = self.config.block_tokens;
+        let visible_keys = p0 + 1;
+        let num_blocks = visible_keys.div_ceil(bt);
+        let page_cells = bounded.page_cells;
+        let page_blocks = (page_cells / bt).max(1);
+
+        let (hot_cells, hot_scales_offset, hot_ranges, cold_blocks) = {
+            let compact = self.compact.borrow();
+            let cs = &compact
+                .as_ref()
+                .ok_or_else(|| bad_request("bounded hot pool missing compact slot table"))?
+                [cache.slot];
+            let chain = self.prefix_chain.borrow();
+            let mut hot_entries: Vec<(usize, usize)> = Vec::with_capacity(cs.hot_cells / bt);
+            let mut cold_entries: Vec<(usize, ChunkId, usize)> = Vec::new();
+            for b in 0..num_blocks {
+                let valid_tokens = (visible_keys - b * bt).min(bt);
+                if let Some(phys) = cs.phys_of(b) {
+                    hot_entries.push((phys, valid_tokens));
+                } else {
+                    let (chunk_id, _version) =
+                        chain.id_and_version(b, cache.slot).ok_or_else(|| {
+                            bad_request(format!(
+                                "bounded decode missing causal chain identity for cold block {b}"
+                            ))
+                        })?;
+                    cold_entries.push((b, chunk_id, valid_tokens));
+                }
+            }
+            hot_entries.sort_unstable_by_key(|&(phys, _)| phys);
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            for (phys, valid_tokens) in hot_entries {
+                let first_key = phys * bt;
+                let can_extend = ranges.last().is_some_and(|&(r_first, r_len)| {
+                    r_len.is_multiple_of(bt) && r_first + r_len == first_key
+                });
+                if can_extend {
+                    ranges.last_mut().expect("checked non-empty").1 += valid_tokens;
+                } else {
+                    ranges.push((first_key, valid_tokens));
+                }
+            }
+            (cs.hot_cells, cs.scales_offset, ranges, cold_entries)
+        };
+
+        let hot_keys_total: usize = hot_ranges.iter().map(|&(_, len)| len).sum();
+        let cold_keys_total: usize = cold_blocks.iter().map(|&(_, _, vt)| vt).sum();
+        if hot_keys_total + cold_keys_total != visible_keys {
+            return Err(EngError::Checkpoint(format!(
+                "bounded decode key partition mismatch: hot({hot_keys_total}) + cold({cold_keys_total}) != visible({visible_keys})"
+            )));
+        }
+
+        // Group cold blocks into contiguous waves (putting any partial cold block last).
+        let cold_waves: Vec<Vec<(usize, ChunkId)>> = cold_blocks
+            .chunks(page_blocks)
+            .map(|chunk| chunk.iter().map(|&(b, cid, _)| (b, cid)).collect())
+            .collect();
+
+        let num_hot_ranges = hot_ranges.len();
+        let num_cold_waves = cold_waves.len();
+        if num_hot_ranges + num_cold_waves == 0 || num_hot_ranges + num_cold_waves > PAGED_SPLITS {
+            // Fall back to the legacy wave-by-wave loop if excessively fragmented.
+            return Ok(false);
+        }
+
+        // Budget `PAGED_SPLITS` (128) across hot ranges + cold waves to saturate all SMs.
+        const MIN_SPLIT_KEYS: usize = 128;
+        let cold_splits_per_wave = if num_cold_waves == 0 {
+            0
+        } else {
+            let max_cold_budget = PAGED_SPLITS.saturating_sub(num_hot_ranges).min(48);
+            (max_cold_budget / num_cold_waves).clamp(1, 16)
+        };
+        let reserved_cold_slots = num_cold_waves * cold_splits_per_wave;
+        let hot_slot_budget = PAGED_SPLITS.saturating_sub(reserved_cold_slots);
+        let mut hot_splits: Vec<usize> = vec![1; num_hot_ranges];
+        let extra_hot = hot_slot_budget.saturating_sub(num_hot_ranges);
+        if extra_hot > 0 && hot_keys_total > 0 {
+            let mut used = num_hot_ranges;
+            for (i, &(_, len)) in hot_ranges.iter().enumerate() {
+                let share = ((len as u128 * extra_hot as u128) / (hot_keys_total as u128)) as usize;
+                let max_useful = len.div_ceil(MIN_SPLIT_KEYS).max(1);
+                let target = (1 + share).min(max_useful);
+                let add = target.saturating_sub(1).min(hot_slot_budget - used);
+                hot_splits[i] += add;
+                used += add;
+            }
+            if used < hot_slot_budget
+                && let Some((best_i, _)) =
+                    hot_ranges.iter().enumerate().max_by_key(|(_, &(_, l))| l)
+            {
+                let max_useful = hot_ranges[best_i].1.div_ceil(MIN_SPLIT_KEYS).max(1);
+                let cap_add = max_useful.saturating_sub(hot_splits[best_i]);
+                hot_splits[best_i] += (hot_slot_budget - used).min(cap_add);
+            }
+        }
+        // Sanity check total active slots <= PAGED_SPLITS before dispatching.
+        let planned_hot_active: usize = hot_ranges
+            .iter()
+            .zip(&hot_splits)
+            .map(|(&(_, len), &s)| paged_range_active_splits(len, s, MIN_SPLIT_KEYS))
+            .sum();
+        if planned_hot_active + reserved_cold_slots > PAGED_SPLITS {
+            return Ok(false);
+        }
+
+        let q_row_bytes = hq * hd * 4;
+        let proj_gate_bytes = hq * hd * 2 * 4;
+        let hot_code_bytes = hot_cells * hkv * hd;
+        let hot_scale_bytes = hot_cells * hkv * (hd / 32) * 2;
+        let stage_code_bytes = page_cells * hkv * hd;
+        let stage_scale_bytes = page_cells * hkv * (hd / 32) * 2;
+
+        let enqueue_cold_wave = |wave_idx: usize,
+                                 buf_idx: usize,
+                                 ping_pong: &mut PinnedPingPong|
+         -> Result<usize, EngError> {
+            let t0 = Instant::now();
+            let stage_planes = kv_planes_with_bases(
+                &bounded.stage_k[buf_idx],
+                &bounded.stage_v[buf_idx],
+                bounded.stage_scales_offset,
+            );
+            let in_use = bounded.stage_in_use.get();
+            let prev_done = in_use[buf_idx].then_some(&bounded.stage_compute_done[buf_idx]);
+            let (staged, _bytes, wave_tokens) = {
+                let mut stages = self.stages.borrow_mut();
+                stages[cache.slot].stage_contiguous_blocks_readonly_async(
+                    io.ctx,
+                    &bounded.stage_copy_stream,
+                    ping_pong,
+                    buf_idx,
+                    prev_done,
+                    &stage_planes,
+                    page_cells,
+                    &cold_waves[wave_idx],
+                )?
+            };
+            let us = t0.elapsed().as_secs_f64() * 1e6;
+            self.telemetry.borrow_mut().record_visit(staged, 0, 0, us);
+            Ok(wave_tokens)
+        };
+
+        let mut scratches = bounded.paged_scratches.borrow_mut();
+        let mut ping_pong = bounded.cold_ping_pong.borrow_mut();
+
+        // Overlap Step 1: kick off Cold Wave 0 H2D on `stage_copy_stream` BEFORE launching hot
+        // GPU attention so Wave 0's PCIe transfer runs in parallel with hot-pool attention.
+        let mut wave_tokens_buf = [0usize; 2];
+        if !cold_waves.is_empty() {
+            wave_tokens_buf[0] = enqueue_cold_wave(0, 0, &mut ping_pong)?;
+        } else {
+            self.telemetry.borrow_mut().zero_fault_visits += 1;
+        }
+
+        let q_row = query.slice(0, q_row_bytes)?;
+        let mut pass = scratches[0].begin(
+            io.ctx,
+            io.stream,
+            PagedQ8Input {
+                q: q_row,
+                visible_keys,
+                scale: dims.scale,
+            },
+        )?;
+
+        // Overlap Step 2: attend ALL hot physical ranges directly in-place in `cache.k/v`
+        // (ZERO D2D copies, multi-split across all SMs).
+        let hot_k_codes = cache.k.range(0, hot_code_bytes)?;
+        let hot_k_scales = cache.k.range(hot_scales_offset, hot_scale_bytes)?;
+        let hot_v_codes = cache.v.range(0, hot_code_bytes)?;
+        let hot_v_scales = cache.v.range(hot_scales_offset, hot_scale_bytes)?;
+        for (&(first_key, key_count), &num_splits) in hot_ranges.iter().zip(&hot_splits) {
+            pass.push_range(PagedQ8Range {
+                cells: hot_cells,
+                first_key,
+                key_count,
+                num_splits,
+                min_keys: MIN_SPLIT_KEYS,
+                k_codes: hot_k_codes,
+                k_scales: hot_k_scales,
+                v_codes: hot_v_codes,
+                v_scales: hot_v_scales,
+            })?;
+        }
+
+        // Overlap Step 3: double-buffered cold-wave attention. Enqueue Wave `w + 1` on
+        // `stage_copy_stream` before joining & executing Wave `w` on `compute_stream`.
+        for w in 0..num_cold_waves {
+            let cur = w & 1;
+            if w + 1 < num_cold_waves {
+                let nxt = (w + 1) & 1;
+                wave_tokens_buf[nxt] = enqueue_cold_wave(w + 1, nxt, &mut ping_pong)?;
+            }
+            io.stream.wait(ping_pong.slot_pair_mut(cur).1)?;
+            let k_codes = bounded.stage_k[cur].range(0, stage_code_bytes)?;
+            let k_scales =
+                bounded.stage_k[cur].range(bounded.stage_scales_offset, stage_scale_bytes)?;
+            let v_codes = bounded.stage_v[cur].range(0, stage_code_bytes)?;
+            let v_scales =
+                bounded.stage_v[cur].range(bounded.stage_scales_offset, stage_scale_bytes)?;
+            pass.push_range(PagedQ8Range {
+                cells: page_cells,
+                first_key: 0,
+                key_count: wave_tokens_buf[cur],
+                num_splits: cold_splits_per_wave,
+                min_keys: MIN_SPLIT_KEYS,
+                k_codes,
+                k_scales,
+                v_codes,
+                v_scales,
+            })?;
+            io.stream.record(&bounded.stage_compute_done[cur])?;
+            let mut in_use = bounded.stage_in_use.get();
+            in_use[cur] = true;
+            bounded.stage_in_use.set(in_use);
+        }
+
+        let proj_row = has_gate
+            .then(|| proj.slice(0, proj_gate_bytes))
+            .transpose()?;
+        let out_row = attended.slice(0, q_row_bytes)?;
+        pass.finish_ranges(proj_row, out_row)?;
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_bounded_paged_attention(
         &self,
@@ -2350,6 +2718,13 @@ impl StepDormantExecutor {
         query: DeviceRange<'_>,
         attended: DeviceRange<'_>,
     ) -> Result<(), EngError> {
+        if n == 1
+            && self.run_bounded_tiered_decode_attention(
+                io, dims, cache, bounded, p0, has_gate, proj, query, attended,
+            )?
+        {
+            return Ok(());
+        }
         let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
         let page_cells = bounded.page_cells;
         let q_row_bytes = hq * hd * 4;
@@ -2386,14 +2761,12 @@ impl StepDormantExecutor {
                 self.stage_wave_into_scratch(
                     io.ctx, io.stream, cache, bounded, wave_start, wave_end,
                 )?;
-                let k_codes = bounded.stage_k.range(0, stage_code_bytes)?;
-                let k_scales = bounded
-                    .stage_k
-                    .range(bounded.stage_scales_offset, stage_scale_bytes)?;
-                let v_codes = bounded.stage_v.range(0, stage_code_bytes)?;
-                let v_scales = bounded
-                    .stage_v
-                    .range(bounded.stage_scales_offset, stage_scale_bytes)?;
+                let k_codes = bounded.stage_k[0].range(0, stage_code_bytes)?;
+                let k_scales =
+                    bounded.stage_k[0].range(bounded.stage_scales_offset, stage_scale_bytes)?;
+                let v_codes = bounded.stage_v[0].range(0, stage_code_bytes)?;
+                let v_scales =
+                    bounded.stage_v[0].range(bounded.stage_scales_offset, stage_scale_bytes)?;
                 for (local_i, pass) in passes.iter_mut().enumerate() {
                     let vis_i = p0 + r0 + local_i + 1;
                     if wave_start < vis_i {
@@ -2406,6 +2779,10 @@ impl StepDormantExecutor {
                         })?;
                     }
                 }
+                io.stream.record(&bounded.stage_compute_done[0])?;
+                let mut in_use = bounded.stage_in_use.get();
+                in_use[0] = true;
+                bounded.stage_in_use.set(in_use);
             }
             for (local_i, pass) in passes.into_iter().enumerate() {
                 let row_idx = r0 + local_i;
@@ -3607,7 +3984,28 @@ impl StepDormantExecutor {
         }
         self.force_adaptive_next.set(false);
         self.telemetry.borrow_mut().decode_steps += 1;
-        if self.is_bounded_hot_pool() {
+        if let Some(bounded) = &self.bounded {
+            // Keep CompactSlot and tracker synchronized during CUDA Graph replay while all blocks
+            // remain linearly hot (`0` cold blocks), claiming the exact linear slot `phys == blk`.
+            if pos < bounded.hot_pool_rows && !self.has_any_cold_blocks() {
+                let bt = self.config.block_tokens;
+                let blk = pos / bt;
+                let mut compact = self.compact.borrow_mut();
+                let mut stages = self.stages.borrow_mut();
+                if let Some(slots) = compact.as_mut() {
+                    for (slot_idx, cs) in slots.iter_mut().enumerate() {
+                        if cs.phys_of(blk).is_none()
+                            && (0..blk).all(|b| cs.phys_of(b) == Some(b))
+                            && cs.can_claim_linear_phys(blk)
+                        {
+                            let _ = cs.claim_linear_phys(blk);
+                        }
+                        if let Some(stage) = stages.get_mut(slot_idx) {
+                            stage.tracker_mut().ensure_hot_block(blk, pos + 1);
+                        }
+                    }
+                }
+            }
             return Ok(());
         }
         let visible_keys = pos + 1;
@@ -5426,7 +5824,7 @@ pub(crate) fn plan_dormant_physical_backing(
         let paged_total = (wave_q_batch as u64)
             .checked_mul(paged_one)
             .ok_or_else(|| EngError::MemoryPlan("dormant paged scratch overflow".into()))?;
-        let wave_stage = 2_u64
+        let wave_stage = 4_u64
             .checked_mul(plane_bytes(page_cells, hkv, hd, true) as u64)
             .ok_or_else(|| EngError::MemoryPlan("dormant wave stage overflow".into()))?;
         let working_set = paged_total
@@ -5486,7 +5884,15 @@ pub(crate) fn plan_dormant_physical_backing(
         .and_then(|v| v.checked_add(gpu_sparse_bytes))
         .ok_or_else(|| EngError::MemoryPlan("dormant total GPU bytes overflow".into()))?;
 
-    let host_pinned_staging_bytes = layers
+    let pinned_staging_slots = if use_bounded {
+        // Per-layer `stages[slot].pinned` plus the 2-slot shared `BoundedHotExec::cold_ping_pong`.
+        layers
+            .checked_add(2)
+            .ok_or_else(|| EngError::MemoryPlan("dormant pinned slot count overflow".into()))?
+    } else {
+        layers
+    };
+    let host_pinned_staging_bytes = pinned_staging_slots
         .checked_mul(pinned_blocks_per_layer)
         .and_then(|v| v.checked_mul(block_payload_per_layer))
         .ok_or_else(|| EngError::MemoryPlan("dormant pinned staging bytes overflow".into()))?;
@@ -5890,20 +6296,21 @@ pub(crate) fn plan_step_rows_for_free_with_dormant(
                     block_payload_per_layer,
                     dormant_inputs,
                 )?;
-                let max_cold_rows = |kept_hot_blocks: usize, pinned_blocks: u64| -> usize {
-                    let pinned_bytes = (spec.attend_slots as u64)
-                        .saturating_mul(pinned_blocks)
-                        .saturating_mul(block_payload_per_layer);
-                    let ram_cold = match dormant_inputs.host_avail_bytes {
-                        Some(avail) => eff_ram_cold.min(avail.saturating_sub(pinned_bytes)),
-                        None => eff_ram_cold,
+                let max_cold_rows =
+                    |kept_hot_blocks: usize, pinned_slots: u64, pinned_blocks: u64| -> usize {
+                        let pinned_bytes = pinned_slots
+                            .saturating_mul(pinned_blocks)
+                            .saturating_mul(block_payload_per_layer);
+                        let ram_cold = match dormant_inputs.host_avail_bytes {
+                            Some(avail) => eff_ram_cold.min(avail.saturating_sub(pinned_bytes)),
+                            None => eff_ram_cold,
+                        };
+                        let cold_blocks =
+                            ram_cold.saturating_add(nvme_usable) / block_bytes_all_layers.max(1);
+                        kept_hot_blocks
+                            .saturating_add(usize::try_from(cold_blocks).unwrap_or(usize::MAX))
+                            .saturating_mul(bt)
                     };
-                    let cold_blocks =
-                        ram_cold.saturating_add(nvme_usable) / block_bytes_all_layers.max(1);
-                    kept_hot_blocks
-                        .saturating_add(usize::try_from(cold_blocks).unwrap_or(usize::MAX))
-                        .saturating_mul(bt)
-                };
                 if bounded_eligible && hot_pool_blocks < trained.div_ceil(bt) {
                     let max_paged = PAGED_SPLITS
                         .saturating_mul(BOUNDED_MAX_PAGE_BLOCKS)
@@ -5912,7 +6319,11 @@ pub(crate) fn plan_step_rows_for_free_with_dormant(
                     let candidate_upper = trained.min(max_paged);
                     let upper_page_blocks =
                         bounded_page_cells_for(candidate_upper, hot_pool_blocks, bt)? / bt;
-                    let cap_by_cold = max_cold_rows(kept_hot, upper_page_blocks as u64);
+                    let cap_by_cold = max_cold_rows(
+                        kept_hot,
+                        (spec.attend_slots as u64).saturating_add(2),
+                        upper_page_blocks as u64,
+                    );
                     let capped = candidate_upper.min(cap_by_cold);
                     if capped < effective_floor {
                         return Err(EngError::MemoryPlan(format!(
@@ -5959,6 +6370,7 @@ pub(crate) fn plan_step_rows_for_free_with_dormant(
                     let capped = if gpu_rows.div_ceil(bt) > cfg.high_watermark_blocks {
                         let cap_by_cold = max_cold_rows(
                             cfg.low_watermark_blocks,
+                            spec.attend_slots as u64,
                             MAX_COLD_PROMOTIONS_PER_STEP.max(1) as u64,
                         )
                         .max(cfg.high_watermark_blocks.saturating_mul(bt));
@@ -7750,10 +8162,10 @@ mod tests {
                 }
             );
             assert_eq!(dp.gpu_kv_bytes, 1_428_848_640);
-            assert_eq!(dp.gpu_recall_working_set_bytes, 6_569_984);
+            assert_eq!(dp.gpu_recall_working_set_bytes, 11_026_432);
             assert_eq!(dp.gpu_simultaneous_bytes, 0);
-            assert_eq!(dp.gpu_total_bytes, 1_428_848_640 + 6_569_984);
-            assert_eq!(dp.host_pinned_staging_bytes, 44_564_480);
+            assert_eq!(dp.gpu_total_bytes, 1_428_848_640 + 11_026_432);
+            assert_eq!(dp.host_pinned_staging_bytes, 53_477_376);
             assert_eq!(dp.required_cold_bytes, expected_cold_blocks * 1_392_640);
             assert!(keep_free + dp.gpu_total_bytes <= free_rtx3090);
         }
