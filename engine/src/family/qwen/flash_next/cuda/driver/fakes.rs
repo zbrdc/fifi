@@ -93,6 +93,8 @@ impl StartSink for FakeDevice {
     }
 }
 
+impl crate::family::mem::accounting_report::AccountingOwner for FakeDevice {}
+
 impl TokenDevice for FakeDevice {
     fn begin_token(&mut self) -> Result<(), EngError> {
         self.step("begin", String::new())
@@ -260,6 +262,8 @@ impl super::StateIo for FakeChunkDevice {
         Ok(())
     }
 }
+
+impl crate::family::mem::accounting_report::AccountingOwner for FakeChunkDevice {}
 
 impl ChunkDevice for FakeChunkDevice {
     fn write_chunk_params(&mut self, token0: i32, pos: i32, m: i32) -> Result<(), EngError> {

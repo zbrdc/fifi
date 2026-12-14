@@ -85,7 +85,7 @@ impl<S> FlashStepper<S> {
 
 impl<S: ResumesState> TokenStepper for FlashStepper<S> {
     fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
-        ResumesState::accounting_slot(&self.driver)
+        crate::family::mem::accounting_report::AccountingOwner::accounting_slot(&self.driver)
     }
 
     const OPERATION: &'static str = S::OPERATION;
