@@ -765,7 +765,7 @@ impl<D: ChunkDevice + super::StateIo, F: TokenFeeds> super::ResumesState for Chu
         Ok(())
     }
 }
-forward_owner!(impl<D: ChunkDevice + super::StateIo, F: TokenFeeds> ChunkDriver<D, F>, device);
+forward_owner!([D: ChunkDevice + super::StateIo, F: TokenFeeds] ChunkDriver<D, F>, device);
 
 #[cfg(test)]
 mod tests;

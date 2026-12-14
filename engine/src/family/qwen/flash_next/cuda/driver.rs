@@ -758,7 +758,7 @@ impl<D: TokenDevice + StateIo, F: TokenFeeds> ResumesState for TokenDriver<D, F>
         Ok(())
     }
 }
-forward_owner!(impl<D: TokenDevice + StateIo, F: TokenFeeds> TokenDriver<D, F>, device);
+forward_owner!([D: TokenDevice + StateIo, F: TokenFeeds] TokenDriver<D, F>, device);
 
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 #[cfg_attr(

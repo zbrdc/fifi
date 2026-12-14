@@ -157,8 +157,9 @@ pub(crate) trait AccountingOwner {
 /// Forward [`AccountingOwner`] to a single field, a generic wrapper's field, or the active
 /// variant of a two-variant driver enum. Keeping the forwarding rule here leaves the model tree
 /// with one line per wrapper rather than a copy of the two methods each.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 macro_rules! forward_accounting_owner {
-    (impl<$($generics:tt)*> $ty:ty, $($field:ident).+) => {
+    ([$($generics:tt)*] $ty:ty, $($field:ident).+) => {
         impl<$($generics)*> $crate::family::mem::accounting_report::AccountingOwner for $ty {
             fn accounting_slot(
                 &self,
@@ -219,6 +220,7 @@ macro_rules! forward_accounting_owner {
     };
 }
 
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) use forward_accounting_owner;
 
 /// The execution owner's publication point. The owner assembles a snapshot on its own thread at
