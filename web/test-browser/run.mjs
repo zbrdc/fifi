@@ -4626,19 +4626,29 @@ try {
   // A list read that held a generating chat must keep a rename completed after the reply has
   // finished and the page has let the chat go: when that older read returns while the rename's
   // own refresh is still waiting, the row and its export action show the new title.
-  const renameLateBefore = await evaluate("window.__chatStreams.length");
   await evaluate("document.querySelector('#new-chat').click(); true");
-  await sleep(250);
-  await evaluate("window.__ioLog = []; const ids = window.__held.filter((h) => h.name === 'getAll').map((h) => h.id); window.__renameReadsBefore = Math.max(0, ...ids); window.__holdIo.getAll = true; true");
+  const renameLateBefore = await evaluate("window.__chatStreams.length");
   await sendMessage("Rename list chat.");
-  await waitFor(() => evaluate(`window.__chatStreams.length === ${renameLateBefore + 1}`), "the rename-list chat's stream is open", 10000);
-  const renameReadId = await waitFor(() => evaluate(`(() => { const read = window.__held.find((h) => h.name === "getAll" && h.id > window.__renameReadsBefore && h.state === "held" && h.ready === true); return read?.id ?? null; })()`), "the list read that held the generating chat to take its copy", 5000).then((v) => v, () => -1);
+  await waitFor(() => evaluate(`window.__chatStreams.length === ${renameLateBefore + 1}`), "the rename-list chat's first stream is open", 10000);
   await startReply(renameLateBefore, "Twenty-one. ");
-  await waitFor(() => evaluate(`${shownText}.includes("Twenty-one. ")`), "the rename-list chat's reply", 5000);
+  await waitFor(() => evaluate(`${shownText}.includes("Twenty-one. ")`), "the rename-list chat's first reply", 5000);
   await evaluate("window.__ioLog = []; true");
   await feedStream(renameLateBefore, chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } }) + "data: [DONE]\n\n");
   await closeStreamAt(renameLateBefore);
-  const renameReplyEnded = await waitFor(() => evaluate(`document.querySelectorAll('.chat-item.is-generating').length === 0 && (() => { const log = window.__ioLog ?? []; const put = log.find((e) => e.name === "put" && e.event === "call" && e.recordTitle === "Rename list chat." && (e.replyText ?? "").includes("Twenty-one. ")); return put !== undefined && log.some((e) => e.id === put.id && e.event === "committed"); })()`), "the rename-list reply to end and save", 8000).then(() => true, () => false);
+  const renameFirstSaved = await waitFor(() => evaluate(`document.querySelectorAll('.chat-item.is-generating').length === 0 && [...document.querySelectorAll('.chat-open')].some((b) => b.textContent.startsWith("Rename list chat.")) && (() => { const log = window.__ioLog ?? []; const put = log.find((e) => e.name === "put" && e.event === "call" && e.recordTitle === "Rename list chat." && (e.replyText ?? "").includes("Twenty-one. ")); return put !== undefined && log.some((e) => e.id === put.id && e.event === "committed"); })()`), "the rename-list first reply to end, save and draw its row", 8000).then(() => true, () => false);
+  // Start the held list read while a second generation is running: the row drawn above stays on
+  // screen, and this read keeps the generating chat in its copy.
+  const renameSecondBefore = await evaluate("window.__chatStreams.length");
+  await evaluate("window.__ioLog = []; const ids = window.__held.filter((h) => h.name === 'getAll').map((h) => h.id); window.__renameReadsBefore = Math.max(0, ...ids); window.__holdIo.getAll = true; true");
+  await sendMessage("Second turn for rename.");
+  await waitFor(() => evaluate(`window.__chatStreams.length === ${renameSecondBefore + 1}`), "the rename-list chat's second stream is open", 10000);
+  const renameReadId = await waitFor(() => evaluate(`(() => { const read = window.__held.find((h) => h.name === "getAll" && h.id > window.__renameReadsBefore && h.state === "held" && h.ready === true); return read?.id ?? null; })()`), "the list read that held the generating chat to take its copy", 5000).then((v) => v, () => -1);
+  await startReply(renameSecondBefore, "Twenty-two. ");
+  await waitFor(() => evaluate(`${shownText}.includes("Twenty-two. ")`), "the rename-list chat's second reply", 5000);
+  await evaluate("window.__ioLog = []; true");
+  await feedStream(renameSecondBefore, chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } }) + "data: [DONE]\n\n");
+  await closeStreamAt(renameSecondBefore);
+  const renameReplyEnded = await waitFor(() => evaluate(`document.querySelectorAll('.chat-item.is-generating').length === 0 && (() => { const log = window.__ioLog ?? []; const put = log.find((e) => e.name === "put" && e.event === "call" && e.recordTitle === "Rename list chat." && (e.replyText ?? "").includes("Twenty-two. ")); return put !== undefined && log.some((e) => e.id === put.id && e.event === "committed"); })()`), "the rename-list reply to end and save", 8000).then(() => true, () => false);
   await evaluate("document.querySelector('#new-chat').click(); true");
   const renameIoBase = await evaluate("Math.max(0, ...window.__held.filter((h) => h.name === 'getAll').map((h) => h.id))");
   const renameStarted = await evaluate(`(() => {
@@ -4666,10 +4676,10 @@ try {
   })`);
   await evaluate("window.__holdIo.getAll = false; window.__releaseIo('getAll'); true");
   const renameReadsAnswered = await waitFor(() => evaluate("window.__heldCompletions === 0"), "the remaining list reads to be answered", 8000).then(() => true, () => false);
-  const renameLateOk = renameReadId > 0 && renameReplyEnded && renameStarted && renameCommitted && renameRefreshHeld && renameOlderStillHeld && renameOlderDrawn && renameTitleCurrent && renameReadsAnswered;
+  const renameLateOk = renameFirstSaved && renameReadId > 0 && renameReplyEnded && renameStarted && renameCommitted && renameRefreshHeld && renameOlderStillHeld && renameOlderDrawn && renameTitleCurrent && renameReadsAnswered;
   check("a list read that held a generating chat keeps a rename completed after the reply was saved and released, when the older read returns before the rename refresh",
     renameLateOk,
-    renameLateOk ? "" : JSON.stringify({ renameReadId, renameReplyEnded, renameStarted, renameCommitted, renameRefreshHeld, renameOlderStillHeld, renameOlderDrawn, renameTitleCurrent, renameReadsAnswered }));
+    renameLateOk ? "" : JSON.stringify({ renameFirstSaved, renameReadId, renameReplyEnded, renameStarted, renameCommitted, renameRefreshHeld, renameOlderStillHeld, renameOlderDrawn, renameTitleCurrent, renameReadsAnswered }));
 
   // A list read that took its copy before a chat was deleted is answered while the delete's own
   // list read is still held. It is the one that is drawn, and it does not bring the chat back.
