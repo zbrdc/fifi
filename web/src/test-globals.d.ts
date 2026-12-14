@@ -4,6 +4,9 @@
  * declarations instead.
  */
 
+/** Node's `setImmediate`: runs its function in a task of its own, once the microtasks are done. */
+declare function setImmediate(run: () => void): void;
+
 declare module "node:test" {
   export function test(name: string, fn: () => void | Promise<void>): void;
 }

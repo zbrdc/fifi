@@ -14,6 +14,23 @@ interface Op {
 
 const clone = <T>(value: T): T => structuredClone(value);
 
+/** What the harness has seen happen: a storage operation made or ended, or a call of the model
+ *  that has answered. A wait that sees nothing of it in a whole round of the event loop knows
+ *  that the model has done what it can for now. */
+let seen = 0;
+
+/** Counts every call of the model that answers, so that a wait can tell what the model has
+ *  done. */
+function watch(state: ChatState): ChatState {
+  for (const name of ["save", "open", "list", "rename", "deleteChat"] as const) {
+    const call = state[name].bind(state) as (...args: unknown[]) => Promise<unknown>;
+    (state as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => call(...args).finally(() => {
+      seen += 1;
+    });
+  }
+  return state;
+}
+
 /**
  * Storage that does nothing until the test says so. An operation that is made is held until
  * it is ended; ending it writes (or reads) and only then answers, and ending it with `fail`
@@ -34,7 +51,8 @@ class FakeStorage implements ChatStorage {
   onMade: (op: Op) => void = () => {};
   /** Called with every operation as it ends, with what it answered, before that is told. */
   onEnded: (op: Op, entry: { kind: Op["kind"]; id: string | null; result: unknown }) => void = () => {};
-  private seq = 0;
+  /** How many operations have been made. */
+  seq = 0;
 
   getChat(id: string): Promise<ChatRecord | undefined> {
     return this.park("get", id, () => clone(this.rows.get(id)));
@@ -87,6 +105,7 @@ class FakeStorage implements ChatStorage {
             throw new Error("an operation on " + id + " ran before an earlier one: " + kind);
           }
           this.open.splice(at, 1);
+          seen += 1;
           if (outcome === "fail") {
             const entry = { op, kind, id, result: "failed" as const };
             this.log.push(entry);
@@ -104,6 +123,7 @@ class FakeStorage implements ChatStorage {
         },
       };
       this.open.push(op);
+      seen += 1;
       this.onMade(op);
     });
   }
@@ -128,16 +148,35 @@ class FakeStorage implements ChatStorage {
 function world() {
   const storage = new FakeStorage();
   const notices: string[] = [];
-  const state = new ChatState(storage, (text) => {
+  const state = watch(new ChatState(storage, (text) => {
     notices.push(text);
-  });
+  }));
   storage.isDead = (id) => state.isDead(id);
   return { storage, notices, state };
 }
 
-/** Lets everything that is waiting on a promise run: the model does its work in microtasks. */
-const drain = async (): Promise<void> => {
+/** Lets everything that is waiting on a promise run, and a turn of the event loop's own tasks
+ *  after it: the model does its work in microtasks, and an implementation that schedules a turn
+ *  of its own as a task is given that as well. */
+const flush = async (): Promise<void> => {
   for (let tick = 0; tick < 64; tick += 1) await Promise.resolve();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  for (let tick = 0; tick < 8; tick += 1) await Promise.resolve();
+};
+
+/** Lets everything that is waiting run, until a whole round of the event loop — its microtasks,
+ *  its own tasks and its timers — has passed in which nothing happened: the model does its work
+ *  in microtasks, and an implementation that schedules a turn of its own as a task, or on a
+ *  timer, is given the time to do it. */
+const drain = async (): Promise<void> => {
+  for (let round = 0; round < 1000; round += 1) {
+    const before = seen;
+    await flush();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    for (let tick = 0; tick < 8; tick += 1) await Promise.resolve();
+    if (seen === before) return;
+  }
+  throw new Error("the model did not come to rest");
 };
 
 /** The operation in flight at `index`. */
@@ -152,13 +191,14 @@ function at(storage: FakeStorage, index: number): Op {
 async function run(
   storage: FakeStorage,
   keep: (op: Op) => boolean = () => false,
-  outcome: Outcome = "ok"
+  outcome: Outcome = "ok",
+  wait: () => Promise<void> = drain
 ): Promise<void> {
   for (let ended = 0; ended < 1000; ended += 1) {
     const next = storage.releasable().find((op) => !keep(op));
     if (next === undefined) return;
     next.settle(outcome);
-    await drain();
+    await wait();
   }
   throw new Error("storage operations did not come to an end");
 }
@@ -581,6 +621,77 @@ test("a save asked for before a generation ends, that storage has not been given
   deepStrictEqual(w.storage.problems, []);
 });
 
+test("a save of another record of the chat, that storage has not been given yet, does not stand for the record a generation leaves", async () => {
+  const w = world();
+  const a = chat("a", "one");
+  await stored(w, a);
+  // A read is in flight, and a save of the record the page has is waiting for its turn behind
+  // it: storage has not been given that save yet.
+  const opening = w.state.open("a");
+  await drain();
+  w.state.save(a);
+  await drain();
+  deepStrictEqual(w.storage.open.map((op) => op.kind), ["get"]);
+  // A generation of another record of the same chat — as a page that rebuilt the chat's record
+  // would give — starts and ends without a save of its own.
+  const b = clone(a);
+  w.state.runStarted(b);
+  b.messages.push(newUiMessage("assistant", "the reply"));
+  w.state.runEnded(b);
+  // The page holds the record the generation left, not the one the waiting save will write.
+  strictEqual(w.state.heldRecord("a"), b);
+  at(w.storage, 0).settle("ok");
+  await drain();
+  deepStrictEqual(w.storage.open.map((op) => op.kind), ["put"]);
+  at(w.storage, 0).settle("ok");
+  await drain();
+  ok(!texts(w.storage.rows.get("a")).includes("the reply"));
+  strictEqual(w.state.heldRecord("a"), b);
+  // A save of the generation's record asked for after the end writes it, and releases it.
+  w.state.save(b);
+  await drain();
+  await run(w.storage);
+  ok(texts(w.storage.rows.get("a")).includes("the reply"));
+  strictEqual(w.state.heldRecord("a"), undefined);
+  await opening;
+  deepStrictEqual(w.storage.problems, []);
+});
+
+test("a delete that fails keeps the record a generation of another record of the chat left, though a save of the first is waiting", async () => {
+  const w = world();
+  const a = chat("a", "one");
+  await stored(w, a);
+  const opening = w.state.open("a");
+  await drain();
+  w.state.save(a);
+  await drain();
+  const b = clone(a);
+  w.state.runStarted(b);
+  b.messages.push(newUiMessage("assistant", "the reply"));
+  const deleting = w.state.deleteChat("a");
+  await drain();
+  // The generation ends while the delete is waited for, without a save of its own.
+  w.state.runEnded(b);
+  strictEqual(w.state.heldRecord("a"), b);
+  at(w.storage, 0).settle("ok");
+  await drain();
+  // The waiting save takes its turn while the chat is being deleted: it is not written.
+  deepStrictEqual(w.storage.open.map((op) => op.kind), ["delete"]);
+  at(w.storage, 0).settle("fail");
+  strictEqual(await deleting, false);
+  // The chat is whole again, and the reply the generation had produced is still with the page.
+  strictEqual(w.state.heldRecord("a"), b);
+  const reopening = w.state.open("a");
+  await drain();
+  await run(w.storage);
+  const opened = await reopening;
+  if (opened.kind !== "show") throw new Error("the chat was not shown: " + opened.kind);
+  strictEqual(opened.record, b);
+  ok(texts(opened.record).includes("the reply"));
+  await opening;
+  deepStrictEqual(w.storage.problems, []);
+});
+
 test("a chat whose deletion is waiting, or done, takes no new generation", async () => {
   const w = world();
   const a = chat("a", "one");
@@ -694,8 +805,8 @@ interface TurnFields {
   earlier: boolean;
   /** The turn has come. */
   started: boolean;
-  /** A save or a rename whose turn came while the chat was being deleted, or was gone, is not
-   *  written. */
+  /** A save or a rename that was asked for while the chat was being deleted or gone, or that
+   *  storage had not been given when a delete was asked for, is not written. */
   skipped: boolean;
   /** The operation storage was given for this turn, if it is written. */
   op: Op | null;
@@ -738,9 +849,10 @@ interface Rename extends TurnFields {
 /** One thing the scenario asked of a chat: a read, a save or a rename. The turns come in the
  *  order they were asked for: the turn of each comes when the turn of the one asked for just
  *  before it has ended, and ends when storage has answered the operation it was given — or at
- *  once, when it is a save or a rename that came while the chat was being deleted or was gone,
- *  and that is then not written. So the operation storage is given for a chat belongs to one
- *  turn: the one that has come and that has not been given one. */
+ *  once, when it is a save or a rename that is not written: one asked for while the chat was
+ *  being deleted or gone, or one that storage had not been given when a delete was asked for.
+ *  So the operation storage is given for a chat belongs to one turn: the one that has come and
+ *  that has not been given one. */
 type Turn = Read | Ticket | Rename;
 
 /**
@@ -772,7 +884,8 @@ class Scenario {
   readonly titles = new Map<string, string>();
   /** What was done, in order, for the report of a sequence that fails. */
   readonly trace: string[] = [];
-  private readonly waiting: Promise<unknown>[] = [];
+  /** How many of the things that were started have not answered yet. */
+  private pending = 0;
   /** What went wrong in something the scenario started, raised in the step it went wrong in. */
   private failure: Error | null = null;
   /** Every save asked for a chat, in the order they were asked. */
@@ -800,9 +913,9 @@ class Scenario {
   readonly tally = { shown: 0, ignored: 0, unreadable: 0, lists: 0, unreadableLists: 0, endedUnsaved: 0 };
 
   constructor(private readonly random: () => number) {
-    this.state = new ChatState(this.storage, (text) => {
+    this.state = watch(new ChatState(this.storage, (text) => {
       this.notices.push(text);
-    });
+    }));
     this.storage.isDead = (id) => this.dead(id);
     this.storage.onMade = (op) => {
       if (op.id === null) return;
@@ -932,7 +1045,7 @@ class Scenario {
     else if (roll < 0.74) this.remove(id);
     else if (roll < 0.84) this.rename(id);
     else this.release();
-    await drain();
+    await this.quiesce();
     if (this.failure !== null) throw this.failure;
     this.check();
     this.trace.push(
@@ -945,19 +1058,16 @@ class Scenario {
 
   /** Ends every storage operation with success, and waits for everything that was started. */
   async settle(): Promise<void> {
-    await run(this.storage);
-    await Promise.all(this.waiting);
-    await drain();
-    if (this.failure !== null) throw this.failure;
+    await this.drive();
     this.check();
     for (const id of IDS) {
       if (this.deleted.has(id)) continue;
       // What a reopened chat shows is the newest record: the one the page holds, or storage's.
       const turn = this.askedRead(id);
-      const opening = this.state.open(id);
-      await drain();
-      await run(this.storage);
-      const opened = await opening;
+      let opened: Opened | undefined;
+      this.started(this.state.open(id).then((answer) => { opened = answer; }));
+      await this.drive();
+      if (opened === undefined) throw new Error("the last open of " + id + " did not answer");
       if (opened.kind !== "show") throw new Error("a chat that was not deleted cannot be opened: " + id);
       const read = this.storage.log.find((entry) => entry.op === turn.op);
       if (read === undefined || read.result === "failed") throw new Error("the last open of " + id + " read nothing");
@@ -968,11 +1078,74 @@ class Scenario {
 
   /** Something the scenario started and that is checked when it answers. */
   private started(promise: Promise<unknown>): void {
-    this.waiting.push(
-      promise.catch((err: unknown) => {
+    this.pending += 1;
+    promise
+      .catch((err: unknown) => {
         if (this.failure === null) this.failure = err as Error;
       })
-    );
+      .finally(() => {
+        this.pending -= 1;
+      });
+  }
+
+  /** A turn that has come, that was not skipped, and that storage has not been given an
+   *  operation for yet. */
+  private owed(): { id: string; turn: Turn } | undefined {
+    for (const [id, turns] of this.turns) {
+      const turn = turns.find((candidate) => candidate.started && !candidate.ended && !candidate.skipped && candidate.op === null);
+      if (turn !== undefined) return { id, turn };
+    }
+    return undefined;
+  }
+
+  /** Lets what is pending run, and waits for a turn that has come to be given to storage. The
+   *  contract sets no bound on how long an implementation may take to make it: it is waited for
+   *  across turns of the event loop, and a model that never makes it is told from one that is
+   *  slow by the number of rounds it is given. */
+  private async quiesce(): Promise<void> {
+    let waited = 0;
+    for (let round = 0; round < 10000; round += 1) {
+      const before = seen;
+      await flush();
+      const owed = this.owed();
+      // Nothing moved in a whole flush, and nothing is owed: the model has done what it can.
+      if (before === seen && owed === undefined) return;
+      if (owed === undefined) {
+        waited = 0;
+        continue;
+      }
+      if (waited >= 200) throw new Error("storage was not given the operation of a " + owed.turn.kind + " whose turn had come: " + owed.id);
+      waited += 1;
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+    throw new Error("the model did not come to rest");
+  }
+
+  /** Drives everything that was started to its end: storage is answered as its operations are
+   *  made, and what the model still owes is waited for. A round in which nothing moved is given
+   *  a turn of the event loop's timers as well, for an implementation that schedules a turn of
+   *  its own as a task; a model that leaves something unanswered is told from one that is slow
+   *  by the number of rounds it is given. */
+  private async drive(): Promise<void> {
+    let stalled = 0;
+    for (let round = 0; round < 20000; round += 1) {
+      if (this.failure !== null) throw this.failure;
+      const owed = this.owed();
+      if (this.pending === 0 && this.storage.open.length === 0 && owed === undefined) return;
+      if (stalled >= 200) {
+        throw new Error("the model left something unanswered" + (owed === undefined ? "" : ": the operation of a " + owed.turn.kind + " whose turn had come, for " + owed.id));
+      }
+      const before = seen;
+      await run(this.storage, undefined, "ok", flush);
+      await flush();
+      if (before === seen) {
+        stalled += 1;
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      } else {
+        stalled = 0;
+      }
+    }
+    throw new Error("the model did not come to rest");
   }
 
   /** A chat that is being deleted, or is gone, takes no new turn and is not written back. */
@@ -1001,19 +1174,16 @@ class Scenario {
   }
 
   /** The turns of a chat come in the order they were asked for: the turn of each comes when
-   *  the turn of the one asked for just before it has ended. A save or a rename whose turn
-   *  comes while the chat is being deleted, or is gone, is not written, and is over at once;
-   *  a read is made whatever the chat is. */
+   *  the turn of the one asked for just before it has ended. A turn that is not written is over
+   *  at once; a read is always made. */
   private advance(id: string): void {
     const turns = this.turns.get(id);
     if (turns === undefined) return;
-    const dead = this.dead(id);
     for (const turn of turns) {
       if (turn.started) continue;
       if (turn.after !== null && !turn.after.ended) return;
       turn.started = true;
-      if (turn.kind === "read" || !dead) return;
-      turn.skipped = true;
+      if (!turn.skipped) return;
       turn.ended = true;
     }
   }
@@ -1030,7 +1200,8 @@ class Scenario {
       after: this.last(id),
       earlier: !this.dead(id),
       started: false,
-      skipped: false,
+      // A save asked for while the chat is being deleted, or after it is gone, is not written.
+      skipped: this.dead(id),
       op: null,
       ended: false,
       landed: false,
@@ -1068,7 +1239,11 @@ class Scenario {
     shadow.title = this.titles.get(id) ?? shadow.title;
     const ticket = this.asked(id);
     this.trace.push("save " + id);
-    this.started(this.state.save(record).then(() => { ticket.done = true; }));
+    this.started(this.state.save(record).then(() => {
+      ticket.done = true;
+      // The save has ended: storage has answered a write of its own, or it was not written.
+      if (!ticket.skipped) ok(ticket.op !== null && ticket.ended, "a save ended without storage having answered a write of its own: " + id);
+    }));
   }
 
   private startRun(id: string): void {
@@ -1100,7 +1275,10 @@ class Scenario {
       return;
     }
     const ticket = this.asked(id);
-    this.started(this.state.save(record).then(() => { ticket.done = true; }));
+    this.started(this.state.save(record).then(() => {
+      ticket.done = true;
+      if (!ticket.skipped) ok(ticket.op !== null && ticket.ended, "a save ended without storage having answered a write of its own: " + id);
+    }));
     this.state.runEnded(record);
   }
 
@@ -1161,7 +1339,9 @@ class Scenario {
     this.deleting.add(id);
     // The delete waits for every operation on the chat that was asked for before it: a save
     // or a rename whose turn comes after this is not written back, and one whose turn came
-    // before it has been given to storage before the delete is made.
+    // before it has been given to storage before the delete is made. What storage has not been
+    // given by now is not written afterwards either, whether or not the delete succeeds.
+    for (const turn of this.turns.get(id) ?? []) if (turn.op === null && turn.kind !== "read") turn.skipped = true;
     this.trace.push("delete " + id);
     this.started(
       this.state.deleteChat(id).then((ok) => {
@@ -1182,13 +1362,16 @@ class Scenario {
     const record = this.records.get(id);
     if (record !== undefined) record.title = title;
     this.shadow.get(id)!.title = title;
-    const rename: Rename = { kind: "rename", title, after: this.last(id), earlier: !this.dead(id), started: false, skipped: false, op: null, ended: false, landed: false, done: false, endedAt: 0 };
+    const rename: Rename = { kind: "rename", title, after: this.last(id), earlier: !this.dead(id), started: false, skipped: this.dead(id), op: null, ended: false, landed: false, done: false, endedAt: 0 };
     this.enqueue(id, rename);
     const renames = this.renames.get(id);
     if (renames === undefined) this.renames.set(id, [rename]);
     else renames.push(rename);
     this.trace.push("rename " + id);
-    this.started(this.state.rename(id, title).then(() => { rename.done = true; }));
+    this.started(this.state.rename(id, title).then(() => {
+      rename.done = true;
+      if (!rename.skipped) ok(rename.op !== null && rename.ended, "a rename ended without storage having answered a write of its own: " + id);
+    }));
   }
 
   private release(): void {
