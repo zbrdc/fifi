@@ -262,7 +262,7 @@ pub(crate) struct PendingSet<'a> {
 impl PendingSet<'_> {
     #[cfg(test)]
     pub(crate) fn child(&mut self) -> &mut std::process::Child {
-        self.process.child()
+        &mut self.process.child
     }
 
     /// Once the worker has signalled readiness and is idle, consume this guard.
