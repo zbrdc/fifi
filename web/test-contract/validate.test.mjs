@@ -264,10 +264,51 @@ test("lines printed one after the other do not join into a key that holds a line
     "record written to /tmp/a resolves",
   ];
   for (const key of ["\n", "\n\n", "resolves\nPASS", "resolves\nFAIL", "resolves\n", "\nPASS", "a\nb\nc", "resolves\n\nPASS", "a\nb", "b\nc"]) {
-    const line = redactLineWith(key);
-    const printed = lines.map((text) => line(text)).join("");
+    const { stdout } = redactLineWith(key);
+    const printed = lines.map((text) => stdout(text)).join("");
     assert.equal(printed.includes(key), false, JSON.stringify(key) + " in " + JSON.stringify(printed));
   }
+});
+
+test("two lines of one stream do not join into a key across a line printed to the other stream", () => {
+  // A reader is given one stream at a time: the end of one of its lines and the start of its
+  // next make the key, whatever the other stream was given in between. A reader that is given
+  // both streams as one is kept from the key as well.
+  const key = "key\nrecord of the stopped run written to";
+  const { stdout, stderr } = redactLineWith(key);
+  const first = stdout("PASS  GET /health answers without a key");
+  const between = stderr("the contract run stopped: the engine went away");
+  const second = stdout("record of the stopped run written to /tmp/a");
+  assert.ok(first.endsWith("without a key\n") && second.includes("record of the stopped run written to"), "the lines the key was to be found between were not printed");
+  assert.equal((first + second).includes(key), false, "the key was put together in standard output");
+  assert.equal(between.includes(key), false, "the key reached standard error");
+  assert.equal((first + between + second).includes(key), false, "the key was put together in both streams as one");
+});
+
+test("a run that stops does not put the key together in one stream from two lines the other stream came between", { timeout: 180_000 }, async () => {
+  // The health line ends with "key", and the line that tells of the stopped run's record starts
+  // with what the key goes on with: the two lines of standard output make the key when nothing
+  // else is printed between them. The stopped run prints to standard error in between.
+  const key = "key\nrecord of the stopped run written to";
+  const dir = mkdtempSync(join(tmpdir(), "fifi-contract-test-"));
+  const recordPath = join(dir, "record.json");
+  const engine = await startFakeEngine({ contract, key, breakRule: "stop-at-ready" });
+  let run;
+  try {
+    run = await runScript(process.execPath, [script, "--base", `http://127.0.0.1:${engine.port}`, "--key", key, "--binary", process.execPath, "--revision", "fixture", "--record", recordPath], { encoding: "utf8" }).catch((err) => err);
+  } finally {
+    await engine.close();
+  }
+  assert.equal(run.code, 1);
+  const out = run.stdout ?? "";
+  const err = run.stderr ?? "";
+  assert.ok(out.includes("PASS  GET /health answers without a key"), "the run did not print the line the key starts in");
+  assert.ok(out.includes("record of the stopped run written to"), "the run did not print the line the key ends in");
+  assert.ok(err.includes("the contract run stopped"), "the run did not print to standard error between the two lines");
+  assert.equal(out.includes(key), false, "the key must not reach standard output");
+  assert.equal(err.includes(key), false, "the key must not reach standard error");
+  assert.equal((out + err).includes(key), false, "the key must not reach both streams as one");
+  rmSync(dir, { recursive: true, force: true });
 });
 
 test("a key that holds a line ending does not reach the output through the line endings that are printed", { timeout: 180_000 }, async () => {

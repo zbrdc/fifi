@@ -40,10 +40,11 @@ if (key === "") {
   process.exit(2);
 }
 const redact = redactWith(key);
-// Every line that is printed goes through this: the line and the ending it is printed with
-// are one unit, so that a key holding a line ending, or put together by two lines printed one
-// after the other, is removed from the output as a whole.
-const line = redactLineWith(key);
+// Every line that is printed goes through the printer of the stream it is printed to: the line
+// and the ending it is printed with are one unit, so that a key holding a line ending, or put
+// together by two lines printed one after the other to one stream, is removed from the output
+// as a whole.
+const lines = redactLineWith(key);
 
 // What a server reported is recorded only when it has the shape of a name (an id, a version, a
 // state) or of a path, and is of a bounded size; anything else is not copied into the output or
@@ -94,7 +95,7 @@ async function main() {
     const verdict = ok === null ? "UNEXERCISED" : ok ? "PASS" : "FAIL";
     // The whole line goes through the removal, its fixed words with it: a key can be as short
     // as a word.
-    process.stdout.write(line(`${verdict}  ${probe}${errors.length === 0 ? "" : ` :: ${errors.join("; ").slice(0, 400)}`}`));
+    process.stdout.write(lines.stdout(`${verdict}  ${probe}${errors.length === 0 ? "" : ` :: ${errors.join("; ").slice(0, 400)}`}`));
   };
 
   const authorized = (extra = {}) => ({ authorization: `Bearer ${key}`, ...extra });
@@ -656,20 +657,20 @@ async function main() {
     const full = resolve(recordPath);
     const text = JSON.stringify({ ...identity, summary, results }, null, 2) + "\n";
     if (holdsKey(text)) {
-      process.stderr.write(line("the record would have held the API key; it was not written"));
+      process.stderr.write(lines.stderr("the record would have held the API key; it was not written"));
       process.exit(2);
     }
     try {
       mkdirSync(dirname(full), { recursive: true });
       writeFileSync(full, text);
-      process.stdout.write(line(`record written to ${full}`));
+      process.stdout.write(lines.stdout(`record written to ${full}`));
     } catch (writeError) {
       // What is said of a record that could not be written goes through the same removal.
-      process.stderr.write(line(("the record could not be written: " + String(writeError?.message ?? writeError)).slice(0, 400)));
+      process.stderr.write(lines.stderr(("the record could not be written: " + String(writeError?.message ?? writeError)).slice(0, 400)));
       process.exit(2);
     }
   }
-  process.stdout.write(line(`${summary.passed} of ${summary.probes} probes passed, ${summary.failed} failed, ${summary.unexercised} unexercised; engine ${nameLike(system?.version) ? system.version : "not reported"}; listener ${same === true ? "established" : "not established"}`));
+  process.stdout.write(lines.stdout(`${summary.passed} of ${summary.probes} probes passed, ${summary.failed} failed, ${summary.unexercised} unexercised; engine ${nameLike(system?.version) ? system.version : "not reported"}; listener ${same === true ? "established" : "not established"}`));
   process.exit(failed.length === 0 && unexercised.length === 0 ? 0 : 1);
 }
 
@@ -680,7 +681,7 @@ main().catch((err) => {
   // record that cannot be written is reported as that and nothing more.
   // What is printed goes through the removal as a whole line, like everything else.
   const stopped = redact("the contract run stopped: " + String(err?.stack ?? err)).slice(0, 2000);
-  process.stderr.write(line(stopped));
+  process.stderr.write(lines.stderr(stopped));
   if (recordPath !== undefined && results.length > 0) {
     try {
       const failed = results.filter((result) => result.ok === false);
@@ -696,15 +697,15 @@ main().catch((err) => {
         results,
       })), null, 2) + "\n";
       if (holdsKey(text)) {
-        process.stderr.write(line("the record of the stopped run would have held the API key; it was not written"));
+        process.stderr.write(lines.stderr("the record of the stopped run would have held the API key; it was not written"));
       } else {
         const full = resolve(recordPath);
         mkdirSync(dirname(full), { recursive: true });
         writeFileSync(full, text);
-        process.stdout.write(line(`record of the stopped run written to ${full}`));
+        process.stdout.write(lines.stdout(`record of the stopped run written to ${full}`));
       }
     } catch (writeError) {
-      process.stderr.write(line(("the record of the stopped run could not be written: " + String(writeError?.message ?? writeError)).slice(0, 400)));
+      process.stderr.write(lines.stderr(("the record of the stopped run could not be written: " + String(writeError?.message ?? writeError)).slice(0, 400)));
     }
   }
   process.exit(1);

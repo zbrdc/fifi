@@ -47,23 +47,32 @@ export const redactWith = (secret) => {
   return walk;
 };
 
-/** Removes the key from a line that is about to be printed and returns it with its ending:
- *  the ending is part of what is printed, and a key can hold one. What was printed before
- *  must not join with what is printed now into the key either: the end of what has been
- *  printed is kept as far back as a key could reach into it, and a line that would complete a
- *  key with it is set apart by the stand-in, which shares no character with the key. A unit
- *  that would still hold the key is not printed at all. Lines printed through one function
- *  are one stream, whichever stream they are written to. */
+/** Removes the key from a line that is about to be printed to a stream and returns it with its
+ *  ending: the ending is part of what is printed, and a key can hold one. What was printed to
+ *  that stream before must not join with what is printed to it now into the key either — a
+ *  reader is given one stream at a time, and what the other stream was given in between is not
+ *  in what it reads. The end of what each stream has been given is kept as far back as a key
+ *  could reach into it, and so is the end of what was printed whichever stream it went to, for
+ *  a reader that is given both as one; a line that would complete a key with either is set
+ *  apart by the stand-in, which shares no character with the key. A unit that would still hold
+ *  the key is not printed at all. */
 export const redactLineWith = (secret) => {
   const { forms, standIn, clean } = removal(secret);
   const reach = Math.max(0, ...forms.map((form) => form.length)) - 1;
+  // A key of one character cannot be put together from two lines, so nothing is kept then.
+  const keep = (history, unit) => (reach > 0 ? (history + unit).slice(-reach) : "");
   let printed = "";
-  return (text) => {
-    let unit = clean(text + "\n");
-    if (reach > 0 && forms.some((form) => (printed + unit).includes(form))) {
-      unit = standIn === "" ? "" : standIn + unit;
-    }
-    printed = (printed + unit).slice(-reach);
-    return unit;
+  const printer = () => {
+    let given = "";
+    return (text) => {
+      let unit = clean(text + "\n");
+      if (reach > 0 && forms.some((form) => (printed + unit).includes(form) || (given + unit).includes(form))) {
+        unit = standIn === "" ? "" : standIn + unit;
+      }
+      printed = keep(printed, unit);
+      given = keep(given, unit);
+      return unit;
+    };
   };
+  return { stdout: printer(), stderr: printer() };
 };

@@ -83,6 +83,7 @@ export async function startFakeEngine({ contract, key = "fake-key", breakRule = 
 
     // An engine that goes away in the middle of a run.
     if (breakRule === "stop-midway" && path === "/v1/system") { req.socket.destroy(); return; }
+    if (breakRule === "stop-at-ready" && path === "/ready") { req.socket.destroy(); return; }
 
     if (path === "/health" || path === "/ready") return json(res, 200, sample(contract, schemaFor(path, "get", 200)));
     if (path === "/metrics") {
