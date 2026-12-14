@@ -12040,14 +12040,14 @@ mod tests {
         binding.bind_with_host_pinned(
             &ledger1,
             2 * GIB,
+            0,
+            0,
+            64 * MIB,
             crate::expert_tier::LayerOccupancySnapshot {
                 resident_bytes: GIB,
                 resident_blocks: 8,
                 ..Default::default()
             },
-            0,
-            0,
-            64 * MIB,
             false,
         );
         assert_eq!(
@@ -12072,14 +12072,14 @@ mod tests {
         binding.bind_with_host_pinned(
             &ledger1,
             2 * GIB,
+            0,
+            0,
+            64 * MIB,
             crate::expert_tier::LayerOccupancySnapshot {
                 resident_bytes: GIB,
                 resident_blocks: 8,
                 ..Default::default()
             },
-            0,
-            0,
-            64 * MIB,
             false,
         );
         assert_eq!(

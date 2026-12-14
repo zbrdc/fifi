@@ -1249,13 +1249,6 @@ impl HostLedger {
         f()
     }
 
-    /// Directly toggles the thread-local stage-publication failure seam (used to inject failure
-    /// mid-transition, e.g. on `StagedHostTransition::update` after `enter` succeeded).
-    #[cfg(test)]
-    pub(crate) fn set_test_stage_publish_failure(fail: bool) {
-        TEST_FAIL_STAGE_PUBLISH.with(|cell| cell.set(fail));
-    }
-
     /// Runs `f` on the current test thread with forced stage-publication failure enabled so
     /// fail-closed rollback paths are exercised deterministically even when running as root.
     #[cfg(test)]
