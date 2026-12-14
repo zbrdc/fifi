@@ -458,6 +458,56 @@ impl PrefixBlockCache {
         Ok(true)
     }
 
+    /// Prunes the cached trie subtree rooted at `target_block`, removing `target_block` and its
+    /// descendants from `self` and releasing their cache pins in `pool`. Returns every physical
+    /// block in the pruned subtree whose refcount dropped to `0` (now free). Live sequences
+    /// holding pins on any descendant block retain their blocks untouched (`refcount >= 1`).
+    pub fn prune_phys_subtree(
+        &mut self,
+        pool: &mut PagedBlockPool,
+        target_block: u32,
+    ) -> Result<Vec<u32>, EngError> {
+        if !self.cached_set.contains_key(&target_block) {
+            return Ok(Vec::new());
+        }
+        fn collect_blocks(node: &TrieNode, out: &mut Vec<u32>) {
+            out.push(node.physical_block);
+            for child in node.children.values() {
+                collect_blocks(child, out);
+            }
+        }
+        fn remove_subtree(
+            nodes: &mut BTreeMap<Vec<u32>, TrieNode>,
+            target: u32,
+        ) -> Option<TrieNode> {
+            let key = nodes
+                .iter()
+                .find_map(|(k, n)| (n.physical_block == target).then(|| k.clone()));
+            if let Some(k) = key {
+                return nodes.remove(&k);
+            }
+            for node in nodes.values_mut() {
+                if let Some(found) = remove_subtree(&mut node.children, target) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        let Some(root_node) = remove_subtree(&mut self.root, target_block) else {
+            return Ok(Vec::new());
+        };
+        let mut blocks = Vec::new();
+        collect_blocks(&root_node, &mut blocks);
+        let mut freed = Vec::new();
+        for phys in blocks {
+            self.cached_set.remove(&phys);
+            if pool.release(phys)? == 0 {
+                freed.push(phys);
+            }
+        }
+        Ok(freed)
+    }
+
     /// Allocates `n` blocks, evicting cached idle prefix blocks in LRU order until at least
     /// `n` free blocks are available in `pool`.
     pub fn allocate_with_eviction(

@@ -59,7 +59,8 @@ use crate::family::qwen::sensenova::weights::LoopShape;
 use crate::family::qwen::sensenova::{LoopPlan, RopePlan};
 use crate::family::step::cow_kv::{
     StepCowAttend, StepCowPart, StepCowPool, cow_cap_ceiling, ensure_cow_writable_opt,
-    evict_cow_watermark_opt, open_step_state_cow_or_dormant,
+    evict_cow_watermark_opt, open_step_state_cow_or_dormant, put_back_with_cow_dormant,
+    step_can_capture_graph,
 };
 use crate::family::step::dormant_exec::{
     self, DormantExecConfig, DormantMode, DormantPhysicalPlan, DormantSessionGuard,
@@ -1702,15 +1703,8 @@ impl<'a> LoopStep<'a> {
         self.sync_vmm_graph_generations();
         let bucket = self.decode_bucket_for(pos);
         self.decode_pos_override.set(Some(pos));
-        let cow_has_cold = self
-            .active_cow
-            .as_ref()
-            .map(|c| c.handle().has_cold_blocks());
         let use_graph = !self.moe_heat_disables_graph()
-            && self
-                .dormant
-                .as_ref()
-                .is_none_or(|d| d.can_capture_graph_with_cow(pos, cow_has_cold));
+            && step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), pos);
         if use_graph {
             let slot = if use_tail {
                 &mut self.tail_replay
@@ -2278,7 +2272,14 @@ impl<'a> LoopStep<'a> {
     /// records stay valid: the next decode step replays.
     pub(crate) fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
         if let Some(d) = &self.dormant {
-            d.put_back(&self.ctx, &self.stream, &mut self.state, kept.rows)?;
+            put_back_with_cow_dormant(
+                self.active_cow.as_mut(),
+                d,
+                &self.ctx,
+                &self.stream,
+                &mut self.state,
+                kept.rows,
+            )?;
             self.forget_records();
         }
         keep::put_back(&self.state, &self.stream, kept)?;

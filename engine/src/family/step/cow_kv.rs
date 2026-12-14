@@ -328,6 +328,12 @@ mod cuda {
                         "{family}: {GPU_COW_VAR}=1 with FIFI_KV_DORMANT_RECALL=1 requires FIFI_KV_DORMANT_MODE=exact"
                     )));
                 }
+                if geom.heads_q != 8 * geom.heads_kv {
+                    return Err(EngError::BadRequest(format!(
+                        "{family}: {GPU_COW_VAR}=1 with FIFI_KV_DORMANT_RECALL=1 currently requires G=8 (got hq={}, hkv={})",
+                        geom.heads_q, geom.heads_kv
+                    )));
+                }
                 if cfg.block_tokens != KV8_BT_BLOCK_TOKENS {
                     return Err(EngError::BadRequest(format!(
                         "{family}: {GPU_COW_VAR}=1 with FIFI_KV_DORMANT_RECALL=1 requires block_tokens={KV8_BT_BLOCK_TOKENS} (got {})",
@@ -339,9 +345,11 @@ mod cuda {
                         "{family}: {GPU_COW_VAR}=1 with FIFI_KV_DORMANT_RECALL=1 does not support PeerKvTier"
                     )));
                 }
+                let reserve_hot =
+                    dormant_hot_blocks.unwrap_or_else(|| cfg.high_watermark_blocks.max(2));
                 StepDormantExecutor::cow_dormant_working_set_bytes(
                     logical_cells,
-                    dormant_hot_blocks.unwrap_or_else(|| cfg.high_watermark_blocks.max(2)),
+                    reserve_hot,
                     geom.heads_kv,
                     geom.head_dim,
                     cfg.block_tokens,
@@ -361,7 +369,8 @@ mod cuda {
                 bytes_per_block,
             );
             if let Some(hot_b) = dormant_hot_blocks {
-                total_blocks = total_blocks.min(hot_b.saturating_add(1));
+                total_blocks =
+                    total_blocks.min(hot_b.saturating_mul(sessions.max(1)).saturating_add(1));
             }
             if total_blocks < 2 {
                 return Err(EngError::MemoryPlan(format!(
@@ -1736,12 +1745,24 @@ mod cuda {
         tokens: Option<&[u32]>,
     ) -> Result<bool, EngError> {
         if let (Some(pool), Some(cow)) = (cow_pool, active_cow) {
+            if let Some(d) = dormant
+                && d.is_cow_backed()
+            {
+                let need_blocks = snap.fed().div_ceil(KV8_BT_BLOCK_TOKENS);
+                let usable = pool.pool_rc().borrow().usable_blocks();
+                if need_blocks > usable {
+                    return Err(EngError::ContextLimit(format!(
+                        "step cow snapshot import requires {need_blocks} hot blocks > usable {usable}"
+                    )));
+                }
+            }
             let gpu_matched =
                 cow.import_snapshot(stream, state, snap, tokens, pool.active_namespace())?;
             if let Some(d) = dormant
                 && d.is_cow_backed()
             {
                 d.note_imported_snapshot(ctx, stream, state, tokens, snap.fed())?;
+                let _ = cow.evict_watermark_if_needed(ctx, stream, snap.fed(), Some(d))?;
             }
             if gpu_matched > 0 {
                 let st = pool.pool_rc().borrow().stats();
@@ -1762,7 +1783,7 @@ mod cuda {
                     st.cow_copies_total,
                 );
             }
-            return Ok(false);
+            return Ok(dormant.is_some_and(StepDormantExecutor::is_cow_backed));
         }
         if let Some(d) = dormant
             && d.is_compacted()
@@ -1814,6 +1835,59 @@ mod cuda {
             return Ok(false);
         };
         cow.evict_watermark_if_needed(ctx, stream, visible_end, dormant)
+    }
+
+    /// Returns `true` iff CUDA Graph capture/replay is eligible for `pos` given optional dormant
+    /// and GPU CoW executors (reused by both decode and pooled-step hosts).
+    pub(crate) fn step_can_capture_graph(
+        dormant: Option<&StepDormantExecutor>,
+        active_cow: Option<&StepCowPart>,
+        pos: usize,
+    ) -> bool {
+        let cow_has_cold = active_cow.map(|c| c.handle().has_cold_blocks());
+        dormant.is_none_or(|d| d.can_capture_graph_with_cow(pos, cow_has_cold))
+    }
+
+    /// Rolls back `state` and `dormant` to `kept_rows`, first recalling any evicted partial tail
+    /// block back into `GpuKvBlockPool` when `cow` + `dormant` are unified.
+    pub(crate) fn put_back_with_cow_dormant(
+        cow: Option<&mut StepCowPart>,
+        dormant: &StepDormantExecutor,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &mut State,
+        kept_rows: usize,
+    ) -> Result<(), EngError> {
+        if let Some(cow) = cow
+            && dormant.is_cow_backed()
+            && kept_rows > 0
+            && !kept_rows.is_multiple_of(KV8_BT_BLOCK_TOKENS)
+        {
+            let tail_blk = kept_rows / KV8_BT_BLOCK_TOKENS;
+            if tail_blk < cow.handle.host_blocks().len() && !cow.handle.is_block_hot(tail_blk) {
+                let mut pool = cow.pool.borrow_mut();
+                if pool.available_blocks() == 0 {
+                    let _ = dormant.evict_cow_blocks_if_needed(
+                        ctx,
+                        stream,
+                        &mut pool,
+                        &mut cow.handle,
+                        kept_rows,
+                        Some((tail_blk, tail_blk)),
+                        1,
+                    )?;
+                }
+                let phys =
+                    pool.recall_logical_block_into_handle(stream, &mut cow.handle, tail_blk)?;
+                let num_layers = pool.num_layers();
+                for slot in 0..num_layers {
+                    let packed = dormant.read_cow_cold_block(slot, tail_blk)?;
+                    pool.write_phys_block_packed(stream, slot, phys, &packed)?;
+                }
+                stream.synchronize()?;
+            }
+        }
+        dormant.put_back(ctx, stream, state, kept_rows)
     }
 
     /// Saves a `SessionParkStore` anchor when `active_cow` is armed; returns `Ok(false)` otherwise.
@@ -2518,6 +2592,9 @@ mod cuda {
         };
         if let Some(pool) = cow_pool {
             let eff_rows = cache_rows.min(pool.max_usable_cells());
+            let logical_cap = trained_ceiling_cells
+                .max(cache_rows)
+                .min(pool.max_usable_cells());
             let layout = spec.state_layout(eff_rows, q8_kv)?;
             let state = State::from_layout_external_kv(&Zeroed(OnDevice(ctx)), &layout)?;
             let part = pool.new_part(ctx, stream, params)?;
@@ -2530,7 +2607,7 @@ mod cuda {
                     spec.heads_q,
                     spec.heads_kv,
                     spec.head_dim,
-                    eff_rows,
+                    logical_cap,
                     hot_blocks,
                     spec.delta_slots,
                     cfg,
@@ -2588,8 +2665,9 @@ pub(crate) use cuda::{
     dormant_window_after_step, dormant_window_before_step, ensure_cow_writable_opt,
     evict_cow_watermark_opt, export_step_snapshot, finish_window_draw_and_status,
     import_step_snapshot, multi_row_attend_dispatch, open_step_state_cow_or_dormant,
-    prepare_window_cow, prepare_window_step_params, restore_cow_park_anchor_opt,
-    save_cow_park_anchor_opt, step_kv_backing_summary,
+    prepare_window_cow, prepare_window_step_params, put_back_with_cow_dormant,
+    restore_cow_park_anchor_opt, save_cow_park_anchor_opt, step_can_capture_graph,
+    step_kv_backing_summary,
 };
 
 #[cfg(test)]
@@ -3187,9 +3265,9 @@ mod tests {
             q8_kv: true,
             kv_transform: KvTransformMeta::NONE,
         };
-        // 5 total blocks => 4 usable physical GPU blocks (512 tok), logical ceiling 8 blocks (1024 tok).
-        let pool = StepCowPool::open_for_test(&ctx, geom, 5, 8).expect("tiered cow pool");
-        let layout = StepStateLayout::builder(1024)
+        // 8 total blocks => 7 usable physical GPU blocks (896 tok), logical ceiling 12 blocks (1536 tok).
+        let pool = StepCowPool::open_for_test(&ctx, geom, 8, 12).expect("tiered cow pool");
+        let layout = StepStateLayout::builder(1536)
             .recurrent(2, 32, 64)
             .attention_uniform(
                 2,
@@ -3202,49 +3280,64 @@ mod tests {
             )
             .finalize()
             .expect("layout");
+        let rope_and_layout = RopeAndLayoutSpec {
+            k_format: KV_INT8_G32,
+            v_format: KV_INT8_G32,
+            heads_kv: 2,
+            head_dim: 256,
+            block_tokens: 128,
+            attend_slots: 2,
+            delta_slots: 2,
+            rot_dims: 64,
+            rope_sections: [11, 11, 10, 0],
+            freq_base: 1_000_000.0,
+            rope_factor: 1.0,
+            original_context: 1536,
+        };
         let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
             model_digest: [0x11; 32],
             tokenizer_digest: [0x22; 32],
             adapter_digest: [0x33; 32],
+            rope_and_layout_digest: rope_and_layout.digest(),
             tenant_scope: [0x44; 32],
-            rope_and_layout: RopeAndLayoutSpec {
-                kv_format_id: 1,
-                n_kv_head: 2,
-                head_dim: 256,
-                block_tokens: 128,
-                rope_base_bits: 1_000_000.0f32.to_bits(),
-                rope_scale_bits: 1.0f32.to_bits(),
-                rot_dims: 64,
-                yarn_ext_factor_bits: 0,
-                yarn_attn_factor_bits: 1.0f32.to_bits(),
-                yarn_beta_fast_bits: 0,
-                yarn_beta_slow_bits: 0,
-                yarn_orig_ctx: 0,
-            },
         });
         let nvme_tmp = tempfile::tempdir().expect("nvme tempdir");
-        let mut cfg = DormantExecConfig::default();
-        cfg.mode = DormantMode::Exact;
-        cfg.sink_blocks = 1;
-        cfg.recent_blocks = 1;
-        cfg.low_watermark_blocks = 2;
-        cfg.high_watermark_blocks = 3;
-        cfg.zero_evicted = true;
-        // Small RAM budget forces spill into local NVMe as well.
-        cfg.park_budget_bytes = 512 * 1024;
-        cfg.nvme_dir = Some(nvme_tmp.path().to_path_buf());
-        cfg.nvme_max_bytes = Some(64 * 1024 * 1024);
+        let cfg = DormantExecConfig {
+            mode: DormantMode::Exact,
+            block_tokens: 128,
+            sink_blocks: 1,
+            recent_blocks: 1,
+            low_watermark_blocks: 4,
+            high_watermark_blocks: 6,
+            top_k: 512,
+            adaptive_every: 8,
+            min_top_k: 128,
+            max_top_k: 1024,
+            target_mass: 0.97,
+            rank: 16,
+            sink: 128,
+            recent: 128,
+            ema_decay: 0.75,
+            stall_threshold: 0.10,
+            zero_evicted: true,
+            compact_vram: false,
+            // Small RAM budget forces spill into local NVMe as well.
+            park_budget_bytes: 512 * 1024,
+            nvme_dir: Some(nvme_tmp.path().to_path_buf()),
+            nvme_max_bytes: Some(64 * 1024 * 1024),
+            peer: None,
+        };
 
         // Negative control: Sparse mode must fail closed with GPU CoW.
         let mut sparse_cfg = cfg.clone();
         sparse_cfg.mode = DormantMode::Sparse;
         assert!(
-            StepDormantExecutor::new_cow_backed(&ctx, 2, 16, 2, 256, 1024, 4, 2, sparse_cfg, ns,)
+            StepDormantExecutor::new_cow_backed(&ctx, 2, 16, 2, 256, 1536, 7, 2, sparse_cfg, ns)
                 .is_err(),
             "Sparse + GPU CoW must fail closed"
         );
 
-        let dormant = StepDormantExecutor::new_cow_backed(&ctx, 2, 16, 2, 256, 1024, 4, 2, cfg, ns)
+        let dormant = StepDormantExecutor::new_cow_backed(&ctx, 2, 16, 2, 256, 1536, 7, 2, cfg, ns)
             .expect("cow-backed dormant executor");
         assert!(dormant.is_cow_backed());
         assert!(!dormant.is_bounded_hot_pool());
@@ -3258,7 +3351,7 @@ mod tests {
         let mut cow_a = pool.new_part(&ctx, &stream, &params_a).expect("cow a");
         let mut cow_b = pool.new_part(&ctx, &stream, &params_b).expect("cow b");
 
-        let fed = 512usize; // 4 full blocks == entire physical GPU slab!
+        let fed = 896usize; // 7 full blocks == entire physical GPU slab!
         let shape = state_a.snapshot_shape();
         let payload: Vec<u8> = (0..shape.bytes(fed).expect("bytes"))
             .map(|i| ((i.wrapping_mul(73) ^ (i >> 4)) & 0xff) as u8)
@@ -3291,9 +3384,9 @@ mod tests {
                     pool.active_namespace(),
                 )
                 .expect("import b"),
-            512
+            896
         );
-        assert!(dormant.can_capture_graph_with_cow(512, Some(cow_a.handle().has_cold_blocks())));
+        assert!(dormant.can_capture_graph_with_cow(896, Some(cow_a.handle().has_cold_blocks())));
 
         // Watermark eviction on Session A parks middle blocks into RAM/NVMe and unmaps them from
         // Session A without zeroing Session B's shared physical blocks.
@@ -3302,10 +3395,10 @@ mod tests {
             .expect("evict watermark a");
         assert!(
             evicted,
-            "expected watermark eviction on 4 hot blocks > high=3"
+            "expected watermark eviction on 7 hot blocks > high=6"
         );
         assert!(cow_a.handle().has_cold_blocks());
-        assert!(!dormant.can_capture_graph_with_cow(512, Some(cow_a.handle().has_cold_blocks())));
+        assert!(!dormant.can_capture_graph_with_cow(896, Some(cow_a.handle().has_cold_blocks())));
 
         // Bit-identical tiered snapshot export on Session A (mixed hot GPU + cold RAM/NVMe)
         // AND unmodified hot export on Session B (shared blocks stayed intact!).
@@ -3319,22 +3412,22 @@ mod tests {
         assert_eq!(rt_b.buffer(), payload.as_slice());
 
         // Drop Session B (releasing its pins), then extend Session A beyond physical GPU slab
-        // capacity (logical 640 > physical 512): dormant eviction frees physical slots so growth
+        // capacity (logical 1024 > physical 896): dormant eviction frees physical slots so growth
         // succeeds cleanly!
         drop(cow_b);
         let evicted_for_grow = cow_a
             .ensure_writable_with_dormant(
                 &ctx,
                 &stream,
-                512,
-                640,
+                896,
+                1024,
                 pool.active_namespace(),
                 Some(&dormant),
             )
             .expect("grow past physical slab");
         let _ = evicted_for_grow;
-        assert_eq!(cow_a.handle().host_blocks().len(), 5);
-        assert!(cow_a.handle().is_block_hot(4));
+        assert_eq!(cow_a.handle().host_blocks().len(), 8);
+        assert!(cow_a.handle().is_block_hot(7));
         let rt_a_prefix = cow_a
             .export_snapshot(&stream, &state_a, Some(&dormant), fed)
             .expect("tiered export a after grow");

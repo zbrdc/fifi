@@ -1464,9 +1464,11 @@ impl StepDormantExecutor {
         if !self.pending_running_reset.get() {
             return Ok(());
         }
-        if let Some(bounded) = &self.bounded {
+        if !self.cow_backed
+            && let Some(bounded) = &self.bounded
+        {
             self.reset_bounded_hot_pool(stream, state, bounded)?;
-        } else if self.compact.borrow().is_some() {
+        } else if !self.cow_backed && self.compact.borrow().is_some() {
             let full_plane_bytes =
                 plane_bytes(self.full_cache_rows, self.heads_kv, self.head_dim, true);
             let n_slots = self.stages.borrow().len();
@@ -3289,7 +3291,8 @@ impl StepDormantExecutor {
         let in_protected =
             |b: usize| -> bool { protected_range.is_some_and(|(lo, hi)| b >= lo && b <= hi) };
         let mut normal_candidates = Vec::new();
-        let mut emergency_candidates = Vec::new();
+        let mut recent_candidates = Vec::new();
+        let mut sink_candidates = Vec::new();
         for b in 0..full_blocks {
             if in_protected(b) {
                 continue;
@@ -3300,7 +3303,9 @@ impl StepDormantExecutor {
             if !is_block_protected(b, visible_end, &self.config) {
                 normal_candidates.push(b);
             } else if b >= self.config.sink_blocks {
-                emergency_candidates.push(b);
+                recent_candidates.push(b);
+            } else {
+                sink_candidates.push(b);
             }
         }
         let layer_block_bytes = {
@@ -3313,12 +3318,12 @@ impl StepDormantExecutor {
         };
         let n_layers = self.stages.borrow().len();
         let mut evicted_count = 0usize;
-        let mut freed_phys = 0usize;
 
-        let mut try_evict_list = |candidates: &[usize],
-                                  allow_watermark_only: bool,
-                                  evicted_count: &mut usize,
-                                  freed_phys: &mut usize|
+        let try_evict_list = |pool: &mut GpuKvBlockPool,
+                              handle: &mut GpuKvSequenceHandle,
+                              candidates: &[usize],
+                              allow_watermark_only: bool,
+                              evicted_count: &mut usize|
          -> Result<(), EngError> {
             for &b in candidates {
                 let cur_avail = pool.available_blocks();
@@ -3376,40 +3381,24 @@ impl StepDormantExecutor {
                     }
                 }
                 *evicted_count += 1;
-                self.telemetry.borrow_mut().blocks_demoted = self
-                    .telemetry
-                    .borrow()
-                    .blocks_demoted
-                    .saturating_add(n_layers as u64);
-                if freed_now {
-                    *freed_phys += 1;
-                } else if still_pressure {
-                    // Block may now be unreferenced in PrefixBlockCache (refcount dropped 2 -> 1);
-                    // reclaim idle prefix-cache entries immediately to satisfy pressure.
-                    let after = pool.try_ensure_available_blocks(min_free_blocks)?;
-                    if after > cur_avail {
-                        *freed_phys += after - cur_avail;
-                    }
+                {
+                    let mut tel = self.telemetry.borrow_mut();
+                    tel.blocks_demoted = tel.blocks_demoted.saturating_add(n_layers as u64);
+                }
+                if !freed_now && still_pressure {
+                    let _ = pool.try_ensure_available_blocks(min_free_blocks)?;
                 }
             }
             Ok(())
         };
 
-        try_evict_list(
-            &normal_candidates,
-            true,
-            &mut evicted_count,
-            &mut freed_phys,
-        )?;
+        try_evict_list(pool, handle, &normal_candidates, true, &mut evicted_count)?;
         if pool.available_blocks() < min_free_blocks {
-            try_evict_list(
-                &emergency_candidates,
-                false,
-                &mut evicted_count,
-                &mut freed_phys,
-            )?;
+            try_evict_list(pool, handle, &recent_candidates, false, &mut evicted_count)?;
         }
-        let _ = freed_phys;
+        if pool.available_blocks() < min_free_blocks {
+            try_evict_list(pool, handle, &sink_candidates, false, &mut evicted_count)?;
+        }
         Ok(evicted_count)
     }
 
@@ -5296,6 +5285,21 @@ impl StepDormantExecutor {
                 .rewind_to(kept_rows, |b, prev| self.basis_for_block(b, prev));
             if let Some(sparse) = &self.sparse {
                 sparse.note_restore(kept_rows);
+            }
+            return Ok(());
+        }
+
+        if self.cow_backed {
+            let _ = self
+                .prefix_chain
+                .borrow_mut()
+                .rewind_to(kept_rows, |b, prev| self.basis_for_block(b, prev));
+            for stage in self.stages.borrow_mut().iter_mut() {
+                stage.drain_pending()?;
+                stage.rewind_to(kept_rows, false);
+                if has_partial_tail {
+                    stage.tracker_mut().mark_hot(full_blocks);
+                }
             }
             return Ok(());
         }

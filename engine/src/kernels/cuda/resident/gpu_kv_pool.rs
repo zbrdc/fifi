@@ -2898,17 +2898,21 @@ impl GpuKvBlockPool {
                 table.push(alloc_iter.next().expect("exact hot_count allocated"));
             }
         }
-        if let Err(err) = upload_block_table_prefix(stream, &seq.device_table, 0, &table) {
-            for phys in table {
+        seq.host_blocks = table;
+        seq.token_len = fed;
+        seq.shared_prefix_blocks = 0;
+        seq.cold_block_count = need_blocks.saturating_sub(hot_count);
+        if let Err(err) = seq.upload_table(stream) {
+            let doomed = std::mem::take(&mut seq.host_blocks);
+            for phys in doomed {
                 if phys != NULL_BLOCK {
                     let _ = self.pool.release(phys);
                 }
             }
+            seq.token_len = 0;
+            seq.cold_block_count = 0;
             return Err(err);
         }
-        seq.host_blocks = table;
-        seq.token_len = fed;
-        seq.shared_prefix_blocks = 0;
         Ok(())
     }
 
@@ -3279,10 +3283,28 @@ impl GpuKvBlockPool {
         }
         if remaining_rc == 0 {
             self.evictions_total = self.evictions_total.saturating_add(1);
-            Ok(true)
-        } else {
-            Ok(false)
+            return Ok(true);
         }
+        // If `old_phys` is now pinned solely by `PrefixBlockCache` (even as an interior trie node),
+        // prune its trie subtree so middle-block eviction cannot be stranded behind hot descendants.
+        if remaining_rc == 1
+            && let Some(cache) = self.caches.get_mut(&seq.namespace)
+        {
+            let freed_from_cache = cache.prune_phys_subtree(&mut self.pool, old_phys)?;
+            if !freed_from_cache.is_empty() {
+                if zero_evicted {
+                    for &freed_phys in &freed_from_cache {
+                        self.zero_phys_block_all_layers(ctx, stream, freed_phys)?;
+                    }
+                    stream.synchronize()?;
+                }
+                self.evictions_total = self
+                    .evictions_total
+                    .saturating_add(freed_from_cache.len() as u64);
+                return Ok(freed_from_cache.contains(&old_phys));
+            }
+        }
+        Ok(false)
     }
 
     /// Allocates a private physical block for an evicted (`NULL_BLOCK`) `logical_block` in `seq`,

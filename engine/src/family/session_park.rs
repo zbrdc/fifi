@@ -10004,27 +10004,43 @@ impl SessionParkStore {
                 let mut stg = staging.borrow_mut();
                 let mut tail_kv = Vec::with_capacity(attend_slots);
                 if tail_rows > 0 {
-                    let phys = *host_blocks
+                    let phys_u32 = *host_blocks
                         .get(full_blocks)
-                        .ok_or_else(|| bad_request("loop step cow tail block out of range"))?
-                        as usize;
+                        .ok_or_else(|| bad_request("loop step cow tail block out of range"))?;
                     for slot in 0..attend_slots {
-                        let planes = cow_pool.layer_plane_buffers(slot)?;
-                        let Some(bytes) = read_q8_cow_slices_chunked(
-                            ctx,
-                            d2h_stream,
-                            &mut stg,
-                            &slab_layout,
-                            slab_shape,
-                            planes,
-                            phys,
-                            tail_rows,
-                            cancel,
-                        )?
-                        else {
-                            return Ok(None);
-                        };
-                        tail_kv.push(bytes);
+                        if phys_u32 == crate::sched::paged_pool::NULL_BLOCK {
+                            let full_bytes = read_cold_block(slot, full_blocks)?;
+                            let mut sliced =
+                                Vec::with_capacity(slab_layout.block_payload_bytes(tail_rows)?);
+                            let mut plane_off = 0usize;
+                            for p in slab_layout.planes() {
+                                let head_full = block_tokens * p.unit_bytes;
+                                let head_tail = tail_rows * p.unit_bytes;
+                                for h in 0..slab_layout.n_kv_head() {
+                                    let start = plane_off + h * head_full;
+                                    sliced.extend_from_slice(&full_bytes[start..start + head_tail]);
+                                }
+                                plane_off += slab_layout.n_kv_head() * head_full;
+                            }
+                            tail_kv.push(sliced);
+                        } else {
+                            let planes = cow_pool.layer_plane_buffers(slot)?;
+                            let Some(bytes) = read_q8_cow_slices_chunked(
+                                ctx,
+                                d2h_stream,
+                                &mut stg,
+                                &slab_layout,
+                                slab_shape,
+                                planes,
+                                phys_u32 as usize,
+                                tail_rows,
+                                cancel,
+                            )?
+                            else {
+                                return Ok(None);
+                            };
+                            tail_kv.push(bytes);
+                        }
                     }
                 }
                 let mut buffers = Vec::new();
@@ -10164,7 +10180,11 @@ impl SessionParkStore {
             cow_handle.set_namespace(active_ns)?;
         }
         let need_blocks = fed.div_ceil(block_tokens);
-        let hot_cap = cow_pool.max_blocks().saturating_sub(1);
+        let other_in_use = cow_pool
+            .in_use_blocks()
+            .saturating_sub(cow_handle.hot_block_count());
+        let max_pool_usable = cow_pool.max_blocks().saturating_sub(1);
+        let hot_cap = max_pool_usable.saturating_sub(other_in_use);
         let split_cold = allow_cold_split && need_blocks > hot_cap && hot_cap >= 2;
         let gpu_matched = if split_cold {
             let sink_keep = 2.min(anchor.full_blocks).min(hot_cap.saturating_sub(1));

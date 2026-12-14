@@ -749,10 +749,7 @@ impl StepModelHost for LoopStep<'static> {
     }
     fn host_can_graph(&self, pos: usize) -> bool {
         !self.moe_heat_disables_graph()
-            && self
-                .dormant
-                .as_ref()
-                .is_none_or(|d| d.can_capture_graph(pos))
+            && super::step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), pos)
     }
     fn host_ensure_rows(&self, pos: usize, m: usize) -> Result<(), EngError> {
         ensure_rows(pos, m, self.cache_rows)
