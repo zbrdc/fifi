@@ -230,6 +230,69 @@ struct DecodeMultiArgs {
 };
 
 template <int D, int G>
+__device__ __forceinline__ void kv8_bt_accum_v_span(const signed char *vc,
+                                                    const unsigned short *vs,
+                                                    const float (&s_p)[kTile][G], int j0,
+                                                    int count, float (&acc_vd)[G]) {
+    constexpr int kGroups = D / kQuant;
+    int k = 0;
+#pragma unroll 1
+    for (; k + 3 < count; k += 4) {
+        // Stage 4 consecutive HBM scale+code pairs before dequantizing so ptxas keeps 4x
+        // memory-level parallelism in flight even when capped at 128 registers (2 blocks/SM).
+        const unsigned short s0 = vs[0];
+        const unsigned short s1 = vs[kGroups];
+        const unsigned short s2 = vs[2 * kGroups];
+        const unsigned short s3 = vs[3 * kGroups];
+        const signed char c0 = vc[0];
+        const signed char c1 = vc[D];
+        const signed char c2 = vc[2 * D];
+        const signed char c3 = vc[3 * D];
+        vs += 4 * kGroups;
+        vc += 4 * D;
+        const float v0 = h2f(s0) * (float)c0;
+        const float v1 = h2f(s1) * (float)c1;
+        const float v2 = h2f(s2) * (float)c2;
+        const float v3 = h2f(s3) * (float)c3;
+        auto accum_one = [&](float v, int jj) {
+            const float4 pa = *reinterpret_cast<const float4 *>(&s_p[jj][0]);
+            acc_vd[0] = fmaf(pa.x, v, acc_vd[0]);
+            acc_vd[1] = fmaf(pa.y, v, acc_vd[1]);
+            acc_vd[2] = fmaf(pa.z, v, acc_vd[2]);
+            acc_vd[3] = fmaf(pa.w, v, acc_vd[3]);
+            if constexpr (G == 8) {
+                const float4 pb = *reinterpret_cast<const float4 *>(&s_p[jj][4]);
+                acc_vd[4] = fmaf(pb.x, v, acc_vd[4]);
+                acc_vd[5] = fmaf(pb.y, v, acc_vd[5]);
+                acc_vd[6] = fmaf(pb.z, v, acc_vd[6]);
+                acc_vd[7] = fmaf(pb.w, v, acc_vd[7]);
+            }
+        };
+        accum_one(v0, j0 + k);
+        accum_one(v1, j0 + k + 1);
+        accum_one(v2, j0 + k + 2);
+        accum_one(v3, j0 + k + 3);
+    }
+    for (; k < count; ++k) {
+        const float v = h2f(vs[0]) * (float)vc[0];
+        vs += kGroups;
+        vc += D;
+        const float4 pa = *reinterpret_cast<const float4 *>(&s_p[j0 + k][0]);
+        acc_vd[0] = fmaf(pa.x, v, acc_vd[0]);
+        acc_vd[1] = fmaf(pa.y, v, acc_vd[1]);
+        acc_vd[2] = fmaf(pa.z, v, acc_vd[2]);
+        acc_vd[3] = fmaf(pa.w, v, acc_vd[3]);
+        if constexpr (G == 8) {
+            const float4 pb = *reinterpret_cast<const float4 *>(&s_p[j0 + k][4]);
+            acc_vd[4] = fmaf(pb.x, v, acc_vd[4]);
+            acc_vd[5] = fmaf(pb.y, v, acc_vd[5]);
+            acc_vd[6] = fmaf(pb.z, v, acc_vd[6]);
+            acc_vd[7] = fmaf(pb.w, v, acc_vd[7]);
+        }
+    }
+}
+
+template <int D, int G>
 __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
     constexpr int NCH = D / 128;              // 1 (D=128), 2 (D=256), 4 (D=512)
     constexpr int VDIMS = (D + 255) / 256;    // 1 (D=128,256), 2 (D=512)
@@ -374,7 +437,7 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
         }
         __syncthreads();
 
-        // Phase 3: accumulate p[g][j] * V[phys_cell][d].
+        // Phase 3: accumulate p[g][j] * V[phys_cell][d] over contiguous physical block spans.
 #pragma unroll
         for (int vd = 0; vd < VDIMS; ++vd) {
             const int d = tid + 256 * vd;
@@ -386,23 +449,12 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
                 const signed char *vcol = a.v_codes + (size_t)kvh * code_stride + d;
                 const unsigned short *vrow =
                     a.v_scales + (size_t)kvh * scale_stride + (d / kQuant);
-#pragma unroll 4
-                for (int j = 0; j < nvalid; ++j) {
-                    const size_t phys_cell =
-                        (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
-                    const float v = h2f(vrow[phys_cell * groups]) * (float)vcol[phys_cell * D];
-                    const float4 pa = *reinterpret_cast<const float4 *>(&s_p[j][0]);
-                    acc[vd][0] = fmaf(pa.x, v, acc[vd][0]);
-                    acc[vd][1] = fmaf(pa.y, v, acc[vd][1]);
-                    acc[vd][2] = fmaf(pa.z, v, acc[vd][2]);
-                    acc[vd][3] = fmaf(pa.w, v, acc[vd][3]);
-                    if constexpr (G == 8) {
-                        const float4 pb = *reinterpret_cast<const float4 *>(&s_p[j][4]);
-                        acc[vd][4] = fmaf(pb.x, v, acc[vd][4]);
-                        acc[vd][5] = fmaf(pb.y, v, acc[vd][5]);
-                        acc[vd][6] = fmaf(pb.z, v, acc[vd][6]);
-                        acc[vd][7] = fmaf(pb.w, v, acc[vd][7]);
-                    }
+                const int n0 = single_block ? nvalid : min(nvalid, split_j);
+                kv8_bt_accum_v_span<D, G>(vcol + phys0 * D, vrow + phys0 * groups, s_p, 0, n0,
+                                          acc[vd]);
+                if (n0 < nvalid) {
+                    kv8_bt_accum_v_span<D, G>(vcol + phys1 * D, vrow + phys1 * groups, s_p, n0,
+                                              nvalid - n0, acc[vd]);
                 }
             }
         }
@@ -542,6 +594,8 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
     __shared__ float s_sc[G][kTile + 1];
     __shared__ __align__(16) float s_p[kCascadeM][kTile][G];
     __shared__ float s_corr[kCascadeM][G];
+    __shared__ float s_m_run[kCascadeM][G];
+    __shared__ float s_l_run[kCascadeM][G];
 
     const int s = blockIdx.x, kvh = blockIdx.y, g0 = blockIdx.z * kCascadeM;
     const int m_seq = min(kCascadeM, a.base.n - g0);
@@ -559,12 +613,12 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
     const size_t scale_stride = a.base.scale_head_cells * kGroups;
 
     float acc[kCascadeM][VDIMS][G];
-    float m_run[kCascadeM];
-    float l_run[kCascadeM];
 #pragma unroll
     for (int mi = 0; mi < kCascadeM; ++mi) {
-        m_run[mi] = -INFINITY;
-        l_run[mi] = 0.f;
+        if (warp < G && lane == 0) {
+            s_m_run[mi][warp] = -INFINITY;
+            s_l_run[mi][warp] = 0.f;
+        }
 #pragma unroll
         for (int vd = 0; vd < VDIMS; ++vd) {
 #pragma unroll
@@ -573,6 +627,7 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
             }
         }
     }
+    __syncthreads();
 
     bool poisoned = (bt0 == nullptr || rw0.max_blocks < shared_blocks);
     for (int base = k_begin; !poisoned && base < k_end; base += kTile) {
@@ -615,7 +670,7 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
         __syncthreads();
 
         // Phase 1 & 2: score all m_seq sequences from SMEM K tile and update online softmax.
-#pragma unroll
+#pragma unroll 1
         for (int mi = 0; mi < kCascadeM; ++mi) {
             if (mi < m_seq) {
                 const int t = g0 + mi;
@@ -676,13 +731,14 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
                 __syncthreads();
 
                 if (warp < G) {
-                    float m_new = m_run[mi];
+                    const float m_old = s_m_run[mi][warp];
+                    float m_new = m_old;
                     for (int half = 0; half < kTile / 32; ++half) {
                         const int j = half * 32 + lane;
                         const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
                         m_new = fmaxf(m_new, warp_max_a(sc));
                     }
-                    const float corr = expf(m_run[mi] - m_new);
+                    const float corr = expf(m_old - m_new);
                     float psum = 0.f;
                     for (int half = 0; half < kTile / 32; ++half) {
                         const int j = half * 32 + lane;
@@ -691,9 +747,10 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
                         psum += p;
                         s_p[mi][j][warp] = p;
                     }
-                    l_run[mi] = l_run[mi] * corr + warp_sum_a(psum);
-                    m_run[mi] = m_new;
+                    const float l_new = s_l_run[mi][warp] * corr + warp_sum_a(psum);
                     if (lane == 0) {
+                        s_l_run[mi][warp] = l_new;
+                        s_m_run[mi][warp] = m_new;
                         s_corr[mi][warp] = corr;
                     }
                 }
@@ -774,8 +831,8 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
             float *ml = a.base.part + cell * G * 2;
             float *ac = a.base.part + n_cells * G * 2 + cell * G * D;
             if (warp < G && lane == 0) {
-                ml[warp * 2] = poisoned ? nan_f32() : m_run[mi];
-                ml[warp * 2 + 1] = poisoned ? nan_f32() : l_run[mi];
+                ml[warp * 2] = poisoned ? nan_f32() : s_m_run[mi][warp];
+                ml[warp * 2 + 1] = poisoned ? nan_f32() : s_l_run[mi][warp];
             }
 #pragma unroll
             for (int vd = 0; vd < VDIMS; ++vd) {
@@ -946,23 +1003,12 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
                 const signed char *vcol = a.base.v_codes + (size_t)kvh * code_stride + d;
                 const unsigned short *vrow =
                     a.base.v_scales + (size_t)kvh * scale_stride + (d / kQuant);
-#pragma unroll 4
-                for (int j = 0; j < nvalid; ++j) {
-                    const size_t phys_cell =
-                        (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
-                    const float v = h2f(vrow[phys_cell * groups]) * (float)vcol[phys_cell * D];
-                    const float4 pa = *reinterpret_cast<const float4 *>(&s_p[j][0]);
-                    acc[vd][0] = fmaf(pa.x, v, acc[vd][0]);
-                    acc[vd][1] = fmaf(pa.y, v, acc[vd][1]);
-                    acc[vd][2] = fmaf(pa.z, v, acc[vd][2]);
-                    acc[vd][3] = fmaf(pa.w, v, acc[vd][3]);
-                    if constexpr (G == 8) {
-                        const float4 pb = *reinterpret_cast<const float4 *>(&s_p[j][4]);
-                        acc[vd][4] = fmaf(pb.x, v, acc[vd][4]);
-                        acc[vd][5] = fmaf(pb.y, v, acc[vd][5]);
-                        acc[vd][6] = fmaf(pb.z, v, acc[vd][6]);
-                        acc[vd][7] = fmaf(pb.w, v, acc[vd][7]);
-                    }
+                const int n0 = single_block ? nvalid : min(nvalid, split_j);
+                kv8_bt_accum_v_span<D, G>(vcol + phys0 * D, vrow + phys0 * groups, s_p, 0, n0,
+                                          acc[vd]);
+                if (n0 < nvalid) {
+                    kv8_bt_accum_v_span<D, G>(vcol + phys1 * D, vrow + phys1 * groups, s_p, n0,
+                                              nvalid - n0, acc[vd]);
                 }
             }
         }
