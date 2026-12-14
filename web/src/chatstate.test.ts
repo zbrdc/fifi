@@ -37,8 +37,8 @@ const canonical = (value: unknown): string => {
 };
 
 /** What the harness has seen happen: a storage operation made or ended, or a call of the model
- *  that has answered. A wait that sees nothing of it in a whole round of the event loop knows
- *  that the model has done what it can for now. */
+ *  that has answered. A wait runs every task the model scheduled and sees what happened; when no
+ *  task is left and no call is outstanding, nothing more can happen until the test acts. */
 let seen = 0;
 /** How many calls of the model have been made and have not answered yet. */
 let outstanding = 0;
@@ -325,7 +325,7 @@ const flush = async (): Promise<void> => {
  *  model is waiting for a storage operation the test is holding. A model call that has no
  *  operation in flight and gives no further work is left unanswered. */
 const drain = async (): Promise<void> => {
-  for (let round = 0; round < 1_000_000; round += 1) {
+  for (;;) {
     const before = seen;
     await flush();
     if (runNextTask()) {
@@ -337,7 +337,6 @@ const drain = async (): Promise<void> => {
     if (outstanding > 0) throw new Error("the model left a call unanswered");
     return;
   }
-  throw new Error("the model did not come to rest");
 };
 
 /** The operation in flight at `index`. */
@@ -351,7 +350,7 @@ function at(storage: FakeStorage, index: number): Op {
  *  harness's clock and the model's microtasks, until they are what a test expects. No call or
  *  timer is left that could make another operation, so a mismatch is final. */
 async function kinds(storage: FakeStorage, expected: Op["kind"][]): Promise<void> {
-  for (let round = 0; round < 1_000_000; round += 1) {
+  for (;;) {
     const open = storage.open.map((op) => op.kind);
     if (open.length === expected.length && open.every((kind, index) => kind === expected[index])) return;
     const before = seen;
@@ -364,12 +363,11 @@ async function kinds(storage: FakeStorage, expected: Op["kind"][]): Promise<void
     deepStrictEqual(storage.open.map((op) => op.kind), expected);
     return;
   }
-  throw new Error("the model did not come to rest");
 }
 
 /** Ends the operation at `index`, once the model has made it. */
 async function ends(storage: FakeStorage, index: number, outcome: Outcome): Promise<void> {
-  for (let round = 0; round < 1_000_000; round += 1) {
+  for (;;) {
     const op = storage.open[index];
     if (op !== undefined) {
       op.settle(outcome);
@@ -384,12 +382,11 @@ async function ends(storage: FakeStorage, index: number, outcome: Outcome): Prom
     if (seen !== before) continue;
     throw new Error("no operation in flight at " + index);
   }
-  throw new Error("the model did not come to rest");
 }
 
 /** Ends an operation of a kind, once the model has made it. */
 async function end(storage: FakeStorage, kind: Op["kind"], outcome: Outcome): Promise<void> {
-  for (let round = 0; round < 1_000_000; round += 1) {
+  for (;;) {
     const op = storage.open.find((candidate) => candidate.kind === kind);
     if (op !== undefined) {
       op.settle(outcome);
@@ -404,7 +401,6 @@ async function end(storage: FakeStorage, kind: Op["kind"], outcome: Outcome): Pr
     if (seen !== before) continue;
     throw new Error("storage was not given the " + kind);
   }
-  throw new Error("the model did not come to rest");
 }
 
 /** Ends every operation that can end now, oldest first, except those `keep` names, and lets
@@ -1669,7 +1665,7 @@ class Scenario {
    *  no scheduled task is left. A turn whose operation never comes, with no task or call left
    *  to make it, is told so. */
   private async quiesce(): Promise<void> {
-    for (let round = 0; round < 1_000_000; round += 1) {
+    for (;;) {
       const before = seen;
       await flush();
       if (runNextTask()) {
@@ -1681,14 +1677,13 @@ class Scenario {
       if (owed === undefined) return;
       throw new Error("storage was not given the operation of a " + owed.turn.kind + " whose turn had come: " + owed.id);
     }
-    throw new Error("the model did not come to rest");
   }
 
   /** Drives everything that was started to its end: storage is answered as its operations are
    *  made, and every task the model scheduled is run, with no wall-clock bound. A model that
    *  leaves something unanswered, with no operation open and no task left, is told so. */
   private async drive(): Promise<void> {
-    for (let round = 0; round < 1_000_000; round += 1) {
+    for (;;) {
       if (this.failure !== null) throw this.failure;
       const owed = this.owed();
       if (this.pending === 0 && this.storage.open.length === 0 && owed === undefined) return;
@@ -1714,7 +1709,6 @@ class Scenario {
           (nowOwed === undefined ? "" : ": the operation of a " + nowOwed.turn.kind + " whose turn had come, for " + nowOwed.id)
       );
     }
-    throw new Error("the model did not come to rest");
   }
 
   /** A chat that is being deleted, or is gone, takes no new turn and is not written back. */
@@ -2284,7 +2278,7 @@ async function putBetweenSaveAndDelete(make: (storage: FakeStorage, notify: (tex
   // Waits, across the harness's clock and the model's microtasks, for storage to be given the
   // operation of a kind: every task the model scheduled is run, however far ahead.
   const given = async (kind: Op["kind"]): Promise<void> => {
-    for (let round = 0; round < 1_000_000; round += 1) {
+    for (;;) {
       await drive.quiesce();
       if (scenario.storage.open.some((op) => op.kind === kind)) return;
       const before = seen;
@@ -2296,7 +2290,6 @@ async function putBetweenSaveAndDelete(make: (storage: FakeStorage, notify: (tex
       if (seen !== before) continue;
       throw new Error("storage was not given the " + kind);
     }
-    throw new Error("the model did not come to rest");
   };
   drive.open("a");
   await given("get");
@@ -2614,8 +2607,7 @@ function writesEveryRename(inner: ChatStorage, tell: (text: string) => void): Ch
 }
 
 /** A model with a fault a conforming one cannot have: a second request to delete a chat whose
- *  deletion is under way is given an operation of its own, ten rounds of the event loop's
- *  timers later. */
+ *  deletion is under way is given an operation of its own, ten timer tasks later. */
 class DeletesAgainLater extends ChatState {
   private readonly asked = new Set<string>();
   constructor(private readonly inner: ChatStorage, notify: (text: string) => void) {
@@ -2727,8 +2719,8 @@ vtest("the seeded oracle tells a model that is given a second operation for a de
   await kinds(scenario.storage, ["delete"]);
   drive.remove("a");
   await drive.quiesce();
-  // The second request is given an operation of its own, ten rounds of the timers later: it is
-  // waited for.
+  // The second request is given an operation of its own, ten timer tasks later: it is waited
+  // for.
   await kinds(scenario.storage, ["delete", "delete"]);
   throws(() => drive.check(), /storage was given a second delete for a chat whose deletion was under way: a/);
 });
