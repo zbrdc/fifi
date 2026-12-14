@@ -38,7 +38,12 @@ use crate::family::kv_disk::DiskOwner;
 use crate::{
     EngError,
     family::{
-        executor::{ExecutorOps, GenerationState, impl_serial_score, score_serial_rows},
+        decode_step::draw::host_draw,
+        executor::{
+            BackgroundPhase, ExecutorOps, GenerationState, impl_serial_score, score_serial_rows,
+        },
+        kv_format::KvTransformMeta,
+        mem::resource_ledger::ResourceLedger,
         prefill::piece_rows::{MEASURED_ANCHORS, piece_rows},
         sampler::Sampler,
         scoring::CompactRow,
@@ -148,7 +153,7 @@ impl TokenStepper for QwenResidentStep<'_> {
         inputs: &[u32],
         selected: &[u32],
         sampler_vocab: usize,
-    ) -> Result<Option<Vec<crate::family::scoring::CompactRow>>> {
+    ) -> Result<Option<Vec<CompactRow>>> {
         self.compact_rows_device(inputs, selected, sampler_vocab)
     }
 
@@ -162,12 +167,7 @@ impl TokenStepper for QwenResidentStep<'_> {
             return Ok(id);
         }
         let logits = self.logits(token)?;
-        crate::family::decode_step::draw::host_draw(
-            Self::OPERATION,
-            &logits,
-            sampler,
-            sampler_vocab,
-        )
+        host_draw(Self::OPERATION, &logits, sampler, sampler_vocab)
     }
 
     fn fed(&self) -> usize {
@@ -178,9 +178,7 @@ impl TokenStepper for QwenResidentStep<'_> {
         self.reset_state()
     }
 
-    fn resource_ledger_arc(
-        &self,
-    ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+    fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
         Some(Arc::clone(&self.ledger))
     }
 }
@@ -194,7 +192,11 @@ impl ExecutorOps for QwenResidentStep<'_> {
         check_prompt(prompt_tokens, self.context_limit())
     }
 
-    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+    fn kv_dtype_label(&self) -> Option<String> {
+        Some(self.state.identity().kv_mode.canonical_label().to_owned())
+    }
+
+    fn kv_transform(&self) -> KvTransformMeta {
         self.state.kv_transform()
     }
 
@@ -278,11 +280,11 @@ impl ExecutorOps for QwenResidentStep<'_> {
         self.pump_disk_idle();
     }
 
-    fn background_step_phase(&mut self, phase: crate::family::executor::BackgroundPhase) {
+    fn background_step_phase(&mut self, phase: BackgroundPhase) {
         match phase {
-            crate::family::executor::BackgroundPhase::Decode => {}
-            crate::family::executor::BackgroundPhase::Prefill => self.pump_disk_prefill(),
-            crate::family::executor::BackgroundPhase::Idle => self.background_step(),
+            BackgroundPhase::Decode => {}
+            BackgroundPhase::Prefill => self.pump_disk_prefill(),
+            BackgroundPhase::Idle => self.background_step(),
         }
     }
 
@@ -294,13 +296,11 @@ impl ExecutorOps for QwenResidentStep<'_> {
     }
 
     fn has_disk_tier(&self) -> bool {
-        crate::family::kv_disk::DiskOwner::disk_ref(self).is_some()
+        DiskOwner::disk_ref(self).is_some()
     }
 
-    fn resource_ledger_arc(
-        &self,
-    ) -> Option<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
-        Some(std::sync::Arc::clone(&self.ledger))
+    fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
+        Some(Arc::clone(&self.ledger))
     }
 
     // Scoring reuses this same stepper through the shared serial scoring path: no second

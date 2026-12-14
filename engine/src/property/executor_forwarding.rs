@@ -419,6 +419,11 @@ impl ExecutorOps for Probe {
         None
     }
 
+    fn kv_dtype_label(&self) -> Option<String> {
+        self.note(|| "kv_dtype_label".to_string());
+        None
+    }
+
     fn kv_transform(&self) -> KvTransformMeta {
         self.note(|| "kv_transform".to_string());
         KvTransformMeta::default()
@@ -703,6 +708,7 @@ enum Query {
     DormantReport,
     MoeHeatReport,
     MoeEvictReport,
+    KvDtypeLabel,
     KvTransform,
     PrefixReport,
     SessionParkingArmed,
@@ -714,7 +720,7 @@ enum Query {
     CoalesceQualifiedDefault,
 }
 
-const QUERY_COUNT: usize = 24;
+const QUERY_COUNT: usize = 25;
 
 impl Query {
     const ALL: [Query; QUERY_COUNT] = [
@@ -733,6 +739,7 @@ impl Query {
         Query::DormantReport,
         Query::MoeHeatReport,
         Query::MoeEvictReport,
+        Query::KvDtypeLabel,
         Query::KvTransform,
         Query::PrefixReport,
         Query::SessionParkingArmed,
@@ -765,6 +772,7 @@ impl Query {
             Query::DormantReport => "dormant_report",
             Query::MoeHeatReport => "moe_heat_report",
             Query::MoeEvictReport => "moe_evict_report",
+            Query::KvDtypeLabel => "kv_dtype_label",
             Query::KvTransform => "kv_transform",
             Query::PrefixReport => "prefix_report",
             Query::SessionParkingArmed => "session_parking_armed",
@@ -1108,6 +1116,7 @@ impl RefState {
                     Query::DormantReport
                     | Query::MoeHeatReport
                     | Query::MoeEvictReport
+                    | Query::KvDtypeLabel
                     | Query::PrefixReport
                     | Query::SessionParkTelemetry
                     | Query::ResourceLedger
@@ -1340,6 +1349,7 @@ impl<F: ExecutorOps<Session = DecodeSession>> SequenceModel for ForwardWorld<F> 
                         presence(&f.moe_evict_report()),
                         presence(&d.moe_evict_report()),
                     ),
+                    Query::KvDtypeLabel => ask!(f, d, kv_dtype_label),
                     Query::KvTransform => ask!(f, d, kv_transform),
                     Query::PrefixReport => {
                         (presence(&f.prefix_report()), presence(&d.prefix_report()))
@@ -1667,7 +1677,7 @@ fn extended_forwarding_campaign_is_opt_in() {
 fn fixed_seed_replay_reproduces_operation_digest() {
     let outcome = run_campaign_with_seed("executor_forwarding.bounded", 256, 1);
     assert_eq!(
-        outcome.digest, "14f2c0e4110ba0eb24b4c454a8639aedbf1bfcbb39a60019f4dd69253682b327",
+        outcome.digest, "6b140dd7f6406e5736298f434ce798c864b54ca48709a567906532b5fb54a22b",
         "a fixed seed must reproduce the exact generated operation-sequence digest"
     );
 }
@@ -1687,7 +1697,7 @@ fn rotating_seed_exploration_is_opt_in() {
 
 /// The methods of the contract `EitherExecutor` forwards. `history` is compared after every
 /// operation; the other 41 are the 17 mutating operations and the 24 questions above.
-const FORWARDED: usize = 42;
+const FORWARDED: usize = 43;
 
 /// The methods of the contract `EitherExecutor` does not forward: the wrapper answers the
 /// trait default for them whatever the running arm overrides.
@@ -1833,8 +1843,8 @@ fn every_forwarded_method_reaches_its_arm() {
 fn the_methods_the_forwarder_does_not_forward_are_pinned() {
     assert_eq!(
         FORWARDED + NOT_FORWARDED.len(),
-        67,
-        "the contract's five required and sixty-two default methods"
+        68,
+        "the contract's five required and sixty-three default methods"
     );
     for which in Query::ALL {
         assert!(

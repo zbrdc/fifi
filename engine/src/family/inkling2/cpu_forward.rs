@@ -13,6 +13,7 @@ use super::{
     gguf_weights::{GgufPlan, Metadata, gguf_path},
     phase_profile::{PhaseProfile, Span, Work},
 };
+use crate::family::kv_format::{KvFormat, KvTransformMeta};
 use crate::{EngError, expert_tier::ExpertId};
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -2079,13 +2080,7 @@ impl CpuForward {
         self.failed
     }
 
-    fn device_kv_formats_and_transform(
-        &self,
-    ) -> (
-        crate::family::kv_format::KvFormat,
-        crate::family::kv_format::KvFormat,
-        crate::family::kv_format::KvTransformMeta,
-    ) {
+    pub(super) fn device_kv_formats_and_transform(&self) -> (KvFormat, KvFormat, KvTransformMeta) {
         #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
         if let Ok(metal) = self.metal_relative_ref() {
             let find_fmt = |kind: Attention| {
@@ -2094,14 +2089,14 @@ impl CpuForward {
                     .position(|v| v.attention == kind)
                     .and_then(|i| metal.relative_ring_format(i))
                     .map_or(
-                        crate::family::kv_format::KvFormat::F16,
+                        KvFormat::F16,
                         crate::family::step::inkling_metal::map_relative_kv_format,
                     )
             };
             return (
                 find_fmt(Attention::Local),
                 find_fmt(Attention::Global),
-                crate::family::kv_format::KvTransformMeta::NONE,
+                KvTransformMeta::NONE,
             );
         }
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -2109,11 +2104,7 @@ impl CpuForward {
             let (fmt, tx) = attn.snapshot_kv_format();
             return (fmt, fmt, tx);
         }
-        (
-            crate::family::kv_format::KvFormat::F32,
-            crate::family::kv_format::KvFormat::F32,
-            crate::family::kv_format::KvTransformMeta::NONE,
-        )
+        (KvFormat::F32, KvFormat::F32, KvTransformMeta::NONE)
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]

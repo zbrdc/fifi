@@ -125,6 +125,11 @@ pub(crate) trait StepVerifyBackend {
         VerifyStepKind::Replay
     }
 
+    /// Active native KV representation label on this backend (`None` when unreported).
+    fn kv_dtype_label(&self) -> Option<String> {
+        None
+    }
+
     /// Active native KV transform on this backend ([`KvTransformMeta::NONE`] when untransformed).
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         crate::family::kv_format::KvTransformMeta::NONE
@@ -422,6 +427,10 @@ impl<B: StepVerifyBackend> TokenStepper for StepWindowModel<B> {
 
     fn kept_generation(&self) -> u64 {
         self.generation
+    }
+
+    fn kv_dtype_label(&self) -> Option<String> {
+        self.backend.kv_dtype_label()
     }
 
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {

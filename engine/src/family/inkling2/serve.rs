@@ -909,6 +909,15 @@ impl TokenStepper for CpuForward {
         self.direct_park_restore_impl(p, tip)
     }
 
+    fn kv_dtype_label(&self) -> Option<String> {
+        let (l, g, _) = self.device_kv_formats_and_transform();
+        Some(crate::family::kv_format::KvFormat::pair_label(l, g))
+    }
+
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        self.device_kv_formats_and_transform().2
+    }
+
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     fn residency_degradation(&self) -> Option<String> {
         match &self.weights {

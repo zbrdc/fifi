@@ -32,6 +32,18 @@ impl KvMode {
         }
     }
 
+    /// Canonical lowercase KV format label matching [`crate::family::kv_format::KvFormat::canonical_name`].
+    #[cfg_attr(
+        not(all(feature = "native-cuda", target_os = "linux")),
+        allow(dead_code, reason = "used by Linux CUDA executors")
+    )]
+    pub(crate) const fn canonical_label(self) -> &'static str {
+        match self {
+            Self::Fp16 => "f16",
+            Self::Int8G32 => "int8-g32",
+        }
+    }
+
     /// The storage format in the shared byte arithmetic (`family::kv_format`):
     /// Int8G32 keeps its one f16 scale per 32-element group (KV8_GROUP, HALF in
     /// `state_layout`).

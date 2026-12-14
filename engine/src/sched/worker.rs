@@ -158,6 +158,7 @@ struct Shared {
     expert_placement: OnceLock<ExpertPlacement>,
     /// The execution owner's accounting publication point, shared with the owner thread.
     accounting: OnceLock<crate::family::mem::accounting_report::AccountingSlot>,
+    kv_dtype: OnceLock<String>,
     kv_transform: OnceLock<crate::family::kv_format::KvTransformMeta>,
     /// The identity of this started engine, named once by the server when it builds the entry
     /// (`EngineHandle::name_instance`). `None` for an engine no server named.
@@ -231,6 +232,7 @@ impl Shared {
             mlx_execution: OnceLock::new(),
             expert_placement: OnceLock::new(),
             accounting: OnceLock::new(),
+            kv_dtype: OnceLock::new(),
             kv_transform: OnceLock::new(),
             instance: OnceLock::new(),
             identity_binding: Mutex::new(()),
@@ -530,6 +532,10 @@ impl EngineHandle {
 
     pub(crate) fn expert_placement(&self) -> Option<&ExpertPlacement> {
         self.shared.expert_placement.get()
+    }
+
+    pub(crate) fn kv_dtype(&self) -> Option<&str> {
+        self.shared.kv_dtype.get().map(String::as_str)
     }
 
     pub(crate) fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
@@ -1322,6 +1328,9 @@ fn work_loaded<E: ExecutorOps>(
             slot.set_reservation(&id, version);
         }
         shared.install_accounting_slot(slot);
+    }
+    if let Some(dtype) = executor.kv_dtype_label() {
+        let _ = shared.kv_dtype.set(dtype);
     }
     let _ = shared.kv_transform.set(executor.kv_transform());
     if let Some(rows) = stages.pending_effective.into_inner() {
@@ -3100,17 +3109,21 @@ mod tests {
         let engine = spawn_engine(8, move |_| {
             hold.recv().unwrap();
             let mut executor = FakeExecutor::new(vec![], &[EOS], 100_000);
+            executor.kv_dtype = Some("int8-g32".to_owned());
             executor.kv_transform = KvTransformMeta::FWHT_Q8_D256;
             Ok((executor, <FakeExecutor as ExecutorOps>::Session::default()))
         })
         .expect("spawn engine");
         let handle = engine.handle();
+        let loading_dtype = handle.kv_dtype().map(str::to_owned);
         let loading_tx = handle.kv_transform();
         release.send(()).unwrap();
+        assert_eq!(loading_dtype, None);
         assert_eq!(loading_tx, KvTransformMeta::NONE);
         wait_until("the engine to become ready", || {
             handle.state() == super::EngineState::Ready
         });
+        assert_eq!(handle.kv_dtype(), Some("int8-g32"));
         assert_eq!(handle.kv_transform(), KvTransformMeta::FWHT_Q8_D256);
     }
 

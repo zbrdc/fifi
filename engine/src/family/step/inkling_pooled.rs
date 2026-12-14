@@ -378,6 +378,14 @@ mod cuda {
             self.forward.bind_resource_ledger(ledger, is_new_shared);
         }
 
+        fn kv_dtype_label(&self) -> Option<String> {
+            <CpuForward as TokenStepper>::kv_dtype_label(&self.forward)
+        }
+
+        fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+            <CpuForward as TokenStepper>::kv_transform(&self.forward)
+        }
+
         fn bind_resource_ledger(
             &self,
             ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,

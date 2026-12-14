@@ -848,6 +848,15 @@ impl KvFormat {
         !self.is_float()
     }
 
+    /// Formats a `(local, global)` KV format pair as a single canonical representation label.
+    pub(crate) fn pair_label(local: Self, global: Self) -> String {
+        if local == global {
+            global.canonical_name()
+        } else {
+            format!("{}/{}", local.canonical_name(), global.canonical_name())
+        }
+    }
+
     /// Canonical format label used across snapshots, traces, and capability APIs.
     pub(crate) fn canonical_name(self) -> String {
         match self {

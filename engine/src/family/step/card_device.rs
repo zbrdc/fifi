@@ -540,6 +540,9 @@ impl DeviceStep for CardDevice {
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         self.step.moe_evict_report()
     }
+    fn kv_dtype_label(&self) -> Option<String> {
+        Some(self.step.kv_format_label().to_owned())
+    }
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         self.step.kv_transform()
     }

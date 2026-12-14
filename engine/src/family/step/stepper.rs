@@ -1358,6 +1358,11 @@ pub(crate) trait DeviceStep {
         None
     }
 
+    /// Active native KV representation label on this step (`None` when unreported).
+    fn kv_dtype_label(&self) -> Option<String> {
+        None
+    }
+
     /// Active native KV transform on this step ([`KvTransformMeta::NONE`] when untransformed).
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         crate::family::kv_format::KvTransformMeta::NONE
@@ -2048,6 +2053,10 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
 
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         self.device.moe_evict_report()
+    }
+
+    fn kv_dtype_label(&self) -> Option<String> {
+        self.device.kv_dtype_label()
     }
 
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {

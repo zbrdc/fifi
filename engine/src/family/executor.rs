@@ -732,6 +732,10 @@ pub(crate) trait ExecutorOps {
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         None
     }
+    /// Active native KV representation label on this executor (`None` when unreported).
+    fn kv_dtype_label(&self) -> Option<String> {
+        None
+    }
     /// Active native KV transform on this executor ([`KvTransformMeta::NONE`] when untransformed).
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         crate::family::kv_format::KvTransformMeta::NONE
@@ -1958,6 +1962,10 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         self.step.moe_evict_report()
     }
 
+    fn kv_dtype_label(&self) -> Option<String> {
+        self.step.kv_dtype_label()
+    }
+
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         self.step.kv_transform()
     }
@@ -2479,6 +2487,10 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
         self.model.moe_evict_report()
     }
 
+    fn kv_dtype_label(&self) -> Option<String> {
+        self.model.kv_dtype_label()
+    }
+
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         self.model.kv_transform()
     }
@@ -2739,6 +2751,13 @@ where
         match self {
             Self::Plain(a) => a.moe_evict_report(),
             Self::Spec(b) => b.moe_evict_report(),
+        }
+    }
+
+    fn kv_dtype_label(&self) -> Option<String> {
+        match self {
+            Self::Plain(a) => a.kv_dtype_label(),
+            Self::Spec(b) => b.kv_dtype_label(),
         }
     }
 

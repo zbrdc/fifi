@@ -726,6 +726,10 @@ impl<D: PooledDeviceStep> TokenStepper for PooledStepHost<D> {
         self.stepper.kept_generation()
     }
 
+    fn kv_dtype_label(&self) -> Option<String> {
+        self.stepper.kv_dtype_label()
+    }
+
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         self.stepper.kv_transform()
     }
@@ -1013,6 +1017,10 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
 
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         self.stepper.device().moe_evict_report()
+    }
+
+    fn kv_dtype_label(&self) -> Option<String> {
+        self.stepper.device().kv_dtype_label()
     }
 
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {

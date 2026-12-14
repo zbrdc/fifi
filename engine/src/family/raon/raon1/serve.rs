@@ -155,13 +155,8 @@ mod device {
             self.takes_tokens()
         }
 
-        fn decode_token(
-            &mut self,
-            token: u32,
-            pos: usize,
-            sampler_vocab: usize,
-        ) -> Result<u32, EngError> {
-            self.decode_token(token, pos, sampler_vocab)
+        fn decode_token(&mut self, token: u32, pos: usize, vocab: usize) -> Result<u32, EngError> {
+            self.decode_token(token, pos, vocab)
         }
 
         fn reset(&mut self) -> Result<(), EngError> {
@@ -217,6 +212,10 @@ mod device {
 
         fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
             self.moe_evict_report()
+        }
+
+        fn kv_dtype_label(&self) -> Option<String> {
+            Some("f16".to_owned())
         }
 
         fn after_decode_sync(&self) -> Result<(), EngError> {

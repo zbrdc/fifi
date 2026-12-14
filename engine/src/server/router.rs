@@ -458,10 +458,19 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
         .map(|entry| {
             let status = entry.handle.state();
             let metrics = entry.handle.metrics_snapshot();
-            let settings = if status == crate::sched::worker::EngineState::Loading {
+            let base_settings = if status == crate::sched::worker::EngineState::Loading {
                 &entry.effective
             } else {
                 entry.handle.loaded_effective().unwrap_or(&entry.effective)
+            };
+            let settings = if status == crate::sched::worker::EngineState::Loading {
+                std::borrow::Cow::Borrowed(&base_settings[..])
+            } else {
+                effective_settings_with_kv(
+                    base_settings,
+                    entry.handle.kv_dtype(),
+                    entry.handle.kv_transform(),
+                )
             };
             let prefix_reuse = entry.prefix_reuse && entry.handle.keeps_prefix_store();
             let engine_route_trace =
@@ -552,6 +561,58 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
         body["execution_identity"] = json!(identity);
     }
     Json(body)
+}
+
+fn effective_settings_with_kv<'a>(
+    base: &'a [crate::capability::effective::EffectiveSetting],
+    kv_dtype: Option<&str>,
+    kv_transform: crate::family::kv_format::KvTransformMeta,
+) -> std::borrow::Cow<'a, [crate::capability::effective::EffectiveSetting]> {
+    use crate::capability::effective::{EffectiveSetting, Origin};
+    let need_dtype = kv_dtype.is_some_and(|label| {
+        base.iter()
+            .find(|r| r.key == "kv_dtype")
+            .is_none_or(|r| r.value != label)
+    });
+    let tx_tag = kv_transform.tag();
+    let need_tx = (kv_dtype.is_some() || !kv_transform.is_none())
+        && base
+            .iter()
+            .find(|r| r.key == "kv_transform")
+            .is_none_or(|r| r.value != tx_tag);
+    if !need_dtype && !need_tx {
+        return std::borrow::Cow::Borrowed(base);
+    }
+    let mut rows = base.to_vec();
+    if let Some(label) = kv_dtype {
+        if let Some(existing) = rows.iter_mut().find(|r| r.key == "kv_dtype") {
+            if existing.value != label {
+                existing.value = label.to_owned();
+                existing.origin = Origin::Derived;
+            }
+        } else {
+            rows.push(EffectiveSetting {
+                key: "kv_dtype",
+                value: label.to_owned(),
+                origin: Origin::Derived,
+            });
+        }
+    }
+    if kv_dtype.is_some() || !kv_transform.is_none() {
+        if let Some(existing) = rows.iter_mut().find(|r| r.key == "kv_transform") {
+            if existing.value != tx_tag {
+                existing.value = tx_tag;
+                existing.origin = Origin::Derived;
+            }
+        } else {
+            rows.push(EffectiveSetting {
+                key: "kv_transform",
+                value: tx_tag,
+                origin: Origin::Derived,
+            });
+        }
+    }
+    std::borrow::Cow::Owned(rows)
 }
 
 /// `/proc/stat`'s aggregate CPU line as cumulative jiffy counts
@@ -990,6 +1051,78 @@ mod tests {
         assert_eq!(rows[0]["key"], "context_limit");
         assert_eq!(rows[0]["value"], "32768");
         assert_eq!(rows[0]["origin"], "config_file");
+    }
+
+    #[tokio::test]
+    async fn system_route_discloses_loaded_kv_dtype_and_transform_without_duplicates() {
+        use crate::capability::effective::{EffectiveSetting, Origin};
+        use crate::family::kv_format::KvTransformMeta;
+
+        let engine = crate::sched::worker::spawn_engine(8, |_| {
+            let mut exec = crate::exec_fake::FakeExecutor::new(vec![], &[2], 100_000);
+            exec.kv_dtype = Some("int8-g32".to_owned());
+            exec.kv_transform = KvTransformMeta::FWHT_Q8_D128;
+            Ok((exec, Default::default()))
+        })
+        .expect("spawn engine");
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let initial = vec![EffectiveSetting {
+            key: "context_limit",
+            value: "16384".into(),
+            origin: Origin::ConfigFile,
+        }];
+        let entry = testkit::entry_with_effective("e1", "model-a", &engine, 16_384, initial);
+        let app = router(Arc::new(AppState::new(testkit::API_KEY, vec![entry])));
+        let _keep = &engine;
+        let (status, _headers, body) =
+            testkit::send(&app, testkit::get("/v1/system", Some(testkit::API_KEY))).await;
+        assert_eq!(status, StatusCode::OK);
+        let body = testkit::json_of(&body);
+        assert_pointer(
+            "/paths/~1v1~1system/get/responses/200/content/application~1json/schema",
+            &body,
+        );
+        let rows = body["engines"][0]["settings"].as_array().expect("settings");
+        let find = |k: &str| {
+            rows.iter()
+                .filter(|r| r["key"] == k)
+                .map(|r| r["value"].as_str().unwrap_or_default())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(find("kv_dtype"), vec!["int8-g32"]);
+        let tx = find("kv_transform");
+        assert_eq!(tx.len(), 1);
+        assert!(
+            tx[0].starts_with("fwht128/"),
+            "unexpected kv_transform: {tx:?}"
+        );
+
+        // Authoritative runtime KV metadata updates stale startup placeholders in-place without
+        // duplicating rows, while leaving static rows untouched when runtime disclosure is absent.
+        let preset = vec![
+            EffectiveSetting {
+                key: "kv_dtype",
+                value: "f32 (fp16) or q8, chosen from the free card at load".into(),
+                origin: Origin::Derived,
+            },
+            EffectiveSetting {
+                key: "kv_transform",
+                value: "none".into(),
+                origin: Origin::Default,
+            },
+        ];
+        let overlaid = super::effective_settings_with_kv(
+            &preset,
+            Some("int8-g32"),
+            KvTransformMeta::FWHT_Q8_D128,
+        );
+        assert_eq!(overlaid.len(), 2);
+        assert_eq!(overlaid[0].value, "int8-g32");
+        assert!(overlaid[1].value.starts_with("fwht128/"));
+        let unchanged = super::effective_settings_with_kv(&preset, None, KvTransformMeta::NONE);
+        assert_eq!(unchanged.len(), 2);
+        assert_eq!(unchanged[0].value, preset[0].value);
+        assert_eq!(unchanged[1].value, "none");
     }
 
     #[tokio::test]

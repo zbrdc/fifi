@@ -281,6 +281,10 @@ pub(crate) trait TokenStepper {
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         None
     }
+    /// Active native KV representation label on this stepper (`None` when unreported).
+    fn kv_dtype_label(&self) -> Option<String> {
+        None
+    }
     /// Active native KV transform on this stepper ([`KvTransformMeta::NONE`] when untransformed).
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         crate::family::kv_format::KvTransformMeta::NONE

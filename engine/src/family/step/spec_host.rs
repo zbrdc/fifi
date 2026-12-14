@@ -1288,6 +1288,11 @@ pub(crate) trait TappedStep {
         VerifyStepKind::Replay
     }
 
+    /// Active native KV representation label on the target model step (`None` when unreported).
+    fn kv_dtype_label(&self) -> Option<String> {
+        None
+    }
+
     /// Active native KV transform on the target model step ([`KvTransformMeta::NONE`] when plain).
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         crate::family::kv_format::KvTransformMeta::NONE
@@ -1595,6 +1600,10 @@ impl<S: TappedStep, E: TargetEmbedding> StepVerifyBackend for TappedSpecBackend<
 
     fn last_verify_step_kind(&self) -> VerifyStepKind {
         self.step.last_verify_step_kind()
+    }
+
+    fn kv_dtype_label(&self) -> Option<String> {
+        self.step.kv_dtype_label()
     }
 
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {

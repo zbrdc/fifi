@@ -1667,6 +1667,10 @@ impl TokenStepper for MetalTokenStepper {
         Ok(())
     }
 
+    fn kv_dtype_label(&self) -> Option<String> {
+        Some("f16".to_owned())
+    }
+
     fn abort_streaming_restore(&mut self) {
         self.runner.abort_streaming_restore();
         self.fed = 0;

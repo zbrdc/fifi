@@ -185,6 +185,7 @@ pub(crate) struct FakeExecutor {
     deny_restore_once: bool,
     mlx_plan: Option<crate::family::mlx_report::MlxExecutionPlan>,
     pub(crate) expert_placement: Option<crate::family::expert_placement::ExpertPlacement>,
+    pub(crate) kv_dtype: Option<String>,
     pub(crate) kv_transform: crate::family::kv_format::KvTransformMeta,
     /// What `residency_degradation` answers; `None` is the planned path.
     degradation: Option<String>,
@@ -220,6 +221,7 @@ impl FakeExecutor {
             deny_restore_once: false,
             mlx_plan: None,
             expert_placement: None,
+            kv_dtype: None,
             kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
             degradation: None,
             accounting: None,
@@ -349,6 +351,10 @@ impl ExecutorOps for FakeExecutor {
 
     fn expert_placement(&self) -> Option<&crate::family::expert_placement::ExpertPlacement> {
         self.expert_placement.as_ref()
+    }
+
+    fn kv_dtype_label(&self) -> Option<String> {
+        self.kv_dtype.clone()
     }
 
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {

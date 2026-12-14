@@ -908,6 +908,9 @@ impl TappedStep for LoopStep<'static> {
     fn last_verify_step_kind(&self) -> crate::family::speculate::planner::VerifyStepKind {
         self.host_last_step_kind()
     }
+    fn kv_dtype_label(&self) -> Option<String> {
+        Some(LoopStep::kv_format_label(self).to_owned())
+    }
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         LoopStep::kv_transform(self)
     }

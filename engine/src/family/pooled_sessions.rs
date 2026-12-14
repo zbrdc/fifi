@@ -4789,6 +4789,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         ExecutorOps::moe_evict_report(&self.step)
     }
 
+    fn kv_dtype_label(&self) -> Option<String> {
+        ExecutorOps::kv_dtype_label(&self.step)
+    }
+
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         ExecutorOps::kv_transform(&self.step)
     }
