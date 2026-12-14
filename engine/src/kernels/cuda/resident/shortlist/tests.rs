@@ -286,11 +286,11 @@ fn shortlist_fast_handles_k64_tie_storms_and_signed_zeros() {
     // Sparse-finite tile with NaN/±INF where tile 0 has 16 finite elements (< K=20):
     // 10 high-bin values + 6 deep-negative (warp-7) values, exercising the < K tile path.
     let mut sparse_k20 = vec![f32::NAN; 320];
-    for i in 0..10 {
-        sparse_k20[i] = 10.0 + i as f32;
+    for (i, slot) in sparse_k20.iter_mut().enumerate().take(10) {
+        *slot = 10.0 + i as f32;
     }
-    for i in 0..4 {
-        sparse_k20[10 + i] = -2.0f32.powi(24) - i as f32;
+    for (i, slot) in sparse_k20[10..14].iter_mut().enumerate() {
+        *slot = -2.0f32.powi(24) - i as f32;
     }
     sparse_k20[14] = -1.0e35f32;
     sparse_k20[15] = -2.0e35f32;
