@@ -11,6 +11,25 @@ use ResourceCategory::{ExecutionWorkspace, StagingBuffers};
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) use backing::WorkerBacking;
 
+/// Fresh observation supplied by the supervisor under the publication lock.
+/// `free` includes the cgroup clamp, before deducting floor and promises.
+pub(crate) struct HostSample {
+    pub(crate) total: u64,
+    pub(crate) free: u64,
+    pub(crate) reserve: u64,
+}
+
+#[cfg(test)]
+impl HostSample {
+    fn empty(total: u64) -> Self {
+        Self {
+            total,
+            free: total,
+            reserve: 0,
+        }
+    }
+}
+
 pub(crate) struct StageDemand {
     pub(crate) ledger: Arc<ResourceLedger>,
     pub(crate) owner: ResourceOwnerId,
@@ -172,19 +191,26 @@ impl ResourceLedger {
         pinned: u64,
         pin_limit: u64,
     ) -> Result<Vec<IssuedWorkerGrantGuard>, EngError> {
-        Self::reserve_sampled_worker_set(stages, pageable, pinned, pin_limit, || {
-            Ok(stages
-                .iter()
-                .map(|stage| {
-                    let total = stage.ledger.domain_capacity(DiscreteDevice);
-                    DeviceSample {
-                        key: stage.key.clone(),
-                        total,
-                        free: total,
-                    }
-                })
-                .collect())
-        })
+        Self::reserve_sampled_worker_set(
+            stages,
+            pageable,
+            pinned,
+            pin_limit,
+            || Ok(HostSample::empty(stages[0].ledger.domain_capacity(HostRam))),
+            || {
+                Ok(stages
+                    .iter()
+                    .map(|stage| {
+                        let total = stage.ledger.domain_capacity(DiscreteDevice);
+                        DeviceSample {
+                            key: stage.key.clone(),
+                            total,
+                            free: total,
+                        }
+                    })
+                    .collect())
+            },
+        )
     }
 
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
@@ -193,6 +219,7 @@ impl ResourceLedger {
         pageable: u64,
         pinned: u64,
         pin_limit: u64,
+        sample_host: impl FnOnce() -> Result<HostSample, EngError>,
         sample: impl FnOnce() -> Result<Vec<DeviceSample>, EngError>,
     ) -> Result<Vec<IssuedWorkerGrantGuard>, EngError> {
         let host = pageable
@@ -245,6 +272,13 @@ impl ResourceLedger {
         {
             return Err(refuse("missing or changed physical device sample"));
         }
+        // Read RAM last, after the potentially slow device probe and before
+        // taking any book lock. A peer cannot publish a credit-to-backing
+        // transition between this observation and our peer reconciliation.
+        let ram = sample_host()?;
+        if ram.free > ram.total || ram.total != stages[0].ledger.domain_capacity(HostRam) {
+            return Err(refuse("missing or changed host memory sample"));
+        }
         let mut books = Vec::new();
         for (stage, bridge) in stages.iter().zip(&bridges) {
             let book = stage.ledger.lock_book();
@@ -277,30 +311,33 @@ impl ResourceLedger {
                     domain,
                     stage.free_floor,
                 );
-                let available_bytes = if domain == DiscreteDevice {
-                    // Only healthy peer backing can overlap measured usage. Unspent
-                    // credits and quarantine must still fit alongside the new grant.
-                    // A fresh parent has no local backing; never credit it on reuse.
-                    let key = bridge.device_key();
-                    let pool = CrossProcessPool::DiscreteDevice;
-                    let backed = peers
-                        .initial_backed_for_reconcile(key, pool)
-                        .saturating_sub(peers.quarantine_total_for_pool(key, pool));
-                    let floor = stage.free_floor.max(peers.device_free_floor(key, &state));
-                    let live = devices[i].free.saturating_add(backed).min(devices[i].total);
-                    available_bytes.min(peers.headroom_for_self(
-                        bridge.instance_id(),
-                        key,
-                        &state,
-                        None,
-                        pool,
-                        live.saturating_sub(floor),
-                        0,
-                        0,
-                    ))
+                // Only healthy peer backing can overlap observed usage. Protect
+                // promises, quarantine and floors independently of the old book.
+                let key = bridge.device_key();
+                let (pool, free, total, reserve) = if domain == DiscreteDevice {
+                    (
+                        CrossProcessPool::DiscreteDevice,
+                        devices[i].free,
+                        devices[i].total,
+                        stage.free_floor.max(peers.device_free_floor(key, &state)),
+                    )
                 } else {
-                    available_bytes
+                    (CrossProcessPool::HostRam, ram.free, ram.total, ram.reserve)
                 };
+                let backed = peers
+                    .initial_backed_for_reconcile(key, pool)
+                    .saturating_sub(peers.quarantine_total_for_pool(key, pool));
+                let live = free.saturating_add(backed).min(total);
+                let available_bytes = available_bytes.min(peers.headroom_for_self(
+                    bridge.instance_id(),
+                    key,
+                    &state,
+                    None,
+                    pool,
+                    live,
+                    reserve,
+                    0,
+                ));
                 if requested_bytes > available_bytes {
                     let err = ResourceReserveError {
                         owner: stage.owner,
@@ -1056,14 +1093,21 @@ fn parent_sample_serializes_pressure_and_rejects_identity_drift_before_publicati
         ]
     };
     let issue = |rows| {
-        ResourceLedger::reserve_sampled_worker_set(&stages, 0, 4, 4, || {
-            let file = std::fs::File::open(dir.path().join(".lock")).unwrap();
-            assert!(matches!(
-                file.try_lock(),
-                Err(std::fs::TryLockError::WouldBlock)
-            ));
-            rows
-        })
+        ResourceLedger::reserve_sampled_worker_set(
+            &stages,
+            0,
+            4,
+            4,
+            || Ok(HostSample::empty(32)),
+            || {
+                let file = std::fs::File::open(dir.path().join(".lock")).unwrap();
+                assert!(matches!(
+                    file.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ));
+                rows
+            },
+        )
     };
     assert!(issue(Err(refuse("sample unavailable"))).is_err());
     for i in 0..6 {
@@ -1172,4 +1216,94 @@ fn worker_publication_requires_unique_exact_settled_claims() {
     verify(&expected).unwrap();
     drop(second);
     assert!(verify(&expected).is_err());
+}
+
+#[test]
+fn parent_host_refresh_blocks_credit_becoming_backed_after_observation() {
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b] = ["cuda:pci:0000:01:00.0", "cuda:pci:0000:02:00.0"];
+    let peer = stage(dir.path(), b, 100, 1, 65536);
+    let credit = peer
+        .ledger
+        .try_reserve(peer.owner, HostRam, ExecutionWorkspace, 4096)
+        .unwrap();
+    let observed =
+        HostFacts::from_meminfo("before", "MemTotal: 64 kB\nMemAvailable: 24 kB\n", None).unwrap();
+    let ledger = Arc::new(ResourceLedger::from_host_facts(&observed, 100, 100, 0));
+    let owner = ledger.register_owner(ResourceOwnerKind::Engine, "grant parent");
+    // Reproduce the precise interleaving: a peer backs its credit between the
+    // original host observation and attaching the parent to the directory.
+    let _backing = credit.commit();
+    ledger
+        .attach_host_ledger(dir.path().into(), Some(a.into()), None)
+        .unwrap();
+    assert_eq!(
+        ledger.domain_headroom(HostRam),
+        8192,
+        "stale book by itself admits too much"
+    );
+    let stages = [
+        StageDemand {
+            ledger,
+            owner,
+            key: a.into(),
+            bytes: 1,
+            free_floor: 0,
+        },
+        stage(dir.path(), b, 100, 1, 0),
+    ];
+    let devices = || {
+        Ok([a, b]
+            .into_iter()
+            .map(|k| DeviceSample {
+                key: k.into(),
+                total: 100,
+                free: 100,
+            })
+            .collect())
+    };
+    let refreshed =
+        HostFacts::from_meminfo("after", "MemTotal: 64 kB\nMemAvailable: 20 kB\n", None).unwrap();
+    let issue = |amount, extra| {
+        ResourceLedger::reserve_sampled_worker_set(
+            &stages,
+            0,
+            amount,
+            amount,
+            || {
+                let file = std::fs::File::open(dir.path().join(".lock")).unwrap();
+                assert!(matches!(
+                    file.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ));
+                Ok(HostSample {
+                    total: refreshed.total(),
+                    free: refreshed.budget(),
+                    reserve: refreshed.os_floor() + extra,
+                })
+            },
+            devices,
+        )
+    };
+    for (request, promised) in [(4097, 0), (4096, 1)] {
+        let err = issue(request, promised).unwrap_err();
+        assert!(err.describe().contains(HostRam.as_str()), "{err:?}");
+    }
+    let fail = ResourceLedger::reserve_sampled_worker_set(
+        &stages,
+        0,
+        1,
+        1,
+        || Err(refuse("host unavailable")),
+        devices,
+    )
+    .unwrap_err();
+    assert!(fail.describe().contains("host unavailable"));
+    for stage in &stages {
+        let book = stage.ledger.lock_book();
+        assert_eq!(book.next_grant_id, 1);
+        assert!(book.issued_grants.is_empty());
+    }
+    drop(issue(4096, 0).unwrap());
+    drop(issue(4095, 1).unwrap());
 }

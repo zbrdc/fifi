@@ -8,7 +8,7 @@ use super::{
 use crate::EngError;
 use crate::family::mem::{
     canonical_gpu_device_key,
-    resource_ledger::worker_set::{DeviceSample, StartupBacking},
+    resource_ledger::worker_set::{DeviceSample, HostSample, StartupBacking},
 };
 use crate::family::project::cuda::startup::StartupDemand;
 use std::io::Read;
@@ -218,7 +218,23 @@ impl CudaWorkerSet {
             let owner = ledger.register_owner(ResourceOwnerKind::Engine, "CUDA worker");
             books.push((ledger, owner));
         }
-        let grants = demand.reserve(&books, pin_limit, || probe(&self.ids))?;
+        let sample_host = || {
+            // HostFacts reads procfs/cgroups and scans promises without acquiring
+            // another directory lock. Never lose a verified clamp on refresh.
+            let now = HostFacts::read("worker supervisor", "supervisor")?;
+            if matches!(now.provenance(), Provenance::Unified)
+                || (matches!(facts.provenance(), Provenance::Verified)
+                    && !matches!(now.provenance(), Provenance::Verified))
+            {
+                return Err(refuse("host memory provenance changed"));
+            }
+            Ok(HostSample {
+                total: now.total(),
+                free: now.budget(),
+                reserve: now.os_floor().saturating_add(now.others_promised()),
+            })
+        };
+        let grants = demand.reserve(&books, pin_limit, sample_host, || probe(&self.ids))?;
         Ok(AdmittedSet {
             set: self,
             grants,

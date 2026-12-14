@@ -4,7 +4,7 @@ use super::*;
 use crate::family::decode_step::state_layout::StateLayout;
 use crate::family::mem::resource_ledger::{
     IssuedWorkerGrantGuard, ResourceOwnerId,
-    worker_set::{DeviceSample, StageDemand},
+    worker_set::{DeviceSample, HostSample, StageDemand},
 };
 use crate::family::yarn_policy::YarnPolicy;
 use crate::kernels::cuda::{
@@ -241,6 +241,7 @@ impl StartupDemand {
         &self,
         books: &[(Arc<ResourceLedger>, ResourceOwnerId)],
         pin_limit: u64,
+        sample_host: impl FnOnce() -> Result<HostSample, EngError>,
         sample: impl FnOnce() -> Result<Vec<DeviceSample>, EngError>,
     ) -> Result<Vec<IssuedWorkerGrantGuard>, EngError> {
         if books.len() != self.devices().len() {
@@ -265,6 +266,7 @@ impl StartupDemand {
             0,
             self.pinned_bytes(),
             pin_limit,
+            sample_host,
             sample,
         )
     }

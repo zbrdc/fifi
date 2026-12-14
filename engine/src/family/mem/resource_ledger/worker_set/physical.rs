@@ -528,6 +528,7 @@ fn check_startup(keys: &[String; 2], parent: &CudaWorkerSet) {
         let s = stage(dir.path(), &keys[i], peak[i] + cards[i].free_floor, 0, pin);
         (s.ledger, s.owner)
     });
+    let sample_host = || Ok(HostSample::empty(pin));
     let sample = || {
         Ok(books
             .iter()
@@ -542,10 +543,19 @@ fn check_startup(keys: &[String; 2], parent: &CudaWorkerSet) {
             })
             .collect())
     };
-    assert!(demand.reserve(&books[..1], pin, sample).is_err());
     assert!(
         demand
-            .reserve(&[books[1].clone(), books[0].clone()], pin, sample)
+            .reserve(&books[..1], pin, sample_host, sample)
+            .is_err()
+    );
+    assert!(
+        demand
+            .reserve(
+                &[books[1].clone(), books[0].clone()],
+                pin,
+                sample_host,
+                sample
+            )
             .is_err()
     );
     for (i, domain) in [(0, DiscreteDevice), (1, DiscreteDevice), (0, HostRam)] {
@@ -553,13 +563,15 @@ fn check_startup(keys: &[String; 2], parent: &CudaWorkerSet) {
         let hold = book
             .try_reserve(*owner, domain, ExecutionWorkspace, 1)
             .unwrap();
-        let err = demand.reserve(&books, pin, sample).unwrap_err();
+        let err = demand
+            .reserve(&books, pin, sample_host, sample)
+            .unwrap_err();
         assert!(err.describe().contains(domain.as_str()), "{err:?}");
         drop(hold);
     }
     assert!(
         demand
-            .reserve(&books, pin - 1, sample)
+            .reserve(&books, pin - 1, sample_host, sample)
             .unwrap_err()
             .describe()
             .contains("pin headroom")
@@ -567,7 +579,7 @@ fn check_startup(keys: &[String; 2], parent: &CudaWorkerSet) {
     for (book, _) in &books {
         assert_eq!(book.lock_book().next_grant_id, 1);
     }
-    let grants = demand.reserve(&books, pin, sample).unwrap();
+    let grants = demand.reserve(&books, pin, sample_host, sample).unwrap();
     for (i, grant) in grants.iter().enumerate() {
         assert_eq!(grant.worker_grant_spec().authorized_bytes[0], peak[i]);
         assert_eq!(books[i].0.domain_headroom(DiscreteDevice), 0);
@@ -577,7 +589,13 @@ fn check_startup(keys: &[String; 2], parent: &CudaWorkerSet) {
     // independently by the supervisor using a fresh locked hardware sample.
     let live = tempfile::tempdir().unwrap();
     let admit = || parent.reserve(&demand, live.path(), pin).unwrap();
-    assert!(parent.reserve(&demand, live.path(), pin - 1).is_err());
+    let assert_pin_refused = |limit| {
+        let Err(err) = parent.reserve(&demand, live.path(), limit) else {
+            panic!("unexpected admission above pin budget");
+        };
+        assert!(err.describe().contains("pin headroom"), "{err:?}");
+    };
+    assert_pin_refused(pin - 1);
     assert!(
         admit()
             .spawn(&mut Command::new(live.path().join("absent")))
@@ -611,12 +629,12 @@ fn check_startup(keys: &[String; 2], parent: &CudaWorkerSet) {
             .map(Result::unwrap)
             .any(|line| line.contains("STARTUP_READY "))
     );
-    assert!(parent.reserve(&demand, live.path(), pin).is_err());
+    assert_pin_refused(pin);
     drop(cancelled);
     assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     let admitted = admit();
     // A second launch cannot spend the first launch's pin credit.
-    assert!(parent.reserve(&demand, live.path(), pin).is_err());
+    assert_pin_refused(pin);
     let ids = admitted
         .grants()
         .iter()
@@ -702,7 +720,7 @@ fn check_startup(keys: &[String; 2], parent: &CudaWorkerSet) {
     println!(
         "PARENT_SETTLED keys={keys:?} locked_resample=true spawn_rollback=true keyed_publication=true"
     );
-    drop(demand.reserve(&books, pin, sample).unwrap());
+    drop(demand.reserve(&books, pin, sample_host, sample).unwrap());
     println!(
         "STARTUP_SETTLED keys={keys:?} device={device:?} peak={peak:?} workspace={replacement} old={old} floor=true pin={pin} short=4 q6k=true readmitted=true rotary_parity=true"
     );
