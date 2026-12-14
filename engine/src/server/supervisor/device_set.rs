@@ -6,7 +6,10 @@ use super::{
     ResourceOwnerKind, WorkerProcess, is_integrated_uma_host,
 };
 use crate::EngError;
-use crate::family::mem::{canonical_gpu_device_key, resource_ledger::worker_set::DeviceSample};
+use crate::family::mem::{
+    canonical_gpu_device_key,
+    resource_ledger::worker_set::{DeviceSample, StartupBacking},
+};
 use crate::family::project::cuda::startup::StartupDemand;
 use std::io::Read;
 use std::path::Path;
@@ -183,12 +186,12 @@ impl CudaWorkerSet {
         &self.devices
     }
 
-    pub(crate) fn reserve(
-        &self,
-        demand: &StartupDemand,
+    pub(crate) fn reserve<'a>(
+        &'a self,
+        demand: &'a StartupDemand,
         directory: &Path,
         pin_limit: u64,
-    ) -> Result<AdmittedSet<'_>, EngError> {
+    ) -> Result<AdmittedSet<'a>, EngError> {
         if visibility()? != self.visible
             || demand
                 .devices()
@@ -216,28 +219,76 @@ impl CudaWorkerSet {
             books.push((ledger, owner));
         }
         let grants = demand.reserve(&books, pin_limit, || probe(&self.ids))?;
-        Ok(AdmittedSet { set: self, grants })
+        Ok(AdmittedSet {
+            set: self,
+            grants,
+            demand,
+        })
     }
 }
 
 pub(crate) struct AdmittedSet<'a> {
     set: &'a CudaWorkerSet,
+    demand: &'a StartupDemand,
     grants: Vec<IssuedWorkerGrantGuard>,
 }
 
-impl AdmittedSet<'_> {
+impl<'a> AdmittedSet<'a> {
     #[cfg(test)]
     pub(crate) fn grants(&self) -> &[IssuedWorkerGrantGuard] {
         &self.grants
     }
 
     /// Child ordinals are dense in stage order, including a reversed lease.
-    pub(crate) fn spawn(self, cmd: &mut Command) -> Result<WorkerProcess, String> {
+    pub(crate) fn spawn(self, cmd: &mut Command) -> Result<PendingSet<'a>, String> {
         if visibility().map_err(|e| e.describe())? != self.set.visible {
             return Err("memory_plan: CUDA visibility changed before spawn".into());
         }
         cmd.env("CUDA_VISIBLE_DEVICES", self.set.ids.join(","));
-        WorkerProcess::spawn(cmd, self.grants)
+        Ok(PendingSet {
+            process: WorkerProcess::spawn(cmd, self.grants)?,
+            demand: self.demand,
+        })
+    }
+}
+
+/// The caller owns cancellation by dropping this value. Do not expose a routable
+/// process on a ready signal alone: it might precede the last worker publication.
+pub(crate) struct PendingSet<'a> {
+    process: WorkerProcess,
+    demand: &'a StartupDemand,
+}
+
+impl PendingSet<'_> {
+    #[cfg(test)]
+    pub(crate) fn child(&mut self) -> &mut std::process::Child {
+        self.process.child()
+    }
+
+    /// Once the worker has signalled readiness and is idle, consume this guard.
+    /// On any error WorkerProcess reaps the child before releasing its grants.
+    pub(crate) fn publish(mut self) -> Result<WorkerProcess, EngError> {
+        let stages = self
+            .demand
+            .devices()
+            .iter()
+            .enumerate()
+            .map(|(i, d)| StartupBacking {
+                key: &d.key,
+                device: d.startup,
+                floor: d.free_floor,
+                pin: if i == 0 { self.demand.settled_pin } else { 0 },
+            })
+            .collect::<Vec<_>>();
+        ResourceLedger::verify_worker_startup(
+            &self.process.grants,
+            self.process.child.id(),
+            &stages,
+        )?;
+        match self.process.child.try_wait() {
+            Ok(None) => Ok(self.process),
+            _ => Err(refuse("worker exited before startup publication")),
+        }
     }
 }
 

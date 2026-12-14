@@ -114,7 +114,6 @@ pub(crate) struct StartupCard<'a> {
 #[derive(Debug)]
 pub(crate) struct DeviceDemand {
     pub(crate) key: String,
-    #[cfg(test)]
     pub(crate) startup: u64,
     pub(crate) peak: u64,
     pub(crate) free_floor: u64,
@@ -124,6 +123,8 @@ pub(crate) struct DeviceDemand {
 pub(crate) struct StartupDemand {
     devices: Vec<DeviceDemand>,
     pinned: u64,
+    /// Persistent ring backing after temporary upload slots retire.
+    pub(crate) settled_pin: u64,
 }
 
 impl StartupDemand {
@@ -202,7 +203,6 @@ impl StartupDemand {
             peak.checked_add(card.free_floor).ok_or_else(overflow)?;
             devices.push(DeviceDemand {
                 key: card.key.to_owned(),
-                #[cfg(test)]
                 startup: bytes,
                 peak,
                 free_floor: card.free_floor,
@@ -213,7 +213,11 @@ impl StartupDemand {
             .pinned_bytes
             .checked_add(upload_slot_bytes(slot)?)
             .ok_or_else(overflow)?;
-        Ok(Self { devices, pinned })
+        Ok(Self {
+            devices,
+            pinned,
+            settled_pin: ring.pinned_bytes,
+        })
     }
 
     pub(crate) fn devices(&self) -> &[DeviceDemand] {

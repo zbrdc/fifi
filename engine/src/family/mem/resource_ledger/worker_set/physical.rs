@@ -588,6 +588,32 @@ fn check_startup(keys: &[String; 2], parent: &CudaWorkerSet) {
     let result = failed.spawn(Command::new("sleep").arg("60"));
     assert_eq!(FAIL_PUBLICATION.replace(0), 0);
     assert!(matches!(result, Err(ref msg) if msg.contains("injected publication failure")));
+    let command = || {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([TEST, "--ignored", "--test-threads=1", "--nocapture"])
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        cmd
+    };
+    // A running process without the matching publications must not escape.
+    let mut false_ready = admit().spawn(Command::new("sleep").arg("60")).unwrap();
+    let pid = false_ready.child().id();
+    assert!(false_ready.publish().is_err());
+    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    // Cancel after every real allocation but before the readiness transition.
+    let mut cancelled = admit().spawn(&mut command()).unwrap();
+    let pid = cancelled.child().id();
+    writeln!(cancelled.child().stdin.as_mut().unwrap(), "startup").unwrap();
+    assert!(
+        BufReader::new(cancelled.child().stdout.take().unwrap())
+            .lines()
+            .map(Result::unwrap)
+            .any(|line| line.contains("STARTUP_READY "))
+    );
+    assert!(parent.reserve(&demand, live.path(), pin).is_err());
+    drop(cancelled);
+    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     let admitted = admit();
     // A second launch cannot spend the first launch's pin credit.
     assert!(parent.reserve(&demand, live.path(), pin).is_err());
@@ -596,18 +622,17 @@ fn check_startup(keys: &[String; 2], parent: &CudaWorkerSet) {
         .iter()
         .map(|g| (g.parent_instance_id(), g.grant_id()))
         .collect::<Vec<_>>();
-    let mut cmd = Command::new(std::env::current_exe().unwrap());
-    cmd.args([TEST, "--ignored", "--test-threads=1", "--nocapture"])
-        .env("CUDA_VISIBLE_DEVICES", "")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
-    let mut process = admitted.spawn(&mut cmd).unwrap();
-    let worker = &mut process.child;
-    let mut stdin = worker.stdin.take().unwrap();
+    let mut pending = admitted.spawn(&mut command()).unwrap();
+    let mut stdin = pending.child().stdin.take().unwrap();
     writeln!(stdin, "startup").unwrap();
-    let mut output = BufReader::new(worker.stdout.take().unwrap())
+    let mut output = BufReader::new(pending.child().stdout.take().unwrap())
         .lines()
         .map(Result::unwrap);
+    let startup = output
+        .find(|line| line.contains("STARTUP_READY "))
+        .expect("startup not ready");
+    let mut process = pending.publish().unwrap();
+    let worker = &mut process.child;
     for (marker, device) in [
         ("STARTUP_READY ", device),
         ("REPLACEMENT_READY ", peak.map(|v| v - old)),
@@ -615,9 +640,13 @@ fn check_startup(keys: &[String; 2], parent: &CudaWorkerSet) {
         if marker == "REPLACEMENT_READY " {
             writeln!(stdin, "grow").unwrap();
         }
-        let ready = output
-            .find(|line| line.contains(marker))
-            .expect("worker phase failed");
+        let ready = if marker == "STARTUP_READY " {
+            startup.clone()
+        } else {
+            output
+                .find(|line| line.contains(marker))
+                .expect("worker phase failed")
+        };
         assert_eq!(
             ready
                 .split_whitespace()
@@ -667,6 +696,9 @@ fn check_startup(keys: &[String; 2], parent: &CudaWorkerSet) {
     assert!(worker.wait().unwrap().success());
     drop(process);
     drop(admit());
+    println!(
+        "RUNTIME_SETTLED keys={keys:?} false_ready_refused=true cancelled_reaped=true published=true"
+    );
     println!(
         "PARENT_SETTLED keys={keys:?} locked_resample=true spawn_rollback=true keyed_publication=true"
     );

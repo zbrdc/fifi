@@ -45,6 +45,14 @@ pub(crate) struct DeviceSample {
     pub(crate) free: u64,
 }
 
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) struct StartupBacking<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) device: u64,
+    pub(crate) floor: u64,
+    pub(crate) pin: u64,
+}
+
 struct WorkerDevice {
     total: u64,
     free: u64,
@@ -425,6 +433,94 @@ impl ResourceLedger {
             book.issued_grants.insert(spec.grant_id, spec);
         }
         Ok(grants)
+    }
+
+    /// Read both sides under the same directory lock. Only for dedicated startup
+    /// parents: exactly one grant per book, no unrelated parent allocations.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn verify_worker_startup(
+        grants: &[IssuedWorkerGrantGuard],
+        child: u32,
+        stages: &[StartupBacking<'_>],
+    ) -> Result<(), EngError> {
+        if grants.len() < 2 || grants.len() != stages.len() || child == 0 {
+            return Err(refuse("incomplete worker startup"));
+        }
+        let lead = &grants[0];
+        let reader = HostPhysicalBridge::new(
+            lead.directory.clone(),
+            std::process::id(),
+            None,
+            CrossProcessTopologyKind::Discrete,
+        );
+        let lock = reader.lock_exclusive()?;
+        let snapshot = reader.snapshot_peers_locked(&lock)?;
+        for (index, (grant, stage)) in grants.iter().zip(stages).enumerate() {
+            if grant.directory != lead.directory
+                || !grant.active.load(Ordering::Acquire)
+                || grant.device_key.as_deref() != Some(stage.key)
+                || stages[..index].iter().any(|s| s.key == stage.key)
+            {
+                return Err(refuse("changed worker startup grant"));
+            }
+            let id = (grant.parent_instance_id, grant.grant_id);
+            let mut parents = snapshot.peers.iter().filter(|p| p.instance_id == id.0);
+            let mut claims = snapshot
+                .peers
+                .iter()
+                .filter(|p| p.state.claim_grant == Some(id));
+            let (Some(parent), Some(worker)) = (parents.next(), claims.next()) else {
+                return Err(refuse("missing startup parent or claim"));
+            };
+            let book = grant.ledger.lock_book();
+            let expected = grant.ledger.local_physical_state_locked(&book);
+            let [issued] = expected.issued_grants.as_slice() else {
+                return Err(refuse("expected one startup grant per parent"));
+            };
+            let member = issued
+                .device_set
+                .ok_or_else(|| refuse("not a device set"))?;
+            if parents.next().is_some()
+                || claims.next().is_some()
+                || parent.pid != std::process::id()
+                || parent.topology != CrossProcessTopologyKind::Discrete
+                || parent.device_key != grant.device_key
+                || parent.state != expected
+                || issued.grant_id != id.1
+                || (member.lead_instance, member.lead_grant)
+                    != (lead.parent_instance_id, lead.grant_id)
+                || member.count != stages.len()
+                || member.index != index
+                || member.worker_pid != (index == 0).then_some(child)
+                || member.free_floor != stage.floor
+                || stage.pin > member.pinned
+                || stage.device > issued.authorized_bytes[0]
+                || worker.pid != child
+                || worker.topology != CrossProcessTopologyKind::Discrete
+                || worker.device_key != grant.device_key
+                || snapshot
+                    .peers
+                    .iter()
+                    .filter(|p| p.instance_id == worker.instance_id)
+                    .count()
+                    != 1
+                || snapshot
+                    .quarantines
+                    .iter()
+                    .any(|q| q.instance_id == worker.instance_id)
+                || worker.state
+                    != (LocalPhysicalState {
+                        claim_grant: Some(id),
+                        claim_free_floor: stage.floor,
+                        pinned_host_bytes: stage.pin,
+                        healthy_backed_bytes: [stage.device, stage.pin, 0, 0],
+                        ..Default::default()
+                    })
+            {
+                return Err(refuse("startup grant or settled backing mismatch"));
+            }
+        }
+        Ok(())
     }
 
     /// Resolve physical identities from the actual contexts, not logical ordinals.
@@ -994,4 +1090,86 @@ fn parent_sample_serializes_pressure_and_rejects_identity_drift_before_publicati
     drop(backing);
     assert!(issue(Ok(sample(14))).is_err());
     drop(issue(Ok(sample(15))).unwrap());
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn worker_publication_requires_unique_exact_settled_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = ["cuda:pci:0000:01:00.0", "cuda:pci:0000:02:00.0"].map(str::to_owned);
+    let stages = keys
+        .each_ref()
+        .map(|key| stage(dir.path(), key, 100, 30, 32));
+    let grants = ResourceLedger::try_reserve_worker_set(&stages, 0, 0, 0).unwrap();
+    let pid = std::process::id();
+    grants[0].bind_worker_set(2, || Ok(pid)).unwrap();
+    let raw = serde_json::to_string(
+        &grants
+            .iter()
+            .map(IssuedWorkerGrantGuard::worker_grant_spec)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let mut expected = keys.each_ref().map(|key| StartupBacking {
+        key,
+        device: 10,
+        floor: 0,
+        pin: 0,
+    });
+    let verify =
+        |items: &[StartupBacking<'_>]| ResourceLedger::verify_worker_startup(&grants, pid, items);
+    assert!(verify(&expected).is_err());
+    let (workers, _) = ResourceLedger::claim_worker_set(&raw, &keys, 32, |_| {
+        Ok(WorkerDevice {
+            total: 100,
+            free: 100,
+        })
+    })
+    .unwrap();
+    let owners = workers
+        .iter()
+        .map(|worker| worker.register_owner(ResourceOwnerKind::Engine, "worker"))
+        .collect::<Vec<_>>();
+    let reserve = |i: usize| {
+        workers[i]
+            .try_reserve(owners[i], DiscreteDevice, ExecutionWorkspace, 10)
+            .unwrap()
+    };
+    let _lead = reserve(0).commit();
+    let credit = reserve(1);
+    assert!(verify(&expected).is_err());
+    let second = credit.commit();
+    verify(&expected).unwrap();
+    assert!(ResourceLedger::verify_worker_startup(&grants, u32::MAX, &expected).is_err());
+    assert!(verify(&expected[..1]).is_err());
+    expected.swap(0, 1);
+    assert!(verify(&expected).is_err());
+    expected.swap(0, 1);
+    expected[1].floor = 1;
+    assert!(verify(&expected).is_err());
+    expected[1].floor = 0;
+    let transient = reserve(0);
+    assert!(verify(&expected).is_err());
+    drop(transient);
+    let duplicate = HostPhysicalBridge::new(
+        dir.path().into(),
+        pid,
+        Some(keys[1].clone()),
+        CrossProcessTopologyKind::Discrete,
+    );
+    duplicate
+        .publish_state_locked(
+            &duplicate.lock_exclusive().unwrap(),
+            &LocalPhysicalState {
+                claim_grant: Some((grants[1].parent_instance_id(), grants[1].grant_id())),
+                healthy_backed_bytes: [10, 0, 0, 0],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(verify(&expected).is_err());
+    drop(duplicate);
+    verify(&expected).unwrap();
+    drop(second);
+    assert!(verify(&expected).is_err());
 }
