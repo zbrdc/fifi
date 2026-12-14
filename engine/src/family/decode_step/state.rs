@@ -343,6 +343,7 @@ impl ResidentState {
         let mut funding = if let Some(ledger) =
             ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(context))?
         {
+            context.ensure_uncaptured("resident state construction")?;
             context.require_uncached_state()?;
             context.check_launch_stream(stream)?;
             StateFunding::Reserved(Some(ledger.reserve_worker_state(layout.bytes()? as u64)?))

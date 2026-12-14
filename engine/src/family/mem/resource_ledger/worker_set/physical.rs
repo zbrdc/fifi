@@ -57,17 +57,28 @@ fn grow_under_grant(ctx: &CudaContext, mode: KvMode) -> (ResidentState, Resident
         .try_reserve(owner, domain, ExecutionWorkspace, budget - initial)
         .unwrap();
     assert_eq!(ledger.domain_headroom(domain), initial);
-    let result = ctx.capture(&stream, CapturePlan { pins: &[], holds: Vec::new() }, || {
-        let attempts = [0,1].map(|_| {
-            let err = ResidentState::allocate(ctx, &stream, &d, &first).err().expect("allocation during capture");
-            (err,ledger.domain_headroom(domain),live_device_bytes())
+    let plan = CapturePlan {
+        pins: &[],
+        holds: Vec::new(),
+    };
+    let result = ctx.capture(&stream, plan, || {
+        let attempts = [0, 1].map(|_| {
+            let err = ResidentState::allocate(ctx, &stream, &d, &first)
+                .err()
+                .expect("allocation during capture");
+            (err, ledger.domain_headroom(domain), live_device_bytes())
         });
-        assert!(attempts.iter().all(|(err,remaining,live)| {
-            crate::kernels::cuda::is_capture_refusal(err) && *remaining==initial && *live==baseline
-        }), "capture refusal changed state funding: initial={initial} live={baseline} attempts={attempts:?}");
-        Err::<(),_>(EngError::BadRequest("cancel construction".into()))
+        assert!(
+            attempts.iter().all(|(err, remaining, live)| {
+                crate::kernels::cuda::is_capture_refusal(err)
+                    && *remaining == initial
+                    && *live == baseline
+            }),
+            "capture refusal changed state funding: initial={initial} live={baseline} attempts={attempts:?}"
+        );
+        Err::<(), _>(EngError::BadRequest("cancel construction".into()))
     });
-    assert!(matches!(result,Err(EngError::BadRequest(msg)) if msg=="cancel construction"));
+    assert!(matches!(result, Err(EngError::BadRequest(msg)) if msg == "cancel construction"));
     assert_eq!(ctx.buffer_requests().allocations, before);
     assert_eq!(ledger.domain_headroom(domain), initial);
     drop(pressure);
