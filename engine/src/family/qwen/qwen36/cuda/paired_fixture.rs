@@ -39,7 +39,7 @@ impl Rig {
     fn new() -> Result<Self, EngError> {
         let spec = rig_spec();
         let inv = Inventory::for_spec(&spec)?;
-        let dims = StepDims::new(&HostShape::from_spec(&spec, CONTEXT)?, &inv)?;
+        let dims = StepDims::new(&HostShape::from_spec(&spec, 64)?, &inv)?;
         let layers = LayerTable::new(&dims, &inv)?;
         let shard = ShardTable::new(&dims.shape, 2, 32)?;
         let uploads = card_loads(&shard, &inv, GgufType::Q4K)?
@@ -130,6 +130,6 @@ pub(crate) fn load(dir: &Path) -> Result<(Q36CudaStep, DecodeSession), EngError>
         DecodeSession::default(),
     ))
 }
-pub(crate) fn vocab() -> usize {
+pub(crate) fn vocab() -> u32 {
     rig_spec().vocab
 }
