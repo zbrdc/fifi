@@ -37,7 +37,6 @@ pub(super) struct ClaimedMember {
 }
 
 struct WorkerDevice {
-    key: String,
     total: u64,
     free: u64,
 }
@@ -377,31 +376,32 @@ impl ResourceLedger {
         if HostLedger::env_override() == Some(false) {
             return Err(refuse("cross-process accounting disabled"));
         }
-        let mut devices = Vec::with_capacity(contexts.len());
+        let mut keys = Vec::with_capacity(contexts.len());
         for ctx in contexts {
             if ctx.is_integrated()? {
                 return Err(refuse("expected discrete CUDA devices"));
             }
-            let info = ctx.memory_info()?;
-            devices.push(WorkerDevice {
-                key: ctx.physical_device_key(),
+            keys.push(ctx.physical_device_key());
+        }
+        let (ledgers, pin) = Self::claim_worker_set(&raw, &keys, host_capacity, |i| {
+            let info = contexts[i].memory_info()?;
+            Ok(WorkerDevice {
                 total: info.total as u64,
                 free: info.free as u64,
-            });
-        }
-        let (ledgers, pin) = Self::claim_worker_set(&raw, &devices, host_capacity)?;
+            })
+        })?;
         let mut cache = SHARED_DEVICE_LEDGERS
             .get_or_init(|| Mutex::new(BTreeMap::new()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if devices
+        if keys
             .iter()
-            .any(|d| cache.get(&d.key).is_some_and(|w| w.strong_count() > 0))
+            .any(|key| cache.get(key).is_some_and(|w| w.strong_count() > 0))
         {
             return Err(refuse("device already has a shared ledger"));
         }
-        for (device, ledger) in devices.into_iter().zip(&ledgers) {
-            cache.insert(device.key, Arc::downgrade(ledger));
+        for (key, ledger) in keys.into_iter().zip(&ledgers) {
+            cache.insert(key, Arc::downgrade(ledger));
         }
         Ok((ledgers, pin))
     }
@@ -417,25 +417,27 @@ impl ResourceLedger {
     )]
     fn claim_worker_set(
         raw: &str,
-        devices: &[WorkerDevice],
+        keys: &[String],
         host_capacity: u64,
+        sample: impl FnMut(usize) -> Result<WorkerDevice, EngError>,
     ) -> Result<(Vec<Arc<Self>>, u64), EngError> {
+        let devices = (0..keys.len()).map(sample).collect::<Result<Vec<_>, _>>()?;
         let specs: Vec<WorkerGrantSpec> =
             serde_json::from_str(raw).map_err(|_| refuse("invalid grant array"))?;
-        if specs.len() < 2 || specs.len() != devices.len() {
+        if specs.len() < 2 || specs.len() != keys.len() {
             return Err(refuse("incomplete grant set"));
         }
         let lead = &specs[0];
         if lead.directory.as_os_str().is_empty() || lead.parent_pid == 0 {
             return Err(refuse("missing grant authority"));
         }
-        let bridges: Vec<_> = devices
+        let bridges: Vec<_> = keys
             .iter()
-            .map(|d| {
+            .map(|key| {
                 Arc::new(HostPhysicalBridge::new(
                     lead.directory.clone(),
                     std::process::id(),
-                    Some(d.key.clone()),
+                    Some(key.clone()),
                     CrossProcessTopologyKind::Discrete,
                 ))
             })
@@ -447,8 +449,8 @@ impl ResourceLedger {
         for (i, spec) in specs.iter().enumerate() {
             if spec.directory != lead.directory
                 || spec.parent_pid != lead.parent_pid
-                || spec.device_key.as_ref() != Some(&devices[i].key)
-                || devices[..i].iter().any(|prior| prior.key == devices[i].key)
+                || spec.device_key.as_ref() != Some(&keys[i])
+                || keys[..i].contains(&keys[i])
                 || spec.parent_instance_id == 0
                 || spec.grant_id == 0
                 || devices[i].free > devices[i].total
@@ -627,27 +629,49 @@ fn worker_free_floors_are_shared_per_device_and_survive_orphaning() {
         .map(IssuedWorkerGrantGuard::worker_grant_spec)
         .collect::<Vec<_>>();
     let raw = serde_json::to_string(&specs).unwrap();
-    let claim = |free| {
-        ResourceLedger::claim_worker_set(
-            &raw,
-            &[
-                WorkerDevice {
-                    key: a.into(),
-                    total: 100,
-                    free: 100,
-                },
-                WorkerDevice {
-                    key: b.into(),
-                    total: 30,
-                    free,
-                },
-            ],
-            32,
-        )
+    let keys = [a.to_owned(), b.to_owned()];
+    let sample = |i, free| {
+        if i == 0 {
+            WorkerDevice {
+                total: 100,
+                free: 100,
+            }
+        } else {
+            WorkerDevice { total: 30, free }
+        }
     };
-    // Even when this grant alone fits, the other manager's outstanding promise matters.
+    let claim = |free| ResourceLedger::claim_worker_set(&raw, &keys, 32, |i| Ok(sample(i, free))); // Even when this grant alone fits, the other manager's outstanding promise matters.
     assert!(claim(29).is_err());
     drop(exact);
+    // The last byte of pressure is external. A newer peer commit must not be
+    // reconciled against a sample taken while that peer still had only credit.
+    let peer = &other[0];
+    let mut credit = Some(
+        peer.ledger
+            .try_reserve(peer.owner, DiscreteDevice, ExecutionWorkspace, 15)
+            .unwrap(),
+    );
+    let mut backed = None;
+    let raced = ResourceLedger::claim_worker_set(&raw, &keys, 32, |i| {
+        let info = sample(i, 29);
+        if i == 1 {
+            let gate = std::fs::File::open(dir.path().join(".lock")).unwrap();
+            match gate.try_lock() {
+                Ok(()) => {
+                    drop(gate);
+                    backed = Some(credit.take().unwrap().commit());
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(err) => panic!("directory lock: {err}"),
+            }
+        }
+        Ok(info)
+    });
+    assert!(raced.is_err(), "new peer backing hid the external byte");
+    assert!(backed.is_none());
+    let backed = credit.take().unwrap().commit();
+    assert!(claim(14).is_err());
+    drop(backed);
     assert!(claim(14).is_err());
     let (children, _) = claim(15).unwrap();
     for i in 0..2 {
@@ -733,15 +757,12 @@ fn device_set_admission_is_indivisible() {
         assert_eq!(grant.category_commitments(), expected);
     }
     let claim = |items: &[WorkerGrantSpec], keys: &[String]| {
-        let devices: Vec<_> = keys
-            .iter()
-            .map(|k| WorkerDevice {
-                key: k.clone(),
+        ResourceLedger::claim_worker_set(&serde_json::to_string(items).unwrap(), keys, 32, |_| {
+            Ok(WorkerDevice {
                 total: 100,
                 free: 100,
             })
-            .collect();
-        ResourceLedger::claim_worker_set(&serde_json::to_string(items).unwrap(), &devices, 32)
+        })
     };
     assert!(claim(&specs, &keys).is_err());
     grants[0]

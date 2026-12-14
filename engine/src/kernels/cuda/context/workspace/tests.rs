@@ -444,6 +444,14 @@ fn admission_caps_are_the_union_of_the_shapes_and_bad_shapes_are_refused() {
         admission.workspace_bytes().unwrap()
     );
 
+    let oversized = shape(i32::MAX as usize + 1, K, 1);
+    let result = growing.replacement_bytes(oversized);
+    assert!(
+        !TERMINAL.load(std::sync::atomic::Ordering::Acquire),
+        "oversized replacement latched CUDA: {result:?}"
+    );
+    assert!(matches!(result, Err(EngError::BadRequest(_))));
+    assert_eq!(growing.replacement_bytes(shape(1024, K, 1)).unwrap(), 0);
     let served = crate::family::project::cuda::served_admission();
     assert_eq!(
         served.caps().expect("served sizes"),
