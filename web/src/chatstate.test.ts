@@ -17,6 +17,16 @@ interface Op {
 
 const clone = <T>(value: T): T => structuredClone(value);
 
+/** What a value is, key order and all: two records are the same when this is the same. */
+const canonical = (value: unknown): string => {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonical(record[key])}`).join(",")}}`;
+  }
+  return String(JSON.stringify(value));
+};
+
 /** What the harness has seen happen: a storage operation made or ended, or a call of the model
  *  that has answered. A wait that sees nothing of it in a whole round of the event loop knows
  *  that the model has done what it can for now. */
@@ -171,11 +181,10 @@ class FakeStorage implements ChatStorage {
   }
 }
 
-/** Storage that makes every call as a timer task: what an implementation that schedules its
- *  storage calls that way gives the model. The waits of the harness must drive it as they drive
- *  storage that is called at once. */
-function delayed(storage: FakeStorage): ChatStorage {
-  const calls = ["getChat", "putChat", "listChats", "updateChat", "deleteChat"];
+/** Storage that makes the given calls as timer tasks — every call, unless another set is
+ *  given: what an implementation that schedules its storage calls that way gives the model. The
+ *  waits of the harness must drive it as they drive storage that is called at once. */
+function delayed(storage: FakeStorage, calls = ["getChat", "putChat", "listChats", "updateChat", "deleteChat"]): ChatStorage {
   return new Proxy(storage, {
     get: (target, name) => {
       const member = Reflect.get(target, name) as unknown;
@@ -191,11 +200,11 @@ function delayed(storage: FakeStorage): ChatStorage {
   });
 }
 
-function world(delay = false) {
+function world(delay = false, calls?: string[]) {
   reset();
   const storage = new FakeStorage();
   const notices: string[] = [];
-  const state = watch(new ChatState(delay ? delayed(storage) : storage, (text) => {
+  const state = watch(new ChatState(delay ? delayed(storage, calls) : storage, (text) => {
     notices.push(text);
   }));
   storage.isDead = (id) => state.isDead(id);
@@ -265,6 +274,17 @@ const drain = async (): Promise<void> => {
     }
   }
   throw new Error("the model did not come to rest");
+};
+
+/** Lets the event loop run for a fixed number of rounds of its timers, whatever happens in
+ *  them: the boundary at which a test that expects nothing more looks. A model that schedules a
+ *  call of its own for later than that is not told from one that makes none. */
+const rounds = async (count: number): Promise<void> => {
+  for (let round = 0; round < count; round += 1) {
+    await flush();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  }
+  await flush();
 };
 
 /** The operation in flight at `index`. */
@@ -1340,7 +1360,8 @@ class Scenario {
   private choices = 0;
   private turn = 0;
   /** How many list reads have answered, to tell which one each answer belongs to. */
-  private listAnswers = 0;
+  /** The list reads an answer has been given for. */
+  private readonly listTaken = new WeakSet<Op>();
   /** What the sequence went through, to tell that the seeded runs are not empty of it. */
   readonly tally = { shown: 0, ignored: 0, unreadable: 0, lists: 0, unreadableLists: 0, endedUnsaved: 0 };
 
@@ -1665,10 +1686,9 @@ class Scenario {
       if (turn.started) continue;
       if (turn.after !== null && !turn.after.ended) return;
       turn.started = true;
-      // A rename whose title a later rename has replaced is not written either: the title that
-      // is written is the latest one, and it is written once.
-      const replaced = turn.kind === "rename" && this.titles.get(id) !== (turn as Rename).title;
-      if (replaced) (turn as Rename).replaced = true;
+      // A rename that a later rename replaced before its turn came is not written either: that
+      // is told when the later one is asked for.
+      const replaced = turn.kind === "rename" && (turn as Rename).replaced;
       if (!turn.skipped && !replaced) return;
       turn.ended = true;
       // A rename that is not written because the chat is being deleted tells the page so once
@@ -1888,6 +1908,13 @@ class Scenario {
     if (record !== undefined) record.title = title;
     this.shadow.get(id)!.title = title;
     const rename: Rename = { kind: "rename", title, after: this.last(id), earlier: !this.dead(id), started: false, skipped: this.dead(id), op: null, ended: false, replaced: false, landed: false, done: false, endedAt: 0 };
+    // A rename asked for before an earlier one's turn has come replaces it, whatever title the
+    // earlier one asked for: the earlier one is not written, and its turn is over.
+    for (const turn of this.turns.get(id) ?? []) {
+      if (turn.kind !== "rename" || turn.op !== null || turn.ended || turn.skipped) continue;
+      turn.replaced = true;
+      if (turn.started) turn.ended = true;
+    }
     this.enqueue(id, rename);
     const renames = this.renames.get(id);
     if (renames === undefined) this.renames.set(id, [rename]);
@@ -2011,9 +2038,25 @@ class Scenario {
    *  the page holds then are listed, and they are not the stored ones. */
   private checkList(answer: { chats: ChatRecord[]; stored: boolean }, heldAtStart: Map<string, ChatRecord>): void {
     const { storage } = this;
-    const read = storage.log.filter((entry) => entry.kind === "list")[this.listAnswers];
+    // The read this answer is of: one that has ended and that no answer has been given for,
+    // and that the answer can be of — a read that failed for an answer that says storage was
+    // not read, a read that succeeded for one whose records are the rows that read saw. A model
+    // may answer a later list before an earlier one; each answer is of its own read.
+    const ended = storage.log.filter((entry) => entry.kind === "list" && !this.listTaken.has(entry.op));
+    const of = (entry: (typeof ended)[number]): boolean => {
+      const readable = entry.result !== "failed";
+      if (answer.stored !== readable) return false;
+      if (!readable) return true;
+      const rows = entry.result as ChatRecord[];
+      return answer.chats.every((record) => {
+        if (this.heldObj(record.id) !== undefined || heldAtStart.has(record.id)) return true;
+        const row = rows.find((candidate) => candidate.id === record.id);
+        return row !== undefined && canonical({ ...record, title: row.title }) === canonical(row);
+      });
+    };
+    const read = ended.find(of) ?? ended[0];
     if (read === undefined) throw new Error("a list answered without a read");
-    this.listAnswers += 1;
+    this.listTaken.add(read.op);
     this.tally.lists += 1;
     const readable = read.result !== "failed";
     if (!readable) this.tally.unreadableLists += 1;
@@ -2276,6 +2319,11 @@ tests("a second request to delete a chat whose deletion is under way is that del
   await kinds(w.storage, ["delete"]);
   const renaming = w.state.rename("a", "New title");
   const again = w.state.deleteChat("a");
+  // Nothing is made of the second request, now or in the rounds that follow: storage is given
+  // no second operation.
+  const made = w.storage.seq;
+  await rounds(50);
+  strictEqual(w.storage.seq, made);
   await drain();
   // The second request is the deletion under way: storage is not given a second operation.
   await kinds(w.storage, ["delete"]);
@@ -2297,6 +2345,11 @@ tests("a second request to delete a chat whose deletion succeeds is that deletio
   await kinds(w.storage, ["delete"]);
   const renaming = w.state.rename("a", "New title");
   const again = w.state.deleteChat("a");
+  // Nothing is made of the second request, now or in the rounds that follow: storage is given
+  // no second operation.
+  const made = w.storage.seq;
+  await rounds(50);
+  strictEqual(w.storage.seq, made);
   await drain();
   await kinds(w.storage, ["delete"]);
   await ends(w.storage, 0, "ok");
@@ -2308,6 +2361,112 @@ tests("a second request to delete a chat whose deletion succeeds is that deletio
   deepStrictEqual(w.notices, []);
   ok(w.state.isDead("a"));
   strictEqual(w.storage.rows.get("a"), undefined);
+  deepStrictEqual(w.storage.problems, []);
+});
+
+// The second deletion must be asked for after the first has ended and while the rename is
+// still waiting for its turn. A delete that is made as a timer task comes after every turn
+// that the end of the read releases, so this check is run against storage that is called at
+// once, and against storage whose reads and writes are made as timer tasks but whose deletes
+// are not.
+for (const delay of [false, true]) {
+  test(
+    "a deletion asked for after the one that cancelled a rename does not take its place: the rename is told of when the first has ended" +
+      (delay ? " (reads and writes made as timer tasks, deletes at once)" : ""),
+    { timeout: 30_000 },
+    async () => {
+      const w = world(delay, ["getChat", "putChat", "listChats", "updateChat"]);
+      const a = chat("a", "one");
+      await stored(w, a);
+      // A read is held, and a deletion is asked for behind it.
+      const opening = w.state.open("a");
+      await drain();
+      await kinds(w.storage, ["get"]);
+      const first = w.state.deleteChat("a");
+      // Saves and a rename are asked for while the deletion waits: none of them is written, and
+      // the rename is cancelled by the deletion that was under way when it was asked for.
+      const saves = [w.state.save(a), w.state.save(a), w.state.save(a), w.state.save(a), w.state.save(a), w.state.save(a)];
+      const renaming = w.state.rename("a", "New title");
+      await drain();
+      await kinds(w.storage, ["get"]);
+      // The first deletion fails as soon as it is made, and a second deletion is asked for as
+      // soon as the first has ended: before the turn of the rename, which is behind the saves.
+      // The second deletion is left to the test to end.
+      let failedOnce = false;
+      w.storage.onMade = (op) => {
+        if (op.kind !== "delete" || failedOnce) return;
+        failedOnce = true;
+        op.settle("fail");
+      };
+      let second: Promise<boolean> | undefined;
+      const askedAgain = first.then(() => {
+        second = w.state.deleteChat("a");
+      });
+      await ends(w.storage, 0, "ok");
+      await drain();
+      await kinds(w.storage, ["delete"]);
+      await ends(w.storage, 0, "ok");
+      await drain();
+      await kinds(w.storage, []);
+      await askedAgain;
+      strictEqual(await first, false);
+      strictEqual(await second, true);
+      await renaming;
+      await Promise.all(saves);
+      await opening;
+      // The first deletion failed, so the rename is told of although the second took the chat.
+      deepStrictEqual(w.notices, ["Could not delete this chat: storage failed", RENAME_KEPT]);
+      strictEqual(w.storage.rows.get("a"), undefined);
+      deepStrictEqual(w.storage.problems, []);
+    },
+  );
+}
+
+tests("a rename whose title a later rename asked for again before its turn is replaced all the same: the latest rename is the only one written", async (w) => {
+  await stored(w, chat("a", "one"));
+  // A read is held, and three renames are asked for behind it: the first and the last ask for
+  // the same title.
+  const opening = w.state.open("a");
+  await drain();
+  await kinds(w.storage, ["get"]);
+  const first = w.state.rename("a", "A");
+  const second = w.state.rename("a", "B");
+  const third = w.state.rename("a", "A");
+  await drain();
+  await kinds(w.storage, ["get"]);
+  await ends(w.storage, 0, "ok");
+  await drain();
+  // Storage is given one update: that of the latest rename, with the title that is the latest.
+  await kinds(w.storage, ["update"]);
+  await ends(w.storage, 0, "ok");
+  await drain();
+  await kinds(w.storage, []);
+  await Promise.all([opening, first, second, third]);
+  strictEqual(w.storage.rows.get("a")?.title, "A");
+  deepStrictEqual(w.notices, []);
+  deepStrictEqual(w.storage.problems, []);
+});
+
+tests("a rename of a chat storage has no copy of is told of once, however many renames were asked for", async (w) => {
+  // The chat is only on the page: storage has no row for it. A read is held, and three renames
+  // are asked for behind it: the first and the last ask for the same title.
+  const opening = w.state.open("a");
+  await drain();
+  await kinds(w.storage, ["get"]);
+  const first = w.state.rename("a", "A");
+  const second = w.state.rename("a", "B");
+  const third = w.state.rename("a", "A");
+  await drain();
+  await kinds(w.storage, ["get"]);
+  await ends(w.storage, 0, "ok");
+  await drain();
+  await kinds(w.storage, ["update"]);
+  await ends(w.storage, 0, "ok");
+  await drain();
+  await kinds(w.storage, []);
+  await Promise.all([opening, first, second, third]);
+  strictEqual(w.storage.rows.get("a"), undefined);
+  deepStrictEqual(w.notices, [RENAME_MISSING]);
   deepStrictEqual(w.storage.problems, []);
 });
 
@@ -2364,6 +2523,50 @@ function writesEveryRename(inner: ChatStorage, tell: (text: string) => void): Ch
   })(port, tell);
 }
 
+/** A model with a fault a conforming one cannot have: a second request to delete a chat whose
+ *  deletion is under way is given an operation of its own, ten rounds of the event loop's
+ *  timers later. */
+class DeletesAgainLater extends ChatState {
+  private readonly asked = new Set<string>();
+  constructor(private readonly inner: ChatStorage, notify: (text: string) => void) {
+    super(inner, notify);
+  }
+  override deleteChat(id: string): Promise<boolean> {
+    const first = !this.asked.has(id);
+    this.asked.add(id);
+    const deleting = super.deleteChat(id);
+    if (first) return deleting;
+    const again = (left: number): Promise<void> =>
+      left <= 0
+        ? this.inner.deleteChat(id).then(() => undefined)
+        : new Promise<void>((resolve) => setTimeout(resolve, 0)).then(() => again(left - 1));
+    return again(10).then(() => deleting);
+  }
+}
+
+/** A conforming model that answers a later list before an earlier one: the answer of the first
+ *  list is held until the second has answered. */
+class ListsOutOfOrder extends ChatState {
+  private firstAnswer: { answer: Promise<{ chats: ChatRecord[]; stored: boolean }>; release: () => void } | null = null;
+  override list(): Promise<{ chats: ChatRecord[]; stored: boolean }> {
+    const answer = super.list();
+    if (this.firstAnswer === null) {
+      let release = (): void => {};
+      const wait = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      this.firstAnswer = { answer, release: () => release() };
+      return wait.then(() => answer);
+    }
+    const first = this.firstAnswer;
+    this.firstAnswer = null;
+    return answer.then((second) => {
+      first.release();
+      return second;
+    });
+  }
+}
+
 /** A model with a fault a conforming one cannot have: a request to delete a chat whose
  *  deletion is under way is given an operation of its own. */
 class DeletesTwice extends ChatState {
@@ -2378,6 +2581,7 @@ class DeletesTwice extends ChatState {
 
 interface Scripted {
   open(id: string): void;
+  list(): void;
   save(id: string): void;
   rename(id: string): void;
   remove(id: string): void;
@@ -2421,6 +2625,79 @@ test("the seeded oracle tells a model that is given a second operation for a del
   throws(() => drive.check(), /storage was given a second delete for a chat whose deletion was under way: a/);
 });
 
+test("the seeded oracle tells a model that is given a second operation for a deletion under way when it is asked for again, however late it makes it", async () => {
+  const scenario = new Scenario(() => 0.5, (storage, notify) => new DeletesAgainLater(storage, notify));
+  const drive = scenario as unknown as Scripted;
+  drive.save("a");
+  await drive.quiesce();
+  await ends(scenario.storage, 0, "ok");
+  await drive.quiesce();
+  drive.remove("a");
+  await drive.quiesce();
+  await kinds(scenario.storage, ["delete"]);
+  drive.remove("a");
+  await drive.quiesce();
+  // The second request is given an operation of its own, ten rounds of the timers later: it is
+  // waited for.
+  await kinds(scenario.storage, ["delete", "delete"]);
+  throws(() => drive.check(), /storage was given a second delete for a chat whose deletion was under way: a/);
+});
+
+test("the seeded oracle does not tell a model that replaces the first of two renames asked for together and gives storage the update of the second, though storage has no copy of the chat", async () => {
+  const scenario = new Scenario(() => 0.5, (storage, notify) => new ChatState(storage, notify));
+  const drive = scenario as unknown as Scripted;
+  // The chat is only on the page: storage has no row for it, so an update says nothing of the
+  // title it was given for.
+  drive.rename("a");
+  drive.rename("a");
+  await drive.quiesce();
+  await kinds(scenario.storage, ["update"]);
+  await ends(scenario.storage, 0, "ok");
+  await drive.quiesce();
+  drive.check();
+  deepStrictEqual(scenario.storage.problems, []);
+  deepStrictEqual(scenario.notices, [RENAME_MISSING]);
+});
+
+test("the seeded oracle tells a model that gives storage the update of a rename a later rename had already replaced, though storage has no copy of the chat", async () => {
+  const scenario = new Scenario(() => 0.5, (storage, notify) => writesEveryRename(storage, notify));
+  const drive = scenario as unknown as Scripted;
+  drive.rename("a");
+  drive.rename("a");
+  await drive.quiesce();
+  // The faulty model writes the first rename at once, and the second once the first has ended.
+  await kinds(scenario.storage, ["update"]);
+  await ends(scenario.storage, 0, "ok");
+  await drive.quiesce();
+  await kinds(scenario.storage, ["update"]);
+  await ends(scenario.storage, 0, "ok");
+  await drive.quiesce();
+  throws(() => drive.check(), /storage was given an operation that no turn was waiting for: update a/);
+});
+
+test("the seeded oracle does not tell a model that answers a later list before an earlier one whose read failed", async () => {
+  const scenario = new Scenario(() => 0.5, (storage, notify) => new ListsOutOfOrder(storage, notify));
+  const drive = scenario as unknown as Scripted;
+  drive.save("a");
+  await drive.quiesce();
+  await ends(scenario.storage, 0, "ok");
+  await drive.quiesce();
+  drive.list();
+  await drive.quiesce();
+  await ends(scenario.storage, 0, "fail");
+  await drive.quiesce();
+  drive.list();
+  await drive.quiesce();
+  // The second list's read succeeds, and that list answers first; the first one's answer,
+  // which says that storage was not read, follows.
+  await ends(scenario.storage, 0, "ok");
+  await drive.quiesce();
+  await rounds(5);
+  // What a check made when an answer came said, if it said anything, is raised here.
+  await scenario.settle();
+  deepStrictEqual(scenario.storage.problems, []);
+});
+
 test("the seeded oracle does not tell a model that takes a second request for a deletion under way as that same deletion", async () => {
   const scenario = new Scenario(() => 0.5, (storage, notify) => new ChatState(storage, notify));
   const drive = scenario as unknown as Scripted;
@@ -2434,6 +2711,10 @@ test("the seeded oracle does not tell a model that takes a second request for a 
   await kinds(scenario.storage, ["delete"]);
   drive.remove("a");
   await drive.quiesce();
+  // Nothing is made of the second request, now or in the rounds that follow.
+  const made = scenario.storage.seq;
+  await rounds(50);
+  strictEqual(scenario.storage.seq, made);
   deepStrictEqual(scenario.storage.open.map((op) => op.kind), ["delete"]);
   await ends(scenario.storage, 0, "fail");
   await drive.quiesce();
