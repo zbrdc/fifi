@@ -1387,8 +1387,10 @@ fn add_rmsnorm_f4_generalized_2560_and_256_match_reference() {
                 );
             } else {
                 for (blk_idx, (got, exp)) in q8_fast_bytes
-                    .chunks_exact(36)
-                    .zip(expected_q8.chunks_exact(36))
+                    .as_chunks::<36>()
+                    .0
+                    .iter()
+                    .zip(expected_q8.as_chunks::<36>().0.iter())
                     .enumerate()
                 {
                     assert_eq!(
@@ -1445,7 +1447,7 @@ fn add_rmsnorm_f4_generalized_2560_and_256_match_reference() {
         "NaN input row must produce NaN norm_out"
     );
     let q8_out = testkit::read_bytes(&ctx, &q8_dev, need.q8);
-    for (blk_idx, blk) in q8_out.chunks_exact(36).enumerate() {
+    for (blk_idx, blk) in q8_out.as_chunks::<36>().0.iter().enumerate() {
         let d_bits = u16::from_le_bytes([blk[0], blk[1]]);
         assert!(
             (d_bits & 0x7FFF) > 0x7C00,
