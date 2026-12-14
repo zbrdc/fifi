@@ -986,31 +986,8 @@ where
     E: ExecutorOps + 'static,
     F: FnOnce(&Stages<'_>) -> Result<(E, E::Session), EngError> + Send + 'static,
 {
-    if prefill_chunk == 0 {
-        return Err(EngError::BadRequest(
-            "prefill chunk must be at least 1".to_string(),
-        ));
-    }
-    let (queue, jobs) = sync_channel(QUEUE_CAPACITY);
-    let shared = Arc::new(Shared::new());
-    let worker_shared = Arc::clone(&shared);
-    let thread = spawn_engine_thread(move |window_token| {
-        run::<E, F>(
-            ready_note,
-            make,
-            &jobs,
-            &worker_shared,
-            prefill_chunk,
-            window_token,
-        )
-    })
-    .map_err(|error| EngError::Backend {
-        operation: "engine_spawn",
-        message: error.to_string(),
-    })?;
-    Ok(Engine {
-        handle: EngineHandle { queue, shared },
-        thread,
+    spawn_engine_with(prefill_chunk, move |window_token, jobs, shared| {
+        run::<E, F>(ready_note, make, jobs, shared, prefill_chunk, window_token)
     })
 }
 
@@ -1027,6 +1004,32 @@ fn spawn_engine_thread(
     std::thread::Builder::new()
         .name("engine".to_string())
         .spawn(move || body(token))
+}
+
+/// Starts an engine thread with its job channel and shared state, rejecting an empty prefill chunk.
+fn spawn_engine_with<F>(prefill_chunk: usize, body: F) -> Result<Engine, EngError>
+where
+    F: FnOnce(Option<crate::family::mem::EngineWindowToken>, &Receiver<Message>, &Arc<Shared>)
+        + Send
+        + 'static,
+{
+    if prefill_chunk == 0 {
+        return Err(EngError::BadRequest(
+            "prefill chunk must be at least 1".to_string(),
+        ));
+    }
+    let (queue, jobs) = sync_channel(QUEUE_CAPACITY);
+    let shared = Arc::new(Shared::new());
+    let worker_shared = Arc::clone(&shared);
+    let thread = spawn_engine_thread(move |window_token| body(window_token, &jobs, &worker_shared))
+        .map_err(|error| EngError::Backend {
+            operation: "engine_spawn",
+            message: error.to_string(),
+        })?;
+    Ok(Engine {
+        handle: EngineHandle { queue, shared },
+        thread,
+    })
 }
 
 /// Runs the load with the host ledger's window token: when the starter handed a window to this
@@ -1060,31 +1063,8 @@ where
     B: ExecutorOps + 'static,
     F: FnOnce(&Stages<'_>) -> Result<BuiltExecutor<A, B>, EngError> + Send + 'static,
 {
-    if prefill_chunk == 0 {
-        return Err(EngError::BadRequest(
-            "prefill chunk must be at least 1".to_string(),
-        ));
-    }
-    let (queue, jobs) = sync_channel(QUEUE_CAPACITY);
-    let shared = Arc::new(Shared::new());
-    let worker_shared = Arc::clone(&shared);
-    let thread = spawn_engine_thread(move |window_token| {
-        run_either::<A, B, F>(
-            ready_note,
-            make,
-            &jobs,
-            &worker_shared,
-            prefill_chunk,
-            window_token,
-        )
-    })
-    .map_err(|error| EngError::Backend {
-        operation: "engine_spawn",
-        message: error.to_string(),
-    })?;
-    Ok(Engine {
-        handle: EngineHandle { queue, shared },
-        thread,
+    spawn_engine_with(prefill_chunk, move |window_token, jobs, shared| {
+        run_either::<A, B, F>(ready_note, make, jobs, shared, prefill_chunk, window_token)
     })
 }
 
