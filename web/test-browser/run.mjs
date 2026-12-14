@@ -4333,13 +4333,26 @@ try {
     deletedOk, deletedOk ? "" : JSON.stringify({ thirdDeleted, thirdAborted, stayedDeleted, fourthNotAborted, fourthWentOn }));
 
   // Storage races. The page's reads and writes of its chat store are wrapped, so that a save
-  // can be made slow or made to fail and a read can be answered late. What the page does with
-  // a record is then checked against what the store holds at each moment.
+  // can be made slow, made to fail, or rolled back after its request succeeded, and a read can
+  // be answered late. What the page does with a record is then checked against what the store
+  // holds at each moment.
   await evaluate(`(() => {
     if (window.__storeHooked) return true;
     window.__storeHooked = true;
     window.__ioDelay = { get: 0, getAll: 0, put: 0 };
     window.__failPuts = false;
+    window.__abortPuts = false;
+    window.__heldCompletions = 0;
+    // A transaction whose end is held back: its work is done in the store, but what the page
+    // learns from it comes later, as a save that has not returned yet.
+    const hold = (tx, delay) => {
+      let handler = null;
+      Object.defineProperty(tx, "oncomplete", { configurable: true, get: () => handler, set: (fn) => { handler = fn; } });
+      window.__heldCompletions += 1;
+      tx.addEventListener("complete", () => {
+        setTimeout(() => { window.__heldCompletions -= 1; if (handler) handler.call(tx); }, delay);
+      });
+    };
     for (const name of ["get", "getAll", "put"]) {
       const original = IDBObjectStore.prototype[name];
       IDBObjectStore.prototype[name] = function (...args) {
@@ -4348,15 +4361,14 @@ try {
           throw new DOMException("simulated save failure", "UnknownError");
         }
         const real = original.apply(this, args);
+        if (name === "put" && window.__abortPuts) {
+          // The request succeeds, and the transaction is then rolled back: nothing is stored.
+          window.__abortPuts = false;
+          real.addEventListener("success", () => { real.transaction.abort(); });
+        }
         const delay = window.__ioDelay[name];
-        if (!(delay > 0)) return real;
-        const answer = { onsuccess: null, onerror: null };
-        real.onsuccess = () => {
-          const result = real.result;
-          setTimeout(() => { answer.result = result; if (answer.onsuccess) answer.onsuccess(); }, delay);
-        };
-        real.onerror = () => { answer.error = real.error; if (answer.onerror) answer.onerror(); };
-        return answer;
+        if (delay > 0) hold(real.transaction, delay);
+        return real;
       };
     }
     return true;
@@ -4373,8 +4385,13 @@ try {
   const heldStopped = await waitFor(() => evaluate("document.querySelectorAll('.chat-item.is-generating').length === 0 && document.getElementById('send-button').getAttribute('aria-label') === 'Send'"), "the stop to end the generation while the save is waiting", 5000).then(() => true, () => false);
   const heldNoStream = await evaluate(`window.__chatStreams.length === ${heldBefore} && document.querySelector('#chat-column').textContent.includes("Held chat.")`);
   await evaluate("window.__ioDelay.put = 0; true");
-  check("an accepted turn is on screen and its chat is marked as generating before its save returns, and a stop ends the generation while that save is waiting", heldShown && heldStopped && heldNoStream,
-    heldShown && heldStopped && heldNoStream ? "" : JSON.stringify({ heldShown, heldStopped, heldNoStream }));
+  // The save returns later on: nothing starts then either.
+  const heldReturned = await waitFor(() => evaluate("window.__heldCompletions === 0"), "the held save to return", 5000).then(() => true, () => false);
+  await sleep(300);
+  const heldNoStreamAfter = await evaluate(`window.__chatStreams.length === ${heldBefore} && document.querySelectorAll('.chat-item.is-generating').length === 0 && document.querySelector('#chat-column').textContent.includes("Held chat.")`);
+  const heldSaveOk = heldShown && heldStopped && heldNoStream && heldReturned && heldNoStreamAfter;
+  check("an accepted turn is on screen and its chat is marked as generating before its save returns, and a stop ends the generation, before and after that save returns", heldSaveOk,
+    heldSaveOk ? "" : JSON.stringify({ heldShown, heldStopped, heldNoStream, heldReturned, heldNoStreamAfter }));
 
   // A reply whose final save fails is still in the list, and is shown when its chat is reopened.
   const unsavedBefore = await evaluate("window.__chatStreams.length");
@@ -4393,6 +4410,24 @@ try {
   const unsavedKept = await waitFor(() => evaluate(`${shownText}.includes("Seven. ")`), "the reply after a failed save", 5000).then(() => true, () => false);
   check("a reply whose final save failed is still in the list and is shown when its chat is reopened", saveFailed && unsavedInList && unsavedKept,
     saveFailed && unsavedInList && unsavedKept ? "" : JSON.stringify({ saveFailed, unsavedInList, unsavedKept }));
+
+  // A reply whose final save is rolled back after its request succeeded is still there when its
+  // chat is reopened: a save counts only once its transaction has committed.
+  const rolledBackBefore = await evaluate("window.__chatStreams.length");
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("Rolled back chat.");
+  await waitFor(() => evaluate(`window.__chatStreams.length === ${rolledBackBefore + 1}`), "the rolled-back reply's stream is open", 10000);
+  await startReply(rolledBackBefore, "Thirteen. ");
+  await waitFor(() => evaluate(`${shownText}.includes("Thirteen. ")`), "the rolled-back reply's text", 5000);
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await evaluate("window.__abortPuts = true; true");
+  await feedStream(rolledBackBefore, chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 } }) + "data: [DONE]\n\n");
+  await closeStreamAt(rolledBackBefore);
+  const rollbackReported = await waitFor(() => evaluate(`[...document.querySelectorAll('.notice-banner')].some((b) => b.textContent.includes("Could not save this chat"))`), "the rolled-back save to be reported", 5000).then(() => true, () => false);
+  await openChat("Rolled back chat.");
+  const rollbackKept = await waitFor(() => evaluate(`${shownText}.includes("Thirteen. ")`), "the reply after a rolled-back save", 5000).then(() => true, () => false);
+  check("a reply whose final save was rolled back after its request succeeded is still shown when its chat is reopened", rollbackReported && rollbackKept,
+    rollbackReported && rollbackKept ? "" : JSON.stringify({ rollbackReported, rollbackKept }));
 
   // Reopening a chat while its reply is being saved shows the whole reply: the read takes its
   // copy before the reply has ended and is answered after the save has started.
@@ -4443,11 +4478,28 @@ try {
   check("renaming a chat through a row drawn before its reply ended keeps the reply", renamed && titleShown && replyKept,
     renamed && titleShown && replyKept ? "" : JSON.stringify({ renamed, titleShown, replyKept }));
 
+  // A send pressed in a chat whose deletion is waiting for a save starts nothing: the chat is
+  // still on screen while the delete waits, and takes no new turn.
+  await evaluate("window.__ioDelay.put = 1500; true");
+  const deletingBefore = await evaluate("window.__chatStreams.length");
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("Deleting chat.");
+  const deleteClicked = await waitFor(() => evaluate(`(() => { const item = [...document.querySelectorAll('.chat-item')].find((li) => li.querySelector('.chat-open')?.textContent.startsWith("Deleting chat.")); if (item === undefined) return false; item.querySelector('.chat-delete').click(); return true; })()`), "the deleting chat's row", 5000).then(() => true, () => false);
+  const sentDuringDelete = await evaluate(`(() => { const i = document.querySelector('#composer-input'); i.focus(); i.value = "Sent while deleting."; i.dispatchEvent(new Event('input', { bubbles: true })); const b = document.querySelector('#send-button'); if (b.disabled) return false; b.click(); return true; })()`);
+  await evaluate("window.__ioDelay.put = 0; true");
+  const deleteEnded = await waitFor(() => evaluate(`![...document.querySelectorAll('.chat-open')].some((b) => b.textContent.startsWith("Deleting chat.")) && window.__heldCompletions === 0`), "the delete to end", 8000).then(() => true, () => false);
+  await sleep(400);
+  const nothingStarted = await evaluate(`window.__chatStreams.length === ${deletingBefore} && document.querySelectorAll('.chat-item.is-generating').length === 0 && !document.querySelector('#chat-column').textContent.includes("Sent while deleting.")`);
+  const deletingOk = deleteClicked && sentDuringDelete && deleteEnded && nothingStarted;
+  check("a send pressed in a chat whose deletion is waiting for a save starts no generation, and the chat is gone when the delete ends", deletingOk,
+    deletingOk ? "" : JSON.stringify({ deleteClicked, sentDuringDelete, deleteEnded, nothingStarted }));
+
   // A long reply is rendered block by block while it streams: a frame adds the newest block and
   // re-renders the last one, and nothing else. The budget is counted in elements per animation
   // frame, every element of every node added in the frame, so a reply whose elements were
   // rebuilt in a frame would count every block already written; text rewritten in place is not
-  // counted. The full render the page does once the reply has ended is not part of this.
+  // counted. What each frame shows is read inside that frame, just before its paint. The full
+  // render the page does once the reply has ended is not part of this.
   await evaluate("window.__fakeChat = true; window.__chatStream = null; true");
   const longStreamsBefore = await evaluate("window.__chatGen");
   await sendMessage("A long reply.");
@@ -4461,7 +4513,7 @@ try {
     if (root === undefined || column === null) return false;
     // The whole column is observed, so that a reply whose root or text host were replaced
     // counts every element of the replacement.
-    const stats = { frames: 0, worst: 0, added: 0, pending: 0, running: true, replaced: false, samples: [], awaiting: false, late: 0 };
+    const stats = { frames: 0, worst: 0, added: 0, pending: 0, running: true, replaced: false, samples: [], atPaint: 0, opened: 0 };
     // The elements a node brings into the column, as its subtree stands when the record is
     // delivered: what the task that added it left for the frame to paint.
     const count = (node) => (node.nodeType === 1 ? 1 + node.querySelectorAll("*").length : 0);
@@ -4474,42 +4526,77 @@ try {
     const observer = new MutationObserver(observe);
     observer.observe(column, { childList: true, subtree: true });
     let last = null;
-    // One frame's account, taken in a task after all of that frame's own callbacks have run, so
-    // that a callback running later in the frame cannot hide behind it. (It is not the pixels
-    // that were painted: a task that runs between the paint and this one could have changed the
-    // page.) Additions are summed per frame, however many observer deliveries it took, and the
+    let frame = null;
+    // A frame's account is taken inside that frame, as late as the page can be read before the
+    // paint: in a resize observer of this watch, which is called after the frame's animation
+    // callbacks and after layout, and which has been given a size to react to in every frame.
+    // (It is called after the page's own observers, which were created first.) An account is
+    // also taken after each animation callback of the page, so that a frame whose observer was
+    // not called is still accounted for. Nothing that runs after the paint can change what is
+    // read here. Additions are summed per frame, however many deliveries they took, and the
     // frame's text is recorded when it differs from the frame before: how many whole blocks it
     // is, and whether it is exactly those blocks' text.
-    const account = () => {
-      observe(observer.takeRecords());
+    const closeFrame = () => {
+      if (frame === null) return;
       if (stats.pending > 0) {
         stats.frames += 1;
         stats.added += stats.pending;
         stats.worst = Math.max(stats.worst, stats.pending);
         stats.pending = 0;
       }
-      const host = ${liveHost};
-      const text = host === null ? "" : host.textContent;
-      if (text !== last) {
-        const blocks = text.length / ${JSON.stringify(sentence)}.length;
-        stats.samples.push({ blocks, exact: Number.isInteger(blocks) && text === ${JSON.stringify(sentence)}.repeat(blocks) });
-        last = text;
+      if (frame.text !== last) {
+        const blocks = frame.text.length / ${JSON.stringify(sentence)}.length;
+        stats.samples.push({ blocks, exact: Number.isInteger(blocks) && frame.text === ${JSON.stringify(sentence)}.repeat(blocks) });
+        last = frame.text;
       }
+      frame = null;
     };
-    const tick = () => {
+    const capture = (ts) => {
+      if (frame !== null && frame.ts !== ts) closeFrame();
+      observe(observer.takeRecords());
+      if (frame === null) frame = { ts, text: "" };
+      const host = ${liveHost};
+      frame.text = host === null ? "" : host.textContent;
+    };
+    const original = window.requestAnimationFrame;
+    window.requestAnimationFrame = (callback) => original((ts) => {
+      callback(ts);
+      queueMicrotask(() => { if (stats.running) capture(ts); });
+    });
+    // An element of this watch, out of the way and outside the column, whose width is changed
+    // in every frame so that the observer below is called in that frame.
+    const probe = document.createElement("div");
+    probe.style.cssText = "position:fixed;left:-20px;top:-20px;width:1px;height:1px;pointer-events:none";
+    document.body.appendChild(probe);
+    let frameTs = 0;
+    const open = (ts) => {
+      frameTs = ts;
+      stats.opened += 1;
+      probe.style.width = stats.opened % 2 === 0 ? "1px" : "2px";
+    };
+    const atPaint = typeof ResizeObserver === "function"
+      ? new ResizeObserver(() => { if (stats.running) { stats.atPaint += 1; capture(frameTs); } })
+      : null;
+    if (atPaint !== null) atPaint.observe(probe);
+    const tick = (ts) => {
       if (!stats.running) return;
-      // The next frame is scheduled here, so a sample task that is late cannot let a frame go
-      // by without an account: that frame's account is taken now instead, and counted as late.
-      requestAnimationFrame(tick);
-      if (stats.awaiting) { stats.late += 1; account(); }
-      stats.awaiting = true;
-      setTimeout(() => { stats.awaiting = false; account(); }, 0);
+      original(tick);
+      open(ts);
+      capture(ts);
     };
-    requestAnimationFrame(tick);
+    original(tick);
     window.__frameNodes = stats;
-    // The records not yet delivered are accounted for as a frame of their own before the
-    // observer stops, so nothing added after the last sample is left out of the budget.
-    window.__frameWatch = () => { account(); stats.running = false; observer.disconnect(); };
+    // The frame in progress, and the records not yet delivered, are accounted for before the
+    // observer stops, so nothing added after the last account is left out of the budget.
+    window.__frameWatch = () => {
+      stats.running = false;
+      window.requestAnimationFrame = original;
+      observe(observer.takeRecords());
+      closeFrame();
+      observer.disconnect();
+      if (atPaint !== null) atPaint.disconnect();
+      probe.remove();
+    };
     return true;
   })()`);
   check("the long reply is on the page before it is measured", watched);
@@ -4526,7 +4613,7 @@ try {
     const host = ${liveHost};
     const root = [...document.querySelectorAll('.msg-assistant')].at(-1);
     const stats = window.__frameNodes;
-    return JSON.stringify({ frames: stats.frames, worst: stats.worst, added: stats.added, replaced: stats.replaced, late: stats.late, connected: root !== undefined && root.isConnected, samples: stats.samples, blocks: host === null ? 0 : host.childElementCount, text: host === null ? "" : host.textContent });
+    return JSON.stringify({ frames: stats.frames, worst: stats.worst, added: stats.added, replaced: stats.replaced, atPaint: stats.atPaint, opened: stats.opened, connected: root !== undefined && root.isConnected, samples: stats.samples, blocks: host === null ? 0 : host.childElementCount, text: host === null ? "" : host.textContent });
   })()`));
   await feed(chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: BLOCKS, total_tokens: 10 + BLOCKS } }) + "data: [DONE]\n\n");
   await closeStream();
@@ -4538,18 +4625,10 @@ try {
   const neverFewer = streamed.samples.every((sample, index) => index === 0 || sample.blocks >= streamed.samples[index - 1].blocks);
   const budgetOk = shownEverywhere && !streamed.replaced && streamed.connected && streamed.worst <= 12 && streamed.worst < streamed.blocks / 4 && streamed.frames >= BLOCKS / 2;
   const textOk = shownEverywhere && exact && neverFewer && streamed.samples.at(-1)?.blocks === BLOCKS && streamed.blocks === BLOCKS && streamed.text === whole && settled.blocks === BLOCKS && settled.text === whole;
-  if (streamed.late > 0 && budgetOk && textOk) {
-    // A frame whose account was taken at the next frame can have been repaired before the
-    // account was taken, so what that frame showed is not established and neither claim is made.
-    const lateNote = `${streamed.late} of ${streamed.samples.length} frames were accounted for at the next frame, so what each of them showed is not established`;
-    unsettle("a streamed reply is rendered block by block: no sampled frame adds more than a few elements", lateNote);
-    unsettle("every frame sampled while a reply streams shows exactly the text of whole blocks streamed, and never fewer than the frame before", lateNote);
-  } else {
-    check("a streamed reply is rendered block by block: no sampled frame adds more than a few elements", budgetOk,
-      `largest frame added ${streamed.worst} elements over ${streamed.frames} frames; the reply has ${streamed.blocks} blocks${streamed.replaced ? "; its root was replaced while it streamed" : ""}`);
-    check("every frame sampled while a reply streams shows exactly the text of whole blocks streamed, and never fewer than the frame before", textOk,
-      shownEverywhere ? `${streamed.samples.length} frames compared` : "a block did not show the text streamed so far");
-  }
+  check("a streamed reply is rendered block by block: no sampled frame adds more than a few elements", budgetOk,
+    `largest frame added ${streamed.worst} elements over ${streamed.frames} frames; the reply has ${streamed.blocks} blocks${streamed.replaced ? "; its root was replaced while it streamed" : ""}`);
+  check("every frame sampled while a reply streams shows exactly the text of whole blocks streamed, and never fewer than the frame before", textOk,
+    shownEverywhere ? `${streamed.samples.length} frames compared; ${streamed.atPaint} of ${streamed.opened} frames read just before their paint` : "a block did not show the text streamed so far");
 
   // The page's egress, audited from the first request of the run until the page is navigated
   // away and the browser has gone quiet: every request the page and its other targets made went
