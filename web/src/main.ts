@@ -529,7 +529,7 @@ function main(): void {
     if (kept) closeAuthBar();
     // The bar stays open to say what the browser did with the key.
     else if (webSessionActive) {
-      openAuthBar("The session is set, but this browser would not remove the API key it keeps for this tab. That key would come back on reload and be sent with requests. Close the tab to be sure it is gone.", false);
+      openAuthBar("The session is set, but this browser would not remove the API key it keeps for this tab. That key may come back on reload and be sent with requests. Close the tab to be sure it is gone.", false);
     } else {
       openAuthBar("The key works, but this browser would not replace the key it keeps for this tab, so a reload would use the earlier key. Close the tab and set the key again to be sure.", false);
     }

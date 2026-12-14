@@ -159,7 +159,7 @@ export class AboutView {
         ? removedText(kept)
         : kept
           ? "Key set for this tab. Reloading the tab keeps it."
-          : "Key set for this page only: this browser would not keep it for the tab, and a key it already keeps would come back on reload.";
+          : "Key set for this page only: this browser would not keep it for the tab, and a key it already keeps may come back on reload.";
     });
     const forget = document.createElement("button");
     forget.className = "btn";
