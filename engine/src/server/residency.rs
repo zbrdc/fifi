@@ -407,22 +407,12 @@ impl LiveWorker {
         // receipt. Neither a clean exit alone nor a stale receipt suffices.
         #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
         if let Some(path) = &self.paired_receipt {
-            let mut outcome = std::fs::read_to_string(path)
-                .ok()
-                .and_then(|line| parse_drain_outcome_line(&line))
-                .filter(|r| Some(&r.label) == self.instance_id.as_ref())
-                .unwrap_or_default();
-            outcome.exit_code = exit_code;
-            outcome.forced_kill = forced_kill;
-            outcome.timed_out |= forced_kill;
-            outcome.complete &= exit_code == Some(0)
-                && !forced_kill
-                && !outcome.timed_out
-                && !outcome.paused
-                && !outcome.hurried
-                && outcome.dropped == 0
-                && outcome.unwritten == 0
-                && outcome.failed == 0;
+            let outcome = tests::paired::read_receipt(
+                path,
+                self.instance_id.as_deref(),
+                exit_code,
+                forced_kill,
+            );
             *self.drain_outcome.lock().unwrap_or_else(poison) = Some(outcome.clone());
             return outcome;
         }
@@ -3683,7 +3673,7 @@ fn reconcile_device_reservations(
 #[cfg(test)]
 mod tests {
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    mod paired;
+    pub(super) mod paired;
     use super::*;
     use crate::server::router::router;
     use crate::server::state::AppState;

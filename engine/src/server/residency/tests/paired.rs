@@ -15,6 +15,73 @@ use std::sync::mpsc;
 
 const TEST: &str = "physical_paired_residency_handoff";
 
+// This executor has no disk tier. Only its exact zero-debt record is valid;
+// never fill omitted fields with defaults to turn a partial write into success.
+fn receipt_line(label: &str) -> String {
+    let record = DrainOutcomeRecord {
+        label: label.to_owned(),
+        complete: true,
+        ..Default::default()
+    };
+    format!(
+        "{}{}",
+        crate::family::kv_disk::DRAIN_OUTCOME_PREFIX,
+        serde_json::to_string(&record).unwrap()
+    )
+}
+
+pub(in crate::server::residency) fn read_receipt(
+    path: &Path,
+    instance: Option<&str>,
+    exit_code: Option<i32>,
+    forced_kill: bool,
+) -> DrainOutcomeRecord {
+    let mut record = instance
+        .filter(|id| !id.is_empty())
+        .and_then(|id| {
+            let expected = receipt_line(id);
+            let raw = std::fs::read_to_string(path).ok()?;
+            if raw != expected {
+                return None;
+            }
+            parse_drain_outcome_line(&raw)
+        })
+        .unwrap_or_default();
+    record.exit_code = exit_code;
+    record.forced_kill = forced_kill;
+    record.timed_out = forced_kill;
+    record.complete &= record.observed && exit_code == Some(0) && !forced_kill;
+    record
+}
+
+#[test]
+fn paired_drain_needs_exact_receipt_and_clean_exit() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("receipt");
+    let id = Some("123:plan");
+    let clean = || read_receipt(&path, id, Some(0), false);
+    assert!(!clean().complete);
+    let line = receipt_line(id.unwrap());
+    for bad in [
+        receipt_line("123:other"),
+        line[..line.len() - 1].to_owned(),
+        line.replace("\"unwritten\":0", "\"unwritten\":1"),
+        format!(
+            r#"{}{{"label":"123:plan","complete":true}}"#,
+            crate::family::kv_disk::DRAIN_OUTCOME_PREFIX
+        ),
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        assert!(!clean().complete);
+    }
+    std::fs::write(&path, line).unwrap();
+    assert!(clean().complete);
+    assert!(!read_receipt(&path, None, Some(0), false).complete);
+    assert!(!read_receipt(&path, id, None, false).complete);
+    assert!(!read_receipt(&path, id, Some(1), false).complete);
+    assert!(!read_receipt(&path, id, Some(0), true).complete);
+}
+
 fn child() {
     let mut lines = std::io::stdin().lock().lines().map(Result::unwrap);
     let path = PathBuf::from(lines.next().unwrap());
@@ -52,20 +119,10 @@ fn child() {
             let status = engine.shutdown();
             assert_eq!(status.state, crate::sched::worker::EngineState::Stopped);
             assert_eq!(status.failure, None);
-            let record = DrainOutcomeRecord {
-                label: format!("{}:{identity}", std::process::id()),
-                complete: true,
-                ..Default::default()
-            };
+            let record = receipt_line(&format!("{}:{identity}", std::process::id()));
             let dir = receipt.parent().unwrap();
             let mut temp = tempfile::NamedTempFile::new_in(dir).unwrap();
-            write!(
-                temp,
-                "{}{}",
-                crate::family::kv_disk::DRAIN_OUTCOME_PREFIX,
-                serde_json::to_string(&record).unwrap()
-            )
-            .unwrap();
+            temp.write_all(record.as_bytes()).unwrap();
             temp.as_file().sync_all().unwrap();
             temp.persist_noclobber(&receipt).unwrap();
             std::fs::File::open(dir).unwrap().sync_all().unwrap();
