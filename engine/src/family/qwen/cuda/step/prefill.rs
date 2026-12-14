@@ -323,6 +323,13 @@ impl LoopStep<'_> {
                     output_norm: self.output_norm.range(0, h * F32)?,
                     head: self.head,
                     scratch: scratch_buf.range(0, scratch_buf.bytes())?,
+                    fixup: Some(
+                        self.rows
+                            .core
+                            .fixup
+                            .range(0, self.rows.core.fixup.bytes())?,
+                    ),
+                    softcap: None,
                     selected,
                     sampler_vocab,
                 },

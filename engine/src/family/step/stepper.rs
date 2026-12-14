@@ -217,6 +217,138 @@ pub(crate) fn select_largest_scratch_index(sizes: &[usize]) -> Option<usize> {
         .map(|(idx, _)| idx)
 }
 
+/// Environment switch selecting the batched LM-head projection precision for `POST /v1/score`.
+pub(crate) const SCORE_HEAD_PRECISION_ENV: &str = "FIFI_SCORE_HEAD_PRECISION";
+
+/// Resolved batched LM-head projection mode for `score_native_head_rows_batched`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScoreHeadPrecision {
+    /// Ampere INT8 Tensor Core `gemm_q_dense_native` (32-element FP32-scale `Q8_1`) on
+    /// `gemm_q`-served encodings, FP16-activation `gemm_dq` on remaining GGUF encodings
+    /// (`Q4_0`, `Q3_K`, `Q2_K`), and `matvec_native_invariant` on small/scratch-tight tiles.
+    GemmQ,
+    /// FP16-activation dequantizing Tensor Core `gemm_dq` (no `Q8_1` activation quantization) on
+    /// all supported GGUF encodings for `rows > MATVEC_ROWS`, with `matvec_native_invariant`
+    /// fallback on small or unsupported tiles.
+    GemmDq,
+    /// Rollback path: column-invariant `matvec_native_invariant` for every tile.
+    Matvec,
+}
+
+impl ScoreHeadPrecision {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::GemmQ => "gemm_q",
+            Self::GemmDq => "gemm_dq",
+            Self::Matvec => "matvec",
+        }
+    }
+}
+
+/// Authoritative resolution of [`SCORE_HEAD_PRECISION_ENV`] consumed identically by
+/// `GET /v1/system` (`numerical_policy`) and [`score_native_head_rows_batched`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResolvedScoreHeadPolicy {
+    pub(crate) mode: ScoreHeadPrecision,
+    pub(crate) origin: crate::capability::effective::Origin,
+}
+
+/// Resolves [`SCORE_HEAD_PRECISION_ENV`] against device compute capability `cc`.
+///
+/// - Unset: selects [`ScoreHeadPrecision::GemmQ`] automatically on independently qualified
+///   `sm_86` hardware and [`ScoreHeadPrecision::Matvec`] on other architectures until qualified.
+/// - Explicit `gemm_q` / `q8` / `1`: requires `sm_80+` (explicitly refused on `< sm_80`).
+/// - Explicit `gemm_dq` / `fp16` / `dq`: selects FP16-activation `gemm_dq`.
+/// - Explicit `matvec` / `0` / `off`: rolls back to `matvec_native_invariant` everywhere.
+/// - Any other value is malformed and explicitly refused (`BadRequest`).
+pub(crate) fn resolve_score_head_policy(
+    env: Option<&str>,
+    cc: Option<(u32, u32)>,
+) -> Result<ResolvedScoreHeadPolicy, EngError> {
+    use crate::capability::effective::Origin;
+    match env {
+        None => {
+            let mode = if cc == Some((8, 6)) {
+                ScoreHeadPrecision::GemmQ
+            } else {
+                ScoreHeadPrecision::Matvec
+            };
+            Ok(ResolvedScoreHeadPolicy {
+                mode,
+                origin: Origin::Default,
+            })
+        }
+        Some(raw) => {
+            let norm = raw.trim().to_ascii_lowercase();
+            let mode = match norm.as_str() {
+                "gemm_q" | "q8" | "1" => {
+                    if let Some(cap) = cc
+                        && cap < (8, 0)
+                    {
+                        return Err(EngError::BadRequest(format!(
+                            "{SCORE_HEAD_PRECISION_ENV}={raw} requires Ampere sm_80+, got sm_{}{}",
+                            cap.0, cap.1
+                        )));
+                    }
+                    ScoreHeadPrecision::GemmQ
+                }
+                "gemm_dq" | "fp16" | "dq" => ScoreHeadPrecision::GemmDq,
+                "matvec" | "0" | "off" => ScoreHeadPrecision::Matvec,
+                _ => {
+                    return Err(EngError::BadRequest(format!(
+                        "{SCORE_HEAD_PRECISION_ENV}: invalid value {raw:?}; expected one of \
+                         gemm_q, q8, 1, gemm_dq, fp16, dq, matvec, 0, off"
+                    )));
+                }
+            };
+            Ok(ResolvedScoreHeadPolicy {
+                mode,
+                origin: Origin::Environment,
+            })
+        }
+    }
+}
+
+fn read_score_head_env() -> Result<Option<String>, EngError> {
+    match std::env::var(SCORE_HEAD_PRECISION_ENV) {
+        Ok(val) => Ok(Some(val)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(EngError::BadRequest(format!(
+            "{SCORE_HEAD_PRECISION_ENV}: value is not valid UTF-8"
+        ))),
+    }
+}
+
+/// Returns the `GET /v1/system` [`EffectiveSetting`] row (`score_head_precision`) for the shared
+/// numerical-policy contract, refusing malformed values of [`SCORE_HEAD_PRECISION_ENV`].
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+pub(crate) fn effective_score_head_setting(
+    has_cuda_backend: bool,
+) -> Result<crate::capability::effective::EffectiveSetting, EngError> {
+    use crate::capability::effective::{EffectiveSetting, Origin};
+    let env = read_score_head_env()?;
+    if !has_cuda_backend {
+        if let Some(raw) = env.as_deref() {
+            let _ = resolve_score_head_policy(Some(raw), None)?;
+        }
+        return Ok(EffectiveSetting {
+            key: "score_head_precision",
+            value: ScoreHeadPrecision::Matvec.label().to_owned(),
+            origin: Origin::IgnoredOnThisBackend,
+        });
+    }
+    #[cfg(feature = "native-cuda")]
+    let cc = crate::kernels::cuda::first_device_compute_capability();
+    #[cfg(not(feature = "native-cuda"))]
+    let cc: Option<(u32, u32)> = None;
+    let resolved = resolve_score_head_policy(env.as_deref(), cc)?;
+    Ok(EffectiveSetting {
+        key: "score_head_precision",
+        value: resolved.mode.label().to_owned(),
+        origin: resolved.origin,
+    })
+}
+
 #[cfg(feature = "native-cuda")]
 pub(crate) struct BatchedNativeHead<'a> {
     pub(crate) ctx: &'a CudaContext,
@@ -227,6 +359,12 @@ pub(crate) struct BatchedNativeHead<'a> {
     pub(crate) output_norm: DeviceRange<'a>,
     pub(crate) head: &'a crate::kernels::cuda::NativeWeight,
     pub(crate) scratch: DeviceRange<'a>,
+    /// Optional caller-owned stream-K fixup buffer (e.g. `LoopStep`'s idle `core.fixup`). When
+    /// `None`, `score_native_head_rows_batched` slices fixup space out of `scratch` if it fits
+    /// without starving batched tile width.
+    pub(crate) fixup: Option<DeviceRange<'a>>,
+    /// Optional final logit softcap (`tanh(x / cap) * cap`) applied in place before reduction.
+    pub(crate) softcap: Option<f32>,
     pub(crate) selected: &'a [u32],
     pub(crate) sampler_vocab: usize,
 }
@@ -285,20 +423,61 @@ pub(crate) fn score_arena_native_head_rows(
         output_norm: output_norm.range(0, stride)?,
         head,
         scratch,
+        fixup: None,
+        softcap: None,
         selected,
         sampler_vocab,
     })
 }
 
+#[cfg(feature = "native-cuda")]
+fn apply_softcap_batched(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    logits: DeviceRange<'_>,
+    total_elems: usize,
+    cap: f32,
+) -> Result<(), EngError> {
+    const MAX_SOFTCAP_ELEMS: usize = 4_194_304;
+    let mut off = 0usize;
+    while off < total_elems {
+        let take = (total_elems - off).min(MAX_SOFTCAP_ELEMS);
+        ctx.softcap_in_place(stream, logits.slice(off * 4, take * 4)?, take, cap)?;
+        off += take;
+    }
+    Ok(())
+}
+
 /// Scores `m` contiguous hidden rows through a native block-quantized LM head using multi-row
-/// RMSNorm (`add_rmsnorm_q8`), column-invariant batched `matvec_native_invariant`, and parallel
-/// multi-CTA `row_score_batch_launch` entirely inside caller-owned `scratch` (zero per-chunk
-/// `cudaMalloc`). Returns `Ok(None)` without touching device state if `scratch` cannot fit at
-/// least one batched tile.
+/// RMSNorm (`add_rmsnorm_maybe_q8`), capability- and policy-selected batched projection
+/// (`gemm_q_dense_native`, `gemm_dq`, or column-invariant `matvec_native_invariant`), optional
+/// chunked `softcap_in_place`, and parallel multi-CTA `row_score_batch_launch` entirely inside
+/// caller-owned `scratch` (zero per-chunk `cudaMalloc`). Returns `Ok(None)` without touching
+/// device state if `scratch` cannot fit at least one batched tile.
 #[cfg(feature = "native-cuda")]
 pub(crate) fn score_native_head_rows_batched(
     args: BatchedNativeHead<'_>,
 ) -> Result<Option<Vec<CompactRow>>, EngError> {
+    let env = read_score_head_env()?;
+    let cc = args
+        .ctx
+        .device_attributes_cached()
+        .ok()
+        .map(|a| a.compute_capability);
+    let resolved = resolve_score_head_policy(env.as_deref(), cc)?;
+    score_native_head_rows_batched_mode(args, resolved.mode)
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) fn score_native_head_rows_batched_mode(
+    args: BatchedNativeHead<'_>,
+    mode: ScoreHeadPrecision,
+) -> Result<Option<Vec<CompactRow>>, EngError> {
+    use crate::family::step::rows::MATVEC_ROWS;
+    use crate::kernels::cuda::prefill::gemm_dq::GemmDqTypedCall;
+    use crate::kernels::cuda::prefill::gemm_q::{
+        self, GemmQDenseNativeCall, GemmQQuantizeCall, GemmQType, gemm_q_act_bytes,
+    };
     use crate::kernels::cuda::resident::{
         add_rmsnorm_q8::AddNormQ8Call, quantize_q8_1::q8_1_bytes,
     };
@@ -324,31 +503,82 @@ pub(crate) fn score_native_head_rows_batched(
     if compact_span >= avail {
         return Ok(None);
     }
-    let max_b = m.min(CudaContext::ROW_SCORE_BATCH_MAX);
-    let mut b = max_b;
-    while b >= 1 {
-        let fit = (|| -> Option<usize> {
-            let norm_span = align_up(b.checked_mul(row_bytes)?)?;
-            let q8_span = align_up(q8_1_bytes(args.d, b)?)?;
-            let logits_span = b.checked_mul(logits_row_bytes)?;
-            compact_span
-                .checked_add(norm_span)?
-                .checked_add(q8_span)?
-                .checked_add(logits_span)
-        })();
-        if fit.is_some_and(|need| need <= avail) {
-            break;
+    let gemm_q_serves = args.ctx.is_ampere().unwrap_or(false)
+        && GemmQType::of_prefill(args.head.quant()).is_some_and(|ty| {
+            ty.prefill_k_valid(args.ctx, args.head.k())
+                && ty
+                    .weight_bytes(args.head.n_rows(), args.head.k())
+                    .is_some_and(|need| args.head.buffer().bytes() >= need)
+        });
+    let gemm_dq_serves = gemm_q::dense_serves(args.ctx, args.head);
+    let (use_gemm_q, use_gemm_dq) = match mode {
+        ScoreHeadPrecision::GemmQ => (gemm_q_serves, !gemm_q_serves && gemm_dq_serves),
+        ScoreHeadPrecision::GemmDq => (false, gemm_dq_serves),
+        ScoreHeadPrecision::Matvec => (false, false),
+    };
+    let q8_cap_for = |rows: usize| -> Option<usize> {
+        let base = q8_1_bytes(args.d, rows)?;
+        if use_gemm_q {
+            let mmq = gemm_q_act_bytes(args.d, rows).ok()?;
+            Some(base.max(mmq))
+        } else {
+            Some(base)
         }
-        b /= 2;
-    }
-    if b == 0 {
+    };
+    let max_b = m.min(CudaContext::ROW_SCORE_BATCH_MAX);
+    let fit_batch = |extra_bytes: usize| -> usize {
+        let mut b = max_b;
+        while b >= 1 {
+            let fit = (|| -> Option<usize> {
+                let norm_span = align_up(b.checked_mul(row_bytes)?)?;
+                let q8_span = align_up(q8_cap_for(b)?)?;
+                let logits_span = b.checked_mul(logits_row_bytes)?;
+                compact_span
+                    .checked_add(extra_bytes)?
+                    .checked_add(norm_span)?
+                    .checked_add(q8_span)?
+                    .checked_add(logits_span)
+            })();
+            if fit.is_some_and(|need| need <= avail) {
+                return b;
+            }
+            b /= 2;
+        }
+        0
+    };
+    let b_plain = fit_batch(0);
+    if b_plain == 0 {
         return Ok(None);
     }
+    let (b, internal_fixup_span) = if use_gemm_q && args.fixup.is_none() && b_plain > MATVEC_ROWS {
+        if let Some(need) = args.ctx.gemm_q_fixup_bytes().ok().and_then(align_up) {
+            let b_with = fit_batch(need);
+            if b_with > MATVEC_ROWS && (b_with == b_plain || b_with >= 32) {
+                (b_with, need)
+            } else {
+                (b_plain, 0)
+            }
+        } else {
+            (b_plain, 0)
+        }
+    } else {
+        (b_plain, 0)
+    };
     let compact_out = args.scratch.slice(0, m * 60)?;
-    let norm_off = compact_span;
+    let fixup_off = compact_span;
+    let fixup_range = if !use_gemm_q {
+        None
+    } else if let Some(ext) = args.fixup {
+        Some(ext)
+    } else if internal_fixup_span > 0 {
+        Some(args.scratch.slice(fixup_off, internal_fixup_span)?)
+    } else {
+        None
+    };
+    let norm_off = fixup_off + internal_fixup_span;
     let norm_span = align_up(b * row_bytes).expect("checked");
     let q8_off = norm_off + norm_span;
-    let q8_span = align_up(q8_1_bytes(args.d, b).expect("checked")).expect("checked");
+    let q8_span = align_up(q8_cap_for(b).expect("checked")).expect("checked");
     let logits_off = q8_off + q8_span;
 
     for off in (0..m).step_by(b) {
@@ -359,7 +589,9 @@ pub(crate) fn score_native_head_rows_batched(
             .ok_or_else(|| EngError::BadRequest("score: q8 batch overflows bytes".into()))?;
         let q8_slice = args.scratch.slice(q8_off, q8_bytes)?;
         let logits_slice = args.scratch.slice(logits_off, take * logits_row_bytes)?;
-        args.ctx.add_rmsnorm_q8(
+        let will_gemm_q = take > MATVEC_ROWS && fixup_range.is_some();
+        let will_gemm_dq = !will_gemm_q && take > MATVEC_ROWS && use_gemm_dq;
+        args.ctx.add_rmsnorm_maybe_q8(
             args.stream,
             AddNormQ8Call {
                 n: args.d,
@@ -371,9 +603,66 @@ pub(crate) fn score_native_head_rows_batched(
                 q8: q8_slice,
                 rows: take,
             },
+            will_gemm_q || will_gemm_dq,
         )?;
-        args.ctx
-            .matvec_native_invariant(args.stream, args.head, q8_slice, logits_slice, take)?;
+        if will_gemm_q && let Some(fixup) = fixup_range {
+            let mmq_q8 = args
+                .scratch
+                .slice(q8_off, gemm_q_act_bytes(args.d, take)?)?;
+            args.ctx.gemm_q_quantize(
+                args.stream,
+                GemmQQuantizeCall {
+                    k: args.d,
+                    row_stride: args.d,
+                    m: take,
+                    x: norm_slice,
+                    y: mmq_q8,
+                },
+            )?;
+            args.ctx.gemm_q_dense_native(
+                args.stream,
+                GemmQDenseNativeCall {
+                    weight: args.head,
+                    w_seg: None,
+                    m: take,
+                    q8_1: mmq_q8,
+                    dst: logits_slice,
+                    ld: vocab,
+                    col_off: 0,
+                    fixup,
+                },
+            )?;
+        } else if will_gemm_dq {
+            let w_row_bytes = args.head.quant().weight_bytes(1, args.d).ok_or_else(|| {
+                EngError::BadRequest("score: batched head weight size overflows".into())
+            })?;
+            args.ctx.gemm_dq(
+                args.stream,
+                args.head.quant(),
+                GemmDqTypedCall {
+                    w: args.head.buffer().range(0, vocab * w_row_bytes)?,
+                    x: norm_slice,
+                    y: logits_slice,
+                    k: args.d,
+                    rows: vocab,
+                    ncols: take,
+                    x_col_stride: args.d,
+                    y_col_stride: vocab,
+                    x_f32: true,
+                },
+            )?;
+        } else {
+            args.ctx.matvec_native_invariant(
+                args.stream,
+                args.head,
+                q8_slice,
+                logits_slice,
+                take,
+            )?;
+        }
+        if let Some(cap) = args.softcap {
+            apply_softcap_batched(args.ctx, args.stream, logits_slice, take * vocab, cap)?;
+        }
         args.ctx.row_score_batch_launch(
             args.stream,
             logits_slice,
@@ -1737,6 +2026,71 @@ mod tests {
             Some(0)
         );
     }
+
+    #[test]
+    fn score_head_policy_resolves_capability_defaults_explicit_overrides_and_refuses_malformed() {
+        use crate::capability::effective::Origin;
+
+        // Unset auto-enables GemmQ only on independently qualified sm_86; other CCs stay Matvec.
+        let sm86 = resolve_score_head_policy(None, Some((8, 6))).expect("sm86 auto");
+        assert_eq!(
+            sm86,
+            ResolvedScoreHeadPolicy {
+                mode: ScoreHeadPrecision::GemmQ,
+                origin: Origin::Default,
+            }
+        );
+        for cc in [Some((8, 9)), Some((8, 0)), Some((7, 5)), None] {
+            let got = resolve_score_head_policy(None, cc).expect("non-sm86 auto");
+            assert_eq!(
+                got,
+                ResolvedScoreHeadPolicy {
+                    mode: ScoreHeadPrecision::Matvec,
+                    origin: Origin::Default,
+                },
+                "cc={cc:?} must stay on Matvec until independently qualified"
+            );
+        }
+
+        // Explicit opt-in and rollback tokens.
+        for raw in ["gemm_q", "Q8", " 1 "] {
+            let got = resolve_score_head_policy(Some(raw), Some((8, 9))).expect("opt-in sm89");
+            assert_eq!(got.mode, ScoreHeadPrecision::GemmQ);
+            assert_eq!(got.origin, Origin::Environment);
+        }
+        for raw in ["gemm_dq", "FP16", "dq"] {
+            let got = resolve_score_head_policy(Some(raw), Some((7, 5))).expect("gemm_dq");
+            assert_eq!(got.mode, ScoreHeadPrecision::GemmDq);
+            assert_eq!(got.origin, Origin::Environment);
+        }
+        for raw in ["matvec", "0", "OFF"] {
+            let got = resolve_score_head_policy(Some(raw), Some((8, 6))).expect("rollback");
+            assert_eq!(got.mode, ScoreHeadPrecision::Matvec);
+            assert_eq!(got.origin, Origin::Environment);
+        }
+
+        // Explicit gemm_q on pre-Ampere hardware is refused rather than silently downgraded.
+        assert!(resolve_score_head_policy(Some("gemm_q"), Some((7, 5))).is_err());
+
+        // Malformed values are explicitly refused.
+        for bad in ["", "   ", "fp8", "auto", "true"] {
+            assert!(
+                resolve_score_head_policy(Some(bad), Some((8, 6))).is_err(),
+                "malformed {bad:?} must be refused"
+            );
+        }
+
+        // EffectiveSetting surfaces into shared numerical_policy_from_system_engine automatically.
+        let engine_json = serde_json::json!({
+            "settings": [{
+                "key": "score_head_precision",
+                "value": ScoreHeadPrecision::GemmDq.label(),
+                "origin": "environment"
+            }]
+        });
+        let policy = crate::eval::provenance::numerical_policy_from_system_engine(&engine_json);
+        assert_eq!(policy["score_head_precision"], "gemm_dq");
+    }
 }
 
 #[cfg(all(test, feature = "native-cuda"))]
@@ -1911,5 +2265,572 @@ mod compact_device_tests {
         }
         let per_row = began.elapsed().as_secs_f64() * 1e3 / 100.0;
         eprintln!("compact row reduction + 60 B readback + sync: {per_row:.4} ms/row");
+    }
+
+    fn synth_native_weights(
+        quant: crate::kernels::cuda::resident::matvec_q::QuantType,
+        vocab: usize,
+        d: usize,
+        seed: u64,
+    ) -> (Vec<u8>, crate::weights::GgufType) {
+        use crate::kernels::cuda::resident::matvec_q::QuantType;
+        use crate::weights::GgufType;
+        let gguf = match quant {
+            QuantType::Q6K => GgufType::Q6K,
+            QuantType::Q5K => GgufType::Q5K,
+            QuantType::Q4K => GgufType::Q4K,
+            QuantType::Q80 => GgufType::Q80,
+            QuantType::Q50 => GgufType::Q50,
+            QuantType::Q40 => GgufType::Q40,
+            QuantType::Q3K => GgufType::Q3K,
+            QuantType::Iq4Xs => GgufType::Iq4Xs,
+            QuantType::Iq4Nl => GgufType::Iq4Nl,
+            QuantType::Iq3Xxs => GgufType::Iq3Xxs,
+            QuantType::Iq2S => GgufType::Iq2S,
+            other => panic!("unsupported test quant {other:?}"),
+        };
+        let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut next = || -> u64 {
+            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let bvals = quant.block_size();
+        let bbytes = quant.block_bytes();
+        let blocks = vocab * (d / bvals);
+        let mut out = vec![0u8; blocks * bbytes];
+        for blk in 0..blocks {
+            let slice = &mut out[blk * bbytes..(blk + 1) * bbytes];
+            for byte in slice.iter_mut() {
+                *byte = (next() & 0xff) as u8;
+            }
+            let d_bits: u16 = 0x1000 + ((next() % 0x0801) as u16);
+            let dmin_bits: u16 = 0x0e00 + ((next() % 0x0601) as u16);
+            match quant {
+                QuantType::Q6K => {
+                    for sc in &mut slice[192..208] {
+                        let v = ((next() % 31) as i8) - 15;
+                        *sc = v as u8;
+                    }
+                    slice[208..210].copy_from_slice(&d_bits.to_le_bytes());
+                }
+                QuantType::Q3K => {
+                    slice[108..110].copy_from_slice(&d_bits.to_le_bytes());
+                }
+                QuantType::Q4K | QuantType::Q5K => {
+                    slice[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                    slice[2..4].copy_from_slice(&dmin_bits.to_le_bytes());
+                }
+                _ => {
+                    slice[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                }
+            }
+        }
+        (out, gguf)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reference_fp64_scores(
+        hidden: &[f32],
+        norm_weight: &[f32],
+        eps: f32,
+        w_deq: &[f32],
+        d: usize,
+        sampler_vocab: usize,
+        selected: &[u32],
+        softcap: Option<f32>,
+    ) -> Vec<CompactRow> {
+        let mut rows = Vec::with_capacity(selected.len());
+        for (r, &sel) in selected.iter().enumerate() {
+            let h = &hidden[r * d..(r + 1) * d];
+            let sum_sq: f64 = h.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            let rstd = (sum_sq / (d as f64) + f64::from(eps)).sqrt().recip();
+            let norm: Vec<f64> = h
+                .iter()
+                .zip(norm_weight)
+                .map(|(&hv, &wv)| f64::from(hv) * rstd * f64::from(wv))
+                .collect();
+            let mut logits_f64 = vec![0.0f64; sampler_vocab];
+            for (v, slot) in logits_f64.iter_mut().enumerate() {
+                let wrow = &w_deq[v * d..(v + 1) * d];
+                let mut dot: f64 = wrow
+                    .iter()
+                    .zip(&norm)
+                    .map(|(&wv, &xv)| f64::from(wv) * xv)
+                    .sum();
+                if let Some(cap) = softcap {
+                    let c = f64::from(cap);
+                    dot = (dot / c).tanh() * c;
+                }
+                *slot = dot;
+            }
+            let max_l = logits_f64.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut sum_exp = 0.0f64;
+            let mut sum_l_exp = 0.0f64;
+            for &l in &logits_f64 {
+                let e = (l - max_l).exp();
+                sum_exp += e;
+                sum_l_exp += (l - max_l) * e;
+            }
+            let lse = max_l + sum_exp.ln();
+            let entropy = sum_exp.ln() - sum_l_exp / sum_exp;
+            let selected_logprob = logits_f64[sel as usize] - lse;
+            let mut top: Vec<(u32, f64)> = logits_f64
+                .iter()
+                .enumerate()
+                .map(|(i, &l)| (i as u32, l - lse))
+                .collect();
+            top.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            rows.push(CompactRow {
+                selected_logprob,
+                entropy,
+                argmax: top[0].0,
+                runner_up: top[1].0,
+                margin: top[0].1 - top[1].1,
+                top: top
+                    .into_iter()
+                    .take(5)
+                    .map(|(token, logprob)| crate::family::scoring::TopLogprob { token, logprob })
+                    .collect(),
+            });
+        }
+        rows
+    }
+
+    fn compare_rows(a: &[CompactRow], b: &[CompactRow]) -> (f64, f64, usize) {
+        assert_eq!(a.len(), b.len());
+        let mut max_lp = 0.0f64;
+        let mut max_ent = 0.0f64;
+        let mut argmax_eq = 0usize;
+        for (ra, rb) in a.iter().zip(b) {
+            max_lp = max_lp.max((ra.selected_logprob - rb.selected_logprob).abs());
+            max_ent = max_ent.max((ra.entropy - rb.entropy).abs());
+            if ra.argmax == rb.argmax {
+                argmax_eq += 1;
+            }
+        }
+        (max_lp, max_ent, argmax_eq)
+    }
+
+    #[test]
+    fn batched_head_accuracy_vs_fp64_reference_across_encodings() {
+        use crate::kernels::cuda::NativeWeight;
+        use crate::kernels::cuda::prefill::gemm_q::GemmQType;
+        use crate::kernels::cuda::resident::matvec_q::QuantType;
+        if !crate::kernels::cuda::device_present("batched_head_accuracy_vs_fp64") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda context");
+        if !ctx.is_ampere().unwrap_or(false) {
+            return;
+        }
+        let stream = ctx.stream().expect("cuda stream");
+        let d = 2048usize;
+        let vocab = 1024usize;
+        let sampler_vocab = 1000usize;
+        let m = 25usize;
+        let eps = 1e-6f32;
+
+        let mut s = 0xfeed_face_cafe_beefu64;
+        let mut next_f = || -> f32 {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((s >> 40) as f32) / ((1u32 << 24) as f32);
+            (u - 0.5) * 4.0
+        };
+        let mut hidden_f32 = vec![0.0f32; m * d];
+        for (i, v) in hidden_f32.iter_mut().enumerate() {
+            let base = next_f();
+            *v = if i % 97 == 0 { base * 6.0 } else { base };
+        }
+        let norm_w_f32: Vec<f32> = (0..d)
+            .map(|i| 1.0 + 0.25 * ((i as f32) * 0.017).sin())
+            .collect();
+        let selected: Vec<u32> = (0..m)
+            .map(|r| ((r * 37 + 13) % sampler_vocab) as u32)
+            .collect();
+        let to_bytes = |vals: &[f32]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b
+        };
+        let hidden_buf = ctx.upload(&to_bytes(&hidden_f32)).expect("hidden");
+        let norm_w_buf = ctx.upload(&to_bytes(&norm_w_f32)).expect("norm_w");
+        let scratch_buf = ctx.allocate(16 * 1024 * 1024).expect("scratch");
+        let fixup_bytes = ctx.gemm_q_fixup_bytes().expect("fixup bytes");
+        let fixup_buf = ctx.allocate(fixup_bytes).expect("fixup");
+
+        for (idx, &quant) in [
+            QuantType::Q6K,
+            QuantType::Q5K,
+            QuantType::Q4K,
+            QuantType::Q80,
+            QuantType::Q50,
+            QuantType::Q40,
+            QuantType::Q3K,
+            QuantType::Iq4Xs,
+            QuantType::Iq4Nl,
+            QuantType::Iq3Xxs,
+            QuantType::Iq2S,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (w_bytes, gguf) = synth_native_weights(quant, vocab, d, 0x100 + idx as u64);
+            let w_deq = crate::weights::dequantize(gguf, &w_bytes).expect("dequantize");
+            let fp64 = reference_fp64_scores(
+                &hidden_f32,
+                &norm_w_f32,
+                eps,
+                &w_deq,
+                d,
+                sampler_vocab,
+                &selected,
+                None,
+            );
+            let w_buf = ctx.upload(&w_bytes).expect("weight upload");
+            let head = NativeWeight::from_buffer(w_buf, quant, d, vocab, None).expect("head");
+            let run_mode = |mode: ScoreHeadPrecision| -> Vec<CompactRow> {
+                score_native_head_rows_batched_mode(
+                    BatchedNativeHead {
+                        ctx: &ctx,
+                        stream: &stream,
+                        hidden: hidden_buf.range(0, hidden_buf.bytes()).expect("h"),
+                        d,
+                        eps,
+                        output_norm: norm_w_buf.range(0, norm_w_buf.bytes()).expect("nw"),
+                        head: &head,
+                        scratch: scratch_buf.range(0, scratch_buf.bytes()).expect("sc"),
+                        fixup: Some(fixup_buf.range(0, fixup_bytes).expect("fx")),
+                        softcap: None,
+                        selected: &selected,
+                        sampler_vocab,
+                    },
+                    mode,
+                )
+                .expect("batched score")
+                .expect("scratch fits")
+            };
+
+            let mv = run_mode(ScoreHeadPrecision::Matvec);
+            let (mv_lp, _, _) = compare_rows(&mv, &fp64);
+            let dq = run_mode(ScoreHeadPrecision::GemmDq);
+            let (dq_lp, _, dq_am) = compare_rows(&dq, &fp64);
+            assert!(
+                dq_lp <= mv_lp.max(0.02),
+                "{quant:?}: GemmDq vs FP64 ({dq_lp}) exceeded Matvec vs FP64 ({mv_lp})"
+            );
+            assert_eq!(dq_am, m, "{quant:?}: GemmDq argmax matched {dq_am}/{m}");
+            if GemmQType::of_prefill(quant).is_some() {
+                let gq = run_mode(ScoreHeadPrecision::GemmQ);
+                let (gq_lp, _, _) = compare_rows(&gq, &fp64);
+                assert!(
+                    gq_lp <= mv_lp.max(0.02) * 1.5,
+                    "{quant:?}: GemmQ vs FP64 ({gq_lp}) > 1.5x Matvec vs FP64 ({mv_lp})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn batched_head_geometries_softcap_scratch_limits_and_fixup_modes() {
+        use crate::kernels::cuda::NativeWeight;
+        use crate::kernels::cuda::resident::matvec_q::QuantType;
+        if !crate::kernels::cuda::device_present("batched_head_geometries") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda context");
+        if !ctx.is_ampere().unwrap_or(false) {
+            return;
+        }
+        let stream = ctx.stream().expect("cuda stream");
+        let d = 512usize;
+        let vocab = 1024usize;
+        let sampler_vocab = 990usize;
+        let max_m = 128usize;
+        let eps = 1e-6f32;
+
+        let hidden_f32: Vec<f32> = (0..max_m * d)
+            .map(|i| ((i as f32) * 0.13).sin() * 1.5)
+            .collect();
+        let norm_w_f32: Vec<f32> = (0..d)
+            .map(|i| 0.8 + 0.3 * ((i as f32) * 0.05).cos())
+            .collect();
+        let selected_all: Vec<u32> = (0..max_m)
+            .map(|r| ((r * 29 + 5) % sampler_vocab) as u32)
+            .collect();
+
+        let (w_bytes, gguf) = synth_native_weights(QuantType::Q6K, vocab, d, 0x777);
+        let w_deq = crate::weights::dequantize(gguf, &w_bytes).expect("dequantize");
+        let to_bytes = |vals: &[f32]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b
+        };
+        let hidden_buf = ctx.upload(&to_bytes(&hidden_f32)).expect("hidden");
+        let norm_w_buf = ctx.upload(&to_bytes(&norm_w_f32)).expect("norm_w");
+        let w_buf = ctx.upload(&w_bytes).expect("weights");
+        let head = NativeWeight::from_buffer(w_buf, QuantType::Q6K, d, vocab, None).expect("head");
+        let big_scratch = ctx.allocate(16 * 1024 * 1024).expect("big scratch");
+        let fixup_bytes = ctx.gemm_q_fixup_bytes().expect("fixup bytes");
+        let fixup_buf = ctx.allocate(fixup_bytes).expect("fixup");
+
+        for &m in &[1usize, 4, 8, 9, 13, 16, 32, 64, 70, 76, 128] {
+            let sel = &selected_all[..m];
+            let fp64 = reference_fp64_scores(
+                &hidden_f32[..m * d],
+                &norm_w_f32,
+                eps,
+                &w_deq,
+                d,
+                sampler_vocab,
+                sel,
+                None,
+            );
+            let run = |mode: ScoreHeadPrecision,
+                       scratch: DeviceRange<'_>,
+                       fixup: Option<DeviceRange<'_>>,
+                       softcap: Option<f32>| {
+                score_native_head_rows_batched_mode(
+                    BatchedNativeHead {
+                        ctx: &ctx,
+                        stream: &stream,
+                        hidden: hidden_buf.range(0, m * d * 4).expect("h"),
+                        d,
+                        eps,
+                        output_norm: norm_w_buf.range(0, d * 4).expect("nw"),
+                        head: &head,
+                        scratch,
+                        fixup,
+                        softcap,
+                        selected: sel,
+                        sampler_vocab,
+                    },
+                    mode,
+                )
+            };
+            let mv = run(
+                ScoreHeadPrecision::Matvec,
+                big_scratch.range(0, big_scratch.bytes()).unwrap(),
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            let ext = run(
+                ScoreHeadPrecision::GemmQ,
+                big_scratch.range(0, big_scratch.bytes()).unwrap(),
+                Some(fixup_buf.range(0, fixup_bytes).unwrap()),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            let int = run(
+                ScoreHeadPrecision::GemmQ,
+                big_scratch.range(0, big_scratch.bytes()).unwrap(),
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            for (r, (a, b)) in ext.iter().zip(&int).enumerate() {
+                assert_eq!(
+                    a.selected_logprob.to_bits(),
+                    b.selected_logprob.to_bits(),
+                    "m={m} row={r}: ext vs int fixup logprob mismatch"
+                );
+                assert_eq!(
+                    a.entropy.to_bits(),
+                    b.entropy.to_bits(),
+                    "m={m} row={r}: ext vs int fixup entropy mismatch"
+                );
+            }
+            if m <= crate::family::step::rows::MATVEC_ROWS {
+                for (r, (a, b)) in ext.iter().zip(&mv).enumerate() {
+                    assert_eq!(
+                        a.selected_logprob.to_bits(),
+                        b.selected_logprob.to_bits(),
+                        "m={m} row={r}: small batch diverged from Matvec"
+                    );
+                }
+            } else {
+                let (lp_f64, ent_f64, am_f64) = compare_rows(&ext, &fp64);
+                let (mv_f64, mv_ent_f64, _) = compare_rows(&mv, &fp64);
+                assert!(lp_f64 <= mv_f64.max(0.02) * 1.5);
+                assert!(ent_f64 <= mv_ent_f64.max(0.02) * 1.5);
+                assert_eq!(am_f64, m);
+            }
+        }
+
+        // Verify softcap parity against exact FP64 softcap reference on GemmDq and GemmQ.
+        let m_cap = 16usize;
+        let sel_cap = &selected_all[..m_cap];
+        let fp64_cap = reference_fp64_scores(
+            &hidden_f32[..m_cap * d],
+            &norm_w_f32,
+            eps,
+            &w_deq,
+            d,
+            sampler_vocab,
+            sel_cap,
+            Some(30.0),
+        );
+        let dq_cap = score_native_head_rows_batched_mode(
+            BatchedNativeHead {
+                ctx: &ctx,
+                stream: &stream,
+                hidden: hidden_buf.range(0, m_cap * d * 4).unwrap(),
+                d,
+                eps,
+                output_norm: norm_w_buf.range(0, d * 4).unwrap(),
+                head: &head,
+                scratch: big_scratch.range(0, big_scratch.bytes()).unwrap(),
+                fixup: None,
+                softcap: Some(30.0),
+                selected: sel_cap,
+                sampler_vocab,
+            },
+            ScoreHeadPrecision::GemmDq,
+        )
+        .unwrap()
+        .unwrap();
+        let (cap_lp, cap_ent, cap_am) = compare_rows(&dq_cap, &fp64_cap);
+        assert!(cap_lp < 5e-3, "softcap GemmDq lp delta {cap_lp}");
+        assert!(cap_ent < 5e-3, "softcap GemmDq ent delta {cap_ent}");
+        assert_eq!(cap_am, m_cap);
+        if ctx.is_ampere().unwrap_or(false) {
+            let gq_cap = score_native_head_rows_batched_mode(
+                BatchedNativeHead {
+                    ctx: &ctx,
+                    stream: &stream,
+                    hidden: hidden_buf.range(0, m_cap * d * 4).unwrap(),
+                    d,
+                    eps,
+                    output_norm: norm_w_buf.range(0, d * 4).unwrap(),
+                    head: &head,
+                    scratch: big_scratch.range(0, big_scratch.bytes()).unwrap(),
+                    fixup: None,
+                    softcap: Some(30.0),
+                    selected: sel_cap,
+                    sampler_vocab,
+                },
+                ScoreHeadPrecision::GemmQ,
+            )
+            .unwrap()
+            .unwrap();
+            let mv_cap = score_native_head_rows_batched_mode(
+                BatchedNativeHead {
+                    ctx: &ctx,
+                    stream: &stream,
+                    hidden: hidden_buf.range(0, m_cap * d * 4).unwrap(),
+                    d,
+                    eps,
+                    output_norm: norm_w_buf.range(0, d * 4).unwrap(),
+                    head: &head,
+                    scratch: big_scratch.range(0, big_scratch.bytes()).unwrap(),
+                    fixup: None,
+                    softcap: Some(30.0),
+                    selected: sel_cap,
+                    sampler_vocab,
+                },
+                ScoreHeadPrecision::Matvec,
+            )
+            .unwrap()
+            .unwrap();
+            let (mv_lp, _, _) = compare_rows(&mv_cap, &fp64_cap);
+            let (gq_mv_lp, gq_mv_ent, gq_mv_am) = compare_rows(&gq_cap, &mv_cap);
+            let (gq_lp, gq_ent, gq_am) = compare_rows(&gq_cap, &fp64_cap);
+            assert!(
+                gq_mv_lp < 2e-2,
+                "softcap GemmQ vs Matvec lp delta {gq_mv_lp}"
+            );
+            assert!(
+                gq_mv_ent < 2e-2,
+                "softcap GemmQ vs Matvec ent delta {gq_mv_ent}"
+            );
+            assert_eq!(gq_mv_am, m_cap);
+            assert!(
+                gq_lp < 1e-1 && gq_lp <= mv_lp + 2e-2,
+                "softcap GemmQ lp delta {gq_lp} vs Matvec {mv_lp}"
+            );
+            assert!(gq_ent < 5e-2, "softcap GemmQ ent delta {gq_ent}");
+            assert_eq!(gq_am, m_cap);
+        }
+
+        // Tight scratch fallback: tiny scratch returns Ok(None); 1-row scratch falls back to Matvec.
+        let tiny_scratch = ctx.allocate(2048).expect("tiny");
+        let none_res = score_native_head_rows_batched_mode(
+            BatchedNativeHead {
+                ctx: &ctx,
+                stream: &stream,
+                hidden: hidden_buf.range(0, m_cap * d * 4).unwrap(),
+                d,
+                eps,
+                output_norm: norm_w_buf.range(0, d * 4).unwrap(),
+                head: &head,
+                scratch: tiny_scratch.range(0, tiny_scratch.bytes()).unwrap(),
+                fixup: None,
+                softcap: None,
+                selected: sel_cap,
+                sampler_vocab,
+            },
+            ScoreHeadPrecision::GemmQ,
+        )
+        .expect("tiny scratch Ok(None)");
+        assert!(none_res.is_none());
+
+        let small_scratch = ctx.allocate(16 * 1024).expect("small");
+        let small_res = score_native_head_rows_batched_mode(
+            BatchedNativeHead {
+                ctx: &ctx,
+                stream: &stream,
+                hidden: hidden_buf.range(0, m_cap * d * 4).unwrap(),
+                d,
+                eps,
+                output_norm: norm_w_buf.range(0, d * 4).unwrap(),
+                head: &head,
+                scratch: small_scratch.range(0, small_scratch.bytes()).unwrap(),
+                fixup: None,
+                softcap: None,
+                selected: sel_cap,
+                sampler_vocab,
+            },
+            ScoreHeadPrecision::GemmQ,
+        )
+        .unwrap()
+        .unwrap();
+        let mv_ref = score_native_head_rows_batched_mode(
+            BatchedNativeHead {
+                ctx: &ctx,
+                stream: &stream,
+                hidden: hidden_buf.range(0, m_cap * d * 4).unwrap(),
+                d,
+                eps,
+                output_norm: norm_w_buf.range(0, d * 4).unwrap(),
+                head: &head,
+                scratch: big_scratch.range(0, big_scratch.bytes()).unwrap(),
+                fixup: None,
+                softcap: None,
+                selected: sel_cap,
+                sampler_vocab,
+            },
+            ScoreHeadPrecision::Matvec,
+        )
+        .unwrap()
+        .unwrap();
+        for (r, (a, b)) in small_res.iter().zip(&mv_ref).enumerate() {
+            assert_eq!(
+                a.selected_logprob.to_bits(),
+                b.selected_logprob.to_bits(),
+                "tight scratch row={r} must match Matvec bit-identically"
+            );
+        }
     }
 }

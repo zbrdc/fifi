@@ -375,6 +375,14 @@ pub(crate) fn device_is_discrete_ampere_or_newer() -> Result<bool, EngError> {
     Ok(attrs.compute_capability.0 >= 8)
 }
 
+/// Non-latching compute capability query for device 0, used by configuration disclosure
+/// (`GET /v1/system` effective settings) without acquiring an adapter lease.
+pub(crate) fn first_device_compute_capability() -> Option<(u32, u32)> {
+    native::device_info::device_attributes()
+        .ok()
+        .map(|attrs| attrs.compute_capability)
+}
+
 /// Free and total bytes of the first device, from `cudaMemGetInfo`, for
 /// short-lived diagnostic processes (`fifisrv doctor` / `check`). Like
 /// every query here, a native failure latches the backend terminal for the

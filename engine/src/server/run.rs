@@ -702,6 +702,20 @@ pub(crate) fn start_one(
             },
         )
     };
+    #[cfg(feature = "native-cuda")]
+    let score_head_setting = if config.family != "fake" {
+        Some(
+            crate::family::step::stepper::effective_score_head_setting(true).map_err(|error| {
+                StartupError(format!(
+                    "engine {} failed to start: {}",
+                    config.id,
+                    describe(&error)
+                ))
+            })?,
+        )
+    } else {
+        None
+    };
     let StartedEngine {
         engine,
         mut bundle,
@@ -793,6 +807,10 @@ pub(crate) fn start_one(
             crate::capability::effective::Origin::Default
         },
     });
+    #[cfg(feature = "native-cuda")]
+    if let Some(setting) = score_head_setting {
+        effective.push(setting);
+    }
     // The instance identity is minted once, here, where the configured id is known.
     engine.handle().name_instance(&config.id);
     let entry = EngineEntry {

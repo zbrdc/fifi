@@ -859,7 +859,7 @@ pub(crate) const VERIFY_WINDOW_ROWS: usize = 8;
 /// The most rows the matvec takes for rows that land back to back. From 5 to 8 rows the rows
 /// that land apart take the batched product: the matvec for those too measured slower.
 #[cfg(feature = "native-cuda")]
-const MATVEC_ROWS: usize = 8;
+pub(crate) const MATVEC_ROWS: usize = 8;
 
 /// Width from which a row's norm takes the wide block, and the most rows of a chunk that do: a
 /// few rows then norm with the bits of a one-row step, and faster than in the narrow block.
