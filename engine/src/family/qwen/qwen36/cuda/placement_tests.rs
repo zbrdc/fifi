@@ -702,6 +702,7 @@ fn checkpoint_placement_matches_the_two_card_manifest_at_256k() {
         &uniform_routes(2, RingTransport::HostStaged),
         &model.weights,
         &uploads,
+        None,
     )
     .unwrap();
     use super::step_plan::{KernelScratch, StepPlan};
@@ -888,6 +889,7 @@ fn physical_checkpoint_capacity_matrix() {
             &uniform_routes(2, RingTransport::HostStaged),
             &model.weights,
             &uploads,
+            None,
         )
         .unwrap();
         println!(

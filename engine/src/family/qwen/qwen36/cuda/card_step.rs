@@ -80,7 +80,8 @@ fn card_yarn(dims: &StepDims) -> Result<Option<crate::family::yarn_policy::YarnP
 
 impl CardStack {
     /// Eager unchunked placement only. Preserve both loader and post-load floors;
-    /// include rotary tables but no runtime replacements.
+    /// include rotary tables and optionally one bounded resident replacement.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn startup_demand(
         dims: &StepDims,
         options: &StepOptions,
@@ -89,6 +90,7 @@ impl CardStack {
         routes: &[Vec<LinkTransport>],
         weights: &crate::weights::GgufWeights,
         uploads: &[crate::family::project::cuda::CardUploadPlan],
+        grow_to: Option<usize>,
     ) -> Result<crate::family::project::cuda::startup::StartupDemand, EngError> {
         use crate::family::decode_step::state_layout::StateLayout;
         use crate::family::project::cuda::{
@@ -123,7 +125,18 @@ impl CardStack {
                     key: &keys[i],
                     arena: plan.plan(),
                     state: StateLayout::new_with_kv_heads(dims, options, heads)?,
-                    next_state: None,
+                    next_state: grow_to
+                        .map(|context_tokens| {
+                            StateLayout::new_with_kv_heads(
+                                dims,
+                                &StepOptions {
+                                    context_tokens,
+                                    ..*options
+                                },
+                                heads,
+                            )
+                        })
+                        .transpose()?,
                     workspace_call: None,
                     free_floor,
                     upload: &uploads[i],

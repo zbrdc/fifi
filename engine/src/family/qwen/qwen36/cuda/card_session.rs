@@ -83,6 +83,8 @@ pub(crate) struct CardSession {
     vocab: usize,
     eps: f32,
     context_limit: usize,
+    #[cfg(all(test, target_os = "linux"))]
+    growth: Option<(StepDims, StepOptions)>,
     poisoned: bool,
     /// The least free VRAM seen on any card while serving (a throttled reading).
     marks: crate::family::mem::fill::FreeMarks,
@@ -319,6 +321,8 @@ impl CardSession {
             vocab,
             eps: dims.shape.eps,
             context_limit,
+            #[cfg(all(test, target_os = "linux"))]
+            growth: None,
             poisoned: false,
             marks: crate::family::mem::fill::FreeMarks::default(),
             skip_prefill_head: std::env::var_os("Q36_P2P_SKIP_PREFILL_HEAD")
@@ -500,6 +504,77 @@ impl CardSession {
             .collect()
     }
 
+    // Only the isolated worker fixture reserves this two-size transition.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn arm_growth(&mut self, dims: &StepDims, next: StepOptions) {
+        assert!(self.chunk.is_none() && self.growth.is_none());
+        assert!(next.context_tokens > self.context_limit);
+        self.context_limit = next.context_tokens;
+        self.growth = Some((dims.clone(), next));
+    }
+
+    /// Build all shards on their own streams. A refusal drops only unpublished
+    /// replacements. Funded `grown` synchronizes the copy before returning.
+    #[cfg(all(test, target_os = "linux"))]
+    fn grow_shards(&mut self) -> Result<(), EngError> {
+        let (dims, next) = self.growth.as_ref().expect("armed growth");
+        let mut replacements = Vec::with_capacity(self.sequence.states.len());
+        for (i, old) in self.sequence.states.iter().enumerate() {
+            if old.tokens() != self.sequence.fed || old.layout().kv.capacity != self.sequence.fed {
+                return Err(EngError::MemoryPlan(
+                    "unmatched CUDA growth boundary".into(),
+                ));
+            }
+            let new = old.grown(
+                &self.stack.contexts()[i],
+                &self.stack.streams()[i],
+                dims,
+                next,
+            )?;
+            new.bind_resource_ledger(self.stack.state_ledger(i));
+            replacements.push(new);
+        }
+        self.sequence.states = replacements;
+        self.sequence.full_params_next = true;
+        self.growth = None;
+        Ok(())
+    }
+
+    // Negative control: withhold one byte on the peer, after startup grants
+    // were settled. The lead must roll back, then fit the exact same retry.
+    #[cfg(all(test, target_os = "linux"))]
+    fn check_growth(&mut self) -> Result<(), EngError> {
+        let before = self.export_states_for_test()?;
+        let initial = self.sequence.fed;
+        let peer = self.stack.state_ledger(1).reserve_worker_state(1)?;
+        let err = self
+            .grow_shards()
+            .expect_err("peer credit must block replacement");
+        assert!(err.describe().contains("resident state:"), "{err:?}");
+        assert_eq!(before, self.export_states_for_test()?);
+        assert!(
+            self.sequence
+                .states
+                .iter()
+                .all(|s| s.layout().kv.capacity == initial)
+        );
+        drop(peer);
+        self.grow_shards()?;
+        assert_eq!(before, self.export_states_for_test()?);
+        assert!(
+            self.sequence
+                .states
+                .iter()
+                .all(|s| s.layout().kv.capacity == self.context_limit)
+        );
+        eprintln!(
+            "PAIRED_GROW pid={} from={initial} to={} peer_refused=true retry=true prefix_equal=true",
+            std::process::id(),
+            self.context_limit
+        );
+        Ok(())
+    }
+
     /// The one launch path of a token: run the whole distributed step, fold
     /// the status words, and optionally retain the already-computed shard winners.
     /// The caller advances `fed` after the requested readback succeeds.
@@ -511,6 +586,12 @@ impl CardSession {
                 "card session: position {} reaches the context limit {}",
                 self.sequence.fed, self.context_limit
             )));
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        if self.growth.is_some()
+            && self.sequence.fed == self.sequence.states[0].layout().kv.capacity
+        {
+            self.check_growth()?;
         }
         if self.sequence.fed == 0 || self.sequence.full_params_next {
             // The cleared word block takes the full params: the token id

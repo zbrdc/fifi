@@ -33,6 +33,7 @@ use std::{
 };
 
 pub(crate) const MODEL: &str = "two-layer-session";
+const INITIAL: usize = 4;
 const PAIRED_CONTEXT_ROWS: usize = 64;
 struct Rig {
     inv: Inventory,
@@ -111,8 +112,9 @@ pub(crate) fn identity(hash: &str, plan: &StartupDemand, grants: &[WorkerGrantSp
         .map(|d| (&d.key, d.startup, d.peak, d.free_floor))
         .collect::<Vec<_>>();
     let bytes = serde_json::to_vec(&(
-        "paired/native/q4k/host-staged/v1",
+        "paired/native/q4k/host-staged/growth-v2",
         MODEL,
+        INITIAL,
         PAIRED_CONTEXT_ROWS,
         hash,
         cards,
@@ -136,12 +138,13 @@ pub(crate) fn plan(dir: &Path, keys: &[String]) -> Result<StartupDemand, EngErro
 fn demand(rig: &Rig, weights: &GgufWeights, keys: &[String]) -> Result<StartupDemand, EngError> {
     CardStack::startup_demand(
         &rig.dims,
-        &rig_options(PAIRED_CONTEXT_ROWS),
+        &rig_options(INITIAL),
         &rig.shard,
         keys,
         &uniform_routes(2, RingTransport::HostStaged),
         weights,
         &rig.uploads,
+        Some(PAIRED_CONTEXT_ROWS),
     )
 }
 
@@ -182,7 +185,7 @@ pub(crate) fn load(
             "paired admission identity mismatch".into(),
         ));
     }
-    let options = rig_options(PAIRED_CONTEXT_ROWS);
+    let options = rig_options(INITIAL);
     let (mut stack, states) = CardStack::paired_fixture(&rig.dims, &options, &rig.shard)?;
     stack.enable_broadcast_sync_for_test();
     let loaded = load_card_group(
@@ -202,7 +205,7 @@ pub(crate) fn load(
     let weights = Box::leak(loaded.into_boxed_slice())
         .iter()
         .collect::<Vec<_>>();
-    let session = CardSession::new(
+    let mut session = CardSession::new(
         Box::leak(Box::new(stack)),
         states,
         Box::leak(weights.into_boxed_slice()),
@@ -222,6 +225,7 @@ pub(crate) fn load(
         // a score capability it has not qualified.
         false,
     )?;
+    session.arm_growth(&rig.dims, rig_options(PAIRED_CONTEXT_ROWS));
     if crate::family::executor::ExecutorOps::has_disk_tier(&session) {
         return Err(EngError::Checkpoint(
             "paired fixture requires a nonpersistent executor".into(),

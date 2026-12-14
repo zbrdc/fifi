@@ -134,7 +134,14 @@ fn child() {
         let gate = (line == "cancel").then(model::gate_next_decode);
         let generation =
             GenerationState::new(IncrementalDecoder::new(&tokenizer)).with_max_tokens(1);
-        let (job, mut events) = Job::new(vec![1, 2, 3], generation).unwrap();
+        // Warmup stays within the initial physical rows. Only the leased
+        // request crosses that boundary, before its held decode.
+        let prompt = if gate.is_some() {
+            vec![1, 2, 3, 4, 5, 6]
+        } else {
+            vec![1, 2, 3]
+        };
+        let (job, mut events) = Job::new(prompt, generation).unwrap();
         engine.handle().try_submit(job).unwrap();
         if let Some((reached, resume)) = gate {
             reached.recv_timeout(Duration::from_secs(30)).unwrap();
