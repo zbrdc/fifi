@@ -572,14 +572,35 @@ export class ChatView {
     return save;
   }
 
+  /** The records this page holds that are ahead of storage, or are not in it at all: a
+   *  generation's own record, and a record whose save has not landed. */
+  private heldRecords(): Map<string, ChatRecord> {
+    const held = new Map<string, ChatRecord>();
+    for (const [id, entry] of this.unsaved) held.set(id, entry.record);
+    for (const [id, run] of this.runs) held.set(id, run.chat);
+    return held;
+  }
+
   /** The chats the list shows: the stored ones, with a generation's own record and a record
-   *  whose save has not landed yet in their place. */
-  async listChats(): Promise<ChatRecord[]> {
-    const stored = await listStoredChats();
-    const merged = new Map(stored.map((record) => [record.id, record]));
-    for (const [id, entry] of this.unsaved) if (!this.deadChats.has(id)) merged.set(id, entry.record);
-    for (const [id, run] of this.runs) if (!this.deadChats.has(id)) merged.set(id, run.chat);
-    return [...merged.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+   *  whose save has not landed in their place. A record held when the stored read started stays
+   *  in the answer even if its save landed and it was released while the read was in flight,
+   *  so that a late answer cannot drop a chat that was there; a chat that is being deleted is
+   *  left out, whatever the read saw. When the stored chats cannot be read, the records this
+   *  page holds are still listed, and `stored` says that they are not the stored ones. */
+  async listChats(): Promise<{ chats: ChatRecord[]; stored: boolean }> {
+    const held = this.heldRecords();
+    let stored: ChatRecord[] = [];
+    let readable = true;
+    try {
+      stored = await listStoredChats();
+    } catch {
+      readable = false;
+    }
+    const merged = new Map<string, ChatRecord>();
+    for (const record of stored) if (!this.deadChats.has(record.id)) merged.set(record.id, record);
+    for (const [id, record] of held) if (!this.deadChats.has(id)) merged.set(id, record);
+    for (const [id, record] of this.heldRecords()) if (!this.deadChats.has(id)) merged.set(id, record);
+    return { chats: [...merged.values()].sort((a, b) => b.updatedAt - a.updatedAt), stored: readable };
   }
 
   /** Undo the dead mark: the delete failed, so the chat keeps saving. */
@@ -597,9 +618,14 @@ export class ChatView {
       record = await this.readStored(id);
     } catch (err) {
       if (navigation !== this.navigation) return;
-      // Leave the current view in place; the read failed, not the chat.
-      this.hooks.onNotice("Could not open this chat: " + reasonOf(err));
-      return;
+      // The stored copy could not be read. If this page still holds the chat — a generation's
+      // own record, or one whose save failed — that record is what is shown; otherwise the
+      // current view stays, for the read failed and not the chat.
+      if (this.runs.get(id)?.chat === undefined && this.unsaved.get(id)?.record === undefined) {
+        this.hooks.onNotice("Could not open this chat: " + reasonOf(err));
+        return;
+      }
+      this.hooks.onNotice("The saved copy of this chat could not be read; showing what this page still holds.");
     }
     // A choice made while the read was in flight — another chat opened, a new chat — is the
     // one that stands; this read is not allowed to replace it.

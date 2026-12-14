@@ -842,11 +842,16 @@ function main(): void {
     next?.focus();
   });
 
+  let listRender = 0;
   async function renderChatList(): Promise<void> {
-    let chats: ChatRecord[];
+    // A later render has the newer list. One that is answered after it is dropped, so that a
+    // late answer cannot bring back a chat that was deleted or hide one that was saved.
+    const render = ++listRender;
+    let listed: { chats: ChatRecord[]; stored: boolean };
     try {
-      chats = await chat.listChats();
+      listed = await chat.listChats();
     } catch {
+      if (render !== listRender) return;
       chatList.textContent = "";
       const item = document.createElement("li");
       item.className = "chat-empty";
@@ -854,12 +859,20 @@ function main(): void {
       chatList.append(item);
       return;
     }
+    if (render !== listRender) return;
     chatList.textContent = "";
+    if (!listed.stored) {
+      const item = document.createElement("li");
+      item.className = "chat-empty";
+      item.textContent = "Saved chats could not be read; only the chats this page still holds are listed.";
+      chatList.append(item);
+    }
+    const chats = listed.chats;
     const currentId = chat.currentChatId();
     if (chats.length === 0) {
       const item = document.createElement("li");
       item.className = "chat-empty";
-      item.textContent = "No chats yet.";
+      item.textContent = listed.stored ? "No chats yet." : "No chats could be read.";
       chatList.append(item);
       return;
     }
