@@ -4766,3 +4766,266 @@ fn cuda_active_host_kv_stage_pool_graph_replay_overlap_cancel_and_conservation()
         "ActiveHostKvStagePool::release_into must return every physical block to GpuKvBlockPool"
     );
 }
+
+#[test]
+fn gpu_kv_pool_tiered_eviction_recall_cow_shared_safety_and_stage_copy() {
+    if !testkit::device_present(
+        "gpu_kv_pool_tiered_eviction_recall_cow_shared_safety_and_stage_copy",
+    ) {
+        return;
+    }
+    use std::sync::Arc;
+
+    use crate::family::mem::resource_ledger::{
+        PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerKind,
+    };
+    use crate::kernels::cuda::resident::gpu_kv_pool::{GpuKvSlabBackingMode, GpuKvVmmConfig};
+    use crate::kernels::vmm_core::VmmSwitchConfig;
+
+    let rig = Rig::new();
+    let num_layers = 2usize;
+    let n_kv_head = 2usize;
+    let head_dim = 256usize;
+    let block_bytes_per_layer =
+        n_kv_head * KV8_BT_BLOCK_TOKENS * 2 * (head_dim + (head_dim / 32) * 2);
+
+    let mut modes: Vec<(&'static str, Option<GpuKvSlabBackingMode>)> = vec![("conventional", None)];
+    if rig.ctx.probe_vmm().supported {
+        modes.push((
+            "vmm_block_major",
+            Some(GpuKvSlabBackingMode::VmmBlockMajorSlab { scale_vmm: false }),
+        ));
+        modes.push((
+            "vmm_head_major_fixed_va",
+            Some(GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { scale_vmm: false }),
+        ));
+    }
+
+    for (mode_name, vmm_mode) in modes {
+        let mut pool = match vmm_mode {
+            None => GpuKvBlockPool::new(&rig.ctx, num_layers, n_kv_head, head_dim, 16)
+                .expect("conventional pool"),
+            Some(mode) => {
+                let ledger = Arc::new(ResourceLedger::discrete(256u64 << 20, 0));
+                let owner = ledger.register_owner(ResourceOwnerKind::PagedKv, mode_name);
+                let hooks = ledger.vmm_hooks(
+                    owner,
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv,
+                );
+                GpuKvBlockPool::new_elastic_vmm(
+                    &rig.ctx,
+                    hooks,
+                    num_layers,
+                    n_kv_head,
+                    head_dim,
+                    16,
+                    GpuKvVmmConfig {
+                        mode,
+                        max_blocks: 32,
+                        switch_cfg: VmmSwitchConfig::explicit_enabled(),
+                        tenant_epoch: 1,
+                    },
+                )
+                .expect("vmm pool")
+            }
+        };
+
+        let ns = [0x33u8; 32];
+        let mut seq_a = pool
+            .new_empty_handle(&rig.ctx, &rig.stream, ns, 8)
+            .expect("seq_a");
+        let mut seq_b = pool
+            .new_empty_handle(&rig.ctx, &rig.stream, ns, 8)
+            .expect("seq_b");
+
+        // Populate 3 blocks on seq_a (2 full + 1 partial tail = 270 tokens).
+        pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut seq_a, 0, 270)
+            .expect("alloc 3 blocks on seq_a");
+        assert_eq!(seq_a.host_blocks().len(), 3);
+        assert_eq!(seq_a.cold_block_count(), 0);
+        assert!(!seq_a.has_cold_blocks());
+        assert_eq!(seq_a.hot_block_count(), 3);
+
+        // Fill distinct deterministic packed payloads into blocks 0, 1, 2 across both layers.
+        let make_payload = |tag: u8| -> Vec<u8> {
+            (0..block_bytes_per_layer)
+                .map(|i| tag.wrapping_add((i.wrapping_mul(29) >> 3) as u8) | 1)
+                .collect()
+        };
+        let p0_l0 = make_payload(0x11);
+        let p0_l1 = make_payload(0x22);
+        let p1_l0 = make_payload(0x33);
+        let p1_l1 = make_payload(0x44);
+        let p2_l0 = make_payload(0x55);
+        let p2_l1 = make_payload(0x66);
+        pool.write_phys_block_packed(&rig.stream, 0, seq_a.host_blocks()[0], &p0_l0)
+            .unwrap();
+        pool.write_phys_block_packed(&rig.stream, 1, seq_a.host_blocks()[0], &p0_l1)
+            .unwrap();
+        pool.write_phys_block_packed(&rig.stream, 0, seq_a.host_blocks()[1], &p1_l0)
+            .unwrap();
+        pool.write_phys_block_packed(&rig.stream, 1, seq_a.host_blocks()[1], &p1_l1)
+            .unwrap();
+        pool.write_phys_block_packed(&rig.stream, 0, seq_a.host_blocks()[2], &p2_l0)
+            .unwrap();
+        pool.write_phys_block_packed(&rig.stream, 1, seq_a.host_blocks()[2], &p2_l1)
+            .unwrap();
+
+        // Publish full blocks 0 and 1 into prefix cache and attach seq_b to share block 0.
+        let tokens_a: Vec<u32> = (1000..1270).collect();
+        assert_eq!(pool.publish_full_blocks(&seq_a, &tokens_a[..256]).unwrap(), 2);
+        let probe_b: Vec<u32> = (1000..1129).collect();
+        let matched_b = pool
+            .attach_prefix_in_place(&rig.stream, &mut seq_b, &probe_b, 128)
+            .unwrap();
+        assert_eq!(matched_b, 128);
+        let shared_p0 = seq_a.host_blocks()[0];
+        assert_eq!(seq_b.host_blocks()[0], shared_p0);
+        assert_eq!(pool.refcount(shared_p0), Some(3)); // cache + seq_a + seq_b
+
+        // Evicting shared block 0 from seq_a with zero_evicted=true must NOT free or zero shared_p0!
+        let freed_shared = pool
+            .evict_logical_block_from_handle(&rig.ctx, &rig.stream, &mut seq_a, 0, true)
+            .unwrap();
+        assert!(
+            !freed_shared,
+            "{mode_name}: shared block must not be freed while seq_b/cache pin it"
+        );
+        assert_eq!(pool.refcount(shared_p0), Some(2));
+        assert_eq!(seq_a.cold_block_count(), 1);
+        assert!(seq_a.has_cold_blocks());
+        assert_eq!(seq_a.hot_block_count(), 2);
+        assert!(!seq_a.is_block_hot(0));
+        assert!(seq_a.is_block_hot(1));
+        let mut check_b0 = vec![0u8; block_bytes_per_layer];
+        pool.read_phys_block_packed(&rig.stream, 0, seq_b.host_blocks()[0], &mut check_b0)
+            .unwrap();
+        assert_eq!(
+            check_b0, p0_l0,
+            "{mode_name}: seq_b's shared block 0 must remain bit-identical"
+        );
+
+        // Cold block 0 negative controls: partial write, ensure_capacity_for_token, and
+        // read/write_layer_snapshot must all fail closed.
+        assert!(matches!(
+            pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut seq_a, 5, 10),
+            Err(crate::EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            pool.ensure_capacity_for_token(&rig.stream, &mut seq_a, 5),
+            Err(crate::EngError::BadRequest(_))
+        ));
+        let mut snap_buf = vec![0u8; block_bytes_per_layer];
+        assert!(matches!(
+            pool.read_layer_snapshot(&rig.stream, 0, &seq_a, 128, &mut snap_buf),
+            Err(crate::EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            pool.write_layer_snapshot(&rig.stream, 0, &seq_a, 128, 0, &snap_buf),
+            Err(crate::EngError::BadRequest(_))
+        ));
+
+        // Forking seq_a with cold block 0 + hot block 1 + hot partial tail block 2 must preserve
+        // cold block 0 as NULL_BLOCK, report leading shared_prefix_blocks == 0, share hot block 1,
+        // and CoW-copy partial tail block 2.
+        let fork = pool
+            .fork_sequence(&rig.ctx, &rig.stream, &seq_a, 8)
+            .expect("tiered fork");
+        assert_eq!(fork.shared_full_blocks, 1);
+        assert_eq!(fork.child.shared_prefix_blocks(), 0);
+        assert_eq!(fork.child.cold_block_count(), 1);
+        assert!(fork.child.has_cold_blocks());
+        assert_eq!(fork.child.hot_block_count(), 2);
+        assert!(!fork.child.is_block_hot(0));
+        assert_eq!(fork.child.host_blocks()[1], seq_a.host_blocks()[1]);
+        assert_ne!(fork.child.host_blocks()[2], seq_a.host_blocks()[2]);
+        if let Some(tok) = fork.deferred_unpin {
+            pool.complete_fork_unpin(fork.copy_done.as_ref(), tok)
+                .unwrap();
+        }
+
+        // Evicting a private unshared block (child block 2) with zero_evicted=true MUST free
+        // the physical block and zero its GPU bytes across BOTH layers (including VMM modes!).
+        let priv_phys = fork.child.host_blocks()[2];
+        assert_eq!(pool.refcount(priv_phys), Some(1));
+        let mut child = fork.child;
+        let freed_priv = pool
+            .evict_logical_block_from_handle(&rig.ctx, &rig.stream, &mut child, 2, true)
+            .unwrap();
+        assert!(freed_priv, "{mode_name}: sole owner eviction must reclaim physical block");
+        assert_eq!(pool.refcount(priv_phys), Some(0));
+        for layer_idx in 0..num_layers {
+            let mut zero_check = vec![0xffu8; block_bytes_per_layer];
+            pool.read_phys_block_packed(&rig.stream, layer_idx, priv_phys, &mut zero_check)
+                .unwrap();
+            assert!(
+                zero_check.iter().all(|&b| b == 0),
+                "{mode_name}: evicted sole-owner physical block layer {layer_idx} must be zero-filled"
+            );
+        }
+
+        // Recall block 0 back into seq_a, upload p0_l0, and verify copy_phys_block_to_linear_stage
+        // reproduces all 4 planes and both KV heads byte-for-byte in linear wave staging buffers.
+        let recalled_p0 = pool
+            .recall_logical_block_into_handle(&rig.stream, &mut seq_a, 0)
+            .unwrap();
+        assert_eq!(seq_a.cold_block_count(), 0);
+        assert!(!seq_a.has_cold_blocks());
+        assert_eq!(seq_a.hot_block_count(), 3);
+        pool.write_phys_block_packed(&rig.stream, 0, recalled_p0, &p0_l0)
+            .unwrap();
+        let stage_rows = KV8_BT_BLOCK_TOKENS * 2;
+        let k_codes_bytes = n_kv_head * stage_rows * head_dim;
+        let scale_unit = (head_dim / 32) * 2;
+        let k_scales_bytes = n_kv_head * stage_rows * scale_unit;
+        let stage_k = rig.ctx.allocate(k_codes_bytes + k_scales_bytes).unwrap();
+        let stage_v = rig.ctx.allocate(k_codes_bytes + k_scales_bytes).unwrap();
+        stage_k
+            .zero_at(&rig.stream, 0, k_codes_bytes + k_scales_bytes)
+            .unwrap();
+        stage_v
+            .zero_at(&rig.stream, 0, k_codes_bytes + k_scales_bytes)
+            .unwrap();
+        pool.copy_phys_block_to_linear_stage(
+            &rig.ctx,
+            &rig.stream,
+            0,
+            recalled_p0,
+            &stage_k,
+            &stage_v,
+            k_codes_bytes,
+            k_codes_bytes,
+            stage_rows,
+            1,
+        )
+        .unwrap();
+        rig.stream.synchronize().unwrap();
+
+        let code_blk = KV8_BT_BLOCK_TOKENS * head_dim;
+        let scale_blk = KV8_BT_BLOCK_TOKENS * scale_unit;
+        let mut expected_off = 0usize;
+        for (buf, base, blk_bytes, unit) in [
+            (&stage_k, 0usize, code_blk, head_dim),
+            (&stage_k, k_codes_bytes, scale_blk, scale_unit),
+            (&stage_v, 0usize, code_blk, head_dim),
+            (&stage_v, k_codes_bytes, scale_blk, scale_unit),
+        ] {
+            for h in 0..n_kv_head {
+                let mut got = vec![0u8; blk_bytes];
+                let off = base + h * stage_rows * unit + KV8_BT_BLOCK_TOKENS * unit;
+                buf.read_at(&rig.stream, off, &mut got).unwrap();
+                assert_eq!(
+                    got,
+                    &p0_l0[expected_off..expected_off + blk_bytes],
+                    "{mode_name}: stage copy mismatch at offset {expected_off}, head {h}"
+                );
+                expected_off += blk_bytes;
+            }
+        }
+
+        pool.release_sequence(seq_a).unwrap();
+        pool.release_sequence(seq_b).unwrap();
+        pool.release_sequence(child).unwrap();
+    }
+}

@@ -665,6 +665,31 @@ impl PagedBlockPool {
         Ok(())
     }
 
+    /// Releases every non-null (`!= NULL_BLOCK`) entry in `blocks`. Validates all live entries
+    /// before mutating so an invalid block id cannot leave the pool partially updated.
+    pub fn release_all_non_null(&mut self, blocks: &[u32]) -> Result<(), EngError> {
+        let mut counts: HashMap<u32, u32> = HashMap::new();
+        for &block in blocks {
+            if block == NULL_BLOCK {
+                continue;
+            }
+            self.validate_live_block(block)?;
+            let needed = counts.entry(block).or_insert(0);
+            *needed = needed.saturating_add(1);
+            if *needed > self.refcounts[block as usize] {
+                return Err(EngError::BadRequest(format!(
+                    "release_all_non_null releases block {block} more times than its refcount"
+                )));
+            }
+        }
+        for &block in blocks {
+            if block != NULL_BLOCK {
+                let _ = self.release(block)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Copy-on-write forks a parent sequence of `parent_len` tokens across `parent_blocks`.
     ///
     /// - Pins every full block (`parent_len / block_size`) of the parent for shared read access.
@@ -710,6 +735,11 @@ impl PagedBlockPool {
                 "paged block pool has no free block for forked partial tail".to_string(),
             ));
         }
+        if tail_tokens > 0 && self.next_unpin_id == u64::MAX {
+            return Err(EngError::MemoryPlan(
+                "deferred unpin id overflow".to_string(),
+            ));
+        }
 
         let mut child_blocks = Vec::with_capacity(expected_blocks);
         for &block in &parent_blocks[..full_blocks] {
@@ -745,6 +775,108 @@ impl PagedBlockPool {
         Ok(ForkResult {
             child_blocks,
             shared_full_blocks: full_blocks,
+            tail_copy,
+            deferred_unpin,
+        })
+    }
+
+    /// Tiered Copy-on-Write fork for sequences that may have cold/evicted (`NULL_BLOCK`) full
+    /// blocks backed in host RAM or local NVMe:
+    /// - Pins every hot (`!= NULL_BLOCK`) full block (`refcount += 1`).
+    /// - Preserves cold (`NULL_BLOCK`) full blocks as `NULL_BLOCK` in `child_blocks` without
+    ///   touching pool refcounts.
+    /// - Requires any partial tail block (`parent_len % block_size != 0`) to be hot (`!= NULL_BLOCK`)
+    ///   for Copy-on-Write tail cloning and [`DeferredUnpin`] reader fencing.
+    pub fn fork_sequence_tiered(
+        &mut self,
+        parent_blocks: &[u32],
+        parent_len: usize,
+        block_size: usize,
+    ) -> Result<ForkResult, EngError> {
+        if block_size == 0 {
+            return Err(EngError::BadRequest(
+                "fork_sequence_tiered block_size must be at least 1".to_string(),
+            ));
+        }
+        let expected_blocks = parent_len.div_ceil(block_size);
+        if parent_blocks.len() != expected_blocks {
+            return Err(EngError::BadRequest(format!(
+                "fork_sequence_tiered expected {expected_blocks} parent blocks for len {parent_len} \
+                 (block_size {block_size}), got {}",
+                parent_blocks.len()
+            )));
+        }
+        let full_blocks = parent_len / block_size;
+        let tail_tokens = parent_len % block_size;
+        let mut required_pins: HashMap<u32, u32> = HashMap::new();
+        for (idx, &block) in parent_blocks.iter().enumerate() {
+            if block == NULL_BLOCK {
+                if idx == full_blocks && tail_tokens > 0 {
+                    return Err(EngError::BadRequest(
+                        "fork_sequence_tiered requires hot partial tail block before CoW fork"
+                            .to_string(),
+                    ));
+                }
+                continue;
+            }
+            self.validate_live_block(block)?;
+            let entry = required_pins.entry(block).or_insert(0);
+            *entry = entry.saturating_add(1);
+            if self.refcounts[block as usize].checked_add(*entry).is_none() {
+                return Err(EngError::MemoryPlan(format!(
+                    "block {block} reference count would overflow on tiered fork"
+                )));
+            }
+        }
+        if tail_tokens > 0 && self.free.is_empty() {
+            return Err(EngError::MemoryPlan(
+                "paged block pool has no free block for forked partial tail".to_string(),
+            ));
+        }
+        if tail_tokens > 0 && self.next_unpin_id == u64::MAX {
+            return Err(EngError::MemoryPlan(
+                "deferred unpin id overflow".to_string(),
+            ));
+        }
+
+        let mut child_blocks = Vec::with_capacity(expected_blocks);
+        let mut shared_hot_full = 0usize;
+        for &block in &parent_blocks[..full_blocks] {
+            if block == NULL_BLOCK {
+                child_blocks.push(NULL_BLOCK);
+            } else {
+                let _ = self.pin(block)?;
+                child_blocks.push(block);
+                shared_hot_full += 1;
+            }
+        }
+
+        let (tail_copy, deferred_unpin) = if tail_tokens > 0 {
+            let src_block = parent_blocks[full_blocks];
+            let dst_block = self.allocate(1)?[0];
+            child_blocks.push(dst_block);
+            let _ = self.pin(src_block)?;
+            let token_id = self.next_unpin_id;
+            self.next_unpin_id = self
+                .next_unpin_id
+                .checked_add(1)
+                .ok_or_else(|| EngError::MemoryPlan("deferred unpin id overflow".to_string()))?;
+            self.pending_unpins.insert(token_id, vec![src_block]);
+            (
+                Some(TailCopy {
+                    src_block,
+                    dst_block,
+                    tokens: tail_tokens,
+                }),
+                Some(DeferredUnpin { id: token_id }),
+            )
+        } else {
+            (None, None)
+        };
+
+        Ok(ForkResult {
+            child_blocks,
+            shared_full_blocks: shared_hot_full,
             tail_copy,
             deferred_unpin,
         })
@@ -2242,5 +2374,44 @@ mod tests {
         assert_eq!(cache.cached_blocks(), depth - 1024 + 64);
         pool.release_all(&blocks_b).expect("release b");
         assert_eq!(cache.evictable_blocks(&pool), 2);
+    }
+
+    #[test]
+    fn paged_pool_release_all_non_null_and_fork_sequence_tiered() {
+        let mut pool = PagedBlockPool::new(8).expect("pool");
+        let b = pool.allocate(3).expect("alloc 3 blocks");
+        // Logical sequence: [hot b[0], cold NULL_BLOCK, hot b[1], hot partial tail b[2]] (3*16 + 7 = 55 tok)
+        let parent = vec![b[0], NULL_BLOCK, b[1], b[2]];
+        let fork = pool
+            .fork_sequence_tiered(&parent, 55, 16)
+            .expect("tiered fork with cold full block and hot partial tail");
+        assert_eq!(fork.shared_full_blocks, 2);
+        assert_eq!(fork.child_blocks.len(), 4);
+        assert_eq!(fork.child_blocks[0], b[0]);
+        assert_eq!(fork.child_blocks[1], NULL_BLOCK);
+        assert_eq!(fork.child_blocks[2], b[1]);
+        assert_ne!(fork.child_blocks[3], b[2]);
+        assert_ne!(fork.child_blocks[3], NULL_BLOCK);
+        assert_eq!(pool.refcount(b[0]), Some(2));
+        assert_eq!(pool.refcount(b[1]), Some(2));
+        // Parent tail block b[2] has refcount 2 (parent + DeferredUnpin fence).
+        assert_eq!(pool.refcount(b[2]), Some(2));
+        assert_eq!(pool.refcount(fork.child_blocks[3]), Some(1));
+
+        let tok = fork.deferred_unpin.expect("tail deferred unpin");
+        // Releasing parent while fence is active keeps b[2] pinned until fence completes.
+        pool.release_all_non_null(&parent).expect("release parent");
+        assert_eq!(pool.refcount(b[2]), Some(1));
+        assert_eq!(pool.complete_deferred_unpin(tok).expect("unpin"), 1);
+        assert_eq!(pool.refcount(b[2]), Some(0));
+
+        // Cold partial tail must fail closed without mutating pool.
+        let cold_tail = vec![fork.child_blocks[0], NULL_BLOCK];
+        let err = pool.fork_sequence_tiered(&cold_tail, 20, 16).unwrap_err();
+        assert!(matches!(err, EngError::BadRequest(_)), "got {err:?}");
+
+        pool.release_all_non_null(&fork.child_blocks)
+            .expect("release child");
+        pool.assert_no_leaks().expect("zero leaks");
     }
 }

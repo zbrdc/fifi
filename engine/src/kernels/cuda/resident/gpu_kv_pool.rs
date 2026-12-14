@@ -473,6 +473,28 @@ impl<'a> LeasedLayerSlab<'a> {
         })
     }
 
+    fn plane_buffers_with_leases(
+        &self,
+    ) -> [(&DeviceBuffer, Option<&VmmBackingLease>, bool, usize); 4] {
+        let head = self.slab.shape.head_dim;
+        [
+            (&self.slab.k_codes, self.k_codes_lease.as_ref(), false, head),
+            (
+                &self.slab.k_scales,
+                self.k_scales_lease.as_ref(),
+                true,
+                (head / 32) * 2,
+            ),
+            (&self.slab.v_codes, self.v_codes_lease.as_ref(), false, head),
+            (
+                &self.slab.v_scales,
+                self.v_scales_lease.as_ref(),
+                true,
+                (head / 32) * 2,
+            ),
+        ]
+    }
+
     /// Records capture-aware per-stream completion fences for every active VMM lease, then
     /// releases all leases.
     pub(crate) fn finish_on(
@@ -746,6 +768,10 @@ pub(crate) struct GpuKvSequenceHandle {
     /// sequence's active request (shrunk by `shared_prefix_blocks` on GPU prefix attach, cleared
     /// on reset/drop). Prevents over-admitting cold unshared bursts into mid-prefill OOM.
     reserved_private_blocks: usize,
+    /// Number of logical blocks in `host_blocks` currently evicted to cold tiers (`NULL_BLOCK`).
+    /// When `0`, every logical block `0..host_blocks.len()` is hot in `GpuKvBlockPool` VRAM and
+    /// CUDA Graph / fast block-table attention applies directly.
+    cold_block_count: usize,
 }
 
 impl GpuKvSequenceHandle {
@@ -789,6 +815,24 @@ impl GpuKvSequenceHandle {
 
     pub(crate) fn shared_prefix_blocks(&self) -> usize {
         self.shared_prefix_blocks
+    }
+
+    pub(crate) fn cold_block_count(&self) -> usize {
+        self.cold_block_count
+    }
+
+    pub(crate) fn has_cold_blocks(&self) -> bool {
+        self.cold_block_count > 0
+    }
+
+    pub(crate) fn hot_block_count(&self) -> usize {
+        self.host_blocks.len().saturating_sub(self.cold_block_count)
+    }
+
+    pub(crate) fn is_block_hot(&self, logical_block: usize) -> bool {
+        self.host_blocks
+            .get(logical_block)
+            .is_some_and(|&phys| phys != NULL_BLOCK)
     }
 
     pub(crate) fn device_table_range(&self) -> Result<DeviceRange<'_>, EngError> {
@@ -2346,6 +2390,7 @@ impl GpuKvBlockPool {
             token_len: 0,
             shared_prefix_blocks: 0,
             reserved_private_blocks: 0,
+            cold_block_count: 0,
         };
         handle.upload_table_full(stream)?;
         Ok(handle)
@@ -2359,7 +2404,7 @@ impl GpuKvBlockPool {
         seq: &mut GpuKvSequenceHandle,
     ) -> Result<(), EngError> {
         if !seq.host_blocks.is_empty() {
-            self.pool.release_all(&seq.host_blocks)?;
+            self.pool.release_all_non_null(&seq.host_blocks)?;
             seq.host_blocks.clear();
         }
         self.reserved_private_blocks = self
@@ -2368,6 +2413,7 @@ impl GpuKvBlockPool {
         seq.reserved_private_blocks = 0;
         seq.token_len = 0;
         seq.shared_prefix_blocks = 0;
+        seq.cold_block_count = 0;
         seq.upload_table(stream)
     }
 
@@ -2378,7 +2424,7 @@ impl GpuKvBlockPool {
         seq: &mut GpuKvSequenceHandle,
     ) -> Result<(), EngError> {
         if !seq.host_blocks.is_empty() {
-            self.pool.release_all(&seq.host_blocks)?;
+            self.pool.release_all_non_null(&seq.host_blocks)?;
             seq.host_blocks.clear();
         }
         self.reserved_private_blocks = self
@@ -2387,6 +2433,7 @@ impl GpuKvBlockPool {
         seq.reserved_private_blocks = 0;
         seq.token_len = 0;
         seq.shared_prefix_blocks = 0;
+        seq.cold_block_count = 0;
         Ok(())
     }
 
@@ -2405,11 +2452,12 @@ impl GpuKvBlockPool {
         total_fed: usize,
     ) -> Result<usize, EngError> {
         if !seq.host_blocks.is_empty() {
-            self.pool.release_all(&seq.host_blocks)?;
+            self.pool.release_all_non_null(&seq.host_blocks)?;
             seq.host_blocks.clear();
         }
         seq.token_len = 0;
         seq.shared_prefix_blocks = 0;
+        seq.cold_block_count = 0;
         if total_fed == 0 {
             seq.upload_table(stream)?;
             return Ok(0);
@@ -2514,16 +2562,26 @@ impl GpuKvBlockPool {
         let extend_count = need_blocks.saturating_sub(old_len);
         let first_block = start_pos / KV8_BT_BLOCK_TOKENS;
         let last_block = last_pos / KV8_BT_BLOCK_TOKENS;
-        // Identify every existing block in `[first_block, last_block]` that is shared (`refcount > 1`).
+        // Identify every existing block in `[first_block, last_block]` that is either cold
+        // (`NULL_BLOCK`, requiring fresh private allocation if overwritten from offset 0) or
+        // shared (`refcount > 1`, requiring CoW privatization).
         let mut cow_targets: Vec<(usize, u32, usize)> = Vec::new();
         for b in first_block..old_len.min(last_block + 1) {
             let old_phys = seq.host_blocks[b];
-            if self.pool.refcount(old_phys).unwrap_or(0) > 1 {
-                let preserve_tokens = if b == first_block {
-                    start_pos % KV8_BT_BLOCK_TOKENS
-                } else {
-                    0
-                };
+            let preserve_tokens = if b == first_block {
+                start_pos % KV8_BT_BLOCK_TOKENS
+            } else {
+                0
+            };
+            if old_phys == NULL_BLOCK {
+                if preserve_tokens > 0 {
+                    return Err(EngError::BadRequest(format!(
+                        "gpu_kv_pool: logical block {b} is evicted (cold) and must be recalled \
+                         before partial write at position {start_pos}"
+                    )));
+                }
+                cow_targets.push((b, NULL_BLOCK, 0));
+            } else if self.pool.refcount(old_phys).unwrap_or(0) > 1 {
                 cow_targets.push((b, old_phys, preserve_tokens));
             }
         }
@@ -2627,10 +2685,14 @@ impl GpuKvBlockPool {
             return Err(err);
         }
 
-        // Commit state and release replaced shared block pins.
+        // Commit state and release replaced shared block pins (skipping cold `NULL_BLOCK` entries).
         seq.host_blocks = new_host;
         for &(b, old_phys, _) in &cow_targets {
-            self.pool.release(old_phys)?;
+            if old_phys == NULL_BLOCK {
+                seq.cold_block_count = seq.cold_block_count.saturating_sub(1);
+            } else {
+                self.pool.release(old_phys)?;
+            }
             if b < seq.shared_prefix_blocks {
                 seq.shared_prefix_blocks = b;
             }
@@ -2670,6 +2732,12 @@ impl GpuKvBlockPool {
             )));
         }
         let active = &seq.host_blocks[..need_blocks];
+        if active.contains(&NULL_BLOCK) {
+            return Err(EngError::BadRequest(
+                "gpu_kv_pool: read_layer_snapshot encountered evicted (cold) block; use tiered export"
+                    .into(),
+            ));
+        }
         for &p in active {
             if (p as usize) >= self.shape.total_blocks {
                 return Err(EngError::BadRequest(format!(
@@ -2760,6 +2828,12 @@ impl GpuKvBlockPool {
         }
         let skip_blocks = skip_tokens / KV8_BT_BLOCK_TOKENS;
         let active = &seq.host_blocks[..need_blocks];
+        if active[skip_blocks..].contains(&NULL_BLOCK) {
+            return Err(EngError::BadRequest(
+                "gpu_kv_pool: write_layer_snapshot encountered evicted (cold) block; recall before writing"
+                    .into(),
+            ));
+        }
         for &p in &active[skip_blocks..] {
             if (p as usize) >= self.shape.total_blocks {
                 return Err(EngError::BadRequest(format!(
@@ -2931,6 +3005,7 @@ impl GpuKvBlockPool {
             token_len: prefix_match.matched_tokens,
             shared_prefix_blocks: shared_count,
             reserved_private_blocks: 0,
+            cold_block_count: 0,
         };
         if let Err(err) = handle.upload_table_full(stream) {
             let _ = self.pool.release_all(&handle.host_blocks);
@@ -2950,6 +3025,12 @@ impl GpuKvBlockPool {
     ) -> Result<(), EngError> {
         let need_blocks = next_pos / KV8_BT_BLOCK_TOKENS + 1;
         if need_blocks <= seq.host_blocks.len() {
+            if seq.host_blocks[need_blocks - 1] == NULL_BLOCK {
+                return Err(EngError::BadRequest(format!(
+                    "gpu_kv_pool: logical block {} for position {next_pos} is evicted (cold)",
+                    need_blocks - 1
+                )));
+            }
             return Ok(());
         }
         if need_blocks > seq.max_blocks {
@@ -2984,11 +3065,337 @@ impl GpuKvBlockPool {
                 seq.token_len
             )));
         }
+        let contiguous_hot = seq
+            .host_blocks
+            .iter()
+            .take_while(|&&b| b != NULL_BLOCK)
+            .count();
+        let publish_len = tokens
+            .len()
+            .min(contiguous_hot.saturating_mul(KV8_BT_BLOCK_TOKENS));
+        if publish_len < KV8_BT_BLOCK_TOKENS {
+            return Ok(0);
+        }
         let ns = seq.namespace;
         let cache = self.caches.entry(ns).or_insert_with(|| {
             PrefixBlockCache::new(KV8_BT_BLOCK_TOKENS, ns).expect("block_size > 0")
         });
-        cache.insert_prefix_in(&mut self.pool, &ns, tokens, &seq.host_blocks)
+        cache.insert_prefix_in(
+            &mut self.pool,
+            &ns,
+            &tokens[..publish_len],
+            &seq.host_blocks[..contiguous_hot],
+        )
+    }
+
+    /// Evicts `logical_block` from `seq` in-place (preserving `seq.device_table`'s fixed VA for
+    /// CUDA Graph stability), unpinning `seq`'s reference to the underlying physical block.
+    ///
+    /// - If `seq` was the last holder (`refcount` drops to `0`), the physical block returns to the
+    ///   free list immediately; when `zero_evicted` is `true`, its four KV8 planes across all
+    ///   layers are zero-filled on `stream` under active VMM leases for cross-tenant hygiene.
+    /// - If another live sequence or `PrefixBlockCache` still holds a reference (`refcount > 0`),
+    ///   the physical block remains intact and unzeroed for its remaining readers.
+    ///
+    /// Returns `Ok(true)` iff the physical GPU block was freed (`refcount == 0`).
+    pub(crate) fn evict_logical_block_from_handle(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        seq: &mut GpuKvSequenceHandle,
+        logical_block: usize,
+        zero_evicted: bool,
+    ) -> Result<bool, EngError> {
+        let Some(&old_phys) = seq.host_blocks.get(logical_block) else {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: evict logical_block {logical_block} out of range ({})",
+                seq.host_blocks.len()
+            )));
+        };
+        if old_phys == NULL_BLOCK {
+            return Ok(false);
+        }
+        // Pre-validate live refcount before mutating device_table or pool state.
+        let cur_rc = self.pool.refcount(old_phys).ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "gpu_kv_pool: evict logical_block {logical_block} phys {old_phys} out of range"
+            ))
+        })?;
+        if cur_rc == 0 {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: evict logical_block {logical_block} phys {old_phys} has zero refcount"
+            )));
+        }
+        // Patch the fixed-address device block table BEFORE releasing the pool pin so any upload
+        // failure leaves `seq` and `self.pool` completely untouched.
+        seq.device_table
+            .write_at_enqueue(stream, logical_block * 4, &NULL_BLOCK.to_le_bytes())?;
+        // When this sequence is the sole remaining holder (`cur_rc == 1`) and `zero_evicted` is
+        // armed, zero-fill and synchronize BEFORE returning `old_phys` to the free list so a
+        // zeroing failure can never leak an unzeroed block into cross-tenant reuse.
+        if cur_rc == 1
+            && zero_evicted
+            && let Err(err) = self
+                .zero_phys_block_all_layers(ctx, stream, old_phys)
+                .and_then(|()| stream.synchronize())
+        {
+            let _ = seq.device_table.write_at_enqueue(
+                stream,
+                logical_block * 4,
+                &old_phys.to_le_bytes(),
+            );
+            self.rollbacks_total = self.rollbacks_total.saturating_add(1);
+            return Err(err);
+        }
+        let remaining_rc = self.pool.release(old_phys)?;
+        seq.host_blocks[logical_block] = NULL_BLOCK;
+        seq.cold_block_count = seq.cold_block_count.saturating_add(1);
+        if logical_block < seq.shared_prefix_blocks {
+            seq.shared_prefix_blocks = logical_block;
+        }
+        if remaining_rc == 0 {
+            self.evictions_total = self.evictions_total.saturating_add(1);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Allocates a private physical block for an evicted (`NULL_BLOCK`) `logical_block` in `seq`,
+    /// patching `seq.device_table` in-place (fixed VA) and returning the allocated `phys_block`.
+    /// Callers upload the recalled payload into `phys_block` via [`Self::write_phys_block_packed`].
+    pub(crate) fn recall_logical_block_into_handle(
+        &mut self,
+        stream: &DeviceStream,
+        seq: &mut GpuKvSequenceHandle,
+        logical_block: usize,
+    ) -> Result<u32, EngError> {
+        let Some(&cur) = seq.host_blocks.get(logical_block) else {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: recall logical_block {logical_block} out of range ({})",
+                seq.host_blocks.len()
+            )));
+        };
+        if cur != NULL_BLOCK {
+            return Ok(cur);
+        }
+        let phys = match self.allocate_blocks(1) {
+            Ok(blocks) => blocks[0],
+            Err(err) => {
+                self.alloc_failures_total = self.alloc_failures_total.saturating_add(1);
+                return Err(err);
+            }
+        };
+        if let Err(err) =
+            seq.device_table
+                .write_at_enqueue(stream, logical_block * 4, &phys.to_le_bytes())
+        {
+            let _ = self.pool.release(phys);
+            self.rollbacks_total = self.rollbacks_total.saturating_add(1);
+            return Err(err);
+        }
+        seq.host_blocks[logical_block] = phys;
+        seq.cold_block_count = seq.cold_block_count.saturating_sub(1);
+        Ok(phys)
+    }
+
+    /// Zero-fills one physical block `phys` across every attention layer and all four KV8 planes
+    /// on `stream` under contiguous per-slice VMM leases (supporting `Conventional`,
+    /// `VmmHeadMajorFixedVaStride`, and `VmmBlockMajorSlab` layouts).
+    fn zero_phys_block_all_layers(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        phys: u32,
+    ) -> Result<(), EngError> {
+        if phys == NULL_BLOCK || (phys as usize) >= self.shape.total_blocks {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: zero_phys_block invalid phys {phys} (total_blocks={})",
+                self.shape.total_blocks
+            )));
+        }
+        for layer in &self.layers {
+            for (buf, is_scale, unit) in layer.plane_buffers_with_kind() {
+                let block_bytes = KV8_BT_BLOCK_TOKENS * unit;
+                for kv_head in 0..self.shape.n_kv_head {
+                    let off =
+                        self.shape
+                            .plane_block_byte_offset(is_scale, kv_head, phys as usize);
+                    let end = off.checked_add(block_bytes).ok_or_else(|| {
+                        EngError::BadRequest("gpu_kv_pool: zero_phys_block offset overflow".into())
+                    })?;
+                    if let Some(vmm) = buf.vmm() {
+                        let lease = vmm.acquire_lease(off..end, vmm.backing_generation())?;
+                        let res = buf.zero_at_leased(stream, off, block_bytes, Some(&lease));
+                        let fence_res =
+                            vmm.record_lease_fence_if_not_capturing(ctx, &lease, stream);
+                        drop(lease);
+                        res?;
+                        fence_res?;
+                    } else {
+                        buf.zero_at(stream, off, block_bytes)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads one full 128-token physical block `phys` of `layer` into `out` in canonical
+    /// `BlockPlaneLayout` packed order (`[k_codes, k_scales, v_codes, v_scales]`, each
+    /// `[kv_head][128 * unit]`), matching `DormantRecallStage` and `SessionParkStore` byte-for-byte.
+    pub(crate) fn read_phys_block_packed(
+        &self,
+        stream: &DeviceStream,
+        layer: usize,
+        phys: u32,
+        out: &mut [u8],
+    ) -> Result<usize, EngError> {
+        let slab = self.layers.get(layer).ok_or_else(|| {
+            EngError::BadRequest(format!("gpu_kv_pool: layer {layer} out of range"))
+        })?;
+        if phys == NULL_BLOCK || (phys as usize) >= self.shape.total_blocks {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: read_phys_block_packed invalid phys {phys}"
+            )));
+        }
+        let expected_bytes = self.bytes_per_block() / self.layers.len();
+        if out.len() < expected_bytes {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: packed read buffer too small ({} < {expected_bytes})",
+                out.len()
+            )));
+        }
+        let mut at = 0usize;
+        for (buf, is_scale, unit) in slab.plane_buffers_with_kind() {
+            let bytes = KV8_BT_BLOCK_TOKENS * unit;
+            for kv_head in 0..self.shape.n_kv_head {
+                let end = at + bytes;
+                let src_off =
+                    self.shape
+                        .plane_block_byte_offset(is_scale, kv_head, phys as usize);
+                buf.read_at(stream, src_off, &mut out[at..end])?;
+                at = end;
+            }
+        }
+        Ok(at)
+    }
+
+    /// Writes one full 128-token physical block `phys` of `layer` from canonical
+    /// `BlockPlaneLayout` packed bytes (`[k_codes, k_scales, v_codes, v_scales]`, each
+    /// `[kv_head][128 * unit]`).
+    pub(crate) fn write_phys_block_packed(
+        &self,
+        stream: &DeviceStream,
+        layer: usize,
+        phys: u32,
+        data: &[u8],
+    ) -> Result<usize, EngError> {
+        let slab = self.layers.get(layer).ok_or_else(|| {
+            EngError::BadRequest(format!("gpu_kv_pool: layer {layer} out of range"))
+        })?;
+        if phys == NULL_BLOCK || (phys as usize) >= self.shape.total_blocks {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: write_phys_block_packed invalid phys {phys}"
+            )));
+        }
+        let expected_bytes = self.bytes_per_block() / self.layers.len();
+        if data.len() < expected_bytes {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: packed write payload too small ({} < {expected_bytes})",
+                data.len()
+            )));
+        }
+        let mut at = 0usize;
+        for (buf, is_scale, unit) in slab.plane_buffers_with_kind() {
+            let bytes = KV8_BT_BLOCK_TOKENS * unit;
+            for kv_head in 0..self.shape.n_kv_head {
+                let end = at + bytes;
+                let dst_off =
+                    self.shape
+                        .plane_block_byte_offset(is_scale, kv_head, phys as usize);
+                buf.write_at(stream, dst_off, &data[at..end])?;
+                at = end;
+            }
+        }
+        Ok(at)
+    }
+
+    /// Enqueues a zero-host-bounce VMM-leased D2D copy of one hot physical block `phys` in `layer`
+    /// from `GpuKvBlockPool` (`HeadMajor` or `BlockMajor`) into linear wave staging slot
+    /// `stage_block_slot` of `(stage_k, stage_v)` (`[kv_head][stage_capacity_rows][unit]`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn copy_phys_block_to_linear_stage(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        layer: usize,
+        phys: u32,
+        stage_k: &DeviceBuffer,
+        stage_v: &DeviceBuffer,
+        stage_k_scales_offset: usize,
+        stage_v_scales_offset: usize,
+        stage_capacity_rows: usize,
+        stage_block_slot: usize,
+    ) -> Result<(), EngError> {
+        if phys == NULL_BLOCK || (phys as usize) >= self.shape.total_blocks {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: copy_phys_block_to_linear_stage invalid phys {phys}"
+            )));
+        }
+        let row_offset = stage_block_slot
+            .checked_mul(KV8_BT_BLOCK_TOKENS)
+            .ok_or_else(|| {
+                EngError::BadRequest("gpu_kv_pool: linear stage row offset overflow".into())
+            })?;
+        if row_offset
+            .checked_add(KV8_BT_BLOCK_TOKENS)
+            .is_none_or(|end| end > stage_capacity_rows)
+        {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: linear stage slot {stage_block_slot} exceeds capacity {stage_capacity_rows}"
+            )));
+        }
+        let leased = self.acquire_layer_slab(layer)?;
+        let res: Result<(), EngError> = (|| {
+            let planes = leased.plane_buffers_with_leases();
+            let dst_specs: [(&DeviceBuffer, usize); 4] = [
+                (stage_k, 0),
+                (stage_k, stage_k_scales_offset),
+                (stage_v, 0),
+                (stage_v, stage_v_scales_offset),
+            ];
+            for ((src_buf, lease, is_scale, unit), (dst_buf, dst_base)) in
+                planes.into_iter().zip(dst_specs)
+            {
+                let block_bytes = KV8_BT_BLOCK_TOKENS * unit;
+                let dst_head_stride = stage_capacity_rows.checked_mul(unit).ok_or_else(|| {
+                    EngError::BadRequest("gpu_kv_pool: linear stage stride overflow".into())
+                })?;
+                let row_bytes = row_offset.checked_mul(unit).ok_or_else(|| {
+                    EngError::BadRequest("gpu_kv_pool: linear stage row bytes overflow".into())
+                })?;
+                for kv_head in 0..self.shape.n_kv_head {
+                    let src_off =
+                        self.shape
+                            .plane_block_byte_offset(is_scale, kv_head, phys as usize);
+                    let dst_off = kv_head
+                        .checked_mul(dst_head_stride)
+                        .and_then(|h| dst_base.checked_add(h))
+                        .and_then(|b| b.checked_add(row_bytes))
+                        .ok_or_else(|| {
+                            EngError::BadRequest("gpu_kv_pool: linear stage offset overflow".into())
+                        })?;
+                    let src_range = src_buf.range_or_leased(lease, src_off, block_bytes)?;
+                    let dst_range = dst_buf.range(dst_off, block_bytes)?;
+                    ctx.copy_device_pinned(stream, src_range, dst_range)?;
+                }
+            }
+            Ok(())
+        })();
+        let fence_res = leased.finish_on(ctx, stream);
+        res?;
+        fence_res
     }
 
     /// Copy-on-Write forks `parent` at `parent.token_len()`:
@@ -3016,9 +3423,11 @@ impl GpuKvBlockPool {
             self.ensure_available_blocks(1)?;
         }
         let active_parent_blocks = &parent.host_blocks[..needed_blocks];
-        let fork =
-            self.pool
-                .fork_sequence(active_parent_blocks, parent.token_len, KV8_BT_BLOCK_TOKENS)?;
+        let fork = self.pool.fork_sequence_tiered(
+            active_parent_blocks,
+            parent.token_len,
+            KV8_BT_BLOCK_TOKENS,
+        )?;
         let copy_done = if let Some(tail) = fork.tail_copy {
             for layer_idx in 0..self.layers.len() {
                 if let Err(err) = self.with_leased_layer_slab(ctx, stream, layer_idx, |slab| {
@@ -3032,7 +3441,7 @@ impl GpuKvBlockPool {
                         },
                     )
                 }) {
-                    let _ = self.pool.release_all(&fork.child_blocks);
+                    let _ = self.pool.release_all_non_null(&fork.child_blocks);
                     if let Some(tok) = fork.deferred_unpin {
                         let _ = self.pool.complete_deferred_unpin(tok);
                     }
@@ -3048,13 +3457,24 @@ impl GpuKvBlockPool {
         let device_table = match ctx.allocate(max_blocks * 4) {
             Ok(buf) => buf,
             Err(err) => {
-                let _ = self.pool.release_all(&fork.child_blocks);
+                let _ = self.pool.release_all_non_null(&fork.child_blocks);
                 if let Some(tok) = fork.deferred_unpin {
                     let _ = self.pool.complete_deferred_unpin(tok);
                 }
                 return Err(err);
             }
         };
+        let child_cold_count = fork
+            .child_blocks
+            .iter()
+            .filter(|&&b| b == NULL_BLOCK)
+            .count();
+        let child_leading_shared_prefix = fork
+            .child_blocks
+            .iter()
+            .take(parent.token_len / KV8_BT_BLOCK_TOKENS)
+            .take_while(|&&b| b != NULL_BLOCK)
+            .count();
         let mut child = GpuKvSequenceHandle {
             namespace: parent.namespace,
             host_blocks: fork.child_blocks,
@@ -3063,11 +3483,12 @@ impl GpuKvBlockPool {
             uploaded_len: 0,
             max_blocks,
             token_len: parent.token_len,
-            shared_prefix_blocks: fork.shared_full_blocks,
+            shared_prefix_blocks: child_leading_shared_prefix,
             reserved_private_blocks: 0,
+            cold_block_count: child_cold_count,
         };
         if let Err(err) = child.upload_table_full(stream) {
-            let _ = self.pool.release_all(&child.host_blocks);
+            let _ = self.pool.release_all_non_null(&child.host_blocks);
             if let Some(tok) = fork.deferred_unpin {
                 let _ = self.pool.complete_deferred_unpin(tok);
             }
@@ -3113,7 +3534,7 @@ impl GpuKvBlockPool {
         self.reserved_private_blocks = self
             .reserved_private_blocks
             .saturating_sub(seq.reserved_private_blocks);
-        self.pool.release_all(&seq.host_blocks)
+        self.pool.release_all_non_null(&seq.host_blocks)
     }
 
     /// Batches dirty block-table range updates across multiple active sequences on `stream` without
