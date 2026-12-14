@@ -131,6 +131,10 @@ export class ChatView {
    *  own record, and a record whose save failed. Such a record is what the list and a reopened
    *  chat show; once its save has landed, the stored one is used again. */
   private readonly unsaved = new Map<string, { record: ChatRecord; version: number }>();
+  /** Each list read waiting for storage, with the records the page held while it waited:
+   *  an answer keeps a chat saved after the read took its copy, even once its save has landed
+   *  and released it, so a later pending read cannot hide that chat. */
+  private readonly listReads = new Set<Map<string, ChatRecord>>();
   /** How many saves have been started for a chat, and the last of them. */
   private readonly saveVersions = new Map<string, number>();
   private readonly saves = new Map<string, Promise<void>>();
@@ -478,6 +482,12 @@ export class ChatView {
     });
   }
 
+  /** A record the page holds now: keep it with every list read still waiting. */
+  private noteHeld(chat: ChatRecord): void {
+    const held = this.runs.get(chat.id)?.chat ?? chat;
+    for (const seen of this.listReads) seen.set(chat.id, held);
+  }
+
   private async addFiles(files: FileList): Promise<void> {
     for (const file of Array.from(files)) {
       if (file.type.startsWith("image/")) {
@@ -552,6 +562,7 @@ export class ChatView {
     const version = (this.saveVersions.get(id) ?? 0) + 1;
     this.saveVersions.set(id, version);
     this.unsaved.set(id, { record: chat, version });
+    this.noteHeld(chat);
     // A delete under way has not succeeded yet: keep the current record, without writing it
     // back while it is marked dead. A successful delete drops it; a failed delete unmarks the
     // chat and saves this record, so an interrupted reply is not lost.
@@ -598,6 +609,8 @@ export class ChatView {
    *  a read — and `stored` says that they are not the stored ones. */
   async listChats(): Promise<{ chats: ChatRecord[]; stored: boolean }> {
     const held = this.heldRecords();
+    const seen = new Map(held);
+    this.listReads.add(seen);
     let stored: ChatRecord[] = [];
     let readable = true;
     try {
@@ -605,16 +618,18 @@ export class ChatView {
     } catch {
       readable = false;
     }
+    const now = this.heldRecords();
     const merged = new Map<string, ChatRecord>();
     if (readable) {
       for (const record of stored) if (!this.deadChats.has(record.id)) merged.set(record.id, record);
-      // A record released while the read was in flight has landed in storage; the read may be
-      // too old to have it, so it is kept in the answer. This holds for a read that succeeded
-      // only: a read that failed says nothing about storage, and a record that has been
-      // released cannot be opened, so it is not listed.
-      for (const [id, record] of held) if (!this.deadChats.has(id)) merged.set(id, record);
+      // A record the page held while this read waited has landed in storage, or was saved after
+      // the read took its copy; the read may be too old to have it, so it is kept in the answer.
+      // This holds for a read that succeeded only: a read that failed says nothing about
+      // storage, and a record released before then cannot be opened, so it is not listed.
+      for (const [id, record] of seen) if (!this.deadChats.has(id)) merged.set(id, record);
     }
-    for (const [id, record] of this.heldRecords()) if (!this.deadChats.has(id)) merged.set(id, record);
+    for (const [id, record] of now) if (!this.deadChats.has(id)) merged.set(id, record);
+    this.listReads.delete(seen);
     return { chats: [...merged.values()].sort((a, b) => b.updatedAt - a.updatedAt), stored: readable };
   }
 
@@ -1054,6 +1069,7 @@ export class ChatView {
       toolCalls: new Map(),
     };
     this.runs.set(chat.id, run);
+    this.noteHeld(chat);
     this.syncBusy();
     return run;
   }

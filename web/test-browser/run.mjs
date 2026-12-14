@@ -4638,6 +4638,32 @@ try {
   check("a list read that took its copy before a chat's first save is drawn after the page has let the chat go, and still has the chat", lateOk,
     lateOk ? "" : JSON.stringify({ lateReadId, lateCopyTaken, saveCommitted, endReadHeld, drawnWith, lateAnswered, lateShown }));
 
+  // A list read started before a chat exists is answered after that chat has been created,
+  // saved and released, while later list reads are still held: its answer keeps the chat.
+  const beforeReadStart = await evaluate("window.__chatStreams.length");
+  await evaluate("window.__holdIo.getAll = true; window.__ioLog = []; true");
+  const oldListTriggered = await evaluate(`(() => { const input = document.querySelector('.chat-search'); if (input === null) return false; input.value = 'zz'; input.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+  const oldListId = await waitFor(() => evaluate("window.__held.find((h) => h.name === 'getAll' && h.state === 'held')?.id ?? null"), "the list read started before the new chat", 5000).then((v) => v, () => -1);
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("Before-read chat.");
+  await waitFor(() => evaluate(`window.__chatStreams.length === ${beforeReadStart + 1}`), "the before-read chat's stream is open", 10000);
+  await startReply(beforeReadStart, "Twenty-one. ");
+  await waitFor(() => evaluate(`${shownText}.includes("Twenty-one. ")`), "the before-read chat's reply to start", 5000);
+  await evaluate("window.__ioLog = []; true");
+  await feedStream(beforeReadStart, chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 } }) + "data: [DONE]\n\n");
+  await closeStreamAt(beforeReadStart);
+  await waitFor(() => evaluate("document.getElementById('send-button').getAttribute('aria-label') === 'Send'"), "the before-read chat's reply to end", 5000);
+  const beforeReadSaved = await waitFor(() => evaluate(`(() => { const log = window.__ioLog ?? []; const put = log.filter((e) => e.name === "put" && e.event === "call").at(-1); return put !== undefined && log.some((e) => e.id === put.id && e.event === "committed"); })()`), "the before-read chat's save to commit", 5000).then(() => true, () => false);
+  const oldListStillHeld = await evaluate(`window.__held.find((h) => h.id === ${oldListId})?.state === "held"`);
+  const searchCleared = await evaluate(`(() => { const input = document.querySelector('.chat-search'); if (input === null) return false; input.value = ''; input.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+  await evaluate(`window.__releaseIo("getAll", ${oldListId}); true`);
+  const oldListDrewChat = await waitFor(() => evaluate(`window.__held.find((h) => h.id === ${oldListId})?.state === "fired" && [...document.querySelectorAll('.chat-open')].some((b) => b.textContent.startsWith("Before-read chat."))`), "the earlier list read to keep the chat saved while it waited", 5000).then(() => true, () => false);
+  await evaluate("window.__holdIo.getAll = false; window.__releaseIo('getAll'); window.__ioLog = null; true");
+  await waitFor(() => evaluate("window.__heldCompletions === 0"), "the list reads after the earlier one to be answered", 8000).then(() => true, () => false);
+  const beforeReadOk = oldListTriggered && oldListId > 0 && beforeReadSaved && oldListStillHeld && searchCleared && oldListDrewChat;
+  check("a list read started before a chat existed keeps that chat when answered after it was saved and released", beforeReadOk,
+    beforeReadOk ? "" : JSON.stringify({ oldListTriggered, oldListId, beforeReadSaved, oldListStillHeld, searchCleared, oldListDrewChat }));
+
   // A list read that is held while the page holds a chat, and is then told that it failed
   // after the chat's save has landed and the page has let the chat go, does not offer the
   // chat: what the list offers when the stored chats cannot be read is what can be opened.
