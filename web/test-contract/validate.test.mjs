@@ -235,6 +235,25 @@ test("a key as short as a letter does not reach the output through what stands i
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("a key that holds every printable character does not come back through the text around its removal", { timeout: 180_000 }, async () => {
+  // No printable stand-in is left for such a key. Removing the key from between its own first
+  // character and its own rest would join them into the key again.
+  const key = Array.from({ length: 95 }, (_, at) => String.fromCharCode(32 + at)).join("");
+  const dir = mkdtempSync(join(tmpdir(), "fifi-contract-test-"));
+  const recordPath = join(dir, key[0] + key + key.slice(1));
+  const engine = await startFakeEngine({ contract, key, breakRule: null });
+  let run;
+  try {
+    run = await runScript(process.execPath, [script, "--base", `http://127.0.0.1:${engine.port}`, "--key", key, "--binary", process.execPath, "--revision", "fixture", "--record", recordPath], { encoding: "utf8" }).catch((err) => err);
+  } finally {
+    await engine.close();
+  }
+  const output = (run.stdout ?? "") + (run.stderr ?? "");
+  assert.equal(output.includes(key), false, "the key must not reach the output");
+  assert.match(output, /record written to/);
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("an engine whose cut-off stream carries a chunk that breaks the contract is reported", { timeout: 180_000 }, async () => {
   const { status, result } = await check("cut-chunk-malformed");
   const entry = result(CUT);
