@@ -8,6 +8,8 @@ use super::{
     card_weights::card_upload_plan,
     dims::StepDims,
 };
+use crate::family::mem::WorkerGrantSpec;
+use crate::weights::{sha256_hex, sha256_stream};
 use crate::{
     EngError,
     family::{
@@ -23,7 +25,12 @@ use crate::{
     kernels::cuda::peer_ring::{RingTransport, uniform_routes},
     weights::{GgufLimits, GgufType, GgufWeights},
 };
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::{
+    io::{Seek, SeekFrom},
+    os::unix::fs::MetadataExt,
+    path::Path,
+};
 
 pub(crate) const MODEL: &str = "two-layer-session";
 const CONTEXT: usize = 64;
@@ -73,15 +80,61 @@ fn open(dir: &Path) -> Result<GgufWeights, EngError> {
     )
 }
 
+// The trusted generator pins the entire payload, not a header or edge sample.
+// Each worker re-derives the admission from the very handles used for upload.
+fn stamp(weights: &GgufWeights) -> Result<(u64, i64, i64), EngError> {
+    weights.require_single_file("paired rig")?;
+    let m = weights
+        .file()
+        .metadata()
+        .map_err(|e| EngError::Checkpoint(e.to_string()))?;
+    Ok((m.len(), m.ctime(), m.ctime_nsec()))
+}
+fn content(weights: &GgufWeights) -> Result<String, EngError> {
+    let mut file = weights.file();
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| EngError::Checkpoint(e.to_string()))?;
+    let (digest, size) = sha256_stream(&mut file)?;
+    if weights.shard_lens() != [size] {
+        return Err(EngError::Checkpoint("paired checkpoint resized".into()));
+    }
+    Ok(sha256_hex(&digest))
+}
+pub(crate) fn anchor(dir: &Path) -> Result<String, EngError> {
+    content(&open(dir)?)
+}
+
+pub(crate) fn identity(hash: &str, plan: &StartupDemand, grants: &[WorkerGrantSpec]) -> String {
+    let cards = plan
+        .devices()
+        .iter()
+        .map(|d| (&d.key, d.startup, d.peak, d.free_floor))
+        .collect::<Vec<_>>();
+    let bytes = serde_json::to_vec(&(
+        "paired/native/q4k/host-staged/v1",
+        MODEL,
+        CONTEXT,
+        hash,
+        cards,
+        plan.pinned_bytes(),
+        plan.settled_pin,
+        grants,
+    ))
+    .unwrap();
+    sha256_hex(&Sha256::digest(bytes).into())
+}
+
 pub(crate) fn plan(dir: &Path, keys: &[String]) -> Result<StartupDemand, EngError> {
-    let rig = Rig::new()?;
+    demand(&Rig::new()?, &open(dir)?, keys)
+}
+fn demand(rig: &Rig, weights: &GgufWeights, keys: &[String]) -> Result<StartupDemand, EngError> {
     CardStack::startup_demand(
         &rig.dims,
         &rig_options(CONTEXT),
         &rig.shard,
         keys,
         &uniform_routes(2, RingTransport::HostStaged),
-        &open(dir)?,
+        weights,
         &rig.uploads,
     )
 }
@@ -90,6 +143,9 @@ pub(crate) fn plan(dir: &Path, keys: &[String]) -> Result<StartupDemand, EngErro
 /// the immutable model objects have process lifetime.
 pub(crate) fn load(
     dir: &Path,
+    expected: &str,
+    grants: &[WorkerGrantSpec],
+    verified: std::sync::mpsc::Sender<String>,
 ) -> Result<
     (
         impl crate::family::executor::ExecutorOps<Session = DecodeSession> + use<>,
@@ -98,18 +154,39 @@ pub(crate) fn load(
     EngError,
 > {
     let rig = Rig::new()?;
+    let source = open(dir)?;
+    let before = stamp(&source)?;
+    let keys = grants
+        .iter()
+        .map(|g| {
+            g.device_key
+                .clone()
+                .ok_or_else(|| EngError::Checkpoint("missing device identity".into()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let measured = identity(&content(&source)?, &demand(&rig, &source, &keys)?, grants);
+    if measured != expected {
+        return Err(EngError::Checkpoint(
+            "paired admission identity mismatch".into(),
+        ));
+    }
     let options = rig_options(CONTEXT);
     let (mut stack, states) = CardStack::paired_fixture(&rig.dims, &options, &rig.shard)?;
     stack.enable_broadcast_sync_for_test();
     let loaded = load_card_group(
         stack.contexts(),
-        &open(dir)?,
+        &source,
         LoadOptions {
             layout: WeightLayout::Native,
             ..Default::default()
         },
         &rig.uploads,
     )?;
+    if before != stamp(&source)? {
+        return Err(EngError::Checkpoint(
+            "checkpoint changed during loading".into(),
+        ));
+    }
     let weights = Box::leak(loaded.into_boxed_slice())
         .iter()
         .collect::<Vec<_>>();
@@ -133,6 +210,9 @@ pub(crate) fn load(
         // a score capability it has not qualified.
         false,
     )?;
+    verified
+        .send(measured)
+        .map_err(|_| EngError::Checkpoint("paired receiver gone".into()))?;
     Ok((
         Q36CudaStep::Cards(Box::new(session)),
         DecodeSession::default(),

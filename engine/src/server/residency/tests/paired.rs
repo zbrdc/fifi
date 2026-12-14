@@ -18,16 +18,24 @@ const TEST: &str = "physical_paired_residency_handoff";
 fn child() {
     let mut lines = std::io::stdin().lock().lines().map(Result::unwrap);
     let path = PathBuf::from(lines.next().unwrap());
+    let expected = lines.next().unwrap();
+    let grants: Vec<WorkerGrantSpec> =
+        serde_json::from_str(&HostLedger::worker_grant_raw().unwrap().unwrap()).unwrap();
+    let (verified, loaded) = mpsc::channel();
     let (tx, rx) = mpsc::channel();
     let engine = spawn_engine_noted(
         8,
         Some(Box::new(move |note| tx.send(note).unwrap())),
-        move |_| model::load(&path),
+        move |_| model::load(&path, &expected, &grants, verified),
     )
     .unwrap();
     if let EngineNote::Failed(reason) = rx.recv().unwrap() {
-        panic!("paired executor: {reason}")
+        println!("PAIRED_JOB failed {reason}");
+        std::io::stdout().flush().unwrap();
+        let _ = engine.shutdown();
+        return;
     }
+    let identity = loaded.recv().unwrap();
     // The rig generates arbitrary token ids. Provide a valid byte-level
     // decoder over its whole vocabulary, without an external tokenizer.
     let vocab = (0..model::vocab())
@@ -49,7 +57,11 @@ fn child() {
                 JobEvent::Started | JobEvent::Batch(_) => (),
                 JobEvent::Finished(usage) => {
                     assert_eq!((usage.prompt_tokens, usage.completion_tokens), (3, 1));
-                    println!("PAIRED_JOB {} {} 3 1", std::process::id(), model::MODEL);
+                    println!(
+                        "PAIRED_JOB {} {} {identity} 3 1",
+                        std::process::id(),
+                        model::MODEL
+                    );
                     std::io::stdout().flush().unwrap();
                     break;
                 }
@@ -61,6 +73,8 @@ fn child() {
 }
 
 struct Candidate {
+    identity: String,
+    target: PathBuf,
     grants: Vec<WorkerGrantSpec>,
     worker: Arc<LiveWorker>,
     replies: mpsc::Receiver<String>,
@@ -70,18 +84,24 @@ fn decode(
     child: &mut std::process::Child,
     replies: &mpsc::Receiver<String>,
     model: &str,
+    identity: &str,
 ) -> Result<(), String> {
     writeln!(child.stdin.as_mut().unwrap(), "decode").map_err(|e| e.to_string())?;
     let reply = replies
         .recv_timeout(Duration::from_secs(120))
         .map_err(|e| format!("no executor completion: {e}"))?;
-    if reply != format!("PAIRED_JOB {} {model} 3 1", child.id()) {
+    if reply != format!("PAIRED_JOB {} {model} {identity} 3 1", child.id()) {
         return Err(format!("wrong model completion: {reply}"));
     }
     Ok(())
 }
 
-fn prepare(spec: &ManagedSpec, directory: &Path, pin_limit: u64) -> Result<Candidate, String> {
+fn prepare(
+    anchor: &str,
+    spec: &ManagedSpec,
+    directory: &Path,
+    pin_limit: u64,
+) -> Result<Candidate, String> {
     let order = spec
         .engine
         .qwen36
@@ -113,6 +133,7 @@ fn prepare(spec: &ManagedSpec, directory: &Path, pin_limit: u64) -> Result<Candi
         .iter()
         .map(|grant| grant.worker_grant_spec())
         .collect::<Vec<_>>();
+    let identity = model::identity(anchor, &plan, &grants);
     let mut pending = admitted.spawn(
         Command::new(std::env::current_exe().unwrap())
             .args([TEST, "--ignored", "--test-threads=1", "--nocapture"])
@@ -133,19 +154,23 @@ fn prepare(spec: &ManagedSpec, directory: &Path, pin_limit: u64) -> Result<Candi
     });
     writeln!(
         child.stdin.as_mut().unwrap(),
-        "{}",
+        "{}\n{identity}",
         spec.model_dir.display()
     )
     .map_err(|e| e.to_string())?;
     let pid = child.id();
-    let completion = decode(child, &replies, &spec.model);
-    assert_pair_records(&grants, pid, true);
+    let completion = decode(child, &replies, &spec.model, &identity);
     if let Err(error) = completion {
         drop(pending);
         assert_pair_records(&grants, pid, false);
+        if error.contains("paired admission identity mismatch") {
+            println!("SLOT_IDENTITY_REFUSED pid={pid} released=true");
+            return Err(error);
+        }
         println!("SLOT_REJECTED pid={pid} both_grants_released=true");
         return Err(error);
     }
+    assert_pair_records(&grants, pid, true);
     let process = pending.publish().map_err(|e| e.describe())?;
     let worker = Arc::new(LiveWorker {
         id: spec.id.clone(),
@@ -153,7 +178,7 @@ fn prepare(spec: &ManagedSpec, directory: &Path, pin_limit: u64) -> Result<Candi
         addr: String::new(),
         key: String::new(),
         context_limit: spec.context_limit,
-        instance_id: Some(process.child.id().to_string()),
+        instance_id: Some(format!("{}:{identity}", process.child.id())),
         degradation: None,
         accounting: None,
         process: Mutex::new(Some(process)),
@@ -161,6 +186,8 @@ fn prepare(spec: &ManagedSpec, directory: &Path, pin_limit: u64) -> Result<Candi
         drain_outcome: Default::default(),
     });
     Ok(Candidate {
+        identity,
+        target: spec.model_dir.clone(),
         worker,
         replies,
         grants,
@@ -183,6 +210,7 @@ fn commit(
         .position(|s| {
             s.spec.id == worker.id
                 && s.spec.model == worker.model
+                && s.spec.model_dir == candidate.target
                 && matches!(s.phase, SlotPhase::Dormant)
                 && s.inflight == 0
         })
@@ -194,6 +222,12 @@ fn commit(
             matches!(&s.phase,SlotPhase::Resident(w) if Arc::ptr_eq(w,victim)) && s.inflight == 0
         })
         .ok_or("victim changed or leased")?;
+    if !worker.instance_id.as_ref().is_some_and(|id| {
+        id.split_once(':')
+            .is_some_and(|(_, v)| v == candidate.identity)
+    }) {
+        return Err("candidate admission changed".into());
+    }
     if !worker.is_alive() {
         return Err("candidate exited".into());
     }
@@ -226,6 +260,8 @@ fn physical_paired_residency_handoff() {
     }
     assert!(device_present(TEST));
     let checkpoint = model::checkpoint().unwrap();
+    let anchor = model::anchor(checkpoint.path()).unwrap();
+    eprintln!("PAIRED_SHA256 {anchor}");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -275,20 +311,42 @@ fn physical_paired_residency_handoff() {
             ));
             assert!(manager.try_lease_resident("paired").is_none());
         };
-        let refusal = prepare(&spec, &ledger, 0)
+        let refusal = prepare(&anchor, &spec, &ledger, 0)
             .err()
             .expect("missing pin refusal");
         assert!(refusal.contains("pin headroom"), "{refusal}");
         unchanged();
         let limit = 192 << 20;
+        // A valid header and unchanged model name must not authenticate a changed payload.
+        if order == [0, 1] {
+            use std::os::unix::fs::FileExt;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(checkpoint.path().join("session.gguf"))
+                .unwrap();
+            let at = file.metadata().unwrap().len() - 1;
+            let mut byte = [0];
+            file.read_exact_at(&mut byte, at).unwrap();
+            file.write_all_at(&[byte[0] ^ 1], at).unwrap();
+            let refusal = prepare(&anchor, &spec, &ledger, limit)
+                .err()
+                .expect("changed payload accepted");
+            file.write_all_at(&byte, at).unwrap();
+            assert!(
+                refusal.contains("paired admission identity mismatch"),
+                "{refusal}"
+            );
+            unchanged();
+        }
         let mut wrong = spec.clone();
         wrong.model.push_str("-wrong");
-        let refusal = prepare(&wrong, &ledger, limit)
+        let refusal = prepare(&anchor, &wrong, &ledger, limit)
             .err()
             .expect("wrong model accepted");
         assert!(refusal.contains("wrong model completion"), "{refusal}");
         unchanged();
-        let candidate = prepare(&spec, &ledger, limit).unwrap();
+        let candidate = prepare(&anchor, &spec, &ledger, limit).unwrap();
         let concurrent = manager.try_lease_resident("resident").unwrap();
         assert_eq!(
             commit(&manager, &victim, &candidate, &switch)
@@ -308,13 +366,15 @@ fn physical_paired_residency_handoff() {
             worker,
             replies,
             grants,
+            identity,
+            ..
         } = candidate;
         drop(worker);
         let pid = {
             let mut guard = fresh.worker.process.lock().unwrap();
             let child = &mut guard.as_mut().unwrap().child;
             assert_pair_records(&grants, child.id(), true);
-            decode(child, &replies, &fresh.worker.model).unwrap();
+            decode(child, &replies, &fresh.worker.model, &identity).unwrap();
             assert_pair_records(&grants, child.id(), true);
             child.id()
         };
