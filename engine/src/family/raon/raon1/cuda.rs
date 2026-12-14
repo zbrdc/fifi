@@ -344,6 +344,8 @@ impl Raon1Part {
 }
 
 pub(crate) struct Raon1Device {
+    /// This device's accounting publication point; see `AccountingSlot`.
+    accounting: crate::family::mem::accounting_report::AccountingSlot,
     // Recorded graphs drop before any buffer or context they reference.
     decode_replay: Replay<usize>,
     tail_replay: Replay<usize>,
@@ -407,6 +409,8 @@ pub(crate) struct Raon1Device {
 
 impl Drop for Raon1Device {
     fn drop(&mut self) {
+        // A cancelled or terminated device must not leave an actionable report behind.
+        self.accounting.invalidate();
         // While the context is still bound, this record has the cache-adjusted pair.
         crate::family::mem::alloc_sampler::sample("raon1_shutdown");
         // Runs before the fields drop, so the sampler never keeps this context's address.
@@ -428,6 +432,55 @@ pub(crate) type Stage = (String, Vec<f32>);
 pub(crate) use crate::family::step::walk::HeadRows;
 
 impl Raon1Device {
+    /// This device's accounting publication point, for the owner thread to publish into.
+    pub(crate) fn accounting_slot(
+        &self,
+    ) -> crate::family::mem::accounting_report::AccountingSlot {
+        self.accounting.clone()
+    }
+
+    /// Publish what this device can prove at an owner-thread lifecycle boundary: the bytes its
+    /// carried state backs, by category. Occupancy and liveness stay absent — this device does
+    /// not track materialized rows, and it cannot show that every row belongs to the running
+    /// execution — so the parent keeps its conservative commitment for them rather than reading
+    /// an absent figure as zero.
+    pub(crate) fn publish_accounting(&self) -> bool {
+        use crate::family::mem::accounting_report::{AccountingReport, CategoryAccounting};
+        use crate::family::mem::resource_ledger::ResourceCategory;
+        let (global_kv, sliding_window_kv, recurrent_state) = self.state.category_backed_bytes();
+        let generation = self.state.backing_generation();
+        if !self.accounting.take_dirty()
+            && self.accounting.published_generation() == Some(generation)
+        {
+            return false;
+        }
+        let row = |category, backed_bytes| CategoryAccounting {
+            category,
+            finalized_requirement_bytes: None,
+            backed_bytes,
+            occupied_bytes: None,
+            live_bytes: None,
+            retained_bytes: None,
+            sidecar_bytes: None,
+            outstanding_credit_bytes: None,
+        };
+        self.accounting.publish_at(
+            generation,
+            AccountingReport {
+                worker_instance_id: String::new(),
+                reservation_id: None,
+                commitment_version: 0,
+                allocation_generation: generation,
+                snapshot_sequence: 0,
+                categories: vec![
+                    row(ResourceCategory::GlobalKv, global_kv),
+                    row(ResourceCategory::SlidingWindowKv, sliding_window_kv),
+                    row(ResourceCategory::RecurrentState, recurrent_state),
+                ],
+            },
+        )
+    }
+
     #[allow(clippy::type_complexity)]
     pub(crate) fn plan_demand_summary(
         spec: Raon1Spec,
@@ -864,6 +917,7 @@ impl Raon1Device {
         // The device owns the context from here and unbinds it in its `Drop`.
         std::mem::forget(binding);
         Ok(Self {
+            accounting: crate::family::mem::accounting_report::AccountingSlot::new(),
             decode_replay: Replay::default(),
             tail_replay: Replay::default(),
             tail_vocab: 0,

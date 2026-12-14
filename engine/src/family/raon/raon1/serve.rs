@@ -103,6 +103,17 @@ mod device {
     pub(crate) type RaonStep = DeviceStepper<Raon1Device>;
 
     impl DeviceStep for Raon1Device {
+        fn accounting_slot(
+            &self,
+        ) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+            Some(Raon1Device::accounting_slot(self))
+        }
+
+        /// The turn boundary is the owner's committed transition: publish what changed.
+        fn publish_accounting(&self) -> bool {
+            Raon1Device::publish_accounting(self)
+        }
+
         const OPERATION: &'static str = "raon1";
 
         fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {

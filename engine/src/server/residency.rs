@@ -7435,7 +7435,13 @@ impl ResidencyManager {
                 if !report.authorizes_category(category) {
                     continue;
                 }
-                let Some(commitment) = commitments.iter().find(|c| c.category == category) else {
+                // A commitment is matched by domain as well as category: the same category can
+                // be owed in more than one physical domain once residency is hierarchical, and a
+                // device obligation must never be satisfied by another domain's commitment.
+                let Some(commitment) = commitments
+                    .iter()
+                    .find(|c| c.category == category && c.domain == alloc.domain())
+                else {
                     continue;
                 };
                 let obligation = commitment
