@@ -1585,6 +1585,34 @@ pub(crate) fn score_serial_rows(
     )
 }
 
+/// Builds the live prefix report from one reuse store and its optional disk tier.
+fn prefix_report_from<S>(
+    store: &PrefixStore<S, (u64, usize)>,
+    disk_tier: Option<&StepDiskTier>,
+    snapshot_bytes: impl FnMut(&S) -> u64,
+) -> Option<PrefixReport> {
+    let disk_tier = disk_tier?;
+    let tier = disk_tier.last_tier();
+    let hit = if tier.source == crate::sched::job::PrefixSource::Disk {
+        PrefixHit::Tip
+    } else {
+        match store.restored_kind() {
+            Some(SaveKind::Root) => PrefixHit::Root,
+            Some(SaveKind::Periodic) => PrefixHit::Periodic,
+            Some(SaveKind::Block) => PrefixHit::Block,
+            Some(SaveKind::Tip) => PrefixHit::Tip,
+            None => PrefixHit::Miss,
+        }
+    };
+    Some(PrefixReport {
+        entries: u32::try_from(store.entries_len() + store.roots_len()).unwrap_or(u32::MAX),
+        bytes: store.snapshots().map(snapshot_bytes).sum(),
+        hit,
+        tier,
+        ..PrefixReport::default()
+    })
+}
+
 impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
         self.step.accounting_slot()
@@ -2044,27 +2072,7 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
             return self.step.direct_park_prefix_report();
         }
         let reuse = self.reuse.as_ref()?;
-        let disk_tier = reuse.disk_tier.as_ref()?;
-        let tier = disk_tier.last_tier();
-        let hit = if tier.source == crate::sched::job::PrefixSource::Disk {
-            PrefixHit::Tip
-        } else {
-            match reuse.store.restored_kind() {
-                Some(SaveKind::Root) => PrefixHit::Root,
-                Some(SaveKind::Periodic) => PrefixHit::Periodic,
-                Some(SaveKind::Block) => PrefixHit::Block,
-                Some(SaveKind::Tip) => PrefixHit::Tip,
-                None => PrefixHit::Miss,
-            }
-        };
-        Some(PrefixReport {
-            entries: u32::try_from(reuse.store.entries_len() + reuse.store.roots_len())
-                .unwrap_or(u32::MAX),
-            bytes: reuse.store.snapshots().map(Kept::bytes).sum(),
-            hit,
-            tier,
-            ..PrefixReport::default()
-        })
+        prefix_report_from(&reuse.store, reuse.disk_tier.as_ref(), Kept::bytes)
     }
 
     fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
@@ -2580,27 +2588,7 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
 
     fn prefix_report(&self) -> Option<PrefixReport> {
         let reuse = self.reuse.as_ref()?;
-        let disk_tier = reuse.disk_tier.as_ref()?;
-        let tier = disk_tier.last_tier();
-        let hit = if tier.source == crate::sched::job::PrefixSource::Disk {
-            PrefixHit::Tip
-        } else {
-            match reuse.store.restored_kind() {
-                Some(SaveKind::Root) => PrefixHit::Root,
-                Some(SaveKind::Periodic) => PrefixHit::Periodic,
-                Some(SaveKind::Block) => PrefixHit::Block,
-                Some(SaveKind::Tip) => PrefixHit::Tip,
-                None => PrefixHit::Miss,
-            }
-        };
-        Some(PrefixReport {
-            entries: u32::try_from(reuse.store.entries_len() + reuse.store.roots_len())
-                .unwrap_or(u32::MAX),
-            bytes: reuse.store.snapshots().map(SpecKept::bytes).sum(),
-            hit,
-            tier,
-            ..PrefixReport::default()
-        })
+        prefix_report_from(&reuse.store, reuse.disk_tier.as_ref(), SpecKept::bytes)
     }
 
     fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
