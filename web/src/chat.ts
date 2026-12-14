@@ -512,6 +512,13 @@ export class ChatView {
     return this.state.deleteChat(id);
   }
 
+  /** Save the record this page still holds for a chat whose delete failed, so an interrupted
+   *  reply is not left only in this page. */
+  saveHeldRecord(id: string): void {
+    const held = this.state.heldRecord(id);
+    if (held !== undefined) void this.state.save(held);
+  }
+
   /** The chats the list shows: the stored ones, with the records this page holds ahead of
    *  storage in their place. `stored` is false when the stored chats could not be read. */
   async listChats(): Promise<{ chats: ChatRecord[]; stored: boolean }> {

@@ -295,10 +295,6 @@ export class ChatState {
       await this.storage.deleteChat(id);
     } catch (err) {
       this.dead.unmark(id);
-      // The delete failed, so the chat is whole again: save the record it held while the
-      // delete was under way, so an interrupted reply is not left only in this page.
-      const held = this.unsaved.get(id);
-      if (held !== undefined) void this.save(held.record);
       this.notify("Could not delete this chat: " + reasonOf(err));
       return false;
     }

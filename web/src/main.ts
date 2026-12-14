@@ -982,6 +982,8 @@ function main(): void {
         item.remove();
         void renderChatList();
         if (!(await chat.deleteChat(record.id))) {
+          // The delete failed, so the reply it kept is saved again with the chat.
+          chat.saveHeldRecord(record.id);
           // The chat is still there, so its row is put back at once, without waiting for a
           // read; the list is drawn again from storage when one comes back.
           if (!item.isConnected) chatList.append(item);
