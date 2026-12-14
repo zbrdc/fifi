@@ -722,6 +722,32 @@ pub(crate) fn plan_dual_context(
     u32::try_from(chosen).unwrap_or(trained)
 }
 
+/// Waits for the planned context announcement, shutting the engine down cleanly on startup failure.
+fn await_planned_ready(
+    engine: Engine,
+    resolved: &Receiver<Announcement<u32>>,
+    what: &str,
+) -> Result<(Engine, u32), EngError> {
+    match resolved.recv() {
+        Ok(Ok(context)) => Ok((engine, context)),
+        Ok(Err(cause)) => {
+            let _ = engine.shutdown();
+            Err(EngError::Checkpoint(format!(
+                "{what} start failed before the model was ready: {cause}"
+            )))
+        }
+        Err(_) => {
+            let report = engine.shutdown();
+            Err(EngError::Checkpoint(format!(
+                "{what} start failed before the model was ready: {}",
+                report
+                    .failure
+                    .unwrap_or_else(|| "the engine thread ended without a cause".into())
+            )))
+        }
+    }
+}
+
 /// Like [`spawn_planned_engine`], letting `make` choose between two concrete [`ExecutorOps`]
 /// implementations after post-weight device admission without loading weights twice.
 #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
@@ -762,25 +788,7 @@ where
             built
         },
     )?;
-    let context = match resolved.recv() {
-        Ok(Ok(context)) => context,
-        Ok(Err(cause)) => {
-            let _ = engine.shutdown();
-            return Err(EngError::Checkpoint(format!(
-                "{what} start failed before the model was ready: {cause}"
-            )));
-        }
-        Err(_) => {
-            let report = engine.shutdown();
-            return Err(EngError::Checkpoint(format!(
-                "{what} start failed before the model was ready: {}",
-                report
-                    .failure
-                    .unwrap_or_else(|| "the engine thread ended without a cause".into())
-            )));
-        }
-    };
-    Ok((engine, context))
+    await_planned_ready(engine, &resolved, what)
 }
 
 /// Spawns an engine worker whose `make` closure plans the served context on the worker thread,
@@ -817,25 +825,7 @@ where
         }
         built
     })?;
-    let context = match resolved.recv() {
-        Ok(Ok(context)) => context,
-        Ok(Err(cause)) => {
-            let _ = engine.shutdown();
-            return Err(EngError::Checkpoint(format!(
-                "{what} start failed before the model was ready: {cause}"
-            )));
-        }
-        Err(_) => {
-            let report = engine.shutdown();
-            return Err(EngError::Checkpoint(format!(
-                "{what} start failed before the model was ready: {}",
-                report
-                    .failure
-                    .unwrap_or_else(|| "the engine thread ended without a cause".into())
-            )));
-        }
-    };
-    Ok((engine, context))
+    await_planned_ready(engine, &resolved, what)
 }
 
 #[cfg(test)]
