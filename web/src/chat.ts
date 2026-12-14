@@ -133,8 +133,12 @@ export class ChatView {
   private readonly saveVersions = new Map<string, number>();
   private readonly saves = new Map<string, Promise<void>>();
   /** The latest title a rename gave a chat: a save that was already under way must not put
-   *  the older one back. */
+   *  the older one back. Kept for the life of the page: a title is a few characters, and a
+   *  save started later must still put the newest one. */
   private readonly titles = new Map<string, string>();
+  /** How many times the view has been asked to show a chat or a new chat. A read that is
+   *  answered after a later choice was made does not replace it. */
+  private navigation = 0;
   /** Large pastes held as composer attachments until Send. */
   private pendingPastes: string[] = [];
   private pasteTray: HTMLElement | null = null;
@@ -520,6 +524,20 @@ export class ChatView {
     return this.saves.get(id) ?? Promise.resolve();
   }
 
+  /** The stored record of a chat, read in its turn among that chat's saves. A save that
+   *  started before the read has landed when the read runs; a save that starts while the read
+   *  is in flight runs after it, and is in `unsaved` for the caller to prefer. A read can
+   *  therefore never be left behind by a save, and is not repeated. */
+  private readStored(id: string): Promise<ChatRecord | undefined> {
+    const previous = this.saves.get(id) ?? Promise.resolve();
+    const read = previous.catch(() => undefined).then(() => getChat(id));
+    const turn = read.then(() => undefined, () => undefined).finally(() => {
+      if (this.saves.get(id) === turn) this.saves.delete(id);
+    });
+    this.saves.set(id, turn);
+    return read;
+  }
+
   /** Save a chat's record. The saves of one chat run one after the other, in the order they
    *  were started. The record is the chat's current one until its save has landed, and stays
    *  so if the save fails; a chat that was deleted is not written back. */
@@ -544,7 +562,12 @@ export class ChatView {
         (err: unknown) => {
           this.hooks.onNotice("Could not save this chat: " + reasonOf(err));
         }
-      );
+      )
+      // Nothing is waiting on this chat's saves any more: the entry is dropped, so that the
+      // finished save does not keep the record it wrote alive.
+      .finally(() => {
+        if (this.saves.get(id) === save) this.saves.delete(id);
+      });
     this.saves.set(id, save);
     return save;
   }
@@ -567,22 +590,20 @@ export class ChatView {
   async openChat(id: string): Promise<void> {
     // A chat that is generating keeps generating: the view moves, the
     // generation does not.
+    this.navigation += 1;
+    const navigation = this.navigation;
     let record: ChatRecord | undefined;
     try {
-      // A save that starts while the read is in flight can leave what was read behind: a reply
-      // that ended in that moment is saved after the read took its copy. The read is repeated
-      // once that save has ended.
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        const version = this.saveVersions.get(id) ?? 0;
-        record = await getChat(id);
-        if ((this.saveVersions.get(id) ?? 0) === version) break;
-        await this.settled(id);
-      }
+      record = await this.readStored(id);
     } catch (err) {
+      if (navigation !== this.navigation) return;
       // Leave the current view in place; the read failed, not the chat.
       this.hooks.onNotice("Could not open this chat: " + reasonOf(err));
       return;
     }
+    // A choice made while the read was in flight — another chat opened, a new chat — is the
+    // one that stands; this read is not allowed to replace it.
+    if (navigation !== this.navigation) return;
     this.detach();
     // The generation's own record, or a record whose save has not landed, is ahead of the
     // stored one: it holds the reply so far.
@@ -592,6 +613,7 @@ export class ChatView {
   }
 
   newChat(): void {
+    this.navigation += 1;
     this.detach();
     this.chat = null;
     this.clearPastes();
@@ -865,6 +887,8 @@ export class ChatView {
       this.chat = newChatRecord(loadSettings().model);
     }
     const chat = this.chat;
+    // A chat whose deletion is waiting for a save takes no new turn.
+    if (this.deadChats.has(chat.id)) return;
     // The generation is registered before the first await, so a second send
     // in this chat cannot start another, and a switch away does not end it.
     const run = this.beginRun(chat);
@@ -897,6 +921,12 @@ export class ChatView {
       else run.controller.signal.addEventListener("abort", stopped, { once: true });
       await saving;
       if (run.controller.signal.aborted) return;
+      if (this.deadChats.has(chat.id)) {
+        // The chat was deleted while its save was under way: no generation starts for it.
+        this.endRun(run);
+        this.hooks.onChatsChanged();
+        return;
+      }
       this.launchAssistant(run);
     } catch (err) {
       // The stream never started; drop the busy state instead of wedging it.
@@ -921,7 +951,7 @@ export class ChatView {
    * after it, then stream a fresh reply to the same history. */
   private regenerate(m: UiMessage): void {
     const chat = this.chat;
-    if (chat === null || this.currentRun() !== null || this.offline) return;
+    if (chat === null || this.currentRun() !== null || this.offline || this.deadChats.has(chat.id)) return;
     const idx = chat.messages.indexOf(m);
     if (idx < 0) return;
     const run = this.beginRun(chat);
@@ -937,7 +967,7 @@ export class ChatView {
    * everything after it, so Send creates the revised turn. */
   private editUserMessage(m: UiMessage): void {
     const chat = this.chat;
-    if (chat === null || this.currentRun() !== null) return;
+    if (chat === null || this.currentRun() !== null || this.deadChats.has(chat.id)) return;
     const idx = chat.messages.indexOf(m);
     if (idx < 0) return;
     chat.messages.splice(idx);

@@ -344,8 +344,15 @@ function request<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => ID
       new Promise<T>((resolve, reject) => {
         const tx = db.transaction(STORE, mode);
         const req = run(tx.objectStore(STORE));
-        req.onsuccess = () => resolve(req.result);
+        let result: T | undefined;
+        req.onsuccess = () => { result = req.result; };
         req.onerror = () => reject(req.error ?? new Error("IndexedDB request failed"));
+        // A request's success is not the transaction's: a transaction can still abort after
+        // one of its requests succeeded, and nothing of it is then in the store. What was
+        // written is given only when the transaction has committed.
+        tx.oncomplete = () => resolve(result as T);
+        tx.onerror = () => reject(tx.error ?? new Error("IndexedDB transaction failed"));
+        tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction was aborted"));
       })
   );
 }
