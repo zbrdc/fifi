@@ -812,6 +812,64 @@ fn each_token_reads_alone_as_in_a_batch() {
 }
 
 #[test]
+fn batch_widths_across_dispatch_boundaries_match_single_token_bits() {
+    if !testkit::device_present("batch_widths_across_dispatch_boundaries_match_single_token_bits") {
+        return;
+    }
+    let rig = Rig::new();
+    let mut rng = Rng::new(0x4c04_0014);
+    for dtype in [HyperDtype::F16, HyperDtype::Bf16, HyperDtype::Q80AndF16] {
+        let full = Case::new(&mut rng, flash_next(128, dtype, true));
+        let width = full.width();
+        let sample_tokens = [0usize, 1, 2, 3, 7, 30, 31, 64, 127];
+        let mut single_ref = Vec::with_capacity(sample_tokens.len());
+        for &t in &sample_tokens {
+            let one = Case {
+                shape: HyperShape { m: 1, ..full.shape },
+                x: full.x[t * width..(t + 1) * width].to_vec(),
+                norm: full.norm.clone(),
+                down: full.down.clone(),
+                up: full.up.clone(),
+                inject: full.inject.clone(),
+                ..full
+            };
+            single_ref.push((t, run_read(&rig, &one, (0, 0))));
+        }
+        for m in [2usize, 3, 4, 8, 31, 32, 128] {
+            let batch = first_tokens(&full, m);
+            let got = run_read(&rig, &batch, (0, 0));
+            let gate = got.gate.as_deref().expect("gate");
+            for (t, alone) in &single_ref {
+                if *t >= m {
+                    continue;
+                }
+                let rows = |all: &[f32], n: usize| bits(&all[*t * n..(*t + 1) * n]);
+                assert_eq!(
+                    bits(&alone.mixed),
+                    rows(&got.mixed, 2560),
+                    "{dtype:?} m={m} token={t}: mixed"
+                );
+                assert_eq!(
+                    bits(&alone.mix),
+                    rows(&got.mix, width),
+                    "{dtype:?} m={m} token={t}: mix"
+                );
+                assert_eq!(
+                    bits(&alone.low),
+                    rows(&got.low, 320),
+                    "{dtype:?} m={m} token={t}: low"
+                );
+                assert_eq!(
+                    bits(alone.gate.as_deref().expect("gate")),
+                    rows(gate, 4),
+                    "{dtype:?} m={m} token={t}: gate"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn read_is_deterministic() {
     if !testkit::device_present("read_is_deterministic") {
         return;
