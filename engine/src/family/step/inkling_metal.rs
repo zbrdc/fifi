@@ -2807,11 +2807,13 @@ fn unpack_f32_ring_newest_first(
     rows
 }
 
-fn pack_f32_ring_newest_first(
+fn pack_ring_newest_first(
     rows_newest_first: &std::collections::VecDeque<std::sync::Arc<Vec<f32>>>,
     position: usize,
     capacity: usize,
     kv_width: usize,
+    row_bytes: usize,
+    encode_row: impl Fn(&[f32], &mut [u8]),
 ) -> Result<Vec<u8>, EngError> {
     let n_rows = position.min(capacity);
     let write_slots = if position <= capacity {
@@ -2819,7 +2821,6 @@ fn pack_f32_ring_newest_first(
     } else {
         capacity
     };
-    let row_bytes = kv_width * 4;
     let mut out = vec![0u8; write_slots * row_bytes];
     for (idx, row) in rows_newest_first.iter().enumerate() {
         if row.len() != kv_width {
@@ -2830,12 +2831,29 @@ fn pack_f32_ring_newest_first(
         }
         let p = position - 1 - idx;
         let slot = p % capacity;
-        let dst = &mut out[slot * row_bytes..(slot + 1) * row_bytes];
-        for (dst_quad, &val) in dst.as_chunks_mut::<4>().0.iter_mut().zip(row.iter()) {
-            *dst_quad = val.to_le_bytes();
-        }
+        encode_row(row, &mut out[slot * row_bytes..(slot + 1) * row_bytes]);
     }
     Ok(out)
+}
+
+fn pack_f32_ring_newest_first(
+    rows_newest_first: &std::collections::VecDeque<std::sync::Arc<Vec<f32>>>,
+    position: usize,
+    capacity: usize,
+    kv_width: usize,
+) -> Result<Vec<u8>, EngError> {
+    pack_ring_newest_first(
+        rows_newest_first,
+        position,
+        capacity,
+        kv_width,
+        kv_width * 4,
+        |row, dst| {
+            for (dst_quad, &val) in dst.as_chunks_mut::<4>().0.iter_mut().zip(row.iter()) {
+                *dst_quad = val.to_le_bytes();
+            }
+        },
+    )
 }
 
 fn unpack_int8_ring_newest_first(
@@ -2969,29 +2987,18 @@ fn pack_f16_ring_newest_first(
     capacity: usize,
     kv_width: usize,
 ) -> Result<Vec<u8>, EngError> {
-    let n_rows = position.min(capacity);
-    let write_slots = if position <= capacity {
-        n_rows
-    } else {
-        capacity
-    };
-    let row_bytes = kv_width * 2;
-    let mut out = vec![0u8; write_slots * row_bytes];
-    for (idx, row) in rows_newest_first.iter().enumerate() {
-        if row.len() != kv_width {
-            return Err(EngError::Checkpoint(format!(
-                "Inkling Metal ring restore row width {} != expected {kv_width}",
-                row.len()
-            )));
-        }
-        let p = position - 1 - idx;
-        let slot = p % capacity;
-        let dst = &mut out[slot * row_bytes..(slot + 1) * row_bytes];
-        for (dst_pair, &val) in dst.as_chunks_mut::<2>().0.iter_mut().zip(row.iter()) {
-            *dst_pair = half::f16::from_f32(val).to_le_bytes();
-        }
-    }
-    Ok(out)
+    pack_ring_newest_first(
+        rows_newest_first,
+        position,
+        capacity,
+        kv_width,
+        kv_width * 2,
+        |row, dst| {
+            for (dst_pair, &val) in dst.as_chunks_mut::<2>().0.iter_mut().zip(row.iter()) {
+                *dst_pair = half::f16::from_f32(val).to_le_bytes();
+            }
+        },
+    )
 }
 
 /// Maps a Metal relative-ring KV format enum to the canonical snapshot [`KvFormat`].
