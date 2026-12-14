@@ -1808,12 +1808,9 @@ fn a_sliced_native_load_uploads_exactly_the_slice_bytes() {
     );
 }
 
-pub(in crate::family) fn grant_load(
-    ctx: &CudaContext,
-    mapped: u64,
-) -> Result<CudaWeights, EngError> {
+fn grant_entries() -> (Vec<Entry>, Vec<(&'static str, SliceSpec)>) {
     let mut rng = Rng(SEED);
-    let entries = [
+    let entries = vec![
         Entry {
             name: "dense",
             ty: GgufType::Q4K,
@@ -1833,8 +1830,7 @@ pub(in crate::family) fn grant_load(
             payload: marked_q80_payload(16),
         },
     ];
-    let (_dir, weights) = open_fixture(&entries);
-    let specs = [
+    let specs = vec![
         (
             "dense",
             SliceSpec {
@@ -1850,6 +1846,93 @@ pub(in crate::family) fn grant_load(
             },
         ),
     ];
+    (entries, specs)
+}
+
+pub(in crate::family) fn grant_group(
+    contexts: &[CudaContext],
+    mapped: u64,
+) -> Result<Vec<CudaWeights>, EngError> {
+    let (mut entries, specs) = grant_entries();
+    entries.push(Entry {
+        name: "aux",
+        ty: GgufType::F32,
+        dims: vec![256, 4],
+        payload: (0..1024).flat_map(|v| (v as f32).to_le_bytes()).collect(),
+    });
+    entries.push(Entry {
+        name: "lead",
+        ty: GgufType::F16,
+        dims: vec![16, 4],
+        payload: (0..64u16).flat_map(u16::to_le_bytes).collect(),
+    });
+    let (_dir, weights) = open_fixture(&entries);
+    let plans = [0, 1].map(|i| {
+        let mut card = CardUploadPlan {
+            names: entries[..5 - i].iter().map(|e| e.name.to_owned()).collect(),
+            slices: specs
+                .iter()
+                .map(|(name, s)| (name.to_string(), s.clone()))
+                .collect(),
+            host_expert_bytes: if i == 0 { 0 } else { mapped },
+        };
+        card.slices.push((
+            "aux".into(),
+            SliceSpec {
+                cols: 64..192,
+                rows: std::iter::once(1..(2 + 2 * i as u64)).collect(),
+            },
+        ));
+        card
+    });
+    let loaded = load_card_group(
+        contexts,
+        &weights,
+        LoadOptions {
+            layout: WeightLayout::Native,
+            ..LoadOptions::default()
+        },
+        &plans,
+    )?;
+    assert_eq!(loaded.len(), 2);
+    for ((ctx, set), plan) in contexts.iter().zip(&loaded).zip(&plans) {
+        assert_eq!(set.weights.len(), plan.names.len());
+        for entry in &entries[..plan.names.len()] {
+            let buffer = match weight_of(set, entry.name) {
+                CudaWeight::Native { weight, .. } => weight.buffer(),
+                CudaWeight::Raw { buffer, ty, .. } => {
+                    assert_eq!(*ty, entry.ty);
+                    buffer
+                }
+                _ => panic!("unexpected repacking"),
+            };
+            let mut actual = vec![0; buffer.bytes()];
+            ctx.download(buffer, &mut actual)?;
+            let expected = match plan.slices.iter().find(|(name, _)| name == entry.name) {
+                Some((_, spec)) => {
+                    let slice = plan::plan_slice(
+                        entry.name,
+                        entry.ty,
+                        &entry.dims,
+                        spec.cols.clone(),
+                        spec.rows[0].clone(),
+                    )?;
+                    plan::assemble_slice(&entry.payload, &slice)?
+                }
+                None => entry.payload.clone(),
+            };
+            assert_eq!(actual, expected, "{}", entry.name);
+        }
+    }
+    Ok(loaded)
+}
+
+pub(in crate::family) fn grant_load(
+    ctx: &CudaContext,
+    mapped: u64,
+) -> Result<CudaWeights, EngError> {
+    let (entries, specs) = grant_entries();
+    let (_dir, weights) = open_fixture(&entries);
     let loaded = BorrowedLoader::new(ctx)?.load_sliced(
         &weights,
         &[entries[0].name, entries[1].name, entries[2].name],

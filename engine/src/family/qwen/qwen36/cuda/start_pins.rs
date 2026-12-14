@@ -13,7 +13,7 @@ fn peer_weight_upload_only_reserves_headroom_after_card_states_are_allocated() {
         .find("letload=load_options(0,plan.modes.fixed_admission);")
         .unwrap();
     let upload = body
-        .find("letloader=BorrowedLoader::new(&stack.contexts()[card])?;")
+        .find("letloaded=load_card_group(stack.contexts(),")
         .unwrap();
     assert!(create < options && options < upload);
     for fixed in [false, true] {

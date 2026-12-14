@@ -14,9 +14,7 @@
 //! Cleanup is skipped after terminal failure. Admission behaviour is the tiled path's.
 
 use crate::EngError;
-use crate::family::mem::resource_ledger::{
-    ResourceLedger, ResourceLedgerVmmHooks, worker_set::WorkerBacking,
-};
+use crate::family::mem::resource_ledger::{ResourceLedgerVmmHooks, worker_set::WorkerBacking};
 use crate::kernels::cuda::native;
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::vmm_core::{VmmBackingLease, VmmChunkState};
@@ -254,35 +252,71 @@ impl CudaContext {
         RowChunkPlan::new(rows, row_bytes, limit).per_chunk * row_bytes
     }
 
-    /// A set load owns a bounded ring for this transfer only. A failed pin must
-    /// not fall through to uncharged pageable scratch.
-    pub(crate) fn with_worker_upload<R>(
-        &self,
-        ledger: &std::sync::Arc<ResourceLedger>,
-        capacity: usize,
-        run: impl FnOnce() -> Result<R, EngError>,
-    ) -> Result<R, EngError> {
+    pub(crate) fn check_worker_upload(&self) -> Result<(), EngError> {
+        self.ensure_uncaptured("worker weight load")?;
+        self.require_uncached_backing()?;
         if self.upload_ring_batched.get() || self.upload_ring.borrow().is_some() {
             return Err(EngError::MemoryPlan(
                 "worker requires an idle upload context".into(),
             ));
         }
-        let bytes = (capacity as u64)
-            .checked_mul(2)
-            .ok_or_else(|| EngError::MemoryPlan("upload slots overflow".into()))?;
-        let mut funding = WorkerBacking::upload_slots(ledger, bytes)?;
+        Ok(())
+    }
+
+    /// A set load owns a bounded ring for this transfer only. A failed pin must
+    /// not fall through to uncharged pageable scratch.
+    pub(crate) fn with_worker_upload<R>(
+        &self,
+        mut funding: WorkerBacking,
+        capacity: usize,
+        run: impl FnOnce() -> Result<R, EngError>,
+    ) -> Result<(R, WorkerBacking), EngError> {
+        self.check_worker_upload()?;
         let mut ring = UploadRing::new(self, capacity)?;
         funding.commit(ring.slots.iter().map(|s| s.buffer.len() as u64).sum())?;
         ring.funding = Some(funding);
         *self.upload_ring.borrow_mut() = Some(ring);
         let result = run();
-        let ring = self
+        let mut ring = self
             .upload_ring
             .borrow_mut()
             .take()
             .expect("scoped upload ring");
         // Event recording can fail after a copy was enqueued but before in_flight is set.
-        finish_worker_upload(result, ring.stream.synchronize(), ring, &super::TERMINAL)
+        let fence = ring.stream.synchronize();
+        // Failed fences retain the charge in the abandoned ring.
+        let funding = if fence.is_ok() {
+            ring.funding.take()
+        } else {
+            None
+        };
+        let value = finish_worker_upload(result, fence, ring, &super::TERMINAL)?;
+        Ok((value, funding.expect("successfully retired worker ring")))
+    }
+
+    pub(crate) fn upload_worker_raw(
+        &self,
+        bytes: usize,
+        limit: usize,
+        read: BlockReader<'_>,
+    ) -> Result<DeviceBuffer, EngError> {
+        if bytes == 0
+            || !self
+                .upload_ring
+                .borrow()
+                .as_ref()
+                .is_some_and(|r| r.funding.is_some())
+        {
+            return Err(EngError::MemoryPlan(
+                "raw worker upload needs funded slots".into(),
+            ));
+        }
+        let plan = RowChunkPlan::new(bytes, 1, limit);
+        let buffer = self.alloc(bytes)?;
+        if !self.upload_through_ring(&buffer, &plan, 1, plan.per_chunk, read)? {
+            return Err(EngError::MemoryPlan("missing worker upload ring".into()));
+        }
+        Ok(buffer)
     }
 
     /// Runs `run` on the page-locked ring (made, or widened, to hold `capacity` bytes) and

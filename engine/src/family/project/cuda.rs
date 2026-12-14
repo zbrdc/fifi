@@ -551,6 +551,101 @@ pub(crate) struct BorrowedLoader<'a> {
     oom_retries: Cell<u32>,
 }
 
+/// One destination's whole and sliced tensor manifest, with its planned spill.
+#[derive(Debug, Default)]
+pub(crate) struct CardUploadPlan {
+    pub(crate) names: Vec<String>,
+    pub(crate) slices: Vec<(String, SliceSpec)>,
+    pub(crate) host_expert_bytes: u64,
+}
+
+impl CardUploadPlan {
+    fn refs(&self) -> (Vec<&str>, Vec<(&str, SliceSpec)>) {
+        (
+            self.names.iter().map(String::as_str).collect(),
+            self.slices
+                .iter()
+                .map(|(name, spec)| (name.as_str(), spec.clone()))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn load_on(
+        &self,
+        loader: &BorrowedLoader<'_>,
+        weights: &GgufWeights,
+        options: LoadOptions<'_>,
+    ) -> Result<CudaWeights, EngError> {
+        let (names, slices) = self.refs();
+        loader.load_sliced(weights, &names, options, &slices, self.host_expert_bytes)
+    }
+}
+
+/// Set workers reserve all destinations before the first upload. No partially
+/// uploaded group escapes if a later transfer or publication fails.
+pub(crate) fn load_card_group(
+    contexts: &[CudaContext],
+    weights: &GgufWeights,
+    options: LoadOptions<'_>,
+    cards: &[CardUploadPlan],
+) -> Result<Vec<CudaWeights>, EngError> {
+    if contexts.is_empty() || contexts.len() != cards.len() {
+        return Err(EngError::BadRequest("incomplete CUDA weight plans".into()));
+    }
+    let mut ledgers = Vec::new();
+    for (i, ctx) in contexts.iter().enumerate() {
+        if let Some((ledger, _)) = ResourceLedger::cuda_staging_member(ctx, i, contexts.len())? {
+            ledgers.push(ledger);
+        }
+    }
+    if ledgers.is_empty() {
+        if contexts.len() > 1 && crate::family::mem::HostLedger::worker_grant_raw()?.is_some() {
+            return Err(EngError::MemoryPlan(
+                "scalar worker cannot fund multiple weight destinations".into(),
+            ));
+        }
+        return contexts
+            .iter()
+            .zip(cards)
+            .map(|(ctx, card)| card.load_on(&BorrowedLoader::new(ctx)?, weights, options))
+            .collect();
+    }
+    if ledgers.len() != contexts.len() {
+        return Err(EngError::MemoryPlan(
+            "incomplete CUDA worker weight set".into(),
+        ));
+    }
+    let loaders = contexts
+        .iter()
+        .map(BorrowedLoader::new)
+        .collect::<Result<Vec<_>, _>>()?;
+    let knobs = loaders
+        .iter()
+        .map(BorrowedLoader::knobs)
+        .collect::<Vec<_>>();
+    let pending = cards
+        .iter()
+        .zip(&knobs)
+        .zip(&ledgers)
+        .map(|((card, knobs), ledger)| {
+            let (names, slices) = card.refs();
+            let plan = prepare_load(
+                knobs,
+                weights,
+                &names,
+                &[],
+                &[],
+                options,
+                &slices,
+                card.host_expert_bytes,
+                true,
+            )?;
+            reserve_worker_load(knobs, plan, ledger)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    transfer_workers(weights, pending, &ledgers[0])
+}
+
 impl<'a> BorrowedLoader<'a> {
     pub(crate) fn new(context: &'a CudaContext) -> Result<Self, EngError> {
         let integrated = cuda::device_is_integrated_on(context.device())?;
@@ -791,7 +886,7 @@ impl CudaProjector {
     /// The transfer of one planned load, for the load-policy tests.
     #[cfg(test)]
     fn transfer(&self, weights: &GgufWeights, plan: LoadPlan<'_>) -> Result<CudaWeights, EngError> {
-        transfer(&self.knobs(), weights, plan)
+        transfer(&self.knobs(), weights, plan, false)
     }
 
     pub(crate) fn load(
@@ -1571,6 +1666,84 @@ fn load_inner(
     slices: &[(&str, SliceSpec)],
     host_expert_bytes: u64,
 ) -> Result<CudaWeights, EngError> {
+    let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(knobs.context))?;
+    let mut plan = prepare_load(
+        knobs,
+        weights,
+        names,
+        dense,
+        fuses,
+        options,
+        slices,
+        host_expert_bytes,
+        worker.is_some(),
+    )?;
+    if let Some(ledger) = worker {
+        let pending = reserve_worker_load(knobs, plan, &ledger)?;
+        return transfer_workers(weights, vec![pending], &ledger)
+            .map(|mut group| group.pop().expect("one worker load"));
+    }
+    let drop_file = plan.drop_file;
+    struct DetachHostBackingOnDrop<'a> {
+        reaper: Option<crate::weights::host_backing::StreamingPteReaperGuard>,
+        weights: &'a GgufWeights,
+        attached_here: bool,
+    }
+    impl Drop for DetachHostBackingOnDrop<'_> {
+        fn drop(&mut self) {
+            // Drain and join the overlapped PTE reaper first so final `munmap` tears down an
+            // empty page table (<1 ms instead of ~500 ms) while leaving OS page cache intact.
+            drop(self.reaper.take());
+            if self.attached_here {
+                // Unmap this worker's transient MAP_SHARED VMA without dropping OS page cache
+                // so post-load `VmRSS` / `host_store_budget` is never inflated by weight pages.
+                self.weights.detach_host_backing(false);
+            }
+        }
+    }
+    let (host_backing_class, host_backing_fallback, attached_here) =
+        if !crate::weights::host_backing::host_weight_backing_enabled() {
+            if drop_file.is_some() {
+                weights.detach_host_backing(true);
+            }
+            ("cold_storage_fallback", Some("switch_disabled"), false)
+        } else if drop_file.is_some() {
+            weights.detach_host_backing(true);
+            (
+                "cold_storage_fallback",
+                Some("drop_page_cache_active"),
+                false,
+            )
+        } else {
+            weights.maybe_attach_host_backing(knobs.integrated)
+        };
+    let reaper = if attached_here {
+        weights.begin_streaming_pte_release()
+    } else {
+        None
+    };
+    let _detach_guard = DetachHostBackingOnDrop {
+        reaper,
+        weights,
+        attached_here,
+    };
+    plan.host_backing_class = host_backing_class;
+    plan.host_backing_fallback = host_backing_fallback;
+    transfer(knobs, weights, plan, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_load<'w>(
+    knobs: &LoadKnobs<'_>,
+    weights: &'w GgufWeights,
+    names: &[&str],
+    dense: &[&str],
+    fuses: &[GateFuse],
+    options: LoadOptions<'w>,
+    slices: &[(&str, SliceSpec)],
+    host_expert_bytes: u64,
+    worker: bool,
+) -> Result<LoadPlan<'w>, EngError> {
     knobs.context.ensure_usable()?;
     load_index(names)?; // the duplicate-name refusal still covers the whole request
     let layout = options.layout;
@@ -1700,10 +1873,8 @@ fn load_inner(
             (eligible, t.bytes)
         })
         .collect();
-    let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(knobs.context))?;
-    if worker.is_some() {
-        knobs.context.ensure_uncaptured("worker weight load")?;
-        knobs.context.require_uncached_backing()?;
+    if worker {
+        knobs.context.check_worker_upload()?;
         if layout != WeightLayout::Native
             || host_expert_bytes != 0
             || weights.host_backing_logical_id().is_some()
@@ -1711,11 +1882,14 @@ fn load_inner(
             || !gated.is_empty()
             || !tiled_overrides.is_empty()
             || tensors.is_empty()
-            || tensors
-                .iter()
-                .any(|t| t.encode || !t.tensor.ggml_type().has_native_kernel())
+            || tensors.iter().any(|t| {
+                let ty = t.tensor.ggml_type();
+                t.encode
+                    || t.tensor.is_small_half_vector()
+                    || !(ty.has_native_kernel() || matches!(ty, GgufType::F32 | GgufType::F16))
+            })
         {
-            return Err(EngError::MemoryPlan("worker requires unfused device-native quantized weights without shared host backing".into()));
+            return Err(EngError::MemoryPlan("worker requires unfused device-native weights without conversion or shared host backing".into()));
         }
     }
     let (mapped, host_bytes) = select_host_experts(&candidates, host_expert_bytes)?;
@@ -1756,51 +1930,7 @@ fn load_inner(
     }
     admit(knobs, total, options.reserve)?;
     let drop_file = policy.drop_file(weights.file(), options.drop_page_cache);
-    struct DetachHostBackingOnDrop<'a> {
-        reaper: Option<crate::weights::host_backing::StreamingPteReaperGuard>,
-        weights: &'a GgufWeights,
-        attached_here: bool,
-    }
-    impl Drop for DetachHostBackingOnDrop<'_> {
-        fn drop(&mut self) {
-            // Drain and join the overlapped PTE reaper first so final `munmap` tears down an
-            // empty page table (<1 ms instead of ~500 ms) while leaving OS page cache intact.
-            drop(self.reaper.take());
-            if self.attached_here {
-                // Unmap this worker's transient MAP_SHARED VMA without dropping OS page cache
-                // so post-load `VmRSS` / `host_store_budget` is never inflated by weight pages.
-                self.weights.detach_host_backing(false);
-            }
-        }
-    }
-    let (host_backing_class, host_backing_fallback, attached_here) = if worker.is_some() {
-        ("cold_storage_fallback", Some("worker_device_only"), false)
-    } else if !crate::weights::host_backing::host_weight_backing_enabled() {
-        if drop_file.is_some() {
-            weights.detach_host_backing(true);
-        }
-        ("cold_storage_fallback", Some("switch_disabled"), false)
-    } else if drop_file.is_some() {
-        weights.detach_host_backing(true);
-        (
-            "cold_storage_fallback",
-            Some("drop_page_cache_active"),
-            false,
-        )
-    } else {
-        weights.maybe_attach_host_backing(knobs.integrated)
-    };
-    let reaper = if attached_here {
-        weights.begin_streaming_pte_release()
-    } else {
-        None
-    };
-    let _detach_guard = DetachHostBackingOnDrop {
-        reaper,
-        weights,
-        attached_here,
-    };
-    let plan = LoadPlan {
+    Ok(LoadPlan {
         tensors,
         index,
         policy,
@@ -1809,21 +1939,24 @@ fn load_inner(
         tiled_overrides,
         fused,
         gated,
-        host_backing_class,
-        host_backing_fallback,
-    };
-    match worker {
-        Some(ledger) => transfer_worker(knobs, weights, plan, &ledger),
-        None => transfer(knobs, weights, plan),
-    }
+        host_backing_class: "cold_storage_fallback",
+        host_backing_fallback: Some("worker_device_only"),
+    })
 }
 
-fn transfer_worker(
-    knobs: &LoadKnobs<'_>,
-    weights: &GgufWeights,
-    plan: LoadPlan<'_>,
+struct WorkerLoad<'a, 'w> {
+    knobs: &'a LoadKnobs<'a>,
+    plan: LoadPlan<'w>,
+    slot: usize,
+    totals: [u64; 2],
+    funding: Vec<WorkerBacking>,
+}
+
+fn reserve_worker_load<'a, 'w>(
+    knobs: &'a LoadKnobs<'a>,
+    plan: LoadPlan<'w>,
     ledger: &std::sync::Arc<ResourceLedger>,
-) -> Result<CudaWeights, EngError> {
+) -> Result<WorkerLoad<'a, 'w>, EngError> {
     use crate::family::step::expert_placement::is_routed_expert_stack_name as expert;
     let invalid = || EngError::MemoryPlan("invalid native worker upload size".into());
     let mut slot = 0;
@@ -1842,11 +1975,11 @@ fn transfer_worker(
         if rows == 0 || bytes == 0 || !bytes.is_multiple_of(rows) {
             return Err(invalid());
         }
-        slot = slot.max(CudaContext::native_slot_bytes(
-            rows,
-            bytes / rows,
-            knobs.chunk_limit,
-        ));
+        slot = slot.max(if t.tensor.ggml_type().has_native_kernel() {
+            CudaContext::native_slot_bytes(rows, bytes / rows, knobs.chunk_limit)
+        } else {
+            CudaContext::native_slot_bytes(bytes, 1, knobs.chunk_limit)
+        });
         let n = &mut totals[expert(t.tensor.name()) as usize];
         *n = n.checked_add(t.bytes).ok_or_else(invalid)?;
     }
@@ -1862,23 +1995,63 @@ fn transfer_worker(
             funding.push(WorkerBacking::device(ledger, cat, bytes)?);
         }
     }
-    knobs.context.with_worker_upload(ledger, slot, || {
-        let mut loaded = transfer(knobs, weights, plan)?;
-        let mut charges = funding.iter_mut();
-        for (i, total) in totals.into_iter().enumerate() {
-            if total != 0 {
-                let bytes = loaded
-                    .weights
-                    .iter()
-                    .filter(|w| expert(w.name()) as usize == i)
-                    .map(|w| w.physical_device_bytes() as u64)
-                    .sum();
-                charges.next().unwrap().commit(bytes)?;
-            }
-        }
-        loaded.funding = funding;
-        Ok(loaded)
+    Ok(WorkerLoad {
+        knobs,
+        plan,
+        slot,
+        totals,
+        funding,
     })
+}
+
+fn transfer_workers(
+    weights: &GgufWeights,
+    pending: Vec<WorkerLoad<'_, '_>>,
+    lead: &std::sync::Arc<ResourceLedger>,
+) -> Result<Vec<CudaWeights>, EngError> {
+    use crate::family::step::expert_placement::is_routed_expert_stack_name as expert;
+    let slot = pending
+        .iter()
+        .map(|p| p.slot)
+        .max()
+        .expect("nonempty worker group");
+    let bytes = (slot as u64)
+        .checked_mul(2)
+        .ok_or_else(|| EngError::MemoryPlan("upload slots overflow".into()))?;
+    let mut slots = WorkerBacking::upload_slots(lead, bytes)?;
+    let mut completed = Vec::with_capacity(pending.len());
+    for WorkerLoad {
+        knobs,
+        plan,
+        totals,
+        mut funding,
+        ..
+    } in pending
+    {
+        if !completed.is_empty() {
+            slots.recycle_upload_slots()?;
+        }
+        let (loaded, retired) = knobs.context.with_worker_upload(slots, slot, || {
+            let mut loaded = transfer(knobs, weights, plan, true)?;
+            let mut charges = funding.iter_mut();
+            for (i, total) in totals.into_iter().enumerate() {
+                if total != 0 {
+                    let bytes = loaded
+                        .weights
+                        .iter()
+                        .filter(|w| expert(w.name()) as usize == i)
+                        .map(|w| w.physical_device_bytes() as u64)
+                        .sum();
+                    charges.next().unwrap().commit(bytes)?;
+                }
+            }
+            loaded.funding = funding;
+            Ok(loaded)
+        })?;
+        completed.push(loaded);
+        slots = retired;
+    }
+    Ok(completed)
 }
 
 /// The per-head query/gate merges of a load, as `(query position, gate position, head_dim)`.
@@ -1930,6 +2103,7 @@ fn transfer(
     knobs: &LoadKnobs<'_>,
     weights: &GgufWeights,
     plan: LoadPlan<'_>,
+    worker: bool,
 ) -> Result<CudaWeights, EngError> {
     let LoadPlan {
         tensors,
@@ -2050,6 +2224,9 @@ fn transfer(
                 &policy,
                 knobs.oom_retries,
                 || {
+                    if worker && !tensor.ggml_type().has_native_kernel() {
+                        return upload_worker_raw(knobs, weights, planned_tensor);
+                    }
                     upload(
                         knobs,
                         weights,
@@ -2310,6 +2487,30 @@ fn upload_fused_gate(
     })
 }
 
+fn upload_worker_raw(
+    knobs: &LoadKnobs<'_>,
+    weights: &GgufWeights,
+    t: &PlannedTensor<'_>,
+) -> Result<CudaWeight, EngError> {
+    let name = t.tensor.name();
+    let bytes = usize::try_from(t.bytes)
+        .map_err(|_| EngError::MemoryPlan("raw tensor too large".into()))?;
+    let slice = t.slice.as_ref().map(|s| SliceReader::new(&s.segments));
+    let mut read =
+        |at, part: &mut [u8]| weights.read_range_parallel(name, at, part, knobs.read_threads);
+    let buffer = knobs
+        .context
+        .upload_worker_raw(bytes, knobs.chunk_limit, &mut |at, part| match &slice {
+            Some(reader) => reader.fill(at as u64, part, &mut read),
+            None => read(at as u64, part),
+        })?;
+    Ok(CudaWeight::Raw {
+        name: name.to_owned(),
+        ty: t.tensor.ggml_type(),
+        buffer,
+    })
+}
+
 fn upload(
     knobs: &LoadKnobs<'_>,
     weights: &GgufWeights,
@@ -2487,6 +2688,6 @@ fn upload_quant_sliced(
 }
 
 #[cfg(test)]
-pub(in crate::family) use tests::grant_load;
+pub(in crate::family) use tests::{grant_group, grant_load};
 #[cfg(test)]
 mod tests;

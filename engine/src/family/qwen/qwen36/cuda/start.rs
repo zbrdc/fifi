@@ -18,7 +18,6 @@ use super::{
     card_load::{ModelWeights, checkpoint_card_loads},
     card_session::CardSession,
     card_step::CardStack,
-    card_weights::{load_card_weights, load_card_weights_mapped},
     dims::{KvMode, StepDims, StepOptions, TieredPlan},
     pinned::{ROTARY_DIM, head_rows_of, min_free_after_load},
     placement::{
@@ -52,7 +51,7 @@ use crate::{
         gguf_model::{GgufModel, Inventory, open_qwen3_6_35b_a3b},
         mem::Facts,
         project::cuda::{
-            BorrowedLoader, CudaProjector, CudaWeights, LoadOptions, Reserve, WeightLayout,
+            CudaProjector, CudaWeights, LoadOptions, Reserve, WeightLayout, load_card_group,
             native_load_bytes, served_admission,
         },
         qwen::qwen36::host::HostShape,
@@ -1441,7 +1440,7 @@ fn make_multi(
     // The borrowed loaders query free VRAM again, so only upload headroom is outstanding.
     let load = load_options(0, plan.modes.fixed_admission);
     let reserve_bytes = load.reserve.kv_cache + load.reserve.work + load.reserve.headroom;
-    let card_plans: Vec<_> = (0..loads.len())
+    let mut card_plans: Vec<_> = (0..loads.len())
         .map(|c| super::card_weights::card_upload_plan(&loads[c], c))
         .collect();
     let spill_args: Vec<_> = (0..loads.len())
@@ -1460,20 +1459,13 @@ fn make_multi(
         &model.weights,
         &spill_args,
     )?;
-    let mut loaded = Vec::with_capacity(loads.len());
-    for (card, set) in loads.iter().enumerate() {
-        let loader = BorrowedLoader::new(&stack.contexts()[card])?;
-        let budget = spill_plan
-            .cards
-            .get(card)
-            .map_or(0, |p| p.planned_host_bytes);
-        let weights = if budget != 0 {
-            load_card_weights_mapped(&loader, &model.weights, set, card, load, budget)?
-        } else {
-            load_card_weights(&loader, &model.weights, set, card, load)?
-        };
-        loaded.push(weights);
+    if spill_plan.cards.len() != card_plans.len() {
+        return Err(EngError::MemoryPlan("incomplete card spill plan".into()));
     }
+    for (card, spill) in card_plans.iter_mut().zip(&spill_plan.cards) {
+        card.host_expert_bytes = spill.planned_host_bytes;
+    }
+    let loaded = load_card_group(stack.contexts(), &model.weights, load, &card_plans)?;
     stages.begin("checking memory floors");
     for (card, context) in stack.contexts().iter().enumerate() {
         let info = context.memory_info()?;

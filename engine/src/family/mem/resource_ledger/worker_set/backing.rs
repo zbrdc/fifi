@@ -57,6 +57,42 @@ impl WorkerBacking {
         })
     }
 
+    /// Only after the previous ring has drained and freed successfully. Keep the
+    /// pin allowance and turn backing back into credit without a headroom gap.
+    pub(crate) fn recycle_upload_slots(&mut self) -> Result<(), EngError> {
+        let mut charge = self
+            .live
+            .take()
+            .filter(|_| self.pin.is_some())
+            .ok_or_else(|| refuse("missing committed upload slots"))?;
+        let ledger = Arc::clone(&charge.ledger);
+        ledger.with_cross_process_book_lock(|cp, book| {
+            let _pub = ledger.publish_guard(book);
+            let bytes = charge.backed_bytes;
+            ledger.undo_commit_allocation_locked(
+                book,
+                charge.owner,
+                charge.domain,
+                charge.category,
+                bytes,
+                bytes,
+                charge.occupied_bytes,
+                charge.live_bytes,
+            );
+            charge.active = false;
+            self.pending = Some(LedgerReservation {
+                ledger: Arc::clone(&ledger),
+                owner: charge.owner,
+                domain: charge.domain,
+                category: charge.category,
+                reserved_bytes: bytes,
+                active: true,
+            });
+            // On publication failure the caller aborts and drops the restored credit.
+            ledger.publish_cross_process_locked(cp, book)
+        })
+    }
+
     pub(crate) fn commit(&mut self, bytes: u64) -> Result<(), EngError> {
         let credit = self
             .pending

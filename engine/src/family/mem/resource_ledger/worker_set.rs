@@ -127,7 +127,7 @@ impl ResourceLedger {
             .worker_set
             .as_ref()
             .filter(|member| member.position == (index, count))
-            .ok_or_else(|| refuse("incomplete or misordered peer ring"))?
+            .ok_or_else(|| refuse("incomplete or misordered CUDA worker set"))?
             .staging_owner;
         Ok(Some((ledger, owner)))
     }

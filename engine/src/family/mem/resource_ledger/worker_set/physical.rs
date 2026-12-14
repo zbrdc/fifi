@@ -336,13 +336,15 @@ fn check_workspace_growth(ctx: &CudaContext, ledger: &Arc<ResourceLedger>) {
 
 const WEIGHTS: u64 = 8 * 144 + (3 * 4 * 2 + 16) * 34;
 const SLOTS: u64 = 2 * 8 * 144;
+const PAIR_BYTES: [u64; 2] = [WEIGHTS + 512 + 128, WEIGHTS + 1536];
+const PAIR_SLOTS: u64 = 2 * 1536;
 const ARENAS: [u64; 2] = [4096, 8192];
 
 fn check_loads(
     group: &crate::kernels::cuda::peer_ring::PeerTransportGroup,
     input: &mut impl Iterator<Item = std::io::Result<String>>,
 ) {
-    use crate::family::project::cuda::grant_load;
+    use crate::family::project::cuda::{grant_group, grant_load};
     use crate::kernels::cuda::{ArenaTensor, CardShard};
     let ctx = &group.contexts;
     let ledgers = &group.ledgers;
@@ -397,19 +399,38 @@ fn check_loads(
         context.ensure_usable().unwrap();
     }
     settled();
-    let pressure = reserve(1, DiscreteDevice, budget[1] - WEIGHTS + 1);
-    let pair = ctx
-        .iter()
-        .map(|c| grant_load(c, 0))
-        .collect::<Result<Vec<_>, _>>();
-    assert!(matches!(pair, Err(EngError::MemoryPlan(msg)) if msg.contains("expert_weights")));
+    let pair = || grant_group(ctx, 0);
+    for i in [1, 0] {
+        let pressure = reserve(i, DiscreteDevice, budget[i] - PAIR_BYTES[i] + 1);
+        assert!(matches!(pair(), Err(EngError::MemoryPlan(msg)) if msg.contains("expert_weights")));
+        drop(pressure);
+        settled();
+        assert_eq!(
+            allocations(),
+            before,
+            "weight refusal on {i} allocated on a device"
+        );
+    }
+    let pressure = reserve(0, HostRam, host - PAIR_SLOTS + 1);
+    assert!(matches!(pair(), Err(EngError::MemoryPlan(msg)) if msg.contains("upload staging")));
     drop(pressure);
-    settled();
-    assert_eq!(
-        allocations(),
-        before,
-        "second weight refusal allocated on the first device"
+    let pressure = ledgers[0]
+        .try_pin_staging(PIN - RING_HOST - PAIR_SLOTS + 1)
+        .unwrap();
+    assert!(matches!(pair(), Err(EngError::MemoryPlan(msg)) if msg.contains("pin headroom")));
+    drop(pressure);
+    assert!(
+        matches!(grant_group(ctx, 816), Err(EngError::MemoryPlan(msg)) if msg.contains("device-native"))
     );
+    assert!(grant_group(&ctx[..1], 0).is_err());
+    assert_eq!(allocations(), before);
+    settled();
+    for n in 1..=13 {
+        FAIL_PUBLICATION.set(n);
+        assert!(pair().is_err(), "group publication {n}");
+        assert_eq!(FAIL_PUBLICATION.get(), 0);
+        settled();
+    }
     for i in [1, 0] {
         let before = allocations();
         let pressure = reserve(i, DiscreteDevice, budget[i] - ARENAS[i] + 1);
@@ -462,7 +483,6 @@ fn check_loads(
         settled();
     }
     let cards = shards().unwrap();
-    let mut loads = Vec::new();
     for (i, shard) in cards.iter().enumerate() {
         assert_eq!(shard.arena().bytes() as u64, ARENAS[i]);
         assert_eq!(
@@ -475,15 +495,26 @@ fn check_loads(
             .read_at(&group.streams[i], 0, &mut word)
             .unwrap();
         assert_eq!(word, [0; 4]);
-        let pressure = reserve(i, DiscreteDevice, headroom()[i] - WEIGHTS);
-        let pin = ledgers[0].try_pin_staging(PIN - RING_HOST - SLOTS).unwrap();
-        let host_pressure = reserve(0, HostRam, host - SLOTS);
-        let loaded = grant_load(&ctx[i], 0).expect("exact device and upload peak");
-        assert_eq!(loaded.physical_device_bytes() as u64, WEIGHTS);
-        assert_eq!(headroom()[i], 0);
-        assert_eq!(ctx[i].live_owners().pinned, pinned);
-        drop((pressure, pin, host_pressure));
-        loads.push(loaded);
+    }
+    let pressure = [0, 1].map(|i| reserve(i, DiscreteDevice, headroom()[i] - PAIR_BYTES[i]));
+    let pin = ledgers[0]
+        .try_pin_staging(PIN - RING_HOST - PAIR_SLOTS)
+        .unwrap();
+    let host_pressure = reserve(0, HostRam, host - PAIR_SLOTS);
+    let loads = pair().expect("exact group and shared upload peak");
+    assert_eq!(headroom(), [0; 2]);
+    assert_eq!(ctx[0].live_owners().pinned, pinned);
+    assert_eq!(ledgers[0].domain_headroom(HostRam), PAIR_SLOTS);
+    drop((pressure, pin, host_pressure));
+    let existing = headroom();
+    let old = live_device_bytes();
+    FAIL_PUBLICATION.set(13);
+    assert!(pair().is_err());
+    assert_eq!(FAIL_PUBLICATION.get(), 0);
+    assert_eq!(headroom(), existing);
+    assert_eq!(live_device_bytes(), old);
+    for (i, set) in loads.iter().enumerate() {
+        assert_eq!(set.physical_device_bytes() as u64, PAIR_BYTES[i]);
     }
     println!("LOAD_LIVE");
     std::io::stdout().flush().unwrap();
@@ -502,6 +533,7 @@ fn check_loads(
                 grant_load(&ctx[1], 0),
                 Err(EngError::BadRequest(_))
             ));
+            assert!(matches!(pair(), Err(EngError::BadRequest(_))));
             drop((cards, loads));
             assert_eq!(headroom(), held);
             assert_eq!(live_device_bytes(), live);
@@ -511,7 +543,7 @@ fn check_loads(
     assert!(matches!(result, Err(EngError::BadRequest(msg)) if msg == "cancel load capture"));
     settled();
     eprintln!(
-        "LOAD_SETTLED shard_rollbacks=4 upload_rollbacks=14 exact_peak=true bytes_match=true capture_retired=true empty_shard_refused=true transient_allocations=0"
+        "LOAD_SETTLED pair_rollbacks=13 replacement_rollback=true shared_peak=3072 raw_parity=true shard_rollbacks=4 upload_rollbacks=14 exact_peak=true bytes_match=true capture_retired=true empty_shard_refused=true transient_allocations=0"
     );
 }
 
@@ -930,15 +962,15 @@ fn physical_worker_set_lifecycle() {
                 .iter()
                 .find(|p| p.pid == worker.id() && p.state.claim_grant == Some(ids[i]))
                 .unwrap();
-            let device = workspace + ring_device_bytes() + ARENAS[i] + 4 + WEIGHTS;
+            let device = workspace + ring_device_bytes() + ARENAS[i] + 4 + PAIR_BYTES[i];
             let host = if i == 0 { RING_HOST } else { 0 };
             assert_eq!(record.device_key.as_ref(), Some(&s.key));
             assert_eq!(record.state.healthy_backed_bytes, [device, host, 0, 0]);
             assert_eq!(record.state.pinned_host_bytes, host);
             assert_eq!(record.state.outstanding_credits, [0; 4]);
             println!(
-                "LOAD_LIVE mode={mode} key={} arena={} status=4 weights={WEIGHTS} device={device} host={host}",
-                s.key, ARENAS[i]
+                "LOAD_LIVE mode={mode} key={} arena={} status=4 weights={} device={device} host={host}",
+                s.key, ARENAS[i], PAIR_BYTES[i]
             );
         }
         writeln!(stdin, "retire").unwrap();
