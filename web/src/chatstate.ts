@@ -48,17 +48,16 @@ export class ChatState {
   private readonly puts = new Map<string, number>();
   /** The saves and renames of each chat whose turn has not come yet, in the order they were
    *  asked for. */
-  private readonly waiting = new Map<string, { cancelled: boolean }[]>();
+  private readonly waiting = new Map<string, { cancelled: boolean; deletion: Promise<boolean> | undefined }[]>();
   private readonly saves = new Map<string, Promise<void>>();
   /** The latest title a rename gave a chat: a write that comes after the rename must not put
    *  the older one back. Kept for the life of the page: a title is a few characters, and a
    *  save that comes later must still put the newest one. */
   private readonly titles = new Map<string, string>();
-  /** The record of every chat that is generating. */
-  /** The deletion of each chat that is under way, or that ended in a failure: what a rename
-   *  that the delete cancelled waits for before it tells the page that the title was not
-   *  saved. */
+  /** The deletion of each chat that is under way. A chat whose deletion is under way is being
+   *  deleted: a second request is that same deletion. */
   private readonly deletions = new Map<string, Promise<boolean>>();
+  /** The record of every chat that is generating. */
   private readonly running = new Map<string, ChatRecord>();
   /** The chats that are gone from storage. Nothing of them is held or written any more. */
   private readonly removed = new Set<string>();
@@ -136,9 +135,10 @@ export class ChatState {
   }
 
   /** A save or a rename takes its turn among the chat's operations: it waits for the ones asked
-   *  for before it. One asked for while the chat is being deleted is not written. */
-  private waits(id: string): { cancelled: boolean } {
-    const wait = { cancelled: this.dead.has(id) };
+   *  for before it. One asked for while the chat is being deleted is not written; `deletion` is
+   *  the deletion that cancelled it, which a rename waits for before it tells the page. */
+  private waits(id: string): { cancelled: boolean; deletion: Promise<boolean> | undefined } {
+    const wait = { cancelled: this.dead.has(id), deletion: this.deletions.get(id) };
     const waiting = this.waiting.get(id);
     if (waiting === undefined) this.waiting.set(id, [wait]);
     else waiting.push(wait);
@@ -263,13 +263,21 @@ export class ChatState {
    *  for, and what storage had not been given when the delete was asked for is not written
    *  afterwards either. False, and the chat is whole again, when the delete failed. */
   deleteChat(id: string): Promise<boolean> {
+    // A chat whose deletion is under way is being deleted: a second request is that deletion.
+    const underWay = this.deletions.get(id);
+    if (underWay !== undefined) return underWay;
+    const deleting = this.deleted(id).finally(() => {
+      if (this.deletions.get(id) === deleting) this.deletions.delete(id);
+    });
+    this.deletions.set(id, deleting);
     this.dead.mark(id);
     // The turn of a save or a rename that is still waiting may come after the delete has been
     // answered: what storage has not been given by now is not written, whether or not the
     // delete succeeds.
-    for (const wait of this.waiting.get(id) ?? []) wait.cancelled = true;
-    const deleting = this.deleted(id);
-    this.deletions.set(id, deleting);
+    for (const wait of this.waiting.get(id) ?? []) {
+      wait.cancelled = true;
+      wait.deletion = deleting;
+    }
     return deleting;
   }
 
@@ -295,7 +303,6 @@ export class ChatState {
     this.unsaved.delete(id);
     this.openSaves.delete(id);
     this.titles.delete(id);
-    this.deletions.delete(id);
     this.puts.delete(id);
     this.waiting.delete(id);
     this.saves.delete(id);
@@ -349,9 +356,12 @@ export class ChatState {
    *  made. A chat that is being deleted is not written back, and neither is a rename that was
    *  asked for while it was, or that storage had not been given when a delete was asked for: a
    *  rename that was not written leaves its title with the page, which the list and an opened
-   *  chat show, and a later save puts it. The page is told when a rename is not written for
-   *  that reason, once the delete that cancelled it has ended and the chat is still there:
-   *  storage has not been given the title. */
+   *  chat show, and a later save puts it. The page is told when a rename is not written because
+   *  the chat was being deleted, once the delete that cancelled it has ended and the chat is
+   *  still there: storage has not been given the title. A rename whose title a later rename has
+   *  replaced before its turn comes is not written either — the title that is written is the
+   *  latest one, and it is written once — and a rename of a chat that storage has no copy of is
+   *  not written, and the page is told so. */
   rename(id: string, title: string): Promise<void> {
     this.titles.set(id, title);
     const running = this.running.get(id);
@@ -364,11 +374,22 @@ export class ChatState {
       .catch(() => undefined)
       .then(() => {
         this.waiting.get(id)?.shift();
-        if (wait.cancelled) return false;
-        return this.storage.updateChat(id, (stored) => ({ ...stored, title })).then(() => true);
+        if (wait.cancelled) return "cancelled";
+        if (this.titles.get(id) !== title) return "replaced";
+        return this.storage
+          .updateChat(id, (stored) => ({ ...stored, title }))
+          .then((row) => (row === undefined ? "missing" : "written"));
       })
       .then(
-        () => undefined,
+        (outcome) => {
+          // Storage has no copy of the chat: the title was not written, and the page keeps it
+          // until the chat is saved again.
+          if (outcome === "missing") {
+            this.notify(
+              "Could not rename this chat: storage has no copy of it. The new title is kept on this page until the chat is saved again."
+            );
+          }
+        },
         (err: unknown) => {
           this.notify("Could not rename this chat: " + reasonOf(err));
         }
@@ -383,7 +404,7 @@ export class ChatState {
       // this rename decides whether the chat is still there: the page is told once that delete
       // has ended, and only if the chat is. A chat that is gone is another matter: there is
       // nothing left to tell it about. The chat's later turns do not wait for this.
-      return (this.deletions.get(id) ?? Promise.resolve()).then(() => {
+      return (wait.deletion ?? Promise.resolve()).then(() => {
         if (!this.removed.has(id)) {
           this.notify(
             "Could not rename this chat: it was being deleted, so the new title was not saved. It is kept on this page until the chat is saved again."
