@@ -761,3 +761,54 @@ fn checkpoint_placement_matches_the_two_card_manifest_at_256k() {
         );
     }
 }
+
+/// Real checkpoint, real free bytes. This is a read-only preflight; placement
+/// success would still require startup admission before attempting a load.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the physical CUDA pair and local 35B GGUF"]
+fn physical_checkpoint_preflight() {
+    use crate::kernels::cuda::{device_present, peer::probe_device_set, record_device_test_passed};
+    let name = "physical_checkpoint_preflight";
+    assert!(device_present(name));
+    let dir = std::env::var_os("FIFI_QWEN36_MODEL_DIR").unwrap();
+    let (model, _) =
+        super::start::open_gguf(std::path::Path::new(&dir), false, false, None).unwrap();
+    let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B).unwrap();
+    let shape = HostShape::from_spec(&QWEN3_6_35B_A3B, ROTARY_DIM).unwrap();
+    let dims = StepDims::new(&shape, &inventory).unwrap();
+    let weights = ModelWeights::from_checkpoint(&inventory, model.weights.header()).unwrap();
+    let policy = PlacementPolicy::default();
+    for order in [[0, 1], [1, 0]] {
+        let facts = probe_device_set(&order).unwrap();
+        let profiles = super::placement::profiles_from_facts(&facts);
+        println!("PHYSICAL_PROFILE order={order:?} facts={facts:?} policy={policy:?}");
+        for rows in [2048, 262144] {
+            let req = PlacementRequest {
+                dims: &dims,
+                kv_mode: KvMode::Int8,
+                weights: &weights,
+                kv_capacity_rows: rows,
+                delta_slots: 1,
+                profiles: &profiles,
+                policy: &policy,
+            };
+            match plan_placement(&req) {
+                Ok(plan) => println!(
+                    "PHYSICAL_PLACEMENT order={order:?} kv=Int8 rows={rows} startup_pending=true reason={}",
+                    plan.receipt.reason
+                ),
+                Err(err) => {
+                    let why = err.describe();
+                    assert!(
+                        why.contains("no feasible placement")
+                            || why.contains("no room for sliced weights"),
+                        "{why}"
+                    );
+                    println!("PHYSICAL_REFUSAL order={order:?} kv=Int8 rows={rows} reason={why}");
+                }
+            }
+        }
+    }
+    record_device_test_passed(name);
+}
