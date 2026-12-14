@@ -3131,3 +3131,98 @@ fn purge_mismatch_publishes_the_preflight_identity() {
         "the preflight identity vetoes the replacement on the next purge"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn purge_clears_matching_unlink_obligation_after_slab_removal() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("cache");
+    let park = root.join(HONEYCOMB_PARK_SUBDIR);
+    std::fs::create_dir_all(&park).expect("park");
+    std::fs::write(root.join(MARKER_FILE), b"{}").expect("marker");
+    let sweep_lock = park.join(SLAB_SWEEP_LOCK_FILE);
+    std::fs::write(&sweep_lock, b"").expect("sweep lock");
+    std::fs::set_permissions(&sweep_lock, std::fs::Permissions::from_mode(0o600))
+        .expect("sweep lock mode");
+    let slab = park.join("fifi-session-park-retry-clear.slab");
+    std::fs::write(&slab, vec![1u8; 32]).expect("original slab");
+    let meta = std::fs::symlink_metadata(&slab).expect("meta");
+    let old_id = (meta.dev(), meta.ino());
+    crate::family::step::dormant_stage::record_unlink_obligation_with_identity(
+        &park, &slab, 32, old_id,
+    )
+    .expect("record");
+
+    let report = purge(&root).expect("purge removes recorded slab");
+    assert_eq!(report.honeycomb_slabs, 1);
+    assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+    assert!(!slab.exists(), "original slab removed");
+    assert_eq!(
+        crate::family::step::dormant_stage::unlink_obligation_identity(&park, &slab)
+            .expect("ledger"),
+        None,
+        "matching obligation must be cleared so a later slab at the same path is not vetoed"
+    );
+
+    std::fs::write(&slab, vec![2u8; 48]).expect("later slab at same path");
+    let second = purge(&root).expect("second purge removes new slab");
+    assert_eq!(second.honeycomb_slabs, 1);
+    assert!(!slab.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn purge_prunes_missing_slab_obligation_while_keeping_replacement_veto() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("cache");
+    let park = root.join(HONEYCOMB_PARK_SUBDIR);
+    std::fs::create_dir_all(&park).expect("park");
+    std::fs::write(root.join(MARKER_FILE), b"{}").expect("marker");
+    let sweep_lock = park.join(SLAB_SWEEP_LOCK_FILE);
+    std::fs::write(&sweep_lock, b"").expect("sweep lock");
+    std::fs::set_permissions(&sweep_lock, std::fs::Permissions::from_mode(0o600))
+        .expect("sweep lock mode");
+
+    let gone = park.join("fifi-session-park-gone.slab");
+    std::fs::write(&gone, vec![1u8; 16]).expect("gone");
+    let gone_meta = std::fs::symlink_metadata(&gone).expect("gone meta");
+    crate::family::step::dormant_stage::record_unlink_obligation_with_identity(
+        &park,
+        &gone,
+        16,
+        (gone_meta.dev(), gone_meta.ino()),
+    )
+    .expect("record gone");
+    std::fs::remove_file(&gone).expect("delete gone externally");
+
+    let kept_path = park.join("fifi-session-park-replaced.slab");
+    std::fs::write(&kept_path, vec![1u8; 16]).expect("orig");
+    let kept_meta = std::fs::symlink_metadata(&kept_path).expect("orig meta");
+    let orig_id = (kept_meta.dev(), kept_meta.ino());
+    crate::family::step::dormant_stage::record_unlink_obligation_with_identity(
+        &park, &kept_path, 16, orig_id,
+    )
+    .expect("record kept");
+    std::fs::rename(&kept_path, root.join("original-moved")).expect("move orig");
+    std::fs::write(&kept_path, vec![2u8; 32]).expect("replacement");
+
+    let report = purge(&root).expect("purge");
+    assert_eq!(report.honeycomb_slabs, 0);
+    assert!(kept_path.exists(), "replacement must stay vetoed");
+    assert_eq!(
+        crate::family::step::dormant_stage::unlink_obligation_identity(&park, &gone)
+            .expect("gone ledger"),
+        None,
+        "deleted slab's stale obligation is pruned"
+    );
+    assert_eq!(
+        crate::family::step::dormant_stage::unlink_obligation_identity(&park, &kept_path)
+            .expect("kept ledger"),
+        Some(orig_id),
+        "replacement veto stays intact"
+    );
+}

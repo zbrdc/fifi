@@ -987,7 +987,7 @@ pub(crate) fn open_locked_slab(
             )
             .is_ok()
             {
-                let _ = std::fs::remove_file(&candidate);
+                let _ = remove_file_if_identity(&candidate, (cand_meta.dev(), cand_meta.ino()));
             }
         }
     }
@@ -1103,6 +1103,17 @@ pub(crate) fn clear_unlink_obligation(
     identity: (u64, u64),
 ) -> Result<(), EngError> {
     let _lock = acquire_dir_sweep_lock(dir, "the unlink ledger")?;
+    clear_unlink_obligation_locked(dir, path, identity)
+}
+
+/// [`clear_unlink_obligation`] for a caller that already holds the directory sweep lock.
+#[cfg(unix)]
+pub(crate) fn clear_unlink_obligation_locked(
+    dir: &Path,
+    path: &Path,
+    identity: (u64, u64),
+) -> Result<(), EngError> {
+    ensure_no_unresolved_staging(dir)?;
     let ledger = dir.join(SLAB_UNLINK_LEDGER_FILE);
     if !ledger.exists() {
         return Ok(());
@@ -1113,7 +1124,53 @@ pub(crate) fn clear_unlink_obligation(
     // replacement's entry at the same path belongs to another owner.
     entries.retain(|entry| !(entry.path == path && (entry.dev, entry.ino) == identity));
     if entries.len() != before {
-        write_unlink_ledger(&ledger, &entries)?;
+        if entries.is_empty() {
+            let _ = std::fs::remove_file(&ledger);
+        } else {
+            write_unlink_ledger(&ledger, &entries)?;
+        }
+    }
+    Ok(())
+}
+
+/// Drops ledger entries matching `sweep_prefixes` whose backing path is already absent (`NotFound`),
+/// keeping the directory sweep lock held by the caller.
+#[cfg(unix)]
+pub(crate) fn prune_missing_unlink_obligations_locked(
+    dir: &Path,
+    sweep_prefixes: &[&str],
+) -> Result<(), EngError> {
+    ensure_no_unresolved_staging(dir)?;
+    validate_unlink_ledger(dir)?;
+    let ledger = dir.join(SLAB_UNLINK_LEDGER_FILE);
+    if !ledger.exists() {
+        return Ok(());
+    }
+    let entries = read_unlink_ledger(&ledger)?;
+    let before = entries.len();
+    let mut kept = Vec::with_capacity(before);
+    for entry in entries {
+        let name_ok = entry
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| is_owned_slab_name(name, sweep_prefixes));
+        let absent = entry.path.parent() == Some(dir)
+            && name_ok
+            && matches!(
+                std::fs::symlink_metadata(&entry.path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+        if !absent {
+            kept.push(entry);
+        }
+    }
+    if kept.len() != before {
+        if kept.is_empty() {
+            let _ = std::fs::remove_file(&ledger);
+        } else {
+            write_unlink_ledger(&ledger, &kept)?;
+        }
     }
     Ok(())
 }
@@ -5519,6 +5576,33 @@ mod tests {
                 .exists(),
             "the stale ledger is retained for inspection"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_unlink_obligation_removes_empty_ledger_and_refuses_staging() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let slab = root.join("fifi-dormant-clear.slab");
+        std::fs::write(&slab, vec![1u8; 16]).expect("slab");
+        let meta = std::fs::symlink_metadata(&slab).expect("meta");
+        let id = (meta.dev(), meta.ino());
+        record_unlink_obligation_with_identity(root, &slab, 16, id).expect("record");
+        let ledger = root.join(crate::family::kv_disk::SLAB_UNLINK_LEDGER_FILE);
+        assert!(ledger.exists(), "ledger created");
+
+        clear_unlink_obligation(root, &slab, id).expect("clear");
+        assert!(!ledger.exists(), "empty ledger file is removed after clear");
+
+        let staging = ledger.with_extension("tmp");
+        std::fs::write(&staging, b"pending").expect("staging");
+        assert!(
+            clear_unlink_obligation(root, &slab, id).is_err(),
+            "clear must refuse while unresolved staging exists"
+        );
+        assert_eq!(std::fs::read(&staging).expect("read staging"), b"pending");
     }
 }
 

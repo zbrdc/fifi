@@ -4441,10 +4441,33 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
                 Ok(true) => {
                     report.honeycomb_slabs += 1;
                     report.honeycomb_bytes += bytes;
+                    if let Err(record) =
+                        crate::family::step::dormant_stage::clear_unlink_obligation_locked(
+                            &park_path, &path, identity,
+                        )
+                    {
+                        report.errors.push(format!(
+                            "clearing unlink obligation for {}: {}",
+                            path.display(),
+                            record.describe()
+                        ));
+                    }
                 }
                 Ok(false) => {}
                 Err(error) => report.errors.push(error),
             }
+        }
+        if let Err(record) =
+            crate::family::step::dormant_stage::prune_missing_unlink_obligations_locked(
+                &park_path,
+                &[HONEYCOMB_SLAB_PREFIX],
+            )
+        {
+            report.errors.push(format!(
+                "pruning missing unlink obligations in {}: {}",
+                park_path.display(),
+                record.describe()
+            ));
         }
         // Keep the sweep-lock inode and the directory: they remain the authoritative
         // synchronization point for a concurrent slab opener. Removing the lock file while
@@ -4752,6 +4775,7 @@ impl SharedDiskBudgetInner {
     /// Releases failed-unlink charges whose original backing is observably gone. A reused path
     /// or an unreadable path keeps its charge: only `NotFound` proves the original inode was
     /// removed from the directory.
+    #[cfg(unix)]
     fn reconcile_failed_unlinks(&mut self) {
         use std::os::unix::fs::MetadataExt;
 
@@ -4779,6 +4803,9 @@ impl SharedDiskBudgetInner {
             self.honeycomb.release_committed(release);
         }
     }
+
+    #[cfg(not(unix))]
+    fn reconcile_failed_unlinks(&mut self) {}
 }
 
 /// RAII reservation guard for an in-flight disk write under [`SharedDiskBudget`].
