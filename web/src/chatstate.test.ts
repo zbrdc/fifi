@@ -552,6 +552,10 @@ class Scenario {
   readonly notices: string[] = [];
   readonly state: ChatState;
   readonly records = new Map<string, ChatRecord>();
+  /** The run's own copy of every chat's record: the same changes the page makes to its
+   *  record, made here, so that what a write must hold does not come from the object the
+   *  model was given. */
+  private readonly shadow = new Map<string, ChatRecord>();
   readonly deleted = new Set<string>();
   readonly running = new Set<string>();
   /** The chats whose delete has been asked for and whose delete in storage has not ended. */
@@ -602,9 +606,9 @@ class Scenario {
           return;
         }
         ticket.made = true;
-        const record = this.records.get(op.id)!;
+        const shadow = this.shadow.get(op.id)!;
         const title = this.titles.get(op.id);
-        const write: Write = { ticket, expected: { ...clone(record), title: title ?? record.title }, endedAt: 0 };
+        const write: Write = { ticket, expected: { ...clone(shadow), title: title ?? shadow.title }, endedAt: 0 };
         this.written.set(op, write);
         const writes = this.writes.get(op.id);
         if (writes === undefined) this.writes.set(op.id, [write]);
@@ -644,7 +648,11 @@ class Scenario {
       this.deleteOutcome.set(entry.id, removed);
       if (removed) this.deleted.add(entry.id);
     };
-    for (const id of IDS) this.records.set(id, chat(id, "start"));
+    for (const id of IDS) {
+      const record = chat(id, "start");
+      this.records.set(id, record);
+      this.shadow.set(id, clone(record));
+    }
   }
 
   /** One step: start something, or end one storage operation. */
@@ -731,8 +739,13 @@ class Scenario {
     if (this.deleted.has(id) || (this.dead(id) && !this.running.has(id))) return;
     const record = this.records.get(id)!;
     this.turn += 1;
-    record.messages.push(newUiMessage("user", "turn " + this.turn));
+    // The same message goes into the page's record and into the run's own copy of it.
+    const message = newUiMessage("user", "turn " + this.turn);
+    record.messages.push(message);
     record.updatedAt = this.turn;
+    const shadow = this.shadow.get(id)!;
+    shadow.messages.push(clone(message));
+    shadow.updatedAt = this.turn;
     this.asked(id);
     this.trace.push("save " + id);
     this.started(this.state.save(record));
@@ -750,6 +763,7 @@ class Scenario {
     const record = this.records.get(id)!;
     this.turn += 1;
     record.updatedAt = this.turn;
+    this.shadow.get(id)!.updatedAt = this.turn;
     this.asked(id);
     this.trace.push("generation ends for " + id);
     this.started(this.state.save(record));
@@ -866,6 +880,15 @@ class Scenario {
       }
       if (this.holds(id)) {
         strictEqual(held, this.records.get(id), "the page does not hold the newest record of " + id);
+        if (held === undefined) throw new Error("the page does not hold the newest record of " + id);
+        // The record the page holds is what the page made of it: the messages and the time
+        // are the run's own account of its changes.
+        const shadow = this.shadow.get(id)!;
+        deepStrictEqual(
+          { messages: held.messages, updatedAt: held.updatedAt },
+          { messages: shadow.messages, updatedAt: shadow.updatedAt },
+          "the record the page holds is not what the page made of it: " + id
+        );
         continue;
       }
       strictEqual(held, undefined, "the page holds a record of " + id + " that storage has taken");
