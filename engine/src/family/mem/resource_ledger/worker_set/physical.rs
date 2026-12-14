@@ -53,6 +53,24 @@ fn grow_under_grant(ctx: &CudaContext, mode: KvMode) -> (ResidentState, Resident
     assert_eq!(ctx.buffer_requests().allocations, before);
     drop(pressure);
     let baseline = live_device_bytes();
+    let pressure = ledger
+        .try_reserve(owner, domain, ExecutionWorkspace, budget - initial)
+        .unwrap();
+    assert_eq!(ledger.domain_headroom(domain), initial);
+    let result = ctx.capture(&stream, CapturePlan { pins: &[], holds: Vec::new() }, || {
+        let attempts = [0,1].map(|_| {
+            let err = ResidentState::allocate(ctx, &stream, &d, &first).err().expect("allocation during capture");
+            (err,ledger.domain_headroom(domain),live_device_bytes())
+        });
+        assert!(attempts.iter().all(|(err,remaining,live)| {
+            crate::kernels::cuda::is_capture_refusal(err) && *remaining==initial && *live==baseline
+        }), "capture refusal changed state funding: initial={initial} live={baseline} attempts={attempts:?}");
+        Err::<(),_>(EngError::BadRequest("cancel construction".into()))
+    });
+    assert!(matches!(result,Err(EngError::BadRequest(msg)) if msg=="cancel construction"));
+    assert_eq!(ctx.buffer_requests().allocations, before);
+    assert_eq!(ledger.domain_headroom(domain), initial);
+    drop(pressure);
     let mut old = ResidentState::allocate(ctx, &stream, &d, &first).unwrap();
     assert_eq!(ledger.domain_headroom(domain), budget - initial);
     assert_eq!((live_device_bytes() - baseline) as u64, initial);
@@ -231,7 +249,7 @@ fn child() {
         assert!(bounce[i].is_pending());
     }
     println!(
-        "SET_READY keys={keys:?} physical={actual:?} pageable={PAGE} pinned={pin} cuda_load_and_stepper_reuse=true state_capture_retired=true"
+        "SET_READY keys={keys:?} physical={actual:?} pageable={PAGE} pinned={pin} cuda_load_and_stepper_reuse=true state_capture_retired=true capture_admission_unchanged=true"
     );
     std::io::stdout().flush().unwrap();
     assert_eq!(input.next().unwrap().unwrap(), "drain");
