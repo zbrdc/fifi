@@ -1355,6 +1355,8 @@ fn gemm_dq_q4k_q6k_match_the_cpu_dequant_matmul() {
             for (rows, k, ncols) in [
                 (64usize, 512usize, 64usize),
                 (100, 1024, 40),
+                (65, 512, 33),
+                (65, 512, 32),
                 (13, 256, 7),
                 (100, 1024, 1),
             ] {
@@ -1488,5 +1490,123 @@ fn window_q80_q6k_f32_padded_strides_match_fp16_reference() {
             }
         }
         eprintln!("{ty:?}: f32 activation and padded strides verified");
+    }
+}
+
+/// Paired profile timing rig for the shared `gemm_dq` decoders (`Q4_K`, `Q5_K`, `Q6_K`, `Q3_K`,
+/// `Q4_0`, `Q8_0`) across narrow (`BN=32`: `ncols=15, 32`) and wide (`BN=64`: `ncols=64`) dense
+/// shapes plus `matvec_q5k` (`ncols=1, 2, 4, 8`) on an admitted RTX 3090.
+#[test]
+#[ignore = "profile timing rig"]
+fn gemm_dq_and_matvec_q5k_profile_bench() {
+    use crate::kernels::cuda::resident::matvec_q::MatvecCall;
+    use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
+    if !testkit::device_present("gemm_dq_and_matvec_q5k_profile_bench") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let (rows, k) = (122_753usize, 2048usize);
+    println!("=== gemm_dq LM-head bench (rows={rows}, k={k}, x_f32=true) ===");
+    for (name, ty, block_bytes, qk, is_codebook) in [
+        ("Q4_K", QuantType::Q4K, 144usize, 256usize, false),
+        ("Q5_K", QuantType::Q5K, 176, 256, false),
+        ("Q6_K", QuantType::Q6K, 210, 256, false),
+        ("Q3_K", QuantType::Q3K, 110, 256, false),
+        ("Q4_0", QuantType::Q40, 18, 32, false),
+        ("Q8_0", QuantType::Q80, 34, 32, true),
+    ] {
+        let w_len = rows * (k / qk) * block_bytes;
+        let w = testkit::upload_filled(&ctx, 0x35, w_len);
+        for ncols in [15usize, 32, 64] {
+            let x = testkit::upload_filled(&ctx, 0x3C, ncols * k * 4);
+            let y = testkit::upload_filled(&ctx, 0x00, ncols * rows * 4);
+            let run = || {
+                let call = GemmDqTypedCall {
+                    w: w.range(0, w_len).unwrap(),
+                    x: x.range(0, ncols * k * 4).unwrap(),
+                    y: y.range(0, ncols * rows * 4).unwrap(),
+                    k,
+                    rows,
+                    ncols,
+                    x_col_stride: k,
+                    y_col_stride: rows,
+                    x_f32: true,
+                };
+                if is_codebook {
+                    ctx.gemm_dq_codebook(&stream, ty, call)
+                } else {
+                    ctx.gemm_dq(&stream, ty, call)
+                }
+                .expect("gemm_dq bench");
+            };
+            for _ in 0..3 {
+                run();
+            }
+            stream.synchronize().unwrap();
+            let mut times = Vec::with_capacity(9);
+            for _ in 0..9 {
+                let t0 = std::time::Instant::now();
+                run();
+                stream.synchronize().unwrap();
+                times.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            times.sort_by(f64::total_cmp);
+            let med_ms = times[times.len() / 2];
+            let gbps = (w_len as f64) / (med_ms * 1e-3) / 1e9;
+            println!("gemm_dq {name:4} ncols={ncols:2}: median {med_ms:6.3} ms | {gbps:6.1} GB/s");
+        }
+    }
+    println!("=== matvec_q5k bench (rows={rows}, k={k}) ===");
+    let w_len = rows * (k / 256) * 176;
+    let w = testkit::upload_filled(&ctx, 0x35, w_len);
+    for ncols in [1usize, 2, 4, 8] {
+        let x_f32 = testkit::upload_filled(&ctx, 0x3C, ncols * k * 4);
+        let q8_len = q8_1_bytes(k, ncols).unwrap();
+        let x_q8 = testkit::upload_filled(&ctx, 0x00, q8_len);
+        ctx.quantize_q8_1(
+            &stream,
+            QuantizeCall {
+                x: x_f32.range(0, ncols * k * 4).unwrap(),
+                y: x_q8.range(0, q8_len).unwrap(),
+                k,
+                ncols,
+            },
+        )
+        .unwrap();
+        let y = testkit::upload_filled(&ctx, 0x00, ncols * rows * 4);
+        let run = || {
+            ctx.matvec_q(
+                &stream,
+                MatvecCall {
+                    ty: QuantType::Q5K,
+                    w: w.range(0, w_len).unwrap(),
+                    x_q8: x_q8.range(0, q8_len).unwrap(),
+                    y: y.range(0, ncols * rows * 4).unwrap(),
+                    k,
+                    rows,
+                    ncols,
+                },
+            )
+            .expect("matvec_q5k bench");
+        };
+        for _ in 0..3 {
+            run();
+        }
+        stream.synchronize().unwrap();
+        let mut times = Vec::with_capacity(9);
+        for _ in 0..9 {
+            let t0 = std::time::Instant::now();
+            run();
+            stream.synchronize().unwrap();
+            times.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        times.sort_by(f64::total_cmp);
+        let med_ms = times[times.len() / 2];
+        let gbps = (w_len as f64) / (med_ms * 1e-3) / 1e9;
+        println!(
+            "matvec_q5k ncols={ncols}: median {med_ms:6.3} ms | {gbps:6.1} GB/s ({:.3} ms/col)",
+            med_ms / ncols as f64
+        );
     }
 }

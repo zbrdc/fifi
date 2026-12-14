@@ -395,9 +395,6 @@ int launch(const inference_cuda_gemm_dq_args *args, void *stream, int *out_stage
         !apart(args->y, y_elems * sizeof(float), args->x, x_elems * x_unit)) {
         return INFERENCE_CUDA_INVALID_ARGUMENT;
     }
-    const dim3 grid((unsigned)((rows + kBM - 1) / kBM), (unsigned)((ncols + 63) / 64));
-    const size_t smem = (size_t)tile_region_bytes(64) + (size_t)stage_bytes_of<D> +
-                        4 * (size_t)D::kTabWords;
     gguf::Tab<D::kTabWords> tab;
     memset(&tab, 0, sizeof(tab));
     if (table_bytes > sizeof(tab) || (table_bytes != 0 && table == NULL)) {
@@ -407,10 +404,23 @@ int launch(const inference_cuda_gemm_dq_args *args, void *stream, int *out_stage
         memcpy(&tab, table, table_bytes);
     }
     // The lookup table rides a kernel argument, never a per-TU __constant__ array (see
-    // native/constant_bank_guard.rs).
-    gemm_dq_kernel<D, false, 64><<<grid, kThreads, smem, (cudaStream_t)stream>>>(
-        (const unsigned char *)args->w, (const __half *)args->x, args->y, k, rows, ncols,
-        w_blocks, x_col_stride, y_col_stride, x_f32, tab, GroupedArgs{});
+    // native/constant_bank_guard.rs). Narrow dense batches (`ncols <= 32`, e.g. batched scoring
+    // tiles and small prefills) use BN=32 to halve B-tile loads, WMMA B fragments and smem.
+    if (ncols <= 32) {
+        const dim3 grid((unsigned)((rows + kBM - 1) / kBM), 1u);
+        const size_t smem = (size_t)tile_region_bytes(32) + (size_t)stage_bytes_of<D> +
+                            4 * (size_t)D::kTabWords;
+        gemm_dq_kernel<D, false, 32><<<grid, kThreads, smem, (cudaStream_t)stream>>>(
+            (const unsigned char *)args->w, (const __half *)args->x, args->y, k, rows, ncols,
+            w_blocks, x_col_stride, y_col_stride, x_f32, tab, GroupedArgs{});
+    } else {
+        const dim3 grid((unsigned)((rows + kBM - 1) / kBM), (unsigned)((ncols + 63) / 64));
+        const size_t smem = (size_t)tile_region_bytes(64) + (size_t)stage_bytes_of<D> +
+                            4 * (size_t)D::kTabWords;
+        gemm_dq_kernel<D, false, 64><<<grid, kThreads, smem, (cudaStream_t)stream>>>(
+            (const unsigned char *)args->w, (const __half *)args->x, args->y, k, rows, ncols,
+            w_blocks, x_col_stride, y_col_stride, x_f32, tab, GroupedArgs{});
+    }
     Failure failure;
     const cudaError_t err = cudaGetLastError();
     gguf::note_argument_failure(err, sizeof(tab));

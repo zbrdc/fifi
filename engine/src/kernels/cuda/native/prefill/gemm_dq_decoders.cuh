@@ -32,57 +32,48 @@ __device__ __forceinline__ float half_at(const unsigned char *p) {
  * bytes at +16, 128 4-bit code bytes at +48. Group g carries a 6-bit multiplier and 6-bit
  * offset, and value i of the block weighs
  *   (value_scale * mult[g]) * (code_i + 16 * high_i) - offset_scale * offs[g].
- * The factor bytes unpack by scale_min_k4 (resident/k4_scales.cuh). */
-__device__ __forceinline__ void q5k_group_factors(const unsigned char *raw, float *mult,
-                                                  float *offs) {
-    #pragma unroll
-    for (int g = 0; g < 8; ++g) {
-        unsigned sc, mn;
-        scale_min_k4(raw, g, sc, mn);
-        mult[g] = (float)sc;
-        offs[g] = (float)mn;
-    }
-}
-
-/* Chunk c (0..3) of a Q5_K block carries values [64c, 64c+64): the low code nibbles of
- * bytes [48+32c, 48+32c+32) with high bit 2c, then the high nibbles with high bit 2c+1,
- * each half against its own group pair from q5k_group_factors. A chunk is a quarter block,
- * so the row's chunk-c blocks start at block c/4. */
+ * The factor bytes unpack by scale_min_k4 (resident/k4_scales.cuh).
+ *
+ * Chunk c (0..3) of a Q5_K block carries values [64c, 64c+64): part 0 decodes group 2c
+ * (low code nibbles + high bit 2c) into dst[0..32), part 1 decodes group 2c+1 (high nibbles
+ * + high bit 2c+1) into dst[32..64). Each part unpacks only its own group factor and stores
+ * packed __half2 pairs to shared memory. */
 struct Q5kDecoder {
     static const int kQK = 256;
     static const int kBlockBytes = 176;
     static const int kChunkBlocks = 1;
     static const int kTabWords = 4;
     static const int kHostTabWords = 0;
-    static const int kParts = 1;
+    static const int kParts = 2;
 
     __device__ static int chunk_block_off(int c) { return c >> 2; }
 
     /* c is the raw 64-value chunk index along k (0..k/64); the slice inside this block is
      * c mod 4, because four chunks share one 256-value block. */
     __device__ static void decode_chunk(const unsigned char *block, int c, __half *dst,
-                                             const uint32_t *, int) {
+                                        const uint32_t *, int part) {
         c &= 3;
-        const float d = half_at(block);
-        const float dmin = half_at(block + 2);
-        float mult[8];
-        float offs[8];
-        q5k_group_factors(block + 4, mult, offs);
-        const float mul1 = d * mult[2 * c];
-        const float off1 = dmin * offs[2 * c];
-        const float mul2 = d * mult[2 * c + 1];
-        const float off2 = dmin * offs[2 * c + 1];
-        const unsigned bit1 = 1u << (2 * c);
-        const unsigned bit2 = 2u << (2 * c);
+        const int g = 2 * c + part;
+        unsigned sc, mn;
+        scale_min_k4(block + 4, g, sc, mn);
+        const float mul = half_at(block) * (float)sc;
+        const float off = half_at(block + 2) * (float)mn;
+        const unsigned bit = 1u << g;
         const unsigned char *high = block + 16;
         const unsigned char *codes = block + 48 + 32 * c;
-        for (int l = 0; l < 32; ++l) {
-            const unsigned char code = codes[l];
-            const unsigned char h = high[l];
-            const float v1 = (float)((code & 0x0f) + ((h & bit1) ? 16 : 0));
-            const float v2 = (float)((code >> 4) + ((h & bit2) ? 16 : 0));
-            dst[l] = __float2half(fmaf(mul1, v1, -off1));
-            dst[32 + l] = __float2half(fmaf(mul2, v2, -off2));
+        __half *out = dst + 32 * part;
+        #pragma unroll
+        for (int l = 0; l < 32; l += 2) {
+            const unsigned char c0 = codes[l];
+            const unsigned char c1 = codes[l + 1];
+            const unsigned char h0 = high[l];
+            const unsigned char h1 = high[l + 1];
+            const int n0 = part ? (c0 >> 4) : (c0 & 0x0f);
+            const int n1 = part ? (c1 >> 4) : (c1 & 0x0f);
+            const float v0 = (float)(n0 + ((h0 & bit) ? 16 : 0));
+            const float v1 = (float)(n1 + ((h1 & bit) ? 16 : 0));
+            *reinterpret_cast<__half2 *>(out + l) =
+                __floats2half2_rn(fmaf(mul, v0, -off), fmaf(mul, v1, -off));
         }
     }
 };
@@ -97,29 +88,28 @@ struct Q4kDecoder {
     static const int kChunkBlocks = 1;
     static const int kTabWords = 4;
     static const int kHostTabWords = 0;
-    static const int kParts = 1;
+    static const int kParts = 2;
 
     __device__ static int chunk_block_off(int c) { return c >> 2; }
 
-    /* Chunk c (0..3) carries values [64c, 64c+64): the low nibbles of bytes [16+32c,
-     * 16+32c+32) against group 2c, then the high nibbles against group 2c+1. */
+    /* Chunk c (0..3) carries values [64c, 64c+64): part 0 decodes low nibbles against group 2c
+     * into dst[0..32), part 1 decodes high nibbles against group 2c+1 into dst[32..64). */
     __device__ static void decode_chunk(const unsigned char *block, int c, __half *dst,
-                                             const uint32_t *, int) {
+                                        const uint32_t *, int part) {
         c &= 3;
-        const float d = half_at(block);
-        const float dmin = half_at(block + 2);
-        float mult[8];
-        float offs[8];
-        q5k_group_factors(block + 4, mult, offs);
-        const float mul1 = d * mult[2 * c];
-        const float off1 = dmin * offs[2 * c];
-        const float mul2 = d * mult[2 * c + 1];
-        const float off2 = dmin * offs[2 * c + 1];
+        const int g = 2 * c + part;
+        unsigned sc, mn;
+        scale_min_k4(block + 4, g, sc, mn);
+        const float mul = half_at(block) * (float)sc;
+        const float off = half_at(block + 2) * (float)mn;
         const unsigned char *codes = block + 16 + 32 * c;
-        for (int l = 0; l < 32; ++l) {
-            const unsigned char code = codes[l];
-            dst[l] = __float2half(fmaf(mul1, (float)(code & 0x0f), -off1));
-            dst[32 + l] = __float2half(fmaf(mul2, (float)(code >> 4), -off2));
+        __half *out = dst + 32 * part;
+        #pragma unroll
+        for (int l = 0; l < 32; l += 2) {
+            const float v0 = (float)(part ? (codes[l] >> 4) : (codes[l] & 0x0f));
+            const float v1 = (float)(part ? (codes[l + 1] >> 4) : (codes[l + 1] & 0x0f));
+            *reinterpret_cast<__half2 *>(out + l) =
+                __floats2half2_rn(fmaf(mul, v0, -off), fmaf(mul, v1, -off));
         }
     }
 };
@@ -135,14 +125,15 @@ struct Q6kDecoder {
     static const int kChunkBlocks = 1;
     static const int kTabWords = 4;
     static const int kHostTabWords = 0;
-    static const int kParts = 1;
+    static const int kParts = 2;
 
     __device__ static int chunk_block_off(int c) { return c >> 2; }
 
-    /* Chunk c (0..3) carries values [64c, 64c+64): the low or the high nibbles of the c/2-th
-     * 128-value half, the second chunk of a half reading the high nibbles. */
+    /* Chunk c (0..3) carries values [64c, 64c+64): part 0 decodes l=0..15 (group scale pair
+     * scales[0], scales[2]) and part 1 decodes l=16..31 (group scale pair scales[1], scales[3]),
+     * hoisting both group scales out of the 16-value inner loop. */
     __device__ static void decode_chunk(const unsigned char *block, int c, __half *dst,
-                                             const uint32_t *, int) {
+                                        const uint32_t *, int part) {
         c &= 3;
         const int half = c >> 1;
         const int nibble = c & 1;
@@ -151,16 +142,26 @@ struct Q6kDecoder {
         const unsigned char *qh = block + 128 + 32 * half;
         const signed char *scales =
             reinterpret_cast<const signed char *>(block + 192 + 8 * half + 4 * nibble);
+        const float s1 = d * (float)scales[part];
+        const float s2 = d * (float)scales[part + 2];
         const unsigned shift = 4 * nibble;
-        for (int l = 0; l < 32; ++l) {
-            const int is = l >> 4;
-            const unsigned h = qh[l];
-            const int lo1 = nibble ? (ql[l] >> 4) : (ql[l] & 0x0f);
-            const int lo2 = nibble ? (ql[l + 32] >> 4) : (ql[l + 32] & 0x0f);
-            const float q1 = (float)(lo1 | (int)((h >> shift) & 3) << 4) - 32.0f;
-            const float q2 = (float)(lo2 | (int)((h >> (shift + 2)) & 3) << 4) - 32.0f;
-            dst[l] = __float2half(d * (float)scales[is] * q1);
-            dst[32 + l] = __float2half(d * (float)scales[is + 2] * q2);
+        const int base = 16 * part;
+        #pragma unroll
+        for (int i = 0; i < 16; i += 2) {
+            const int l0 = base + i;
+            const int l1 = l0 + 1;
+            const unsigned h0 = qh[l0];
+            const unsigned h1 = qh[l1];
+            const int lo1_0 = nibble ? (ql[l0] >> 4) : (ql[l0] & 0x0f);
+            const int lo1_1 = nibble ? (ql[l1] >> 4) : (ql[l1] & 0x0f);
+            const int lo2_0 = nibble ? (ql[l0 + 32] >> 4) : (ql[l0 + 32] & 0x0f);
+            const int lo2_1 = nibble ? (ql[l1 + 32] >> 4) : (ql[l1 + 32] & 0x0f);
+            const float q1_0 = (float)(lo1_0 | ((int)((h0 >> shift) & 3) << 4)) - 32.0f;
+            const float q1_1 = (float)(lo1_1 | ((int)((h1 >> shift) & 3) << 4)) - 32.0f;
+            const float q2_0 = (float)(lo2_0 | ((int)((h0 >> (shift + 2)) & 3) << 4)) - 32.0f;
+            const float q2_1 = (float)(lo2_1 | ((int)((h1 >> (shift + 2)) & 3) << 4)) - 32.0f;
+            *reinterpret_cast<__half2 *>(dst + l0) = __floats2half2_rn(s1 * q1_0, s1 * q1_1);
+            *reinterpret_cast<__half2 *>(dst + 32 + l0) = __floats2half2_rn(s2 * q2_0, s2 * q2_1);
         }
     }
 };
@@ -175,24 +176,25 @@ struct Q40Decoder {
     static const int kChunkBlocks = 2;
     static const int kTabWords = 4;
     static const int kHostTabWords = 0;
-    static const int kParts = 1;
+    static const int kParts = 2;
 
     __device__ static int chunk_block_off(int c) { return 2 * c; }
 
-    /* A block's 32 values, in GGUF order: value j (0..16) is the LOW nibble of
-     * qs[j], value j + 16 the HIGH nibble (the layout weights/gguf_dequant.rs
-     * q4_0 decodes and the ggml reference pins). */
+    /* Each part decodes one 32-value block of the 2-block chunk. */
     __device__ static void decode_chunk(const unsigned char *chunk, int c, __half *dst,
-                                             const uint32_t *, int) {
+                                        const uint32_t *, int part) {
         (void)c;
-        for (int b = 0; b < 2; ++b) {
-            const unsigned char *blk = chunk + 18 * b;
-            const float d = half_at(blk);
-            for (int j = 0; j < 16; ++j) {
-                const unsigned char code = blk[2 + j];
-                dst[32 * b + j] = __float2half(d * (float)((code & 0x0f) - 8));
-                dst[32 * b + 16 + j] = __float2half(d * (float)((code >> 4) - 8));
-            }
+        const unsigned char *blk = chunk + 18 * part;
+        const float d = half_at(blk);
+        __half *out = dst + 32 * part;
+        #pragma unroll
+        for (int j = 0; j < 16; j += 2) {
+            const unsigned char c0 = blk[2 + j];
+            const unsigned char c1 = blk[3 + j];
+            *reinterpret_cast<__half2 *>(out + j) = __floats2half2_rn(
+                d * (float)((c0 & 0x0f) - 8), d * (float)((c1 & 0x0f) - 8));
+            *reinterpret_cast<__half2 *>(out + 16 + j) = __floats2half2_rn(
+                d * (float)((c0 >> 4) - 8), d * (float)((c1 >> 4) - 8));
         }
     }
 };
@@ -211,7 +213,7 @@ struct Q3kDecoder {
     static const int kChunkBlocks = 1;
     static const int kTabWords = 4;
     static const int kHostTabWords = 0;
-    static const int kParts = 1;
+    static const int kParts = 2;
 
     __device__ static int chunk_block_off(int c) { return c >> 2; }
 
@@ -227,28 +229,34 @@ struct Q3kDecoder {
         return lo | hi;
     }
 
-    /* Chunk c carries block values [64c, 64c + 64) in the oracle's output
-     * order: half = c >> 1 owns qs[32*half..); within the half, lane j covers
-     * 32 values (qs shift 2*j, hmask bit 4*half + j: one mask byte carries
-     * all eight lanes of both halves), groups of 16 at qs+16 and hm+16; a
-     * CLEAR hmask bit subtracts 4. */
+    /* Part 0 decodes the first 32-value lane of the chunk, part 1 decodes the second, hoisting
+     * both 16-value sub-scales out of the inner loop. */
     __device__ static void decode_chunk(const unsigned char *block, int c, __half *dst,
-                                             const uint32_t *, int) {
+                                        const uint32_t *, int part) {
         c &= 3;
+        const int half = c >> 1;
+        const int j = 2 * (c & 1) + part;
         const float d = half_at(block + 108);
         const unsigned char *hm = block;
-        const unsigned char *qs = block + 32 + 32 * (c >> 1);
+        const unsigned char *qs = block + 32 + 32 * half;
         const unsigned char *ks = block + 96;
+        const float dl0 = d * (float)(scale_of(ks, half * 8 + 2 * j) - 32);
+        const float dl1 = d * (float)(scale_of(ks, half * 8 + 2 * j + 1) - 32);
+        const unsigned qshift = 2 * j;
+        const unsigned hbit = 1u << (4 * half + j);
+        __half *out = dst + 32 * part;
         #pragma unroll
-        for (int s = 0; s < 64; ++s) {
-            const int j = 2 * (c & 1) + (s >> 5);
-            const int g2 = (s >> 4) & 1;
-            const int l = s & 15;
-            const int qv =
-                (int)((qs[16 * g2 + l] >> (2 * j)) & 3) -
-                ((hm[16 * g2 + l] & (1 << (4 * (c >> 1) + j))) == 0 ? 4 : 0);
-            const float dl = d * (float)(scale_of(ks, (c >> 1) * 8 + 2 * j + g2) - 32);
-            dst[s] = __float2half(dl * (float)qv);
+        for (int l = 0; l < 16; l += 2) {
+            const int q0_0 = (int)((qs[l] >> qshift) & 3) - ((hm[l] & hbit) == 0 ? 4 : 0);
+            const int q0_1 = (int)((qs[l + 1] >> qshift) & 3) - ((hm[l + 1] & hbit) == 0 ? 4 : 0);
+            *reinterpret_cast<__half2 *>(out + l) =
+                __floats2half2_rn(dl0 * (float)q0_0, dl0 * (float)q0_1);
+            const int q1_0 =
+                (int)((qs[16 + l] >> qshift) & 3) - ((hm[16 + l] & hbit) == 0 ? 4 : 0);
+            const int q1_1 =
+                (int)((qs[17 + l] >> qshift) & 3) - ((hm[17 + l] & hbit) == 0 ? 4 : 0);
+            *reinterpret_cast<__half2 *>(out + 16 + l) =
+                __floats2half2_rn(dl1 * (float)q1_0, dl1 * (float)q1_1);
         }
     }
 };
