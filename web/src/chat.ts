@@ -630,7 +630,13 @@ export class ChatView {
     }
     for (const [id, record] of now) if (!this.deadChats.has(id)) merged.set(id, record);
     this.listReads.delete(seen);
-    return { chats: [...merged.values()].sort((a, b) => b.updatedAt - a.updatedAt), stored: readable };
+    // A rename completed while this read waited must show in its answer too, whether the record
+    // came from storage before the rename's write or from a retained copy made before it.
+    const chats = [...merged.values()].map((record) => {
+      const title = this.titles.get(record.id);
+      return title === undefined || title === record.title ? record : { ...record, title };
+    });
+    return { chats: chats.sort((a, b) => b.updatedAt - a.updatedAt), stored: readable };
   }
 
   /** Undo the dead mark: the delete failed, so the chat keeps saving, including the record
@@ -672,7 +678,12 @@ export class ChatView {
     // The generation's own record, or a record whose save has not landed, is ahead of the
     // stored one: it holds the reply so far.
     const live = this.runs.get(id)?.chat ?? this.unsaved.get(id)?.record;
-    this.chat = live ?? record ?? null;
+    let shown = record;
+    if (shown !== undefined) {
+      const title = this.titles.get(shown.id);
+      if (title !== undefined && title !== shown.title) shown = { ...shown, title };
+    }
+    this.chat = live ?? shown ?? null;
     this.renderAll();
   }
 
@@ -1098,6 +1109,13 @@ export class ChatView {
     const live = this.unsaved.get(id)?.record;
     if (live !== undefined) live.title = title;
     if (this.chat?.id === id) this.chat.title = title;
+    // A record retained by a list read that is still waiting carries the old title too: keep
+    // its copy under the title this rename gave the chat, so an older answer cannot draw it
+    // back or export it under the old name.
+    for (const seen of this.listReads) {
+      const held = seen.get(id);
+      if (held !== undefined && held.title !== title) seen.set(id, { ...held, title });
+    }
     try {
       await updateChat(id, (stored) => ({ ...stored, title }));
     } catch (err) {

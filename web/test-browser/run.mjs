@@ -4373,6 +4373,8 @@ try {
     window.__failPuts = false;
     window.__failAllPuts = false;
     window.__failDeletes = false;
+    window.__failDeleteAfterStream = false;
+    window.__deleteFailure = null;
     window.__failReads = false;
     window.__failHeldReads = false;
     window.__abortPuts = false;
@@ -4426,16 +4428,41 @@ try {
       if (window.__failDeletes) {
         window.__failDeletes = false;
         const real = originalDelete.apply(this, args);
-        // Abort the transaction in a microtask, so the page learns of the failed delete only
-        // after other work from this turn (such as an aborted stream ending) can run, while the
-        // delete is rolled back rather than committed.
-        queueMicrotask(() => {
-          try {
-            real.transaction.abort();
-          } catch {
-            // The transaction already ended; the failure below is not cleared by this.
-          }
-        });
+        if (window.__failDeleteAfterStream) {
+          window.__failDeleteAfterStream = false;
+          window.__deleteFailure = { pending: true, observedFinishedWhilePending: false, aborted: false };
+          let spins = 0;
+          // Keep the delete transaction pending until the aborted stream has finished (the
+          // page announces Stopped when the stream ends), then abort it while the turn still
+          // holds the transaction active, so the delete really rolls back.
+          const failAfterStream = () => {
+            const finished = document.getElementById("live-region")?.textContent === "Stopped";
+            if (!finished && spins++ < 100000) {
+              queueMicrotask(failAfterStream);
+              return;
+            }
+            window.__deleteFailure.observedFinishedWhilePending = finished && window.__deleteFailure.pending;
+            window.__deleteFailure.pending = false;
+            try {
+              real.transaction.abort();
+              window.__deleteFailure.aborted = true;
+            } catch {
+              window.__deleteFailure.aborted = false;
+            }
+          };
+          queueMicrotask(failAfterStream);
+        } else {
+          // Abort the transaction in a microtask, so the page learns of the failed delete only
+          // after other work from this turn (such as an aborted stream ending) can run, while the
+          // delete is rolled back rather than committed.
+          queueMicrotask(() => {
+            try {
+              real.transaction.abort();
+            } catch {
+              // The transaction already ended; the failure below is not cleared by this.
+            }
+          });
+        }
         return real;
       }
       const real = originalDelete.apply(this, args);
@@ -4447,7 +4474,22 @@ try {
       const original = IDBObjectStore.prototype[name];
       IDBObjectStore.prototype[name] = function (...args) {
         const id = ++window.__ioSeq;
-        const log = (event) => { if (window.__ioLog !== null) window.__ioLog.push({ id, name, event }); };
+        const putRecord = name === "put" && args[0] !== null && typeof args[0] === "object"
+          ? args[0]
+          : null;
+        const log = (event) => {
+          if (window.__ioLog === null) return;
+          const entry = { id, name, event };
+          if (putRecord !== null) {
+            entry.recordId = putRecord.id;
+            entry.recordTitle = putRecord.title;
+            entry.replyText = (Array.isArray(putRecord.messages) ? putRecord.messages : [])
+              .filter((m) => m && m.role === "assistant")
+              .map((m) => m.content ?? "")
+              .join("");
+          }
+          window.__ioLog.push(entry);
+        };
         log("call");
         if (name === "put" && (window.__failPuts || window.__failAllPuts)) {
           window.__failPuts = false;
@@ -4580,6 +4622,54 @@ try {
   const replyKept = await waitFor(() => evaluate(`${shownText}.includes("Ten. ")`), "the reply after the rename", 5000).then(() => true, () => false);
   check("renaming a chat through a row drawn before its reply ended keeps the reply", renamed && titleShown && replyKept,
     renamed && titleShown && replyKept ? "" : JSON.stringify({ renamed, titleShown, replyKept }));
+
+  // A list read that held a generating chat must keep a rename completed after the reply has
+  // finished and the page has let the chat go: when that older read returns while the rename's
+  // own refresh is still waiting, the row and its export action show the new title.
+  const renameLateBefore = await evaluate("window.__chatStreams.length");
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sleep(250);
+  await evaluate("window.__ioLog = []; const ids = window.__held.filter((h) => h.name === 'getAll').map((h) => h.id); window.__renameReadsBefore = Math.max(0, ...ids); window.__holdIo.getAll = true; true");
+  await sendMessage("Rename list chat.");
+  await waitFor(() => evaluate(`window.__chatStreams.length === ${renameLateBefore + 1}`), "the rename-list chat's stream is open", 10000);
+  const renameReadId = await waitFor(() => evaluate(`(() => { const read = window.__held.find((h) => h.name === "getAll" && h.id > window.__renameReadsBefore && h.state === "held" && h.ready === true); return read?.id ?? null; })()`), "the list read that held the generating chat to take its copy", 5000).then((v) => v, () => -1);
+  await startReply(renameLateBefore, "Twenty-one. ");
+  await waitFor(() => evaluate(`${shownText}.includes("Twenty-one. ")`), "the rename-list chat's reply", 5000);
+  await evaluate("window.__ioLog = []; true");
+  await feedStream(renameLateBefore, chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } }) + "data: [DONE]\n\n");
+  await closeStreamAt(renameLateBefore);
+  const renameReplyEnded = await waitFor(() => evaluate(`document.querySelectorAll('.chat-item.is-generating').length === 0 && (() => { const log = window.__ioLog ?? []; const put = log.find((e) => e.name === "put" && e.event === "call" && e.recordTitle === "Rename list chat." && (e.replyText ?? "").includes("Twenty-one. ")); return put !== undefined && log.some((e) => e.id === put.id && e.event === "committed"); })()`), "the rename-list reply to end and save", 8000).then(() => true, () => false);
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  const renameIoBase = await evaluate("Math.max(0, ...window.__held.filter((h) => h.name === 'getAll').map((h) => h.id))");
+  const renameStarted = await evaluate(`(() => {
+    const item = [...document.querySelectorAll('.chat-item')].find((li) => li.querySelector('.chat-open')?.textContent.startsWith("Rename list chat."));
+    const button = item?.querySelector('.chat-action');
+    if (button === undefined) return false;
+    button.click();
+    const editor = document.querySelector('.chat-rename');
+    if (editor === null) return false;
+    editor.value = "Renamed late list";
+    editor.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    return true;
+  })()`);
+  const renameCommitted = await waitFor(() => evaluate(`(() => { const log = window.__ioLog ?? []; const put = log.find((e) => e.name === "put" && e.event === "call" && e.recordTitle === "Renamed late list"); return put !== undefined && log.some((e) => e.id === put.id && e.event === "committed"); })()`), "the rename's write to commit", 5000).then(() => true, () => false);
+  const renameRefreshHeld = await waitFor(() => evaluate(`window.__held.some((h) => h.name === "getAll" && h.id > ${renameIoBase} && h.state === "held")`), "the rename's own list refresh to be held", 5000).then(() => true, () => false);
+  const renameOlderStillHeld = await evaluate(`window.__held.find((h) => h.id === ${renameReadId})?.state === "held"`);
+  await evaluate(`window.__renameOldRow = [...document.querySelectorAll('.chat-item')].find((li) => li.querySelector('.chat-open')?.textContent.startsWith("Rename list chat."))?.querySelector('.chat-open') ?? null; true`);
+  await evaluate(`window.__releaseIo("getAll", ${renameReadId}); true`);
+  const renameOlderDrawn = await waitFor(() => evaluate(`window.__renameOldRow !== null && !window.__renameOldRow.isConnected && document.querySelectorAll('.chat-open').length > 0`), "the older list read to be drawn while the rename refresh waits", 5000).then(() => true, () => false);
+  const renameTitleCurrent = await evaluate(`[...document.querySelectorAll('.chat-item')].some((li) => {
+    const open = li.querySelector('.chat-open');
+    const exp = li.querySelector('.chat-action[aria-label^="Export chat: "]');
+    return open?.textContent.startsWith("Renamed late list") === true
+      && exp?.getAttribute('aria-label') === "Export chat: Renamed late list";
+  })`);
+  await evaluate("window.__holdIo.getAll = false; window.__releaseIo('getAll'); true");
+  const renameReadsAnswered = await waitFor(() => evaluate("window.__heldCompletions === 0"), "the remaining list reads to be answered", 8000).then(() => true, () => false);
+  const renameLateOk = renameReadId > 0 && renameReplyEnded && renameStarted && renameCommitted && renameRefreshHeld && renameOlderStillHeld && renameOlderDrawn && renameTitleCurrent && renameReadsAnswered;
+  check("a list read that held a generating chat keeps a rename completed after the reply was saved and released, when the older read returns before the rename refresh",
+    renameLateOk,
+    renameLateOk ? "" : JSON.stringify({ renameReadId, renameReplyEnded, renameStarted, renameCommitted, renameRefreshHeld, renameOlderStillHeld, renameOlderDrawn, renameTitleCurrent, renameReadsAnswered }));
 
   // A list read that took its copy before a chat was deleted is answered while the delete's own
   // list read is still held. It is the one that is drawn, and it does not bring the chat back.
@@ -4770,30 +4860,50 @@ try {
     keptOk ? "" : JSON.stringify({ keptClicked, deleteFailed, backWhileHeld, keptListed, keptReply }));
 
   // A delete that fails after its chat's streaming reply was aborted keeps the reply: the
-  // aborted stream finishes while the chat is marked for deletion, then the delete fails and
-  // the page must restore and save the interrupted record rather than the older stored one.
+  // aborted stream finishes while the chat is marked for deletion and the delete is still
+  // pending; then the delete fails, and the page must restore and save the interrupted record
+  // rather than the older stored one. Reopening then reads that saved reply only after the
+  // open's read is answered.
+  const noticesCleared = await evaluate(`(() => { document.querySelectorAll('.notice-dismiss').forEach((b) => b.click()); return ![...document.querySelectorAll('.notice-banner')].some((b) => b.textContent.includes("Could not delete this chat")); })()`);
+  await evaluate("window.__ioLog = []; true");
   const streamDeleteBefore = await evaluate("window.__chatStreams.length");
   await evaluate("document.querySelector('#new-chat').click(); true");
   await sendMessage("Streaming delete chat.");
   await waitFor(() => evaluate(`window.__chatStreams.length === ${streamDeleteBefore + 1}`), "the streaming-delete chat's stream is open", 10000);
   await startReply(streamDeleteBefore, "Twenty. ");
   await waitFor(() => evaluate(`${shownText}.includes("Twenty. ")`), "the streaming-delete chat's reply to start", 5000);
-  await evaluate("window.__ioLog = []; window.__failDeletes = true; true");
+  const streamChatId = await waitFor(() => evaluate(`(() => { const log = window.__ioLog ?? []; const put = log.find((e) => e.name === "put" && e.event === "call" && e.recordTitle === "Streaming delete chat."); return put?.recordId ?? null; })()`), "the streaming-delete chat's first save to be made", 5000).then((v) => v, () => null);
+  await evaluate("window.__ioLog = []; window.__failDeletes = true; window.__failDeleteAfterStream = true; true");
   const streamDeleteClicked = await evaluate(`(() => {
     const item = [...document.querySelectorAll('.chat-item')].find((li) => li.querySelector('.chat-open')?.textContent.startsWith("Streaming delete chat."));
     if (item === undefined) return false;
     item.querySelector('.chat-delete').click();
     return true;
   })()`);
-  const streamDeleteFailed = await waitFor(() => evaluate(`[...document.querySelectorAll('.notice-banner')].some((b) => b.textContent.includes("Could not delete this chat"))`), "the streaming delete to fail", 5000).then(() => true, () => false);
+  const streamDeleteFailed = await waitFor(() => evaluate(`(() => {
+    const f = window.__deleteFailure;
+    return f !== null && f.pending === false && f.observedFinishedWhilePending === true && f.aborted === true
+      && [...document.querySelectorAll('.notice-banner')].some((b) => b.textContent.includes("Could not delete this chat"));
+  })()`), "the streaming delete to fail after the stream finished while the delete was pending", 5000).then(() => true, () => false);
   const streamRestored = await waitFor(() => evaluate(`[...document.querySelectorAll('.chat-open')].some((b) => b.textContent.startsWith("Streaming delete chat."))`), "the streaming-delete chat's row to return", 5000).then(() => true, () => false);
-  const streamReplySaved = await waitFor(() => evaluate(`(() => { const log = window.__ioLog ?? []; const put = log.filter((e) => e.name === "put" && e.event === "call").at(-1); return put !== undefined && log.some((e) => e.id === put.id && e.event === "committed"); })()`), "the interrupted reply's save to commit after the failed delete", 8000).then(() => true, () => false);
+  const streamReplySaved = await waitFor(() => evaluate(`(() => {
+    const log = window.__ioLog ?? [];
+    const put = log.find((e) => e.name === "put" && e.event === "call" && e.recordId === ${JSON.stringify(streamChatId)} && e.recordTitle === "Streaming delete chat." && (e.replyText ?? "").includes("Twenty. "));
+    return put !== undefined && log.some((e) => e.id === put.id && e.event === "committed");
+  })()`), "the interrupted reply's save for this chat to commit after the failed delete", 8000).then(() => true, () => false);
   await evaluate("window.__ioLog = null; true");
-  await openChat("Streaming delete chat.");
-  const streamReplyKept = await waitFor(() => evaluate(`${shownText}.includes("Twenty. ")`), "the interrupted reply after the failed delete", 5000).then(() => true, () => false);
-  const streamDeleteOk = streamDeleteClicked && streamDeleteFailed && streamRestored && streamReplySaved && streamReplyKept;
-  check("a delete that fails after aborting a streaming reply keeps and saves the interrupted reply", streamDeleteOk,
-    streamDeleteOk ? "" : JSON.stringify({ streamDeleteClicked, streamDeleteFailed, streamRestored, streamReplySaved, streamReplyKept }));
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  const streamReopenEmpty = await evaluate(`!document.querySelector('#chat-column').textContent.includes("Twenty. ")`);
+  await evaluate("window.__holdIo.get = true; true");
+  const streamReopenClicked = await openChat("Streaming delete chat.");
+  const streamOpenReadId = await waitFor(() => evaluate("window.__held.find((h) => h.name === 'get' && h.state === 'held')?.id ?? null"), "the reopened chat's stored read to be held", 5000).then((v) => v, () => -1);
+  const streamOpenReadHeldEmpty = await evaluate(`window.__held.find((h) => h.id === ${streamOpenReadId})?.state === "held" && !document.querySelector('#chat-column').textContent.includes("Twenty. ")`);
+  await evaluate(`window.__holdIo.get = false; window.__releaseIo("get", ${streamOpenReadId}); true`);
+  const streamReadAnswered = await waitFor(() => evaluate(`window.__held.find((h) => h.id === ${streamOpenReadId})?.state === "fired" && window.__heldCompletions === 0`), "the reopened chat's stored read to be answered", 8000).then(() => true, () => false);
+  const streamReplyKept = await waitFor(() => evaluate(`${shownText}.includes("Twenty. ")`), "the interrupted stored reply after its read completed", 5000).then(() => true, () => false);
+  const streamDeleteOk = noticesCleared && streamChatId !== null && streamDeleteClicked && streamDeleteFailed && streamRestored && streamReplySaved && streamReopenEmpty && streamReopenClicked && streamOpenReadId > 0 && streamOpenReadHeldEmpty && streamReadAnswered && streamReplyKept;
+  check("a delete that fails after aborting a streaming reply keeps and saves the interrupted reply, and reopening reads that saved reply after its read completes", streamDeleteOk,
+    streamDeleteOk ? "" : JSON.stringify({ noticesCleared, streamChatId, streamDeleteClicked, streamDeleteFailed, streamRestored, streamReplySaved, streamReopenEmpty, streamReopenClicked, streamOpenReadId, streamOpenReadHeldEmpty, streamReadAnswered, streamReplyKept }));
 
   // A chat that is opened while its read is held, and deleted from its row meanwhile, is not
   // shown when the read is answered: the delete waits for that read, and its own end is held
