@@ -27,6 +27,7 @@ use crate::family::qwen::qwen36::cuda::card_weights::load_card_weights;
 use crate::family::qwen::qwen36::host::HostShape;
 use crate::family::session::TokenStepper;
 use crate::family::spec::{FamilySpec, QWEN3_6_35B_A3B};
+use crate::kernels::cuda::peer_ring::{RingTransport, uniform_routes};
 use crate::weights::GgufType;
 use crate::weights::{GgufLimits, GgufWeights};
 
@@ -147,8 +148,16 @@ fn a_card_session_feeds_logits_folds_and_resets_over_a_real_gguf() {
     if !device_present(NAME) {
         return;
     }
-    let result = run_session_rig(NAME, [0, 0], false);
+    let result = run_session_rig(NAME, [0, 0], false, RingTransport::DirectP2P);
     result.expect("the card session rig");
+}
+
+#[test]
+#[ignore = "requires a coordinated CUDA pair with host staging"]
+fn staged_physical_session_preserves_logits_and_reset() {
+    const NAME: &str = "staged_physical_session_preserves_logits_and_reset";
+    assert!(device_present(NAME));
+    run_session_rig(NAME, [0, 1], false, RingTransport::HostStaged).expect("staged session parity");
 }
 
 #[test]
@@ -160,7 +169,8 @@ fn prefill_without_head_matches_normal_logits_on_peer_gpus() {
     let facts = crate::kernels::cuda::peer::probe_device_set(&devices).expect("probe GPUs");
     crate::kernels::cuda::peer::check_peer_facts(&facts).expect("peer access");
     crate::kernels::cuda::peer::enable_peer_access(&devices).expect("enable peer access");
-    run_session_rig(NAME, devices, false).expect("two-GPU session parity");
+    run_session_rig(NAME, devices, false, RingTransport::DirectP2P)
+        .expect("two-GPU session parity");
 }
 
 #[test]
@@ -172,7 +182,8 @@ fn async_broadcasts_preserve_logits_on_peer_gpus() {
     let facts = crate::kernels::cuda::peer::probe_device_set(&devices).expect("probe GPUs");
     crate::kernels::cuda::peer::check_peer_facts(&facts).expect("peer access");
     crate::kernels::cuda::peer::enable_peer_access(&devices).expect("enable peer access");
-    run_session_rig(NAME, devices, true).expect("async two-GPU session parity");
+    run_session_rig(NAME, devices, true, RingTransport::DirectP2P)
+        .expect("async two-GPU session parity");
 }
 
 pub(super) fn build_rig_session_for_chunk(
@@ -231,6 +242,35 @@ pub(super) fn build_rig_session(
     ),
     EngError,
 > {
+    build_routed_rig(
+        devices,
+        context_tokens,
+        prefix_limits,
+        chunk_rows,
+        centered_weights,
+        prepare_async,
+        RingTransport::DirectP2P,
+    )
+}
+
+fn build_routed_rig(
+    devices: [usize; 2],
+    context_tokens: usize,
+    prefix_limits: crate::family::session::StoreLimits,
+    chunk_rows: Option<usize>,
+    centered_weights: bool,
+    prepare_async: bool,
+    route: RingTransport,
+) -> Result<
+    (
+        CardSession,
+        &'static CardStack,
+        &'static [&'static crate::family::project::cuda::CudaWeights],
+        GlobalNames,
+        usize,
+    ),
+    EngError,
+> {
     let spec = rig_spec();
     let inv = Inventory::for_spec(&spec)?;
     let shape = HostShape::from_spec(&spec, 64)?;
@@ -251,8 +291,15 @@ pub(super) fn build_rig_session(
             super::card_prefill::chunk_mailbox_values(rows, d.shape.hidden, d.shape.moe.top_k)
         })
         .transpose()?;
-    let (mut stack, states) =
-        CardStack::with_payload(&d, &options, &devices, &admission, &shard, payload)?;
+    let (mut stack, states) = CardStack::with_payload_and_routes(
+        &d,
+        &options,
+        &devices,
+        &admission,
+        &shard,
+        payload,
+        uniform_routes(devices.len(), route),
+    )?;
     stack.enable_broadcast_sync_for_test();
     if prepare_async {
         stack.prepare_async_broadcasts_for_test()?;
@@ -463,14 +510,16 @@ fn run_session_rig(
     name: &'static str,
     devices: [usize; 2],
     compare_async: bool,
+    route: RingTransport,
 ) -> Result<(), EngError> {
-    let (mut session, stack, loaded, names, vocab) = build_rig_session(
+    let (mut session, stack, loaded, names, vocab) = build_routed_rig(
         devices,
         8,
         crate::family::session::StoreLimits::default(),
         None,
         false,
         compare_async,
+        route,
     )?;
     let limit = session.context_limit();
     if limit < 4 {
@@ -539,6 +588,14 @@ fn run_session_rig(
     let optimized_next = session.logits(4)?;
     assert_eq!(next_row, optimized_next, "{name}: later decoded logits");
 
+    for (stage, floats) in [("first", &row), ("later", &next_row)] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for f in floats {
+            h.update(f.to_le_bytes());
+        }
+        println!("SESSION_ROW stage={stage} sha256={:x}", h.finalize());
+    }
     // Matched warm microprobe only: two logical cards in both arms. Time
     // through host-visible logits (including synchronization), not dispatch,
     // queueing, sampling, model loading, or HTTP time to first token.
