@@ -878,7 +878,20 @@ fn physical_checkpoint_capacity_matrix() {
         .enumerate()
         .map(|(i, l)| card_upload_plan(l, i))
         .collect::<Vec<_>>();
-    for rows in [1, 2048, 262144] {
+    use crate::kernels::cuda::peer_ring::{MailboxLayout, combine_moe_sum_from_env};
+    let values = shape.hidden * (shape.moe.top_k + usize::from(combine_moe_sum_from_env()));
+    let mailbox = MailboxLayout::new(2, values).unwrap();
+    let transport = (mailbox.total_bytes() + 2 * values * size_of::<f32>()) as u64;
+    let rotary = if crate::family::yarn_policy::env_scale_override()
+        .unwrap()
+        .is_some()
+    {
+        (shape.attn.rotary_dim / 2 * size_of::<f32>()) as u64
+    } else {
+        0
+    };
+    // Two tokens is the smallest context accepted by the serving API.
+    for rows in [2, 2048, 262144] {
         let options = step_options(rows, WeightLayout::Native, KvMode::Int8G32).unwrap();
         let scratch = KernelScratch::for_dims(&dims, 1, options.kv_mode).unwrap();
         let demand = CardStack::startup_demand(
@@ -904,9 +917,18 @@ fn physical_checkpoint_capacity_matrix() {
                 .unwrap()
                 .arena_bytes();
             let workspace = served_admission().workspace_bytes().unwrap();
-            assert_eq!(dev.startup, dev.peak);
+            let status = size_of::<u32>() as u64;
+            let expected = load.upload_bytes()
+                + state.bytes().unwrap() as u64
+                + workspace
+                + arena as u64
+                + status
+                + transport
+                + rotary;
+            assert_eq!(dev.startup, expected);
+            assert_eq!(dev.peak, expected);
             println!(
-                "CAPACITY_EVEN rows={rows} card={card} sliced={} replicated={} embedding={} kv={} delta={} words={} arena={arena} workspace={workspace} peak={} floor={}",
+                "CAPACITY_EVEN rows={rows} card={card} sliced={} replicated={} embedding={} kv={} delta={} words={} arena={arena} workspace={workspace} status={status} transport={transport} rotary={rotary} peak={} floor={}",
                 load.sliced_bytes,
                 load.whole_bytes,
                 load.solo_bytes,
