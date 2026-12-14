@@ -21,6 +21,7 @@
     "src/keynote.test.ts",
     "src/api.metrics.test.ts",
     "src/api.trace.test.ts",
+    "src/chatstate.test.ts",
     "src/deadchats.ts",
     "src/deadchats.test.ts",
     "src/highlight.ts",

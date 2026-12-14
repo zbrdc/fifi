@@ -33,7 +33,7 @@ import {
 } from "./store";
 import type { InspectorField } from "./drawer";
 import { formatDuration, formatSpeed, formatTokens } from "./format";
-import { DeadChats } from "./deadchats";
+import { ChatState } from "./chatstate";
 import { renderMarkdown, renderMarkdownIncremental } from "./markdown";
 import { copyText, downloadText, flashCopied } from "./copy";
 import { composeOutgoing, isLargePaste, isLongMessage, looksTextual, pasteSummary } from "./paste";
@@ -123,30 +123,12 @@ export class ChatView {
 
   private chat: ChatRecord | null = null;
   private offline = false;
-  private readonly deadChats = new DeadChats();
-  /** Chats whose deletion succeeded: nothing of them is kept or saved after that. */
-  private readonly droppedChats = new Set<string>();
   /** One generation per chat, by chat id: a chat that is not on screen keeps
    * generating, and the chat on screen streams into its own elements. */
   private readonly runs = new Map<string, Run>();
-  /** The latest record of every chat whose last save has not been confirmed: a generation's
-   *  own record, and a record whose save failed. Such a record is what the list and a reopened
-   *  chat show; once its save has landed, the stored one is used again. */
-  private readonly unsaved = new Map<string, { record: ChatRecord; version: number }>();
-  /** Each list read waiting for storage, with the records the page held while it waited:
-   *  an answer keeps a chat saved after the read took its copy, even once its save has landed
-   *  and released it, so a later pending read cannot hide that chat. */
-  private readonly listReads = new Set<Map<string, ChatRecord>>();
-  /** How many saves have been started for a chat, and the last of them. */
-  private readonly saveVersions = new Map<string, number>();
-  private readonly saves = new Map<string, Promise<void>>();
-  /** The latest title a rename gave a chat: a save that was already under way must not put
-   *  the older one back. Kept for the life of the page: a title is a few characters, and a
-   *  save started later must still put the newest one. */
-  private readonly titles = new Map<string, string>();
-  /** How many times the view has been asked to show a chat or a new chat. A read that is
-   *  answered after a later choice was made does not replace it. */
-  private navigation = 0;
+  /** The saved state of the chats: what the page holds ahead of storage, the order of one
+   *  chat's storage operations, the chats being deleted, and what a late read may show. */
+  private readonly state: ChatState;
   /** Large pastes held as composer attachments until Send. */
   private pendingPastes: string[] = [];
   private pasteTray: HTMLElement | null = null;
@@ -176,6 +158,10 @@ export class ChatView {
     this.sendIcon = sendIcon;
     this.stopIcon = stopIcon;
     this.hooks = hooks;
+    this.state = new ChatState(
+      { getChat, putChat, listChats: listStoredChats, updateChat, deleteChat },
+      (text) => this.hooks.onNotice(text)
+    );
 
     this.input.addEventListener("input", () => this.autosize());
     this.input.addEventListener("keydown", (e) => {
@@ -520,177 +506,34 @@ export class ChatView {
     return [...this.runs.keys()];
   }
 
-  /** Mark a chat id as deleted so a finishing stream cannot write it back. */
-  forgetChat(id: string): void {
-    this.deadChats.mark(id);
+  /** Delete a chat. It takes no new turn and is not written back while the delete is waited
+   *  for; false, and the chat is whole again, when the delete failed. */
+  deleteChat(id: string): Promise<boolean> {
+    return this.state.deleteChat(id);
   }
 
-  /** The chat is gone from storage: nothing of it is kept in memory. */
-  dropChat(id: string): void {
-    this.droppedChats.add(id);
-    this.unsaved.delete(id);
-    this.titles.delete(id);
-    this.saveVersions.delete(id);
-    this.saves.delete(id);
-  }
-
-  /** The last save started for a chat, once it has ended. */
-  settled(id: string): Promise<void> {
-    return this.saves.get(id) ?? Promise.resolve();
-  }
-
-  /** The stored record of a chat, read in its turn among that chat's saves. A save that
-   *  started before the read has landed when the read runs; a save that starts while the read
-   *  is in flight runs after it, and is in `unsaved` for the caller to prefer. A read can
-   *  therefore never be left behind by a save, and is not repeated. */
-  private readStored(id: string): Promise<ChatRecord | undefined> {
-    const previous = this.saves.get(id) ?? Promise.resolve();
-    const read = previous.catch(() => undefined).then(() => getChat(id));
-    const turn = read.then(() => undefined, () => undefined).finally(() => {
-      if (this.saves.get(id) === turn) this.saves.delete(id);
-    });
-    this.saves.set(id, turn);
-    return read;
-  }
-
-  /** Save a chat's record. The saves of one chat run one after the other, in the order they
-   *  were started. The record is the chat's current one until its save has landed, and stays
-   *  so if the save fails; a chat that was deleted is not written back. */
-  private persist(chat: ChatRecord): Promise<void> {
-    const id = chat.id;
-    if (this.droppedChats.has(id)) return Promise.resolve();
-    const title = this.titles.get(id);
-    if (title !== undefined) chat.title = title;
-    const version = (this.saveVersions.get(id) ?? 0) + 1;
-    this.saveVersions.set(id, version);
-    this.unsaved.set(id, { record: chat, version });
-    this.noteHeld(chat);
-    // A delete under way has not succeeded yet: keep the current record, without writing it
-    // back while it is marked dead. A successful delete drops it; a failed delete unmarks the
-    // chat and saves this record, so an interrupted reply is not lost.
-    if (this.deadChats.has(id)) return Promise.resolve();
-    const previous = this.saves.get(id) ?? Promise.resolve();
-    const save = previous
-      .catch(() => undefined)
-      .then(() => {
-        if (this.deadChats.has(id)) return false;
-        return putChat(chat).then(() => true);
-      })
-      .then(
-        (wrote) => {
-          if (wrote && this.unsaved.get(id)?.version === version) this.unsaved.delete(id);
-        },
-        (err: unknown) => {
-          this.hooks.onNotice("Could not save this chat: " + reasonOf(err));
-        }
-      )
-      // Nothing is waiting on this chat's saves any more: the entry is dropped, so that the
-      // finished save does not keep the record it wrote alive.
-      .finally(() => {
-        if (this.saves.get(id) === save) this.saves.delete(id);
-      });
-    this.saves.set(id, save);
-    return save;
-  }
-
-  /** The records this page holds that are ahead of storage, or are not in it at all: a
-   *  generation's own record, and a record whose save has not landed. */
-  private heldRecords(): Map<string, ChatRecord> {
-    const held = new Map<string, ChatRecord>();
-    for (const [id, entry] of this.unsaved) held.set(id, entry.record);
-    for (const [id, run] of this.runs) held.set(id, run.chat);
-    return held;
-  }
-
-  /** The chats the list shows: the stored ones, with a generation's own record and a record
-   *  whose save has not landed in their place. A record held when the stored read started stays
-   *  in the answer even if its save landed and it was released while the read was in flight,
-   *  so that a late answer cannot drop a chat that was there; a chat that is being deleted is
-   *  left out, whatever the read saw. When the stored chats cannot be read, only the records
-   *  this page holds at that moment are listed — the same records `openChat` can show without
-   *  a read — and `stored` says that they are not the stored ones. */
+  /** The chats the list shows: the stored ones, with the records this page holds ahead of
+   *  storage in their place. `stored` is false when the stored chats could not be read. */
   async listChats(): Promise<{ chats: ChatRecord[]; stored: boolean }> {
-    const held = this.heldRecords();
-    const seen = new Map(held);
-    this.listReads.add(seen);
-    let stored: ChatRecord[] = [];
-    let readable = true;
-    try {
-      stored = await listStoredChats();
-    } catch {
-      readable = false;
-    }
-    const now = this.heldRecords();
-    const merged = new Map<string, ChatRecord>();
-    if (readable) {
-      for (const record of stored) if (!this.deadChats.has(record.id)) merged.set(record.id, record);
-      // A record the page held while this read waited has landed in storage, or was saved after
-      // the read took its copy; the read may be too old to have it, so it is kept in the answer.
-      // This holds for a read that succeeded only: a read that failed says nothing about
-      // storage, and a record released before then cannot be opened, so it is not listed.
-      for (const [id, record] of seen) if (!this.deadChats.has(id)) merged.set(id, record);
-    }
-    for (const [id, record] of now) if (!this.deadChats.has(id)) merged.set(id, record);
-    this.listReads.delete(seen);
-    // A rename completed while this read waited must show in its answer too, whether the record
-    // came from storage before the rename's write or from a retained copy made before it.
-    const chats = [...merged.values()].map((record) => {
-      const title = this.titles.get(record.id);
-      return title === undefined || title === record.title ? record : { ...record, title };
-    });
-    return { chats: chats.sort((a, b) => b.updatedAt - a.updatedAt), stored: readable };
-  }
-
-  /** Undo the dead mark: the delete failed, so the chat keeps saving, including the record
-   *  it held while the delete was under way. */
-  unforgetChat(id: string): void {
-    this.deadChats.unmark(id);
-    const held = this.unsaved.get(id);
-    if (held !== undefined) void this.persist(held.record);
+    return this.state.list();
   }
 
   async openChat(id: string): Promise<void> {
-    // A chat that is generating keeps generating: the view moves, the
-    // generation does not.
-    // A chat whose deletion is waiting is not opened, and one that was marked while the read
-    // was in flight is not shown when the read comes back: the delete waits for this read, and
-    // what it is about to delete must not be on screen while it waits.
-    if (this.deadChats.has(id)) return;
-    this.navigation += 1;
-    const navigation = this.navigation;
-    let record: ChatRecord | undefined;
-    try {
-      record = await this.readStored(id);
-    } catch (err) {
-      if (navigation !== this.navigation || this.deadChats.has(id)) return;
-      // The stored copy could not be read. If this page still holds the chat — a generation's
-      // own record, or one whose save failed — that record is what is shown; otherwise the
-      // current view stays, for the read failed and not the chat.
-      if (this.runs.get(id)?.chat === undefined && this.unsaved.get(id)?.record === undefined) {
-        this.hooks.onNotice("Could not open this chat: " + reasonOf(err));
-        return;
-      }
-      this.hooks.onNotice("The saved copy of this chat could not be read; showing what this page still holds.");
+    // A chat that is generating keeps generating: the view moves, the generation does not.
+    const opened = await this.state.open(id);
+    if (opened.kind === "ignored") return;
+    if (opened.kind === "unreadable") {
+      this.hooks.onNotice(opened.notice);
+      return;
     }
-    // A choice made while the read was in flight — another chat opened, a new chat — is the
-    // one that stands; this read is not allowed to replace it.
-    if (navigation !== this.navigation) return;
-    if (this.deadChats.has(id)) return;
     this.detach();
-    // The generation's own record, or a record whose save has not landed, is ahead of the
-    // stored one: it holds the reply so far.
-    const live = this.runs.get(id)?.chat ?? this.unsaved.get(id)?.record;
-    let shown = record;
-    if (shown !== undefined) {
-      const title = this.titles.get(shown.id);
-      if (title !== undefined && title !== shown.title) shown = { ...shown, title };
-    }
-    this.chat = live ?? shown ?? null;
+    this.chat = opened.record;
     this.renderAll();
+    if (opened.notice !== null) this.hooks.onNotice(opened.notice);
   }
 
   newChat(): void {
-    this.navigation += 1;
+    this.state.leave();
     this.detach();
     this.chat = null;
     this.clearPastes();
@@ -965,7 +808,7 @@ export class ChatView {
     }
     const chat = this.chat;
     // A chat whose deletion is waiting for a save takes no new turn.
-    if (this.deadChats.has(chat.id)) return;
+    if (this.state.isDead(chat.id)) return;
     // The generation is registered before the first await, so a second send
     // in this chat cannot start another, and a switch away does not end it.
     const run = this.beginRun(chat);
@@ -985,7 +828,7 @@ export class ChatView {
       // slow store must not leave an accepted message invisible, nor its mark out of the list.
       if (this.chat === chat) this.renderTurn(chat, userMsg);
       this.hooks.onChatsChanged();
-      const saving = this.persist(chat);
+      const saving = this.state.save(chat);
       // A stop, or the deletion of this chat, ends the generation at once, while the save goes
       // on in the background. The message itself was accepted; only its reply was stopped.
       const stopped = (): void => {
@@ -998,7 +841,7 @@ export class ChatView {
       else run.controller.signal.addEventListener("abort", stopped, { once: true });
       await saving;
       if (run.controller.signal.aborted) return;
-      if (this.deadChats.has(chat.id)) {
+      if (this.state.isDead(chat.id)) {
         // The chat was deleted while its save was under way: no generation starts for it.
         this.endRun(run);
         this.hooks.onChatsChanged();
@@ -1028,13 +871,13 @@ export class ChatView {
    * after it, then stream a fresh reply to the same history. */
   private regenerate(m: UiMessage): void {
     const chat = this.chat;
-    if (chat === null || this.currentRun() !== null || this.offline || this.deadChats.has(chat.id)) return;
+    if (chat === null || this.currentRun() !== null || this.offline || this.state.isDead(chat.id)) return;
     const idx = chat.messages.indexOf(m);
     if (idx < 0) return;
     const run = this.beginRun(chat);
     chat.messages.splice(idx);
     chat.updatedAt = Date.now();
-    void this.persist(chat);
+    void this.state.save(chat);
     this.hooks.onChatsChanged();
     this.renderAll();
     this.launchAssistant(run);
@@ -1044,12 +887,12 @@ export class ChatView {
    * everything after it, so Send creates the revised turn. */
   private editUserMessage(m: UiMessage): void {
     const chat = this.chat;
-    if (chat === null || this.currentRun() !== null || this.deadChats.has(chat.id)) return;
+    if (chat === null || this.currentRun() !== null || this.state.isDead(chat.id)) return;
     const idx = chat.messages.indexOf(m);
     if (idx < 0) return;
     chat.messages.splice(idx);
     chat.updatedAt = Date.now();
-    void this.persist(chat);
+    void this.state.save(chat);
     this.input.value = m.content;
     this.renderAll();
     this.autosize();
@@ -1082,7 +925,7 @@ export class ChatView {
       toolCalls: new Map(),
     };
     this.runs.set(chat.id, run);
-    this.noteHeld(chat);
+    this.state.runStarted(chat);
     this.syncBusy();
     return run;
   }
@@ -1090,6 +933,7 @@ export class ChatView {
   /** A generation that was ended before its stream started. */
   private endRun(run: Run): void {
     if (this.runs.get(run.chat.id) === run) this.runs.delete(run.chat.id);
+    this.state.runEnded(run.chat);
     this.syncBusy();
   }
 
@@ -1100,29 +944,10 @@ export class ChatView {
     this.hooks.onBusyChange(this.runs.size > 0);
   }
 
-  /** Rename the chat's current record — the generation's own copy, a copy whose save has not
-   *  landed, and the stored one — and nothing else. The stored record is read and written in
-   *  one transaction, so a reply saved just before or just after the rename is not replaced
-   *  by the older list of messages the row was drawn from. */
+  /** Rename the chat: the record on screen, and every record the page holds for it. */
   async renameChat(id: string, title: string): Promise<void> {
-    this.titles.set(id, title);
-    const run = this.runs.get(id);
-    if (run !== undefined) run.chat.title = title;
-    const live = this.unsaved.get(id)?.record;
-    if (live !== undefined) live.title = title;
     if (this.chat?.id === id) this.chat.title = title;
-    // A record retained by a list read that is still waiting carries the old title too: keep
-    // its copy under the title this rename gave the chat, so an older answer cannot draw it
-    // back or export it under the old name.
-    for (const seen of this.listReads) {
-      const held = seen.get(id);
-      if (held !== undefined && held.title !== title) seen.set(id, { ...held, title });
-    }
-    try {
-      await updateChat(id, (stored) => ({ ...stored, title }));
-    } catch (err) {
-      this.hooks.onNotice("Could not rename this chat: " + reasonOf(err));
-    }
+    await this.state.rename(id, title);
   }
 
   /** Draw the turn that was just accepted in the chat on screen. */
@@ -1213,14 +1038,15 @@ export class ChatView {
       chat.updatedAt = Date.now();
       // The record stays the chat's current one until this save has landed, and if it fails:
       // a reply that is not in storage is not lost when the view comes back to the chat. A
-      // record finished while its deletion is under way is kept by persist for a failed delete;
-      // a completed delete drops it instead of writing it back.
-      void this.persist(chat);
+      // chat that is being deleted is not written back; what it holds is kept only for a
+      // delete that fails, and goes with a delete that does not.
+      void this.state.save(chat);
       if (run.flushHandle !== 0) {
         cancelAnimationFrame(run.flushHandle);
         run.flushHandle = 0;
       }
       if (this.runs.get(chat.id) === run) this.runs.delete(chat.id);
+      this.state.runEnded(chat);
       this.syncBusy();
       // The list's generating mark goes with the generation, whether or not the save lands.
       this.hooks.onChatsChanged();
