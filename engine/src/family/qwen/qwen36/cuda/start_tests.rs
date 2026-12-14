@@ -666,7 +666,7 @@ fn physical_35b_greedy_reference() {
     let test = "physical_35b_greedy_reference";
     assert!(device_present(test));
     assert_eq!(std::env::var("Q36_VERIFY_GGUF_SHA256").as_deref(), Ok("1"));
-    assert!(std::env::var_os("Q36_ALLOW_UNPINNED_GGUF").is_none());
+    assert_eq!(std::env::var("Q36_ALLOW_UNPINNED_GGUF").as_deref(), Ok("0"));
     let dir = std::path::PathBuf::from(std::env::var_os("FIFI_QWEN36_MODEL_DIR").unwrap());
     let cards = std::env::var("CUDA_VISIBLE_DEVICES").unwrap();
     let json = match cards.split(',').count() {
@@ -738,6 +738,7 @@ fn physical_35b_greedy_reference() {
                         assert!(!tokens.is_empty());
                         assert_eq!(finish, Some(DecodeFinish::Cancelled));
                     } else {
+                        assert_eq!(finish, Some(DecodeFinish::Length));
                         assert_eq!((tokens.len(), usage.completion_tokens), (8, 8));
                         if let Some(first) = &reference {
                             assert_eq!(first, &tokens);
