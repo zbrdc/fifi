@@ -731,7 +731,8 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
                 __syncthreads();
 
                 if (warp < G) {
-                    const float m_old = s_m_run[mi][warp];
+                    const float m_old =
+                        __shfl_sync(0xffffffffu, lane == 0 ? s_m_run[mi][warp] : 0.f, 0);
                     float m_new = m_old;
                     for (int half = 0; half < kTile / 32; ++half) {
                         const int j = half * 32 + lane;
@@ -747,9 +748,9 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
                         psum += p;
                         s_p[mi][j][warp] = p;
                     }
-                    const float l_new = s_l_run[mi][warp] * corr + warp_sum_a(psum);
+                    const float psum_warp = warp_sum_a(psum);
                     if (lane == 0) {
-                        s_l_run[mi][warp] = l_new;
+                        s_l_run[mi][warp] = s_l_run[mi][warp] * corr + psum_warp;
                         s_m_run[mi][warp] = m_new;
                         s_corr[mi][warp] = corr;
                     }
