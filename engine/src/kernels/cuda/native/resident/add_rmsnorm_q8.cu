@@ -113,14 +113,16 @@ __global__ void add_rmsnorm_q8_f4_k(float * __restrict__ base_h,
   }
 
   if constexpr (WriteQ8) {
-    float amax = 0.f;
-    float sum = 0.f;
+    float amax = fabsf(x[0]);
+    float sum = x[0];
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-      amax = fmaxf(amax, fabsf(x[i]));
+    for (int i = 1; i < 16; ++i) {
+      const float ax = fabsf(x[i]);
+      amax = (isnan(amax) || isnan(ax)) ? (amax + ax) : fmaxf(amax, ax);
       sum += x[i];
     }
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    const float peer_amax = __shfl_xor_sync(0xffffffffu, amax, 1);
+    amax = (isnan(amax) || isnan(peer_amax)) ? (amax + peer_amax) : fmaxf(amax, peer_amax);
     block_q8_1 *blk = base_y + r * ((int64_t)n / kQk8_1) + (tid >> 1);
     uint32_t *qs32 = reinterpret_cast<uint32_t *>(blk->qs) + (tid & 1) * 4;
     if constexpr (RoundedQ8) {

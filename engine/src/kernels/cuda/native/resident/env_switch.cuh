@@ -15,7 +15,8 @@ inline bool eq_ascii_ci(const char *s, const char *lit) {
     return *s == '\0' && *lit == '\0';
 }
 
-// Fail-safe default-on rollback switch matching engine/src/env_switch.rs::eval_rollback_default_on:
+// Fail-safe default-on rollback switch matching engine/src/env_switch.rs::env_allows_value
+// plus strict recognized disable tokens ("0", "false", "off") per env_switch_vectors.json:
 // - nullptr / genuinely unset -> true (automatic default), no diagnostic
 // - trimmed ASCII case-insensitive "1", "true", or "on" -> true, no diagnostic
 // - trimmed ASCII case-insensitive "0", "false", or "off" -> false, no diagnostic

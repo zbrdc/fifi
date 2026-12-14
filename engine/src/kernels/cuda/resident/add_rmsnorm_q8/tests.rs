@@ -1280,6 +1280,27 @@ fn add_rmsnorm_f4_generalized_2560_and_256_match_reference() {
     if !testkit::device_present("add_rmsnorm_f4_generalized_2560_and_256_match_reference") {
         return;
     }
+    const CHILD_MARK: &str = "CUDA_RMSNORM_VEC128_TEST_CHILD";
+    const TEST_NAME: &str = "kernels::cuda::resident::add_rmsnorm_q8::tests::add_rmsnorm_f4_generalized_2560_and_256_match_reference";
+    if std::env::var_os(CHILD_MARK).is_none()
+        && std::env::var("FIFI_CUDA_RMSNORM_VEC128").as_deref() != Ok("1")
+    {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", TEST_NAME, "--test-threads", "1"])
+            .env(CHILD_MARK, "1")
+            .env("FIFI_CUDA_RMSNORM_VEC128", "1")
+            .output()
+            .expect("spawn vec128 child");
+        assert!(
+            output.status.success(),
+            "vec128 child failed with {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let ctx = CudaContext::new().expect("context");
     let stream = ctx.stream().expect("stream");
     let value = |i: usize, salt: u32| {
@@ -1298,8 +1319,8 @@ fn add_rmsnorm_f4_generalized_2560_and_256_match_reference() {
         let w_dev = testkit::upload_f32(&ctx, &weight);
         let norm_ref = testkit::upload_filled(&ctx, 0xAB, need.row);
         let norm_fast = testkit::upload_filled(&ctx, 0xAB, need.row);
-        let q8_ref = testkit::upload_filled(&ctx, 0xA5, need.q8);
-        let q8_fast = testkit::upload_filled(&ctx, 0xA5, need.q8);
+        let q8_ref_dev = testkit::upload_filled(&ctx, 0xA5, need.q8);
+        let q8_fast_dev = testkit::upload_filled(&ctx, 0xA5, need.q8);
 
         let ref_call = AddNormQ8Call {
             n,
@@ -1308,7 +1329,7 @@ fn add_rmsnorm_f4_generalized_2560_and_256_match_reference() {
             delta: Some(d_dev.range(0, need.row).expect("d")),
             weight: w_dev.range(0, need.weight).expect("w"),
             norm_out: norm_ref.range(0, need.row).expect("norm"),
-            q8: q8_ref.range(0, need.q8).expect("q8"),
+            q8: q8_ref_dev.range(0, need.q8).expect("q8"),
             rows,
         };
         let fast_call = AddNormQ8Call {
@@ -1318,7 +1339,7 @@ fn add_rmsnorm_f4_generalized_2560_and_256_match_reference() {
             delta: Some(d_dev.range(0, need.row).expect("d")),
             weight: w_dev.range(0, need.weight).expect("w"),
             norm_out: norm_fast.range(0, need.row).expect("norm"),
-            q8: q8_fast.range(0, need.q8).expect("q8"),
+            q8: q8_fast_dev.range(0, need.q8).expect("q8"),
             rows,
         };
         if write_q8 {
@@ -1331,6 +1352,18 @@ fn add_rmsnorm_f4_generalized_2560_and_256_match_reference() {
                 .expect("fast f32");
         }
         stream.synchronize().expect("sync");
+
+        // Residual update h += delta must be bit-identical across both kernels.
+        let hr = as_f32(&testkit::read_bytes(&ctx, &h_ref, need.row));
+        let hf = as_f32(&testkit::read_bytes(&ctx, &h_fast, need.row));
+        for (i, (va, vb)) in hr.iter().zip(hf.iter()).enumerate() {
+            assert_eq!(
+                va.to_bits(),
+                vb.to_bits(),
+                "n={n} write_q8={write_q8} residual h[{i}] mismatch: {va} vs {vb}"
+            );
+        }
+
         let a = as_f32(&testkit::read_bytes(&ctx, &norm_ref, need.row));
         let b = as_f32(&testkit::read_bytes(&ctx, &norm_fast, need.row));
         for (i, (va, vb)) in a.iter().zip(b.iter()).enumerate() {
@@ -1339,5 +1372,84 @@ fn add_rmsnorm_f4_generalized_2560_and_256_match_reference() {
                 "n={n} write_q8={write_q8} idx={i}: {va} vs {vb}"
             );
         }
+
+        if write_q8 {
+            let q8_fast_bytes = testkit::read_bytes(&ctx, &q8_fast_dev, need.q8);
+            let mut expected_q8 = Vec::with_capacity(need.q8);
+            for r in 0..rows {
+                expected_q8.extend_from_slice(&q8_ref::row(&b[r * n..(r + 1) * n]));
+            }
+            assert_eq!(q8_fast_bytes.len(), expected_q8.len());
+            if crate::kernels::cuda::native::resident::rounded_q8_1() {
+                assert_eq!(
+                    q8_fast_bytes, expected_q8,
+                    "n={n}: rounded q8_1 output must be byte-identical to host q8_ref on norm_fast"
+                );
+            } else {
+                for (blk_idx, (got, exp)) in q8_fast_bytes
+                    .chunks_exact(36)
+                    .zip(expected_q8.chunks_exact(36))
+                    .enumerate()
+                {
+                    assert_eq!(
+                        &got[0..2],
+                        &exp[0..2],
+                        "n={n} block {blk_idx} d_half mismatch"
+                    );
+                    assert_eq!(
+                        &got[4..36],
+                        &exp[4..36],
+                        "n={n} block {blk_idx} qs mismatch"
+                    );
+                    let gs = testkit::f16_to_f32(u16::from_le_bytes([got[2], got[3]]));
+                    let es = testkit::f16_to_f32(u16::from_le_bytes([exp[2], exp[3]]));
+                    assert!(
+                        (gs - es).abs() <= 1e-2 * es.abs().max(1.0),
+                        "n={n} block {blk_idx} sum mismatch: {gs} vs {es}"
+                    );
+                }
+            }
+        }
+    }
+
+    // NaN propagation regression: a NaN in `h` must poison `norm_out` and every `block_q8_1`
+    // scale `d_half` rather than being swallowed into an all-zero block.
+    let n = 2560usize;
+    let rows = 1usize;
+    let need = add_rmsnorm_q8_needs(n, rows).expect("needs");
+    let mut h_nan: Vec<f32> = (0..n).map(|i| value(i, 71) * 2.0 - 1.0).collect();
+    h_nan[17] = f32::NAN;
+    let weight: Vec<f32> = (0..n).map(|i| 0.5 + value(i, 73)).collect();
+    let h_dev = testkit::upload_f32(&ctx, &h_nan);
+    let w_dev = testkit::upload_f32(&ctx, &weight);
+    let norm_dev = testkit::upload_filled(&ctx, 0xAB, need.row);
+    let q8_dev = testkit::upload_filled(&ctx, 0xA5, need.q8);
+    ctx.add_rmsnorm_q8_vec128(
+        &stream,
+        AddNormQ8Call {
+            n,
+            eps: 1e-6,
+            h: h_dev.range(0, need.row).expect("h"),
+            delta: None,
+            weight: w_dev.range(0, need.weight).expect("w"),
+            norm_out: norm_dev.range(0, need.row).expect("norm"),
+            q8: q8_dev.range(0, need.q8).expect("q8"),
+            rows,
+        },
+    )
+    .expect("fast q8 nan");
+    stream.synchronize().expect("sync");
+    let norm_out = as_f32(&testkit::read_bytes(&ctx, &norm_dev, need.row));
+    assert!(
+        norm_out.iter().all(|v| v.is_nan()),
+        "NaN input row must produce NaN norm_out"
+    );
+    let q8_out = testkit::read_bytes(&ctx, &q8_dev, need.q8);
+    for (blk_idx, blk) in q8_out.chunks_exact(36).enumerate() {
+        let d_bits = u16::from_le_bytes([blk[0], blk[1]]);
+        assert!(
+            (d_bits & 0x7FFF) > 0x7C00,
+            "NaN row block {blk_idx} swallowed NaN into non-NaN d_half=0x{d_bits:04x}"
+        );
     }
 }

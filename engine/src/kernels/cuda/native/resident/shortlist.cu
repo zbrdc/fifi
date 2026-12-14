@@ -138,7 +138,7 @@ __device__ void shortlist_parts_fast_impl(const float *row_logits, int n, PartK<
 
     if (tid == 0) {
         uint32_t acc = 0u;
-        int w_hit = kWarps - 1;
+        int w_hit = -1;
         for (int w = 0; w < kWarps; ++w) {
             if (acc + s_warp_tot[w] >= uint32_t(K)) {
                 w_hit = w;
@@ -146,27 +146,34 @@ __device__ void shortlist_parts_fast_impl(const float *row_logits, int n, PartK<
             }
             acc += s_warp_tot[w];
         }
-        int g_hit = w_hit * 32 + 31;
-        for (int l = 0; l < 32; ++l) {
-            const int g = w_hit * 32 + l;
-            if (acc + s_grp[g] >= uint32_t(K)) {
-                g_hit = g;
-                break;
+        if (w_hit < 0) {
+            // Fewer than K finite elements in this tile: retain every finite element (bin >= 0).
+            s_thr_bin = 0u;
+            s_total_cand = acc;
+            s_cand_n = 0u;
+        } else {
+            int g_hit = w_hit * 32 + 31;
+            for (int l = 0; l < 32; ++l) {
+                const int g = w_hit * 32 + l;
+                if (acc + s_grp[g] >= uint32_t(K)) {
+                    g_hit = g;
+                    break;
+                }
+                acc += s_grp[g];
             }
-            acc += s_grp[g];
-        }
-        int b_hit = (255 - g_hit) * 8;
-        for (int j = 7; j >= 0; --j) {
-            const int b = (255 - g_hit) * 8 + j;
-            acc += s_hist[b];
-            b_hit = b;
-            if (acc >= uint32_t(K)) {
-                break;
+            int b_hit = (255 - g_hit) * 8;
+            for (int j = 7; j >= 0; --j) {
+                const int b = (255 - g_hit) * 8 + j;
+                acc += s_hist[b];
+                b_hit = b;
+                if (acc >= uint32_t(K)) {
+                    break;
+                }
             }
+            s_thr_bin = uint32_t(b_hit);
+            s_total_cand = acc;
+            s_cand_n = 0u;
         }
-        s_thr_bin = uint32_t(b_hit);
-        s_total_cand = acc;
-        s_cand_n = 0u;
     }
     __syncthreads();
 

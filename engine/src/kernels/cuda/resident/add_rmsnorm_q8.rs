@@ -145,27 +145,19 @@ impl CudaContext {
 
     /// [`Self::add_rmsnorm_f32`] with the opt-in vectorized `float4` kernel (`n % 512 == 0` in
     /// `512..=8192` or single-warp `n == 256`) for tolerance-gated lanes.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "staged opt-in vec128 f32 RMSNorm wrapper for OPT8 qualification"
+        )
+    )]
     pub(crate) fn add_rmsnorm_f32_vec128(
         &self,
         stream: &DeviceStream,
         call: AddNormQ8Call<'_>,
     ) -> Result<(), EngError> {
         self.add_rmsnorm_q8_sized(stream, call, 0, 128, false)
-    }
-
-    /// Like `add_rmsnorm_maybe_q8`, routing through the generalized 128-bit `float4` path when
-    /// `FIFI_CUDA_RMSNORM_VEC128` is enabled.
-    pub(crate) fn add_rmsnorm_maybe_q8_vec128(
-        &self,
-        stream: &DeviceStream,
-        call: AddNormQ8Call<'_>,
-        skip_q8: bool,
-    ) -> Result<(), EngError> {
-        if skip_q8 {
-            self.add_rmsnorm_f32_vec128(stream, call)
-        } else {
-            self.add_rmsnorm_q8_vec128(stream, call)
-        }
     }
 
     fn add_rmsnorm_q8_sized(

@@ -259,50 +259,109 @@ fn shortlist_fast_handles_k64_tie_storms_and_signed_zeros() {
     if !testkit::device_present("shortlist_fast_handles_k64_tie_storms_and_signed_zeros") {
         return;
     }
+    const CHILD_MARK: &str = "CUDA_SHORTLIST_FAST_TEST_CHILD";
+    const TEST_NAME: &str = "kernels::cuda::resident::shortlist::tests::shortlist_fast_handles_k64_tie_storms_and_signed_zeros";
+    if std::env::var_os(CHILD_MARK).is_none()
+        && std::env::var("FIFI_CUDA_SHORTLIST_FAST").as_deref() != Ok("1")
+    {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", TEST_NAME, "--test-threads", "1"])
+            .env(CHILD_MARK, "1")
+            .env("FIFI_CUDA_SHORTLIST_FAST", "1")
+            .output()
+            .expect("spawn shortlist fast child");
+        assert!(
+            output.status.success(),
+            "shortlist fast child failed with {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let ctx = CudaContext::new().expect("context");
     let stream = ctx.stream().expect("stream");
-    let k_wide = WIDE_K;
-    let sh = shape(k_wide).expect("wide shape");
-    let scratch_len = sh.scratch_bytes;
-    let result_off = sh.result_offset;
-    let result_len = sh.part_bytes;
 
-    let cases: Vec<(&str, Vec<f32>)> = vec![
+    // Sparse-finite tile with NaN/±INF where tile 0 has 16 finite elements (< K=20):
+    // 10 high-bin values + 6 deep-negative (warp-7) values, exercising the < K tile path.
+    let mut sparse_k20 = vec![f32::NAN; 320];
+    for i in 0..10 {
+        sparse_k20[i] = 10.0 + i as f32;
+    }
+    for i in 0..4 {
+        sparse_k20[10 + i] = -2.0f32.powi(24) - i as f32;
+    }
+    sparse_k20[14] = -1.0e35f32;
+    sparse_k20[15] = -2.0e35f32;
+    sparse_k20[16] = f32::INFINITY;
+    sparse_k20[17] = f32::NEG_INFINITY;
+
+    let mut cases: Vec<(&str, usize, Vec<f32>)> = vec![
         (
             "bolt_vocab_262144",
+            WIDE_K,
             (0..262_144usize)
                 .map(|i| (((i.wrapping_mul(2_654_435_761) >> 12) & 0xFFFF) as f32) / 512.0 - 64.0)
                 .collect(),
         ),
-        ("tie_storm_all_equal", vec![3.25f32; 32_768]),
+        ("tie_storm_all_equal", WIDE_K, vec![3.25f32; 32_768]),
         (
             "signed_zero_storm",
+            WIDE_K,
             (0..4096usize)
                 .map(|i| if i % 2 == 0 { -0.0f32 } else { 0.0f32 })
                 .collect(),
         ),
+        ("sparse_finite_with_nan_k20", K, sparse_k20),
     ];
 
-    for (label, row) in cases {
+    // Small-n regression cases where tiles have strictly fewer than K finite elements.
+    for &(label, k, n) in &[
+        ("small_k20_n1", K, 1usize),
+        ("small_k20_n3", K, 3),
+        ("small_k20_n19", K, 19),
+        ("small_k20_n20", K, 20),
+        ("small_k20_n21", K, 21),
+        ("small_k20_n257", K, 257),
+        ("small_k64_n1", WIDE_K, 1),
+        ("small_k64_n63", WIDE_K, 63),
+        ("small_k64_n64", WIDE_K, 64),
+        ("small_k64_n257", WIDE_K, 257),
+    ] {
+        let row: Vec<f32> = (0..n)
+            .map(|i| {
+                if i % 3 == 0 {
+                    -1.0e30f32 - i as f32
+                } else {
+                    ((i * 37 + 11) % 1021) as f32 / 32.0 - 15.9375
+                }
+            })
+            .collect();
+        cases.push((label, k, row));
+    }
+
+    for (label, k_val, row) in cases {
+        let sh = shape(k_val).expect("shape");
         let n = row.len();
         let raw: Vec<u8> = row.iter().flat_map(|x| x.to_le_bytes()).collect();
         let input = ctx.upload(&raw).expect("upload");
-        let scratch = ctx.upload(&vec![0u8; scratch_len]).expect("scratch");
+        let scratch = ctx.upload(&vec![0u8; sh.scratch_bytes]).expect("scratch");
         ctx.shortlist(
             &stream,
             ShortlistCall {
-                k: k_wide,
+                k: k_val,
                 logits: input.range(0, n * 4).expect("logits"),
-                scratch: scratch.range(0, scratch_len).expect("scratch"),
+                scratch: scratch.range(0, sh.scratch_bytes).expect("scratch"),
                 n,
             },
         )
-        .expect("shortlist k=64");
-        let mut bytes = vec![0u8; result_len];
+        .expect("shortlist");
+        let mut bytes = vec![0u8; sh.part_bytes];
         scratch
-            .read_at(&stream, result_off, &mut bytes)
+            .read_at(&stream, sh.result_offset, &mut bytes)
             .expect("read");
-        let got: Vec<(u32, f32)> = (0..k_wide)
+        let got: Vec<(u32, f32)> = (0..k_val)
             .map(|i| {
                 let o = i * 8;
                 (
@@ -311,12 +370,31 @@ fn shortlist_fast_handles_k64_tie_storms_and_signed_zeros() {
                 )
             })
             .collect();
+        let nf_off = k_val * 8;
+        let got_non_finite = u32::from_le_bytes([
+            bytes[nf_off],
+            bytes[nf_off + 1],
+            bytes[nf_off + 2],
+            bytes[nf_off + 3],
+        ]);
+        let expected_non_finite = u32::from(row.iter().any(|v| !v.is_finite()));
+        assert_eq!(
+            got_non_finite, expected_non_finite,
+            "{label}: non_finite flag mismatch"
+        );
+
         let mut expected: Vec<(u32, f32)> = row
             .iter()
             .enumerate()
+            .filter(|&(_, v)| v.is_finite())
             .map(|(i, &v)| (i as u32, v))
             .collect();
-        expected.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        expected.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .expect("finite")
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let valid = expected.len().min(k_val);
         // Canonicalize -0.0 and +0.0 tie ordering: IEEE equal -> lower index first.
         if label == "signed_zero_storm" {
             for (rank, &(id, val)) in got.iter().enumerate() {
@@ -324,13 +402,30 @@ fn shortlist_fast_handles_k64_tie_storms_and_signed_zeros() {
                 assert_eq!(val, 0.0f32, "{label} rank {rank} val mismatch");
             }
         } else {
-            for (rank, (&(gid, gval), &(eid, eval))) in got.iter().zip(expected.iter()).enumerate()
+            for (rank, (&(gid, gval), &(eid, eval))) in got[..valid]
+                .iter()
+                .zip(expected[..valid].iter())
+                .enumerate()
             {
                 assert_eq!(gid, eid, "{label} rank {rank} id mismatch: {gid} vs {eid}");
                 assert_eq!(
                     gval.to_bits(),
                     eval.to_bits(),
                     "{label} rank {rank} logit mismatch: {gval} vs {eval}"
+                );
+            }
+            for (rank, &(gid, gval)) in got[valid..].iter().enumerate() {
+                assert_eq!(
+                    gid,
+                    u32::MAX,
+                    "{label} empty rank {} id mismatch: {gid}",
+                    valid + rank
+                );
+                assert_eq!(
+                    gval.to_bits(),
+                    f32::NEG_INFINITY.to_bits(),
+                    "{label} empty rank {} val mismatch: {gval}",
+                    valid + rank
                 );
             }
         }
