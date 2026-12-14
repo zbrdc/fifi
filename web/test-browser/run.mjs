@@ -3428,11 +3428,14 @@ try {
   check("a session set with a key removal that could not be confirmed is said to be set, and that the removal could not be confirmed",
     sessionNotice.includes("The session is set") && sessionNotice.includes("Key removed from this page.") && sessionNotice.includes("could not be confirmed")
       && !sessionNotice.includes("would not remove") && sessionNotice.includes("Close the tab to be sure it is gone"), sessionNotice);
-  // The auth bar's own Forget control says the same of a removal it could not confirm.
+  // The auth bar's own Forget control says the same of a removal it could not confirm. What it
+  // said of the session that was set is over once the bar handles a removal of its own: the
+  // bar then says what the Forget did and nothing else, and that is what is waited for, so
+  // that the notice of the session is not taken for the notice of the Forget.
   await evaluate("document.querySelector('#auth-bar-forget').click(); true");
   const forgetNotice = await waitFor(() => evaluate(`(() => {
     const text = document.querySelector('#auth-bar-reason').textContent;
-    return text.includes('Key removed from this page.') ? text : '';
+    return text.includes('Key removed from this page.') && !text.includes('The session is set') ? text : '';
   })()`), "the auth bar's notice for a forgotten key", 10000).then((text) => text, () => "");
   check("a key forgotten in the auth bar with a removal that could not be confirmed is said to be removed from the page, and no more",
     forgetNotice.includes("could not be confirmed") && !forgetNotice.includes("would not remove") && forgetNotice.includes("Close the tab to be sure it is gone"), forgetNotice);
@@ -3528,7 +3531,7 @@ try {
     return JSON.stringify({ kept, none });
   })()`));
   check("with the tab's storage readable, the About note says that it holds a key and then that it holds none",
-    confirmed.kept.includes("holds a key") && confirmed.kept.includes("unless the browser's storage cannot be read then") && confirmed.none === "No key is kept for this tab's session.", JSON.stringify(confirmed));
+    confirmed.kept.includes("holds a key") && confirmed.kept.includes("only if that storage still holds it then and can be read then") && confirmed.none === "No key is kept for this tab's session.", JSON.stringify(confirmed));
   await waitFor(() => evaluate("document.querySelector('#view-chat').hidden === false && document.querySelector('#auth-bar').hidden === true"), "the chat view with the auth bar closed", 10000);
 
   // The notice of a Save is about the key that was saved: when another party puts a different
@@ -3651,6 +3654,84 @@ try {
   })()`));
   check("a key saved in the About panel ends what the auth bar was saying of the key it handled",
     barAgain !== "" && afterAbout.barHidden === true && afterAbout.about.includes("Key set for this page."), JSON.stringify({ barAgain, afterAbout }));
+  // The bar is saying that a key was set for this page although the server did not exchange it
+  // for a session — a Save whose keeping the page could not confirm, and that a later read
+  // confirms. Forgetting the key from the bar itself ends that: the bar closes, and no later
+  // read says that a key is set for this page any more.
+  sessionUnsupported = true;
+  await evaluate(`(() => {
+    const input = document.querySelector('#auth-bar-input');
+    input.value = 'harness-key';
+    document.querySelector('#auth-bar').requestSubmit();
+    return true;
+  })()`);
+  const setOpen = await waitFor(() => evaluate(`(() => {
+    const bar = document.querySelector('#auth-bar');
+    const text = document.querySelector('#auth-bar-reason').textContent;
+    return !bar.hidden && text.includes('cannot say yet whether the key works') ? text : '';
+  })()`), "the auth bar's notice of a key that was not exchanged", 10000).then((text) => text, () => "");
+  await evaluate("window.__keyReadBackFails = false; true");
+  const setConfirmed = await waitFor(() => evaluate(`(() => {
+    const text = document.querySelector('#auth-bar-reason').textContent;
+    return text.includes('Key set for this tab.') ? text : '';
+  })()`), "the auth bar's notice of the key the storage holds", 3000).then((text) => text, () => "");
+  // While the bar says the same thing, a read that finds the same state does not rewrite it.
+  const noticeBefore = JSON.parse(await evaluate(`(() => {
+    const reason = document.querySelector('#auth-bar-reason');
+    window.__authReasonNode = reason.firstChild;
+    return JSON.stringify({ text: reason.textContent, hasNode: reason.firstChild !== null });
+  })()`));
+  await sleep(3200);
+  const noticeAfter = JSON.parse(await evaluate(`(() => {
+    const reason = document.querySelector('#auth-bar-reason');
+    return JSON.stringify({ text: reason.textContent, sameNode: reason.firstChild === window.__authReasonNode });
+  })()`));
+  check("the auth bar's notice is not rewritten while what it says does not change",
+    noticeBefore.hasNode && noticeAfter.sameNode && noticeAfter.text === noticeBefore.text && noticeBefore.text.includes("Key set for this tab."),
+    JSON.stringify({ noticeBefore, noticeAfter }));
+  await evaluate("document.querySelector('#auth-bar-forget').click(); true");
+  const afterForget = await waitFor(() => evaluate("document.querySelector('#auth-bar').hidden ? 'closed' : ''"), "the auth bar to close after its own Forget", 3000).then((text) => text, () => "");
+  await sleep(1500);
+  const stillClosed = JSON.parse(await evaluate(`(() => {
+    const bar = document.querySelector('#auth-bar');
+    return JSON.stringify({ hidden: bar.hidden, text: document.querySelector('#auth-bar-reason').textContent });
+  })()`));
+  check("a key forgotten in the auth bar while it was saying that a key was set ends what it was saying",
+    setOpen !== "" && setConfirmed !== "" && afterForget === "closed" && stillClosed.hidden === true && !stillClosed.text.includes("Key set for this page."),
+    JSON.stringify({ setOpen, setConfirmed, afterForget, stillClosed }));
+  // The storage is read again once a second while a notice about the key is on screen and the
+  // tab is in front: not while the tab is hidden, and at once when it comes back.
+  await evaluate(`(() => {
+    const current = Storage.prototype.getItem;
+    window.__keyReads = 0;
+    Storage.prototype.getItem = function (name) {
+      if (name === "fifi.api-key") window.__keyReads += 1;
+      return current.call(this, name);
+    };
+    return true;
+  })()`);
+  const reads = () => evaluate("window.__keyReads");
+  const setHidden = (hidden) => evaluate(`(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => ${hidden} });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => '${hidden ? "hidden" : "visible"}' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    return true;
+  })()`);
+  const inFront = await reads();
+  await sleep(3200);
+  const whileInFront = (await reads()) - inFront;
+  await setHidden(true);
+  const atHidden = await reads();
+  await sleep(3200);
+  const whileHidden = (await reads()) - atHidden;
+  await setHidden(false);
+  const onReturn = (await reads()) - atHidden;
+  await sleep(3200);
+  const resumed = (await reads()) - atHidden - onReturn;
+  await evaluate("delete document.hidden; delete document.visibilityState; true");
+  check("the storage is read again once a second while a notice about the key is on screen and the tab is in front, not while the tab is hidden, and at once when it comes back",
+    whileInFront >= 2 && whileHidden === 0 && onReturn >= 1 && resumed >= 2, JSON.stringify({ whileInFront, whileHidden, onReturn, resumed }));
+  sessionUnsupported = false;
   // Back to what the page had: the slot is read back again, emptied, and the chat is shown.
   await evaluate(`(() => {
     window.__keyReadBackFails = false;

@@ -221,7 +221,10 @@ function main(): void {
       closeAuthBar();
       return;
     }
-    authReason.textContent = authOutcome.lead + keyOutcomeFor(authOutcome.kind, held);
+    const text = authOutcome.lead + keyOutcomeFor(authOutcome.kind, held);
+    // What is on screen is not rewritten while it does not change: a read that finds the same
+    // state leaves the notice, and the text the reader may have selected in it, as it is.
+    if (authReason.textContent !== text) authReason.textContent = text;
   }
 
   /** The About panel's note and notice, and the bar's notice, are read again. */
@@ -231,10 +234,11 @@ function main(): void {
   }
 
   /** A change made in this very document — by the browser's tools or an extension — raises no
-   *  event, so while the About panel or the bar is on screen the storage is read again every
-   *  second. */
+   *  event, so while the About panel or the bar is on screen, and the tab is in front, the
+   *  storage is read again every second. A tab that is hidden is not read for: nothing is on
+   *  screen to be kept true, and the storage is read at once when the tab comes back. */
   function watchKeyNotices(): void {
-    const wanted = currentView === "about" || !authBar.hidden;
+    const wanted = !document.hidden && (currentView === "about" || !authBar.hidden);
     if (wanted && keyPoll === undefined) keyPoll = window.setInterval(rereadKeyNotices, 1000);
     else if (!wanted && keyPoll !== undefined) {
       window.clearInterval(keyPoll);
@@ -638,7 +642,11 @@ function main(): void {
     webSessionActive = false;
     authInput.value = "";
     syncAuthControls();
-    if (!removed) {
+    if (removed) {
+      // The key is gone from the tab's storage, as far as the page can tell: whatever the bar
+      // was saying of a key it handled is over, and the bar closes.
+      if (authOutcome !== null) closeAuthBar();
+    } else {
       openAuthBar("", false);
       authOutcome = { kind: "removed", key: "", lead: "", keepOpen: false };
       refreshAuthReason();
@@ -967,9 +975,11 @@ function main(): void {
   // The tab's storage can be changed outside the page's own controls — by the browser's tools,
   // an extension, or another document of this tab — so what is known of it is read again when
   // the page comes back to the front, when the browser tells of a change, and once a second
-  // while a notice about the key is on screen.
+  // while a notice about the key is on screen and the tab is in front.
   window.addEventListener("focus", rereadKeyNotices);
   document.addEventListener("visibilitychange", () => {
+    // The reading stops while the tab is hidden, and is done at once when it comes back.
+    watchKeyNotices();
     if (document.visibilityState === "visible") rereadKeyNotices();
   });
   window.addEventListener("storage", (e) => {

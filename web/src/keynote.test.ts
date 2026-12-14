@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import { ok, strictEqual } from "node:assert";
-import { keyOutcomeFor } from "./keynote.js";
+import { keyNoteFor, keyOutcomeFor } from "./keynote.js";
 
 /** Every notice of a Save or a Forget, for every state the tab's storage can be known in. */
 const notices = (): string[] => {
@@ -13,7 +13,10 @@ const notices = (): string[] => {
 
 test("the notice of a key says what the tab's storage is known to hold of it, and nothing more", () => {
   // A reload has the key again only when the storage is known to hold that very key.
-  strictEqual(keyOutcomeFor("set", "same"), "Key set for this tab. A reload has it again, unless the browser's storage cannot be read then.");
+  strictEqual(
+    keyOutcomeFor("set", "same"),
+    "Key set for this tab. A reload has it again only if the browser's session storage still holds it then and can be read then."
+  );
   ok(keyOutcomeFor("set", "other").startsWith("Key set for this page."));
   ok(keyOutcomeFor("set", "other").includes("keeps another key for this tab, not the one set here"));
   ok(keyOutcomeFor("set", "none").startsWith("Key set for this page."));
@@ -25,6 +28,21 @@ test("the notice of a key says what the tab's storage is known to hold of it, an
   ok(keyOutcomeFor("removed", "unknown").startsWith("Key removed from this page."));
   // No state of the storage is said to make the key set for the tab, but the one that holds it.
   for (const text of notices()) ok(!/set for this tab/.test(text) || text.startsWith("Key set for this tab."), text);
+});
+
+test("no notice or note of a key says what a reload will have without saying what that takes", () => {
+  const texts = [...notices(), keyNoteFor("key"), keyNoteFor("none"), keyNoteFor("unknown")];
+  for (const text of texts) {
+    if (!text.includes("reload")) continue;
+    // What a reload has is conditioned on what the storage holds then and on the page being
+    // able to read it then, and nothing of it is promised.
+    ok(/only if|unless/.test(text), text);
+    ok(!/\bwill\b/i.test(text), text);
+  }
+  // And the note says what the storage holds now, as a read shows.
+  ok(keyNoteFor("key").startsWith("The tab's session storage holds a key now."));
+  strictEqual(keyNoteFor("none"), "No key is kept for this tab's session.");
+  ok(keyNoteFor("unknown").startsWith("This page cannot say whether the browser keeps a key for this tab."));
 });
 
 test("no notice of a key promises what a reload will ask for: the server decides that", () => {
