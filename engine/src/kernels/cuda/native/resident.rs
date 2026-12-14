@@ -1112,6 +1112,67 @@ pub(in crate::kernels::cuda) struct Span<'a> {
     len: usize,
 }
 
+/// Format-specific bounds shared by the native matvec launch checks. The
+/// `apart_x_span_all_columns` flag preserves each kernel's existing disjointness
+/// span: some compare `y` with only the first `x_q8` row and some with all columns.
+pub(in crate::kernels::cuda) struct MatvecShapeRules {
+    pub(in crate::kernels::cuda) block_elems: usize,
+    pub(in crate::kernels::cuda) block_bytes: usize,
+    pub(in crate::kernels::cuda) w_align: usize,
+    pub(in crate::kernels::cuda) max_ncols: usize,
+    pub(in crate::kernels::cuda) min_x_row_bytes_per_block: usize,
+    pub(in crate::kernels::cuda) apart_x_span_all_columns: bool,
+}
+
+/// Checks the `w`, `x_q8`, `y` ranges and the shape of one native matvec launch.
+pub(in crate::kernels::cuda) fn check_matvec_shape<'a>(
+    ranges: (&RawRange<'a>, &RawRange<'a>, &RawRange<'a>),
+    shape: (usize, usize, usize),
+    x_row_bytes: usize,
+    rules: &MatvecShapeRules,
+) -> Result<(), DeviceFailure> {
+    let (w, x_q8, y_range) = ranges;
+    let (k, rows, ncols) = shape;
+    let blocks = k / rules.block_elems;
+    let need_w = rows
+        .checked_mul(blocks)
+        .and_then(|n| n.checked_mul(rules.block_bytes));
+    let ints = [
+        c_int::try_from(k).ok(),
+        c_int::try_from(rows).ok(),
+        c_int::try_from(ncols).ok(),
+    ];
+    let Some(need_w) = need_w else {
+        return Err(invalid_argument());
+    };
+    let aligned = w.offset.is_multiple_of(rules.w_align)
+        && x_q8.offset.is_multiple_of(4)
+        && y_range.offset.is_multiple_of(4);
+    let y = Span::of(y_range, rows.saturating_mul(ncols).saturating_mul(4));
+    let x_span = if rules.apart_x_span_all_columns {
+        x_row_bytes.saturating_mul(ncols)
+    } else {
+        x_row_bytes
+    };
+    let apart = y.apart(&Span::of(w, need_w)) && y.apart(&Span::of(x_q8, x_span));
+    if ints.iter().any(|int| int.is_none())
+        || !aligned
+        || !apart
+        || x_row_bytes == 0
+        || x_row_bytes < blocks * rules.min_x_row_bytes_per_block
+        || x_q8.bytes < x_row_bytes.saturating_mul(ncols)
+        || y_range.bytes < rows.saturating_mul(ncols).saturating_mul(4)
+        || w.bytes < need_w
+        || k == 0
+        || rows == 0
+        || !(1..=rules.max_ncols).contains(&ncols)
+        || !k.is_multiple_of(rules.block_elems)
+    {
+        return Err(invalid_argument());
+    }
+    Ok(())
+}
+
 impl<'a> Span<'a> {
     pub(in crate::kernels::cuda) fn of(range: &RawRange<'a>, len: usize) -> Self {
         Self {

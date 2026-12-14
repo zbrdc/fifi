@@ -18,7 +18,10 @@
 use std::ffi::{c_int, c_void};
 use std::mem::offset_of;
 
-use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
+use super::{
+    DeviceFailure, MatvecShapeRules, RawRange, RawStream, STAGE_NONE, check_matvec_shape, checked,
+    invalid_argument,
+};
 
 /// The Q5_K block: 256 values, 176 bytes on disk (d, dmin, 12 packed scale bytes, 32 qh bytes,
 /// 128 qs bytes). `weights/gguf_dequant.rs::q5_k` is the CPU oracle of the layout.
@@ -73,39 +76,19 @@ pub(in crate::kernels::cuda) fn check_matvec_q5k(
     call: &MatvecQ5kRaw<'_>,
     x_row_bytes: usize,
 ) -> Result<(), DeviceFailure> {
-    let (k, rows, ncols) = (call.k, call.rows, call.ncols);
-    let blocks = k / 256;
-    let need_w = rows
-        .checked_mul(blocks)
-        .and_then(|n| n.checked_mul(Q5K_BLOCK));
-    let ints = [
-        c_int::try_from(k).ok(),
-        c_int::try_from(rows).ok(),
-        c_int::try_from(ncols).ok(),
-    ];
-    let Some(need_w) = need_w else {
-        return Err(invalid_argument());
-    };
-    let aligned = call.w.offset.is_multiple_of(4)
-        && call.x_q8.offset.is_multiple_of(4)
-        && call.y.offset.is_multiple_of(4);
-    let y = Span::of(&call.y, rows.saturating_mul(ncols).saturating_mul(4));
-    let apart = y.apart(&Span::of(&call.w, need_w)) && y.apart(&Span::of(&call.x_q8, x_row_bytes));
-    if ints.iter().any(|int| int.is_none())
-        || !aligned
-        || !apart
-        || x_row_bytes == 0
-        || call.x_q8.bytes < x_row_bytes.saturating_mul(ncols)
-        || call.y.bytes < rows.saturating_mul(ncols).saturating_mul(4)
-        || call.w.bytes < need_w
-        || k == 0
-        || rows == 0
-        || !(1..=8).contains(&ncols)
-        || !k.is_multiple_of(256)
-    {
-        return Err(invalid_argument());
-    }
-    Ok(())
+    check_matvec_shape(
+        (&call.w, &call.x_q8, &call.y),
+        (call.k, call.rows, call.ncols),
+        x_row_bytes,
+        &MatvecShapeRules {
+            block_elems: 256,
+            block_bytes: Q5K_BLOCK,
+            w_align: 4,
+            max_ncols: 8,
+            min_x_row_bytes_per_block: 0,
+            apart_x_span_all_columns: false,
+        },
+    )
 }
 
 pub(in crate::kernels::cuda) fn matvec_q5k_launch(
