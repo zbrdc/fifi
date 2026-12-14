@@ -1,3 +1,7 @@
+#![cfg_attr(
+    not(test),
+    allow(dead_code, reason = "staged for host-RAM cold-KV decode integration")
+)]
 //! Host-RAM-resident KV8 (`Int8G32`) cold-block decode attention partial engine.
 //!
 //! Relocates cold-KV attention computation directly to the host DDR5 memory where parked
@@ -6,8 +10,9 @@
 //!
 //! Output partial `(m, l, acc)` matches the exact binary layout of one partial slot in
 //! `attn_decode_q8_paged` (`PAGED_SPLITS = 128`), allowing the GPU combine kernel
-//! (`attn_q8_paged_combine_groups_k`) to merge GPU hot-pool partials and host-RAM cold partials
-//! in one exact FP32 online-softmax pass while reducing cold-KV PCIe H2D traffic by `>1,000×`.
+//! (`attn_q8_paged_combine_k` / arbitrary-group combine) to merge GPU hot-pool partials and
+//! host-RAM cold partials in one exact FP32 online-softmax pass while reducing cold-KV PCIe H2D
+//! traffic by `>1,000×`.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -76,7 +81,11 @@ impl Kv8CpuPartial {
                 self.acc[h * d..(h + 1) * d].copy_from_slice(&other.acc[h * d..(h + 1) * d]);
                 continue;
             }
-            let m_new = m_self.max(m_other);
+            let m_new = if m_self.is_nan() || m_other.is_nan() {
+                f32::NAN
+            } else {
+                m_self.max(m_other)
+            };
             let w_self = (m_self - m_new).exp();
             let w_other = (m_other - m_new).exp();
             self.m[h] = m_new;
@@ -188,11 +197,13 @@ impl Kv8CpuAttnEngine {
                 "kv8_cpu_attn: invalid geometry n_head={n_head} n_kv_head={n_kv_head} head_dim={head_dim} scale={scale}"
             )));
         }
-        if q.len() < n_head * head_dim {
+        let q_len = n_head.checked_mul(head_dim).ok_or_else(|| {
+            EngError::BadRequest("kv8_cpu_attn: n_head * head_dim overflow".into())
+        })?;
+        if q.len() < q_len {
             return Err(EngError::BadRequest(format!(
-                "kv8_cpu_attn: query len {} < {}",
-                q.len(),
-                n_head * head_dim
+                "kv8_cpu_attn: query len {} < {q_len}",
+                q.len()
             )));
         }
         if blocks.is_empty() {
@@ -200,7 +211,11 @@ impl Kv8CpuAttnEngine {
         }
 
         let scales_per_row = head_dim / QUANT_GROUP;
-        let bytes_per_token = n_kv_head * 2 * (head_dim + scales_per_row * 2);
+        let bytes_per_token = head_dim
+            .checked_add(scales_per_row.saturating_mul(2))
+            .and_then(|v| v.checked_mul(2))
+            .and_then(|v| v.checked_mul(n_kv_head))
+            .ok_or_else(|| EngError::BadRequest("kv8_cpu_attn: bytes_per_token overflow".into()))?;
         for (idx, blk) in blocks.iter().enumerate() {
             if blk.valid_tokens == 0 || blk.valid_tokens > MAX_BLOCK_TOKENS {
                 return Err(EngError::BadRequest(format!(
@@ -208,7 +223,12 @@ impl Kv8CpuAttnEngine {
                     blk.valid_tokens
                 )));
             }
-            let expected = blk.valid_tokens * bytes_per_token;
+            let expected = blk
+                .valid_tokens
+                .checked_mul(bytes_per_token)
+                .ok_or_else(|| {
+                    EngError::BadRequest("kv8_cpu_attn: expected block payload overflow".into())
+                })?;
             if blk.payload.len() != expected {
                 return Err(EngError::Checkpoint(format!(
                     "kv8_cpu_attn: block {idx} payload {} B != expected {expected} B",
@@ -217,7 +237,7 @@ impl Kv8CpuAttnEngine {
             }
         }
 
-        let q_scaled: Vec<f32> = q[..n_head * head_dim].iter().map(|&v| v * scale).collect();
+        let q_scaled: Vec<f32> = q[..q_len].iter().map(|&v| v * scale).collect();
         let gqa = n_head / n_kv_head;
         let use_avx512 = !self.force_scalar && avx512::supported() && gqa == 8 && head_dim == 256;
 
@@ -343,10 +363,7 @@ fn accumulate_kv_head_scalar(
     let scales_per_row = head_dim / QUANT_GROUP;
     let h0 = kvh * gqa;
     let mut scores = vec![0.0f32; gqa * valid_tokens];
-    let mut m_blk = vec![f32::NEG_INFINITY; gqa];
-    for g in 0..gqa {
-        m_blk[g] = out.m[h0 + g];
-    }
+    let mut m_blk = out.m[h0..h0 + gqa].to_vec();
 
     for t in 0..valid_tokens {
         let kc_row = &k_codes[t * head_dim..(t + 1) * head_dim];
@@ -481,6 +498,9 @@ mod tests {
         let scalar_1t = Kv8CpuAttnEngine::new_with_scalar_override(1, true).expect("scalar 1t");
         let fast_1t = Kv8CpuAttnEngine::new(1).expect("fast 1t");
         let fast_4t = Kv8CpuAttnEngine::new(4).expect("fast 4t");
+        assert_eq!(scalar_1t.threads(), 1);
+        assert_eq!(fast_1t.threads(), 1);
+        assert_eq!(fast_4t.threads(), 4);
 
         let p_scalar = scalar_1t
             .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &refs)
@@ -544,8 +564,8 @@ mod tests {
     }
 
     #[test]
-    fn refuses_corrupt_payload_length_and_invalid_geometry() {
-        let eng = Kv8CpuAttnEngine::new(1).expect("eng");
+    fn refuses_corrupt_payload_length_and_invalid_geometry_and_handles_empty_and_g4() {
+        let eng = Kv8CpuAttnEngine::new(2).expect("eng");
         let q = vec![0.1f32; 16 * 256];
         let bad = [Kv8ColdBlockRef {
             valid_tokens: 128,
@@ -555,9 +575,54 @@ mod tests {
             eng.attend_cold_blocks(16, 2, 256, 0.0625, &q, &bad)
                 .is_err()
         );
+        let zero_vt = [Kv8ColdBlockRef {
+            valid_tokens: 0,
+            payload: &[],
+        }];
+        assert!(
+            eng.attend_cold_blocks(16, 2, 256, 0.0625, &q, &zero_vt)
+                .is_err()
+        );
+        let over_vt = [Kv8ColdBlockRef {
+            valid_tokens: 129,
+            payload: &[],
+        }];
+        assert!(
+            eng.attend_cold_blocks(16, 2, 256, 0.0625, &q, &over_vt)
+                .is_err()
+        );
         assert!(
             eng.attend_cold_blocks(16, 2, 256, f32::NAN, &q, &[])
                 .is_err()
         );
+
+        // Empty block list returns identity partial for merge_from.
+        let empty = eng
+            .attend_cold_blocks(16, 2, 256, 0.0625, &q, &[])
+            .expect("empty");
+        assert_eq!(empty, Kv8CpuPartial::empty(16, 2, 256));
+
+        // Non-AVX-512 geometry (G=4, D=128) executes cleanly on scalar fallback and merges with empty.
+        let q_g4: Vec<f32> = (0..8 * 128)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.03)
+            .collect();
+        let blk_g4 = synth_q8_block(2, 128, 64, 99);
+        let p_g4 = eng
+            .attend_cold_blocks(
+                8,
+                2,
+                128,
+                1.0 / 128.0f32.sqrt(),
+                &q_g4,
+                &[Kv8ColdBlockRef {
+                    valid_tokens: 64,
+                    payload: &blk_g4,
+                }],
+            )
+            .expect("g4 d128");
+        let mut merged = Kv8CpuPartial::empty(8, 2, 128);
+        merged.merge_from(&p_g4);
+        assert_eq!(merged, p_g4);
+        assert!(merged.finalize_output().iter().all(|v| v.is_finite()));
     }
 }
