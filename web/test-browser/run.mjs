@@ -4044,12 +4044,17 @@ try {
   })()`));
   parkProtected = false;
   for (const held of parkedShell.splice(0)) held();
+  const aboutKeySnapshot = await waitFor(() => evaluate(`(() => {
+    const options = [...document.querySelector('#model-picker').options].map((option) => option.textContent);
+    const strip = document.querySelector('#telemetry-strip');
+    return options.includes('fake · 4.1k ctx') && !strip.hidden && strip.textContent.includes('GPU VRAM') ? 'snapshot' : '';
+  })()`), "the model and telemetry of the snapshot after the About key is answered", 10000).then((text) => text, () => "");
   const aboutKeyReady = await waitFor(() => evaluate("document.querySelector('#status-label').textContent === 'Ready' ? 'ready' : ''"), "the snapshot after the About key is answered", 10000).then((text) => text, () => "");
   await evaluate("window.location.hash = ''; true");
   await waitFor(() => evaluate("document.querySelector('#view-chat').hidden === false"), "the chat view after the About key change", 10000);
   check("a snapshot-opened request for a key is not left on the bar after a key is saved in the About panel while the new probe is held",
-    removalAsks === "API key required" && aboutKeyHeld.barHidden === true && aboutKeyReady === "ready",
-    JSON.stringify({ removalAsks, aboutKeyHeld, aboutKeyReady }));
+    removalAsks === "API key required" && aboutKeyHeld.barHidden === true && !aboutKeyHeld.picker.some((text) => text.includes("fake")) && aboutKeySnapshot === "snapshot" && aboutKeyReady === "ready",
+    JSON.stringify({ removalAsks, aboutKeyHeld, aboutKeySnapshot, aboutKeyReady }));
 
   // A refresh is under way, and the answers of the probes it asked for with the session open
   // are held, when the bar's own Forget ends the session. What that refresh found is of the
@@ -4124,7 +4129,7 @@ try {
       trigger: trigger.textContent, forgetHidden: forget.hidden, text: document.querySelector('#auth-bar-reason').textContent,
       pill: document.querySelector('#status-label').textContent,
       picker: [...picker.options].map((option) => option.textContent), pickerDisabled: picker.disabled,
-      strip: strip.hidden ? "" : strip.textContent, stripHidden: strip.hidden,
+      strip: strip.textContent, stripHidden: strip.hidden,
       version: document.querySelector('#server-version-link').textContent,
       about: serverCard ? serverCard.querySelector('h3 + div').textContent : null,
     });
@@ -4139,13 +4144,19 @@ try {
     speedShown !== "" && betweenSixth.strip === "" && betweenSixth.stripHidden === true && betweenSixth.version === "About" && (betweenSixth.about === null || betweenSixth.about === "No model list yet."),
     JSON.stringify({ sessionSixth, saysActiveSixth, afterForgetSixth, betweenSixth, speedShown, refusedSixth }));
   const sessionSixthAfter = await setSession();
+  const sessionSixthAfterSnapshot = await waitFor(() => evaluate(`(() => {
+    const options = [...document.querySelector('#model-picker').options].map((option) => option.textContent);
+    const strip = document.querySelector('#telemetry-strip');
+    return options.includes('fake · 4.1k ctx') && !strip.hidden && strip.textContent.includes('GPU VRAM') ? 'snapshot' : '';
+  })()`), "the model and telemetry of the snapshot after the next session", 10000).then((text) => text, () => "");
   const sessionSixthAfterStrip = await evaluate(`(() => {
     const strip = document.querySelector('#telemetry-strip');
-    return strip.hidden ? "" : strip.textContent;
+    return JSON.stringify({ text: strip.textContent, hidden: strip.hidden });
   })()`);
+  const sessionSixthAfterText = JSON.parse(sessionSixthAfterStrip);
   check("a reply speed from a forgotten credential is not shown again when the next session's snapshot answers",
-    sessionSixthAfter === "set" && !sessionSixthAfterStrip.includes("tok/s"),
-    JSON.stringify({ sessionSixthAfter, sessionSixthAfterStrip }));
+    sessionSixthAfter === "set" && sessionSixthAfterSnapshot === "snapshot" && !sessionSixthAfterText.text.includes("tok/s"),
+    JSON.stringify({ sessionSixthAfter, sessionSixthAfterSnapshot, sessionSixthAfterStrip }));
   // What the server asks of a request, as the engine asks it: a bearer key it does not accept
   // is not helped by a session cookie, more than one Authorization header is refused, and
   // what needs authentication is not answered without it -- the chat, the request board and
