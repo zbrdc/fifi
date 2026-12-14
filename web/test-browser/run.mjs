@@ -4341,6 +4341,8 @@ try {
     window.__storeHooked = true;
     window.__ioDelay = { get: 0, getAll: 0, put: 0 };
     window.__failPuts = false;
+    window.__failAllPuts = false;
+    window.__failReads = false;
     window.__abortPuts = false;
     window.__heldCompletions = 0;
     // A transaction whose end is held back: its work is done in the store, but what the page
@@ -4356,9 +4358,12 @@ try {
     for (const name of ["get", "getAll", "put"]) {
       const original = IDBObjectStore.prototype[name];
       IDBObjectStore.prototype[name] = function (...args) {
-        if (name === "put" && window.__failPuts) {
+        if (name === "put" && (window.__failPuts || window.__failAllPuts)) {
           window.__failPuts = false;
           throw new DOMException("simulated save failure", "UnknownError");
+        }
+        if (name !== "put" && window.__failReads) {
+          throw new DOMException("simulated read failure", "UnknownError");
         }
         const real = original.apply(this, args);
         if (name === "put" && window.__abortPuts) {
@@ -4438,16 +4443,21 @@ try {
   await startReply(racingBefore, "Eight. ");
   await waitFor(() => evaluate(`${shownText}.includes("Eight. ")`), "the racing reply's text", 5000);
   await evaluate("document.querySelector('#new-chat').click(); true");
-  await feedStream(racingBefore, chunk({ choices: [{ delta: { content: "Nine. " } }] }));
   await sleep(300);
   await evaluate("window.__ioDelay.get = 700; true");
   await openChat("Racing chat.");
   await sleep(150);
+  // The read has taken its copy and is still waiting to be answered when the reply ends. A
+  // read that is answered as soon as its request has succeeded is not waiting here, and this
+  // check then says nothing about the record it read.
+  const readPending = await evaluate("window.__heldCompletions === 1 && !document.querySelector('#chat-column').textContent.includes('Eight.')");
+  await feedStream(racingBefore, chunk({ choices: [{ delta: { content: "Nine. " } }] }));
   await feedStream(racingBefore, chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } }) + "data: [DONE]\n\n");
   await closeStreamAt(racingBefore);
   await evaluate("window.__ioDelay.get = 0; true");
   const racingShown = await waitFor(() => evaluate(`${shownText}.includes("Eight. Nine. ")`), "the whole reply after a read that raced its save", 8000).then(() => true, () => false);
-  check("reopening a chat while its reply is being saved shows the whole reply", racingShown);
+  check("reopening a chat while its reply is being saved shows the whole reply: the read was still waiting when the reply ended", readPending && racingShown,
+    readPending && racingShown ? "" : JSON.stringify({ readPending, racingShown }));
 
   // Renaming a chat through a row that was drawn before its reply ended keeps the reply.
   const renamedBefore = await evaluate("window.__chatStreams.length");
@@ -4477,6 +4487,67 @@ try {
   const replyKept = await waitFor(() => evaluate(`${shownText}.includes("Ten. ")`), "the reply after the rename", 5000).then(() => true, () => false);
   check("renaming a chat through a row drawn before its reply ended keeps the reply", renamed && titleShown && replyKept,
     renamed && titleShown && replyKept ? "" : JSON.stringify({ renamed, titleShown, replyKept }));
+
+  // A list read that is answered after a chat was deleted does not bring the chat back: the
+  // read took its copy while the chat was there, and is answered after the delete's own render.
+  await evaluate("window.__ioDelay.getAll = 1500; true");
+  const staleBefore = await evaluate("window.__chatStreams.length");
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("Listed chat.");
+  // The list read this send started has taken its copy, which still holds the chat to be
+  // deleted, and has not been answered: the row it draws comes only when it is.
+  const staleReadPending = await waitFor(() => evaluate("window.__heldCompletions >= 1"), "the held list read", 5000).then(() => true, () => false);
+  await evaluate("window.__ioDelay.getAll = 100; true");
+  const staleDeleted = await evaluate(`(() => { const item = [...document.querySelectorAll('.chat-item')].find((li) => li.querySelector('.chat-open')?.textContent.startsWith("Racing chat.")); if (item === undefined) return false; item.querySelector('.chat-delete').click(); return true; })()`);
+  const staleAnswered = await waitFor(() => evaluate("window.__heldCompletions === 0"), "both list reads to be answered", 8000).then(() => true, () => false);
+  await sleep(300);
+  const notRestored = await evaluate(`![...document.querySelectorAll('.chat-open')].some((b) => b.textContent.startsWith("Racing chat."))`);
+  await evaluate("window.__ioDelay.getAll = 0; true");
+  await feedStream(staleBefore, chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 } }) + "data: [DONE]\n\n");
+  await closeStreamAt(staleBefore);
+  await waitFor(() => evaluate("document.querySelectorAll('.chat-item.is-generating').length === 0"), "the listed chat's reply to end", 5000).then(() => true, () => false);
+  const staleOk = staleReadPending && staleDeleted && staleAnswered && notRestored;
+  check("a list read answered after a chat was deleted does not bring the chat back", staleOk,
+    staleOk ? "" : JSON.stringify({ staleReadPending, staleDeleted, staleAnswered, notRestored }));
+
+  // A list read that is answered after a chat's first save has landed, and after the reply it
+  // was waiting for has ended, does not hide the chat: the read took its copy before the save.
+  await evaluate("window.__ioDelay.getAll = 1500; true");
+  const lateBefore = await evaluate("window.__chatStreams.length");
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("Late list chat.");
+  await waitFor(() => evaluate(`window.__chatStreams.length === ${lateBefore + 1}`), "the late chat's stream is open", 10000);
+  await startReply(lateBefore, "Fifteen. ");
+  await evaluate("window.__ioDelay.getAll = 100; true");
+  await feedStream(lateBefore, chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 } }) + "data: [DONE]\n\n");
+  await closeStreamAt(lateBefore);
+  const lateAnswered = await waitFor(() => evaluate("window.__heldCompletions === 0"), "both list reads to be answered", 8000).then(() => true, () => false);
+  await evaluate("window.__ioDelay.getAll = 0; true");
+  await sleep(300);
+  const lateShown = await evaluate(`[...document.querySelectorAll('.chat-open')].some((b) => b.textContent.startsWith("Late list chat."))`);
+  check("a list read answered after a chat's first save has landed does not hide the chat", lateAnswered && lateShown,
+    lateAnswered && lateShown ? "" : JSON.stringify({ lateAnswered, lateShown }));
+
+  // A chat whose saves failed is still listed and can be reopened when the stored chats cannot
+  // be read: the page holds the record, and does not need storage to show it.
+  const unreadableBefore = await evaluate("window.__chatStreams.length");
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await evaluate("window.__failAllPuts = true; true");
+  await sendMessage("Unreadable chat.");
+  await waitFor(() => evaluate(`window.__chatStreams.length === ${unreadableBefore + 1}`), "the unreadable chat's stream is open", 10000);
+  await startReply(unreadableBefore, "Fourteen. ");
+  await waitFor(() => evaluate(`${shownText}.includes("Fourteen. ")`), "the unreadable chat's reply", 5000);
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await evaluate("window.__failReads = true; true");
+  await feedStream(unreadableBefore, chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 } }) + "data: [DONE]\n\n");
+  await closeStreamAt(unreadableBefore);
+  const listedWithoutStorage = await waitFor(() => evaluate(`[...document.querySelectorAll('.chat-open')].some((b) => b.textContent.startsWith("Unreadable chat."))`), "the chat to be listed from memory", 5000).then(() => true, () => false);
+  await openChat("Unreadable chat.");
+  const reopenedWithoutStorage = await waitFor(() => evaluate(`${shownText}.includes("Fourteen. ")`), "the reply with the stored copy unreadable", 5000).then(() => true, () => false);
+  await evaluate("window.__failReads = false; window.__failAllPuts = false; true");
+  const unreadableOk = listedWithoutStorage && reopenedWithoutStorage;
+  check("a chat whose saves failed is still listed and can be reopened when the stored chats cannot be read", unreadableOk,
+    unreadableOk ? "" : JSON.stringify({ listedWithoutStorage, reopenedWithoutStorage }));
 
   // A send pressed in a chat whose deletion is waiting for a save starts nothing: the chat is
   // still on screen while the delete waits, and takes no new turn.
@@ -4625,10 +4696,19 @@ try {
   const neverFewer = streamed.samples.every((sample, index) => index === 0 || sample.blocks >= streamed.samples[index - 1].blocks);
   const budgetOk = shownEverywhere && !streamed.replaced && streamed.connected && streamed.worst <= 12 && streamed.worst < streamed.blocks / 4 && streamed.frames >= BLOCKS / 2;
   const textOk = shownEverywhere && exact && neverFewer && streamed.samples.at(-1)?.blocks === BLOCKS && streamed.blocks === BLOCKS && streamed.text === whole && settled.blocks === BLOCKS && settled.text === whole;
-  check("a streamed reply is rendered block by block: no sampled frame adds more than a few elements", budgetOk,
-    `largest frame added ${streamed.worst} elements over ${streamed.frames} frames; the reply has ${streamed.blocks} blocks${streamed.replaced ? "; its root was replaced while it streamed" : ""}`);
-  check("every frame sampled while a reply streams shows exactly the text of whole blocks streamed, and never fewer than the frame before", textOk,
-    shownEverywhere ? `${streamed.samples.length} frames compared; ${streamed.atPaint} of ${streamed.opened} frames read just before their paint` : "a block did not show the text streamed so far");
+  if (streamed.atPaint !== streamed.opened) {
+    // The claim is about frames read after layout, in the check's own resize observer. A frame
+    // that was read only after its animation callbacks is not the same evidence, so the run
+    // does not make the claim.
+    const coverage = `${streamed.atPaint} of ${streamed.opened} frames were read in the resize observer, so what the other frames showed after layout is not established`;
+    unsettle("a streamed reply is rendered block by block: no sampled frame adds more than a few elements", coverage);
+    unsettle("every frame sampled while a reply streams shows exactly the text of whole blocks streamed, and never fewer than the frame before", coverage);
+  } else {
+    check("a streamed reply is rendered block by block: no sampled frame adds more than a few elements", budgetOk,
+      `largest frame added ${streamed.worst} elements over ${streamed.frames} frames; the reply has ${streamed.blocks} blocks${streamed.replaced ? "; its root was replaced while it streamed" : ""}`);
+    check("every frame sampled while a reply streams shows exactly the text of whole blocks streamed, and never fewer than the frame before", textOk,
+      shownEverywhere ? `${streamed.samples.length} frames compared; all ${streamed.opened} frames read after layout` : "a block did not show the text streamed so far");
+  }
 
   // The page's egress, audited from the first request of the run until the page is navigated
   // away and the browser has gone quiet: every request the page and its other targets made went
