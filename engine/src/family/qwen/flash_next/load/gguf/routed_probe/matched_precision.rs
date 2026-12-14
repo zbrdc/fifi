@@ -102,6 +102,7 @@ pub(super) fn run(experiment: Experiment<'_>) {
             k,
             rows,
             slots: projection.slots,
+            glu_gate: None,
         }
         .launch(
             ctx,

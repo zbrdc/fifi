@@ -187,6 +187,7 @@ pub(in super::super::super) struct ExpertProjection<'a> {
     pub(in super::super::super) k: usize,
     pub(in super::super::super) rows: usize,
     pub(in super::super::super) slots: usize,
+    pub(in super::super::super) glu_gate: Option<crate::kernels::cuda::DeviceRange<'a>>,
 }
 
 /// Caller-owned activation, index and output ranges for an expert projection.
@@ -204,6 +205,19 @@ pub(in super::super::super) struct ExpertProjectionInputs<'a> {
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 impl<'a> ExpertProjection<'a> {
+    /// Attaches `gate` for shared `glu_gate` fusion (`y = up * silu(gate)`) when both stacks match
+    /// encoding, geometry, slot count, and byte span; returns `Err(self)` for separate fallback.
+    pub(in super::super::super) fn fuse_gate(mut self, gate: &Self) -> Result<Self, Self> {
+        if (self.ty, self.k, self.rows, self.slots, self.weights.bytes())
+            == (gate.ty, gate.k, gate.rows, gate.slots, gate.weights.bytes())
+        {
+            self.glu_gate = Some(gate.weights);
+            Ok(self)
+        } else {
+            Err(self)
+        }
+    }
+
     /// Queue native indexed matvec chunks; normal stream and input-lifetime rules apply.
     pub(in super::super::super) fn launch(
         self,
@@ -226,7 +240,7 @@ impl<'a> ExpertProjection<'a> {
                 rows: self.rows,
                 n_expert: self.slots,
                 n_used: inputs.used,
-                glu_gate: None,
+                glu_gate: self.glu_gate,
             },
         )
     }
@@ -255,7 +269,7 @@ impl<'a> ExpertProjection<'a> {
                 rows: self.rows,
                 n_expert: self.slots,
                 n_used: inputs.used,
-                glu_gate: None,
+                glu_gate: self.glu_gate,
             },
         )
     }
@@ -555,6 +569,7 @@ impl<'a> ExpertDeviceStacks<'a> {
             k: usize::try_from(*k).map_err(|_| invalid())?,
             rows: usize::try_from(*rows).map_err(|_| invalid())?,
             slots: self.ready.len(),
+            glu_gate: None,
         })
     }
 

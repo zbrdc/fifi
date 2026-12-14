@@ -358,40 +358,28 @@ fn launch_experts(
     {
         return Err(bad("expert projection shapes disagree with the model"));
     }
-    if precision == GgufDecodePrecision::Exact {
-        return launch_exact(ctx, stream, (gate, up, down), all(ids)?, bufs, dims);
-    }
+    let exact = precision == GgufDecodePrecision::Exact;
     #[cfg(test)]
-    if super::native_f16::enabled() {
+    if !exact && super::native_f16::enabled() {
         return launch_unquantized(ctx, stream, (gate, up, down), probes.slots, bufs, dims);
     }
-    ctx.quantize_q8_1(
-        stream,
-        QuantizeCall {
-            x: bufs.route.norm_row,
-            y: all(qx)?,
-            k: dims.hidden,
-            ncols: 1,
-        },
-    )?;
-    let up_out = up_range(bufs, dims.inter)?;
-    for (projection, output) in [(gate, bufs.expert_gu), (up, up_out)] {
-        projection.launch(
-            ctx,
+    let gate_up_x = if exact {
+        bufs.route.norm_row
+    } else {
+        ctx.quantize_q8_1(
             stream,
-            ExpertProjectionInputs {
-                ids: all(ids)?,
-                x: all(qx)?,
-                x_per_slot: false,
-                output,
-                output_stride: dims.inter * 2,
-                used: dims.top_k,
+            QuantizeCall {
+                x: bufs.route.norm_row,
+                y: all(qx)?,
+                k: dims.hidden,
+                ncols: 1,
             },
         )?;
-    }
-    swiglu(ctx, stream, bufs, dims)?;
+        all(qx)?
+    };
+    launch_gate_up(owner, gate, up, gate_up_x, bufs, dims)?;
     #[cfg(test)]
-    let f16_down = if probes.iq4_down {
+    let f16_down = if !exact && probes.iq4_down {
         use crate::kernels::cuda::resident::matvec_q::QuantType;
         match down.ty {
             QuantType::Iq4Nl => {
@@ -429,27 +417,33 @@ fn launch_experts(
     #[cfg(not(test))]
     let f16_down = false;
     if !f16_down {
-        ctx.quantize_q8_1_rows(
-            stream,
-            QuantizeCall {
-                x: bufs.expert_act,
-                y: all(qa)?,
-                k: dims.inter,
-                ncols: dims.top_k,
-            },
-        )?;
-        down.launch(
-            ctx,
-            stream,
-            ExpertProjectionInputs {
-                ids: all(ids)?,
-                x: all(qa)?,
-                x_per_slot: true,
-                output: bufs.expert_down,
-                output_stride: dims.hidden,
-                used: dims.top_k,
-            },
-        )?;
+        let down_x = if exact {
+            bufs.expert_act
+        } else {
+            ctx.quantize_q8_1_rows(
+                stream,
+                QuantizeCall {
+                    x: bufs.expert_act,
+                    y: all(qa)?,
+                    k: dims.inter,
+                    ncols: dims.top_k,
+                },
+            )?;
+            all(qa)?
+        };
+        let inputs = ExpertProjectionInputs {
+            ids: all(ids)?,
+            x: down_x,
+            x_per_slot: true,
+            output: bufs.expert_down,
+            output_stride: dims.hidden,
+            used: dims.top_k,
+        };
+        if exact {
+            down.launch_exact(ctx, stream, inputs)?;
+        } else {
+            down.launch(ctx, stream, inputs)?;
+        }
     }
     combine(ctx, stream, bufs, dims)
 }
@@ -468,50 +462,44 @@ fn up_range<'a>(bufs: &'a Exl3MoeBufs<'a>, inter: usize) -> Result<DeviceRange<'
     )
 }
 
-/// The exact twin of the shipped launch ([`GgufDecodePrecision::Exact`]): the same launches,
-/// buffer layout, SwiGLU and combine, with unquantized activations and exactly decoded weights.
-fn launch_exact(
-    ctx: &CudaContext,
-    stream: &DeviceStream,
-    (gate, up, down): (
-        ExpertProjection<'_>,
-        ExpertProjection<'_>,
-        ExpertProjection<'_>,
-    ),
-    ids: DeviceRange<'_>,
+/// Runs `gate`, `up`, and SwiGLU in one shared `glu_gate` launch when eligible, falling back
+/// to separate projections + `swiglu_rows` when gate/up encodings or stack layouts differ.
+fn launch_gate_up(
+    owner: &PersistentRouted<'_>,
+    gate: ExpertProjection<'_>,
+    up: ExpertProjection<'_>,
+    x: DeviceRange<'_>,
     bufs: &Exl3MoeBufs<'_>,
     dims: &MoeDims,
 ) -> Result<(), EngError> {
-    let up_out = up_range(bufs, dims.inter)?;
+    let (ctx, stream, ids) = (owner.ctx, owner.stream, all(&owner.slots)?);
+    let exact = owner.precision == GgufDecodePrecision::Exact;
+    let run = |p: ExpertProjection<'_>, output, output_stride| {
+        let inp = ExpertProjectionInputs {
+            ids,
+            x,
+            x_per_slot: false,
+            output,
+            output_stride,
+            used: dims.top_k,
+        };
+        if exact {
+            p.launch_exact(ctx, stream, inp)
+        } else {
+            p.launch(ctx, stream, inp)
+        }
+    };
+    let up = match up.fuse_gate(&gate) {
+        Ok(fused) => return run(fused, bufs.expert_act, dims.inter),
+        Err(up) => up,
+    };
     let twice = dims
         .inter
         .checked_mul(2)
         .ok_or_else(|| bad("expert width overflows"))?;
-    let inputs = |x, x_per_slot, output, output_stride| ExpertProjectionInputs {
-        ids,
-        x,
-        x_per_slot,
-        output,
-        output_stride,
-        used: dims.top_k,
-    };
-    gate.launch_exact(
-        ctx,
-        stream,
-        inputs(bufs.route.norm_row, false, bufs.expert_gu, twice),
-    )?;
-    up.launch_exact(
-        ctx,
-        stream,
-        inputs(bufs.route.norm_row, false, up_out, twice),
-    )?;
-    swiglu(ctx, stream, bufs, dims)?;
-    down.launch_exact(
-        ctx,
-        stream,
-        inputs(bufs.expert_act, true, bufs.expert_down, dims.hidden),
-    )?;
-    combine(ctx, stream, bufs, dims)
+    run(gate, bufs.expert_gu, twice)?;
+    run(up, up_range(bufs, dims.inter)?, twice)?;
+    swiglu(ctx, stream, bufs, dims)
 }
 
 fn swiglu(

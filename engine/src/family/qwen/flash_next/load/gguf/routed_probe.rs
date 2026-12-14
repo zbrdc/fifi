@@ -253,6 +253,7 @@ fn matched_down(run: MatchedDown<'_>) {
             k: projection.k,
             rows: projection.rows,
             slots: projection.slots,
+            glu_gate: None,
         });
     projection
         .launch(
