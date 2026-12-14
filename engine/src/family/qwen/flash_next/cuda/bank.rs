@@ -422,7 +422,7 @@ pub(super) mod device {
                 &'static crate::family::qwen::flash_next::cuda::bank_source::RungSource,
             >,
         ) -> Result<Self, EngError> {
-            let geometry: BankGeometry = *state.geometry();
+            let geometry: BankGeometry = state.require_uniform_geometry()?;
             let places = state.mode().places_per_layer(&geometry);
             let store_bytes = (geometry.layers as u64)
                 .checked_mul(places as u64)

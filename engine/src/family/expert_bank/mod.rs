@@ -277,7 +277,11 @@ impl HeterogeneousBankGeometry {
     }
 
     /// Summarizes a heterogeneous geometry as a backwards-compatible [`BankGeometry`] using
-    /// `min_slots` and `max_record_bytes` (aligned to 4 bytes). Callers requiring exact per-layer
+    /// `min_slots` (the guaranteed minimum capacity across every layer) and `max_record_bytes`
+    /// (aligned to 4 bytes). By contrast, [`crate::family::mem::moe_context::SlotTable::slots`]
+    /// reports the maximum slot index across layers for allocation/bounds checks. Callers
+    /// requiring exact per-layer capacities must read [`Self::layer_slots`] and
+    /// [`Self::layer_record_bytes`] directly.
     /// capacities must read [`Self::layer_slots`] and [`Self::layer_record_bytes`] directly.
     pub(crate) fn summary_uniform(&self) -> Result<BankGeometry, EngError> {
         let min_slots = self.layer_slots.iter().copied().min().unwrap_or(0);
@@ -670,6 +674,31 @@ impl<P: SlotPolicy> ExpertBankState<P> {
         &self.geometry
     }
 
+    /// Returns the uniform `BankGeometry` only when every layer has identical slot
+    /// capacity and record size; fails closed on heterogeneous geometries so callers
+    /// indexing flat uniform buffers cannot silently truncate larger layers.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(dead_code, reason = "uniform-only device-bank admission guard")
+    )]
+    pub(crate) fn require_uniform_geometry(&self) -> Result<BankGeometry, EngError> {
+        let uniform_slots = self.heterogeneous.is_uniform().is_some();
+        let uniform_bytes = self
+            .heterogeneous
+            .layer_record_bytes
+            .windows(2)
+            .all(|w| w[0] == w[1]);
+        if uniform_slots && uniform_bytes {
+            Ok(self.geometry)
+        } else {
+            Err(EngError::BadRequest(
+                "uniform device expert bank requires equal per-layer slot counts and record bytes; \
+                 migrate to per-layer heterogeneous allocation before passing non-uniform geometry"
+                    .into(),
+            ))
+        }
+    }
+
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "heterogeneous layer-capacity contract")
@@ -936,6 +965,14 @@ mod heterogeneous_bank_tests {
             .expect("cross-pass het");
         let mut cp_state =
             ExpertBankState::with_heterogeneous_policy(het, HostMode::Disk, cp).expect("state");
+        assert!(
+            cp_state.require_uniform_geometry().is_err(),
+            "non-uniform ExpertBankState must fail closed on uniform-only guard"
+        );
+        assert!(
+            s_a.require_uniform_geometry().is_ok(),
+            "uniform ExpertBankState must pass uniform-only guard"
+        );
         let p0 = cp_state.begin_pass(1, &[0, 1, 10, 11]).expect("pass0 L1");
         assert!(p0.ops.iter().all(|op| usize::from(op.slot) < 6));
         let p1 = cp_state.begin_pass(1, &[12, 13, 14, 15]).expect("pass1 L1");

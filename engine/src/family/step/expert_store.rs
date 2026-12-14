@@ -30,6 +30,7 @@ use crate::expert_tier::{
     copy_coalesced_d2d_buffers, plan_coalesced_slot_copies, plan_in_place_identity_cycles,
     plan_in_place_tail_evacuation, raw_stage_pool_from_env,
 };
+use crate::family::expert_bank::HeterogeneousBankGeometry;
 use crate::family::mapped_file::MappedFile;
 use crate::family::mem::HostFacts;
 use crate::family::mem::moe_evict::{
@@ -2319,6 +2320,34 @@ impl CompactedExpertStore {
 
     pub(crate) fn report(&self) -> MoeEvictReport {
         self.controller.borrow().report()
+    }
+
+    /// Authoritative live per-layer resident slots and physical expert byte costs of this shared
+    /// compacted store (inherited by every `family::step` routed-MoE model).
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "shared heterogeneous residency contract for P1")
+    )]
+    pub(crate) fn bank_geometry(&self) -> Result<HeterogeneousBankGeometry, EngError> {
+        self.controller.borrow().bank_geometry()
+    }
+
+    /// Translates an authoritative [`HeterogeneousBankGeometry`] target into an [`EvictPlan`]
+    /// executable by [`Self::apply_plan`], reusing this store's existing physical compaction,
+    /// `LayerBlockTable`, `RawStagePool`, CUDA VMM, and `ResourceLedger` ownership.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "shared heterogeneous residency contract for P1")
+    )]
+    pub(crate) fn plan_heterogeneous_target(
+        &self,
+        target: &HeterogeneousBankGeometry,
+        heat_scores: Option<&[Vec<f64>]>,
+        epoch: u64,
+    ) -> Result<EvictPlan, EngError> {
+        self.controller
+            .borrow()
+            .plan_heterogeneous_target(target, heat_scores, epoch)
     }
 
     /// Total physical VRAM currently occupied by routed experts (full + compacted + staging).
@@ -10421,6 +10450,35 @@ mod tests {
                 "evict_specific_layers must not evict untargeted layers"
             );
         }
+        // Exercise the P1 heterogeneous residency bridge on the live compacted store.
+        let live_geom = store
+            .bank_geometry()
+            .expect("live heterogeneous bank geometry");
+        assert_eq!(live_geom.layers(), layers);
+        assert_eq!(live_geom.experts, n_experts);
+        assert_eq!(live_geom.top_k, top_k);
+        let target_slots = vec![n_experts / 2, n_experts];
+        let target_geom = HeterogeneousBankGeometry::new(
+            n_experts,
+            top_k,
+            target_slots.clone(),
+            live_geom.layer_record_bytes.clone(),
+        )
+        .expect("valid heterogeneous target geometry");
+        let hetero_plan = store
+            .plan_heterogeneous_target(&target_geom, None, 99)
+            .expect("plan heterogeneous target on live store");
+        let (_, apply_err) = store
+            .apply_plan(&ctx, &stream, &heat, &hetero_plan)
+            .expect("apply heterogeneous target plan");
+        assert!(
+            apply_err.is_none(),
+            "unexpected apply_plan error: {apply_err:?}"
+        );
+        let after_geom = store
+            .bank_geometry()
+            .expect("post-apply heterogeneous geometry");
+        assert_eq!(after_geom.layer_slots, target_slots);
         let _ = std::fs::remove_file(&tmp);
     }
 

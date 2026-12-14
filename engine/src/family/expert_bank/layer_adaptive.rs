@@ -271,6 +271,97 @@ pub(crate) fn solve_static_marginal_per_byte(
     })
 }
 
+/// Fine-grained `step = 1` refinement of [`solve_static_marginal_per_byte`]: given coarse
+/// response curves (e.g. `step = 8` or `16`), linearly interpolates to `step = 1` and packs any
+/// remaining physical VRAM headroom strictly within one expert record (`used <= total_vram_bytes`)
+/// after applying `regularize_shrink` toward uniform capacity.
+pub(crate) fn solve_static_marginal_per_byte_step1(
+    curves: &LayerResponseCurves,
+    total_vram_bytes: u64,
+    regularize_shrink: f64,
+) -> Result<LayerCapacityPlan, EngError> {
+    if curves.step == 0 || curves.min_slots > curves.max_slots {
+        return Err(plan_error("invalid curves for step=1 refinement".into()));
+    }
+    let fine_len = curves.max_slots - curves.min_slots + 1;
+    let mut fine_exposed = Vec::with_capacity(curves.layers());
+    for row in &curves.exposed_us {
+        if row.is_empty() {
+            return Err(plan_error("empty curve row for step=1 refinement".into()));
+        }
+        let mut fine_row = Vec::with_capacity(fine_len);
+        for offset in 0..fine_len {
+            let k = offset / curves.step;
+            let rem = offset % curves.step;
+            let val = if rem == 0 || k + 1 >= row.len() {
+                row[k.min(row.len() - 1)]
+            } else {
+                let frac = rem as f64 / curves.step as f64;
+                row[k] * (1.0 - frac) + row[k + 1] * frac
+            };
+            fine_row.push(val);
+        }
+        fine_exposed.push(fine_row);
+    }
+    let fine = LayerResponseCurves {
+        experts: curves.experts,
+        step: 1,
+        min_slots: curves.min_slots,
+        max_slots: curves.max_slots,
+        record_bytes: curves.record_bytes.clone(),
+        exposed_us: fine_exposed,
+    };
+    let mut plan = solve_static_marginal_per_byte(&fine, total_vram_bytes, regularize_shrink)?;
+    // Top up any remaining byte headroom (left after regularized shrinkage) at step=1 without
+    // exceeding `total_vram_bytes`, prioritizing highest marginal latency reduction per byte.
+    let mut used = plan.total_vram_bytes;
+    loop {
+        let rem = total_vram_bytes.saturating_sub(used);
+        let mut best_l = None;
+        let mut best_slope = -1.0f64;
+        for (l, &cap) in plan.layer_slots.iter().enumerate() {
+            if cap >= fine.max_slots || fine.record_bytes[l] > rem {
+                continue;
+            }
+            let idx = cap - fine.min_slots;
+            let cur_us = fine.exposed_us[l][idx];
+            let mut slope =
+                (cur_us - fine.exposed_us[l][idx + 1]).max(0.0) / fine.record_bytes[l] as f64;
+            for jump in [4usize, 8, 16, 32] {
+                let tgt = idx + jump;
+                if tgt >= fine_len {
+                    break;
+                }
+                let db = (jump as u64).saturating_mul(fine.record_bytes[l]);
+                if db > rem {
+                    break;
+                }
+                let s = (cur_us - fine.exposed_us[l][tgt]).max(0.0) / db as f64;
+                if s > slope {
+                    slope = s;
+                }
+            }
+            if slope > best_slope {
+                best_slope = slope;
+                best_l = Some(l);
+            }
+        }
+        let Some(l) = best_l else {
+            break;
+        };
+        plan.layer_slots[l] += 1;
+        used = used.saturating_add(fine.record_bytes[l]);
+    }
+    plan.total_vram_bytes = used;
+    plan.expected_exposed_us = plan
+        .layer_slots
+        .iter()
+        .enumerate()
+        .map(|(l, &c)| fine.exposed_us[l][c - fine.min_slots])
+        .sum();
+    Ok(plan)
+}
+
 /// Proposed byte-budget-conserving capacity shift from a donor layer to a receiver layer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CapacityShift {
@@ -282,7 +373,7 @@ pub(crate) struct CapacityShift {
 }
 
 /// Online per-layer Mattson shadow-LRU stack-distance tracker for dynamic byte-budget-conserving
-/// capacity reallocation across layers (`O(top_k)` per layer pass, zero device sync).
+/// capacity reallocation across layers (`O(top_k * experts)` per layer pass, zero device sync).
 #[derive(Clone, Debug)]
 pub(crate) struct OnlineShadowCapacityTracker {
     experts: usize,
@@ -438,10 +529,27 @@ impl OnlineShadowCapacityTracker {
             let Some((r, gain_us, add_bytes)) = best_r else {
                 break;
             };
-            // Find cheapest donor (by loss_us / freed_bytes) that can cover the byte need.
+            // When unused budget already covers `add_bytes`, grow receiver `r` directly without
+            // shrinking a donor layer; otherwise find the cheapest donor covering `need_freed`.
             let need_freed = cur_bytes
                 .saturating_add(add_bytes)
                 .saturating_sub(self.budget_bytes);
+            if need_freed == 0 {
+                if gain_us <= self.min_net_gain_us {
+                    break;
+                }
+                self.alloc_slots[r] += self.step;
+                cur_bytes = cur_bytes.saturating_add(add_bytes);
+                used_layer[r] = true;
+                shifts.push(CapacityShift {
+                    donor_layer: r,
+                    receiver_layer: r,
+                    donor_shrink_slots: 0,
+                    receiver_grow_slots: self.step,
+                    net_exposed_us_saved_per_epoch: gain_us,
+                });
+                continue;
+            }
             let mut best_d = None;
             let mut best_d_loss = f64::INFINITY;
             for (l, &used) in used_layer.iter().enumerate() {
@@ -449,12 +557,8 @@ impl OnlineShadowCapacityTracker {
                     continue;
                 }
                 let rb = self.record_bytes[l];
-                let min_shrink_slots = if need_freed == 0 {
-                    0
-                } else {
-                    let raw = need_freed.div_ceil(rb) as usize;
-                    raw.div_ceil(self.step) * self.step
-                };
+                let raw = need_freed.div_ceil(rb) as usize;
+                let min_shrink_slots = raw.div_ceil(self.step) * self.step;
                 if min_shrink_slots == 0 || self.alloc_slots[l] < self.min_slots + min_shrink_slots
                 {
                     continue;
@@ -844,5 +948,87 @@ mod tests {
                 "{label}: outer_avg ({outer_avg}) should exceed mid_avg ({mid_avg})"
             );
         }
+    }
+
+    #[test]
+    fn step1_solver_packs_within_one_record_and_shadow_tracker_grows_into_free_budget() {
+        let record_bytes = vec![
+            1_510_400u64,
+            1_971_200,
+            2_176_000,
+            2_662_400,
+            4_423_680,
+            6_451_200,
+        ];
+        let cost = ReloadCostModel::new(25.0, 1).expect("cost");
+        let step = 16;
+        let min_slots = 16;
+        let max_slots = 144;
+        let grid_len = (max_slots - min_slots) / step + 1;
+        let exposed_us: Vec<Vec<f64>> = (0..record_bytes.len())
+            .map(|l| {
+                let knee = if l < 2 { 112.0 } else { 48.0 };
+                (0..grid_len)
+                    .map(|i| {
+                        let c = min_slots + i * step;
+                        let rem = ((knee - c as f64).max(0.0) / knee).powi(2) * 100.0;
+                        rem * cost.reload_us(record_bytes[l])
+                    })
+                    .collect()
+            })
+            .collect();
+        let curves = LayerResponseCurves {
+            experts: 256,
+            step,
+            min_slots,
+            max_slots,
+            record_bytes: record_bytes.clone(),
+            exposed_us,
+        };
+        let budget = LayerCapacityPlan::bytes_for(&[64; 6], &record_bytes).unwrap();
+        let tight = solve_static_marginal_per_byte_step1(&curves, budget, 0.25).expect("step1");
+        let exact = LayerCapacityPlan::bytes_for(&tight.layer_slots, &record_bytes).unwrap();
+        assert_eq!(exact, tight.total_vram_bytes);
+        assert!(exact <= budget);
+        let min_rb = *record_bytes.iter().min().unwrap();
+        assert!(
+            budget - exact < min_rb,
+            "step=1 left {} B >= min record {min_rb} B",
+            budget - exact
+        );
+
+        // OnlineShadowCapacityTracker free-budget growth (Reviewer 2 condition #4):
+        // initial budget leaves 20 MiB unused, so layer 0 grows without shrinking any donor.
+        let rb = vec![2_000_000u64; 4];
+        let initial = vec![24usize; 4];
+        let base_bytes = LayerCapacityPlan::bytes_for(&initial, &rb).unwrap();
+        let mut tracker = OnlineShadowCapacityTracker::new(
+            64,
+            8,
+            56,
+            8,
+            initial,
+            rb,
+            base_bytes + 20_000_000,
+            cost,
+            32,
+            50.0,
+        )
+        .expect("tracker");
+        for t in 0..32 {
+            let wide = [((t * 2) % 32) as u16, ((t * 2 + 1) % 32) as u16];
+            let narrow = [(t % 8) as u16, ((t + 1) % 8) as u16];
+            tracker.observe_layer(0, &wide, true);
+            for l in 1..4 {
+                tracker.observe_layer(l, &narrow, true);
+            }
+        }
+        let shifts = tracker.maybe_plan_epoch_shifts(2);
+        assert_eq!(shifts.len(), 1);
+        assert_eq!(shifts[0].receiver_layer, 0);
+        assert_eq!(shifts[0].donor_shrink_slots, 0);
+        assert_eq!(shifts[0].receiver_grow_slots, 8);
+        assert_eq!(tracker.alloc_slots(), &[32, 24, 24, 24]);
+        assert!(tracker.used_bytes() <= base_bytes + 20_000_000);
     }
 }

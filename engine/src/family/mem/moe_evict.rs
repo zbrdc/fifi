@@ -22,6 +22,7 @@
 use std::time::Instant;
 
 use crate::EngError;
+use crate::family::expert_bank::HeterogeneousBankGeometry;
 use crate::family::mem::moe_heat::{MoeHeatEpochTracker, MoeHeatGeometry};
 use crate::family::mem::resource_cost::{
     ColdReloadRequest, ContentionState, CostShadowAuditor, ExpertReplacementRequest, HardwareClass,
@@ -3872,6 +3873,148 @@ impl MoeEvictController {
             self.projected_decode_reload_us_per_tok = plan.projected_decode_reload_us_per_tok;
             self.projected_prefill_bytes_per_k_tok = plan.projected_prefill_bytes_per_k_tok;
         }
+    }
+
+    /// Exposes this controller's live per-layer resident slot counts and exact per-layer physical
+    /// expert byte sizes through the authoritative shared [`HeterogeneousBankGeometry`] contract.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "shared heterogeneous residency contract for P1")
+    )]
+    pub(crate) fn bank_geometry(&self) -> Result<HeterogeneousBankGeometry, EngError> {
+        let layer_slots: Vec<usize> = self
+            .layer_evicted_count
+            .iter()
+            .map(|&ev| self.geom.experts_per_layer.saturating_sub(ev))
+            .collect();
+        HeterogeneousBankGeometry::new(
+            self.geom.experts_per_layer,
+            self.geom.top_k,
+            layer_slots,
+            self.layer_expert_bytes.clone(),
+        )
+    }
+
+    /// Translates an authoritative [`HeterogeneousBankGeometry`] target into a transactional
+    /// [`EvictPlan`] for [`crate::family::step::expert_store::CompactedExpertStore::apply_plan`],
+    /// reusing the existing shared eviction/restoration machinery without duplicating policy,
+    /// allocation, or `ResourceLedger` ownership.
+    ///
+    /// Layers whose current resident count exceeds `target.layer_slots[l]` evict their coldest
+    /// resident experts (by `heat_scores[l]`, lowest score then highest expert id); layers below
+    /// target restore their hottest evicted experts (highest score then lowest expert id).
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "shared heterogeneous residency contract for P1")
+    )]
+    pub(crate) fn plan_heterogeneous_target(
+        &self,
+        target: &HeterogeneousBankGeometry,
+        heat_scores: Option<&[Vec<f64>]>,
+        epoch: u64,
+    ) -> Result<EvictPlan, EngError> {
+        let layers = self.geom.layers;
+        let experts = self.geom.experts_per_layer;
+        if target.layers() != layers
+            || target.experts != experts
+            || target.top_k != self.geom.top_k
+            || target.layer_record_bytes != self.layer_expert_bytes
+        {
+            return Err(bad_request(format!(
+                "heterogeneous target geometry does not match controller ({layers}L x {experts}E, top_k={})",
+                self.geom.top_k
+            )));
+        }
+        if let Some(scores) = heat_scores
+            && (scores.len() != layers || scores.iter().any(|row| row.len() != experts))
+        {
+            return Err(bad_request(
+                "heterogeneous target heat_scores dimensions do not match controller",
+            ));
+        }
+
+        let mut to_evict = Vec::new();
+        let mut to_restore = Vec::new();
+        let mut gross_evict_bytes = 0u64;
+        let mut restore_bytes = 0u64;
+        let mut resulting_evicted_total = 0usize;
+
+        for layer in 0..layers {
+            let cur_resident = experts.saturating_sub(self.layer_evicted_count[layer]);
+            let want_resident = target.layer_slots[layer];
+            let eb = self.layer_expert_bytes[layer];
+            let base = layer * experts;
+            let score_of = |e: usize| -> f64 {
+                heat_scores
+                    .and_then(|s| s.get(layer))
+                    .and_then(|row| row.get(e))
+                    .copied()
+                    .unwrap_or(0.0)
+            };
+
+            if cur_resident > want_resident {
+                let delta = cur_resident - want_resident;
+                let mut resident: Vec<usize> =
+                    (0..experts).filter(|&e| !self.evicted[base + e]).collect();
+                // Coldest first; tie-break highest expert id first so low-id warm experts stay resident.
+                resident
+                    .sort_by(|&a, &b| score_of(a).total_cmp(&score_of(b)).then_with(|| b.cmp(&a)));
+                for &expert in resident.iter().take(delta) {
+                    to_evict.push(ExpertMigration {
+                        layer,
+                        expert,
+                        bytes: eb,
+                        marginal_decode_us_per_tok_x1000: 0,
+                    });
+                    gross_evict_bytes = gross_evict_bytes.saturating_add(eb);
+                }
+            } else if cur_resident < want_resident {
+                let delta = want_resident - cur_resident;
+                let mut evicted_ids: Vec<usize> =
+                    (0..experts).filter(|&e| self.evicted[base + e]).collect();
+                // Hottest first; tie-break lowest expert id first.
+                evicted_ids
+                    .sort_by(|&a, &b| score_of(b).total_cmp(&score_of(a)).then_with(|| a.cmp(&b)));
+                for &expert in evicted_ids.iter().take(delta) {
+                    to_restore.push(ExpertMigration {
+                        layer,
+                        expert,
+                        bytes: eb,
+                        marginal_decode_us_per_tok_x1000: 0,
+                    });
+                    restore_bytes = restore_bytes.saturating_add(eb);
+                }
+            }
+            resulting_evicted_total += experts.saturating_sub(want_resident);
+        }
+
+        let resulting_gross = self
+            .gross_evicted_bytes
+            .saturating_add(gross_evict_bytes)
+            .saturating_sub(restore_bytes);
+        let resulting_net_reclaimed_bytes = if resulting_evicted_total == 0 {
+            0
+        } else {
+            resulting_gross.saturating_sub(self.cfg.staging_reserve_bytes)
+        };
+        let reason = if to_evict.is_empty() && to_restore.is_empty() {
+            EvictPlanReason::NoPressure
+        } else if !to_evict.is_empty() {
+            EvictPlanReason::PressureEvict
+        } else {
+            EvictPlanReason::SlackRestore
+        };
+        Ok(EvictPlan {
+            reason,
+            epoch,
+            to_evict,
+            to_restore,
+            gross_evict_bytes,
+            restore_bytes,
+            resulting_net_reclaimed_bytes,
+            projected_decode_reload_us_per_tok: self.projected_decode_reload_us_per_tok,
+            projected_prefill_bytes_per_k_tok: self.projected_prefill_bytes_per_k_tok,
+        })
     }
 
     /// Plans zero-net-VRAM in-place expert replacements (`evict_expert` <-> `promote_expert`)
@@ -8203,5 +8346,68 @@ mod tests {
         );
         assert!(plan_cancel.is_none());
         assert_eq!(disp_cancel.reason_str(), "cancelled");
+    }
+
+    #[test]
+    fn moe_evict_controller_bridges_heterogeneous_bank_geometry_across_mixed_precisions() {
+        // Mixed-precision 4-layer routed-MoE model (Q4_K, Q6_K, Q8_0, BF16) with 64 experts, top-8.
+        let layer_bytes = vec![4_423_680u64, 6_451_200, 8_355_840, 15_728_640];
+        let geom = MoeHeatGeometry::with_default_granule(4, 64, 8, 8_739_840, 1024);
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut ctrl =
+            MoeEvictController::with_layer_bytes(geom, cfg, layer_bytes.clone()).unwrap();
+
+        // Initially full residency: bank_geometry reports [64, 64, 64, 64].
+        let full = ctrl.bank_geometry().unwrap();
+        assert_eq!(full.layer_slots, vec![64, 64, 64, 64]);
+        assert_eq!(full.layer_record_bytes, layer_bytes);
+
+        // Apply heterogeneous target [48, 32, 24, 16] with deterministic per-expert heat scores.
+        let target =
+            HeterogeneousBankGeometry::new(64, 8, vec![48, 32, 24, 16], layer_bytes.clone())
+                .unwrap();
+        let scores: Vec<Vec<f64>> = (0..4)
+            .map(|_| (0..64).map(|e| (64 - e) as f64).collect())
+            .collect();
+        let plan = ctrl
+            .plan_heterogeneous_target(&target, Some(&scores), 1)
+            .unwrap();
+        assert_eq!(
+            plan.to_evict.len(),
+            (64 - 48) + (64 - 32) + (64 - 24) + (64 - 16)
+        );
+        assert!(plan.to_restore.is_empty());
+        ctrl.commit_plan(&plan);
+
+        let after = ctrl.bank_geometry().unwrap();
+        assert_eq!(after, target);
+        assert_eq!(
+            after.total_device_bytes().unwrap(),
+            target.total_device_bytes().unwrap()
+        );
+
+        // Bidirectional rebalance: grow layer 3 (16 -> 28) while shrinking layer 0 (48 -> 36).
+        let target2 =
+            HeterogeneousBankGeometry::new(64, 8, vec![36, 32, 24, 28], layer_bytes.clone())
+                .unwrap();
+        let plan2 = ctrl
+            .plan_heterogeneous_target(&target2, Some(&scores), 2)
+            .unwrap();
+        assert_eq!(plan2.to_evict.len(), 12);
+        assert_eq!(plan2.to_restore.len(), 12);
+        ctrl.commit_plan(&plan2);
+        assert_eq!(ctrl.bank_geometry().unwrap(), target2);
+
+        // Mismatched layer record bytes must be refused fail-closed.
+        let bad_target =
+            HeterogeneousBankGeometry::new(64, 8, vec![36, 32, 24, 28], vec![4_423_680u64; 4])
+                .unwrap();
+        assert!(
+            ctrl.plan_heterogeneous_target(&bad_target, None, 3)
+                .is_err()
+        );
     }
 }
