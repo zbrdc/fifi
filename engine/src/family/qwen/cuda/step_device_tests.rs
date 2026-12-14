@@ -3104,14 +3104,16 @@ fn dormant_loopstep_arm_d_exactness_cancellation_and_graph_replay() {
         peer: None,
     };
 
-    let mut arm_b = LoopStep::open_model_with_dormant(
+    // Dormant recall requires unrotated KV. Don't let the dense oracle auto-select
+    // Hadamard on eligible GPUs: that changes quantization before any eviction.
+    let mut arm_b = LoopStep::open_model_with_kv_pair(
         ctx.clone(),
         &loaded,
         &model,
         routing,
         CACHE_ROWS,
-        true,
-        None,
+        crate::family::kv_format::KvPlanePair::INT8_G32,
+        crate::family::kv_format::KvTransformMeta::NONE,
     )
     .unwrap();
     let mut arm_d = LoopStep::open_model_with_dormant(
@@ -3125,6 +3127,8 @@ fn dormant_loopstep_arm_d_exactness_cancellation_and_graph_replay() {
     )
     .unwrap();
 
+    assert_eq!(arm_b.kv_format_label(), arm_d.kv_format_label());
+    assert_eq!(arm_b.kv_transform(), arm_d.kv_transform());
     // 1. Short decode checks CUDA Graph replay in graph-eligible regime (pos < sink + recent).
     for pos in 0..4usize {
         arm_d.decode(row_of(pos), pos).unwrap();
@@ -4739,14 +4743,16 @@ fn loop_step_multi_session_exact_dormant_parity_grow_snapshot_and_drop_cleanup()
     drop(sparse_step);
 
     // 2. Dense vs Exact multi-session LoopStep.
-    let mut dense = LoopStep::open_model_with_dormant(
+    // Dormant recall requires unrotated KV. Don't let the dense oracle auto-select
+    // Hadamard on eligible GPUs: that changes quantization before any eviction.
+    let mut dense = LoopStep::open_model_with_kv_pair(
         ctx.clone(),
         &loaded,
         &model,
         routing,
         CEILING_ROWS,
-        true,
-        None,
+        crate::family::kv_format::KvPlanePair::INT8_G32,
+        crate::family::kv_format::KvTransformMeta::NONE,
     )
     .unwrap();
     let mut exact = LoopStep::open_model_with_dormant(
@@ -4759,6 +4765,8 @@ fn loop_step_multi_session_exact_dormant_parity_grow_snapshot_and_drop_cleanup()
         Some(cfg_exact),
     )
     .unwrap();
+    assert_eq!(dense.kv_format_label(), exact.kv_format_label());
+    assert_eq!(dense.kv_transform(), exact.kv_transform());
     exact.check_sessions().unwrap();
     assert!(exact.can_batch_window());
 
