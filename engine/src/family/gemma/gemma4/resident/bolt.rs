@@ -2583,6 +2583,9 @@ impl Bolt {
         Ok(())
     }
 
+    #[rustfmt::skip]
+    pub(crate) fn score_scratch(&self) -> (usize, Option<&DeviceBuffer>, Option<&DeviceBuffer>) { ((1 + LAYERS * 3) % 4, self.window.as_ref().map(|w| &w.logits.buf), self.gemm.as_ref().map(|g| g.fixup_buf())) }
+
     /// Captures the one-token logits body and replays it once: a capture
     /// records the work without running it, so this step's token is produced
     /// by the first replay. A refusal propagates to the caller, which notes it

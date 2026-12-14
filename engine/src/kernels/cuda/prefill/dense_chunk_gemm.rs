@@ -43,6 +43,11 @@ impl DenseChunkGemm {
         })
     }
 
+    /// Caller-owned stream-K fixup buffer reused by shared batched LM-head scoring.
+    pub(crate) fn fixup_buf(&self) -> &DeviceBuffer {
+        &self.fixup
+    }
+
     /// Quantizes the `m` f32 rows `x` of `weight.k()` values into the universal Q8_1 input of
     /// the [`Self::project`] calls that follow.
     pub(crate) fn input(

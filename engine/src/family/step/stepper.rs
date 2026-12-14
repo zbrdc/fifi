@@ -217,6 +217,68 @@ pub(crate) fn select_largest_scratch_index(sizes: &[usize]) -> Option<usize> {
         .map(|(idx, _)| idx)
 }
 
+/// Binary-searches the exact maximum tile width in `0..=max_b` accepted by `fits`, avoiding
+/// power-of-two halving cliffs (e.g. a 16 MiB buffer at `vocab = 262_144` fits `b = 15 > 8`
+/// rather than dropping to `b = 8`).
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+pub(crate) fn fit_max_tile_rows(max_b: usize, fits: impl Fn(usize) -> bool) -> usize {
+    if max_b == 0 {
+        return 0;
+    }
+    if fits(max_b) {
+        return max_b;
+    }
+    let (mut lo, mut hi) = (0usize, max_b);
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// Validates context span and input vocabulary bounds for a batched compact-scoring request
+/// before advancing device state.
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+pub(crate) fn check_compact_batch_bounds(
+    family: &str,
+    pos: usize,
+    cells: usize,
+    vocab: usize,
+    tokens: &[u32],
+) -> Result<(), EngError> {
+    if tokens.is_empty() {
+        return Err(EngError::BadRequest(format!(
+            "{family}: a feed needs a token"
+        )));
+    }
+    crate::family::step::walk::check_span(family, pos, tokens.len(), cells)?;
+    if let Some(&token) = tokens.iter().find(|&&t| t as usize >= vocab) {
+        return Err(EngError::BadRequest(format!(
+            "{family}: token {token} is outside the vocabulary of {vocab}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates that every selected continuation token sits inside `0..sampler_vocab` before
+/// mutating device KV/recurrent state.
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+pub(crate) fn check_compact_selected(
+    selected: &[u32],
+    sampler_vocab: usize,
+) -> Result<(), EngError> {
+    if let Some(&tok) = selected.iter().find(|&&t| t as usize >= sampler_vocab) {
+        return Err(EngError::BadRequest(format!(
+            "score: selected token {tok} is outside the sampler vocabulary of {sampler_vocab}"
+        )));
+    }
+    Ok(())
+}
+
 /// Environment switch selecting the batched LM-head projection precision for `POST /v1/score`.
 pub(crate) const SCORE_HEAD_PRECISION_ENV: &str = "FIFI_SCORE_HEAD_PRECISION";
 
@@ -553,24 +615,20 @@ pub(crate) fn score_native_head_rows_batched_mode<
     };
     let max_b = m.min(CudaContext::ROW_SCORE_BATCH_MAX);
     let fit_batch = |extra_bytes: usize| -> usize {
-        let mut b = max_b;
-        while b >= 1 {
+        let fits = |cand: usize| -> bool {
             let fit = (|| -> Option<usize> {
-                let norm_span = align_up(b.checked_mul(row_bytes)?)?;
-                let q8_span = align_up(q8_cap_for(b)?)?;
-                let logits_span = b.checked_mul(logits_row_bytes)?;
+                let norm_span = align_up(cand.checked_mul(row_bytes)?)?;
+                let q8_span = align_up(q8_cap_for(cand)?)?;
+                let logits_span = cand.checked_mul(logits_row_bytes)?;
                 compact_span
                     .checked_add(extra_bytes)?
                     .checked_add(norm_span)?
                     .checked_add(q8_span)?
                     .checked_add(logits_span)
             })();
-            if fit.is_some_and(|need| need <= avail) {
-                return b;
-            }
-            b /= 2;
-        }
-        0
+            fit.is_some_and(|need| need <= avail)
+        };
+        fit_max_tile_rows(max_b, fits)
     };
     let b_plain = fit_batch(0);
     if b_plain == 0 {
@@ -946,6 +1004,116 @@ pub(crate) fn compact_row_from_logits(
         runner_up: scored.runner_up,
         margin: scored.margin,
         top: scored.top_logprobs,
+    })
+}
+
+/// Shared multi-chunk driver for `compact_rows_batch` implementations across model families:
+/// validates batch invariants and selected-token bounds before mutating device state, splits
+/// `inputs`/`selected` into pieces of at most `piece` rows, dispatches 1-row tails through
+/// `single_row`, and multi-row chunks through `batch_chunk`.
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+pub(crate) fn score_compact_chunks(
+    inputs: &[u32],
+    selected: &[u32],
+    sampler_vocab: usize,
+    piece: usize,
+    mut single_row: impl FnMut(u32, u32) -> Result<CompactRow, EngError>,
+    mut batch_chunk: impl FnMut(&[u32], &[u32]) -> Result<Vec<CompactRow>, EngError>,
+) -> Result<Option<Vec<CompactRow>>, EngError> {
+    if piece <= 1 || inputs.len() < 2 {
+        return Ok(None);
+    }
+    if inputs.len() != selected.len() {
+        return Err(EngError::BadRequest(format!(
+            "score: input count {} does not match selected count {}",
+            inputs.len(),
+            selected.len()
+        )));
+    }
+    check_compact_selected(selected, sampler_vocab)?;
+    let mut out = Vec::with_capacity(inputs.len());
+    for (in_chunk, sel_chunk) in inputs.chunks(piece).zip(selected.chunks(piece)) {
+        if in_chunk.len() == 1 {
+            out.push(single_row(in_chunk[0], sel_chunk[0])?);
+        } else {
+            out.extend(batch_chunk(in_chunk, sel_chunk)?);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Shared native-head scoring over candidate idle scratch buffers (choosing the widest via
+/// [`select_largest_scratch_index`] with zero extra VRAM). When no candidate buffer fits even a
+/// single batched tile, falls back in place using the caller's existing single-row buffers
+/// (`fallback_norm`, `fallback_q8`, `fallback_logits`) so state already advanced by prefill is
+/// always scored cleanly with matching `softcap`.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn score_native_head_from_candidates(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    hidden: DeviceRange<'_>,
+    (d, eps): (usize, f32),
+    (output_norm, head): (&DeviceBuffer, &crate::kernels::cuda::NativeWeight),
+    scratch_candidates: &[&DeviceBuffer],
+    fixup: Option<&DeviceBuffer>,
+    softcap: Option<f32>,
+    (selected, sampler_vocab): (&[u32], usize),
+    (fallback_norm, fallback_q8, fallback_logits): (&DeviceBuffer, &DeviceBuffer, &DeviceBuffer),
+) -> Result<Vec<CompactRow>, EngError> {
+    use crate::kernels::cuda::resident::{
+        add_rmsnorm_q8::AddNormQ8Call, quantize_q8_1::q8_1_bytes,
+    };
+    let sizes: Vec<usize> = scratch_candidates.iter().map(|b| b.bytes()).collect();
+    if let Some(idx) = select_largest_scratch_index(&sizes) {
+        let scratch = scratch_candidates[idx];
+        let fixup_range = match fixup {
+            Some(buf) => Some(buf.range(0, buf.bytes())?),
+            None => None,
+        };
+        if let Some(batched) = score_native_head_rows_batched(BatchedNativeHead {
+            ctx,
+            stream,
+            hidden,
+            d,
+            eps,
+            output_norm: output_norm.range(0, d * 4)?,
+            head,
+            scratch: scratch.range(0, scratch.bytes())?,
+            fixup: fixup_range,
+            softcap,
+            selected,
+            sampler_vocab,
+        })? {
+            return Ok(batched);
+        }
+    }
+    let vocab = head.n_rows();
+    let row_bytes = d * 4;
+    let q8_bytes = q8_1_bytes(d, 1)
+        .ok_or_else(|| EngError::BadRequest("score: q8 row overflows bytes".into()))?;
+    score_chunk_rows(ctx, stream, selected, sampler_vocab, |row| {
+        let norm_out = fallback_norm.range(0, row_bytes)?;
+        let q8_out = fallback_q8.range(0, q8_bytes)?;
+        let logits_out = fallback_logits.range(0, vocab * 4)?;
+        ctx.add_rmsnorm_q8(
+            stream,
+            AddNormQ8Call {
+                n: d,
+                eps,
+                h: hidden.slice(row * row_bytes, row_bytes)?,
+                delta: None,
+                weight: output_norm.range(0, row_bytes)?,
+                norm_out,
+                q8: q8_out,
+                rows: 1,
+            },
+        )?;
+        ctx.matvec_native_invariant(stream, head, q8_out, logits_out, 1)?;
+        if let Some(cap) = softcap {
+            apply_softcap_batched(ctx, stream, logits_out, vocab, cap)?;
+        }
+        fallback_logits.range(0, sampler_vocab * 4)
     })
 }
 
@@ -2517,6 +2685,120 @@ mod tests {
         });
         let policy = crate::eval::provenance::numerical_policy_from_system_engine(&engine_json);
         assert_eq!(policy["score_head_precision"], "gemm_dq");
+    }
+
+    #[test]
+    fn fit_max_tile_rows_avoids_power_of_two_cliff() {
+        // Bolt geometry: 16 MiB window logits buffer, vocab=262_144 (1 MiB/row), d=2560 -> b=15 > 8.
+        let avail = 16usize << 20;
+        let row_bytes = 2560 * 4;
+        let q8_row = (2560 / 32) * 36;
+        let logits_row = 262_144 * 4;
+        let compact = 64 * 60;
+        let b = fit_max_tile_rows(64, |cand| {
+            compact + cand * (row_bytes + q8_row + logits_row) <= avail
+        });
+        assert_eq!(b, 15);
+        assert_eq!(fit_max_tile_rows(0, |_| true), 0);
+        assert_eq!(fit_max_tile_rows(16, |_| false), 0);
+        assert_eq!(fit_max_tile_rows(16, |_| true), 16);
+    }
+
+    #[test]
+    fn score_compact_chunks_validates_before_mutating_and_dispatches_tails() {
+        let mut touched = 0usize;
+        // Out-of-range selected token in a later chunk must fail BEFORE mutating chunk 0.
+        let err = score_compact_chunks(
+            &[1, 2, 3, 4],
+            &[0, 1, 2, 99],
+            16,
+            2,
+            |_, _| {
+                touched += 1;
+                unreachable!("must not run single_row on invalid selected")
+            },
+            |_, _| {
+                touched += 1;
+                unreachable!("must not run batch_chunk on invalid selected")
+            },
+        )
+        .expect_err("out-of-range selected token must be rejected upfront");
+        assert_eq!(touched, 0);
+        assert!(err.to_string().contains("outside the sampler vocabulary"));
+
+        // Length mismatch rejected upfront.
+        assert!(
+            score_compact_chunks(
+                &[1, 2],
+                &[0],
+                16,
+                2,
+                |_, _| unreachable!(),
+                |_, _| unreachable!()
+            )
+            .is_err()
+        );
+
+        // Piece <= 1 or len < 2 returns Ok(None) so caller falls back to serial compact_row.
+        assert!(
+            score_compact_chunks(
+                &[1],
+                &[0],
+                16,
+                4,
+                |_, _| unreachable!(),
+                |_, _| unreachable!()
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Multi-chunk with 1-row tail routes chunk [0..2), [2..4) to batch and [4] to single_row.
+        let mut events = Vec::new();
+        let make_row = |t: u32| CompactRow {
+            selected_logprob: -(t as f64),
+            entropy: 0.5,
+            top_token: t,
+            top_logprob: -0.1,
+            second_token: t + 1,
+            second_logprob: -0.2,
+            margin: 0.1,
+            rank: 0,
+            logit_norm: 1.0,
+        };
+        let rows = score_compact_chunks(
+            &[10, 11, 12, 13, 14],
+            &[0, 1, 2, 3, 4],
+            16,
+            2,
+            |t, s| {
+                events.push(format!("single:{t}:{s}"));
+                Ok(make_row(t))
+            },
+            |ic, sc| {
+                events.push(format!("batch:{ic:?}:{sc:?}"));
+                Ok(ic.iter().copied().map(make_row).collect())
+            },
+        )
+        .expect("chunks ok")
+        .expect("batched result");
+        assert_eq!(rows.len(), 5);
+        assert_eq!(
+            events,
+            vec![
+                "batch:[10, 11]:[0, 1]",
+                "batch:[12, 13]:[2, 3]",
+                "single:14:4"
+            ]
+        );
+    }
+
+    #[test]
+    fn check_compact_batch_bounds_rejects_empty_span_and_oob_token() {
+        assert!(check_compact_batch_bounds("bolt", 0, 16, 100, &[]).is_err());
+        assert!(check_compact_batch_bounds("bolt", 15, 16, 100, &[1, 2]).is_err());
+        assert!(check_compact_batch_bounds("bolt", 0, 16, 100, &[1, 100]).is_err());
+        check_compact_batch_bounds("bolt", 14, 16, 100, &[0, 99]).expect("in bounds");
     }
 }
 
