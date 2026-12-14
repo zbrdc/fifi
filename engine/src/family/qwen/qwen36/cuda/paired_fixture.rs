@@ -88,7 +88,15 @@ pub(crate) fn plan(dir: &Path, keys: &[String]) -> Result<StartupDemand, EngErro
 
 /// Called only inside the worker's engine thread. As in the served start,
 /// the immutable model objects have process lifetime.
-pub(crate) fn load(dir: &Path) -> Result<(Q36CudaStep, DecodeSession), EngError> {
+pub(crate) fn load(
+    dir: &Path,
+) -> Result<
+    (
+        impl crate::family::executor::ExecutorOps<Session = DecodeSession>,
+        DecodeSession,
+    ),
+    EngError,
+> {
     let rig = Rig::new()?;
     let options = rig_options(CONTEXT);
     let (mut stack, states) = CardStack::paired_fixture(&rig.dims, &options, &rig.shard)?;

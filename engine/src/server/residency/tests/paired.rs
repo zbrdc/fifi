@@ -117,10 +117,10 @@ fn prepare(spec: &ManagedSpec, directory: &Path, pin_limit: u64) -> Result<Candi
     let (tx, replies) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Some(pos) = line.find("PAIRED_JOB ") {
-                if tx.send(line[pos..].to_owned()).is_err() {
-                    break;
-                }
+            if let Some(pos) = line.find("PAIRED_JOB ")
+                && tx.send(line[pos..].to_owned()).is_err()
+            {
+                break;
             }
         }
     });
@@ -256,22 +256,18 @@ fn physical_paired_residency_handoff() {
             ));
             assert!(manager.try_lease_resident("paired").is_none());
         };
-        assert!(
-            prepare(&spec, &ledger, 0)
-                .err()
-                .unwrap()
-                .contains("pin headroom")
-        );
+        let refusal = prepare(&spec, &ledger, 0)
+            .err()
+            .expect("missing pin refusal");
+        assert!(refusal.contains("pin headroom"), "{refusal}");
         unchanged();
-        let limit = 64 << 20;
+        let limit = 192 << 20;
         let mut wrong = spec.clone();
         wrong.model.push_str("-wrong");
-        assert!(
-            prepare(&wrong, &ledger, limit)
-                .err()
-                .unwrap()
-                .contains("wrong model completion")
-        );
+        let refusal = prepare(&wrong, &ledger, limit)
+            .err()
+            .expect("wrong model accepted");
+        assert!(refusal.contains("wrong model completion"), "{refusal}");
         unchanged();
         let candidate = prepare(&spec, &ledger, limit).unwrap();
         let concurrent = manager.try_lease_resident("resident").unwrap();
