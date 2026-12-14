@@ -46,6 +46,13 @@ use crate::family::mem::{
     HOST_LEDGER_VAR, HOST_LEDGER_WORKER_GRANT_ENV, HostFacts, HostLedger, Provenance,
 };
 
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "managed device sets await executor publication")
+)]
+pub(crate) mod device_set;
+
 const MIB_BYTES: u64 = 1024 * 1024;
 
 /// The environment variable a worker reads its API key from: the one

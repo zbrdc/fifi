@@ -3,7 +3,8 @@
 use super::*;
 use crate::family::decode_step::state_layout::StateLayout;
 use crate::family::mem::resource_ledger::{
-    IssuedWorkerGrantGuard, ResourceOwnerId, worker_set::StageDemand,
+    IssuedWorkerGrantGuard, ResourceOwnerId,
+    worker_set::{DeviceSample, StageDemand},
 };
 use crate::family::yarn_policy::YarnPolicy;
 use crate::kernels::cuda::{
@@ -236,6 +237,7 @@ impl StartupDemand {
         &self,
         books: &[(Arc<ResourceLedger>, ResourceOwnerId)],
         pin_limit: u64,
+        sample: impl FnOnce() -> Result<Vec<DeviceSample>, EngError>,
     ) -> Result<Vec<IssuedWorkerGrantGuard>, EngError> {
         if books.len() != self.devices().len() {
             return Err(EngError::MemoryPlan(
@@ -254,6 +256,12 @@ impl StartupDemand {
                 free_floor: device.free_floor,
             })
             .collect::<Vec<_>>();
-        ResourceLedger::try_reserve_worker_set(&stages, 0, self.pinned_bytes(), pin_limit)
+        ResourceLedger::reserve_sampled_worker_set(
+            &stages,
+            0,
+            self.pinned_bytes(),
+            pin_limit,
+            sample,
+        )
     }
 }

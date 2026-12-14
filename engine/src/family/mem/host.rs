@@ -40,6 +40,14 @@ pub(crate) struct HostFacts {
 }
 
 impl HostFacts {
+    /// A per-launch grant book does not own the supervisor's RSS. Leave it in
+    /// observed host usage instead of publishing it once per concurrent launch.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn for_grant_parent(mut self) -> Self {
+        self.process_rss = 0;
+        self
+    }
+
     /// The host facts of this process: `/proc/meminfo` clamped by the process's cgroup tree.
     ///
     /// Every caller reads the host through this one function and gets the same answer for the

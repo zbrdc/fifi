@@ -7,7 +7,6 @@ use crate::family::decode_step::{
     },
     state_layout::StateLayout,
 };
-use crate::family::mem::canonical_gpu_device_key;
 use crate::family::mem::host_ledger::FAIL_PUBLICATION;
 use crate::family::project::cuda::startup::RotaryTables;
 use crate::family::step_dims::KvMode;
@@ -16,7 +15,7 @@ use crate::kernels::cuda::{Admission, CapturePlan, Growth, WorkspaceShape, live_
 use crate::kernels::cuda::{
     CudaContext, device_present, record_device_test_passed, resident::row_scale::RowScaleCall,
 };
-use crate::server::supervisor::WorkerProcess;
+use crate::server::supervisor::{WorkerProcess, device_set::CudaWorkerSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
@@ -459,7 +458,7 @@ fn startup_child(input: &mut impl Iterator<Item = std::io::Result<String>>) {
     assert_eq!(live_device_bytes(), 0);
 }
 
-fn check_startup(keys: &[String; 2], visible: &str) {
+fn check_startup(keys: &[String; 2], parent: &CudaWorkerSet) {
     use crate::family::project::cuda::{
         grant_manifest,
         startup::{StartupCard, StartupDemand},
@@ -529,10 +528,24 @@ fn check_startup(keys: &[String; 2], visible: &str) {
         let s = stage(dir.path(), &keys[i], peak[i] + cards[i].free_floor, 0, pin);
         (s.ledger, s.owner)
     });
-    assert!(demand.reserve(&books[..1], pin).is_err());
+    let sample = || {
+        Ok(books
+            .iter()
+            .zip(keys)
+            .map(|((ledger, _), key)| {
+                let total = ledger.domain_capacity(DiscreteDevice);
+                DeviceSample {
+                    key: key.clone(),
+                    total,
+                    free: total,
+                }
+            })
+            .collect())
+    };
+    assert!(demand.reserve(&books[..1], pin, sample).is_err());
     assert!(
         demand
-            .reserve(&[books[1].clone(), books[0].clone()], pin)
+            .reserve(&[books[1].clone(), books[0].clone()], pin, sample)
             .is_err()
     );
     for (i, domain) in [(0, DiscreteDevice), (1, DiscreteDevice), (0, HostRam)] {
@@ -540,13 +553,13 @@ fn check_startup(keys: &[String; 2], visible: &str) {
         let hold = book
             .try_reserve(*owner, domain, ExecutionWorkspace, 1)
             .unwrap();
-        let err = demand.reserve(&books, pin).unwrap_err();
+        let err = demand.reserve(&books, pin, sample).unwrap_err();
         assert!(err.describe().contains(domain.as_str()), "{err:?}");
         drop(hold);
     }
     assert!(
         demand
-            .reserve(&books, pin - 1)
+            .reserve(&books, pin - 1, sample)
             .unwrap_err()
             .describe()
             .contains("pin headroom")
@@ -554,21 +567,41 @@ fn check_startup(keys: &[String; 2], visible: &str) {
     for (book, _) in &books {
         assert_eq!(book.lock_book().next_grant_id, 1);
     }
-    let grants = demand.reserve(&books, pin).unwrap();
+    let grants = demand.reserve(&books, pin, sample).unwrap();
     for (i, grant) in grants.iter().enumerate() {
         assert_eq!(grant.worker_grant_spec().authorized_bytes[0], peak[i]);
         assert_eq!(books[i].0.domain_headroom(DiscreteDevice), 0);
     }
-    let ids = grants
+    drop(grants);
+    // The exact-limit books above are synthetic. The worker below is funded
+    // independently by the supervisor using a fresh locked hardware sample.
+    let live = tempfile::tempdir().unwrap();
+    let admit = || parent.reserve(&demand, live.path(), pin).unwrap();
+    assert!(parent.reserve(&demand, live.path(), pin - 1).is_err());
+    assert!(
+        admit()
+            .spawn(&mut Command::new(live.path().join("absent")))
+            .is_err()
+    );
+    let failed = admit();
+    FAIL_PUBLICATION.set(1);
+    let result = failed.spawn(Command::new("sleep").arg("60"));
+    assert_eq!(FAIL_PUBLICATION.replace(0), 0);
+    assert!(matches!(result, Err(ref msg) if msg.contains("injected publication failure")));
+    let admitted = admit();
+    // A second launch cannot spend the first launch's pin credit.
+    assert!(parent.reserve(&demand, live.path(), pin).is_err());
+    let ids = admitted
+        .grants()
         .iter()
         .map(|g| (g.parent_instance_id(), g.grant_id()))
         .collect::<Vec<_>>();
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args([TEST, "--ignored", "--test-threads=1", "--nocapture"])
-        .env("CUDA_VISIBLE_DEVICES", visible)
+        .env("CUDA_VISIBLE_DEVICES", "")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
-    let mut process = WorkerProcess::spawn(&mut cmd, grants).unwrap();
+    let mut process = admitted.spawn(&mut cmd).unwrap();
     let worker = &mut process.child;
     let mut stdin = worker.stdin.take().unwrap();
     writeln!(stdin, "startup").unwrap();
@@ -595,7 +628,7 @@ fn check_startup(keys: &[String; 2], visible: &str) {
             device.iter().sum::<u64>()
         );
         let reader = HostPhysicalBridge::new(
-            dir.path().into(),
+            live.path().into(),
             std::process::id(),
             None,
             CrossProcessTopologyKind::Discrete,
@@ -604,6 +637,19 @@ fn check_startup(keys: &[String; 2], visible: &str) {
             .snapshot_peers_locked(&reader.lock_exclusive().unwrap())
             .unwrap();
         for i in 0..2 {
+            let parent = snapshot
+                .peers
+                .iter()
+                .find(|p| p.instance_id == ids[i].0)
+                .unwrap();
+            assert_eq!(parent.device_key.as_ref(), Some(&keys[i]));
+            assert_eq!(parent.state.healthy_backed_bytes, [0; 4]);
+            let parent_pin = if i == 0 { pin } else { 0 };
+            assert_eq!(
+                parent.state.outstanding_credits,
+                [peak[i], parent_pin, 0, 0]
+            );
+            assert_eq!(parent.state.pinned_host_bytes, parent_pin);
             let record = snapshot
                 .peers
                 .iter()
@@ -620,7 +666,11 @@ fn check_startup(keys: &[String; 2], visible: &str) {
     writeln!(stdin, "release").unwrap();
     assert!(worker.wait().unwrap().success());
     drop(process);
-    drop(demand.reserve(&books, pin).unwrap());
+    drop(admit());
+    println!(
+        "PARENT_SETTLED keys={keys:?} locked_resample=true spawn_rollback=true keyed_publication=true"
+    );
+    drop(demand.reserve(&books, pin, sample).unwrap());
     println!(
         "STARTUP_SETTLED keys={keys:?} device={device:?} peak={peak:?} workspace={replacement} old={old} floor=true pin={pin} short=4 q6k=true readmitted=true rotary_parity=true"
     );
@@ -1141,23 +1191,13 @@ fn physical_worker_set_lifecycle() {
     let visible = std::env::var("CUDA_VISIBLE_DEVICES").unwrap();
     let uuids: [&str; 2] = visible.split(',').collect::<Vec<_>>().try_into().unwrap();
     assert_ne!(uuids[0], uuids[1]);
-    let keys = uuids.map(|uuid| {
-        assert!(uuid.starts_with("GPU-") && uuid.len() == 40);
-        let out = Command::new("nvidia-smi")
-            .args([
-                "-i",
-                uuid,
-                "--query-gpu=uuid,pci.bus_id",
-                "--format=csv,noheader",
-            ])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        let line = String::from_utf8(out.stdout).unwrap();
-        let (got, bus) = line.trim().split_once(',').unwrap();
-        assert_eq!(got, uuid);
-        canonical_gpu_device_key(Some(bus), 0)
-    });
+    let parent = CudaWorkerSet::discover(&[0, 1]).unwrap();
+    let reverse = CudaWorkerSet::discover(&[1, 0]).unwrap();
+    let keys = [0, 1].map(|i| parent.devices()[i].key.clone());
+    assert_ne!(keys[0], keys[1]);
+    for i in [0, 1] {
+        assert_eq!(reverse.devices()[1 - i].key, keys[i]);
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut stages = [
         stage(dir.path(), &keys[0], 12 * MIB, 8 * MIB, HOST),
@@ -1179,11 +1219,8 @@ fn physical_worker_set_lifecycle() {
         }
     }
     assert!(device_present(TEST));
-    check_startup(&keys, &visible);
-    check_startup(
-        &[keys[1].clone(), keys[0].clone()],
-        &format!("{},{}", uuids[1], uuids[0]),
-    );
+    check_startup(&keys, &parent);
+    check_startup(&[keys[1].clone(), keys[0].clone()], &reverse);
     let demand = transport_admission(8).workspace_bytes().unwrap() + ring_device_bytes();
     for (arm, a, b, page, pin) in [
         ("lead", demand - 1, 6 * MIB, PAGE, PIN),

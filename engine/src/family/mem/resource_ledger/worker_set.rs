@@ -36,6 +36,15 @@ pub(super) struct ClaimedMember {
     host_lead: Option<Arc<ResourceLedger>>,
 }
 
+/// A single parent observation, in planned stage order. Free is driver-reported,
+/// never reconstructed from total minus used (driver reserves are not spendable).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DeviceSample {
+    pub(crate) key: String,
+    pub(crate) total: u64,
+    pub(crate) free: u64,
+}
+
 struct WorkerDevice {
     total: u64,
     free: u64,
@@ -148,18 +157,35 @@ impl ResourceLedger {
             .map_err(|e| refuse(&format!("resident state: {e}")))
     }
 
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "serving still refuses unqualified multi-device plans"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn try_reserve_worker_set(
         stages: &[StageDemand],
         pageable: u64,
         pinned: u64,
         pin_limit: u64,
+    ) -> Result<Vec<IssuedWorkerGrantGuard>, EngError> {
+        Self::reserve_sampled_worker_set(stages, pageable, pinned, pin_limit, || {
+            Ok(stages
+                .iter()
+                .map(|stage| {
+                    let total = stage.ledger.domain_capacity(DiscreteDevice);
+                    DeviceSample {
+                        key: stage.key.clone(),
+                        total,
+                        free: total,
+                    }
+                })
+                .collect())
+        })
+    }
+
+    #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+    pub(crate) fn reserve_sampled_worker_set(
+        stages: &[StageDemand],
+        pageable: u64,
+        pinned: u64,
+        pin_limit: u64,
+        sample: impl FnOnce() -> Result<Vec<DeviceSample>, EngError>,
     ) -> Result<Vec<IssuedWorkerGrantGuard>, EngError> {
         let host = pageable
             .checked_add(pinned)
@@ -198,6 +224,19 @@ impl ResourceLedger {
         }
 
         let lock = bridges[0].lock_exclusive()?;
+        // Sample all cards under the same lock as peer reconciliation. Otherwise a
+        // credit becoming backed could conceal external usage in a stale reading.
+        let devices = sample()?;
+        if devices.len() != stages.len()
+            || devices.iter().zip(stages).any(|(d, s)| {
+                d.key != s.key
+                    || d.total == 0
+                    || d.free > d.total
+                    || d.total != s.ledger.domain_capacity(DiscreteDevice)
+            })
+        {
+            return Err(refuse("missing or changed physical device sample"));
+        }
         let mut books = Vec::new();
         for (stage, bridge) in stages.iter().zip(&bridges) {
             let book = stage.ledger.lock_book();
@@ -230,6 +269,30 @@ impl ResourceLedger {
                     domain,
                     stage.free_floor,
                 );
+                let available_bytes = if domain == DiscreteDevice {
+                    // Only healthy peer backing can overlap measured usage. Unspent
+                    // credits and quarantine must still fit alongside the new grant.
+                    // A fresh parent has no local backing; never credit it on reuse.
+                    let key = bridge.device_key();
+                    let pool = CrossProcessPool::DiscreteDevice;
+                    let backed = peers
+                        .initial_backed_for_reconcile(key, pool)
+                        .saturating_sub(peers.quarantine_total_for_pool(key, pool));
+                    let floor = stage.free_floor.max(peers.device_free_floor(key, &state));
+                    let live = devices[i].free.saturating_add(backed).min(devices[i].total);
+                    available_bytes.min(peers.headroom_for_self(
+                        bridge.instance_id(),
+                        key,
+                        &state,
+                        None,
+                        pool,
+                        live.saturating_sub(floor),
+                        0,
+                        0,
+                    ))
+                } else {
+                    available_bytes
+                };
                 if requested_bytes > available_bytes {
                     let err = ResourceReserveError {
                         owner: stage.owner,
@@ -865,4 +928,70 @@ fn device_set_admission_is_indivisible() {
     assert_eq!(rival[0].ledger.domain_headroom(DiscreteDevice), 30);
     assert_eq!(rival[1].ledger.domain_headroom(DiscreteDevice), 100);
     assert_eq!(rival[1].ledger.domain_headroom(HostRam), 32);
+}
+
+#[test]
+fn parent_sample_serializes_pressure_and_rejects_identity_drift_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = "cuda:pci:0000:01:00.0";
+    let b = "cuda:pci:0000:02:00.0";
+    let mut stages = [
+        stage(dir.path(), a, 100, 20, 32),
+        stage(dir.path(), b, 30, 10, 32),
+    ];
+    stages[1].free_floor = 5;
+    let peer = stage(dir.path(), b, 30, 0, 32);
+    let hold = peer
+        .ledger
+        .try_reserve(peer.owner, DiscreteDevice, ExecutionWorkspace, 8)
+        .unwrap();
+    let sample = |free| {
+        vec![
+            DeviceSample {
+                key: a.into(),
+                total: 100,
+                free: 100,
+            },
+            DeviceSample {
+                key: b.into(),
+                total: 30,
+                free,
+            },
+        ]
+    };
+    let issue = |rows| {
+        ResourceLedger::reserve_sampled_worker_set(&stages, 0, 4, 4, || {
+            let file = std::fs::File::open(dir.path().join(".lock")).unwrap();
+            assert!(matches!(
+                file.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            rows
+        })
+    };
+    assert!(issue(Err(refuse("sample unavailable"))).is_err());
+    for i in 0..6 {
+        let mut rows = sample(23);
+        match i {
+            0 => rows.reverse(),
+            1 => rows.truncate(1),
+            2 => rows[1].total += 1,
+            3 => rows[1].free = 31,
+            4 => rows[1].key = a.into(),
+            _ => rows[1].free -= 1,
+        }
+        assert!(issue(Ok(rows)).is_err());
+        for stage in &stages {
+            let book = stage.ledger.lock_book();
+            assert_eq!(book.next_grant_id, 1);
+            assert!(book.issued_grants.is_empty());
+        }
+    }
+    drop(issue(Ok(sample(23))).unwrap());
+    let backing = hold.commit();
+    assert!(issue(Ok(sample(14))).is_err());
+    drop(issue(Ok(sample(15))).unwrap());
+    drop(backing);
+    assert!(issue(Ok(sample(14))).is_err());
+    drop(issue(Ok(sample(15))).unwrap());
 }
