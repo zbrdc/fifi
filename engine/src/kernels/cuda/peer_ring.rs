@@ -508,9 +508,9 @@ impl Drop for HostStaging {
         CudaContext::retire_after_device_frees(charges);
         tracing::info!(
             operation = "peer_ring_host_staging",
-            stage = "released",
+            stage = "retirement_requested",
             bytes = self.host_bytes,
-            "released peer ring host staging"
+            "requested peer ring host staging retirement"
         );
     }
 }
