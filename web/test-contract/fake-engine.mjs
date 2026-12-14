@@ -107,6 +107,10 @@ export async function startFakeEngine({ contract, key = "fake-key", breakRule = 
         return res.end();
       }
     }
+    // The answer a revoked session cookie gets, with a body the contract does not allow.
+    if (breakRule === "revoked-cookie-malformed" && path === "/v1/models" && req.headers.authorization === undefined && token !== undefined && !sessions.has(token)) {
+      return json(res, 401, { error: "not an object" });
+    }
     if (!authenticated) return refused(res);
 
     if (path === "/v1/chat/completions" && method === "post") {
@@ -153,7 +157,11 @@ export async function startFakeEngine({ contract, key = "fake-key", breakRule = 
       return res.end();
     }
     if (path === "/v1/recent-requests") {
-      if (breakRule === "recent-requests-malformed") return json(res, 200, { requests: "not a list" });
+      // A row of the engine's own, there from the first read, carries a field the contract
+      // does not allow; the rows of the requests made are as they should be.
+      if (breakRule === "recent-requests-malformed") {
+        return json(res, 200, { requests: [{ request_id: "fixture-row", outcome: "done", stream: "not a boolean" }, ...rows.values()] });
+      }
       const out = sample(contract, schemaFor(path, "get", 200));
       out.requests = [...rows.values()];
       return json(res, 200, out);

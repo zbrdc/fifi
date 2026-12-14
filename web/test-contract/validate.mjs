@@ -88,7 +88,9 @@ async function main() {
     results.push({ probe: redact(probe), ok, ...safe });
     const errors = safe.errors ?? [];
     const verdict = ok === null ? "UNEXERCISED" : ok ? "PASS" : "FAIL";
-    console.log(`${verdict}  ${redact(probe)}${errors.length === 0 ? "" : ` :: ${errors.join("; ").slice(0, 400)}`}`);
+    // The whole line goes through the removal, its fixed words with it: a key can be as short
+    // as a word.
+    console.log(redact(`${verdict}  ${probe}${errors.length === 0 ? "" : ` :: ${errors.join("; ").slice(0, 400)}`}`));
   };
 
   const authorized = (extra = {}) => ({ authorization: `Bearer ${key}`, ...extra });
@@ -444,7 +446,11 @@ async function main() {
   // What the cut-off stream and the polls for its row broke, each kind of error once.
   const cutErrors = [];
   const note = (errors) => { for (const error of errors) if (!cutErrors.includes(error)) cutErrors.push(error); };
-  if (cut.status === 200) {
+  if (cut.status === 200 && !isEventStream(cut)) {
+    // A success that is not a stream is an answer like any other: its body is held to the
+    // schema for the content type it came with.
+    note(await notAStream(cut));
+  } else if (cut.status === 200) {
     try {
       for await (const data of events(cut)) {
         if (data === "[DONE]") break;
@@ -493,7 +499,7 @@ async function main() {
     row_fields: row === null ? [] : Object.keys(row).filter((name) => /^[a-z][a-z0-9_]{0,39}$/.test(name)).sort(),
     errors: cancelled === true ? []
       : [...cutErrors.slice(0, 8),
-        ...(cut.status !== 200 ? ["the engine did not answer the stream, so the cut was not exercised"]
+        ...(cut.status !== 200 || !isEventStream(cut) ? ["the engine did not answer the stream, so the cut was not exercised"]
           : !aborted ? ["no text arrived before the stream ended, so the cut was not exercised"]
             : row === null ? ["the recent-request row is missing"]
               : outcomeIsCancelled ? [] : ["the row's outcome is not cancelled"])],
@@ -646,7 +652,7 @@ async function main() {
     const full = resolve(recordPath);
     const text = JSON.stringify({ ...identity, summary, results }, null, 2) + "\n";
     if (holdsKey(text)) {
-      console.error("the record would have held the API key; it was not written");
+      console.error(redact("the record would have held the API key; it was not written"));
       process.exit(2);
     }
     try {
@@ -668,8 +674,9 @@ main().catch((err) => {
   // probes it had already made, and says that the engine was not identified. The record goes
   // through the same removal as everything else, what it is searched for is the same, and a
   // record that cannot be written is reported as that and nothing more.
-  const stopped = redact(String(err?.stack ?? err)).slice(0, 2000);
-  console.error("the contract run stopped: " + stopped);
+  // What is printed goes through the removal as a whole line, like everything else.
+  const stopped = redact("the contract run stopped: " + String(err?.stack ?? err)).slice(0, 2000);
+  console.error(stopped);
   if (recordPath !== undefined && results.length > 0) {
     try {
       const failed = results.filter((result) => result.ok === false);
@@ -685,7 +692,7 @@ main().catch((err) => {
         results,
       })), null, 2) + "\n";
       if (holdsKey(text)) {
-        console.error("the record of the stopped run would have held the API key; it was not written");
+        console.error(redact("the record of the stopped run would have held the API key; it was not written"));
       } else {
         const full = resolve(recordPath);
         mkdirSync(dirname(full), { recursive: true });
@@ -693,7 +700,7 @@ main().catch((err) => {
         console.log(redact(`record of the stopped run written to ${full}`));
       }
     } catch (writeError) {
-      console.error("the record of the stopped run could not be written: " + redact(String(writeError?.message ?? writeError)).slice(0, 400));
+      console.error(redact("the record of the stopped run could not be written: " + String(writeError?.message ?? writeError)).slice(0, 400));
     }
   }
   process.exit(1);

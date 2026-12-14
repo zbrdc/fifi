@@ -129,8 +129,45 @@ test("an engine whose cookie-authenticated models answer breaks the contract is 
 test("an engine whose recent-requests answer breaks the contract is reported wherever it is read", { timeout: 180_000 }, async () => {
   const { status, result } = await check("recent-requests-malformed");
   assert.equal(result("GET /v1/recent-requests")?.ok, false);
-  assert.equal(result(CUT)?.ok, false);
+  const cut = result(CUT);
+  assert.equal(cut?.ok, false);
+  // The row itself is there and says the stream was cancelled: what fails the probe is the
+  // schema of the answer it was found in.
+  assert.equal(cut?.outcome_is_cancelled, true);
+  assert.ok(cut.errors.some((error) => error.includes("stream") && error.includes("boolean")), JSON.stringify(cut.errors));
+  assert.equal(cut.errors.includes("the recent-request row is missing"), false);
   assert.equal(status, 1);
+});
+
+test("an engine whose answer to a revoked session cookie breaks the contract is reported", { timeout: 180_000 }, async () => {
+  const { status, result } = await check("revoked-cookie-malformed");
+  const after = result(AFTER);
+  assert.equal(after?.status, 401);
+  assert.equal(after?.ok, false);
+  assert.ok(after.errors.some((error) => error.includes("expected object")), JSON.stringify(after.errors));
+  assert.equal(result(ALONE)?.ok, true);
+  assert.equal(status, 1);
+});
+
+test("a stopped run whose record cannot be written does not print the key", { timeout: 180_000 }, async () => {
+  // The key is a word of the message itself: only a removal applied to the whole line keeps
+  // it out.
+  const key = "record";
+  const dir = mkdtempSync(join(tmpdir(), "fifi-contract-test-"));
+  writeFileSync(join(dir, "not-a-directory"), "x");
+  const recordPath = join(dir, "not-a-directory", "record.json");
+  const engine = await startFakeEngine({ contract, key, breakRule: "stop-midway" });
+  let run;
+  try {
+    run = await runScript(process.execPath, [script, "--base", `http://127.0.0.1:${engine.port}`, "--key", key, "--binary", process.execPath, "--revision", "fixture", "--record", recordPath], { encoding: "utf8" }).catch((err) => err);
+  } finally {
+    await engine.close();
+  }
+  assert.equal(run.code, 1);
+  const output = (run.stdout ?? "") + (run.stderr ?? "");
+  assert.equal(output.includes(key), false, "the key must not reach the output");
+  assert.match(output, /could not be written/);
+  rmSync(dir, { recursive: true, force: true });
 });
 
 test("an engine that gives no session has its session rules reported as unexercised", { timeout: 180_000 }, async () => {
