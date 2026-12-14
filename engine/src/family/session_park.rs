@@ -5062,11 +5062,15 @@ impl PingPongStaging {
         if slices.is_empty() {
             return Ok(true);
         }
-        let mut pending: [Option<(Vec<(usize, usize, usize)>, Vec<_>)>; 2] = [None, None];
+        type PendingBatchedSlot = (
+            Vec<(usize, usize, usize)>,
+            Vec<crate::kernels::vmm_core::VmmBackingLease>,
+        );
+        let mut pending: [Option<PendingBatchedSlot>; 2] = [None, None];
         let drain_slot = |staging: &mut Self,
                           slot_idx: usize,
                           slices: &mut [(&DeviceBuffer, usize, &mut [u8])],
-                          pending: &mut [Option<(Vec<(usize, usize, usize)>, Vec<_>)>; 2]|
+                          pending: &mut [Option<PendingBatchedSlot>; 2]|
          -> Result<(), EngError> {
             if let Some((entries, leases)) = pending[slot_idx].take() {
                 if let Err(e) = staging.slots[slot_idx].wait(&staging.events[slot_idx]) {
@@ -5453,6 +5457,7 @@ impl PingPongStaging {
     }
 
     /// Writes `src` into `buf` at `offset` via the bounded `<= 4 MiB` ping-pong pinned staging pair.
+    #[cfg(test)]
     pub(crate) fn write_device_chunked(
         &mut self,
         ctx: &CudaContext,
@@ -6463,6 +6468,7 @@ impl SessionParkStore {
 
     /// Saves a [`SemanticGdnAnchor`] with strict 128-token block deduplication across Global
     /// visits (existing uniform-Global helper).
+    #[cfg(test)]
     pub(crate) fn save_anchor_with_blocks(
         &mut self,
         key: &[u32],
@@ -6496,6 +6502,7 @@ impl SessionParkStore {
         )
     }
 
+    #[cfg(test)]
     fn save_anchor_with_hint(
         &mut self,
         key: &[u32],
@@ -10183,11 +10190,7 @@ impl SessionParkStore {
                 )?;
             }
             let mut timings = Vec::with_capacity(loaded.len());
-            let full_blocks = if attend_slots > 0 {
-                loaded.len() / attend_slots
-            } else {
-                0
-            };
+            let full_blocks = loaded.len().checked_div(attend_slots).unwrap_or(0);
             let mut layer_slices: Vec<&[u8]> = Vec::with_capacity(full_blocks);
             for ordinal in 0..attend_slots {
                 let planes = qwen36_plane_offsets(&layout.kv, ordinal)?;
@@ -10852,7 +10855,7 @@ fn read_ring_plane_spans_chunked(
 fn read_ring_kv_block_run_coalesced(
     ctx: &CudaContext,
     stream: &DeviceStream,
-    mut staging: Option<&mut PingPongStaging>,
+    staging: Option<&mut PingPongStaging>,
     visit: &DeviceRingVisit<'_>,
     start_block: usize,
     run_len: usize,
@@ -10862,7 +10865,7 @@ fn read_ring_kv_block_run_coalesced(
     if run_len == 0 {
         return Ok(Some(Vec::new()));
     }
-    let Some(stg) = staging.as_deref_mut() else {
+    let Some(stg) = staging else {
         let mut out = Vec::with_capacity(run_len);
         for b in start_block..start_block + run_len {
             let Some(bytes) = read_ring_kv_spans_chunked(
