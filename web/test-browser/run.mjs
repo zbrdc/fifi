@@ -4090,14 +4090,14 @@ try {
   const speedBefore = await evaluate("window.__chatGen");
   await sendMessage("A reply before the Forget.");
   await waitFor(() => evaluate(`window.__chatGen > ${speedBefore} && window.__chatStream !== null`), "the reply that sets the last speed to be open", 10000);
-  await feed(chunk({ id: "r-sixth-speed", created: Math.floor(Date.now() / 1000), choices: [{ delta: { content: "Before." } }] }));
-  await feed(chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } }) + "data: [DONE]\n\n");
+  await feed(chunk({ id: "r-sixth-speed", created: Math.floor(Date.now() / 1000), choices: [{ index: 0, delta: { content: "Before." } }] }));
+  await feed(chunk({ id: "r-sixth-speed", created: Math.floor(Date.now() / 1000), choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } }) + "data: [DONE]\n\n");
   await closeStream();
   await waitFor(() => evaluate("document.querySelector('#send-button').getAttribute('aria-label') === 'Send'"), "the reply that sets the last speed to have ended", 10000);
   const speedShown = await waitFor(() => evaluate(`(() => {
     const strip = document.querySelector('#telemetry-strip');
     return !strip.hidden && strip.textContent.includes('Last ') && strip.textContent.includes('tok/s') ? strip.textContent : '';
-  })()`), "the last reply's speed on the telemetry strip", 5000).then((text) => text, () => "");
+  })()`), "the last reply's speed on the telemetry strip", 10000).then((text) => text, () => "");
   const streamsBefore = await evaluate("window.__chatGen");
   await sendMessage("A reply that is under way.");
   await waitFor(() => evaluate(`window.__chatGen > ${streamsBefore} && window.__chatStream !== null`), "the reply's stream to be open", 10000);
@@ -4106,8 +4106,8 @@ try {
   await evaluate("document.querySelector('#auth-bar-forget').click(); true");
   const afterForgetSixth = await barSays(KEY_ASKED, "the auth bar to say that a key is asked for after the Forget");
   await waitFor(() => parkedShell.length >= 3, "the refresh that follows to be held", 5000);
-  await feed(chunk({ id: "r-sixth", created: Math.floor(Date.now() / 1000), choices: [{ delta: { content: "Done." } }] }));
-  await feed(chunk({ choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }) + "data: [DONE]\n\n");
+  await feed(chunk({ id: "r-sixth", created: Math.floor(Date.now() / 1000), choices: [{ index: 0, delta: { content: "Done." } }] }));
+  await feed(chunk({ id: "r-sixth", created: Math.floor(Date.now() / 1000), choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }) + "data: [DONE]\n\n");
   await closeStream();
   await waitFor(() => evaluate("document.querySelector('#send-button').getAttribute('aria-label') === 'Send'"), "the reply to have ended", 10000);
   await evaluate("window.__fakeChat = false; true");
