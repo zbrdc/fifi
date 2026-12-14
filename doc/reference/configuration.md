@@ -82,7 +82,7 @@ Options for `qwen3_6_35b_a3b` and `qwen3_8_27b_dense`.
 | `weight_format` | CUDA | `gguf` | Checkpoint format (`gguf` only; `exl3` and other values are refused). |
 | `gguf_sha256` | CUDA GGUF | off | Expected 64-hex-digit SHA-256 of the GGUF file. Refused on MLX. See [content pinning](#gguf-content-pinning-cuda). |
 | `capture` | CUDA | `true` (`false` on tiered/banked) | Run each single-row decode step as a CUDA graph (`false` forces eager launches). Ignored on MLX. |
-| `cuda_devices` | CUDA | `[0]` | Ascending CUDA device indices (at most `4`). Multi-card requires identical compute capability and peer access, and disables `tiered`, `kv_offload_host_bytes`, `capture`, and speculation. |
+| `cuda_devices` | CUDA | `[0]` | Ascending CUDA device indices (at most `4`). Direct multi-card execution requires identical compute capability and peer access, and disables `tiered`, `kv_offload_host_bytes`, `capture`, and speculation. Supervised and residency-managed workers (`host-resource-ownership.md`, "Worker lifetime and queued cancellation") reject multiple devices even when the host ledger is disabled. |
 | `kv_offload_host_bytes` | CUDA | off | Keep the KV cache in host RAM up to this byte cap. See [Host-memory KV cache](#host-memory-kv-cache-cuda). |
 | `kv_cache` | CUDA, MLX | on for CUDA (`$XDG_CACHE_HOME/fifi/kv`) | Disk prefix cache config (`dir`, `quota_bytes`, `enabled`). See [Prefix cache on disk](#prefix-cache-on-disk). |
 | `tiered` | CUDA | off | Keep selected expert slots in VRAM and run remaining experts on CPU. See [Tiered experts](#tiered-experts-cuda). |
