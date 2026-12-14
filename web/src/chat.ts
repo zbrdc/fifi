@@ -49,8 +49,11 @@ export interface ChatHooks {
   onOpenInspector?(field?: InspectorField): void;
   /** The user asked to see the request behind a reply. */
   onInspectRequest?(replyId: string, created: number): void;
-  /** Reported after a completed reply with positive decode speed. */
-  onReplySpeed?(tokPerSec: number): void;
+  /** The page's credential generation when a reply starts; a reply's speed belongs to it. */
+  getCredentialEpoch?(): number;
+  /** Reported after a completed reply with positive decode speed, with the credential
+   *  generation the reply started under. */
+  onReplySpeed?(tokPerSec: number, credentialEpoch: number): void;
 }
 
 const utf8 = new TextEncoder();
@@ -100,6 +103,7 @@ export class ChatView {
   private flushHandle = 0;
   private streamDom: StreamDom | null = null;
   private startedAt = 0;
+  private replyCredentialEpoch = 0;
   private streamChat: ChatRecord | null = null;
   private streamMessage: UiMessage | null = null;
   private toolCalls = new Map<number, { name: string; args: string }>();
@@ -864,6 +868,7 @@ export class ChatView {
     this.streamMessage = assistant;
     this.toolCalls.clear();
     this.startedAt = performance.now();
+    this.replyCredentialEpoch = this.hooks.getCredentialEpoch?.() ?? 0;
     this.updateSendEnabled();
     this.hooks.onBusyChange(true);
     this.hooks.onAnnounce("Answering");
@@ -897,7 +902,7 @@ export class ChatView {
         assistant.usage.completion_tokens > 0 &&
         assistant.durationMs > 0
       ) {
-        this.hooks.onReplySpeed?.((assistant.usage.completion_tokens / assistant.durationMs) * 1000);
+        this.hooks.onReplySpeed?.((assistant.usage.completion_tokens / assistant.durationMs) * 1000, this.replyCredentialEpoch);
       }
       if (dom !== null) dom.meta.textContent = this.buildMeta(assistant).textContent;
       if (!this.deadChats.has(chat.id)) {

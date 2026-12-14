@@ -242,15 +242,16 @@ let sessionModel = false;
 let sessionCookie = null;
 let sessionSerial = 0;
 const SESSION_COOKIE = "fifi_session";
-const acceptedKeys = new Set(["harness-key"]);
+const acceptedKeys = new Set(["harness-key", "harness,key"]);
 // What the engine asks of a request (engine/src/server/router.rs: require_auth,
 // create_web_session and delete_web_session; engine/src/server/web_session.rs:
 // is_loopback_peer, extract_session_cookie and validate_same_origin;
 // engine/src/server/auth.rs: authenticate_bearer). A request is given as the pairs of its
 // headers, its method and the address of the peer it comes from. The browser reports the
-// headers of a request as one value for each name, and Fetch cannot send a header twice: it
-// joins the values with ", ", so an Authorization value is told apart again before it is
-// given here.
+// headers of a request as one value for each name; a value is kept whole even when it holds
+// a comma, because the engine authenticates the complete value after "Bearer " and its
+// configured key may contain a comma. Separate Authorization headers on the wire are given
+// directly to the raw-pair cases below.
 const headerValues = (headers, name) => headers.filter(([given]) => given.toLowerCase() === name).map(([, value]) => value);
 
 const isLoopbackAuthority = (authority) => {
@@ -693,15 +694,13 @@ try {
       const { requestId, request } = msg.params;
       requests.add(request.url);
       const path = new URL(request.url).pathname;
-      // The request as the engine's server is given it: the pairs of its headers, with the
-      // Authorization values the browser joined told apart again, the Host it is asked for
-      // when the browser does not report it, and the loopback address the browser is
-      // connected from.
+      // The request as the engine's server is given it: the pairs of its headers, each
+      // browser-reported value kept as one header (a comma belongs to a bearer key, not to a
+      // second header), the Host it is asked for when the browser does not report it, and
+      // the loopback address the browser is connected from.
       const pairs = [];
       for (const [name, value] of Object.entries(request.headers ?? {})) {
-        const text = String(value);
-        if (name.toLowerCase() === "authorization" && text.includes(",")) for (const part of text.split(",")) pairs.push([name, part.trim()]);
-        else pairs.push([name, text]);
+        pairs.push([name, String(value)]);
       }
       if (headerValues(pairs, "host").length === 0) pairs.push(["Host", new URL(request.url).host]);
       const server = { sessionsEnabled: sessionModel, keys: acceptedKeys, sessionCookie };
@@ -4025,6 +4024,33 @@ try {
   const removalAsks = await barSays("text === 'API key required'", "the auth bar to ask for a key once the removal is confirmed and the server asks for one", 10000);
   check("a notice that a key was removed, which could not be confirmed in the tab's storage, keeps its notice when the session ends at the server, and stops saying that the session is set",
     sessionFourth === "set" && removalOpen !== "" && removalEnded !== "" && removalClosed === "closed" && removalAsks === "API key required", JSON.stringify({ sessionFourth, removalOpen, removalEnded, removalClosed, removalAsks }));
+  // A snapshot opened the bar to ask for a key after the session ended. A key saved in the
+  // About panel while the next probe is held must not leave that old refusal on the bar as
+  // what the new key is answered with.
+  await evaluate("window.location.hash = '#about'; true");
+  await waitFor(() => evaluate("document.querySelector('#view-about').hidden === false && document.querySelector('#about-api-key') !== null"), "the About panel before changing a refused key", 10000);
+  parkProtected = true;
+  await saveInAbout("harness-key");
+  await evaluate("document.dispatchEvent(new Event('visibilitychange')); true");
+  await waitFor(() => parkedShell.length >= 3, "the probes asked for after the About key save to be held", 5000);
+  const aboutKeyHeld = JSON.parse(await evaluate(`(() => {
+    const bar = document.querySelector('#auth-bar');
+    return JSON.stringify({
+      barHidden: bar.hidden,
+      reason: document.querySelector('#auth-bar-reason').textContent,
+      trigger: document.querySelector('#auth-trigger').textContent,
+      picker: [...document.querySelector('#model-picker').options].map((option) => option.textContent),
+    });
+  })()`));
+  parkProtected = false;
+  for (const held of parkedShell.splice(0)) held();
+  const aboutKeyReady = await waitFor(() => evaluate("document.querySelector('#status-label').textContent === 'Ready' ? 'ready' : ''"), "the snapshot after the About key is answered", 10000).then((text) => text, () => "");
+  await evaluate("window.location.hash = ''; true");
+  await waitFor(() => evaluate("document.querySelector('#view-chat').hidden === false"), "the chat view after the About key change", 10000);
+  check("a snapshot-opened request for a key is not left on the bar after a key is saved in the About panel while the new probe is held",
+    removalAsks === "API key required" && aboutKeyHeld.barHidden === true && aboutKeyReady === "ready",
+    JSON.stringify({ removalAsks, aboutKeyHeld, aboutKeyReady }));
+
   // A refresh is under way, and the answers of the probes it asked for with the session open
   // are held, when the bar's own Forget ends the session. What that refresh found is of the
   // state that is over: it is let go, and the page does not say again that the session is
@@ -4061,6 +4087,17 @@ try {
   // active while the refresh that follows is held.
   const sessionSixth = await setSession();
   await evaluate("window.__fakeChat = true; window.__chatStream = null; true");
+  const speedBefore = await evaluate("window.__chatGen");
+  await sendMessage("A reply before the Forget.");
+  await waitFor(() => evaluate(`window.__chatGen > ${speedBefore} && window.__chatStream !== null`), "the reply that sets the last speed to be open", 10000);
+  await feed(chunk({ id: "r-sixth-speed", created: Math.floor(Date.now() / 1000), choices: [{ delta: { content: "Before." } }] }));
+  await feed(chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } }) + "data: [DONE]\n\n");
+  await closeStream();
+  await waitFor(() => evaluate("document.querySelector('#send-button').getAttribute('aria-label') === 'Send'"), "the reply that sets the last speed to have ended", 10000);
+  const speedShown = await waitFor(() => evaluate(`(() => {
+    const strip = document.querySelector('#telemetry-strip');
+    return !strip.hidden && strip.textContent.includes('Last ') && strip.textContent.includes('tok/s') ? strip.textContent : '';
+  })()`), "the last reply's speed on the telemetry strip", 5000).then((text) => text, () => "");
   const streamsBefore = await evaluate("window.__chatGen");
   await sendMessage("A reply that is under way.");
   await waitFor(() => evaluate(`window.__chatGen > ${streamsBefore} && window.__chatStream !== null`), "the reply's stream to be open", 10000);
@@ -4087,7 +4124,7 @@ try {
       trigger: trigger.textContent, forgetHidden: forget.hidden, text: document.querySelector('#auth-bar-reason').textContent,
       pill: document.querySelector('#status-label').textContent,
       picker: [...picker.options].map((option) => option.textContent), pickerDisabled: picker.disabled,
-      strip: strip.hidden ? "" : strip.textContent,
+      strip: strip.hidden ? "" : strip.textContent, stripHidden: strip.hidden,
       version: document.querySelector('#server-version-link').textContent,
       about: serverCard ? serverCard.querySelector('h3 + div').textContent : null,
     });
@@ -4096,11 +4133,19 @@ try {
   await evaluate("document.querySelector('#auth-bar-close').click(); true");
   for (const held of parkedShell.splice(0)) held();
   const refusedSixth = await barSays("text === 'API key required'", "the auth bar to say that a key is required after the refresh that follows", 10000);
-  check("a reply that ends between the bar's own Forget and the answer of the refresh that follows is not taken for the state of the page now: the page does not say again that the session is active, and shows nothing that was answered for it -- not the models, the telemetry or the pill -- and the server's refusal is what it shows",
+  check("a reply that ends between the bar's own Forget and the answer of the refresh that follows is not taken for the state of the page now: the page does not say again that the session is active, and shows nothing that was answered for it -- not the models, the telemetry, the reply speed or the pill -- and the server's refusal is what it shows",
     sessionSixth === "set" && saysActiveSixth !== "" && afterForgetSixth !== "" && betweenSixth.trigger === "API key" && betweenSixth.forgetHidden === true && betweenSixth.text === afterForgetSixth && refusedSixth === "API key required" &&
     betweenSixth.pill === "API key needed" && betweenSixth.picker.length === 1 && betweenSixth.picker[0] === "API key needed" && betweenSixth.pickerDisabled === true &&
-    !betweenSixth.strip.includes("GPU") && !betweenSixth.strip.includes("Prefix") && betweenSixth.version === "About" && (betweenSixth.about === null || betweenSixth.about === "No model list yet."),
-    JSON.stringify({ sessionSixth, saysActiveSixth, afterForgetSixth, betweenSixth, refusedSixth }));
+    speedShown !== "" && betweenSixth.strip === "" && betweenSixth.stripHidden === true && betweenSixth.version === "About" && (betweenSixth.about === null || betweenSixth.about === "No model list yet."),
+    JSON.stringify({ sessionSixth, saysActiveSixth, afterForgetSixth, betweenSixth, speedShown, refusedSixth }));
+  const sessionSixthAfter = await setSession();
+  const sessionSixthAfterStrip = await evaluate(`(() => {
+    const strip = document.querySelector('#telemetry-strip');
+    return strip.hidden ? "" : strip.textContent;
+  })()`);
+  check("a reply speed from a forgotten credential is not shown again when the next session's snapshot answers",
+    sessionSixthAfter === "set" && !sessionSixthAfterStrip.includes("tok/s"),
+    JSON.stringify({ sessionSixthAfter, sessionSixthAfterStrip }));
   // What the server asks of a request, as the engine asks it: a bearer key it does not accept
   // is not helped by a session cookie, more than one Authorization header is refused, and
   // what needs authentication is not answered without it -- the chat, the request board and
@@ -4112,6 +4157,7 @@ try {
     bearer: await ask("/v1/models", "{ headers: { Authorization: 'Bearer harness-key' } }"),
     wrongBearer: await ask("/v1/models", "{ headers: { Authorization: 'Bearer wrong-key' } }"),
     twoHeaders: await ask("/v1/models", "{ headers: [['Authorization', 'Bearer harness-key'], ['Authorization', 'Bearer harness-key']] }"),
+    commaBearer: await ask("/v1/models", "{ headers: { Authorization: 'Bearer harness,key' } }"),
     emptyHeader: await ask("/v1/models", "{ headers: { Authorization: '' } }"),
   };
   sessionCookie = null;
@@ -4123,15 +4169,15 @@ try {
     health: await ask("/health"),
     ready: await ask("/ready"),
   };
-  check("the server asks of every request what the engine asks: a bearer key it does not accept is not helped by a session cookie, an Authorization header that is there but empty is not taken for none, and the chat, the request board and the metrics are not answered without a session or a key",
-    sessionSeventh === "set" && withSession.cookie === 200 && withSession.bearer === 200 && withSession.wrongBearer === 401 && withSession.twoHeaders === 401 && withSession.emptyHeader === 401 &&
+  check("the server asks of every request what the engine asks: a bearer key it does not accept is not helped by a session cookie, an Authorization header that is there but empty is not taken for none, a key containing a comma sent as one header is accepted, and the chat, the request board and the metrics are not answered without a session or a key",
+    sessionSeventh === "set" && withSession.cookie === 200 && withSession.bearer === 200 && withSession.wrongBearer === 401 && withSession.twoHeaders === 401 && withSession.commaBearer === 200 && withSession.emptyHeader === 401 &&
     withoutSession.models === 401 && withoutSession.chat === 401 && withoutSession.rows === 401 && withoutSession.metrics === 401 && withoutSession.health === 200 && withoutSession.ready === 200,
     JSON.stringify({ sessionSeventh, withSession, withoutSession }));
   // The same decisions for what the browser cannot send: two Authorization headers on the
   // wire, a cross-site Sec-Fetch-Site, an Origin of another site, none on a request that
   // changes something, a Host that is not loopback, and a peer that is not loopback. Each is
   // given to the server's own decisions as the pairs of its headers.
-  const known = { sessionsEnabled: true, keys: new Set(["harness-key"]), sessionCookie: "s-known" };
+  const known = { sessionsEnabled: true, keys: new Set(["harness-key", "harness,key"]), sessionCookie: "s-known" };
   const HOST = ["Host", new URL(BASE).host];
   const COOKIE = ["Cookie", `${SESSION_COOKIE}=s-known`];
   const ORIGIN = ["Origin", OWN_ORIGIN];
@@ -4157,6 +4203,7 @@ try {
     ["the session cookie, a change and the page's Origin", "POST", [HOST, COOKIE, ORIGIN, SITE("same-origin")], "127.0.0.1", 200],
     ["the accepted key", "GET", [HOST, AUTH("Bearer harness-key")], "127.0.0.1", 200],
     ["the accepted key, lower case", "GET", [HOST, AUTH("bearer harness-key")], "127.0.0.1", 200],
+    ["the accepted key with a comma, one header", "GET", [HOST, AUTH("Bearer harness,key")], "127.0.0.1", 200],
     ["the accepted key and a cross-site fetch", "GET", [HOST, AUTH("Bearer harness-key"), SITE("cross-site")], "127.0.0.1", 200],
     ["a key the server does not accept and the session cookie", "GET", [HOST, COOKIE, AUTH("Bearer wrong-key")], "127.0.0.1", 401],
     ["an empty Authorization and the session cookie", "GET", [HOST, COOKIE, AUTH("")], "127.0.0.1", 401],
@@ -4167,6 +4214,7 @@ try {
   ];
   const sessionCases = [
     ["a session asked for as the page does", "POST", [HOST, ORIGIN, SITE("same-origin"), AUTH("Bearer harness-key")], "127.0.0.1", 204],
+    ["a session asked for with a key containing a comma", "POST", [HOST, ORIGIN, SITE("same-origin"), AUTH("Bearer harness,key")], "127.0.0.1", 204],
     ["a session asked for without an Origin", "POST", [HOST, SITE("same-origin"), AUTH("Bearer harness-key")], "127.0.0.1", 403],
     ["a session asked for from another site", "POST", [HOST, ORIGIN, SITE("cross-site"), AUTH("Bearer harness-key")], "127.0.0.1", 403],
     ["a session asked for with an Origin of another port", "POST", [HOST, ["Origin", "http://127.0.0.1:1"], SITE("same-origin"), AUTH("Bearer harness-key")], "127.0.0.1", 403],
@@ -4186,7 +4234,7 @@ try {
     ["a session asked for by a server that has none", sessionRefusal("POST", [HOST, ORIGIN, SITE("same-origin"), AUTH("Bearer harness-key")], "127.0.0.1", { ...known, sessionsEnabled: false }) ?? 204, 404],
     ["a session ended by a server that has none", sessionRefusal("DELETE", [HOST, ORIGIN, SITE("same-origin"), COOKIE], "127.0.0.1", { ...known, sessionsEnabled: false }) ?? 204, 404],
   ].filter(([, got, expected]) => got !== expected);
-  check("the server decides a request as the engine does by its headers and its peer, for what the browser cannot send: two Authorization headers on the wire, an empty one, a cross-site Sec-Fetch-Site, an Origin of another site, none on a request that changes something, a Host that is not loopback, and a peer that is not loopback",
+  check("the server decides a request as the engine does by its headers and its peer, for what the browser cannot send: two Authorization headers on the wire, an empty one, a single header carrying a key with a comma, a cross-site Sec-Fetch-Site, an Origin of another site, none on a request that changes something, a Host that is not loopback, and a peer that is not loopback",
     wrong.length === 0, JSON.stringify(wrong));
   sessionModel = false;
   await evaluate("document.querySelector('#auth-bar-close').click(); true");

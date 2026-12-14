@@ -185,6 +185,10 @@ function main(): void {
   /** The timer that reads the tab's storage again while a notice about the key is on screen. */
   let keyPoll: number | undefined;
   let webSessionActive = false;
+  /** The credential generation: incremented whenever the key or session the page asks with
+   *  changes, so a reply that started under an earlier credential cannot set the current
+   *  reply's speed. */
+  let credentialEpoch = 0;
   let lastReplyTokPerSec: number | null = null;
   let streaming = false;
   let latestSnapshot: LiveSnapshot | null = null;
@@ -235,6 +239,10 @@ function main(): void {
   function setWebSessionActive(active: boolean): void {
     if (webSessionActive === active) return;
     webSessionActive = active;
+    if (!active) {
+      credentialEpoch += 1;
+      lastReplyTokPerSec = null;
+    }
     syncAuthControls();
     refreshAuthReason();
   }
@@ -302,6 +310,13 @@ function main(): void {
     if (authOwnChange) return;
     authInput.value = loadApiKey();
     if (authOutcome !== null) closeAuthBar();
+    else if (!authBar.hidden) {
+      // A refusal the old snapshot put on the bar is not kept for a credential that is not
+      // the one it refused. A bar opened by the snapshot closes; one opened by hand says
+      // what is asked for while the new probe is pending.
+      if (!authManualOpen) closeAuthBar();
+      else sayAuthReason(authBarReason());
+    }
   });
 
   function setPill(state: PillState): void {
@@ -335,6 +350,8 @@ function main(): void {
    *  probe made in the place of the one that was under way answers for what the page asks with
    *  now. */
   function forgetCredentials(): void {
+    credentialEpoch += 1;
+    lastReplyTokPerSec = null;
     latestSnapshot = null;
     const keyNeeded = !webSessionActive && loadApiKey() === "";
     const known: LiveSnapshot = { ...EMPTY_SNAPSHOT, healthOk: lastPublic.healthOk, readyOk: lastPublic.readyOk };
@@ -630,7 +647,9 @@ function main(): void {
       },
       onOpenInspector: (field) => inspector.open({ tab: "sampling", focusField: field }),
       onInspectRequest: inspectFromReply,
-      onReplySpeed: (tokPerSec) => {
+      getCredentialEpoch: () => credentialEpoch,
+      onReplySpeed: (tokPerSec, replyEpoch) => {
+        if (replyEpoch !== credentialEpoch) return;
         lastReplyTokPerSec = tokPerSec;
         if (latestSnapshot !== null) renderTelemetryStrip(latestSnapshot);
       },
