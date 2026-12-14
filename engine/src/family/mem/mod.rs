@@ -158,9 +158,9 @@ pub(crate) use host::{HostFacts, Provenance};
     reason = "re-exported for host-ledger worker grants and canonical device keys"
 )]
 pub(crate) use host_ledger::{
-    CrossProcessQuarantineRecord, HOST_LEDGER_STAGE_KEY_ENV, HOST_LEDGER_VAR,
-    HOST_LEDGER_WORKER_GRANT_ENV, HostLedger, WorkerGrantSpec, canonical_gpu_device_key,
-    decode_worker_grant_env,
+    CrossProcessQuarantineRecord, EngineWindowToken, HOST_LEDGER_STAGE_KEY_ENV, HOST_LEDGER_VAR,
+    HOST_LEDGER_WORKER_GRANT_ENV, HostLedger, LoadWindowGuard, WorkerGrantSpec,
+    canonical_gpu_device_key, decode_worker_grant_env,
 };
 
 use std::path::{Path, PathBuf};

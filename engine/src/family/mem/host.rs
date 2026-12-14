@@ -1933,7 +1933,7 @@ mod tests {
         )
         .unwrap();
 
-        crate::family::mem::HostLedger::begin_load();
+        let _load_window = crate::family::mem::HostLedger::begin_load();
         let mut stdin = std::io::stdin().lock();
         println!("LEDGER:ready");
         let mut release = [0u8];
@@ -1946,7 +1946,7 @@ mod tests {
             let mut line = String::new();
             let _ = std::io::BufRead::read_line(&mut stdin, &mut line);
         }
-        crate::family::mem::HostLedger::end_load();
+        drop(_load_window);
     }
 
     /// One spawned child at the barrier: its stdin is the release, its stdout carries the

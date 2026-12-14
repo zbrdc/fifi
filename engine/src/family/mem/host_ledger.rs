@@ -32,11 +32,12 @@
 //! next reader, so a crashed or exited process leaves no stale promise. The window's largest
 //! admitted figure stands for the plan because the plan's parts are admitted again inside it.
 //! The window opens before the starter runs and closes when the load ends on whichever thread
-//! runs it: a planned engine spawns its load on the engine thread and its starter returns at
-//! once, so the engine thread takes the window over
-//! ([`HostLedger::engine_thread_takes_window`]) and closes it
-//! ([`HostLedger::engine_thread_ends`]); a synchronous starter's return closes it
-//! ([`HostLedger::end_load`]).
+//! runs it: each load receives an authoritative window identity (`LoadWindowGuard` on the starter
+//! thread, handed explicitly to a spawned engine thread as an [`EngineWindowToken`] via
+//! [`HostLedger::take_window_for_engine_thread`]). Concurrent loads in the same process maintain
+//! independent commitments aggregated into the pid's promise file; finishing, failing, canceling,
+//! or unwinding one load releases only its own commitment and never disturbs a sibling load or an
+//! unrelated thread.
 //!
 //! `FIFI_HOST_LEDGER` is the tri-state switch, `env_override.unwrap_or(qualified_default)` with
 //! `qualified_default = false` until the two-load race is qualified on a device host: `1` on,
@@ -46,10 +47,11 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
 /// The environment name of the switch.
 pub(crate) const HOST_LEDGER_VAR: &str = "FIFI_HOST_LEDGER";
@@ -931,29 +933,173 @@ pub(crate) struct HostLedger {
     pid: u32,
 }
 
+/// Unique identity of one active load window inside this process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct LoadWindowId(u64);
+
+/// One active load's commitment inside the process-wide authoritative [`HostLedger`] registry.
+#[derive(Clone, Debug)]
+struct WindowEntry {
+    ledger: HostLedger,
+    need: u64,
+    device: u64,
+    /// Bytes reported materialized of this window's need (`#[cfg(test)]` only).
+    #[cfg(test)]
+    materialized: u64,
+}
+
+impl WindowEntry {
+    fn outstanding(&self) -> u64 {
+        let total = self.need.saturating_add(self.device);
+        #[cfg(test)]
+        let total = total.saturating_sub(self.materialized.min(self.need));
+        total
+    }
+}
+
+#[derive(Default)]
+struct ThreadWindow {
+    /// Window currently owned by this thread (not yet closed or handed off).
+    active: Option<LoadWindowId>,
+    /// Most recent window opened by this thread and handed off to a spawned engine thread, kept so
+    /// [`HostLedger::window_open`] on the starter thread reflects whether its handed-off load is
+    /// still active.
+    handed_off: Option<LoadWindowId>,
+}
+
+thread_local! {
+    static THREAD_WINDOW: RefCell<ThreadWindow> = RefCell::new(ThreadWindow::default());
+}
+
 static LEDGER: OnceLock<Option<Arc<HostLedger>>> = OnceLock::new();
-static WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
-/// Whether the open window is the engine thread's to close: set when a starter spawns the
-/// load on the engine thread, cleared when that thread's load ends.
-static WINDOW_ON_ENGINE_THREAD: AtomicBool = AtomicBool::new(false);
-/// The open window's promise file, withdrawn when the window closes.
-static WINDOW_FILE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-/// The open window's need: the largest figure its host admissions asked for.
-static WINDOW_NEED: AtomicU64 = AtomicU64::new(0);
-/// The open window's device figure: the largest plan a unified-memory device admitted. There
-/// the pool is one, so the plan's bytes are a commitment of the same process.
-static WINDOW_DEVICE: AtomicU64 = AtomicU64::new(0);
-/// The bytes the owner has reported materialized of the window's need by the allocation that
-/// materialized them ([`HostLedger::materialized`]): the largest figure reported inside the
-/// window. Test builds only: no production allocation reports inside a load window yet, so a
-/// production promise carries the need in full.
-#[cfg(test)]
-static WINDOW_MATERIALIZED: AtomicU64 = AtomicU64::new(0);
-/// The ledger of the open window, which its allocations' reports publish through.
-static WINDOW_LEDGER: std::sync::Mutex<Option<HostLedger>> = std::sync::Mutex::new(None);
+static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+/// Authoritative per-load window registry for this process. Lock order when combined with
+/// filesystem coordination is strictly `dir_mutex -> flock -> WINDOWS`.
+static WINDOWS: LazyLock<Mutex<BTreeMap<LoadWindowId, WindowEntry>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// RAII guard for a load window opened by [`HostLedger::begin_load`].
+///
+/// If the starter spawns an engine thread that calls [`HostLedger::take_window_for_engine_thread`],
+/// ownership moves into the resulting [`EngineWindowToken`] and dropping this guard leaves the
+/// engine thread's window open. Otherwise (synchronous load, early error, or unwind), dropping this
+/// guard releases only this load's commitment.
+#[must_use = "dropping LoadWindowGuard immediately closes the load window"]
+pub(crate) struct LoadWindowGuard {
+    id: Option<LoadWindowId>,
+    prev_active: Option<LoadWindowId>,
+    /// `LoadWindowGuard` binds to the starter thread's `THREAD_WINDOW`; moving it across threads
+    /// is forbidden at compile time. Transfer to an engine thread goes exclusively through
+    /// [`EngineWindowToken`].
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for LoadWindowGuard {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        let still_owned = THREAD_WINDOW.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.active == Some(id) {
+                slot.active = self.prev_active;
+                true
+            } else {
+                if slot.active.is_none() {
+                    slot.active = self.prev_active;
+                }
+                false
+            }
+        });
+        if still_owned {
+            HostLedger::close_window_by_id(id, "the starter's load call returned");
+        }
+    }
+}
+
+/// Transferable ownership token for a load window handed from a starter thread to its spawned
+/// engine thread via [`HostLedger::take_window_for_engine_thread`].
+///
+/// Moving this token into the spawned thread guarantees:
+/// - unrelated `spawn_engine` callers without an active window receive `None` and never disturb
+///   any other load's window;
+/// - if spawning the thread fails, dropping the token releases only its own window;
+/// - when the engine thread finishes, fails, cancels, or unwinds, dropping the token releases only
+///   its own window and preserves any concurrent sibling load's promise.
+pub(crate) struct EngineWindowToken {
+    id: Option<LoadWindowId>,
+}
+
+impl EngineWindowToken {
+    /// Runs `make` with this load window bound to the current (engine) thread, releasing only this
+    /// window when `make` returns or unwinds.
+    pub(crate) fn run_with<T>(token: Option<Self>, make: impl FnOnce() -> T) -> T {
+        struct Scope {
+            token: Option<EngineWindowToken>,
+            prev_active: Option<LoadWindowId>,
+        }
+        impl Drop for Scope {
+            fn drop(&mut self) {
+                if self.token.is_some() {
+                    THREAD_WINDOW.with(|cell| {
+                        cell.borrow_mut().active = self.prev_active;
+                    });
+                }
+                drop(self.token.take());
+            }
+        }
+        let prev_active = token.as_ref().and_then(|tok| {
+            tok.id.map(|id| {
+                THREAD_WINDOW.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    let prev = slot.active;
+                    slot.active = Some(id);
+                    prev
+                })
+            })
+        });
+        let _scope = Scope {
+            token,
+            prev_active: prev_active.flatten(),
+        };
+        make()
+    }
+}
+
+impl Drop for EngineWindowToken {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            HostLedger::close_window_by_id(
+                id,
+                "the engine thread's load ended, on return or on unwind",
+            );
+        }
+    }
+}
+
+fn current_active_window_id() -> Option<LoadWindowId> {
+    THREAD_WINDOW.with(|cell| cell.borrow().active)
+}
+
+fn aggregate_other_outstanding(
+    windows: &BTreeMap<LoadWindowId, WindowEntry>,
+    exclude: LoadWindowId,
+    directory: &Path,
+    pid: u32,
+) -> (usize, u64) {
+    let mut count = 0usize;
+    let mut total = 0u64;
+    for (&id, entry) in windows {
+        if id != exclude && entry.ledger.directory == directory && entry.ledger.pid == pid {
+            count += 1;
+            total = total.saturating_add(entry.outstanding());
+        }
+    }
+    (count, total)
+}
 
 impl HostLedger {
     fn new(directory: PathBuf, pid: u32) -> Self {
@@ -1078,9 +1224,29 @@ impl HostLedger {
         Self::here().is_some()
     }
 
-    /// Whether the load window is open in this process.
+    /// Whether the current thread's load window (active or handed off to its spawned engine
+    /// thread) is still open.
     pub(crate) fn window_open() -> bool {
-        WINDOW_OPEN.load(Ordering::SeqCst)
+        let candidate = THREAD_WINDOW.with(|cell| {
+            let slot = cell.borrow();
+            slot.active.or(slot.handed_off)
+        });
+        let Some(id) = candidate else {
+            return false;
+        };
+        let open = WINDOWS
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains_key(&id);
+        if !open {
+            THREAD_WINDOW.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.handed_off == Some(id) {
+                    slot.handed_off = None;
+                }
+            });
+        }
+        open
     }
 
     /// The bytes the other live processes have promised: the figures of every file but this
@@ -1125,74 +1291,96 @@ impl HostLedger {
         }
     }
 
-    /// Opens the load window of this process: from here to [`HostLedger::end_load`], an
-    /// admission that passes promises its figure to the other processes.
-    pub(crate) fn begin_load() {
-        if let Some(ledger) = Self::here() {
-            ledger.open_window();
+    /// Opens a per-load window bound to the current thread and returns an RAII guard that releases
+    /// only this load's commitment unless ownership is transferred to a spawned engine thread via
+    /// [`HostLedger::take_window_for_engine_thread`].
+    pub(crate) fn begin_load() -> LoadWindowGuard {
+        match Self::here() {
+            Some(ledger) => ledger.open_window_guard(),
+            None => LoadWindowGuard {
+                id: None,
+                prev_active: None,
+                _not_send: std::marker::PhantomData,
+            },
         }
     }
 
-    /// Closes the load window and withdraws this process's promise: its allocation is complete
-    /// and the host figures carry it from now on. A load that runs on the engine thread keeps
-    /// the window open here ([`HostLedger::engine_thread_takes_window`]); that thread closes it.
+    /// Closes the load window currently owned by this thread and withdraws only its commitment.
+    /// A window already transferred to a spawned engine thread via
+    /// [`HostLedger::take_window_for_engine_thread`] is not affected.
+    #[cfg(test)]
     pub(crate) fn end_load() {
-        if WINDOW_ON_ENGINE_THREAD.load(Ordering::SeqCst) {
-            return;
-        }
-        Self::close_process_window("the starter's load call returned");
-    }
-
-    /// Hands the open window to the engine thread that runs the load: the planned engines spawn
-    /// the load on their thread and the starter returns before it ends, so the starter's return
-    /// must not close the window. Nothing changes when no window is open.
-    pub(crate) fn engine_thread_takes_window() {
-        if Self::window_open() {
-            WINDOW_ON_ENGINE_THREAD.store(true, Ordering::SeqCst);
+        let id = THREAD_WINDOW.with(|cell| cell.borrow_mut().active.take());
+        if let Some(id) = id {
+            Self::close_window_by_id(id, "the starter's load call returned");
         }
     }
 
-    /// The engine thread's load ended, ready or failed: the window closes and the promise is
-    /// withdrawn.
-    pub(crate) fn engine_thread_ends() {
-        if WINDOW_ON_ENGINE_THREAD.swap(false, Ordering::SeqCst) {
-            Self::close_process_window("the engine thread's load ended, on return or on unwind");
-        }
+    /// Transfers the current thread's active load window into an [`EngineWindowToken`] to be moved
+    /// into a spawned engine thread. Returns `None` if the current thread does not own an open
+    /// load window, leaving every other thread's or engine's window untouched.
+    pub(crate) fn take_window_for_engine_thread() -> Option<EngineWindowToken> {
+        THREAD_WINDOW.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let id = slot.active.take()?;
+            slot.handed_off = Some(id);
+            Some(EngineWindowToken { id: Some(id) })
+        })
     }
 
-    /// Closes this process's window and withdraws its promise, leaving one line that names the
-    /// release as the owner's own; a reader's removal of a dead process's file
-    /// ([`HostLedger::others_promised`]) names itself differently, so a run shows which
-    /// mechanism released a commitment.
-    fn close_process_window(reason: &str) {
-        WINDOW_OPEN.store(false, Ordering::SeqCst);
-        *WINDOW_LEDGER
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = None;
-        let file = WINDOW_FILE
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take();
-        let Some(file) = file else {
+    /// Releases only `id` from the process window registry and republishes (or removes, if none
+    /// remain) the pid's promise file under the authoritative `dir_mutex -> flock -> WINDOWS`
+    /// lock order.
+    fn close_window_by_id(id: LoadWindowId, reason: &str) {
+        let ledger = {
+            let windows = WINDOWS.lock().unwrap_or_else(|poison| poison.into_inner());
+            windows.get(&id).map(|entry| entry.ledger.clone())
+        };
+        let Some(ledger) = ledger else {
             return;
         };
-        let need = WINDOW_NEED.load(Ordering::SeqCst);
-        let device = WINDOW_DEVICE.load(Ordering::SeqCst);
+        let mutex = dir_mutex_for(&ledger.directory);
+        let _dir_guard = mutex.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _flock = ledger.lock();
+        let mut windows = WINDOWS.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(removed) = windows.remove(&id) else {
+            return;
+        };
+        let (remaining_count, remaining_outstanding) = aggregate_other_outstanding(
+            &windows,
+            id,
+            &removed.ledger.directory,
+            removed.ledger.pid,
+        );
+        let need = removed.need;
+        let device = removed.device;
         let released = if need == 0 && device == 0 {
             "closed its load window with no promise".to_string()
         } else {
             #[cfg(test)]
-            let materialized = Self::materialized_of_window();
+            let materialized = removed.materialized.min(need);
             #[cfg(not(test))]
             let materialized = 0;
             format!(
                 "withdrew its promise of {need} bytes ({materialized} materialized, {device} on the device)"
             )
         };
-        if std::fs::remove_file(&file).is_ok() {
+        if remaining_count > 0 {
+            if remaining_outstanding > 0 {
+                let _ = removed
+                    .ledger
+                    .write_promise_file(remaining_outstanding, "concurrent load");
+            } else {
+                let _ = std::fs::remove_file(removed.ledger.file_of(removed.ledger.pid));
+            }
+            eprintln!(
+                "host ledger: pid {} window {} {released}; {remaining_outstanding} bytes remain across {remaining_count} concurrent load(s) ({reason})",
+                removed.ledger.pid, id.0
+            );
+        } else if std::fs::remove_file(removed.ledger.file_of(removed.ledger.pid)).is_ok() {
             eprintln!(
                 "host ledger: pid {} {released} ({reason})",
-                std::process::id()
+                removed.ledger.pid
             );
         }
     }
@@ -1223,21 +1411,35 @@ impl HostLedger {
         let _ = self.try_promise_for(stage_key, required, what);
     }
 
-    /// Fail-closed variant of [`Self::promise_for`]: publishes the updated window figure to disk
-    /// before advancing `WINDOW_NEED`, returning `EngError::MemoryPlan` on write or rename failure.
+    /// Fail-closed variant of [`Self::promise_for`]: publishes the updated aggregate figure to disk
+    /// before advancing this window's `need`, returning `EngError::MemoryPlan` on write or rename
+    /// failure.
     fn try_promise_for(
         &self,
         stage_key: Option<&str>,
         required: u64,
         what: &str,
     ) -> Result<(), crate::EngError> {
-        if !Self::window_open() {
+        let Some(id) = current_active_window_id() else {
             return Ok(());
+        };
+        let mut windows = WINDOWS.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(entry) = windows.get(&id) else {
+            return Ok(());
+        };
+        let next_need = entry.need.max(required);
+        let candidate_self = {
+            let total = next_need.saturating_add(entry.device);
+            #[cfg(test)]
+            let total = total.saturating_sub(entry.materialized.min(entry.need));
+            total
+        };
+        let (_, other_outstanding) =
+            aggregate_other_outstanding(&windows, id, &self.directory, self.pid);
+        self.write_promise_file(candidate_self.saturating_add(other_outstanding), what)?;
+        if let Some(entry) = windows.get_mut(&id) {
+            entry.need = next_need;
         }
-        let next_need = WINDOW_NEED.load(Ordering::SeqCst).max(required);
-        let device = WINDOW_DEVICE.load(Ordering::SeqCst);
-        self.try_publish_values(next_need, device, what)?;
-        WINDOW_NEED.fetch_max(required, Ordering::SeqCst);
         if let Some(key) = stage_key {
             self.clear_stage_digest_in_dir(&stage_key_digest(key));
         }
@@ -1250,96 +1452,102 @@ impl HostLedger {
         let _ = self.try_device(required, what);
     }
 
-    /// Fail-closed variant of [`Self::device`]: publishes the updated window figure to disk before
-    /// advancing `WINDOW_DEVICE`.
+    /// Fail-closed variant of [`Self::device`]: publishes the updated aggregate figure to disk
+    /// before advancing this window's `device`.
     fn try_device(&self, required: u64, what: &str) -> Result<(), crate::EngError> {
-        let need = WINDOW_NEED.load(Ordering::SeqCst);
-        let next_device = WINDOW_DEVICE.load(Ordering::SeqCst).max(required);
-        self.try_publish_values(need, next_device, what)?;
-        WINDOW_DEVICE.fetch_max(required, Ordering::SeqCst);
+        let Some(id) = current_active_window_id() else {
+            return Ok(());
+        };
+        let mut windows = WINDOWS.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(entry) = windows.get(&id) else {
+            return Ok(());
+        };
+        let next_device = entry.device.max(required);
+        let candidate_self = {
+            let total = entry.need.saturating_add(next_device);
+            #[cfg(test)]
+            let total = total.saturating_sub(entry.materialized.min(entry.need));
+            total
+        };
+        let (_, other_outstanding) =
+            aggregate_other_outstanding(&windows, id, &self.directory, self.pid);
+        self.write_promise_file(candidate_self.saturating_add(other_outstanding), what)?;
+        if let Some(entry) = windows.get_mut(&id) {
+            entry.device = next_device;
+        }
         Ok(())
     }
 
-    /// The bytes the owner has materialized of the window's need: what its allocations
-    /// reported, capped at the need; 0 outside a window. A later check of the same need counts
-    /// these bytes as taken already. Test builds only.
+    /// Current thread's active window `need`, 0 when no window is active.
     #[cfg(test)]
-    pub(crate) fn own_materialized_bytes() -> u64 {
-        if !Self::window_open() {
+    fn current_window_need() -> u64 {
+        let Some(id) = current_active_window_id() else {
             return 0;
-        }
-        Self::materialized_of_window()
-    }
-
-    #[cfg(test)]
-    fn materialized_of_window() -> u64 {
-        WINDOW_MATERIALIZED
-            .load(Ordering::SeqCst)
-            .min(WINDOW_NEED.load(Ordering::SeqCst))
-    }
-
-    /// Reports the bytes an allocation of the open window's need has materialized: the owner's
-    /// later checks of that need count them as taken, and its promise file carries the smaller
-    /// outstanding figure. The report must follow the allocation: a report before it credits the
-    /// need's first admission with bytes still free (measured 2026-12-04: two Inkling loads
-    /// admitted where one fits). The resident set cannot stand in for this figure: it also
-    /// grows by the owner's reads of bytes that are not the need, and crediting those would
-    /// under-reserve the need's own allocation. Nothing changes outside a window. Test builds
-    /// only: the credit waits for its first production caller, an allocation that reports
-    /// after it has taken the bytes (the withdrawn hook of 2026-12-04 reported before the
-    /// state's admission and admitted two loads where one fits).
-    #[cfg(test)]
-    pub(crate) fn materialized(bytes: u64, what: &'static str) {
-        if !Self::window_open() {
-            return;
-        }
-        WINDOW_MATERIALIZED.fetch_max(bytes, Ordering::SeqCst);
-        let ledger = WINDOW_LEDGER
+        };
+        WINDOWS
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
-        if let Some(ledger) = ledger {
-            let _ = ledger.try_admission_with(|| {
-                ledger.publish(what);
-                Ok(())
-            });
-        }
+            .get(&id)
+            .map_or(0, |entry| entry.need)
     }
 
-    /// Joins a device plan's bytes to the open window's promise: on a unified-memory device the
-    /// pool is one, so the next host admission of another process subtracts them. Fails closed
-    /// when the promise file cannot be published while a ledger and open window are active.
+    /// The bytes the current thread's load window has materialized of its need: what its
+    /// allocations reported, capped at the need; 0 outside a window. A later check of the same
+    /// need counts these bytes as taken already. Test builds only.
+    #[cfg(test)]
+    pub(crate) fn own_materialized_bytes() -> u64 {
+        let Some(id) = current_active_window_id() else {
+            return 0;
+        };
+        WINDOWS
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&id)
+            .map_or(0, |entry| entry.materialized.min(entry.need))
+    }
+
+    /// Reports the bytes an allocation of the current thread's open window has materialized.
+    /// Nothing changes outside an active window on the current thread. Test builds only.
+    #[cfg(test)]
+    pub(crate) fn materialized(bytes: u64, what: &'static str) {
+        let Some(id) = current_active_window_id() else {
+            return;
+        };
+        let ledger = {
+            let mut windows = WINDOWS.lock().unwrap_or_else(|poison| poison.into_inner());
+            let Some(entry) = windows.get_mut(&id) else {
+                return;
+            };
+            entry.materialized = entry.materialized.max(bytes);
+            entry.ledger.clone()
+        };
+        let _ = ledger.try_admission_with(|| {
+            let windows = WINDOWS.lock().unwrap_or_else(|poison| poison.into_inner());
+            let Some(entry) = windows.get(&id) else {
+                return Ok(());
+            };
+            let (_, other_outstanding) =
+                aggregate_other_outstanding(&windows, id, &ledger.directory, ledger.pid);
+            let _ = ledger
+                .write_promise_file(entry.outstanding().saturating_add(other_outstanding), what);
+            Ok(())
+        });
+    }
+
+    /// Joins a device plan's bytes to the current thread's open window promise: on a
+    /// unified-memory device the pool is one, so the next host admission of another process
+    /// subtracts them. Fails closed when the promise file cannot be published while a ledger and
+    /// open window are active.
     pub(crate) fn try_record_device(required: u64, what: &str) -> Result<(), crate::EngError> {
         if let Some(ledger) = Self::here()
-            && Self::window_open()
+            && current_active_window_id().is_some()
         {
             ledger.try_device(required, what)?;
         }
         Ok(())
     }
 
-    /// Writes the window's outstanding reservation: its need and device figure less what the
-    /// owner has materialized of the need. Readers count each byte once, since the materialized
-    /// bytes have already left `MemAvailable` (test builds; a production promise is the need
-    /// in full).
-    #[cfg(test)]
-    fn publish(&self, what: &str) {
-        let _ = self.try_publish_values(
-            WINDOW_NEED.load(Ordering::SeqCst),
-            WINDOW_DEVICE.load(Ordering::SeqCst),
-            what,
-        );
-    }
-
-    fn try_publish_values(
-        &self,
-        need: u64,
-        device: u64,
-        what: &str,
-    ) -> Result<(), crate::EngError> {
-        let outstanding = need.saturating_add(device);
-        #[cfg(test)]
-        let outstanding = outstanding.saturating_sub(Self::materialized_of_window().min(need));
+    fn write_promise_file(&self, outstanding: u64, what: &str) -> Result<(), crate::EngError> {
         std::fs::create_dir_all(&self.directory).map_err(|err| {
             crate::EngError::MemoryPlan(format!(
                 "host ledger: failed to create promise directory {}: {err}",
@@ -1496,23 +1704,54 @@ impl HostLedger {
         self.try_lock().ok()
     }
 
-    fn open_window(&self) {
-        let _ = std::fs::remove_file(self.file_of(self.pid));
-        *WINDOW_FILE
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(self.file_of(self.pid));
-        WINDOW_NEED.store(0, Ordering::SeqCst);
-        WINDOW_DEVICE.store(0, Ordering::SeqCst);
-        #[cfg(test)]
-        WINDOW_MATERIALIZED.store(0, Ordering::SeqCst);
-        *WINDOW_LEDGER
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(self.clone());
-        WINDOW_OPEN.store(true, Ordering::SeqCst);
+    fn open_window_guard(&self) -> LoadWindowGuard {
+        let id = LoadWindowId(NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed));
+        let mutex = dir_mutex_for(&self.directory);
+        let _dir_guard = mutex.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _flock = self.lock();
+        let mut windows = WINDOWS.lock().unwrap_or_else(|poison| poison.into_inner());
+        let (existing_count, _) =
+            aggregate_other_outstanding(&windows, id, &self.directory, self.pid);
+        if existing_count == 0 {
+            let _ = std::fs::remove_file(self.file_of(self.pid));
+        }
+        windows.insert(
+            id,
+            WindowEntry {
+                ledger: self.clone(),
+                need: 0,
+                device: 0,
+                #[cfg(test)]
+                materialized: 0,
+            },
+        );
+        drop(windows);
+        let prev_active = THREAD_WINDOW.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let prev = slot.active.replace(id);
+            slot.handed_off = None;
+            prev
+        });
+        LoadWindowGuard {
+            id: Some(id),
+            prev_active,
+            _not_send: std::marker::PhantomData,
+        }
     }
 
+    #[cfg(test)]
+    fn open_window(&self) {
+        let mut guard = self.open_window_guard();
+        // Legacy test helper keeps the window open until `close_window` or `end_load` runs.
+        guard.id = None;
+    }
+
+    #[cfg(test)]
     fn close_window(&self) {
-        Self::close_process_window("the ledger's window was closed by its holder");
+        let id = THREAD_WINDOW.with(|cell| cell.borrow_mut().active.take());
+        if let Some(id) = id {
+            Self::close_window_by_id(id, "the ledger's window was closed by its holder");
+        }
     }
 
     #[cfg(test)]
@@ -1812,31 +2051,31 @@ mod tests {
 
     #[test]
     fn the_engine_thread_keeps_the_window_open_until_its_load_ends() {
-        let _serialized = TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
         let directory = scratch("engine-thread-window");
         let ledger = HostLedger::new(directory.clone(), std::process::id());
         ledger.open_window();
-        HostLedger::engine_thread_takes_window();
+        let token = HostLedger::take_window_for_engine_thread();
+        assert!(token.is_some(), "open window hands off a token");
         HostLedger::end_load();
         assert!(
             HostLedger::window_open(),
             "the starter returned; the load still runs on the engine thread"
         );
-        HostLedger::engine_thread_ends();
+        drop(token);
         assert!(
             !HostLedger::window_open(),
             "the load ended: the window closed"
         );
-        HostLedger::engine_thread_ends();
-        assert!(!HostLedger::window_open(), "a second end changes nothing");
+        assert!(
+            HostLedger::take_window_for_engine_thread().is_none(),
+            "a second take with no active window returns None"
+        );
         // A synchronous starter: no engine thread took the window, so its return closes it.
         ledger.open_window();
         HostLedger::end_load();
         assert!(!HostLedger::window_open());
         // No window open at the hand-over: the next starter's return stays in charge.
-        HostLedger::engine_thread_takes_window();
+        assert!(HostLedger::take_window_for_engine_thread().is_none());
         ledger.open_window();
         HostLedger::end_load();
         assert!(!HostLedger::window_open());
@@ -1923,6 +2162,260 @@ mod tests {
         );
         drop(engine);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn concurrent_spawned_loads_keep_independent_promises_and_republish_on_partial_release() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = Arc::new(HostLedger::new(
+            dir.path().to_path_buf(),
+            std::process::id(),
+        ));
+        let file = ledger.file_of(ledger.pid);
+
+        // Engine A opens its window and spawns its load thread.
+        let (a_promised_tx, a_promised_rx) = std::sync::mpsc::channel::<()>();
+        let (a_release_tx, a_release_rx) = std::sync::mpsc::channel::<()>();
+        let (a_ended_tx, a_ended_rx) = std::sync::mpsc::channel::<()>();
+        let a_guard = ledger.open_window_guard();
+        let pub_a = Arc::clone(&ledger);
+        let engine_a = crate::sched::worker::spawn_engine_noted::<NothingExec, _>(
+            16,
+            Some(Box::new(move |_| {
+                let _ = a_ended_tx.send(());
+            })),
+            move |_| {
+                pub_a.promise(20 << 30, "engine A");
+                a_promised_tx.send(()).expect("notify A promised");
+                a_release_rx.recv().expect("release A");
+                Ok((NothingExec, ()))
+            },
+        )
+        .expect("spawn engine A");
+        drop(a_guard);
+        a_promised_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("A published");
+        assert_eq!(promised_bytes(&file), Some(20 << 30));
+
+        // Engine B starts concurrently in the same process while Engine A is still loading.
+        let (b_promised_tx, b_promised_rx) = std::sync::mpsc::channel::<()>();
+        let (b_release_tx, b_release_rx) = std::sync::mpsc::channel::<()>();
+        let (b_ended_tx, b_ended_rx) = std::sync::mpsc::channel::<()>();
+        let b_guard = ledger.open_window_guard();
+        let pub_b = Arc::clone(&ledger);
+        let engine_b = crate::sched::worker::spawn_engine_noted::<NothingExec, _>(
+            16,
+            Some(Box::new(move |_| {
+                let _ = b_ended_tx.send(());
+            })),
+            move |_| {
+                pub_b.promise(10 << 30, "engine B");
+                b_promised_tx.send(()).expect("notify B promised");
+                b_release_rx.recv().expect("release B");
+                Ok((NothingExec, ()))
+            },
+        )
+        .expect("spawn engine B");
+        drop(b_guard);
+        b_promised_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("B published");
+        assert_eq!(
+            promised_bytes(&file),
+            Some(30 << 30),
+            "concurrent loads must aggregate commitments rather than clobber each other"
+        );
+
+        // Finishing Engine B must release ONLY Engine B's 10 GiB and leave Engine A's 20 GiB intact.
+        b_release_tx.send(()).expect("release B");
+        b_ended_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("B ended");
+        assert_eq!(
+            promised_bytes(&file),
+            Some(20 << 30),
+            "Engine B finishing must preserve Engine A's live commitment"
+        );
+
+        // Finishing Engine A withdraws the last commitment and removes the pid file.
+        a_release_tx.send(()).expect("release A");
+        a_ended_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("A ended");
+        assert!(
+            !file.exists(),
+            "all concurrent loads ended; promise file must be withdrawn, got {:?}",
+            promised_bytes(&file)
+        );
+        drop(engine_b);
+        drop(engine_a);
+    }
+
+    #[test]
+    fn unrelated_spawn_engine_never_steals_or_closes_an_active_load_window() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = HostLedger::new(dir.path().to_path_buf(), std::process::id());
+        let file = ledger.file_of(ledger.pid);
+        let _guard = ledger.open_window_guard();
+        ledger.promise(16 << 30, "active load");
+        assert!(HostLedger::window_open());
+        assert_eq!(promised_bytes(&file), Some(16 << 30));
+
+        // Spawn an unrelated engine on another thread without opening a HostLedger window.
+        let handle = std::thread::spawn(|| {
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let engine = crate::sched::worker::spawn_engine_noted::<NothingExec, _>(
+                16,
+                Some(Box::new(move |_| {
+                    let _ = done_tx.send(());
+                })),
+                move |_| Ok((NothingExec, ())),
+            )
+            .expect("spawn unrelated engine");
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("unrelated engine ready");
+            drop(engine);
+        });
+        handle.join().expect("unrelated thread joined");
+
+        assert!(
+            HostLedger::window_open(),
+            "unrelated spawn_engine must never close another thread's load window"
+        );
+        assert_eq!(
+            promised_bytes(&file),
+            Some(16 << 30),
+            "unrelated spawn_engine must never withdraw another thread's promise"
+        );
+        drop(_guard);
+        assert!(!HostLedger::window_open());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn failed_or_panicking_engine_load_releases_only_its_own_window() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = Arc::new(HostLedger::new(
+            dir.path().to_path_buf(),
+            std::process::id(),
+        ));
+        let file = ledger.file_of(ledger.pid);
+
+        // Hold an active load window on the main thread (12 GiB).
+        let main_guard = ledger.open_window_guard();
+        ledger.promise(12 << 30, "main load");
+        assert_eq!(promised_bytes(&file), Some(12 << 30));
+
+        // Spawn a sibling load on another thread that promises 8 GiB then panics inside make().
+        let sibling_ledger = Arc::clone(&ledger);
+        let sibling = std::thread::spawn(move || {
+            let (promised_tx, promised_rx) = std::sync::mpsc::channel::<()>();
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            let g = sibling_ledger.open_window_guard();
+            let pub_s = Arc::clone(&sibling_ledger);
+            let engine =
+                crate::sched::worker::spawn_engine_noted::<NothingExec, _>(16, None, move |_| {
+                    pub_s.promise(8 << 30, "panicking sibling");
+                    let _ = promised_tx.send(());
+                    let _ = go_rx.recv();
+                    panic!("simulated load failure");
+                })
+                .expect("spawn panicking sibling");
+            drop(g);
+            promised_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("sibling promised");
+            assert_eq!(
+                promised_bytes(&sibling_ledger.file_of(sibling_ledger.pid)),
+                Some(20 << 30)
+            );
+            let _ = go_tx.send(());
+            // Wait until the engine thread records the panic and closes its window.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while engine.handle().state() == crate::sched::worker::EngineState::Loading
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(!HostLedger::window_open());
+            drop(engine);
+        });
+        sibling.join().expect("sibling thread joined");
+
+        // Main thread's 12 GiB window must still be open and intact.
+        assert!(HostLedger::window_open());
+        assert_eq!(promised_bytes(&file), Some(12 << 30));
+        drop(main_guard);
+        assert!(!HostLedger::window_open());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn load_window_guard_releases_only_its_own_commitment_on_unwind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = Arc::new(HostLedger::new(
+            dir.path().to_path_buf(),
+            std::process::id(),
+        ));
+        let file = ledger.file_of(ledger.pid);
+
+        let outer_guard = ledger.open_window_guard();
+        ledger.promise(5 << 30, "outer load");
+        assert_eq!(promised_bytes(&file), Some(5 << 30));
+
+        let inner_ledger = Arc::clone(&ledger);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _inner = inner_ledger.open_window_guard();
+            inner_ledger.promise(7 << 30, "unwinding starter");
+            assert_eq!(
+                promised_bytes(&inner_ledger.file_of(inner_ledger.pid)),
+                Some(12 << 30)
+            );
+            panic!("starter panic before spawn");
+        }));
+        assert!(res.is_err());
+
+        // Inner guard unwound cleanly; outer guard's 5 GiB commitment stays active.
+        assert!(HostLedger::window_open());
+        assert_eq!(promised_bytes(&file), Some(5 << 30));
+        drop(outer_guard);
+        assert!(!HostLedger::window_open());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn nested_inner_handoff_restores_outer_guard_without_leaking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = HostLedger::new(dir.path().to_path_buf(), std::process::id());
+        let file = ledger.file_of(ledger.pid);
+
+        let outer_guard = ledger.open_window_guard();
+        ledger.promise(5 << 30, "outer load");
+        assert_eq!(promised_bytes(&file), Some(5 << 30));
+
+        // Inner guard hands off to an engine thread token and drops; outer guard must remain
+        // active on this thread and still close cleanly on drop.
+        let inner_token = {
+            let _inner_guard = ledger.open_window_guard();
+            ledger.promise(7 << 30, "inner load");
+            assert_eq!(promised_bytes(&file), Some(12 << 30));
+            HostLedger::take_window_for_engine_thread().expect("inner handoff token")
+        };
+
+        // Outer guard's window is restored as active on this thread while inner token stays open.
+        ledger.promise(6 << 30, "outer load grew");
+        assert_eq!(promised_bytes(&file), Some(13 << 30));
+
+        // Dropping outer guard releases only outer's 6 GiB, leaving inner's 7 GiB intact.
+        drop(outer_guard);
+        assert_eq!(promised_bytes(&file), Some(7 << 30));
+
+        // Dropping inner token withdraws the last commitment and removes the file.
+        drop(inner_token);
+        assert!(!HostLedger::window_open());
+        assert!(!file.exists());
     }
 
     #[test]
@@ -2020,9 +2513,9 @@ mod tests {
             "expected MemoryPlan, got {pub_err:?}"
         );
         assert_eq!(
-            WINDOW_NEED.load(Ordering::SeqCst),
+            HostLedger::current_window_need(),
             0,
-            "failed publish must not advance WINDOW_NEED"
+            "failed publish must not advance the window's need"
         );
         ledger.close_window();
 

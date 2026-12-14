@@ -708,11 +708,13 @@ pub(crate) fn start_one(
         context_limit,
         mut effective,
     } = {
-        // From the first admission of this load to the starter's return, its host promise is
-        // visible to the other fifisrv processes (family/mem/host_ledger.rs).
-        crate::family::mem::HostLedger::begin_load();
+        // From the first admission of this load to the starter's return (or the spawned engine
+        // thread's load completion), its host promise is visible to other fifisrv processes
+        // (family/mem/host_ledger.rs). Dropping `_load_window` releases only this load's window
+        // unless ownership moved into a spawned engine thread.
+        let _load_window = crate::family::mem::HostLedger::begin_load();
         let started = starter(config, prefix_reuse, ready_note);
-        crate::family::mem::HostLedger::end_load();
+        drop(_load_window);
         started.map_err(|error| {
             StartupError(format!(
                 "engine {} failed to start: {}",

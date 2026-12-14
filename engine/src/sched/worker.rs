@@ -905,8 +905,15 @@ where
     let (queue, jobs) = sync_channel(QUEUE_CAPACITY);
     let shared = Arc::new(Shared::new());
     let worker_shared = Arc::clone(&shared);
-    let thread = spawn_engine_thread(move || {
-        run::<E, F>(ready_note, make, &jobs, &worker_shared, prefill_chunk)
+    let thread = spawn_engine_thread(move |window_token| {
+        run::<E, F>(
+            ready_note,
+            make,
+            &jobs,
+            &worker_shared,
+            prefill_chunk,
+            window_token,
+        )
     })
     .map_err(|error| EngError::Backend {
         operation: "engine_spawn",
@@ -918,29 +925,28 @@ where
     })
 }
 
-/// Starts the engine thread of a spawned load. An open host-ledger window
-/// (`family/mem/host_ledger.rs`) becomes the thread's to close when its load ends
-/// ([`load_under_window`]): the starter returns before that.
+/// Starts the engine thread of a spawned load. If the current thread holds an open host-ledger
+/// load window (`family/mem/host_ledger.rs`), ownership transfers into an
+/// [`crate::family::mem::EngineWindowToken`] moved into the spawned thread so
+/// [`load_under_window`] closes only that window on return, error, cancellation, or unwind (and a
+/// spawn error drops the token immediately on the caller thread). Callers without an active window
+/// pass `None` and never disturb any other load's window.
 fn spawn_engine_thread(
-    body: impl FnOnce() + Send + 'static,
+    body: impl FnOnce(Option<crate::family::mem::EngineWindowToken>) + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
-    crate::family::mem::HostLedger::engine_thread_takes_window();
+    let token = crate::family::mem::HostLedger::take_window_for_engine_thread();
     std::thread::Builder::new()
         .name("engine".to_string())
-        .spawn(body)
+        .spawn(move || body(token))
 }
 
-/// Runs the load with the host ledger's window: when the starter handed the window to this
-/// thread, the window closes when the load ends, on return or on unwind.
-fn load_under_window<T>(make: impl FnOnce() -> T) -> T {
-    struct Window;
-    impl Drop for Window {
-        fn drop(&mut self) {
-            crate::family::mem::HostLedger::engine_thread_ends();
-        }
-    }
-    let _window = Window;
-    make()
+/// Runs the load with the host ledger's window token: when the starter handed a window to this
+/// thread, only that window is bound during `make` and closed when `make` returns or unwinds.
+fn load_under_window<T>(
+    token: Option<crate::family::mem::EngineWindowToken>,
+    make: impl FnOnce() -> T,
+) -> T {
+    crate::family::mem::EngineWindowToken::run_with(token, make)
 }
 
 /// One of two concrete [`ExecutorOps`] implementations built on the worker thread after
@@ -973,8 +979,15 @@ where
     let (queue, jobs) = sync_channel(QUEUE_CAPACITY);
     let shared = Arc::new(Shared::new());
     let worker_shared = Arc::clone(&shared);
-    let thread = spawn_engine_thread(move || {
-        run_either::<A, B, F>(ready_note, make, &jobs, &worker_shared, prefill_chunk)
+    let thread = spawn_engine_thread(move |window_token| {
+        run_either::<A, B, F>(
+            ready_note,
+            make,
+            &jobs,
+            &worker_shared,
+            prefill_chunk,
+            window_token,
+        )
     })
     .map_err(|error| EngError::Backend {
         operation: "engine_spawn",
@@ -1051,12 +1064,21 @@ fn run<E, F>(
     jobs: &Receiver<Message>,
     shared: &Shared,
     prefill_chunk: usize,
+    window_token: Option<crate::family::mem::EngineWindowToken>,
 ) where
     E: ExecutorOps,
     F: FnOnce(&Stages<'_>) -> Result<(E, E::Session), EngError>,
 {
     run_guarded(jobs, shared, |current| {
-        work::<E, F>(ready_note, make, jobs, shared, prefill_chunk, current);
+        work::<E, F>(
+            ready_note,
+            make,
+            jobs,
+            shared,
+            prefill_chunk,
+            window_token,
+            current,
+        );
     });
 }
 
@@ -1067,6 +1089,7 @@ fn run_either<A, B, F>(
     jobs: &Receiver<Message>,
     shared: &Shared,
     prefill_chunk: usize,
+    window_token: Option<crate::family::mem::EngineWindowToken>,
 ) where
     A: ExecutorOps,
     B: ExecutorOps,
@@ -1077,7 +1100,7 @@ fn run_either<A, B, F>(
             shared,
             pending_effective: OnceLock::new(),
         };
-        match load_under_window(|| make(&stages)) {
+        match load_under_window(window_token, || make(&stages)) {
             Ok(BuiltExecutor::First(executor, session)) => work_loaded(
                 ready_note,
                 executor,
@@ -1165,6 +1188,7 @@ fn work<E, F>(
     jobs: &Receiver<Message>,
     shared: &Shared,
     prefill_chunk: usize,
+    window_token: Option<crate::family::mem::EngineWindowToken>,
     current: &mut Option<mpsc::Sender<JobEvent>>,
 ) where
     E: ExecutorOps,
@@ -1174,7 +1198,7 @@ fn work<E, F>(
         shared,
         pending_effective: OnceLock::new(),
     };
-    match load_under_window(|| make(&stages)) {
+    match load_under_window(window_token, || make(&stages)) {
         Ok((executor, session)) => work_loaded(
             ready_note,
             executor,
