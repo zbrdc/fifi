@@ -470,12 +470,6 @@ export class ChatView {
     });
   }
 
-  /** A record the page holds now: keep it with every list read still waiting. */
-  private noteHeld(chat: ChatRecord): void {
-    const held = this.runs.get(chat.id)?.chat ?? chat;
-    for (const seen of this.listReads) seen.set(chat.id, held);
-  }
-
   private async addFiles(files: FileList): Promise<void> {
     for (const file of Array.from(files)) {
       if (file.type.startsWith("image/")) {
