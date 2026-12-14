@@ -58,10 +58,11 @@ pub(in crate::server::residency) fn read_receipt(
 fn paired_drain_needs_exact_receipt_and_clean_exit() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("receipt");
-    let id = Some("123:plan");
+    let label = "123:plan";
+    let id = Some(label);
     let clean = || read_receipt(&path, id, Some(0), false);
     assert!(!clean().complete);
-    let line = receipt_line(id.unwrap());
+    let line = receipt_line(label);
     for bad in [
         receipt_line("123:other"),
         line[..line.len() - 1].to_owned(),
