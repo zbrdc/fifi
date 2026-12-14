@@ -1012,17 +1012,15 @@ pub(crate) fn compact_row_from_logits(
 /// `inputs`/`selected` into pieces of at most `piece` rows, dispatches 1-row tails through
 /// `single_row`, and multi-row chunks through `batch_chunk`.
 #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
-pub(crate) fn score_compact_chunks(
+pub(crate) fn score_compact_chunks<S>(
+    state: &mut S,
     inputs: &[u32],
     selected: &[u32],
     sampler_vocab: usize,
     piece: usize,
-    mut single_row: impl FnMut(u32, u32) -> Result<CompactRow, EngError>,
-    mut batch_chunk: impl FnMut(&[u32], &[u32]) -> Result<Vec<CompactRow>, EngError>,
+    mut single_row: impl FnMut(&mut S, u32, u32) -> Result<CompactRow, EngError>,
+    mut batch_chunk: impl FnMut(&mut S, &[u32], &[u32]) -> Result<Vec<CompactRow>, EngError>,
 ) -> Result<Option<Vec<CompactRow>>, EngError> {
-    if piece <= 1 || inputs.len() < 2 {
-        return Ok(None);
-    }
     if inputs.len() != selected.len() {
         return Err(EngError::BadRequest(format!(
             "score: input count {} does not match selected count {}",
@@ -1030,13 +1028,16 @@ pub(crate) fn score_compact_chunks(
             selected.len()
         )));
     }
+    if piece <= 1 || inputs.len() < 2 {
+        return Ok(None);
+    }
     check_compact_selected(selected, sampler_vocab)?;
     let mut out = Vec::with_capacity(inputs.len());
     for (in_chunk, sel_chunk) in inputs.chunks(piece).zip(selected.chunks(piece)) {
         if in_chunk.len() == 1 {
-            out.push(single_row(in_chunk[0], sel_chunk[0])?);
+            out.push(single_row(state, in_chunk[0], sel_chunk[0])?);
         } else {
-            out.extend(batch_chunk(in_chunk, sel_chunk)?);
+            out.extend(batch_chunk(state, in_chunk, sel_chunk)?);
         }
     }
     Ok(Some(out))
@@ -1089,6 +1090,7 @@ pub(crate) fn score_native_head_from_candidates(
         }
     }
     let vocab = head.n_rows();
+    check_compact_vocab(vocab, sampler_vocab)?;
     let row_bytes = d * 4;
     let q8_bytes = q8_1_bytes(d, 1)
         .ok_or_else(|| EngError::BadRequest("score: q8 row overflows bytes".into()))?;
@@ -2689,16 +2691,19 @@ mod tests {
 
     #[test]
     fn fit_max_tile_rows_avoids_power_of_two_cliff() {
-        // Bolt geometry: 16 MiB window logits buffer, vocab=262_144 (1 MiB/row), d=2560 -> b=15 > 8.
-        let avail = 16usize << 20;
+        // 16 MiB scratch at vocab=262_144 (1 MiB/row), d=2560 -> b=15 > 8 (and 8 MiB -> b=7 > 4).
         let row_bytes = 2560 * 4;
         let q8_row = (2560 / 32) * 36;
         let logits_row = 262_144 * 4;
         let compact = 64 * 60;
-        let b = fit_max_tile_rows(64, |cand| {
-            compact + cand * (row_bytes + q8_row + logits_row) <= avail
+        let b16 = fit_max_tile_rows(64, |cand| {
+            compact + cand * (row_bytes + q8_row + logits_row) <= (16usize << 20)
         });
-        assert_eq!(b, 15);
+        assert_eq!(b16, 15);
+        let b8 = fit_max_tile_rows(64, |cand| {
+            compact + cand * (row_bytes + q8_row + logits_row) <= (8usize << 20)
+        });
+        assert_eq!(b8, 7);
         assert_eq!(fit_max_tile_rows(0, |_| true), 0);
         assert_eq!(fit_max_tile_rows(16, |_| false), 0);
         assert_eq!(fit_max_tile_rows(16, |_| true), 16);
@@ -2709,45 +2714,60 @@ mod tests {
         let mut touched = 0usize;
         // Out-of-range selected token in a later chunk must fail BEFORE mutating chunk 0.
         let err = score_compact_chunks(
+            &mut touched,
             &[1, 2, 3, 4],
             &[0, 1, 2, 99],
             16,
             2,
-            |_, _| {
-                touched += 1;
+            |t, _, _| {
+                *t += 1;
                 unreachable!("must not run single_row on invalid selected")
             },
-            |_, _| {
-                touched += 1;
+            |t, _, _| {
+                *t += 1;
                 unreachable!("must not run batch_chunk on invalid selected")
             },
         )
         .expect_err("out-of-range selected token must be rejected upfront");
         assert_eq!(touched, 0);
-        assert!(err.to_string().contains("outside the sampler vocabulary"));
+        assert!(err.describe().contains("outside the sampler vocabulary"));
 
-        // Length mismatch rejected upfront.
+        // Length mismatch rejected upfront even when piece <= 1 or inputs.len() < 2.
         assert!(
             score_compact_chunks(
+                &mut touched,
+                &[1],
+                &[0, 1],
+                16,
+                2,
+                |_, _, _| unreachable!(),
+                |_, _, _| unreachable!()
+            )
+            .is_err()
+        );
+        assert!(
+            score_compact_chunks(
+                &mut touched,
                 &[1, 2],
                 &[0],
                 16,
-                2,
-                |_, _| unreachable!(),
-                |_, _| unreachable!()
+                1,
+                |_, _, _| unreachable!(),
+                |_, _, _| unreachable!()
             )
             .is_err()
         );
 
-        // Piece <= 1 or len < 2 returns Ok(None) so caller falls back to serial compact_row.
+        // Piece <= 1 or len < 2 with equal lengths returns Ok(None) so caller falls back serially.
         assert!(
             score_compact_chunks(
+                &mut touched,
                 &[1],
                 &[0],
                 16,
                 4,
-                |_, _| unreachable!(),
-                |_, _| unreachable!()
+                |_, _, _| unreachable!(),
+                |_, _, _| unreachable!()
             )
             .unwrap()
             .is_none()
@@ -2758,25 +2778,23 @@ mod tests {
         let make_row = |t: u32| CompactRow {
             selected_logprob: -(t as f64),
             entropy: 0.5,
-            top_token: t,
-            top_logprob: -0.1,
-            second_token: t + 1,
-            second_logprob: -0.2,
+            argmax: t,
+            runner_up: t + 1,
             margin: 0.1,
-            rank: 0,
-            logit_norm: 1.0,
+            top: Vec::new(),
         };
         let rows = score_compact_chunks(
+            &mut events,
             &[10, 11, 12, 13, 14],
             &[0, 1, 2, 3, 4],
             16,
             2,
-            |t, s| {
-                events.push(format!("single:{t}:{s}"));
+            |ev, t, s| {
+                ev.push(format!("single:{t}:{s}"));
                 Ok(make_row(t))
             },
-            |ic, sc| {
-                events.push(format!("batch:{ic:?}:{sc:?}"));
+            |ev, ic, sc| {
+                ev.push(format!("batch:{ic:?}:{sc:?}"));
                 Ok(ic.iter().copied().map(make_row).collect())
             },
         )
