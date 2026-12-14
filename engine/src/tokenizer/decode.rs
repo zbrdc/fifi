@@ -10,6 +10,7 @@ pub struct IncrementalDecoder {
     prefix: String,
     prefix_index: usize,
     preserved: PreservedMarkers,
+    skip_special_tokens: bool,
 }
 
 impl IncrementalDecoder {
@@ -25,6 +26,17 @@ impl IncrementalDecoder {
             prefix: String::new(),
             prefix_index: 0,
             preserved,
+            skip_special_tokens: true,
+        }
+    }
+
+    /// Creates a decoder that emits the literal UTF-8 text of special tokens rather than skipping
+    /// them. Used by `/v1/score` byte accounting so literal special-token strings inside scored
+    /// documents (such as chat markers in source code) retain their true UTF-8 byte lengths.
+    pub(crate) fn including_special_tokens(tok: &Tokenizer) -> Self {
+        Self {
+            skip_special_tokens: false,
+            ..Self::new(tok)
         }
     }
 
@@ -42,7 +54,7 @@ impl IncrementalDecoder {
         let chunk = tokenizers::step_decode_stream(
             &self.tokenizer,
             id,
-            true,
+            self.skip_special_tokens,
             &mut self.ids,
             &mut self.prefix,
             &mut self.prefix_index,
@@ -69,7 +81,7 @@ impl IncrementalDecoder {
         self.prefix_index = 0;
         let text = self
             .tokenizer
-            .decode(&ids, true)
+            .decode(&ids, self.skip_special_tokens)
             .map_err(|error| EngError::Checkpoint(format!("incremental decode failed: {error}")))?;
         text.strip_prefix(prefix.as_str())
             .map(str::to_string)

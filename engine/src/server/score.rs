@@ -121,7 +121,7 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
     let byte_lengths = {
         let bundle = Arc::clone(&entry.bundle);
         blocking(move || {
-            let mut decoder = IncrementalDecoder::new(bundle.tokenizer());
+            let mut decoder = IncrementalDecoder::including_special_tokens(bundle.tokenizer());
             for &id in &primer {
                 decoder.push(id)?;
             }
@@ -419,6 +419,55 @@ mod tests {
                 .contains("does not support token scoring"),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn special_tokens_in_scored_continuation_retain_their_utf8_byte_lengths() {
+        // Raw documents (such as source code referencing chat markers) can contain literal
+        // strings that tokenize to special token IDs (`<|im_start|>` = id 257, 12 bytes).
+        // `/v1/score` must count their decoded UTF-8 bytes rather than dropping them as 0,
+        // keeping `continuation_bytes`, `bpb`, and `fifieval` source-span coverage consistent
+        // across tokenizers.
+        let app = scoring_app(4_096);
+        let (status, body) = post(
+            &app,
+            &json!({
+                "model": "model-a",
+                "prompt": "a",
+                "continuation": "<|im_start|>b"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["continuation_tokens"], 2, "{body}");
+        assert_eq!(body["continuation"][0]["token"], 257, "{body}");
+        assert_eq!(body["continuation"][0]["bytes"], 12, "{body}");
+        assert_eq!(body["continuation"][1]["token"], 98, "{body}");
+        assert_eq!(body["continuation"][1]["bytes"], 1, "{body}");
+        assert_eq!(body["continuation_bytes"], 13, "{body}");
+    }
+
+    #[tokio::test]
+    async fn special_token_in_primer_and_multibyte_boundary_stay_aligned() {
+        // A special token in the prompt primer plus a multi-byte UTF-8 character ("é" = C3 A9)
+        // split across the boundary followed by `<|im_end|>` (id 256, 10 bytes) must emit
+        // `[2, 10, 1]` = 13 continuation bytes without shifting or dropping bytes.
+        let app = scoring_app(4_096);
+        let (status, body) = post(
+            &app,
+            &json!({
+                "model": "model-a",
+                "prompt_tokens": [257, 195],
+                "continuation_tokens": [169, 256, 98]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["continuation_tokens"], 3, "{body}");
+        assert_eq!(body["continuation"][0]["bytes"], 2, "{body}");
+        assert_eq!(body["continuation"][1]["bytes"], 10, "{body}");
+        assert_eq!(body["continuation"][2]["bytes"], 1, "{body}");
+        assert_eq!(body["continuation_bytes"], 13, "{body}");
     }
 
     #[tokio::test]
