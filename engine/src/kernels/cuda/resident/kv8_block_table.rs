@@ -718,6 +718,20 @@ impl CudaContext {
         call.slab.shape.validate("cascade_decode_multi")?;
         call.slab.check_fit()?;
         let shape = call.slab.shape;
+        require_fit("k_codes", &call.slab.k_codes, shape.code_plane_bytes(), 16)?;
+        require_fit("v_codes", &call.slab.v_codes, shape.code_plane_bytes(), 16)?;
+        require_fit(
+            "k_scales",
+            &call.slab.k_scales,
+            shape.scale_plane_bytes(),
+            8,
+        )?;
+        require_fit(
+            "v_scales",
+            &call.slab.v_scales,
+            shape.scale_plane_bytes(),
+            8,
+        )?;
         let n = call.rows.len();
         if n < 2
             || call.window != 0

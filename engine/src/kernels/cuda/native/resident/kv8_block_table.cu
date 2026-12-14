@@ -736,7 +736,7 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
         for (int pair = warp; pair < total_pairs; pair += 8) {
             const int mi = pair / G;
             const int g = pair % G;
-            const float m_old = s_m_run[mi][g];
+            const float m_old = __shfl_sync(0xffffffffu, lane == 0 ? s_m_run[mi][g] : 0.f, 0);
             const float sc0 = (lane < nvalid) ? s_sc[mi][g][lane] : -INFINITY;
             const float sc1 = (lane + 32 < nvalid) ? s_sc[mi][g][lane + 32] : -INFINITY;
             const float m_new = fmaxf(m_old, warp_max_a(fmaxf(sc0, sc1)));
@@ -1486,7 +1486,9 @@ extern "C" int inference_cuda_kv8_bt_cascade_decode_multi_launch(
         if (in->q == nullptr || in->rows == nullptr || in->part == nullptr || in->out == nullptr ||
             !aligned_to(in->q, 16) || !aligned_to(in->rows, 8) || !aligned_to(in->part, 16) ||
             !aligned_to(in->out, 4) || (in->proj != nullptr && !aligned_to(in->proj, 4)) ||
-            !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales)) {
+            !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales) ||
+            !aligned_to(in->k_codes, 16) || !aligned_to(in->v_codes, 16) ||
+            !aligned_to(in->k_scales, 8) || !aligned_to(in->v_scales, 8)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const bool g8 = in->n_head == 8 * in->n_kv_head;
@@ -1602,7 +1604,9 @@ extern "C" int inference_cuda_kv8_bt_prefill_launch(
         if (in == nullptr || stream == nullptr || in->q == nullptr || in->block_table == nullptr ||
             in->out == nullptr || !aligned_to(in->q, 16) || !aligned_to(in->block_table, 4) ||
             !aligned_to(in->out, 4) || (in->proj != nullptr && !aligned_to(in->proj, 4)) ||
-            !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales)) {
+            !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales) ||
+            !aligned_to(in->k_codes, 16) || !aligned_to(in->v_codes, 16) ||
+            !aligned_to(in->k_scales, 8) || !aligned_to(in->v_scales, 8)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const bool g8 = in->n_head == 8 * in->n_kv_head;
