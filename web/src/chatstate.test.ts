@@ -3077,7 +3077,7 @@ vtest("the seeded oracle tells a model that answers two successful list reads wi
   await ends(scenario.storage, 0, "ok");
   await drive.quiesce();
   // The first list read sees a; b is stored after that snapshot is taken, while the read is
-  // still held.
+  // still held, so the first answer also keeps b as the record this page held for it.
   drive.list();
   await drive.quiesce();
   drive.save("b");
@@ -3099,7 +3099,7 @@ vtest("the seeded oracle tells a model that answers two successful list reads wi
   } catch (err) {
     failure = err;
   }
-  ok(failure instanceof Error && /the list is not what it should be/.test(failure.message), "the swapped list answers were not told apart: " + String(failure));
+  ok(failure instanceof Error && /the list is not what it should be|the list shows another record of/.test(failure.message), "the swapped list answers were not told apart: " + String(failure));
 });
 
 vtest("the seeded oracle does not tell a model that takes a second request for a deletion under way as that same deletion", async () => {
