@@ -5091,7 +5091,7 @@ impl PingPongStaging {
         while idx < slices.len() {
             if cancel.load(Ordering::SeqCst) {
                 let _ = self.drain_all(stream);
-                pending = [None, None];
+                drop(pending);
                 return Ok(false);
             }
             let len = slices[idx].2.len();
@@ -5115,7 +5115,7 @@ impl PingPongStaging {
             drain_slot(self, slot_idx, slices, &mut pending)?;
             if cancel.load(Ordering::SeqCst) {
                 let _ = self.drain_all(stream);
-                pending = [None, None];
+                drop(pending);
                 return Ok(false);
             }
 
@@ -5141,7 +5141,7 @@ impl PingPongStaging {
                         None => {
                             let _ = self.drain_all(stream);
                             drop(leases);
-                            pending = [None, None];
+                            drop(pending);
                             return Err(bad_request(
                                 "ping-pong VMM batched read offset + length overflows usize",
                             ));
@@ -5152,7 +5152,7 @@ impl PingPongStaging {
                         Err(e) => {
                             let _ = self.drain_all(stream);
                             drop(leases);
-                            pending = [None, None];
+                            drop(pending);
                             return Err(e);
                         }
                     }
@@ -5165,7 +5165,7 @@ impl PingPongStaging {
                         let _ = self.drain_all(stream);
                         drop(lease);
                         drop(leases);
-                        pending = [None, None];
+                        drop(pending);
                         return Err(e);
                     }
                 };
@@ -5175,7 +5175,7 @@ impl PingPongStaging {
                     let _ = self.drain_all(stream);
                     drop(lease);
                     drop(leases);
-                    pending = [None, None];
+                    drop(pending);
                     return Err(e);
                 }
                 if let Some(l) = lease {
@@ -5189,7 +5189,7 @@ impl PingPongStaging {
                 if let Err(e) = stream.record(&self.events[slot_idx]) {
                     let _ = self.drain_all(stream);
                     drop(leases);
-                    pending = [None, None];
+                    drop(pending);
                     return Err(e);
                 }
                 pending[slot_idx] = Some((entries, leases));
