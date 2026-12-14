@@ -88,35 +88,7 @@ impl Codebook {
 
     /// Writes unrotated W' as input-major [k, n] binary16 bits into caller-owned storage.
     pub fn reconstruct_into(self, trellis: &Tensor, output: &mut [u16]) -> Result<(), EngError> {
-        let (k, n, words) = matrix_shape(self, trellis)?;
-        let expected = k
-            .checked_mul(n)
-            .ok_or_else(|| EngError::Checkpoint("EXL3 matrix extent exceeds host limits".into()))?;
-        if output.len() != expected {
-            return Err(EngError::BadRequest(format!(
-                "EXL3 output requires {expected} elements, received {}",
-                output.len()
-            )));
-        }
-        let bytes = trellis.host_bytes().ok_or_else(|| {
-            EngError::Checkpoint("EXL3 reference requires host trellis storage".into())
-        })?;
-        let mut tile_words = [0u16; 128];
-        let mut tile = [0u16; 256];
-        let n_tiles = n / 16;
-        for (index, bytes) in bytes.chunks_exact(words * 2).enumerate() {
-            for (slot, pair) in tile_words.iter_mut().zip(bytes.as_chunks::<2>().0.iter()) {
-                *slot = u16::from_le_bytes([pair[0], pair[1]]);
-            }
-            self.decode_tile(&tile_words[..words], &mut tile)?;
-            let row = (index / n_tiles) * 16;
-            let col = (index % n_tiles) * 16;
-            for (local_row, values) in tile.as_chunks::<16>().0.iter().enumerate() {
-                let start = (row + local_row) * n + col;
-                output[start..start + 16].copy_from_slice(values);
-            }
-        }
-        Ok(())
+        self.reconstruct_with(trellis, output, |state| self.decode_state(state))
     }
 
     /// [`Self::reconstruct_into`] with the unrounded values of [`Self::decode_state_exact`], as
@@ -125,6 +97,15 @@ impl Codebook {
         self,
         trellis: &Tensor,
         output: &mut [f64],
+    ) -> Result<(), EngError> {
+        self.reconstruct_with(trellis, output, |state| self.decode_state_exact(state))
+    }
+
+    fn reconstruct_with<T: Copy + Default>(
+        self,
+        trellis: &Tensor,
+        output: &mut [T],
+        value: impl Fn(u16) -> T,
     ) -> Result<(), EngError> {
         let (k, n, words) = matrix_shape(self, trellis)?;
         let expected = k
@@ -140,15 +121,13 @@ impl Codebook {
             EngError::Checkpoint("EXL3 reference requires host trellis storage".into())
         })?;
         let mut tile_words = [0u16; 128];
-        let mut tile = [0f64; 256];
+        let mut tile = [T::default(); 256];
         let n_tiles = n / 16;
         for (index, bytes) in bytes.chunks_exact(words * 2).enumerate() {
             for (slot, pair) in tile_words.iter_mut().zip(bytes.as_chunks::<2>().0.iter()) {
                 *slot = u16::from_le_bytes([pair[0], pair[1]]);
             }
-            self.decode_tile_with(&tile_words[..words], &mut tile, |state| {
-                self.decode_state_exact(state)
-            })?;
+            self.decode_tile_with(&tile_words[..words], &mut tile, &value)?;
             let row = (index / n_tiles) * 16;
             let col = (index % n_tiles) * 16;
             for (local_row, values) in tile.as_chunks::<16>().0.iter().enumerate() {
