@@ -2944,19 +2944,16 @@ mod compact_device_tests {
 
     #[test]
     fn check_compact_batch_tokens_validates_bounds_and_eligibility() {
-        assert_eq!(
+        assert!(
             check_compact_batch_tokens("raon1", (&[1, 2, 3], &[4, 5, 6]), (0, 16), (100, 100, 8))
-                .unwrap(),
-            true
+                .unwrap()
         );
-        assert_eq!(
-            check_compact_batch_tokens("raon1", (&[1], &[2]), (0, 16), (100, 100, 8)).unwrap(),
-            false
+        assert!(
+            !check_compact_batch_tokens("raon1", (&[1], &[2]), (0, 16), (100, 100, 8)).unwrap()
         );
-        assert_eq!(
-            check_compact_batch_tokens("raon1", (&[1, 2, 3], &[4, 5, 6]), (0, 16), (100, 100, 2))
-                .unwrap(),
-            false
+        assert!(
+            !check_compact_batch_tokens("raon1", (&[1, 2, 3], &[4, 5, 6]), (0, 16), (100, 100, 2))
+                .unwrap()
         );
         assert!(
             check_compact_batch_tokens("raon1", (&[1, 2], &[3]), (0, 16), (100, 100, 8)).is_err()

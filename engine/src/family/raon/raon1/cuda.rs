@@ -1437,9 +1437,11 @@ impl Raon1Device {
     }
 
     pub(crate) fn compact_batch_size(&self) -> usize {
-        (self.exact.get() || self.trace.borrow().is_some())
-            .then_some(1)
-            .unwrap_or(CHUNK)
+        if self.exact.get() || self.trace.borrow().is_some() {
+            1
+        } else {
+            CHUNK
+        }
     }
 
     pub(crate) fn compact_rows_batch(
@@ -1449,12 +1451,8 @@ impl Raon1Device {
         pos: usize,
         sampler_vocab: usize,
     ) -> Result<Option<Vec<CompactRow>>, EngError> {
-        let ok = check_compact_batch_tokens(
-            "raon1",
-            (inputs, selected),
-            (pos, self.cells),
-            (self.vocab, sampler_vocab, CHUNK),
-        )?;
+        let dims = (self.vocab, sampler_vocab, CHUNK);
+        let ok = check_compact_batch_tokens("raon1", (inputs, selected), (pos, self.cells), dims)?;
         if !ok || self.compact_batch_size() <= 1 {
             return Ok(None);
         }
