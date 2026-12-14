@@ -1463,6 +1463,8 @@ class Scenario {
    *  fail: one in five, by the request's own number, whatever pace and order answers come in. */
   private listCalls = 0;
   private readonly listFailure = new Map<number, boolean>();
+  /** For each list read still waiting, the records the page held while it waited. */
+  private readonly listHeld = new Map<number, Map<string, ChatRecord>>();
   /** The list reads an answer has been given for. */
   private readonly listTaken = new WeakSet<Op>();
   /** What the sequence went through, to tell that the seeded runs are not empty of it. */
@@ -1867,6 +1869,17 @@ class Scenario {
     return read;
   }
 
+  /** Keeps every record the page holds now with each list read still waiting. */
+  private recordHeldForLists(): void {
+    if (this.listHeld.size === 0) return;
+    for (const seen of this.listHeld.values()) {
+      for (const id of IDS) {
+        const held = this.heldObj(id);
+        if (held !== undefined) seen.set(id, held);
+      }
+    }
+  }
+
   private save(id: string): void {
     // A chat that is being deleted takes no new turn; only the generation it had can end.
     if (this.deleted.has(id) || (this.dead(id) && !this.running.has(id))) return;
@@ -1888,6 +1901,7 @@ class Scenario {
       // The save has ended: storage has answered a write of its own, or it was not written.
       if (!ticket.skipped) ok(ticket.op !== null && ticket.ended, "a save ended without storage having answered a write of its own: " + id);
     }));
+    this.recordHeldForLists();
   }
 
   /** The record the page hands the model for a save: its own, as it does — or, when a save of
@@ -1911,6 +1925,7 @@ class Scenario {
     this.running.add(id);
     this.trace.push("generation starts for " + id);
     this.state.runStarted(this.records.get(id)!);
+    this.recordHeldForLists();
   }
 
   private endRun(id: string): void {
@@ -1929,6 +1944,7 @@ class Scenario {
     const endsWith = (): void => {
       this.state.runEnded(record);
       if (!this.deleted.has(id)) this.handed.set(id, { obj: record, after: this.puts.get(id) ?? 0 });
+      this.recordHeldForLists();
     };
     if (this.random() < 0.3) {
       this.tally.endedUnsaved += 1;
@@ -1940,6 +1956,7 @@ class Scenario {
       ticket.done = true;
       if (!ticket.skipped) ok(ticket.op !== null && ticket.ended, "a save ended without storage having answered a write of its own: " + id);
     }));
+    this.recordHeldForLists();
     endsWith();
   }
 
@@ -1987,6 +2004,7 @@ class Scenario {
   private list(): void {
     const heldAtStart = new Map(IDS.filter((id) => this.holds(id)).map((id) => [id, this.heldObj(id)!] as const));
     const call = ++this.listCalls;
+    this.listHeld.set(call, new Map(heldAtStart));
     const fails = call % 5 === 0;
     this.listFailure.set(call, fails);
     if (fails) this.tally.listFailuresPlanned += 1;
@@ -2074,6 +2092,7 @@ class Scenario {
 
   private check(): void {
     const { state, storage } = this;
+    this.recordHeldForLists();
     deepStrictEqual(storage.problems, [], "what the model asked of storage was wrong");
     deepStrictEqual(this.notices, this.expectedNotices, "the page was not told what it should have been told");
     for (const id of IDS) {
@@ -2184,6 +2203,8 @@ class Scenario {
     const read = reads[0];
     if (read === undefined) throw new Error("a list answered without its own read");
     this.listTaken.add(read.op);
+    const during = this.listHeld.get(call) ?? new Map(heldAtStart);
+    this.listHeld.delete(call);
     this.tally.lists += 1;
     const readable = read.result !== "failed";
     if (!readable) this.tally.unreadableLists += 1;
@@ -2200,7 +2221,7 @@ class Scenario {
       if (this.dead(id)) continue;
       const now = this.heldObj(id);
       if (now !== undefined) expected.set(id, this.titled(this.contentOf(now, id), id)!);
-      else if (readable && heldAtStart.has(id)) expected.set(id, this.titled(this.contentOf(heldAtStart.get(id)!, id), id)!);
+      else if (readable && during.has(id)) expected.set(id, this.titled(this.contentOf(during.get(id)!, id), id)!);
       else if (readable && stored.has(id)) expected.set(id, this.titled(stored.get(id)!, id)!);
     }
     deepStrictEqual(
@@ -2217,7 +2238,7 @@ class Scenario {
     for (const record of answer.chats) {
       const now = this.heldObj(record.id);
       if (now !== undefined) strictEqual(record, now, "the list shows another record of " + record.id);
-      else if (heldAtStart.has(record.id)) strictEqual(record, heldAtStart.get(record.id), "the list shows another record of " + record.id);
+      else if (readable && during.has(record.id)) strictEqual(record, during.get(record.id), "the list shows another record of " + record.id);
       deepStrictEqual(record, expected.get(record.id), "the list shows a record that is not what it should be: " + record.id);
     }
   }

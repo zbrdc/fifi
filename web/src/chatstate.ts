@@ -62,6 +62,10 @@ export class ChatState {
   private readonly deletions = new Map<string, Promise<boolean>>();
   /** The record of every chat that is generating. */
   private readonly running = new Map<string, ChatRecord>();
+  /** Each list read waiting for storage, with the records the page held while it waited:
+   *  an answer keeps a chat saved after the read took its copy, even once its save has landed
+   *  and released it, so a later pending read cannot hide that chat. */
+  private readonly listReads = new Set<Map<string, ChatRecord>>();
   /** The chats that are gone from storage. Nothing of them is held or written any more. */
   private readonly removed = new Set<string>();
   /** How many times the view has been asked to show a chat or a new chat. A read that is
@@ -87,6 +91,7 @@ export class ChatState {
     const title = this.titles.get(chat.id);
     if (title !== undefined) chat.title = title;
     this.running.set(chat.id, chat);
+    this.noteHeld(chat);
   }
 
   /** A generation has ended. Its record is the newest one the page has for the chat, and storage
@@ -102,12 +107,19 @@ export class ChatState {
     this.running.delete(id);
     if (this.removed.has(id)) return;
     this.unsaved.set(id, { record: chat, after: this.puts.get(id) ?? 0 });
+    this.noteHeld(chat);
   }
 
   /** The record this page holds ahead of storage for a chat: a generation's own record, or a
    *  record whose last save has not landed. */
   heldRecord(id: string): ChatRecord | undefined {
     return this.running.get(id) ?? this.unsaved.get(id)?.record;
+  }
+
+  /** A record the page holds now: keep it with every list read still waiting. */
+  private noteHeld(chat: ChatRecord): void {
+    const held = this.running.get(chat.id) ?? chat;
+    for (const seen of this.listReads) seen.set(chat.id, held);
   }
 
   /** The records this page holds that are ahead of storage, or are not in it at all. */
@@ -169,6 +181,7 @@ export class ChatState {
     if (title !== undefined) chat.title = title;
     // The record is held from the moment it is handed over: storage has not been given it yet.
     this.unsaved.set(id, { record: chat, after: this.puts.get(id) ?? 0 });
+    this.noteHeld(chat);
     const wait = this.waits(id);
     const mine = { record: chat, wait };
     const open = this.openSaves.get(id);
@@ -241,6 +254,8 @@ export class ChatState {
    *  `open` can show without a read — and `stored` says that they are not the stored ones. */
   async list(): Promise<{ chats: ChatRecord[]; stored: boolean }> {
     const held = this.held();
+    const seen = new Map(held);
+    this.listReads.add(seen);
     let stored: ChatRecord[] = [];
     let readable = true;
     try {
@@ -248,16 +263,18 @@ export class ChatState {
     } catch {
       readable = false;
     }
+    const now = this.held();
     const merged = new Map<string, { record: ChatRecord; page: boolean }>();
     if (readable) {
       for (const record of stored) if (!this.dead.has(record.id)) merged.set(record.id, { record, page: false });
-      // A record released while the read was in flight has landed in storage; the read may be
-      // too old to have it, so it is kept in the answer. This holds for a read that succeeded
-      // only: a read that failed says nothing about storage, and a record that has been
-      // released cannot be opened, so it is not listed.
-      for (const [id, record] of held) if (!this.dead.has(id)) merged.set(id, { record, page: true });
+      // A record the page held while this read waited has landed in storage, or was saved after
+      // the read took its copy; the read may be too old to have it, so it is kept in the answer.
+      // This holds for a read that succeeded only: a read that failed says nothing about
+      // storage, and a record released before then cannot be opened, so it is not listed.
+      for (const [id, record] of seen) if (!this.dead.has(id)) merged.set(id, { record, page: true });
     }
-    for (const [id, record] of this.held()) if (!this.dead.has(id)) merged.set(id, { record, page: true });
+    for (const [id, record] of now) if (!this.dead.has(id)) merged.set(id, { record, page: true });
+    this.listReads.delete(seen);
     const chats = [...merged.values()].map(({ record, page }) => this.known(record, page));
     return { chats: chats.sort((a, b) => b.updatedAt - a.updatedAt), stored: readable };
   }
