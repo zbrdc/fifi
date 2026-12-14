@@ -649,3 +649,109 @@ fn an_exl3_pack_given_to_a_cuda_start_is_refused_by_a_message_naming_gguf() {
     assert!(text.contains("exl3"), "{text}");
     check_cuda_serves(&cuda_settings(r#"{"capture":false}"#)).expect("a GGUF start is served");
 }
+
+/// Direct, one engine per process. Same checkpoint, token IDs and cache
+/// precision; the single card uses the existing expert banks, the pair
+/// uses the existing host-mapped routed weights. Never a managed launch.
+#[test]
+#[ignore = "requires exclusive coordinated CUDA and the pinned local 35B GGUF"]
+fn physical_35b_greedy_reference() {
+    use crate::family::executor::GenerationState;
+    use crate::kernels::cuda::{device_present, record_device_test_passed};
+    use crate::sched::job::{Job, JobEvent};
+    use crate::sched::worker::{EngineNote, EngineState};
+    use crate::tokenizer::{DecodeFinish, IncrementalDecoder};
+    use std::time::{Duration, Instant};
+
+    let test = "physical_35b_greedy_reference";
+    assert!(device_present(test));
+    assert_eq!(std::env::var("Q36_VERIFY_GGUF_SHA256").as_deref(), Ok("1"));
+    assert!(std::env::var_os("Q36_ALLOW_UNPINNED_GGUF").is_none());
+    let dir = std::path::PathBuf::from(std::env::var_os("FIFI_QWEN36_MODEL_DIR").unwrap());
+    let cards = std::env::var("CUDA_VISIBLE_DEVICES").unwrap();
+    let json = match cards.split(',').count() {
+        1 => {
+            r#"{"capture":false,"context_limit":2048,"kv_dtype":"q8","tiered":{"slots":24,"threads":4,"preload":false}}"#
+        }
+        2 => r#"{"capture":false,"context_limit":2048,"kv_dtype":"q8","cuda_devices":[0,1]}"#,
+        _ => panic!("expected one or two cards"),
+    };
+    let options: Q36Options = serde_json::from_str(json).unwrap();
+    let settings = Q36Settings::new(
+        &dir,
+        &dir,
+        Some(&options),
+        &Q36Env::default(),
+        Backend::Cuda,
+    )
+    .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let load = Instant::now();
+    let (engine, bundle, served) = super::start::start(
+        &settings,
+        Some(Box::new(move |note| tx.send(note).unwrap())),
+    )
+    .unwrap();
+    if let EngineNote::Failed(msg) = rx.recv_timeout(Duration::from_secs(300)).unwrap() {
+        panic!("full checkpoint load failed: {msg}");
+    }
+    assert_eq!(served.cuda_devices, settings.cuda_devices);
+    assert_eq!(served.context_limit, 2048);
+    assert_eq!(serve_kv_mode(&served).unwrap(), KvMode::Int8G32);
+    eprintln!(
+        "FULL_READY devices={cards} options={json} elapsed_us={}",
+        load.elapsed().as_micros()
+    );
+    let mut reference = None;
+    for case in ["first", "cancel", "resume"] {
+        let prompt = vec![1, 2, 3, 4, 5, 6];
+        let generation = GenerationState::new(IncrementalDecoder::new(bundle.tokenizer()))
+            .with_max_tokens(if case == "cancel" { 128 } else { 8 });
+        let (job, mut stream) = Job::new(prompt, generation).unwrap();
+        let mut tokens = Vec::new();
+        let mut finish = None;
+        let mut times = Vec::new();
+        let begin = Instant::now();
+        engine.handle().try_submit(job).unwrap();
+        loop {
+            match stream.events.blocking_recv().unwrap() {
+                JobEvent::Started => (),
+                JobEvent::Batch(batch) => {
+                    if !batch.tokens.is_empty() {
+                        times.push((batch.tokens.len(), begin.elapsed().as_micros()));
+                        tokens.extend(batch.tokens);
+                        if case == "cancel" && times.len() == 1 {
+                            stream.cancel();
+                        }
+                    }
+                    if batch.finish.is_some() {
+                        finish = batch.finish;
+                    }
+                }
+                JobEvent::Finished(usage) => {
+                    assert_eq!(usage.prompt_tokens, 6);
+                    eprintln!(
+                        "FULL_OUTPUT case={case} ids={tokens:?} batches_us={times:?} finish={finish:?} elapsed_us={}",
+                        begin.elapsed().as_micros()
+                    );
+                    if case == "cancel" {
+                        assert!(!tokens.is_empty());
+                        assert_eq!(finish, Some(DecodeFinish::Cancelled));
+                    } else {
+                        assert_eq!((tokens.len(), usage.completion_tokens), (8, 8));
+                        if let Some(first) = &reference {
+                            assert_eq!(first, &tokens);
+                        }
+                        reference = Some(tokens);
+                    }
+                    break;
+                }
+                other => panic!("generation refused: {other:?}"),
+            }
+        }
+    }
+    let status = engine.shutdown();
+    assert_eq!(status.state, EngineState::Stopped);
+    assert_eq!(status.failure, None);
+    record_device_test_passed(test);
+}
