@@ -253,7 +253,7 @@ pub(super) fn build_rig_session(
     )
 }
 
-fn build_routed_rig(
+pub(super) fn build_routed_rig(
     devices: [usize; 2],
     context_tokens: usize,
     prefix_limits: crate::family::session::StoreLimits,

@@ -1,10 +1,11 @@
 //! Per-sequence state on one loaded card stack, with shared weights, scratch and prefix index.
 use super::super::{
-    card_session_device_tests::{build_rig_session, rig_options, rig_spec},
+    card_session_device_tests::{build_routed_rig, rig_options, rig_spec},
     native_device_rig::device_present,
 };
 use super::*;
 use crate::family::qwen::qwen36::host::HostShape;
+use crate::kernels::cuda::peer_ring::RingTransport;
 use crate::tokenizer::{DecodeBatch, DecodeFinish, IncrementalDecoder, Tokenizer};
 
 #[test]
@@ -93,10 +94,17 @@ fn check_batches(got: &[DecodeBatch], cold: &[DecodeBatch]) {
     ));
 }
 
-fn interleave(devices: [usize; 2]) -> Result<(), EngError> {
+fn interleave(devices: [usize; 2], route: RingTransport) -> Result<(), EngError> {
     const CAP: usize = 32;
-    let (mut exec, stack, _, _, _) =
-        build_rig_session(devices, CAP, StoreLimits::default(), None, false, false)?;
+    let (mut exec, stack, _, _, _) = build_routed_rig(
+        devices,
+        CAP,
+        StoreLimits::default(),
+        None,
+        false,
+        false,
+        route,
+    )?;
     let mut parked = other_sequence(stack, CAP)?;
     let tokenizer = Tokenizer::from_bytes(include_bytes!(
         "../../../../server/testdata/tokenizer/tokenizer.json"
@@ -166,7 +174,16 @@ fn interleaved_rows_survive_eviction_and_cancellation_on_one_gpu() {
     assert!(device_present(
         "interleaved_rows_survive_eviction_and_cancellation_on_one_gpu"
     ));
-    interleave([0, 0]).unwrap();
+    interleave([0, 0], RingTransport::DirectP2P).unwrap();
+}
+
+#[test]
+#[ignore = "requires two coordinated CUDA devices with host staging; run alone"]
+fn staged_rows_survive_eviction_and_cancellation() {
+    const NAME: &str = "staged_rows_survive_eviction_and_cancellation";
+    assert!(device_present(NAME));
+    interleave([0, 1], RingTransport::HostStaged).unwrap();
+    crate::kernels::cuda::record_device_test_passed(NAME);
 }
 
 #[test]
@@ -179,7 +196,7 @@ fn interleaved_rows_survive_eviction_and_cancellation_on_peer_gpus() {
     let facts = crate::kernels::cuda::peer::probe_device_set(&devices).unwrap();
     crate::kernels::cuda::peer::check_peer_facts(&facts).unwrap();
     crate::kernels::cuda::peer::enable_peer_access(&devices).unwrap();
-    interleave(devices).unwrap();
+    interleave(devices, RingTransport::DirectP2P).unwrap();
 }
 
 #[test]
