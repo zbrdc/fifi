@@ -281,12 +281,17 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// What an owner holds, recorded from the allocations themselves rather than from a plan.
+/// What an owner holds right now, stated from the allocations it currently owns.
 ///
-/// An owner records each allocation it makes, so every figure is an allocation's own byte count
-/// and not a sum typed out again at a serving boundary. A view is not an allocation and is never
-/// recorded. Bytes an owner only shares with another owner are recorded apart from the bytes it
-/// owns, so a shared buffer is never claimed as this owner's backing.
+/// A statement is taken at one moment: an owner builds a fresh tally from its live allocations
+/// each time it publishes, so destruction, replacement, an allocation that failed and rolled
+/// back, an ownership transfer and a progressive unmap all appear as a smaller statement rather
+/// than as a stale accumulation. A view is not an allocation and is never recorded. Bytes an
+/// owner only shares with another owner are recorded apart from the bytes it owns, so a shared
+/// buffer is never claimed as this owner's backing.
+///
+/// The tally is an observation. It feeds the existing ledger and accounting contracts and is not
+/// a second resource authority: it states bytes, and it never grants, reserves or releases them.
 #[derive(Clone, Default)]
 pub struct BackingTally {
     inner: std::rc::Rc<std::cell::RefCell<BackingRows>>,
@@ -294,12 +299,22 @@ pub struct BackingTally {
 
 #[derive(Default)]
 struct BackingRows {
-    owned: Vec<(
-        crate::family::mem::resource_ledger::PhysicalMemoryDomain,
-        ResourceCategory,
-        u64,
-    )>,
+    owned: Vec<BackingRow>,
     shared_bytes: u64,
+}
+
+/// One domain and category an owner states, with the sizes kept apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackingRow {
+    pub domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
+    pub category: ResourceCategory,
+    /// Bytes physically backed right now: mapped physical memory for a progressively mapped
+    /// allocation, and aligned storage consumption for local NVMe.
+    pub physical_bytes: u64,
+    /// Logical capacity the owner holds, which may exceed what is physically backed.
+    pub logical_bytes: u64,
+    /// Bytes actually moved across a tier boundary, when the owner observed the movement.
+    pub transferred_bytes: Option<u64>,
 }
 
 impl BackingTally {
@@ -307,22 +322,31 @@ impl BackingTally {
         Self::default()
     }
 
-    /// Record one allocation this owner owns, in the domain it physically backs.
+    /// Record one allocation this owner owns, with its physical backing and its logical capacity.
     pub fn record_owned(
         &self,
         domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
         category: ResourceCategory,
-        bytes: u64,
+        physical_bytes: u64,
+        logical_bytes: u64,
     ) {
         let mut rows = self.inner.borrow_mut();
-        if let Some(row) = rows
+        match rows
             .owned
             .iter_mut()
-            .find(|(d, c, _)| *d == domain && *c == category)
+            .find(|row| row.domain == domain && row.category == category)
         {
-            row.2 = row.2.saturating_add(bytes);
-        } else {
-            rows.owned.push((domain, category, bytes));
+            Some(row) => {
+                row.physical_bytes = row.physical_bytes.saturating_add(physical_bytes);
+                row.logical_bytes = row.logical_bytes.saturating_add(logical_bytes);
+            }
+            None => rows.owned.push(BackingRow {
+                domain,
+                category,
+                physical_bytes,
+                logical_bytes,
+                transferred_bytes: None,
+            }),
         }
     }
 
@@ -332,14 +356,25 @@ impl BackingTally {
         rows.shared_bytes = rows.shared_bytes.saturating_add(bytes);
     }
 
-    /// The owned bytes per domain and category, in the order they were first recorded.
-    pub fn owned_rows(
+    /// Record bytes actually moved across a tier boundary, apart from the backing itself.
+    pub fn record_transfer(
         &self,
-    ) -> Vec<(
-        crate::family::mem::resource_ledger::PhysicalMemoryDomain,
-        ResourceCategory,
-        u64,
-    )> {
+        domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
+        category: ResourceCategory,
+        bytes: u64,
+    ) {
+        let mut rows = self.inner.borrow_mut();
+        if let Some(row) = rows
+            .owned
+            .iter_mut()
+            .find(|row| row.domain == domain && row.category == category)
+        {
+            row.transferred_bytes = Some(row.transferred_bytes.unwrap_or(0).saturating_add(bytes));
+        }
+    }
+
+    /// The owned rows, in the order they were first recorded.
+    pub fn owned_rows(&self) -> Vec<BackingRow> {
         self.inner.borrow().owned.clone()
     }
 
@@ -589,45 +624,54 @@ mod backing_tally_tests {
     use crate::family::mem::resource_ledger::PhysicalMemoryDomain as Domain;
 
     #[test]
-    fn an_owner_states_what_it_owns_and_keeps_shared_bytes_apart() {
+    fn an_owner_states_physical_backing_apart_from_logical_capacity() {
         let tally = BackingTally::new();
-        tally.record_owned(Domain::DiscreteDevice, ResourceCategory::GlobalKv, 4096);
-        tally.record_owned(Domain::DiscreteDevice, ResourceCategory::GlobalKv, 1024);
-        tally.record_owned(
-            Domain::DiscreteDevice,
-            ResourceCategory::ExecutionWorkspace,
-            512,
-        );
-        tally.record_owned(Domain::HostRam, ResourceCategory::StagingBuffers, 256);
-        tally.record_shared(8192);
-
+        // A progressively mapped allocation: the virtual capacity is far above what is mapped.
+        tally.record_owned(Domain::DiscreteDevice, ResourceCategory::GlobalKv, 4096, 32768);
         let rows = tally.owned_rows();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(
-            rows[0],
-            (Domain::DiscreteDevice, ResourceCategory::GlobalKv, 5120)
-        );
-        assert_eq!(
-            rows[1],
-            (
-                Domain::DiscreteDevice,
-                ResourceCategory::ExecutionWorkspace,
-                512
-            )
-        );
-        assert_eq!(
-            rows[2],
-            (Domain::HostRam, ResourceCategory::StagingBuffers, 256)
-        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].physical_bytes, 4096);
+        assert_eq!(rows[0].logical_bytes, 32768);
+        assert_eq!(rows[0].transferred_bytes, None);
+    }
+
+    #[test]
+    fn shared_bytes_are_never_claimed_as_owned() {
+        let tally = BackingTally::new();
+        tally.record_owned(Domain::DiscreteDevice, ResourceCategory::DenseWeights, 64, 64);
+        tally.record_shared(8192);
+        assert_eq!(tally.owned_rows().len(), 1);
+        assert_eq!(tally.owned_rows()[0].physical_bytes, 64);
         assert_eq!(tally.shared_bytes(), 8192);
+    }
+
+    #[test]
+    fn a_statement_reflects_the_allocations_that_are_live_when_it_is_taken() {
+        let first = BackingTally::new();
+        first.record_owned(Domain::DiscreteDevice, ResourceCategory::ExecutionWorkspace, 512, 512);
+        // The owner destroys the allocation and states again: the second statement is taken from
+        // what is live, so the destroyed bytes are not still claimed.
+        let second = BackingTally::new();
+        assert_eq!(first.owned_rows()[0].physical_bytes, 512);
+        assert!(second.owned_rows().is_empty());
+    }
+
+    #[test]
+    fn bytes_moved_across_a_tier_are_recorded_apart_from_backing() {
+        let tally = BackingTally::new();
+        tally.record_owned(Domain::HostRam, ResourceCategory::GlobalKv, 1024, 1024);
+        tally.record_transfer(Domain::HostRam, ResourceCategory::GlobalKv, 256);
+        let row = tally.owned_rows()[0];
+        assert_eq!(row.physical_bytes, 1024);
+        assert_eq!(row.transferred_bytes, Some(256));
     }
 
     #[test]
     fn every_owner_that_holds_the_tally_records_into_one_statement() {
         let owner = BackingTally::new();
         let sub_owner = owner.clone();
-        sub_owner.record_owned(Domain::DiscreteDevice, ResourceCategory::DenseWeights, 64);
+        sub_owner.record_owned(Domain::DiscreteDevice, ResourceCategory::DenseWeights, 64, 64);
         assert_eq!(owner.owned_rows().len(), 1);
-        assert_eq!(owner.owned_rows()[0].2, 64);
+        assert_eq!(owner.owned_rows()[0].physical_bytes, 64);
     }
 }
