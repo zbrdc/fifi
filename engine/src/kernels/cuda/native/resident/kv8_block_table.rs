@@ -524,13 +524,8 @@ pub(in crate::kernels::cuda) struct Kv8BtDecodeMultiRaw<'a> {
     pub(in crate::kernels::cuda) scale_stride_blocks: usize,
 }
 
-pub(in crate::kernels::cuda) fn kv8_bt_decode_multi_launch(
-    stream: &RawStream,
-    call: Kv8BtDecodeMultiRaw<'_>,
-) -> Result<(), DeviceFailure> {
-    if !(1..=MAX_ROWS).contains(&call.n) {
-        return Err(invalid_argument());
-    }
+/// Checks the shared decode-attention operand ranges and builds the common raw launch args.
+fn decode_multi_args(call: &Kv8BtDecodeMultiRaw<'_>) -> Result<DecodeMultiArgsRaw, DeviceFailure> {
     let q_need = product(&[call.n, call.n_head, call.head_dim, 4])?;
     let part_need = product(&[call.n, call.n_head, call.max_splits, 2 + call.head_dim, 4])?;
     let (codes, scales) = slab_bytes(
@@ -577,7 +572,7 @@ pub(in crate::kernels::cuda) fn kv8_bt_decode_multi_launch(
     if !out.apart(&part) || !reads.iter().all(|r| out.apart(r) && part.apart(r)) {
         return Err(invalid_argument());
     }
-    let args = DecodeMultiArgsRaw {
+    Ok(DecodeMultiArgsRaw {
         q: call.q.address().cast_const(),
         proj: call
             .proj
@@ -608,7 +603,17 @@ pub(in crate::kernels::cuda) fn kv8_bt_decode_multi_launch(
         code_stride_blocks: int(call.code_stride_blocks)?,
         scale_stride_blocks: int(call.scale_stride_blocks)?,
         reserved: 0,
-    };
+    })
+}
+
+pub(in crate::kernels::cuda) fn kv8_bt_decode_multi_launch(
+    stream: &RawStream,
+    call: Kv8BtDecodeMultiRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    if !(1..=MAX_ROWS).contains(&call.n) {
+        return Err(invalid_argument());
+    }
+    let args = decode_multi_args(&call)?;
     let mut stage = STAGE_NONE;
     // SAFETY: all input/output/scratch/table ranges proved live, sized, aligned, and `out`/`part`
     // disjoint from each other and every read; row descriptor pointers proved by safe wrapper.
@@ -629,85 +634,8 @@ pub(in crate::kernels::cuda) fn kv8_bt_cascade_decode_multi_launch(
     {
         return Err(invalid_argument());
     }
-    let q_need = product(&[call.n, call.n_head, call.head_dim, 4])?;
-    let part_need = product(&[call.n, call.n_head, call.max_splits, 2 + call.head_dim, 4])?;
-    let (codes, scales) = slab_bytes(
-        call.layout_mode,
-        call.n_kv_head,
-        call.head_dim,
-        call.total_blocks,
-        call.code_stride_blocks,
-        call.scale_stride_blocks,
-    )?;
-    let table_need = product(&[call.n, BT_ROW_BYTES])?;
-    let proj_need = if call.proj.is_some() {
-        let last = product(&[call.n - 1, call.ld, 4])?;
-        last.checked_add(product(&[call.n_head, 2, call.head_dim, 4])?)
-            .ok_or_else(invalid_argument)?
-    } else {
-        0
-    };
-    if !(fits(&call.q, q_need, 16)
-        && fits(&call.part, part_need, 16)
-        && fits(&call.out, q_need, 4)
-        && fits(&call.k_codes, codes, 4)
-        && fits(&call.k_scales, scales, 4)
-        && fits(&call.v_codes, codes, 4)
-        && fits(&call.v_scales, scales, 4)
-        && fits(&call.rows, table_need, 8)
-        && call.proj.as_ref().is_none_or(|p| fits(p, proj_need, 4)))
-    {
-        return Err(invalid_argument());
-    }
-    let out = Span::of(&call.out, q_need);
-    let part = Span::of(&call.part, part_need);
-    let mut reads = vec![
-        Span::of(&call.q, q_need),
-        Span::of(&call.k_codes, codes),
-        Span::of(&call.k_scales, scales),
-        Span::of(&call.v_codes, codes),
-        Span::of(&call.v_scales, scales),
-        Span::of(&call.rows, table_need),
-    ];
-    if let Some(proj) = &call.proj {
-        reads.push(Span::of(proj, proj_need));
-    }
-    if !out.apart(&part) || !reads.iter().all(|r| out.apart(r) && part.apart(r)) {
-        return Err(invalid_argument());
-    }
     let args = CascadeDecodeMultiArgsRaw {
-        base: DecodeMultiArgsRaw {
-            q: call.q.address().cast_const(),
-            proj: call
-                .proj
-                .as_ref()
-                .map_or(std::ptr::null(), |p| p.address().cast_const()),
-            k_codes: call.k_codes.address().cast_const(),
-            k_scales: call.k_scales.address().cast_const(),
-            v_codes: call.v_codes.address().cast_const(),
-            v_scales: call.v_scales.address().cast_const(),
-            rows: call.rows.address().cast_const(),
-            part: call.part.address(),
-            out: call.out.address(),
-            n: int(call.n)?,
-            ld: if call.proj.is_some() {
-                int(call.ld)?
-            } else {
-                0
-            },
-            n_head: int(call.n_head)?,
-            n_kv_head: int(call.n_kv_head)?,
-            head_dim: int(call.head_dim)?,
-            total_blocks: int(call.total_blocks)?,
-            max_splits: int(call.max_splits)?,
-            min_keys: int(call.min_keys)?,
-            window: 0,
-            scale: call.scale,
-            layout_mode: c_int::try_from(call.layout_mode).map_err(|_| invalid_argument())?,
-            code_stride_blocks: int(call.code_stride_blocks)?,
-            scale_stride_blocks: int(call.scale_stride_blocks)?,
-            reserved: 0,
-        },
+        base: decode_multi_args(&call)?,
         shared_prefix_tokens: int(shared_prefix_tokens)?,
         reserved: 0,
     };
