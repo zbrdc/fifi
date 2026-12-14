@@ -47,6 +47,7 @@ use super::unified::{ExpertBytes, MacMemory};
 use crate::EngError;
 use crate::family::cell_pool::CellPool;
 use crate::family::expert_bank::bank_tier::TierChoice;
+use crate::family::expert_bank::host_tier::SlabPhysicalAccounting;
 use crate::family::kv_disk::SharedDiskBudgetSnapshot;
 use crate::family::step::layout::StepStateLayout;
 use crate::kernels::vmm_core::{VmmAccountingHooks, VmmCreditToken, VmmPhysicalToken};
@@ -343,6 +344,13 @@ impl ResourceMetrics {
             .saturating_add(self.outstanding_credits)
             .saturating_add(self.static_reserve_bytes)
             .saturating_add(self.external_usage_bytes)
+    }
+
+    /// Logical workload payload bytes before subtracting alignment or block-stride padding.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn logical_payload_before_padding_bytes(&self) -> u64 {
+        self.occupied_bytes.saturating_sub(self.padding_bytes)
     }
 
     /// Worst-case physical footprint during an active transition (`committed_physical + transient_peak`).
@@ -6218,14 +6226,14 @@ impl ResourceLedger {
     /// device VRAM physical capacity.
     pub(crate) fn record_local_nvme_budget(&self, input: LocalNvmeBudgetInput) {
         let dom = PhysicalMemoryDomain::LocalNvme;
-        let kv_reclaim =
-            input
-                .kv_disk_reclaimable_bytes
-                .unwrap_or(if input.kv_disk_active_readers == 0 {
-                    input.kv_disk_used_bytes
-                } else {
-                    0
-                });
+        let kv_reclaim = input
+            .kv_disk_reclaimable_bytes
+            .unwrap_or(if input.kv_disk_active_readers == 0 {
+                input.kv_disk_used_bytes
+            } else {
+                0
+            })
+            .min(input.kv_disk_used_bytes);
         let kv_live = if input.kv_disk_active_readers > 0 {
             input.kv_disk_used_bytes.saturating_sub(kv_reclaim)
         } else {
@@ -6235,20 +6243,23 @@ impl ResourceLedger {
             .honeycomb_physical_bytes
             .unwrap_or(input.honeycomb_used_bytes)
             .max(input.honeycomb_used_bytes);
-        let hc_unpinned_used =
-            input
-                .honeycomb_reclaimable_bytes
-                .unwrap_or(if input.honeycomb_active_readers == 0 {
-                    input.honeycomb_used_bytes
-                } else {
-                    0
-                });
+        let hc_unpinned_used = input
+            .honeycomb_reclaimable_bytes
+            .unwrap_or(if input.honeycomb_active_readers == 0 {
+                input.honeycomb_used_bytes
+            } else {
+                0
+            })
+            .min(input.honeycomb_used_bytes);
         let hc_live = if input.honeycomb_active_readers > 0 {
             input.honeycomb_used_bytes.saturating_sub(hc_unpinned_used)
         } else {
             0
         };
         let hc_holes = hc_phys.saturating_sub(input.honeycomb_used_bytes);
+        let hc_reclaimable_holes = input
+            .honeycomb_trailing_reclaimable_bytes
+            .map_or(hc_holes, |trailing| trailing.min(hc_holes));
         let partitioned = input
             .kv_disk_quota_bytes
             .saturating_add(input.honeycomb_quota_bytes);
@@ -6268,6 +6279,7 @@ impl ResourceLedger {
                     peak_live_bytes: input.kv_disk_used_bytes,
                     outstanding_credits: input.kv_disk_in_flight_bytes,
                     reclaimable_bytes: kv_reclaim,
+                    padding_bytes: input.kv_disk_padding_bytes,
                     ..ResourceMetrics::default()
                 },
             );
@@ -6284,7 +6296,8 @@ impl ResourceLedger {
                     live_bytes: hc_live,
                     peak_live_bytes: hc_phys,
                     outstanding_credits: input.honeycomb_in_flight_bytes,
-                    reclaimable_bytes: hc_unpinned_used.saturating_add(hc_holes),
+                    reclaimable_bytes: hc_unpinned_used.saturating_add(hc_reclaimable_holes),
+                    padding_bytes: input.honeycomb_padding_bytes,
                     ..ResourceMetrics::default()
                 },
             );
@@ -6863,11 +6876,16 @@ pub(crate) struct LocalNvmeBudgetInput {
     pub(crate) honeycomb_physical_bytes: Option<u64>,
     pub(crate) kv_disk_active_readers: u64,
     pub(crate) honeycomb_active_readers: u64,
+    pub(crate) kv_disk_padding_bytes: u64,
+    pub(crate) honeycomb_padding_bytes: u64,
+    /// Strictly unfenced trailing slab holes eligible for truncation when set; otherwise falls back
+    /// to `honeycomb_physical_bytes - honeycomb_used_bytes`.
+    pub(crate) honeycomb_trailing_reclaimable_bytes: Option<u64>,
 }
 
 impl LocalNvmeBudgetInput {
     /// Builds a ledger input directly from [`SharedDiskBudgetSnapshot`] and Honeycomb NVMe
-    /// slab physical allocation bytes.
+    /// slab physical allocation bytes while preserving active reader fences and in-flight transfers.
     pub(crate) fn from_shared_disk_snapshot(
         snap: &SharedDiskBudgetSnapshot,
         honeycomb_physical_bytes: u64,
@@ -6880,9 +6898,38 @@ impl LocalNvmeBudgetInput {
             honeycomb_committed_bytes: snap.honeycomb_used_bytes,
             kv_disk_used_bytes: snap.kv_disk_used_bytes,
             honeycomb_used_bytes: snap.honeycomb_used_bytes,
+            kv_disk_in_flight_bytes: snap.kv_disk_in_flight_bytes,
+            honeycomb_in_flight_bytes: snap.honeycomb_in_flight_bytes,
             honeycomb_physical_bytes: Some(honeycomb_physical_bytes),
+            kv_disk_active_readers: snap.kv_disk_active_readers,
+            honeycomb_active_readers: snap.honeycomb_active_readers,
             ..Default::default()
         }
+    }
+
+    /// Builds a ledger input combining [`SharedDiskBudgetSnapshot`] with fine-grained
+    /// [`SlabPhysicalAccounting`] (separating logical payload, extent padding, filesystem physical
+    /// blocks, outstanding admission commitments, in-flight writes, and shrinkable trailing slots).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "consumed by unified NVMe spill callers alongside SharedDiskBudget wiring"
+        )
+    )]
+    pub(crate) fn from_shared_disk_and_slab(
+        snap: &SharedDiskBudgetSnapshot,
+        slab: &SlabPhysicalAccounting,
+    ) -> Self {
+        let mut input = Self::from_shared_disk_snapshot(snap, slab.physical_allocated_bytes);
+        input.honeycomb_committed_bytes = snap.honeycomb_used_bytes.max(slab.aligned_extent_bytes);
+        input.honeycomb_used_bytes = snap.honeycomb_used_bytes.max(slab.aligned_extent_bytes);
+        input.honeycomb_in_flight_bytes = snap
+            .honeycomb_in_flight_bytes
+            .max(slab.in_flight_reservation_bytes);
+        input.honeycomb_padding_bytes = slab.padding_overhead_bytes;
+        input.honeycomb_trailing_reclaimable_bytes = Some(slab.reclaimable_bytes);
+        input
     }
 }
 
@@ -7891,6 +7938,87 @@ mod tests {
 
         let doc = snap.audit_value("e1", "part_c_m1_test");
         assert!(doc["domains"].get("local_nvme").is_some());
+    }
+
+    #[test]
+    fn local_nvme_budget_from_shared_snapshot_and_slab_preserves_all_buckets() {
+        let ledger = ResourceLedger::discrete(24 * GIB, 64 * GIB);
+        let shared = SharedDiskBudgetSnapshot {
+            total_quota_bytes: 16 * GIB,
+            kv_disk_quota_bytes: 8 * GIB,
+            honeycomb_quota_bytes: 8 * GIB,
+            kv_disk_used_bytes: 1024 * 1024,
+            honeycomb_used_bytes: 143_360,
+            kv_disk_in_flight_bytes: 65_536,
+            honeycomb_in_flight_bytes: 28_672,
+            kv_disk_active_readers: 1,
+            honeycomb_active_readers: 2,
+            contention_events: 0,
+        };
+        let slab = SlabPhysicalAccounting {
+            logical_payload_bytes: 128_000,
+            aligned_extent_bytes: 143_360,
+            padding_overhead_bytes: 15_360,
+            apparent_file_bytes: 229_376,
+            physical_allocated_bytes: 229_376,
+            in_flight_reservation_bytes: 28_672,
+            reclaimable_bytes: 57_344,
+        };
+
+        // Direct snapshot retains active readers and in-flight transfers.
+        ledger.record_local_nvme_budget(LocalNvmeBudgetInput::from_shared_disk_snapshot(
+            &shared, 229_376,
+        ));
+        let snap_basic = ledger.snapshot();
+        let hc_basic = snap_basic.category(
+            PhysicalMemoryDomain::LocalNvme,
+            ResourceCategory::SessionState,
+        );
+        assert_eq!(hc_basic.live_bytes, 143_360);
+        assert_eq!(hc_basic.outstanding_credits, 28_672);
+
+        // Slab-aware snapshot keeps interior holes separate from trailing reclaimable slots and
+        // preserves payload vs padding vs physical allocation while readers pin live slots.
+        ledger.record_local_nvme_budget(LocalNvmeBudgetInput::from_shared_disk_and_slab(
+            &shared, &slab,
+        ));
+        let snap_pinned = ledger.snapshot();
+        let kv_pinned =
+            snap_pinned.category(PhysicalMemoryDomain::LocalNvme, ResourceCategory::GlobalKv);
+        let hc_pinned = snap_pinned.category(
+            PhysicalMemoryDomain::LocalNvme,
+            ResourceCategory::SessionState,
+        );
+        assert_eq!(kv_pinned.live_bytes, 1024 * 1024);
+        assert_eq!(kv_pinned.reclaimable_bytes, 0);
+        assert_eq!(kv_pinned.outstanding_credits, 65_536);
+
+        assert_eq!(hc_pinned.logical_bytes, 8 * GIB);
+        assert_eq!(hc_pinned.backed_bytes, 229_376);
+        assert_eq!(hc_pinned.occupied_bytes, 143_360);
+        assert_eq!(hc_pinned.padding_bytes, 15_360);
+        assert_eq!(hc_pinned.logical_payload_before_padding_bytes(), 128_000);
+        assert_eq!(hc_pinned.live_bytes, 143_360);
+        assert_eq!(hc_pinned.reclaimable_bytes, 57_344);
+        assert_eq!(hc_pinned.outstanding_credits, 28_672);
+        assert!(hc_pinned.live_bytes + hc_pinned.reclaimable_bytes <= hc_pinned.backed_bytes);
+
+        // Dropping active Honeycomb readers releases live slots alongside trailing shrinkable ones.
+        let unpinned = SharedDiskBudgetSnapshot {
+            honeycomb_active_readers: 0,
+            ..shared
+        };
+        ledger.record_local_nvme_budget(LocalNvmeBudgetInput::from_shared_disk_and_slab(
+            &unpinned, &slab,
+        ));
+        let snap_unpinned = ledger.snapshot();
+        let hc_unpinned = snap_unpinned.category(
+            PhysicalMemoryDomain::LocalNvme,
+            ResourceCategory::SessionState,
+        );
+        assert_eq!(hc_unpinned.live_bytes, 0);
+        assert_eq!(hc_unpinned.reclaimable_bytes, 200_704);
+        assert!(hc_unpinned.reclaimable_bytes <= hc_unpinned.backed_bytes);
     }
 
     #[test]

@@ -453,7 +453,7 @@ pub(crate) fn probe_worker_io_and_rss(_pid: u32) -> Option<WorkerIoReceipt> {
 }
 
 #[cfg(target_os = "linux")]
-fn thread_physical_read_bytes() -> Option<u64> {
+pub(crate) fn thread_physical_read_bytes() -> Option<u64> {
     // Strictly read thread-local I/O counters so coordinator or sibling threads never pollute
     // staging telemetry if per-thread accounting is unavailable.
     let text = std::fs::read_to_string("/proc/thread-self/io").ok()?;
@@ -461,8 +461,75 @@ fn thread_physical_read_bytes() -> Option<u64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn thread_physical_read_bytes() -> Option<u64> {
+pub(crate) fn thread_physical_read_bytes() -> Option<u64> {
     None
+}
+
+/// Breakdown of a storage read window separating physical block-device I/O from OS page-cache hits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PhysicalVsPageCacheReadBytes {
+    /// Bytes satisfied by underlying storage I/O (`None` when thread I/O counters are unavailable).
+    pub(crate) physical_storage_read_bytes: Option<u64>,
+    /// Requested bytes satisfied without physical storage I/O (`requested - physical`, or `0` for `O_DIRECT`).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "consumed by unified KV persistent storage read windows alongside physical_storage_read_bytes"
+        )
+    )]
+    pub(crate) os_page_cache_read_bytes: Option<u64>,
+}
+
+/// Splits thread-level `read_bytes` deltas against `requested_bytes` and `direct_io` mode.
+pub(crate) fn split_physical_vs_page_cache(
+    before_read_bytes: Option<u64>,
+    after_read_bytes: Option<u64>,
+    requested_bytes: u64,
+    direct_io: bool,
+) -> PhysicalVsPageCacheReadBytes {
+    let physical = match (before_read_bytes, after_read_bytes) {
+        (Some(before), Some(after)) => Some(after.saturating_sub(before)),
+        _ => None,
+    };
+    let page_cache = if direct_io {
+        Some(0)
+    } else {
+        physical.map(|phys| requested_bytes.saturating_sub(phys))
+    };
+    PhysicalVsPageCacheReadBytes {
+        physical_storage_read_bytes: physical,
+        os_page_cache_read_bytes: page_cache,
+    }
+}
+
+/// Captures thread-local physical storage read counters at the start of an I/O window so storage
+/// paths (`residency_staging`, `kv_disk`, `session_park`, `dormant_stage`) share one OS-cache vs
+/// physical-read attribution mechanism.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ThreadStorageReadWindow {
+    before_read_bytes: Option<u64>,
+}
+
+impl ThreadStorageReadWindow {
+    pub(crate) fn start() -> Self {
+        Self {
+            before_read_bytes: thread_physical_read_bytes(),
+        }
+    }
+
+    pub(crate) fn finish(
+        self,
+        requested_bytes: u64,
+        direct_io: bool,
+    ) -> PhysicalVsPageCacheReadBytes {
+        split_physical_vs_page_cache(
+            self.before_read_bytes,
+            thread_physical_read_bytes(),
+            requested_bytes,
+            direct_io,
+        )
+    }
 }
 
 /// Decides whether an unloaded victim model's OS page cache should be retained or reclaimed.
@@ -872,7 +939,7 @@ fn warm_files_with_pressure_check(
     mut pressure_ok_fn: impl FnMut(u64) -> bool,
 ) -> StageThreadOutcome {
     let began = Instant::now();
-    let io_before = thread_physical_read_bytes();
+    let read_window = ThreadStorageReadWindow::start();
     let mut buf = vec![0u8; chunk_bytes.max(4096)];
     let mut bytes_warmed = 0u64;
     let mut since_check = 0u64;
@@ -958,11 +1025,9 @@ fn warm_files_with_pressure_check(
         }
     }
 
-    let io_after = thread_physical_read_bytes();
-    let physical_storage_read_bytes = match (io_before, io_after) {
-        (Some(before), Some(after)) => Some(after.saturating_sub(before)),
-        _ => None,
-    };
+    let physical_storage_read_bytes = read_window
+        .finish(bytes_warmed, false)
+        .physical_storage_read_bytes;
 
     StageThreadOutcome {
         bytes_warmed,
@@ -1489,5 +1554,33 @@ mod tests {
         if receipt.action == "retained" {
             assert_eq!(receipt.files_advised, 0);
         }
+    }
+
+    #[test]
+    fn split_physical_vs_page_cache_separates_hits_amplification_direct_and_unknown() {
+        let warm_hit =
+            split_physical_vs_page_cache(Some(1_000_000), Some(1_000_000), 139_264, false);
+        assert_eq!(warm_hit.physical_storage_read_bytes, Some(0));
+        assert_eq!(warm_hit.os_page_cache_read_bytes, Some(139_264));
+
+        let partial = split_physical_vs_page_cache(Some(1_000), Some(66_536), 139_264, false);
+        assert_eq!(partial.physical_storage_read_bytes, Some(65_536));
+        assert_eq!(partial.os_page_cache_read_bytes, Some(73_728));
+
+        let read_ahead = split_physical_vs_page_cache(Some(1_000), Some(263_144), 139_264, false);
+        assert_eq!(read_ahead.physical_storage_read_bytes, Some(262_144));
+        assert_eq!(read_ahead.os_page_cache_read_bytes, Some(0));
+
+        let direct = split_physical_vs_page_cache(Some(1_000), Some(140_264), 139_264, true);
+        assert_eq!(direct.physical_storage_read_bytes, Some(139_264));
+        assert_eq!(direct.os_page_cache_read_bytes, Some(0));
+
+        let direct_fallback = split_physical_vs_page_cache(None, None, 139_264, true);
+        assert_eq!(direct_fallback.physical_storage_read_bytes, None);
+        assert_eq!(direct_fallback.os_page_cache_read_bytes, Some(0));
+
+        let unavailable = split_physical_vs_page_cache(None, None, 139_264, false);
+        assert_eq!(unavailable.physical_storage_read_bytes, None);
+        assert_eq!(unavailable.os_page_cache_read_bytes, None);
     }
 }
