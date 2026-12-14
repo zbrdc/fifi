@@ -1546,6 +1546,57 @@ impl State<DefaultBuffer> {
 
     /// Returns exact global-attention KV plus QSA indexer key bytes per logical cell.
     #[cfg(feature = "native-cuda")]
+    /// Whether any KV block is shared with another owner through the external block pool, in which
+    /// case physical bytes must be counted once and this state alone cannot state occupancy.
+    pub(crate) fn shares_blocks(&self) -> bool {
+        self.external_kv.is_some()
+    }
+
+    /// Bytes of global KV backing that hold materialized state for `materialized_rows` positions,
+    /// from this state's own visit layout. `None` when a visit's layout cannot be resolved, so an
+    /// unknown figure stays unknown instead of becoming zero.
+    pub(crate) fn global_kv_occupied_bytes(&self, materialized_rows: usize) -> Option<u64> {
+        let mut total = 0u64;
+        for spec in &self.visit_meta {
+            if spec.sliding.is_some() {
+                continue;
+            }
+            let rows = materialized_rows.min(spec.physical_rows) as u64;
+            let bytes = visit_kv_bytes_per_position(
+                spec.row_shape,
+                spec.k_format,
+                spec.v_format,
+                spec.indexer,
+            )
+            .ok()?;
+            total = total.checked_add(rows.checked_mul(bytes)?)?;
+        }
+        Some(total)
+    }
+
+    /// Bytes of sliding-window KV backing that hold materialized state. A ring holds at most its
+    /// window of valid rows however long the session has run.
+    pub(crate) fn sliding_kv_occupied_bytes(&self, materialized_rows: usize) -> Option<u64> {
+        let mut total = 0u64;
+        for spec in &self.visit_meta {
+            let Some(sliding) = spec.sliding.as_ref() else {
+                continue;
+            };
+            let rows = materialized_rows
+                .min(sliding.window)
+                .min(spec.physical_rows) as u64;
+            let bytes = visit_kv_bytes_per_position(
+                spec.row_shape,
+                spec.k_format,
+                spec.v_format,
+                spec.indexer,
+            )
+            .ok()?;
+            total = total.checked_add(rows.checked_mul(bytes)?)?;
+        }
+        Some(total)
+    }
+
     pub(crate) fn global_kv_bytes_per_position(&self) -> u64 {
         let mut total = 0u64;
         for spec in &self.visit_meta {

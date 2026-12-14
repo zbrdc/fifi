@@ -1455,6 +1455,19 @@ impl StepperPositions for StepDriver {
 }
 
 impl ResumesState for StepDriver {
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        match self {
+            Self::Token(driver) => ResumesState::accounting_slot(driver),
+            Self::Chunk(driver) => ResumesState::accounting_slot(driver),
+        }
+    }
+    fn publish_accounting(&self) -> bool {
+        match self {
+            Self::Token(driver) => ResumesState::publish_accounting(driver),
+            Self::Chunk(driver) => ResumesState::publish_accounting(driver),
+        }
+    }
+
     fn resume_generation(&self) -> u64 {
         match self {
             Self::Token(driver) => driver.resume_generation(),

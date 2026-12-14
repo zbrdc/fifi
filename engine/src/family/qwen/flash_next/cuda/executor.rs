@@ -84,6 +84,10 @@ impl<S> FlashStepper<S> {
 }
 
 impl<S: ResumesState> TokenStepper for FlashStepper<S> {
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        ResumesState::accounting_slot(&self.driver)
+    }
+
     const OPERATION: &'static str = S::OPERATION;
 
     fn feed(&mut self, token: u32) -> Result<()> {
@@ -219,6 +223,8 @@ impl<S: ResumesState> TokenStepper for FlashStepper<S> {
     }
 
     fn on_turn_end(&mut self, aborted: bool) {
+        // The turn boundary is the owner's committed transition: publish what changed.
+        ResumesState::publish_accounting(&self.driver);
         if aborted {
             self.driver.discard_decode_step();
         }

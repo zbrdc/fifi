@@ -278,6 +278,15 @@ pub(super) fn import_driver_snapshot<D: StateIo, F: TokenFeeds>(
 /// The resume seam of the drivers: what the executor's prefix store saves and restores. The
 /// position count comes from [`TokenStepper::fed`].
 pub(in super::super) trait ResumesState: StepperPositions {
+    /// This owner's accounting publication point, when it owns one.
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        None
+    }
+    /// Publish at an owner-thread lifecycle boundary. The default publishes nothing.
+    fn publish_accounting(&self) -> bool {
+        false
+    }
+
     fn save_resume(&self) -> Result<ResumeSnapshot>;
     fn restore_resume(&mut self, snapshot: &ResumeSnapshot) -> Result<()>;
     fn snapshot_shape(&self) -> Option<Result<crate::family::step::snapshot::SnapshotShape>> {
@@ -346,6 +355,15 @@ enum HeadResult {
 pub(in crate::family::qwen::flash_next) trait TokenDevice:
     StartSink
 {
+    /// This owner's accounting publication point, when it owns one.
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        None
+    }
+    /// Publish at an owner-thread lifecycle boundary. The default publishes nothing.
+    fn publish_accounting(&self) -> bool {
+        false
+    }
+
     /// Clears the per-token flags (the EXL3 flag and the status word). Called once per token, after
     /// the start is written and before the first layer.
     fn begin_token(&mut self) -> Result<()>;
@@ -691,6 +709,13 @@ impl<D: TokenDevice, F: TokenFeeds> TokenStepper for TokenDriver<D, F> {
 }
 
 impl<D: TokenDevice + StateIo, F: TokenFeeds> ResumesState for TokenDriver<D, F> {
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        TokenDevice::accounting_slot(&self.device)
+    }
+    fn publish_accounting(&self) -> bool {
+        TokenDevice::publish_accounting(&self.device)
+    }
+
     fn rung_miss_line(&self) -> Option<String> {
         self.device.rung_miss_line()
     }

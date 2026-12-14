@@ -286,6 +286,15 @@ fn advance_boundary<D: ChunkDevice>(
 /// The device side of a chunk. The start writes are the sink of the host feeds at chunk
 /// granularity; every buffer holds `m` rows where the token step holds one.
 pub(in crate::family::qwen::flash_next::cuda) trait ChunkDevice {
+    /// This owner's accounting publication point, when it owns one.
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        None
+    }
+    /// Publish at an owner-thread lifecycle boundary. The default publishes nothing.
+    fn publish_accounting(&self) -> bool {
+        false
+    }
+
     /// Writes the step parameters of the chunk: its first token id, its start position and its
     /// row count.
     fn write_chunk_params(&mut self, token0: i32, pos: i32, m: i32) -> Result<()>;
@@ -694,6 +703,13 @@ impl<D: ChunkDevice, F: TokenFeeds> TokenStepper for ChunkDriver<D, F> {
 }
 
 impl<D: ChunkDevice + super::StateIo, F: TokenFeeds> super::ResumesState for ChunkDriver<D, F> {
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        ChunkDevice::accounting_slot(&self.device)
+    }
+    fn publish_accounting(&self) -> bool {
+        ChunkDevice::publish_accounting(&self.device)
+    }
+
     fn resume_generation(&self) -> u64 {
         self.generation
     }

@@ -276,6 +276,16 @@ pub(super) fn parse_qsa_cache_storage(
 }
 
 impl<'a> FlashStep<'a> {
+    /// The bytes this step's own arenas back, as the two categories the parent reconciles: the
+    /// KV/recurrent state arena and the per-step scratch arena. These are facts of the arenas
+    /// themselves and are never re-derived from a plan.
+    pub(super) fn accounting_backed_bytes(&self) -> (u64, u64) {
+        (
+            u64::try_from(self.state.bytes()).unwrap_or(u64::MAX),
+            u64::try_from(self.scratch.bytes()).unwrap_or(u64::MAX),
+        )
+    }
+
     /// The step over `layers` of the model in `model_config`, with caches for `positions`
     /// positions. The state is zeroed: a new sequence.
     #[cfg(test)]
