@@ -987,7 +987,11 @@ pub(crate) fn open_locked_slab(
             )
             .is_ok()
             {
-                let _ = remove_file_if_identity(&candidate, (cand_meta.dev(), cand_meta.ino()));
+                let _ = remove_file_if_identity_with_handle(
+                    &candidate,
+                    Some(&cand_file),
+                    (cand_meta.dev(), cand_meta.ino()),
+                );
             }
         }
     }
@@ -1367,7 +1371,6 @@ fn backing_identity(path: &Path) -> Option<(u64, u64)> {
         .map(|meta| (meta.dev(), meta.ino()))
 }
 
-#[cfg(unix)]
 /// Refuses cleanup while an interrupted ledger publication left its staging file behind. The
 /// staging path is never truncated: an unresolved publication must be inspected, not overwritten.
 #[cfg(unix)]
@@ -1408,14 +1411,28 @@ fn try_lock_exclusive_with_retry(file: &File) -> bool {
     false
 }
 
-/// Removes `path` only when it still names the open-time `identity`. A moved-aside original or a
-/// replacement at the same name is left untouched.
+/// Removes `path` only when it still names the open-time `identity`. When `held_file` is
+/// supplied, its descriptor metadata must also match `identity` while its exclusive `flock`
+/// remains held through the unlink; all in-protocol slab openers hold `SLAB_SWEEP_LOCK_FILE`,
+/// open with `O_CREAT | O_EXCL`, and skip locked slabs, closing in-process replacement races.
 #[cfg(unix)]
-pub(crate) fn remove_file_if_identity(path: &Path, identity: (u64, u64)) -> bool {
+pub(crate) fn remove_file_if_identity_with_handle(
+    path: &Path,
+    held_file: Option<&File>,
+    identity: (u64, u64),
+) -> bool {
     use std::os::unix::fs::MetadataExt;
 
     if identity == (0, 0) {
         return false;
+    }
+    if let Some(file) = held_file {
+        let Ok(file_meta) = file.metadata() else {
+            return false;
+        };
+        if (file_meta.dev(), file_meta.ino()) != identity {
+            return false;
+        }
     }
     match std::fs::symlink_metadata(path) {
         Ok(meta) if (meta.dev(), meta.ino()) == identity => std::fs::remove_file(path).is_ok(),
@@ -2410,7 +2427,7 @@ impl Drop for NvmeSpillFile {
         let unlinked = if forced_fail {
             false
         } else {
-            remove_file_if_identity(&self.path, self.identity)
+            remove_file_if_identity_with_handle(&self.path, self.file.as_ref(), self.identity)
         };
         drop(self.direct_file.take());
         drop(self.file.take());
@@ -5603,6 +5620,48 @@ mod tests {
             "clear must refuse while unresolved staging exists"
         );
         assert_eq!(std::fs::read(&staging).expect("read staging"), b"pending");
+    }
+
+    #[test]
+    fn remove_file_if_identity_with_handle_checks_open_handle_and_leaves_replacement() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let slab = root.join("fifi-dormant-handle.slab");
+        let file_a = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&slab)
+            .expect("open slab");
+        let meta_a = file_a.metadata().expect("meta a");
+        let id_a = (meta_a.dev(), meta_a.ino());
+
+        let wrong_id = (id_a.0, id_a.1.wrapping_add(1));
+        assert!(
+            !remove_file_if_identity_with_handle(&slab, Some(&file_a), wrong_id),
+            "mismatched held handle identity must refuse removal"
+        );
+        assert!(slab.exists(), "original stays intact on identity mismatch");
+
+        let aside = root.join("moved-aside.slab");
+        std::fs::rename(&slab, &aside).expect("rename aside");
+        std::fs::write(&slab, b"replacement").expect("write replacement");
+        assert!(
+            !remove_file_if_identity_with_handle(&slab, Some(&file_a), id_a),
+            "replacement path must not be removed when handle points elsewhere"
+        );
+        assert_eq!(
+            std::fs::read(&slab).expect("replacement intact"),
+            b"replacement"
+        );
+
+        assert!(
+            remove_file_if_identity_with_handle(&aside, Some(&file_a), id_a),
+            "matching held handle removes its own path cleanly"
+        );
+        assert!(!aside.exists(), "matching path is unlinked");
     }
 }
 

@@ -4436,8 +4436,10 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
     if let Some(park) = honeycomb.take() {
         let HoneycombPurge { sweep, slabs } = park;
         for (path, file, bytes, identity) in slabs {
-            drop(file);
-            match remove_honeycomb_slab(&path, identity, bytes, &park_path) {
+            // Keep the exclusive slab flock alive through both unlink and ledger clear so a
+            // concurrent opener cannot race onto the path before the entry and obligation settle.
+            let outcome = remove_honeycomb_slab(&path, identity, bytes, &park_path);
+            match outcome {
                 Ok(true) => {
                     report.honeycomb_slabs += 1;
                     report.honeycomb_bytes += bytes;
@@ -4456,6 +4458,7 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
                 Ok(false) => {}
                 Err(error) => report.errors.push(error),
             }
+            drop(file);
         }
         if let Err(record) =
             crate::family::step::dormant_stage::prune_missing_unlink_obligations_locked(

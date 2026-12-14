@@ -4656,8 +4656,9 @@ impl Drop for FreelistSpillStore {
             let unlinked = if forced_fail {
                 false
             } else {
-                crate::family::step::dormant_stage::remove_file_if_identity(
+                crate::family::step::dormant_stage::remove_file_if_identity_with_handle(
                     &self.path,
+                    self.file.as_ref(),
                     self.identity,
                 )
             };
