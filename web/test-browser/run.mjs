@@ -4306,14 +4306,142 @@ try {
   await waitFor(() => evaluate(`window.__chatStreams.length === ${twoChatsBefore + 3}`), "the third chat's stream is open", 10000);
   await startReply(twoChatsBefore + 2, "Six. ");
   await waitFor(() => evaluate(`${shownText}.includes("Six. ")`), "the third reply's text", 5000);
+  // A fourth chat is generating at the same time, out of sight: deleting the third must leave
+  // that generation alone.
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("Fourth concurrent chat.");
+  await waitFor(() => evaluate(`window.__chatStreams.length === ${twoChatsBefore + 4}`), "the fourth chat's stream is open", 10000);
+  await startReply(twoChatsBefore + 3, "Eleven. ");
+  await openChat("Third concurrent chat.");
   const thirdDeleted = await evaluate(`(() => { const item = [...document.querySelectorAll('.chat-item')].find((li) => li.querySelector('.chat-open')?.textContent.startsWith("Third concurrent chat.")); if (item === undefined) return false; item.querySelector('.chat-delete').click(); return true; })()`);
-  // The delete itself has to abort the generation; nothing ends this stream for it.
+  // The delete itself has to abort the generation; nothing ends this stream for it. The fourth
+  // chat's mark is the one left in the list.
   const thirdAborted = await waitFor(
-    () => evaluate(`window.__chatStreams[${twoChatsBefore + 2}].aborted === true && ![...document.querySelectorAll('.chat-open')].some((b) => b.textContent.startsWith("Third concurrent chat.")) && document.querySelector('#send-button').getAttribute('aria-label') === 'Send'`),
+    () => evaluate(`window.__chatStreams[${twoChatsBefore + 2}].aborted === true && ![...document.querySelectorAll('.chat-open')].some((b) => b.textContent.startsWith("Third concurrent chat.")) && document.querySelectorAll('.chat-item.is-generating').length === 1 && [...document.querySelectorAll('.chat-item.is-generating .chat-open')].every((b) => b.textContent.startsWith("Fourth concurrent chat."))`),
     "the deleted chat's generation to be aborted", 5000).then(() => true, () => false);
   await sleep(400);
   const stayedDeleted = await evaluate(`![...document.querySelectorAll('.chat-open')].some((b) => b.textContent.startsWith("Third concurrent chat.")) && ![...document.querySelectorAll('.notice-banner')].some((b) => b.textContent.includes("Could not save"))`);
-  check("a chat that is deleted stops generating and is not written back", thirdDeleted && thirdAborted && stayedDeleted);
+  const fourthNotAborted = await evaluate(`window.__chatStreams[${twoChatsBefore + 3}].aborted !== true`);
+  await openChat("Fourth concurrent chat.");
+  await feedStream(twoChatsBefore + 3, chunk({ choices: [{ delta: { content: "Twelve. " } }] }));
+  const fourthWentOn = await waitFor(() => evaluate(`${shownText}.includes("Eleven. Twelve. ")`), "the fourth reply going on after the third was deleted", 5000).then(() => true, () => false);
+  await feedStream(twoChatsBefore + 3, chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } }) + "data: [DONE]\n\n");
+  await closeStreamAt(twoChatsBefore + 3);
+  await waitFor(() => evaluate("document.getElementById('send-button').getAttribute('aria-label') === 'Send'"), "the fourth reply to finish", 5000);
+  const deletedOk = thirdDeleted && thirdAborted && stayedDeleted && fourthNotAborted && fourthWentOn;
+  check("a chat that is deleted stops generating and is not written back, and another chat that was generating at the same time goes on",
+    deletedOk, deletedOk ? "" : JSON.stringify({ thirdDeleted, thirdAborted, stayedDeleted, fourthNotAborted, fourthWentOn }));
+
+  // Storage races. The page's reads and writes of its chat store are wrapped, so that a save
+  // can be made slow or made to fail and a read can be answered late. What the page does with
+  // a record is then checked against what the store holds at each moment.
+  await evaluate(`(() => {
+    if (window.__storeHooked) return true;
+    window.__storeHooked = true;
+    window.__ioDelay = { get: 0, getAll: 0, put: 0 };
+    window.__failPuts = false;
+    for (const name of ["get", "getAll", "put"]) {
+      const original = IDBObjectStore.prototype[name];
+      IDBObjectStore.prototype[name] = function (...args) {
+        if (name === "put" && window.__failPuts) {
+          window.__failPuts = false;
+          throw new DOMException("simulated save failure", "UnknownError");
+        }
+        const real = original.apply(this, args);
+        const delay = window.__ioDelay[name];
+        if (!(delay > 0)) return real;
+        const answer = { onsuccess: null, onerror: null };
+        real.onsuccess = () => {
+          const result = real.result;
+          setTimeout(() => { answer.result = result; if (answer.onsuccess) answer.onsuccess(); }, delay);
+        };
+        real.onerror = () => { answer.error = real.error; if (answer.onerror) answer.onerror(); };
+        return answer;
+      };
+    }
+    return true;
+  })()`);
+
+  // An accepted turn is on screen and its chat is marked as generating before the save has
+  // returned, and a stop ends the generation while that save is still waiting.
+  await evaluate("window.__ioDelay.put = 1500; true");
+  const heldBefore = await evaluate("window.__chatStreams.length");
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("Held chat.");
+  const heldShown = await waitFor(() => evaluate(`document.querySelector('#chat-column').textContent.includes("Held chat.") && document.querySelectorAll('.chat-item.is-generating').length === 1`), "the held turn on screen and its chat marked", 5000).then(() => true, () => false);
+  await evaluate("document.querySelector('#send-button').click(); true");
+  const heldStopped = await waitFor(() => evaluate("document.querySelectorAll('.chat-item.is-generating').length === 0 && document.getElementById('send-button').getAttribute('aria-label') === 'Send'"), "the stop to end the generation while the save is waiting", 5000).then(() => true, () => false);
+  const heldNoStream = await evaluate(`window.__chatStreams.length === ${heldBefore} && document.querySelector('#chat-column').textContent.includes("Held chat.")`);
+  await evaluate("window.__ioDelay.put = 0; true");
+  check("an accepted turn is on screen and its chat is marked as generating before its save returns, and a stop ends the generation while that save is waiting", heldShown && heldStopped && heldNoStream,
+    heldShown && heldStopped && heldNoStream ? "" : JSON.stringify({ heldShown, heldStopped, heldNoStream }));
+
+  // A reply whose final save fails is still in the list, and is shown when its chat is reopened.
+  const unsavedBefore = await evaluate("window.__chatStreams.length");
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("Unsaved reply chat.");
+  await waitFor(() => evaluate(`window.__chatStreams.length === ${unsavedBefore + 1}`), "the unsaved reply's stream is open", 10000);
+  await startReply(unsavedBefore, "Seven. ");
+  await waitFor(() => evaluate(`${shownText}.includes("Seven. ")`), "the unsaved reply's text", 5000);
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await evaluate("window.__failPuts = true; true");
+  await feedStream(unsavedBefore, chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 } }) + "data: [DONE]\n\n");
+  await closeStreamAt(unsavedBefore);
+  const saveFailed = await waitFor(() => evaluate(`[...document.querySelectorAll('.notice-banner')].some((b) => b.textContent.includes("Could not save this chat"))`), "the failed save to be reported", 5000).then(() => true, () => false);
+  const unsavedInList = await evaluate(`[...document.querySelectorAll('.chat-open')].some((b) => b.textContent.startsWith("Unsaved reply chat."))`);
+  await openChat("Unsaved reply chat.");
+  const unsavedKept = await waitFor(() => evaluate(`${shownText}.includes("Seven. ")`), "the reply after a failed save", 5000).then(() => true, () => false);
+  check("a reply whose final save failed is still in the list and is shown when its chat is reopened", saveFailed && unsavedInList && unsavedKept,
+    saveFailed && unsavedInList && unsavedKept ? "" : JSON.stringify({ saveFailed, unsavedInList, unsavedKept }));
+
+  // Reopening a chat while its reply is being saved shows the whole reply: the read takes its
+  // copy before the reply has ended and is answered after the save has started.
+  const racingBefore = await evaluate("window.__chatStreams.length");
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("Racing chat.");
+  await waitFor(() => evaluate(`window.__chatStreams.length === ${racingBefore + 1}`), "the racing reply's stream is open", 10000);
+  await startReply(racingBefore, "Eight. ");
+  await waitFor(() => evaluate(`${shownText}.includes("Eight. ")`), "the racing reply's text", 5000);
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await feedStream(racingBefore, chunk({ choices: [{ delta: { content: "Nine. " } }] }));
+  await sleep(300);
+  await evaluate("window.__ioDelay.get = 700; true");
+  await openChat("Racing chat.");
+  await sleep(150);
+  await feedStream(racingBefore, chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } }) + "data: [DONE]\n\n");
+  await closeStreamAt(racingBefore);
+  await evaluate("window.__ioDelay.get = 0; true");
+  const racingShown = await waitFor(() => evaluate(`${shownText}.includes("Eight. Nine. ")`), "the whole reply after a read that raced its save", 8000).then(() => true, () => false);
+  check("reopening a chat while its reply is being saved shows the whole reply", racingShown);
+
+  // Renaming a chat through a row that was drawn before its reply ended keeps the reply.
+  const renamedBefore = await evaluate("window.__chatStreams.length");
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("Renamed chat.");
+  await waitFor(() => evaluate(`window.__chatStreams.length === ${renamedBefore + 1}`), "the renamed chat's stream is open", 10000);
+  await startReply(renamedBefore, "Ten. ");
+  await waitFor(() => evaluate(`${shownText}.includes("Ten. ")`), "the renamed chat's reply", 5000);
+  await evaluate("window.__ioDelay.getAll = 600; true");
+  await feedStream(renamedBefore, chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 } }) + "data: [DONE]\n\n");
+  await closeStreamAt(renamedBefore);
+  await waitFor(() => evaluate("document.getElementById('send-button').getAttribute('aria-label') === 'Send'"), "the renamed chat's reply to finish", 5000);
+  const renamed = await evaluate(`(() => {
+    const item = [...document.querySelectorAll('.chat-item')].find((li) => li.querySelector('.chat-open')?.textContent.startsWith("Renamed chat."));
+    const button = item?.querySelector('.chat-action');
+    if (button === undefined) return false;
+    button.click();
+    const editor = document.querySelector('.chat-rename');
+    if (editor === null) return false;
+    editor.value = "Renamed after the reply";
+    editor.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    return true;
+  })()`);
+  await evaluate("window.__ioDelay.getAll = 0; true");
+  const titleShown = await waitFor(() => evaluate(`[...document.querySelectorAll('.chat-open')].some((b) => b.textContent.startsWith("Renamed after the reply"))`), "the new title in the list", 5000).then(() => true, () => false);
+  await openChat("Renamed after the reply");
+  const replyKept = await waitFor(() => evaluate(`${shownText}.includes("Ten. ")`), "the reply after the rename", 5000).then(() => true, () => false);
+  check("renaming a chat through a row drawn before its reply ended keeps the reply", renamed && titleShown && replyKept,
+    renamed && titleShown && replyKept ? "" : JSON.stringify({ renamed, titleShown, replyKept }));
 
   // A long reply is rendered block by block while it streams: a frame adds the newest block and
   // re-renders the last one, and nothing else. The budget is counted in elements per animation
@@ -4408,12 +4536,20 @@ try {
   const whole = sentence.repeat(BLOCKS);
   const exact = streamed.samples.every((sample) => sample.exact);
   const neverFewer = streamed.samples.every((sample, index) => index === 0 || sample.blocks >= streamed.samples[index - 1].blocks);
-  check("a streamed reply is rendered block by block: no sampled frame adds more than a few elements",
-    shownEverywhere && !streamed.replaced && streamed.connected && streamed.worst <= 12 && streamed.worst < streamed.blocks / 4 && streamed.frames >= BLOCKS / 2,
-    `largest frame added ${streamed.worst} elements over ${streamed.frames} frames; the reply has ${streamed.blocks} blocks${streamed.replaced ? "; its root was replaced while it streamed" : ""}`);
-  check("every frame sampled while a reply streams shows exactly the text of whole blocks streamed, and never fewer than the frame before",
-    shownEverywhere && exact && neverFewer && streamed.samples.at(-1)?.blocks === BLOCKS && streamed.blocks === BLOCKS && streamed.text === whole && settled.blocks === BLOCKS && settled.text === whole,
-    shownEverywhere ? `${streamed.samples.length} frames compared${streamed.late > 0 ? `, ${streamed.late} of them taken at the next frame` : ""}` : "a block did not show the text streamed so far");
+  const budgetOk = shownEverywhere && !streamed.replaced && streamed.connected && streamed.worst <= 12 && streamed.worst < streamed.blocks / 4 && streamed.frames >= BLOCKS / 2;
+  const textOk = shownEverywhere && exact && neverFewer && streamed.samples.at(-1)?.blocks === BLOCKS && streamed.blocks === BLOCKS && streamed.text === whole && settled.blocks === BLOCKS && settled.text === whole;
+  if (streamed.late > 0 && budgetOk && textOk) {
+    // A frame whose account was taken at the next frame can have been repaired before the
+    // account was taken, so what that frame showed is not established and neither claim is made.
+    const lateNote = `${streamed.late} of ${streamed.samples.length} frames were accounted for at the next frame, so what each of them showed is not established`;
+    unsettle("a streamed reply is rendered block by block: no sampled frame adds more than a few elements", lateNote);
+    unsettle("every frame sampled while a reply streams shows exactly the text of whole blocks streamed, and never fewer than the frame before", lateNote);
+  } else {
+    check("a streamed reply is rendered block by block: no sampled frame adds more than a few elements", budgetOk,
+      `largest frame added ${streamed.worst} elements over ${streamed.frames} frames; the reply has ${streamed.blocks} blocks${streamed.replaced ? "; its root was replaced while it streamed" : ""}`);
+    check("every frame sampled while a reply streams shows exactly the text of whole blocks streamed, and never fewer than the frame before", textOk,
+      shownEverywhere ? `${streamed.samples.length} frames compared` : "a block did not show the text streamed so far");
+  }
 
   // The page's egress, audited from the first request of the run until the page is navigated
   // away and the browser has gone quiet: every request the page and its other targets made went
