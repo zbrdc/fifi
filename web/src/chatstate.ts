@@ -36,6 +36,8 @@ export class ChatState {
   private readonly unsaved = new Map<string, { record: ChatRecord; version: number }>();
   /** How many saves have been started for a chat, and the last of them. */
   private readonly saveVersions = new Map<string, number>();
+  /** The newest save started for a chat, and whether storage has been given it yet. */
+  private readonly lastSave = new Map<string, { made: boolean }>();
   private readonly saves = new Map<string, Promise<void>>();
   /** The latest title a rename gave a chat: a save that was already under way must not put
    *  the older one back. Kept for the life of the page: a title is a few characters, and a
@@ -59,21 +61,30 @@ export class ChatState {
     return this.dead.has(id);
   }
 
-  /** A generation has taken a chat as its own record: the page holds that record from now on. */
+  /** A generation has taken a chat as its own record: the page holds that record from now on.
+   *  A chat whose deletion is waiting, or is done, takes no new generation: nothing of it is
+   *  held from then on. */
   runStarted(chat: ChatRecord): void {
+    if (this.isDead(chat.id)) return;
     this.running.set(chat.id, chat);
   }
 
   /** A generation has ended. Its record is still the page's while a save of it has not landed.
-   *  A generation that ends without a save of its record leaves it with the page: there is no
-   *  stored copy of what it holds. A chat that is being deleted is not kept this way — the
-   *  save that ends its generation holds it, or the chat is gone. */
+   *  A generation that ends without a save of its record leaves it with the page: only a save
+   *  asked for after the end writes what the record holds then — unless the newest save asked
+   *  for before the end has not been given to storage yet, for that one writes the record as
+   *  it is when the generation ends. A chat whose deletion is waiting keeps its record the same
+   *  way — the delete may fail, and the chat is then whole again with a reply that was never
+   *  saved — and a chat that is gone holds nothing. */
   runEnded(chat: ChatRecord): void {
     const id = chat.id;
     if (this.running.get(id) !== chat) return;
     this.running.delete(id);
-    if (this.dead.has(id) || this.unsaved.has(id)) return;
-    // No save can have this version, so an older save that lands does not release the record.
+    if (this.removed.has(id)) return;
+    const last = this.lastSave.get(id);
+    if (last !== undefined && !last.made) return;
+    // No save has this version, so a save asked for before the end that lands does not release
+    // the record: it carries what the record was when storage was given it.
     this.unsaved.set(id, { record: chat, version: 0 });
   }
 
@@ -121,11 +132,16 @@ export class ChatState {
     const version = (this.saveVersions.get(id) ?? 0) + 1;
     this.saveVersions.set(id, version);
     this.unsaved.set(id, { record: chat, version });
+    // What storage is given is the record as it is when this save's turn comes: until then
+    // the save will write whatever the record holds by then.
+    const last = { made: false };
+    this.lastSave.set(id, last);
     const previous = this.saves.get(id) ?? Promise.resolve();
     const save = previous
       .catch(() => undefined)
       .then(() => {
         if (this.dead.has(id)) return false;
+        last.made = true;
         return this.storage.putChat(chat).then(() => true);
       })
       .then(
@@ -201,6 +217,7 @@ export class ChatState {
     this.unsaved.delete(id);
     this.titles.delete(id);
     this.saveVersions.delete(id);
+    this.lastSave.delete(id);
     this.saves.delete(id);
     return true;
   }

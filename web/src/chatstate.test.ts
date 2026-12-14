@@ -25,7 +25,7 @@ class FakeStorage implements ChatStorage {
   /** Every operation that has been made and has not ended yet, in the order they were made. */
   readonly open: Op[] = [];
   /** Every operation that has ended, with what it answered. */
-  readonly log: { kind: Op["kind"]; id: string | null; result: unknown }[] = [];
+  readonly log: { op: Op; kind: Op["kind"]; id: string | null; result: unknown }[] = [];
   /** What was found wrong with what the model asked of storage. */
   readonly problems: string[] = [];
   /** What the model says about a chat when an operation on it is made. */
@@ -46,7 +46,8 @@ class FakeStorage implements ChatStorage {
     const value = clone(chat);
     return this.park("put", chat.id, () => {
       this.rows.set(chat.id, value);
-      return value;
+      // What the model is handed is a copy: the row storage keeps is storage's own.
+      return clone(value);
     });
   }
 
@@ -61,7 +62,8 @@ class FakeStorage implements ChatStorage {
       if (current === undefined) return undefined;
       const updated = clone(change(clone(current)));
       this.rows.set(id, updated);
-      return updated;
+      // As for a put: the row storage keeps is storage's own.
+      return clone(updated);
     });
   }
 
@@ -86,7 +88,7 @@ class FakeStorage implements ChatStorage {
           }
           this.open.splice(at, 1);
           if (outcome === "fail") {
-            const entry = { kind, id, result: "failed" as const };
+            const entry = { op, kind, id, result: "failed" as const };
             this.log.push(entry);
             this.onEnded(op, entry);
             reject(new Error("storage failed"));
@@ -95,7 +97,7 @@ class FakeStorage implements ChatStorage {
           const result = apply();
           // What the log keeps is a copy of its own, taken when the operation ended: what the
           // model was handed, and may change afterwards, is not what expectations are read from.
-          const entry = { kind, id, result: clone(result) };
+          const entry = { op, kind, id, result: clone(result) };
           this.log.push(entry);
           this.onEnded(op, entry);
           resolve(result);
@@ -339,6 +341,7 @@ test("a delete that succeeds leaves nothing, whatever ends afterwards", async ()
   strictEqual(w.state.heldRecord("a"), undefined);
   // A generation that ends after the chat is gone leaves nothing behind.
   w.state.runStarted(a);
+  strictEqual(w.state.heldRecord("a"), undefined);
   a.messages.push(newUiMessage("assistant", "late"));
   w.state.save(a);
   w.state.runEnded(a);
@@ -478,6 +481,146 @@ test("a delete that fails while a chat is generating keeps the reply the generat
   deepStrictEqual(w.storage.problems, []);
 });
 
+test("a delete that fails keeps what a generation produced when it ended during the deletion without a save", async () => {
+  const w = world();
+  const a = chat("a", "one");
+  await stored(w, a);
+  w.state.runStarted(a);
+  a.messages.push(newUiMessage("assistant", "the reply so far"));
+  const deleting = w.state.deleteChat("a");
+  await drain();
+  // The generation ends while the delete is waited for, and its record is not saved.
+  w.state.runEnded(a);
+  await drain();
+  deepStrictEqual(w.storage.open.map((op) => op.kind), ["delete"]);
+  at(w.storage, 0).settle("fail");
+  strictEqual(await deleting, false);
+  ok(!w.state.isDead("a"));
+  // The chat is whole again, and the reply the generation had produced is still with the page.
+  strictEqual(w.state.heldRecord("a"), a);
+  const opening = w.state.open("a");
+  await drain();
+  await run(w.storage);
+  const opened = await opening;
+  if (opened.kind !== "show") throw new Error("the chat was not shown: " + opened.kind);
+  strictEqual(opened.record, a);
+  ok(texts(opened.record).includes("the reply so far"));
+  // A save of it now writes what storage was missing.
+  w.state.save(a);
+  await drain();
+  await run(w.storage);
+  ok(texts(w.storage.rows.get("a")).includes("the reply so far"));
+  strictEqual(w.state.heldRecord("a"), undefined);
+  deepStrictEqual(w.storage.problems, []);
+});
+
+test("a generation that ends without a save keeps what it produced when an older save lands", async () => {
+  const w = world();
+  const a = chat("a", "one");
+  await stored(w, a);
+  w.state.runStarted(a);
+  a.messages.push(newUiMessage("assistant", "so far"));
+  // A save asked for while the generation runs: storage is given it now, and holds it.
+  w.state.save(a);
+  await drain();
+  deepStrictEqual(w.storage.open.map((op) => op.kind), ["put"]);
+  a.messages.push(newUiMessage("assistant", "the rest"));
+  // The generation ends without a save of its own.
+  w.state.runEnded(a);
+  strictEqual(w.state.heldRecord("a"), a);
+  at(w.storage, 0).settle("ok");
+  await drain();
+  // The older save wrote what the record was when storage was given it, which is not what the
+  // record holds now: the record is still the page's.
+  ok(!texts(w.storage.rows.get("a")).includes("the rest"));
+  strictEqual(w.state.heldRecord("a"), a);
+  const opening = w.state.open("a");
+  await drain();
+  await run(w.storage);
+  const opened = await opening;
+  if (opened.kind !== "show") throw new Error("the chat was not shown: " + opened.kind);
+  strictEqual(opened.record, a);
+  ok(texts(opened.record).includes("the rest"));
+  // A save asked for after the end writes what the record holds, and releases it.
+  w.state.save(a);
+  await drain();
+  await run(w.storage);
+  ok(texts(w.storage.rows.get("a")).includes("the rest"));
+  strictEqual(w.state.heldRecord("a"), undefined);
+  deepStrictEqual(w.storage.problems, []);
+});
+
+test("a save asked for before a generation ends, that storage has not been given yet, writes the record as the generation leaves it", async () => {
+  const w = world();
+  const a = chat("a", "one");
+  await stored(w, a);
+  // A read is in flight: the save asked for while it is takes its turn after it.
+  const opening = w.state.open("a");
+  await drain();
+  deepStrictEqual(w.storage.open.map((op) => op.kind), ["get"]);
+  w.state.runStarted(a);
+  a.messages.push(newUiMessage("assistant", "the reply"));
+  w.state.save(a);
+  await drain();
+  deepStrictEqual(w.storage.open.map((op) => op.kind), ["get"]);
+  // The generation ends without a save of its own: the save waiting for its turn will write
+  // the record as it is now.
+  w.state.runEnded(a);
+  strictEqual(w.state.heldRecord("a"), a);
+  at(w.storage, 0).settle("ok");
+  await drain();
+  deepStrictEqual(w.storage.open.map((op) => op.kind), ["put"]);
+  at(w.storage, 0).settle("ok");
+  await drain();
+  ok(texts(w.storage.rows.get("a")).includes("the reply"));
+  strictEqual(w.state.heldRecord("a"), undefined);
+  // The open's read came back while the record was still the page's: that is what it showed.
+  const opened = await opening;
+  if (opened.kind !== "show") throw new Error("the chat was not shown: " + opened.kind);
+  strictEqual(opened.record, a);
+  deepStrictEqual(w.storage.problems, []);
+});
+
+test("a chat whose deletion is waiting, or done, takes no new generation", async () => {
+  const w = world();
+  const a = chat("a", "one");
+  await stored(w, a);
+  const deleting = w.state.deleteChat("a");
+  await drain();
+  // While the delete is waited for.
+  w.state.runStarted(a);
+  strictEqual(w.state.heldRecord("a"), undefined);
+  const opening = w.state.open("a");
+  await drain();
+  deepStrictEqual(await opening, { kind: "ignored" });
+  at(w.storage, 0).settle("fail");
+  strictEqual(await deleting, false);
+  // The delete failed: the chat is whole, and a generation of it is held as any other.
+  w.state.runStarted(a);
+  strictEqual(w.state.heldRecord("a"), a);
+  w.state.runEnded(a);
+  strictEqual(w.state.heldRecord("a"), a);
+  w.state.save(a);
+  await drain();
+  await run(w.storage);
+  strictEqual(w.state.heldRecord("a"), undefined);
+  // After a delete that succeeded.
+  const again = w.state.deleteChat("a");
+  await drain();
+  await run(w.storage);
+  strictEqual(await again, true);
+  w.state.runStarted(a);
+  strictEqual(w.state.heldRecord("a"), undefined);
+  w.state.runEnded(a);
+  strictEqual(w.state.heldRecord("a"), undefined);
+  const listing = w.state.list();
+  await drain();
+  await run(w.storage);
+  deepStrictEqual((await listing).chats, []);
+  deepStrictEqual(await w.state.open("a"), { kind: "ignored" });
+  deepStrictEqual(w.storage.problems, []);
+});
+
 test("a rename takes its turn among the chat's saves, and a chat that is being deleted is not renamed", async () => {
   const w = world();
   const a = chat("a", "one");
@@ -542,14 +685,37 @@ function generator(seed: number): () => number {
 
 const IDS = ["a", "b", "c"];
 
-/** One save the scenario asked for: whether it can still be written, whether storage has
- *  been asked to write it, and whether that write has ended with success. */
-interface Ticket {
+/** What every turn of a chat has, whatever it is a turn of. */
+interface TurnFields {
+  /** The turn asked for just before this one on the chat, if any. */
+  after: Turn | null;
+  /** This was asked for before the chat's delete was asked for: the delete waits for this
+   *  turn, and it has ended before the delete is made. */
+  earlier: boolean;
+  /** The turn has come. */
+  started: boolean;
+  /** A save or a rename whose turn came while the chat was being deleted, or was gone, is not
+   *  written. */
   skipped: boolean;
-  made: boolean;
+  /** The operation storage was given for this turn, if it is written. */
+  op: Op | null;
+  /** The turn has ended: storage has answered its operation, or it was not written. */
+  ended: boolean;
+}
+
+/** The turn of an open: it reads once, whatever the chat is. */
+interface Read extends TurnFields {
+  kind: "read";
+}
+
+/** One save the scenario asked for, and the operation storage was given for it. */
+interface Ticket extends TurnFields {
+  kind: "save";
   landed: boolean;
-  /** The save has ended. */
+  /** The save's own promise has ended. */
   done: boolean;
+  /** When it was asked for. */
+  turn: number;
 }
 
 /** One put storage was asked for: the save it writes, what it must write, and when it ended. */
@@ -560,13 +726,22 @@ interface Write {
 }
 
 /** One rename the scenario asked for, and when storage wrote it. */
-interface Rename {
+interface Rename extends TurnFields {
+  kind: "rename";
   title: string;
-  skipped: boolean;
-  made: boolean;
   landed: boolean;
+  /** The rename's own promise has ended. */
+  done: boolean;
   endedAt: number;
 }
+
+/** One thing the scenario asked of a chat: a read, a save or a rename. The turns come in the
+ *  order they were asked for: the turn of each comes when the turn of the one asked for just
+ *  before it has ended, and ends when storage has answered the operation it was given — or at
+ *  once, when it is a save or a rename that came while the chat was being deleted or was gone,
+ *  and that is then not written. So the operation storage is given for a chat belongs to one
+ *  turn: the one that has come and that has not been given one. */
+type Turn = Read | Ticket | Rename;
 
 /**
  * One seeded run: a few chats, each with one record that is changed in place as the page
@@ -602,15 +777,18 @@ class Scenario {
   private failure: Error | null = null;
   /** Every save asked for a chat, in the order they were asked. */
   private readonly tickets = new Map<string, Ticket[]>();
+  /** The chats whose generation ended without a save of its record, and when: the page holds
+   *  that record until a save asked for after the end has landed. */
+  private readonly endedUnsaved = new Map<string, number>();
   /** Every put storage was asked for, by chat, in the order they were asked for. */
   private readonly writes = new Map<string, Write[]>();
   private readonly written = new WeakMap<Op, Write>();
   /** Every rename asked for, by chat, in the order they were asked for. */
   private readonly renames = new Map<string, Rename[]>();
   private readonly writtenRename = new WeakMap<Op, Rename>();
-  /** How many opens of a chat have been asked for: each of them reads once, and the reads
-   *  of a chat are made one after the other, in the order the opens were asked for. */
-  private readonly opensAsked = new Map<string, number>();
+  /** Every read, save and rename asked of a chat, in the order they were asked for: their
+   *  turns come in that order. */
+  private readonly turns = new Map<string, Turn[]>();
   /** How many operations have ended, to tell what ended after what. */
   private ended = 0;
   private readonly deleteOutcome = new Map<string, boolean>();
@@ -619,7 +797,7 @@ class Scenario {
   /** How many list reads have answered, to tell which one each answer belongs to. */
   private listAnswers = 0;
   /** What the sequence went through, to tell that the seeded runs are not empty of it. */
-  readonly tally = { shown: 0, ignored: 0, unreadable: 0, lists: 0, unreadableLists: 0 };
+  readonly tally = { shown: 0, ignored: 0, unreadable: 0, lists: 0, unreadableLists: 0, endedUnsaved: 0 };
 
   constructor(private readonly random: () => number) {
     this.state = new ChatState(this.storage, (text) => {
@@ -628,37 +806,72 @@ class Scenario {
     this.storage.isDead = (id) => this.dead(id);
     this.storage.onMade = (op) => {
       if (op.id === null) return;
+      if (op.kind === "delete") {
+        // The delete waits for every turn of the chat that was asked for before it: each of
+        // them has ended by now, and each save and rename among them that was not skipped
+        // has been given to storage.
+        for (const turn of this.turns.get(op.id) ?? []) {
+          if (!turn.earlier) continue;
+          if (!turn.ended) this.storage.problems.push("a delete was made before a " + turn.kind + " asked for before it had ended: " + op.id);
+          if (turn.kind !== "read" && !turn.skipped && turn.op === null) this.storage.problems.push("a delete was made before a " + turn.kind + " asked for before it was given to storage: " + op.id);
+        }
+        return;
+      }
+      // Storage is given one operation at a time for a chat, and for the turn that is waiting
+      // for it: the first turn that has come, that has not ended, that was not skipped, and
+      // that storage has not been given an operation for. So each put is the write of one
+      // save, and of the save whose turn has come. A save or a rename whose own promise has
+      // answered without an operation of its own is not waiting for anything: its turn ended
+      // without being given to storage, and the operation is for the turn after it.
+      const turns = this.turns.get(op.id) ?? [];
+      const waiting = (candidate: Turn): boolean => candidate.started && !candidate.ended && !candidate.skipped && candidate.op === null;
+      let turn = turns.find(waiting);
+      while (turn !== undefined && turn.kind !== "read" && turn.done) {
+        turn.ended = true;
+        this.storage.problems.push("a " + turn.kind + " ended without being given to storage: " + op.id);
+        this.advance(op.id);
+        turn = turns.find(waiting);
+      }
+      if (turn === undefined) {
+        this.storage.problems.push("storage was given an operation that no turn was waiting for: " + op.kind + " " + op.id);
+        return;
+      }
+      turn.op = op;
       if (op.kind === "put") {
-        // The saves of a chat are written one after the other, in the order they were asked:
-        // this put writes the oldest one that can still be written and has not been given to
-        // storage yet. What it must write is the page's record as it is now — the page changes
-        // its record in place, so a put that is asked for late carries the later changes —
-        // under the newest title asked for by now.
-        const ticket = (this.tickets.get(op.id) ?? []).find((candidate) => !candidate.skipped && !candidate.made);
-        if (ticket === undefined) {
-          this.storage.problems.push("a put was made for a chat with no save waiting to be written: " + op.id);
+        if (turn.kind !== "save") {
+          this.storage.problems.push("a put was made for the turn of a " + turn.kind + ": " + op.id);
           return;
         }
-        ticket.made = true;
+        // What the put must write is the page's record as it is now — the page changes its
+        // record in place, so a put that is asked for late carries the later changes — under
+        // the newest title asked for by now.
         const shadow = this.shadow.get(op.id)!;
         const title = this.titles.get(op.id);
-        const write: Write = { ticket, expected: { ...clone(shadow), title: title ?? shadow.title }, endedAt: 0 };
+        const write: Write = { ticket: turn, expected: { ...clone(shadow), title: title ?? shadow.title }, endedAt: 0 };
         this.written.set(op, write);
         const writes = this.writes.get(op.id);
         if (writes === undefined) this.writes.set(op.id, [write]);
         else writes.push(write);
         return;
       }
-      if (op.kind !== "update") return;
-      const rename = (this.renames.get(op.id) ?? []).find((candidate) => !candidate.skipped && !candidate.made);
-      if (rename === undefined) {
-        this.storage.problems.push("a rename was written for a chat with no rename waiting: " + op.id);
+      if (op.kind === "update") {
+        if (turn.kind !== "rename") {
+          this.storage.problems.push("an update was made for the turn of a " + turn.kind + ": " + op.id);
+          return;
+        }
+        this.writtenRename.set(op, turn);
         return;
       }
-      rename.made = true;
-      this.writtenRename.set(op, rename);
+      if (turn.kind !== "read") this.storage.problems.push("a read was made for the turn of a " + turn.kind + ": " + op.id);
     };
     this.storage.onEnded = (op, entry) => {
+      // The turn this operation was given for has ended, and the turn that was waiting for it
+      // comes now.
+      const turn = op.id === null ? undefined : (this.turns.get(op.id) ?? []).find((candidate) => candidate.op === op);
+      if (turn !== undefined) {
+        turn.ended = true;
+        this.advance(op.id as string);
+      }
       if (entry.result === "failed") {
         // Every operation that fails is told to the page, and the page is told in the order
         // they failed.
@@ -678,6 +891,10 @@ class Scenario {
         deepStrictEqual(entry.result, write.expected, "a put wrote something else than the chat's record as it was when storage was asked to write it: " + entry.id);
         write.ticket.landed = true;
         write.endedAt = ++this.ended;
+        // A save asked for after a generation ended without one has landed: the page holds
+        // that record no longer.
+        const unsavedSince = this.endedUnsaved.get(entry.id as string);
+        if (unsavedSince !== undefined && write.ticket.turn > unsavedSince) this.endedUnsaved.delete(entry.id as string);
         return;
       }
       if (entry.kind === "update") {
@@ -736,14 +953,16 @@ class Scenario {
     for (const id of IDS) {
       if (this.deleted.has(id)) continue;
       // What a reopened chat shows is the newest record: the one the page holds, or storage's.
+      const turn = this.askedRead(id);
       const opening = this.state.open(id);
       await drain();
       await run(this.storage);
       const opened = await opening;
       if (opened.kind !== "show") throw new Error("a chat that was not deleted cannot be opened: " + id);
+      const read = this.storage.log.find((entry) => entry.op === turn.op);
+      if (read === undefined || read.result === "failed") throw new Error("the last open of " + id + " read nothing");
       if (this.holds(id)) strictEqual(opened.record, this.records.get(id));
-      else if (this.storage.rows.has(id)) deepStrictEqual(opened.record, this.storage.rows.get(id));
-      else strictEqual(opened.record, null);
+      else deepStrictEqual(opened.record, (read.result as ChatRecord | undefined) ?? null);
     }
   }
 
@@ -762,23 +981,75 @@ class Scenario {
   }
 
   /** Whether the page must hold the chat's newest record ahead of storage: a generation's own
-   *  record, or a record whose newest save has not been written with success. A save that was
-   *  asked for while the chat was being deleted is never written, so its record stays held. */
+   *  record, a record whose generation ended without a save of it, or a record whose newest
+   *  save has not been written with success. A save that was asked for while the chat was
+   *  being deleted is never written, so its record stays held. */
   private holds(id: string): boolean {
     if (this.deleted.has(id)) return false;
     if (this.running.has(id)) return true;
+    if (this.endedUnsaved.has(id)) return true;
     const newest = this.tickets.get(id)?.at(-1);
-    return newest !== undefined && !(newest.made && newest.landed);
+    return newest !== undefined && !(newest.op !== null && newest.landed);
+  }
+
+  /** A turn is asked of a chat: it comes after the turns asked of it before. */
+  private enqueue(id: string, turn: Turn): void {
+    const turns = this.turns.get(id);
+    if (turns === undefined) this.turns.set(id, [turn]);
+    else turns.push(turn);
+    this.advance(id);
+  }
+
+  /** The turns of a chat come in the order they were asked for: the turn of each comes when
+   *  the turn of the one asked for just before it has ended. A save or a rename whose turn
+   *  comes while the chat is being deleted, or is gone, is not written, and is over at once;
+   *  a read is made whatever the chat is. */
+  private advance(id: string): void {
+    const turns = this.turns.get(id);
+    if (turns === undefined) return;
+    const dead = this.dead(id);
+    for (const turn of turns) {
+      if (turn.started) continue;
+      if (turn.after !== null && !turn.after.ended) return;
+      turn.started = true;
+      if (turn.kind === "read" || !dead) return;
+      turn.skipped = true;
+      turn.ended = true;
+    }
+  }
+
+  /** The turn that was asked for last of a chat, if any. */
+  private last(id: string): Turn | null {
+    return this.turns.get(id)?.at(-1) ?? null;
   }
 
   /** A save is asked for a chat. */
   private asked(id: string): Ticket {
-    // A save asked for while the chat is being deleted, or after it is gone, is never written.
-    const ticket: Ticket = { skipped: this.dead(id), made: false, landed: false, done: false };
+    const ticket: Ticket = {
+      kind: "save",
+      after: this.last(id),
+      earlier: !this.dead(id),
+      started: false,
+      skipped: false,
+      op: null,
+      ended: false,
+      landed: false,
+      done: false,
+      turn: this.turn,
+    };
+    this.enqueue(id, ticket);
     const tickets = this.tickets.get(id);
     if (tickets === undefined) this.tickets.set(id, [ticket]);
     else tickets.push(ticket);
     return ticket;
+  }
+
+  /** An open is asked for a chat: it reads once, in the chat's turn among its reads, saves
+   *  and renames. */
+  private askedRead(id: string): Read {
+    const read: Read = { kind: "read", after: this.last(id), earlier: !this.dead(id), started: false, skipped: false, op: null, ended: false };
+    this.enqueue(id, read);
+    return read;
   }
 
   private save(id: string): void {
@@ -815,8 +1086,20 @@ class Scenario {
     const shadow = this.shadow.get(id)!;
     shadow.updatedAt = this.turn;
     shadow.title = this.titles.get(id) ?? shadow.title;
-    const ticket = this.asked(id);
     this.trace.push("generation ends for " + id);
+    // A generation that ends without a save of its record — as one that is stopped, or fails,
+    // does — leaves that record with the page until a save asked for after the end has landed;
+    // unless the newest save asked for before the end has not been given to storage yet, for
+    // that one writes the record as it is when the generation ends, and releases it when it
+    // lands.
+    if (this.random() < 0.3) {
+      this.tally.endedUnsaved += 1;
+      const newest = this.tickets.get(id)?.at(-1);
+      if (newest === undefined || newest.op !== null) this.endedUnsaved.set(id, this.turn);
+      this.state.runEnded(record);
+      return;
+    }
+    const ticket = this.asked(id);
     this.started(this.state.save(record).then(() => { ticket.done = true; }));
     this.state.runEnded(record);
   }
@@ -832,11 +1115,9 @@ class Scenario {
       return;
     }
     const choices = this.choices;
-    // This open reads once. The reads of a chat are made one after the other, in the order
-    // the opens were asked for, and end in that order: its read is the next one to end after
-    // those of the opens asked for before it, stale or not.
-    const reads = this.opensAsked.get(id) ?? 0;
-    this.opensAsked.set(id, reads + 1);
+    // This open reads once, in the chat's turn among its reads, saves and renames: its read
+    // is the one storage is given for that turn, stale or not.
+    const read = this.askedRead(id);
     this.choices += 1;
     this.trace.push("open " + id + " (choice " + choices + ")");
     this.started(
@@ -846,10 +1127,10 @@ class Scenario {
         else if (opened.kind === "ignored") this.tally.ignored += 1;
         else this.tally.unreadable += 1;
         try {
-          this.checkOpen(id, choices, reads, opened);
+          this.checkOpen(id, choices, read, opened);
         } catch (err) {
           throw new Error(
-            "open " + id + " (choice " + choices + ", read " + reads + ", choices now " + this.choices +
+            "open " + id + " (choice " + choices + ", read " + (read.op === null ? "not made" : read.op.seq) + ", choices now " + this.choices +
               ", holds " + this.holds(id) + ", tickets " + JSON.stringify(this.tickets.get(id) ?? []) +
               ", running " + this.running.has(id) + "): " + (err as Error).message
           );
@@ -878,11 +1159,9 @@ class Scenario {
     // The row of a chat that is being deleted is gone, so it cannot be asked for twice.
     if (this.deleted.has(id) || this.deleting.has(id)) return;
     this.deleting.add(id);
-    // A save that has not been given to storage yet is not written back: its turn comes while
-    // the delete is waited for, and the delete itself waits for every operation on the chat
-    // that was asked for before it.
-    for (const ticket of this.tickets.get(id) ?? []) if (!ticket.made) ticket.skipped = true;
-    for (const rename of this.renames.get(id) ?? []) if (!rename.made) rename.skipped = true;
+    // The delete waits for every operation on the chat that was asked for before it: a save
+    // or a rename whose turn comes after this is not written back, and one whose turn came
+    // before it has been given to storage before the delete is made.
     this.trace.push("delete " + id);
     this.started(
       this.state.deleteChat(id).then((ok) => {
@@ -898,14 +1177,18 @@ class Scenario {
     this.turn += 1;
     const title = "title " + this.turn;
     this.titles.set(id, title);
-    // The record the page holds, if it holds one, is renamed with it.
-    if (this.holds(id)) this.shadow.get(id)!.title = title;
-    const rename: Rename = { title, skipped: this.deleting.has(id), made: false, landed: false, endedAt: 0 };
+    // The page renames the record it has of the chat, as it does for the chat it shows, whether
+    // or not the model holds one at this moment.
+    const record = this.records.get(id);
+    if (record !== undefined) record.title = title;
+    this.shadow.get(id)!.title = title;
+    const rename: Rename = { kind: "rename", title, after: this.last(id), earlier: !this.dead(id), started: false, skipped: false, op: null, ended: false, landed: false, done: false, endedAt: 0 };
+    this.enqueue(id, rename);
     const renames = this.renames.get(id);
     if (renames === undefined) this.renames.set(id, [rename]);
     else renames.push(rename);
     this.trace.push("rename " + id);
-    this.started(this.state.rename(id, title));
+    this.started(this.state.rename(id, title).then(() => { rename.done = true; }));
   }
 
   private release(): void {
@@ -926,9 +1209,18 @@ class Scenario {
       // One operation at a time on a chat, apart from the delete that waits for none.
       const onChat = storage.open.filter((op) => op.id === id && op.kind !== "delete");
       ok(onChat.length <= 1, "two operations on " + id + " at once: " + onChat.map((op) => op.kind));
-      // A save that has ended was given to storage, unless the chat was being deleted or gone.
-      for (const ticket of this.tickets.get(id) ?? []) {
-        if (ticket.done && !ticket.skipped) ok(ticket.made, "a save that ended was not given to storage: " + id);
+      // A save whose turn came while the chat was not being deleted was given to storage, and
+      // is the save that the put was given for; one that has ended without a put was not
+      // written. The same holds for a rename. The turns asked for before a delete have all
+      // ended, and been given to storage, by the time the delete is made, which is checked as
+      // it is made.
+      const tickets = this.tickets.get(id) ?? [];
+      const renames = this.renames.get(id) ?? [];
+      for (const ticket of tickets) {
+        if (ticket.done && !ticket.skipped) ok(ticket.op !== null, "a save that ended was not given to storage: " + id);
+      }
+      for (const rename of renames) {
+        if (rename.done && !rename.skipped) ok(rename.op !== null, "a rename that ended was not given to storage: " + id);
       }
       const held = state.heldRecord(id);
       if (this.deleted.has(id)) {
@@ -961,7 +1253,7 @@ class Scenario {
     }
   }
 
-  private checkOpen(id: string, choices: number, reads: number, opened: Opened): void {
+  private checkOpen(id: string, choices: number, turn: Read, opened: Opened): void {
     const { storage } = this;
     if (choices + 1 !== this.choices || this.dead(id)) {
       // A later choice was made, or the chat is being deleted: nothing is shown, and nothing
@@ -970,7 +1262,9 @@ class Scenario {
       strictEqual(opened.kind, "ignored", "a stale or deleted chat was opened: " + id);
       return;
     }
-    const read = storage.log.filter((entry) => entry.kind === "get" && entry.id === id)[reads];
+    // What this open read is what storage answered the read it was given for its turn: the
+    // log's own copy of that answer.
+    const read = storage.log.find((entry) => entry.op === turn.op);
     if (read === undefined) throw new Error("an open that was not stale read nothing: " + id);
     if (read.result === "failed") {
       // The stored copy could not be read: what the page holds is shown, and a chat it holds
@@ -992,8 +1286,11 @@ class Scenario {
     if (this.holds(id)) {
       strictEqual(opened.record, this.records.get(id), "an older record was opened for " + id);
       deepStrictEqual(opened.record, this.shadow.get(id), "the record shown for " + id + " is not what the page made of it");
-    } else if (storage.rows.has(id)) deepStrictEqual(opened.record, storage.rows.get(id));
-    else strictEqual(opened.record, null);
+    } else {
+      // What is shown is the stored copy this open read: the log's own copy of what that read
+      // answered, which the model was handed and may since have changed.
+      deepStrictEqual(opened.record, (read.result as ChatRecord | undefined) ?? null, "the record shown for " + id + " is not the one its own read answered with");
+    }
   }
 
   /** The list shows exactly the stored chats its own read saw, with the records the page held
@@ -1046,7 +1343,7 @@ class Scenario {
 test("the model keeps its guarantees over seeded sequences of held, failed and racing operations", async () => {
   const SEEDS = 400;
   const STEPS = 80;
-  const total = { ended: 0, failed: 0, deletes: 0, failedDeletes: 0, shown: 0, ignored: 0, unreadable: 0, lists: 0, unreadableLists: 0, deleted: 0, notices: 0 };
+  const total = { ended: 0, failed: 0, deletes: 0, failedDeletes: 0, shown: 0, ignored: 0, unreadable: 0, lists: 0, unreadableLists: 0, deleted: 0, notices: 0, endedUnsaved: 0 };
   for (let seed = 1; seed <= SEEDS; seed += 1) {
     const scenario = new Scenario(generator(seed));
     try {
@@ -1069,6 +1366,7 @@ test("the model keeps its guarantees over seeded sequences of held, failed and r
     total.unreadable += tally.unreadable;
     total.lists += tally.lists;
     total.unreadableLists += tally.unreadableLists;
+    total.endedUnsaved += tally.endedUnsaved;
   }
   // The sequences must go through all of it, or the test would pass without trying.
   ok(total.ended > 10000, "too few operations ended: " + total.ended);
@@ -1076,6 +1374,7 @@ test("the model keeps its guarantees over seeded sequences of held, failed and r
   ok(total.deletes > 250, "too few deletes: " + total.deletes);
   ok(total.failedDeletes > 20, "too few deletes failed: " + total.failedDeletes);
   ok(total.notices > 300, "too few failures were told to the page: " + total.notices);
+  ok(total.endedUnsaved > 150, "too few generations ended without a save: " + total.endedUnsaved);
   ok(total.shown > 200, "too few chats were opened: " + total.shown);
   ok(total.ignored > 1000, "too few stale or deleted opens were ignored: " + total.ignored);
   ok(total.lists > 2000, "too few list reads: " + total.lists);
