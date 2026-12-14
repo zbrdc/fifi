@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "contract": "default-on rollback: absent -> on (no diagnostic); 1|true|on (trimmed, ASCII case-insensitive) -> on (no diagnostic); 0|false|off (trimmed, ASCII case-insensitive) -> off (no diagnostic); any other value -> off (fail-safe rollback + once-only diagnostic)",
+  "cases": [
+    {
+      "id": "absent",
+      "raw": null,
+      "expected_enabled": true,
+      "expect_diagnostic": false
+    },
+    {
+      "id": "enable_1",
+      "raw": "1",
+      "expected_enabled": true,
+      "expect_diagnostic": false
+    },
+    {
+      "id": "enable_true_upper_ws",
+      "raw": "  TRUE \t\r\n",
+      "expected_enabled": true,
+      "expect_diagnostic": false
+    },
+    {
+      "id": "enable_on_mixed",
+      "raw": "On",
+      "expected_enabled": true,
+      "expect_diagnostic": false
+    },
+    {
+      "id": "disable_0",
+      "raw": "0",
+      "expected_enabled": false,
+      "expect_diagnostic": false
+    },
+    {
+      "id": "disable_false_mixed_ws",
+      "raw": " False ",
+      "expected_enabled": false,
+      "expect_diagnostic": false
+    },
+    {
+      "id": "disable_off_upper_crlf",
+      "raw": "\tOFF\r\n",
+      "expected_enabled": false,
+      "expect_diagnostic": false
+    },
+    {
+      "id": "empty_string",
+      "raw": "",
+      "expected_enabled": false,
+      "expect_diagnostic": true
+    },
+    {
+      "id": "whitespace_only",
+      "raw": "   \t\r\n",
+      "expected_enabled": false,
+      "expect_diagnostic": true
+    },
+    {
+      "id": "typo_flase",
+      "raw": "flase",
+      "expected_enabled": false,
+      "expect_diagnostic": true
+    },
+    {
+      "id": "typo_tru",
+      "raw": "tru",
+      "expected_enabled": false,
+      "expect_diagnostic": true
+    },
+    {
+      "id": "unrecognized_yes",
+      "raw": "yes",
+      "expected_enabled": false,
+      "expect_diagnostic": true
+    },
+    {
+      "id": "unrecognized_no",
+      "raw": "no",
+      "expected_enabled": false,
+      "expect_diagnostic": true
+    },
+    {
+      "id": "unrecognized_2",
+      "raw": "2",
+      "expected_enabled": false,
+      "expect_diagnostic": true
+    },
+    {
+      "id": "trailing_garbage",
+      "raw": "1 off",
+      "expected_enabled": false,
+      "expect_diagnostic": true
+    },
+    {
+      "id": "prefix_garbage",
+      "raw": "OFFX",
+      "expected_enabled": false,
+      "expect_diagnostic": true
+    },
+    {
+      "id": "float_zero",
+      "raw": "0.0",
+      "expected_enabled": false,
+      "expect_diagnostic": true
+    }
+  ]
+}

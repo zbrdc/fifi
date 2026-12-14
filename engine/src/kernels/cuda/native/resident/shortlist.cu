@@ -1,7 +1,9 @@
 #include <cuda_runtime.h>
 #include <math.h>
+#include <cstdlib>
 #include <stdint.h>
 #include <type_traits>
+#include "env_switch.cuh"
 #include "abi.h"
 #include "device.h"
 #include "resident/shortlist.h"
@@ -36,6 +38,25 @@ __device__ bool better(Candidate a, Candidate b) {
     return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
 }
 
+constexpr int kHistBins = 2048;
+constexpr int kMaxCand = 1024;
+
+__device__ __forceinline__ uint32_t float_to_ordered_bin(float f) {
+    // Map -0.0f to +0.0f so equal values always fall into the exact same histogram bin.
+    if (f == 0.0f) f = 0.0f;
+    const uint32_t u = __float_as_uint(f);
+    const uint32_t key = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+    return key >> 21;
+}
+
+bool shortlist_fast_enabled() {
+    // Opt-in experimental path (`experimental-with-gates`); set FIFI_CUDA_SHORTLIST_FAST=1
+    // before startup to enable 2-pass 11-bit histogram shortlist. Read ONCE per process.
+    static const bool enabled = fifi_cuda_env::parse_default_off_named(
+        "FIFI_CUDA_SHORTLIST_FAST", std::getenv("FIFI_CUDA_SHORTLIST_FAST"));
+    return enabled;
+}
+
 __device__ Candidate warp_best(Candidate best) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -57,6 +78,219 @@ __device__ Candidate block_best(Candidate best, Candidate *warps, Candidate *cho
     }
     __syncthreads();
     return *chosen;
+}
+
+template <int K>
+__device__ void shortlist_parts_fast_impl(const float *row_logits, int n, PartK<K> *parts) {
+    __shared__ uint32_t s_hist[kHistBins];
+    __shared__ uint32_t s_grp[256];
+    __shared__ uint32_t s_warp_tot[kWarps];
+    __shared__ Candidate s_cand[kMaxCand];
+    __shared__ Candidate warps[kWarps], chosen;
+    __shared__ unsigned warp_bad[kWarps];
+    __shared__ uint32_t s_thr_bin;
+    __shared__ uint32_t s_total_cand;
+    __shared__ uint32_t s_cand_n;
+
+    const size_t first = size_t(n) * blockIdx.x / kTiles;
+    const size_t end = size_t(n) * (blockIdx.x + 1) / kTiles;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+
+    // Zero 2048-bin histogram (8 bins per thread).
+#pragma unroll
+    for (int i = 0; i < kHistBins / kThreads; ++i) {
+        s_hist[tid + i * kThreads] = 0u;
+    }
+    __syncthreads();
+
+    // Pass 1: single coalesced read of [first, end) to build the 11-bit order-preserving histogram
+    // and check finiteness.
+    bool bad = false;
+    for (size_t index = first + tid; index < end; index += kThreads) {
+        const float v = row_logits[index];
+        if (!isfinite(v)) {
+            bad = true;
+        } else {
+            atomicAdd(&s_hist[float_to_ordered_bin(v)], 1u);
+        }
+    }
+    const unsigned any_bad_warp = __any_sync(0xffffffffu, bad);
+    if (lane == 0) warp_bad[warp] = any_bad_warp;
+    __syncthreads();
+
+    // Find the largest threshold bin such that sum_{b >= thr_bin} s_hist[b] >= K (descending order).
+    // Group g (0..255) covers 8 consecutive bins from high to low: [(255-g)*8 + 7 .. (255-g)*8].
+    const int base_bin = (255 - tid) * 8;
+    uint32_t gsum = 0u;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        gsum += s_hist[base_bin + j];
+    }
+    s_grp[tid] = gsum;
+    uint32_t wsum = gsum;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        wsum += __shfl_xor_sync(0xffffffffu, wsum, off);
+    }
+    if (lane == 0) s_warp_tot[warp] = wsum;
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t acc = 0u;
+        int w_hit = kWarps - 1;
+        for (int w = 0; w < kWarps; ++w) {
+            if (acc + s_warp_tot[w] >= uint32_t(K)) {
+                w_hit = w;
+                break;
+            }
+            acc += s_warp_tot[w];
+        }
+        int g_hit = w_hit * 32 + 31;
+        for (int l = 0; l < 32; ++l) {
+            const int g = w_hit * 32 + l;
+            if (acc + s_grp[g] >= uint32_t(K)) {
+                g_hit = g;
+                break;
+            }
+            acc += s_grp[g];
+        }
+        int b_hit = (255 - g_hit) * 8;
+        for (int j = 7; j >= 0; --j) {
+            const int b = (255 - g_hit) * 8 + j;
+            acc += s_hist[b];
+            b_hit = b;
+            if (acc >= uint32_t(K)) {
+                break;
+            }
+        }
+        s_thr_bin = uint32_t(b_hit);
+        s_total_cand = acc;
+        s_cand_n = 0u;
+    }
+    __syncthreads();
+
+    const uint32_t thr_bin = s_thr_bin;
+    const uint32_t total_cand = s_total_cand;
+
+    if (total_cand <= uint32_t(kMaxCand)) {
+        // Fast path (>99.9999% of inputs): collect all finite elements with bin >= thr_bin into
+        // SMEM (data is already L1/L2-hot from Pass 1), then run the exact K-round block_best
+        // over only the collected candidates.
+        for (size_t index = first + tid; index < end; index += kThreads) {
+            const float v = row_logits[index];
+            if (isfinite(v) && float_to_ordered_bin(v) >= thr_bin) {
+                const uint32_t pos = atomicAdd(&s_cand_n, 1u);
+                s_cand[pos] = Candidate{v, unsigned(index)};
+            }
+        }
+        __syncthreads();
+        const uint32_t cand_n = s_cand_n;
+        Candidate cutoff{INFINITY, 0};
+#pragma unroll 1
+        for (int rank = 0; rank < K; ++rank) {
+            Candidate best = empty_candidate();
+            for (uint32_t i = uint32_t(tid); i < cand_n; i += kThreads) {
+                const Candidate value = s_cand[i];
+                if (better(cutoff, value) && better(value, best)) {
+                    best = value;
+                }
+            }
+            cutoff = block_best(best, warps, &chosen);
+            if (tid == 0) parts[blockIdx.x].entries[rank] = cutoff;
+        }
+    } else {
+        // Pathological tie storm (> kMaxCand elements tied in thr_bin): fall back cleanly to the
+        // exact K-pass global scan with zero overflow risk.
+        Candidate cutoff{INFINITY, 0};
+#pragma unroll 1
+        for (int rank = 0; rank < K; ++rank) {
+            Candidate best = empty_candidate();
+            for (size_t index = first + tid; index < end; index += kThreads) {
+                const Candidate value{row_logits[index], unsigned(index)};
+                if (isfinite(value.logit) && better(cutoff, value) && better(value, best)) {
+                    best = value;
+                }
+            }
+            cutoff = block_best(best, warps, &chosen);
+            if (tid == 0) parts[blockIdx.x].entries[rank] = cutoff;
+        }
+    }
+
+    if (tid == 0) {
+        unsigned any_bad = 0;
+#pragma unroll
+        for (int i = 0; i < kWarps; ++i) any_bad |= warp_bad[i];
+        parts[blockIdx.x].non_finite = any_bad;
+        for (int i = 0; i < 3; ++i) parts[blockIdx.x].pad[i] = 0;
+    }
+}
+
+template <int K>
+__global__ void shortlist_parts_fast_k(const float *logits, int n, PartK<K> *parts) {
+    shortlist_parts_fast_impl<K>(logits, n, parts);
+}
+
+template <int K>
+__global__ void shortlist_parts_rows_fast_k(const float *logits, long long ld, int n,
+                                            char *scratch, long long stride) {
+    const float *row_logits = logits + (size_t)blockIdx.y * (size_t)ld;
+    PartK<K> *parts = reinterpret_cast<PartK<K> *>(scratch + (size_t)blockIdx.y * (size_t)stride);
+    shortlist_parts_fast_impl<K>(row_logits, n, parts);
+}
+
+/* Register-resident final merge: kTiles * K <= 1024, so each of the 256 threads holds at most
+ * kPer = (kTiles * K + kThreads - 1) / kThreads <= 4 candidates in registers with zero global
+ * memory reads inside the K-round selection loop. */
+template <int K>
+__device__ void shortlist_final_fast_impl(const PartK<K> *parts, PartK<K> *out) {
+    constexpr int kTotal = kTiles * K;
+    constexpr int kPer = (kTotal + kThreads - 1) / kThreads;
+    __shared__ Candidate warps[kWarps], chosen;
+    Candidate regs[kPer];
+#pragma unroll
+    for (int j = 0; j < kPer; ++j) {
+        const int idx = threadIdx.x + j * kThreads;
+        if (idx < kTotal) {
+            const Candidate v = parts[idx / K].entries[idx % K];
+            regs[j] = (v.id != UINT32_MAX) ? v : empty_candidate();
+        } else {
+            regs[j] = empty_candidate();
+        }
+    }
+    Candidate cutoff{INFINITY, 0};
+#pragma unroll 1
+    for (int rank = 0; rank < K; ++rank) {
+        Candidate best = empty_candidate();
+#pragma unroll
+        for (int j = 0; j < kPer; ++j) {
+            const Candidate value = regs[j];
+            if (value.id != UINT32_MAX && better(cutoff, value) && better(value, best)) {
+                best = value;
+            }
+        }
+        cutoff = block_best(best, warps, &chosen);
+        if (threadIdx.x == 0) out->entries[rank] = cutoff;
+    }
+    if (threadIdx.x == 0) {
+        unsigned bad = 0;
+#pragma unroll
+        for (int i = 0; i < kTiles; ++i) bad |= parts[i].non_finite;
+        out->non_finite = bad;
+        for (int i = 0; i < 3; ++i) out->pad[i] = 0;
+    }
+}
+
+template <int K>
+__global__ void shortlist_final_fast_k(PartK<K> *parts) {
+    shortlist_final_fast_impl<K>(parts, &parts[kTiles]);
+}
+
+template <int K>
+__global__ void shortlist_final_rows_fast_k(const char *scratch, long long stride, PartK<K> *out) {
+    const PartK<K> *parts =
+        reinterpret_cast<const PartK<K> *>(scratch + (size_t)blockIdx.x * (size_t)stride);
+    shortlist_final_fast_impl<K>(parts, out + blockIdx.x);
 }
 
 template <int K>
@@ -262,22 +496,41 @@ extern "C" int inference_cuda_shortlist_launch(const inference_cuda_shortlist_ar
         if (!valid(a, stream)) return INFERENCE_CUDA_INVALID_ARGUMENT;
         Failure failure;
         const cudaStream_t s = static_cast<cudaStream_t>(stream);
+        const bool fast = shortlist_fast_enabled();
         if (a->k == kWidthA) {
             auto parts = static_cast<PartK<kWidthA> *>(a->scratch);
-            shortlist_parts_k<kWidthA><<<kTiles, kThreads, 0, s>>>(
-                static_cast<const float *>(a->logits), a->n, parts);
+            if (fast) {
+                shortlist_parts_fast_k<kWidthA><<<kTiles, kThreads, 0, s>>>(
+                    static_cast<const float *>(a->logits), a->n, parts);
+            } else {
+                shortlist_parts_k<kWidthA><<<kTiles, kThreads, 0, s>>>(
+                    static_cast<const float *>(a->logits), a->n, parts);
+            }
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             if (failure.ok()) {
-                shortlist_final_k<kWidthA><<<1, kThreads, 0, s>>>(parts);
+                if (fast) {
+                    shortlist_final_fast_k<kWidthA><<<1, kThreads, 0, s>>>(parts);
+                } else {
+                    shortlist_final_k<kWidthA><<<1, kThreads, 0, s>>>(parts);
+                }
                 failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             }
         } else {
             auto parts = static_cast<PartK<kWidthB> *>(a->scratch);
-            shortlist_parts_k<kWidthB><<<kTiles, kThreads, 0, s>>>(
-                static_cast<const float *>(a->logits), a->n, parts);
+            if (fast) {
+                shortlist_parts_fast_k<kWidthB><<<kTiles, kThreads, 0, s>>>(
+                    static_cast<const float *>(a->logits), a->n, parts);
+            } else {
+                shortlist_parts_k<kWidthB><<<kTiles, kThreads, 0, s>>>(
+                    static_cast<const float *>(a->logits), a->n, parts);
+            }
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             if (failure.ok()) {
-                shortlist_final_k<kWidthB><<<1, kThreads, 0, s>>>(parts);
+                if (fast) {
+                    shortlist_final_fast_k<kWidthB><<<1, kThreads, 0, s>>>(parts);
+                } else {
+                    shortlist_final_k<kWidthB><<<1, kThreads, 0, s>>>(parts);
+                }
                 failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             }
         }
@@ -295,16 +548,29 @@ extern "C" int inference_cuda_shortlist_rows_launch(const inference_cuda_shortli
         if (!valid_rows(a, stream)) return INFERENCE_CUDA_INVALID_ARGUMENT;
         Failure failure;
         const cudaStream_t s = static_cast<cudaStream_t>(stream);
+        const bool fast = shortlist_fast_enabled();
         auto run = [&](auto width) {
             constexpr int K = decltype(width)::value;
-            shortlist_parts_rows_k<K><<<dim3(kTiles, a->m), kThreads, 0, s>>>(
-                static_cast<const float *>(a->logits), a->ld, a->n, static_cast<char *>(a->scratch),
-                a->scratch_stride);
+            if (fast) {
+                shortlist_parts_rows_fast_k<K><<<dim3(kTiles, a->m), kThreads, 0, s>>>(
+                    static_cast<const float *>(a->logits), a->ld, a->n,
+                    static_cast<char *>(a->scratch), a->scratch_stride);
+            } else {
+                shortlist_parts_rows_k<K><<<dim3(kTiles, a->m), kThreads, 0, s>>>(
+                    static_cast<const float *>(a->logits), a->ld, a->n,
+                    static_cast<char *>(a->scratch), a->scratch_stride);
+            }
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             if (failure.ok()) {
-                shortlist_final_rows_k<K><<<a->m, kThreads, 0, s>>>(
-                    static_cast<const char *>(a->scratch), a->scratch_stride,
-                    static_cast<PartK<K> *>(a->out));
+                if (fast) {
+                    shortlist_final_rows_fast_k<K><<<a->m, kThreads, 0, s>>>(
+                        static_cast<const char *>(a->scratch), a->scratch_stride,
+                        static_cast<PartK<K> *>(a->out));
+                } else {
+                    shortlist_final_rows_k<K><<<a->m, kThreads, 0, s>>>(
+                        static_cast<const char *>(a->scratch), a->scratch_stride,
+                        static_cast<PartK<K> *>(a->out));
+                }
                 failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             }
         };

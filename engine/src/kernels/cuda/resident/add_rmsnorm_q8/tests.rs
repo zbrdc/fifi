@@ -1274,3 +1274,70 @@ fn add_rmsnorm_q8_feeds_matvec_q() {
         );
     }
 }
+
+#[test]
+fn add_rmsnorm_f4_generalized_2560_and_256_match_reference() {
+    if !testkit::device_present("add_rmsnorm_f4_generalized_2560_and_256_match_reference") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let value = |i: usize, salt: u32| {
+        let mixed = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(salt) >> 8;
+        mixed as f32 / 16_777_216.0
+    };
+    for &(n, rows, write_q8) in &[(2560usize, 2usize, true), (2048, 2, false), (256, 8, false)] {
+        let eps = 1e-6f32;
+        let h: Vec<f32> = (0..n * rows).map(|i| value(i, 31) * 6.0 - 3.0).collect();
+        let delta: Vec<f32> = (0..n * rows).map(|i| value(i, 37) * 2.0 - 1.0).collect();
+        let weight: Vec<f32> = (0..n).map(|i| 0.5 + value(i, 41)).collect();
+        let need = add_rmsnorm_q8_needs(n, rows).expect("needs");
+        let h_ref = testkit::upload_f32(&ctx, &h);
+        let h_fast = testkit::upload_f32(&ctx, &h);
+        let d_dev = testkit::upload_f32(&ctx, &delta);
+        let w_dev = testkit::upload_f32(&ctx, &weight);
+        let norm_ref = testkit::upload_filled(&ctx, 0xAB, need.row);
+        let norm_fast = testkit::upload_filled(&ctx, 0xAB, need.row);
+        let q8_ref = testkit::upload_filled(&ctx, 0xA5, need.q8);
+        let q8_fast = testkit::upload_filled(&ctx, 0xA5, need.q8);
+
+        let ref_call = AddNormQ8Call {
+            n,
+            eps,
+            h: h_ref.range(0, need.row).expect("h"),
+            delta: Some(d_dev.range(0, need.row).expect("d")),
+            weight: w_dev.range(0, need.weight).expect("w"),
+            norm_out: norm_ref.range(0, need.row).expect("norm"),
+            q8: q8_ref.range(0, need.q8).expect("q8"),
+            rows,
+        };
+        let fast_call = AddNormQ8Call {
+            n,
+            eps,
+            h: h_fast.range(0, need.row).expect("h"),
+            delta: Some(d_dev.range(0, need.row).expect("d")),
+            weight: w_dev.range(0, need.weight).expect("w"),
+            norm_out: norm_fast.range(0, need.row).expect("norm"),
+            q8: q8_fast.range(0, need.q8).expect("q8"),
+            rows,
+        };
+        if write_q8 {
+            ctx.add_rmsnorm_q8(&stream, ref_call).expect("ref q8");
+            ctx.add_rmsnorm_q8_vec128(&stream, fast_call)
+                .expect("fast q8");
+        } else {
+            ctx.add_rmsnorm_f32(&stream, ref_call).expect("ref f32");
+            ctx.add_rmsnorm_f32_vec128(&stream, fast_call)
+                .expect("fast f32");
+        }
+        stream.synchronize().expect("sync");
+        let a = as_f32(&testkit::read_bytes(&ctx, &norm_ref, need.row));
+        let b = as_f32(&testkit::read_bytes(&ctx, &norm_fast, need.row));
+        for (i, (va, vb)) in a.iter().zip(b.iter()).enumerate() {
+            assert!(
+                (va - vb).abs() <= 1e-5 * va.abs().max(1.0),
+                "n={n} write_q8={write_q8} idx={i}: {va} vs {vb}"
+            );
+        }
+    }
+}

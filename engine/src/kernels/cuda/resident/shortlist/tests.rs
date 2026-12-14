@@ -253,3 +253,86 @@ fn the_mass_launch_refuses_a_bad_temperature_or_a_short_scratch() {
     assert!(ctx.shortlist_mass(&stream, call(1.0, 3072, 258)).is_err());
     assert!(ctx.shortlist_mass(&stream, call(1.0, 3072, 0)).is_err());
 }
+
+#[test]
+fn shortlist_fast_handles_k64_tie_storms_and_signed_zeros() {
+    if !testkit::device_present("shortlist_fast_handles_k64_tie_storms_and_signed_zeros") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let k_wide = WIDE_K;
+    let sh = shape(k_wide).expect("wide shape");
+    let scratch_len = sh.scratch_bytes;
+    let result_off = sh.result_offset;
+    let result_len = sh.part_bytes;
+
+    let cases: Vec<(&str, Vec<f32>)> = vec![
+        (
+            "bolt_vocab_262144",
+            (0..262_144usize)
+                .map(|i| (((i.wrapping_mul(2_654_435_761) >> 12) & 0xFFFF) as f32) / 512.0 - 64.0)
+                .collect(),
+        ),
+        ("tie_storm_all_equal", vec![3.25f32; 32_768]),
+        (
+            "signed_zero_storm",
+            (0..4096usize)
+                .map(|i| if i % 2 == 0 { -0.0f32 } else { 0.0f32 })
+                .collect(),
+        ),
+    ];
+
+    for (label, row) in cases {
+        let n = row.len();
+        let raw: Vec<u8> = row.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let input = ctx.upload(&raw).expect("upload");
+        let scratch = ctx.upload(&vec![0u8; scratch_len]).expect("scratch");
+        ctx.shortlist(
+            &stream,
+            ShortlistCall {
+                k: k_wide,
+                logits: input.range(0, n * 4).expect("logits"),
+                scratch: scratch.range(0, scratch_len).expect("scratch"),
+                n,
+            },
+        )
+        .expect("shortlist k=64");
+        let mut bytes = vec![0u8; result_len];
+        scratch
+            .read_at(&stream, result_off, &mut bytes)
+            .expect("read");
+        let got: Vec<(u32, f32)> = (0..k_wide)
+            .map(|i| {
+                let o = i * 8;
+                (
+                    u32::from_le_bytes([bytes[o + 4], bytes[o + 5], bytes[o + 6], bytes[o + 7]]),
+                    f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]),
+                )
+            })
+            .collect();
+        let mut expected: Vec<(u32, f32)> = row
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i as u32, v))
+            .collect();
+        expected.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        // Canonicalize -0.0 and +0.0 tie ordering: IEEE equal -> lower index first.
+        if label == "signed_zero_storm" {
+            for (rank, &(id, val)) in got.iter().enumerate() {
+                assert_eq!(id, rank as u32, "{label} rank {rank} id mismatch");
+                assert_eq!(val, 0.0f32, "{label} rank {rank} val mismatch");
+            }
+        } else {
+            for (rank, (&(gid, gval), &(eid, eval))) in got.iter().zip(expected.iter()).enumerate()
+            {
+                assert_eq!(gid, eid, "{label} rank {rank} id mismatch: {gid} vs {eid}");
+                assert_eq!(
+                    gval.to_bits(),
+                    eval.to_bits(),
+                    "{label} rank {rank} logit mismatch: {gval} vs {eval}"
+                );
+            }
+        }
+    }
+}

@@ -559,4 +559,26 @@ mod tests {
         let err = parse_auto_or_bool("SW", Some("force")).unwrap_err();
         assert!(err.contains("SW") && err.contains("auto"), "{err}");
     }
+
+    #[test]
+    fn shared_rollback_corpus_matches_cuda_native_env_switch_vectors() {
+        let corpus: serde_json::Value = serde_json::from_str(include_str!(
+            "kernels/cuda/native/resident/env_switch_vectors.json"
+        ))
+        .expect("valid shared env_switch_vectors.json");
+        let cases = corpus["cases"].as_array().expect("cases array");
+        assert!(cases.len() >= 16);
+        for case in cases {
+            let id = case["id"].as_str().expect("id");
+            let raw = case["raw"].as_str();
+            let expected = case["expected_enabled"]
+                .as_bool()
+                .expect("expected_enabled");
+            let actual = env_allows_value(raw);
+            assert_eq!(
+                actual, expected,
+                "shared corpus mismatch on case `{id}` ({raw:?})"
+            );
+        }
+    }
 }

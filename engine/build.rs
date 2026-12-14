@@ -366,6 +366,7 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/resident/attn_decode_q8.h",
     "src/kernels/cuda/native/resident/attn_prep.h",
     "src/kernels/cuda/native/resident/attn_split_reduce.cuh",
+    "src/kernels/cuda/native/resident/env_switch.cuh",
     "src/kernels/cuda/native/resident/kv_decode_primitives.cuh",
     "src/kernels/cuda/native/resident/hadamard_fwht.cuh",
     "src/kernels/cuda/native/resident/block_ops.h",
