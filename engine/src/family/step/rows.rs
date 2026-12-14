@@ -3102,6 +3102,18 @@ impl Device for Cuda {
                                 );
                             }
                             if let Some((exec, _)) = q8_cfg.dormant {
+                                if exec.is_bounded_hot_pool() {
+                                    if sinks.is_some() {
+                                        return Err(EngError::BadRequest(
+                                            "bounded dormant hot pool does not support learned attention sinks"
+                                                .to_owned(),
+                                        ));
+                                    }
+                                    return exec.rotary_chunk_bounded(
+                                        io, dims, cache, q8_cfg, ld, n, p0, has_gate, proj, norms,
+                                        inv_freq, query, part, attended, sm_count,
+                                    );
+                                }
                                 exec.prepare_chunk(
                                     io.ctx, io.stream, cache.slot, cache.k, cache.v, cache_rows,
                                     p0, n,

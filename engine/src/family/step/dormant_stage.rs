@@ -3981,6 +3981,111 @@ impl DormantRecallStage {
         Ok(meta.valid_tokens)
     }
 
+    /// Stages a batch of cold parked blocks `(logical_block_idx, chunk_id, dst_phys_block)` into
+    /// `planes` (a wave-staging device buffer of capacity `device_capacity`) using `self.pinned`
+    /// and `self.copy_stream`, without evicting entries from RAM/NVMe or mutating residency state.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_parked_blocks_readonly(
+        &mut self,
+        ctx: &CudaContext,
+        compute_stream: &DeviceStream,
+        planes: &[(&DeviceBuffer, usize)],
+        device_capacity: usize,
+        blocks: &[(usize, ChunkId, usize)],
+    ) -> Result<(usize, usize), EngError> {
+        if blocks.is_empty() {
+            return Ok((0, 0));
+        }
+        let dev_layout = self.layout.with_capacity(device_capacity)?;
+        Self::validate_planes_at(&dev_layout, planes)?;
+        self.drain_pinned_if_pending()?;
+
+        struct StagedReadonlyBlock {
+            slices: Vec<BlockSlice>,
+            payload: Arc<ParkedPayload>,
+        }
+        let mut restored = Vec::with_capacity(blocks.len());
+        for &(block_idx, chunk_id, dst_phys_block) in blocks {
+            let (valid_tokens, payload) = self.read_parked_payload_readonly(block_idx, chunk_id)?;
+            let expected_len = self.layout.block_payload_bytes(valid_tokens)?;
+            if payload.kv_rows.len() != expected_len {
+                return Err(EngError::Checkpoint(format!(
+                    "dormant_stage: cold wave block {block_idx} byte length {} != expected {expected_len}",
+                    payload.kv_rows.len()
+                )));
+            }
+            let slices = dev_layout.slice_ranges(dst_phys_block, valid_tokens)?;
+            restored.push(StagedReadonlyBlock { slices, payload });
+        }
+        let total_bytes: usize = restored.iter().map(|r| r.payload.kv_rows.len()).sum();
+        if self.pinned.len() < total_bytes {
+            self.pinned = ctx.pinned_buf(total_bytes)?;
+        }
+        let mut pinned_off = 0;
+        for entry in &restored {
+            self.pinned.write(pinned_off, &entry.payload.kv_rows)?;
+            pinned_off += entry.payload.kv_rows.len();
+        }
+        compute_stream.record(&self.sync_event)?;
+        self.copy_stream.wait(&self.sync_event)?;
+        let mut pinned_off = 0;
+        for entry in &restored {
+            let mut slice_off = pinned_off;
+            for slice in &entry.slices {
+                let (buf, base) = planes[slice.plane_idx];
+                let dst = buf.range(base + slice.byte_offset, slice.byte_len)?;
+                ctx.copy_from_pinned(&self.copy_stream, &mut self.pinned, slice_off, dst)?;
+                slice_off += slice.byte_len;
+            }
+            pinned_off += entry.payload.kv_rows.len();
+        }
+        self.copy_stream.record(&self.sync_event)?;
+        compute_stream.wait(&self.sync_event)?;
+        self.pinned.wait(&self.sync_event)?;
+        Ok((restored.len(), total_bytes))
+    }
+
+    /// Reads a cold parked block payload from RAM `ParkStore` (O(1) zero-copy borrow of the
+    /// immutable SHA-256-verified entry) or local `NvmeSpillFile` (full SHA-256 verification on
+    /// every disk read) without evicting it or mutating residency state.
+    fn read_parked_payload_readonly(
+        &mut self,
+        block_idx: usize,
+        chunk_id: ChunkId,
+    ) -> Result<(usize, Arc<ParkedPayload>), EngError> {
+        let valid_tokens = self.verify_parked_entry(block_idx, chunk_id)?;
+        let key = block_park_key(
+            self.entry_id,
+            block_idx,
+            chunk_id,
+            &self.layout,
+            valid_tokens,
+        )?;
+        let payload = if let Some(ram_hit) = self.store.peek_exact(&key) {
+            ram_hit
+        } else {
+            #[cfg(unix)]
+            let nvme_hit = match &mut self.nvme_spill {
+                Some(spill) => spill.read_block(block_idx, chunk_id)?,
+                None => None,
+            };
+            #[cfg(not(unix))]
+            let nvme_hit: Option<(usize, ParkedPayload)> = None;
+            let Some((nvme_tokens, payload)) = nvme_hit else {
+                return Err(EngError::Checkpoint(format!(
+                    "dormant_stage: parked payload missing for cold wave block {block_idx}"
+                )));
+            };
+            if nvme_tokens != valid_tokens {
+                return Err(EngError::Checkpoint(format!(
+                    "dormant_stage: NVMe spill valid_tokens mismatch on cold wave block {block_idx}"
+                )));
+            }
+            Arc::new(payload)
+        };
+        Ok((valid_tokens, payload))
+    }
+
     fn fetch_promoted_payloads(
         &mut self,
         promotions: &[(usize, ChunkId)],

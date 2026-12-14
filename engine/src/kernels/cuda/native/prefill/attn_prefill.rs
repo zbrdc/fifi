@@ -16,11 +16,6 @@
 //! - The `extern` declaration, the `repr(C)` mirror and every raw pointer are private to this
 //!   file. Nothing is re-exported.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged for the chunked-prefill driver")
-)]
-
 use core::mem::{align_of, offset_of, size_of};
 use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};

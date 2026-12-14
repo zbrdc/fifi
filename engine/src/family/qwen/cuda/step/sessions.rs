@@ -395,13 +395,19 @@ impl LoopStep<'_> {
 
     /// Whether this step can host multiple sessions through [`crate::family::pooled_sessions::PooledSessions`].
     pub(crate) fn check_sessions(&self) -> Result<(), EngError> {
-        if let Some(d) = &self.dormant
-            && d.mode() != DormantMode::Exact
-        {
-            return Err(EngError::BadRequest(
-                "engine config: max_seqs above 1 with dormant KV recall requires FIFI_KV_DORMANT_MODE=exact"
-                    .into(),
-            ));
+        if let Some(d) = &self.dormant {
+            if d.mode() != DormantMode::Exact {
+                return Err(EngError::BadRequest(
+                    "engine config: max_seqs above 1 with dormant KV recall requires FIFI_KV_DORMANT_MODE=exact"
+                        .into(),
+                ));
+            }
+            if d.is_bounded_hot_pool() {
+                return Err(EngError::BadRequest(
+                    "engine config: max_seqs above 1 is not supported with bounded hot-pool dormant KV recall"
+                        .into(),
+                ));
+            }
         }
         if !self.has_gate || self.attn_slot_window.iter().any(Option::is_some) {
             return Err(EngError::BadRequest(

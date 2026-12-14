@@ -120,12 +120,31 @@ fn load_card_step(
         let dense = dense_tensors(&model_layers, Some("output.weight"));
         let target_kv = requested.unwrap_or_else(|| geometry.piece_rows.max(2048));
         let kv_per_cell = LoopStep::kv_bytes_per_cell_for(&model)?;
-        let reserve = crate::family::step::expert_store::kv_device_reserve(
-            model.family,
-            keep_with_table,
-            kv_per_cell,
-            u64::try_from(target_kv).unwrap_or(u64::MAX),
-        )?;
+        let plan_spec = LoopStep::plan_spec(&model)?;
+        let reserve = if let Some(dormant_plan) =
+            crate::family::step::dormant_exec::dormant_startup_gpu_reserve_plan(
+                &plan_spec,
+                target_kv,
+                sessions,
+                exact_sessions,
+                geometry.piece_rows,
+            )? {
+            keep_with_table
+                .checked_add(dormant_plan.gpu_total_bytes)
+                .ok_or_else(|| {
+                    EngError::MemoryPlan(format!(
+                        "{}: bounded dormant startup reserve overflow",
+                        model.family
+                    ))
+                })?
+        } else {
+            crate::family::step::expert_store::kv_device_reserve(
+                model.family,
+                keep_with_table,
+                kv_per_cell,
+                u64::try_from(target_kv).unwrap_or(u64::MAX),
+            )?
+        };
         let name_refs: Vec<&str> = all_names.iter().map(String::as_str).collect();
         let dense_refs: Vec<&str> = dense.iter().map(String::as_str).collect();
         let total_weight_bytes = crate::family::project::cuda::native_load_bytes_with_dense(

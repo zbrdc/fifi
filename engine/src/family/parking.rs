@@ -681,6 +681,15 @@ impl ParkStore {
         Some((matched, payload))
     }
 
+    /// O(1) exact-key read-only lookup returning a shared handle to the immutable parked payload
+    /// without cloning its bytes or mutating LRU ordering.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn peek_exact(&self, key: &ParkKey) -> Option<Arc<ParkedPayload>> {
+        let &idx = self.by_key.get(key)?;
+        let node = self.nodes[idx].as_ref()?;
+        Some(Arc::clone(&node.payload))
+    }
+
     /// Bounded restore considering only entries where `e.key.tokens.len() + leave_tail <= prompt.len()`
     /// (`leave_tail >= 1`), picking the longest admissible prefix and updating LRU order.
     pub(crate) fn restore_bounded(

@@ -264,6 +264,139 @@ impl<B> State<B> {
         })
     }
 
+    /// Allocates recurrent and metadata state with linear attention KV planes physically bounded
+    /// to `physical_rows` (`<= layout.rows()`), separating logical context capacity (`self.rows`)
+    /// from GPU hot-pool allocation without allocating a temporary dense full-context buffer.
+    #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+    pub(crate) fn from_layout_bounded_kv<A: Alloc<Buf = B>>(
+        a: &A,
+        layout: &StepStateLayout,
+        physical_rows: usize,
+    ) -> Result<Self, EngError> {
+        layout.verify_layout()?;
+        if layout.extra_fixed().bytes > 0 {
+            return Err(EngError::BadRequest(
+                "standalone step::State does not allocate auxiliary fixed rings".to_owned(),
+            ));
+        }
+        if physical_rows == 0 || physical_rows > layout.rows() {
+            return Err(EngError::BadRequest(format!(
+                "bounded KV physical_rows ({physical_rows}) must be in 1..={}",
+                layout.rows()
+            )));
+        }
+        let raw_rings = if layout.qsa_raw_rings_bytes() == 0 {
+            None
+        } else {
+            Some(a.zeroed(layout.qsa_raw_rings_bytes())?)
+        };
+        let rec = layout.recurrent();
+        let recurrent_kind = (rec.slots > 0).then_some(rec.kind);
+        let ring = if rec.slots == 0 {
+            None
+        } else {
+            Some(a.zeroed(rec.rings.bytes)?)
+        };
+        let record = if rec.slots == 0 {
+            None
+        } else {
+            Some(a.zeroed(rec.records.bytes)?)
+        };
+
+        let attention = layout.attention();
+        let mut visit_meta = Vec::with_capacity(attention.len());
+        let mut keys = Vec::with_capacity(attention.len());
+        let mut values = Vec::with_capacity(attention.len());
+        let mut index_keys = Vec::with_capacity(attention.len());
+        for visit in attention {
+            if visit.sliding.is_none() {
+                let phys = physical_rows.min(visit.physical_rows);
+                let k_sub = standalone_plane_subregions(
+                    visit.k_format,
+                    visit.transform,
+                    visit.row_shape,
+                    phys,
+                )?;
+                let v_sub = visit
+                    .v_format
+                    .map(|vf| {
+                        standalone_plane_subregions(vf, visit.transform, visit.row_shape, phys)
+                    })
+                    .transpose()?;
+                visit_meta.push(VisitStateSpec {
+                    row_shape: visit.row_shape,
+                    physical_rows: phys,
+                    k_format: visit.k_format,
+                    v_format: visit.v_format,
+                    k_hi_offset: k_sub.hi_offset,
+                    k_scales_offset: k_sub.scales_offset,
+                    k_sink_offset: k_sub.sink_offset,
+                    v_hi_offset: v_sub.as_ref().map_or(0, |s| s.hi_offset),
+                    v_scales_offset: v_sub.as_ref().map_or(0, |s| s.scales_offset),
+                    v_sink_offset: v_sub.as_ref().map_or(0, |s| s.sink_offset),
+                    sliding: visit.sliding,
+                    indexer: visit.indexer,
+                    transform: visit.transform,
+                });
+                keys.push(a.zeroed(k_sub.total_bytes)?);
+                values.push(v_sub.map(|s| a.zeroed(s.total_bytes)).transpose()?);
+                let index_key = match visit.indexer {
+                    Some(indexer) => Some(a.zeroed(indexer.index_key_bytes(phys)?)?),
+                    None => None,
+                };
+                index_keys.push(index_key);
+            } else {
+                visit_meta.push(VisitStateSpec {
+                    row_shape: visit.row_shape,
+                    physical_rows: visit.physical_rows,
+                    k_format: visit.k_format,
+                    v_format: visit.v_format,
+                    k_hi_offset: visit.k_plane_hi_offset,
+                    k_scales_offset: visit.k_plane_scales_offset,
+                    k_sink_offset: visit.k_plane_sink_offset,
+                    v_hi_offset: visit.v_plane_hi_offset,
+                    v_scales_offset: visit.v_plane_scales_offset,
+                    v_sink_offset: visit.v_plane_sink_offset,
+                    sliding: visit.sliding,
+                    indexer: visit.indexer,
+                    transform: visit.transform,
+                });
+                keys.push(a.zeroed(visit.k_plane_bytes)?);
+                values.push(
+                    visit
+                        .v_format
+                        .map(|_| a.zeroed(visit.v_plane_bytes))
+                        .transpose()?,
+                );
+                let index_key = match visit.indexer {
+                    Some(indexer) => Some(a.zeroed(indexer.index_key_bytes(visit.physical_rows)?)?),
+                    None => None,
+                };
+                index_keys.push(index_key);
+            }
+        }
+
+        Ok(Self {
+            rows: layout.rows(),
+            epoch: std::sync::atomic::AtomicU64::new(0),
+            last_transition: std::sync::atomic::AtomicU8::new(0),
+            backing: std::sync::atomic::AtomicU64::new(0),
+            recurrent_slots: rec.slots,
+            recurrent_kind,
+            position_encoding: layout.position_encoding().cloned(),
+            visit_meta,
+            ring,
+            record,
+            keys,
+            values,
+            index_keys,
+            raw_rings,
+            external_kv: None,
+            #[cfg(feature = "native-cuda")]
+            vmm_f16: None,
+        })
+    }
+
     /// Allocates recurrent and metadata state while leaving per-visit attention KV planes backed
     /// by an external shared physical block pool (0 bytes of per-session private KV allocation).
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]

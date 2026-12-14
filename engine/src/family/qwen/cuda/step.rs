@@ -61,8 +61,8 @@ use crate::family::step::cow_kv::{
     StepCowAttend, StepCowPart, StepCowPool, cow_cap_ceiling, open_step_state_cow_or_dormant,
 };
 use crate::family::step::dormant_exec::{
-    self, DormantExecConfig, DormantMode, DormantSessionGuard, StepDormantExecutor, StepPlanSpec,
-    open_step_moe_gated, plan_step_rows,
+    self, DormantExecConfig, DormantMode, DormantPhysicalPlan, DormantSessionGuard,
+    StepDormantExecutor, StepPlanSpec, open_step_moe_gated, plan_step_rows,
 };
 #[cfg(test)]
 use crate::family::step::dormant_exec::{DormantStepReport, step_bytes_per_position};
@@ -507,7 +507,7 @@ impl<'a> LoopStep<'a> {
         attend::kv_pair_bytes_per_cell(spec.attend_slots, spec.heads_kv, spec.head_dim, pair)
     }
 
-    fn plan_spec(model: &Model) -> Result<StepPlanSpec, EngError> {
+    pub(crate) fn plan_spec(model: &Model) -> Result<StepPlanSpec, EngError> {
         let (s, r) = (&model.shape, &model.rope);
         let (layers, sl) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
         let q8 = Self::q8_kv_qualified(model);
@@ -676,11 +676,23 @@ impl<'a> LoopStep<'a> {
     ) -> Result<Self, EngError> {
         let has_external_routed = expert_store.is_some();
         let max_ceiling = requested.map_or(trained, |req| req.min(trained));
-        let (_prog_active, plan_trained, plan_requested) = if exact_sessions && sessions == 1 {
-            (false, trained, requested)
-        } else {
-            prog_kv::initial_budget_for_progressive_kv(requested, trained)?
-        };
+        let free_now = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
+        let dormant_bypass_prog = dormant_exec::dormant_should_bypass_progressive_kv(
+            &plan_spec,
+            trained,
+            requested,
+            sessions,
+            exact_sessions,
+            prefill_rows,
+            free_now,
+            keep_free,
+        )?;
+        let (_prog_active, plan_trained, plan_requested) =
+            if (exact_sessions && sessions == 1) || dormant_bypass_prog {
+                (false, trained, requested)
+            } else {
+                prog_kv::initial_budget_for_progressive_kv(requested, trained)?
+            };
         let floor = plan_requested.unwrap_or(plan_trained).min(prefill_rows);
         let planned = plan_step_rows(
             &ctx,
@@ -689,6 +701,7 @@ impl<'a> LoopStep<'a> {
             plan_requested,
             keep_free,
             floor,
+            prefill_rows,
             sessions,
             exact_sessions,
             |q8| {
@@ -713,13 +726,14 @@ impl<'a> LoopStep<'a> {
             },
         )?;
         let desc = build_spec(planned.q8_kv)?;
-        let mut step = Self::open_spec_with(
+        let mut step = Self::open_spec_with_dormant_plan(
             ctx,
             weights,
             desc,
             planned.rows,
             planned.q8_kv,
             planned.dormant,
+            planned.dormant_plan,
             expert_store,
             has_external_routed,
             max_ceiling,
@@ -1001,6 +1015,39 @@ impl<'a> LoopStep<'a> {
         explicit_kv_transform: Option<crate::family::kv_format::KvTransformMeta>,
         (cow_sessions, cow_keep_free): (usize, u64),
     ) -> Result<Self, EngError> {
+        Self::open_spec_with_dormant_plan(
+            ctx,
+            weights,
+            desc,
+            cache_rows,
+            q8_kv,
+            dormant_cfg,
+            None,
+            expert_store,
+            external_routed,
+            trained_ceiling_cells,
+            prefill_rows,
+            explicit_kv_transform,
+            (cow_sessions, cow_keep_free),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_spec_with_dormant_plan(
+        ctx: Rc<CudaContext>,
+        weights: &'a CudaWeights,
+        desc: StepSpec,
+        cache_rows: usize,
+        q8_kv: bool,
+        dormant_cfg: Option<DormantExecConfig>,
+        dormant_plan: Option<DormantPhysicalPlan>,
+        expert_store: &mut Option<CompactedExpertStore>,
+        external_routed: bool,
+        trained_ceiling_cells: usize,
+        prefill_rows: usize,
+        explicit_kv_transform: Option<crate::family::kv_format::KvTransformMeta>,
+        (cow_sessions, cow_keep_free): (usize, u64),
+    ) -> Result<Self, EngError> {
         let StepSpec {
             family,
             shape,
@@ -1080,6 +1127,7 @@ impl<'a> LoopStep<'a> {
             (cache_rows, trained_ceiling_cells),
             q8_kv,
             dormant_cfg,
+            dormant_plan,
             (cow_sessions, cow_keep_free),
             cow_eligible,
             vmm_ledger.as_ref(),

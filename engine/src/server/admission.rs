@@ -723,7 +723,46 @@ fn plan_q36_demand(
         .or(engine.context_limit)
         .unwrap_or(Q36_MAX_CONTEXT_FLOOR);
     let delta_state = delta_state_bytes(&QWEN3_6_35B_A3B).map_err(|e| map_eng_err(engine, e))?;
-    let kv_bytes = kv_per_pos.saturating_mul(u64::from(ctx));
+    let tiered = engine.qwen36.as_ref().and_then(|q| q.tiered);
+    #[cfg(feature = "native-cuda")]
+    let dormant_bounded_plan = if !is_mlx && tiered.is_none() && matches!(kv_mode, KvDtype::Q8) {
+        let max_seqs_opt = engine.qwen36.as_ref().and_then(|q| q.max_seqs);
+        let sessions = max_seqs_opt.unwrap_or(1);
+        let exact_sessions = max_seqs_opt.is_some();
+        let plan_spec = crate::family::step::dormant_exec::StepPlanSpec::from_parts(
+            "qwen",
+            [30, 0, 0, 10],
+            [16, 2, 256],
+            true,
+            (ROTARY_DIM as usize, [0; 4], 10_000_000.0, 1.0, 262_144),
+        );
+        crate::family::step::dormant_exec::dormant_startup_gpu_reserve_plan(
+            &plan_spec,
+            ctx as usize,
+            sessions,
+            exact_sessions,
+            256,
+        )
+        .map_err(|e| map_eng_err(engine, e))?
+    } else {
+        None
+    };
+    #[cfg(not(feature = "native-cuda"))]
+    let dormant_bounded_plan: Option<()> = None;
+    #[cfg(feature = "native-cuda")]
+    let (kv_bytes, dormant_host_pinned, dormant_host_park) = match dormant_bounded_plan {
+        Some(dp) => (
+            dp.gpu_total_bytes,
+            dp.host_pinned_staging_bytes,
+            dp.host_park_commitment_bytes,
+        ),
+        None => (kv_per_pos.saturating_mul(u64::from(ctx)), 0, 0),
+    };
+    #[cfg(not(feature = "native-cuda"))]
+    let (kv_bytes, dormant_host_pinned, dormant_host_park) = {
+        let _ = dormant_bounded_plan;
+        (kv_per_pos.saturating_mul(u64::from(ctx)), 0_u64, 0_u64)
+    };
     let inference_state_bytes = delta_state.saturating_add(kv_bytes);
     let workspace_and_peak_bytes = DEVICE.part_charge.saturating_add(DEVICE.spare_min);
     let staging_peak = largest_tensor.min(DEVICE.part_charge);
@@ -731,7 +770,6 @@ fn plan_q36_demand(
         .load_unplanned
         .saturating_add(largest_tensor.min(128 * MIB));
 
-    let tiered = engine.qwen36.as_ref().and_then(|q| q.tiered);
     let (weights_device_bytes, persistent_and_staging_bytes, host_spilled_experts, headroom_bytes) =
         if let Some(tiered_opts) = tiered {
             let fixed_before_tiered = dense_bytes
@@ -784,8 +822,14 @@ fn plan_q36_demand(
                 .saturating_add(persistent_base)
                 .saturating_add(DEVICE.load_headroom)
                 .saturating_add(DEVICE.admission_margin);
-            let device_reserve = kv_device_reserve("q36", base_non_kv, kv_per_pos, u64::from(ctx))
-                .map_err(|e| map_eng_err(engine, e))?;
+            let device_reserve = if dormant_bounded_plan.is_some() {
+                base_non_kv
+                    .checked_add(kv_bytes)
+                    .ok_or_else(|| refuse_plan(engine, "bounded dormant device reserve overflow"))?
+            } else {
+                kv_device_reserve("q36", base_non_kv, kv_per_pos, u64::from(ctx))
+                    .map_err(|e| map_eng_err(engine, e))?
+            };
             let (resident_weights, spilled) = resolve_spill_for_budget(
                 "q36",
                 &routed_summary,
@@ -802,6 +846,9 @@ fn plan_q36_demand(
             )
         };
 
+    let host_persistent_bytes = host_spilled_experts
+        .saturating_add(dormant_host_park)
+        .saturating_add(dormant_host_pinned);
     Ok(RuntimeMemoryDemand {
         family: engine.family.clone(),
         referenced_files: resolved.unique_files,
@@ -812,8 +859,8 @@ fn plan_q36_demand(
         inference_state_bytes,
         workspace_and_peak_bytes,
         persistent_and_staging_bytes,
-        host_pinned_and_staging_bytes: host_spilled_experts.saturating_add(staging_peak),
-        host_persistent_bytes: host_spilled_experts,
+        host_pinned_and_staging_bytes: host_persistent_bytes.saturating_add(staging_peak),
+        host_persistent_bytes,
         headroom_bytes,
     })
 }

@@ -38,10 +38,21 @@ use crate::family::engine_announce::{ContextBudget, plan_context};
 #[cfg(unix)]
 use crate::family::kv_disk::SharedDiskBudget;
 use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
+use crate::kernels::cuda::prefill::attn_prefill::{
+    AttnKvStorage, AttnPrefillCall, AttnPrefillSegment, AttnPrefillShape, CPF_ATTN_MAX_SPLITS,
+    CPF_ATTN_MIN_KEYS, CPF_ATTN_PART_CAP, CPF_ATTN_Q_TILE, CpfAttnGeometry, CpfAttnPlan,
+    CpfAttnSplit, cpf_attn_launch_plan, cpf_attn_part_bytes, kv8_plane_view,
+};
+use crate::kernels::cuda::prefill::attn_prep_chunk::{
+    AttnPrepChunkCall, AttnPrepChunkShape, PrepChunkMode,
+};
 use crate::kernels::cuda::prefill::gemm_q::{gemm_q_act_bytes, gemm_q_fixup_bytes_for_sm};
 use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
+use crate::kernels::cuda::resident::attn_decode_q8::paged::{
+    PagedQ8Input, PagedQ8Page, PagedQ8Scratch,
+};
 use crate::kernels::cuda::resident::attn_decode_q8::{
-    AttnDecodeQ8Call, AttnQ8Shape, attn_q8_part_bytes_for,
+    AttnDecodeQ8Call, AttnQ8Shape, PAGED_SPLITS, attn_q8_part_bytes, attn_q8_part_bytes_for,
 };
 use crate::kernels::cuda::resident::attn_prep::{
     AttnPrepRowsCall, AttnPrepShape, RopeParams, SlotMode,
@@ -71,6 +82,10 @@ const TOPK_DEFAULT: usize = 2048;
 const MAX_TOPK_DEFAULT: usize = 4096;
 const EMA_DECAY_DEFAULT: f32 = 0.75;
 const STALL_THRESHOLD_DEFAULT: f32 = 0.10;
+const BOUNDED_WAVE_Q_BATCH: usize = 1;
+const BOUNDED_DEFAULT_PAGE_BLOCKS: usize = 32;
+const BOUNDED_MAX_PAGE_BLOCKS: usize = 64;
+const NVME_ALIGN_BYTES: u64 = 4096;
 
 fn bad_request(detail: impl Into<String>) -> EngError {
     EngError::BadRequest(format!("dormant_exec: {}", detail.into()))
@@ -419,6 +434,17 @@ struct SlotScratch {
     phys_counts: DeviceBuffer,
 }
 
+struct BoundedHotExec {
+    hot_pool_blocks: usize,
+    hot_pool_rows: usize,
+    page_cells: usize,
+    stage_k: DeviceBuffer,
+    stage_v: DeviceBuffer,
+    stage_scales_offset: usize,
+    paged_scratches: RefCell<Vec<PagedQ8Scratch>>,
+    phys_pos_buf: DeviceBuffer,
+}
+
 struct SlotReuseCache {
     valid: bool,
     cached_cand_hi: usize,
@@ -466,6 +492,7 @@ impl Drop for DormantSessionGuard {
 pub(crate) struct StepDormantExecutor {
     config: DormantExecConfig,
     sparse: Option<SparseExec>,
+    bounded: Option<BoundedHotExec>,
     stages: RefCell<Vec<DormantRecallStage>>,
     compact: RefCell<Option<Vec<CompactSlot>>>,
     slot_scratch: Vec<SlotScratch>,
@@ -546,8 +573,37 @@ impl StepDormantExecutor {
         (sparse_fixed + scratch_est) as u64
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_peer_pool(
+        ctx: &CudaContext,
+        layers: usize,
+        heads_q: usize,
+        heads_kv: usize,
+        head_dim: usize,
+        capacity: usize,
+        delta_slots: usize,
+        config: DormantExecConfig,
+        namespace: CausalChunkNamespace,
+        peer_pool: Option<Rc<SharedPeerPool>>,
+    ) -> Result<Self, EngError> {
+        Self::new_with_peer_pool_and_plan(
+            ctx,
+            layers,
+            heads_q,
+            heads_kv,
+            head_dim,
+            capacity,
+            delta_slots,
+            config,
+            namespace,
+            peer_pool,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_peer_pool_and_plan(
         ctx: &CudaContext,
         layers: usize,
         heads_q: usize,
@@ -558,6 +614,7 @@ impl StepDormantExecutor {
         mut config: DormantExecConfig,
         namespace: CausalChunkNamespace,
         peer_pool: Option<Rc<SharedPeerPool>>,
+        physical_plan: Option<DormantPhysicalPlan>,
     ) -> Result<Self, EngError> {
         if config.sink + config.recent >= capacity && capacity >= 4 {
             config.sink = config.sink.min(capacity / 8).max(1);
@@ -709,13 +766,67 @@ impl StepDormantExecutor {
             None
         };
 
+        let (bounded, initial_compact) = match physical_plan.map(|p| p.backing) {
+            Some(DormantGpuBackingMode::BoundedHotPool {
+                hot_pool_blocks,
+                hot_pool_rows,
+                page_cells,
+                wave_q_batch,
+            }) => {
+                let stage_plane_bytes = plane_bytes(page_cells, heads_kv, head_dim, true);
+                let stage_k = ctx.allocate(stage_plane_bytes)?;
+                let stage_v = ctx.allocate(stage_plane_bytes)?;
+                let stage_scales_offset = plane_scales_offset(page_cells, heads_kv, head_dim);
+                let paged_shape = AttnQ8Shape {
+                    m: 1,
+                    n_head: heads_q,
+                    n_kv_head: heads_kv,
+                    head_dim,
+                    cells: capacity,
+                    ld: 0,
+                };
+                let mut paged_scratches = Vec::with_capacity(wave_q_batch);
+                for _ in 0..wave_q_batch {
+                    paged_scratches.push(ctx.paged_q8_scratch(paged_shape, page_cells)?);
+                }
+                let phys_pos_buf = ctx.allocate(4)?;
+                let full_blocks = capacity.div_ceil(config.block_tokens);
+                let compact_slots = (0..layers)
+                    .map(|_| {
+                        CompactSlot::new(
+                            full_blocks,
+                            hot_pool_blocks,
+                            config.block_tokens,
+                            heads_kv,
+                            head_dim,
+                        )
+                    })
+                    .collect();
+                (
+                    Some(BoundedHotExec {
+                        hot_pool_blocks,
+                        hot_pool_rows,
+                        page_cells,
+                        stage_k,
+                        stage_v,
+                        stage_scales_offset,
+                        paged_scratches: RefCell::new(paged_scratches),
+                        phys_pos_buf,
+                    }),
+                    Some(compact_slots),
+                )
+            }
+            _ => (None, None),
+        };
+
         let current_top_k = config.top_k;
         let prefix_chain = RollingPrefixChain::new(namespace, config.block_tokens)?;
         Ok(Self {
             config,
             sparse,
+            bounded,
             stages: RefCell::new(stages),
-            compact: RefCell::new(None),
+            compact: RefCell::new(initial_compact),
             slot_scratch,
             reuse: RefCell::new(reuse),
             host_scores_raw: RefCell::new(Vec::new()),
@@ -798,6 +909,41 @@ impl StepDormantExecutor {
 
     pub(crate) fn is_compacted(&self) -> bool {
         self.compact.borrow().is_some()
+    }
+
+    pub(crate) fn is_bounded_hot_pool(&self) -> bool {
+        self.bounded.is_some()
+    }
+
+    fn reset_bounded_hot_pool(
+        &self,
+        stream: &DeviceStream,
+        state: &State,
+        bounded: &BoundedHotExec,
+    ) -> Result<(), EngError> {
+        let bt = self.config.block_tokens;
+        let full_blocks = self.full_cache_rows.div_ceil(bt);
+        let hot_plane_bytes =
+            plane_bytes(bounded.hot_pool_rows, self.heads_kv, self.head_dim, true);
+        let n_slots = self.stages.borrow().len();
+        for slot in 0..n_slots {
+            let cache = state.cache(slot)?;
+            cache.k.zero_at(stream, 0, hot_plane_bytes)?;
+            cache.v.zero_at(stream, 0, hot_plane_bytes)?;
+        }
+        let fresh_slots = (0..n_slots)
+            .map(|_| {
+                CompactSlot::new(
+                    full_blocks,
+                    bounded.hot_pool_blocks,
+                    bt,
+                    self.heads_kv,
+                    self.head_dim,
+                )
+            })
+            .collect();
+        *self.compact.borrow_mut() = Some(fresh_slots);
+        Ok(())
     }
 
     fn prealloc_full_planes(
@@ -1042,7 +1188,9 @@ impl StepDormantExecutor {
         if !self.pending_running_reset.get() {
             return Ok(());
         }
-        if self.compact.borrow().is_some() {
+        if let Some(bounded) = &self.bounded {
+            self.reset_bounded_hot_pool(stream, state, bounded)?;
+        } else if self.compact.borrow().is_some() {
             let full_plane_bytes =
                 plane_bytes(self.full_cache_rows, self.heads_kv, self.head_dim, true);
             let n_slots = self.stages.borrow().len();
@@ -1379,6 +1527,75 @@ impl StepDormantExecutor {
                 .as_ref()
                 .map(|v| (v[cache.slot].hot_cells, v[cache.slot].scales_offset))
         };
+        if let Some(bounded) = &self.bounded {
+            let (hot_cells, hot_scales_offset) = compact_cells
+                .ok_or_else(|| bad_request("bounded hot pool missing compact slot table"))?;
+            if n == 1 {
+                let bt = self.config.block_tokens;
+                let logical_block = p0 / bt;
+                let phys_pos = self.ensure_append_slot_compacted_excluding(
+                    io.ctx,
+                    io.stream,
+                    cache.slot,
+                    cache.k,
+                    cache.v,
+                    p0,
+                    p0 + 1,
+                    Some((logical_block, logical_block)),
+                )?;
+                bounded.phys_pos_buf.write_at_enqueue(
+                    io.stream,
+                    0,
+                    &(phys_pos as i32).to_le_bytes(),
+                )?;
+                let code_bytes = hot_cells * hkv * hd;
+                let scale_bytes = hot_cells * hkv * (hd / 32) * 2;
+                io.ctx.kv8_append(
+                    io.stream,
+                    Kv8Shape::linear(1, hkv, hd, hot_cells, Kv8CodeScale::StoredHalf),
+                    Kv8Data {
+                        k: k_rows,
+                        v: v_rows,
+                        k_codes: cache.k.range(0, code_bytes)?,
+                        k_scales: cache.k.range(hot_scales_offset, scale_bytes)?,
+                        v_codes: cache.v.range(0, code_bytes)?,
+                        v_scales: cache.v.range(hot_scales_offset, scale_bytes)?,
+                    },
+                    bounded.phys_pos_buf.range(0, 4)?,
+                    status_word,
+                )?;
+            } else {
+                self.append_chunk_into_bounded_hot_pool(
+                    io.ctx,
+                    io.stream,
+                    cache,
+                    hot_cells,
+                    hot_scales_offset,
+                    p0,
+                    n,
+                    k_rows,
+                    v_rows,
+                )?;
+            }
+            let visible_end = p0 + n;
+            if self.is_linear_hot_prefix(cache.slot, visible_end) {
+                return self.launch_dense_q8_decode(
+                    io,
+                    dims,
+                    cache,
+                    ld,
+                    n,
+                    query,
+                    proj,
+                    part,
+                    attended,
+                    kv_len_word,
+                );
+            }
+            return self.run_bounded_paged_attention(
+                io, dims, cache, bounded, ld, n, p0, true, proj, query, attended,
+            );
+        }
         if let Some((hot_cells, hot_scales_offset)) = compact_cells {
             if n != 1 {
                 return Err(bad_request(
@@ -1628,6 +1845,581 @@ impl StepDormantExecutor {
         )
     }
 
+    /// Handles an entire `At::Chunk` Q8 prefill visit when [`BoundedHotExec`] is active:
+    /// appends into the bounded hot pool (evicting cold victims to RAM/NVMe on demand), uses fast
+    /// native `attn_prefill` while the prefix is linearly hot, and switches to exact multi-wave
+    /// [`PagedQ8Pass`] scans once logical length exceeds physical hot-pool capacity.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rotary_chunk_bounded(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        cache: Cache<'_, Cuda>,
+        q8_cfg: Q8Attend<'_, Cuda>,
+        ld: usize,
+        n: usize,
+        p0: usize,
+        has_gate: bool,
+        proj: DeviceRange<'_>,
+        norms: Option<(DeviceRange<'_>, DeviceRange<'_>)>,
+        inv_freq: Option<DeviceRange<'_>>,
+        query: DeviceRange<'_>,
+        part: &DeviceBuffer,
+        attended: DeviceRange<'_>,
+        sm_count: usize,
+    ) -> Result<(), EngError> {
+        let bounded = self
+            .bounded
+            .as_ref()
+            .ok_or_else(|| bad_request("rotary_chunk_bounded called without bounded hot pool"))?;
+        if !q8_cfg.kv_transform.is_none() {
+            return Err(bad_request(format!(
+                "bounded dormant recall does not support KV transform {}",
+                q8_cfg.kv_transform.tag()
+            )));
+        }
+        if cache.ring > 0 || cache.window.is_some() {
+            return Err(bad_request(
+                "bounded dormant recall requires linear attention caches",
+            ));
+        }
+        let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+        let rope = RopeParams {
+            eps: dims.eps,
+            rope_base: dims.freq_base,
+        };
+        let k_rows = q8_cfg.k_rows.range(0, n * hkv * hd * 4)?;
+        let v_rows = q8_cfg.v_rows.range(0, n * hkv * hd * 4)?;
+        io.ctx.attn_prep_chunk(
+            io.stream,
+            AttnPrepChunkCall {
+                shape: AttnPrepChunkShape {
+                    m: n,
+                    n_head: hq,
+                    n_kv_head: hkv,
+                    head_dim: hd,
+                    n_rot: dims.rot_dims,
+                    has_gate,
+                    slot: SlotMode::Position,
+                    rows: self.full_cache_rows,
+                    ld,
+                    p0: p0 as i64,
+                },
+                rope,
+                proj,
+                norms,
+                q: query,
+                mode: PrepChunkMode::RowsOut { k_rows, v_rows },
+                status: None,
+                inv_freq,
+            },
+        )?;
+        let (hot_cells, hot_scales_offset) = {
+            let compact = self.compact.borrow();
+            let cs = &compact
+                .as_ref()
+                .ok_or_else(|| bad_request("bounded hot pool missing compact slot table"))?
+                [cache.slot];
+            (cs.hot_cells, cs.scales_offset)
+        };
+        self.append_chunk_into_bounded_hot_pool(
+            io.ctx,
+            io.stream,
+            cache,
+            hot_cells,
+            hot_scales_offset,
+            p0,
+            n,
+            k_rows,
+            v_rows,
+        )?;
+        let visible_end = p0 + n;
+        if self.is_linear_hot_prefix(cache.slot, visible_end) {
+            let code_bytes = hot_cells * hkv * hd;
+            let scale_bytes = hot_cells * hkv * (hd / 32) * 2;
+            let k_codes = cache.k.range(0, code_bytes)?;
+            let k_scales = cache.k.range(hot_scales_offset, scale_bytes)?;
+            let v_codes = cache.v.range(0, code_bytes)?;
+            let v_scales = cache.v.range(hot_scales_offset, scale_bytes)?;
+            let plan = cpf_attn_launch_plan(
+                CpfAttnGeometry {
+                    m: n,
+                    n_head: hq,
+                    n_kv_head: hkv,
+                    head_dim: hd,
+                },
+                visible_end,
+                0,
+                sm_count,
+            )?;
+            return io.ctx.attn_prefill(
+                io.stream,
+                AttnPrefillCall {
+                    storage: AttnKvStorage::Q8Affine {
+                        group_size: 32,
+                        signed: true,
+                    },
+                    kv_views: Some([
+                        kv8_plane_view(k_codes, k_scales, hot_cells, hd),
+                        kv8_plane_view(v_codes, v_scales, hot_cells, hd),
+                    ]),
+                    shape: AttnPrefillShape {
+                        m: n,
+                        n_head: hq,
+                        n_kv_head: hkv,
+                        head_dim: hd,
+                        cache_rows: hot_cells,
+                        ld,
+                        p0: p0 as i64,
+                    },
+                    span: AttnSpan::FULL,
+                    split: CpfAttnSplit {
+                        max_splits: plan.max_splits,
+                        min_keys: plan.min_keys,
+                    },
+                    q_tile: CPF_ATTN_Q_TILE,
+                    scale: dims.scale,
+                    q: query,
+                    proj: has_gate.then_some(proj),
+                    sinks: None,
+                    k_cache: k_codes,
+                    v_cache: v_codes,
+                    part: part.range(0, part.bytes())?,
+                    out: attended,
+                    status: None,
+                },
+            );
+        }
+        self.run_bounded_prefill_waves(
+            io, dims, cache, bounded, ld, n, p0, has_gate, proj, query, part, attended,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_bounded_prefill_waves(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        cache: Cache<'_, Cuda>,
+        bounded: &BoundedHotExec,
+        ld: usize,
+        n: usize,
+        p0: usize,
+        has_gate: bool,
+        proj: DeviceRange<'_>,
+        query: DeviceRange<'_>,
+        part: &DeviceBuffer,
+        attended: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+        let page_cells = bounded.page_cells;
+        let max_groups = (p0 + n).div_ceil(page_cells).max(1);
+        let part_cap = part.bytes().min(CPF_ATTN_PART_CAP);
+        let tile_part_bytes = cpf_attn_part_bytes(
+            CpfAttnGeometry {
+                m: CPF_ATTN_Q_TILE,
+                n_head: hq,
+                n_kv_head: hkv,
+                head_dim: hd,
+            },
+            CpfAttnPlan {
+                q_tile: CPF_ATTN_Q_TILE,
+                max_splits: max_groups,
+                min_keys: CPF_ATTN_MIN_KEYS,
+            },
+        )?;
+        if n <= 1 || max_groups > CPF_ATTN_MAX_SPLITS || part_cap < tile_part_bytes {
+            return self.run_bounded_paged_attention(
+                io, dims, cache, bounded, ld, n, p0, has_gate, proj, query, attended,
+            );
+        }
+        let max_tiles = (part_cap / tile_part_bytes).max(1);
+        let m_batch = max_tiles.saturating_mul(CPF_ATTN_Q_TILE).min(n);
+        let q_row_bytes = hq * hd * 4;
+        let proj_row_bytes = ld * 4;
+        let proj_gate_bytes = hq * hd * 2 * 4;
+        let stage_code_bytes = page_cells * hkv * hd;
+        let stage_scale_bytes = page_cells * hkv * (hd / 32) * 2;
+        let storage = AttnKvStorage::Q8Affine {
+            group_size: 32,
+            signed: true,
+        };
+
+        let mut r0 = 0usize;
+        while r0 < n {
+            let r1 = (r0 + m_batch).min(n);
+            let batch_len = r1 - r0;
+            let batch_p0 = p0 + r0;
+            let batch_end = p0 + r1;
+            let batch_groups = batch_end.div_ceil(page_cells).max(1);
+            let split = CpfAttnSplit {
+                max_splits: batch_groups,
+                min_keys: CPF_ATTN_MIN_KEYS,
+            };
+            let part_bytes = cpf_attn_part_bytes(
+                CpfAttnGeometry {
+                    m: batch_len,
+                    n_head: hq,
+                    n_kv_head: hkv,
+                    head_dim: hd,
+                },
+                CpfAttnPlan {
+                    q_tile: CPF_ATTN_Q_TILE,
+                    max_splits: batch_groups,
+                    min_keys: CPF_ATTN_MIN_KEYS,
+                },
+            )?;
+            let q_sub = query.slice(r0 * q_row_bytes, batch_len * q_row_bytes)?;
+            let out_sub = attended.slice(r0 * q_row_bytes, batch_len * q_row_bytes)?;
+            let proj_sub = has_gate
+                .then(|| {
+                    proj.slice(
+                        r0 * proj_row_bytes,
+                        (batch_len - 1) * proj_row_bytes + proj_gate_bytes,
+                    )
+                })
+                .transpose()?;
+            let part_sub = part.range(0, part_bytes)?;
+            let k_codes = bounded.stage_k.range(0, stage_code_bytes)?;
+            let k_scales = bounded
+                .stage_k
+                .range(bounded.stage_scales_offset, stage_scale_bytes)?;
+            let v_codes = bounded.stage_v.range(0, stage_code_bytes)?;
+            let v_scales = bounded
+                .stage_v
+                .range(bounded.stage_scales_offset, stage_scale_bytes)?;
+            let kv_views = Some([
+                kv8_plane_view(k_codes, k_scales, page_cells, hd),
+                kv8_plane_view(v_codes, v_scales, page_cells, hd),
+            ]);
+            let shape = AttnPrefillShape {
+                m: batch_len,
+                n_head: hq,
+                n_kv_head: hkv,
+                head_dim: hd,
+                cache_rows: page_cells,
+                ld,
+                p0: batch_p0 as i64,
+            };
+
+            for group in 0..batch_groups {
+                let wave_start = group * page_cells;
+                let wave_end = ((group + 1) * page_cells).min(batch_end);
+                self.stage_wave_into_scratch(
+                    io.ctx, io.stream, cache, bounded, wave_start, wave_end,
+                )?;
+                io.ctx.attn_prefill_part(
+                    io.stream,
+                    AttnPrefillCall {
+                        storage,
+                        kv_views,
+                        shape,
+                        span: AttnSpan::FULL,
+                        split,
+                        q_tile: CPF_ATTN_Q_TILE,
+                        scale: dims.scale,
+                        q: q_sub,
+                        proj: proj_sub,
+                        sinks: None,
+                        k_cache: k_codes,
+                        v_cache: v_codes,
+                        part: part_sub,
+                        out: out_sub,
+                        status: None,
+                    },
+                    AttnPrefillSegment {
+                        key_origin: wave_start,
+                        key_rows: wave_end - wave_start,
+                        part_index: group,
+                    },
+                )?;
+            }
+            io.ctx.attn_prefill_combine(
+                io.stream,
+                AttnPrefillCall {
+                    storage,
+                    kv_views,
+                    shape,
+                    span: AttnSpan::FULL,
+                    split,
+                    q_tile: CPF_ATTN_Q_TILE,
+                    scale: dims.scale,
+                    q: q_sub,
+                    proj: proj_sub,
+                    sinks: None,
+                    k_cache: k_codes,
+                    v_cache: v_codes,
+                    part: part_sub,
+                    out: out_sub,
+                    status: None,
+                },
+            )?;
+            r0 = r1;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_chunk_into_bounded_hot_pool(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        cache: Cache<'_, Cuda>,
+        hot_cells: usize,
+        hot_scales_offset: usize,
+        p0: usize,
+        n: usize,
+        k_rows: DeviceRange<'_>,
+        v_rows: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let bt = self.config.block_tokens;
+        let hkv = self.heads_kv;
+        let hd = self.head_dim;
+        let row_bytes = hkv * hd * 4;
+        let code_bytes = hot_cells * hkv * hd;
+        let scale_bytes = hot_cells * hkv * (hd / 32) * 2;
+        let k_codes = cache.k.range(0, code_bytes)?;
+        let k_scales = cache.k.range(hot_scales_offset, scale_bytes)?;
+        let v_codes = cache.v.range(0, code_bytes)?;
+        let v_scales = cache.v.range(hot_scales_offset, scale_bytes)?;
+        let first_blk = p0 / bt;
+        let last_blk = (p0 + n - 1) / bt;
+        let mut cur = p0;
+        while cur < p0 + n {
+            let blk = cur / bt;
+            let run_end = ((blk + 1) * bt).min(p0 + n);
+            let run_len = run_end - cur;
+            let phys_pos = self.ensure_append_slot_compacted_excluding(
+                ctx,
+                stream,
+                cache.slot,
+                cache.k,
+                cache.v,
+                cur,
+                run_end,
+                Some((first_blk, last_blk)),
+            )?;
+            let row_off = cur - p0;
+            let k_slice = k_rows.slice(row_off * row_bytes, run_len * row_bytes)?;
+            let v_slice = v_rows.slice(row_off * row_bytes, run_len * row_bytes)?;
+            ctx.kv8_chunk(
+                stream,
+                Kv8Shape::linear(run_len, hkv, hd, hot_cells, Kv8CodeScale::StoredHalf),
+                Kv8Data {
+                    k: k_slice,
+                    v: v_slice,
+                    k_codes,
+                    k_scales,
+                    v_codes,
+                    v_scales,
+                },
+                phys_pos,
+            )?;
+            cur = run_end;
+        }
+        Ok(())
+    }
+
+    fn is_linear_hot_prefix(&self, slot: usize, visible_end: usize) -> bool {
+        let bt = self.config.block_tokens;
+        let compact = self.compact.borrow();
+        let Some(cs) = compact.as_ref().and_then(|v| v.get(slot)) else {
+            return false;
+        };
+        if visible_end > cs.hot_cells {
+            return false;
+        }
+        let num_blocks = visible_end.div_ceil(bt);
+        (0..num_blocks).all(|b| cs.phys_of(b) == Some(b))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_wave_into_scratch(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        cache: Cache<'_, Cuda>,
+        bounded: &BoundedHotExec,
+        wave_start: usize,
+        wave_end: usize,
+    ) -> Result<(), EngError> {
+        let bt = self.config.block_tokens;
+        let blk_start = wave_start / bt;
+        let blk_end = wave_end.div_ceil(bt);
+        let stage_planes = kv_planes_with_bases(
+            &bounded.stage_k,
+            &bounded.stage_v,
+            bounded.stage_scales_offset,
+        );
+        let mut cold_blocks = Vec::new();
+        {
+            let compact = self.compact.borrow();
+            let cs = &compact
+                .as_ref()
+                .ok_or_else(|| bad_request("bounded hot pool missing compact slot table"))?
+                [cache.slot];
+            let hot_planes = kv_planes_with_bases(cache.k, cache.v, cs.scales_offset);
+            let chain = self.prefix_chain.borrow();
+            // Coalesce contiguous hot physical runs into single D2D copies (up to 32x fewer
+            // cuMemcpyDtoDAsync calls per wave).
+            let mut hot_run: Option<(usize, usize, usize)> = None; // (src_phys_start, dst_blk_start, tokens)
+            let flush_hot_run = |run: &mut Option<(usize, usize, usize)>| -> Result<(), EngError> {
+                if let Some((src_phys, dst_blk, tokens)) = run.take() {
+                    copy_block_d2d(
+                        ctx,
+                        stream,
+                        &hot_planes,
+                        cs.hot_cells,
+                        src_phys,
+                        &stage_planes,
+                        bounded.page_cells,
+                        dst_blk,
+                        tokens,
+                        bt,
+                        self.heads_kv,
+                        self.head_dim,
+                    )?;
+                }
+                Ok(())
+            };
+            for b in blk_start..blk_end {
+                let dst_blk = b - blk_start;
+                let valid_tokens = (wave_end - b * bt).min(bt);
+                if let Some(phys) = cs.phys_of(b) {
+                    let can_extend = match hot_run {
+                        Some((src0, dst0, toks)) => {
+                            toks.is_multiple_of(bt)
+                                && src0 + (toks / bt) == phys
+                                && dst0 + (toks / bt) == dst_blk
+                        }
+                        None => false,
+                    };
+                    if can_extend {
+                        if let Some((_, _, toks)) = hot_run.as_mut() {
+                            *toks += valid_tokens;
+                        }
+                    } else {
+                        flush_hot_run(&mut hot_run)?;
+                        hot_run = Some((phys, dst_blk, valid_tokens));
+                    }
+                } else {
+                    flush_hot_run(&mut hot_run)?;
+                    let (chunk_id, _version) =
+                        chain.id_and_version(b, cache.slot).ok_or_else(|| {
+                            bad_request(format!(
+                                "bounded wave missing causal chain identity for cold block {b}"
+                            ))
+                        })?;
+                    cold_blocks.push((b, chunk_id, dst_blk));
+                }
+            }
+            flush_hot_run(&mut hot_run)?;
+        }
+        if !cold_blocks.is_empty() {
+            let t0 = Instant::now();
+            let (staged, _bytes) = {
+                let mut stages = self.stages.borrow_mut();
+                stages[cache.slot].stage_parked_blocks_readonly(
+                    ctx,
+                    stream,
+                    &stage_planes,
+                    bounded.page_cells,
+                    &cold_blocks,
+                )?
+            };
+            let us = t0.elapsed().as_secs_f64() * 1e6;
+            self.telemetry.borrow_mut().record_visit(staged, 0, 0, us);
+        } else {
+            self.telemetry.borrow_mut().zero_fault_visits += 1;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_bounded_paged_attention(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        cache: Cache<'_, Cuda>,
+        bounded: &BoundedHotExec,
+        ld: usize,
+        n: usize,
+        p0: usize,
+        has_gate: bool,
+        proj: DeviceRange<'_>,
+        query: DeviceRange<'_>,
+        attended: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+        let page_cells = bounded.page_cells;
+        let q_row_bytes = hq * hd * 4;
+        let proj_gate_bytes = hq * hd * 2 * 4;
+        let stage_code_bytes = page_cells * hkv * hd;
+        let stage_scale_bytes = page_cells * hkv * (hd / 32) * 2;
+        let mut scratches = bounded.paged_scratches.borrow_mut();
+        let max_batch = scratches.len().max(1);
+
+        let mut r0 = 0;
+        while r0 < n {
+            let r1 = (r0 + max_batch).min(n);
+            let batch_len = r1 - r0;
+            let max_visible = p0 + r1;
+            let max_groups = max_visible.div_ceil(page_cells);
+
+            let mut passes = Vec::with_capacity(batch_len);
+            for (local_i, scratch) in scratches.iter_mut().take(batch_len).enumerate() {
+                let row_idx = r0 + local_i;
+                let q_row = query.slice(row_idx * q_row_bytes, q_row_bytes)?;
+                passes.push(scratch.begin(
+                    io.ctx,
+                    io.stream,
+                    PagedQ8Input {
+                        q: q_row,
+                        visible_keys: p0 + row_idx + 1,
+                        scale: dims.scale,
+                    },
+                )?);
+            }
+            for group in 0..max_groups {
+                let wave_start = group * page_cells;
+                let wave_end = ((group + 1) * page_cells).min(max_visible);
+                self.stage_wave_into_scratch(
+                    io.ctx, io.stream, cache, bounded, wave_start, wave_end,
+                )?;
+                let k_codes = bounded.stage_k.range(0, stage_code_bytes)?;
+                let k_scales = bounded
+                    .stage_k
+                    .range(bounded.stage_scales_offset, stage_scale_bytes)?;
+                let v_codes = bounded.stage_v.range(0, stage_code_bytes)?;
+                let v_scales = bounded
+                    .stage_v
+                    .range(bounded.stage_scales_offset, stage_scale_bytes)?;
+                for (local_i, pass) in passes.iter_mut().enumerate() {
+                    let vis_i = p0 + r0 + local_i + 1;
+                    if wave_start < vis_i {
+                        pass.push(PagedQ8Page {
+                            group,
+                            k_codes,
+                            k_scales,
+                            v_codes,
+                            v_scales,
+                        })?;
+                    }
+                }
+            }
+            for (local_i, pass) in passes.into_iter().enumerate() {
+                let row_idx = r0 + local_i;
+                let proj_row = has_gate
+                    .then(|| proj.slice(row_idx * ld * 4, proj_gate_bytes))
+                    .transpose()?;
+                let out_row = attended.slice(row_idx * q_row_bytes, q_row_bytes)?;
+                pass.finish(proj_row, out_row)?;
+            }
+            r0 = r1;
+        }
+        Ok(())
+    }
+
     fn ensure_append_slot_compacted(
         &self,
         ctx: &CudaContext,
@@ -1639,31 +2431,85 @@ impl StepDormantExecutor {
     ) -> Result<usize, EngError> {
         let bt = self.config.block_tokens;
         let logical_block = p0 / bt;
+        self.ensure_append_slot_compacted_excluding(
+            ctx,
+            stream,
+            slot,
+            k,
+            v,
+            p0,
+            p0 + 1,
+            Some((logical_block, logical_block)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_append_slot_compacted_excluding(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        slot: usize,
+        k: &DeviceBuffer,
+        v: &DeviceBuffer,
+        p0: usize,
+        committed_end: usize,
+        protected_range: Option<(usize, usize)>,
+    ) -> Result<usize, EngError> {
+        let bt = self.config.block_tokens;
+        let logical_block = p0 / bt;
         let mut compact_guard = self.compact.borrow_mut();
         let compact = compact_guard
             .as_mut()
             .ok_or_else(|| bad_request("expected compact pool"))?;
         let cs = &mut compact[slot];
         if let Some(phys) = cs.phys_of(logical_block) {
+            self.stages.borrow_mut()[slot]
+                .tracker_mut()
+                .ensure_hot_block(logical_block, committed_end);
             return Ok(phys * bt + (p0 % bt));
         }
         self.invalidate_slot_reuse(slot);
+        let in_protected = |b: usize| -> bool {
+            b == logical_block || protected_range.is_some_and(|(lo, hi)| b >= lo && b <= hi)
+        };
         if cs.free_phys.is_empty() {
             let mut stages = self.stages.borrow_mut();
             let stage = &mut stages[slot];
-            let visible_keys = p0 + 1;
-            let victim = cs
+            let visible_keys = committed_end.max(p0 + 1);
+            let pick_min = |candidates: Vec<usize>| -> Option<usize> {
+                candidates.into_iter().min_by(|&a, &b| {
+                    let ua = stage.tracker().utility(a).unwrap_or(0.0);
+                    let ub = stage.tracker().utility(b).unwrap_or(0.0);
+                    ua.total_cmp(&ub).then_with(|| a.cmp(&b))
+                })
+            };
+            let primary: Vec<usize> = cs
                 .phys_to_logical
                 .iter()
                 .flatten()
                 .copied()
-                .filter(|&b| {
-                    b != logical_block && !is_block_protected(b, visible_keys, &self.config)
+                .filter(|&b| !in_protected(b) && !is_block_protected(b, visible_keys, &self.config))
+                .collect();
+            let victim = pick_min(primary)
+                .or_else(|| {
+                    let non_sink: Vec<usize> = cs
+                        .phys_to_logical
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .filter(|&b| !in_protected(b) && b >= self.config.sink_blocks)
+                        .collect();
+                    pick_min(non_sink)
                 })
-                .min_by(|&a, &b| {
-                    let ua = stage.tracker().utility(a).unwrap_or(0.0);
-                    let ub = stage.tracker().utility(b).unwrap_or(0.0);
-                    ua.total_cmp(&ub).then_with(|| a.cmp(&b))
+                .or_else(|| {
+                    let any_freeable: Vec<usize> = cs
+                        .phys_to_logical
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .filter(|&b| !in_protected(b))
+                        .collect();
+                    pick_min(any_freeable)
                 })
                 .ok_or_else(|| bad_request("compact pool exhausted with no evictable victim"))?;
             let victim_phys = cs.phys_of(victim).expect("victim was mapped");
@@ -1691,12 +2537,51 @@ impl StepDormantExecutor {
                 false,
             )?;
             let _ = cs.free_logical(victim);
+            stage.tracker_mut().ensure_hot_block(victim, visible_keys);
             stage.tracker_mut().mark_capped(victim, chunk_id);
             self.telemetry.borrow_mut().blocks_demoted += 1;
         }
         let phys = cs
             .alloc_phys(logical_block)
             .ok_or_else(|| bad_request("compact pool allocation failed"))?;
+        {
+            let mut stages = self.stages.borrow_mut();
+            let stage = &mut stages[slot];
+            if !p0.is_multiple_of(bt)
+                && let Some(BlockResidency::CappedStub { chunk_id }) =
+                    stage.tracker().residency(logical_block)
+            {
+                let planes = kv_planes_with_bases(k, v, cs.scales_offset);
+                let chain = self.prefix_chain.borrow();
+                let plan = crate::sched::dormant_recall::RecallPlan {
+                    promotions: vec![(logical_block, chunk_id)],
+                    demotions: Vec::new(),
+                    stall_for_recall: true,
+                    dormant_mass_share: 1.0,
+                    hot_blocks: stage.tracker().hot_blocks() + 1,
+                    capped_blocks: stage.tracker().capped_blocks() - 1,
+                };
+                if let Err(err) = stage.execute_plan_at_versioned(
+                    ctx,
+                    stream,
+                    &planes,
+                    cs.hot_cells,
+                    p0,
+                    &plan,
+                    |b| b,
+                    |_| phys,
+                    |b| chain.block(b).map_or(1, |e| e.version),
+                    false,
+                    true,
+                ) {
+                    let _ = cs.free_logical(logical_block);
+                    return Err(err);
+                }
+            }
+            stage
+                .tracker_mut()
+                .ensure_hot_block(logical_block, committed_end);
+        }
         drop(compact_guard);
         self.invalidate_slot_reuse(slot);
         Ok(phys * bt + (p0 % bt))
@@ -2674,7 +3559,7 @@ impl StepDormantExecutor {
         hidden: usize,
     ) -> Result<(), EngError> {
         self.record_prefill_tokens(ctx, stream, state, p0, None, embed_rows, hidden)?;
-        if self.is_compacted() {
+        if self.is_compacted() && !self.is_bounded_hot_pool() {
             self.expand_state_to_full(ctx, stream, state, p0)?;
         }
         Ok(())
@@ -2698,6 +3583,9 @@ impl StepDormantExecutor {
         }
         self.force_adaptive_next.set(true);
         self.invalidate_all_reuse();
+        if self.is_bounded_hot_pool() {
+            return Ok(());
+        }
         let committed = p0 + total_rows;
         self.demote_and_maybe_compact(ctx, stream, state, committed)
     }
@@ -2719,6 +3607,9 @@ impl StepDormantExecutor {
         }
         self.force_adaptive_next.set(false);
         self.telemetry.borrow_mut().decode_steps += 1;
+        if self.is_bounded_hot_pool() {
+            return Ok(());
+        }
         let visible_keys = pos + 1;
         let bt = self.config.block_tokens;
         let num_blocks = visible_keys.div_ceil(bt);
@@ -3030,7 +3921,9 @@ impl StepDormantExecutor {
         stream: &DeviceStream,
         state: &mut State,
     ) -> Result<(), EngError> {
-        if self.compact.borrow().is_some() {
+        if let Some(bounded) = &self.bounded {
+            self.reset_bounded_hot_pool(stream, state, bounded)?;
+        } else if self.compact.borrow().is_some() {
             let full_plane_bytes =
                 plane_bytes(self.full_cache_rows, self.heads_kv, self.head_dim, true);
             let n_slots = self.stages.borrow().len();
@@ -3086,6 +3979,23 @@ impl StepDormantExecutor {
         for stage in self.stages.borrow_mut().iter_mut() {
             stage.reset()?;
         }
+        if let Some(bounded) = &self.bounded {
+            let bt = self.config.block_tokens;
+            let full_blocks = self.full_cache_rows.div_ceil(bt);
+            let n_slots = self.stages.borrow().len();
+            let fresh_slots = (0..n_slots)
+                .map(|_| {
+                    CompactSlot::new(
+                        full_blocks,
+                        bounded.hot_pool_blocks,
+                        bt,
+                        self.heads_kv,
+                        self.head_dim,
+                    )
+                })
+                .collect();
+            *self.compact.borrow_mut() = Some(fresh_slots);
+        }
         if fed == 0 {
             return Ok(());
         }
@@ -3104,6 +4014,26 @@ impl StepDormantExecutor {
         let num_blocks = fed.div_ceil(bt);
         for stage in self.stages.borrow_mut().iter_mut() {
             stage.tracker_mut().seed_hot(fed);
+        }
+        if let Some(bounded) = &self.bounded {
+            if fed > bounded.hot_pool_rows {
+                return Err(bad_request(format!(
+                    "imported snapshot of {fed} tokens exceeds bounded hot pool rows {}",
+                    bounded.hot_pool_rows
+                )));
+            }
+            if let Some(compact_vec) = self.compact.borrow_mut().as_mut() {
+                for cs in compact_vec.iter_mut() {
+                    for b in 0..num_blocks {
+                        if cs.alloc_phys(b) != Some(b) {
+                            return Err(bad_request(format!(
+                                "bounded compact slot failed linear mapping for imported block {b}"
+                            )));
+                        }
+                    }
+                }
+            }
+            return Ok(());
         }
         if self.config.mode == DormantMode::Exact && num_blocks > self.config.high_watermark_blocks
         {
@@ -3142,7 +4072,10 @@ impl StepDormantExecutor {
         let has_partial_tail = !kept_rows.is_multiple_of(bt);
         let keep_blocks = kept_rows.div_ceil(bt);
 
-        if self.is_compacted() && kept_rows <= self.config.sink + self.config.recent {
+        if self.is_compacted()
+            && !self.is_bounded_hot_pool()
+            && kept_rows <= self.config.sink + self.config.recent
+        {
             self.expand_state_to_full(ctx, stream, state, kept_rows)?;
         }
 
@@ -3157,14 +4090,61 @@ impl StepDormantExecutor {
                     && let Some(BlockResidency::CappedStub { chunk_id }) =
                         stage.tracker().residency(full_blocks)
                 {
+                    let cache = state.cache(slot)?;
+                    let planes = kv_planes_with_bases(cache.k, cache.v, cs.scales_offset);
+                    let chain = self.prefix_chain.borrow();
+                    if cs.free_phys.is_empty() {
+                        let victim = cs
+                            .phys_to_logical
+                            .iter()
+                            .flatten()
+                            .copied()
+                            .filter(|&b| b != full_blocks)
+                            .min_by(|&a, &b| {
+                                let ua = stage.tracker().utility(a).unwrap_or(0.0);
+                                let ub = stage.tracker().utility(b).unwrap_or(0.0);
+                                ua.total_cmp(&ub).then_with(|| a.cmp(&b))
+                            })
+                            .ok_or_else(|| {
+                                bad_request(format!(
+                                    "compact pool exhausted recalling partial tail block {full_blocks}"
+                                ))
+                            })?;
+                        let victim_phys = cs.phys_of(victim).expect("victim was mapped");
+                        let (v_cid, v_ver) =
+                            chain.id_and_version(victim, slot).ok_or_else(|| {
+                                bad_request(format!(
+                                    "missing causal chain entry for block {victim}"
+                                ))
+                            })?;
+                        let v_tokens = chain.valid_tokens(victim).unwrap_or(bt).min(bt);
+                        if stage.admissible_demotion_limit(&[(victim, v_cid, v_ver, v_tokens)]) == 0
+                        {
+                            return Err(EngError::MemoryPlan(format!(
+                                "dormant_exec: cold tier capacity exhausted evicting block {victim} during put_back"
+                            )));
+                        }
+                        stage.demote_block_at_versioned(
+                            ctx,
+                            stream,
+                            &planes,
+                            cs.hot_cells,
+                            victim,
+                            victim_phys,
+                            v_tokens,
+                            v_cid,
+                            v_ver,
+                            false,
+                        )?;
+                        let _ = cs.free_logical(victim);
+                        stage.tracker_mut().mark_capped(victim, v_cid);
+                        self.telemetry.borrow_mut().blocks_demoted += 1;
+                    }
                     let phys = cs.alloc_phys(full_blocks).ok_or_else(|| {
                         bad_request(format!(
                             "compact pool exhausted recalling partial tail block {full_blocks}"
                         ))
                     })?;
-                    let cache = state.cache(slot)?;
-                    let planes = kv_planes_with_bases(cache.k, cache.v, cs.scales_offset);
-                    let chain = self.prefix_chain.borrow();
                     let plan = crate::sched::dormant_recall::RecallPlan {
                         promotions: vec![(full_blocks, chunk_id)],
                         demotions: Vec::new(),
@@ -3173,7 +4153,7 @@ impl StepDormantExecutor {
                         hot_blocks: stage.tracker().hot_blocks() + 1,
                         capped_blocks: stage.tracker().capped_blocks() - 1,
                     };
-                    stage.execute_plan_at_versioned(
+                    if let Err(err) = stage.execute_plan_at_versioned(
                         ctx,
                         stream,
                         &planes,
@@ -3185,7 +4165,10 @@ impl StepDormantExecutor {
                         |b| chain.block(b).map_or(1, |e| e.version),
                         false,
                         true,
-                    )?;
+                    ) {
+                        let _ = cs.free_logical(full_blocks);
+                        return Err(err);
+                    }
                     stage.tracker_mut().mark_hot(full_blocks);
                 }
                 stage.rewind_to(kept_rows, false);
@@ -4223,6 +5206,450 @@ pub(crate) fn step_pooled_session_reserve_for_cuda(
     .reserve_bytes)
 }
 
+/// External host/storage environment inputs for physical dormant admission planning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DormantPhysicalInputs {
+    /// Available host RAM budget (`HostFacts::read().spare()`, which already accounts for OS
+    /// floor, cgroup limits, and `HostLedger` peer promises).
+    pub(crate) host_avail_bytes: Option<u64>,
+    /// Free bytes on the filesystem containing `cfg.nvme_dir` (`kv_disk::free_bytes`).
+    pub(crate) nvme_fs_free_bytes: Option<u64>,
+    /// Maximum rows per prefill piece so the bounded hot pool always covers one active chunk.
+    pub(crate) prefill_chunk_rows: usize,
+}
+
+impl DormantPhysicalInputs {
+    pub(crate) fn probe(
+        cfg: Option<&DormantExecConfig>,
+        prefill_chunk_rows: usize,
+    ) -> Result<Self, EngError> {
+        let host_avail_bytes = if cfg.is_some() {
+            Some(
+                crate::family::mem::HostFacts::read("dormant_exec", "dormant physical admission")?
+                    .spare(),
+            )
+        } else {
+            None
+        };
+        let nvme_fs_free_bytes = cfg
+            .and_then(|c| c.nvme_dir.as_deref())
+            .and_then(crate::family::kv_disk::free_bytes);
+        Ok(Self {
+            host_avail_bytes,
+            nvme_fs_free_bytes,
+            prefill_chunk_rows,
+        })
+    }
+}
+
+/// Physical GPU KV backing mode resolved for dormant recall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DormantGpuBackingMode {
+    Dense,
+    BoundedHotPool {
+        hot_pool_blocks: usize,
+        hot_pool_rows: usize,
+        page_cells: usize,
+        wave_q_batch: usize,
+    },
+}
+
+/// Authoritative physical tier breakdown for a dormant-recall admission decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DormantPhysicalPlan {
+    pub(crate) logical_rows: usize,
+    pub(crate) logical_blocks: usize,
+    pub(crate) logical_kv_bytes: u64,
+    pub(crate) backing: DormantGpuBackingMode,
+    pub(crate) gpu_kv_bytes: u64,
+    pub(crate) gpu_recall_working_set_bytes: u64,
+    pub(crate) gpu_simultaneous_bytes: u64,
+    pub(crate) gpu_sparse_bytes: u64,
+    pub(crate) gpu_total_bytes: u64,
+    pub(crate) host_pinned_staging_bytes: u64,
+    pub(crate) host_park_commitment_bytes: u64,
+    pub(crate) required_cold_bytes: u64,
+    pub(crate) effective_ram_cold_bytes: u64,
+    pub(crate) nvme_required_bytes: u64,
+    pub(crate) nvme_usable_bytes: u64,
+}
+
+fn align_up_u64(val: u64, align: u64) -> Option<u64> {
+    let rem = val % align;
+    if rem == 0 {
+        Some(val)
+    } else {
+        val.checked_add(align - rem)
+    }
+}
+
+/// Per-block metadata overhead charged by `ParkStore` (`ParkKey::byte_len()` for a 1-token block
+/// key: `3 * 32 + 4 + sizeof(ParkProfile) + 4 = 105 B`) plus the 32-byte SHA-256 digest in
+/// `ParkedPayload::state` (`137 B` total), matching `admissible_demotion_limit_with_promotions`.
+const PARK_BLOCK_OVERHEAD_BYTES: u64 =
+    (3 * 32 + 4 + std::mem::size_of::<crate::family::parking::ParkProfile>() + 4 + 32) as u64;
+
+fn bounded_hot_geometry_ok(spec: &StepPlanSpec, q8_kv: bool, block_tokens: usize) -> bool {
+    q8_kv
+        && spec.attend_slots > 0
+        && (1..=64).contains(&spec.heads_kv)
+        && block_tokens > 0
+        && block_tokens.is_multiple_of(64)
+        && spec.kv_transform.is_none()
+        && spec.sliding_per_slot.is_none()
+        && spec.heads_q == 8 * spec.heads_kv
+        && matches!(spec.head_dim, 128 | 256)
+}
+
+fn bounded_hot_pool_blocks(cfg: &DormantExecConfig, prefill_chunk_rows: usize) -> usize {
+    let bt = cfg.block_tokens.max(1);
+    let chunk_blocks = prefill_chunk_rows.div_ceil(bt).saturating_add(1);
+    cfg.high_watermark_blocks
+        .saturating_add(2)
+        .max(chunk_blocks.saturating_add(1))
+}
+
+fn bounded_page_cells_for(
+    logical_rows: usize,
+    hot_pool_blocks: usize,
+    bt: usize,
+) -> Result<usize, EngError> {
+    let max_logical = PAGED_SPLITS
+        .checked_mul(BOUNDED_MAX_PAGE_BLOCKS)
+        .and_then(|v| v.checked_mul(bt))
+        .ok_or_else(|| EngError::MemoryPlan("bounded dormant paged capacity overflow".into()))?;
+    if logical_rows > max_logical {
+        return Err(EngError::MemoryPlan(format!(
+            "dormant_exec: logical context {logical_rows} exceeds bounded exact paged ceiling {max_logical}"
+        )));
+    }
+    let min_page_blocks = logical_rows.div_ceil(PAGED_SPLITS * bt).max(1);
+    let default_blocks = BOUNDED_DEFAULT_PAGE_BLOCKS.min(hot_pool_blocks.max(1));
+    let page_blocks = min_page_blocks
+        .max(default_blocks)
+        .min(BOUNDED_MAX_PAGE_BLOCKS);
+    Ok(page_blocks * bt)
+}
+
+fn dormant_cold_tier_capacities(
+    spec: &StepPlanSpec,
+    cfg: &DormantExecConfig,
+    block_payload_per_layer: u64,
+    inputs: DormantPhysicalInputs,
+) -> Result<(u64, u64), EngError> {
+    let layers = spec.attend_slots.max(1) as u64;
+    let per_layer_park = (cfg.park_budget_bytes / layers).max(1);
+    let per_block_park_charge = block_payload_per_layer
+        .checked_add(PARK_BLOCK_OVERHEAD_BYTES)
+        .ok_or_else(|| EngError::MemoryPlan("dormant RAM park block charge overflow".into()))?;
+    let ram_blocks_per_layer = per_layer_park / per_block_park_charge.max(1);
+    let effective_ram_cold_bytes = layers
+        .checked_mul(ram_blocks_per_layer)
+        .and_then(|v| v.checked_mul(block_payload_per_layer))
+        .ok_or_else(|| EngError::MemoryPlan("dormant RAM cold capacity overflow".into()))?;
+
+    let nvme_usable_bytes = if cfg.nvme_dir.is_some() {
+        let Some(free_fs) = inputs.nvme_fs_free_bytes else {
+            return Ok((effective_ram_cold_bytes, 0));
+        };
+        let slab_cap = crate::family::kv_disk::slab_capacity_from_free(cfg.nvme_max_bytes, free_fs)
+            .unwrap_or_default();
+        let aligned_stride = align_up_u64(block_payload_per_layer, NVME_ALIGN_BYTES)
+            .ok_or_else(|| EngError::MemoryPlan("dormant NVMe stride overflow".into()))?;
+        let per_layer_cap = slab_cap / layers;
+        let nvme_blocks_per_layer = per_layer_cap / aligned_stride.max(1);
+        layers
+            .checked_mul(nvme_blocks_per_layer)
+            .and_then(|v| v.checked_mul(block_payload_per_layer))
+            .ok_or_else(|| EngError::MemoryPlan("dormant NVMe usable capacity overflow".into()))?
+    } else {
+        0
+    };
+    Ok((effective_ram_cold_bytes, nvme_usable_bytes))
+}
+
+/// Plans physical GPU, host RAM, pinned staging, and local NVMe requirements for active dormant
+/// recall at `logical_rows`, failing closed when any tier cannot cover its commitment.
+pub(crate) fn plan_dormant_physical_backing(
+    spec: &StepPlanSpec,
+    cfg: &DormantExecConfig,
+    q8_kv: bool,
+    logical_rows: usize,
+    sessions: usize,
+    inputs: DormantPhysicalInputs,
+) -> Result<DormantPhysicalPlan, EngError> {
+    if !q8_kv {
+        return Err(EngError::BadRequest(
+            "FIFI_KV_DORMANT_RECALL=1 requires q8 KV format".into(),
+        ));
+    }
+    let bt = cfg.block_tokens.max(1);
+    let logical_blocks = logical_rows.div_ceil(bt);
+    let layers = spec.attend_slots as u64;
+    let hkv = spec.heads_kv;
+    let hd = spec.head_dim;
+    let block_payload_per_layer = (2 * plane_bytes(bt, hkv, hd, true)) as u64;
+    let block_bytes_all_layers = layers
+        .checked_mul(block_payload_per_layer)
+        .ok_or_else(|| EngError::MemoryPlan("dormant block bytes overflow".into()))?;
+    let logical_kv_bytes = layers
+        .checked_mul(2)
+        .and_then(|v| v.checked_mul(plane_bytes(logical_rows, hkv, hd, true) as u64))
+        .ok_or_else(|| EngError::MemoryPlan("dormant logical KV bytes overflow".into()))?;
+
+    let hot_pool_blocks = bounded_hot_pool_blocks(cfg, inputs.prefill_chunk_rows);
+    let use_bounded = cfg.mode == DormantMode::Exact
+        && cfg.compact_vram
+        && cfg.peer.is_none()
+        && sessions <= 1
+        && bounded_hot_geometry_ok(spec, q8_kv, bt)
+        && hot_pool_blocks < logical_blocks;
+
+    let (
+        backing,
+        gpu_kv_bytes,
+        gpu_recall_working_set_bytes,
+        gpu_simultaneous_bytes,
+        gpu_sparse_bytes,
+        pinned_blocks_per_layer,
+    ) = if use_bounded {
+        let hot_pool_rows = hot_pool_blocks
+            .checked_mul(bt)
+            .ok_or_else(|| EngError::MemoryPlan("dormant hot_pool_rows overflow".into()))?;
+        let page_cells = bounded_page_cells_for(logical_rows, hot_pool_blocks, bt)?;
+        let wave_q_batch = BOUNDED_WAVE_Q_BATCH;
+        let gpu_kv = layers
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(plane_bytes(hot_pool_rows, hkv, hd, true) as u64))
+            .ok_or_else(|| EngError::MemoryPlan("dormant hot GPU KV overflow".into()))?;
+        let paged_one = attn_q8_part_bytes(1, hkv, hd, PAGED_SPLITS)? as u64;
+        let paged_total = (wave_q_batch as u64)
+            .checked_mul(paged_one)
+            .ok_or_else(|| EngError::MemoryPlan("dormant paged scratch overflow".into()))?;
+        let wave_stage = 2_u64
+            .checked_mul(plane_bytes(page_cells, hkv, hd, true) as u64)
+            .ok_or_else(|| EngError::MemoryPlan("dormant wave stage overflow".into()))?;
+        let working_set = paged_total
+            .checked_add(wave_stage)
+            .ok_or_else(|| EngError::MemoryPlan("dormant working set overflow".into()))?;
+        (
+            DormantGpuBackingMode::BoundedHotPool {
+                hot_pool_blocks,
+                hot_pool_rows,
+                page_cells,
+                wave_q_batch,
+            },
+            gpu_kv,
+            working_set,
+            0_u64,
+            0_u64,
+            (page_cells / bt).max(1) as u64,
+        )
+    } else {
+        let sparse_bytes = if cfg.mode == DormantMode::Sparse {
+            let fixed = StepDormantExecutor::fixed_bytes(hkv, hd, cfg);
+            let per_pos = StepDormantExecutor::per_position_bytes(spec.attend_slots, hkv, cfg.rank);
+            (logical_rows as u64)
+                .checked_mul(per_pos)
+                .and_then(|v| v.checked_add(fixed))
+                .ok_or_else(|| EngError::MemoryPlan("dormant sparse bytes overflow".into()))?
+        } else {
+            0
+        };
+        let simultaneous = if cfg.mode == DormantMode::Sparse
+            && cfg.compact_vram
+            && cfg.high_watermark_blocks.saturating_add(2) < logical_blocks
+        {
+            let compact_rows = cfg.high_watermark_blocks.saturating_add(2) * bt;
+            layers
+                .checked_mul(2)
+                .and_then(|v| v.checked_mul(plane_bytes(compact_rows, hkv, hd, true) as u64))
+                .ok_or_else(|| {
+                    EngError::MemoryPlan("dormant simultaneous compact overflow".into())
+                })?
+        } else {
+            0
+        };
+        (
+            DormantGpuBackingMode::Dense,
+            logical_kv_bytes,
+            0_u64,
+            simultaneous,
+            sparse_bytes,
+            MAX_COLD_PROMOTIONS_PER_STEP.max(1) as u64,
+        )
+    };
+
+    let gpu_total_bytes = gpu_kv_bytes
+        .checked_add(gpu_recall_working_set_bytes)
+        .and_then(|v| v.checked_add(gpu_simultaneous_bytes))
+        .and_then(|v| v.checked_add(gpu_sparse_bytes))
+        .ok_or_else(|| EngError::MemoryPlan("dormant total GPU bytes overflow".into()))?;
+
+    let host_pinned_staging_bytes = layers
+        .checked_mul(pinned_blocks_per_layer)
+        .and_then(|v| v.checked_mul(block_payload_per_layer))
+        .ok_or_else(|| EngError::MemoryPlan("dormant pinned staging bytes overflow".into()))?;
+
+    let kept_hot_blocks = if use_bounded {
+        cfg.low_watermark_blocks.min(hot_pool_blocks)
+    } else {
+        cfg.low_watermark_blocks
+    };
+    let evicts_cold = if use_bounded {
+        logical_blocks > hot_pool_blocks
+    } else {
+        logical_blocks > cfg.high_watermark_blocks
+    };
+    let cold_blocks_needed = if evicts_cold {
+        logical_blocks.saturating_sub(kept_hot_blocks)
+    } else {
+        0
+    };
+    let required_cold_bytes = (cold_blocks_needed as u64)
+        .checked_mul(block_bytes_all_layers)
+        .ok_or_else(|| EngError::MemoryPlan("dormant required cold bytes overflow".into()))?;
+
+    let (effective_ram_cold_bytes, nvme_usable_bytes) =
+        dormant_cold_tier_capacities(spec, cfg, block_payload_per_layer, inputs)?;
+    let host_park_commitment_bytes = required_cold_bytes.min(cfg.park_budget_bytes);
+
+    let host_total_required = host_park_commitment_bytes
+        .checked_add(host_pinned_staging_bytes)
+        .ok_or_else(|| EngError::MemoryPlan("dormant host commitment overflow".into()))?;
+    if let Some(host_avail) = inputs.host_avail_bytes
+        && host_total_required > host_avail
+    {
+        return Err(EngError::MemoryPlan(format!(
+            "{}: dormant physical admission refused: host RAM commitment {:.1} MiB \
+             (park {:.1} MiB + pinned staging {:.1} MiB) exceeds available host spare {:.1} MiB",
+            spec.family,
+            host_total_required as f64 / (1024.0 * 1024.0),
+            host_park_commitment_bytes as f64 / (1024.0 * 1024.0),
+            host_pinned_staging_bytes as f64 / (1024.0 * 1024.0),
+            host_avail as f64 / (1024.0 * 1024.0),
+        )));
+    }
+
+    let nvme_required_bytes = required_cold_bytes.saturating_sub(effective_ram_cold_bytes);
+    if nvme_required_bytes > nvme_usable_bytes {
+        let hint = if cfg.nvme_dir.is_none() {
+            "FIFI_KV_DORMANT_NVME_DIR is unset"
+        } else {
+            "FIFI_KV_DORMANT_NVME_MAX_MIB or local filesystem free space is insufficient"
+        };
+        return Err(EngError::MemoryPlan(format!(
+            "{}: dormant physical admission refused for {logical_rows} logical rows: \
+             cold KV requires {:.1} MiB (RAM park holds {:.1} MiB, NVMe needs {:.1} MiB, \
+             NVMe usable {:.1} MiB; {hint})",
+            spec.family,
+            required_cold_bytes as f64 / (1024.0 * 1024.0),
+            effective_ram_cold_bytes as f64 / (1024.0 * 1024.0),
+            nvme_required_bytes as f64 / (1024.0 * 1024.0),
+            nvme_usable_bytes as f64 / (1024.0 * 1024.0),
+        )));
+    }
+
+    Ok(DormantPhysicalPlan {
+        logical_rows,
+        logical_blocks,
+        logical_kv_bytes,
+        backing,
+        gpu_kv_bytes,
+        gpu_recall_working_set_bytes,
+        gpu_simultaneous_bytes,
+        gpu_sparse_bytes,
+        gpu_total_bytes,
+        host_pinned_staging_bytes,
+        host_park_commitment_bytes,
+        required_cold_bytes,
+        effective_ram_cold_bytes,
+        nvme_required_bytes,
+        nvme_usable_bytes,
+    })
+}
+
+/// Computes the startup GPU reserve plan when bounded hot-pool dormant recall is armed so weight
+/// loaders (`qwen/cuda/serve.rs`) and server admission (`server/admission.rs`) reserve the actual
+/// physical hot-pool + staging footprint rather than dense full-context KV bytes.
+pub(crate) fn dormant_startup_gpu_reserve_plan(
+    spec: &StepPlanSpec,
+    target_kv: usize,
+    sessions: usize,
+    exact_sessions: bool,
+    prefill_chunk_rows: usize,
+) -> Result<Option<DormantPhysicalPlan>, EngError> {
+    let Some(cfg) = DormantExecConfig::from_env()? else {
+        return Ok(None);
+    };
+    if cfg.mode != DormantMode::Exact
+        || !cfg.compact_vram
+        || cfg.peer.is_some()
+        || (exact_sessions && sessions > 1)
+    {
+        return Ok(None);
+    }
+    let q8_kv = spec.q8_kv();
+    let bt = cfg.block_tokens.max(1);
+    if !bounded_hot_geometry_ok(spec, q8_kv, bt) {
+        return Ok(None);
+    }
+    let hot_pool_blocks = bounded_hot_pool_blocks(&cfg, prefill_chunk_rows);
+    if hot_pool_blocks >= target_kv.div_ceil(bt) {
+        return Ok(None);
+    }
+    let inputs = DormantPhysicalInputs::probe(Some(&cfg), prefill_chunk_rows)?;
+    let plan = plan_dormant_physical_backing(spec, &cfg, q8_kv, target_kv, 1, inputs)?;
+    match plan.backing {
+        DormantGpuBackingMode::BoundedHotPool { .. } => Ok(Some(plan)),
+        DormantGpuBackingMode::Dense => Ok(None),
+    }
+}
+
+/// Returns `true` when progressive-KV initial dense capping (`8192` rows) should be bypassed so
+/// [`plan_step_rows`] can plan full logical context directly via bounded hot-pool dormant recall.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dormant_should_bypass_progressive_kv(
+    spec: &StepPlanSpec,
+    trained: usize,
+    requested: Option<usize>,
+    sessions: usize,
+    exact_sessions: bool,
+    prefill_chunk_rows: usize,
+    free_vram: u64,
+    keep_free: u64,
+) -> Result<bool, EngError> {
+    let Some(cfg) = DormantExecConfig::from_env()? else {
+        return Ok(false);
+    };
+    if cfg.mode != DormantMode::Exact
+        || !cfg.compact_vram
+        || cfg.peer.is_some()
+        || (exact_sessions && sessions > 1)
+    {
+        return Ok(false);
+    }
+    let q8_kv = spec.q8_kv();
+    let bt = cfg.block_tokens.max(1);
+    if !bounded_hot_geometry_ok(spec, q8_kv, bt) {
+        return Ok(false);
+    }
+    let target = requested.map_or(trained, |r| r.min(trained));
+    let hot_pool_blocks = bounded_hot_pool_blocks(&cfg, prefill_chunk_rows);
+    if hot_pool_blocks >= target.div_ceil(bt) {
+        return Ok(false);
+    }
+    if sessions <= 1 {
+        return Ok(true);
+    }
+    let per_pos = step_bytes_per_position(spec)?;
+    let two_session_dense = per_pos
+        .saturating_mul(target as u64)
+        .saturating_mul(2)
+        .saturating_add(keep_free);
+    Ok(two_session_dense > free_vram)
+}
+
 /// Outcome of pure shared-planner admission for a `StepPlanSpec` step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StepSessionPlan {
@@ -4233,6 +5660,7 @@ pub(crate) struct StepSessionPlan {
     pub(crate) unlocked_recurrent_bytes: u64,
     pub(crate) per_session_fixed: u64,
     pub(crate) idle_kv_bytes: u64,
+    pub(crate) dormant_plan: Option<DormantPhysicalPlan>,
 }
 
 #[allow(
@@ -4322,6 +5750,45 @@ pub(crate) fn plan_step_rows_for_free_with_recurrent_policy_and_default(
     recurrent_policy: crate::family::pooled_sessions::DynamicRecurrentReserveConfig,
     qualified_default: bool,
 ) -> Result<StepSessionPlan, EngError> {
+    plan_step_rows_for_free_with_dormant(
+        spec,
+        q8_kv,
+        per_position,
+        dormant_fixed,
+        free,
+        keep_free,
+        trained,
+        requested,
+        floor,
+        sessions,
+        exact_sessions,
+        multi_session_supported,
+        recurrent_policy,
+        qualified_default,
+        None,
+        DormantPhysicalInputs::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_step_rows_for_free_with_dormant(
+    spec: &StepPlanSpec,
+    q8_kv: bool,
+    per_position: u64,
+    dormant_fixed: u64,
+    free: u64,
+    keep_free: u64,
+    trained: usize,
+    requested: Option<usize>,
+    floor: usize,
+    sessions: usize,
+    exact_sessions: bool,
+    multi_session_supported: bool,
+    recurrent_policy: crate::family::pooled_sessions::DynamicRecurrentReserveConfig,
+    qualified_default: bool,
+    dormant: Option<&DormantExecConfig>,
+    dormant_inputs: DormantPhysicalInputs,
+) -> Result<StepSessionPlan, EngError> {
     // Validate static bounds (`BadRequest`) once up front so invalid context arguments are never
     // masked by a `MemoryPlan` session step-down.
     plan_context(
@@ -4368,14 +5835,13 @@ pub(crate) fn plan_step_rows_for_free_with_recurrent_policy_and_default(
             } else {
                 0
             };
-        let fixed = keep_free
-            .checked_add(dormant_fixed)
-            .and_then(|v| v.checked_add(session_reserve))
+        let base_fixed = keep_free
+            .checked_add(session_reserve)
             .and_then(|v| v.checked_add(indexer_room))
             .and_then(|v| v.checked_add(sliding_room))
             .ok_or_else(|| {
                 EngError::MemoryPlan(format!(
-                    "{}: reserved memory budget overflow ({keep_free} + {dormant_fixed} + {session_reserve} + {indexer_room})",
+                    "{}: reserved memory budget overflow ({keep_free} + {session_reserve} + {indexer_room})",
                     spec.family
                 ))
             })?;
@@ -4403,6 +5869,160 @@ pub(crate) fn plan_step_rows_for_free_with_recurrent_policy_and_default(
         } else {
             floor
         };
+        if let Some(cfg) = dormant {
+            let bt = cfg.block_tokens.max(1);
+            let hot_pool_blocks = bounded_hot_pool_blocks(cfg, dormant_inputs.prefill_chunk_rows);
+            let bounded_eligible = cfg.mode == DormantMode::Exact
+                && cfg.compact_vram
+                && cfg.peer.is_none()
+                && candidate <= 1
+                && bounded_hot_geometry_ok(spec, q8_kv, bt);
+            let target_rows = if let Some(req) = requested {
+                req
+            } else {
+                let block_payload_per_layer =
+                    (2 * plane_bytes(bt, spec.heads_kv, spec.head_dim, true)) as u64;
+                let block_bytes_all_layers =
+                    (spec.attend_slots.max(1) as u64).saturating_mul(block_payload_per_layer);
+                let (eff_ram_cold, nvme_usable) = dormant_cold_tier_capacities(
+                    spec,
+                    cfg,
+                    block_payload_per_layer,
+                    dormant_inputs,
+                )?;
+                let max_cold_rows = |kept_hot_blocks: usize, pinned_blocks: u64| -> usize {
+                    let pinned_bytes = (spec.attend_slots as u64)
+                        .saturating_mul(pinned_blocks)
+                        .saturating_mul(block_payload_per_layer);
+                    let ram_cold = match dormant_inputs.host_avail_bytes {
+                        Some(avail) => eff_ram_cold.min(avail.saturating_sub(pinned_bytes)),
+                        None => eff_ram_cold,
+                    };
+                    let cold_blocks =
+                        ram_cold.saturating_add(nvme_usable) / block_bytes_all_layers.max(1);
+                    kept_hot_blocks
+                        .saturating_add(usize::try_from(cold_blocks).unwrap_or(usize::MAX))
+                        .saturating_mul(bt)
+                };
+                if bounded_eligible && hot_pool_blocks < trained.div_ceil(bt) {
+                    let max_paged = PAGED_SPLITS
+                        .saturating_mul(BOUNDED_MAX_PAGE_BLOCKS)
+                        .saturating_mul(bt);
+                    let kept_hot = cfg.low_watermark_blocks.min(hot_pool_blocks);
+                    let candidate_upper = trained.min(max_paged);
+                    let upper_page_blocks =
+                        bounded_page_cells_for(candidate_upper, hot_pool_blocks, bt)? / bt;
+                    let cap_by_cold = max_cold_rows(kept_hot, upper_page_blocks as u64);
+                    let capped = candidate_upper.min(cap_by_cold);
+                    if capped < effective_floor {
+                        return Err(EngError::MemoryPlan(format!(
+                            "{}: dormant bounded physical capacity ({capped} rows) is below floor {effective_floor}",
+                            spec.family
+                        )));
+                    }
+                    capped
+                } else {
+                    let simultaneous_sparse =
+                        if cfg.mode == DormantMode::Sparse
+                            && cfg.compact_vram
+                            && cfg.high_watermark_blocks.saturating_add(2) < trained.div_ceil(bt)
+                        {
+                            let compact_rows = cfg.high_watermark_blocks.saturating_add(2) * bt;
+                            (spec.attend_slots as u64).saturating_mul(2).saturating_mul(
+                                plane_bytes(compact_rows, spec.heads_kv, spec.head_dim, q8_kv)
+                                    as u64,
+                            )
+                        } else {
+                            0
+                        };
+                    let fixed = base_fixed
+                        .checked_add(dormant_fixed)
+                        .and_then(|v| v.checked_add(simultaneous_sparse))
+                        .ok_or_else(|| {
+                            EngError::MemoryPlan(format!(
+                                "{}: dormant fixed memory budget overflow",
+                                spec.family
+                            ))
+                        })?;
+                    let gpu_rows = plan_context(
+                        spec.family,
+                        ContextBudget {
+                            free,
+                            fixed,
+                            per_position,
+                            trained,
+                            requested: None,
+                            floor: effective_floor,
+                            align: 1,
+                        },
+                    )?;
+                    let capped = if gpu_rows.div_ceil(bt) > cfg.high_watermark_blocks {
+                        let cap_by_cold = max_cold_rows(
+                            cfg.low_watermark_blocks,
+                            MAX_COLD_PROMOTIONS_PER_STEP.max(1) as u64,
+                        )
+                        .max(cfg.high_watermark_blocks.saturating_mul(bt));
+                        gpu_rows.min(cap_by_cold)
+                    } else {
+                        gpu_rows
+                    };
+                    if capped < effective_floor {
+                        return Err(EngError::MemoryPlan(format!(
+                            "{}: dormant cold-tier capacity ({capped} rows) is below floor {effective_floor}",
+                            spec.family
+                        )));
+                    }
+                    capped
+                }
+            };
+            let dp = plan_dormant_physical_backing(
+                spec,
+                cfg,
+                q8_kv,
+                target_rows,
+                candidate,
+                dormant_inputs,
+            )?;
+            let gpu_needed = base_fixed.checked_add(dp.gpu_total_bytes).ok_or_else(|| {
+                EngError::MemoryPlan(format!(
+                    "{}: dormant GPU memory budget overflow ({base_fixed} + {})",
+                    spec.family, dp.gpu_total_bytes
+                ))
+            })?;
+            if gpu_needed > free {
+                return Err(EngError::MemoryPlan(format!(
+                    "{}: dormant physical admission refused for {target_rows} logical rows \
+                     ({:?}): need {:.1} MiB GPU ({:.1} MiB fixed + {:.1} MiB hot/dense KV + \
+                     {:.1} MiB recall staging + {:.1} MiB simultaneous + {:.1} MiB sparse), \
+                     only {:.1} MiB free",
+                    spec.family,
+                    dp.backing,
+                    gpu_needed as f64 / (1024.0 * 1024.0),
+                    base_fixed as f64 / (1024.0 * 1024.0),
+                    dp.gpu_kv_bytes as f64 / (1024.0 * 1024.0),
+                    dp.gpu_recall_working_set_bytes as f64 / (1024.0 * 1024.0),
+                    dp.gpu_simultaneous_bytes as f64 / (1024.0 * 1024.0),
+                    dp.gpu_sparse_bytes as f64 / (1024.0 * 1024.0),
+                    free as f64 / (1024.0 * 1024.0),
+                )));
+            }
+            return Ok(StepSessionPlan {
+                rows: target_rows,
+                funded_sessions: candidate,
+                backed_recurrent_sessions: rec_plan.backed_active_sessions,
+                session_reserve,
+                unlocked_recurrent_bytes: rec_plan.unlocked_bytes,
+                per_session_fixed,
+                idle_kv_bytes,
+                dormant_plan: Some(dp),
+            });
+        }
+        let fixed = base_fixed.checked_add(dormant_fixed).ok_or_else(|| {
+            EngError::MemoryPlan(format!(
+                "{}: reserved memory budget overflow ({keep_free} + {dormant_fixed} + {session_reserve} + {indexer_room})",
+                spec.family
+            ))
+        })?;
         let rows = plan_context(
             spec.family,
             ContextBudget {
@@ -4423,6 +6043,7 @@ pub(crate) fn plan_step_rows_for_free_with_recurrent_policy_and_default(
             unlocked_recurrent_bytes: rec_plan.unlocked_bytes,
             per_session_fixed,
             idle_kv_bytes,
+            dormant_plan: None,
         })
     };
     if exact_sessions || target <= 1 {
@@ -4465,6 +6086,7 @@ pub(crate) struct PlannedStepRows {
     pub(crate) funded_sessions: usize,
     pub(crate) q8_kv: bool,
     pub(crate) dormant: Option<DormantExecConfig>,
+    pub(crate) dormant_plan: Option<DormantPhysicalPlan>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4475,6 +6097,7 @@ pub(crate) fn plan_step_rows<P>(
     requested: Option<usize>,
     keep_free: u64,
     floor: usize,
+    prefill_chunk_rows: usize,
     sessions: usize,
     exact_sessions: bool,
     probe_open: impl FnOnce(bool) -> Result<(P, bool), EngError>,
@@ -4520,7 +6143,8 @@ pub(crate) fn plan_step_rows<P>(
     let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
     drop(probe);
     let multi_session_supported = probe_supports_sessions && dormant_allows_sessions;
-    let plan = plan_step_rows_for_free_with_recurrent_policy_and_default(
+    let dormant_inputs = DormantPhysicalInputs::probe(dormant.as_ref(), prefill_chunk_rows)?;
+    let plan = plan_step_rows_for_free_with_dormant(
         spec,
         q8,
         per_position,
@@ -4535,7 +6159,45 @@ pub(crate) fn plan_step_rows<P>(
         multi_session_supported,
         recurrent_policy,
         recurrent_default,
+        dormant.as_ref(),
+        dormant_inputs,
     )?;
+    if let Some(dp) = plan.dormant_plan {
+        let mode_label = match dp.backing {
+            DormantGpuBackingMode::Dense => "dense".to_owned(),
+            DormantGpuBackingMode::BoundedHotPool {
+                hot_pool_blocks,
+                hot_pool_rows,
+                page_cells,
+                wave_q_batch,
+            } => format!(
+                "bounded_hot_pool(hot_blocks={hot_pool_blocks}, hot_rows={hot_pool_rows}, page_cells={page_cells}, wave_q_batch={wave_q_batch})"
+            ),
+        };
+        eprintln!(
+            "{}: dormant physical admission -> logical={} rows ({:.1} MiB logical KV), backing={mode_label}, \
+             gpu={:.1} MiB (kv={:.1} + staging={:.1} + simultaneous={:.1} + sparse={:.1}), \
+             host_ram={:.1} MiB (park={:.1} + pinned={:.1}), cold_req={:.1} MiB \
+             (ram_cap={:.1} + nvme_req={:.1}/usable={:.1} MiB), funded_sessions={}",
+            spec.family,
+            dp.logical_rows,
+            dp.logical_kv_bytes as f64 / (1024.0 * 1024.0),
+            dp.gpu_total_bytes as f64 / (1024.0 * 1024.0),
+            dp.gpu_kv_bytes as f64 / (1024.0 * 1024.0),
+            dp.gpu_recall_working_set_bytes as f64 / (1024.0 * 1024.0),
+            dp.gpu_simultaneous_bytes as f64 / (1024.0 * 1024.0),
+            dp.gpu_sparse_bytes as f64 / (1024.0 * 1024.0),
+            (dp.host_park_commitment_bytes + dp.host_pinned_staging_bytes) as f64
+                / (1024.0 * 1024.0),
+            dp.host_park_commitment_bytes as f64 / (1024.0 * 1024.0),
+            dp.host_pinned_staging_bytes as f64 / (1024.0 * 1024.0),
+            dp.required_cold_bytes as f64 / (1024.0 * 1024.0),
+            dp.effective_ram_cold_bytes as f64 / (1024.0 * 1024.0),
+            dp.nvme_required_bytes as f64 / (1024.0 * 1024.0),
+            dp.nvme_usable_bytes as f64 / (1024.0 * 1024.0),
+            plan.funded_sessions,
+        );
+    }
     let backed_recurrent_sessions = (plan.funded_sessions > 1
         && plan.backed_recurrent_sessions < plan.funded_sessions)
         .then_some(plan.backed_recurrent_sessions);
@@ -4563,9 +6225,11 @@ pub(crate) fn plan_step_rows<P>(
         funded_sessions: plan.funded_sessions,
         q8_kv: q8,
         dormant,
+        dormant_plan: plan.dormant_plan,
     })
 }
 
+#[cfg(test)]
 pub(crate) fn open_step_state_and_dormant(
     ctx: &CudaContext,
     spec: &StepPlanSpec,
@@ -4573,6 +6237,26 @@ pub(crate) fn open_step_state_and_dormant(
     cache_rows: usize,
     q8_kv: bool,
     dormant_cfg: Option<DormantExecConfig>,
+) -> Result<(State, Option<StepDormantExecutor>), EngError> {
+    open_step_state_and_dormant_with_plan(
+        ctx,
+        spec,
+        state_dims,
+        cache_rows,
+        q8_kv,
+        dormant_cfg,
+        None,
+    )
+}
+
+pub(crate) fn open_step_state_and_dormant_with_plan(
+    ctx: &CudaContext,
+    spec: &StepPlanSpec,
+    state_dims: [usize; 6],
+    cache_rows: usize,
+    q8_kv: bool,
+    dormant_cfg: Option<DormantExecConfig>,
+    dormant_plan: Option<DormantPhysicalPlan>,
 ) -> Result<(State, Option<StepDormantExecutor>), EngError> {
     let [
         delta_key_dim,
@@ -4596,7 +6280,20 @@ pub(crate) fn open_step_state_and_dormant(
         )?;
     }
     let layout = spec.state_layout(cache_rows, q8_kv)?;
-    let state = State::from_layout(&Zeroed(OnDevice(ctx)), &layout)?;
+    let bounded_rows = match dormant_plan.map(|p| p.backing) {
+        Some(DormantGpuBackingMode::BoundedHotPool { hot_pool_rows, .. })
+            if dormant_cfg.is_some() =>
+        {
+            Some(hot_pool_rows)
+        }
+        _ => None,
+    };
+    let state = match bounded_rows {
+        Some(phys_rows) => {
+            State::from_layout_bounded_kv(&Zeroed(OnDevice(ctx)), &layout, phys_rows)?
+        }
+        None => State::from_layout(&Zeroed(OnDevice(ctx)), &layout)?,
+    };
     let Some(cfg) = dormant_cfg else {
         return Ok((state, None));
     };
@@ -4606,7 +6303,7 @@ pub(crate) fn open_step_state_and_dormant(
         ));
     }
     let namespace = spec.causal_namespace(cfg.block_tokens);
-    let exec = StepDormantExecutor::new_with_peer_pool(
+    let exec = StepDormantExecutor::new_with_peer_pool_and_plan(
         ctx,
         spec.attend_slots,
         spec.heads_q,
@@ -4617,6 +6314,7 @@ pub(crate) fn open_step_state_and_dormant(
         cfg,
         namespace,
         None,
+        dormant_plan,
     )?;
     Ok((state, Some(exec)))
 }
@@ -5958,5 +7656,340 @@ mod tests {
             assert!(snap.visits[0].window.is_some());
             assert!(snap.visits[6].window.is_none());
         }
+    }
+
+    fn exact_dormant_cfg(
+        hot_blocks: usize,
+        park_mib: u64,
+        nvme_max_mib: Option<u64>,
+        compact_vram: bool,
+    ) -> DormantExecConfig {
+        let mut cfg = test_dormant_config(None);
+        cfg.mode = DormantMode::Exact;
+        cfg.high_watermark_blocks = hot_blocks;
+        cfg.low_watermark_blocks = (hot_blocks * 3 / 4).max(4);
+        cfg.sink_blocks = 2.min(cfg.low_watermark_blocks / 2).max(1);
+        cfg.recent_blocks = 17
+            .min(cfg.low_watermark_blocks.saturating_sub(cfg.sink_blocks + 1))
+            .max(1);
+        cfg.compact_vram = compact_vram;
+        cfg.park_budget_bytes = park_mib << 20;
+        cfg.nvme_dir = nvme_max_mib.map(|_| PathBuf::from("/tmp"));
+        cfg.nvme_max_bytes = nvme_max_mib.map(|m| m << 20);
+        cfg
+    }
+
+    #[test]
+    fn dormant_physical_admission_admits_256k_and_512k_bounded_within_rtx3090_vram() {
+        let spec = qwen36_plan_spec();
+        let per_pos = 10_880u64;
+        // Post-weight RTX 3090 VRAM with zero routed-expert offloading (~3,050 MiB free).
+        let free_rtx3090 = 3_050u64 << 20;
+        let keep_free = 384u64 << 20;
+        let policy = crate::family::pooled_sessions::DynamicRecurrentReserveConfig::default();
+
+        // Without dormant recall, 512K dense (5.31 GiB) fails closed.
+        let dense_err = plan_step_rows_for_free(
+            &spec,
+            true,
+            per_pos,
+            0,
+            free_rtx3090,
+            keep_free,
+            524_288,
+            Some(524_288),
+            512,
+            1,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(dense_err, EngError::MemoryPlan(_)));
+
+        let cfg = exact_dormant_cfg(1024, 2048, Some(8192), true);
+        let inputs = DormantPhysicalInputs {
+            host_avail_bytes: Some(32u64 << 30),
+            nvme_fs_free_bytes: Some(128u64 << 30),
+            prefill_chunk_rows: 256,
+        };
+
+        // Both 256K and 512K admit bounded within 3,050 MiB free VRAM (0 expert offload).
+        for &(trained, req, expected_cold_blocks) in &[
+            (262_144usize, 262_144usize, 1280u64),
+            (524_288, 524_288, 3328),
+        ] {
+            let plan = plan_step_rows_for_free_with_dormant(
+                &spec,
+                true,
+                per_pos,
+                0,
+                free_rtx3090,
+                keep_free,
+                trained,
+                Some(req),
+                512,
+                4,
+                false,
+                true,
+                policy,
+                false,
+                Some(&cfg),
+                inputs,
+            )
+            .expect("bounded dormant physical admission");
+            assert_eq!(plan.rows, req);
+            assert_eq!(plan.funded_sessions, 1);
+            let dp = plan.dormant_plan.expect("dormant physical plan");
+            assert_eq!(
+                dp.backing,
+                DormantGpuBackingMode::BoundedHotPool {
+                    hot_pool_blocks: 1026,
+                    hot_pool_rows: 131_328,
+                    page_cells: 4096,
+                    wave_q_batch: 1,
+                }
+            );
+            assert_eq!(dp.gpu_kv_bytes, 1_428_848_640);
+            assert_eq!(dp.gpu_recall_working_set_bytes, 6_569_984);
+            assert_eq!(dp.gpu_simultaneous_bytes, 0);
+            assert_eq!(dp.gpu_total_bytes, 1_428_848_640 + 6_569_984);
+            assert_eq!(dp.host_pinned_staging_bytes, 44_564_480);
+            assert_eq!(dp.required_cold_bytes, expected_cold_blocks * 1_392_640);
+            assert!(keep_free + dp.gpu_total_bytes <= free_rtx3090);
+        }
+    }
+
+    #[test]
+    fn dormant_physical_admission_fails_closed_on_gpu_host_nvme_and_rollback() {
+        let spec = qwen36_plan_spec();
+        let per_pos = 10_880u64;
+        let keep_free = 384u64 << 20;
+        let policy = crate::family::pooled_sessions::DynamicRecurrentReserveConfig::default();
+        let cfg = exact_dormant_cfg(1024, 2048, Some(8192), true);
+        let healthy = DormantPhysicalInputs {
+            host_avail_bytes: Some(32u64 << 30),
+            nvme_fs_free_bytes: Some(128u64 << 30),
+            prefill_chunk_rows: 256,
+        };
+
+        // 1. GPU VRAM too small for hot pool + recall working set -> MemoryPlan.
+        let err = plan_step_rows_for_free_with_dormant(
+            &spec,
+            true,
+            per_pos,
+            0,
+            1_500u64 << 20,
+            keep_free,
+            524_288,
+            Some(524_288),
+            512,
+            1,
+            true,
+            true,
+            policy,
+            false,
+            Some(&cfg),
+            healthy,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+
+        // 2. Host RAM spare below park + pinned staging commitment -> MemoryPlan.
+        let low_ram = DormantPhysicalInputs {
+            host_avail_bytes: Some(1024u64 << 20),
+            ..healthy
+        };
+        let err =
+            plan_dormant_physical_backing(&spec, &cfg, true, 524_288, 1, low_ram).unwrap_err();
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+
+        // 3. Cold KV exceeds RAM park and FIFI_KV_DORMANT_NVME_DIR is unset -> MemoryPlan.
+        let no_nvme_cfg = exact_dormant_cfg(1024, 1024, None, true);
+        let err = plan_dormant_physical_backing(&spec, &no_nvme_cfg, true, 524_288, 1, healthy)
+            .unwrap_err();
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+
+        // 4. NVMe quota too small to cover cold overflow -> MemoryPlan.
+        let tiny_nvme_cfg = exact_dormant_cfg(1024, 512, Some(256), true);
+        let err = plan_dormant_physical_backing(&spec, &tiny_nvme_cfg, true, 524_288, 1, healthy)
+            .unwrap_err();
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+
+        // 5. Logical context exceeding bounded paged 1M ceiling -> MemoryPlan.
+        let big_nvme_cfg = exact_dormant_cfg(1024, 4096, Some(32_768), true);
+        let err = plan_dormant_physical_backing(&spec, &big_nvme_cfg, true, 1_048_577, 1, healthy)
+            .unwrap_err();
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+
+        // 6. Explicit rollback FIFI_KV_DORMANT_COMPACT_VRAM=0 forces Dense and refuses 512K on 3 GiB.
+        let dense_cfg = exact_dormant_cfg(1024, 2048, Some(8192), false);
+        let err = plan_step_rows_for_free_with_dormant(
+            &spec,
+            true,
+            per_pos,
+            0,
+            3_050u64 << 20,
+            keep_free,
+            524_288,
+            Some(524_288),
+            512,
+            1,
+            true,
+            true,
+            policy,
+            false,
+            Some(&dense_cfg),
+            healthy,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+
+        // 7. Explicit exact_sessions=true, sessions=2 refuses 512K rather than silently degrading concurrency.
+        let err = plan_step_rows_for_free_with_dormant(
+            &spec,
+            true,
+            per_pos,
+            0,
+            3_050u64 << 20,
+            keep_free,
+            524_288,
+            Some(524_288),
+            512,
+            2,
+            true,
+            true,
+            policy,
+            false,
+            Some(&cfg),
+            healthy,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn dormant_physical_admission_accounts_sparse_simultaneous_and_flexible_cold_scaling() {
+        let spec = qwen36_plan_spec();
+        let keep_free = 256u64 << 20;
+        let policy = crate::family::pooled_sessions::DynamicRecurrentReserveConfig::default();
+
+        // 1. Sparse mode with compact_vram=true accounts for temporary simultaneous full+hot backing.
+        let mut sparse_cfg = exact_dormant_cfg(64, 1024, Some(4096), true);
+        sparse_cfg.mode = DormantMode::Sparse;
+        let inputs = DormantPhysicalInputs {
+            host_avail_bytes: Some(16u64 << 30),
+            nvme_fs_free_bytes: Some(64u64 << 30),
+            prefill_chunk_rows: 256,
+        };
+        let dp = plan_dormant_physical_backing(&spec, &sparse_cfg, true, 32_768, 1, inputs)
+            .expect("sparse physical plan");
+        assert_eq!(dp.backing, DormantGpuBackingMode::Dense);
+        assert!(dp.gpu_simultaneous_bytes > 0);
+        assert!(dp.gpu_sparse_bytes > 0);
+        let sparse_per_pos = 10_880u64
+            + StepDormantExecutor::per_position_bytes(
+                spec.attend_slots,
+                spec.heads_kv,
+                sparse_cfg.rank,
+            );
+        let sparse_fixed =
+            StepDormantExecutor::fixed_bytes(spec.heads_kv, spec.head_dim, &sparse_cfg);
+        // Free VRAM covering dense + sparse WITHOUT simultaneous compact pool must fail closed.
+        let no_sim_free = keep_free + dp.gpu_kv_bytes + dp.gpu_sparse_bytes;
+        let err = plan_step_rows_for_free_with_dormant(
+            &spec,
+            true,
+            sparse_per_pos,
+            sparse_fixed,
+            no_sim_free,
+            keep_free,
+            32_768,
+            Some(32_768),
+            512,
+            1,
+            true,
+            false,
+            policy,
+            false,
+            Some(&sparse_cfg),
+            inputs,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+        // Adding simultaneous bytes admits cleanly.
+        let with_sim = plan_step_rows_for_free_with_dormant(
+            &spec,
+            true,
+            sparse_per_pos,
+            sparse_fixed,
+            no_sim_free + dp.gpu_simultaneous_bytes,
+            keep_free,
+            32_768,
+            Some(32_768),
+            512,
+            1,
+            true,
+            false,
+            policy,
+            false,
+            Some(&sparse_cfg),
+            inputs,
+        )
+        .expect("sparse plan with simultaneous headroom");
+        assert_eq!(with_sim.rows, 32_768);
+
+        // 2. Flexible requested=None scales bounded logical rows to cold-tier (RAM-only) ceiling.
+        let ram_only_cfg = exact_dormant_cfg(128, 256, None, true);
+        let flex = plan_step_rows_for_free_with_dormant(
+            &spec,
+            true,
+            10_880,
+            0,
+            3_050u64 << 20,
+            keep_free,
+            524_288,
+            None,
+            512,
+            1,
+            true,
+            true,
+            policy,
+            false,
+            Some(&ram_only_cfg),
+            inputs,
+        )
+        .expect("flexible bounded admission");
+        let flex_dp = flex.dormant_plan.expect("dormant plan");
+        assert!(flex.rows < 524_288);
+        assert!(flex.rows > 128 * 128);
+        assert_eq!(flex_dp.nvme_required_bytes, 0);
+        assert!(flex_dp.required_cold_bytes <= flex_dp.effective_ram_cold_bytes);
+
+        // 3. PeerKvTier armed falls back to Dense (never selects BoundedHotPool).
+        let mut peer_cfg = exact_dormant_cfg(1024, 2048, Some(16_384), true);
+        peer_cfg.peer = Some(crate::family::step::peer_tier::PeerTierConfig {
+            device: 1,
+            budget_mib: 4096,
+        });
+        let peer_dp = plan_dormant_physical_backing(&spec, &peer_cfg, true, 262_144, 1, inputs)
+            .expect("peer tier dense physical plan");
+        assert_eq!(peer_dp.backing, DormantGpuBackingMode::Dense);
+
+        // 4. ParkStore per-block key/digest overhead (137 B/block) is respected at exact boundary:
+        //    2048 MiB / 10 layers = 214,748,364 B -> 214,748,364 / (139,264 + 137) = 1,540 blocks
+        //    (NOT 1,542 blocks without overhead). With hot=1024 (low_watermark=768), 1,540 cold
+        //    blocks allows 2,308 total blocks (295,424 rows) and rejects 2,310 blocks (295,680).
+        let boundary_cfg = exact_dormant_cfg(1024, 2048, None, true);
+        let ok_boundary =
+            plan_dormant_physical_backing(&spec, &boundary_cfg, true, 2308 * 128, 1, inputs)
+                .expect("1540 cold blocks/layer must admit cleanly");
+        assert_eq!(ok_boundary.nvme_required_bytes, 0);
+        let err_boundary =
+            plan_dormant_physical_backing(&spec, &boundary_cfg, true, 2310 * 128, 1, inputs)
+                .unwrap_err();
+        assert!(
+            matches!(err_boundary, EngError::MemoryPlan(_)),
+            "1542 cold blocks/layer must fail closed once 137 B ParkStore metadata is charged, got {err_boundary:?}"
+        );
     }
 }

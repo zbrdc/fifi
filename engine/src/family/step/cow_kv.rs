@@ -214,8 +214,8 @@ mod cuda {
         GpuCowLayoutTerms, ScopedCausalNamespace, gpu_cow_scoped_namespace,
     };
     use crate::family::step::dormant_exec::{
-        DormantExecConfig, DormantSessionGuard, StepDormantExecutor, StepPlanSpec,
-        open_step_state_and_dormant,
+        DormantExecConfig, DormantPhysicalPlan, DormantSessionGuard, StepDormantExecutor,
+        StepPlanSpec, open_step_state_and_dormant_with_plan,
     };
     use crate::family::step::layout::StepStateLayout;
     use crate::family::step::progressive_kv::DEFAULT_INITIAL_PHYSICAL_TOKENS;
@@ -2199,6 +2199,7 @@ mod cuda {
         (cache_rows, trained_ceiling_cells): (usize, usize),
         q8_kv: bool,
         dormant_cfg: Option<DormantExecConfig>,
+        dormant_plan: Option<DormantPhysicalPlan>,
         (sessions, keep_free): (usize, u64),
         cow_eligible: bool,
         vmm_ledger: Option<&Arc<ResourceLedger>>,
@@ -2274,8 +2275,15 @@ mod cuda {
             );
             return Ok((state, None, None, None));
         }
-        let (state, dormant) =
-            open_step_state_and_dormant(ctx, spec, dg, cache_rows, q8_kv, dormant_cfg)?;
+        let (state, dormant) = open_step_state_and_dormant_with_plan(
+            ctx,
+            spec,
+            dg,
+            cache_rows,
+            q8_kv,
+            dormant_cfg,
+            dormant_plan,
+        )?;
         Ok((state, dormant, None, None))
     }
 }

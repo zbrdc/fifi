@@ -228,6 +228,18 @@ impl DormantBlockTracker {
         }
     }
 
+    /// Ensures the tracker covers `block` (growing with `Hot` entries as needed) and marks it `Hot`.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn ensure_hot_block(&mut self, block: usize, committed_tokens: usize) {
+        let need = block + 1;
+        if self.residencies.len() < need {
+            self.residencies.resize(need, BlockResidency::Hot);
+            self.utilities.resize(need, 0.0);
+        }
+        self.residencies[block] = BlockResidency::Hot;
+        self.committed_tokens = self.committed_tokens.max(committed_tokens);
+    }
+
     /// Validates step observations, updates EMA utilities, promotes recalled or protected stubs,
     /// and demotes lowest-utility eligible blocks when hot count exceeds the high watermark.
     pub(crate) fn observe_and_plan(
