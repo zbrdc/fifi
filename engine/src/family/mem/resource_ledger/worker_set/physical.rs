@@ -397,6 +397,19 @@ fn check_loads(
         context.ensure_usable().unwrap();
     }
     settled();
+    let pressure = reserve(1, DiscreteDevice, budget[1] - WEIGHTS + 1);
+    let pair = ctx
+        .iter()
+        .map(|c| grant_load(c, 0))
+        .collect::<Result<Vec<_>, _>>();
+    assert!(matches!(pair, Err(EngError::MemoryPlan(msg)) if msg.contains("expert_weights")));
+    drop(pressure);
+    settled();
+    assert_eq!(
+        allocations(),
+        before,
+        "second weight refusal allocated on the first device"
+    );
     for i in [1, 0] {
         let before = allocations();
         let pressure = reserve(i, DiscreteDevice, budget[i] - ARENAS[i] + 1);
