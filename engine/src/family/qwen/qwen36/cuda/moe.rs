@@ -1567,26 +1567,23 @@ pub(super) fn run_moe_block_marked(
     Ok(())
 }
 
-/// The ops of [`run_moe_block`] from position `from` up to (not including) `to` in the block's
-/// op list, for a caller that has to act between two of them (a family that stages the picked
-/// experts after the router has chosen them). The list starts with the router, so `0..1` is the
-/// router alone and `1..usize::MAX` is everything after it. The weights are a bank: the caller
-/// replaces the router's expert ids by slot ids before the expert ops, so [`check_banked_block`]
-/// stands in for the plain block's [`check_block`].
+/// Runs one phase of a banked [`run_moe_block`]: `phase = 0` launches the router, `phase = 1`
+/// launches the independent shared-expert ops (`SharedGateQ..SharedDownQ`, overlapping pick D2H
+/// and miss staging on a copy stream), and `phase >= 2` launches routed experts plus combine.
 pub(in crate::family) fn run_moe_ops(
     launch: &Launch<'_>,
     weights: &MoeLayerWeights<'_>,
     bufs: &MoeBuffers<'_>,
     dims: &MoeDims,
-    ops: std::ops::Range<usize>,
+    phase: u8,
 ) -> Result<(), EngError> {
+    use MoeOp::{Router, SharedDownQ, SharedGateQ, SharedUpQ, SwigluSharedQ};
     check_banked_block(dims, &weights.facts(), &bufs.facts())?;
-    let list = moe_sequence(dims.top_k, bufs.expert.packs.kind().layout());
-    let end = ops.end.min(list.len());
-    for &op in list.get(ops.start..end).unwrap_or_default() {
-        launch_op(launch, weights, bufs, op)?;
-    }
-    Ok(())
+    let pre = [Router, SharedGateQ, SharedUpQ, SwigluSharedQ, SharedDownQ];
+    moe_sequence(dims.top_k, bufs.expert.packs.kind().layout())
+        .into_iter()
+        .filter(|op| u8::from(*op != Router) + u8::from(!pre.contains(op)) == phase)
+        .try_for_each(|op| launch_op(launch, weights, bufs, op))
 }
 
 pub(super) mod tiered;

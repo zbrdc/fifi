@@ -60,6 +60,70 @@ impl Drop for PinnedRegion {
     }
 }
 
+/// Router picks parsed from device `i32` IDs: in rank order, and each distinct expert once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RoutedPicks {
+    pub(crate) in_order: Vec<u32>,
+    pub(crate) distinct: Vec<u32>,
+}
+
+impl RoutedPicks {
+    /// Decodes little-endian `i32` expert IDs in `0..experts` into rank-ordered and deduplicated
+    /// vectors.
+    pub(crate) fn parse_i32_le(raw: &[u8], experts: usize) -> Result<Self, EngError> {
+        let mut in_order = Vec::with_capacity(raw.len() / 4);
+        for chunk in raw.as_chunks::<4>().0 {
+            let id = i32::from_le_bytes(*chunk);
+            let id = u32::try_from(id)
+                .ok()
+                .filter(|&id| (id as usize) < experts)
+                .ok_or_else(|| {
+                    EngError::MemoryPlan(format!("the router picked expert {id} of {experts}"))
+                })?;
+            in_order.push(id);
+        }
+        let mut distinct = in_order.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        Ok(Self { in_order, distinct })
+    }
+
+    /// Maps each pick in `in_order` to its staged slot in `distinct_slots` (aligned 1:1 with
+    /// `distinct`) and encodes the little-endian `i32` slot IDs into `out`.
+    pub(crate) fn remap_slots_le(
+        &self,
+        distinct_slots: &[i32],
+        out: &mut Vec<u8>,
+    ) -> Result<(), EngError> {
+        out.clear();
+        out.reserve(self.in_order.len() * 4);
+        for &expert in &self.in_order {
+            let slot = *self
+                .distinct
+                .iter()
+                .position(|&other| other == expert)
+                .and_then(|at| distinct_slots.get(at))
+                .ok_or_else(|| EngError::MemoryPlan(format!("expert {expert} has no slot")))?;
+            out.extend_from_slice(&slot.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
+/// Reusable pinned-memory bridge for overlapping router pick D2H, CPU LRU/miss staging, and
+/// remapped slot-ID H2D on a dedicated copy stream concurrently with independent GPU compute
+/// (such as the shared expert) on the main compute stream.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+struct RouteBridge {
+    router_done: crate::kernels::cuda::DeviceEvent,
+    picks_done: crate::kernels::cuda::DeviceEvent,
+    picks: crate::kernels::cuda::PinnedBuf,
+    slots: crate::kernels::cuda::PinnedBuf,
+    raw_picks: Vec<u8>,
+    raw_slots: Vec<u8>,
+    in_flight_bytes: usize,
+}
+
 /// Reusable host scratch and shared double-buffered [`crate::kernels::cuda::PinnedUploader`]
 /// for staging file-backed cold expert slices cleanly without per-miss heap allocations or
 /// partial device poisoning on read error.
@@ -71,6 +135,7 @@ pub(crate) struct PinnedMissStager {
     chunk_bytes: usize,
     ledger: Option<std::sync::Arc<crate::family::mem::ResourceLedger>>,
     logical_expert_bytes: u64,
+    route_bridge: Option<RouteBridge>,
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -97,6 +162,7 @@ impl PinnedMissStager {
             chunk_bytes: clamped,
             ledger: None,
             logical_expert_bytes: 0,
+            route_bridge: None,
         })
     }
 
@@ -108,6 +174,7 @@ impl PinnedMissStager {
             chunk_bytes: 0,
             ledger: None,
             logical_expert_bytes: 0,
+            route_bridge: None,
         }
     }
 
@@ -187,9 +254,15 @@ impl PinnedMissStager {
     /// created via [`Self::empty`]). Accounted as software `pinned_bytes` in `ResourceLedger`.
     #[allow(dead_code)]
     pub(crate) fn pinned_host_bytes(&self) -> u64 {
-        self.uploader
+        let up = self
+            .uploader
             .as_ref()
-            .map_or(0, crate::kernels::cuda::PinnedUploader::pinned_bytes)
+            .map_or(0, crate::kernels::cuda::PinnedUploader::pinned_bytes);
+        let bridge = self
+            .route_bridge
+            .as_ref()
+            .map_or(0, |b| (b.picks.len() + b.slots.len()) as u64);
+        up.saturating_add(bridge)
     }
 
     /// Total CUDA page-locked host RAM bytes held by `store` plus this miss stager.
@@ -264,6 +337,158 @@ impl PinnedMissStager {
             self.enqueue(ctx, stacks[part], slot * record[part], range)?;
         }
         Ok(())
+    }
+
+    /// Records `router_done` on `compute`, orders `copy` after it, and starts an asynchronous D2H
+    /// readback of `ids` into a reusable pinned buffer so `compute` can immediately execute
+    /// independent work (such as the shared expert) while picks arrive on the host.
+    pub(crate) fn begin_picks_readback(
+        &mut self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        compute: &crate::kernels::cuda::DeviceStream,
+        copy: &crate::kernels::cuda::DeviceStream,
+        ids: crate::kernels::cuda::DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let bytes = ids.bytes();
+        let need_new = self
+            .route_bridge
+            .as_ref()
+            .is_none_or(|b| b.picks.len() < bytes || b.slots.len() < bytes);
+        if need_new {
+            if self.route_bridge.is_some() {
+                let _ = copy.synchronize();
+            }
+            let cap = bytes.max(64);
+            self.route_bridge = Some(RouteBridge {
+                router_done: ctx.event()?,
+                picks_done: ctx.host_sync_event()?,
+                picks: ctx.pinned_buf(cap)?,
+                slots: ctx.pinned_buf(cap)?,
+                raw_picks: vec![0u8; bytes],
+                raw_slots: Vec::with_capacity(bytes),
+                in_flight_bytes: bytes,
+            });
+        }
+        let bridge = self
+            .route_bridge
+            .as_mut()
+            .expect("route bridge initialized");
+        bridge.in_flight_bytes = bytes;
+        if bridge.raw_picks.len() != bytes {
+            bridge.raw_picks.resize(bytes, 0);
+        }
+        compute.record(&bridge.router_done)?;
+        copy.wait(&bridge.router_done)?;
+        ctx.copy_to_pinned(copy, ids, &mut bridge.picks, 0)?;
+        copy.record(&bridge.picks_done)?;
+        Ok(())
+    }
+
+    /// Waits ONLY for `picks_done` on `copy` (never blocking on compute-stream shared-expert
+    /// kernels), retires any prior pass's FIFO-covered pinned transfers on `copy`, and decodes the
+    /// router picks.
+    pub(crate) fn finish_picks_readback(
+        &mut self,
+        store: &mut [crate::kernels::cuda::PinnedBuf],
+        experts: usize,
+    ) -> Result<RoutedPicks, EngError> {
+        let bridge = self
+            .route_bridge
+            .as_mut()
+            .ok_or_else(|| EngError::BadRequest("picks readback was not started".into()))?;
+        {
+            let mut to_wait: Vec<&mut crate::kernels::cuda::PinnedBuf> =
+                Vec::with_capacity(store.len() + 2);
+            to_wait.push(&mut bridge.picks);
+            if bridge.slots.pending_stream().is_some() {
+                to_wait.push(&mut bridge.slots);
+            }
+            for buf in store.iter_mut() {
+                if buf.pending_stream().is_some() {
+                    to_wait.push(buf);
+                }
+            }
+            crate::kernels::cuda::PinnedBuf::wait_all(&mut to_wait, &bridge.picks_done)?;
+        }
+        bridge
+            .picks
+            .read(0, &mut bridge.raw_picks[..bridge.in_flight_bytes])?;
+        RoutedPicks::parse_i32_le(&bridge.raw_picks[..bridge.in_flight_bytes], experts)
+    }
+
+    /// Overlapped 3-stack miss pass plus async slot-ID upload onto `copy`, synchronized back to
+    /// `compute` via a GPU-only event wait (`compute.wait(copied)`) so pinned misses require zero
+    /// host blocking while the GPU executes independent shared-expert work.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_three_stack_pass_overlapped(
+        &mut self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        compute: &crate::kernels::cuda::DeviceStream,
+        copy: &crate::kernels::cuda::DeviceStream,
+        copied: &crate::kernels::cuda::DeviceEvent,
+        store: &mut [crate::kernels::cuda::PinnedBuf],
+        dsts: [&crate::kernels::cuda::DeviceBuffer; 3],
+        pinned_src: [Option<usize>; 3],
+        pinned_pairs: &[Vec<(usize, usize)>; 3],
+        record: [usize; 3],
+        max_chunk_bytes: u64,
+        file_jobs: Vec<(usize, usize, std::ops::Range<usize>)>,
+        ids: crate::kernels::cuda::DeviceRange<'_>,
+        picks: &RoutedPicks,
+        distinct_slots: &[i32],
+    ) -> Result<(), EngError> {
+        let has_file_jobs = !file_jobs.is_empty();
+        let res = (|| -> Result<(), EngError> {
+            for (part, src_buf) in pinned_src.into_iter().enumerate() {
+                if let Some(buf) = src_buf {
+                    crate::expert_tier::copy_coalesced_pinned_slots(
+                        ctx,
+                        copy,
+                        &mut store[buf],
+                        dsts[part],
+                        &pinned_pairs[part],
+                        record[part],
+                        max_chunk_bytes,
+                    )?;
+                }
+            }
+            if has_file_jobs {
+                self.enqueue_stack_jobs(ctx, dsts, record, file_jobs)?;
+            }
+            let bridge = self
+                .route_bridge
+                .as_mut()
+                .ok_or_else(|| EngError::BadRequest("route bridge not initialized".into()))?;
+            picks.remap_slots_le(distinct_slots, &mut bridge.raw_slots)?;
+            bridge.slots.write(0, &bridge.raw_slots)?;
+            ctx.copy_from_pinned(copy, &mut bridge.slots, 0, ids)?;
+            if has_file_jobs {
+                self.finish()?;
+            }
+            copy.record(copied)?;
+            compute.wait(copied)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            self.drain_on_error(copy, store);
+        }
+        res
+    }
+
+    pub(crate) fn drain_on_error(
+        &mut self,
+        copy: &crate::kernels::cuda::DeviceStream,
+        store: &mut [crate::kernels::cuda::PinnedBuf],
+    ) {
+        let _ = copy.synchronize();
+        if let Some(bridge) = self.route_bridge.as_mut() {
+            let _ = bridge.picks.complete(copy);
+            let _ = bridge.slots.complete(copy);
+        }
+        for buf in store {
+            let _ = buf.complete(copy);
+        }
+        let _ = self.finish();
     }
 
     /// Executes one complete 3-stack (`[gate, up, down]`) miss pass: coalesced pinned-store DMA
@@ -436,5 +661,29 @@ mod tests {
         let region = PinnedRegion::copy_of(&source, &facts(32 << 20), "pinned store").unwrap();
         assert_eq!(region.as_ref(), source.as_slice());
         crate::kernels::cuda::record_device_test_passed(TEST);
+    }
+
+    #[test]
+    fn routed_picks_parse_and_remap_slots_preserves_order_and_rejects_oob() {
+        let raw: Vec<u8> = [5i32, 2, 5, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let picks = super::RoutedPicks::parse_i32_le(&raw, 8).expect("valid picks");
+        assert_eq!(picks.in_order, vec![5, 2, 5, 0]);
+        assert_eq!(picks.distinct, vec![0, 2, 5]);
+        let mut out = Vec::new();
+        picks
+            .remap_slots_le(&[10, 20, 30], &mut out)
+            .expect("remap");
+        let got: Vec<i32> = out
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(got, vec![30, 20, 30, 10]);
+        let bad: Vec<u8> = [8i32].into_iter().flat_map(i32::to_le_bytes).collect();
+        assert!(super::RoutedPicks::parse_i32_le(&bad, 8).is_err());
     }
 }

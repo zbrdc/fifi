@@ -223,24 +223,50 @@ impl ExpertCache {
             .ok_or_else(|| refuse(format!("layer {layer} does not exist")))
     }
 
-    /// Makes every picked expert of `layer` hold a slot, copying the missed ones in, and returns
-    /// the slot of each pick in pick order. The copies are complete when this returns.
-    pub(in crate::family::qwen::flash_next) fn stage(
+    /// Starts asynchronous router-pick D2H on `self.copy` ordered after `compute`'s router launch,
+    /// allowing `compute` to execute independent shared-expert work while picks arrive on the host.
+    pub(in crate::family::qwen::flash_next) fn begin_picks(
         &mut self,
+        compute: &DeviceStream,
+        ids: crate::kernels::cuda::DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        if let Some(why) = &self.poisoned {
+            return Err(refuse(format!(
+                "earlier pass failed ({why}); cache is poisoned"
+            )));
+        }
+        self.stager
+            .begin_picks_readback(&self.ctx, compute, &self.copy, ids)
+    }
+
+    /// Finishes overlapped pick readback, plans LRU moves, copies missed experts + remapped slot
+    /// IDs on `self.copy`, and orders `compute` after `self.copied` with a GPU-only event wait.
+    pub(in crate::family::qwen::flash_next) fn stage_and_upload_slots(
+        &mut self,
+        compute: &DeviceStream,
+        ids: crate::kernels::cuda::DeviceRange<'_>,
         layer: usize,
-        picks: &[u32],
-    ) -> Result<Vec<i32>, EngError> {
+        experts: usize,
+    ) -> Result<(), EngError> {
         let started = Instant::now();
         if let Some(why) = &self.poisoned {
             return Err(refuse(format!(
                 "layer {layer}: a pass failed earlier ({why}); the cache is poisoned"
             )));
         }
+        let picks = match self.stager.finish_picks_readback(&mut self.store, experts) {
+            Ok(p) => p,
+            Err(err) => {
+                self.stager.drain_on_error(&self.copy, &mut self.store);
+                self.poisoned = Some(format!("{err:?}"));
+                return Err(err);
+            }
+        };
         let cache = self
             .layers
             .get_mut(layer)
             .ok_or_else(|| refuse(format!("layer {layer} does not exist")))?;
-        let (order, plan, next) = cache.lru.plan_pass(picks).map_err(refuse)?;
+        let (order, plan, next) = cache.lru.plan_pass(&picks.distinct).map_err(refuse)?;
         let record_bytes: usize = cache.record.iter().sum();
         let move_iter = plan.moves.iter().map(|m| {
             (
@@ -255,6 +281,17 @@ impl ExpertCache {
             0,
             self.totals.visits + 1,
         )?;
+        let active_table = next_table.as_ref().unwrap_or(&cache.table);
+        let distinct_slots: Vec<i32> = picks
+            .distinct
+            .iter()
+            .map(|&pick| {
+                active_table
+                    .slot_of(pick)
+                    .map(|slot| slot as i32)
+                    .ok_or_else(|| refuse(format!("expert {pick} holds no slot after its pass")))
+            })
+            .collect::<Result<_, _>>()?;
         self.stager.reset();
         let mut file_jobs = Vec::new();
         let mut pinned_pairs: [Vec<(usize, usize)>; 3] = Default::default();
@@ -277,8 +314,9 @@ impl ExpertCache {
             Source::Pinned { buf } => Some(buf),
             Source::File { .. } => None,
         });
-        let copied = self.stager.run_three_stack_pass(
+        let copied = self.stager.run_three_stack_pass_overlapped(
             &self.ctx,
+            compute,
             &self.copy,
             &self.copied,
             &mut self.store,
@@ -288,6 +326,9 @@ impl ExpertCache {
             cache.record,
             FILL_CHUNK as u64,
             file_jobs,
+            ids,
+            &picks,
+            &distinct_slots,
         );
         if let Err(error) = copied {
             cache
@@ -301,16 +342,6 @@ impl ExpertCache {
             cache.table = tbl;
         }
         cache.lru = next;
-        let slots: Vec<i32> = picks
-            .iter()
-            .map(|&pick| {
-                cache
-                    .table
-                    .slot_of(pick)
-                    .map(|slot| slot as i32)
-                    .ok_or_else(|| refuse(format!("expert {pick} holds no slot after its pass")))
-            })
-            .collect::<Result<_, _>>()?;
         if !plan.moves.is_empty() {
             self.sync_ledger();
         }
@@ -320,7 +351,7 @@ impl ExpertCache {
         self.totals.moved += (plan.moves.len() * record_bytes) as u64;
         self.totals.needed += (order.len() * record_bytes) as u64;
         self.totals.host_seconds += started.elapsed().as_secs_f64();
-        Ok(slots)
+        Ok(())
     }
 
     pub(in crate::family::qwen::flash_next) fn totals(&self) -> StreamTotals {
@@ -348,10 +379,8 @@ impl ExpertCache {
 
 impl Drop for ExpertCache {
     fn drop(&mut self) {
-        // A failed pass can leave copies in flight on `copy`: they end here, before the slot
-        // stacks and the pinned buffers free under them.
-        let _ = self.copy.synchronize();
-        let _ = self.stager.finish();
+        // A failed or overlapped pass can leave copies in flight on `copy`: drain before dropping.
+        self.stager.drain_on_error(&self.copy, &mut self.store);
     }
 }
 
