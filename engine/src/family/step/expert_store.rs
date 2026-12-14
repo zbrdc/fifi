@@ -13216,7 +13216,7 @@ mod tests {
 
     #[test]
     fn admit_and_resize_host_staging_buf_with_host_ledger_fails_closed_on_stage_error() {
-        use crate::family::mem::host_ledger::HostLedger;
+        use crate::family::mem::HostLedger;
         use std::cell::{Cell, RefCell};
 
         let dir = tempfile::tempdir().expect("tempdir");
