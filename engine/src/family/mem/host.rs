@@ -391,7 +391,28 @@ impl HostFacts {
         )
     )]
     pub(crate) fn check_payload_headroom(&self, required: u64, what: &str) -> Result<(), EngError> {
-        self.check_within(required, what, self.payload_spare_unreserved())
+        self.check_within_excluding(required, what, self.payload_spare_unreserved(), None)
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(
+            dead_code,
+            reason = "used by transactional host staging buffer transitions and tests"
+        )
+    )]
+    fn check_payload_headroom_excluding(
+        &self,
+        required: u64,
+        what: &str,
+        exclude_stage_key: Option<&str>,
+    ) -> Result<(), EngError> {
+        self.check_within_excluding(
+            required,
+            what,
+            self.payload_spare_unreserved(),
+            exclude_stage_key,
+        )
     }
 
     /// Transactional, fail-closed host staging buffer growth:
@@ -487,10 +508,12 @@ impl HostFacts {
             return Ok(false);
         }
         let peak_bytes = needed as u64;
-        self.check_payload_headroom(peak_bytes, what)?;
-        let stage = StagedHostTransition::enter(what, peak_bytes);
-        // Re-check after publishing the stage entry so a concurrent process cannot race past.
-        self.check_payload_headroom(peak_bytes, what)?;
+        self.check_payload_headroom_excluding(peak_bytes, what, None)?;
+        let stage = StagedHostTransition::enter(what, peak_bytes)?;
+        // Re-check after publishing the stage entry so a concurrent process cannot race past,
+        // explicitly excluding only this transition's own stage key so `peak_bytes` is counted
+        // once rather than twice.
+        self.check_payload_headroom_excluding(peak_bytes, what, stage.excluded_key())?;
 
         let mut replacement = alloc(needed)?;
         let actual_cap = replacement.capacity() as u64;
@@ -502,9 +525,9 @@ impl HostFacts {
         if actual_cap > peak_bytes {
             // Allocator rounded up beyond the admitted peak: admit the true capacity before
             // retaining it, or fail closed and drop `replacement` + roll back `stage`.
-            self.check_payload_headroom(actual_cap, what)?;
-            stage.update(actual_cap);
-            self.check_payload_headroom(actual_cap, what)?;
+            self.check_payload_headroom_excluding(actual_cap, what, stage.excluded_key())?;
+            stage.update(actual_cap)?;
+            self.check_payload_headroom_excluding(actual_cap, what, stage.excluded_key())?;
         }
         on_actual_cap(actual_cap)?;
 
@@ -515,7 +538,9 @@ impl HostFacts {
         // Verify `resize` did not trigger an unexpected reallocation beyond admitted capacity.
         let post_cap = replacement.capacity() as u64;
         if post_cap > actual_cap {
-            self.check_payload_headroom(post_cap, what)?;
+            self.check_payload_headroom_excluding(post_cap, what, stage.excluded_key())?;
+            stage.update(post_cap)?;
+            self.check_payload_headroom_excluding(post_cap, what, stage.excluded_key())?;
             on_actual_cap(post_cap)?;
         }
         // Swap installs the admitted replacement and immediately drops the old backing; `stage`
@@ -537,26 +562,33 @@ impl HostFacts {
         self.admit_within(required, what, self.spare_unreserved())
     }
 
-    fn check_within(
+    fn check_within_excluding(
         &self,
         required: u64,
         what: &str,
         spare_unreserved: u64,
+        exclude_stage_key: Option<&str>,
     ) -> Result<(), EngError> {
         super::host_ledger::HostLedger::try_admission(|| {
-            self.verify_headroom_locked(required, what, spare_unreserved)
+            self.verify_headroom_locked_excluding(
+                required,
+                what,
+                spare_unreserved,
+                exclude_stage_key,
+            )
         })
     }
 
-    fn verify_headroom_locked(
+    fn verify_headroom_locked_excluding(
         &self,
         required: u64,
         what: &str,
         spare_unreserved: u64,
+        exclude_stage_key: Option<&str>,
     ) -> Result<(), EngError> {
-        let promised_others = self
-            .others_promised
-            .max(super::host_ledger::HostLedger::try_others_promised_bytes()?);
+        let promised_others = self.others_promised.max(
+            super::host_ledger::HostLedger::try_others_promised_bytes_excluding(exclude_stage_key)?,
+        );
         #[cfg(test)]
         let materialized = super::host_ledger::HostLedger::own_materialized_bytes();
         #[cfg(not(test))]
@@ -593,7 +625,7 @@ impl HostFacts {
         spare_unreserved: u64,
     ) -> Result<(), EngError> {
         super::host_ledger::HostLedger::try_admission(|| {
-            self.verify_headroom_locked(required, what, spare_unreserved)?;
+            self.verify_headroom_locked_excluding(required, what, spare_unreserved, None)?;
             super::host_ledger::HostLedger::try_record(required, what)?;
             Ok(())
         })
@@ -616,18 +648,26 @@ struct StagedHostTransition {
     allow(dead_code, reason = "used by transactional host buffer growth")
 )]
 impl StagedHostTransition {
-    fn enter(what: &str, bytes: u64) -> Self {
+    fn enter(what: &str, bytes: u64) -> Result<Self, EngError> {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let key = format!("host-staging-transition-{what}-{seq}");
-        let active = super::host_ledger::HostLedger::try_stage(&key, bytes);
-        Self { key, active }
+        let key = format!(
+            "host-staging-transition-{what}-{}-{seq}",
+            std::process::id()
+        );
+        let active = super::host_ledger::HostLedger::try_stage_strict(&key, bytes)?;
+        Ok(Self { key, active })
     }
 
-    fn update(&self, bytes: u64) {
+    fn excluded_key(&self) -> Option<&str> {
+        self.active.then_some(self.key.as_str())
+    }
+
+    fn update(&self, bytes: u64) -> Result<(), EngError> {
         if self.active {
-            let _ = super::host_ledger::HostLedger::try_stage(&self.key, bytes);
+            super::host_ledger::HostLedger::try_stage_strict(&self.key, bytes)?;
         }
+        Ok(())
     }
 }
 
@@ -2423,5 +2463,177 @@ mod tests {
             .admit_and_resize_exact_buf(&mut buf, 1_100_000, "test exact staging")
             .expect("already-sized buffer needs zero growth admission");
         assert!(!grew_again);
+    }
+
+    #[test]
+    fn admit_and_resize_exact_buf_with_host_ledger_excludes_own_stage_and_fails_closed_on_publish_error()
+     {
+        use super::super::host_ledger::HostLedger;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger_dir = dir.path().join("ledger");
+        let meminfo = "MemTotal: 67108864 kB\nMemAvailable: 33554432 kB\n";
+
+        let stage_files = |root: &std::path::Path| -> Vec<String> {
+            let Ok(entries) = std::fs::read_dir(root) else {
+                return Vec::new();
+            };
+            entries
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|name| name.contains(".stage.") || name.ends_with(".tmp"))
+                .collect()
+        };
+
+        HostLedger::with_test_ledger(&ledger_dir, || {
+            assert!(HostLedger::is_active());
+
+            // Spare is 1_200_000 B: covers transient peak 1_100_000 B ONCE, NOT twice (2_200_000 B).
+            let single_peak_facts = HostFacts::from_meminfo(
+                "test",
+                meminfo,
+                Some(crate::family::mem::HOST_MARGIN_BYTES + 1_200_000),
+            )
+            .expect("single-peak facts");
+            assert!(single_peak_facts.payload_spare() >= 1_100_000);
+            assert!(single_peak_facts.payload_spare() < 2_200_000);
+
+            // (a) + (d): With HostLedger enabled, growth succeeds when spare covers peak ONCE
+            // (own stage is excluded from own re-check while remaining visible to other processes),
+            // and success withdraws the stage entry cleanly.
+            let mut buf: Vec<u8> = vec![0x5Au8; 1_000_000];
+            let orig_cap = buf.capacity();
+            let mut saw_live_stage_during_alloc = false;
+            let grew = single_peak_facts
+                .admit_and_resize_exact_buf_with_hooks(
+                    &mut buf,
+                    1_100_000,
+                    "ledger-single-peak",
+                    |req| {
+                        // While the transition is live, another reader sees our staged peak bytes.
+                        let visible_to_other = HostLedger::try_others_promised_bytes()
+                            .expect("other reader inspects ledger");
+                        assert_eq!(visible_to_other, req as u64);
+                        assert_eq!(stage_files(&ledger_dir).len(), 1);
+                        saw_live_stage_during_alloc = true;
+                        let mut v = Vec::new();
+                        v.try_reserve_exact(req + 50_000).expect("reserve");
+                        Ok(v)
+                    },
+                    |_| Ok(()),
+                )
+                .expect("growth must succeed when spare covers peak once (and rounding fits)");
+            assert!(grew);
+            assert!(saw_live_stage_during_alloc);
+            assert_eq!(buf.len(), 1_100_000);
+            assert!(buf.capacity() >= 1_150_000 && buf.capacity() as u64 <= 1_200_000);
+            assert_eq!(buf[0], 0x5A);
+            assert_eq!(buf[999_999], 0x5A);
+            assert_eq!(buf[1_000_000], 0);
+            assert!(
+                stage_files(&ledger_dir).is_empty(),
+                "success must withdraw stage file exactly once"
+            );
+            assert_eq!(
+                HostLedger::try_others_promised_bytes().expect("clean ledger"),
+                0
+            );
+
+            // (b): A concurrent other-process promise IS still charged and refuses growth when
+            // `spare - other_promise < peak`.
+            let other_pid = std::os::unix::process::parent_id();
+            assert_ne!(other_pid, std::process::id());
+            let other_file = ledger_dir.join(other_pid.to_string());
+            std::fs::write(&other_file, "200000 other-engine\n").expect("write other promise");
+            let mut buf_b: Vec<u8> = vec![0x33u8; orig_cap];
+            let mut hook_called = false;
+            let err_b = single_peak_facts
+                .admit_and_resize_exact_buf_with_hooks(
+                    &mut buf_b,
+                    1_100_000,
+                    "ledger-other-promise",
+                    |req| {
+                        let mut v = Vec::new();
+                        v.try_reserve_exact(req).expect("reserve");
+                        Ok(v)
+                    },
+                    |_| {
+                        hook_called = true;
+                        Ok(())
+                    },
+                )
+                .expect_err("other live process promise must reduce spare below peak");
+            assert!(matches!(err_b, EngError::MemoryPlan(_)), "got {err_b:?}");
+            assert!(!hook_called);
+            assert_eq!(buf_b.capacity(), orig_cap);
+            assert!(stage_files(&ledger_dir).is_empty());
+            std::fs::remove_file(&other_file).expect("cleanup other promise");
+
+            // (c.1): Forced stage publication failure on enter fails closed and leaves buffer,
+            // hooks, and ledger completely unchanged.
+            let mut buf_c: Vec<u8> = vec![0x77u8; orig_cap];
+            let mut alloc_called = false;
+            let mut cap_hook_called = false;
+            let err_c = HostLedger::with_test_stage_publish_failure(|| {
+                single_peak_facts.admit_and_resize_exact_buf_with_hooks(
+                    &mut buf_c,
+                    1_100_000,
+                    "ledger-publish-fail",
+                    |req| {
+                        alloc_called = true;
+                        let mut v = Vec::new();
+                        v.try_reserve_exact(req).expect("reserve");
+                        Ok(v)
+                    },
+                    |_| {
+                        cap_hook_called = true;
+                        Ok(())
+                    },
+                )
+            })
+            .expect_err("stage publication failure must fail closed");
+            assert!(matches!(err_c, EngError::MemoryPlan(_)), "got {err_c:?}");
+            assert!(!alloc_called);
+            assert!(!cap_hook_called);
+            assert_eq!(buf_c.len(), orig_cap);
+            assert_eq!(buf_c.capacity(), orig_cap);
+            assert_eq!(buf_c[0], 0x77);
+            assert!(stage_files(&ledger_dir).is_empty());
+
+            // (c.2): Forced stage update failure on allocator rounding fails closed, drops
+            // replacement, leaves `buf_c2` and hooks untouched, and withdraws the initial stage
+            // entry cleanly.
+            let mut buf_c2: Vec<u8> = vec![0x88u8; orig_cap];
+            let mut cap_hook_called_c2 = false;
+            let err_c2 = single_peak_facts
+                .admit_and_resize_exact_buf_with_hooks(
+                    &mut buf_c2,
+                    1_100_000,
+                    "ledger-update-fail",
+                    |req| {
+                        // Initial `enter` succeeded and published a live stage file; now inject
+                        // failure before returning an over-allocated Vec so `stage.update` fails.
+                        assert_eq!(stage_files(&ledger_dir).len(), 1);
+                        HostLedger::set_test_stage_publish_failure(true);
+                        let mut v = Vec::new();
+                        v.try_reserve_exact(req + 40_000).expect("reserve");
+                        Ok(v)
+                    },
+                    |_| {
+                        cap_hook_called_c2 = true;
+                        Ok(())
+                    },
+                )
+                .expect_err("stage update failure on allocator rounding must fail closed");
+            HostLedger::set_test_stage_publish_failure(false);
+            assert!(matches!(err_c2, EngError::MemoryPlan(_)), "got {err_c2:?}");
+            assert!(!cap_hook_called_c2);
+            assert_eq!(buf_c2.capacity(), orig_cap);
+            assert_eq!(buf_c2[0], 0x88);
+            assert!(
+                stage_files(&ledger_dir).is_empty(),
+                "rollback after stage.update failure must withdraw the initial stage entry"
+            );
+        });
     }
 }

@@ -6867,6 +6867,7 @@ impl ExpertLedgerBinding {
             }
             self.owner =
                 Some(ledger.register_owner(ResourceOwnerKind::ExpertPool, "expert_ledger_binding"));
+            self.host_pageable_staging_bytes.store(0, Ordering::Release);
         } else if self.owner.is_none() {
             self.owner =
                 Some(ledger.register_owner(ResourceOwnerKind::ExpertPool, "expert_ledger_binding"));
@@ -6875,7 +6876,6 @@ impl ExpertLedgerBinding {
         self.logical_expert_bytes = logical_expert_bytes.max(occupancy.resident_bytes);
         self.host_pinned_expert_bytes = host_pinned_expert_bytes;
         self.host_pinned_staging_bytes = host_pinned_staging_bytes;
-        self.host_pageable_staging_bytes.store(0, Ordering::Release);
         self.sync_with_host_pinned(
             occupancy,
             device_staging_bytes,
@@ -6900,9 +6900,16 @@ impl ExpertLedgerBinding {
             }
             self.owner =
                 Some(ledger.register_owner(ResourceOwnerKind::ExpertPool, "expert_ledger_binding"));
-        } else if self.owner.is_none() {
-            self.owner =
-                Some(ledger.register_owner(ResourceOwnerKind::ExpertPool, "expert_ledger_binding"));
+            self.host_pageable_staging_bytes
+                .store(input.host_pageable_staging_bytes, Ordering::Release);
+        } else {
+            if self.owner.is_none() {
+                self.owner = Some(
+                    ledger.register_owner(ResourceOwnerKind::ExpertPool, "expert_ledger_binding"),
+                );
+            }
+            self.host_pageable_staging_bytes
+                .fetch_max(input.host_pageable_staging_bytes, Ordering::AcqRel);
         }
         self.ledger = Some(Arc::clone(ledger));
         self.logical_expert_bytes = input
@@ -6910,8 +6917,6 @@ impl ExpertLedgerBinding {
             .max(input.occupancy.resident_bytes);
         self.host_pinned_expert_bytes = input.host_pinned_expert_bytes;
         self.host_pinned_staging_bytes = input.host_pinned_staging_bytes;
-        self.host_pageable_staging_bytes
-            .store(input.host_pageable_staging_bytes, Ordering::Release);
         self.sync_input(ExpertResidencyLedgerInput {
             adopt_preallocated: input.adopt_preallocated && !same_ledger,
             ..input
@@ -11961,5 +11966,166 @@ mod tests {
                 .outstanding_credits,
             0
         );
+    }
+
+    #[test]
+    fn expert_ledger_binding_same_ledger_rebinds_preserve_monotonic_pageable_staging() {
+        let ledger1 = Arc::new(ResourceLedger::discrete(24 * GIB, 32 * GIB));
+        let ledger2 = Arc::new(ResourceLedger::discrete(24 * GIB, 32 * GIB));
+        let kv_owner1 = ledger1.register_owner(ResourceOwnerKind::ProgressiveKv, "kv_l1");
+        let kv_res1 = ledger1
+            .try_reserve(
+                kv_owner1,
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::StagingBuffers,
+                16 * MIB,
+            )
+            .expect("kv reserve l1");
+        let kv_owner2 = ledger2.register_owner(ResourceOwnerKind::ProgressiveKv, "kv_l2");
+        let kv_res2 = ledger2
+            .try_reserve(
+                kv_owner2,
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::StagingBuffers,
+                24 * MIB,
+            )
+            .expect("kv reserve l2");
+
+        let make_input = |pageable: u64, adopt: bool| ExpertResidencyLedgerInput {
+            logical_expert_bytes: 2 * GIB,
+            occupancy: crate::expert_tier::LayerOccupancySnapshot {
+                resident_bytes: GIB,
+                resident_blocks: 8,
+                ..Default::default()
+            },
+            device_staging_bytes: 0,
+            host_pinned_expert_bytes: 0,
+            host_pinned_staging_bytes: 64 * MIB,
+            host_pageable_staging_bytes: pageable,
+            transient_migration_bytes: 0,
+            adopt_preallocated: adopt,
+        };
+
+        let mut binding = ExpertLedgerBinding::default();
+        binding.bind_input(&ledger1, make_input(1_000_000, true));
+        assert_eq!(
+            ledger1
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers
+                )
+                .backed_bytes,
+            64 * MIB + 1_000_000
+        );
+
+        // Same-ledger `bind_input` carrying stale 0 must preserve authoritative 1_000_000 B.
+        binding.bind_input(&ledger1, make_input(0, false));
+        assert_eq!(
+            binding.host_pageable_staging_bytes.load(Ordering::Acquire),
+            1_000_000
+        );
+        assert_eq!(
+            ledger1
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers
+                )
+                .backed_bytes,
+            64 * MIB + 1_000_000
+        );
+
+        // Same-ledger `bind_with_host_pinned` must also preserve authoritative 1_000_000 B.
+        binding.bind_with_host_pinned(
+            &ledger1,
+            2 * GIB,
+            crate::expert_tier::LayerOccupancySnapshot {
+                resident_bytes: GIB,
+                resident_blocks: 8,
+                ..Default::default()
+            },
+            0,
+            0,
+            64 * MIB,
+            false,
+        );
+        assert_eq!(
+            binding.host_pageable_staging_bytes.load(Ordering::Acquire),
+            1_000_000
+        );
+        assert_eq!(
+            ledger1
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers
+                )
+                .backed_bytes,
+            64 * MIB + 1_000_000
+        );
+
+        // Monotonic increase on same-ledger `bind_input` advances the authoritative value and
+        // stays preserved across subsequent stale-zero `bind_input` and `bind_with_host_pinned`.
+        binding.bind_input(&ledger1, make_input(1_500_000, false));
+        binding.bind_input(&ledger1, make_input(500_000, false));
+        binding.bind_with_host_pinned(
+            &ledger1,
+            2 * GIB,
+            crate::expert_tier::LayerOccupancySnapshot {
+                resident_bytes: GIB,
+                resident_blocks: 8,
+                ..Default::default()
+            },
+            0,
+            0,
+            64 * MIB,
+            false,
+        );
+        assert_eq!(
+            binding.host_pageable_staging_bytes.load(Ordering::Acquire),
+            1_500_000
+        );
+        assert_eq!(
+            ledger1
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers
+                )
+                .backed_bytes,
+            64 * MIB + 1_500_000
+        );
+
+        // Rebinding to a DIFFERENT ledger removes only the expert overlay from `ledger1` (leaving
+        // `kv_res1` intact) and resets `host_pageable_staging_bytes` for the newly bound owner.
+        binding.bind_input(&ledger2, make_input(250_000, true));
+        let l1_after = ledger1.snapshot().category(
+            PhysicalMemoryDomain::HostRam,
+            ResourceCategory::StagingBuffers,
+        );
+        assert_eq!(l1_after.backed_bytes, 0);
+        assert_eq!(l1_after.outstanding_credits, 16 * MIB);
+        assert_eq!(
+            binding.host_pageable_staging_bytes.load(Ordering::Acquire),
+            250_000
+        );
+        let l2_stage = ledger2.snapshot().category(
+            PhysicalMemoryDomain::HostRam,
+            ResourceCategory::StagingBuffers,
+        );
+        assert_eq!(l2_stage.backed_bytes, 64 * MIB + 250_000);
+        assert_eq!(l2_stage.outstanding_credits, 24 * MIB);
+
+        // Dropping the binding removes only its owner overlay from `ledger2`, preserving `kv_res2`.
+        drop(binding);
+        let l2_after = ledger2.snapshot().category(
+            PhysicalMemoryDomain::HostRam,
+            ResourceCategory::StagingBuffers,
+        );
+        assert_eq!(l2_after.backed_bytes, 0);
+        assert_eq!(l2_after.outstanding_credits, 24 * MIB);
+        drop(kv_res1);
+        drop(kv_res2);
     }
 }

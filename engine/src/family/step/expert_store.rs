@@ -13215,6 +13215,97 @@ mod tests {
     }
 
     #[test]
+    fn admit_and_resize_host_staging_buf_with_host_ledger_fails_closed_on_stage_error() {
+        use crate::family::mem::host_ledger::HostLedger;
+        use std::cell::{Cell, RefCell};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger_dir = dir.path().join("ledger");
+        let ledger = Arc::new(ResourceLedger::discrete(24 << 30, 16 << 20));
+        let owner = ledger.register_owner(ResourceOwnerKind::ExpertPool, "expert_host_ledger_test");
+        let buf = RefCell::new(vec![0xABu8; 1_000_000]);
+        let cap_cell = Cell::new(buf.borrow().capacity() as u64);
+        assert_eq!(cap_cell.get(), 1_000_000);
+
+        let meminfo = "MemTotal: 67108864 kB\nMemAvailable: 33554432 kB\n";
+        // Covers transient peak 1_100_000 B ONCE (not twice).
+        let single_peak = HostFacts::from_meminfo(
+            "test",
+            meminfo,
+            Some(crate::family::mem::HOST_MARGIN_BYTES + 1_200_000),
+        )
+        .expect("single-peak facts");
+
+        HostLedger::with_test_ledger(&ledger_dir, || {
+            // Forced stage publication failure leaves buffer, capacity cell, ResourceLedger, and
+            // HostLedger completely unchanged.
+            let err = HostLedger::with_test_stage_publish_failure(|| {
+                let mut b = buf.borrow_mut();
+                CompactedExpertStore::admit_and_resize_host_staging_buf(
+                    &mut b,
+                    &cap_cell,
+                    1_100_000,
+                    &single_peak,
+                    Some((&ledger, owner)),
+                    "expert_store host-ledger publish fail",
+                )
+            })
+            .expect_err("forced stage publication failure must fail closed");
+            assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+            assert_eq!(buf.borrow().capacity(), 1_000_000);
+            assert_eq!(cap_cell.get(), 1_000_000);
+            assert_eq!(
+                ledger
+                    .snapshot()
+                    .category(
+                        PhysicalMemoryDomain::HostRam,
+                        ResourceCategory::StagingBuffers,
+                    )
+                    .outstanding_credits,
+                0
+            );
+            assert_eq!(
+                HostLedger::try_others_promised_bytes().expect("clean ledger"),
+                0
+            );
+
+            // Without failure injection, growth succeeds at single-peak headroom (proving own stage
+            // is excluded from own re-check), updates `cap_cell`, settles `ResourceLedger`
+            // outstanding credits, and removes the `HostLedger` stage entry.
+            let grew = {
+                let mut b = buf.borrow_mut();
+                CompactedExpertStore::admit_and_resize_host_staging_buf(
+                    &mut b,
+                    &cap_cell,
+                    1_100_000,
+                    &single_peak,
+                    Some((&ledger, owner)),
+                    "expert_store host-ledger single peak",
+                )
+                .expect("growth must succeed when spare covers peak once")
+            };
+            assert!(grew);
+            let new_cap = buf.borrow().capacity() as u64;
+            assert!(new_cap >= 1_100_000 && new_cap <= 1_200_000);
+            assert_eq!(cap_cell.get(), new_cap);
+            assert_eq!(
+                ledger
+                    .snapshot()
+                    .category(
+                        PhysicalMemoryDomain::HostRam,
+                        ResourceCategory::StagingBuffers,
+                    )
+                    .outstanding_credits,
+                0
+            );
+            assert_eq!(
+                HostLedger::try_others_promised_bytes().expect("stage withdrawn"),
+                0
+            );
+        });
+    }
+
+    #[test]
     fn transfer_host_buf_admission_guards_actual_pre_stage_and_sync_fill_paths_on_cuda() {
         let test_name =
             "transfer_host_buf_admission_guards_actual_pre_stage_and_sync_fill_paths_on_cuda";

@@ -973,6 +973,10 @@ struct ThreadWindow {
 
 thread_local! {
     static THREAD_WINDOW: RefCell<ThreadWindow> = RefCell::new(ThreadWindow::default());
+    #[cfg(test)]
+    static TEST_LEDGER_OVERRIDE: RefCell<Option<Arc<HostLedger>>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static TEST_FAIL_STAGE_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 static LEDGER: OnceLock<Option<Arc<HostLedger>>> = OnceLock::new();
@@ -1211,6 +1215,10 @@ impl HostLedger {
 
     /// This process's ledger when the switch is on, resolved once per process.
     pub(crate) fn here() -> Option<Arc<HostLedger>> {
+        #[cfg(test)]
+        if let Some(ledger) = TEST_LEDGER_OVERRIDE.with(|cell| cell.borrow().clone()) {
+            return Some(ledger);
+        }
         LEDGER
             .get_or_init(|| {
                 Self::enabled().then(|| {
@@ -1221,6 +1229,57 @@ impl HostLedger {
                 })
             })
             .clone()
+    }
+
+    /// Runs `f` on the current test thread with an enabled, isolated `HostLedger` backed by
+    /// `directory`. Always restores the previous thread-local override, even on unwind.
+    #[cfg(test)]
+    pub(crate) fn with_test_ledger<T>(directory: &Path, f: impl FnOnce() -> T) -> T {
+        struct Guard(Option<Arc<HostLedger>>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                TEST_LEDGER_OVERRIDE.with(|cell| {
+                    *cell.borrow_mut() = self.0.take();
+                });
+            }
+        }
+        let ledger = Arc::new(HostLedger::new(directory.to_path_buf(), std::process::id()));
+        let prev = TEST_LEDGER_OVERRIDE.with(|cell| cell.borrow_mut().replace(ledger));
+        let _guard = Guard(prev);
+        f()
+    }
+
+    /// Directly toggles the thread-local stage-publication failure seam (used to inject failure
+    /// mid-transition, e.g. on `StagedHostTransition::update` after `enter` succeeded).
+    #[cfg(test)]
+    pub(crate) fn set_test_stage_publish_failure(fail: bool) {
+        TEST_FAIL_STAGE_PUBLISH.with(|cell| cell.set(fail));
+    }
+
+    /// Runs `f` on the current test thread with forced stage-publication failure enabled so
+    /// fail-closed rollback paths are exercised deterministically even when running as root.
+    #[cfg(test)]
+    pub(crate) fn with_test_stage_publish_failure<T>(f: impl FnOnce() -> T) -> T {
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                TEST_FAIL_STAGE_PUBLISH.with(|cell| cell.set(self.0));
+            }
+        }
+        let prev = TEST_FAIL_STAGE_PUBLISH.with(|cell| {
+            let old = cell.get();
+            cell.set(true);
+            old
+        });
+        let _guard = Guard(prev);
+        f()
+    }
+
+    /// Directly toggles the thread-local stage-publication failure seam (used to inject failure
+    /// mid-transition, e.g. on `StagedHostTransition::update` after `enter` succeeded).
+    #[cfg(test)]
+    pub(crate) fn set_test_stage_publish_failure(fail: bool) {
+        TEST_FAIL_STAGE_PUBLISH.with(|cell| cell.set(fail));
     }
 
     /// Whether the process-wide host ledger is enabled.
@@ -1262,9 +1321,32 @@ impl HostLedger {
         allow(dead_code, reason = "the Linux host facts read the ledger")
     )]
     pub(crate) fn try_others_promised_bytes() -> Result<u64, crate::EngError> {
+        Self::try_others_promised_bytes_excluding(None)
+    }
+
+    /// Same as [`Self::try_others_promised_bytes`], additionally excluding an explicit
+    /// per-transition stage key held by the current caller (alongside any process-wide
+    /// `FIFI_HOST_LEDGER_STAGE_KEY`) so a transactional transition does not double-count its own
+    /// staged peak while still charging every other live promise and stage entry.
+    #[cfg_attr(
+        not(any(test, target_os = "linux")),
+        allow(dead_code, reason = "the Linux host facts read the ledger")
+    )]
+    pub(crate) fn try_others_promised_bytes_excluding(
+        extra_exclude_stage_key: Option<&str>,
+    ) -> Result<u64, crate::EngError> {
         let current_stage = std::env::var(HOST_LEDGER_STAGE_KEY_ENV).ok();
         match Self::here() {
-            Some(ledger) => ledger.try_others_promised_excluding(current_stage.as_deref()),
+            Some(ledger) => {
+                let mut exclude: Vec<&str> = Vec::with_capacity(2);
+                if let Some(env_key) = current_stage.as_deref() {
+                    exclude.push(env_key);
+                }
+                if let Some(extra) = extra_exclude_stage_key {
+                    exclude.push(extra);
+                }
+                ledger.try_others_promised_excluding_keys(&exclude)
+            }
             None => Ok(0),
         }
     }
@@ -1285,6 +1367,30 @@ impl HostLedger {
         match Self::here() {
             Some(ledger) => ledger.try_record_stage(key, bytes),
             None => false,
+        }
+    }
+
+    /// Fail-closed variant of [`Self::try_stage`] for transactional transitions: returns
+    /// `Ok(false)` when the host ledger is disabled (or `bytes == 0`), `Ok(true)` when the lock
+    /// and atomic stage publication succeed, and `Err(EngError::MemoryPlan)` when the host ledger
+    /// is enabled but stage publication fails.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(
+            dead_code,
+            reason = "used by transactional host staging buffer transitions"
+        )
+    )]
+    pub(crate) fn try_stage_strict(key: &str, bytes: u64) -> Result<bool, crate::EngError> {
+        if bytes == 0 {
+            return Ok(false);
+        }
+        match Self::here() {
+            Some(ledger) => {
+                ledger.try_record_stage_checked(key, bytes)?;
+                Ok(true)
+            }
+            None => Ok(false),
         }
     }
 
@@ -1594,26 +1700,41 @@ impl HostLedger {
         self.directory.join(format!("{pid}.stage.{digest}"))
     }
 
-    fn try_record_stage(&self, key: &str, bytes: u64) -> bool {
-        let Some(_lock) = self.lock() else {
-            return false;
-        };
-        let digest = stage_key_digest(key);
-        if std::fs::create_dir_all(&self.directory).is_err() {
-            return false;
+    fn try_record_stage_checked(&self, key: &str, bytes: u64) -> Result<(), crate::EngError> {
+        #[cfg(test)]
+        if TEST_FAIL_STAGE_PUBLISH.with(std::cell::Cell::get) {
+            return Err(crate::EngError::MemoryPlan(format!(
+                "host ledger: injected stage publication failure for key {key}"
+            )));
         }
+        let _lock = self.try_lock()?;
+        let digest = stage_key_digest(key);
+        std::fs::create_dir_all(&self.directory).map_err(|err| {
+            crate::EngError::MemoryPlan(format!(
+                "host ledger: failed to create stage directory {}: {err}",
+                self.directory.display()
+            ))
+        })?;
         let temporary = self.directory.join(format!(
             "{}.{}.tmp",
             self.pid,
             TEMPORARY.fetch_add(1, Ordering::Relaxed)
         ));
+        let target = self.stage_file_of(self.pid, &digest);
         let written = std::fs::write(&temporary, format!("{bytes} staged\n"))
-            .and_then(|()| std::fs::rename(&temporary, self.stage_file_of(self.pid, &digest)));
-        if written.is_err() {
+            .and_then(|()| std::fs::rename(&temporary, &target));
+        if let Err(err) = written {
             let _ = std::fs::remove_file(&temporary);
-            return false;
+            return Err(crate::EngError::MemoryPlan(format!(
+                "host ledger: failed to publish stage {}: {err}",
+                target.display()
+            )));
         }
-        true
+        Ok(())
+    }
+
+    fn try_record_stage(&self, key: &str, bytes: u64) -> bool {
+        self.try_record_stage_checked(key, bytes).is_ok()
     }
 
     #[cfg(test)]
@@ -1769,9 +1890,20 @@ impl HostLedger {
             .unwrap_or(0)
     }
 
+    #[cfg(test)]
     fn try_others_promised_excluding(
         &self,
         excluding_stage_key: Option<&str>,
+    ) -> Result<u64, crate::EngError> {
+        match excluding_stage_key {
+            Some(key) => self.try_others_promised_excluding_keys(&[key]),
+            None => self.try_others_promised_excluding_keys(&[]),
+        }
+    }
+
+    fn try_others_promised_excluding_keys(
+        &self,
+        excluding_stage_keys: &[&str],
     ) -> Result<u64, crate::EngError> {
         let entries = match std::fs::read_dir(&self.directory) {
             Ok(entries) => entries,
@@ -1783,7 +1915,10 @@ impl HostLedger {
                 )));
             }
         };
-        let exclude_digest = excluding_stage_key.map(stage_key_digest);
+        let exclude_digests: Vec<String> = excluding_stage_keys
+            .iter()
+            .map(|k| stage_key_digest(k))
+            .collect();
         let mut sum = 0u64;
         for entry_res in entries {
             let entry = entry_res.map_err(|err| {
@@ -1814,7 +1949,7 @@ impl HostLedger {
                     }
                     continue;
                 }
-                if exclude_digest.as_deref() == Some(digest) {
+                if exclude_digests.iter().any(|d| d == digest) {
                     continue;
                 }
                 sum = sum.saturating_add(read_promised_bytes_checked(&path)?);
