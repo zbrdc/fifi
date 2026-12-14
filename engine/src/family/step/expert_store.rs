@@ -46,6 +46,7 @@ use crate::family::mem::moe_evict::{
 };
 use crate::family::mem::moe_heat::{MoeHeatEpochTracker, MoeHeatGeometry};
 use crate::family::mem::residency_transition::WholeLayerPromotionOutcome;
+use crate::family::mem::resource_cost::{SharedResourceCost, TransferChannel};
 #[cfg(test)]
 use crate::family::mem::resource_ledger::PhysicalMemoryDomain;
 use crate::family::mem::resource_ledger::{
@@ -545,6 +546,7 @@ impl ColdStageBank {
         stacks: &[usize],
         gguf: &GgufWeights,
         region: Option<&Arc<dyn MappedRegion>>,
+        shared_cost: Option<&SharedResourceCost>,
         sync_drain: bool,
     ) -> Result<StagedBatch, EngError> {
         if experts.is_empty() || stacks.is_empty() {
@@ -597,43 +599,47 @@ impl ColdStageBank {
                     }
                     let host_read_started = Instant::now();
                     let batch_bytes = batch.len() * slice_bytes;
-                    if !gguf.has_host_backing()
-                        && region.is_some()
-                        && layer.file_abs_offsets[which].is_some()
                     {
-                        let mut step = 0usize;
-                        while step < batch.len() {
-                            let start_id = usize::from(batch[step]);
-                            let mut run = 1usize;
-                            while step + run < batch.len()
-                                && usize::from(batch[step + run]) == start_id + run
-                            {
-                                run += 1;
+                        let _nvme_guard =
+                            shared_cost.map(|s| s.begin_transfer(TransferChannel::NvmeRead));
+                        if !gguf.has_host_backing()
+                            && region.is_some()
+                            && layer.file_abs_offsets[which].is_some()
+                        {
+                            let mut step = 0usize;
+                            while step < batch.len() {
+                                let start_id = usize::from(batch[step]);
+                                let mut run = 1usize;
+                                while step + run < batch.len()
+                                    && usize::from(batch[step + run]) == start_id + run
+                                {
+                                    run += 1;
+                                }
+                                let offset = (start_id as u64)
+                                    .checked_mul(slice_bytes as u64)
+                                    .ok_or_else(|| {
+                                        EngError::BadRequest(
+                                            "expert_store: slice offset overflows".into(),
+                                        )
+                                    })?;
+                                let run_bytes = run.checked_mul(slice_bytes).ok_or_else(|| {
+                                    EngError::BadRequest("expert_store: run bytes overflow".into())
+                                })?;
+                                let slice = layer
+                                    .mapped_slice(gguf, region, which, offset, run_bytes)?
+                                    .ok_or_else(|| {
+                                        EngError::Checkpoint(
+                                            "expert_store: mapped region vanished mid-batch".into(),
+                                        )
+                                    })?;
+                                slot.buf.write(step * slice_bytes, slice)?;
+                                step += run;
                             }
-                            let offset = (start_id as u64)
-                                .checked_mul(slice_bytes as u64)
-                                .ok_or_else(|| {
-                                    EngError::BadRequest(
-                                        "expert_store: slice offset overflows".into(),
-                                    )
-                                })?;
-                            let run_bytes = run.checked_mul(slice_bytes).ok_or_else(|| {
-                                EngError::BadRequest("expert_store: run bytes overflow".into())
+                        } else {
+                            slot.buf.fill_range(0, batch_bytes, |dst| {
+                                gguf.read_tensor_runs(&layer.names[which], slice_bytes, batch, dst)
                             })?;
-                            let slice = layer
-                                .mapped_slice(gguf, region, which, offset, run_bytes)?
-                                .ok_or_else(|| {
-                                    EngError::Checkpoint(
-                                        "expert_store: mapped region vanished mid-batch".into(),
-                                    )
-                                })?;
-                            slot.buf.write(step * slice_bytes, slice)?;
-                            step += run;
                         }
-                    } else {
-                        slot.buf.fill_range(0, batch_bytes, |dst| {
-                            gguf.read_tensor_runs(&layer.names[which], slice_bytes, batch, dst)
-                        })?;
                     }
                     host_read_dur = host_read_dur.saturating_add(host_read_started.elapsed());
                     let dst = dst_buf.range(first_channel * slice_bytes, batch_bytes)?;
@@ -641,7 +647,11 @@ impl ColdStageBank {
                         copy_stream.record_timing(&self.calib[bank_idx].t_start)?;
                         started_timing = true;
                     }
-                    ctx.copy_from_pinned(copy_stream, &mut slot.buf, 0, dst)?;
+                    {
+                        let _pcie_guard = shared_cost
+                            .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
+                        ctx.copy_from_pinned(copy_stream, &mut slot.buf, 0, dst)?;
+                    }
                     slot.pending = true;
                     copy_stream.record(&slot.event)?;
                     total_bytes = total_bytes.saturating_add(batch_bytes as u64);
@@ -654,6 +664,8 @@ impl ColdStageBank {
                 self.calib[bank_idx].active = true;
             }
             if sync_drain {
+                let _pcie_guard =
+                    shared_cost.map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
                 for slot in &mut self.ring {
                     if slot.pending {
                         slot.buf.wait(&slot.event)?;
@@ -2469,6 +2481,16 @@ impl CompactedExpertStore {
         self.runtime_kv_pressure.set(p);
     }
 
+    /// Attaches the device's shared [`SharedResourceCost`] handle to the inner
+    /// [`MoeEvictController`] so expert PCIe/NVMe calibration and storage degradation
+    /// coordinate with `HostStoreDisk` and `SessionParkStore`.
+    pub(crate) fn attach_shared_cost(
+        &self,
+        shared: Arc<crate::family::mem::resource_cost::SharedResourceCost>,
+    ) {
+        self.controller.borrow_mut().attach_shared_cost(shared);
+    }
+
     pub(crate) fn note_window_sessions(&self, batch_seqs: usize) {
         self.window_sessions.set(batch_seqs.max(1));
     }
@@ -2484,7 +2506,7 @@ impl CompactedExpertStore {
             active_sessions,
             self.async_cold_staging,
             ctrl.observed_backing_is_nvme(),
-            ctrl.cost_estimator().is_storage_degraded(),
+            ctrl.is_storage_degraded(),
             self.runtime_kv_pressure.get(),
         )
     }
@@ -3636,6 +3658,14 @@ impl CompactedExpertStore {
         stream.record(readers_done)?;
         copy_stream.wait(readers_done)?;
 
+        // Publish live PCIe H2D in-flight telemetry across the async enqueue, ring-slot
+        // backpressure waits, and any error-path drain while preserving the zero-host-sync
+        // contract on the happy path.
+        let shared_cost = self.shared_cost_arc();
+        let _pcie_guard = shared_cost
+            .as_deref()
+            .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
+
         let mut swap_calib_guard = self.swap_calib.borrow_mut();
         let swap_calib = swap_calib_guard.as_mut().expect("created above");
         let record_calib = !swap_calib.active;
@@ -4021,6 +4051,11 @@ impl CompactedExpertStore {
         let mut total_h2d_bytes = 0u64;
         let mut total_h2d_us = 0u64;
 
+        let shared_cost = self.shared_cost_arc();
+        let pcie_guard = shared_cost
+            .as_deref()
+            .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
+
         for (layer_idx, staged_list) in by_layer {
             let layer = &self.layers[layer_idx];
             let LayerResidency::Compacted {
@@ -4124,6 +4159,8 @@ impl CompactedExpertStore {
                 break;
             }
         }
+
+        drop(pcie_guard);
 
         if total_h2d_bytes > 0 && gpu_err.is_none() && pre_read_ok {
             self.controller
@@ -4516,6 +4553,13 @@ impl CompactedExpertStore {
         self.read_expert_slice_range(layer, which, expert, 0, out)
     }
 
+    fn shared_cost_arc(&self) -> Option<Arc<SharedResourceCost>> {
+        self.controller
+            .try_borrow()
+            .ok()
+            .and_then(|ctrl| ctrl.shared_cost_arc())
+    }
+
     fn read_stack_bytes_at(
         &self,
         layer: &LayerEntry,
@@ -4535,6 +4579,10 @@ impl CompactedExpertStore {
                 EngError::BadRequest("expert_store: coalesced range exceeds stack bytes".into())
             })?;
         let _ = end_off;
+        let shared_cost = self.shared_cost_arc();
+        let _nvme_guard = shared_cost
+            .as_deref()
+            .map(|s| s.begin_transfer(TransferChannel::NvmeRead));
         if let Some(src) =
             layer.mapped_slice(&self.gguf, self.region.as_ref(), which, offset, out.len())?
         {
@@ -4617,6 +4665,10 @@ impl CompactedExpertStore {
         if self.async_cold_staging {
             let mut uploader =
                 Self::ensure_transfer_uploader(&self.transfer_uploader, ctx, max_slice)?;
+            let shared_cost = self.shared_cost_arc();
+            let pcie_guard = shared_cost
+                .as_deref()
+                .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
             let res = (|| -> Result<(), EngError> {
                 let [s0, s1, s2] = layer.slice_bytes;
                 let expert_bytes = s0 + s1 + s2;
@@ -4683,8 +4735,10 @@ impl CompactedExpertStore {
             })();
             if let Err(err) = res {
                 let _ = uploader.finish();
+                drop(pcie_guard);
                 return Err(err);
             }
+            drop(pcie_guard);
             let us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
             return Ok((copied, us.max(1)));
         }
@@ -4723,6 +4777,10 @@ impl CompactedExpertStore {
         }
         let pinned = pinned_slot.as_mut().expect("allocated above");
         let offsets = [0usize, s0, s0 + s1];
+        let shared_cost = self.shared_cost_arc();
+        let _pcie_guard = shared_cost
+            .as_deref()
+            .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
         let started = Instant::now();
         let mut copied = 0u64;
         for (which, dst_buf) in [
@@ -4787,6 +4845,7 @@ impl CompactedExpertStore {
         let mut host_tmp = self.transfer_host_buf.borrow_mut();
         // Pre-read all 3 slices (gate, up, down) into host memory BEFORE issuing any H2D copy
         // into `bank` so any file/mmap read failure never leaves a torn mixed-expert slot.
+        // (`read_expert_slice` -> `read_stack_bytes_at` holds the `NvmeRead` transfer guard.)
         let offsets = [0usize, s0, s0 + s1];
         let read_started = Instant::now();
         for (which, &off) in offsets.iter().enumerate() {
@@ -4798,6 +4857,10 @@ impl CompactedExpertStore {
             let contention = self.rebalance_context(false, &ctrl).contention;
             ctrl.record_host_backing_read(total_slice_bytes as u64, read_us, contention);
         }
+        let shared_cost = self.shared_cost_arc();
+        let _pcie_guard = shared_cost
+            .as_deref()
+            .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
         let started = Instant::now();
         let mut copied = 0u64;
         for (which, dst_buf) in [
@@ -5337,6 +5400,10 @@ impl CompactedExpertStore {
         let offsets = [0usize, s0, s0 + s1];
         let started = Instant::now();
         let mut copied = 0u64;
+        let shared_cost = self.shared_cost_arc();
+        let pcie_guard = shared_cost
+            .as_deref()
+            .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
         let upload_res = (|| -> Result<(), EngError> {
             if self.async_cold_staging {
                 let mut uploader =
@@ -5390,6 +5457,7 @@ impl CompactedExpertStore {
             }
             stream.synchronize()
         })();
+        drop(pcie_guard);
         if let Err(err) = upload_res {
             let _ = stream.synchronize();
             return Err(EngError::Backend {
@@ -5526,6 +5594,10 @@ impl CompactedExpertStore {
             .map(|l| l.scoped_expert_transient_peak(delta_bytes));
         self.layers[layer_idx].residency = LayerResidency::Empty;
         let started = Instant::now();
+        let shared_cost = self.shared_cost_arc();
+        let pcie_guard = shared_cost
+            .as_deref()
+            .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
         let upload_full_res = (|| -> Result<[NativeWeight; 3], EngError> {
             let bank = ExpertBank::new(ctx, geometry, n_experts)?;
             let mut uploader =
@@ -5549,6 +5621,7 @@ impl CompactedExpertStore {
             stream.synchronize()?;
             bank_into_stacks(bank, ctx, stream, &self.layers[layer_idx], &self.gguf)
         })();
+        drop(pcie_guard);
         match upload_full_res {
             Ok(new_full) => {
                 let h2d_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
@@ -6822,6 +6895,7 @@ impl CompactedExpertStore {
             }
         };
 
+        let shared_cost = self.shared_cost_arc();
         let async_stage = self.async_cold_staging;
         let xfer_stream = if async_stage { copy_stream } else { io.stream };
         let staged_res = (|| -> Result<(), EngError> {
@@ -6835,6 +6909,7 @@ impl CompactedExpertStore {
                     &[0, 1, 2],
                     &self.gguf,
                     self.region.as_ref(),
+                    shared_cost.as_deref(),
                     false,
                 )?;
                 record_reload(staged);
@@ -6861,6 +6936,7 @@ impl CompactedExpertStore {
                         &[0, 1, 2],
                         &self.gguf,
                         self.region.as_ref(),
+                        shared_cost.as_deref(),
                         true,
                     )?;
                     record_reload(staged);
@@ -7022,6 +7098,7 @@ impl CompactedExpertStore {
                             &[0, 1, 2],
                             &self.gguf,
                             self.region.as_ref(),
+                            shared_cost.as_deref(),
                             false,
                         )?;
                         record_reload(staged);
@@ -7233,6 +7310,7 @@ impl CompactedExpertStore {
             )
         };
 
+        let shared_cost = self.shared_cost_arc();
         let down_dst = sc.down.range(0, total_cols * hidden * 4)?;
         let grouped_res = (|| -> Result<(), EngError> {
             // Overlap batch 0 H2D on `copy_stream` with `run_shared_cuda` tail + `bank.gate/up`.
@@ -7246,6 +7324,7 @@ impl CompactedExpertStore {
                     phase1_stacks,
                     &self.gguf,
                     self.region.as_ref(),
+                    shared_cost.as_deref(),
                     false,
                 )?;
                 record_reload(staged);
@@ -7272,6 +7351,7 @@ impl CompactedExpertStore {
                         phase1_stacks,
                         &self.gguf,
                         self.region.as_ref(),
+                        shared_cost.as_deref(),
                         true,
                     )?;
                     record_reload(staged);
@@ -7297,6 +7377,7 @@ impl CompactedExpertStore {
                             phase1_stacks,
                             &self.gguf,
                             self.region.as_ref(),
+                            shared_cost.as_deref(),
                             false,
                         )?;
                         record_reload(staged);
@@ -7390,6 +7471,7 @@ impl CompactedExpertStore {
                         &[2],
                         &self.gguf,
                         self.region.as_ref(),
+                        shared_cost.as_deref(),
                         false,
                     )?;
                     record_reload(staged);
@@ -7415,6 +7497,7 @@ impl CompactedExpertStore {
                             &[2],
                             &self.gguf,
                             self.region.as_ref(),
+                            shared_cost.as_deref(),
                             true,
                         )?;
                         record_reload(staged);
@@ -7441,6 +7524,7 @@ impl CompactedExpertStore {
                                 &[2],
                                 &self.gguf,
                                 self.region.as_ref(),
+                                shared_cost.as_deref(),
                                 false,
                             )?;
                             record_reload(staged);
@@ -14306,5 +14390,258 @@ mod tests {
         let bad = open_shard_regions(&split_gguf, Some(&first));
         assert!(bad.single.is_none());
         assert!(bad.shards.is_empty());
+    }
+
+    #[test]
+    fn shared_cost_guards_cover_default_async_and_sync_upload_and_rebalance_paths_on_cuda() {
+        use crate::family::step::recipe::{Forward, Layer};
+        use std::rc::Rc;
+
+        let test_name = "family::step::expert_store::tests::shared_cost_guards_cover_default_async_and_sync_upload_and_rebalance_paths_on_cuda";
+        if !device_present(test_name) {
+            return;
+        }
+        let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+        let stream = ctx.stream().expect("stream");
+        let hidden = 256usize;
+        let inter = 256usize;
+        let n_experts = 16usize;
+        let top_k = 2usize;
+        let tmp = std::env::temp_dir().join(format!(
+            "fifi_r32_shared_cost_guards_{}.gguf",
+            std::process::id()
+        ));
+        write_synthetic_moe_gguf(&tmp, 1, n_experts, hidden, inter);
+        let limits = GgufLimits {
+            max_header_bytes: 16 << 20,
+            max_tensor_bytes: 1 << 30,
+        };
+        let gguf = Arc::new(GgufWeights::open_any_type(&tmp, limits, None).expect("open gguf"));
+        let model_layers = vec![Layer {
+            norms: [None, None],
+            site: crate::family::step::recipe::Site::Plain,
+            mixer: crate::family::step::recipe::Mixer::Attend {
+                scoring: crate::family::step::attend::Scoring::Rotary {
+                    norms: true,
+                    stem: "blk.0".into(),
+                    gate: None,
+                    sinks: None,
+                },
+                slot: 0,
+            },
+            forward: Forward::Routed(Names {
+                router: String::new(),
+                rule: moe::Router::SoftmaxOnly,
+                stacks: [
+                    "blk.0.ffn_gate_exps.weight".into(),
+                    "blk.0.ffn_up_exps.weight".into(),
+                    "blk.0.ffn_down_exps.weight".into(),
+                ],
+                shared: [String::new(), String::new(), String::new()],
+            }),
+        }];
+        let dims = moe::Dims {
+            hidden,
+            inner: inter,
+            experts: n_experts,
+            used: top_k,
+            gated_shared: false,
+        };
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            policy: MoeEvictPolicy::CostAware,
+            decode_reload_budget_us_per_token: 2_000.0,
+            prefill_pcie_budget_bytes_per_k_tokens: 1 << 30,
+            max_evict_pct: 50,
+            min_epochs_before_evict: 1,
+            min_evict_dwell_epochs: 0,
+            min_resident_dwell_epochs: 0,
+            min_swap_dwell_epochs: 1,
+            swap_min_epoch_interval: 1,
+            swap_hysteresis_ratio: 1.5,
+            swap_payback_epochs: 4.0,
+            max_swaps_per_layer_per_epoch: 2,
+            staging_reserve_bytes: 64 << 10,
+            use_mailbox: false,
+            ..MoeEvictConfig::default()
+        };
+        let mut store = CompactedExpertStore::from_gguf(
+            &ctx,
+            Arc::clone(&gguf),
+            Some(&tmp),
+            &model_layers,
+            dims,
+            8,
+            10_880,
+            cfg,
+        )
+        .expect("store");
+        let shared = SharedResourceCost::shared(
+            crate::family::mem::resource_cost::HardwareClass::DiscreteCuda,
+        );
+        store.attach_shared_cost(Arc::clone(&shared));
+
+        let bank = ExpertBank::new(&ctx, store.layers[0].geometry, 4).expect("bank");
+        let uploads = [(0usize, 0usize), (1usize, 1usize)];
+
+        // 1. Negative control: solo default async upload_bank_slots records ZERO contention events.
+        store.async_cold_staging = true;
+        let _ = store
+            .upload_bank_slots(&ctx, &stream, &store.layers[0], &bank, &uploads, None)
+            .expect("solo async upload");
+        let solo_snap = shared.snapshot_telemetry();
+        assert_eq!(solo_snap.pcie_contention_events, 0);
+        assert_eq!(solo_snap.nvme_contention_events, 0);
+        assert_eq!(solo_snap.in_flight_pcie_h2d, 0);
+        assert_eq!(solo_snap.in_flight_nvme_read, 0);
+
+        // 2. Default async upload_bank_slots (`async_cold_staging=true`) with concurrent shared
+        //    NvmeRead + HostToDevicePcie transfers MUST report contention on both channels.
+        {
+            let before = shared.snapshot_telemetry();
+            let _kv_nvme = shared.begin_transfer(TransferChannel::NvmeRead);
+            let _kv_pcie = shared.begin_transfer(TransferChannel::HostToDevicePcie);
+            let _ = store
+                .upload_bank_slots(&ctx, &stream, &store.layers[0], &bank, &uploads, None)
+                .expect("contended async upload");
+            let after = shared.snapshot_telemetry();
+            assert!(
+                after.pcie_contention_events > before.pcie_contention_events,
+                "default async upload_bank_slots must hold PCIe H2D guard"
+            );
+            assert!(
+                after.nvme_contention_events > before.nvme_contention_events,
+                "default async upload_bank_slots must hold NVMe read guard"
+            );
+        }
+
+        // 3. Sync fallback upload_bank_slots (`FIFI_MOE_EVICT_ASYNC_STAGE=0`) MUST also report
+        //    contention on both channels.
+        store.async_cold_staging = false;
+        {
+            let before = shared.snapshot_telemetry();
+            let _kv_nvme = shared.begin_transfer(TransferChannel::NvmeRead);
+            let _kv_pcie = shared.begin_transfer(TransferChannel::HostToDevicePcie);
+            let _ = store
+                .upload_bank_slots(&ctx, &stream, &store.layers[0], &bank, &uploads, None)
+                .expect("contended sync upload");
+            let after = shared.snapshot_telemetry();
+            assert!(
+                after.pcie_contention_events > before.pcie_contention_events,
+                "sync upload_bank_slots fallback must hold PCIe H2D guard"
+            );
+            assert!(
+                after.nvme_contention_events > before.nvme_contention_events,
+                "sync upload_bank_slots fallback must hold NVMe read guard"
+            );
+        }
+        drop(bank);
+
+        // 4. Compact layer 0 so `maybe_rebalance_in_place` executes real in-place swaps on BOTH
+        //    the default async `copy_stream` path AND the synchronous fallback path.
+        let geom = MoeHeatGeometry {
+            layers: 1,
+            routed_visits_per_token: 1,
+            experts_per_layer: n_experts,
+            top_k,
+            expert_bytes: store.layers[0].expert_bytes(),
+            kv_bytes_per_cell: 10_880,
+            cell_granule: 1024,
+        };
+        let mut heat =
+            MoeHeatEpochTracker::new(geom, crate::family::mem::moe_heat::MoeHeatConfig::default())
+                .expect("heat");
+        let mut init_dec = vec![0u32; n_experts];
+        init_dec[..12].fill(1_000);
+        let zeros = vec![0u32; n_experts];
+        for _ in 0..3 {
+            heat.ingest_epoch_deltas(&init_dec, &zeros);
+        }
+        let plan = store.controller.borrow_mut().plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 32 << 20,
+                ..Default::default()
+            },
+        );
+        assert!(!plan.to_evict.is_empty(), "must evict cold experts");
+        let (_mig, perr) = store
+            .apply_plan(&ctx, &stream, &heat, &plan)
+            .expect("apply_plan");
+        assert!(perr.is_none());
+
+        // Shift heat so evicted experts [12..16) become hot and trigger in-place swaps.
+        let mut hot_evicted = vec![0u32; n_experts];
+        hot_evicted[12..n_experts].fill(5_000);
+
+        // 4a. Default async `maybe_rebalance_in_place` (`async_cold_staging=true`).
+        store.async_cold_staging = true;
+        {
+            let before = shared.snapshot_telemetry();
+            let _kv_nvme = shared.begin_transfer(TransferChannel::NvmeRead);
+            let _kv_pcie = shared.begin_transfer(TransferChannel::HostToDevicePcie);
+            let mut swapped = 0usize;
+            for _ in 0..6 {
+                heat.ingest_epoch_deltas(&hot_evicted, &zeros);
+                swapped += store
+                    .maybe_rebalance_in_place(&ctx, &stream, &heat, false, 512)
+                    .expect("async rebalance");
+                if swapped > 0 {
+                    break;
+                }
+            }
+            assert!(
+                swapped > 0,
+                "async maybe_rebalance_in_place must perform >=1 swap"
+            );
+            let after = shared.snapshot_telemetry();
+            assert!(
+                after.nvme_contention_events > before.nvme_contention_events,
+                "async maybe_rebalance_in_place must hold NVMe read guard during pre_stage"
+            );
+            assert!(
+                after.pcie_contention_events > before.pcie_contention_events,
+                "async maybe_rebalance_in_place must hold PCIe H2D guard during copy_stream enqueue"
+            );
+        }
+
+        // 4b. Sync fallback `maybe_rebalance_in_place` (`async_cold_staging=false`).
+        store.async_cold_staging = false;
+        let mut flip_heat = vec![0u32; n_experts];
+        flip_heat[..12].fill(20_000);
+        {
+            let before = shared.snapshot_telemetry();
+            let _kv_nvme = shared.begin_transfer(TransferChannel::NvmeRead);
+            let _kv_pcie = shared.begin_transfer(TransferChannel::HostToDevicePcie);
+            let mut swapped = 0usize;
+            for _ in 0..8 {
+                heat.ingest_epoch_deltas(&flip_heat, &zeros);
+                swapped += store
+                    .maybe_rebalance_in_place(&ctx, &stream, &heat, false, 512)
+                    .expect("sync rebalance");
+                if swapped > 0 {
+                    break;
+                }
+            }
+            assert!(
+                swapped > 0,
+                "sync maybe_rebalance_in_place must perform >=1 swap"
+            );
+            let after = shared.snapshot_telemetry();
+            assert!(
+                after.nvme_contention_events > before.nvme_contention_events,
+                "sync maybe_rebalance_in_place must hold NVMe read guard during pre_stage"
+            );
+            assert!(
+                after.pcie_contention_events > before.pcie_contention_events,
+                "sync maybe_rebalance_in_place must hold PCIe H2D guard during sync H2D copies"
+            );
+        }
+
+        let final_snap = shared.snapshot_telemetry();
+        assert_eq!(final_snap.in_flight_pcie_h2d, 0);
+        assert_eq!(final_snap.in_flight_nvme_read, 0);
+        let _ = std::fs::remove_file(&tmp);
+        crate::kernels::cuda::record_device_test_passed(test_name);
     }
 }

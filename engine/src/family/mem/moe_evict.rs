@@ -19,6 +19,7 @@
 //!    EMAs are converted to per-token rates using the empirical layer visit multiplicity
 //!    `layer_tokens[L] / normalized_tokens` without multiplying already-accumulated counts again.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::EngError;
@@ -26,8 +27,8 @@ use crate::family::expert_bank::HeterogeneousBankGeometry;
 use crate::family::mem::moe_heat::{MoeHeatEpochTracker, MoeHeatGeometry};
 use crate::family::mem::resource_cost::{
     ColdReloadRequest, ContentionState, CostShadowAuditor, ExpertReplacementRequest, HardwareClass,
-    MemoryHeadroomInput, PcieLinkState, ResourceCostEstimator, TransferChannel,
-    cost_model_shadow_enabled_from_env,
+    MemoryHeadroomInput, OperationCostEstimate, PcieLinkState, ResourceCostEstimator,
+    SharedResourceCost, TransferChannel, cost_model_shadow_enabled_from_env,
 };
 
 const ENV_EVICT_ENABLE: &str = "FIFI_MOE_EVICT";
@@ -2572,6 +2573,8 @@ pub(crate) struct MoeEvictController {
     mailbox_decode_misses_total: u64,
     /// Shared calibrated resource-cost estimator fed alongside legacy PCIe EWMA samples.
     cost_estimator: ResourceCostEstimator,
+    /// Optional per-device shared cost/contention handle coordinating with KV disk and Honeycomb.
+    shared_cost: Option<Arc<SharedResourceCost>>,
     /// Shadow-mode calibration & counterfactual decision audit counters (never alters decisions).
     shadow_audit: CostShadowAuditor,
     /// True when `FIFI_COST_MODEL_SHADOW=1` (default OFF).
@@ -2793,6 +2796,7 @@ impl MoeEvictController {
             graph_invalidations_total: 0,
             mailbox_decode_misses_total: 0,
             cost_estimator: ResourceCostEstimator::new(hardware),
+            shared_cost: None,
             shadow_audit: CostShadowAuditor::default(),
             shadow_enabled: cfg.shadow_cost_model,
             observed_backing_is_nvme: false,
@@ -2871,6 +2875,38 @@ impl MoeEvictController {
         }
     }
 
+    /// Attaches the device's shared [`SharedResourceCost`] handle so PCIe/NVMe calibration,
+    /// storage degradation, and live transport contention coordinate with KV disk and Honeycomb.
+    pub(crate) fn attach_shared_cost(&mut self, shared: Arc<SharedResourceCost>) {
+        if let Some(link) = self.cost_estimator.observed_pcie_link() {
+            shared.observe_pcie_link(Some(link));
+        }
+        self.shared_cost = Some(shared);
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn shared_cost_arc(&self) -> Option<Arc<SharedResourceCost>> {
+        self.shared_cost.as_ref().map(Arc::clone)
+    }
+
+    /// True when either local or shared F3d/NVMe calibration marks backing storage degraded.
+    pub(crate) fn is_storage_degraded(&self) -> bool {
+        self.cost_estimator.is_storage_degraded()
+            || self
+                .shared_cost
+                .as_ref()
+                .is_some_and(|s| s.is_storage_degraded())
+    }
+
+    /// Live contention state on `channel`, combining caller-observed state with shared in-flight
+    /// PCIe/NVMe transfers across expert staging and KV restoration.
+    fn live_contention(&self, channel: TransferChannel, local: ContentionState) -> ContentionState {
+        match self.shared_cost.as_ref() {
+            Some(shared) => local.max(shared.live_contention(channel, 0, false)),
+            None => local,
+        }
+    }
+
     /// Observes live PCIe link topology `(generation, width)`.
     ///
     /// - Before any live PCIe transfer sample arrives, caps the initial PCIe prior to the
@@ -2887,6 +2923,9 @@ impl MoeEvictController {
         let old_effective = self.effective_transfer_gb_s();
         let prev_link = self.cost_estimator.observed_pcie_link();
         let changed = self.cost_estimator.observe_pcie_link(link);
+        if let Some(shared) = self.shared_cost.as_ref() {
+            shared.observe_pcie_link(link);
+        }
         if !self.policy_params_overridden && (changed || (prev_link.is_none() && link.is_some())) {
             self.policy_params = CalibratedPolicyParams::for_hardware(self.hardware, link);
         }
@@ -2939,7 +2978,7 @@ impl MoeEvictController {
             active_sessions,
             async_cold_staging_active,
             self.observed_backing_is_nvme,
-            self.cost_estimator.is_storage_degraded(),
+            self.is_storage_degraded(),
             0.0,
             self.policy_params,
         );
@@ -2982,7 +3021,7 @@ impl MoeEvictController {
             1,
             false,
             backing_is_nvme,
-            self.cost_estimator.is_storage_degraded(),
+            self.is_storage_degraded(),
             kv_pressure_ratio(),
             self.policy_params,
         );
@@ -3031,21 +3070,29 @@ impl MoeEvictController {
             if self.nvme_backing_streak >= streak_needed {
                 let elapsed_ms = (elapsed_us as f64) / 1_000.0;
                 let now_secs = self.clock_origin.elapsed().as_secs_f64();
+                let effective_contention =
+                    self.live_contention(TransferChannel::NvmeRead, contention);
                 self.cost_estimator.record_transfer(
                     TransferChannel::NvmeRead,
                     bytes,
                     elapsed_ms,
-                    contention,
+                    effective_contention,
                     now_secs,
                 );
+                if let Some(shared) = self.shared_cost.as_ref() {
+                    shared.record_transfer(
+                        TransferChannel::NvmeRead,
+                        bytes,
+                        elapsed_ms,
+                        Some(effective_contention),
+                    );
+                }
                 self.observed_backing_is_nvme = true;
             }
         } else if gb_s >= params.ram_recover_above_gb_s {
             self.warm_backing_streak = self.warm_backing_streak.saturating_add(1);
             self.nvme_backing_streak = 0;
-            if self.warm_backing_streak >= streak_needed
-                && !self.cost_estimator.is_storage_degraded()
-            {
+            if self.warm_backing_streak >= streak_needed && !self.is_storage_degraded() {
                 self.observed_backing_is_nvme = false;
             }
         } else {
@@ -3087,6 +3134,37 @@ impl MoeEvictController {
 
     pub(crate) fn cost_estimator_mut(&mut self) -> &mut ResourceCostEstimator {
         &mut self.cost_estimator
+    }
+
+    /// Evaluates expert cold-reload cost using the device-wide shared calibrated estimator when
+    /// attached (so F3d NVMe and Honeycomb PCIe measurements inform MoE decisions), falling back
+    /// to the local controller estimator when detached.
+    pub(crate) fn estimate_cold_reload(
+        &self,
+        req: ColdReloadRequest,
+        now_secs: f64,
+    ) -> OperationCostEstimate {
+        if let Some(shared) = self.shared_cost.as_ref() {
+            shared.estimate_expert_cold_reload(req)
+        } else {
+            self.cost_estimator
+                .estimate_expert_cold_reload(req, now_secs)
+        }
+    }
+
+    /// Evaluates expert replacement economics using the device-wide shared calibrated estimator
+    /// when attached, falling back to the local controller estimator when detached.
+    pub(crate) fn estimate_replacement(
+        &self,
+        req: ExpertReplacementRequest,
+        now_secs: f64,
+    ) -> (OperationCostEstimate, f64) {
+        if let Some(shared) = self.shared_cost.as_ref() {
+            shared.estimate_expert_replacement(req)
+        } else {
+            self.cost_estimator
+                .estimate_expert_replacement(req, now_secs)
+        }
     }
 
     pub(crate) fn shadow_audit(&self) -> CostShadowAuditor {
@@ -3268,13 +3346,15 @@ impl MoeEvictController {
         }
         let elapsed_ms = (elapsed_us as f64) / 1_000.0;
         let now_secs = self.clock_origin.elapsed().as_secs_f64();
+        let pcie_contention =
+            self.live_contention(TransferChannel::HostToDevicePcie, ContentionState::Idle);
         if self.shadow_enabled {
-            let pre_est = self.cost_estimator.estimate_expert_cold_reload(
+            let pre_est = self.estimate_cold_reload(
                 ColdReloadRequest {
                     transfer_bytes: bytes,
                     backing_is_nvme: false,
                     async_overlapped: false,
-                    contention: ContentionState::Idle,
+                    contention: pcie_contention,
                 },
                 now_secs,
             );
@@ -3285,9 +3365,17 @@ impl MoeEvictController {
             TransferChannel::HostToDevicePcie,
             bytes,
             elapsed_ms,
-            ContentionState::Idle,
+            pcie_contention,
             now_secs,
         );
+        if let Some(shared) = self.shared_cost.as_ref() {
+            shared.record_transfer(
+                TransferChannel::HostToDevicePcie,
+                bytes,
+                elapsed_ms,
+                Some(pcie_contention),
+            );
+        }
         let sample_gb_s = (bytes as f64 / (elapsed_us as f64 * 1_000.0))
             .clamp(MIN_OBSERVED_PCIE_GB_S, MAX_OBSERVED_PCIE_GB_S);
         let old_effective = self.effective_transfer_gb_s();
@@ -4353,8 +4441,7 @@ impl MoeEvictController {
             };
         }
 
-        let degraded = ctx.contention == ContentionState::Degraded
-            || self.cost_estimator.is_storage_degraded();
+        let degraded = ctx.contention == ContentionState::Degraded || self.is_storage_degraded();
         let total_expert_bytes: u64 = self
             .layer_expert_bytes
             .iter()
@@ -4681,7 +4768,7 @@ impl MoeEvictController {
                 if hot_r <= cold_r {
                     break;
                 }
-                let (est, disruption_ms) = self.cost_estimator.estimate_expert_replacement(
+                let (est, disruption_ms) = self.estimate_replacement(
                     ExpertReplacementRequest {
                         expert_bytes: bytes,
                         host_stage_bytes: bytes,
@@ -4741,7 +4828,7 @@ impl MoeEvictController {
                 active_sessions,
                 async_cold_staging_active,
                 self.observed_backing_is_nvme,
-                self.cost_estimator.is_storage_degraded(),
+                self.is_storage_degraded(),
                 0.0,
                 self.policy_params,
             ),
@@ -4897,7 +4984,7 @@ impl MoeEvictController {
                 if !ratio_ok {
                     break;
                 }
-                let (est, disruption_ms) = self.cost_estimator.estimate_expert_replacement(
+                let (est, disruption_ms) = self.estimate_replacement(
                     ExpertReplacementRequest {
                         expert_bytes: bytes,
                         host_stage_bytes: bytes,
@@ -4959,7 +5046,7 @@ impl MoeEvictController {
                 active_sessions,
                 async_cold_staging_active,
                 self.observed_backing_is_nvme,
-                self.cost_estimator.is_storage_degraded(),
+                self.is_storage_degraded(),
                 0.0,
                 self.policy_params,
             ),

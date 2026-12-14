@@ -14,6 +14,11 @@
 //! unified cost-based decisions.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+};
+use std::time::Instant;
 
 use crate::EngError;
 use crate::family::kv_disk::cost::{BULK_PREFILL_ROWS, RestoreCostModel};
@@ -2072,6 +2077,346 @@ pub(crate) fn should_issue_predictive_prefetch(
     (hits as f64 / total as f64) >= break_even_precision
 }
 
+/// Snapshot of live lock-free interconnect and storage transfer contention counters shared
+/// across expert residency (`MoeEvictController` / `CompactedExpertStore`), KV disk spill
+/// (`HostStoreDisk`), and Honeycomb session parking (`SessionParkStore`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TransferContentionSnapshot {
+    pub(crate) in_flight_pcie_h2d: usize,
+    pub(crate) in_flight_pcie_d2h: usize,
+    pub(crate) in_flight_nvme_read: usize,
+    pub(crate) in_flight_nvme_write: usize,
+    pub(crate) pcie_h2d_bytes_total: u64,
+    pub(crate) pcie_d2h_bytes_total: u64,
+    pub(crate) nvme_read_bytes_total: u64,
+    pub(crate) nvme_write_bytes_total: u64,
+    pub(crate) pcie_contention_events: u64,
+    pub(crate) nvme_contention_events: u64,
+}
+
+/// RAII guard for an active transfer tracked by [`SharedResourceCost`]. Decrements the matching
+/// in-flight counter unconditionally on drop so cancellations and unwinds never leak contention.
+#[derive(Debug)]
+pub(crate) struct TransferFlightGuard<'a> {
+    shared: &'a SharedResourceCost,
+    channel: TransferChannel,
+    observed_contention: ContentionState,
+}
+
+impl TransferFlightGuard<'_> {
+    /// Live contention observed at the instant this transfer entered flight.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn observed_contention(&self) -> ContentionState {
+        self.observed_contention
+    }
+}
+
+impl Drop for TransferFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.end_transfer(self.channel);
+    }
+}
+
+/// Per-device shared handle unifying [`ResourceCostEstimator`] calibration with lock-free
+/// in-flight PCIe and NVMe contention counters across expert staging, KV disk spill, and
+/// Honeycomb session park/restore.
+#[derive(Debug)]
+pub(crate) struct SharedResourceCost {
+    estimator: Mutex<ResourceCostEstimator>,
+    origin: Instant,
+    storage_degraded: AtomicBool,
+    in_flight_pcie_h2d: AtomicUsize,
+    in_flight_pcie_d2h: AtomicUsize,
+    in_flight_nvme_read: AtomicUsize,
+    in_flight_nvme_write: AtomicUsize,
+    pcie_h2d_bytes_total: AtomicU64,
+    pcie_d2h_bytes_total: AtomicU64,
+    nvme_read_bytes_total: AtomicU64,
+    nvme_write_bytes_total: AtomicU64,
+    pcie_contention_events: AtomicU64,
+    nvme_contention_events: AtomicU64,
+}
+
+impl SharedResourceCost {
+    /// Resolves the compile-time default [`HardwareClass`] for this host build.
+    pub(crate) const fn default_hardware_class() -> HardwareClass {
+        #[cfg(all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            any(feature = "native-mlx", feature = "native-metal")
+        ))]
+        {
+            HardwareClass::UnifiedMlx
+        }
+        #[cfg(all(
+            feature = "native-cuda",
+            not(all(
+                target_os = "macos",
+                target_arch = "aarch64",
+                any(feature = "native-mlx", feature = "native-metal")
+            ))
+        ))]
+        {
+            HardwareClass::DiscreteCuda
+        }
+        #[cfg(not(any(
+            feature = "native-cuda",
+            all(
+                target_os = "macos",
+                target_arch = "aarch64",
+                any(feature = "native-mlx", feature = "native-metal")
+            )
+        )))]
+        {
+            HardwareClass::CpuHost
+        }
+    }
+
+    pub(crate) fn new(hardware: HardwareClass) -> Self {
+        Self {
+            estimator: Mutex::new(ResourceCostEstimator::new(hardware)),
+            origin: Instant::now(),
+            storage_degraded: AtomicBool::new(false),
+            in_flight_pcie_h2d: AtomicUsize::new(0),
+            in_flight_pcie_d2h: AtomicUsize::new(0),
+            in_flight_nvme_read: AtomicUsize::new(0),
+            in_flight_nvme_write: AtomicUsize::new(0),
+            pcie_h2d_bytes_total: AtomicU64::new(0),
+            pcie_d2h_bytes_total: AtomicU64::new(0),
+            nvme_read_bytes_total: AtomicU64::new(0),
+            nvme_write_bytes_total: AtomicU64::new(0),
+            pcie_contention_events: AtomicU64::new(0),
+            nvme_contention_events: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn shared(hardware: HardwareClass) -> Arc<Self> {
+        Arc::new(Self::new(hardware))
+    }
+
+    #[inline]
+    fn elapsed_secs(&self) -> f64 {
+        self.origin.elapsed().as_secs_f64()
+    }
+
+    #[inline]
+    fn is_nvme_channel(channel: TransferChannel) -> bool {
+        matches!(
+            channel,
+            TransferChannel::NvmeRead | TransferChannel::NvmeWrite
+        )
+    }
+
+    fn channel_counter(&self, channel: TransferChannel) -> &AtomicUsize {
+        match channel {
+            TransferChannel::HostToDevicePcie
+            | TransferChannel::PeerLink
+            | TransferChannel::UnifiedCopy => &self.in_flight_pcie_h2d,
+            TransferChannel::DeviceToHostPcie => &self.in_flight_pcie_d2h,
+            TransferChannel::NvmeRead => &self.in_flight_nvme_read,
+            TransferChannel::NvmeWrite => &self.in_flight_nvme_write,
+        }
+    }
+
+    fn record_channel_bytes(&self, channel: TransferChannel, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let target = match channel {
+            TransferChannel::HostToDevicePcie
+            | TransferChannel::PeerLink
+            | TransferChannel::UnifiedCopy => &self.pcie_h2d_bytes_total,
+            TransferChannel::DeviceToHostPcie => &self.pcie_d2h_bytes_total,
+            TransferChannel::NvmeRead => &self.nvme_read_bytes_total,
+            TransferChannel::NvmeWrite => &self.nvme_write_bytes_total,
+        };
+        target.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Marks the start of a physical transfer on `channel`, returning a drop guard that clears
+    /// the in-flight counter unconditionally. When another transfer is already active on the
+    /// same physical transport domain (PCIe or NVMe), increments the corresponding contention
+    /// event counter and classifies the observed [`ContentionState`].
+    pub(crate) fn begin_transfer(&self, channel: TransferChannel) -> TransferFlightGuard<'_> {
+        self.channel_counter(channel).fetch_add(1, Ordering::AcqRel);
+        let domain_in_flight = if Self::is_nvme_channel(channel) {
+            self.in_flight_nvme_read.load(Ordering::Acquire)
+                + self.in_flight_nvme_write.load(Ordering::Acquire)
+        } else {
+            self.in_flight_pcie_h2d.load(Ordering::Acquire)
+                + self.in_flight_pcie_d2h.load(Ordering::Acquire)
+        };
+        let other_in_flight = domain_in_flight.saturating_sub(1);
+        if other_in_flight > 0 {
+            if Self::is_nvme_channel(channel) {
+                self.nvme_contention_events.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.pcie_contention_events.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let observed_contention = if Self::is_nvme_channel(channel) && self.is_storage_degraded() {
+            ContentionState::Degraded
+        } else if other_in_flight >= 2 {
+            ContentionState::Contended
+        } else if other_in_flight == 1 {
+            ContentionState::Moderate
+        } else {
+            ContentionState::Idle
+        };
+        TransferFlightGuard {
+            shared: self,
+            channel,
+            observed_contention,
+        }
+    }
+
+    fn end_transfer(&self, channel: TransferChannel) {
+        let counter = self.channel_counter(channel);
+        let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            Some(cur.saturating_sub(1))
+        });
+    }
+
+    /// Lock-free live contention state on `channel`'s transport domain, combining shared
+    /// in-flight transfers with any caller-local `extra_in_flight` concurrency and degradation.
+    pub(crate) fn live_contention(
+        &self,
+        channel: TransferChannel,
+        extra_in_flight: usize,
+        local_degraded: bool,
+    ) -> ContentionState {
+        let is_nvme = Self::is_nvme_channel(channel);
+        if local_degraded || (is_nvme && self.is_storage_degraded()) {
+            return ContentionState::Degraded;
+        }
+        let shared_in_flight = if is_nvme {
+            self.in_flight_nvme_read.load(Ordering::Acquire)
+                + self.in_flight_nvme_write.load(Ordering::Acquire)
+        } else {
+            self.in_flight_pcie_h2d.load(Ordering::Acquire)
+                + self.in_flight_pcie_d2h.load(Ordering::Acquire)
+        };
+        let total = shared_in_flight.saturating_add(extra_in_flight);
+        if total >= 2 {
+            ContentionState::Contended
+        } else if total == 1 {
+            ContentionState::Moderate
+        } else {
+            ContentionState::Idle
+        }
+    }
+
+    /// Lock-free check whether shared F3d/NVMe calibration currently marks storage degraded.
+    pub(crate) fn is_storage_degraded(&self) -> bool {
+        self.storage_degraded.load(Ordering::Acquire)
+    }
+
+    /// Lock-free snapshot of in-flight counts, cumulative transferred bytes, and contention events.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn snapshot_telemetry(&self) -> TransferContentionSnapshot {
+        TransferContentionSnapshot {
+            in_flight_pcie_h2d: self.in_flight_pcie_h2d.load(Ordering::Acquire),
+            in_flight_pcie_d2h: self.in_flight_pcie_d2h.load(Ordering::Acquire),
+            in_flight_nvme_read: self.in_flight_nvme_read.load(Ordering::Acquire),
+            in_flight_nvme_write: self.in_flight_nvme_write.load(Ordering::Acquire),
+            pcie_h2d_bytes_total: self.pcie_h2d_bytes_total.load(Ordering::Relaxed),
+            pcie_d2h_bytes_total: self.pcie_d2h_bytes_total.load(Ordering::Relaxed),
+            nvme_read_bytes_total: self.nvme_read_bytes_total.load(Ordering::Relaxed),
+            nvme_write_bytes_total: self.nvme_write_bytes_total.load(Ordering::Relaxed),
+            pcie_contention_events: self.pcie_contention_events.load(Ordering::Relaxed),
+            nvme_contention_events: self.nvme_contention_events.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Records a completed transfer into the shared [`ResourceCostEstimator`] using the provided
+    /// contention or the live lock-free contention state, and accumulates transferred bytes.
+    pub(crate) fn record_transfer(
+        &self,
+        channel: TransferChannel,
+        bytes: u64,
+        elapsed_ms: f64,
+        contention: Option<ContentionState>,
+    ) {
+        self.record_channel_bytes(channel, bytes);
+        let resolved = contention.unwrap_or_else(|| self.live_contention(channel, 0, false));
+        let now_secs = self.elapsed_secs();
+        let mut est = self.estimator.lock().unwrap_or_else(|e| e.into_inner());
+        est.record_transfer(channel, bytes, elapsed_ms, resolved, now_secs);
+    }
+
+    pub(crate) fn record_transfer_overlap(
+        &self,
+        channel: TransferChannel,
+        bytes: u64,
+        overlap_ratio: f64,
+    ) {
+        let mut est = self.estimator.lock().unwrap_or_else(|e| e.into_inner());
+        est.record_transfer_overlap(channel, bytes, overlap_ratio);
+    }
+
+    /// Authoritative F3d storage profile ingestion (called only by `HostStoreDisk`). Updates the
+    /// lock-free `storage_degraded` flag alongside the shared estimator's storage calibration.
+    pub(crate) fn ingest_authoritative_storage_profile(&self, input: StorageCalibrationInput) {
+        let now_secs = self.elapsed_secs();
+        self.storage_degraded
+            .store(input.runtime_degraded, Ordering::Release);
+        let mut est = self.estimator.lock().unwrap_or_else(|e| e.into_inner());
+        est.ingest_storage_profile(input, now_secs);
+    }
+
+    pub(crate) fn sync_from_restore_cost_model(&self, model: &RestoreCostModel) {
+        let now_secs = self.elapsed_secs();
+        let mut est = self.estimator.lock().unwrap_or_else(|e| e.into_inner());
+        est.sync_from_restore_cost_model(model, now_secs);
+    }
+
+    pub(crate) fn observe_pcie_link(&self, link: Option<PcieLinkState>) -> bool {
+        let mut est = self.estimator.lock().unwrap_or_else(|e| e.into_inner());
+        est.observe_pcie_link(link)
+    }
+
+    /// Production query path over the shared calibrated [`ResourceCostEstimator`] for directed
+    /// transfer latency estimates (`expected_ms`, `conservative_ms`, `confidence`, `age_secs`).
+    pub(crate) fn estimate_transfer_ms(
+        &self,
+        channel: TransferChannel,
+        bytes: u64,
+        contention: ContentionState,
+    ) -> (f64, f64, CalibrationConfidence, f64) {
+        let now_secs = self.elapsed_secs();
+        let est = self.estimator.lock().unwrap_or_else(|e| e.into_inner());
+        est.estimate_transfer_ms(channel, bytes, contention, now_secs)
+    }
+
+    /// Production query path over the shared calibrated [`ResourceCostEstimator`] for expert cold
+    /// reload cost estimates (incorporating F3d NVMe and Honeycomb PCIe calibration).
+    pub(crate) fn estimate_expert_cold_reload(
+        &self,
+        req: ColdReloadRequest,
+    ) -> OperationCostEstimate {
+        let now_secs = self.elapsed_secs();
+        let est = self.estimator.lock().unwrap_or_else(|e| e.into_inner());
+        est.estimate_expert_cold_reload(req, now_secs)
+    }
+
+    /// Production query path over the shared calibrated [`ResourceCostEstimator`] for expert
+    /// replacement cost estimates and disruption bounds.
+    pub(crate) fn estimate_expert_replacement(
+        &self,
+        req: ExpertReplacementRequest,
+    ) -> (OperationCostEstimate, f64) {
+        let now_secs = self.elapsed_secs();
+        let est = self.estimator.lock().unwrap_or_else(|e| e.into_inner());
+        est.estimate_expert_replacement(req, now_secs)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_estimator<R>(&self, f: impl FnOnce(&ResourceCostEstimator) -> R) -> R {
+        let est = self.estimator.lock().unwrap_or_else(|e| e.into_inner());
+        f(&est)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2723,6 +3068,94 @@ mod tests {
         assert_eq!(
             RamTierBudget::resolve_requested_limit(Some(4 << 30)),
             4 << 30
+        );
+    }
+
+    #[test]
+    fn shared_resource_cost_tracks_lock_free_contention_unwind_safety_and_calibration() {
+        let shared = SharedResourceCost::shared(HardwareClass::DiscreteCuda);
+        assert_eq!(
+            shared.live_contention(TransferChannel::HostToDevicePcie, 0, false),
+            ContentionState::Idle
+        );
+        assert_eq!(
+            shared.live_contention(TransferChannel::NvmeRead, 0, false),
+            ContentionState::Idle
+        );
+
+        // Solo PCIe H2D transfer sees Idle and zero contention events.
+        let g1 = shared.begin_transfer(TransferChannel::HostToDevicePcie);
+        assert_eq!(g1.observed_contention(), ContentionState::Idle);
+        assert_eq!(shared.snapshot_telemetry().pcie_contention_events, 0);
+
+        // Concurrent PCIe transfer (e.g., KV restore overlapping expert staging) sees Moderate
+        // and records a PCIe contention event without triggering NVMe contention.
+        let g2 = shared.begin_transfer(TransferChannel::DeviceToHostPcie);
+        assert_eq!(g2.observed_contention(), ContentionState::Moderate);
+        let g3 = shared.begin_transfer(TransferChannel::HostToDevicePcie);
+        assert_eq!(g3.observed_contention(), ContentionState::Contended);
+
+        // Concurrent NVMe read does not share the PCIe domain, while a second NVMe write does.
+        let n1 = shared.begin_transfer(TransferChannel::NvmeRead);
+        assert_eq!(n1.observed_contention(), ContentionState::Idle);
+        let n2 = shared.begin_transfer(TransferChannel::NvmeWrite);
+        assert_eq!(n2.observed_contention(), ContentionState::Moderate);
+
+        let snap = shared.snapshot_telemetry();
+        assert_eq!(snap.in_flight_pcie_h2d, 2);
+        assert_eq!(snap.in_flight_pcie_d2h, 1);
+        assert_eq!(snap.in_flight_nvme_read, 1);
+        assert_eq!(snap.in_flight_nvme_write, 1);
+        assert_eq!(snap.pcie_contention_events, 2);
+        assert_eq!(snap.nvme_contention_events, 1);
+
+        // Recording a transfer while PCIe is contended tags the calibration with live contention
+        // rather than hard-coded Idle.
+        shared.record_transfer(TransferChannel::HostToDevicePcie, 8 << 20, 1.0, None);
+        drop((g1, g2, g3, n1, n2));
+
+        // Unwind / cancellation safety: a panic inside a flight guard must still release the slot.
+        let shared_panic = Arc::clone(&shared);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = shared_panic.begin_transfer(TransferChannel::HostToDevicePcie);
+            assert_eq!(shared_panic.snapshot_telemetry().in_flight_pcie_h2d, 1);
+            panic!("simulated cancellation unwind");
+        }));
+        assert!(res.is_err());
+
+        let post = shared.snapshot_telemetry();
+        assert_eq!(post.in_flight_pcie_h2d, 0);
+        assert_eq!(post.in_flight_pcie_d2h, 0);
+        assert_eq!(post.in_flight_nvme_read, 0);
+        assert_eq!(post.in_flight_nvme_write, 0);
+        assert_eq!(post.pcie_h2d_bytes_total, 8 << 20);
+
+        // Calibrated Contended bucket must be backed by the measured sample above.
+        shared.with_estimator(|est| {
+            let (_exp, _cons, conf, _age) = est.estimate_transfer_ms(
+                TransferChannel::HostToDevicePcie,
+                8 << 20,
+                ContentionState::Contended,
+                0.0,
+            );
+            assert_eq!(conf.sample_count, 1);
+        });
+
+        // Storage degradation propagates lock-free to NVMe contention without affecting PCIe.
+        shared.ingest_authoritative_storage_profile(StorageCalibrationInput {
+            seq_read_bps: 150.0e6,
+            seq_read_samples: 4,
+            runtime_degraded: true,
+            ..Default::default()
+        });
+        assert!(shared.is_storage_degraded());
+        assert_eq!(
+            shared.live_contention(TransferChannel::NvmeRead, 0, false),
+            ContentionState::Degraded
+        );
+        assert_eq!(
+            shared.live_contention(TransferChannel::HostToDevicePcie, 0, false),
+            ContentionState::Idle
         );
     }
 }

@@ -46,7 +46,7 @@ use crate::family::kv_disk::{
 };
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::mem::resource_cost::{
-    ContentionState, HardwareClass, ResourceCostEstimator, TransferChannel,
+    ContentionState, ResourceCostEstimator, SharedResourceCost, TransferChannel,
 };
 #[cfg(any(feature = "native-cuda", test))]
 use crate::family::parking::{PARK_FORMAT_VERSION, ParkProfile};
@@ -2912,6 +2912,7 @@ impl TierThroughputEstimator {
 #[derive(Clone, Debug)]
 pub(crate) struct HoneycombCostShadow {
     estimator: ResourceCostEstimator,
+    shared_cost: Option<Arc<SharedResourceCost>>,
     read_dist: ReadDistributionTracker,
     audit: ShadowAuditCounters,
     ewma_nvme_bps: Option<f64>,
@@ -2931,19 +2932,10 @@ impl Default for HoneycombCostShadow {
 
 impl HoneycombCostShadow {
     pub(crate) fn new() -> Self {
-        let hardware = if cfg!(feature = "native-cuda") {
-            HardwareClass::DiscreteCuda
-        } else if cfg!(all(
-            feature = "native-mlx",
-            target_os = "macos",
-            target_arch = "aarch64"
-        )) {
-            HardwareClass::UnifiedMlx
-        } else {
-            HardwareClass::CpuHost
-        };
+        let hardware = SharedResourceCost::default_hardware_class();
         Self {
             estimator: ResourceCostEstimator::new(hardware),
+            shared_cost: None,
             read_dist: ReadDistributionTracker::default(),
             audit: ShadowAuditCounters::default(),
             ewma_nvme_bps: None,
@@ -2952,6 +2944,15 @@ impl HoneycombCostShadow {
             started_at: Instant::now(),
             skip_next_commit_shadow: false,
         }
+    }
+
+    pub(crate) fn attach_shared_cost(&mut self, shared: Arc<SharedResourceCost>) {
+        self.shared_cost = Some(shared);
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn shared_cost_arc(&self) -> Option<Arc<SharedResourceCost>> {
+        self.shared_cost.as_ref().map(Arc::clone)
     }
 
     fn overlap_backend() -> OverlapBackend {
@@ -2981,6 +2982,10 @@ impl HoneycombCostShadow {
                 self.nvme_samples,
             ),
         };
+        let degraded = self
+            .shared_cost
+            .as_ref()
+            .is_some_and(|s| s.is_storage_degraded());
         let mut prof = StorageDeviceProfile::from_calibration(
             fallback_nvme_bps.max(100.0 * 1024.0 * 1024.0),
             read_bps,
@@ -2994,7 +2999,7 @@ impl HoneycombCostShadow {
             0,
             None,
             None,
-            false,
+            degraded,
         );
         prof.seq_read_p99_bps = q.p99_tail_bps;
         prof.recovery_trend = self.read_dist.recovery_trend();
@@ -3113,14 +3118,27 @@ impl HoneycombCostShadow {
                         nvme_bytes,
                         hidden_frac,
                     );
+                    if let Some(shared) = self.shared_cost.as_ref() {
+                        shared.record_transfer_overlap(
+                            TransferChannel::NvmeRead,
+                            nvme_bytes,
+                            hidden_frac,
+                        );
+                    }
                 }
             }
 
+            let nvme_contention = self
+                .shared_cost
+                .as_ref()
+                .map_or(ContentionState::Idle, |s| {
+                    s.live_contention(TransferChannel::NvmeRead, 0, false)
+                });
             self.estimator.record_transfer(
                 TransferChannel::NvmeRead,
                 nvme_bytes,
                 io_ms,
-                ContentionState::Idle,
+                nvme_contention,
                 now_secs,
             );
             let post_profile = self.storage_profile_for(nvme_bytes, fallback_nvme_bps);
@@ -3129,16 +3147,42 @@ impl HoneycombCostShadow {
             // reduction above rather than overwritten with the inter-stage ratio.
             post_input.learned_overlap = None;
             self.estimator.ingest_storage_profile(post_input, now_secs);
+            if let Some(shared) = self.shared_cost.as_ref() {
+                // Publish only Honeycomb's measured NVMe read transfer into shared calibration;
+                // never call `ingest_authoritative_storage_profile` from a consumer shadow so
+                // authoritative F3d degradation and measured H2D/D2H/NvmeWrite buckets cannot be
+                // overwritten by unmeasured placeholder defaults.
+                shared.record_transfer(
+                    TransferChannel::NvmeRead,
+                    nvme_bytes,
+                    io_ms,
+                    Some(nvme_contention),
+                );
+            }
         }
 
         if include_h2d {
+            let h2d_contention = self
+                .shared_cost
+                .as_ref()
+                .map_or(ContentionState::Idle, |s| {
+                    s.live_contention(TransferChannel::HostToDevicePcie, 0, false)
+                });
             self.estimator.record_transfer(
                 TransferChannel::HostToDevicePcie,
                 h2d_bytes,
                 h2d_ms,
-                ContentionState::Idle,
+                h2d_contention,
                 now_secs,
             );
+            if let Some(shared) = self.shared_cost.as_ref() {
+                shared.record_transfer(
+                    TransferChannel::HostToDevicePcie,
+                    h2d_bytes,
+                    h2d_ms,
+                    Some(h2d_contention),
+                );
+            }
         }
     }
 
@@ -7351,6 +7395,10 @@ pub(crate) struct SessionParkStore {
     last_loaded_nvme_metrics: SlabBatchMetrics,
     cost_shadow: HoneycombCostShadow,
     telemetry: Arc<SessionParkTelemetry>,
+    #[cfg(test)]
+    on_wave_nvme_read_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    on_wave_h2d_active_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 static NEXT_STORE_INSTANCE: AtomicU64 = AtomicU64::new(1);
@@ -7543,6 +7591,10 @@ impl SessionParkStore {
             last_loaded_nvme_metrics: SlabBatchMetrics::default(),
             cost_shadow: HoneycombCostShadow::new(),
             telemetry,
+            #[cfg(test)]
+            on_wave_nvme_read_for_test: None,
+            #[cfg(test)]
+            on_wave_h2d_active_for_test: None,
         })
     }
 
@@ -9207,6 +9259,13 @@ impl SessionParkStore {
     )]
     pub(crate) fn prefix_report(&self) -> crate::sched::job::PrefixReport {
         self.telemetry.prefix_report()
+    }
+
+    /// Attaches the device's shared [`SharedResourceCost`] handle so Honeycomb NVMe/H2D
+    /// restoration timings and live transport contention coordinate with expert staging and
+    /// `HostStoreDisk`.
+    pub(crate) fn attach_shared_cost(&mut self, shared: Arc<SharedResourceCost>) {
+        self.cost_shadow.attach_shared_cost(shared);
     }
 
     #[cfg_attr(
@@ -11636,6 +11695,9 @@ impl SessionParkStore {
                 .is_some_and(|n| n.direct_io_report().active);
             let mut promo = SharedPromotionStager::new(direct_active, &self.ram);
 
+            let shared_cost = self.cost_shadow.shared_cost_arc();
+            let mut h2d_guard = None;
+
             if !waves.is_empty() {
                 let wave_loop_t0 = Instant::now();
                 let nvme_ref = self.nvme.as_ref();
@@ -11645,12 +11707,22 @@ impl SessionParkStore {
                 std::thread::scope(|scope| {
                     let (tx, rx) =
                         mpsc::sync_channel::<Result<WavePayload, (Vec<ChunkId>, EngError)>>(1);
+                    let shared_for_io = shared_cost.as_ref().map(Arc::clone);
+                    #[cfg(test)]
+                    let on_nvme_hook = self.on_wave_nvme_read_for_test.clone();
                     scope.spawn(move || {
                         for wp in waves {
                             let w_t0 = Instant::now();
                             let summary = if wp.disk_items.is_empty() {
                                 CoalescedSlabReadSummary::default()
                             } else {
+                                let _nvme_guard = shared_for_io
+                                    .as_deref()
+                                    .map(|s| s.begin_transfer(TransferChannel::NvmeRead));
+                                #[cfg(test)]
+                                if let Some(ref hook) = on_nvme_hook {
+                                    hook();
+                                }
                                 let Some(nv) = nvme_ref else {
                                     let bad: Vec<ChunkId> =
                                         wp.disk_items.iter().map(|d| d.chunk_id).collect();
@@ -11710,6 +11782,18 @@ impl SessionParkStore {
                         total_coalesced =
                             total_coalesced.saturating_add(batch_m.coalesced_requests as u64);
                         total_wave_io_ns = total_wave_io_ns.saturating_add(wave.io_ns);
+                        // Begin the PCIe H2D flight guard only once wave 0 arrives from NVMe/RAM
+                        // and actual H2D DMA submission starts (avoiding phantom PCIe contention
+                        // during pure NVMe read/verify), and keep it active through final drain.
+                        if h2d_guard.is_none() {
+                            h2d_guard = shared_cost
+                                .as_deref()
+                                .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
+                        }
+                        #[cfg(test)]
+                        if let Some(ref hook) = self.on_wave_h2d_active_for_test {
+                            hook();
+                        }
 
                         let wave_chunks = wave.w_blocks * attend_slots;
                         let mut slice_map: Vec<(&[u8], BlockTier)> =
@@ -11888,6 +11972,8 @@ impl SessionParkStore {
 
             if let Some(bad_cids) = io_corruption {
                 let _ = staging.drain_all(stream);
+                let _ = stream.synchronize();
+                drop(h2d_guard);
                 let _ = state.reset(stream);
                 for cid in &bad_cids {
                     if let Some(nvme) = self.nvme.as_mut() {
@@ -11902,11 +11988,18 @@ impl SessionParkStore {
             }
             if let Some(e) = gpu_err {
                 let _ = staging.drain_all(stream);
+                let _ = stream.synchronize();
+                drop(h2d_guard);
                 let _ = state.reset(stream);
                 break Err(e);
             }
 
             let drain_t0 = Instant::now();
+            if anchor.tail_rows > 0 && h2d_guard.is_none() {
+                h2d_guard = shared_cost
+                    .as_deref()
+                    .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
+            }
             let tail_res: Result<(), EngError> = (|| {
                 if anchor.tail_rows > 0 {
                     for (slot, tail_bytes) in anchor.tail_kv.iter().enumerate() {
@@ -11978,9 +12071,15 @@ impl SessionParkStore {
             })();
             if let Err(e) = tail_res {
                 let _ = staging.drain_all(stream);
+                let _ = stream.synchronize();
+                drop(h2d_guard);
                 let _ = state.reset(stream);
                 break Err(e);
             }
+            // All wave + tail async H2D copies have drained and synchronized; release the PCIe
+            // flight guard BEFORE recording completion telemetry so solo restores are never
+            // counted as contending with themselves.
+            drop(h2d_guard);
             let drain_ns = u64::try_from(drain_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
             self.touch_blocks_batch(&restored_cids);
@@ -12106,6 +12205,10 @@ impl SessionParkStore {
         let gdn_h2d_ns = u64::try_from(gdn_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         let kv_t0 = Instant::now();
+        let shared_cost = self.cost_shadow.shared_cost_arc();
+        let sync_h2d_guard = shared_cost
+            .as_deref()
+            .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
         let mut timings: Vec<(BlockTier, u64, u64)> = Vec::with_capacity(loaded.len());
         let mut blocks_restored = 0u64;
         for (chunk_idx, (tier, bytes, ns)) in loaded.iter().enumerate() {
@@ -12228,6 +12331,7 @@ impl SessionParkStore {
             }
         }
         stream.synchronize()?;
+        drop(sync_h2d_guard);
         let kv_h2d_ns = u64::try_from(kv_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let total_ns = u64::try_from(total_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let ram_bytes_restored: u64 = loaded
@@ -23088,6 +23192,46 @@ mod tests {
         assert_eq!(store.block_tier.len(), before_blocks);
     }
 
+    #[test]
+    fn restore_guard_boundary_and_unwind_safety() {
+        let shared = SharedResourceCost::shared(
+            crate::family::mem::resource_cost::HardwareClass::DiscreteCuda,
+        );
+        // 1. Pure NVMe read window must keep in_flight_pcie_h2d == 0 and zero PCIe contention.
+        {
+            let _nvme = shared.begin_transfer(TransferChannel::NvmeRead);
+            let snap = shared.snapshot_telemetry();
+            assert_eq!(snap.in_flight_nvme_read, 1);
+            assert_eq!(snap.in_flight_pcie_h2d, 0);
+            let _solo_pcie = shared.begin_transfer(TransferChannel::HostToDevicePcie);
+            assert_eq!(
+                shared.snapshot_telemetry().pcie_contention_events,
+                0,
+                "pure NVMe phase must not trigger phantom PCIe contention"
+            );
+        }
+        assert_eq!(shared.snapshot_telemetry().in_flight_nvme_read, 0);
+        assert_eq!(shared.snapshot_telemetry().in_flight_pcie_h2d, 0);
+
+        // 2. Overlapped H2D window reports in_flight_pcie_h2d == 1 and contention, and unwind
+        //    releases the guard cleanly back to 0.
+        let shared_panic = Arc::clone(&shared);
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _h2d = shared_panic.begin_transfer(TransferChannel::HostToDevicePcie);
+            assert_eq!(shared_panic.snapshot_telemetry().in_flight_pcie_h2d, 1);
+            {
+                let _peer = shared_panic.begin_transfer(TransferChannel::HostToDevicePcie);
+                assert_eq!(shared_panic.snapshot_telemetry().pcie_contention_events, 1);
+            }
+            panic!("simulated restore H2D unwind");
+        }));
+        assert!(unwind_res.is_err());
+        let after = shared.snapshot_telemetry();
+        assert_eq!(after.in_flight_pcie_h2d, 0);
+        assert_eq!(after.in_flight_nvme_read, 0);
+        assert_eq!(after.pcie_contention_events, 1);
+    }
+
     #[cfg(feature = "native-cuda")]
     #[test]
     fn cuda_coalesced_kv_dma_bit_exact_and_transfer_benchmark() {
@@ -23776,6 +23920,189 @@ mod tests {
             dir_m.io_ns as f64 / 1e6,
             dir_m.verify_ns as f64 / 1e6,
         );
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn restore_loop_step_anchor_guard_boundary_on_cuda() {
+        use crate::family::step::layout::{KV_INT8_G32, StepStateLayout};
+        use crate::family::step::scratch::OnDevice;
+        use crate::kernels::cuda::device_present;
+        use std::sync::atomic::AtomicUsize;
+
+        let test_name =
+            "family::session_park::tests::restore_loop_step_anchor_guard_boundary_on_cuda";
+        if !device_present(test_name) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda");
+        let stream = ctx.stream().expect("stream");
+        let rows = 512usize;
+        let hkv = 2usize;
+        let hd = 256usize;
+        let attend_slots = 2usize;
+        let state_layout = StepStateLayout::builder(rows)
+            .attention_uniform(
+                attend_slots,
+                KV_INT8_G32,
+                KvRowShape {
+                    heads_kv: hkv as u64,
+                    head_dim: hd as u64,
+                },
+                None,
+            )
+            .finalize()
+            .expect("layout");
+        let spec = StepPlanSpec::from_parts(
+            "session_park_guard_boundary",
+            [0, 0, 0, attend_slots],
+            [8, hkv, hd],
+            true,
+            (64, [16, 16, 16, 16], 10_000.0, 1.0, 4096),
+        );
+        let spill_dir = tempfile::tempdir().expect("tempdir");
+        let blk_bytes = hkv * 128 * (hd + 16) * 2;
+        let cfg = SessionParkConfig {
+            session_park: true,
+            park_mode: Some(SessionParkMode::Auto),
+            semantic_anchors: true,
+            max_entries: 8,
+            gdn_budget_bytes: 16 * 1024 * 1024,
+            // Force NVMe spill so restore executes the pipelined NVMe wave thread.
+            park_budget_bytes: blk_bytes as u64 + 512,
+            nvme_dir: Some(spill_dir.path().join("spill")),
+            nvme_max_bytes: Some(16 * 1024 * 1024),
+            ..SessionParkConfig::default()
+        };
+        let mut store =
+            SessionParkStore::from_loop_step_config(&ctx, &spec, true, cfg).expect("store");
+        let shared = SharedResourceCost::shared(
+            crate::family::mem::resource_cost::HardwareClass::DiscreteCuda,
+        );
+        store.attach_shared_cost(Arc::clone(&shared));
+
+        let cancel = AtomicBool::new(false);
+        let mut rw = PingPongStaging::new(&ctx, 64 * 1024).expect("rw");
+        let state = State::from_layout(&OnDevice(&ctx), &state_layout).expect("state");
+        let plane = state.key_buffer(0).expect("k").bytes();
+        let fed = 260usize;
+        for slot in 0..attend_slots {
+            let kb = vec![(slot as u8) + 1; plane];
+            let vb = vec![(slot as u8) + 5; plane];
+            rw.write_device_chunked(&ctx, &stream, state.key_buffer(slot).unwrap(), 0, &kb)
+                .unwrap();
+            rw.write_device_chunked(
+                &ctx,
+                &stream,
+                state.value_buffer(slot).unwrap().unwrap(),
+                0,
+                &vb,
+            )
+            .unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        let key: Vec<u32> = (1..=(fed as u32 + 1)).collect();
+        assert!(
+            store
+                .save_loop_step_anchor(&ctx, &stream, &state, &key, AnchorKind::PostDecode, &cancel)
+                .unwrap()
+        );
+        // Save a second anchor to evict the first anchor's cold blocks to NVMe.
+        let other_key: Vec<u32> = (9000..=(9000 + fed as u32)).collect();
+        assert!(
+            store
+                .save_loop_step_anchor(
+                    &ctx,
+                    &stream,
+                    &state,
+                    &other_key,
+                    AnchorKind::PostDecode,
+                    &cancel
+                )
+                .unwrap()
+        );
+        assert!(
+            store.telemetry_arc().snapshot().parked_blocks_nvme > 0,
+            "anchor blocks must spill to NVMe for wave-thread guard verification"
+        );
+
+        let nvme_obs = Arc::new(AtomicUsize::new(0));
+        let h2d_obs = Arc::new(AtomicUsize::new(0));
+        let nvme_obs_cl = Arc::clone(&nvme_obs);
+        let shared_nvme = Arc::clone(&shared);
+        store.on_wave_nvme_read_for_test = Some(Arc::new(move || {
+            // Pace wave 0 NVMe read slightly so parent thread is blocked on rx.recv().
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let snap = shared_nvme.snapshot_telemetry();
+            assert!(
+                snap.in_flight_nvme_read >= 1,
+                "NVMe guard must be active inside wave read"
+            );
+            if nvme_obs_cl.fetch_add(1, Ordering::SeqCst) == 0 {
+                assert_eq!(
+                    snap.in_flight_pcie_h2d, 0,
+                    "wave 0 pure NVMe read must have in_flight_pcie_h2d == 0"
+                );
+                let before_pcie_c = snap.pcie_contention_events;
+                let _solo_h2d = shared_nvme.begin_transfer(TransferChannel::HostToDevicePcie);
+                assert_eq!(
+                    shared_nvme.snapshot_telemetry().pcie_contention_events,
+                    before_pcie_c,
+                    "no phantom PCIe contention during wave 0 pure NVMe phase"
+                );
+            }
+        }));
+        let h2d_obs_cl = Arc::clone(&h2d_obs);
+        let shared_h2d = Arc::clone(&shared);
+        store.on_wave_h2d_active_for_test = Some(Arc::new(move || {
+            let snap = shared_h2d.snapshot_telemetry();
+            assert_eq!(
+                snap.in_flight_pcie_h2d, 1,
+                "H2D guard must be active during wave H2D submission"
+            );
+            let before_c = snap.pcie_contention_events;
+            let _peer = shared_h2d.begin_transfer(TransferChannel::HostToDevicePcie);
+            assert_eq!(
+                shared_h2d.snapshot_telemetry().pcie_contention_events,
+                before_c + 1,
+                "overlapped H2D must report PCIe contention"
+            );
+            h2d_obs_cl.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let mut probe = key.clone();
+        probe.push(7777);
+        let cold_state = State::from_layout(&OnDevice(&ctx), &state_layout).expect("cold_state");
+        let n = store
+            .restore_loop_step_anchor(&ctx, &stream, &cold_state, &probe, probe.len() - 1)
+            .expect("restore");
+        assert_eq!(n, key.len());
+        assert!(
+            nvme_obs.load(Ordering::SeqCst) >= 1,
+            "NVMe wave hook must fire"
+        );
+        assert!(
+            h2d_obs.load(Ordering::SeqCst) >= 1,
+            "H2D wave hook must fire"
+        );
+        let after_ok = shared.snapshot_telemetry();
+        assert_eq!(after_ok.in_flight_pcie_h2d, 0);
+        assert_eq!(after_ok.in_flight_nvme_read, 0);
+        assert!(after_ok.pcie_contention_events >= 1);
+
+        // Verify unwind during H2D phase releases both flight guards cleanly back to 0.
+        store.on_wave_nvme_read_for_test = None;
+        store.on_wave_h2d_active_for_test = Some(Arc::new(|| {
+            panic!("simulated restore wave H2D panic");
+        }));
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ =
+                store.restore_loop_step_anchor(&ctx, &stream, &cold_state, &probe, probe.len() - 1);
+        }));
+        assert!(panic_res.is_err());
+        let after_unwind = shared.snapshot_telemetry();
+        assert_eq!(after_unwind.in_flight_pcie_h2d, 0);
+        assert_eq!(after_unwind.in_flight_nvme_read, 0);
+        crate::kernels::cuda::record_device_test_passed(test_name);
     }
 
     #[test]

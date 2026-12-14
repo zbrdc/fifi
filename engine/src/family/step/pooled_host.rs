@@ -32,7 +32,7 @@ use crate::{
                 KvGrowthPlan, KvResizeOutcome, ResidencyTransitionTarget,
                 WholeLayerPromotionOutcome, execute_kv_growth, execute_phase_decision,
             },
-            resource_cost::MemoryHeadroomInput,
+            resource_cost::{MemoryHeadroomInput, SharedResourceCost},
         },
         pooled_sessions::{PartHost, PooledSession, PooledSessions},
         sampler::Sampler,
@@ -139,6 +139,16 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
         }
         #[cfg(not(feature = "native-cuda"))]
         let _ = (active_sessions, kv_pressure_ratio);
+    }
+    /// Attaches the host's shared [`SharedResourceCost`] handle to any device-owned routed expert
+    /// store so PCIe/NVMe calibration and live contention coordinate across experts and KV tiers.
+    fn attach_shared_cost(&self, shared: &Arc<SharedResourceCost>) {
+        #[cfg(feature = "native-cuda")]
+        if let Some(store) = self.compacted_expert_store() {
+            store.attach_shared_cost(Arc::clone(shared));
+        }
+        #[cfg(not(feature = "native-cuda"))]
+        let _ = shared;
     }
     /// True when at least one routed MoE expert is currently physically evicted from VRAM.
     fn has_evicted_experts(&self) -> bool {
@@ -454,6 +464,7 @@ pub(crate) struct PooledStepHost<D: PooledDeviceStep> {
     progressive_kv: Option<StepProgressiveKvCoordinator>,
     coalesce_qualified: bool,
     ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    shared_cost: Arc<SharedResourceCost>,
 }
 
 impl<D: PooledDeviceStep> PooledStepHost<D> {
@@ -475,6 +486,11 @@ impl<D: PooledDeviceStep> PooledStepHost<D> {
     #[cfg(test)]
     pub(crate) fn device_ref(&self) -> &D {
         self.stepper.device()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn shared_cost_arc(&self) -> Arc<SharedResourceCost> {
+        Arc::clone(&self.shared_cost)
     }
 
     #[cfg(test)]
@@ -2002,7 +2018,7 @@ fn finish_pooled_step_host_inner<D: PooledDeviceStep>(
     shape: SnapshotShape,
     prefix_limits: StoreLimits,
     mut disk: Option<HostStoreDisk>,
-    park: Option<SessionParkStore>,
+    mut park: Option<SessionParkStore>,
     ledger_override: Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
 ) -> Result<BuiltPooledStep<D>, EngError> {
     let progressive_kv = device.open_progressive_kv_from_env()?;
@@ -2043,13 +2059,17 @@ fn finish_pooled_step_host_inner<D: PooledDeviceStep>(
     {
         disk_ref.attach_shared_budget(budget);
     }
+    let shared_cost = SharedResourceCost::shared(SharedResourceCost::default_hardware_class());
+    stepper.device().attach_shared_cost(&shared_cost);
     if let Some(disk_ref) = disk.as_mut() {
         disk_ref.attach_resource_ledger(&ledger);
+        disk_ref.attach_shared_cost(Arc::clone(&shared_cost));
     }
-    if let Some(park_ref) = park.as_ref() {
+    if let Some(park_ref) = park.as_mut() {
         park_ref
             .telemetry_arc()
             .attach_resource_ledger(Arc::clone(&ledger));
+        park_ref.attach_shared_cost(Arc::clone(&shared_cost));
     }
     let mut host = PooledStepHost {
         stepper,
@@ -2066,6 +2086,7 @@ fn finish_pooled_step_host_inner<D: PooledDeviceStep>(
         progressive_kv,
         coalesce_qualified,
         ledger,
+        shared_cost,
     };
     if host.disk.is_some() {
         host.log_host_budget();
@@ -2350,6 +2371,7 @@ mod tests {
             progressive_kv: Some(coord),
             coalesce_qualified: false,
             ledger: crate::family::mem::resource_ledger::ResourceLedger::host_arc(),
+            shared_cost: SharedResourceCost::shared(SharedResourceCost::default_hardware_class()),
         };
 
         // 1. Transactional prefill promotion via ResidencyTransitionTarget.
@@ -2903,6 +2925,13 @@ mod tests {
                     exec.step_ref()
                 ),
                 expected
+            );
+            assert_eq!(
+                exec.step_ref()
+                    .shared_cost_arc()
+                    .snapshot_telemetry()
+                    .pcie_contention_events,
+                0
             );
         }
     }

@@ -16,6 +16,7 @@ use crate::EngError;
 use crate::expert_tier::cpu_pool::MappedRegion;
 use crate::expert_tier::{RawStageBankLayout, RawStagePoolPlan};
 use crate::family::mem::HostFacts;
+use crate::family::mem::resource_cost::{SharedResourceCost, TransferChannel};
 use crate::family::mem::resource_ledger::ResourceLedger;
 use crate::family::step::moe::{ExpertInput, ExpertStep};
 use crate::family::step::rows::StepIo;
@@ -265,6 +266,7 @@ impl RawStagePool {
         which: usize,
         gguf: &GgufWeights,
         region: Option<&Arc<dyn MappedRegion>>,
+        shared_cost: Option<&SharedResourceCost>,
         record_calib: bool,
         started_timing: &mut bool,
         scratch_read: &mut Vec<u8>,
@@ -283,16 +285,19 @@ impl RawStagePool {
                 slot.pending = false;
             }
             let read_started = Instant::now();
-            fill_ring_slot_batch(
-                &mut slot.buf,
-                layer,
-                which,
-                slice_bytes,
-                batch,
-                gguf,
-                region,
-                scratch_read,
-            )?;
+            {
+                let _nvme_guard = shared_cost.map(|s| s.begin_transfer(TransferChannel::NvmeRead));
+                fill_ring_slot_batch(
+                    &mut slot.buf,
+                    layer,
+                    which,
+                    slice_bytes,
+                    batch,
+                    gguf,
+                    region,
+                    scratch_read,
+                )?;
+            }
             host_read_dur = host_read_dur.saturating_add(read_started.elapsed());
             let batch_bytes = batch.len() * slice_bytes;
             let dst_off = base_off + first_channel * slice_bytes;
@@ -301,7 +306,11 @@ impl RawStagePool {
                 copy_stream.record_timing(&self.calib[bank_idx].t_start)?;
                 *started_timing = true;
             }
-            ctx.copy_from_pinned(copy_stream, &mut slot.buf, 0, dst)?;
+            {
+                let _pcie_guard =
+                    shared_cost.map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
+                ctx.copy_from_pinned(copy_stream, &mut slot.buf, 0, dst)?;
+            }
             slot.pending = true;
             copy_stream.record(&slot.event)?;
             stack_bytes = stack_bytes.saturating_add(batch_bytes as u64);
@@ -363,6 +372,7 @@ impl RawStagePool {
         stacks: &[usize],
         gguf: &GgufWeights,
         region: Option<&Arc<dyn MappedRegion>>,
+        shared_cost: Option<&SharedResourceCost>,
         sync_drain: bool,
     ) -> Result<(u64, u64), EngError> {
         if self.bank_live[bank_idx] {
@@ -390,6 +400,7 @@ impl RawStagePool {
                 which,
                 gguf,
                 region,
+                shared_cost,
                 record_calib,
                 &mut started_timing,
                 &mut scratch_read,
@@ -404,6 +415,8 @@ impl RawStagePool {
             self.calib[bank_idx].active = true;
         }
         if sync_drain {
+            let _pcie_guard =
+                shared_cost.map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
             for slot in &mut self.ring {
                 if slot.pending {
                     slot.buf.wait(&slot.event)?;
@@ -430,6 +443,7 @@ impl RawStagePool {
         stacks: &[usize],
         gguf: &GgufWeights,
         region: Option<&Arc<dyn MappedRegion>>,
+        shared_cost: Option<&SharedResourceCost>,
         sync_drain: bool,
     ) -> Result<StagedBatch, EngError> {
         if experts.is_empty() || stacks.is_empty() || bank_idx >= self.banks.len() {
@@ -456,6 +470,7 @@ impl RawStagePool {
             stacks,
             gguf,
             region,
+            shared_cost,
             sync_drain,
         ) {
             Ok((bytes, host_read_us)) => {
@@ -605,6 +620,7 @@ impl<'a> StageBackend<'a> {
         stacks: &[usize],
         gguf: &GgufWeights,
         region: Option<&Arc<dyn MappedRegion>>,
+        shared_cost: Option<&SharedResourceCost>,
         sync_drain: bool,
     ) -> Result<StagedBatch, EngError> {
         match self {
@@ -617,6 +633,7 @@ impl<'a> StageBackend<'a> {
                 stacks,
                 gguf,
                 region,
+                shared_cost,
                 sync_drain,
             ),
             Self::Raw(pool) => pool.stage_into(
@@ -628,6 +645,7 @@ impl<'a> StageBackend<'a> {
                 stacks,
                 gguf,
                 region,
+                shared_cost,
                 sync_drain,
             ),
         }

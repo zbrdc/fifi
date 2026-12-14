@@ -19,7 +19,7 @@ use crate::{
     family::{
         expert_bank::disk_store::H64,
         mem::resource_cost::{
-            ContentionState, HardwareClass, ResourceCostEstimator, StorageCalibrationInput,
+            ContentionState, ResourceCostEstimator, SharedResourceCost, StorageCalibrationInput,
             TransferChannel,
         },
         session::{PrefixStore, SaveKind},
@@ -445,39 +445,9 @@ pub(crate) struct HostStoreDisk {
     /// Shared physical storage budget coordinated with Honeycomb NVMe spill when both derive from
     /// the same `--kv-cache` directory/quota.
     shared_budget: Option<Arc<super::SharedDiskBudget>>,
-}
-
-fn default_hardware_class() -> HardwareClass {
-    #[cfg(all(
-        target_os = "macos",
-        target_arch = "aarch64",
-        any(feature = "native-mlx", feature = "native-metal")
-    ))]
-    {
-        HardwareClass::UnifiedMlx
-    }
-    #[cfg(all(
-        feature = "native-cuda",
-        not(all(
-            target_os = "macos",
-            target_arch = "aarch64",
-            any(feature = "native-mlx", feature = "native-metal")
-        ))
-    ))]
-    {
-        HardwareClass::DiscreteCuda
-    }
-    #[cfg(not(any(
-        feature = "native-cuda",
-        all(
-            target_os = "macos",
-            target_arch = "aarch64",
-            any(feature = "native-mlx", feature = "native-metal")
-        )
-    )))]
-    {
-        HardwareClass::CpuHost
-    }
+    /// Per-device shared cost and live contention handle coordinating with expert residency and
+    /// Honeycomb session parking.
+    shared_cost: Option<Arc<SharedResourceCost>>,
 }
 
 impl HostStoreDisk {
@@ -549,11 +519,14 @@ impl HostStoreDisk {
                     healthy_read_streak: 0,
                     async_promotes: Vec::new(),
                     next_promote_id: 1,
-                    cost_estimator: ResourceCostEstimator::new(default_hardware_class()),
+                    cost_estimator: ResourceCostEstimator::new(
+                        SharedResourceCost::default_hardware_class(),
+                    ),
                     opened_at: Instant::now(),
                     allow_concurrent_readers: true,
                     last_async_read_rings: 0,
                     shared_budget: None,
+                    shared_cost: None,
                 };
                 disk.sync_cost_estimator();
                 let healthy = disk.is_healthy_for_default_enable();
@@ -897,6 +870,13 @@ impl HostStoreDisk {
         self.tier.is_durably_published_in_scope(key, tenant_scope)
     }
 
+    /// Attaches the device's shared [`SharedResourceCost`] handle and immediately propagates
+    /// calibrated F3d storage throughput and degradation state into it.
+    pub(crate) fn attach_shared_cost(&mut self, shared: Arc<SharedResourceCost>) {
+        self.shared_cost = Some(shared);
+        self.sync_cost_estimator();
+    }
+
     /// Synchronizes F3d storage calibration and `RestoreCostModel` state into the shared
     /// [`ResourceCostEstimator`] without issuing duplicate storage probes.
     pub(crate) fn sync_cost_estimator(&mut self) {
@@ -920,22 +900,31 @@ impl HostStoreDisk {
         self.cost_estimator.ingest_storage_profile(input, now_secs);
         self.cost_estimator
             .sync_from_restore_cost_model(&self.cost, now_secs);
+        if let Some(shared) = self.shared_cost.as_ref() {
+            shared.ingest_authoritative_storage_profile(input);
+            shared.sync_from_restore_cost_model(&self.cost);
+        }
     }
 
     /// Current live storage contention state derived from F3d degradation, anti-thrash cooldown,
-    /// and in-flight asynchronous NVMe readers.
+    /// in-flight asynchronous NVMe readers, and cross-subsystem shared NVMe transfers.
     pub(crate) fn contention_state(&mut self) -> ContentionState {
-        if self.tier.cache.is_runtime_degraded() || self.tier.in_thrash_cooldown() {
+        let degraded = self.tier.cache.is_runtime_degraded() || self.tier.in_thrash_cooldown();
+        let active = self.tier.cache.active_async_read_count();
+        let local = if degraded {
             ContentionState::Degraded
+        } else if active == 0 {
+            ContentionState::Idle
+        } else if active >= self.tier.cache.max_concurrent_async_reads() {
+            ContentionState::Contended
         } else {
-            let active = self.tier.cache.active_async_read_count();
-            if active == 0 {
-                ContentionState::Idle
-            } else if active >= self.tier.cache.max_concurrent_async_reads() {
-                ContentionState::Contended
-            } else {
-                ContentionState::Moderate
+            ContentionState::Moderate
+        };
+        match self.shared_cost.as_ref() {
+            Some(shared) => {
+                local.max(shared.live_contention(TransferChannel::NvmeRead, active, degraded))
             }
+            None => local,
         }
     }
 
@@ -981,12 +970,17 @@ impl HostStoreDisk {
         let contention = self.contention_state();
         let now_secs = self.opened_at.elapsed().as_secs_f64();
         let probe_bytes = PUMP_IDLE_BYTES as u64;
-        let (exp_ms, _cons_ms, _conf, _age) = self.cost_estimator.estimate_transfer_ms(
-            TransferChannel::NvmeWrite,
-            probe_bytes,
-            contention,
-            now_secs,
-        );
+        let (exp_ms, _cons_ms, _conf, _age) = match self.shared_cost.as_ref() {
+            Some(shared) => {
+                shared.estimate_transfer_ms(TransferChannel::NvmeWrite, probe_bytes, contention)
+            }
+            None => self.cost_estimator.estimate_transfer_ms(
+                TransferChannel::NvmeWrite,
+                probe_bytes,
+                contention,
+                now_secs,
+            ),
+        };
         let write_bps = if exp_ms.is_finite() && exp_ms > 0.0 {
             (probe_bytes as f64) * 1_000.0 / exp_ms
         } else {
@@ -1804,12 +1798,17 @@ impl HostStoreDisk {
         self.sync_cost_estimator();
         let contention = self.contention_state();
         let now_secs = self.opened_at.elapsed().as_secs_f64();
-        let (exp_ms, _cons_ms, conf, _age) = self.cost_estimator.estimate_transfer_ms(
-            TransferChannel::NvmeRead,
-            total as u64,
-            contention,
-            now_secs,
-        );
+        let (exp_ms, _cons_ms, conf, _age) = match self.shared_cost.as_ref() {
+            Some(shared) => {
+                shared.estimate_transfer_ms(TransferChannel::NvmeRead, total as u64, contention)
+            }
+            None => self.cost_estimator.estimate_transfer_ms(
+                TransferChannel::NvmeRead,
+                total as u64,
+                contention,
+                now_secs,
+            ),
+        };
         // Only treat observed read throughput as a multi-ring bandwidth ceiling when it came from
         // a multi-ring read (`>= 2` rings) or fell below `CONCURRENT_READ_RATE_FLOOR` (slow/SLC
         // drive). A healthy 1-ring peer read is single-thread SHA-256 bound (~350-500 MB/s) and
@@ -3684,6 +3683,230 @@ mod async_promote_tests {
             tight_budget
                 .try_reserve_write(SharedDiskTier::Honeycomb, tight_hc)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn host_store_disk_shares_nvme_contention_and_degradation_through_shared_resource_cost() {
+        use crate::family::mem::moe_evict::{MoeEvictConfig, MoeEvictController};
+        use crate::family::mem::moe_heat::MoeHeatGeometry;
+        use crate::family::mem::resource_cost::HardwareClass;
+        use crate::family::session_park::HoneycombCostShadow;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("kv-shared-cost");
+        let mut disk = open_disk(&root);
+        let shared = SharedResourceCost::shared(HardwareClass::DiscreteCuda);
+        disk.attach_shared_cost(Arc::clone(&shared));
+
+        let geom = MoeHeatGeometry {
+            layers: 4,
+            routed_visits_per_token: 4,
+            experts_per_layer: 16,
+            top_k: 2,
+            expert_bytes: 2 << 20,
+            kv_bytes_per_cell: 4096,
+            cell_granule: 1024,
+        };
+        let mut evict =
+            MoeEvictController::new(geom, MoeEvictConfig::default()).expect("moe_evict controller");
+        evict.attach_shared_cost(Arc::clone(&shared));
+
+        let mut shadow = HoneycombCostShadow::new();
+        shadow.attach_shared_cost(Arc::clone(&shared));
+
+        // 1. Concurrent expert NVMe read elevates HostStoreDisk::contention_state immediately.
+        assert_eq!(disk.contention_state(), ContentionState::Idle);
+        {
+            let _expert_nvme_1 = shared.begin_transfer(TransferChannel::NvmeRead);
+            assert_eq!(disk.contention_state(), ContentionState::Moderate);
+            let _expert_nvme_2 = shared.begin_transfer(TransferChannel::NvmeRead);
+            assert_eq!(disk.contention_state(), ContentionState::Contended);
+        }
+        assert_eq!(disk.contention_state(), ContentionState::Idle);
+
+        // 2. Honeycomb restore overlapping an expert PCIe H2D upload records Moderate contention
+        // (never hard-coded Idle) and accumulates shared bytes.
+        {
+            let _expert_h2d = shared.begin_transfer(TransferChannel::HostToDevicePcie);
+            shadow.record_restore_shadow(4 << 20, 2.0, 4 << 20, 0.5, 2.2, 1024, 2, 2 << 20, 2.0e9);
+        }
+        // 3. MoeEvictController PCIe upload overlapping a Honeycomb H2D restore records Moderate
+        // contention into the same shared estimator.
+        {
+            let _kv_h2d = shared.begin_transfer(TransferChannel::HostToDevicePcie);
+            evict.record_pcie_bandwidth_sample(8 << 20, 1_000);
+        }
+        let snap = shared.snapshot_telemetry();
+        assert_eq!(snap.pcie_h2d_bytes_total, (4 << 20) + (8 << 20));
+        assert_eq!(snap.nvme_read_bytes_total, 4 << 20);
+        shared.with_estimator(|est| {
+            let (_exp, _cons, conf, _age) = est.estimate_transfer_ms(
+                TransferChannel::HostToDevicePcie,
+                8 << 20,
+                ContentionState::Moderate,
+                0.0,
+            );
+            assert_eq!(
+                conf.sample_count, 2,
+                "both Honeycomb and MoeEvict H2D samples under live overlap must calibrate Moderate bucket"
+            );
+        });
+
+        // 4. F3d storage degradation propagates immediately across HostStoreDisk and MoeEvictController.
+        assert!(!evict.is_storage_degraded());
+        shared.ingest_authoritative_storage_profile(StorageCalibrationInput {
+            seq_read_bps: 120.0e6,
+            seq_read_samples: 4,
+            runtime_degraded: true,
+            ..Default::default()
+        });
+        assert!(evict.is_storage_degraded());
+        assert_eq!(disk.contention_state(), ContentionState::Degraded);
+    }
+
+    #[test]
+    fn f3d_degradation_and_measured_pcie_survive_honeycomb_restore_shadow() {
+        use crate::family::mem::moe_evict::{MoeEvictConfig, MoeEvictController};
+        use crate::family::mem::moe_heat::MoeHeatGeometry;
+        use crate::family::mem::resource_cost::HardwareClass;
+        use crate::family::session_park::HoneycombCostShadow;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("kv-shared-degraded-survives");
+        let mut disk = open_disk(&root);
+        let shared = SharedResourceCost::shared(HardwareClass::DiscreteCuda);
+        disk.attach_shared_cost(Arc::clone(&shared));
+
+        let geom = MoeHeatGeometry {
+            layers: 4,
+            routed_visits_per_token: 4,
+            experts_per_layer: 16,
+            top_k: 2,
+            expert_bytes: 2 << 20,
+            kv_bytes_per_cell: 4096,
+            cell_granule: 1024,
+        };
+        let mut evict =
+            MoeEvictController::new(geom, MoeEvictConfig::default()).expect("moe_evict controller");
+        evict.attach_shared_cost(Arc::clone(&shared));
+
+        let mut shadow = HoneycombCostShadow::new();
+        shadow.attach_shared_cost(Arc::clone(&shared));
+
+        // 1. Seed a real measured ~24 GiB/s PCIe H2D sample (48 MiB in 2.0 ms) into shared Idle bucket.
+        let sample_bytes = 48u64 << 20;
+        evict.record_pcie_bandwidth_sample(sample_bytes, 2_000);
+        let (h2d_before_ms, _, conf_before, _) = shared.estimate_transfer_ms(
+            TransferChannel::HostToDevicePcie,
+            sample_bytes,
+            ContentionState::Idle,
+        );
+        assert!(
+            conf_before.sample_count >= 1 && h2d_before_ms < 2.5,
+            "expected ~2.0 ms measured H2D estimate before restore shadow, got {h2d_before_ms} ms (samples={})",
+            conf_before.sample_count
+        );
+
+        // 2. Establish authoritative F3d runtime degradation through HostStoreDisk::sync_cost_estimator.
+        disk.tier.cache.set_runtime_degraded(true);
+        disk.sync_cost_estimator();
+        assert!(shared.is_storage_degraded());
+        assert!(evict.is_storage_degraded());
+        assert_eq!(disk.contention_state(), ContentionState::Degraded);
+
+        // 3. Run Honeycomb restore shadow observation (NVMe read only; no H2D measurement).
+        //    Consumer shadow must NEVER clear authoritative F3d degradation or overwrite measured
+        //    PCIe H2D calibration with 12 GB/s defaults.
+        shadow.record_restore_shadow(sample_bytes, 30.0, 0, 0.0, 30.0, 2048, 2, 16 << 20, 2.0e9);
+        assert!(
+            shared.is_storage_degraded(),
+            "Honeycomb record_restore_shadow must not clear authoritative F3d storage_degraded"
+        );
+        assert!(
+            evict.is_storage_degraded(),
+            "MoeEvictController must continue observing F3d storage_degraded after Honeycomb restore"
+        );
+        assert_eq!(
+            disk.contention_state(),
+            ContentionState::Degraded,
+            "HostStoreDisk must remain Degraded after Honeycomb restore"
+        );
+        let (h2d_after_ms, _, conf_after, _) = shared.estimate_transfer_ms(
+            TransferChannel::HostToDevicePcie,
+            sample_bytes,
+            ContentionState::Idle,
+        );
+        assert!(
+            h2d_after_ms < 2.5,
+            "measured ~24 GiB/s H2D calibration must not be overwritten by 12 GB/s default (before={h2d_before_ms} ms, after={h2d_after_ms} ms, samples={})",
+            conf_after.sample_count
+        );
+    }
+
+    #[test]
+    fn shared_estimator_propagates_f3d_nvme_and_moe_pcie_calibration_into_production_estimates() {
+        use crate::family::mem::moe_evict::{MoeEvictConfig, MoeEvictController};
+        use crate::family::mem::moe_heat::MoeHeatGeometry;
+        use crate::family::mem::resource_cost::{ColdReloadRequest, HardwareClass};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("kv-shared-prod-estimate");
+        let mut disk = open_disk(&root);
+        let shared = SharedResourceCost::shared(HardwareClass::DiscreteCuda);
+        disk.attach_shared_cost(Arc::clone(&shared));
+
+        let geom = MoeHeatGeometry {
+            layers: 4,
+            routed_visits_per_token: 4,
+            experts_per_layer: 16,
+            top_k: 2,
+            expert_bytes: 16 << 20,
+            kv_bytes_per_cell: 4096,
+            cell_granule: 1024,
+        };
+        let mut evict =
+            MoeEvictController::new(geom, MoeEvictConfig::default()).expect("moe_evict controller");
+        evict.attach_shared_cost(Arc::clone(&shared));
+
+        let req = ColdReloadRequest {
+            transfer_bytes: 16 << 20,
+            backing_is_nvme: true,
+            async_overlapped: false,
+            contention: ContentionState::Idle,
+        };
+        let before_nvme = evict.estimate_cold_reload(req, 0.0);
+
+        // Record a slow ~160 MB/s NVMe read calibration on HostStoreDisk and sync to shared.
+        disk.ewma_read_bytes_per_ms = Some(160_000.0);
+        disk.sync_cost_estimator();
+
+        let after_nvme = evict.estimate_cold_reload(req, 0.0);
+        assert!(
+            after_nvme.expected_latency_ms > before_nvme.expected_latency_ms * 3.0
+                && after_nvme.expected_latency_ms > 80.0,
+            "MoeEvictController production cold-reload estimate must consume F3d slow-NVMe shared calibration: before={} ms, after={} ms",
+            before_nvme.expected_latency_ms,
+            after_nvme.expected_latency_ms
+        );
+
+        // Reverse direction: slow PCIe H2D sample from MoeEvictController changes shared H2D estimate.
+        let pcie_bytes = 16u64 << 20;
+        let (pcie_before_ms, _, _, _) = shared.estimate_transfer_ms(
+            TransferChannel::HostToDevicePcie,
+            pcie_bytes,
+            ContentionState::Idle,
+        );
+        // 16 MiB in 16 ms ~= 1.0 GiB/s (much slower than discrete prior).
+        evict.record_pcie_bandwidth_sample(pcie_bytes, 16_000);
+        let (pcie_after_ms, _, conf_after, _) = shared.estimate_transfer_ms(
+            TransferChannel::HostToDevicePcie,
+            pcie_bytes,
+            ContentionState::Idle,
+        );
+        assert!(
+            conf_after.sample_count >= 1 && pcie_after_ms > pcie_before_ms * 3.0,
+            "shared H2D production estimate must reflect MoeEvictController PCIe sample: before={pcie_before_ms} ms, after={pcie_after_ms} ms"
         );
     }
 }
