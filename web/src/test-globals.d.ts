@@ -7,13 +7,6 @@
 /** Node's `setImmediate`: runs its function in a task of its own, once the microtasks are done. */
 declare function setImmediate(run: () => void): void;
 
-declare module "node:async_hooks" {
-  export class AsyncLocalStorage<T> {
-    getStore(): T | undefined;
-    run<R>(store: T, callback: () => R): R;
-  }
-}
-
 declare module "node:test" {
   export function test(name: string, fn: () => void | Promise<void>): void;
   export function test(name: string, options: { timeout?: number }, fn: () => void | Promise<void>): void;

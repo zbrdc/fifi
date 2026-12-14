@@ -1,5 +1,4 @@
 import { test } from "node:test";
-import { AsyncLocalStorage } from "node:async_hooks";
 import { deepStrictEqual, ok, strictEqual, throws } from "node:assert";
 import { ChatState, type ChatStorage, type Opened } from "./chatstate.js";
 import { newChatRecord, newUiMessage, type ChatRecord } from "./store.js";
@@ -21,8 +20,17 @@ interface Op {
 }
 
 /** Which list request a storage read belongs to, even when the model makes the call after a
- *  turn of its own or on a timer: the context of the request follows its asynchronous work. */
-const listContext = new AsyncLocalStorage<number>();
+ *  turn of its own or on a timer: the context of the request follows its asynchronous work.
+ *  The test reads Node's context store at run time, so no test-only module declaration enters
+ *  the app's type checking. */
+interface ListContext<T> {
+  getStore(): T | undefined;
+  run<R>(store: T, callback: () => R): R;
+}
+const AsyncLocalStorageClass = (globalThis as unknown as {
+  process: { getBuiltinModule(name: string): { AsyncLocalStorage: new () => ListContext<number> } };
+}).process.getBuiltinModule("node:async_hooks").AsyncLocalStorage;
+const listContext: ListContext<number> = new AsyncLocalStorageClass();
 
 const clone = <T>(value: T): T => structuredClone(value);
 
@@ -242,7 +250,11 @@ let virtualTasks: VirtualTask[] = [];
 
 function addVirtualTask(run: () => void, ms = 0): number {
   const id = virtualNext++;
-  virtualTasks.push({ id, due: virtualNow + Math.max(0, Number(ms) || 0), run, cleared: false });
+  // A timer callback runs in the asynchronous context of the code that set it, as Node's
+  // timers do: a conforming model may call storage.listChats() directly inside a callback.
+  const store = listContext.getStore();
+  const inContext = store === undefined ? run : () => listContext.run(store, run);
+  virtualTasks.push({ id, due: virtualNow + Math.max(0, Number(ms) || 0), run: inContext, cleared: false });
   return id;
 }
 
@@ -267,6 +279,9 @@ function uninstallVirtualClock(): void {
   globalTimers.setImmediate = realSetImmediate;
   globalTimers.clearImmediate = realClearImmediate;
 }
+
+/** Whether any task on the harness's clock is still waiting. */
+const hasVirtualTasks = (): boolean => virtualTasks.some((task) => !task.cleared);
 
 /** Runs the next task of the harness's clock, if one is waiting, and says whether it ran one. */
 function runNextTask(): boolean {
@@ -320,6 +335,39 @@ const flush = async (): Promise<void> => {
   for (let tick = 0; tick < 8; tick += 1) await Promise.resolve();
 };
 
+/** Waits for an answer the model gave, driving the harness's clock while it is awaited: a
+ *  conforming model may resolve an answer through a finite timer. An answer that is still
+ *  wanted when no task is left was not given. */
+async function answered<T>(promise: Promise<T>): Promise<T> {
+  let done = false;
+  let failed = false;
+  let value: T | undefined;
+  let failure: unknown;
+  promise.then(
+    (result) => {
+      done = true;
+      value = result;
+    },
+    (err) => {
+      done = true;
+      failed = true;
+      failure = err;
+    }
+  );
+  for (;;) {
+    await flush();
+    if (done) {
+      if (failed) throw failure;
+      return value as T;
+    }
+    if (runNextTask()) {
+      await flush();
+      continue;
+    }
+    throw new Error("an answer the model owed was not given and no task was left");
+  }
+}
+
 /** Lets everything that is waiting run — the model's microtasks and the harness's timers, with
  *  no wall-clock bound — until no model call is under way and no timer is left, or until the
  *  model is waiting for a storage operation the test is holding. A model call that has no
@@ -351,8 +399,6 @@ function at(storage: FakeStorage, index: number): Op {
  *  timer is left that could make another operation, so a mismatch is final. */
 async function kinds(storage: FakeStorage, expected: Op["kind"][]): Promise<void> {
   for (;;) {
-    const open = storage.open.map((op) => op.kind);
-    if (open.length === expected.length && open.every((kind, index) => kind === expected[index])) return;
     const before = seen;
     await flush();
     if (runNextTask()) {
@@ -413,7 +459,7 @@ async function run(
   wait: () => Promise<void> = drain,
   patient = true
 ): Promise<void> {
-  for (let ended = 0; ended < 100000; ended += 1) {
+  for (;;) {
     const next = storage.releasable().find((op) => !keep(op));
     if (next !== undefined) {
       next.settle(typeof outcome === "function" ? outcome(next) : outcome);
@@ -427,7 +473,6 @@ async function run(
     if (seen !== before) continue;
     return;
   }
-  throw new Error("storage operations did not come to an end");
 }
 
 function chat(id: string, text: string): ChatRecord {
@@ -464,13 +509,13 @@ tests("a save has landed only when its transaction has committed, and a failed o
   const listing = w.state.list();
   await drain();
   await end(w.storage, "list", "ok");
-  const listed = await listing;
+  const listed = await answered(listing);
   strictEqual(listed.stored, true);
   strictEqual(listed.chats[0], a);
   // What the put stored is the record as it was when the put was made.
   a.messages.push(newUiMessage("assistant", "written after the put was made"));
   await ends(w.storage, 0, "ok");
-  await saving;
+  await answered(saving);
   strictEqual(w.state.heldRecord("a"), undefined);
   deepStrictEqual(texts(w.storage.rows.get("a")), ["one"]);
   // A failed save leaves the record with the page and says so.
@@ -478,7 +523,7 @@ tests("a save has landed only when its transaction has committed, and a failed o
   const failing = w.state.save(b);
   await drain();
   await ends(w.storage, 0, "fail");
-  await failing;
+  await answered(failing);
   deepStrictEqual(w.notices, ["Could not save this chat: storage failed"]);
   strictEqual(w.state.heldRecord("b"), b);
   deepStrictEqual(w.storage.problems, []);
@@ -504,7 +549,7 @@ tests("the saves of one chat run one after the other, and a read takes its turn 
   const read = w.storage.log.find((entry) => entry.kind === "get")!.result as ChatRecord;
   deepStrictEqual(texts(read), ["two"]);
   // The open shows the record of the third save, which is ahead of storage.
-  const opened = await opening;
+  const opened = await answered(opening);
   if (opened.kind !== "show") throw new Error("the chat was not shown: " + opened.kind);
   strictEqual(opened.record, three);
   await run(w.storage);
@@ -551,8 +596,8 @@ tests("a write of a record does not release it while a later save of the same re
   await run(w.storage);
   deepStrictEqual(texts(w.storage.rows.get("a")!), ["one", "two"]);
   strictEqual(w.state.heldRecord("a"), undefined);
-  await first;
-  await second;
+  await answered(first);
+  await answered(second);
 });
 
 tests("a write of a record releases it although a save of it that a delete has cancelled is still to come", async (w) => {
@@ -583,9 +628,9 @@ tests("a write of a record releases it although a save of it that a delete has c
   await drain();
   strictEqual(w.state.heldRecord("a"), undefined);
   await ends(w.storage, 0, "fail");
-  strictEqual(await deleting, false);
-  await first;
-  await second;
+  strictEqual(await answered(deleting), false);
+  await answered(first);
+  await answered(second);
   deepStrictEqual(texts(w.storage.rows.get("a")!), ["one"]);
 });
 
@@ -608,15 +653,15 @@ tests("a list that started while a record was held shows it under a title asked 
   await drain();
   await kinds(w.storage, ["list", "delete"]);
   await ends(w.storage, 1, "fail");
-  strictEqual(await deleting, false);
-  await renaming;
+  strictEqual(await answered(deleting), false);
+  await answered(renaming);
   // The rename was not written, and the page is told so.
   strictEqual(w.storage.rows.get("a")!.title, "chat a");
   deepStrictEqual(w.notices, ["Could not delete this chat: storage failed", RENAME_KEPT]);
   // The list answers: it kept the record it held when it started, and shows it under the title
   // the rename gave, though that rename was asked for after the read started.
   await ends(w.storage, 0, "ok");
-  const listed = await listing;
+  const listed = await answered(listing);
   strictEqual(listed.stored, true);
   deepStrictEqual(listed.chats.map((record) => record.id), ["a"]);
   strictEqual(listed.chats[0], a);
@@ -658,8 +703,8 @@ tests("a save asked for before a rename puts the new title when its turn comes a
   await drain();
   await kinds(w.storage, []);
   strictEqual(w.state.heldRecord("a"), undefined);
-  await opening;
-  await renaming;
+  await answered(opening);
+  await answered(renaming);
   deepStrictEqual(w.storage.problems, []);
 });
 
@@ -683,12 +728,12 @@ tests("a rename that a delete cancelled tells the page only once the delete has 
   strictEqual(ended, false);
   // The delete succeeds: the chat is gone, and there is nothing left to tell the page about.
   await ends(w.storage, 0, "ok");
-  strictEqual(await deleting, true);
-  await renaming;
+  strictEqual(await answered(deleting), true);
+  await answered(renaming);
   strictEqual(ended, true);
   deepStrictEqual(w.notices, []);
   strictEqual(w.storage.rows.get("a"), undefined);
-  await opening;
+  await answered(opening);
   deepStrictEqual(w.storage.problems, []);
 });
 
@@ -699,8 +744,8 @@ tests("a record handed to a generation after a rename that was not written is sh
   const renaming = w.state.rename("a", "New title");
   await drain();
   await ends(w.storage, 0, "fail");
-  strictEqual(await deleting, false);
-  await renaming;
+  strictEqual(await answered(deleting), false);
+  await answered(renaming);
   deepStrictEqual(w.notices, ["Could not delete this chat: storage failed", RENAME_KEPT]);
   // The page hands the model a record it made before the rename was asked for.
   const stale = chat("a", "one");
@@ -709,11 +754,11 @@ tests("a record handed to a generation after a rename that was not written is sh
   const opening = w.state.open("a");
   const listing = w.state.list();
   await run(w.storage);
-  const opened = await opening;
+  const opened = await answered(opening);
   if (opened.kind !== "show") throw new Error("the chat was not shown: " + opened.kind);
   strictEqual(opened.record, stale);
   strictEqual(opened.record?.title, "New title");
-  const listed = await listing;
+  const listed = await answered(listing);
   strictEqual(listed.chats[0], stale);
   strictEqual(listed.chats[0]?.title, "New title");
   w.state.runEnded(stale);
@@ -727,8 +772,8 @@ tests("a later choice is not replaced by an older read", async (w) => {
   const second = w.state.open("b");
   await drain();
   await run(w.storage);
-  deepStrictEqual(await first, { kind: "ignored" });
-  const opened = await second;
+  deepStrictEqual(await answered(first), { kind: "ignored" });
+  const opened = await answered(second);
   if (opened.kind !== "show") throw new Error("the chat was not shown: " + opened.kind);
   strictEqual(opened.record?.id, "b");
   // A new chat is a choice too.
@@ -736,7 +781,7 @@ tests("a later choice is not replaced by an older read", async (w) => {
   await drain();
   w.state.leave();
   await run(w.storage);
-  deepStrictEqual(await third, { kind: "ignored" });
+  deepStrictEqual(await answered(third), { kind: "ignored" });
 });
 
 tests("a chat whose deletion is waiting is not opened, before or after its read", async (w) => {
@@ -751,8 +796,8 @@ tests("a chat whose deletion is waiting is not opened, before or after its read"
   deepStrictEqual(await w.state.open("a"), { kind: "ignored" });
   await kinds(w.storage, ["get"]);
   await run(w.storage);
-  deepStrictEqual(await opening, { kind: "ignored" });
-  strictEqual(await deleting, true);
+  deepStrictEqual(await answered(opening), { kind: "ignored" });
+  strictEqual(await answered(deleting), true);
   ok(!w.storage.rows.has("a"));
 });
 
@@ -771,18 +816,18 @@ tests("a failed delete keeps what the save it skipped was carrying", async (w) =
   deepStrictEqual(w.storage.rows.get("a"), first);
   strictEqual(w.state.heldRecord("a"), second);
   await ends(w.storage, 0, "fail");
-  strictEqual(await deleting, false);
+  strictEqual(await answered(deleting), false);
   deepStrictEqual(w.notices, ["Could not delete this chat: storage failed"]);
   ok(!w.state.isDead("a"));
   // The newest record is what the list and a reopened chat show.
   const listing = w.state.list();
   await drain();
   await run(w.storage);
-  strictEqual((await listing).chats[0], second);
+  strictEqual((await answered(listing)).chats[0], second);
   const opening = w.state.open("a");
   await drain();
   await run(w.storage);
-  const opened = await opening;
+  const opened = await answered(opening);
   if (opened.kind !== "show") throw new Error("the chat was not shown: " + opened.kind);
   strictEqual(opened.record, second);
   deepStrictEqual(w.storage.problems, []);
@@ -795,7 +840,7 @@ tests("a delete that succeeds leaves nothing, whatever ends afterwards", async (
   const deleting = w.state.deleteChat("a");
   await drain();
   await run(w.storage);
-  strictEqual(await deleting, true);
+  strictEqual(await answered(deleting), true);
   ok(!w.storage.rows.has("a"));
   strictEqual(w.state.heldRecord("a"), undefined);
   // A generation that ends after the chat is gone leaves nothing behind.
@@ -810,7 +855,7 @@ tests("a delete that succeeds leaves nothing, whatever ends afterwards", async (
   const listing = w.state.list();
   await drain();
   await run(w.storage);
-  deepStrictEqual((await listing).chats, []);
+  deepStrictEqual((await answered(listing)).chats, []);
   deepStrictEqual(await w.state.open("a"), { kind: "ignored" });
   deepStrictEqual(w.storage.problems, []);
 });
@@ -823,14 +868,14 @@ tests("a delete that succeeds while the chat is still generating holds nothing o
   const deleting = w.state.deleteChat("a");
   await drain();
   await run(w.storage);
-  strictEqual(await deleting, true);
+  strictEqual(await answered(deleting), true);
   ok(!w.storage.rows.has("a"));
   // The generation has not ended yet: the chat is gone, and nothing of it is held.
   strictEqual(w.state.heldRecord("a"), undefined);
   const listing = w.state.list();
   await drain();
   await run(w.storage);
-  deepStrictEqual((await listing).chats, []);
+  deepStrictEqual((await answered(listing)).chats, []);
   // The generation ends afterwards, and its record is saved: nothing is written or held.
   w.state.save(a);
   w.state.runEnded(a);
@@ -849,8 +894,8 @@ tests("a list read that took its copy before a delete was asked for does not bri
   const deleting = w.state.deleteChat("a");
   await drain();
   await run(w.storage);
-  strictEqual(await deleting, true);
-  const listed = await listing;
+  strictEqual(await answered(deleting), true);
+  const listed = await answered(listing);
   strictEqual(listed.stored, true);
   deepStrictEqual(listed.chats, []);
 });
@@ -861,7 +906,7 @@ tests("a list read keeps a record released while it was in flight; a failed read
   const listing = w.state.list();
   await drain();
   await run(w.storage);
-  const listed = await listing;
+  const listed = await answered(listing);
   strictEqual(listed.stored, true);
   strictEqual(listed.chats[0], a);
   // A read that fails says nothing about storage: a released record cannot be opened, so it
@@ -869,7 +914,7 @@ tests("a list read keeps a record released while it was in flight; a failed read
   const failing = w.state.list();
   await drain();
   await end(w.storage, "list", "fail");
-  const failed = await failing;
+  const failed = await answered(failing);
   strictEqual(failed.stored, false);
   deepStrictEqual(failed.chats, []);
   // What the page holds is offered.
@@ -878,7 +923,7 @@ tests("a list read keeps a record released while it was in flight; a failed read
   const failingAgain = w.state.list();
   await drain();
   await end(w.storage, "list", "fail");
-  const held = await failingAgain;
+  const held = await answered(failingAgain);
   strictEqual(held.stored, false);
   strictEqual(held.chats[0], b);
   await run(w.storage);
@@ -890,13 +935,13 @@ tests("a generation's own record is what the list and a reopened chat show, and 
   const listing = w.state.list();
   await drain();
   await run(w.storage);
-  const listed = await listing;
+  const listed = await answered(listing);
   strictEqual(listed.stored, true);
   strictEqual(listed.chats[0], a);
   const opening = w.state.open("a");
   await drain();
   await run(w.storage);
-  const opened = await opening;
+  const opened = await answered(opening);
   if (opened.kind !== "show") throw new Error("the chat was not shown: " + opened.kind);
   strictEqual(opened.record, a);
   // The generation ends without a save of its record: the page keeps it.
@@ -923,12 +968,12 @@ tests("a delete that fails while a chat is generating keeps the reply the genera
   await drain();
   await kinds(w.storage, ["delete"]);
   await ends(w.storage, 0, "fail");
-  strictEqual(await deleting, false);
+  strictEqual(await answered(deleting), false);
   strictEqual(w.state.heldRecord("a"), a);
   const opening = w.state.open("a");
   await drain();
   await run(w.storage);
-  const opened = await opening;
+  const opened = await answered(opening);
   if (opened.kind !== "show") throw new Error("the chat was not shown: " + opened.kind);
   strictEqual(opened.record, a);
   ok(texts(opened.record).includes("the reply so far"));
@@ -947,14 +992,14 @@ tests("a delete that fails keeps what a generation produced when it ended during
   await drain();
   await kinds(w.storage, ["delete"]);
   await ends(w.storage, 0, "fail");
-  strictEqual(await deleting, false);
+  strictEqual(await answered(deleting), false);
   ok(!w.state.isDead("a"));
   // The chat is whole again, and the reply the generation had produced is still with the page.
   strictEqual(w.state.heldRecord("a"), a);
   const opening = w.state.open("a");
   await drain();
   await run(w.storage);
-  const opened = await opening;
+  const opened = await answered(opening);
   if (opened.kind !== "show") throw new Error("the chat was not shown: " + opened.kind);
   strictEqual(opened.record, a);
   ok(texts(opened.record).includes("the reply so far"));
@@ -989,7 +1034,7 @@ tests("a generation that ends without a save keeps what it produced when an olde
   const opening = w.state.open("a");
   await drain();
   await run(w.storage);
-  const opened = await opening;
+  const opened = await answered(opening);
   if (opened.kind !== "show") throw new Error("the chat was not shown: " + opened.kind);
   strictEqual(opened.record, a);
   ok(texts(opened.record).includes("the rest"));
@@ -1026,7 +1071,7 @@ tests("a save asked for before a generation ends, that storage has not been give
   ok(texts(w.storage.rows.get("a")).includes("the reply"));
   strictEqual(w.state.heldRecord("a"), undefined);
   // The open's read came back while the record was still the page's: that is what it showed.
-  const opened = await opening;
+  const opened = await answered(opening);
   if (opened.kind !== "show") throw new Error("the chat was not shown: " + opened.kind);
   strictEqual(opened.record, a);
   deepStrictEqual(w.storage.problems, []);
@@ -1063,7 +1108,7 @@ tests("a save of another record of the chat, that storage has not been given yet
   await run(w.storage);
   ok(texts(w.storage.rows.get("a")).includes("the reply"));
   strictEqual(w.state.heldRecord("a"), undefined);
-  await opening;
+  await answered(opening);
   deepStrictEqual(w.storage.problems, []);
 });
 
@@ -1087,7 +1132,7 @@ tests("a delete that fails keeps the record a generation of another record of th
   // The waiting save takes its turn while the chat is being deleted: it is not written.
   await kinds(w.storage, ["delete"]);
   await ends(w.storage, 0, "fail");
-  strictEqual(await deleting, false);
+  strictEqual(await answered(deleting), false);
   // The chat is whole again, and the reply the generation had produced is still with the page.
   strictEqual(w.state.heldRecord("a"), b);
   const reopening = w.state.open("a");
@@ -1097,7 +1142,7 @@ tests("a delete that fails keeps the record a generation of another record of th
   if (opened.kind !== "show") throw new Error("the chat was not shown: " + opened.kind);
   strictEqual(opened.record, b);
   ok(texts(opened.record).includes("the reply"));
-  await opening;
+  await answered(opening);
   deepStrictEqual(w.storage.problems, []);
 });
 
@@ -1111,9 +1156,9 @@ tests("a chat whose deletion is waiting, or done, takes no new generation", asyn
   strictEqual(w.state.heldRecord("a"), undefined);
   const opening = w.state.open("a");
   await drain();
-  deepStrictEqual(await opening, { kind: "ignored" });
+  deepStrictEqual(await answered(opening), { kind: "ignored" });
   await ends(w.storage, 0, "fail");
-  strictEqual(await deleting, false);
+  strictEqual(await answered(deleting), false);
   // The delete failed: the chat is whole, and a generation of it is held as any other.
   w.state.runStarted(a);
   strictEqual(w.state.heldRecord("a"), a);
@@ -1127,7 +1172,7 @@ tests("a chat whose deletion is waiting, or done, takes no new generation", asyn
   const again = w.state.deleteChat("a");
   await drain();
   await run(w.storage);
-  strictEqual(await again, true);
+  strictEqual(await answered(again), true);
   w.state.runStarted(a);
   strictEqual(w.state.heldRecord("a"), undefined);
   w.state.runEnded(a);
@@ -1135,7 +1180,7 @@ tests("a chat whose deletion is waiting, or done, takes no new generation", asyn
   const listing = w.state.list();
   await drain();
   await run(w.storage);
-  deepStrictEqual((await listing).chats, []);
+  deepStrictEqual((await answered(listing)).chats, []);
   deepStrictEqual(await w.state.open("a"), { kind: "ignored" });
   deepStrictEqual(w.storage.problems, []);
 });
@@ -1147,7 +1192,7 @@ tests("a rename takes its turn among the chat's saves, and a chat that is being 
   await drain();
   await kinds(w.storage, ["put"]);
   await run(w.storage);
-  await renaming;
+  await answered(renaming);
   strictEqual(w.storage.rows.get("a")!.title, "New title");
   strictEqual(a.title, "New title");
   deepStrictEqual(texts(w.storage.rows.get("a")), ["one"]);
@@ -1156,7 +1201,7 @@ tests("a rename takes its turn among the chat's saves, and a chat that is being 
   const renamingB = w.state.rename("b", "Only here");
   await drain();
   await run(w.storage);
-  await renamingB;
+  await answered(renamingB);
   ok(!w.storage.rows.has("b"));
   w.state.save(b);
   await drain();
@@ -1171,7 +1216,7 @@ tests("a rename takes its turn among the chat's saves, and a chat that is being 
   await drain();
   await kinds(w.storage, ["update"]);
   await run(w.storage);
-  await renamingD;
+  await answered(renamingD);
   strictEqual(await deletingD, true);
   ok(!w.storage.rows.has("d"));
   // A rename asked for while the delete waits is not made.
@@ -1183,8 +1228,8 @@ tests("a rename takes its turn among the chat's saves, and a chat that is being 
   await drain();
   await kinds(w.storage, ["delete"]);
   await run(w.storage);
-  await late;
-  strictEqual(await deleting, true);
+  await answered(late);
+  strictEqual(await answered(deleting), true);
   ok(!w.storage.rows.has("c"));
   deepStrictEqual(w.storage.problems, []);
 });
@@ -1220,7 +1265,7 @@ tests("a generation of the record a waiting save was started for takes the place
   // The waiting save wrote the record as the second generation left it, and nothing is held.
   ok(texts(w.storage.rows.get("a")).includes("from the second generation"));
   strictEqual(w.state.heldRecord("a"), undefined);
-  await opening;
+  await answered(opening);
   deepStrictEqual(w.storage.problems, []);
 });
 
@@ -1242,8 +1287,8 @@ tests("a rename that a delete cancelled leaves its title with the page: the list
   await drain();
   await kinds(w.storage, ["delete"]);
   await ends(w.storage, 0, "fail");
-  await renaming;
-  strictEqual(await deleting, false);
+  await answered(renaming);
+  strictEqual(await answered(deleting), false);
   ok(!w.state.isDead("a"));
   strictEqual(w.storage.rows.get("a")!.title, "chat a");
   // The rename was not written, and the page is told so once the delete has ended.
@@ -1253,7 +1298,7 @@ tests("a rename that a delete cancelled leaves its title with the page: the list
   const listing = w.state.list();
   await drain();
   await run(w.storage);
-  const listed = await listing;
+  const listed = await answered(listing);
   strictEqual(listed.stored, true);
   strictEqual(listed.chats[0]!.title, "New title");
   const reopening = w.state.open("a");
@@ -1268,7 +1313,7 @@ tests("a rename that a delete cancelled leaves its title with the page: the list
   await drain();
   await run(w.storage);
   strictEqual(w.storage.rows.get("a")!.title, "New title");
-  await opening;
+  await answered(opening);
   deepStrictEqual(w.storage.problems, []);
 });
 
@@ -1504,6 +1549,7 @@ class Scenario {
       if (op.kind === "update") this.writtenRename.set(op, turn as Rename);
     };
     this.storage.onEnded = (op, entry) => {
+      const turn = op.id === null ? undefined : (this.turns.get(op.id) ?? []).find((candidate) => candidate.op === op);
       if (entry.result === "failed") {
         // Every operation that fails is told to the page, and the page is told in the order
         // they failed: this before what the turn that was waiting for it tells it.
@@ -1511,7 +1557,29 @@ class Scenario {
         else if (entry.kind === "delete") this.expectedNotices.push("Could not delete this chat: storage failed");
         else if (entry.kind === "update") this.expectedNotices.push("Could not rename this chat: storage failed");
       }
-      const turn = op.id === null ? undefined : (this.turns.get(op.id) ?? []).find((candidate) => candidate.op === op);
+      if (entry.kind === "update" && turn !== undefined) {
+        // The update asked for the title of the rename whose turn had come, whether storage
+        // wrote it, found no row, or failed: the recorded change is asked what title it would
+        // write, so an update carrying an earlier rename's title cannot be taken for another's.
+        const rename = this.writtenRename.get(op);
+        if (rename !== undefined) {
+          const row = entry.result !== "failed" ? (entry.result as ChatRecord | undefined) : undefined;
+          if (row !== undefined) {
+            if (row.title !== rename.title) this.storage.problems.push("an update wrote another title than the one of the rename whose turn had come: " + entry.id);
+            rename.landed = true;
+          } else if (op.change === undefined) {
+            this.storage.problems.push("an update carried no change whose title could be told: " + entry.id);
+          } else {
+            try {
+              const asked = op.change(clone(chat(entry.id as string, "probe")));
+              if (asked.title !== rename.title) this.storage.problems.push("an update asked storage for another title than the one of the rename whose turn had come: " + entry.id);
+            } catch {
+              this.storage.problems.push("an update failed when asked what title it would write: " + entry.id);
+            }
+          }
+          if (entry.result !== "failed") rename.endedAt = ++this.ended;
+        }
+      }
       if (entry.result !== "failed" && entry.kind === "update" && turn !== undefined && entry.result === undefined) {
         // Storage has no copy of the chat: the title was not written, and the page is told so
         // before anything the turn that was waiting for this one says.
@@ -1548,30 +1616,6 @@ class Scenario {
         const handed = this.handed.get(entry.id as string);
         const toCome = (this.tickets.get(entry.id as string) ?? []).some((ticket) => ticket !== write.ticket && ticket.obj === write.ticket.obj && !ticket.ended && !ticket.skipped);
         if (handed !== undefined && handed.obj === write.ticket.obj && write.number > handed.after && !toCome) this.handed.delete(entry.id as string);
-        return;
-      }
-      if (entry.kind === "update") {
-        const rename = this.writtenRename.get(op);
-        if (rename === undefined) return;
-        // The update asked for the title of the rename whose turn had come. When storage had
-        // no row, nothing was returned to tell the title from, so the change itself is asked
-        // what title it would write to a stored record of the chat: a no-op update for an
-        // earlier rename cannot pass for the later one's.
-        const row = entry.result as ChatRecord | undefined;
-        if (row !== undefined) {
-          if (row.title !== rename.title) this.storage.problems.push("an update wrote another title than the one of the rename whose turn had come: " + entry.id);
-          rename.landed = true;
-        } else if (op.change === undefined) {
-          this.storage.problems.push("an update for a chat storage has no copy of carried no change: " + entry.id);
-        } else {
-          try {
-            const asked = op.change(clone(chat(entry.id as string, "probe")));
-            if (asked.title !== rename.title) this.storage.problems.push("an update asked storage for another title than the one of the rename whose turn had come, though storage has no copy: " + entry.id);
-          } catch {
-            this.storage.problems.push("an update for a chat storage has no copy of failed when asked what it would write: " + entry.id);
-          }
-        }
-        rename.endedAt = ++this.ended;
         return;
       }
       if (entry.kind !== "delete" || entry.id === null) return;
@@ -1686,7 +1730,7 @@ class Scenario {
     for (;;) {
       if (this.failure !== null) throw this.failure;
       const owed = this.owed();
-      if (this.pending === 0 && this.storage.open.length === 0 && owed === undefined) return;
+      if (this.pending === 0 && this.storage.open.length === 0 && owed === undefined && !hasVirtualTasks()) return;
       const before = seen;
       await run(
         this.storage,
@@ -1703,7 +1747,7 @@ class Scenario {
         continue;
       }
       const nowOwed = this.owed();
-      if (this.pending === 0 && this.storage.open.length === 0 && nowOwed === undefined) return;
+      if (this.pending === 0 && this.storage.open.length === 0 && nowOwed === undefined && !hasVirtualTasks()) return;
       throw new Error(
         "the model left something unanswered" +
           (nowOwed === undefined ? "" : ": the operation of a " + nowOwed.turn.kind + " whose turn had come, for " + nowOwed.id)
@@ -2356,10 +2400,10 @@ tests("a rename whose title a later rename has replaced writes nothing: only the
   await run(w.storage);
   deepStrictEqual(updateTitles(w.storage), ["Second"]);
   strictEqual(w.storage.rows.get("a")?.title, "Second");
-  await first;
-  await second;
-  await saving;
-  await opening;
+  await answered(first);
+  await answered(second);
+  await answered(saving);
+  await answered(opening);
   deepStrictEqual(w.notices, []);
   deepStrictEqual(w.storage.problems, []);
 });
@@ -2390,10 +2434,10 @@ tests("a rename whose title a later rename has replaced does not leave the older
   strictEqual(w.storage.rows.get("a")?.title, "Second");
   strictEqual(w.storage.log.filter((entry) => entry.kind === "update").length, 1);
   deepStrictEqual(updateTitles(w.storage), []);
-  await first;
-  await second;
-  await saving;
-  await opening;
+  await answered(first);
+  await answered(second);
+  await answered(saving);
+  await answered(opening);
   deepStrictEqual(w.notices, ["Could not rename this chat: storage failed"]);
   deepStrictEqual(w.storage.problems, []);
 });
@@ -2414,9 +2458,9 @@ tests("a second request to delete a chat whose deletion is under way is that del
   await ends(w.storage, 0, "fail");
   await drain();
   await kinds(w.storage, []);
-  strictEqual(await deleting, false);
-  strictEqual(await again, false);
-  await renaming;
+  strictEqual(await answered(deleting), false);
+  strictEqual(await answered(again), false);
+  await answered(renaming);
   deepStrictEqual(w.notices, ["Could not delete this chat: storage failed", RENAME_KEPT]);
   ok(!w.state.isDead("a"));
   deepStrictEqual(w.storage.problems, []);
@@ -2438,9 +2482,9 @@ tests("a second request to delete a chat whose deletion succeeds is that deletio
   await ends(w.storage, 0, "ok");
   await drain();
   await kinds(w.storage, []);
-  strictEqual(await deleting, true);
-  strictEqual(await again, true);
-  await renaming;
+  strictEqual(await answered(deleting), true);
+  strictEqual(await answered(again), true);
+  await answered(renaming);
   deepStrictEqual(w.notices, []);
   ok(w.state.isDead("a"));
   strictEqual(w.storage.rows.get("a"), undefined);
@@ -2491,12 +2535,12 @@ for (const delay of [false, true]) {
       await ends(w.storage, 0, "ok");
       await drain();
       await kinds(w.storage, []);
-      await askedAgain;
-      strictEqual(await first, false);
-      strictEqual(await second, true);
-      await renaming;
-      await Promise.all(saves);
-      await opening;
+      await answered(askedAgain);
+      strictEqual(await answered(first), false);
+      strictEqual(await answered(second!), true);
+      await answered(renaming);
+      await answered(Promise.all(saves));
+      await answered(opening);
       // The first deletion failed, so the rename is told of although the second took the chat.
       deepStrictEqual(w.notices, ["Could not delete this chat: storage failed", RENAME_KEPT]);
       strictEqual(w.storage.rows.get("a"), undefined);
@@ -2524,7 +2568,7 @@ tests("a rename whose title a later rename asked for again before its turn is re
   await ends(w.storage, 0, "ok");
   await drain();
   await kinds(w.storage, []);
-  await Promise.all([opening, first, second, third]);
+  await answered(Promise.all([opening, first, second, third]));
   strictEqual(w.storage.rows.get("a")?.title, "A");
   deepStrictEqual(w.notices, []);
   deepStrictEqual(w.storage.problems, []);
@@ -2547,7 +2591,7 @@ tests("a rename of a chat storage has no copy of is told of once, however many r
   await ends(w.storage, 0, "ok");
   await drain();
   await kinds(w.storage, []);
-  await Promise.all([opening, first, second, third]);
+  await answered(Promise.all([opening, first, second, third]));
   strictEqual(w.storage.rows.get("a"), undefined);
   deepStrictEqual(w.notices, [RENAME_MISSING]);
   deepStrictEqual(w.storage.problems, []);
@@ -2560,7 +2604,7 @@ tests("a rename of a chat that storage has no copy of says that the title was no
   await drain();
   await kinds(w.storage, ["update"]);
   await ends(w.storage, 0, "ok");
-  await renaming;
+  await answered(renaming);
   strictEqual(w.storage.rows.get("a"), undefined);
   deepStrictEqual(w.notices, [RENAME_MISSING]);
   // The title is kept with the page, and the chat's next save puts it.
@@ -2568,7 +2612,7 @@ tests("a rename of a chat that storage has no copy of says that the title was no
   await drain();
   await kinds(w.storage, ["put"]);
   await ends(w.storage, 0, "ok");
-  await saving;
+  await answered(saving);
   strictEqual(w.storage.rows.get("a")?.title, "New title");
   deepStrictEqual(w.notices, [RENAME_MISSING]);
   deepStrictEqual(w.storage.problems, []);
@@ -2739,6 +2783,109 @@ vtest("the seeded oracle does not tell a model that replaces the first of two re
   drive.check();
   deepStrictEqual(scenario.storage.problems, []);
   deepStrictEqual(scenario.notices, [RENAME_MISSING]);
+});
+
+vtest("the seeded oracle tells a model that writes the first of two queued renames' update and omits the second when storage fails it, though storage has no copy of the chat", async () => {
+  const scenario = new Scenario(() => 0.5, (storage, notify) => writesFirstQueuedRenameOnly(storage, notify));
+  const drive = scenario as unknown as Scripted;
+  drive.rename("a");
+  drive.rename("a");
+  await drive.quiesce();
+  // The one update carries the first title while the second rename waits; storage fails it,
+  // so the oracle must still tell that it was not the second rename's update.
+  await kinds(scenario.storage, ["update"]);
+  await ends(scenario.storage, 0, "fail");
+  await drive.quiesce();
+  throws(() => drive.check(), /an update asked storage for another title than the one of the rename whose turn had come/);
+});
+
+/** A model with a fault a conforming one cannot have: it schedules one more list read directly
+ *  on storage as a timer task after its list answer, outside any list request. */
+class ListsAgainOnTimer extends ChatState {
+  constructor(private readonly inner: ChatStorage, tell: (text: string) => void) {
+    super(inner, tell);
+  }
+  override list(): Promise<{ chats: ChatRecord[]; stored: boolean }> {
+    return super.list().then((answer) => {
+      setTimeout(() => {
+        void this.inner.listChats();
+      }, 0);
+      return answer;
+    });
+  }
+}
+
+vtest("the seeded oracle runs a list read a model schedules after its answer before settlement ends", async () => {
+  const scenario = new Scenario(() => 0.5, (storage, notify) => new ListsAgainOnTimer(storage, notify));
+  const drive = scenario as unknown as Scripted;
+  drive.list();
+  await drive.quiesce();
+  await kinds(scenario.storage, ["list"]);
+  await ends(scenario.storage, 0, "ok");
+  let failure: unknown = null;
+  try {
+    await scenario.settle();
+  } catch (err) {
+    failure = err;
+  }
+  ok(failure instanceof Error && /a list read was given without a list request to answer/.test(failure.message), "the list read made on a timer after the answer was not examined: " + String(failure));
+});
+
+/** A conforming model that delays its list read until a timer callback, and calls storage
+ *  listChats directly from that callback. */
+class ListAfterTimer extends ChatState {
+  override list(): Promise<{ chats: ChatRecord[]; stored: boolean }> {
+    return new Promise((resolve, reject) => {
+      setTimeout(() => {
+        super.list().then(resolve, reject);
+      }, 0);
+    });
+  }
+}
+
+vtest("the seeded oracle keeps the list request of a conforming read made directly in a timer callback", async () => {
+  const scenario = new Scenario(() => 0.5, (storage, notify) => new ListAfterTimer(storage, notify));
+  const drive = scenario as unknown as Scripted;
+  drive.save("a");
+  await drive.quiesce();
+  await ends(scenario.storage, 0, "ok");
+  await drive.quiesce();
+  drive.list();
+  await drive.quiesce();
+  await kinds(scenario.storage, ["list"]);
+  await ends(scenario.storage, 0, "ok");
+  await drive.quiesce();
+  await scenario.settle();
+  deepStrictEqual(scenario.storage.problems, []);
+});
+
+vtest("a conforming model that answers through a finite timer is awaited with its timer driven", async () => {
+  reset();
+  const storage = new FakeStorage();
+  const notices: string[] = [];
+  const port: ChatStorage = {
+    getChat: (id) => storage.getChat(id),
+    putChat: (record) => storage.putChat(record),
+    listChats: () => storage.listChats(),
+    updateChat: (id, change) => storage.updateChat(id, change),
+    deleteChat: (id) =>
+      storage.deleteChat(id).then(
+        () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+      ),
+  };
+  const state = watch(new ChatState(port, (text) => notices.push(text)));
+  storage.isDead = (id) => state.isDead(id);
+  const w = { storage, notices, state };
+  await stored(w, chat("a", "one"));
+  const deleting = state.deleteChat("a");
+  await drain();
+  await kinds(storage, ["delete"]);
+  await ends(storage, 0, "ok");
+  // The answer is resolved through a timer the model set after storage answered: awaiting it
+  // directly would leave that timer queued; the helper drives the clock.
+  strictEqual(await answered(deleting), true);
+  deepStrictEqual(notices, []);
+  deepStrictEqual(storage.problems, []);
 });
 
 /** A model with a fault a conforming one cannot have: of two renames asked for together it
