@@ -7420,8 +7420,10 @@ impl ResidencyManager {
         };
 
         let outcome = (|| -> Option<u64> {
-            let mut released = 0u64;
-            for alloc in allocs.iter_mut() {
+            // Every category is decided against the commitment this transaction read, and
+            // nothing is released until the commitment is still the one that was read.
+            let mut plan: Vec<(ResourceCategory, u64)> = Vec::new();
+            for alloc in allocs.iter() {
                 let category = alloc.category();
                 if !report.authorizes_category(category) {
                     continue;
@@ -7440,13 +7442,21 @@ impl ResidencyManager {
                     .unwrap_or(0);
                 let keep = obligation.max(reported_backed);
                 let excess = alloc.backed_bytes().saturating_sub(keep);
-                if excess == 0 {
+                if excess > 0 {
+                    plan.push((category, excess));
+                }
+            }
+            // An eligibility decision taken against an earlier commitment releases nothing at
+            // all, not even the categories already decided.
+            if grant.reservation_version() != version {
+                return None;
+            }
+            let mut released = 0u64;
+            for (category, excess) in plan {
+                let Some(alloc) = allocs.iter_mut().find(|alloc| alloc.category() == category)
+                else {
                     continue;
-                }
-                // An eligibility decision taken against an earlier commitment releases nothing.
-                if grant.reservation_version() != version {
-                    return None;
-                }
+                };
                 released = released.saturating_add(alloc.release_backed(excess));
             }
             Some(released)
