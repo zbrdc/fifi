@@ -2483,14 +2483,15 @@ impl ResidencyManager {
         Ok(true)
     }
 
-    fn finish_failed_load(
+    fn finish_slot_cleanup(
         &self,
         target_id: &str,
-        error: &str,
         predictive_stage: Option<&PredictiveStageReceipt>,
+        wasted_reason: &'static str,
+        finish: impl FnOnce(&mut ManagedSlot),
     ) {
         if let Some(stage) = predictive_stage {
-            self.record_wasted_stage(target_id, stage, "target_spawn_failed");
+            self.record_wasted_stage(target_id, stage, wasted_reason);
         }
         let failed_backing = self
             .retained_backings
@@ -2503,8 +2504,7 @@ impl ResidencyManager {
         let (released_allocs, released_grant) = {
             let mut inner = self.inner.lock().unwrap_or_else(poison);
             if let Some(slot) = inner.slots.iter_mut().find(|s| s.spec.id == target_id) {
-                slot.phase = SlotPhase::Failed(error.to_string());
-                slot.failed_at = Some(Instant::now());
+                finish(slot);
                 (
                     std::mem::take(&mut slot.resident_allocs),
                     slot.worker_grant.take(),
@@ -2517,37 +2517,32 @@ impl ResidencyManager {
         drop(released_grant);
     }
 
+    fn finish_failed_load(
+        &self,
+        target_id: &str,
+        error: &str,
+        predictive_stage: Option<&PredictiveStageReceipt>,
+    ) {
+        self.finish_slot_cleanup(target_id, predictive_stage, "target_spawn_failed", |slot| {
+            slot.phase = SlotPhase::Failed(error.to_string());
+            slot.failed_at = Some(Instant::now());
+        });
+    }
+
     fn finish_capacity_rollback(
         &self,
         target_id: &str,
         predictive_stage: Option<&PredictiveStageReceipt>,
     ) {
-        if let Some(stage) = predictive_stage {
-            self.record_wasted_stage(target_id, stage, "post_load_overshoot_rollback");
-        }
-        let failed_backing = self
-            .retained_backings
-            .lock()
-            .unwrap_or_else(poison)
-            .remove(target_id);
-        if let Some(backing) = failed_backing {
-            let _ = backing.reclaim_under_pressure();
-        }
-        let (released_allocs, released_grant) = {
-            let mut inner = self.inner.lock().unwrap_or_else(poison);
-            if let Some(slot) = inner.slots.iter_mut().find(|s| s.spec.id == target_id) {
+        self.finish_slot_cleanup(
+            target_id,
+            predictive_stage,
+            "post_load_overshoot_rollback",
+            |slot| {
                 slot.phase = SlotPhase::Dormant;
                 slot.failed_at = None;
-                (
-                    std::mem::take(&mut slot.resident_allocs),
-                    slot.worker_grant.take(),
-                )
-            } else {
-                (Vec::new(), None)
-            }
-        };
-        drop(released_allocs);
-        drop(released_grant);
+            },
+        );
     }
 
     /// Gracefully drains and stops every resident worker synchronously on coordinator shutdown.
