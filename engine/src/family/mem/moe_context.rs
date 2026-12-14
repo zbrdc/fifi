@@ -34,8 +34,9 @@ use crate::{
         plan_decision::{PlanDecision, PlanFixity},
         plan_rows::PlanRows,
         tier_budget::{
-            BudgetError, ExpertSize, JointTieredMode, TieredFitInput, TieredFitPlan, VramBudget,
-            VramPlan, joint_tiered_mode_from_env, plan_tiered_banks_and_staging, plan_vram,
+            BudgetError, ExpertSize, JointTieredMode, KvTierPlacement, KvTierSpec, TieredFitInput,
+            TieredFitPlan, VramBudget, VramPlan, joint_tiered_mode_from_env,
+            plan_tiered_banks_and_staging, plan_vram_tiered_kv,
         },
         tiered_classify::{Classified, LengthMismatch, classify_reference},
     },
@@ -542,6 +543,7 @@ pub(crate) struct TierPlan {
     shape: TierShape,
     slots_per_layer: usize,
     vram: VramPlan,
+    kv_placement: KvTierPlacement,
     cold_bytes: u64,
     host_spare: u64,
     store_tier: TierChoice,
@@ -570,6 +572,27 @@ impl TierPlan {
         staging: Option<TierStagingSpec>,
         mode: JointTieredMode,
     ) -> Result<Self, EngError> {
+        Self::new_joint_with_kv_tiers(inputs, staging, mode, KvTierSpec::vram_only())
+    }
+
+    /// Tier-aware physical KV admission alongside routed-expert VRAM/host/disk planning.
+    ///
+    /// Deducts settled Host RAM KV (`kv_placement.host_bytes`) from host headroom before
+    /// selecting the expert store tier (`Inclusive`, `Exclusive`, or `Disk`) so active multi-tier
+    /// KV and pinned expert weights never double-count or overcommit Host RAM.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "tier-aware multi-tier KV admission contract (Slice R3.4)"
+        )
+    )]
+    pub(crate) fn new_joint_with_kv_tiers(
+        inputs: &TierInputs,
+        staging: Option<TierStagingSpec>,
+        mode: JointTieredMode,
+        kv_tiers: KvTierSpec,
+    ) -> Result<Self, EngError> {
         let shape = inputs.shape;
         if shape.top_k == 0 || shape.top_k > shape.experts {
             return Err(refuse_tier(format!(
@@ -582,8 +605,9 @@ impl TierPlan {
             bytes: shape.expert_bytes,
             layers: shape.layers,
         };
-        let mut vram =
-            plan_vram(&inputs.vram, &inputs.kv, &size, min_slots, 0).map_err(budget_error)?;
+        let (mut vram, kv_placement) =
+            plan_vram_tiered_kv(&inputs.vram, &inputs.kv, &size, min_slots, kv_tiers)
+                .map_err(budget_error)?;
         let (slots_per_layer, device_stage) = if let Some(stage) = staging {
             let post_kv_free = vram
                 .bank_bytes
@@ -625,36 +649,50 @@ impl TierPlan {
             record_bytes,
         };
         let HostFrame { memory, terms } = inputs.host;
+        // Charge settled Host RAM KV bytes against host headroom before sizing pinned expert
+        // backing so KV and expert stores cannot double-count Host RAM.
+        let host_terms = HostTerms {
+            engine_heap: terms
+                .engine_heap
+                .checked_add(kv_placement.host_bytes)
+                .ok_or_else(|| refuse_tier("host terms + host KV bytes overflow".into()))?,
+            ..terms
+        };
         let ring = inputs.ring_backing_bytes;
         let outside = shape.experts - slots_per_layer;
+        let kv_note = if kv_placement.host_bytes > 0 {
+            format!(" alongside {} host-KV bytes", kv_placement.host_bytes)
+        } else {
+            String::new()
+        };
         let missed = |why: String| {
             refuse_tier(format!(
                 "{outside} experts outside the {slots_per_layer} slots of each layer need \
-                 {cold_bytes} pinned host bytes, the host budget of {} bytes cannot carry them \
+                 {cold_bytes} pinned host bytes{kv_note}, the host budget of {} bytes cannot carry them \
                  beside the process and the OS floor: {why}",
                 memory.available
             ))
         };
-        let tier = HostPinPlan::choose_store_tier(&geometry, &memory, &terms, ring)
+        let tier = HostPinPlan::choose_store_tier(&geometry, &memory, &host_terms, ring)
             .map_err(|refused| missed(refused.describe()))?;
         let (store_tier, host_spare, cold_bytes) = match tier {
             TierChoice::Disk if ring == 0 => {
-                let pinned = HostPinPlan::new(&geometry, HostMode::Exclusive, &memory, &terms);
+                let pinned = HostPinPlan::new(&geometry, HostMode::Exclusive, &memory, &host_terms);
                 return Err(missed(match pinned {
                     Err(refused) => refused.describe(),
                     Ok(_) => "the ladder offered the disk tier without a ring".into(),
                 }));
             }
             TierChoice::Disk => {
-                let plan = HostPinPlan::new_disk(&geometry, &memory, &terms, ring)?;
+                let plan = HostPinPlan::new_disk(&geometry, &memory, &host_terms, ring)?;
                 (TierChoice::Disk, plan.page_cache_left, 0)
             }
             TierChoice::Inclusive => {
-                let plan = HostPinPlan::new(&geometry, HostMode::Inclusive, &memory, &terms)?;
+                let plan = HostPinPlan::new(&geometry, HostMode::Inclusive, &memory, &host_terms)?;
                 (tier, plan.page_cache_left, cold_bytes)
             }
             TierChoice::Exclusive { .. } => {
-                let plan = HostPinPlan::new(&geometry, HostMode::Exclusive, &memory, &terms)?;
+                let plan = HostPinPlan::new(&geometry, HostMode::Exclusive, &memory, &host_terms)?;
                 (tier, plan.page_cache_left, cold_bytes)
             }
             TierChoice::CardTiered { .. } | TierChoice::CardDisk { .. } => {
@@ -668,11 +706,144 @@ impl TierPlan {
             shape,
             slots_per_layer,
             vram,
+            kv_placement,
             cold_bytes,
             host_spare,
             store_tier,
             device_stage,
         })
+    }
+
+    /// Settled physical KV position and byte split across VRAM, Host RAM, and Local NVMe.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "tier-aware KV placement accessor (Slice R3.4)")
+    )]
+    pub(crate) fn kv_placement(&self) -> KvTierPlacement {
+        self.kv_placement
+    }
+
+    /// Derives a [`KvTierSpec`] from authoritative [`super::ResourceLedger`] physical domain
+    /// headroom without creating a second capacity table.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "authoritative ResourceLedger-derived KV tier constraints (Slice R3.4)"
+        )
+    )]
+    pub(crate) fn kv_tier_spec_from_ledger(
+        ledger: &super::ResourceLedger,
+        vram_kv_cap_bytes: Option<u64>,
+        allow_host_kv: bool,
+        allow_nvme_kv: bool,
+    ) -> KvTierSpec {
+        let is_unified = ledger.topology().is_unified();
+        let host_domain = if is_unified {
+            super::PhysicalMemoryDomain::UnifiedMemory
+        } else {
+            super::PhysicalMemoryDomain::HostRam
+        };
+        KvTierSpec {
+            vram_kv_cap_bytes,
+            host_kv_allowed: if allow_host_kv {
+                ledger.domain_headroom(host_domain)
+            } else {
+                0
+            },
+            nvme_kv_allowed: if allow_nvme_kv {
+                ledger.domain_headroom(super::PhysicalMemoryDomain::LocalNvme)
+            } else {
+                0
+            },
+        }
+    }
+
+    /// Validates that this settled [`TierPlan`]'s physical KV and expert commitments fit within
+    /// authoritative [`super::ResourceLedger`] domain headroom across discrete or unified
+    /// topologies without double-counting unified memory.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "joint expert + multi-tier KV ResourceLedger admission check (Slice R3.4)"
+        )
+    )]
+    pub(crate) fn validate_against_resource_ledger(
+        &self,
+        ledger: &super::ResourceLedger,
+    ) -> Result<(), EngError> {
+        let vram_need = self
+            .kv_placement
+            .vram_bytes
+            .checked_add(self.bank_bytes())
+            .and_then(|s| s.checked_add(self.cold_stage_bytes()))
+            .ok_or_else(|| refuse_tier("device VRAM commitment sum overflows".into()))?;
+        let host_need = self
+            .kv_placement
+            .host_bytes
+            .checked_add(self.cold_bytes)
+            .ok_or_else(|| refuse_tier("host RAM commitment sum overflows".into()))?;
+        let nvme_need = self.kv_placement.nvme_bytes;
+
+        if ledger.topology().is_unified() {
+            let accel_avail = ledger.domain_headroom(super::PhysicalMemoryDomain::DiscreteDevice);
+            if vram_need > accel_avail {
+                return Err(refuse_tier(format!(
+                    "unified accelerator KV + expert plan needs {vram_need} bytes \
+                     (vram_kv={}, bank={}, cold_stage={}), exceeding accelerator working-set \
+                     headroom {accel_avail} bytes",
+                    self.kv_placement.vram_bytes,
+                    self.bank_bytes(),
+                    self.cold_stage_bytes(),
+                )));
+            }
+            let unified_need = vram_need
+                .checked_add(host_need)
+                .ok_or_else(|| refuse_tier("unified memory commitment sum overflows".into()))?;
+            let unified_avail = ledger.domain_headroom(super::PhysicalMemoryDomain::UnifiedMemory);
+            if unified_need > unified_avail {
+                return Err(refuse_tier(format!(
+                    "combined unified KV + expert plan needs {unified_need} bytes \
+                     (vram_kv={}, host_kv={}, bank={}, cold_stage={}, cold_host={}), \
+                     exceeding unified headroom {unified_avail} bytes",
+                    self.kv_placement.vram_bytes,
+                    self.kv_placement.host_bytes,
+                    self.bank_bytes(),
+                    self.cold_stage_bytes(),
+                    self.cold_bytes,
+                )));
+            }
+        } else {
+            let vram_avail = ledger.domain_headroom(super::PhysicalMemoryDomain::DiscreteDevice);
+            if vram_need > vram_avail {
+                return Err(refuse_tier(format!(
+                    "combined VRAM KV + expert plan needs {vram_need} bytes \
+                     (vram_kv={}, bank={}, cold_stage={}), exceeding device headroom {vram_avail} bytes",
+                    self.kv_placement.vram_bytes,
+                    self.bank_bytes(),
+                    self.cold_stage_bytes(),
+                )));
+            }
+            let host_avail = ledger.domain_headroom(super::PhysicalMemoryDomain::HostRam);
+            if host_need > host_avail {
+                return Err(refuse_tier(format!(
+                    "combined Host RAM KV + expert plan needs {host_need} bytes \
+                     (host_kv={}, cold_host={}), exceeding host headroom {host_avail} bytes",
+                    self.kv_placement.host_bytes, self.cold_bytes,
+                )));
+            }
+        }
+
+        if nvme_need > 0 {
+            let nvme_avail = ledger.domain_headroom(super::PhysicalMemoryDomain::LocalNvme);
+            if nvme_need > nvme_avail {
+                return Err(refuse_tier(format!(
+                    "local NVMe KV spill needs {nvme_need} bytes, exceeding NVMe headroom {nvme_avail} bytes"
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn slots_per_layer(&self) -> usize {
@@ -727,6 +898,17 @@ impl TierPlan {
 
     pub(crate) fn kv_host_positions(&self) -> u64 {
         self.vram.kv_host_positions
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "tier-aware NVMe KV position accessor (Slice R3.4)"
+        )
+    )]
+    pub(crate) fn kv_nvme_positions(&self) -> u64 {
+        self.kv_placement.nvme_positions
     }
 
     pub(crate) fn shape(&self) -> TierShape {
@@ -1526,6 +1708,157 @@ mod host_tests {
             let resident = hot.table.rows[l].iter().filter(|&&s| s >= 0).count();
             assert_eq!(resident, geom.layer_slots[l]);
         }
+    }
+
+    #[test]
+    fn tier_plan_tiered_kv_deducts_host_kv_and_validates_discrete_and_unified_ledgers() {
+        use crate::family::mem::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerKind,
+        };
+        use std::sync::Arc;
+
+        let shape = TierShape {
+            layers: 4,
+            experts: 64,
+            top_k: 4,
+            expert_bytes: 64 * MIB,
+        };
+        // 512K context @ 16 KiB/pos = 8 GiB total KV; 8 GiB usable VRAM cannot fit 8 GiB dense KV
+        // alongside 2 GiB trunk/state/reserve + minimum expert bank.
+        let kv = KvPlan {
+            positions: 524_288,
+            bytes_per_position: 16 * 1024,
+        };
+        let inputs = TierInputs {
+            shape,
+            vram: VramBudget {
+                usable: 8 * GIB,
+                non_expert: 2 * GIB,
+                state: 64 * MIB,
+                arena: 256 * MIB,
+                desktop_reserve: 512 * MIB,
+            },
+            kv,
+            host: HostFrame::with_default_terms(HostMemory::from_pair(64 * GIB, 32 * GIB)),
+            ring_backing_bytes: 256 * MIB,
+        };
+
+        // Default VRAM-only planning refuses 8 GiB KV on an 8 GiB card.
+        assert!(TierPlan::new(&inputs).is_err());
+
+        // Tier-aware planning with a 1 GiB VRAM KV cap, 4 GiB host RAM KV, and 8 GiB NVMe KV
+        // admits the full 512K context while keeping 16 VRAM slots (4 GiB) for hot experts and
+        // 48 cold experts (12 GiB) in Host RAM.
+        let discrete = Arc::new(ResourceLedger::discrete(8 * GIB, 24 * GIB));
+        discrete.set_local_nvme_capacity(Some(16 * GIB));
+        let spec = TierPlan::kv_tier_spec_from_ledger(&discrete, Some(GIB), true, true);
+        assert_eq!(spec.host_kv_allowed, 24 * GIB);
+        assert_eq!(spec.nvme_kv_allowed, 16 * GIB);
+
+        let bounded_spec = KvTierSpec {
+            vram_kv_cap_bytes: Some(GIB),
+            host_kv_allowed: 4 * GIB,
+            nvme_kv_allowed: 8 * GIB,
+        };
+        let plan =
+            TierPlan::new_joint_with_kv_tiers(&inputs, None, JointTieredMode::Legacy, bounded_spec)
+                .expect("tier-aware plan must admit 512K across VRAM+Host+NVMe");
+        let kvp = plan.kv_placement();
+        assert_eq!(kvp.total_positions(), kv.positions);
+        assert_eq!(plan.kv_vram_positions(), kvp.vram_positions);
+        assert_eq!(plan.kv_host_positions(), kvp.host_positions);
+        assert_eq!(plan.kv_nvme_positions(), kvp.nvme_positions);
+        assert_eq!(plan.vram_plan().kv_vram_positions, kvp.vram_positions);
+        assert_eq!(plan.vram_plan().kv_host_positions, kvp.host_positions);
+        assert_eq!(
+            plan.kv_vram_positions() + plan.kv_host_positions() + plan.kv_nvme_positions(),
+            kv.positions
+        );
+        assert_eq!(kvp.vram_bytes, GIB);
+        assert_eq!(kvp.host_bytes, 4 * GIB);
+        assert_eq!(kvp.nvme_bytes, 3 * GIB);
+        assert_eq!(plan.slots_per_layer(), 16);
+        assert_eq!(plan.bank_bytes(), 4 * GIB);
+        assert_eq!(plan.cold_bytes(), 12 * GIB);
+        plan.validate_against_resource_ledger(&discrete)
+            .expect("fits discrete ledger");
+
+        // Concurrent peer commitment on LocalNvme that shrinks NVMe headroom below 3 GiB causes
+        // fail-closed refusal.
+        let kv_owner = discrete.register_owner(ResourceOwnerKind::SessionPark, "peer_nvme_kv");
+        let nvme_peer = discrete
+            .try_reserve(
+                kv_owner,
+                PhysicalMemoryDomain::LocalNvme,
+                ResourceCategory::GlobalKv,
+                14 * GIB,
+            )
+            .expect("peer nvme reserve");
+        assert!(plan.validate_against_resource_ledger(&discrete).is_err());
+        drop(nvme_peer);
+
+        // Joint Host RAM conservation: 20 GiB available fits 12 GiB cold experts + ~7 GiB host
+        // overhead when host KV is 0, but CANNOT fit both 12 GiB cold experts AND 4 GiB host KV
+        // without a disk ring — TierPlan must fail closed rather than double-counting Host RAM.
+        let tight_host = TierInputs {
+            host: HostFrame::with_default_terms(HostMemory::from_pair(32 * GIB, 20 * GIB)),
+            ring_backing_bytes: 0,
+            ..inputs
+        };
+        assert!(
+            TierPlan::new_joint_with_kv_tiers(
+                &tight_host,
+                None,
+                JointTieredMode::Legacy,
+                bounded_spec,
+            )
+            .is_err(),
+            "host KV + pinned experts must not double-count Host RAM"
+        );
+
+        // Discrete VRAM and Host RAM refusal symmetry.
+        let tight_vram_discrete = ResourceLedger::discrete(4 * GIB, 32 * GIB);
+        tight_vram_discrete.set_local_nvme_capacity(Some(16 * GIB));
+        assert!(
+            plan.validate_against_resource_ledger(&tight_vram_discrete)
+                .is_err(),
+            "discrete ledger with 4 GiB VRAM headroom must refuse 5 GiB VRAM plan"
+        );
+        let tight_host_discrete = ResourceLedger::discrete(12 * GIB, 12 * GIB);
+        tight_host_discrete.set_local_nvme_capacity(Some(16 * GIB));
+        assert!(
+            plan.validate_against_resource_ledger(&tight_host_discrete)
+                .is_err(),
+            "discrete ledger with 12 GiB Host RAM headroom must refuse 16 GiB Host plan"
+        );
+
+        // Unified memory validation checks BOTH the accelerator working-set ceiling
+        // (`DiscreteDevice` headroom vs `vram_need = 5 GiB`) AND the combined pool
+        // (`vram_need + host_need = 21 GiB` vs `UnifiedMemory` headroom, zero double-counting).
+        let capped_uma_refuse = ResourceLedger::unified(32 * GIB, Some(4 * GIB));
+        capped_uma_refuse.set_local_nvme_capacity(Some(16 * GIB));
+        let err = plan
+            .validate_against_resource_ledger(&capped_uma_refuse)
+            .expect_err("capped UMA 4 GiB working-set ceiling must refuse 5 GiB VRAM plan");
+        assert!(
+            format!("{err:?}").contains("working-set headroom"),
+            "unexpected capped UMA error: {err:?}"
+        );
+        let capped_uma_admit = ResourceLedger::unified(32 * GIB, Some(5 * GIB));
+        capped_uma_admit.set_local_nvme_capacity(Some(16 * GIB));
+        plan.validate_against_resource_ledger(&capped_uma_admit)
+            .expect("capped UMA 5 GiB working-set ceiling admits exact 5 GiB VRAM plan");
+
+        let small_unified = ResourceLedger::unified(18 * GIB, Some(18 * GIB));
+        small_unified.set_local_nvme_capacity(Some(16 * GIB));
+        assert!(
+            plan.validate_against_resource_ledger(&small_unified)
+                .is_err()
+        );
+        let ample_unified = ResourceLedger::unified(32 * GIB, Some(28 * GIB));
+        ample_unified.set_local_nvme_capacity(Some(16 * GIB));
+        plan.validate_against_resource_ledger(&ample_unified)
+            .expect("fits unified ledger without double-counting");
     }
 }
 

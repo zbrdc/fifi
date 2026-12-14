@@ -72,7 +72,9 @@ pub enum BudgetError {
 pub struct VramPlan {
     pub kv_vram_positions: u64,
     /// KV positions spilled to host RAM. Invariant:
-    /// `kv_vram_positions + kv_host_positions == KvPlan::positions`.
+    /// `kv_vram_positions + kv_host_positions == KvPlan::positions` when `nvme_kv_allowed == 0`;
+    /// with local NVMe spill enabled via [`plan_vram_tiered_kv`], [`KvTierPlacement`] records all
+    /// three tiers with `vram_positions + host_positions + nvme_positions == KvPlan::positions`.
     pub kv_host_positions: u64,
     /// Bank slots per layer, uniform over the layers; at least the requested
     /// minimum whenever the plan is `Ok`.
@@ -89,7 +91,8 @@ pub struct VramPlan {
 /// commitment and the expert bank minimum. The split takes the largest whole number of positions
 /// that fit in that device budget and assigns the remainder to the spill tier, failing with
 /// [`BudgetError::KvDoesNotFit`] when the remainder exceeds `spill_allowed`. This is the one
-/// arithmetic both [`plan_vram`] and step admission use; no second split planner exists.
+/// arithmetic [`plan_vram`], [`plan_vram_tiered_kv`], and step admission use; no second split
+/// planner exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvTierSplit {
     /// Total KV bytes the configured positions require.
@@ -145,6 +148,59 @@ pub fn split_kv_tiers(
     })
 }
 
+/// Tier-aware physical KV admission constraints across VRAM, Host RAM, and Local NVMe.
+///
+/// [`KvTierSpec::vram_only`] preserves dense GPU-only KV admission (`host_kv_allowed = 0`,
+/// `nvme_kv_allowed = 0`, `vram_kv_cap_bytes = None`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KvTierSpec {
+    /// Optional cap on KV bytes placed in VRAM so long-context workloads can bound the resident
+    /// VRAM KV window and preserve hot expert-bank capacity when active host or NVMe KV tiers are
+    /// configured. `None` lets VRAM hold as much KV as fits above `min_bank_slots_per_layer`.
+    pub vram_kv_cap_bytes: Option<u64>,
+    /// Maximum KV bytes allowed to reside in Host RAM.
+    pub host_kv_allowed: u64,
+    /// Maximum KV bytes allowed to spill to Local NVMe (bounded by `SharedDiskBudget`).
+    pub nvme_kv_allowed: u64,
+}
+
+impl KvTierSpec {
+    pub const fn vram_only() -> Self {
+        Self {
+            vram_kv_cap_bytes: None,
+            host_kv_allowed: 0,
+            nvme_kv_allowed: 0,
+        }
+    }
+}
+
+/// Settled physical KV position and byte split across VRAM, Host RAM, and Local NVMe.
+///
+/// Invariants enforced by [`plan_vram_tiered_kv`]:
+/// - `vram_positions + host_positions + nvme_positions == KvPlan::positions`
+/// - `vram_bytes == vram_positions * bytes_per_position`
+/// - `host_bytes == host_positions * bytes_per_position <= spec.host_kv_allowed`
+/// - `nvme_bytes == nvme_positions * bytes_per_position <= spec.nvme_kv_allowed`
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KvTierPlacement {
+    pub vram_positions: u64,
+    pub vram_bytes: u64,
+    pub host_positions: u64,
+    pub host_bytes: u64,
+    pub nvme_positions: u64,
+    pub nvme_bytes: u64,
+}
+
+impl KvTierPlacement {
+    pub const fn total_positions(self) -> u64 {
+        self.vram_positions + self.host_positions + self.nvme_positions
+    }
+
+    pub const fn total_bytes(self) -> u64 {
+        self.vram_bytes + self.host_bytes + self.nvme_bytes
+    }
+}
+
 /// WHY: REV4 c.4 orders the tiers exactly this way — KV is 8-bit on every
 /// backend and takes VRAM first, the expert bank gets the remainder, and KV
 /// spills to host RAM only when it does not fit; a decode that started without
@@ -156,6 +212,29 @@ pub fn plan_vram(
     min_bank_slots_per_layer: usize,
     host_kv_allowed: u64,
 ) -> Result<VramPlan, BudgetError> {
+    let (plan, _placement) = plan_vram_tiered_kv(
+        v,
+        kv,
+        e,
+        min_bank_slots_per_layer,
+        KvTierSpec {
+            vram_kv_cap_bytes: None,
+            host_kv_allowed,
+            nvme_kv_allowed: 0,
+        },
+    )?;
+    Ok(plan)
+}
+
+/// Tier-aware extension of [`plan_vram`] solving physical KV placement across VRAM, Host RAM,
+/// and Local NVMe alongside the VRAM expert bank without silent context truncation.
+pub fn plan_vram_tiered_kv(
+    v: &VramBudget,
+    kv: &KvPlan,
+    e: &ExpertSize,
+    min_bank_slots_per_layer: usize,
+    kv_tiers: KvTierSpec,
+) -> Result<(VramPlan, KvTierPlacement), BudgetError> {
     if kv.bytes_per_position == 0 {
         return Err(bad_input("budget: kv bytes_per_position must be nonzero"));
     }
@@ -196,12 +275,40 @@ pub fn plan_vram(
         });
     }
 
-    // KV takes VRAM first but never the bytes the minimum bank owns; that is
-    // the only lever that pushes KV positions to the host (REV4 c.4).
-    let split = split_kv_tiers(free_vram - min_bank_bytes, kv, host_kv_allowed)?;
-    let kv_vram_positions = split.vram_positions;
-    let kv_vram_bytes = split.vram_bytes;
-    let kv_host_positions = split.spill_positions;
+    // KV takes VRAM first up to `free_vram - min_bank_bytes` (optionally clamped by
+    // `kv_tiers.vram_kv_cap_bytes`), spilling excess whole positions to Host RAM and then Local
+    // NVMe through the shared `split_kv_tiers` arithmetic.
+    let vram_kv_room = match kv_tiers.vram_kv_cap_bytes {
+        Some(cap) => (free_vram - min_bank_bytes).min(cap),
+        None => free_vram - min_bank_bytes,
+    };
+    let spill_allowed = kv_tiers
+        .host_kv_allowed
+        .saturating_add(kv_tiers.nvme_kv_allowed);
+    let vram_split = split_kv_tiers(vram_kv_room, kv, spill_allowed)?;
+    let spill_kv = KvPlan {
+        positions: vram_split.spill_positions,
+        bytes_per_position: kv.bytes_per_position,
+    };
+    let host_split = split_kv_tiers(
+        kv_tiers.host_kv_allowed,
+        &spill_kv,
+        kv_tiers.nvme_kv_allowed,
+    )
+    .map_err(|err| match err {
+        BudgetError::KvDoesNotFit { .. } => BudgetError::KvDoesNotFit {
+            kv_bytes: vram_split.kv_bytes,
+            vram_for_kv: vram_split.vram_bytes,
+            host_allowed: spill_allowed,
+        },
+        other => other,
+    })?;
+    let kv_vram_positions = vram_split.vram_positions;
+    let kv_vram_bytes = vram_split.vram_bytes;
+    let kv_host_positions = host_split.vram_positions;
+    let host_kv_bytes = host_split.vram_bytes;
+    let kv_nvme_positions = host_split.spill_positions;
+    let nvme_kv_bytes = host_split.spill_bytes;
 
     // The bank gets what is left, floored to whole slots, uniform over the
     // layers; `bank_free >= min_bank_bytes` holds by construction above.
@@ -212,13 +319,22 @@ pub fn plan_vram(
         .ok_or_else(|| bad_input("budget: bank bytes overflow u64"))?;
     let bank_slots_per_layer = usize::try_from(bank_slots)
         .map_err(|_| bad_input("budget: bank slots does not fit usize"))?;
-    Ok(VramPlan {
+    let plan = VramPlan {
         kv_vram_positions,
         kv_host_positions,
         bank_slots_per_layer,
         bank_bytes,
         vram_left: bank_free - bank_bytes,
-    })
+    };
+    let placement = KvTierPlacement {
+        vram_positions: kv_vram_positions,
+        vram_bytes: kv_vram_bytes,
+        host_positions: kv_host_positions,
+        host_bytes: host_kv_bytes,
+        nvme_positions: kv_nvme_positions,
+        nvme_bytes: nvme_kv_bytes,
+    };
+    Ok((plan, placement))
 }
 
 /// Environment switch selecting opt-in joint hot-bank / cold-staging sizing (`hot_first`,
@@ -1051,6 +1167,76 @@ mod tests {
         assert!(matches!(
             plan_tiered_banks_and_staging(&starved, JointTieredMode::HotFirst),
             Err(BudgetError::Overcommitted { .. })
+        ));
+    }
+
+    #[test]
+    fn plan_vram_tiered_kv_conserves_positions_across_vram_host_and_nvme() {
+        use super::{KvTierSpec, plan_vram_tiered_kv};
+
+        let budget = vram(2 * GIB);
+        // 512K context @ 16 KiB/pos = 8 GiB total KV; exceeds the ~2 GiB free VRAM.
+        let long_kv = KvPlan {
+            positions: 524_288,
+            bytes_per_position: 16 * 1024,
+        };
+        let geom = experts();
+
+        // VRAM-only admission fails closed with KvDoesNotFit (no silent truncation).
+        assert!(matches!(
+            plan_vram_tiered_kv(&budget, &long_kv, &geom, 1, KvTierSpec::vram_only()),
+            Err(BudgetError::KvDoesNotFit { .. })
+        ));
+
+        // Capped VRAM window (512 MiB) + 4 GiB host RAM + 8 GiB local NVMe admits all 512K
+        // positions while preserving extra VRAM expert-bank slots.
+        let spec = KvTierSpec {
+            vram_kv_cap_bytes: Some(512 * 1024 * 1024),
+            host_kv_allowed: 4 * GIB,
+            nvme_kv_allowed: 8 * GIB,
+        };
+        let (plan, placement) = plan_vram_tiered_kv(&budget, &long_kv, &geom, 1, spec).unwrap();
+        assert_eq!(placement.total_positions(), long_kv.positions);
+        assert_eq!(
+            placement.total_bytes(),
+            long_kv.positions * long_kv.bytes_per_position
+        );
+        assert_eq!(placement.vram_bytes, 512 * 1024 * 1024);
+        assert_eq!(placement.host_bytes, 4 * GIB);
+        assert_eq!(placement.nvme_bytes, 8 * GIB - 4 * GIB - 512 * 1024 * 1024);
+        assert_eq!(plan.kv_vram_positions, placement.vram_positions);
+        assert_eq!(plan.kv_host_positions, placement.host_positions);
+        assert!(plan.bank_slots_per_layer > 1);
+
+        // Tight NVMe budget (1 byte short) fails closed without dropping positions.
+        let short_nvme = KvTierSpec {
+            nvme_kv_allowed: placement.nvme_bytes - 1,
+            ..spec
+        };
+        assert!(matches!(
+            plan_vram_tiered_kv(&budget, &long_kv, &geom, 1, short_nvme),
+            Err(BudgetError::KvDoesNotFit { .. })
+        ));
+
+        // Fractional-position non-splitting negative control: 24 KiB host + 24 KiB NVMe = 48 KiB
+        // aggregate, but each tier holds only 1 whole 16 KiB position, so 3 positions must fail
+        // closed instead of splitting a position across Host RAM and Local NVMe.
+        let three_pos = KvPlan {
+            positions: 3,
+            bytes_per_position: 16 * 1024,
+        };
+        let fractional_spill = KvTierSpec {
+            vram_kv_cap_bytes: Some(0),
+            host_kv_allowed: 24 * 1024,
+            nvme_kv_allowed: 24 * 1024,
+        };
+        assert!(matches!(
+            plan_vram_tiered_kv(&budget, &three_pos, &geom, 1, fractional_spill),
+            Err(BudgetError::KvDoesNotFit {
+                kv_bytes: 49_152,
+                vram_for_kv: 0,
+                host_allowed: 49_152,
+            })
         ));
     }
 }
