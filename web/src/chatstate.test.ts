@@ -793,7 +793,7 @@ tests("a chat whose deletion is waiting is not opened, before or after its read"
   // The delete is not made until the read has ended.
   await kinds(w.storage, ["get"]);
   // Asked for while the delete waits, the chat is not opened and no read is made.
-  deepStrictEqual(await w.state.open("a"), { kind: "ignored" });
+  deepStrictEqual(await answered(w.state.open("a")), { kind: "ignored" });
   await kinds(w.storage, ["get"]);
   await run(w.storage);
   deepStrictEqual(await answered(opening), { kind: "ignored" });
@@ -856,7 +856,7 @@ tests("a delete that succeeds leaves nothing, whatever ends afterwards", async (
   await drain();
   await run(w.storage);
   deepStrictEqual((await answered(listing)).chats, []);
-  deepStrictEqual(await w.state.open("a"), { kind: "ignored" });
+  deepStrictEqual(await answered(w.state.open("a")), { kind: "ignored" });
   deepStrictEqual(w.storage.problems, []);
 });
 
@@ -883,7 +883,7 @@ tests("a delete that succeeds while the chat is still generating holds nothing o
   await kinds(w.storage, []);
   strictEqual(w.state.heldRecord("a"), undefined);
   ok(!w.storage.rows.has("a"));
-  deepStrictEqual(await w.state.open("a"), { kind: "ignored" });
+  deepStrictEqual(await answered(w.state.open("a")), { kind: "ignored" });
   deepStrictEqual(w.storage.problems, []);
 });
 
@@ -1138,7 +1138,7 @@ tests("a delete that fails keeps the record a generation of another record of th
   const reopening = w.state.open("a");
   await drain();
   await run(w.storage);
-  const opened = await reopening;
+  const opened = await answered(reopening);
   if (opened.kind !== "show") throw new Error("the chat was not shown: " + opened.kind);
   strictEqual(opened.record, b);
   ok(texts(opened.record).includes("the reply"));
@@ -1181,7 +1181,7 @@ tests("a chat whose deletion is waiting, or done, takes no new generation", asyn
   await drain();
   await run(w.storage);
   deepStrictEqual((await answered(listing)).chats, []);
-  deepStrictEqual(await w.state.open("a"), { kind: "ignored" });
+  deepStrictEqual(await answered(w.state.open("a")), { kind: "ignored" });
   deepStrictEqual(w.storage.problems, []);
 });
 
@@ -1217,7 +1217,7 @@ tests("a rename takes its turn among the chat's saves, and a chat that is being 
   await kinds(w.storage, ["update"]);
   await run(w.storage);
   await answered(renamingD);
-  strictEqual(await deletingD, true);
+  strictEqual(await answered(deletingD), true);
   ok(!w.storage.rows.has("d"));
   // A rename asked for while the delete waits is not made.
   const c = chat("c", "one");
@@ -1304,7 +1304,7 @@ tests("a rename that a delete cancelled leaves its title with the page: the list
   const reopening = w.state.open("a");
   await drain();
   await run(w.storage);
-  const opened = await reopening;
+  const opened = await answered(reopening);
   if (opened.kind !== "show") throw new Error("the chat was not shown: " + opened.kind);
   strictEqual(opened.record?.title, "New title");
   deepStrictEqual(texts(opened.record), ["one"]);
@@ -1678,6 +1678,9 @@ class Scenario {
       if (held !== undefined) strictEqual(opened.record, held);
       else deepStrictEqual(opened.record, this.titled((read.result as ChatRecord | undefined) ?? null, id));
     }
+    // What the final opens did, or anything a task they scheduled did, is checked like every
+    // other operation: a faulty model cannot leave a problem that settlement ignores.
+    this.check();
     const unused = this.storage.log.filter((entry) => entry.kind === "list" && !this.listTaken.has(entry.op));
     if (unused.length > 0) throw new Error("a list read was given without a list request to answer: " + unused.length);
   }
@@ -2857,6 +2860,69 @@ vtest("the seeded oracle keeps the list request of a conforming read made direct
   await drive.quiesce();
   await scenario.settle();
   deepStrictEqual(scenario.storage.problems, []);
+});
+
+/** A model with a fault a conforming one cannot have: after it answers a reopen that showed
+ *  a record, it puts that record to storage on a timer, outside any save. */
+class PutsAfterOpenOnTimer extends ChatState {
+  constructor(private readonly inner: ChatStorage, tell: (text: string) => void) {
+    super(inner, tell);
+  }
+  override open(id: string): Promise<Opened> {
+    return super.open(id).then((answer) => {
+      if (answer.kind === "show" && answer.record !== null) {
+        const record = answer.record;
+        setTimeout(() => {
+          void this.inner.putChat(record);
+        }, 0);
+      }
+      return answer;
+    });
+  }
+}
+
+vtest("the seeded oracle checks what the final opens left after settlement", async () => {
+  const scenario = new Scenario(() => 0.5, (storage, notify) => new PutsAfterOpenOnTimer(storage, notify));
+  const drive = scenario as unknown as Scripted;
+  drive.save("a");
+  await drive.quiesce();
+  await ends(scenario.storage, 0, "ok");
+  await drive.quiesce();
+  let failure: unknown = null;
+  try {
+    await scenario.settle();
+  } catch (err) {
+    failure = err;
+  }
+  ok(failure instanceof Error && /storage was given an operation that no turn was waiting for: put a/.test(failure.message), "the put made on a timer after the final open was not checked: " + String(failure));
+});
+
+/** A conforming model whose open answer is resolved through a finite timer. */
+class OpensThroughTimer extends ChatState {
+  override open(id: string): Promise<Opened> {
+    return super.open(id).then(
+      (answer) => new Promise<Opened>((resolve) => setTimeout(() => resolve(answer), 0))
+    );
+  }
+}
+
+vtest("a conforming model that answers an ignored open through a finite timer is awaited with its timer driven", async () => {
+  reset();
+  const storage = new FakeStorage();
+  const notices: string[] = [];
+  const state = watch(new OpensThroughTimer(storage, (text) => notices.push(text)));
+  storage.isDead = (id) => state.isDead(id);
+  const w = { storage, notices, state };
+  await stored(w, chat("a", "one"));
+  const deleting = state.deleteChat("a");
+  await drain();
+  await kinds(storage, ["delete"]);
+  const opening = state.open("a");
+  // The open is ignored at once; its answer still comes through a timer set by the model.
+  strictEqual(await answered(opening).then((answer) => answer.kind), "ignored");
+  await ends(storage, 0, "ok");
+  strictEqual(await answered(deleting), true);
+  deepStrictEqual(storage.problems, []);
 });
 
 vtest("a conforming model that answers through a finite timer is awaited with its timer driven", async () => {
