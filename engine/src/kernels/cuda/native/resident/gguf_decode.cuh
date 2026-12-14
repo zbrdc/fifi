@@ -136,21 +136,64 @@ enum {
     kIq1M = 29,
 };
 
+/* 2-byte-aligned read helpers (enforced by matvec_gguf, embed_gguf, and gemm_dq entry points;
+ * every GGUF block size and field offset in this header is even). Using typed aligned dereferences
+ * (not __ldg, because gemm_dq::WindowDecoder calls T::load on __shared__ tiles) avoids NVCC's
+ * byte-by-byte LDG.E.U8 expansion while staying strictly within [p, p + len). */
 __device__ __forceinline__ unsigned rd16(const unsigned char *p) {
-    unsigned short v;
-    memcpy(&v, p, sizeof(v));
-    return v;
+    return (unsigned)(*reinterpret_cast<const unsigned short *>(p));
 }
 
-/* Little-endian u32 from a 2-byte-aligned address. */
+/* Little-endian u32 from a 2-byte-aligned address without out-of-bounds reads. */
 __device__ __forceinline__ unsigned rd32(const unsigned char *p) {
     return rd16(p) | (rd16(p + 2) << 16);
 }
 
 __device__ __forceinline__ float rd_half(const unsigned char *p) {
-    __half h;
-    memcpy(&h, p, sizeof(h));
-    return __half2float(h);
+    return __half2float(*reinterpret_cast<const __half *>(p));
+}
+
+/* Loads N 32-bit words from a 2-byte-aligned address strictly within [p, p + 4 * N).
+ * Safe on both global and __shared__ pointers (gemm_dq stages raw blocks in shared memory).
+ * When Align4 is true (4-byte-strided super-blocks: Q4_K, Q5_K), emits unbranched 32-bit loads
+ * (with a 2-byte fallback if the base pointer is 2-mod-4). When Align4 is false (2-byte-strided
+ * blocks: Q6_K, Q3_K, Q8_0, Q4_0, Q5_0, IQ4_NL), uses branchless aligned 32-bit interior loads
+ * plus two 16-bit boundary loads (N + 1 loads instead of 2 * N) with zero warp divergence and
+ * zero out-of-bounds accesses. */
+template <int N, bool Align4 = false>
+__device__ __forceinline__ void load_words(const unsigned char *p, unsigned *q) {
+    if constexpr (Align4) {
+        if (((uintptr_t)p & 3u) == 0u) {
+            const unsigned *w = reinterpret_cast<const unsigned *>(p);
+#pragma unroll
+            for (int i = 0; i < N; ++i) {
+                q[i] = w[i];
+            }
+            return;
+        }
+    }
+    if constexpr (N >= 2) {
+        const unsigned off2 = (unsigned)((uintptr_t)p & 2u);
+        const unsigned *w = reinterpret_cast<const unsigned *>(p + off2);
+        unsigned t[N - 1];
+#pragma unroll
+        for (int i = 0; i < N - 1; ++i) {
+            t[i] = w[i];
+        }
+        const unsigned lo =
+            (unsigned)(*reinterpret_cast<const unsigned short *>(off2 ? p : p + 4 * N - 4));
+        const unsigned hi =
+            (unsigned)(*reinterpret_cast<const unsigned short *>(p + 4 * N - 2));
+        q[0] = off2 ? (lo | (t[0] << 16)) : t[0];
+#pragma unroll
+        for (int i = 1; i < N - 1; ++i) {
+            q[i] = off2 ? __funnelshift_r(t[i - 1], t[i], 16) : t[i];
+        }
+        q[N - 1] = ((off2 ? (t[N - 2] >> 16) : lo)) | (hi << 16);
+    } else {
+        const unsigned short *s = reinterpret_cast<const unsigned short *>(p);
+        q[0] = (unsigned)s[0] | ((unsigned)s[1] << 16);
+    }
 }
 
 /* The oracle's d * (0.5 + n) * q, evaluated left to right without contraction. */
@@ -222,10 +265,7 @@ struct Iq4Nl {
     static __device__ __forceinline__ Raw load(const unsigned char *blk, int) {
         Raw r;
         r.d = rd_half(blk);
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            r.q[i] = rd32(blk + 2 + 4 * i);
-        }
+        load_words<4>(blk + 2, r.q);
         return r;
     }
     static __device__ __forceinline__ void decode(const Raw &r, const uint32_t *tab, Win &o) {
@@ -642,14 +682,6 @@ __device__ __forceinline__ unsigned bits_to_bytes(unsigned nib) {
     return (nib * 0x00204081u) & 0x01010101u;
 }
 
-/* Loads the four 32-bit words at p (2-byte aligned). */
-__device__ __forceinline__ void load_words(const unsigned char *p, unsigned *q, int n) {
-#pragma unroll
-    for (int i = 0; i < n; ++i) {
-        q[i] = rd32(p + 4 * i);
-    }
-}
-
 /* Q4_0: 18-byte block, f16 d then 16 code bytes; weight j (0..15) is the low nibble of byte j
  * minus 8, weight 16 + j the high nibble. */
 struct Q4_0 {
@@ -666,7 +698,7 @@ struct Q4_0 {
     static __device__ __forceinline__ Raw load(const unsigned char *blk, int) {
         Raw r;
         r.d = rd_half(blk);
-        load_words(blk + 2, r.q, 4);
+        load_words<4>(blk + 2, r.q);
         return r;
     }
     static __device__ __forceinline__ void decode(const Raw &r, const uint32_t *, Win &o) {
@@ -698,7 +730,7 @@ struct Q5_0 {
         Raw r;
         r.d = rd_half(blk);
         r.qh = rd32(blk + 2);
-        load_words(blk + 6, r.q, 4);
+        load_words<4>(blk + 6, r.q);
         return r;
     }
     static __device__ __forceinline__ void decode(const Raw &r, const uint32_t *, Win &o) {
@@ -730,7 +762,7 @@ struct Q8_0 {
     static __device__ __forceinline__ Raw load(const unsigned char *blk, int) {
         Raw r;
         r.d = rd_half(blk);
-        load_words(blk + 2, r.q, 8);
+        load_words<8>(blk + 2, r.q);
         return r;
     }
     static __device__ __forceinline__ void decode(const Raw &r, const uint32_t *, Win &o) {
@@ -767,7 +799,7 @@ struct Q4K {
         r.s = __fmul_rn(d, (float)sc);
         r.m = __fmul_rn(dmin, (float)mn);
         r.shift = 4 * (g & 1);
-        load_words(blk + 16 + 32 * (g >> 1), r.q, 8);
+        load_words<8, true>(blk + 16 + 32 * (g >> 1), r.q);
         return r;
     }
     static __device__ __forceinline__ void decode(const Raw &r, const uint32_t *, Win &o) {
@@ -792,10 +824,7 @@ struct Q5K {
     static constexpr bool kHasAdd = false;
     static constexpr bool kHasMin = true;
     struct Raw {
-        unsigned q[8];
-        unsigned h[8];
-        unsigned shift;
-        unsigned g;
+        int w[8];
         float s, m;
     };
     static __device__ __forceinline__ Raw load(const unsigned char *blk, int g) {
@@ -806,16 +835,20 @@ struct Q5K {
         scale_min_k4(blk + 4, g, sc, mn);
         r.s = __fmul_rn(d, (float)sc);
         r.m = __fmul_rn(dmin, (float)mn);
-        r.shift = 4 * (g & 1);
-        r.g = (unsigned)g;
-        load_words(blk + 16, r.h, 8);
-        load_words(blk + 48 + 32 * (g >> 1), r.q, 8);
+        const unsigned shift = 4 * (g & 1);
+        unsigned h[8], q[8];
+        load_words<8, true>(blk + 16, h);
+        load_words<8, true>(blk + 48 + 32 * (g >> 1), q);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            r.w[i] = (int)(((q[i] >> shift) & 0x0F0F0F0Fu) | (((h[i] >> g) & 0x01010101u) << 4));
+        }
         return r;
     }
     static __device__ __forceinline__ void decode(const Raw &r, const uint32_t *, Win &o) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            o.w[i] = (int)(((r.q[i] >> r.shift) & 0x0F0F0F0Fu) | (((r.h[i] >> r.g) & 0x01010101u) << 4));
+            o.w[i] = r.w[i];
         }
         o.s0 = r.s;
         o.s1 = r.s;
@@ -836,10 +869,7 @@ struct Q6K {
     static constexpr bool kHasAdd = false;
     static constexpr bool kHasMin = false;
     struct Raw {
-        unsigned q[8];
-        unsigned h[8];
-        unsigned low_shift;
-        unsigned high_shift;
+        int w[8];
         float s0, s1;
     };
     static __device__ __forceinline__ Raw load(const unsigned char *blk, int wi) {
@@ -848,18 +878,23 @@ struct Q6K {
         const float d = rd_half(blk + 208);
         r.s0 = __fmul_rn(d, (float)(int)(signed char)blk[192 + 8 * half + 2 * qd]);
         r.s1 = __fmul_rn(d, (float)(int)(signed char)blk[192 + 8 * half + 2 * qd + 1]);
-        r.low_shift = 4 * (qd >> 1);
-        r.high_shift = 2 * qd;
-        load_words(blk + 64 * half + 32 * (qd & 1), r.q, 8);
-        load_words(blk + 128 + 32 * half, r.h, 8);
+        const unsigned low_shift = 4 * (qd >> 1);
+        const unsigned high_shift = 2 * qd;
+        unsigned q[8], h[8];
+        load_words<8>(blk + 64 * half + 32 * (qd & 1), q);
+        load_words<8>(blk + 128 + 32 * half, h);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const unsigned v = ((q[i] >> low_shift) & 0x0F0F0F0Fu) |
+                               (((h[i] >> high_shift) & 0x03030303u) << 4);
+            r.w[i] = (int)__vsub4(v, 0x20202020u);
+        }
         return r;
     }
     static __device__ __forceinline__ void decode(const Raw &r, const uint32_t *, Win &o) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const unsigned v = ((r.q[i] >> r.low_shift) & 0x0F0F0F0Fu) |
-                               (((r.h[i] >> r.high_shift) & 0x03030303u) << 4);
-            o.w[i] = (int)__vsub4(v, 0x20202020u);
+            o.w[i] = r.w[i];
         }
         o.s0 = r.s0;
         o.s1 = r.s1;
@@ -878,10 +913,7 @@ struct Q3K {
     static constexpr bool kHasAdd = false;
     static constexpr bool kHasMin = false;
     struct Raw {
-        unsigned q[8];
-        unsigned h[8];
-        unsigned shift;
-        unsigned wi;
+        int w[8];
         float s0, s1;
     };
     static __device__ __forceinline__ int group_scale(const unsigned char *ks, int s) {
@@ -895,18 +927,22 @@ struct Q3K {
         const float d = rd_half(blk + 108);
         r.s0 = __fmul_rn(d, (float)group_scale(blk + 96, 2 * wi));
         r.s1 = __fmul_rn(d, (float)group_scale(blk + 96, 2 * wi + 1));
-        r.shift = 2 * (wi & 3);
-        r.wi = (unsigned)wi;
-        load_words(blk, r.h, 8);
-        load_words(blk + 32 + 32 * (wi >> 2), r.q, 8);
+        const unsigned shift = 2 * (wi & 3);
+        unsigned h[8], q[8];
+        load_words<8>(blk, h);
+        load_words<8>(blk + 32 + 32 * (wi >> 2), q);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const unsigned v = ((q[i] >> shift) & 0x03030303u) |
+                               (((h[i] >> wi) & 0x01010101u) << 2);
+            r.w[i] = (int)__vsub4(v, 0x04040404u);
+        }
         return r;
     }
     static __device__ __forceinline__ void decode(const Raw &r, const uint32_t *, Win &o) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const unsigned v = ((r.q[i] >> r.shift) & 0x03030303u) |
-                               (((r.h[i] >> r.wi) & 0x01010101u) << 2);
-            o.w[i] = (int)__vsub4(v, 0x04040404u);
+            o.w[i] = r.w[i];
         }
         o.s0 = r.s0;
         o.s1 = r.s1;
