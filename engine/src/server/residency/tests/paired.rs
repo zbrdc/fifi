@@ -454,7 +454,17 @@ fn physical_paired_residency_handoff() {
             .expect("wrong model accepted");
         assert_eq!(refusal, "wrong model completion");
         unchanged();
-        let candidate = prepare(&anchor, &spec, &ledger, limit).unwrap();
+        let mut candidate = prepare(&anchor, &spec, &ledger, limit).unwrap();
+        let admitted = std::mem::take(&mut candidate.identity);
+        assert_eq!(
+            commit(&manager, &victim, &candidate, &switch)
+                .err()
+                .unwrap(),
+            "candidate admission changed"
+        );
+        candidate.identity = admitted;
+        unchanged();
+        println!("SLOT_PLAN_REFUSED victim_preserved=true");
         let concurrent = manager.try_lease_resident("resident").unwrap();
         assert_eq!(
             commit(&manager, &victim, &candidate, &switch)
@@ -513,6 +523,7 @@ fn physical_paired_residency_handoff() {
         assert_eq!(record.label, format!("{pid}:{identity}"));
         let raw = std::fs::read_to_string(receipt).unwrap();
         assert_eq!(parse_drain_outcome_line(&raw).unwrap().label, record.label);
+        println!("SLOT_REAP {}", serde_json::to_string(&record).unwrap());
         println!("SLOT_DRAIN active=true cancelled=true resumed=true {raw}");
         assert!(!Path::new(&format!("/proc/{pid}")).exists());
         assert_pair_records(&grants, pid, false);
