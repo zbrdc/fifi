@@ -3544,41 +3544,25 @@ try {
   check("?statusbar=0 hides the status bar although the setting is on", await evaluate(
     "document.querySelector('#status-bar').hidden === true && JSON.parse(localStorage.getItem('fifi-settings')).statusBar === true && document.querySelector('#status-bar-toggle').getAttribute('aria-pressed') === 'false'"
   ));
-  // Two chats answer at once. The second starts while the first is still answering, a chat that
-  // is left keeps streaming and shows what it has streamed when the view returns to it, a stop
-  // ends only the chat it is pressed in and keeps that reply's text, and a chat that is deleted
-  // stops generating without being written back.
-  await evaluate("window.__fakeChat = true; window.__chatStream = null; true");
-  const twoChatsBefore = await evaluate("window.__chatStreams.length");
-  const startReply = async (index, text) => {
-    await feedStream(index, chunk({ choices: [{ delta: { role: "assistant", content: "" } }] }));
-    await feedStream(index, chunk({ choices: [{ delta: { content: text } }] }));
-  };
-  await evaluate("document.querySelector('#new-chat').click(); true");
-  await sendMessage("First concurrent chat.");
-  await waitFor(() => evaluate(`window.__chatStreams.length === ${twoChatsBefore + 1} && window.__chatStream !== null`), "the first chat's stream is open", 10000);
-  await startReply(twoChatsBefore, "One. ");
-  await waitFor(() => evaluate(`${shownText}.includes("One. ")`), "the first reply's text", 5000);
-  await evaluate("document.querySelector('#new-chat').click(); true");
-  await sendMessage("Second concurrent chat.");
-  await waitFor(() => evaluate(`window.__chatStreams.length === ${twoChatsBefore + 2} && window.__chatStream !== null`), "the second chat's stream is open while the first is still open", 10000);
-  await startReply(twoChatsBefore + 1, "Two. ");
-  await waitFor(() => evaluate(`${shownText}.includes("Two. ")`), "the second reply's text", 5000);
-  const bothMarked = await waitFor(() => evaluate("document.querySelectorAll('.chat-item.is-generating').length === 2"), "both chats marked as generating", 5000).then(() => true, () => false);
-  check("two chats answer at once: the second starts while the first is still answering, and both are marked as generating", bothMarked);
-  // The button that opens a chat clips what does not fit, so a mark placed after the title is
-  // out of sight whenever the title is too long for the row. With the button narrowed to less
-  // than a short title takes, the mark has to be inside what the button shows.
-  const markShown = await evaluate(`(() => {
-    const open = document.querySelector('.chat-item.is-generating .chat-open');
-    const mark = open.querySelector('.chat-generating');
-    if (mark === null) return false;
-    const saved = open.style.maxWidth;
-    open.style.maxWidth = '60px';
-    const o = open.getBoundingClientRect(), m = mark.getBoundingClientRect();
-    const shown = m.width > 0 && m.height > 0 && m.left >= o.left && m.right <= o.right && m.top >= o.top && m.bottom <= o.bottom;
-    open.style.maxWidth = saved;
-    return shown;
+  // A key whose keeping the page could not confirm: the page says what it knows, and no
+  // more. The slot is written and cannot be read back, so whether the tab's storage holds
+  // the key is not known to the page; and the server does not exchange keys for a session
+  // (404), so nothing has tried the key.
+  sessionUnsupported = true;
+  await evaluate(`(() => {
+    const original = Storage.prototype.getItem;
+    window.__keyGetItem = original;
+    Storage.prototype.getItem = function (name) {
+      if (window.__keyReadBackFails === true && name === "fifi.api-key") throw new Error("read-back refused");
+      return original.call(this, name);
+    };
+    window.__keyReadBackFails = true;
+    const bar = document.querySelector('#auth-bar');
+    if (bar.hidden) document.querySelector('#auth-trigger').click();
+    const input = document.querySelector('#auth-bar-input');
+    input.value = 'harness-key';
+    bar.requestSubmit();
+    return true;
   })()`);
   const unconfirmed = await waitFor(() => evaluate(`(() => {
     const text = document.querySelector('#auth-bar-reason').textContent;
@@ -4276,6 +4260,44 @@ try {
     return true;
   })()`);
   await waitFor(() => evaluate("document.querySelector('#view-chat').hidden === false && document.querySelector('#auth-bar').hidden === true"), "the chat view after the key checks", 10000);
+
+
+  // Two chats answer at once. The second starts while the first is still answering, a chat that
+  // is left keeps streaming and shows what it has streamed when the view returns to it, a stop
+  // ends only the chat it is pressed in and keeps that reply's text, and a chat that is deleted
+  // stops generating without being written back.
+  await evaluate("window.__fakeChat = true; window.__chatStream = null; true");
+  const twoChatsBefore = await evaluate("window.__chatStreams.length");
+  const startReply = async (index, text) => {
+    await feedStream(index, chunk({ choices: [{ delta: { role: "assistant", content: "" } }] }));
+    await feedStream(index, chunk({ choices: [{ delta: { content: text } }] }));
+  };
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("First concurrent chat.");
+  await waitFor(() => evaluate(`window.__chatStreams.length === ${twoChatsBefore + 1} && window.__chatStream !== null`), "the first chat's stream is open", 10000);
+  await startReply(twoChatsBefore, "One. ");
+  await waitFor(() => evaluate(`${shownText}.includes("One. ")`), "the first reply's text", 5000);
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("Second concurrent chat.");
+  await waitFor(() => evaluate(`window.__chatStreams.length === ${twoChatsBefore + 2} && window.__chatStream !== null`), "the second chat's stream is open while the first is still open", 10000);
+  await startReply(twoChatsBefore + 1, "Two. ");
+  await waitFor(() => evaluate(`${shownText}.includes("Two. ")`), "the second reply's text", 5000);
+  const bothMarked = await waitFor(() => evaluate("document.querySelectorAll('.chat-item.is-generating').length === 2"), "both chats marked as generating", 5000).then(() => true, () => false);
+  check("two chats answer at once: the second starts while the first is still answering, and both are marked as generating", bothMarked);
+  // The button that opens a chat clips what does not fit, so a mark placed after the title is
+  // out of sight whenever the title is too long for the row. With the button narrowed to less
+  // than a short title takes, the mark has to be inside what the button shows.
+  const markShown = await evaluate(`(() => {
+    const open = document.querySelector('.chat-item.is-generating .chat-open');
+    const mark = open.querySelector('.chat-generating');
+    if (mark === null) return false;
+    const saved = open.style.maxWidth;
+    open.style.maxWidth = '60px';
+    const o = open.getBoundingClientRect(), m = mark.getBoundingClientRect();
+    const shown = m.width > 0 && m.height > 0 && m.left >= o.left && m.right <= o.right && m.top >= o.top && m.bottom <= o.bottom;
+    open.style.maxWidth = saved;
+    return shown;
+  })()`);
   check("a generating chat's mark is inside what its button shows, however long the title is", markShown);
   await openChat("First concurrent chat.");
   await waitFor(() => evaluate(`${shownText}.includes("One. ")`), "the first reply when the view returns to it", 5000);
