@@ -13286,7 +13286,7 @@ mod tests {
             };
             assert!(grew);
             let new_cap = buf.borrow().capacity() as u64;
-            assert!(new_cap >= 1_100_000 && new_cap <= 1_200_000);
+            assert!((1_100_000..=1_200_000).contains(&new_cap));
             assert_eq!(cap_cell.get(), new_cap);
             assert_eq!(
                 ledger
