@@ -585,8 +585,9 @@ export class ChatView {
    *  whose save has not landed in their place. A record held when the stored read started stays
    *  in the answer even if its save landed and it was released while the read was in flight,
    *  so that a late answer cannot drop a chat that was there; a chat that is being deleted is
-   *  left out, whatever the read saw. When the stored chats cannot be read, the records this
-   *  page holds are still listed, and `stored` says that they are not the stored ones. */
+   *  left out, whatever the read saw. When the stored chats cannot be read, only the records
+   *  this page holds at that moment are listed — the same records `openChat` can show without
+   *  a read — and `stored` says that they are not the stored ones. */
   async listChats(): Promise<{ chats: ChatRecord[]; stored: boolean }> {
     const held = this.heldRecords();
     let stored: ChatRecord[] = [];
@@ -597,8 +598,14 @@ export class ChatView {
       readable = false;
     }
     const merged = new Map<string, ChatRecord>();
-    for (const record of stored) if (!this.deadChats.has(record.id)) merged.set(record.id, record);
-    for (const [id, record] of held) if (!this.deadChats.has(id)) merged.set(id, record);
+    if (readable) {
+      for (const record of stored) if (!this.deadChats.has(record.id)) merged.set(record.id, record);
+      // A record released while the read was in flight has landed in storage; the read may be
+      // too old to have it, so it is kept in the answer. This holds for a read that succeeded
+      // only: a read that failed says nothing about storage, and a record that has been
+      // released cannot be opened, so it is not listed.
+      for (const [id, record] of held) if (!this.deadChats.has(id)) merged.set(id, record);
+    }
     for (const [id, record] of this.heldRecords()) if (!this.deadChats.has(id)) merged.set(id, record);
     return { chats: [...merged.values()].sort((a, b) => b.updatedAt - a.updatedAt), stored: readable };
   }

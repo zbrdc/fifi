@@ -843,15 +843,20 @@ function main(): void {
   });
 
   let listRender = 0;
+  let listDrawn = 0;
   async function renderChatList(): Promise<void> {
-    // A later render has the newer list. One that is answered after it is dropped, so that a
-    // late answer cannot bring back a chat that was deleted or hide one that was saved.
+    // An answer is drawn unless a later render has already been drawn. A read that is answered
+    // after a later one was drawn is late and is dropped, so that it cannot bring back a chat
+    // that was deleted or hide one that was saved; a later read that is still waiting does not
+    // keep an earlier answer off the screen, so the list is never left as it was for a read
+    // that has not come back.
     const render = ++listRender;
     let listed: { chats: ChatRecord[]; stored: boolean };
     try {
       listed = await chat.listChats();
     } catch {
-      if (render !== listRender) return;
+      if (render <= listDrawn) return;
+      listDrawn = render;
       chatList.textContent = "";
       const item = document.createElement("li");
       item.className = "chat-empty";
@@ -859,7 +864,8 @@ function main(): void {
       chatList.append(item);
       return;
     }
-    if (render !== listRender) return;
+    if (render <= listDrawn) return;
+    listDrawn = render;
     chatList.textContent = "";
     if (!listed.stored) {
       const item = document.createElement("li");
@@ -963,6 +969,10 @@ function main(): void {
       del.addEventListener("click", async () => {
         chat.abort(record.id);
         chat.forgetChat(record.id);
+        // The chat is being deleted, so it leaves the list now and not when the delete ends:
+        // the delete can wait for a save, and its row must not stay reachable meanwhile. The
+        // list is drawn again below, whatever the outcome.
+        void renderChatList();
         try {
           // A save already under way for this chat ends without writing it back; it is waited
           // for so that it cannot put the chat back after the delete.
@@ -974,6 +984,7 @@ function main(): void {
             "Could not delete this chat: " +
               (err instanceof Error ? err.message : String(err))
           );
+          await renderChatList();
           return;
         }
         chat.dropChat(record.id);
