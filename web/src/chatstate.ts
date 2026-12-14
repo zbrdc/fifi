@@ -54,6 +54,9 @@ export class ChatState {
    *  the older one back. Kept for the life of the page: a title is a few characters, and a
    *  save that comes later must still put the newest one. */
   private readonly titles = new Map<string, string>();
+  /** How many renames have been asked for of a chat: a rename whose number is not the latest
+   *  when its turn comes was replaced by a later one, whatever titles they asked for. */
+  private readonly renames = new Map<string, number>();
   /** The deletion of each chat that is under way. A chat whose deletion is under way is being
    *  deleted: a second request is that same deletion. */
   private readonly deletions = new Map<string, Promise<boolean>>();
@@ -275,6 +278,9 @@ export class ChatState {
     // answered: what storage has not been given by now is not written, whether or not the
     // delete succeeds.
     for (const wait of this.waiting.get(id) ?? []) {
+      // The deletion that cancelled a turn is the first one that found it waiting: a later
+      // deletion does not take its place, whatever became of the first.
+      if (wait.cancelled) continue;
       wait.cancelled = true;
       wait.deletion = deleting;
     }
@@ -303,6 +309,7 @@ export class ChatState {
     this.unsaved.delete(id);
     this.openSaves.delete(id);
     this.titles.delete(id);
+    this.renames.delete(id);
     this.puts.delete(id);
     this.waiting.delete(id);
     this.saves.delete(id);
@@ -364,6 +371,8 @@ export class ChatState {
    *  not written, and the page is told so. */
   rename(id: string, title: string): Promise<void> {
     this.titles.set(id, title);
+    const number = (this.renames.get(id) ?? 0) + 1;
+    this.renames.set(id, number);
     const running = this.running.get(id);
     if (running !== undefined) running.title = title;
     const live = this.unsaved.get(id)?.record;
@@ -375,7 +384,7 @@ export class ChatState {
       .then(() => {
         this.waiting.get(id)?.shift();
         if (wait.cancelled) return "cancelled";
-        if (this.titles.get(id) !== title) return "replaced";
+        if (this.renames.get(id) !== number) return "replaced";
         return this.storage
           .updateChat(id, (stored) => ({ ...stored, title }))
           .then((row) => (row === undefined ? "missing" : "written"));
