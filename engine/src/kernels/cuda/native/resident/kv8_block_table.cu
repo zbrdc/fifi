@@ -673,56 +673,49 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
         }
         __syncthreads();
 
-        // Phase 1: dequantize each SMEM K key ONCE and score all m_seq sequences via L1-cached q,
-        // avoiding a 64-register live qv[G][NCH] array and eliminating all per-sequence barriers.
+        // Phase 1: score all m_seq sequences from SMEM K tile via L1-cached q without a 64-reg
+        // qv[G][NCH] array or 32-reg dots[M][G] array, keeping register pressure <= 128 for 2x
+        // CTA occupancy while eliminating all per-sequence barriers.
 #pragma unroll 1
-        for (int i = 0; i < kTile / 8; ++i) {
-            const int j = warp + 8 * i;
-            if (j < nvalid) {
-                const signed char *kc = &s_kv_codes[j][0];
-                const unsigned short *ks = &s_kv_scales[j][0];
-                float dots[kCascadeM][G];
+        for (int mi = 0; mi < m_seq; ++mi) {
+            const float *q_seq =
+                a.base.q + ((size_t)(g0 + mi) * a.base.n_head + (size_t)kvh * G) * D;
+#pragma unroll 1
+            for (int i = 0; i < kTile / 8; ++i) {
+                const int j = warp + 8 * i;
+                if (j < nvalid) {
+                    const signed char *kc = &s_kv_codes[j][0];
+                    const unsigned short *ks = &s_kv_scales[j][0];
+                    float dots[G];
 #pragma unroll
-                for (int c = 0; c < NCH; ++c) {
-                    const float sv = h2f(ks[4 * c + (lane >> 3)]) * a.base.scale;
-                    const int word = *reinterpret_cast<const int *>(kc + 128 * c + 4 * lane);
-                    const float k0 = sv * (float)(signed char)(word & 0xff);
-                    const float k1 = sv * (float)(signed char)((word >> 8) & 0xff);
-                    const float k2 = sv * (float)(signed char)((word >> 16) & 0xff);
-                    const float k3 = sv * (float)(signed char)((word >> 24) & 0xff);
+                    for (int c = 0; c < NCH; ++c) {
+                        const float sv = h2f(ks[4 * c + (lane >> 3)]) * a.base.scale;
+                        const int word = *reinterpret_cast<const int *>(kc + 128 * c + 4 * lane);
+                        const float k0 = sv * (float)(signed char)(word & 0xff);
+                        const float k1 = sv * (float)(signed char)((word >> 8) & 0xff);
+                        const float k2 = sv * (float)(signed char)((word >> 16) & 0xff);
+                        const float k3 = sv * (float)(signed char)((word >> 24) & 0xff);
 #pragma unroll
-                    for (int mi = 0; mi < kCascadeM; ++mi) {
-                        if (mi < m_seq) {
-                            const int t = g0 + mi;
-#pragma unroll
-                            for (int g = 0; g < G; ++g) {
-                                const float *qh =
-                                    a.base.q + ((size_t)t * a.base.n_head + (size_t)kvh * G + g) * D;
-                                const float4 qv = __ldg(
-                                    reinterpret_cast<const float4 *>(qh + 128 * c + 4 * lane));
-                                float p = (c == 0) ? (qv.x * k0) : fmaf(qv.x, k0, dots[mi][g]);
-                                p = fmaf(qv.y, k1, p);
-                                p = fmaf(qv.z, k2, p);
-                                p = fmaf(qv.w, k3, p);
-                                dots[mi][g] = p;
-                            }
+                        for (int g = 0; g < G; ++g) {
+                            const float4 qv = __ldg(reinterpret_cast<const float4 *>(
+                                q_seq + (size_t)g * D + 128 * c + 4 * lane));
+                            float p = (c == 0) ? (qv.x * k0) : fmaf(qv.x, k0, dots[g]);
+                            p = fmaf(qv.y, k1, p);
+                            p = fmaf(qv.z, k2, p);
+                            p = fmaf(qv.w, k3, p);
+                            dots[g] = p;
                         }
                     }
-                }
-#pragma unroll
-                for (int mi = 0; mi < kCascadeM; ++mi) {
-                    if (mi < m_seq) {
-                        int head;
-                        if constexpr (G == 8) {
-                            const float sum = reduce8(dots[mi], lane, head);
-                            if ((lane & 3) == 0) {
-                                s_sc[mi][head][j] = sum;
-                            }
-                        } else {
-                            const float sum = reduce4(dots[mi], lane, head);
-                            if ((lane & 7) == 0) {
-                                s_sc[mi][head][j] = sum;
-                            }
+                    int head;
+                    if constexpr (G == 8) {
+                        const float sum = reduce8(dots, lane, head);
+                        if ((lane & 3) == 0) {
+                            s_sc[mi][head][j] = sum;
+                        }
+                    } else {
+                        const float sum = reduce4(dots, lane, head);
+                        if ((lane & 7) == 0) {
+                            s_sc[mi][head][j] = sum;
                         }
                     }
                 }
