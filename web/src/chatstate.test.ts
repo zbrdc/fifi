@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { deepStrictEqual, ok, strictEqual, throws } from "node:assert";
 import { ChatState, type ChatStorage, type Opened } from "./chatstate.js";
 import { newChatRecord, newUiMessage, type ChatRecord } from "./store.js";
@@ -9,11 +10,19 @@ interface Op {
   kind: "get" | "put" | "list" | "update" | "delete";
   id: string | null;
   seq: number;
+  /** For a list: the list request whose read this is. */
+  listCall?: number;
+  /** For an update: the change the model asked storage to make. */
+  change?: (chat: ChatRecord) => ChatRecord;
   /** For a put: the record the model handed storage, and what it held when it did. */
   record?: ChatRecord;
   value?: ChatRecord;
   settle(outcome: Outcome): void;
 }
+
+/** Which list request a storage read belongs to, even when the model makes the call after a
+ *  turn of its own or on a timer: the context of the request follows its asynchronous work. */
+const listContext = new AsyncLocalStorage<number>();
 
 const clone = <T>(value: T): T => structuredClone(value);
 
@@ -35,9 +44,6 @@ let seen = 0;
 let outstanding = 0;
 /** How many storage operations have been made and have not ended yet. */
 let inFlight = 0;
-/** How many calls a storage that makes them as timer tasks has been given and has not made
- *  yet. */
-let scheduled = 0;
 
 /** Starts the counts afresh: a run that failed part of the way through must not leave what it
  *  had not answered behind for the next one. */
@@ -45,7 +51,6 @@ function reset(): void {
   seen = 0;
   outstanding = 0;
   inFlight = 0;
-  scheduled = 0;
 }
 
 /** Counts every call of the model that answers, and the calls that have not answered yet, so
@@ -104,7 +109,8 @@ class FakeStorage implements ChatStorage {
 
   listChats(): Promise<ChatRecord[]> {
     const snapshot = clone([...this.rows.values()]);
-    return this.park("list", null, () => snapshot);
+    const call = listContext.getStore();
+    return this.park("list", null, () => snapshot, call === undefined ? {} : { listCall: call });
   }
 
   updateChat(id: string, change: (chat: ChatRecord) => ChatRecord): Promise<ChatRecord | undefined> {
@@ -115,7 +121,7 @@ class FakeStorage implements ChatStorage {
       this.rows.set(id, updated);
       // As for a put: the row storage keeps is storage's own.
       return clone(updated);
-    });
+    }, { change });
   }
 
   deleteChat(id: string): Promise<void> {
@@ -190,11 +196,9 @@ function delayed(storage: FakeStorage, calls = ["getChat", "putChat", "listChats
       const member = Reflect.get(target, name) as unknown;
       if (typeof name !== "string" || typeof member !== "function" || !calls.includes(name)) return member;
       return (...args: unknown[]) => {
-        scheduled += 1;
-        return new Promise<void>((resolve) => setTimeout(resolve, 0)).then(() => {
-          scheduled -= 1;
-          return (member as (...given: unknown[]) => Promise<unknown>).apply(target, args);
-        });
+        return new Promise<void>((resolve) => setTimeout(resolve, 0)).then(() =>
+          (member as (...given: unknown[]) => Promise<unknown>).apply(target, args)
+        );
       };
     },
   });
@@ -211,80 +215,129 @@ function world(delay = false, calls?: string[]) {
   return { storage, notices, state };
 }
 
+/** A clock the harness owns. The model and the harness schedule their turns on it without
+ *  waiting on the wall clock: a timer, however far away, is run when nothing else is left to
+ *  run, and a model that makes no call it owes leaves no task and is told so. A test never
+ *  rejects a conforming implementation for being slow, and waiting for something that will
+ *  never happen does not depend on how long a test watches. */
+interface VirtualTask {
+  id: number;
+  due: number;
+  run: () => void;
+  cleared: boolean;
+}
+const globalTimers = globalThis as unknown as {
+  setTimeout: (callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => unknown;
+  clearTimeout: (handle: unknown) => void;
+  setImmediate: (callback: (...args: unknown[]) => void, ...args: unknown[]) => unknown;
+  clearImmediate: (handle: unknown) => void;
+};
+const realSetTimeout = globalTimers.setTimeout;
+const realClearTimeout = globalTimers.clearTimeout;
+const realSetImmediate = globalTimers.setImmediate;
+const realClearImmediate = globalTimers.clearImmediate;
+let virtualNow = 0;
+let virtualNext = 1;
+let virtualTasks: VirtualTask[] = [];
+
+function addVirtualTask(run: () => void, ms = 0): number {
+  const id = virtualNext++;
+  virtualTasks.push({ id, due: virtualNow + Math.max(0, Number(ms) || 0), run, cleared: false });
+  return id;
+}
+
+function clearVirtualTask(handle: unknown): void {
+  const task = virtualTasks.find((candidate) => candidate.id === handle);
+  if (task !== undefined) task.cleared = true;
+}
+
+function installVirtualClock(): void {
+  virtualNow = 0;
+  virtualNext = 1;
+  virtualTasks = [];
+  globalTimers.setTimeout = (callback, ms = 0, ...args) => addVirtualTask(() => callback(...args), ms);
+  globalTimers.clearTimeout = clearVirtualTask;
+  globalTimers.setImmediate = (callback, ...args) => addVirtualTask(() => callback(...args), 0);
+  globalTimers.clearImmediate = clearVirtualTask;
+}
+
+function uninstallVirtualClock(): void {
+  globalTimers.setTimeout = realSetTimeout;
+  globalTimers.clearTimeout = realClearTimeout;
+  globalTimers.setImmediate = realSetImmediate;
+  globalTimers.clearImmediate = realClearImmediate;
+}
+
+/** Runs the next task of the harness's clock, if one is waiting, and says whether it ran one. */
+function runNextTask(): boolean {
+  virtualTasks = virtualTasks.filter((task) => !task.cleared);
+  let next: VirtualTask | undefined;
+  for (const task of virtualTasks) {
+    if (next === undefined || task.due < next.due || (task.due === next.due && task.id < next.id)) next = task;
+  }
+  if (next === undefined) return false;
+  virtualTasks = virtualTasks.filter((task) => task !== next);
+  virtualNow = Math.max(virtualNow, next.due);
+  next.run();
+  return true;
+}
+
+function withVirtualClock(body: () => Promise<void>): () => Promise<void> {
+  return async () => {
+    installVirtualClock();
+    try {
+      await body();
+    } finally {
+      uninstallVirtualClock();
+    }
+  };
+}
+
+function vtest(name: string, body: () => Promise<void>): void;
+function vtest(name: string, options: { timeout?: number }, body: () => Promise<void>): void;
+function vtest(name: string, a: { timeout?: number } | (() => Promise<void>), b?: () => Promise<void>): void {
+  if (typeof a === "function") test(name, withVirtualClock(a));
+  else test(name, a, withVirtualClock(b as () => Promise<void>));
+}
+
 /** Every deterministic test is run twice: against storage that is called at once, and against
  *  storage whose every call is made as a timer task, so that the waits of the harness drive an
  *  implementation that schedules its storage calls that way as well. */
 const tests = (name: string, body: (w: ReturnType<typeof world>) => Promise<void>): void => {
   for (const delay of [false, true]) {
-    test(delay ? name + " (storage calls made as timer tasks)" : name, { timeout: 30_000 }, async () => {
+    test(delay ? name + " (storage calls made as timer tasks)" : name, { timeout: 30_000 }, withVirtualClock(async () => {
       await body(world(delay));
-    });
+    }));
   }
 };
 
-/** Lets everything that is waiting on a promise run, and a turn of the event loop's own tasks
- *  after it: the model does its work in microtasks, and an implementation that schedules a turn
- *  of its own as a task is given that as well. */
+/** Lets everything that is waiting on a promise run, and a turn of the real event loop's own
+ *  tasks after it: the model does its work in microtasks, and a promise the harness waits on is
+ *  not left behind. Timers are the harness's own, and are run by `runNextTask`. */
 const flush = async (): Promise<void> => {
   for (let tick = 0; tick < 64; tick += 1) await Promise.resolve();
-  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => realSetImmediate(() => resolve()));
   for (let tick = 0; tick < 8; tick += 1) await Promise.resolve();
 };
 
-/** How long a wait goes on with nothing happening at all before it concludes that the model is
- *  not going to do what it owes. An implementation that takes longer than that is not told
- *  from one that is blocked, which no finite wait can do. */
-const STALL_MS = 10_000;
-
-/** How many rounds of the event loop in which nothing happened are waited for, while an
- *  operation is in flight, before `drain` lets a test go on: a model that has scheduled a
- *  storage call of its own for a later task — one that does not depend on the operation in
- *  flight — is given that many rounds to make it. What a test expects to be in flight is waited
- *  for by `kinds` and `end`, for as long as the model takes. */
-const QUIET = 25;
-
-/** Lets everything that is waiting run, until a whole round of the event loop — its microtasks,
- *  its own tasks and its timers — has passed in which nothing happened: the model does its work
- *  in microtasks, and an implementation that schedules a turn of its own as a task, or on a
- *  timer, is given the time to do it. */
+/** Lets everything that is waiting run — the model's microtasks and the harness's timers, with
+ *  no wall-clock bound — until no model call is under way and no timer is left, or until the
+ *  model is waiting for a storage operation the test is holding. A model call that has no
+ *  operation in flight and gives no further work is left unanswered. */
 const drain = async (): Promise<void> => {
-  let quiet = 0;
-  let still = Date.now();
-  for (let round = 0; round < 1000000; round += 1) {
+  for (let round = 0; round < 1_000_000; round += 1) {
     const before = seen;
     await flush();
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    for (let tick = 0; tick < 8; tick += 1) await Promise.resolve();
-    if (seen !== before || scheduled > 0) {
-      quiet = 0;
-      still = Date.now();
+    if (runNextTask()) {
+      await flush();
       continue;
     }
-    if (outstanding === 0) return;
-    quiet += 1;
-    // Nothing moved in a whole round of the event loop, and a call has not answered. With no
-    // operation in flight, the call is still to be given one: it is waited for, however long
-    // the model takes to schedule it, and one that is never given one is told from one that is
-    // slow by how long it is waited for. With an operation in flight, what is owed may be
-    // waiting for it, or may be a call of the model's own that is still to come: the test waits
-    // for what it expects to be in flight, and a wait that makes no progress ends.
-    if (inFlight > 0 ? quiet >= QUIET : Date.now() - still >= STALL_MS) {
-      if (inFlight === 0) throw new Error("the model left a call unanswered");
-      return;
-    }
+    if (seen !== before) continue;
+    if (inFlight > 0) return;
+    if (outstanding > 0) throw new Error("the model left a call unanswered");
+    return;
   }
   throw new Error("the model did not come to rest");
-};
-
-/** Lets the event loop run for a fixed number of rounds of its timers, whatever happens in
- *  them: the boundary at which a test that expects nothing more looks. A model that schedules a
- *  call of its own for later than that is not told from one that makes none. */
-const rounds = async (count: number): Promise<void> => {
-  for (let round = 0; round < count; round += 1) {
-    await flush();
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-  }
-  await flush();
 };
 
 /** The operation in flight at `index`. */
@@ -294,56 +347,69 @@ function at(storage: FakeStorage, index: number): Op {
   return op;
 }
 
-/** The kinds of the operations in flight, in the order they were made: waited for until they
- *  are what a test expects, across turns of the event loop and for as long as an implementation
- *  may take to make a call it owes. A test that expects an operation to be there waits for it;
- *  one that expects none is not kept waiting by what it expects. */
+/** The kinds of the operations in flight, in the order they were made: waited for, across the
+ *  harness's clock and the model's microtasks, until they are what a test expects. No call or
+ *  timer is left that could make another operation, so a mismatch is final. */
 async function kinds(storage: FakeStorage, expected: Op["kind"][]): Promise<void> {
-  const deadline = Date.now() + STALL_MS;
-  for (;;) {
+  for (let round = 0; round < 1_000_000; round += 1) {
     const open = storage.open.map((op) => op.kind);
     if (open.length === expected.length && open.every((kind, index) => kind === expected[index])) return;
-    if (Date.now() >= deadline) {
-      deepStrictEqual(open, expected);
-      return;
-    }
+    const before = seen;
     await flush();
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    if (runNextTask()) {
+      await flush();
+      continue;
+    }
+    if (seen !== before) continue;
+    deepStrictEqual(storage.open.map((op) => op.kind), expected);
+    return;
   }
+  throw new Error("the model did not come to rest");
 }
 
 /** Ends the operation at `index`, once the model has made it. */
 async function ends(storage: FakeStorage, index: number, outcome: Outcome): Promise<void> {
-  const deadline = Date.now() + STALL_MS;
-  for (;;) {
+  for (let round = 0; round < 1_000_000; round += 1) {
     const op = storage.open[index];
     if (op !== undefined) {
       op.settle(outcome);
       return;
     }
-    if (Date.now() >= deadline) throw new Error("no operation in flight at " + index);
+    const before = seen;
     await flush();
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    if (runNextTask()) {
+      await flush();
+      continue;
+    }
+    if (seen !== before) continue;
+    throw new Error("no operation in flight at " + index);
   }
+  throw new Error("the model did not come to rest");
 }
 
 /** Ends an operation of a kind, once the model has made it. */
 async function end(storage: FakeStorage, kind: Op["kind"], outcome: Outcome): Promise<void> {
-  const deadline = Date.now() + STALL_MS;
-  for (;;) {
+  for (let round = 0; round < 1_000_000; round += 1) {
     const op = storage.open.find((candidate) => candidate.kind === kind);
     if (op !== undefined) {
       op.settle(outcome);
       return;
     }
-    if (Date.now() >= deadline) throw new Error("storage was not given the " + kind);
+    const before = seen;
     await flush();
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    if (runNextTask()) {
+      await flush();
+      continue;
+    }
+    if (seen !== before) continue;
+    throw new Error("storage was not given the " + kind);
   }
+  throw new Error("the model did not come to rest");
 }
 
 /** Ends every operation that can end now, oldest first, except those `keep` names, and lets
- *  the model run on after each. */
+ *  the model run on after each. What the model still owes is waited for by running all of its
+ *  scheduled tasks; a model that leaves a call unanswered is told so. */
 async function run(
   storage: FakeStorage,
   keep: (op: Op) => boolean = () => false,
@@ -358,19 +424,12 @@ async function run(
       await wait();
       continue;
     }
-    // Nothing can end now. What the model still owes is waited for, for as long as an
-    // implementation may take to make a call it owes: a call that has not answered and has no
-    // operation in flight, a call a storage that makes them as timer tasks has not made yet,
-    // or a call the model has scheduled for a later task while an operation this run keeps is
-    // in flight. A wait that is not patient leaves that to the one that calls it.
-    if (!patient || (scheduled === 0 && outstanding === 0)) return;
-    const deadline = Date.now() + STALL_MS;
-    for (;;) {
-      const before = seen;
-      await wait();
-      if (seen !== before || scheduled > 0) break;
-      if (Date.now() >= deadline) return;
-    }
+    if (!patient) return;
+    const before = seen;
+    await wait();
+    if (storage.releasable().some((op) => !keep(op))) continue;
+    if (seen !== before) continue;
+    return;
   }
   throw new Error("storage operations did not come to an end");
 }
@@ -1359,11 +1418,14 @@ class Scenario {
   private readonly deleteOutcome = new Map<string, boolean>();
   private choices = 0;
   private turn = 0;
-  /** How many list reads have answered, to tell which one each answer belongs to. */
+  /** How many list requests have been asked of the scenario, and which of them storage must
+   *  fail: one in five, by the request's own number, whatever pace and order answers come in. */
+  private listCalls = 0;
+  private readonly listFailure = new Map<number, boolean>();
   /** The list reads an answer has been given for. */
   private readonly listTaken = new WeakSet<Op>();
   /** What the sequence went through, to tell that the seeded runs are not empty of it. */
-  readonly tally = { shown: 0, ignored: 0, unreadable: 0, lists: 0, unreadableLists: 0, endedUnsaved: 0 };
+  readonly tally = { shown: 0, ignored: 0, unreadable: 0, lists: 0, unreadableLists: 0, listFailuresPlanned: 0, endedUnsaved: 0 };
 
   constructor(
     private readonly random: () => number,
@@ -1375,6 +1437,10 @@ class Scenario {
     }));
     this.storage.isDead = (id) => this.dead(id);
     this.storage.onMade = (op) => {
+      if (op.kind === "list") {
+        if (op.listCall === undefined) this.storage.problems.push("a list read was made outside a list request: " + op.seq);
+        return;
+      }
       if (op.id === null) return;
       if (op.kind === "delete") {
         // The delete waits for every turn of the chat that was asked for before it: each of
@@ -1491,10 +1557,24 @@ class Scenario {
       if (entry.kind === "update") {
         const rename = this.writtenRename.get(op);
         if (rename === undefined) return;
-        // The update wrote the title of the rename whose turn had come.
+        // The update asked for the title of the rename whose turn had come. When storage had
+        // no row, nothing was returned to tell the title from, so the change itself is asked
+        // what title it would write to a stored record of the chat: a no-op update for an
+        // earlier rename cannot pass for the later one's.
         const row = entry.result as ChatRecord | undefined;
-        if (row !== undefined && row.title !== rename.title) this.storage.problems.push("an update wrote another title than the one of the rename whose turn had come: " + entry.id);
-        if (row !== undefined) rename.landed = true;
+        if (row !== undefined) {
+          if (row.title !== rename.title) this.storage.problems.push("an update wrote another title than the one of the rename whose turn had come: " + entry.id);
+          rename.landed = true;
+        } else if (op.change === undefined) {
+          this.storage.problems.push("an update for a chat storage has no copy of carried no change: " + entry.id);
+        } else {
+          try {
+            const asked = op.change(clone(chat(entry.id as string, "probe")));
+            if (asked.title !== rename.title) this.storage.problems.push("an update asked storage for another title than the one of the rename whose turn had come, though storage has no copy: " + entry.id);
+          } catch {
+            this.storage.problems.push("an update for a chat storage has no copy of failed when asked what it would write: " + entry.id);
+          }
+        }
         rename.endedAt = ++this.ended;
         return;
       }
@@ -1558,6 +1638,8 @@ class Scenario {
       if (held !== undefined) strictEqual(opened.record, held);
       else deepStrictEqual(opened.record, this.titled((read.result as ChatRecord | undefined) ?? null, id));
     }
+    const unused = this.storage.log.filter((entry) => entry.kind === "list" && !this.listTaken.has(entry.op));
+    if (unused.length > 0) throw new Error("a list read was given without a list request to answer: " + unused.length);
   }
 
   /** Something the scenario started and that is checked when it answers. */
@@ -1582,52 +1664,55 @@ class Scenario {
     return undefined;
   }
 
-  /** Lets what is pending run, and waits for a turn that has come to be given to storage. The
-   *  contract sets no bound on how long an implementation may take to make it: it is waited for
-   *  across turns of the event loop, and a model that never makes it is told from one that is
-   *  slow by how long it is waited for. */
+  /** Lets what is pending run, and waits for a turn that has come to be given to storage,
+   *  running every task the model has scheduled however far ahead, until no turn is owed and
+   *  no scheduled task is left. A turn whose operation never comes, with no task or call left
+   *  to make it, is told so. */
   private async quiesce(): Promise<void> {
-    let still = Date.now();
-    for (let round = 0; round < 1000000; round += 1) {
+    for (let round = 0; round < 1_000_000; round += 1) {
       const before = seen;
       await flush();
-      const owed = this.owed();
-      // Nothing moved in a whole flush, and nothing is owed: the model has done what it can.
-      if (before === seen && owed === undefined) return;
-      if (owed === undefined) {
-        still = Date.now();
+      if (runNextTask()) {
+        await flush();
         continue;
       }
-      if (Date.now() - still >= STALL_MS) throw new Error("storage was not given the operation of a " + owed.turn.kind + " whose turn had come: " + owed.id);
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const owed = this.owed();
+      if (seen !== before) continue;
+      if (owed === undefined) return;
+      throw new Error("storage was not given the operation of a " + owed.turn.kind + " whose turn had come: " + owed.id);
     }
     throw new Error("the model did not come to rest");
   }
 
   /** Drives everything that was started to its end: storage is answered as its operations are
-   *  made, and what the model still owes is waited for. A round in which nothing moved is given
-   *  a turn of the event loop's timers as well, for an implementation that schedules a turn of
-   *  its own as a task; a model that leaves something unanswered is told from one that is slow
-   *  by the number of rounds it is given. */
+   *  made, and every task the model scheduled is run, with no wall-clock bound. A model that
+   *  leaves something unanswered, with no operation open and no task left, is told so. */
   private async drive(): Promise<void> {
-    let still = Date.now();
-    for (let round = 0; round < 1000000; round += 1) {
+    for (let round = 0; round < 1_000_000; round += 1) {
       if (this.failure !== null) throw this.failure;
       const owed = this.owed();
       if (this.pending === 0 && this.storage.open.length === 0 && owed === undefined) return;
-      if (Date.now() - still >= STALL_MS) {
-        throw new Error("the model left something unanswered" + (owed === undefined ? "" : ": the operation of a " + owed.turn.kind + " whose turn had come, for " + owed.id));
-      }
       const before = seen;
-      // What is still in flight when the sequence ends is answered as it would have been during
-      // it: a list read fails one time in five, whatever the pace of the implementation.
-      await run(this.storage, undefined, (op) => (op.kind === "list" && this.random() < 0.2 ? "fail" : "ok"), flush, false);
+      await run(
+        this.storage,
+        undefined,
+        (op) => (op.kind === "list" && this.listFailure.get(op.listCall ?? -1) === true ? "fail" : "ok"),
+        flush,
+        false
+      );
       await flush();
-      if (before === seen) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      } else {
-        still = Date.now();
+      if (this.failure !== null) throw this.failure;
+      if (seen !== before) continue;
+      if (runNextTask()) {
+        await flush();
+        continue;
       }
+      const nowOwed = this.owed();
+      if (this.pending === 0 && this.storage.open.length === 0 && nowOwed === undefined) return;
+      throw new Error(
+        "the model left something unanswered" +
+          (nowOwed === undefined ? "" : ": the operation of a " + nowOwed.turn.kind + " whose turn had come, for " + nowOwed.id)
+      );
     }
     throw new Error("the model did not come to rest");
   }
@@ -1860,10 +1945,14 @@ class Scenario {
 
   private list(): void {
     const heldAtStart = new Map(IDS.filter((id) => this.holds(id)).map((id) => [id, this.heldObj(id)!] as const));
+    const call = ++this.listCalls;
+    const fails = call % 5 === 0;
+    this.listFailure.set(call, fails);
+    if (fails) this.tally.listFailuresPlanned += 1;
     this.trace.push("list");
     this.started(
-      this.state.list().then((answer) => {
-        this.checkList(answer, heldAtStart);
+      listContext.run(call, () => this.state.list()).then((answer: { chats: ChatRecord[]; stored: boolean }) => {
+        this.checkList(call, answer, heldAtStart);
       })
     );
   }
@@ -1930,7 +2019,14 @@ class Scenario {
     const options = this.storage.releasable();
     if (options.length === 0) return;
     const op = options[Math.floor(this.random() * options.length)] as Op;
-    const outcome: Outcome = this.random() < 0.2 ? "fail" : "ok";
+    const outcome: Outcome =
+      op.kind === "list"
+        ? this.listFailure.get(op.listCall ?? -1) === true
+          ? "fail"
+          : "ok"
+        : this.random() < 0.2
+          ? "fail"
+          : "ok";
     this.trace.push(`end ${op.kind} ${op.id ?? ""}${outcome === "fail" ? " with a failure" : ""}`);
     op.settle(outcome);
   }
@@ -2036,26 +2132,16 @@ class Scenario {
    *  when that read started or holds when it answers in their place, and without the chats
    *  that are being deleted. A read that failed says nothing about storage: only the records
    *  the page holds then are listed, and they are not the stored ones. */
-  private checkList(answer: { chats: ChatRecord[]; stored: boolean }, heldAtStart: Map<string, ChatRecord>): void {
+  private checkList(call: number, answer: { chats: ChatRecord[]; stored: boolean }, heldAtStart: Map<string, ChatRecord>): void {
     const { storage } = this;
-    // The read this answer is of: one that has ended and that no answer has been given for,
-    // and that the answer can be of — a read that failed for an answer that says storage was
-    // not read, a read that succeeded for one whose records are the rows that read saw. A model
-    // may answer a later list before an earlier one; each answer is of its own read.
-    const ended = storage.log.filter((entry) => entry.kind === "list" && !this.listTaken.has(entry.op));
-    const of = (entry: (typeof ended)[number]): boolean => {
-      const readable = entry.result !== "failed";
-      if (answer.stored !== readable) return false;
-      if (!readable) return true;
-      const rows = entry.result as ChatRecord[];
-      return answer.chats.every((record) => {
-        if (this.heldObj(record.id) !== undefined || heldAtStart.has(record.id)) return true;
-        const row = rows.find((candidate) => candidate.id === record.id);
-        return row !== undefined && canonical({ ...record, title: row.title }) === canonical(row);
-      });
-    };
-    const read = ended.find(of) ?? ended[0];
-    if (read === undefined) throw new Error("a list answered without a read");
+    // The read this answer is of: the one made for this list request, whichever answer came
+    // first and whatever the rows it saw. A model that answers one request with another
+    // request's copy is told so by the answer not being the one that read gave.
+    const reads = storage.log.filter((entry) => entry.kind === "list" && entry.op.listCall === call && !this.listTaken.has(entry.op));
+    if (reads.length === 0) throw new Error("a list answered without its own read");
+    if (reads.length > 1) throw new Error("a list was given more than one read before it answered");
+    const read = reads[0];
+    if (read === undefined) throw new Error("a list answered without its own read");
     this.listTaken.add(read.op);
     this.tally.lists += 1;
     const readable = read.result !== "failed";
@@ -2097,10 +2183,10 @@ class Scenario {
 
 }
 
-test("the model keeps its guarantees over seeded sequences of held, failed and racing operations", async () => {
+vtest("the model keeps its guarantees over seeded sequences of held, failed and racing operations", async () => {
   const SEEDS = 400;
   const STEPS = 80;
-  const total = { ended: 0, failed: 0, deletes: 0, failedDeletes: 0, shown: 0, ignored: 0, unreadable: 0, lists: 0, unreadableLists: 0, deleted: 0, notices: 0, endedUnsaved: 0 };
+  const total = { ended: 0, failed: 0, deletes: 0, failedDeletes: 0, shown: 0, ignored: 0, unreadable: 0, lists: 0, unreadableLists: 0, listFailuresPlanned: 0, deleted: 0, notices: 0, endedUnsaved: 0 };
   for (let seed = 1; seed <= SEEDS; seed += 1) {
     const scenario = new Scenario(generator(seed));
     try {
@@ -2123,6 +2209,7 @@ test("the model keeps its guarantees over seeded sequences of held, failed and r
     total.unreadable += tally.unreadable;
     total.lists += tally.lists;
     total.unreadableLists += tally.unreadableLists;
+    total.listFailuresPlanned += tally.listFailuresPlanned;
     total.endedUnsaved += tally.endedUnsaved;
   }
   // The sequences must go through all of it, or the test would pass without trying.
@@ -2135,8 +2222,9 @@ test("the model keeps its guarantees over seeded sequences of held, failed and r
   ok(total.shown > 200, "too few chats were opened: " + total.shown);
   ok(total.ignored > 1000, "too few stale or deleted opens were ignored: " + total.ignored);
   ok(total.lists > 2000, "too few list reads: " + total.lists);
-  // One list read in five fails, whether it is answered during the sequence or when the
-  // sequence is settled, so the count does not depend on how many were still in flight then.
+  // One list request in five is failed by its own number, whatever the pace and order of the
+  // run: every failure planned for a request is the one its answer reports, and none other.
+  ok(total.unreadableLists === total.listFailuresPlanned, "the failed list reads are not the ones planned: " + total.unreadableLists + " of " + total.listFailuresPlanned);
   ok(total.unreadableLists > 20, "too few list reads failed: " + total.unreadableLists);
   ok(total.deleted > 200 && total.deleted < 800, "chats were not kept and deleted in a fair share: " + total.deleted);
 });
@@ -2193,17 +2281,22 @@ async function putBetweenSaveAndDelete(make: (storage: FakeStorage, notify: (tex
     quiesce(): Promise<void>;
     check(): void;
   };
-  // Waits, across turns of the event loop, for storage to be given the operation of a kind:
-  // the contract sets no bound on how long a model may take to make it, and what the tests
-  // expect to be in flight is waited for.
+  // Waits, across the harness's clock and the model's microtasks, for storage to be given the
+  // operation of a kind: every task the model scheduled is run, however far ahead.
   const given = async (kind: Op["kind"]): Promise<void> => {
-    const deadline = Date.now() + STALL_MS;
-    for (;;) {
+    for (let round = 0; round < 1_000_000; round += 1) {
       await drive.quiesce();
       if (scenario.storage.open.some((op) => op.kind === kind)) return;
-      if (Date.now() >= deadline) throw new Error("storage was not given the " + kind);
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const before = seen;
+      await flush();
+      if (runNextTask()) {
+        await flush();
+        continue;
+      }
+      if (seen !== before) continue;
+      throw new Error("storage was not given the " + kind);
     }
+    throw new Error("the model did not come to rest");
   };
   drive.open("a");
   await given("get");
@@ -2222,7 +2315,7 @@ async function putBetweenSaveAndDelete(make: (storage: FakeStorage, notify: (tex
   return scenario;
 }
 
-test("the seeded oracle tells a save whose put is missing, though a later save's put is given to it and a delete comes between", async () => {
+vtest("the seeded oracle tells a save whose put is missing, though a later save's put is given to it and a delete comes between", async () => {
   const scenario = await putBetweenSaveAndDelete((storage, notify) => {
     const { port, later } = dropsFirstPut(storage, true);
     return new SkipsAQueuedPut(port, notify, later);
@@ -2231,7 +2324,7 @@ test("the seeded oracle tells a save whose put is missing, though a later save's
   throws(() => drive.check(), /a put was given a record that is not the one of the save whose turn had come: a/);
 });
 
-test("the seeded oracle does not tell a model that makes that put and answers the save a turn later", async () => {
+vtest("the seeded oracle does not tell a model that makes that put and answers the save a turn later", async () => {
   const scenario = await putBetweenSaveAndDelete((storage, notify) => {
     const { port, later } = dropsFirstPut(storage, false);
     return new SkipsAQueuedPut(port, notify, later);
@@ -2319,13 +2412,11 @@ tests("a second request to delete a chat whose deletion is under way is that del
   await kinds(w.storage, ["delete"]);
   const renaming = w.state.rename("a", "New title");
   const again = w.state.deleteChat("a");
-  // Nothing is made of the second request, now or in the rounds that follow: storage is given
-  // no second operation.
+  // The second request is the deletion under way: storage is given no second operation, even
+  // after every task the model has scheduled has run.
   const made = w.storage.seq;
-  await rounds(50);
-  strictEqual(w.storage.seq, made);
   await drain();
-  // The second request is the deletion under way: storage is not given a second operation.
+  strictEqual(w.storage.seq, made);
   await kinds(w.storage, ["delete"]);
   await ends(w.storage, 0, "fail");
   await drain();
@@ -2345,12 +2436,11 @@ tests("a second request to delete a chat whose deletion succeeds is that deletio
   await kinds(w.storage, ["delete"]);
   const renaming = w.state.rename("a", "New title");
   const again = w.state.deleteChat("a");
-  // Nothing is made of the second request, now or in the rounds that follow: storage is given
-  // no second operation.
+  // The second request is the deletion under way: storage is given no second operation, even
+  // after every task the model has scheduled has run.
   const made = w.storage.seq;
-  await rounds(50);
-  strictEqual(w.storage.seq, made);
   await drain();
+  strictEqual(w.storage.seq, made);
   await kinds(w.storage, ["delete"]);
   await ends(w.storage, 0, "ok");
   await drain();
@@ -2370,7 +2460,7 @@ tests("a second request to delete a chat whose deletion succeeds is that deletio
 // once, and against storage whose reads and writes are made as timer tasks but whose deletes
 // are not.
 for (const delay of [false, true]) {
-  test(
+  vtest(
     "a deletion asked for after the one that cancelled a rename does not take its place: the rename is told of when the first has ended" +
       (delay ? " (reads and writes made as timer tasks, deletes at once)" : ""),
     { timeout: 30_000 },
@@ -2589,7 +2679,7 @@ interface Scripted {
   check(): void;
 }
 
-test("the seeded oracle tells a model that writes a rename whose title a later rename had already replaced", async () => {
+vtest("the seeded oracle tells a model that writes a rename whose title a later rename had already replaced", async () => {
   const scenario = new Scenario(() => 0.5, (storage, notify) => writesEveryRename(storage, notify));
   const drive = scenario as unknown as Scripted;
   drive.save("a");
@@ -2610,7 +2700,7 @@ test("the seeded oracle tells a model that writes a rename whose title a later r
   throws(() => drive.check(), /an update wrote another title than the one of the rename whose turn had come: a/);
 });
 
-test("the seeded oracle tells a model that is given a second operation for a deletion under way", async () => {
+vtest("the seeded oracle tells a model that is given a second operation for a deletion under way", async () => {
   const scenario = new Scenario(() => 0.5, (storage, notify) => new DeletesTwice(storage, notify));
   const drive = scenario as unknown as Scripted;
   drive.save("a");
@@ -2625,7 +2715,7 @@ test("the seeded oracle tells a model that is given a second operation for a del
   throws(() => drive.check(), /storage was given a second delete for a chat whose deletion was under way: a/);
 });
 
-test("the seeded oracle tells a model that is given a second operation for a deletion under way when it is asked for again, however late it makes it", async () => {
+vtest("the seeded oracle tells a model that is given a second operation for a deletion under way when it is asked for again, however late it makes it", async () => {
   const scenario = new Scenario(() => 0.5, (storage, notify) => new DeletesAgainLater(storage, notify));
   const drive = scenario as unknown as Scripted;
   drive.save("a");
@@ -2643,7 +2733,7 @@ test("the seeded oracle tells a model that is given a second operation for a del
   throws(() => drive.check(), /storage was given a second delete for a chat whose deletion was under way: a/);
 });
 
-test("the seeded oracle does not tell a model that replaces the first of two renames asked for together and gives storage the update of the second, though storage has no copy of the chat", async () => {
+vtest("the seeded oracle does not tell a model that replaces the first of two renames asked for together and gives storage the update of the second, though storage has no copy of the chat", async () => {
   const scenario = new Scenario(() => 0.5, (storage, notify) => new ChatState(storage, notify));
   const drive = scenario as unknown as Scripted;
   // The chat is only on the page: storage has no row for it, so an update says nothing of the
@@ -2659,7 +2749,63 @@ test("the seeded oracle does not tell a model that replaces the first of two ren
   deepStrictEqual(scenario.notices, [RENAME_MISSING]);
 });
 
-test("the seeded oracle tells a model that gives storage the update of a rename a later rename had already replaced, though storage has no copy of the chat", async () => {
+/** A model with a fault a conforming one cannot have: of two renames asked for together it
+ *  asks storage to change the row for the first title alone, after both were asked, and
+ *  answers the later rename without an operation. */
+function writesFirstQueuedRenameOnly(storage: FakeStorage, tell: (text: string) => void): ChatState {
+  const asked = new Map<string, number>();
+  return new (class extends ChatState {
+    override rename(id: string, title: string): Promise<void> {
+      const count = (asked.get(id) ?? 0) + 1;
+      asked.set(id, count);
+      if (count > 1) return Promise.resolve();
+      return Promise.resolve()
+        .then(() => storage.updateChat(id, (stored) => ({ ...stored, title })))
+        .then(
+          (row) => {
+            if (row === undefined) tell(RENAME_MISSING);
+          },
+          () => {
+            tell("Could not rename this chat: storage failed");
+          }
+        );
+    }
+  })(storage, tell);
+}
+
+/** A model with a fault a conforming one cannot have: when two lists are answered with different
+ *  stored copies, each list returns the copy the other list's read saw. */
+class ListsSwapped extends ChatState {
+  private firstAnswer: Promise<{ chats: ChatRecord[]; stored: boolean }> | null = null;
+  private secondAnswer: Promise<{ chats: ChatRecord[]; stored: boolean }> | null = null;
+  override list(): Promise<{ chats: ChatRecord[]; stored: boolean }> {
+    if (this.firstAnswer === null) {
+      this.firstAnswer = super.list();
+      const first = this.firstAnswer;
+      return first.then(() => this.secondAnswer as Promise<{ chats: ChatRecord[]; stored: boolean }>);
+    }
+    const second = super.list();
+    const first = this.firstAnswer;
+    this.secondAnswer = second;
+    return second.then(() => first);
+  }
+}
+
+vtest("the seeded oracle tells a model that writes the first of two queued renames' no-op update and omits the second, though storage has no copy of the chat", async () => {
+  const scenario = new Scenario(() => 0.5, (storage, notify) => writesFirstQueuedRenameOnly(storage, notify));
+  const drive = scenario as unknown as Scripted;
+  drive.rename("a");
+  drive.rename("a");
+  await drive.quiesce();
+  // One read is made, for the first title, while both renames have been asked; the later
+  // rename has no operation of its own.
+  await kinds(scenario.storage, ["update"]);
+  await ends(scenario.storage, 0, "ok");
+  await drive.quiesce();
+  throws(() => drive.check(), /an update asked storage for another title than the one of the rename whose turn had come/);
+});
+
+vtest("the seeded oracle tells a model that gives storage the update of a rename a later rename had already replaced, though storage has no copy of the chat", async () => {
   const scenario = new Scenario(() => 0.5, (storage, notify) => writesEveryRename(storage, notify));
   const drive = scenario as unknown as Scripted;
   drive.rename("a");
@@ -2675,7 +2821,7 @@ test("the seeded oracle tells a model that gives storage the update of a rename 
   throws(() => drive.check(), /storage was given an operation that no turn was waiting for: update a/);
 });
 
-test("the seeded oracle does not tell a model that answers a later list before an earlier one whose read failed", async () => {
+vtest("the seeded oracle does not tell a model that answers a later list before an earlier one whose read failed", async () => {
   const scenario = new Scenario(() => 0.5, (storage, notify) => new ListsOutOfOrder(storage, notify));
   const drive = scenario as unknown as Scripted;
   drive.save("a");
@@ -2692,13 +2838,45 @@ test("the seeded oracle does not tell a model that answers a later list before a
   // which says that storage was not read, follows.
   await ends(scenario.storage, 0, "ok");
   await drive.quiesce();
-  await rounds(5);
   // What a check made when an answer came said, if it said anything, is raised here.
   await scenario.settle();
   deepStrictEqual(scenario.storage.problems, []);
 });
 
-test("the seeded oracle does not tell a model that takes a second request for a deletion under way as that same deletion", async () => {
+vtest("the seeded oracle tells a model that answers two successful list reads with each other's stored copies", async () => {
+  const scenario = new Scenario(() => 0.5, (storage, notify) => new ListsSwapped(storage, notify));
+  const drive = scenario as unknown as Scripted;
+  drive.save("a");
+  await drive.quiesce();
+  await ends(scenario.storage, 0, "ok");
+  await drive.quiesce();
+  // The first list read sees a; b is stored after that snapshot is taken, while the read is
+  // still held.
+  drive.list();
+  await drive.quiesce();
+  drive.save("b");
+  await drive.quiesce();
+  await end(scenario.storage, "put", "ok");
+  await drive.quiesce();
+  // The second list read sees both. Its answer is given for the first and the first's for the
+  // second.
+  drive.list();
+  await drive.quiesce();
+  await kinds(scenario.storage, ["list", "list"]);
+  await ends(scenario.storage, 0, "ok");
+  await drive.quiesce();
+  await ends(scenario.storage, 0, "ok");
+  await drive.quiesce();
+  let failure: unknown = null;
+  try {
+    await scenario.settle();
+  } catch (err) {
+    failure = err;
+  }
+  ok(failure instanceof Error && /the list is not what it should be/.test(failure.message), "the swapped list answers were not told apart: " + String(failure));
+});
+
+vtest("the seeded oracle does not tell a model that takes a second request for a deletion under way as that same deletion", async () => {
   const scenario = new Scenario(() => 0.5, (storage, notify) => new ChatState(storage, notify));
   const drive = scenario as unknown as Scripted;
   drive.save("a");
@@ -2709,11 +2887,11 @@ test("the seeded oracle does not tell a model that takes a second request for a 
   await drive.quiesce();
   // The deletion is under way: its operation is open in storage, whatever the pace of the model.
   await kinds(scenario.storage, ["delete"]);
+  // The second request is the deletion under way: storage is given no second operation, even
+  // after every task the model has scheduled has run.
+  const made = scenario.storage.seq;
   drive.remove("a");
   await drive.quiesce();
-  // Nothing is made of the second request, now or in the rounds that follow.
-  const made = scenario.storage.seq;
-  await rounds(50);
   strictEqual(scenario.storage.seq, made);
   deepStrictEqual(scenario.storage.open.map((op) => op.kind), ["delete"]);
   await ends(scenario.storage, 0, "fail");
@@ -2722,7 +2900,7 @@ test("the seeded oracle does not tell a model that takes a second request for a 
   deepStrictEqual(scenario.storage.problems, []);
 });
 
-test("the seeded oracle expects a rename of a chat storage has no copy of to be told to the page", async () => {
+vtest("the seeded oracle expects a rename of a chat storage has no copy of to be told to the page", async () => {
   const scenario = new Scenario(() => 0.5, (storage, notify) => new ChatState(storage, notify));
   const drive = scenario as unknown as Scripted;
   drive.rename("a");
@@ -2734,7 +2912,7 @@ test("the seeded oracle expects a rename of a chat storage has no copy of to be 
   deepStrictEqual(scenario.notices, [RENAME_MISSING]);
 });
 
-test("the seeded oracle tells a model that says nothing when a rename finds no copy of the chat in storage", async () => {
+vtest("the seeded oracle tells a model that says nothing when a rename finds no copy of the chat in storage", async () => {
   const scenario = new Scenario(() => 0.5, (storage) => new ChatState(storage, () => {}));
   const drive = scenario as unknown as Scripted;
   drive.rename("a");
