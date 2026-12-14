@@ -30,9 +30,7 @@ import { TraceView } from "./trace";
 import {
   API_KEY_SLOT,
   deleteChat,
-  listChats,
   loadApiKey,
-  putChat,
   loadSettings,
   onApiKeyChange,
   onSettingsChange,
@@ -847,7 +845,7 @@ function main(): void {
   async function renderChatList(): Promise<void> {
     let chats: ChatRecord[];
     try {
-      chats = await listChats();
+      chats = await chat.listChats();
     } catch {
       chatList.textContent = "";
       const item = document.createElement("li");
@@ -912,10 +910,9 @@ function main(): void {
           if (done) return;
           done = true;
           if (save && editor.value.trim() !== "") {
-            record.title = editor.value.trim();
-            // A chat that is generating is saved from its own copy when the reply ends.
-            chat.renameActive(record.id, record.title);
-            void putChat(record).catch(() => showNotice("Could not rename this chat."));
+            // The rename goes to the chat's current record, not to the row's copy of it.
+            void chat.renameChat(record.id, editor.value.trim()).then(() => renderChatList());
+            return;
           }
           void renderChatList();
         };
@@ -954,6 +951,9 @@ function main(): void {
         chat.abort(record.id);
         chat.forgetChat(record.id);
         try {
+          // A save already under way for this chat ends without writing it back; it is waited
+          // for so that it cannot put the chat back after the delete.
+          await chat.settled(record.id);
           await deleteChat(record.id);
         } catch (err) {
           chat.unforgetChat(record.id);
@@ -963,6 +963,7 @@ function main(): void {
           );
           return;
         }
+        chat.dropChat(record.id);
         if (chat.currentChatId() === record.id) chat.newChat();
         await renderChatList();
       });

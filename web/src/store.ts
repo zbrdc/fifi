@@ -368,6 +368,30 @@ export function deleteChat(id: string): Promise<void> {
   return request<undefined>("readwrite", (s) => s.delete(id)).then(() => undefined);
 }
 
+/** Read a chat and write it back in one transaction, so that the change is applied to what
+ *  the store holds at that moment and not to a copy that was read earlier. A chat that is not
+ *  stored is left alone: the caller keeps its own copy. */
+export function updateChat(id: string, change: (chat: ChatRecord) => ChatRecord): Promise<ChatRecord | undefined> {
+  return openDb().then(
+    (db) =>
+      new Promise<ChatRecord | undefined>((resolve, reject) => {
+        const tx = db.transaction(STORE, "readwrite");
+        const store = tx.objectStore(STORE);
+        let updated: ChatRecord | undefined;
+        const read = store.get(id);
+        read.onsuccess = () => {
+          const current = read.result as ChatRecord | undefined;
+          if (current === undefined) return;
+          updated = change(current);
+          store.put(updated);
+        };
+        tx.oncomplete = () => resolve(updated);
+        tx.onerror = () => reject(tx.error ?? new Error("IndexedDB transaction failed"));
+        tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction was aborted"));
+      })
+  );
+}
+
 /** randomUUID requires HTTPS, while getRandomValues also works over LAN HTTP. */
 function newId(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
