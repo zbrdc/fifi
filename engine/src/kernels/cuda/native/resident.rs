@@ -1146,6 +1146,31 @@ impl<'a> Span<'a> {
     }
 }
 
+/// One range of a call: the range, the bytes it must hold, its alignment, and whether the kernel
+/// writes it.
+type Region<'c, 'a> = (&'c RawRange<'a>, usize, usize, bool);
+
+/// Checks every range of a call: large enough and aligned, and no two ranges the kernel writes
+/// overlap. A call that fails is refused before it reaches the device.
+fn check_regions(regions: &[Region<'_, '_>]) -> Result<(), DeviceFailure> {
+    let sized = regions
+        .iter()
+        .all(|&(range, need, align, _)| range.bytes >= need && range.offset.is_multiple_of(align));
+    let spans: Vec<(Span<'_>, bool)> = regions
+        .iter()
+        .map(|&(range, need, _, written)| (Span::of(range, need), written))
+        .collect();
+    let disjoint = spans.iter().enumerate().all(|(i, (a, a_written))| {
+        spans[i + 1..]
+            .iter()
+            .all(|(b, b_written)| !(*a_written || *b_written) || a.apart(b))
+    });
+    if !(sized && disjoint) {
+        return Err(invalid_argument());
+    }
+    Ok(())
+}
+
 fn check_pack(call: &PackRaw<'_>) -> Result<(c_int, c_int), DeviceFailure> {
     let shape = (1..=MAX_DIM).contains(&call.m)
         && (1..=MAX_DIM).contains(&call.k)

@@ -21,7 +21,10 @@
 use std::ffi::{c_int, c_void};
 use std::mem::offset_of;
 
-use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
+use super::{
+    DeviceFailure, RawRange, RawStream, Region, STAGE_NONE, check_regions, checked,
+    invalid_argument,
+};
 
 const MAX_HIDDEN: usize = 65536;
 const MAX_TIMEOUT_NS: u64 = 120_000_000_000;
@@ -86,10 +89,6 @@ fn shape(call: &WaitAddRaw<'_>) -> Option<Shape> {
     inside.then_some(Shape { hidden })
 }
 
-/// One range of a call: the range, the bytes it must hold, its alignment, and whether the kernel
-/// writes it.
-type Region<'c, 'a> = (&'c RawRange<'a>, usize, usize, bool);
-
 fn regions<'c, 'a>(call: &'c WaitAddRaw<'a>, s: &Shape) -> [Region<'c, 'a>; 5] {
     let row = s.hidden * 4;
     [
@@ -103,23 +102,7 @@ fn regions<'c, 'a>(call: &'c WaitAddRaw<'a>, s: &Shape) -> [Region<'c, 'a>; 5] {
 
 fn check_wait_add(call: &WaitAddRaw<'_>) -> Result<(), DeviceFailure> {
     let s = shape(call).ok_or_else(invalid_argument)?;
-    let regions = regions(call, &s);
-    let sized = regions
-        .iter()
-        .all(|&(range, need, align, _)| range.bytes >= need && range.offset.is_multiple_of(align));
-    let spans: Vec<(Span<'_>, bool)> = regions
-        .iter()
-        .map(|&(range, need, _, written)| (Span::of(range, need), written))
-        .collect();
-    let disjoint = spans.iter().enumerate().all(|(i, (a, a_written))| {
-        spans[i + 1..]
-            .iter()
-            .all(|(b, b_written)| !(*a_written || *b_written) || a.apart(b))
-    });
-    if !(sized && disjoint) {
-        return Err(invalid_argument());
-    }
-    Ok(())
+    check_regions(&regions(call, &s))
 }
 
 pub(in crate::kernels::cuda) fn tiered_wait_add_launch(
