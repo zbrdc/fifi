@@ -3459,6 +3459,55 @@ try {
       && !aboutReasons.noteAfterSet.includes("a reload keeps it") && aboutReasons.noteAfterSet.includes("cannot say whether the browser keeps a key")
       && !aboutReasons.noteAfterRemoved.includes("a reload keeps it") && aboutReasons.noteAfterRemoved.includes("cannot say whether the browser keeps a key"),
     JSON.stringify(aboutReasons));
+  // The notice of a Save and the standing note are told by one read: when a later read fails,
+  // both say that the keeping of the key could not be confirmed, and when reads work again,
+  // both say what the tab's storage holds.
+  const laterRead = JSON.parse(await evaluate(`(() => {
+    const row = document.querySelector('#about-api-key').closest('.key-row');
+    const reason = row.parentElement.querySelector('.notice');
+    const input = document.querySelector('#about-api-key');
+    const note = () => row.nextElementSibling.textContent;
+    // The override of the slot's read stays in place; only what it does is changed.
+    window.__keyReadBackFails = false;
+    input.value = 'harness-key';
+    row.querySelector('.btn-primary').click();
+    const confirmedNotice = reason.textContent;
+    const confirmedNote = note();
+    window.__keyReadBackFails = true;
+    window.dispatchEvent(new Event('focus'));
+    const failedNotice = reason.textContent;
+    const failedNote = note();
+    window.__keyReadBackFails = false;
+    window.dispatchEvent(new Event('focus'));
+    const againNotice = reason.textContent;
+    const againNote = note();
+    return JSON.stringify({ confirmedNotice, confirmedNote, failedNotice, failedNote, againNotice, againNote });
+  })()`));
+  check("the About panel's save notice and its note follow one fresh read: a later read that fails makes both say that the key's keeping could not be confirmed",
+    laterRead.confirmedNotice.includes("Key set for this tab.") && laterRead.confirmedNote.includes("holds a key")
+      && laterRead.failedNotice.includes("Key set for this page.") && laterRead.failedNotice.includes("could not be confirmed") && !laterRead.failedNotice.includes("Key set for this tab.")
+      && laterRead.failedNote.includes("cannot say whether the browser keeps a key")
+      && laterRead.againNotice.includes("Key set for this tab.") && laterRead.againNote.includes("holds a key"),
+    JSON.stringify(laterRead));
+  // A key removed outside the page's own controls is not described as kept once the About
+  // panel is shown again.
+  const outsideBefore = await evaluate(`(() => {
+    const row = document.querySelector('#about-api-key').closest('.key-row');
+    sessionStorage.removeItem('fifi.api-key');
+    const before = row.nextElementSibling.textContent;
+    window.location.hash = '#chat';
+    return before;
+  })()`);
+  await waitFor(() => evaluate("document.querySelector('#view-chat').hidden === false"), "the chat view", 10000);
+  await evaluate("window.location.hash = '#about'; true");
+  await waitFor(() => evaluate("document.querySelector('#view-about').hidden === false"), "the About panel again", 10000);
+  const outsideAfter = JSON.parse(await evaluate(`(() => {
+    const row = document.querySelector('#about-api-key').closest('.key-row');
+    return JSON.stringify({ note: row.nextElementSibling.textContent, notice: row.parentElement.querySelector('.notice').textContent });
+  })()`));
+  check("a key removed outside the page's controls is not described as kept once the About panel is shown again",
+    outsideAfter.note === "No key is kept for this tab's session." && outsideAfter.notice.includes("keeps no key for this tab"),
+    JSON.stringify({ outsideBefore, outsideAfter }));
   // Back to what the page had: the slot is read back again, the bar is closed, and the chat
   // is shown. With the slot readable again, the About note says what the tab's storage holds.
   const confirmed = JSON.parse(await evaluate(`(() => {
@@ -3478,7 +3527,7 @@ try {
     return JSON.stringify({ kept, none });
   })()`));
   check("with the tab's storage readable, the About note says that it holds a key and then that it holds none",
-    confirmed.kept.includes("a reload has it again") && confirmed.none === "No key is kept for this tab's session.", JSON.stringify(confirmed));
+    confirmed.kept.includes("holds a key") && confirmed.kept.includes("unless the browser's storage cannot be read then") && confirmed.none === "No key is kept for this tab's session.", JSON.stringify(confirmed));
   await waitFor(() => evaluate("document.querySelector('#view-chat').hidden === false && document.querySelector('#auth-bar').hidden === true"), "the chat view with the auth bar closed", 10000);
 
   // A long reply is rendered block by block while it streams, and no frame adds more than a

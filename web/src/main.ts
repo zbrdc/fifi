@@ -846,7 +846,10 @@ function main(): void {
     }
     if (name === "models") void modelsView.refresh();
     else modelsView.closeDownloads();
-    if (name === "about") about.updateModels(latestSnapshot?.models ?? null);
+    if (name === "about") {
+      about.updateModels(latestSnapshot?.models ?? null);
+      about.followKeyNote();
+    }
     if (name === "chat") el<HTMLTextAreaElement>("composer-input").focus();
   }
 
@@ -877,6 +880,16 @@ function main(): void {
   }
 
   window.addEventListener("hashchange", applyHashRoute);
+  // The tab's storage can be changed outside the page's own controls — by the browser's tools,
+  // or an extension — so what is known of it is read again when the page comes back to the
+  // front with the About panel shown.
+  const rereadKeyNote = (): void => {
+    if (currentView === "about") about.followKeyNote();
+  };
+  window.addEventListener("focus", rereadKeyNote);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") rereadKeyNote();
+  });
 
   drawerButton.addEventListener("click", () => inspector.toggle());
   document.addEventListener("keydown", (e) => inspector.handleKeydown(e));
