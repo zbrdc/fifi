@@ -618,13 +618,17 @@ export class ChatView {
   async openChat(id: string): Promise<void> {
     // A chat that is generating keeps generating: the view moves, the
     // generation does not.
+    // A chat whose deletion is waiting is not opened, and one that was marked while the read
+    // was in flight is not shown when the read comes back: the delete waits for this read, and
+    // what it is about to delete must not be on screen while it waits.
+    if (this.deadChats.has(id)) return;
     this.navigation += 1;
     const navigation = this.navigation;
     let record: ChatRecord | undefined;
     try {
       record = await this.readStored(id);
     } catch (err) {
-      if (navigation !== this.navigation) return;
+      if (navigation !== this.navigation || this.deadChats.has(id)) return;
       // The stored copy could not be read. If this page still holds the chat — a generation's
       // own record, or one whose save failed — that record is what is shown; otherwise the
       // current view stays, for the read failed and not the chat.
@@ -637,6 +641,7 @@ export class ChatView {
     // A choice made while the read was in flight — another chat opened, a new chat — is the
     // one that stands; this read is not allowed to replace it.
     if (navigation !== this.navigation) return;
+    if (this.deadChats.has(id)) return;
     this.detach();
     // The generation's own record, or a record whose save has not landed, is ahead of the
     // stored one: it holds the reply so far.

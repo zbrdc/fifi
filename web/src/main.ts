@@ -971,7 +971,9 @@ function main(): void {
         chat.forgetChat(record.id);
         // The chat is being deleted, so it leaves the list now and not when the delete ends:
         // the delete can wait for a save, and its row must not stay reachable meanwhile. The
-        // list is drawn again below, whatever the outcome.
+        // row is taken out at once, and not when a list read comes back; the list is drawn
+        // again below, whatever the outcome.
+        item.remove();
         void renderChatList();
         try {
           // A save already under way for this chat ends without writing it back; it is waited
@@ -984,6 +986,9 @@ function main(): void {
             "Could not delete this chat: " +
               (err instanceof Error ? err.message : String(err))
           );
+          // The chat is still there, so its row is put back at once, without waiting for a
+          // read; the list is drawn again from storage when one comes back.
+          if (!item.isConnected) chatList.append(item);
           await renderChatList();
           return;
         }
