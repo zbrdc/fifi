@@ -1064,14 +1064,13 @@ fn apply_layer_migrate_outcome(
     }
 }
 
-fn upload_full_stack(
-    ctx: &CudaContext,
+fn full_stack_quant_tensor<'a>(
     gguf: &GgufWeights,
-    name: &str,
+    name: &'a str,
     n_rows_per_expert: usize,
     k: usize,
     n_experts: usize,
-) -> Result<NativeWeight, EngError> {
+) -> Result<QuantTensor<'a>, EngError> {
     let tensor = gguf
         .header()
         .tensor(name)
@@ -1081,13 +1080,24 @@ fn upload_full_stack(
         .ok_or_else(|| EngError::BadRequest(format!("expert_store: rows overflow for {name}")))?;
     let source_len = usize::try_from(tensor.byte_len())
         .map_err(|_| EngError::Checkpoint(format!("expert_store: byte_len overflow for {name}")))?;
-    let qt = QuantTensor {
+    Ok(QuantTensor {
         name,
         ty: tensor.ggml_type(),
         n_rows: total_rows,
         k,
         source_len,
-    };
+    })
+}
+
+fn upload_full_stack(
+    ctx: &CudaContext,
+    gguf: &GgufWeights,
+    name: &str,
+    n_rows_per_expert: usize,
+    k: usize,
+    n_experts: usize,
+) -> Result<NativeWeight, EngError> {
+    let qt = full_stack_quant_tensor(gguf, name, n_rows_per_expert, k, n_experts)?;
     let mut read = |offset: usize, out: &mut [u8]| gguf.read_range(name, offset as u64, out);
     Ok(ctx
         .upload_native(qt, CHUNK_LIMIT, &mut read)?
@@ -1103,22 +1113,7 @@ fn upload_full_stack_vmm(
     n_experts: usize,
     hooks: ResourceLedgerVmmHooks,
 ) -> Result<NativeWeight, EngError> {
-    let tensor = gguf
-        .header()
-        .tensor(name)
-        .ok_or_else(|| EngError::Checkpoint(format!("expert_store: missing tensor {name}")))?;
-    let total_rows = n_rows_per_expert
-        .checked_mul(n_experts)
-        .ok_or_else(|| EngError::BadRequest(format!("expert_store: rows overflow for {name}")))?;
-    let source_len = usize::try_from(tensor.byte_len())
-        .map_err(|_| EngError::Checkpoint(format!("expert_store: byte_len overflow for {name}")))?;
-    let qt = QuantTensor {
-        name,
-        ty: tensor.ggml_type(),
-        n_rows: total_rows,
-        k,
-        source_len,
-    };
+    let qt = full_stack_quant_tensor(gguf, name, n_rows_per_expert, k, n_experts)?;
     let mut read = |offset: usize, out: &mut [u8]| gguf.read_range(name, offset as u64, out);
     Ok(ctx
         .upload_native_vmm(qt, CHUNK_LIMIT, hooks, &mut read)?
