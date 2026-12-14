@@ -780,8 +780,15 @@ fn physical_checkpoint_preflight() {
     let dims = StepDims::new(&shape, &inventory).unwrap();
     let weights = ModelWeights::from_checkpoint(&inventory, model.weights.header()).unwrap();
     let policy = PlacementPolicy::default();
+    // Probe requires ascending ordinals. Keep one observed snapshot and
+    // reorder both axes of the peer matrix with the physical card rows.
+    let snapshot = probe_device_set(&[0, 1]).unwrap();
     for order in [[0, 1], [1, 0]] {
-        let facts = probe_device_set(&order).unwrap();
+        let facts = order.map(|i: usize| {
+            let mut row = snapshot[i].clone();
+            row.can_access = order.map(|j| snapshot[i].can_access[j]).to_vec();
+            row
+        });
         let profiles = super::placement::profiles_from_facts(&facts);
         println!("PHYSICAL_PROFILE order={order:?} facts={facts:?} policy={policy:?}");
         for rows in [2048, 262144] {
