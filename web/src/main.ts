@@ -520,6 +520,11 @@ function main(): void {
       else setPill(snap.readyOk ? "ready" : "starting");
     }
 
+    // What the page asks the server with has changed since this snapshot was taken: it says
+    // nothing of the session now, and is not taken for it. (A reply that ends reapplies the
+    // last snapshot; the probe made in the place of the one that was under way is what tells
+    // the page what the server answers now.)
+    if (!liveStore.isCurrent()) return;
     if (snap.healthOk && snap.unauthorized) {
       setWebSessionActive(false);
       if (authBar.hidden) {

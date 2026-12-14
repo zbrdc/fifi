@@ -72,6 +72,9 @@ export class LiveStore {
   /** How many times the page's credentials have changed: a probe that was under way then
    *  found a state that is over. */
   private epoch = 0;
+  /** Whether the snapshot last published still speaks for what the page asks the server with.
+   *  False from `invalidate` until the probe made in its place has been published. */
+  private stale = false;
   private readonly deps: Required<LiveDeps>;
 
   constructor(deps: LiveDeps = {}) {
@@ -110,6 +113,7 @@ export class LiveStore {
       const probed = await this.probe();
       if (epoch === this.epoch) {
         this.state = probed;
+        this.stale = false;
         for (const listener of this.listeners) listener(this.state);
       }
       return this.state;
@@ -124,10 +128,18 @@ export class LiveStore {
 
   /** The page's credentials — the API key or the session — have changed. What a probe that is
    *  under way found is of a state that is over: it is not published, and one new probe is
-   *  made in its place. */
+   *  made in its place. What was published before is of that state too: it stays what the page
+   *  was last told, and is no longer current. */
   invalidate(): void {
     this.epoch += 1;
+    this.stale = true;
     if (this.inFlight) this.queued = true;
+  }
+
+  /** Whether the snapshot last published is of what the page asks the server with now. A
+   *  snapshot of a state that is over says nothing of the session: it is not taken for it. */
+  isCurrent(): boolean {
+    return !this.stale;
   }
 
   private async probe(): Promise<LiveSnapshot> {

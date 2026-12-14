@@ -145,6 +145,58 @@ test("LiveStore does not publish a probe that was under way when the page's cred
   strictEqual(again.models?.length, 1);
 });
 
+test("LiveStore holds a snapshot published before the page's credentials changed for no longer current", async () => {
+  let probes = 0;
+  let release: (() => void) | undefined;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const store = new LiveStore({
+    getHealth: async () => {
+      probes += 1;
+      if (probes === 3) await held;
+      return { status: "ok" };
+    },
+    getReady: async () => ({ status: "ready" }),
+    listModels: async () => ({ data: sampleModels }),
+    getSystem: async () => sampleSystem,
+    getTelemetry: async () => sampleTelemetry,
+    now: () => 4000,
+  });
+
+  // What the page was told while its credentials stood is current.
+  const first = await store.refresh();
+  strictEqual(probes, 1);
+  strictEqual(store.isCurrent(), true);
+
+  // The credentials change with nothing under way: what the page was told is of a state that
+  // is over, and is not current until the next probe has been published.
+  store.invalidate();
+  strictEqual(store.isCurrent(), false);
+  strictEqual(store.snapshot(), first);
+  const second = await store.refresh();
+  strictEqual(probes, 2);
+  strictEqual(store.isCurrent(), true);
+  strictEqual(store.snapshot(), second);
+
+  // The credentials change again while a probe is under way: that probe is not published, and
+  // what was published before it is not current until its replacement has been published.
+  const third = store.refresh();
+  store.invalidate();
+  strictEqual(store.isCurrent(), false);
+  release?.();
+  await third;
+  strictEqual(store.isCurrent(), false);
+  strictEqual(store.snapshot(), second);
+  const deadline = Date.now() + 5000;
+  while (!store.isCurrent() && Date.now() < deadline) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+  strictEqual(probes, 4);
+  strictEqual(store.isCurrent(), true);
+  strictEqual(store.snapshot().models?.length, 1);
+});
+
 test("formatModelOption appends context limit only when positive", () => {
   strictEqual(formatModelOption("qwen36", sampleSystem), "qwen36 · 180k ctx");
   strictEqual(formatModelOption("other", sampleSystem), "other");

@@ -598,9 +598,17 @@ try {
       const header = (name) => Object.entries(request.headers ?? {}).find(([n]) => n.toLowerCase() === name)?.[1] ?? "";
       const bearer = /^Bearer (.+)$/i.exec(header("authorization"))?.[1] ?? "";
       const sentSession = header("cookie").split(";").map((part) => part.trim()).find((part) => part.startsWith(SESSION_COOKIE + "="))?.slice(SESSION_COOKIE.length + 1) ?? "";
-      // What the server answers a probe with, as it stands when the probe is asked for.
-      const shellAllowed = !sessionModel || path === "/health" || path === "/ready" ||
-        (bearer !== "" && acceptedKeys.has(bearer)) || (sessionCookie !== null && sentSession === sessionCookie);
+      // What the engine does with a request that needs authentication (router.rs,
+      // require_auth): more than one Authorization header is refused; one is tried as the
+      // bearer key, and a session cookie does not help it; none is answered only for a session
+      // cookie the server knows. Everything under /v1/ but the session's own route needs it,
+      // and /metrics; /health and /ready are public.
+      const authorization = header("authorization");
+      const authHeaders = authorization === "" ? 0 : authorization.split(",").length;
+      const needsAuth = path === "/metrics" || (path.startsWith("/v1/") && path !== "/v1/web-session");
+      // What the server answers a request with, as it stands when the request is asked for.
+      const allowed = !sessionModel || !needsAuth ||
+        (authHeaders === 1 ? acceptedKeys.has(bearer) : authHeaders === 0 && sessionCookie !== null && sentSession === sessionCookie);
       const shellProbe = (path === "/health" || path === "/ready" || path.startsWith("/v1/")) && path !== "/v1/recent-requests" && path !== "/v1/chat/completions" && path !== "/v1/web-session" && path !== "/metrics";
       if (shellProbe) shellStarted += 1;
       const respond = (status, type, body, extraHeaders = []) => {
@@ -614,10 +622,14 @@ try {
       if (shellProbe && (parkShell || (parkProtected && path.startsWith("/v1/")))) {
         // What the server would answer now is what is held: a probe asked for while the session
         // was open is answered as open when it is let go, one asked for after it ended as ended.
-        parkedShell.push(() => (shellAllowed
+        parkedShell.push(() => (allowed
           ? respond(200, "application/json", JSON.stringify(stub(request.url).body))
           : respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }))));
-      } else if (shellProbe && !shellAllowed) {
+      } else if (shellProbe && !allowed) {
+        respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
+      } else if (!allowed) {
+        // What needs authentication and is not one of the shell's probes -- the chat, the
+        // request board, the metrics -- is refused as well.
         respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
       } else if (request.url.includes("/v1/chat/completions")) {
         respond(200, "text/event-stream", SSE);
@@ -675,7 +687,7 @@ try {
         if (request.method === "POST" && sessionUnsupported) respond(404, "application/json", JSON.stringify({ error: { message: "not found", code: "not_found" } }));
         else if (request.method === "POST" && holdSession && heldSession === null) heldSession = respond;
         else if (!sessionModel) respond(204, "application/json", "");
-        else if (request.method === "POST" && !acceptedKeys.has(bearer)) respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
+        else if (request.method === "POST" && (authHeaders !== 1 || !acceptedKeys.has(bearer))) respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
         else if (request.method === "POST") {
           sessionCookie = `s${++sessionSerial}`;
           respond(204, "application/json", "", [{ name: "Set-Cookie", value: `${SESSION_COOKIE}=${sessionCookie}; Path=/; HttpOnly; SameSite=Strict` }]);
@@ -3813,7 +3825,9 @@ try {
     return !bar.hidden && text === 'Authenticated via loopback HttpOnly session cookie.' ? text : '';
   })()`), "the auth bar opened by hand to say that the session is active", 3000).then((text) => text, () => "");
   // The page's own requests have settled: nothing the page asked for is still under way.
-  const requestsSettled = (label) => waitFor(() => evaluate("window.__fetchPending === 0"), label, 5000).then(() => true, () => false);
+  const requestsSettled = async (label) => {
+    if (!(await waitFor(() => evaluate("window.__fetchPending === 0"), label, 5000).then(() => true, () => false))) throw new Error(label);
+  };
   const KEY_ASKED = "text === 'Enter your bearer API key to start a loopback web session.'";
   // A session is set, and the bar is opened by hand: it says that the session is active. The
   // bar's own Forget ends the session and removes the key: the bar then says what is the case
@@ -3861,6 +3875,21 @@ try {
     sessionThird === "set" && saysActiveThird !== "" && rejected !== "" && afterRefusalOfRejected === rejected && afterForgetOfRejected === rejected,
     JSON.stringify({ sessionThird, saysActiveThird, rejected, afterRefusalOfRejected, afterForgetOfRejected }));
   await evaluate("document.querySelector('#auth-bar-close').click(); true");
+  // The same again, with the bar's own Forget used while the session is still active and its
+  // button is shown: the session ends, and what the bar says of the key it was asked about
+  // stays.
+  const sessionThirdB = await setSession();
+  const saysActiveThirdB = await openByHand();
+  await submitKey('rejected-key');
+  const rejectedB = await barSays(REJECTED, "the auth bar to say that the server rejected the key");
+  const forgetShown = await evaluate("document.querySelector('#auth-bar-forget').hidden === false ? 'shown' : ''");
+  await evaluate("document.querySelector('#auth-bar-forget').click(); true");
+  await requestsSettled("the page's own requests to settle after the bar's own Forget");
+  const afterForgetWhileActive = await barReason();
+  check("a key the server rejected is told of in the bar, and the bar's own Forget, used while the session is still active, leaves what it says of that key as it is",
+    sessionThirdB === "set" && saysActiveThirdB !== "" && rejectedB !== "" && forgetShown === "shown" && afterForgetWhileActive === rejectedB,
+    JSON.stringify({ sessionThirdB, saysActiveThirdB, rejectedB, forgetShown, afterForgetWhileActive }));
+  await evaluate("document.querySelector('#auth-bar-close').click(); true");
   // A session is set again, and the removal of the key from the tab's storage cannot be
   // confirmed: the bar stays open, saying that the session is set and what is known of the key.
   // The session then ends at the server: the notice of the key stays, and stops saying that the
@@ -3891,7 +3920,7 @@ try {
   // answered at once here; the three protected probes are the ones held.)
   const sessionFifth = await setSession();
   const saysActiveFifth = await openByHand();
-  await waitFor(() => evaluate("window.__fetchPending === 0"), "the page's own requests to settle before the refresh that is held", 5000);
+  await requestsSettled("the page's own requests to settle before the refresh that is held");
   parkProtected = true;
   await evaluate("document.dispatchEvent(new Event('visibilitychange')); true");
   await waitFor(() => parkedShell.length >= 3, "the refresh's three protected probes to be held", 5000);
@@ -3914,6 +3943,63 @@ try {
   check("a refresh that was under way when the bar's own Forget ended the session is not taken for the state of the page now: the page does not say again that the session is active, and the server's refusal is what it shows",
     sessionFifth === "set" && saysActiveFifth !== "" && afterForgetFifth !== "" && letGo === 3 && between.trigger === "API key" && between.forgetHidden === true && between.text === afterForgetFifth && refusedFifth === "API key required",
     JSON.stringify({ sessionFifth, saysActiveFifth, afterForgetFifth, letGo, between, refusedFifth }));
+  // A reply is under way when the bar's own Forget ends the session, and the refresh that
+  // follows is held. The reply then ends: what the page was told before the Forget is not
+  // taken for the state of the page now, and the page does not say again that the session is
+  // active while the refresh that follows is held.
+  const sessionSixth = await setSession();
+  await evaluate("window.__fakeChat = true; window.__chatStream = null; true");
+  const streamsBefore = await evaluate("window.__chatGen");
+  await sendMessage("A reply that is under way.");
+  await waitFor(() => evaluate(`window.__chatGen > ${streamsBefore} && window.__chatStream !== null`), "the reply's stream to be open", 10000);
+  const saysActiveSixth = await openByHand();
+  parkProtected = true;
+  await evaluate("document.querySelector('#auth-bar-forget').click(); true");
+  const afterForgetSixth = await barSays(KEY_ASKED, "the auth bar to say that a key is asked for after the Forget");
+  await waitFor(() => parkedShell.length >= 3, "the refresh that follows to be held", 5000);
+  await feed(chunk({ id: "r-sixth", created: Math.floor(Date.now() / 1000), choices: [{ delta: { content: "Done." } }] }));
+  await feed(chunk({ choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }) + "data: [DONE]\n\n");
+  await closeStream();
+  await waitFor(() => evaluate("document.querySelector('#send-button').getAttribute('aria-label') === 'Send'"), "the reply to have ended", 10000);
+  await evaluate("window.__fakeChat = false; true");
+  await sleep(300);
+  const betweenSixth = JSON.parse(await evaluate(`(() => {
+    const trigger = document.querySelector('#auth-trigger');
+    const forget = document.querySelector('#auth-bar-forget');
+    return JSON.stringify({ trigger: trigger.textContent, forgetHidden: forget.hidden, text: document.querySelector('#auth-bar-reason').textContent });
+  })()`));
+  parkProtected = false;
+  await evaluate("document.querySelector('#auth-bar-close').click(); true");
+  for (const held of parkedShell.splice(0)) held();
+  const refusedSixth = await barSays("text === 'API key required'", "the auth bar to say that a key is required after the refresh that follows", 10000);
+  check("a reply that ends between the bar's own Forget and the answer of the refresh that follows is not taken for the state of the page now: the page does not say again that the session is active, and the server's refusal is what it shows",
+    sessionSixth === "set" && saysActiveSixth !== "" && afterForgetSixth !== "" && betweenSixth.trigger === "API key" && betweenSixth.forgetHidden === true && betweenSixth.text === afterForgetSixth && refusedSixth === "API key required",
+    JSON.stringify({ sessionSixth, saysActiveSixth, afterForgetSixth, betweenSixth, refusedSixth }));
+  // What the server asks of a request, as the engine asks it: a bearer key it does not accept
+  // is not helped by a session cookie, more than one Authorization header is refused, and
+  // what needs authentication is not answered without it -- the chat, the request board and
+  // the metrics included.
+  const ask = (url, init = "{}") => evaluate(`(async () => { const res = await fetch(${JSON.stringify(url)}, ${init}); return res.status; })()`);
+  const sessionSeventh = await setSession();
+  const withSession = {
+    cookie: await ask("/v1/models"),
+    bearer: await ask("/v1/models", "{ headers: { Authorization: 'Bearer harness-key' } }"),
+    wrongBearer: await ask("/v1/models", "{ headers: { Authorization: 'Bearer wrong-key' } }"),
+    twoHeaders: await ask("/v1/models", "{ headers: [['Authorization', 'Bearer harness-key'], ['Authorization', 'Bearer harness-key']] }"),
+  };
+  sessionCookie = null;
+  const withoutSession = {
+    models: await ask("/v1/models"),
+    chat: await ask("/v1/chat/completions", "{ method: 'POST' }"),
+    rows: await ask("/v1/recent-requests"),
+    metrics: await ask("/metrics"),
+    health: await ask("/health"),
+    ready: await ask("/ready"),
+  };
+  check("the server asks of every request what the engine asks: a bearer key it does not accept is not helped by a session cookie, and the chat, the request board and the metrics are not answered without a session or a key",
+    sessionSeventh === "set" && withSession.cookie === 200 && withSession.bearer === 200 && withSession.wrongBearer === 401 && withSession.twoHeaders === 401 &&
+    withoutSession.models === 401 && withoutSession.chat === 401 && withoutSession.rows === 401 && withoutSession.metrics === 401 && withoutSession.health === 200 && withoutSession.ready === 200,
+    JSON.stringify({ sessionSeventh, withSession, withoutSession }));
   sessionModel = false;
   await evaluate("document.querySelector('#auth-bar-close').click(); true");
   // Back to what the page had: the slot is read back again, emptied, and the chat is shown.
