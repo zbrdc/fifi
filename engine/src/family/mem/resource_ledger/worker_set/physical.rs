@@ -411,6 +411,14 @@ fn startup_child(input: &mut impl Iterator<Item = std::io::Result<String>>) {
     let startup = [0, 1].map(|i| probe.phase_peak(i) as u64);
     probe.assert_no_allocation_since_checkpoint();
     probe.checkpoint("startup");
+    // A new thread can run with real backing present, but must not create
+    // another process that could outlive the charged PID on cancellation.
+    std::thread::spawn(|| {
+        let denied = Command::new("/bin/true").status().unwrap_err();
+        assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+    })
+    .join()
+    .unwrap();
     println!("STARTUP_READY {}", live_device_bytes());
     std::io::stdout().flush().unwrap();
     assert_eq!(input.next().unwrap().unwrap(), "grow");
@@ -715,7 +723,7 @@ fn check_startup(keys: &[String; 2], parent: &CudaWorkerSet) {
     drop(process);
     drop(admit());
     println!(
-        "RUNTIME_SETTLED keys={keys:?} false_ready_refused=true cancelled_reaped=true published=true"
+        "RUNTIME_SETTLED keys={keys:?} false_ready_refused=true cancelled_reaped=true published=true descendant_refused=true"
     );
     println!(
         "PARENT_SETTLED keys={keys:?} locked_resample=true spawn_rollback=true keyed_publication=true"

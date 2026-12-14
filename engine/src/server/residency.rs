@@ -1207,11 +1207,18 @@ impl ResidencyManager {
             })
             .await;
         }
+        // Waiting for a turn is still request-owned: dropping a queued request
+        // removes it from the FIFO instead of evicting a resident for nobody.
+        let switch = Arc::clone(&self.switch_lock).lock_owned().await;
         let manager = Arc::clone(self);
         let target = target_id.to_string();
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let result = manager.switch_and_lease(&target).await;
+            if tx.is_closed() {
+                return;
+            }
+            // Once switching begins, finish even if the requester disappears.
+            let result = manager.switch_and_lease(&target, switch).await;
             let _ = tx.send(result);
         });
         rx.await
@@ -1264,8 +1271,11 @@ impl ResidencyManager {
             .flatten()
     }
 
-    async fn switch_and_lease(self: &Arc<Self>, target_id: &str) -> Result<ResidentLease, String> {
-        let _switch_guard = self.switch_lock.lock().await;
+    async fn switch_and_lease(
+        self: &Arc<Self>,
+        target_id: &str,
+        _switch_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<ResidentLease, String> {
         // Another queued request may have already switched to `target_id`.
         if let Some(lease) = self.try_lease_resident(target_id) {
             return Ok(lease);
@@ -1310,9 +1320,8 @@ impl ResidencyManager {
             else {
                 return Err(format!("unknown managed engine {target_id}"));
             };
-            if self.policy.max_resident > 1 || self.ledger.has_cross_process_ledger() {
-                super::admission::check_scalar_worker_device_set(&target_engine)?;
-            }
+            // Even an exclusive slot without a HostLedger is a scalar launcher.
+            super::admission::check_scalar_worker_device_set(&target_engine)?;
             inner.switching_target = Some(target_id.to_string());
             let mut dead_victims = Vec::new();
             for slot in &mut inner.slots {
@@ -5515,6 +5524,7 @@ httpd.serve_forever()
                 "api_key_env": "ENGINESRV_KEY",
                 "residency": {"max_resident": 1},
                 "engines": [
+                    {"id": "queued", "family": "fake", "model_dir": dir.path(), "tokenizer_dir": dir.path()},
                     {"id": "resident", "family": "fake", "model_dir": dir.path(), "tokenizer_dir": dir.path()},
                     {
                         "id": "paired",
@@ -5539,8 +5549,30 @@ httpd.serve_forever()
             )
             .unwrap(),
         );
-        drop(manager.ensure_resident("resident").await.unwrap());
+        let original = Arc::downgrade(&manager.ensure_resident("resident").await.unwrap().worker);
         let before = manager.resource_ledger_arc().snapshot();
+        // This current-thread test never yields between a first poll and
+        // cancellation. Exercise both sides of the queue/dispatch handoff.
+        for queued in [true, false] {
+            let hold = if queued {
+                Some(manager.switch_lock.lock().await)
+            } else {
+                None
+            };
+            tokio::select! {
+                biased;
+                _ = manager.ensure_resident("queued") => panic!("switch completed synchronously"),
+                _ = std::future::ready(()) => {}
+            }
+            drop(hold);
+            // FIFO barrier: if a detached task owns this turn, wait for it.
+            tokio::task::yield_now().await;
+            drop(manager.switch_lock.lock().await);
+            let lease = manager
+                .try_lease_resident("resident")
+                .expect("cancelled request evicted the resident");
+            assert!(original.ptr_eq(&Arc::downgrade(&lease.worker)));
+        }
         let refusal = manager
             .ensure_resident("paired")
             .await

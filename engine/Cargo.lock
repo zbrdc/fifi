@@ -487,6 +487,7 @@ dependencies = [
  "half",
  "http-body-util",
  "jsonschema",
+ "libc",
  "memmap2",
  "minijinja",
  "mlx-sys",
