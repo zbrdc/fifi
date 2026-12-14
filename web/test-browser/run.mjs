@@ -862,6 +862,8 @@ try {
       window.__fakeChat = false;
       window.__chatStream = null;
       window.__chatStreams = [];
+      window.__delayChatAbort = false;
+      window.__finishChatAbort = null;
       window.__chatGen = 0;
       window.__boardReads = 0;
       window.__marks = [];
@@ -885,7 +887,15 @@ try {
           if (signal) {
             signal.addEventListener("abort", () => {
               own.aborted = true;
-              try { own.error(new DOMException("The operation was aborted.", "AbortError")); } catch { /* already ended */ }
+              const error = new DOMException("The operation was aborted.", "AbortError");
+              if (window.__delayChatAbort) {
+                window.__delayChatAbort = false;
+                window.__finishChatAbort = () => {
+                  try { own.error(error); } catch { /* already ended */ }
+                };
+                return;
+              }
+              try { own.error(error); } catch { /* already ended */ }
             });
           }
           return Promise.resolve(new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } }));
@@ -4430,18 +4440,23 @@ try {
         const real = originalDelete.apply(this, args);
         if (window.__failDeleteAfterStream) {
           window.__failDeleteAfterStream = false;
-          window.__deleteFailure = { pending: true, observedFinishedWhilePending: false, aborted: false };
+          const started = document.getElementById("live-region")?.textContent ?? "";
+          window.__deleteFailure = { pending: true, startedText: started, observedFinishedWhilePending: false, aborted: false };
           let spins = 0;
-          // Keep the delete transaction pending until the aborted stream has finished (the
-          // page announces Stopped when the stream ends), then abort it while the turn still
-          // holds the transaction active, so the delete really rolls back.
+          // The delete transaction is active now. Let the delayed aborted stream finish while
+          // it stays pending, observe the page announce the stream's Stopped transition, and
+          // only then abort the transaction so the delete really rolls back.
+          const trigger = window.__finishChatAbort;
+          window.__finishChatAbort = null;
+          if (typeof trigger === "function") trigger();
           const failAfterStream = () => {
-            const finished = document.getElementById("live-region")?.textContent === "Stopped";
-            if (!finished && spins++ < 100000) {
+            const now = document.getElementById("live-region")?.textContent ?? "";
+            if (now !== "Stopped" && spins++ < 100000) {
               queueMicrotask(failAfterStream);
               return;
             }
-            window.__deleteFailure.observedFinishedWhilePending = finished && window.__deleteFailure.pending;
+            window.__deleteFailure.observedFinishedWhilePending =
+              started !== "Stopped" && now === "Stopped" && window.__deleteFailure.pending;
             window.__deleteFailure.pending = false;
             try {
               real.transaction.abort();
@@ -4882,8 +4897,9 @@ try {
   await waitFor(() => evaluate(`window.__chatStreams.length === ${streamDeleteBefore + 1}`), "the streaming-delete chat's stream is open", 10000);
   await startReply(streamDeleteBefore, "Twenty. ");
   await waitFor(() => evaluate(`${shownText}.includes("Twenty. ")`), "the streaming-delete chat's reply to start", 5000);
+  const streamAnswering = await waitFor(() => evaluate("document.getElementById('live-region').textContent === 'Answering'"), "the streaming-delete reply to be announced", 5000).then(() => true, () => false);
   const streamChatId = await waitFor(() => evaluate(`(() => { const log = window.__ioLog ?? []; const put = log.find((e) => e.name === "put" && e.event === "call" && e.recordTitle === "Streaming delete chat."); return put?.recordId ?? null; })()`), "the streaming-delete chat's first save to be made", 5000).then((v) => v, () => null);
-  await evaluate("window.__ioLog = []; window.__failDeletes = true; window.__failDeleteAfterStream = true; true");
+  await evaluate("window.__ioLog = []; window.__failDeletes = true; window.__failDeleteAfterStream = true; window.__delayChatAbort = true; window.__finishChatAbort = null; true");
   const streamDeleteClicked = await evaluate(`(() => {
     const item = [...document.querySelectorAll('.chat-item')].find((li) => li.querySelector('.chat-open')?.textContent.startsWith("Streaming delete chat."));
     if (item === undefined) return false;
@@ -4892,7 +4908,7 @@ try {
   })()`);
   const streamDeleteFailed = await waitFor(() => evaluate(`(() => {
     const f = window.__deleteFailure;
-    return f !== null && f.pending === false && f.observedFinishedWhilePending === true && f.aborted === true
+    return f !== null && f.pending === false && f.startedText === "Answering" && f.observedFinishedWhilePending === true && f.aborted === true
       && [...document.querySelectorAll('.notice-banner')].some((b) => b.textContent.includes("Could not delete this chat"));
   })()`), "the streaming delete to fail after the stream finished while the delete was pending", 5000).then(() => true, () => false);
   const streamRestored = await waitFor(() => evaluate(`[...document.querySelectorAll('.chat-open')].some((b) => b.textContent.startsWith("Streaming delete chat."))`), "the streaming-delete chat's row to return", 5000).then(() => true, () => false);
@@ -4911,9 +4927,9 @@ try {
   await evaluate(`window.__holdIo.get = false; window.__releaseIo("get", ${streamOpenReadId}); true`);
   const streamReadAnswered = await waitFor(() => evaluate(`window.__held.find((h) => h.id === ${streamOpenReadId})?.state === "fired" && window.__heldCompletions === 0`), "the reopened chat's stored read to be answered", 8000).then(() => true, () => false);
   const streamReplyKept = await waitFor(() => evaluate(`${shownText}.includes("Twenty. ")`), "the interrupted stored reply after its read completed", 5000).then(() => true, () => false);
-  const streamDeleteOk = noticesCleared && streamChatId !== null && streamDeleteClicked && streamDeleteFailed && streamRestored && streamReplySaved && streamReopenEmpty && streamReopenClicked && streamOpenReadId > 0 && streamOpenReadHeldEmpty && streamReadAnswered && streamReplyKept;
+  const streamDeleteOk = noticesCleared && streamAnswering && streamChatId !== null && streamDeleteClicked && streamDeleteFailed && streamRestored && streamReplySaved && streamReopenEmpty && streamReopenClicked && streamOpenReadId > 0 && streamOpenReadHeldEmpty && streamReadAnswered && streamReplyKept;
   check("a delete that fails after aborting a streaming reply keeps and saves the interrupted reply, and reopening reads that saved reply after its read completes", streamDeleteOk,
-    streamDeleteOk ? "" : JSON.stringify({ noticesCleared, streamChatId, streamDeleteClicked, streamDeleteFailed, streamRestored, streamReplySaved, streamReopenEmpty, streamReopenClicked, streamOpenReadId, streamOpenReadHeldEmpty, streamReadAnswered, streamReplyKept }));
+    streamDeleteOk ? "" : JSON.stringify({ noticesCleared, streamAnswering, streamChatId, streamDeleteClicked, streamDeleteFailed, streamRestored, streamReplySaved, streamReopenEmpty, streamReopenClicked, streamOpenReadId, streamOpenReadHeldEmpty, streamReadAnswered, streamReplyKept }));
 
   // A chat that is opened while its read is held, and deleted from its row meanwhile, is not
   // shown when the read is answered: the delete waits for that read, and its own end is held
