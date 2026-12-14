@@ -274,6 +274,133 @@ fn check_geometry(
     Ok(())
 }
 
+/// Validated byte bounds for the K and V packed planes of one call.
+struct PackedPlaneBounds {
+    k_lo: usize,
+    k_hi: usize,
+    k_scales: usize,
+    v_lo: usize,
+    v_hi: usize,
+    v_scales: usize,
+}
+
+/// Checks the head geometry and positive finite scale shared by packed attention calls.
+fn check_packed_geometry_and_scale(
+    tag: &str,
+    scale: f32,
+    n_head: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+) -> Result<(), EngError> {
+    check_geometry(tag, head_dim, Some(n_head), n_kv_head)?;
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(rule(tag, "scale must be positive and finite"));
+    }
+    Ok(())
+}
+
+/// Bytes of the `q` and `out` tensors for a packed attention call (`f32 [m][n_head][head_dim]`).
+fn packed_qo_bytes(tag: &str, m: usize, n_head: usize, head_dim: usize) -> Result<usize, EngError> {
+    m.checked_mul(n_head)
+        .and_then(|v| v.checked_mul(head_dim))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| EngError::MemoryPlan(format!("{tag} qo bytes overflow")))
+}
+
+/// Validates both packed planes and returns their checked byte bounds.
+fn check_packed_planes(
+    tag: &str,
+    k_plane: &KvPackedPlane<'_>,
+    v_plane: &KvPackedPlane<'_>,
+    n_kv_head: usize,
+    cells: usize,
+    head_dim: usize,
+) -> Result<PackedPlaneBounds, EngError> {
+    let (k_lo, k_hi, k_scales) = check_plane(tag, "k_plane", k_plane, n_kv_head, cells, head_dim)?;
+    let (v_lo, v_hi, v_scales) = check_plane(tag, "v_plane", v_plane, n_kv_head, cells, head_dim)?;
+    Ok(PackedPlaneBounds {
+        k_lo,
+        k_hi,
+        k_scales,
+        v_lo,
+        v_hi,
+        v_scales,
+    })
+}
+
+/// Builds the read claims for `q` and both packed K/V planes.
+fn packed_plane_read_claims<'a>(
+    q: &DeviceRange<'a>,
+    k_plane: &KvPackedPlane<'a>,
+    v_plane: &KvPackedPlane<'a>,
+    bounds: &PackedPlaneBounds,
+    qo_bytes: usize,
+) -> Vec<Claim<'a>> {
+    let mut read = vec![
+        Claim::of("q", q, qo_bytes),
+        Claim::of("k_lo", &k_plane.lo, bounds.k_lo),
+        Claim::of("k_scales", &k_plane.scales, bounds.k_scales),
+        Claim::of("v_lo", &v_plane.lo, bounds.v_lo),
+        Claim::of("v_scales", &v_plane.scales, bounds.v_scales),
+    ];
+    if let Some(ref hi) = k_plane.hi {
+        read.push(Claim::of("k_hi", hi, bounds.k_hi));
+    }
+    if let Some(ref hi) = v_plane.hi {
+        read.push(Claim::of("v_hi", hi, bounds.v_hi));
+    }
+    read
+}
+
+/// Validates the optional projection, learned sinks and leading-token sink sidecars shared by
+/// packed decode and prefill, appending their read claims in a fixed order.
+#[allow(clippy::too_many_arguments)]
+fn push_packed_optional_read_claims<'a>(
+    tag: &str,
+    read: &mut Vec<Claim<'a>>,
+    m: usize,
+    n_head: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+    ld: usize,
+    proj: Option<&DeviceRange<'a>>,
+    learned_sinks: Option<&DeviceRange<'a>>,
+    sink_tokens: usize,
+    k_sink: Option<&DeviceRange<'a>>,
+    v_sink: Option<&DeviceRange<'a>>,
+) -> Result<(), EngError> {
+    if let Some(proj) = proj {
+        let min_ld = 2 * n_head * head_dim;
+        if ld < min_ld {
+            return Err(rule(tag, "proj ld smaller than 2 * n_head * head_dim"));
+        }
+        let proj_bytes = m
+            .checked_mul(ld)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| EngError::MemoryPlan(format!("{tag} proj overflow")))?;
+        require_fit("proj", proj, proj_bytes, 4)?;
+        read.push(Claim::of("proj", proj, proj_bytes));
+    }
+    if let Some(ls) = learned_sinks {
+        let ls_bytes = n_head
+            .checked_mul(4)
+            .ok_or_else(|| EngError::MemoryPlan(format!("{tag} learned_sinks overflow")))?;
+        require_fit("learned_sinks", ls, ls_bytes, 4)?;
+        read.push(Claim::of("learned_sinks", ls, ls_bytes));
+    }
+    if sink_tokens > 0 {
+        let sbytes = sink_sidecar_plane_bytes(n_kv_head, sink_tokens, head_dim)?;
+        let ks = k_sink.ok_or_else(|| rule(tag, "sink_tokens > 0 requires k_sink"))?;
+        let vs = v_sink.ok_or_else(|| rule(tag, "sink_tokens > 0 requires v_sink"))?;
+        let sink_al = sink_ptr_align(head_dim);
+        require_fit("k_sink", ks, sbytes, sink_al)?;
+        require_fit("v_sink", vs, sbytes, sink_al)?;
+        read.push(Claim::of("k_sink", ks, sbytes));
+        read.push(Claim::of("v_sink", vs, sbytes));
+    }
+    Ok(())
+}
+
 /// Borrowed device ranges for one packed K or V plane (`lo` + optional split-plane `hi` + `scales`).
 pub(crate) struct KvPackedPlane<'b> {
     pub(crate) mode: KvPackedPlaneMode,
@@ -491,17 +618,16 @@ impl CudaContext {
             .ok_or_else(|| EngError::MemoryPlan("kv_packed_pack input bytes overflow".into()))?;
         require_fit("k", &call.k, in_bytes, 4)?;
         require_fit("v", &call.v, in_bytes, 4)?;
-        let (k_lo_b, k_hi_b, k_sc_b) = check_plane(
+        let PackedPlaneBounds {
+            k_lo: k_lo_b,
+            k_hi: k_hi_b,
+            k_scales: k_sc_b,
+            v_lo: v_lo_b,
+            v_hi: v_hi_b,
+            v_scales: v_sc_b,
+        } = check_packed_planes(
             TAG,
-            "k_plane",
             &call.k_plane,
-            call.n_kv_head,
-            call.cells,
-            call.head_dim,
-        )?;
-        let (v_lo_b, v_hi_b, v_sc_b) = check_plane(
-            TAG,
-            "v_plane",
             &call.v_plane,
             call.n_kv_head,
             call.cells,
@@ -613,10 +739,13 @@ impl CudaContext {
     ) -> Result<(), EngError> {
         const TAG: &str = "attn_packed_decode";
         self.ensure_usable()?;
-        check_geometry(TAG, call.head_dim, Some(call.n_head), call.n_kv_head)?;
-        if !call.scale.is_finite() || call.scale <= 0.0 {
-            return Err(rule(TAG, "scale must be positive and finite"));
-        }
+        check_packed_geometry_and_scale(
+            TAG,
+            call.scale,
+            call.n_head,
+            call.n_kv_head,
+            call.head_dim,
+        )?;
         if !(1..=16).contains(&call.m)
             || !(1..=MAX_CELLS).contains(&call.cells)
             || !(1..=MAX_SPLITS).contains(&call.splits)
@@ -632,28 +761,15 @@ impl CudaContext {
         {
             return Err(rule(TAG, "kv_len out of range"));
         }
-        let qo_bytes = call
-            .m
-            .checked_mul(call.n_head)
-            .and_then(|v| v.checked_mul(call.head_dim))
-            .and_then(|v| v.checked_mul(4))
-            .ok_or_else(|| EngError::MemoryPlan("attn_packed_decode qo bytes overflow".into()))?;
+        let qo_bytes = packed_qo_bytes(TAG, call.m, call.n_head, call.head_dim)?;
         let part_bytes =
             attn_packed_part_bytes_for(call.m, call.n_head, call.splits, call.head_dim)?;
         require_fit("q", &call.q, qo_bytes, 16)?;
         require_fit("part", &call.part, part_bytes, 8)?;
         require_fit("out", &call.out, qo_bytes, 4)?;
-        let (k_lo_b, k_hi_b, k_sc_b) = check_plane(
+        let planes = check_packed_planes(
             TAG,
-            "k_plane",
             &call.k_plane,
-            call.n_kv_head,
-            call.cells,
-            call.head_dim,
-        )?;
-        let (v_lo_b, v_hi_b, v_sc_b) = check_plane(
-            TAG,
-            "v_plane",
             &call.v_plane,
             call.n_kv_head,
             call.cells,
@@ -664,59 +780,26 @@ impl CudaContext {
             Claim::of("part", &call.part, part_bytes),
             Claim::of("out", &call.out, qo_bytes),
         ];
-        let mut read = vec![
-            Claim::of("q", &call.q, qo_bytes),
-            Claim::of("k_lo", &call.k_plane.lo, k_lo_b),
-            Claim::of("k_scales", &call.k_plane.scales, k_sc_b),
-            Claim::of("v_lo", &call.v_plane.lo, v_lo_b),
-            Claim::of("v_scales", &call.v_plane.scales, v_sc_b),
-        ];
-        if let Some(ref hi) = call.k_plane.hi {
-            read.push(Claim::of("k_hi", hi, k_hi_b));
-        }
-        if let Some(ref hi) = call.v_plane.hi {
-            read.push(Claim::of("v_hi", hi, v_hi_b));
-        }
+        let mut read =
+            packed_plane_read_claims(&call.q, &call.k_plane, &call.v_plane, &planes, qo_bytes);
         if let Some(ref kvl) = call.kv_len_ptr {
             require_fit("kv_len_ptr", kvl, 4, 4)?;
             read.push(Claim::of("kv_len_ptr", kvl, 4));
         }
-        if let Some(ref proj) = call.proj {
-            let min_ld = 2 * call.n_head * call.head_dim;
-            if call.ld < min_ld {
-                return Err(rule(TAG, "proj ld smaller than 2 * n_head * head_dim"));
-            }
-            let proj_bytes = call
-                .m
-                .checked_mul(call.ld)
-                .and_then(|v| v.checked_mul(4))
-                .ok_or_else(|| EngError::MemoryPlan("attn_packed_decode proj overflow".into()))?;
-            require_fit("proj", proj, proj_bytes, 4)?;
-            read.push(Claim::of("proj", proj, proj_bytes));
-        }
-        if let Some(ref ls) = call.learned_sinks {
-            let ls_bytes = call.n_head.checked_mul(4).ok_or_else(|| {
-                EngError::MemoryPlan("attn_packed_decode learned_sinks overflow".into())
-            })?;
-            require_fit("learned_sinks", ls, ls_bytes, 4)?;
-            read.push(Claim::of("learned_sinks", ls, ls_bytes));
-        }
-        if call.sink_tokens > 0 {
-            let sbytes = sink_sidecar_plane_bytes(call.n_kv_head, call.sink_tokens, call.head_dim)?;
-            let ks = call
-                .k_sink
-                .as_ref()
-                .ok_or_else(|| rule(TAG, "sink_tokens > 0 requires k_sink"))?;
-            let vs = call
-                .v_sink
-                .as_ref()
-                .ok_or_else(|| rule(TAG, "sink_tokens > 0 requires v_sink"))?;
-            let sink_al = sink_ptr_align(call.head_dim);
-            require_fit("k_sink", ks, sbytes, sink_al)?;
-            require_fit("v_sink", vs, sbytes, sink_al)?;
-            read.push(Claim::of("k_sink", ks, sbytes));
-            read.push(Claim::of("v_sink", vs, sbytes));
-        }
+        push_packed_optional_read_claims(
+            TAG,
+            &mut read,
+            call.m,
+            call.n_head,
+            call.n_kv_head,
+            call.head_dim,
+            call.ld,
+            call.proj.as_ref(),
+            call.learned_sinks.as_ref(),
+            call.sink_tokens,
+            call.k_sink.as_ref(),
+            call.v_sink.as_ref(),
+        )?;
         check_disjoint(&written, &read)?;
 
         let raw = AttnPackedDecodeRaw {
@@ -791,10 +874,13 @@ impl CudaContext {
     ) -> Result<(), EngError> {
         const TAG: &str = "attn_packed_prefill";
         self.ensure_usable()?;
-        check_geometry(TAG, call.head_dim, Some(call.n_head), call.n_kv_head)?;
-        if !call.scale.is_finite() || call.scale <= 0.0 {
-            return Err(rule(TAG, "scale must be positive and finite"));
-        }
+        check_packed_geometry_and_scale(
+            TAG,
+            call.scale,
+            call.n_head,
+            call.n_kv_head,
+            call.head_dim,
+        )?;
         if !(1..=MAX_ROWS).contains(&call.m)
             || !(1..=MAX_CELLS).contains(&call.cells)
             || !(1..=call.cells).contains(&call.kv_len)
@@ -802,25 +888,12 @@ impl CudaContext {
         {
             return Err(rule(TAG, "m, p0, cells, or kv_len out of range"));
         }
-        let qo_bytes = call
-            .m
-            .checked_mul(call.n_head)
-            .and_then(|v| v.checked_mul(call.head_dim))
-            .and_then(|v| v.checked_mul(4))
-            .ok_or_else(|| EngError::MemoryPlan("attn_packed_prefill qo bytes overflow".into()))?;
+        let qo_bytes = packed_qo_bytes(TAG, call.m, call.n_head, call.head_dim)?;
         require_fit("q", &call.q, qo_bytes, 16)?;
         require_fit("out", &call.out, qo_bytes, 4)?;
-        let (k_lo_b, k_hi_b, k_sc_b) = check_plane(
+        let planes = check_packed_planes(
             TAG,
-            "k_plane",
             &call.k_plane,
-            call.n_kv_head,
-            call.cells,
-            call.head_dim,
-        )?;
-        let (v_lo_b, v_hi_b, v_sc_b) = check_plane(
-            TAG,
-            "v_plane",
             &call.v_plane,
             call.n_kv_head,
             call.cells,
@@ -847,55 +920,22 @@ impl CudaContext {
             require_fit("part", part, pbytes, 8)?;
             written.push(Claim::of("part", part, pbytes));
         }
-        let mut read = vec![
-            Claim::of("q", &call.q, qo_bytes),
-            Claim::of("k_lo", &call.k_plane.lo, k_lo_b),
-            Claim::of("k_scales", &call.k_plane.scales, k_sc_b),
-            Claim::of("v_lo", &call.v_plane.lo, v_lo_b),
-            Claim::of("v_scales", &call.v_plane.scales, v_sc_b),
-        ];
-        if let Some(ref hi) = call.k_plane.hi {
-            read.push(Claim::of("k_hi", hi, k_hi_b));
-        }
-        if let Some(ref hi) = call.v_plane.hi {
-            read.push(Claim::of("v_hi", hi, v_hi_b));
-        }
-        if let Some(ref proj) = call.proj {
-            let min_ld = 2 * call.n_head * call.head_dim;
-            if call.ld < min_ld {
-                return Err(rule(TAG, "proj ld smaller than 2 * n_head * head_dim"));
-            }
-            let proj_bytes = call
-                .m
-                .checked_mul(call.ld)
-                .and_then(|v| v.checked_mul(4))
-                .ok_or_else(|| EngError::MemoryPlan("attn_packed_prefill proj overflow".into()))?;
-            require_fit("proj", proj, proj_bytes, 4)?;
-            read.push(Claim::of("proj", proj, proj_bytes));
-        }
-        if let Some(ref ls) = call.learned_sinks {
-            let ls_bytes = call.n_head.checked_mul(4).ok_or_else(|| {
-                EngError::MemoryPlan("attn_packed_prefill learned_sinks overflow".into())
-            })?;
-            require_fit("learned_sinks", ls, ls_bytes, 4)?;
-            read.push(Claim::of("learned_sinks", ls, ls_bytes));
-        }
-        if call.sink_tokens > 0 {
-            let sbytes = sink_sidecar_plane_bytes(call.n_kv_head, call.sink_tokens, call.head_dim)?;
-            let ks = call
-                .k_sink
-                .as_ref()
-                .ok_or_else(|| rule(TAG, "sink_tokens > 0 requires k_sink"))?;
-            let vs = call
-                .v_sink
-                .as_ref()
-                .ok_or_else(|| rule(TAG, "sink_tokens > 0 requires v_sink"))?;
-            let sink_al = sink_ptr_align(call.head_dim);
-            require_fit("k_sink", ks, sbytes, sink_al)?;
-            require_fit("v_sink", vs, sbytes, sink_al)?;
-            read.push(Claim::of("k_sink", ks, sbytes));
-            read.push(Claim::of("v_sink", vs, sbytes));
-        }
+        let mut read =
+            packed_plane_read_claims(&call.q, &call.k_plane, &call.v_plane, &planes, qo_bytes);
+        push_packed_optional_read_claims(
+            TAG,
+            &mut read,
+            call.m,
+            call.n_head,
+            call.n_kv_head,
+            call.head_dim,
+            call.ld,
+            call.proj.as_ref(),
+            call.learned_sinks.as_ref(),
+            call.sink_tokens,
+            call.k_sink.as_ref(),
+            call.v_sink.as_ref(),
+        )?;
         check_disjoint(&written, &read)?;
 
         let raw = AttnPackedDecodeRaw {
