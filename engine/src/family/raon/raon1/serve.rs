@@ -124,6 +124,20 @@ mod device {
             self.step_decode(token, pos)
         }
 
+        fn compact_batch_size(&self) -> usize {
+            Raon1Device::compact_batch_size(self)
+        }
+
+        fn compact_rows_batch(
+            &mut self,
+            inputs: &[u32],
+            selected: &[u32],
+            pos: usize,
+            sampler_vocab: usize,
+        ) -> Result<Option<Vec<crate::family::scoring::CompactRow>>, EngError> {
+            Raon1Device::compact_rows_batch(self, inputs, selected, pos, sampler_vocab)
+        }
+
         fn shortlist_io(&self) -> Option<ShortlistIo<'_>> {
             Some(self.shortlist_io())
         }

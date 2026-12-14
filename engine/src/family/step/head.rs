@@ -63,6 +63,26 @@ impl<D: Device> Clone for Head<'_, D> {
 impl<D: Device> Copy for Head<'_, D> {}
 
 impl<D: Device> Head<'_, D> {
+    /// Queues the standard `output_norm.weight` + native `output.weight` head of one `StepIo`
+    /// row into `core.logits` using `core`'s normed scratch.
+    #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+    pub(crate) fn native_step<'b>(
+        io: &StepIo<'b, D>,
+        core: &'b super::scratch::Core<D::Buffer>,
+        eps: f32,
+        x: D::Range<'b>,
+    ) -> Result<(), EngError> {
+        Head {
+            norm: Some(io.raw("output_norm.weight")?),
+            eps,
+            weight: HeadWeight::Native(io.native("output.weight")?),
+            softcap: None,
+            normed: Rows::both(&core.normed_q8, &core.normed),
+            logits: &core.logits,
+        }
+        .logits(io, x)
+    }
+
     /// The logits of the hidden row `x`, queued on the step's stream.
     pub(crate) fn logits(&self, io: &StepIo<'_, D>, x: D::Range<'_>) -> Result<(), EngError> {
         let refuse = |what: &str| Err(EngError::BadRequest(format!("{}: {what}", io.family)));

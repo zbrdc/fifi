@@ -728,6 +728,114 @@ pub(crate) fn compact_row_from_device_range(
     Ok(compact_row_from_score(score))
 }
 
+/// Validates upfront bounds for a batched compact-scoring chunk before any device KV/recurrent
+/// state is mutated. Returns `Ok(true)` when the chunk is eligible for batched scoring
+/// (`2..=max_batch`), `Ok(false)` when callers should fall back to single-row scoring.
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+pub(crate) fn check_compact_batch_tokens(
+    family: &str,
+    (inputs, selected): (&[u32], &[u32]),
+    (pos, cells): (usize, usize),
+    (vocab, sampler_vocab, max_batch): (usize, usize, usize),
+) -> Result<bool, EngError> {
+    if inputs.len() != selected.len() {
+        return Err(EngError::BadRequest(format!(
+            "{family}: batch inputs ({}) and selected ({}) length mismatch",
+            inputs.len(),
+            selected.len()
+        )));
+    }
+    check_compact_vocab(vocab, sampler_vocab)?;
+    if pos.checked_add(inputs.len()).is_none_or(|end| end > cells) {
+        return Err(EngError::ContextLimit(format!(
+            "{family}: {} tokens at position {pos} exceed the {cells} cached positions",
+            inputs.len()
+        )));
+    }
+    if let Some(&token) = inputs.iter().find(|&&t| t as usize >= vocab) {
+        return Err(EngError::BadRequest(format!(
+            "{family}: token {token} is outside the vocabulary of {vocab}"
+        )));
+    }
+    if let Some(&tok) = selected.iter().find(|&&t| t as usize >= sampler_vocab) {
+        return Err(EngError::BadRequest(format!(
+            "score: selected token {tok} is outside the sampler vocabulary of {sampler_vocab}"
+        )));
+    }
+    Ok(inputs.len() >= 2 && inputs.len() <= max_batch)
+}
+
+/// Scores contiguous `[m, d]` f32 hidden rows for a `StepIo`-backed native-GGUF model using
+/// [`score_native_head_rows_batched`] over the widest idle caller-owned scratch candidate and
+/// `core.fixup`, falling back in place through single-row `head::Head` if scratch cannot fit a
+/// batched tile.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn score_step_native_head_rows(
+    io: &crate::family::step::rows::StepIo<'_>,
+    core: &crate::family::step::scratch::Core<DeviceBuffer>,
+    hidden: DeviceRange<'_>,
+    (d, eps): (usize, f32),
+    scratch_candidates: &[&DeviceBuffer],
+    (selected, sampler_vocab): (&[u32], usize),
+) -> Result<Vec<CompactRow>, EngError> {
+    use crate::family::step::head;
+    let output_norm = io.raw("output_norm.weight")?;
+    let head_weight = io.native("output.weight")?;
+    let sizes: Vec<usize> = scratch_candidates.iter().map(|b| b.bytes()).collect();
+    let fixup = (core.fixup.bytes() > 0)
+        .then(|| core.fixup.range(0, core.fixup.bytes()))
+        .transpose()?;
+    if let Some(idx) = select_largest_scratch_index(&sizes)
+        && let Some(batched) = score_native_head_rows_batched(BatchedNativeHead {
+            ctx: io.ctx,
+            stream: io.stream,
+            hidden,
+            d,
+            eps,
+            output_norm,
+            head: head_weight,
+            scratch: scratch_candidates[idx].range(0, scratch_candidates[idx].bytes())?,
+            fixup,
+            softcap: None,
+            selected,
+            sampler_vocab,
+        })?
+    {
+        return Ok(batched);
+    }
+    check_compact_vocab(head_weight.n_rows(), sampler_vocab)?;
+    let row_bytes = d * 4;
+    score_chunk_rows(io.ctx, io.stream, selected, sampler_vocab, |row| {
+        head::Head::native_step(io, core, eps, hidden.slice(row * row_bytes, row_bytes)?)?;
+        core.logits.range(0, sampler_vocab * 4)
+    })
+}
+
+/// Collapses `[m, streams, d]` multi-stream residual rows in `core.resid[core.cur]` into `branch`
+/// via [`CudaContext::hc_mean_rows`] and scores all `m` rows through [`score_step_native_head_rows`].
+#[cfg(feature = "native-cuda")]
+pub(crate) fn score_step_multistream_head_rows(
+    io: &crate::family::step::rows::StepIo<'_>,
+    core: &crate::family::step::scratch::Core<DeviceBuffer>,
+    branch: &DeviceBuffer,
+    (streams, d, eps): (usize, usize, f32),
+    scratch_candidates: &[&DeviceBuffer],
+    (selected, sampler_vocab): (&[u32], usize),
+) -> Result<Vec<CompactRow>, EngError> {
+    let m = selected.len();
+    let resid = &core.resid[core.cur.get()];
+    io.ctx
+        .hc_mean_rows(io.stream, resid, branch, m, streams, d)?;
+    score_step_native_head_rows(
+        io,
+        core,
+        branch.range(0, m * d * 4)?,
+        (d, eps),
+        scratch_candidates,
+        (selected, sampler_vocab),
+    )
+}
+
 /// Model-specific device operations driven by [`DeviceStepper`].
 pub(crate) trait DeviceStep {
     /// Operation label attached to backend and sampling errors.
@@ -2832,5 +2940,42 @@ mod compact_device_tests {
                 "tight scratch row={r} must match Matvec bit-identically"
             );
         }
+    }
+
+    #[test]
+    fn check_compact_batch_tokens_validates_bounds_and_eligibility() {
+        assert_eq!(
+            check_compact_batch_tokens("raon1", (&[1, 2, 3], &[4, 5, 6]), (0, 16), (100, 100, 8))
+                .unwrap(),
+            true
+        );
+        assert_eq!(
+            check_compact_batch_tokens("raon1", (&[1], &[2]), (0, 16), (100, 100, 8)).unwrap(),
+            false
+        );
+        assert_eq!(
+            check_compact_batch_tokens("raon1", (&[1, 2, 3], &[4, 5, 6]), (0, 16), (100, 100, 2))
+                .unwrap(),
+            false
+        );
+        assert!(
+            check_compact_batch_tokens("raon1", (&[1, 2], &[3]), (0, 16), (100, 100, 8)).is_err()
+        );
+        assert!(matches!(
+            check_compact_batch_tokens("raon1", (&[1, 2], &[3, 4]), (15, 16), (100, 100, 8)),
+            Err(EngError::ContextLimit(_))
+        ));
+        assert!(
+            check_compact_batch_tokens("raon1", (&[100, 2], &[3, 4]), (0, 16), (100, 100, 8))
+                .is_err()
+        );
+        assert!(
+            check_compact_batch_tokens("raon1", (&[1, 2], &[3, 99]), (0, 16), (100, 90, 8))
+                .is_err()
+        );
+        assert!(
+            check_compact_batch_tokens("raon1", (&[1, 2], &[3, 4]), (0, 16), (100, 101, 8))
+                .is_err()
+        );
     }
 }

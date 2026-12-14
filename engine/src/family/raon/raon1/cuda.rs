@@ -31,6 +31,7 @@ use crate::family::mem::moe_heat::{MoeHeatGeometry, MoeHeatReport};
 use crate::family::project::cuda::{
     BorrowedLoader, CudaWeight, CudaWeights, LoadOptions, Reserve, WeightLayout, served_admission,
 };
+use crate::family::scoring::CompactRow;
 use crate::family::session::Kept;
 use crate::family::step::attend::{Scoring, latent};
 use crate::family::step::expert_store::CompactedExpertStore;
@@ -48,7 +49,9 @@ use crate::family::step::rows::{Map, Rows, StepIo};
 use crate::family::step::scratch::{Alloc, Core, Count, OnDevice, Widths, Zeroed};
 use crate::family::step::snapshot::{SnapshotShape, StateSnapshot};
 use crate::family::step::state::{AsyncSnapshotImport, AsyncStageOwner, SnapshotStage, State};
-use crate::family::step::stepper::ShortlistIo;
+use crate::family::step::stepper::{
+    ShortlistIo, check_compact_batch_tokens, score_step_multistream_head_rows,
+};
 use crate::family::step::tail::{Tail, f32_bytes, f32_values, read_logits_row};
 use crate::family::step::walk::{self, ChunkStep, Half};
 use crate::family::step::{delta, ffn, head, keep, moe, site};
@@ -1433,6 +1436,42 @@ impl Raon1Device {
         Ok(out)
     }
 
+    pub(crate) fn compact_batch_size(&self) -> usize {
+        (self.exact.get() || self.trace.borrow().is_some())
+            .then_some(1)
+            .unwrap_or(CHUNK)
+    }
+
+    pub(crate) fn compact_rows_batch(
+        &mut self,
+        inputs: &[u32],
+        selected: &[u32],
+        pos: usize,
+        sampler_vocab: usize,
+    ) -> Result<Option<Vec<CompactRow>>, EngError> {
+        let ok = check_compact_batch_tokens(
+            "raon1",
+            (inputs, selected),
+            (pos, self.cells),
+            (self.vocab, sampler_vocab, CHUNK),
+        )?;
+        if !ok || self.compact_batch_size() <= 1 {
+            return Ok(None);
+        }
+        self.chunk(inputs, pos)?;
+        let sc = [&self.sc.ffn_gate, &self.sc.ffn_up];
+        let rows = score_step_multistream_head_rows(
+            &self.io(),
+            &self.sc.core,
+            &self.sc.branch,
+            (STREAMS, HIDDEN, self.hy.norm_eps),
+            &sc,
+            (selected, sampler_vocab),
+        )?;
+        self.finish_moe_heat_step(true)?;
+        Ok(Some(rows))
+    }
+
     /// Whether a greedy token can be picked on the device without returning logits to the host.
     pub(crate) fn takes_tokens(&self) -> bool {
         self.tail.is_some()
@@ -1734,15 +1773,12 @@ impl Raon1Device {
             resid.range(0, (row + 1) * STREAMS * HIDDEN * 4)?,
             sc.head.range(0, HIDDEN * 4)?,
         )?)?;
-        let head = head::Head {
-            norm: Some(self.io().raw("output_norm.weight")?),
-            eps: self.hy.norm_eps,
-            weight: head::HeadWeight::Native(self.io().native("output.weight")?),
-            softcap: None,
-            normed: Rows::both(&sc.core.normed_q8, &sc.core.normed),
-            logits: &sc.core.logits,
-        };
-        head.logits(&self.io(), StepIo::whole(&sc.head)?)
+        head::Head::native_step(
+            &self.io(),
+            &sc.core,
+            self.hy.norm_eps,
+            StepIo::whole(&sc.head)?,
+        )
     }
 
     /// The output head of row `row` of the last chunk: stream mean, norm, vocabulary matvec.

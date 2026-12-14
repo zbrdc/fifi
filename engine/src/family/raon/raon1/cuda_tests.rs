@@ -4225,3 +4225,98 @@ fn looped_depth_piecewise_prefill_and_decode_match_one_shot() {
         "greedy pick after decode"
     );
 }
+
+/// Batched compact scoring on `Raon1Device` matches serial `compact_row` across multi-stream mHC
+/// collapse and looped-depth passes, preserves DeltaNet/MLA state for subsequent decode steps, and
+/// refuses invalid inputs before mutating device state.
+#[test]
+#[ignore = "needs RAON_Q4_KM and a device; run with --ignored"]
+fn compact_rows_batch_matches_serial_and_preserves_state() {
+    use crate::family::session::TokenStepper;
+    use crate::family::step::stepper::DeviceStepper;
+
+    require_device("compact_rows_batch_matches_serial_and_preserves_state");
+    let path = model_path();
+    let device = Raon1Device::load(&path, Some(4096), &mut |_| {}).expect("device load");
+    let vocab = device.vocab();
+    let passes = device
+        .loop_account()
+        .and_then(|v| v["passes"].as_u64())
+        .unwrap_or(1);
+    let mut step = DeviceStepper::over(device);
+    let tokens: Vec<u32> = (0..40u32).map(|i| 100 + ((i * 7919) % 4096)).collect();
+    let prompt_len = 8usize;
+    let inputs = &tokens[prompt_len - 1..tokens.len() - 2];
+    let selected = &tokens[prompt_len..tokens.len() - 1];
+    let (tail_in, tail_sel) = (tokens[tokens.len() - 2], tokens[tokens.len() - 1]);
+
+    // Invalid inputs must fail without advancing `step.fed()`.
+    step.feed_rows(&tokens[..prompt_len - 1]).expect("prefix");
+    let fed_before = step.fed();
+    assert!(step.compact_rows_batch(&[1, 2], &[3], vocab).is_err());
+    assert!(
+        step.compact_rows_batch(&[vocab as u32, 2], &[3, 4], vocab)
+            .is_err()
+    );
+    assert!(
+        step.compact_rows_batch(&[1, 2], &[3, vocab as u32], vocab)
+            .is_err()
+    );
+    assert_eq!(step.fed(), fed_before, "invalid batch mutated cursor");
+
+    // Serial path.
+    let mut serial = Vec::with_capacity(inputs.len());
+    for (&inp, &sel) in inputs.iter().zip(selected.iter()) {
+        serial.push(
+            step.compact_row(inp, sel, vocab)
+                .expect("serial row")
+                .expect("compact row"),
+        );
+    }
+    let serial_after = step
+        .compact_row(tail_in, tail_sel, vocab)
+        .expect("serial after")
+        .expect("compact row");
+
+    // Batched path on exact same prefix + continuation + follow-up step.
+    step.reset().expect("reset");
+    step.feed_rows(&tokens[..prompt_len - 1]).expect("prefix");
+    let batched = step
+        .compact_rows_batch(inputs, selected, vocab)
+        .expect("batched rows")
+        .expect("batched enabled");
+    let batch_after = step
+        .compact_row(tail_in, tail_sel, vocab)
+        .expect("batched after")
+        .expect("compact row");
+
+    assert_eq!(batched.len(), serial.len());
+    let mut max_lp_diff = 0.0f64;
+    let mut max_ent_diff = 0.0f64;
+    let mut argmax_eq = 0usize;
+    for (i, (s, b)) in serial.iter().zip(batched.iter()).enumerate() {
+        max_lp_diff = max_lp_diff.max((s.selected_logprob - b.selected_logprob).abs());
+        max_ent_diff = max_ent_diff.max((s.entropy - b.entropy).abs());
+        if s.argmax == b.argmax {
+            argmax_eq += 1;
+        }
+        assert!(
+            b.selected_logprob.is_finite() && b.entropy.is_finite() && b.margin.is_finite(),
+            "row {i} non-finite: {b:?}"
+        );
+    }
+    let after_lp_diff = (serial_after.selected_logprob - batch_after.selected_logprob).abs();
+    eprintln!(
+        "raon1 compact_rows_batch passes={passes} m={}: max|dlp|={max_lp_diff:.5} max|dent|={max_ent_diff:.5} argmax={argmax_eq}/{} after|dlp|={after_lp_diff:.5}",
+        inputs.len(),
+        inputs.len(),
+    );
+    assert!(
+        max_lp_diff <= 0.35,
+        "batched logprob drifted: {max_lp_diff}"
+    );
+    assert!(
+        after_lp_diff <= 0.35,
+        "post-batch follow-up logprob drifted: {after_lp_diff}"
+    );
+}

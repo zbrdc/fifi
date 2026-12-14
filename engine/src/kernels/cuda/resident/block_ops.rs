@@ -737,6 +737,26 @@ impl CudaContext {
         };
         self.launch_on(stream, |stream_raw| block_ops_launch(stream_raw, &raw))
     }
+
+    /// Collapses `rows` multi-stream residual rows (`[rows, streams, hidden]` f32) into contiguous
+    /// `[rows, hidden]` f32 rows in `out` via per-row stream mean.
+    pub(crate) fn hc_mean_rows(
+        &self,
+        stream: &DeviceStream,
+        resid: &crate::kernels::cuda::DeviceBuffer,
+        out: &crate::kernels::cuda::DeviceBuffer,
+        rows: usize,
+        streams: usize,
+        hidden: usize,
+    ) -> Result<(), EngError> {
+        let (s_row, h_row) = (streams * hidden * 4, hidden * 4);
+        for row in 0..rows {
+            let src = resid.range(row * s_row, s_row)?;
+            let dst = out.range(row * h_row, h_row)?;
+            self.block_op(stream, BlockOp::hc_mean(0, hidden, src, dst)?)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(all(test, feature = "native-cuda"))]
