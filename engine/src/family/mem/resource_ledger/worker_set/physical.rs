@@ -581,6 +581,9 @@ fn transport_under_grant(input: &mut impl Iterator<Item = std::io::Result<String
     assert_eq!(live_device_bytes(), 0);
     probe.assert_no_allocation_since_checkpoint();
     // Two claims, two workspace credits, seven ring publications, two workspace commits.
+    crate::family::qwen::qwen36::cuda::start::check_worker_stack_refusal(&admission);
+    assert_eq!(live_device_bytes(), 0);
+    probe.assert_no_allocation_since_checkpoint();
     for publication in 1..=13 {
         FAIL_PUBLICATION.set(publication);
         assert!(

@@ -1254,6 +1254,17 @@ fn p2p_host_expert_bytes(name: &str, value: Option<&std::ffi::OsStr>) -> Result<
 /// `check_cuda_serves`). The card
 /// kernels are native-layout only, so `kv_mode_of` sees `Native` exactly as
 /// the resident step's load does.
+#[cfg(test)]
+pub(in crate::family) fn check_worker_stack_refusal(admission: &crate::kernels::cuda::Admission) {
+    use crate::kernels::cuda::peer_ring::{RingTransport, uniform_routes};
+    let dims = super::common_tests::dims();
+    let opts = step_options(16, WeightLayout::Native, KvMode::Fp16).unwrap();
+    let table = ShardTable::new(&dims.shape, 2, 256).unwrap();
+    assert!(matches!(CardStack::with_payload_and_routes(
+        &dims, &opts, &[0,1], admission, &table, None, uniform_routes(2, RingTransport::HostStaged)
+    ), Err(EngError::MemoryPlan(msg)) if msg.contains("worker sets")));
+}
+
 fn make_multi(
     stages: &crate::sched::worker::Stages<'_>,
     settings: Q36Settings,
