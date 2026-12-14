@@ -20,6 +20,10 @@ pub(super) struct ClaimedMember {
     pub(super) payload: Arc<str>,
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     state_owner: ResourceOwnerId,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    staging_owner: ResourceOwnerId,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    position: (usize, usize),
 }
 
 struct WorkerDevice {
@@ -99,6 +103,25 @@ impl ResourceLedger {
         })?;
         ledger.check_stepper_worker_grant(&key)?;
         Ok(Some(ledger))
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn cuda_staging_member(
+        ctx: &crate::kernels::cuda::CudaContext,
+        index: usize,
+        count: usize,
+    ) -> Result<Option<(Arc<Self>, ResourceOwnerId)>, EngError> {
+        let Some(ledger) = Self::cuda_worker_set_arc(std::slice::from_ref(ctx))? else {
+            return Ok(None);
+        };
+        let owner = ledger
+            .lock_book()
+            .worker_set
+            .as_ref()
+            .filter(|member| member.position == (index, count))
+            .ok_or_else(|| refuse("incomplete or misordered peer ring"))?
+            .staging_owner;
+        Ok(Some((ledger, owner)))
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -471,6 +494,10 @@ impl ResourceLedger {
                 payload: Arc::clone(&payload),
                 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
                 state_owner: ledger.register_owner(ResourceOwnerKind::PagedKv, "resident state"),
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                staging_owner: ledger.register_owner(ResourceOwnerKind::Staging, "peer ring"),
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                position: (i, devices.len()),
             };
             {
                 let mut book = ledger.lock_book();

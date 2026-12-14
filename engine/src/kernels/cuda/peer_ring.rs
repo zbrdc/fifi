@@ -45,8 +45,8 @@ use crate::EngError;
 use crate::family::mem::HostFacts;
 use crate::family::mem::resource_cost::{HardwareClass, PcieLinkState, resolve_cuda_context_link};
 use crate::family::mem::resource_ledger::{
-    CommittedAllocation, ResourceCategory, ResourceLedger, ResourceOwnerId, ResourceOwnerKind,
-    StagingPin,
+    CommittedAllocation, LedgerReservation, ResourceCategory, ResourceLedger, ResourceOwnerId,
+    ResourceOwnerKind, StagingPin,
 };
 use crate::kernels::cuda::DeviceRange;
 
@@ -290,6 +290,7 @@ struct EdgeHostStage {
     pinned: PinnedPingPong,
 }
 
+#[derive(Default)]
 struct HostStagingBuffers {
     src_stages: Vec<Option<PinnedPingPong>>,
     dst_edges: Vec<Option<EdgeHostStage>>,
@@ -304,43 +305,77 @@ struct HostStagingBuffers {
 struct HostStaging {
     buffers: RefCell<HostStagingBuffers>,
     pin: Option<StagingPin>,
-    _owner: ResourceOwnerId,
-    pinned_bytes: u64,
-    host_alloc: Option<CommittedAllocation>,
-    dev_alloc: Option<CommittedAllocation>,
+    host_bytes: u64,
+    pending: Vec<LedgerReservation>,
+    committed: Vec<CommittedAllocation>,
 }
 
 impl HostStaging {
     fn acquire(
         contexts: &[CudaContext],
         routes: &[Vec<LinkTransport>],
-        stage_bytes: usize,
+        layout: MailboxLayout,
         budget: HostStagingBudget,
-        ledger: Arc<ResourceLedger>,
+        supplied: Option<&Arc<ResourceLedger>>,
+        members: &[(Arc<ResourceLedger>, ResourceOwnerId)],
     ) -> Result<Self, EngError> {
         HostFacts::read("peer ring host staging", "PeerRing")?
             .admit_payload(budget.total_host_bytes, "peer ring host staging")?;
-        let owner = ledger.register_owner(ResourceOwnerKind::Staging, "peer ring host staging");
-        let host_domain = ledger.canonical_host_domain();
-        let dev_domain = ledger.canonical_device_domain();
-        let host_res = ledger
-            .try_reserve(
+        let (ledger, owner) = if let Some((lead, owner)) = members.first() {
+            if supplied.is_some_and(|other| !Arc::ptr_eq(lead, other)) {
+                return Err(EngError::MemoryPlan(
+                    "peer ring needs the lead worker ledger".into(),
+                ));
+            }
+            (Arc::clone(lead), *owner)
+        } else {
+            let ledger = match supplied {
+                Some(existing) => Arc::clone(existing),
+                None => ResourceLedger::cuda_contexts_arc(contexts)?,
+            };
+            let owner = ledger.register_owner(ResourceOwnerKind::Staging, "peer ring host staging");
+            (ledger, owner)
+        };
+        let mut pending = Vec::with_capacity(contexts.len() + 1);
+        let mut reserve = |book: &Arc<ResourceLedger>, id, domain, bytes| {
+            let credit = book
+                .try_reserve(id, domain, ResourceCategory::StagingBuffers, bytes)
+                .map_err(|err| EngError::MemoryPlan(format!("peer ring staging: {err}")))?;
+            pending.push(credit);
+            Ok::<_, EngError>(())
+        };
+        reserve(
+            &ledger,
+            owner,
+            ledger.canonical_host_domain(),
+            budget.total_host_bytes,
+        )?;
+        let stage_bytes = budget.stage_bytes;
+        if members.is_empty() {
+            reserve(
+                &ledger,
                 owner,
-                host_domain,
-                ResourceCategory::StagingBuffers,
-                budget.total_host_bytes,
-            )
-            .map_err(|err| EngError::MemoryPlan(format!("peer ring host staging: {err}")))?;
-        let dev_res = ledger
-            .try_reserve(
-                owner,
-                dev_domain,
-                ResourceCategory::StagingBuffers,
+                ledger.canonical_device_domain(),
                 budget.device_staging_bytes,
-            )
-            .map_err(|err| EngError::MemoryPlan(format!("peer ring device staging: {err}")))?;
-
+            )?;
+        } else {
+            for (i, (book, id)) in members.iter().enumerate() {
+                let incoming = routes
+                    .iter()
+                    .filter(|row| row[i] == LinkTransport::HostStaged)
+                    .count();
+                let bytes = layout.total_bytes() + 2 * incoming * stage_bytes;
+                reserve(book, *id, book.canonical_device_domain(), bytes as u64)?;
+            }
+        }
         let pin = ledger.try_pin_staging(budget.pinned_bytes)?;
+        let mut staging = Self {
+            buffers: RefCell::default(),
+            pin: Some(pin),
+            host_bytes: budget.total_host_bytes,
+            pending,
+            committed: Vec::new(),
+        };
         let cards = contexts.len();
         let mut src_stages = Vec::with_capacity(cards);
         for (source, row) in routes.iter().enumerate() {
@@ -372,42 +407,74 @@ impl HostStaging {
             }
         }
 
-        let host_alloc = host_res
-            .commit_bytes(
-                budget.total_host_bytes,
-                budget.total_host_bytes,
-                budget.total_host_bytes,
-            )
-            .map_err(|(_, err)| {
-                EngError::MemoryPlan(format!("peer ring host staging commit: {err}"))
-            })?;
-        let dev_alloc = dev_res
-            .commit_bytes(
-                budget.device_staging_bytes,
-                budget.device_staging_bytes,
-                budget.device_staging_bytes,
-            )
-            .map_err(|(_, err)| {
-                EngError::MemoryPlan(format!("peer ring device staging commit: {err}"))
-            })?;
+        *staging.buffers.get_mut() = HostStagingBuffers {
+            src_stages,
+            dst_edges,
+        };
+        Ok(staging)
+    }
+
+    fn commit(&mut self, worker_mailboxes: Option<&[DeviceBuffer]>) -> Result<(), EngError> {
+        // A set has one host reservation followed by one per physical destination.
+        if let Some(mailboxes) = worker_mailboxes {
+            let buffers = self.buffers.get_mut();
+            let pinned = buffers
+                .src_stages
+                .iter()
+                .flatten()
+                .map(PinnedPingPong::pinned_bytes)
+                .chain(
+                    buffers
+                        .dst_edges
+                        .iter()
+                        .flatten()
+                        .map(|edge| edge.pinned.pinned_bytes()),
+                )
+                .sum::<u64>();
+            if pinned != self.host_bytes {
+                return Err(EngError::MemoryPlan(
+                    "peer ring pinned backing mismatch".into(),
+                ));
+            }
+            for (i, mailbox) in mailboxes.iter().enumerate() {
+                let staged = buffers
+                    .dst_edges
+                    .iter()
+                    .skip(i)
+                    .step_by(mailboxes.len())
+                    .flatten()
+                    .flat_map(|edge| &edge.devs)
+                    .map(DeviceBuffer::physical_device_bytes)
+                    .sum::<usize>();
+                if (mailbox.physical_device_bytes() + staged) as u64
+                    != self.pending[i + 1].reserved_bytes()
+                {
+                    return Err(EngError::MemoryPlan(format!(
+                        "peer ring device {i} backing mismatch"
+                    )));
+                }
+            }
+        }
+        while let Some(credit) = self.pending.pop() {
+            let bytes = credit.reserved_bytes();
+            match credit.commit_bytes(bytes, bytes, bytes) {
+                Ok(alloc) => self.committed.push(alloc),
+                Err((credit, err)) => {
+                    self.pending.push(credit);
+                    return Err(EngError::MemoryPlan(format!(
+                        "peer ring staging commit: {err}"
+                    )));
+                }
+            }
+        }
         tracing::info!(
             operation = "peer_ring_host_staging",
             stage = "acquired",
-            bytes = budget.total_host_bytes,
-            count = budget.active_edges,
+            bytes = self.host_bytes,
+            count = self.buffers.get_mut().dst_edges.iter().flatten().count(),
             "acquired peer ring host staging"
         );
-        Ok(Self {
-            buffers: RefCell::new(HostStagingBuffers {
-                src_stages,
-                dst_edges,
-            }),
-            pin: Some(pin),
-            _owner: owner,
-            pinned_bytes: budget.pinned_bytes,
-            host_alloc: Some(host_alloc),
-            dev_alloc: Some(dev_alloc),
-        })
+        Ok(())
     }
 
     fn drain_pending(&self) -> Result<(), EngError> {
@@ -424,20 +491,25 @@ impl HostStaging {
 
 impl Drop for HostStaging {
     fn drop(&mut self) {
-        // Wait for every outstanding D2H/H2D fence BEFORE releasing pinned/device backing
-        // or returning ResourceLedger commitments.
-        let _ = self.drain_pending();
-        if let Ok(mut buffers) = self.buffers.try_borrow_mut() {
-            buffers.src_stages.clear();
-            buffers.dst_edges.clear();
+        let charges = (
+            self.pin.take(),
+            std::mem::take(&mut self.pending),
+            std::mem::take(&mut self.committed),
+        );
+        if let Err(error) = self.drain_pending() {
+            tracing::error!(
+                ?error,
+                "peer ring drain failed; retaining backing and charges"
+            );
+            std::mem::forget((self.buffers.take(), charges));
+            return;
         }
-        drop(self.pin.take());
-        drop(self.host_alloc.take());
-        drop(self.dev_alloc.take());
+        drop(self.buffers.take());
+        CudaContext::retire_after_device_frees(charges);
         tracing::info!(
             operation = "peer_ring_host_staging",
             stage = "released",
-            bytes = self.pinned_bytes,
+            bytes = self.host_bytes,
             "released peer ring host staging"
         );
     }
@@ -511,6 +583,16 @@ pub(crate) fn combine_moe_sum_from_env() -> bool {
     combine_moe_sum_for(std::env::var_os("INFERENCE_CUDA_P2P_COMBINE_MOE_SUM").as_deref())
 }
 
+impl Drop for PeerRing {
+    fn drop(&mut self) {
+        // A capture defers mailbox frees and forbids waiting for staged copies.
+        self.mailboxes.clear();
+        if let Some(staging) = self.host_staging.take() {
+            CudaContext::retire_after_device_frees(staging);
+        }
+    }
+}
+
 impl PeerRing {
     /// Values required to carry two independent regions (`count_a`, `count_b`)
     /// in one sequence slot with 16-byte internal alignment for both f16 and f32.
@@ -558,32 +640,45 @@ impl PeerRing {
             .checked_mul(VALUE_BYTES)
             .ok_or_else(|| bad("host staging buffer overflows".into()))?;
         let budget = compute_host_staging_budget(&routes, stage_bytes)?;
-        // Acquire host staging commitments BEFORE allocating mailboxes or staging buffers so
-        // tight host memory fails closed without double-counting in ResourceLedger.
-        let host_staging = if budget.active_edges == 0 {
+        let mut members = Vec::new();
+        for (i, ctx) in contexts.iter().enumerate() {
+            ctx.ensure_uncaptured("peer ring construction")?;
+            if let Some(member) = ResourceLedger::cuda_staging_member(ctx, i, contexts.len())? {
+                ctx.require_uncached_backing()?;
+                members.push(member);
+            }
+        }
+        // Cross-device readers of direct mailboxes need a separate retirement proof.
+        if !members.is_empty()
+            && (members.len() != contexts.len()
+                || routes
+                    .iter()
+                    .flatten()
+                    .any(|link| *link == LinkTransport::DirectP2P))
+        {
+            return Err(EngError::MemoryPlan(
+                "worker ring requires a complete host-staged device set".into(),
+            ));
+        }
+        let mut host_staging = if budget.active_edges == 0 {
             None
         } else {
-            let shared_ledger = match ledger {
-                Some(existing) => Arc::clone(existing),
-                None => ResourceLedger::cuda_contexts_arc(contexts)?,
-            };
             Some(HostStaging::acquire(
-                contexts,
-                &routes,
-                stage_bytes,
-                budget,
-                shared_ledger,
+                contexts, &routes, layout, budget, ledger, &members,
             )?)
         };
-        let zeros = vec![0u8; layout.total_bytes()];
         let mut mailboxes = Vec::with_capacity(contexts.len());
         let mut bases = Vec::with_capacity(contexts.len());
         for context in contexts {
             let buffer = context.allocate(layout.total_bytes())?;
             let stream = context.stream()?;
-            buffer.write_at(&stream, 0, &zeros)?;
+            buffer.zero_at(&stream, 0, layout.total_bytes())?;
+            stream.synchronize()?;
             bases.push(context.owned(&buffer)?.address());
             mailboxes.push(buffer);
+        }
+        if let Some(staging) = &mut host_staging {
+            staging.commit((!members.is_empty()).then_some(mailboxes.as_slice()))?;
         }
         Ok(Self {
             layout,
@@ -604,10 +699,7 @@ impl PeerRing {
     }
 
     pub(crate) fn host_reserved_bytes(&self) -> u64 {
-        self.host_staging
-            .as_ref()
-            .and_then(|s| s.host_alloc.as_ref())
-            .map_or(0, CommittedAllocation::backed_bytes)
+        self.host_staging.as_ref().map_or(0, |s| s.host_bytes)
     }
 
     /// Re-zeroes every mailbox and restarts the sequence. The caller queues
@@ -618,14 +710,15 @@ impl PeerRing {
         streams: &[DeviceStream],
     ) -> Result<(), EngError> {
         self.check_members(contexts, streams.len())?;
+        contexts[0].ensure_uncaptured("peer ring reset")?;
         if let Some(staging) = &self.host_staging {
             staging.drain_pending()?;
         }
-        let zeros = vec![0u8; self.layout.total_bytes()];
         for (context, (stream, mailbox)) in contexts.iter().zip(streams.iter().zip(&self.mailboxes))
         {
             context.owned(mailbox)?;
-            mailbox.write_at(stream, 0, &zeros)?;
+            mailbox.zero_at(stream, 0, self.layout.total_bytes())?;
+            stream.synchronize()?;
         }
         self.next_seq.set(1);
         Ok(())

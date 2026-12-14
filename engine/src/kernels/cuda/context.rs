@@ -515,10 +515,10 @@ impl CudaContext {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn require_uncached_state(&self) -> Result<(), EngError> {
+    pub(crate) fn require_uncached_backing(&self) -> Result<(), EngError> {
         if self.alloc_cache.is_some() {
             return Err(EngError::MemoryPlan(
-                "worker state requires uncached device backing".into(),
+                "worker allocation requires uncached device backing".into(),
             ));
         }
         Ok(())
