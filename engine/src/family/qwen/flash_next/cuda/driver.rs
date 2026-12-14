@@ -135,8 +135,11 @@ pub(in crate::family::qwen::flash_next) trait TokenFeeds {
     fn take_feed_profile(&mut self) -> Option<FeedProfile> {
         None
     }
+    /// Optional host pre-gather overlapped while the device executes layers `0..ple_layer`.
+    fn prepare_ple(&mut self, _token: u32) -> Result<()> {
+        Ok(())
+    }
     /// The PLE update for `token` given the stream at the PLE layer's input (`branches * hidden`).
-    /// Advances the PLE history and ring: called once per fed token, after [`Self::begin`].
     fn ple_update(&mut self, token: u32, stream: &[f32]) -> Result<Vec<f32>>;
     /// Installs the key/value pair a device-projected row returns, for the next `ple_update`.
     /// The default refuses: only the device PLE route takes pairs.
@@ -554,6 +557,7 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
         self.device.host_phase(Phases::Start, self.times.start);
         self.device.mark(Phases::Begin.index())?;
         self.device.layers(0..shape.ple_layer, pos)?;
+        self.feeds.prepare_ple(token)?;
         self.times.layers_before = lap();
         self.device.mark(Phases::PleSync.index())?;
         let mut stream = self.device.read_stream()?;

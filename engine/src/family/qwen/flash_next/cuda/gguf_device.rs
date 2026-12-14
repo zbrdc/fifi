@@ -122,8 +122,7 @@ pub(in crate::family::qwen::flash_next) fn gguf_driver_with_index(
         cache,
     )?;
     moe.set_phase_clock(clock.clone());
-    let feeds = gguf_feeds(&model, threads)?;
-    let ple = config.model_shape()?.ple;
+    let feeds = gguf_feeds(&model, threads)?.defer_ngram_reads();
     let shape = DriverShape {
         layers,
         ple_layer: config.ple_layer(),
@@ -131,7 +130,10 @@ pub(in crate::family::qwen::flash_next) fn gguf_driver_with_index(
         start: StartShape {
             sampler_vocab: step.model.vocab,
             stream: step.geometry.branches * step.geometry.hidden,
-            ple_embed: ple.embed(),
+            // GgufDevice runs PLE on the host (`write_ple_embedding` is a no-op), so deferred
+            // n-gram feeds emit empty `ple_embedding` in `begin` and overlap NVMe read-ahead +
+            // decode behind GPU layers `0..ple_layer`.
+            ple_embed: 0,
         },
     };
     let run = GgufRun {

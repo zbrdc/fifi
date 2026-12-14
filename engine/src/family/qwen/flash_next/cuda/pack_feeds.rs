@@ -1,75 +1,39 @@
 //! The host feeds of a token from the real pack: [`PackFeeds`] is the [`TokenFeeds`] of the driver.
-//!
-//! The driver gathers its BF16 token embeddings and n-gram rows before writing anything to the
-//! card. With the optional row pool, a multi-token chunk submits its n-gram reads before gathering
-//! the BF16 embeddings and shares the decoded row block in the ordered PLE updates.
 
-use std::{
-    collections::VecDeque,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::rc::Rc;
 
 use super::{
+    super::ple::RowPlan,
     driver::{FeedProfile, StartVectors, TokenFeeds},
     embedding::stream_row,
     feeds::RowReader,
     ple_feed::{Gathered, PleFeed, PleKeyValue},
 };
-use crate::{EngError, weights::StreamedCheckpoint};
+use crate::{
+    EngError,
+    family::step::input_rows::{PendingTokenQueue, begin_serial_token, time_feed},
+    weights::StreamedCheckpoint,
+};
 
-/// The gathered rows of the token being fed, with the token.
-struct Pending<T> {
-    token: u32,
-    rows: T,
-}
-
-/// Takes the front pending rows, which must be `token`'s; a chunk consumes its rows in order.
-fn take_pending<T>(pending: &mut VecDeque<Pending<T>>, token: u32) -> Result<T, EngError> {
-    if let Some(front) = pending.pop_front_if(|front| front.token == token) {
-        return Ok(front.rows);
-    }
-    Err(EngError::BadRequest(format!(
-        "no n-gram rows were read for token {token}"
-    )))
-}
-
-/// The initial residual stream of a token: its embedding row once per hyper-connection branch.
-/// The pack reads a BF16 table; a GGUF reads a quantized one.
 pub(in crate::family::qwen::flash_next) trait EmbeddingRows {
-    /// `branches * hidden` values of `token`.
     fn stream_row(&self, token: u32) -> Result<Vec<f32>, EngError>;
 }
 
-/// The embedding of the EXL3 pack.
-struct PackEmbedding {
-    source: &'static StreamedCheckpoint,
-    hidden: usize,
-    branches: usize,
-}
+struct PackEmbedding(&'static StreamedCheckpoint, usize, usize);
 
 impl EmbeddingRows for PackEmbedding {
     fn stream_row(&self, token: u32) -> Result<Vec<f32>, EngError> {
-        stream_row(self.source, token, self.hidden, self.branches)
+        stream_row(self.0, token, self.1, self.2)
     }
 }
 
 pub(in crate::family::qwen::flash_next) struct PackFeeds {
     embedding: Box<dyn EmbeddingRows>,
     ple: PleFeed,
-    pending: VecDeque<Pending<Gathered>>,
+    pending: PendingTokenQueue<Gathered, RowPlan>,
     reader: Option<RowReader>,
     profile: Option<FeedProfile>,
-}
-
-fn time_feed<T>(total: Option<&mut Duration>, f: impl FnOnce() -> T) -> T {
-    let Some(total) = total else {
-        return f();
-    };
-    let began = Instant::now();
-    let result = f();
-    *total += began.elapsed();
-    result
+    defer_ngram_reads: bool,
 }
 
 impl PackFeeds {
@@ -81,17 +45,12 @@ impl PackFeeds {
         reader: Option<RowReader>,
     ) -> Self {
         Self::with_embedding(
-            Box::new(PackEmbedding {
-                source,
-                hidden,
-                branches,
-            }),
+            Box::new(PackEmbedding(source, hidden, branches)),
             ple,
             reader,
         )
     }
 
-    /// Feeds over any embedding source and PLE feed.
     pub(in crate::family::qwen::flash_next) fn with_embedding(
         embedding: Box<dyn EmbeddingRows>,
         ple: PleFeed,
@@ -100,19 +59,18 @@ impl PackFeeds {
         Self {
             embedding,
             ple,
-            pending: VecDeque::new(),
+            pending: PendingTokenQueue::default(),
             reader,
             profile: None,
+            defer_ngram_reads: false,
         }
     }
 
-    /// Keeps the feed profile across the request: a call that was not profiled leaves what the
-    /// profiled calls summed so far, and only [`TokenFeeds::take_feed_profile`] and
-    /// [`TokenFeeds::reset`] clear it.
-    fn keep_profile(&mut self, timing: Option<FeedProfile>) {
-        if timing.is_some() {
-            self.profile = timing;
-        }
+    /// Defers n-gram row reads from `begin` to `prepare_ple`/`ple_update`, issuing non-blocking
+    /// `read_ahead` hints in `begin` so NVMe prefetch and decode overlap GPU layers `0..ple_layer`.
+    pub(in crate::family::qwen::flash_next) fn defer_ngram_reads(mut self) -> Self {
+        self.defer_ngram_reads = true;
+        self
     }
 
     fn begin_bulk_chunk(
@@ -120,7 +78,7 @@ impl PackFeeds {
         tokens: &[u32],
         reader: &RowReader,
         mut profile: Option<&mut FeedProfile>,
-    ) -> Result<(Vec<StartVectors>, VecDeque<Pending<Gathered>>), EngError> {
+    ) -> Result<(Vec<StartVectors>, PendingTokenQueue<Gathered, RowPlan>), EngError> {
         let (plan, read) = time_feed(profile.as_mut().map(|p| &mut p.bulk_plan_submit), || {
             let plan = self.ple.plan_chunk(tokens)?;
             let read = reader.submit(&plan.all())?;
@@ -130,29 +88,29 @@ impl PackFeeds {
             time_feed(profile.as_mut().map(|p| &mut p.token_embedding), || {
                 tokens
                     .iter()
-                    .map(|&token| self.embedding.stream_row(token))
+                    .map(|&t| self.embedding.stream_row(t))
                     .collect()
             });
-        let block = time_feed(profile.as_mut().map(|p| &mut p.bulk_join), || read.wait());
+        let block = Rc::new(time_feed(
+            profile.as_mut().map(|p| &mut p.bulk_join),
+            || read.wait(),
+        )?);
         let streams = streams?;
-        let block = Rc::new(block?);
-
         time_feed(profile.map(|p| &mut p.bulk_assembly), || {
             let mut starts = Vec::with_capacity(tokens.len());
-            let mut pending = VecDeque::with_capacity(tokens.len());
+            let mut pending = PendingTokenQueue::with_capacity(tokens.len());
             for ((&token, stream), ids) in tokens.iter().zip(streams).zip(plan.per_token) {
-                let ple_embedding = block.embedding(&ids, 1.0)?;
                 starts.push(StartVectors {
                     stream,
-                    ple_embedding,
+                    ple_embedding: block.embedding(&ids, 1.0)?,
                 });
-                pending.push_back(Pending {
+                pending.push_ready(
                     token,
-                    rows: Gathered::Bulk {
+                    Gathered::Bulk {
                         ids,
                         block: Rc::clone(&block),
                     },
-                });
+                );
             }
             Ok((starts, pending))
         })
@@ -165,9 +123,6 @@ impl TokenFeeds for PackFeeds {
             .map(|mut starts| starts.pop().expect("one start"))
     }
 
-    /// Row `i` plans against the history it will have when its turn comes (the tokens before it
-    /// in the chunk), and every row set stays pending for the ordered update pass. All reads
-    /// are host-only, so a failure leaves the feed where it was.
     fn begin_chunk(
         &mut self,
         tokens: &[u32],
@@ -176,34 +131,45 @@ impl TokenFeeds for PackFeeds {
         let mut timing = profile.then(|| self.profile.unwrap_or_default());
         if let Some(reader) = self.reader.as_ref().filter(|_| tokens.len() > 1) {
             let (starts, pending) = self.begin_bulk_chunk(tokens, reader, timing.as_mut())?;
-            if let Some(timing) = timing.as_mut() {
-                timing.bulk_rows += tokens.len();
+            if let Some(t) = timing.as_mut() {
+                t.bulk_rows += tokens.len();
             }
-            self.keep_profile(timing);
+            if timing.is_some() {
+                self.profile = timing;
+            }
             self.pending = pending;
             return Ok(starts);
         }
-
         let mut starts = Vec::with_capacity(tokens.len());
-        let mut pending = VecDeque::with_capacity(tokens.len());
+        let mut pending = PendingTokenQueue::with_capacity(tokens.len());
         for (i, &token) in tokens.iter().enumerate() {
-            let stream = time_feed(timing.as_mut().map(|p| &mut p.token_embedding), || {
-                self.embedding.stream_row(token)
-            })?;
-            let (ple_embedding, rows) =
-                time_feed(timing.as_mut().map(|p| &mut p.serial_ngram), || {
-                    self.ple.chunk_embedding(&tokens[..i], token)
-                })?;
+            let (te, tn) = timing.as_mut().map_or((None, None), |p| {
+                (Some(&mut p.token_embedding), Some(&mut p.serial_ngram))
+            });
+            let (stream, ple_embedding) = begin_serial_token(
+                self.defer_ngram_reads,
+                token,
+                &mut pending,
+                || {
+                    let plan = self.ple.plan_after(&tokens[..i], token)?;
+                    let ids: Vec<u64> = plan.rows.iter().map(|&(_, r)| u64::from(r)).collect();
+                    self.ple.rows().read_ahead(&ids);
+                    Ok(plan)
+                },
+                || time_feed(te, || self.embedding.stream_row(token)),
+                || time_feed(tn, || self.ple.chunk_embedding(&tokens[..i], token)),
+            )?;
             starts.push(StartVectors {
                 stream,
                 ple_embedding,
             });
-            pending.push_back(Pending { token, rows });
         }
-        if let Some(timing) = timing.as_mut() {
-            timing.serial_rows += tokens.len();
+        if let Some(t) = timing.as_mut() {
+            t.serial_rows += tokens.len();
         }
-        self.keep_profile(timing);
+        if timing.is_some() {
+            self.profile = timing;
+        }
         self.pending = pending;
         Ok(starts)
     }
@@ -212,8 +178,14 @@ impl TokenFeeds for PackFeeds {
         self.profile.take()
     }
 
+    fn prepare_ple(&mut self, token: u32) -> Result<(), EngError> {
+        let ple = &self.ple;
+        self.pending.prepare_front(token, |plan| ple.gather(plan))
+    }
+
     fn ple_update(&mut self, token: u32, stream: &[f32]) -> Result<Vec<f32>, EngError> {
-        let rows = take_pending(&mut self.pending, token)?;
+        let ple = &self.ple;
+        let rows = self.pending.take_with(token, |plan| ple.gather(plan))?;
         self.ple.update(token, &rows, stream)
     }
 
@@ -239,40 +211,4 @@ impl TokenFeeds for PackFeeds {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{Pending, VecDeque, take_pending};
-    use crate::EngError;
-
-    #[test]
-    fn pending_rows_serve_their_own_token_once() {
-        let mut pending = vec![Pending {
-            token: 7,
-            rows: "rows",
-        }]
-        .into();
-        assert_eq!(take_pending(&mut pending, 7).unwrap(), "rows");
-        assert!(matches!(
-            take_pending(&mut pending, 7),
-            Err(EngError::BadRequest(_))
-        ));
-    }
-
-    #[test]
-    fn rows_read_for_another_token_are_refused_and_kept() {
-        let mut pending = vec![Pending {
-            token: 7,
-            rows: "rows",
-        }]
-        .into();
-        assert!(matches!(
-            take_pending(&mut pending, 8),
-            Err(EngError::BadRequest(text)) if text.contains("token 8")
-        ));
-        // The queue keeps its row: a mismatched take is a caller bug, not a reason to drop
-        // the row the real token still needs.
-        assert_eq!(pending.len(), 1);
-        assert_eq!(take_pending(&mut pending, 7).unwrap(), "rows");
-        let mut empty: VecDeque<Pending<()>> = VecDeque::new();
-        assert!(take_pending(&mut empty, 1).is_err());
-    }
-}
+mod tests;

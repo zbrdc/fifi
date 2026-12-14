@@ -4593,3 +4593,142 @@ fn the_small_models_bytes_are_pinned() {
     let fused = write_shaped_layout(5, &geometry, GgufType::Q80, true);
     assert_ne!(digest(&fused.first), digest(&apart.first), "another table");
 }
+
+#[test]
+fn deferred_ngram_pack_feeds_matches_eager_bit_for_bit_and_overlaps_read_ahead() {
+    use crate::family::qwen::flash_next::cuda::{
+        driver::TokenFeeds,
+        pack_feeds::{EmbeddingRows, PackFeeds},
+        ple_feed::{NgramRowSource, PleFeed, PleKeyValue, PleProjection, PleVectors},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    // 1. Real synthetic GGUF model: deferred `gguf_feeds(..).defer_ngram_reads()` produces
+    //    bit-identical `stream` and `ple_update` across multiple tokens while allocating zero
+    //    `ple_embedding` bytes in `begin()`.
+    let written = write_flash(&Spec::default());
+    let model: &'static GgufModel = Box::leak(Box::new(
+        GgufModel::open(&written.first)
+            .expect("open")
+            .expect("a qwen4exp model"),
+    ));
+    let mut eager = super::feeds::gguf_feeds(model, 2).expect("eager feeds");
+    let mut deferred = super::feeds::gguf_feeds(model, 2)
+        .expect("deferred feeds")
+        .defer_ngram_reads();
+    for (step, &tok) in [5u32, 17, 42, 9].iter().enumerate() {
+        let s_eager = eager.begin(tok).expect("eager begin");
+        let s_def = deferred.begin(tok).expect("deferred begin");
+        assert_eq!(s_def.stream, s_eager.stream, "step {step} stream parity");
+        assert!(
+            s_def.ple_embedding.is_empty(),
+            "deferred begin must not allocate unused ple_embedding"
+        );
+        if step % 2 == 0 {
+            deferred.prepare_ple(tok).expect("prepare_ple");
+        }
+        let u_eager = eager
+            .ple_update(tok, &s_eager.stream)
+            .expect("eager update");
+        let u_def = deferred
+            .ple_update(tok, &s_def.stream)
+            .expect("deferred update");
+        assert_eq!(u_def, u_eager, "step {step} bit-exact PLE update parity");
+    }
+
+    // 2. Instrumented NgramRowSource proves `begin` issues `read_ahead` with ZERO `row()` reads,
+    //    `prepare_ple` performs all row reads (overlapping GPU layers 0..ple_layer), and
+    //    `ple_update` performs ZERO additional `row()` reads.
+    struct SpyRows {
+        inner: super::ngram::GgufNgramRows,
+        hints: Arc<AtomicUsize>,
+        reads: Arc<AtomicUsize>,
+    }
+    impl NgramRowSource for SpyRows {
+        fn row_count(&self) -> u64 {
+            self.inner.row_count()
+        }
+        fn row(&self, row: u64) -> Result<Vec<f32>, crate::EngError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.row(row)
+        }
+        fn multipliers(&self) -> &[i64] {
+            self.inner.multipliers()
+        }
+        fn vocab(&self) -> &[i64] {
+            self.inner.vocab()
+        }
+        fn offsets(&self) -> &[i64] {
+            self.inner.offsets()
+        }
+        fn read_ahead(&self, rows: &[u64]) {
+            self.hints.fetch_add(rows.len(), Ordering::SeqCst);
+            self.inner.read_ahead(rows);
+        }
+    }
+    struct ZeroEmbed(usize);
+    impl EmbeddingRows for ZeroEmbed {
+        fn stream_row(&self, _token: u32) -> Result<Vec<f32>, crate::EngError> {
+            Ok(vec![0.25f32; self.0])
+        }
+    }
+    struct DummyProj {
+        width: usize,
+        hidden: usize,
+    }
+    impl PleProjection for DummyProj {
+        fn project(&mut self, _embedding: &[f32]) -> Result<PleKeyValue, crate::EngError> {
+            Ok(PleKeyValue {
+                keys: vec![0.1f32; self.width],
+                value: vec![0.2f32; self.hidden],
+            })
+        }
+    }
+
+    let hints = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let spy = SpyRows {
+        inner: model.ngram().expect("ngram"),
+        hints: Arc::clone(&hints),
+        reads: Arc::clone(&reads),
+    };
+    let shape = model.config().model_shape().expect("model shape").ple;
+    let dims = shape.dims();
+    let hidden = dims.hidden as usize;
+    let width = hidden * dims.branches as usize;
+    let vectors = PleVectors::from_parts(
+        vec![0.0; width],
+        vec![0.0; width],
+        vec![0.0; width],
+        vec![0.0; width * dims.conv_kernel as usize],
+    );
+    let ple = PleFeed::new(shape, spy, vectors, Box::new(DummyProj { width, hidden }));
+    let mut spy_feed =
+        PackFeeds::with_embedding(Box::new(ZeroEmbed(width)), ple, None).defer_ngram_reads();
+
+    let st = spy_feed.begin(11).expect("spy begin");
+    assert!(st.ple_embedding.is_empty());
+    assert_eq!(hints.load(Ordering::SeqCst), 16, "begin must hint 16 rows");
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        0,
+        "begin must perform zero blocking n-gram row reads"
+    );
+
+    spy_feed.prepare_ple(11).expect("spy prepare_ple");
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        16,
+        "prepare_ple must gather all 16 rows during layers 0..ple_layer overlap"
+    );
+
+    let _ = spy_feed.ple_update(11, &st.stream).expect("spy ple_update");
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        16,
+        "ple_update must reuse pre-gathered rows with zero extra reads"
+    );
+}

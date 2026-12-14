@@ -25,7 +25,131 @@
     )
 )]
 
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
 use crate::EngError;
+
+/// Runs `f` and adds its elapsed time to `total` when profiling is active.
+pub(crate) fn time_feed<T>(total: Option<&mut Duration>, f: impl FnOnce() -> T) -> T {
+    let Some(total) = total else { return f() };
+    let began = Instant::now();
+    let result = f();
+    *total += began.elapsed();
+    result
+}
+
+/// Runs one serial token start on either the deferred read-ahead path or eager path.
+pub(crate) fn begin_serial_token<R, P>(
+    defer: bool,
+    token: u32,
+    pending: &mut PendingTokenQueue<R, P>,
+    plan_and_hint: impl FnOnce() -> Result<P, EngError>,
+    stream_row: impl FnOnce() -> Result<Vec<f32>, EngError>,
+    eager_rows: impl FnOnce() -> Result<(Vec<f32>, R), EngError>,
+) -> Result<(Vec<f32>, Vec<f32>), EngError> {
+    let deferred = defer.then(plan_and_hint).transpose()?;
+    let stream = stream_row()?;
+    let ple_embedding = match deferred {
+        Some(plan) => {
+            pending.push_deferred(token, plan);
+            Vec::new()
+        }
+        None => {
+            let (emb, rows) = eager_rows()?;
+            pending.push_ready(token, rows);
+            emb
+        }
+    };
+    Ok((stream, ple_embedding))
+}
+
+/// One pending entry in a token-ordered host-feed queue: either already gathered (`Ready`) or
+/// deferred behind GPU execution (`Deferred`) until `prepare_front` or `take_with` materializes it.
+pub(crate) enum PendingRows<R, P> {
+    Ready(R),
+    Deferred(P),
+}
+
+struct PendingToken<R, P> {
+    token: u32,
+    rows: PendingRows<R, P>,
+}
+
+/// Token-ordered FIFO queue of eager or deferred per-token input rows shared across host feeds.
+pub(crate) struct PendingTokenQueue<R, P>(VecDeque<PendingToken<R, P>>);
+
+impl<R, P> Default for PendingTokenQueue<R, P> {
+    fn default() -> Self {
+        Self(VecDeque::new())
+    }
+}
+
+impl<R, P> PendingTokenQueue<R, P> {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self(VecDeque::with_capacity(cap))
+    }
+
+    pub(crate) fn push_ready(&mut self, token: u32, rows: R) {
+        self.0.push_back(PendingToken {
+            token,
+            rows: PendingRows::Ready(rows),
+        });
+    }
+
+    pub(crate) fn push_deferred(&mut self, token: u32, plan: P) {
+        self.0.push_back(PendingToken {
+            token,
+            rows: PendingRows::Deferred(plan),
+        });
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Materializes a deferred front entry for `token` in place (used to overlap host gather
+    /// behind GPU execution of preceding layers).
+    pub(crate) fn prepare_front(
+        &mut self,
+        token: u32,
+        gather: impl FnOnce(&P) -> Result<R, EngError>,
+    ) -> Result<(), EngError> {
+        if let Some(front) = self.0.front_mut()
+            && front.token == token
+            && let PendingRows::Deferred(plan) = &front.rows
+        {
+            front.rows = PendingRows::Ready(gather(plan)?);
+        }
+        Ok(())
+    }
+
+    /// Pops the front entry for `token`, materializing a deferred plan lazily if `prepare_front`
+    /// was not called. Leaves mismatched front entries untouched.
+    pub(crate) fn take_with(
+        &mut self,
+        token: u32,
+        gather: impl FnOnce(&P) -> Result<R, EngError>,
+    ) -> Result<R, EngError> {
+        let entry = self
+            .0
+            .pop_front_if(|front| front.token == token)
+            .ok_or_else(|| {
+                EngError::BadRequest(format!("no n-gram rows were read for token {token}"))
+            })?;
+        match entry.rows {
+            PendingRows::Ready(rows) => Ok(rows),
+            PendingRows::Deferred(plan) => gather(&plan),
+        }
+    }
+}
 
 /// The rows of one token, and the history after it.
 pub(crate) struct RowPlan {
