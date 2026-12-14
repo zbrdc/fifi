@@ -133,6 +133,12 @@ Replies contain `text`, `thinking`, and `tool_use` content blocks, with `usage.c
 - `GET /v1/recent-requests`: Returns `{"requests": [...], "active": [...]}` containing the last 64 completed request-log rows (newest first) alongside currently running requests.
 - `GET /v1/route-trace`: Last 16 MoE decode routing steps when started with `Q36_ROUTE_STAGE=1` (`404` otherwise).
 
+## Engine accounting rows
+
+`GET /v1/engines` may include an `accounting` snapshot on a row when an execution owner currently publishes one. It is one immutable report assembled at a lifecycle boundary and exposed on the worker's own row; internal accounting publication is the owner's `AccountingSlot` boundary, while the parent-visible row is the snapshot the router reads from that slot (or the health poll copies from a supervised worker's row). When no snapshot exists or an allocation transition is underway, the field is absent.
+
+The snapshot names the `worker_instance_id` that produced it, `reservation_id` (nullable when unbound), `commitment_version`, `allocation_generation`, `snapshot_sequence`, and per-domain/category `categories` rows (`domain`, `category`, `finalized_requirement_bytes`, `backed_bytes`, `occupied_bytes`, `live_bytes`, `retained_bytes`, `sidecar_bytes`, `outstanding_credit_bytes`). Absent figures are `null`, never zero. The rows are diagnostic and for cross-validation against the parent's aggregate view; no reservation is released from an accounting row or a report alone. The residency parent selects the row by engine identity, binds it to the worker instance and parent commitment, and releases capacity only from verified excess decided by the existing resource owner; a missing, stale, unbound, incomplete, or contradictory report keeps the conservative commitment.
+
 ## Errors and engine states
 
 OpenAI-style routes return `{"error": {"message": "...", "code": "..."}}` (including partial `usage` when an error occurs after execution begins); `/v1/messages*` uses the Anthropic error envelope.

@@ -7756,6 +7756,10 @@ mod production_reclamation_tests {
         IncompleteRow,
         /// A row that contradicts the lifecycle invariant.
         ContradictoryRow,
+        /// No report was published at all.
+        AbsentReport,
+        /// A snapshot that names no parent reservation.
+        UnboundReservation,
         /// A snapshot the parent can act on.
         Matching,
         /// A matching snapshot, then the same one again.
@@ -8054,6 +8058,13 @@ httpd.serve_forever()
                 );
                 trigger!();
             }
+            ObservationCase::AbsentReport => {
+                trigger!();
+            }
+            ObservationCase::UnboundReservation => {
+                publish(settled + 1, None, version, rows_of(&honest));
+                trigger!();
+            }
             ObservationCase::Matching => {
                 publish(settled + 1, Some(identity), version, rows_of(&honest));
                 trigger!();
@@ -8203,6 +8214,8 @@ httpd.serve_forever()
             ObservationCase::ForeignReservation,
             ObservationCase::IncompleteRow,
             ObservationCase::ContradictoryRow,
+            ObservationCase::AbsentReport,
+            ObservationCase::UnboundReservation,
         ] {
             let outcome = run_observation_case(case, "a").await;
             assert!(outcome.resident, "{case:?}: the worker stays resident");

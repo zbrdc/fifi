@@ -1777,6 +1777,92 @@ mod tests {
         }
     }
 
+    /// A supervised worker's accounting snapshot is parsed by the health poll and carried on
+    /// the front's `/v1/engines` row exactly as published, with absent figures left null.
+    #[tokio::test]
+    async fn the_front_row_carries_the_workers_accounting_report() {
+        use crate::family::mem::accounting_report::{AccountingReport, CategoryAccounting};
+        use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
+
+        let report = AccountingReport {
+            worker_instance_id: "worker-instance-a".to_string(),
+            reservation_id: Some("reservation-1".to_string()),
+            commitment_version: 4,
+            allocation_generation: 2,
+            snapshot_sequence: 9,
+            categories: vec![CategoryAccounting {
+                domain: PhysicalMemoryDomain::DiscreteDevice,
+                category: ResourceCategory::GlobalKv,
+                finalized_requirement_bytes: Some(2048),
+                backed_bytes: 1536,
+                occupied_bytes: Some(1024),
+                live_bytes: None,
+                retained_bytes: Some(512),
+                sidecar_bytes: None,
+                outstanding_credit_bytes: Some(0),
+            }],
+        };
+        let row = json!({
+            "engines": [{
+                "id": "worker-engine",
+                "model": "fake-model",
+                "state": "ready",
+                "context_limit": 128,
+                "accounting": report,
+            }]
+        });
+        let worker_app = axum::Router::new().route(
+            "/v1/engines",
+            axum::routing::get(move || {
+                let row = row.clone();
+                async move { axum::Json(row) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind worker port");
+        let addr = listener.local_addr().expect("worker address").to_string();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, worker_app).await;
+        });
+
+        let state = Arc::new(AppState::new(testkit::API_KEY, vec![]));
+        let (worker, config_path, pid) = sleeping_worker("w1");
+        state
+            .workers()
+            .workers
+            .lock()
+            .unwrap_or_else(poison)
+            .insert("w1".to_string(), Arc::clone(&worker));
+        let url = format!("http://{addr}/v1/engines");
+        let polled = Arc::clone(&worker);
+        let observed = tokio::task::spawn_blocking(move || {
+            observe(&url, WORKER_KEY, polled.as_ref(), &Mutex::new(Vec::new()))
+        })
+        .await
+        .expect("the health poll");
+        assert!(observed);
+        let (status, _headers, bytes) = testkit::send(
+            &router(Arc::clone(&state)),
+            testkit::get("/v1/engines", Some(testkit::API_KEY)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let listed = testkit::json_of(&bytes);
+        let listed_row = &listed["engines"][0];
+        assert_eq!(listed_row["id"], "w1");
+        assert_eq!(listed_row["supervised"], true);
+        assert_eq!(
+            listed_row["accounting"],
+            serde_json::to_value(&report).expect("serialize report"),
+            "{listed}"
+        );
+        assert!(listed_row["accounting"]["categories"][0]["live_bytes"].is_null());
+
+        let _ = Command::new("kill").arg(pid.to_string()).status();
+        let _ = std::fs::remove_file(config_path);
+    }
+
     /// The same path with the switch on, in a child process so no other test's reading races.
     #[test]
     fn the_front_reports_the_workers_instance_with_the_switch_on() {

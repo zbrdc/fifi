@@ -2948,6 +2948,77 @@ components:
                 True only when the loaded executor implements
                 `ExecutorOps::score`; `POST /v1/score` refuses an engine
                 that advertises false rather than fabricating a score.
+        accounting:
+          $ref: "#/components/schemas/EngineAccounting"
+    EngineAccounting:
+      type: object
+      description: >-
+        One immutable accounting snapshot published by an execution owner at
+        a lifecycle boundary and exposed on the engine's own row when
+        currently available. It is a contract, not a ledger: a report alone
+        releases nothing, absent figures are null rather than zero, and the
+        parent keeps its conservative commitment unless a row is bound,
+        complete, and consistent with the commitment it holds.
+      required:
+        [worker_instance_id, reservation_id, commitment_version,
+         allocation_generation, snapshot_sequence, categories]
+      properties:
+        worker_instance_id:
+          type: string
+          description: The worker instance that produced this snapshot.
+        reservation_id:
+          type: [string, "null"]
+          description: The parent reservation this allocation belongs to, when bound.
+        commitment_version:
+          type: integer
+          description: The parent commitment version the report was produced against.
+        allocation_generation:
+          type: integer
+          description: The physical backing generation this snapshot describes.
+        snapshot_sequence:
+          type: integer
+          description: >-
+            Orders occupancy, reference, and lifecycle changes that leave
+            the backing unchanged.
+        categories:
+          type: array
+          items:
+            $ref: "#/components/schemas/EngineAccountingCategory"
+    EngineAccountingCategory:
+      type: object
+      description: One physical domain and resource category inside a snapshot.
+      required:
+        [domain, category, finalized_requirement_bytes, backed_bytes,
+         occupied_bytes, live_bytes, retained_bytes, sidecar_bytes,
+         outstanding_credit_bytes]
+      properties:
+        domain:
+          type: string
+          description: The physical memory domain this row describes.
+        category:
+          type: string
+          description: The resource category this row describes.
+        finalized_requirement_bytes:
+          type: [integer, "null"]
+          description: Resolved requirement for the admitted configuration, when stated.
+        backed_bytes:
+          type: integer
+          description: Physical memory currently committed to the resource.
+        occupied_bytes:
+          type: [integer, "null"]
+          description: Physical backing containing materialized, valid state.
+        live_bytes:
+          type: [integer, "null"]
+          description: Occupied backing protected by active use; null when untracked.
+        retained_bytes:
+          type: [integer, "null"]
+          description: Occupied backing under a preservation obligation; overlaps live_bytes.
+        sidecar_bytes:
+          type: [integer, "null"]
+          description: Separately attributable metadata and auxiliary backing.
+        outstanding_credit_bytes:
+          type: [integer, "null"]
+          description: Committed future allocation obligations not yet settled.
     HfDownloadJob:
       type: object
       required: [id, repo, revision, state]
