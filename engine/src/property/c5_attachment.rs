@@ -114,6 +114,7 @@ impl C5World {
                 )],
                 Some(DEVICE_KEY.to_owned()),
                 true,
+                1,
             )
             .expect("issue initial c5 grant");
         let last_claim = Some(grant.worker_grant_spec());
@@ -355,6 +356,7 @@ impl C5World {
                             )],
                             Some(DEVICE_KEY.to_owned()),
                             true,
+                            1,
                         )
                         .is_ok()
                     {
@@ -375,6 +377,7 @@ impl C5World {
                         )],
                         Some(DEVICE_KEY.to_owned()),
                         true,
+                        1,
                     )
                     .map_err(|err| format!("issue {backed}: {}", err.describe()))?;
                 self.last_claim = Some(grant.worker_grant_spec());
